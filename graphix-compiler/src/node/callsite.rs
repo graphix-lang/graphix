@@ -17,6 +17,7 @@ use crate::{
     branch::timed,
     cost::{ForkSite, Meter},
     dbgenv,
+    effects::RecursionKind,
     env::{Env, KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
     expr::{ApplyExpr, At, Expr, ExprId, ExprKind, Told},
@@ -44,7 +45,8 @@ use crate::{
         FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
         tvar::{
-            AtLevel, BoundAt, Judgment, Level, RigidGate, StandingEnds, current_level,
+            AtLevel, BoundAt, InArena, InTask, Judgment, Level, RigidGate, StandingEnds,
+            current_level, new_task,
         },
     },
     wrap,
@@ -2030,7 +2032,7 @@ impl CallSite {
         f: &LambdaDef,
         mode: BindMode<'_>,
     ) -> Result<Box<dyn Apply>> {
-        (f.init)(scope, ctx, &mut self.arg_refs, mode, self.top_id)
+        f.instantiate(scope, ctx, &mut self.arg_refs, mode, self.top_id)
     }
 
     /// The instance of `f` a run-time bind dispatches.
@@ -2055,7 +2057,8 @@ impl CallSite {
             None => f.typ.instantiate(current_level()),
         };
         let mode = BindMode::Dynamic(&view, self.kept.as_deref());
-        let mut apply = (f.init)(scope, ctx, &mut self.arg_refs, mode, self.top_id)
+        let mut apply = f
+            .instantiate(scope, ctx, &mut self.arg_refs, mode, self.top_id)
             .with_context(|| context(&self.spec))?;
         let params = self.register_fn_params(ctx, &*apply, &apply.typ(), f.id);
         if let Err(e) = apply.typecheck0(ctx, &mut self.arg_refs) {
@@ -2598,33 +2601,30 @@ impl CallSite {
         if self.is_fresh() || matches!(self.callee, Callee::Static { .. }) {
             return Ok(None);
         }
-        let target: Option<Value> = match self.fnode.view() {
-            NodeView::Ref(r) => {
-                if dbgenv::gxdbg_resolve() {
-                    eprintln!(
-                        "RESOLVE {} id={:?} unstable={} b2l={}",
-                        self.spec,
-                        r.id,
-                        ctx.rebinds(r.id),
-                        ctx.bind_to_lambda.contains_key(&r.id),
-                    );
-                }
-                if ctx.rebinds(r.id) {
-                    None
-                } else {
-                    let id = r.id;
-                    let fv = ctx.bind_to_lambda.get(&id).cloned();
-                    if fv.is_some() {
-                        self.hold_static(ctx, id);
+        let (target, static_ref_id): (Option<Value>, Option<BindId>) =
+            match self.fnode.view() {
+                NodeView::Ref(r) => {
+                    if dbgenv::gxdbg_resolve() {
+                        eprintln!(
+                            "RESOLVE {} id={:?} unstable={} b2l={}",
+                            self.spec,
+                            r.id,
+                            ctx.rebinds(r.id),
+                            ctx.bind_to_lambda.contains_key(&r.id),
+                        );
                     }
-                    fv
+                    if ctx.rebinds(r.id) {
+                        (None, None)
+                    } else {
+                        let id = r.id;
+                        (ctx.bind_to_lambda.get(&id).cloned(), Some(id))
+                    }
                 }
-            }
-            NodeView::Lambda(l) => Some(l.def_value().clone()),
-            // an embedder's callable calls the lambda value it was given
-            NodeView::Constant(c) => Some(c.value.clone()),
-            _ => None,
-        };
+                NodeView::Lambda(l) => (Some(l.def_value().clone()), None),
+                // an embedder's callable calls the lambda value it was given
+                NodeView::Constant(c) => (Some(c.value.clone()), None),
+                _ => (None, None),
+            };
         let fv = match target {
             Some(fv) => fv,
             None => {
@@ -2639,7 +2639,111 @@ impl CallSite {
         let Some(def) = fv.downcast_ref::<LambdaDef>() else {
             return Ok(None);
         };
+        if def.is_collection()
+            && super::in_runtime_bind()
+            && self.can_defer_collection(ctx)
+        {
+            return Ok(None);
+        }
+        if let Some(id) = static_ref_id {
+            self.hold_static(ctx, id);
+        }
         self.resolve_static(ctx, def).map(|()| None)
+    }
+
+    /// Whether this static collection call is independent of the enclosing
+    /// bind's transient resolution state (`fn_param_args` and
+    /// `resolving_lambdas`), so leaving it unbound until fusion or first
+    /// dispatch produces the same static resolution if fusion later needs it.
+    fn can_defer_collection(&self, ctx: &CompileCtx) -> bool {
+        let transient_bind = |id: BindId| {
+            ctx.fn_param_args.contains_key(&id)
+                || ctx
+                    .bind_to_lambda
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .is_some_and(|d| {
+                        ctx.is_resolving_def(d.id)
+                            || *d.recursion.lock() != RecursionKind::NotRecursive
+                    })
+        };
+        let mut depends = false;
+        let check = |node: &Node, depends: &mut bool| {
+            fusion::for_each_node(node, &mut |n| {
+                if *depends {
+                    return;
+                }
+                match n.view() {
+                    NodeView::Ref(r) if transient_bind(r.id) => *depends = true,
+                    NodeView::Lambda(l) => {
+                        if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
+                            d.captured_ids(&mut |id| {
+                                if transient_bind(id) {
+                                    *depends = true;
+                                }
+                            });
+                        }
+                    }
+                    _ => (),
+                }
+            });
+        };
+        check(&self.fnode, &mut depends);
+        if !depends {
+            for arg in self.args.values() {
+                if let Some(n) = &arg.node {
+                    check(n, &mut depends);
+                    if depends {
+                        break;
+                    }
+                }
+            }
+        }
+        !depends
+    }
+
+    /// The `LambdaDef` value of a collection call that
+    /// [`Self::try_static_resolve`] deferred during a run-time bind, if this
+    /// site is still unbound and its function resolves to one.
+    pub(crate) fn deferred_collection(&self, ctx: &CompileCtx) -> Option<Value> {
+        if self.is_fresh() || !matches!(self.callee, Callee::DynamicUnbound) {
+            return None;
+        }
+        let fv = match self.fnode.view() {
+            NodeView::Ref(r) if !ctx.rebinds(r.id) => {
+                ctx.bind_to_lambda.get(&r.id)?.clone()
+            }
+            NodeView::Lambda(l) => l.def_value().clone(),
+            NodeView::Constant(c) => c.value.clone(),
+            _ => return None,
+        };
+        fv.downcast_ref::<LambdaDef>().is_some_and(LambdaDef::is_collection).then_some(fv)
+    }
+
+    /// Statically resolve a deferred collection call so fusion can inspect
+    /// and inline its loop. Allocates cells outside any bind arena so a
+    /// discarded fusion attempt or reused slot frees them immediately.
+    pub(crate) fn resolve_deferred_collection(
+        &mut self,
+        ctx: &mut CompileCtx,
+    ) -> Result<()> {
+        let Some(fv) = self.deferred_collection(ctx) else {
+            return Ok(());
+        };
+        let Some(def) = fv.downcast_ref::<LambdaDef>() else {
+            return Ok(());
+        };
+        if let NodeView::Ref(r) = self.fnode.view() {
+            let id = r.id;
+            self.hold_static(ctx, id);
+        }
+        let names = ctx.pending_names.len();
+        let _task = InTask::enter(new_task());
+        let _level = AtLevel::enter(Level::TOP);
+        let _arena = InArena::outside();
+        let res = self.resolve_static(ctx, def);
+        ctx.pending_names.truncate(names);
+        res
     }
 
     /// This site's instantiation identity ([`FnArgIdentity`]): per
@@ -4140,6 +4244,8 @@ impl CallSite {
         fusion::fuse_parts(self.args.values_mut().filter_map(|a| a.node.as_mut()), ctx)?;
         if let Some(apply) = self.callee.apply_mut() {
             apply.fuse(ctx)?;
+        } else if self.deferred_collection(ctx).is_some() {
+            share::note_skipped(ctx);
         }
         Ok(None)
     }

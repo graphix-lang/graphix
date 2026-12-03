@@ -108,6 +108,13 @@ impl SharedAttempt {
         matches!(self, Self::Fused(_))
     }
 
+    fn root(&self) -> ExprId {
+        match self {
+            Self::Fused(r) => r.root,
+            Self::Refused { root, .. } => *root,
+        }
+    }
+
     fn refused(root: ExprId, blocker: Option<ExprId>) -> Self {
         SharedAttempt::Refused { root, blocker }
     }
@@ -123,7 +130,54 @@ pub(crate) enum Share {
     /// them into `cell` when the outermost prototype ends.
     Collect { attempts: Vec<SharedAttempt>, cell: Table },
     /// A slot walk: answer attempt `next` from the table, never build.
-    Reuse { table: Table, next: usize },
+    /// `skipped` is set after an unmaterialized nested collection's
+    /// prototype walk is skipped so the next outer attempt resynchronizes
+    /// on its expression id.
+    Reuse { table: Table, next: usize, skipped: bool },
+}
+
+fn resolve_index(
+    entries: &[SharedAttempt],
+    next: usize,
+    skipped: bool,
+    root: ExprId,
+) -> usize {
+    if entries.get(next).is_some_and(|e| e.root() == root) {
+        return next;
+    }
+    if skipped
+        && let Some(slice) = entries.get(next..)
+        && let Some(rel) = slice.iter().position(|e| e.root() == root)
+    {
+        return next + rel;
+    }
+    next
+}
+
+pub(crate) fn note_skipped(ctx: &mut CompileCtx) {
+    if let Some(Share::Reuse { skipped, .. }) = &mut ctx.fusion.share {
+        *skipped = true;
+    }
+}
+
+pub(crate) fn next_is_fused(ctx: &CompileCtx, root: ExprId) -> bool {
+    let Some(Share::Reuse { table, next, skipped }) = &ctx.fusion.share else {
+        return false;
+    };
+    let entries = table.get().expect("prototype walk fills its share table before reuse");
+    let at = resolve_index(entries, *next, *skipped, root);
+    matches!(entries.get(at), Some(SharedAttempt::Fused(e)) if e.root == root)
+}
+
+pub(crate) fn has_fused_for_root(ctx: &CompileCtx, root: ExprId) -> bool {
+    let Some(Share::Reuse { table, next, skipped }) = &ctx.fusion.share else {
+        return false;
+    };
+    let entries = table.get().expect("prototype walk fills its share table before reuse");
+    let at = resolve_index(entries, *next, *skipped, root);
+    entries.get(at..).is_some_and(|s| {
+        s.iter().take_while(|e| e.root() == root).any(SharedAttempt::fused)
+    })
 }
 
 /// A collection's part of a table: its prototype's attempts start at
@@ -174,12 +228,14 @@ pub(crate) fn reuse(
     node: &Node,
     return_type: &Type,
 ) -> FusionAttempt {
-    let Some(Share::Reuse { table, next }) = &mut ctx.fusion.share else {
+    let Some(Share::Reuse { table, next, skipped }) = &mut ctx.fusion.share else {
         return FusionAttempt::Refused(None);
     };
-    let (table, at) = (table.clone(), *next);
-    *next += 1;
+    let table = table.clone();
     let entries = table.get().expect("prototype walk fills its share table before reuse");
+    let at = resolve_index(entries, *next, *skipped, node.spec().id);
+    *next = at + 1;
+    *skipped = false;
     let entry = match entries.get(at) {
         Some(SharedAttempt::Fused(entry)) => entry,
         Some(SharedAttempt::Refused { root, blocker }) if *root == node.spec().id => {
@@ -271,8 +327,9 @@ pub(crate) fn fuse_prototype(
             };
             Ok(any.then(|| SlotShare::with(shared_cell, base)))
         }
-        Some(Share::Reuse { table, next: base }) => {
-            ctx.fusion.share = Some(Share::Reuse { table: table.clone(), next: base });
+        Some(Share::Reuse { table, next: base, skipped }) => {
+            ctx.fusion.share =
+                Some(Share::Reuse { table: table.clone(), next: base, skipped });
             f(ctx)?;
             let entries =
                 table.get().expect("prototype walk fills its share table before reuse");
@@ -294,7 +351,8 @@ pub(crate) fn fuse_slot(
     top_id: ExprId,
     f: impl FnOnce(&mut CompileCtx) -> Result<()>,
 ) -> Result<()> {
-    let reuse = Share::Reuse { table: share.table.clone(), next: share.base };
+    let reuse =
+        Share::Reuse { table: share.table.clone(), next: share.base, skipped: false };
     let saved = ctx.fusion.share.replace(reuse);
     let saved_top = ctx.fusion.top_id.replace(top_id);
     let result = f(ctx);

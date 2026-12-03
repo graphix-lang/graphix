@@ -399,7 +399,7 @@ impl BoundKey {
             DefOrigin::Source { enclosing, .. } => {
                 enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
             }
-            DefOrigin::Runtime => Box::default(),
+            DefOrigin::Runtime(_) => Box::default(),
         };
         let mut captures: LPooled<Vec<Type>> = LPooled::take();
         def.captured_ids(&mut |id| {
@@ -1500,6 +1500,65 @@ pub(crate) fn discover_lambda_calls<'n>(
     d
 }
 
+/// Resolve any deferred collection callees inside `node` (and inside
+/// resolved callee bodies reachable from `node`) so a fusion attempt
+/// about to compile or reuse a kernel for `node` sees them.
+fn materialize_deferred_collections(
+    node: &mut Node,
+    ctx: &mut CompileCtx,
+) -> anyhow::Result<()> {
+    crate::stack::ensure_sufficient(|| {
+        if let Some(p) = node.as_prune_mut() {
+            let boundary = p.boundary_ref().clone();
+            return ctx.in_boundary(Some(&boundary), |ctx| {
+                materialize_deferred_collections(p.child_mut(), ctx)
+            });
+        }
+        if let Some(cs) = node.downcast_mut::<CallNode>().and_then(CallNode::call_mut) {
+            cs.resolve_deferred_collection(ctx)?;
+            if let Some(apply) = cs.callee.apply_mut() {
+                let mut err = None;
+                apply.for_each_body_mut(&mut |body| {
+                    if err.is_none()
+                        && let Err(e) = materialize_deferred_collections(body, ctx)
+                    {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+        }
+        let mut err = None;
+        node.for_each_child_mut(&mut |child| {
+            if err.is_none()
+                && let Err(e) = materialize_deferred_collections(child, ctx)
+            {
+                err = Some(e);
+            }
+        });
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
+}
+
+fn prepare_for_try_fuse(node: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
+    if !region_is_candidate(node) {
+        return Ok(());
+    }
+    if ctx.fusion.reusing() {
+        if !share::next_is_fused(ctx, node.spec().id) {
+            return Ok(());
+        }
+    } else if freeze_region_return(node.typ(), &ctx.env).is_none() {
+        return Ok(());
+    }
+    materialize_deferred_collections(node, ctx)
+}
+
 /// The fusion visit protocol for one `Node`: try to fuse the whole
 /// subtree via [`try_fuse`]; otherwise recurse into the node's own
 /// `fuse`. The replacement is swapped in here because a node cannot
@@ -1511,6 +1570,7 @@ pub fn fuse(child: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
     if let Some(p) = child.as_prune_mut() {
         return p.fuse_child(ctx);
     }
+    prepare_for_try_fuse(child, ctx)?;
     let attempt = try_fuse(child, None, ctx)?;
     take_attempt(child, attempt, ctx)
 }
@@ -1533,6 +1593,14 @@ pub(crate) fn fuse_instance_body(
 }
 
 fn fuse_own_body(g: &mut GXLambda, ctx: &mut CompileCtx) -> anyhow::Result<()> {
+    {
+        let body = g.body_mut();
+        let root = match body.as_prune().is_some() {
+            true => body.as_prune_mut().expect("a boundary").child_mut(),
+            false => body,
+        };
+        prepare_for_try_fuse(root, ctx)?;
+    }
     let attempt = {
         let body = g.body();
         let root = body.as_prune().map_or(body, |p| p.child());
@@ -1586,6 +1654,15 @@ fn try_fuse_feeding_args(
     mut blocker: Option<ExprId>,
 ) -> anyhow::Result<Option<Node>> {
     let top_id = ctx.fusion.top_id.unwrap_or(child.spec().id);
+    let deferred_collection = child
+        .downcast_mut::<CallNode>()
+        .and_then(CallNode::call_mut)
+        .is_some_and(|cs| cs.deferred_collection(ctx).is_some());
+    if deferred_collection
+        && (!ctx.fusion.reusing() || share::has_fused_for_root(ctx, child.spec().id))
+    {
+        materialize_deferred_collections(child, ctx)?;
+    }
     let Some(cs) = child.downcast_mut::<CallNode>().and_then(CallNode::call_mut) else {
         return Ok(None);
     };
@@ -1734,7 +1811,7 @@ pub(crate) fn fuse_parts<'a>(
     ctx: &mut CompileCtx,
 ) -> anyhow::Result<Option<Node>> {
     fuse_each(ctx, parts, |part, calls, ctx| {
-        if calls.unwrap_or_else(|| calls_a_function(part)) || asserted_native(part) {
+        if calls.unwrap_or_else(|| calls_a_function(part, ctx)) || asserted_native(part) {
             fuse(part, ctx)
         } else {
             descend(part, ctx)
@@ -1765,7 +1842,7 @@ pub(crate) fn fuse_each<'a>(
     // a part that calls no function is not worth a task; the error is the
     // serial walk's, the first in order
     let (mut heavy, mut light): (LPooled<Vec<_>>, LPooled<Vec<_>>) =
-        parts.drain(..).enumerate().partition(|(_, p)| calls_a_function(p));
+        parts.drain(..).enumerate().partition(|(_, p)| calls_a_function(p, ctx));
     let light_err = light
         .drain(..)
         .find_map(|(i, p)| visit(p, Some(false), ctx).err().map(|e| (i, e)));
@@ -1841,11 +1918,12 @@ fn asserted_native(node: &Node) -> bool {
 
 /// Does the subtree call a lambda or run a collection operation, the
 /// computations that can loop?
-fn calls_a_function(node: &Node) -> bool {
-    fn walk(n: &Node, calls: &mut bool) {
+fn calls_a_function(node: &Node, ctx: &CompileCtx) -> bool {
+    fn walk(n: &Node, ctx: &CompileCtx, calls: &mut bool) {
         *calls = match n.view() {
             NodeView::CallSite(cs) => {
                 matches!(cs.resolved_apply(), Some(ApplyView::Lambda(_)))
+                    || cs.deferred_collection(ctx).is_some()
             }
             NodeView::MapQ(_) | NodeView::FoldQ(_) => true,
             _ => false,
@@ -1853,12 +1931,12 @@ fn calls_a_function(node: &Node) -> bool {
         // the first call found ends the descent
         for_each_child(n, &mut |c| {
             if !*calls {
-                crate::stack::ensure_sufficient(|| walk(c, calls))
+                crate::stack::ensure_sufficient(|| walk(c, ctx, calls))
             }
         });
     }
     let mut calls = false;
-    walk(node, &mut calls);
+    walk(node, ctx, &mut calls);
     calls
 }
 

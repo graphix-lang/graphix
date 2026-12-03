@@ -1284,3 +1284,40 @@ run!(
         }
     "#
 );
+
+// Nested collection calls inside run-time instances (recursive activations and
+// collection slots) defer building their callee until first dispatch or fusion,
+// while still fusing #[native]/fusible siblings, binding cleanly when reached
+// later, and resolving callbacks forwarded through fn-typed formals.
+run!(
+    deferred_nested_collections_dispatch_and_fuse,
+    prints("[[i64:0, i64:69, [i64:11, i64:12, i64:13], [i64:2, i64:3, i64:4]], [i64:1, i64:66, [i64:11, i64:12, i64:13], [i64:2, i64:4, i64:6]], [i64:2, i64:64, [i64:11, i64:14, i64:13], [i64:2, i64:4, i64:6]], [i64:3, i64:63, [i64:11, i64:12, i64:14], [i64:2, i64:4, i64:6]]]"),
+    "/test.gx" => r#"
+        let k = 0;
+        k <- select k { n if n < 3 => n + 1, _ => never() };
+        let fixed = [10, 20, 30];
+        let rec countdown = |n: i64| -> i64 select n {
+            0 => array::fold(fixed, 0, |a, x| a + x) + array::len(array::map(fixed, |x| x + 1)),
+            m => m + countdown(m - 1)
+        };
+        let rec_res = countdown(3 - k);
+        let stateful_slots = array::map([0, 1, 2], |x| {
+            let c = count(x);
+            let skipped_then_reached = select k {
+                2 if x == 1 => array::len(array::map([k ~ x, k ~ (x + 1)], |y| count(y))),
+                _ => 0
+            };
+            let sibling_fused = #[native] array::fold([x, 10], 0, |a, y| a + y);
+            let arm_fused = select k {
+                3 if x == 2 => #[native] array::len(array::map([x], |y| y + 1)),
+                _ => 0
+            };
+            c + skipped_then_reached + sibling_fused + arm_fused
+        });
+        let apply_cb = |cb: fn(x: i64) -> i64, xs: Array<i64>| array::map(xs, cb);
+        let dyn_cb: fn(x: i64) -> i64 = select k { 0 => |x| x + 1, _ => |x| x * 2 };
+        let hof_res = apply_cb(dyn_cb, [1, 2, 3]);
+        let result = array::group((k, rec_res, stateful_slots, hof_res), |n, _| n == 4)
+    "#;
+    FuseExpect::Jit
+);

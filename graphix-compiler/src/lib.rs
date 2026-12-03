@@ -1501,6 +1501,11 @@ impl CompileCtx {
     pub(crate) fn pop_resolving(&self, def: LambdaId, instance: LambdaInstanceId) {
         self.resolving_lambdas.lock().remove(def, instance)
     }
+
+    /// Whether any instantiation of `def` is currently resolving.
+    pub(crate) fn is_resolving_def(&self, def: LambdaId) -> bool {
+        self.resolving_lambdas.lock().iter().any(|f| f.def == def)
+    }
 }
 
 /// A registered builtin: how its application is built, how an image

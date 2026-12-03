@@ -1315,13 +1315,20 @@ pub(crate) fn body_fingerprint_bound(
             None => cov.push(u64::MAX),
         },
         NodeView::CallSite(cs) => {
-            let Some(ApplyView::Lambda(callee)) = cs.resolved_apply() else {
-                return;
+            let callee_id = match cs.resolved_apply() {
+                Some(ApplyView::Lambda(callee)) => callee.id(),
+                _ => match cs
+                    .deferred_collection(ec)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
+                {
+                    Some(id) => id,
+                    None => return,
+                },
             };
-            if !callees.contains(&callee.id()) {
-                callees.push(callee.id());
+            if !callees.contains(&callee_id) {
+                callees.push(callee_id);
             }
-            res.push(def(callee.id()));
+            res.push(def(callee_id));
             each_arg_node(cs, &mut |a: &Node| {
                 if !a.typ().is_function(&ec.env) {
                     return;

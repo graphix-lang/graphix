@@ -1150,9 +1150,7 @@ pub struct LambdaDef {
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
     pub typ: Arc<FnType>,
-    pub init: InitFn,
-    /// What the definition's check settled, for its instances; shared
-    /// with `init`, which hands it to each instance.
+    /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
     pub shared: BodyShare,
@@ -1213,8 +1211,8 @@ impl LambdaDef {
     }
 
     /// The definition of the lambda expression `spec`, compiled or decoded
-    /// from an image: its instances' `init` built from its parts, the
-    /// analysis facts as given, nothing else of a run.
+    /// from an image: its instances are built from its parts, the analysis
+    /// facts as given, nothing else of a run.
     pub(crate) fn of_source(
         id: LambdaId,
         env: Lexical,
@@ -1233,27 +1231,19 @@ impl LambdaDef {
         spec: Arc<Expr>,
         enclosing: Around,
     ) -> Self {
-        let init = make_init(
-            id,
+        let origin = DefOrigin::Source {
+            body,
             flags,
-            env.clone(),
-            &scope,
-            typ.clone(),
-            argspec.clone(),
-            spec.clone(),
-            body.clone(),
-            enclosing.clone(),
-            table.clone(),
-            shared.clone(),
-        );
-        let origin = DefOrigin::Source { body, flags, spec: (*spec).clone(), enclosing };
+            spec,
+            enclosing,
+            body_lexical: OnceLock::new(),
+        };
         Self::with(
             id,
             env,
             scope,
             argspec,
             typ,
-            init,
             table,
             shared,
             facts,
@@ -1283,14 +1273,13 @@ impl LambdaDef {
             scope,
             argspec,
             typ,
-            init,
             Default::default(),
             Default::default(),
             LambdaFacts::ASYNC,
             Default::default(),
             RecursionKind::NotRecursive,
             source,
-            DefOrigin::Runtime,
+            DefOrigin::Runtime(init),
             level,
         )
     }
@@ -1301,7 +1290,6 @@ impl LambdaDef {
         scope: Scope,
         argspec: Arc<[Arg]>,
         typ: Arc<FnType>,
-        init: InitFn,
         table: SArc<DefTables>,
         shared: BodyShare,
         facts: LambdaFacts,
@@ -1318,7 +1306,6 @@ impl LambdaDef {
             scope,
             argspec,
             typ,
-            init,
             table,
             shared,
             facts: Mutex::new(facts),
@@ -1333,25 +1320,28 @@ impl LambdaDef {
     }
 }
 
-/// Where a definition came from: a lambda expression, whose `init` is
-/// a function of these and which an image carries as data, or Rust
-/// code building an `Apply` at runtime, which no image can carry.
+/// Where a definition came from: a lambda expression, which an image
+/// carries as data, or Rust code building an `Apply` at runtime, which
+/// no image can carry.
 pub enum DefOrigin {
     Source {
         body: DefBody,
         flags: BitFlags<CFlag>,
-        spec: Expr,
+        spec: Arc<Expr>,
         /// What the definitions lexically around the literal give its
         /// body, as the compile that met the literal held them.
         enclosing: Around,
+        /// `self.scope.append_place("fn", spec, None).lexical`, built once
+        /// on first instantiation and shared across every activation.
+        body_lexical: OnceLock<ModPath>,
     },
-    Runtime,
+    Runtime(InitFn),
 }
 
 /// What a source definition's instances run.
 #[derive(Debug, Clone)]
 pub enum DefBody {
-    Expr(Expr),
+    Expr(Arc<Expr>),
     /// A traversal the compiler builds (`'array_map`, ..).
     Collection(CollectionIntrinsic),
     /// A Rust builtin, by its registered name.
@@ -1361,7 +1351,7 @@ pub enum DefBody {
 impl DefBody {
     pub(crate) fn of(body: &LambdaBody) -> Self {
         match body {
-            LambdaBody::Expr(e) => DefBody::Expr(e.clone()),
+            LambdaBody::Expr(e) => DefBody::Expr(Arc::new(e.clone())),
             LambdaBody::Builtin(name) => match CollectionIntrinsic::from_name(name) {
                 Some(intrinsic) => DefBody::Collection(intrinsic),
                 None => DefBody::BuiltIn(name.clone()),
@@ -1450,12 +1440,117 @@ impl LambdaDef {
         self.builtin_name().is_some()
     }
 
+    /// Whether the definition is a collection intrinsic (`'array_map`, ..).
+    pub(crate) fn is_collection(&self) -> bool {
+        matches!(self.origin, DefOrigin::Source { body: DefBody::Collection(_), .. })
+    }
+
     /// The Rust builtin the definition is, by its registered name.
     pub(crate) fn builtin_name(&self) -> Option<&ArcStr> {
         match &self.origin {
             DefOrigin::Source { body: DefBody::BuiltIn(name), .. } => Some(name),
             _ => None,
         }
+    }
+
+    /// Build an instance of this definition at a call site (or definition check).
+    pub(crate) fn instantiate(
+        &self,
+        scope: &Scope,
+        ctx: &mut CompileCtx,
+        args: &mut [Node],
+        mode: BindMode<'_>,
+        tid: ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        let DefOrigin::Source { body, flags, spec, enclosing, body_lexical } =
+            &self.origin
+        else {
+            let DefOrigin::Runtime(init) = &self.origin else { unreachable!() };
+            return init(scope, ctx, args, mode, tid);
+        };
+        let lexical = body_lexical
+            .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
+            .clone();
+        let env = match mode {
+            BindMode::Definition => self.env.clone(),
+            BindMode::Static { .. } => {
+                let mut env = self.env.called_in(&scope.load);
+                ctx.env.name_kept_impls(&mut env);
+                env
+            }
+            BindMode::Dynamic(_, kept) => {
+                let mut env = self.env.called_in(&scope.load);
+                if let Some(kept) = kept {
+                    kept.name_in(&mut env)
+                }
+                env
+            }
+        };
+        // the definition's names, the call site's handlers
+        let scope =
+            Scope { dynamic: scope.dynamic.clone(), lexical, load: env.load.clone() };
+        ctx.with_restored(env, |ctx| match body {
+            DefBody::Expr(body) => {
+                let compiling = BodyCompile {
+                    share: self.shared.clone(),
+                    checking: matches!(mode, BindMode::Definition),
+                    types: None,
+                    around: enclosing.clone(),
+                };
+                let outer = ctx.body.replace(compiling);
+                let instance =
+                    instantiate(ctx, mode, &self.typ, &self.table, |ctx, typ, typing| {
+                        GXLambda::new(
+                            ctx,
+                            *flags,
+                            self.id,
+                            typ,
+                            typing,
+                            self.argspec.clone(),
+                            args,
+                            &scope,
+                            tid,
+                            body.as_ref().clone(),
+                        )
+                    });
+                ctx.body = outer;
+                instance
+            }
+            DefBody::Collection(intrinsic) => {
+                let prototype =
+                    *self.shared.lock().prototype.get_or_insert_with(ExprId::new);
+                instantiate(ctx, mode, &self.typ, &self.table, |ctx, typ, typing| {
+                    GXLambda::new_collection(
+                        ctx,
+                        self.id,
+                        typ,
+                        typing,
+                        self.argspec.clone(),
+                        args.len(),
+                        &scope,
+                        tid,
+                        spec.clone(),
+                        *intrinsic,
+                        prototype,
+                    )
+                })
+            }
+            DefBody::BuiltIn(name) => {
+                let init = match ctx.registry.builtins.get(&**name).map(|b| b.init) {
+                    Some(init) => init,
+                    None if ctx.env.ide.is_lsp() => UnknownBuiltIn::init as _,
+                    None => bail!("unknown builtin function {name}"),
+                };
+                let typ = instance_type(ctx, mode, &self.typ)?;
+                let resolved = match mode {
+                    BindMode::Definition => None,
+                    BindMode::Static { .. } | BindMode::Dynamic(..) => Some(&*typ),
+                };
+                let apply = init(ctx, &self.typ, resolved, &scope, args, tid)?;
+                let builtin = BuiltInLambda::with(typ, name.clone(), apply);
+                Ok(Box::new(builtin) as Box<_>)
+            }
+        })
     }
 
     /// `f` compiling an expression the signature holds, a labeled
@@ -1469,7 +1564,7 @@ impl LambdaDef {
     ) -> T {
         let around = match &self.origin {
             DefOrigin::Source { enclosing, .. } => enclosing.clone(),
-            DefOrigin::Runtime => Around::nothing(),
+            DefOrigin::Runtime(_) => Around::nothing(),
         };
         let outer = ctx.body.replace(BodyCompile {
             share: self.shared.clone(),
@@ -1487,7 +1582,7 @@ impl fmt::Debug for LambdaDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.origin {
             DefOrigin::Source { spec, .. } => write!(f, "{spec}"),
-            DefOrigin::Runtime => write!(f, "{}", self.typ),
+            DefOrigin::Runtime(_) => write!(f, "{}", self.typ),
         }
     }
 }
@@ -2078,7 +2173,7 @@ impl GXLambda {
             typ,
             typing,
             argspec,
-            args,
+            args.len(),
             scope,
             origin,
             build,
@@ -2096,26 +2191,6 @@ impl GXLambda {
         Ok(instance)
     }
 
-    // CR claude for claude: [perf/medium] Every run-time instance of a body that holds a
-    // collection call (a recursive activation, a slot's callback) keeps about 17-25 KB
-    // for that call and spends about 100 us building it in the debug build, whether or
-    // not the call is ever dispatched; an ordinary user function call in the same place
-    // costs about 2.5 KB. Plain recursion measures 11-13 KB a level, 29-33 KB with one
-    // unreached array::map in its other arm, 47 KB with two unreached folds; a stateful
-    // slot 8-10 KB, 31-34 KB with one nested array::map. So a 100k-row map whose
-    // callback does not fuse and holds one nested collection call keeps about 3 GB, and
-    // a 200k-deep recursion through fold/map callbacks under --no-fusion passes 6 GB
-    // where the fused twin answers at once. The callee is built with its enclosing
-    // instance (Callee::Static), prototype slot and call included. Building it at the
-    // site's first dispatch in a run-time instance, as Callee::Imaged does, or sharing
-    // the defining instance's prototype instead of building one per instance, would
-    // remove the cost for calls that never run; which part holds the bytes is not
-    // measured. probe:
-    // design/review-2026-11-16/repro/x-engine-collections-collection-call-instance-cost.py
-    // (x-engine-collections-01)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.5a): build nested collection
-    // callees lazily on first dispatch (or share the defining instance's prototype) to
-    // eliminate the 17-25 KB unreached-call cost.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_collection(
         ctx: &mut CompileCtx,
@@ -2123,7 +2198,7 @@ impl GXLambda {
         typ: Arc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
-        args: &[Node],
+        arg_count: usize,
         scope: &Scope,
         tid: ExprId,
         spec: Arc<Expr>,
@@ -2138,7 +2213,7 @@ impl GXLambda {
             typ.clone(),
             typing,
             argspec,
-            args,
+            arg_count,
             scope,
             origin,
             |ctx, argpats| {
@@ -2155,12 +2230,12 @@ impl GXLambda {
         typ: Arc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
-        args: &[Node],
+        arg_count: usize,
         scope: &Scope,
         origin: Arc<Origin>,
         build_body: impl FnOnce(&mut CompileCtx, &[StructPatternNode]) -> Result<Node>,
     ) -> Result<Self> {
-        if args.len() != argspec.len() {
+        if arg_count != argspec.len() {
             bail!("arity mismatch, expected {} arguments", argspec.len())
         }
         // a narrower `typ` would truncate the zip below and silently drop
@@ -2447,111 +2522,6 @@ impl Lambda {
     pub fn source_id(&self) -> ExprId {
         self.spec.id
     }
-}
-
-/// The `init` of a definition: how a call site builds an instance from
-/// the source body (or a builtin) in the definition's environment and
-/// its `fn` block under `scope`, the definition's own. A function of
-/// its data, so an image can rebuild it.
-pub(crate) fn make_init(
-    id: LambdaId,
-    flags: BitFlags<CFlag>,
-    def_env: Lexical,
-    scope: &Scope,
-    def_typ: Arc<FnType>,
-    def_argspec: Arc<[Arg]>,
-    def_spec: Arc<Expr>,
-    body: DefBody,
-    enclosing: Around,
-    table: SArc<DefTables>,
-    shared: BodyShare,
-) -> InitFn {
-    let def_scope = scope.append_place("fn", &def_spec, None);
-    SArc::new(move |scope, ctx, args, mode, tid| {
-        let env = match mode {
-            BindMode::Definition => def_env.clone(),
-            BindMode::Static { .. } => {
-                let mut env = def_env.called_in(&scope.load);
-                ctx.env.name_kept_impls(&mut env);
-                env
-            }
-            BindMode::Dynamic(_, kept) => {
-                let mut env = def_env.called_in(&scope.load);
-                if let Some(kept) = kept {
-                    kept.name_in(&mut env)
-                }
-                env
-            }
-        };
-        // the definition's names, the call site's handlers
-        let scope = Scope {
-            dynamic: scope.dynamic.clone(),
-            lexical: def_scope.lexical.clone(),
-            load: env.load.clone(),
-        };
-        ctx.with_restored(env, |ctx| match &body {
-            DefBody::Expr(body) => {
-                let compiling = BodyCompile {
-                    share: shared.clone(),
-                    checking: matches!(mode, BindMode::Definition),
-                    types: None,
-                    around: enclosing.clone(),
-                };
-                let outer = ctx.body.replace(compiling);
-                let instance =
-                    instantiate(ctx, mode, &def_typ, &table, |ctx, typ, typing| {
-                        let argspec = def_argspec.clone();
-                        GXLambda::new(
-                            ctx,
-                            flags,
-                            id,
-                            typ,
-                            typing,
-                            argspec,
-                            args,
-                            &scope,
-                            tid,
-                            body.clone(),
-                        )
-                    });
-                ctx.body = outer;
-                instance
-            }
-            DefBody::Collection(intrinsic) => {
-                let prototype = *shared.lock().prototype.get_or_insert_with(ExprId::new);
-                instantiate(ctx, mode, &def_typ, &table, |ctx, typ, typing| {
-                    GXLambda::new_collection(
-                        ctx,
-                        id,
-                        typ,
-                        typing,
-                        def_argspec.clone(),
-                        args,
-                        &scope,
-                        tid,
-                        def_spec.clone(),
-                        *intrinsic,
-                        prototype,
-                    )
-                })
-            }
-            DefBody::BuiltIn(name) => {
-                let init = match ctx.registry.builtins.get(&**name).map(|b| b.init) {
-                    Some(init) => init,
-                    None if ctx.env.ide.is_lsp() => UnknownBuiltIn::init as _,
-                    None => bail!("unknown builtin function {name}"),
-                };
-                let typ = instance_type(ctx, mode, &def_typ)?;
-                let resolved = match mode {
-                    BindMode::Definition => None,
-                    BindMode::Static { .. } | BindMode::Dynamic(..) => Some(&*typ),
-                };
-                let apply = init(ctx, &def_typ, resolved, &scope, args, tid)?;
-                let builtin = BuiltInLambda::with(typ, name.clone(), apply);
-                Ok(Box::new(builtin) as Box<_>)
-            }
-        })
-    })
 }
 
 /// Do `a` and `b` list the same parameters, kind for kind?
@@ -3245,7 +3215,7 @@ fn check_defaults(
             flags.remove(CFlag::WarnUnhandled);
             flags
         }
-        DefOrigin::Runtime => return Ok(()),
+        DefOrigin::Runtime(_) => return Ok(()),
     };
     for (arg, at) in def.argspec.iter().zip(def.typ.args.iter()) {
         let Some(expr) = arg.kind.default() else { continue };
@@ -3395,7 +3365,7 @@ impl Update for Lambda {
         );
         let res = check_defaults(ctx, def, &gate.scope, &mut captures, &mut defaults);
         let res = res.and_then(|()| {
-            (def.init)(
+            def.instantiate(
                 &gate.scope,
                 ctx,
                 &mut gate.args,

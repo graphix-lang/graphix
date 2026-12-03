@@ -1749,20 +1749,6 @@ impl FoldSlots {
     }
 }
 
-// CR claude for claude: [perf/medium] A node-walked slot costs several KB. array::init +
-// array::map(arr, |x| x + 1) over 1M elements is killed past 6 GB under --no-fusion,
-// while 500k fits (in 6.8 s) and init alone at 1M fits. With default flags, a 1M map
-// whose callback calls str::parse (node-walked, so the map cannot fuse) is killed the
-// same way after about 10 s. Any program that maps a million rows with an unfusable
-// callback cannot run in a few GB. Heap-profile what one slot holds (its CallSite and
-// instance, the element's store entry, its state) and shrink the largest part, or
-// decide that this per-element cost is the model to keep. Record the cost in
-// design/collection_intrinsics.md either way. probe:
-// design/review-2026-11-16/repro/x-rerun-5-nodewalk-slot-memory.sh (x-rerun-5-05)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.5a): accept the ~3 KB baseline
-// node-walked slot cost as the model and record it in
-// `design/collection_intrinsics.md` (with `x-engine-collections-01` fixing nested
-// collection calls).
 #[derive(Debug)]
 struct Slot {
     /// The variables its call reads of the collection ([`Args`]).

@@ -202,3 +202,51 @@ fn fused_slot_activations_cost_linear_heap() {
         },
     );
 }
+
+/// Nested collection calls in run-time instances defer building their
+/// callee and prototype until first dispatch or a fusing attempt, and
+/// fused nested collections in stateful slots reuse the prototype's kernel.
+#[test]
+fn unreached_nested_collection_calls_cost_linear_heap() {
+    const NESTED_SIZES: [i64; 3] = [100, 500, 2_000];
+    assert_linear_cost(
+        "unreached nested map activation",
+        13_500,
+        false,
+        NESTED_SIZES,
+        |n| {
+            let program = format_compact!(
+                "{{ let cb = |x: i64| x + 1; let rec f = |n: i64| -> i64 \
+                 select n {{ 0 => array::len(array::map([1], cb)), m => m + f(m - 1) }}; \
+                 f({n}) }}"
+            );
+            (program, Value::I64(1 + n * (n + 1) / 2))
+        },
+    );
+    assert_linear_cost(
+        "unreached nested unfusible map slot",
+        16_000,
+        true,
+        NESTED_SIZES,
+        |n| {
+            let program = format_compact!(
+                "array::len(array::map(array::init({n}, |i| i), |x| count(x) + \
+                 select x {{ -1 => array::len(array::map([x], |y| count(y))), v => v }}))"
+            );
+            (program, Value::I64(n))
+        },
+    );
+    assert_linear_cost(
+        "fused inner map in stateful slot",
+        7_600,
+        true,
+        NESTED_SIZES,
+        |n| {
+            let program = format_compact!(
+                "array::len(array::map(array::init({n}, |i| i), |x| count(x) + \
+             array::len(array::map([x], |y| y + 1))))"
+            );
+            (program, Value::I64(n))
+        },
+    );
+}

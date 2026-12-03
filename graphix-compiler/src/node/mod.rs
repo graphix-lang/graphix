@@ -495,6 +495,10 @@ pub(crate) fn in_deselected_arm() -> bool {
     DESELECTING_ARM.get()
 }
 
+pub(crate) fn in_runtime_bind() -> bool {
+    RUNTIME_BIND.get()
+}
+
 #[derive(Debug)]
 pub struct Nop {
     pub typ: Type,

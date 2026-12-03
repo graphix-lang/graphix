@@ -30,7 +30,7 @@ fn body_encode(body: &DefBody, buf: &mut impl BufMut) -> Result<(), PackError> {
     match body {
         DefBody::Expr(e) => {
             buf.put_u8(0);
-            e.encode(buf)
+            e.as_ref().encode(buf)
         }
         DefBody::BuiltIn(name) => {
             buf.put_u8(1);
@@ -48,7 +48,7 @@ fn body_decode(buf: &mut impl Buf) -> Result<DefBody, PackError> {
         return Err(PackError::BufferShort);
     }
     match buf.get_u8() {
-        0 => Ok(DefBody::Expr(Pack::decode(buf)?)),
+        0 => Ok(DefBody::Expr(Arc::new(Pack::decode(buf)?))),
         1 => Ok(DefBody::BuiltIn(Pack::decode(buf)?)),
         2 => Ok(DefBody::Collection(Pack::decode(buf)?)),
         _ => Err(PackError::UnknownTag),
@@ -156,7 +156,6 @@ pub(crate) fn def_encode(
         scope,
         argspec,
         typ,
-        init: _,
         table,
         shared,
         facts,
@@ -169,7 +168,8 @@ pub(crate) fn def_encode(
         captures: _,
     } = def;
     // a runtime-built definition exists only once a cycle ran
-    let DefOrigin::Source { body, flags, spec, enclosing } = origin else {
+    let DefOrigin::Source { body, flags, spec, enclosing, body_lexical: _ } = origin
+    else {
         return Err(PackError::Application(super::NOT_QUIESCENT));
     };
     id.encode(buf)?;
@@ -184,7 +184,7 @@ pub(crate) fn def_encode(
     level.encode(buf)?;
     body_encode(body, buf)?;
     flags_encode(*flags, buf)?;
-    spec.encode(buf)?;
+    spec.as_ref().encode(buf)?;
     enclosing.declared.encode(buf)?;
     enclosing.instances.encode(buf)?;
     tables_encode(table.get(), buf)?;

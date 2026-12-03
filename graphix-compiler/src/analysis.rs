@@ -1294,7 +1294,8 @@ fn summarize_def(
     }
     seen.insert(def.id, prev | bits);
     match &def.origin {
-        DefOrigin::Runtime | DefOrigin::Source { body: DefBody::Collection(_), .. } => {
+        DefOrigin::Runtime(_)
+        | DefOrigin::Source { body: DefBody::Collection(_), .. } => {
             s.dynamic_call();
         }
         DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
@@ -1610,7 +1611,7 @@ impl DefWalker<'_> {
                     self.may_ref = true;
                 }
                 match &callee.origin {
-                    DefOrigin::Runtime => s.dynamic_call(),
+                    DefOrigin::Runtime(_) => s.dynamic_call(),
                     DefOrigin::Source { body: DefBody::BuiltIn(bname), .. } => {
                         s.ordered |= self.ctx.builtin_ordered(bname);
                         let reaches =

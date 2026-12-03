@@ -151,7 +151,7 @@ fn rewrite(v: &Value, ids: &mut RunIds, naming: Naming) -> Value {
                         let s = rewrite_run_names(&s, &mut ids.names, keep).unwrap_or(s);
                         Value::String(ArcStr::from(s))
                     }
-                    DefOrigin::Runtime => Value::String(literal!("<runtime>")),
+                    DefOrigin::Runtime(_) => Value::String(literal!("<runtime>")),
                 },
                 None => v.clone(),
             }),
