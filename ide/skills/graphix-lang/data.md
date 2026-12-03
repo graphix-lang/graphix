@@ -126,6 +126,15 @@ naming the failing path; behind `$` the binding stays bottom and logs once
 to stderr (`ignored error in ..`), so read stderr first when a subscribed
 value never arrives.
 
+Unlike `json` and `toml`, `sys::net` does not enforce `JsonData` so that
+programs can read arbitrary unmarked data from non-Graphix services. A
+union whose members share an unmarked wire form (`[Array<i64>, (i64,
+i64)]`, `` [string, `A] ``) therefore resolves on read by cast priority
+and order rather than preserving the sender's arm (`[1, 2]` reads as
+`(1, 2)`, `` `A `` reads as `"A"`). Tag colliding members with distinct
+variants (`` [`Default, `Named(string)] ``) when both sides are Graphix
+and must round-trip unambiguously.
+
 ```graphix,cases
 no "JsonData refuses" let v: [i64, string] = 1; json::write_str(v)
 ok let v: [`N(i64), `S(string)] = `N(1); json::write_str(v)

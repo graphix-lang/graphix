@@ -52,10 +52,11 @@ In REPL mode:
   though the shell keeps the session
 - `Ctrl+D` exits the shell
 - with input piped in (`graphix < lines.gx`), each line replaces the
-  output before it once what that output had produced is printed, and the
-  end of the input ends the shell once what its lines started has run (at
-  most five seconds for a program that never goes idle), with the status a
-  `sys::exit` among them asked for
+  output before it once what that output had produced is printed, and at
+  end of input the shell exits as soon as the runtime goes idle (at most
+  five seconds if it never does), keeping the status of any `sys::exit`
+  that ran before idle — pending timers do not keep the shell running
+  (run the program as a script when it must wait on timers)
 
 REPL mode is designed for interactive exploration. It does not warn
 about a `?` no catch covers unless `-W unhandled` is given; the

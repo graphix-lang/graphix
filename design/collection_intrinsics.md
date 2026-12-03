@@ -115,6 +115,15 @@ elements deletes the runner so its external reads leave `refs()`, and a
 dynamic callback change rebuilds the candidate (falling back to
 per-element slots if the new callback is stateful).
 
+**Per-slot memory cost.** When a collection runs per-element node-walked
+slots (because its callback cannot fuse and does not qualify for
+`PureRunner` — for example, stateful, async, or escaping callbacks),
+each live `Slot` owns a `CallSite`, its instantiated callback subgraph,
+argument/result store entries, and slot state, costing roughly ~3 KB of
+heap per element. That ~3 KB/slot baseline is the accepted cost of the
+reactive per-slot node-graph model; pure callbacks avoid per-element
+allocation via fusion or `PureRunner` above.
+
 ## Fusion
 
 Collection Nodes participate in the normal distributed JIT contract:

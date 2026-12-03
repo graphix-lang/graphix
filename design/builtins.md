@@ -166,15 +166,22 @@ invocations as its `EvalCachedAsync::CALLS` says: one at a time in
 order (`Fifo`, the default), the latest only, a new one aborting those in
 flight, though one that completed before the abort reached it still
 answers, a cycle later if need be (`Latest`: `wait`), or each at once, answered in
-completion order (`Concurrent`: the tls handshakes and `http::request`); `delete` and `sleep`
-abort every call in flight, except that a sleep lets the calls of an eval
-not `CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
+completion order (`Concurrent`: the tls handshakes and `http::request`); `sleep` aborts every call in flight except those of an eval not
+`CANCEL_SAFE` (a stream read or write, a cursor read, a handshake, a
 file open or seek, a db or sqlite op, a spawn, a tcp connect:
-whatever stopping mid-way would lose) finish; nothing answers a call after
-its site's sleep, so such a reply is dropped, or settled by
-`EvalCachedAsync::reclaim` (a stream read's bytes return to the stream,
-and later reads of it wait for that), and a `Fifo` site's next call waits
-for such calls to finish. `sys::net::call` runs its calls side
+whatever stopping mid-way would lose), which finish asleep; nothing
+answers a call after its site's sleep, so such a reply is dropped, or
+settled by `EvalCachedAsync::reclaim` (a stream read's bytes return to
+the stream, and later reads of it wait for that), and a `Fifo` site's
+next call waits for such calls to finish. `delete` aborts every call
+in flight unconditionally, including `!CANCEL_SAFE` evals (settling
+kept replies through `reclaim_all`): a sleeping site is paused and
+expected to wake while the program still shares the stream, whereas a
+deleted site is gone permanently (a removed collection slot, a replaced
+function value, a reloaded module, shutdown) — letting its in-flight
+reads or writes outlive deletion would pin an idle stream or peer
+indefinitely and leak background tasks with no owning site left to
+bound them. `sys::net::call` runs its calls side
 by side: each answers `(RpcId, result)` once (reply, error or
 `` `Aborted ``), in arrival order, one a cycle (its site's reply id
 queues them). A call under an id in flight replaces that call, which

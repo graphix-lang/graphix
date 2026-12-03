@@ -3,13 +3,26 @@
 The `sys::net` module provides publish/subscribe and RPC operations via
 [netidx](https://netidx.github.io/netidx-book).
 
-What arrives over netidx is read as a typed read of JSON is. A struct in
-the type asked takes the fields it names and drops any other the sender
-gives, at every depth, so a publisher or a server can grow a field
-without breaking the programs that read it; `#strict: true` refuses one,
-with the cast's message. That holds for a subscription, an rpc's reply
-(`call`, `callq`), an rpc's arguments as its handler takes them (`rpc`)
-and a publication's writes (`publish`).
+What arrives over netidx is unmarked `netidx::Value` data cast to the
+expected Graphix type. A struct in the type asked takes the fields it
+names and drops any other the sender gives, at every depth, so a
+publisher or a server can grow a field without breaking the programs
+that read it; `#strict: true` refuses one, with the cast's message.
+That holds for a subscription, an rpc's reply (`call`, `callq`), an
+rpc's arguments as its handler takes them (`rpc`) and a publication's
+writes (`publish`).
+
+Unlike `json` and `toml`, `sys::net` does not enforce a disambiguated
+union bound (`JsonData`): it stays permissive so Graphix programs can
+read arbitrary unmarked values published by non-Graphix netidx services.
+Because wire values carry no Graphix kind markers, a union whose members
+share the same unmarked wire form — such as `[Array<i64>, (i64, i64)]`
+(both are `Value::Array`) or `` [string, `A] `` (bare variant `` `A ``
+writes as `"A"`) — is resolved on read by union cast priority and order
+rather than preserving the sender's union arm (`[1, 2]` reads as
+`(1, 2)`, and `` `A `` reads as `"A"`). When both sides are Graphix and
+a union's members share a wire form, wrap them in distinct variant tags
+(e.g. `` [`Default, `Named(string)] ``) to round-trip unambiguously.
 
 ```graphix,fragment
 type Quote = {bid: f64, ask: f64};
