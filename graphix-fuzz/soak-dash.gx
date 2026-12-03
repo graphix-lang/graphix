@@ -22,7 +22,7 @@
 // host row — showing it per lane made one finding light up every lane.
 // diverge / crash are per-source and stay on the lane rows.
 
-use tui::{table::{table, cell, row}, block::block, text, line, style};
+use tui::{block::block, line, style, table::{cell, row, table}};
 use sys::io::{Write, Close, Lines};
 
 let hosts = ["washu-chan", "katana", "aieka", "ryouko"];
@@ -61,7 +61,7 @@ while :; do
   age=$(( $(date +%s) - born ))
   echo "LIVE $c $live $age"
   tail -n 400 "$d/soak.log" 2>/dev/null | awk -v c="$c" '
-    / run, / { split($1, a, "…"); last[a[1]] = a[2] " " $3 " " $7 " " $9 " " $12 " " $15 }
+    / run, / { split($1, a, "…"); crash = ($6 == "crashes" ? $5 : $7); last[a[1]] = a[2] " " $3 " " crash " " $9 " " $12 " " $15 }
     END { for (k in last) print "LANE " c " " k " " last[k] }'
   sleep 5
 done
@@ -104,15 +104,18 @@ let probe = |host: string| -> Box {
     #kill_on_drop: true,
     "ssh"
   ))$;
-  let sin = select child.stdin { null as _ => never(), s => s };
-  let sout = select child.stdout { null as _ => never(), s => s };
+  let sin = child.stdin$;
+  let sout = child.stdout$;
   // Close after the write lands, so the remote bash sees EOF and starts.
   let wrote = Write::write_exact(sin, buffer::from_string(remote))$;
   Close::close(wrote ~ sin)$;
   // `$`, not `?`: one box's stream failing must not take down the
   // dashboard. That box stops producing lines until its ssh exits and
   // the respawn brings a fresh stream.
-  let line = Lines::lines(sout)$;
+  let line = select Lines::lines(sout)$ {
+    `Eof => never(),
+    string as l => l
+  };
   let camp = "-";
   let lanes = {};
   let running = false;
