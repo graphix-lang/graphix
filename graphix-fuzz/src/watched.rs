@@ -13,13 +13,63 @@ use graphix_compiler::rt::{
     },
 };
 use poolshark::local::LPooled;
-use std::collections::HashSet;
-use tokio::task::JoinHandle;
+use std::{collections::HashSet, time::Duration};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+/// A debugger session paused ahead of a load on a persistent runtime.
+pub(crate) struct PausedWatcher {
+    served: JoinHandle<Result<()>>,
+    client: Client,
+}
+
+impl Drop for PausedWatcher {
+    fn drop(&mut self) {
+        self.served.abort();
+    }
+}
+
+impl PausedWatcher {
+    /// Connect a debugger session to `rt` and pause it before the next load.
+    pub(crate) async fn connect(rt: &GXHandle) -> Result<Self> {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let debugger = Debugger::new(rt.clone());
+        let served = tokio::spawn(async move { debugger.serve(theirs).await });
+        let mut client = Client::connect(ours).await?;
+        client.request(Command::Pause).await?;
+        Ok(Self { served, client })
+    }
+
+    /// Watch every binding the loaded program wrote and resume the runtime.
+    pub(crate) async fn watch_all(self) -> Result<Watcher> {
+        let (served, client) = self.into_parts();
+        install_watches(served, client).await
+    }
+
+    /// Resume the runtime without watching (when a load failed) and detach.
+    pub(crate) async fn resume(self) -> bool {
+        let (served, mut client) = self.into_parts();
+        let ok = client.request(Command::Continue).await.is_ok();
+        drop(client);
+        let detached = matches!(
+            tokio::time::timeout(Duration::from_secs(1), served).await,
+            Ok(Ok(Ok(())))
+        );
+        ok && detached
+    }
+
+    fn into_parts(self) -> (JoinHandle<Result<()>>, Client) {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is not dropped, so moving both fields out once is sound.
+        unsafe { (std::ptr::read(&this.served), std::ptr::read(&this.client)) }
+    }
+}
 
 /// A session watching a program, ended when this is dropped.
 pub(crate) struct Watcher {
     served: JoinHandle<Result<()>>,
-    heard: JoinHandle<Result<()>>,
+    heard: JoinHandle<Result<Client>>,
+    stop: Option<oneshot::Sender<()>>,
+    watch_ids: Vec<u64>,
     /// The session found a binding of the program's to watch.
     watching: bool,
 }
@@ -42,16 +92,68 @@ impl Watcher {
         if ran && !self.watching {
             return Some("the session listed none of the program's bindings".into());
         }
-        for (who, task) in [("service", &mut self.served), ("client", &mut self.heard)] {
-            if task.is_finished() {
-                match task.await {
-                    Ok(Ok(())) => (),
-                    Ok(Err(e)) => return Some(format!("the session's {who}: {e:#}")),
-                    Err(e) => return Some(format!("the session's {who} died: {e}")),
-                }
+        if self.served.is_finished() {
+            match (&mut self.served).await {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => return Some(format!("the session's service: {e:#}")),
+                Err(e) => return Some(format!("the session's service died: {e}")),
+            }
+        }
+        if self.heard.is_finished() {
+            match (&mut self.heard).await {
+                Ok(Ok(_)) => (),
+                Ok(Err(e)) => return Some(format!("the session's client: {e:#}")),
+                Err(e) => return Some(format!("the session's client died: {e}")),
             }
         }
         None
+    }
+
+    /// Stop draining events, remove every watch installed by this session so
+    /// a persistent runtime starts clean for the next program, and check for
+    /// session failures. Returns `(failure, clean_detach)`.
+    pub(crate) async fn finish_unwatching(mut self, ran: bool) -> (Option<String>, bool) {
+        if ran && !self.watching {
+            return (
+                Some("the session listed none of the program's bindings".into()),
+                false,
+            );
+        }
+        if self.served.is_finished() {
+            let err = match (&mut self.served).await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("the session's service: {e:#}")),
+                Err(e) => Some(format!("the session's service died: {e}")),
+            };
+            return (err, false);
+        }
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        let mut client =
+            match tokio::time::timeout(Duration::from_secs(1), &mut self.heard).await {
+                Ok(Ok(Ok(c))) => c,
+                Ok(Ok(Err(e))) => {
+                    return (Some(format!("the session's client: {e:#}")), false);
+                }
+                Ok(Err(e)) => {
+                    return (Some(format!("the session's client died: {e}")), false);
+                }
+                Err(_) => return (None, false),
+            };
+        let mut clean = true;
+        for watch in self.watch_ids.drain(..) {
+            if client.request(Command::Unwatch { watch }).await.is_err() {
+                clean = false;
+                break;
+            }
+        }
+        drop(client);
+        let detached = matches!(
+            tokio::time::timeout(Duration::from_secs(1), &mut self.served).await,
+            Ok(Ok(Ok(())))
+        );
+        (None, clean && detached)
     }
 }
 
@@ -63,13 +165,21 @@ pub(crate) async fn watch_all(rt: &GXHandle) -> Result<Watcher> {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let debugger = Debugger::new(rt.clone());
     let served = tokio::spawn(async move { debugger.serve(theirs).await });
-    let mut client = Client::connect(ours).await?;
+    let client = Client::connect(ours).await?;
+    install_watches(served, client).await
+}
+
+async fn install_watches(
+    served: JoinHandle<Result<()>>,
+    mut client: Client,
+) -> Result<Watcher> {
     let Reply::Bindings { bindings, .. } =
         client.request(Command::List { scope: None }).await?
     else {
         bail!("the debugger answered a list with something else")
     };
     let mut names: LPooled<HashSet<&str>> = LPooled::take();
+    let mut watch_ids = Vec::new();
     for b in bindings.iter() {
         // a name covers every instance of it, where a watch takes that
         // many: else the one listed
@@ -77,15 +187,36 @@ pub(crate) async fn watch_all(rt: &GXHandle) -> Result<Watcher> {
             true => client.ask(Command::Watch { target: b.name.clone() }).await?,
             false => continue,
         };
-        if let Outcome::Err(_) = named {
-            let target = format_compact!("#{}", b.id);
-            client.request(Command::Watch { target }).await?;
+        let reply = match named {
+            Outcome::Ok(r) => r,
+            Outcome::Err(_) => {
+                let target = format_compact!("#{}", b.id);
+                client.request(Command::Watch { target }).await?
+            }
+        };
+        if let Reply::Watching { watch, .. } = reply {
+            watch_ids.push(watch);
         }
     }
     client.request(Command::Continue).await?;
+    let (stop_tx, mut stop_rx) = oneshot::channel();
     let heard = tokio::spawn(async move {
-        while client.event().await?.is_some() {}
-        Ok(())
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break Ok(client),
+                ev = client.event() => match ev? {
+                    Some(_) => (),
+                    None => break Ok(client),
+                },
+            }
+        }
     });
-    Ok(Watcher { served, heard, watching: !bindings.is_empty() })
+    Ok(Watcher {
+        served,
+        heard,
+        stop: Some(stop_tx),
+        watch_ids,
+        watching: !bindings.is_empty(),
+    })
 }

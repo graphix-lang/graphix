@@ -491,6 +491,10 @@ impl<N> Roots<N> {
     fn iter(&self) -> impl Iterator<Item = (ExprId, &N)> {
         self.by_seq.values().map(|(id, n)| (*id, n))
     }
+
+    fn len(&self) -> usize {
+        self.by_seq.len()
+    }
 }
 
 pub(crate) mod debug;
@@ -654,7 +658,7 @@ impl GX {
             if probes.is_some() && !recording_warnings {
                 t.ctx.env.record_warnings();
             }
-            let loaded = t.load_program(&source, probes.as_ref(), 0).await;
+            let loaded = t.load_program(&source, None, probes.as_ref(), 0).await;
             let warnings = t.ctx.env.recorded_warnings();
             match loaded {
                 Ok(root) => {
@@ -1207,8 +1211,8 @@ impl GX {
                     self.record_compiled(&r);
                     let _ = res.send(r);
                 }
-                ToGX::Load { path, rt, res } => {
-                    let r = self.load(rt, &path).await;
+                ToGX::Load { path, resolvers, rt, res } => {
+                    let r = self.load(rt, &path, resolvers).await;
                     self.record_compiled(&r);
                     let _ = res.send(r);
                 }
@@ -1280,6 +1284,7 @@ impl GX {
                 ToGX::EnvStats { res } => {
                     if deleted {
                         self.ctx.view().release_references();
+                        self.ctx.env.sweep_names();
                         deleted = false;
                     }
                     let by_id_len = self.ctx.env.by_id.len();
@@ -1291,6 +1296,11 @@ impl GX {
                         .values()
                         .map(|m| m.iter().map(|(_, n)| n as usize).sum::<usize>())
                         .sum();
+                    let outstanding = self.ctx.rt.tasks.len()
+                        + self.ctx.rt.timer_tasks.len()
+                        + self.ctx.rt.custom_tasks.len()
+                        + self.ctx.rt.watches.len()
+                        + self.ctx.rt.var_watches.len();
                     let _ = res.send(crate::rt::EnvStats {
                         by_id_len,
                         ref_var_keys,
@@ -1300,6 +1310,8 @@ impl GX {
                             + self.ctx.rt.alias_reads.len(),
                         lambda_defs_len: self.ctx.lambda_defs.len(),
                         lowerings_len: self.ctx.lowerings_len(),
+                        nodes_len: self.nodes.len(),
+                        outstanding,
                         restored: self.restored,
                     });
                 }
@@ -1316,6 +1328,9 @@ impl GX {
                     // Replacing an active trace drops its pending waiter and events.
                     self.trace = Some(TraceState::new(max_events, max_cycles));
                 }
+                ToGX::TraceStop => {
+                    self.trace = None;
+                }
                 ToGX::TraceWaitIdle { res } => match self.trace.as_mut() {
                     None => {
                         let _ = res.send(None);
@@ -1328,6 +1343,7 @@ impl GX {
         }
         if deleted {
             self.ctx.view().release_references();
+            self.ctx.env.sweep_names();
         }
     }
 
@@ -1633,10 +1649,15 @@ impl GX {
         res
     }
 
-    async fn load(&mut self, rt: GXHandle, source: &Load) -> Result<CompRes> {
+    async fn load(
+        &mut self,
+        rt: GXHandle,
+        source: &Load,
+        resolvers: Option<Vec<ResolverRef>>,
+    ) -> Result<CompRes> {
         let load = self.ctx.env.block_types.next_load();
         let ProgramRoot { id, output, typ, .. } =
-            self.load_program(source, None, load).await?;
+            self.load_program(source, resolvers, None, load).await?;
         let res = smallvec![CompExp { id, output, typ, rt: rt.clone() }];
         let fused = self.ctx.fusion.fused();
         Ok(CompRes { exprs: res, env: self.ctx.env.clone(), fused })
@@ -1695,16 +1716,23 @@ impl GX {
     async fn load_program(
         &mut self,
         source: &Load,
+        extra_resolvers: Option<Vec<ResolverRef>>,
         probes: Option<&Probes>,
         load: u32,
     ) -> Result<ProgramRoot> {
+        let resolvers: Resolvers = match extra_resolvers {
+            Some(extra) => {
+                std::sync::Arc::from_iter(self.resolvers.iter().cloned().chain(extra))
+            }
+            None => self.resolvers.clone(),
+        };
         let st = Instant::now();
         let (ori, exprs, sig) =
-            self.load_exprs(source, &self.resolvers, probes, load).await?;
+            self.load_exprs(source, &resolvers, probes, load).await?;
         info!("parse time: {:?}", st.elapsed());
         let st = Instant::now();
         let exprs = join_in_order(
-            exprs.iter().map(|e| e.resolve_modules(&self.resolvers, probes)),
+            exprs.iter().map(|e| e.resolve_modules(&resolvers, probes)),
         )
         .await?;
         info!("resolve time: {:?}", st.elapsed());

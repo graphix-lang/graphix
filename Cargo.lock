@@ -3987,9 +3987,9 @@ dependencies = [
 
 [[package]]
 name = "immutable-chunkmap"
-version = "2.1.6"
+version = "2.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b116ecb32859805fd280613a2c14e3210fb14b0ccda8bb0204e6707baec40f8"
+checksum = "86878de89616b06f11cf5bcbc640075d2bf113c4a4be906adbc9aa1f63afe4eb"
 dependencies = [
  "arrayvec",
  "poolshark",
@@ -5999,28 +5999,17 @@ dependencies = [
 
 [[package]]
 name = "poolshark"
-version = "0.2.10"
+version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b2d6d18512fd71e0aac9826c354b4dfd7a5fe7ebd6d1c69c289ae346568cd4e"
+checksum = "01e461647785072a9cfcf7c02fe3c03fa0fc306486e3eb559709d9fd2c9d133d"
 dependencies = [
  "ahash",
  "crossbeam-queue",
  "indexmap",
  "nohash",
- "poolshark_derive",
  "serde",
  "serde_derive",
  "triomphe",
-]
-
-[[package]]
-name = "poolshark_derive"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e4b0a2610b718322d012c67426a17a7c21734cec3693ebc8e68f3e28119dba3"
-dependencies = [
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

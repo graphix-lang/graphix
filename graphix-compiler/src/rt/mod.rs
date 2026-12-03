@@ -412,6 +412,9 @@ enum ToGX {
     },
     Load {
         path: Load,
+        /// Extra resolvers appended after the runtime's configured resolvers
+        /// for this load only.
+        resolvers: Option<Vec<ResolverRef>>,
         rt: GXHandle,
         res: oneshot::Sender<Result<CompRes>>,
     },
@@ -509,6 +512,8 @@ enum ToGX {
         max_events: usize,
         max_cycles: u64,
     },
+    /// Stop runtime-side tracing and discard any recorded events.
+    TraceStop,
     /// Wait for the runtime to go idle (or a trace cap to trip), then
     /// take the recorded segment. `None` = no trace is active. See
     /// [`GXHandle::trace_wait_idle`].
@@ -574,6 +579,10 @@ pub struct EnvStats {
     pub lambda_defs_len: usize,
     /// number of lowerings the live definitions keep
     pub lowerings_len: usize,
+    /// number of live top-level root nodes in the runtime
+    pub nodes_len: usize,
+    /// number of live background tasks, timers, and watch streams in the runtime
+    pub outstanding: usize,
     /// the registration was restored from an image (a bad image compiles
     /// cold instead)
     pub restored: bool,
@@ -900,7 +909,26 @@ impl GXHandle {
     /// deleted. Therefore, you can stop execution of the whole file
     /// by dropping the returned `CompRes`.
     pub async fn load(&self, path: Load) -> Result<CompRes> {
-        Ok(self.exec(|tx| ToGX::Load { path, res: tx, rt: self.clone() }).await??)
+        Ok(self
+            .exec(|tx| ToGX::Load { path, resolvers: None, res: tx, rt: self.clone() })
+            .await??)
+    }
+
+    /// Like [`Self::load`], appending `resolvers` after the runtime's
+    /// configured resolvers for this load only.
+    pub async fn load_with_resolvers(
+        &self,
+        path: Load,
+        resolvers: Vec<ResolverRef>,
+    ) -> Result<CompRes> {
+        Ok(self
+            .exec(|tx| ToGX::Load {
+                path,
+                resolvers: Some(resolvers),
+                res: tx,
+                rt: self.clone(),
+            })
+            .await??)
     }
 
     /// Check the root node registered for `id` against a
@@ -1011,6 +1039,11 @@ impl GXHandle {
             .tx
             .send(ToGX::TraceStart { max_events, max_cycles })
             .map_err(|_| self.stopped("runtime is dead"))
+    }
+
+    /// Stop runtime-side tracing and discard any recorded events.
+    pub fn trace_stop(&self) -> Result<()> {
+        self.0.tx.send(ToGX::TraceStop).map_err(|_| self.stopped("runtime is dead"))
     }
 
     /// Wait until the runtime goes idle or a trace cap trips, then take

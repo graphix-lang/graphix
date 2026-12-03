@@ -612,3 +612,40 @@ async fn aborted_exited_runtime_ignores_queued_commands() -> Result<()> {
     }
     Ok(())
 }
+
+/// Sequential `load_with_resolvers` calls isolate per-load virtual files,
+/// stop tracing cleanly, and leave `EnvStats` at baseline once dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_with_resolvers_cleans_up_between_programs() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    gx.wait_idle().await?;
+    let base = gx.env_stats().await?;
+    for (body, m0, want) in [
+        ("mod m0; m0::v + 1", "let v = 41", Value::I64(42)),
+        ("mod m0; m0::v", "let v = \"ok\"", Value::String(literal!("ok"))),
+    ] {
+        let mut table = AHashMap::default();
+        table.insert(Path::from("/m0.gx"), VfsEntry::from(ArcStr::from(m0)));
+        let vfs: ResolverRef = VfsResolver::new(table).into();
+        gx.trace_start(64, 64)?;
+        let res = gx
+            .load_with_resolvers(Load::Text(ArcStr::from(body)), vec![vfs])
+            .await?;
+        let eid = res.exprs[0].id;
+        let seg = gx.trace_wait_idle().await?;
+        let got = seg.events.iter().find_map(|e| match e {
+            graphix_compiler::rt::TraceEvent::Updated { id, value, .. } if *id == eid => {
+                Some(value.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(got, Some(want));
+        gx.trace_stop()?;
+        drop(res);
+        gx.wait_idle().await?;
+        assert!(gx.trace_wait_idle().await.is_err());
+        assert_eq!(gx.env_stats().await?, base);
+    }
+    Ok(())
+}
