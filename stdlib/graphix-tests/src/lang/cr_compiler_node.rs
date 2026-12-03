@@ -2309,3 +2309,147 @@ run!(
     prints("[i64:0, i64:1, i64:2]");
     FuseExpect::Jit
 );
+
+// Declared type variables cannot appear in written runtime type tests (bare,
+// inside composites, or through type aliases), and binds extracted from `Any`
+// stay `Any` without narrowing to a declared variable.
+
+run!(
+    select_declared_tvar_test_at_reference_refused,
+    r#"{
+    let f = |x: [(&i64, i64), i64], y: 't| select x { ('t, i64) as (a, _) => a, _ => y };
+    let n = 1;
+    let s = "s";
+    f((&n, 1), &s)
+}"#,
+    refused("a test cannot name a declared type variable ('t)");
+    FuseExpect::None
+);
+
+run!(
+    select_declared_tvar_test_at_function_refused,
+    r#"{
+    let f = |x: [(i64, i64), i64], y: 't| select x { ('t, i64) as (a, _) => a, _ => y };
+    let h = f((1, 1), |b: string| "[b]!");
+    h("s")
+}"#,
+    refused("a test cannot name a declared type variable ('t)");
+    FuseExpect::None
+);
+
+run!(
+    select_declared_tvar_in_alias_test_refused,
+    r#"{
+    type Wrap<'a> = ('a, i64);
+    let f = |x: Any, y: 't| select x { Wrap<'t> as (a, _) => a, _ => y };
+    f((1, 2), 3)
+}"#,
+    refused("a test cannot name a declared type variable ('t)");
+    FuseExpect::None
+);
+
+run!(
+    select_declared_tvar_in_array_test_refused,
+    r#"{
+    let g = |x: Any, y: 't| select x { Array<'t> as a => a, _ => [y] };
+    g([1], 2)
+}"#,
+    refused("a test cannot name a declared type variable ('t)");
+    FuseExpect::None
+);
+
+run!(
+    select_any_bind_narrowing_to_declared_tvar_refused,
+    r#"{
+    let f = |x: Any, y: 't| select x { (a, b) => { let q: 't = a; q }, _ => y };
+    f((1, 2), "s")
+}"#,
+    refused("does not contain Any");
+    FuseExpect::None
+);
+
+// A type variable appearing twice in a single decided argument widens across
+// its parts in either order (tuples, structs, let-bound values, arrays).
+
+run!(
+    one_argument_repeated_tvar_widens_both_orders,
+    r#"{
+    let first = |p: ('a, 'a)| p.0;
+    let first_s = |s: {a: 'a, b: 'a}| s.a;
+    let first_a = |xs: Array<('a, 'a)>| xs[0]$.0;
+    let x: [i64, null] = null;
+    let t = (1, x);
+    (first((1, x)), first((x, 1)), first(t), first_s({a: 1, b: x}), first_a([(1, x)]))
+}"#,
+    prints("[i64:1, null, i64:1, i64:1, i64:1]");
+    FuseExpect::Jit
+);
+
+// Exhaustive decision lists over 11+ bool positions check without hitting a
+// product-enumeration cap, and refuse both redundant catch-alls and missing cases.
+
+run!(
+    select_eleven_bool_decision_list_exhaustive,
+    r#"{
+    let f = |t: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)| select t {
+        (true, _, _, _, _, _, _, _, _, _, _) => 1,
+        (false, true, _, _, _, _, _, _, _, _, _) => 2,
+        (false, false, true, _, _, _, _, _, _, _, _) => 3,
+        (false, false, false, true, _, _, _, _, _, _, _) => 4,
+        (false, false, false, false, true, _, _, _, _, _, _) => 5,
+        (false, false, false, false, false, true, _, _, _, _, _) => 6,
+        (false, false, false, false, false, false, true, _, _, _, _) => 7,
+        (false, false, false, false, false, false, false, true, _, _, _) => 8,
+        (false, false, false, false, false, false, false, false, true, _, _) => 9,
+        (false, false, false, false, false, false, false, false, false, true, _) => 10,
+        (false, false, false, false, false, false, false, false, false, false, true) => 11,
+        (false, false, false, false, false, false, false, false, false, false, false) => 12
+    };
+    (
+        f((false, false, false, false, false, false, false, false, false, false, true)),
+        f((false, false, false, false, false, false, false, false, false, false, false))
+    )
+}"#,
+    prints("[i64:11, i64:12]");
+    FuseExpect::Jit
+);
+
+run!(
+    select_eleven_bool_decision_list_dead_catchall_refused,
+    r#"|t: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)| select t {
+    (true, _, _, _, _, _, _, _, _, _, _) => 1,
+    (false, true, _, _, _, _, _, _, _, _, _) => 2,
+    (false, false, true, _, _, _, _, _, _, _, _) => 3,
+    (false, false, false, true, _, _, _, _, _, _, _) => 4,
+    (false, false, false, false, true, _, _, _, _, _, _) => 5,
+    (false, false, false, false, false, true, _, _, _, _, _) => 6,
+    (false, false, false, false, false, false, true, _, _, _, _) => 7,
+    (false, false, false, false, false, false, false, true, _, _, _) => 8,
+    (false, false, false, false, false, false, false, false, true, _, _) => 9,
+    (false, false, false, false, false, false, false, false, false, true, _) => 10,
+    (false, false, false, false, false, false, false, false, false, false, true) => 11,
+    (false, false, false, false, false, false, false, false, false, false, false) => 12,
+    _ => 0
+}"#,
+    refused("pattern _ will never match");
+    FuseExpect::None
+);
+
+run!(
+    select_eleven_bool_decision_list_missing_case_refused,
+    r#"|t: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)| select t {
+    (true, _, _, _, _, _, _, _, _, _, _) => 1,
+    (false, true, _, _, _, _, _, _, _, _, _) => 2,
+    (false, false, true, _, _, _, _, _, _, _, _) => 3,
+    (false, false, false, true, _, _, _, _, _, _, _) => 4,
+    (false, false, false, false, true, _, _, _, _, _, _) => 5,
+    (false, false, false, false, false, true, _, _, _, _, _) => 6,
+    (false, false, false, false, false, false, true, _, _, _, _) => 7,
+    (false, false, false, false, false, false, false, true, _, _, _) => 8,
+    (false, false, false, false, false, false, false, false, true, _, _) => 9,
+    (false, false, false, false, false, false, false, false, false, true, _) => 10,
+    (false, false, false, false, false, false, false, false, false, false, true) => 11
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);

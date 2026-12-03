@@ -1362,24 +1362,6 @@ impl Select {
     /// arm's guard and body are checked with the pattern's names as cells,
     /// and the solver routes each type that reaches the scrutinee down the
     /// arms, to those cells.
-    // CR claude for claude: [bug/medium] [bug/medium] When the arms between them test 11 bool
-    // positions, this cap stops pooling, and an exhaustive decision list (`(true, _, ..)`,
-    // `(false, true, _, ..)`, ..., all `false`) is refused "missing match cases: no arm
-    // covers (bool, ..., bool)". Over 10 positions the same ladder is accepted and a
-    // trailing `_` is refused as unreachable, so adding one flag turns one refusal into the
-    // other. Neither message names the cap or the `_` that fixes it. Variant heads escape
-    // this because `Type::diff` splits them; bool literals and other literal pools do not.
-    // Either decide coverage without enumerating the product, or make the refusal name the
-    // cap and the `_` arm, and pin both sides in lang::select. probe:
-    // design/review-2026-11-16/repro/tests-select-b-pool-cap-11-bools.gx
-    // (tests-select-b-01)
-    // 2026-11-19 claude: Moved here unchanged with the old select check
-    // (Select::typecheck0_with, its coverage walk Reach and ladders, and the pattern
-    // helpers only it used), deleted on bounds-spike once every definition is checked by
-    // the solver; re-probe under check_by_bounds before closing.
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): repro already passes on main
-    // under bounds-spike; verify and close with a regression pin.
-
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.arg.node, self.arg.node.typecheck0(ctx))?;
         let bool = Type::Primitive(Typ::Bool.into());

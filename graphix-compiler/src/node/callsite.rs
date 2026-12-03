@@ -3805,31 +3805,6 @@ impl CallSite {
         Some((of, Use::Defaults { method, name, labels, level: current_level() }))
     }
 
-    // CR claude for claude: [bug/medium] [bug/medium] A variable held at two places of
-    // one decided argument does not widen the way it does across two arguments. `widen`
-    // probes the opened formal with `open.contains(typ)`, which binds the open copy to
-    // the first part and then fails at the second, so it never sees the wider type.
-    // Over `let first = |p: ('a, 'a)| p.0` and `x: [i64, null]`, `first((1, x))` is
-    // refused with "('a: i64, 'a: i64) does not contain (i64, [i64, null])", while
-    // `first((x, 1))` runs and so does `|a: 'a, b: 'a|` called with `(1, x)`. A struct
-    // at `{a: 'a, b: 'a}`, `[(1, x)]` at `Array<('a, 'a)>` and a let-bound tuple are
-    // refused the same way. design/tvar_constraints.md says two decided arguments
-    // settle a variable alike in either order and says nothing about the parts of one
-    // argument ("two parts of one position" is its rule for a function held at a
-    // function type). No test pins either verdict, and the refusal names no fix.
-    // Decide: widen within one argument as across arguments, or keep
-    // first-part-decides, document and pin it, and have the refusal say to write the
-    // wider part first or to annotate. probe:
-    // design/review-2026-11-16/repro/tests-types-d-one-argument-no-widening.gx
-    // (tests-types-d-02)
-    // 2026-11-19 claude: On bounds-spike the old call check this sat on (Widening,
-    // typecheck_arg, the omitted- and value-default checks, the undecided-taker notes)
-    // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
-    // and a call the build makes by the same in a check of its own. Re-probe under the
-    // new check before closing.
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): repro already passes on
-    // main under bounds-spike; verify and close with a regression pin.
-
     /// The check by bounds: each written argument is checked in the order
     /// written, then fits its parameter where the callee's type is decided
     /// here; a callee that is not is used as a function of these

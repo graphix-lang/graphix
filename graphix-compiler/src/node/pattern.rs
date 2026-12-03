@@ -2973,24 +2973,6 @@ impl PatternNode {
         // select refuses a test over two of its instantiations
         match &type_predicate {
             Type::Fn(_) => bail!("can't match on Fn type"),
-            // CR claude for claude: [bug/critical] A test that holds a declared variable
-            // is judged once, in the definition's check, where the variable is rigid;
-            // no call that instantiates it is judged. `|x: [(&i64, i64), i64], y: 't|
-            // select x { ('t, i64) as (a, _) => a, _ => y }` types `a` as 't, and
-            // f((&n, 1), &s) makes the instance's test `(&string, i64)`, which every
-            // reference passes: a `&i64` comes back as a `&string` and the runtime
-            // thread panics at the next kernel. An arm over `Any` that decides its bind
-            // 't (`(a, b) => { let q: 't = a; q }`) does the same. At a function type
-            // this arm refuses when the instance is built, so the check accepts what
-            // the build refuses. Needs a rule the check applies at the call: for
-            // example, a variable a test holds takes no type holding a reference or a
-            // function. probes:
-            // design/review-2026-11-16/repro/x-typecheck-patterns-declared-var-test-at-reference.gx,
-            // design/review-2026-11-16/repro/x-typecheck-patterns-declared-var-test-at-function.gx
-            // (x-typecheck-patterns-03)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q8.1a): require `'t: Data` at the
-            // definition for any declared variable used in a runtime type test (or narrowing an
-            // `Any` bind), refusing references/functions cleanly at the definition.
             t if explicit && t.holds_fn(&ctx.env) => {
                 bail!(
                     "can't match on a type holding a function: a test tells a function from a value, not one signature from another"
