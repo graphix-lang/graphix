@@ -2237,7 +2237,7 @@ impl Solving {
     /// A variable of a signature others read whose values the definition
     /// writes outside it: a caller reads the signature alone, and would
     /// not carry its own values there.
-    // CR claude for eric: [readability/medium] This refusal names no binding:
+    // CR claude for claude: [readability/medium] This refusal names no binding:
     // "the implementation writes it to a binding outside its let ..: give that
     // binding a type that holds every 'a". Before the check by bounds it named the
     // one (`that of s0, a binding outside its let`) and told three cases apart: one
@@ -2258,6 +2258,8 @@ impl Solving {
     // receiving cell out of `sinks_sealed` into `check_val` to restore nearest-capture
     // holder naming and update the 29 pins, or (B) keep the concise binding-free
     // message. Recommend (A) in a dedicated post-soak pass.
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.2a): restore nearest-capture
+    // binding naming in `check_val` and update the 29 pins.
     fn sinks_sealed(&mut self) -> Result<()> {
         match self.sunk.take() {
             None => Ok(()),
@@ -2507,7 +2509,7 @@ impl Solving {
             false if r.is_ok() => self.unfolded.extend(pair),
             false => (),
         }
-        // CR claude for eric: [readability/low] This rename puts the outer pair in
+        // CR claude for claude: [readability/low] This rename puts the outer pair in
         // place of the inner mismatch even where a side still holds an open cell, so
         // the message names the solver's cell instead of the type that failed:
         // lang::functions::default_hidden_by_a_throws is refused, correctly, as
@@ -2528,6 +2530,8 @@ impl Solving {
         // update the 13 pins, or (C) drop the CR. Recommend (A) if worth the 13-pin
         // churn, else (C).
         // a refusal names the types as they were written
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.3a): print open cells at
+        // their lower bound in `unfolded` refusals and update the 13 pins.
         r.map_err(|e| match e.to_string().starts_with("type mismatch") {
             true => super::contains::TypeMismatch::beyond_bound(env, b, a)
                 .unwrap_or_else(|| anyhow!("type mismatch {b} does not contain {a}")),
@@ -5907,7 +5911,7 @@ impl Solving {
             };
             self.select_waiting(env, &mine, &|_, _| false)?;
         }
-        // CR claude for eric: [bug/low] A verdict depends on the order this loop fixes
+        // CR claude for claude: [bug/low] A verdict depends on the order this loop fixes
         // cells in, where a binding never holds a value and its uses decide its type.
         // `{ let step = never(); step <- select step { s if s < -1 => s, _ => never() };
         // let t = select step { 1 => { let tm = step; tm }, _ => false }; t }` is refused
@@ -5938,6 +5942,8 @@ impl Solving {
         // downstream join cell's sibling lower bound never acts as an upper demand on an
         // undecided feeder, and soak it; or (B) accept the order sensitivity until the
         // next solver cleanup. Recommend (A) in a dedicated soaked change.
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q10.1a): fix solver
+        // `fix_round`/`fixed` order sensitivity in a dedicated soaked pass.
         let mut fixed = false;
         for v in flowing.into_iter().chain(empty) {
             let mine = fixes(&v, min);
@@ -6235,7 +6241,7 @@ impl Solving {
         Ok(())
     }
 
-    // CR claude for eric: [bug/medium] The rule that a TOML document
+    // CR claude for claude: [bug/medium] The rule that a TOML document
     // is a table is enforced here for one root shape only: a map
     // written as pairs. A scalar, array, tuple, variant or null root
     // passes the check and then fails every write with toml's bare
@@ -6263,6 +6269,9 @@ impl Solving {
     // runtime `TomlError`s alongside `null` in arrays/maps. Recommend (A) for writes
     // (`Data + TomlData`) while keeping `toml::read` tolerant if desired, or (B) if
     // the 3 existing runtime-error tests are the intended contract.
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q11.1a): reject non-table roots
+    // and `decimal`/`duration` statically on `TomlData` writes and update the 3
+    // runtime-error tests in `lib_tests/toml.rs`.
 
     /// Whether something is asked of the type of `v`: it flows into a
     /// type, or into a cell that is not its own twin at a shallower level

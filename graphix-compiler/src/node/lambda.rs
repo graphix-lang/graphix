@@ -2013,7 +2013,7 @@ impl GXLambda {
         Ok(instance)
     }
 
-    // CR claude for eric: [perf/medium] Every run-time instance of a body that holds a
+    // CR claude for claude: [perf/medium] Every run-time instance of a body that holds a
     // collection call (a recursive activation, a slot's callback) keeps about 17-25 KB
     // for that call and spends about 100 us building it in the debug build, whether or
     // not the call is ever dispatched; an ordinary user function call in the same place
@@ -2030,6 +2030,9 @@ impl GXLambda {
     // measured. probe:
     // design/review-2026-11-16/repro/x-engine-collections-collection-call-instance-cost.py
     // (x-engine-collections-01)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.5a): build nested collection
+    // callees lazily on first dispatch (or share the defining instance's prototype) to
+    // eliminate the 17-25 KB unreached-call cost.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_collection(
         ctx: &mut CompileCtx,

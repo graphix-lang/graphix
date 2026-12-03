@@ -75,7 +75,7 @@ pub fn run(args: Args) -> Result<()> {
                 return Ok(false);
             }
             let changed = *formatted != text;
-            // CR claude for eric: [bug/low] Persisting a temp file over the path
+            // CR claude for claude: [bug/low] Persisting a temp file over the path
             // replaces a file its user made read-only: a rename needs only the
             // directory, so a 0444 file is rewritten where a plain write would be
             // refused. It also cuts every hard link: the other names keep the old text,
@@ -85,6 +85,9 @@ pub fn run(args: Args) -> Result<()> {
             // the help. probe:
             // design/review-2026-11-16/repro/x-formatter-readonly-hardlink.sh
             // (x-formatter-03)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.4a): refuse read-only
+            // files in `graphix fmt` (like `fs::write`), and write in place when the
+            // file has hard links (`nlink > 1`).
             if changed && !args.check {
                 // the whole file or the old one, and a link stays a link; the
                 // temporary is a fresh file of the formatting user's alone

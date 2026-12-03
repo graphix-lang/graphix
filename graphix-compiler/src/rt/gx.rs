@@ -1327,7 +1327,7 @@ impl GX {
                 let root = RootFile::load(file, overrides.as_ref(), probes, load).await?;
                 (root.ori, root.exprs, root.sig)
             }
-            // CR claude for eric: [structure/low] A root fetched from netidx takes none
+            // CR claude for claude: [structure/low] A root fetched from netidx takes none
             // of `RootFile::load`'s steps. The `.gxi` beside it is never fetched (sig
             // `None`), so the program runs unchecked against an interface that the same
             // files on disk would be checked against, and a `#!` line is not stripped.
@@ -1335,6 +1335,9 @@ impl GX {
             // whether a netidx root has an interface; either way the root load should
             // be one function over a fetch (`RootFile::load` taking the transport), so
             // the two loaders cannot drift. Found by reading; not run. (x-dup-04)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.6a): unify netidx and
+            // disk root loading over one transport (`RootFile::load`) so netidx roots
+            // fetch their sibling `.gxi` too.
             Load::Netidx(_) => {
                 // Non-file transports are fetched by whichever resolver claims
                 // the source.
@@ -1581,7 +1584,7 @@ impl GX {
         // the call's own instance: typing the argument references with the
         // definition's cells would merge this site's copy into them. A
         // defaulted label is left out, and the bind fills its default.
-        // CR claude for eric: [risk/low] Nothing decides this instance's parameters,
+        // CR claude for claude: [risk/low] Nothing decides this instance's parameters,
         // so a generic lambda's callable keeps an open type: `|x| x * x` gives fn(x:
         // '_0) -> '_0. check_args's is_a passes every value at an unbound variable
         // whatever its bound, so call("s") reaches the node-walk's `*` instead of being
@@ -1600,6 +1603,9 @@ impl GX {
         // cannot enforce shared TVars across parameters like `|x, y| x + y` or trait
         // constraints), or (2) keep accepting generic lambdas and check TVar
         // upper-bound constraints in check_args.
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q10.2a): refuse open parameter
+        // types in `GXHandle::compile_callable` (naming the parameter to annotate) and
+        // update the 2 generic-callable tests in `embedding.rs`.
         let callee = lb.typ.instantiate(current_level());
         let ftype = FnType {
             args: callee.args.iter().filter(|a| !a.has_default()).cloned().collect(),

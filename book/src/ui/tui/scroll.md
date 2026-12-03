@@ -41,6 +41,8 @@ book/src/ui/tui/media/). Options: (1) Eric re-captures all 6 from the current ex
 on his desktop (replacing the host syslog gif); (2) remove the 6 stale images and links
 until re-captured or switch TUI media to an automated terminal capture tool.
 Recommendation: (1). -->
+<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.4a): keep `for eric` for desktop
+recapture of the 6 TUI screenshots/GIFs. -->
 ![Basic Scrollbar](./media/scroll_basic.png)
 
 ### Scrollable Paragraph

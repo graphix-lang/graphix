@@ -623,7 +623,7 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for eric: [bug/medium] This pins a refusal that the same `let` outside a
+// CR claude for claude: [bug/medium] This pins a refusal that the same `let` outside a
 // seq does not get. `{ let s = {g: |x| x, n: str::len("ab")}; (s.g(1), s.g("s"), s.n)
 // }` checks, but the seq-step form here is refused ("i64 does not contain string"). The
 // seq form checks when the part is an operator or `live`, or when the call is hoisted
@@ -636,6 +636,9 @@ run!(
 // and give a reason that distinguishes the seq case in seq_blocks.md and the skill.
 // probe: design/review-2026-11-16/repro/tests-lang-rest-c-seq-holder-call-part.sh
 // (tests-lang-rest-c-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.4a): lift the `seq`-step
+// generalization limit so `let s = {g: |x| x, n: str::len("ab")}` stays generic inside
+// a `seq` step just as outside, and flip the pin.
 run!(
     a_holder_with_a_call_part_in_a_seq_step_is_generic,
     "seq { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1), s.g(\"s\"), s.n) }",

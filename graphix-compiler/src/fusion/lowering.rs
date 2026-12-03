@@ -1658,7 +1658,7 @@ impl ReadsMemo {
 /// callees' bodies included: its own reads (a builtin callee's walked
 /// whole) joined with each lambda callee's, each instance walked once
 /// (`memo`).
-// CR claude for eric: [perf/medium] Joining every callee's reads into the caller's
+// CR claude for claude: [perf/medium] Joining every callee's reads into the caller's
 // makes each kernel take two parameter words per binding its whole call tree reads, and
 // every call pass them all on. In a chain whose levels each read one outer `let`, the
 // kernel at depth i has 2(i+1)+5 parameters, and fusion is quadratic in the depth:
@@ -1671,6 +1671,9 @@ impl ReadsMemo {
 // choice. probe:
 // design/review-2026-11-16/repro/x-perf-compile-transitive-capture-arity.py
 // (x-perf-compile-03)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.2a): pass one pointer to the
+// region's input array instead of threading 2N transitive capture parameters through
+// every kernel.
 fn external_reads(g: &GXLambda, ec: &CompileCtx, memo: &mut ReadsMemo) -> Arc<[BindId]> {
     if let Some(r) = memo.reads.get(&g.instance_id()) {
         return r.clone();

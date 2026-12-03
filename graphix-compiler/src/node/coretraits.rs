@@ -356,7 +356,7 @@ impl Hooked {
 
 /// Run the method `m` of the implementation for the abstract type `typ`
 /// on `args`.
-// CR claude for eric: [risk/medium] The check accepts `impl Eq for W { let eq = |a, b|
+// CR claude for claude: [risk/medium] The check accepts `impl Eq for W { let eq = |a, b|
 // a == b }`, and the first == on a W then recurses through call_hook forever inside one
 // cycle: no output, no diagnostic, and no cycle ever ends, since the budgets are
 // unlimited by default. The same wedge comes from `let hash = |w| w`, because
@@ -366,6 +366,9 @@ impl Hooked {
 // trait's operator to a value of the impl's type, naming `a.0` as the fix; and hash the
 // payload when the part a hash hook returns is the value itself. probe:
 // design/review-2026-11-16/repro/x-panics-core-trait-self-recursion.gx (x-panics-03)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.2a): refuse at the `impl` a
+// core-trait method whose body directly applies its own trait op to `self`'s type
+// (naming `a.0`), and hash the payload if a `hash` hook returns `w` itself.
 fn call_hook(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type, args: &[Value]) -> Hooked {
     let mut event = ctx.core_hook_sites.lock().take_event();
     // a site outlives the walk that built it and runs on spare events

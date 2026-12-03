@@ -162,7 +162,7 @@ impl<'a> Tables<'a> {
 fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackError> {
     let n = decode_varint(buf)? as usize;
     for _ in 0..n {
-        // CR claude for eric: [perf/medium] The restore decodes every definition whole
+        // CR claude for claude: [perf/medium] The restore decodes every definition whole
         // here: its body, its spec and its BodyShared (lowerings, the check's specs map
         // and every literal's share, recursively), though only an instance compile, a
         // print, or CompileCtx::shared_spec reads them. Instance bodies and DefTables
@@ -175,6 +175,9 @@ fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackE
         // is only shared_spec's Arc-sharing cache and could stay out of the image.
         // probe: design/review-2026-11-16/repro/c-image-eager-def-bodies.sh
         // (c-image-02)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.3a): decode restored
+        // definition body/spec/share lazily on first use (like `DefTables::get`) and
+        // keep `shared_spec`'s cache out of the image.
         defs::def_decode(ctx, buf)?;
     }
     let bind_to_lambda: Vec<(BindId, LambdaId)> = Pack::decode(buf)?;

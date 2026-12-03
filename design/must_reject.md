@@ -49,7 +49,7 @@ again.
 
 ## The type map
 
-<!-- CR claude for eric: [test-gap/medium] The map holds no expression inside a lambda
+<!-- CR claude for claude: [test-gap/medium] The map holds no expression inside a lambda
 body: `graphix_compiler::record_expr_types` visits none. So every family that takes its
 site or its skip judgment from the map (3, 4, 5, 6, 8, 9 (b), 10, 11, 14 and the hop)
 never mutates inside a function, where declared variables, captures and parameters meet
@@ -63,6 +63,9 @@ design/review-2026-11-16/repro/fuzz-mutate-no-sites-in-bodies.sh (fuzz-mutate-03
 (undecided-part) is deleted, and 3 and 8 read the callee's declared type from its
 binding (TypeMap::declared), the map holding only the call's instance. The question
 stands for the rest. -->
+<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.1a): record definition-check
+body sites (`DefTable`) in `record_expr_types` so typemorph mutates inside lambda bodies
+too. -->
 The base is checked once with a type map: every expression's type,
 resolved (`resolve_tvars`, so later unification cannot move it) and
 keyed by its span in the body; nodes sharing a span answer with the

@@ -54,7 +54,7 @@ async fn delayed_capture(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// CR claude for eric: [risk/medium] A seqq capture keeps serving its last value after
+// CR claude for claude: [risk/medium] A seqq capture keeps serving its last value after
 // it goes bottom. desugar_queued wraps each capture in core::hold, which keeps the last
 // value when the source goes bottom, so a request queued while x is bottom is served
 // the x that stood before it. The same body under seq waits for x to return
@@ -66,6 +66,9 @@ async fn delayed_capture(mode: Mode) -> Result<()> {
 // request waits for an absent capture as a seq step does, or keep it and say so in the
 // skill, CLAUDE.md and §8. probe:
 // design/review-2026-11-16/repro/tests-seq-seqq-capture-rides-bottom.sh (tests-seq-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.2a): drop `hold` wrapper in
+// `desugar_queued` so a `seqq` request waits for a bottom capture as `seq` does, and
+// update the book and `stale_capture` pin.
 async fn stale_capture(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{

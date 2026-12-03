@@ -39,7 +39,7 @@ use tokio::{
 #[derive(Debug, Default)]
 pub(crate) struct IoReadEv;
 
-// CR claude for eric: [risk/medium] Fifo is per call site, so a read pending on a quiet
+// CR claude for claude: [risk/medium] Fifo is per call site, so a read pending on a quiet
 // stream blocks this site's read of any other stream for as long as the first stays
 // quiet: a site handed a new connection never reads it until the old one yields or is
 // closed. The same holds for the other stream evals and for a write to a peer that does
@@ -47,6 +47,9 @@ pub(crate) struct IoReadEv;
 // orders one stream's calls), or document on Read and Write that a site serves one
 // stream at a time. probe:
 // design/review-2026-11-16/repro/x-async-io-read-site-head-of-line.gx (x-async-io-05)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.3a): queue stream evals per stream
+// rather than per call site so a quiet stream does not head-of-line block another
+// stream at the same site.
 impl EvalCachedAsync for IoReadEv {
     type Args = (Arc<Halves>, u64, Arc<ReadTicket>);
 
@@ -759,7 +762,7 @@ macro_rules! stdio {
                 cached: &CachedVals,
             ) -> Option<Value> {
                 cached.value(crate::sig::$sig::index::trigger)?;
-                // CR claude for eric: [bug/medium] Each fire of sys::io::stdin(trigger)
+                // CR claude for claude: [bug/medium] Each fire of sys::io::stdin(trigger)
                 // wraps a fresh tokio::io::stdin() in its own Halves, so two handles
                 // read fd 0 into two separate read-ahead buffers. Two lines readers
                 // over two handles split the input by chunk and cut the line at the
@@ -772,6 +775,9 @@ macro_rules! stdio {
                 // static, and closing one handle would then close them all. probe:
                 // design/review-2026-11-16/repro/sys-io-two-stdin-handles-split-input.sh
                 // (sys-io-04)
+                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.5a): share one
+                // process-wide `LazyLock<Arc<Halves>>` per standard stream
+                // (`stdin`/`stdout`/`stderr`).
                 Some($wrap(StreamKind::$kind(tokio::io::$constructor())))
             }
         }

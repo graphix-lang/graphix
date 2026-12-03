@@ -708,7 +708,7 @@ struct TypeDefSite {
     ori: Arc<Origin>,
 }
 
-// CR claude for eric: [bug/medium] A sig type whose representation names a type the
+// CR claude for claude: [bug/medium] A sig type whose representation names a type the
 // body declares for itself (`type C = Abstract<i64>; type T = Abstract<C>` under `sig {
 // type T; .. }`) is refused at every reload, the same text included: C is a new type
 // each load, so T's representation changed. This message prints the old representation,
@@ -718,6 +718,9 @@ struct TypeDefSite {
 // the interface's. probe:
 // design/review-2026-11-16/repro/x-dyn-modules-sig-type-private-rep-reload.gx
 // (x-dyn-modules-08)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.4a): improve the reload diagnostic
+// to explain that the representation names a private type from the previous load and
+// advise declaring it in the `sig`.
 fn rep_changed(name: &str, old: &Type) -> String {
     format!(
         "{name} is already defined as Abstract<{old}>: a value of it may still be \
@@ -2998,7 +3001,7 @@ impl Env {
     }
 
     /// Whether the abstract type `id` has an implementation of `t`.
-    // CR claude for eric: [bug/medium] This matches an impl head by its abstract id
+    // CR claude for claude: [bug/medium] This matches an impl head by its abstract id
     // alone, but a head may name one instantiation (`impl Ord for Box<i64>`, `impl Cast
     // for Box<i64> {}` over `type Box<'a> = Abstract<'a>`), and the dispatch
     // (`find_impl_with`) unifies the head with the value's type. With those two impls
@@ -3011,6 +3014,9 @@ impl Env {
     // parameters, as `reference_rep` does. design/traits.md says `Env::find_impl`
     // matches abstract targets by id, which it does not. probe:
     // design/review-2026-11-16/repro/t-cast-specialized-impl-head.gx (t-cast-01)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.2a): match
+    // `compared_rep`/core-trait checks against the abstract type with its parameters
+    // (consistent with `Cast`), and update `design/traits.md`.
     pub fn implements(&self, t: CoreTrait, id: AbstractId) -> bool {
         self.impls_of(t.id()).is_some_and(|l| {
             l.iter().any(|im| self.head_abstract(&im.target) == Some(id))
@@ -3366,7 +3372,7 @@ impl Env {
         replace: bool,
     ) -> Result<()> {
         self.displace_names(scope);
-        // CR claude for eric: [bug/medium] With `replace` (the REPL's
+        // CR claude for claude: [bug/medium] With `replace` (the REPL's
         // CFlag::ReplaceImports), a `use` of a name this scope already declares is
         // installed but never found, because a level's declaration wins over its
         // imports. In the REPL, `let map = 5` then `use array::map` is accepted and
@@ -3380,6 +3386,10 @@ impl Env {
         // inputs hold their bindings by id). Fix the CFlag::ReplaceImports doc either
         // way. probe: design/review-2026-11-16/repro/x-repl-use-after-let.sh
         // (x-repl-02)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.1a): make a later REPL
+        // `use` shadow an earlier declared `let`/`type` by removing the declared name
+        // from the scope's lexical maps for later lookups (updating
+        // `CFlag::ReplaceImports` doc as needed).
         if !replace {
             if let Some(e) = self.names.get(scope).and_then(|sn| sn.imports.get(key)) {
                 let told = match e.scope == entry.scope && e.name == entry.name {

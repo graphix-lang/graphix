@@ -2434,7 +2434,7 @@ impl Update for ConnectDeref {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         // a fired RHS writes; a write before the reference arrived lands at
         // its first target; a bottom RHS or address never writes
-        // CR claude for eric: [bug/low] A write kept in `pending` because the reference
+        // CR claude for claude: [bug/low] A write kept in `pending` because the reference
         // had not arrived is made at the arm's wake when the reference arrived while
         // the arm slept: `*r <- once(clk) ~ 77` writes in the wake cycle, in which
         // neither the right side nor the reference fires. This is the banked `~`
@@ -2443,6 +2443,9 @@ impl Update for ConnectDeref {
         // paid, say so in place_references.md and pin it. probe:
         // design/review-2026-11-16/repro/x-sleep-wake-deref-pending-write-at-wake.gx
         // (x-sleep-wake-05)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+        // wake-fires-nothing rule everywhere; drop `pending` write in
+        // `ConnectDeref::sleep`.
         let woke = self.slept.take();
         let written = {
             let tv = self.rhs.update(ctx);
@@ -2457,7 +2460,7 @@ impl Update for ConnectDeref {
         }
         // a reference that arrived naming no place (a place whose address
         // is bottom) has nowhere to write
-        // CR claude for eric: [bug/medium] A write made before its reference arrives is
+        // CR claude for claude: [bug/medium] A write made before its reference arrives is
         // held only while the reference binding has no standing value. A function
         // formal over an argument that has not produced yet is delivered as bottom at
         // the call's birth. read_var then finds it standing, Self::cell gives None, and
@@ -2473,6 +2476,10 @@ impl Update for ConnectDeref {
         // spellings together. probe:
         // design/review-2026-11-16/repro/x-rerun-2-prearrival-write-formal.gx
         // (x-rerun-2-02)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.1a): unify absent and
+        // initial delivered-bottom for pre-arrival `*r <- v` so writes wait for `r`'s
+        // first real address across `let`, formal parameters, and `select .. never()`
+        // (and drop pending on sleep per Q1a).
         let mut addressless = false;
         if let Some(tv) = ctx
             .event
@@ -2495,7 +2502,7 @@ impl Update for ConnectDeref {
                 addressless = self.cell.is_none();
             }
         }
-        // CR claude for eric: [bug/medium] Whether a write fired while the reference
+        // CR claude for claude: [bug/medium] Whether a write fired while the reference
         // has no value lands later depends on how the reference came to have none. A
         // reference nothing was ever delivered to (`read_var` answers `None`: a sample
         // not yet fired, a timer) keeps the write in `pending` for its first target;
@@ -2510,6 +2517,10 @@ impl Update for ConnectDeref {
         // `lang::byref::write_before_reference_arrives` pin the split today. probe:
         // design/review-2026-11-16/repro/c-node-mod-deref-write-absent-vs-bottom.sh
         // (c-node-mod-02)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.1a): unify absent and
+        // initial delivered-bottom for pre-arrival `*r <- v` so writes wait for `r`'s
+        // first real address across `let`, formal parameters, and `select .. never()`
+        // (and drop pending on sleep per Q1a).
         if addressless {
             self.pending = None;
         } else if written.is_some() {
@@ -3273,7 +3284,7 @@ impl Update for Sample {
             }
         };
 
-        // CR claude for eric: [bug/medium] A banked payment is made whenever the
+        // CR claude for claude: [bug/medium] A banked payment is made whenever the
         // argument is present, fired or not. A sample that banked a trigger and then
         // slept pays at its arm's wake if the argument arrived meanwhile, and a sample
         // outside pays when its argument leaves bottom by a wake's quiet recompute: a
@@ -3284,7 +3295,10 @@ impl Update for Sample {
         // nothing" in the docs and pin it. probe:
         // design/review-2026-11-16/repro/x-sleep-wake-banked-sample-pays-at-wake.gx and
         // x-sleep-wake-banked-sample-pays-on-moved.gx (x-sleep-wake-04)
-        // CR claude for eric: [bug/medium] A debt is paid whenever the held argument is
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+        // wake-fires-nothing rule everywhere; banked `~` only pays on an actual firing
+        // of its argument (never on a quiet/MOVED arrival) and drops its debt on sleep.
+        // CR claude for claude: [bug/medium] A debt is paid whenever the held argument is
         // not bottom, so an argument that a wake recomputed quietly (moved, no fire)
         // pays it and the sample fires: a wake fires an event. A banked `e ~ h(1)`
         // outside a woken arm writes through `<-` at the wake, where a plain `h(1)`
@@ -3297,9 +3311,12 @@ impl Update for Sample {
         // that finds the banked argument standing. probe:
         // design/review-2026-11-16/repro/x-seq-sampling-bank-paid-by-wake.gx
         // (x-seq-sampling-03)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+        // wake-fires-nothing rule everywhere; banked `~` only pays on an actual firing
+        // of its argument (never on a quiet/MOVED arrival) and drops its debt on sleep.
         let live = self.arg.value.as_ref().filter(|_| !self.arg.tag.is_bottom());
         match live {
-            // CR claude for eric: [bug/medium] A banked trigger is paid whenever the
+            // CR claude for claude: [bug/medium] A banked trigger is paid whenever the
             // argument is present, fired or not, and the bank survives an arm's sleep.
             // A sample in an arm whose argument arrived while the arm slept therefore
             // fires at the wake: `let t = go ~ v; w <- t` writes at a cycle in which
@@ -3312,7 +3329,11 @@ impl Update for Sample {
             // banked_sample_payment_asleep_is_owed_nothing. probe:
             // design/review-2026-11-16/repro/x-engine-firing-bank-pays-at-wake.gx
             // (x-engine-firing-05)
-            // CR claude for eric: [bug/medium] A bank is paid in the cycle its arm
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+            // wake-fires-nothing rule everywhere; banked `~` only pays on an actual
+            // firing of its argument (never on a quiet/MOVED arrival) and drops its
+            // debt on sleep.
+            // CR claude for claude: [bug/medium] A bank is paid in the cycle its arm
             // wakes when the argument arrived during the sleep: the held argument reads
             // present, quietly, and `owed` fires the sample though nothing the arm
             // reads fired. In the probe `hits <- (trig ~ v) ~ hits + 1` writes in a
@@ -3326,6 +3347,10 @@ impl Update for Sample {
             // having been missed. No pin holds either today. probe:
             // design/review-2026-11-16/repro/c-node-mod-bank-paid-at-wake.gx
             // (c-node-mod-03)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+            // wake-fires-nothing rule everywhere; banked `~` only pays on an actual
+            // firing of its argument (never on a quiet/MOVED arrival) and drops its
+            // debt on sleep.
             Some(value) if *owed => {
                 *owed = false;
                 self.resident.set(TagValue::fired(value.clone()))

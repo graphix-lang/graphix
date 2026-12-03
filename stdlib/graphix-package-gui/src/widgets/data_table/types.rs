@@ -406,7 +406,7 @@ impl Fallback {
 impl Source {
     fn parse(v: Option<&Value>) -> Self {
         match v {
-            // CR claude for eric: [risk/low] A source ref with no value yet parses as
+            // CR claude for claude: [risk/low] A source ref with no value yet parses as
             // `Netidx`, so a column whose stored source (a string or a Map, which the
             // interface says never subscribes) is still bottom when the table compiles
             // subscribes `<row>/<col>` in every absolute row in the window. When
@@ -418,6 +418,9 @@ impl Source {
             // `handle_update` already reconciles when `is_netidx` changes.
             // `virtual_col_does_not_create_subscription` pins only a constant source.
             // Found by reading; not run. (tests-gui-a-05)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.3a): keep a pending
+            // (bottom) `data_table` column source blank with no subscriptions until its
+            // value arrives.
             None | Some(Value::Null) => Source::Netidx(Fallback::None),
             Some(v) => match rep::variant(v) {
                 Some((tag, [payload])) if tag == "Netidx" => {

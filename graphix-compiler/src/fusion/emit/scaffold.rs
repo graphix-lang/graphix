@@ -1613,7 +1613,7 @@ where
 
 /// A new slot's acc is delivered: the chain as it stands, fired. `disc`
 /// is the acc's carried disc; in a slot, its value delivered.
-// CR claude for eric: [bug/medium] A fold's new slot takes its accumulator fired
+// CR claude for claude: [bug/medium] A fold's new slot takes its accumulator fired
 // whether or not what feeds it fired. This function does it in kernels and
 // FoldQ::update's fresh-slot seed does it in the node-walk. So entering a body after
 // the program's birth, or waking one whose fold source grew while it slept, fires a
@@ -1629,6 +1629,10 @@ where
 // exception into bind_driven_bodies.md. probe:
 // design/review-2026-11-16/repro/f-scaffold-body-fold-new-slot-acc-fires.gx
 // (f-scaffold-body-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a fresh fold
+// slot's `acc` with its feeder's tag (`init` for slot 0, previous slot for rest) in
+// both engines, update `kernel_instance_state.md`, and re-judge
+// `02_slot_birth_reads_standing.gx`.
 fn deliver_acc_to_new_slot(
     cx: &mut BodyCx,
     disc: Variable,

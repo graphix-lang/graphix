@@ -1031,7 +1031,7 @@ run!(payload_part_an_arm_decides_over_two_shapes_then_written_apart_refused, r#"
 
 // A later arm's pattern decides the part before an earlier arm's body is
 // checked: the body's error is the select's.
-// CR claude for eric: [bug/medium] This pins a refusal that names a consequence, not
+// CR claude for claude: [bug/medium] This pins a refusal that names a consequence, not
 // the cause. `x` is open before the arms, so `(`M, _)` deciding it is what the select
 // rule refuses ("(`M, _) tests a value of 'x, a type not decided at this select ...
 // annotate it"), and the check says exactly that when the guarded arm's body does not
@@ -1045,6 +1045,8 @@ run!(payload_part_an_arm_decides_over_two_shapes_then_written_apart_refused, r#"
 // tests a value of 'x". probe:
 // design/review-2026-11-16/repro/tests-lang-rest-a-body-error-masks-undecided.sh
 // (tests-lang-rest-a-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): obsolete under bounds-spike
+// (`b` and `c` now check cleanly); verify and close.
 run!(an_earlier_body_over_a_part_a_later_arm_decides_is_its_error, r#"{
     let f = |b: bool, x| select (x, 0) {
         (a, _) if b => select a { `J => 1, `M => 2 },

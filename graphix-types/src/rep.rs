@@ -58,7 +58,7 @@ impl fmt::Debug for Marker {
 }
 
 /// Markers decode only inside an image or a validated binary data read.
-// CR claude for eric: [perf/low] A marker travels as a whole netidx abstract: tag,
+// CR claude for claude: [perf/low] A marker travels as a whole netidx abstract: tag,
 // length, the 16-byte wrapper uuid and this kind byte, 19 bytes in all, not the kind
 // byte design/distinct_composite_forms.md says it packs as. Every tuple, struct,
 // variant and list cell in pack output, db values and session images pays it. 1000 i64s
@@ -66,6 +66,8 @@ impl fmt::Debug for Marker {
 // keys already encode a marker as its kind byte. Decide: give pack/db values a one-byte
 // kind framing, or accept the size and correct the doc. probe:
 // design/review-2026-11-16/repro/x-kind-markers-pack-marker-size.gx (x-kind-markers-07)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q13.1a): give `pack`/`db` values
+// compact 1-byte kind framing (paired with Q11.2a abstract tagging in `pack`/`db`).
 impl Pack for Marker {
     fn encoded_len(&self) -> usize {
         1

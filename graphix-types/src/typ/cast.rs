@@ -984,7 +984,7 @@ impl Type {
         if at == cx.at {
             return ensure_sufficient(|| self.cast_inner(env, cx, src, v));
         }
-        // CR claude for eric: [bug/medium] This bound guards foreign data, but it also
+        // CR claude for claude: [bug/medium] This bound guards foreign data, but it also
         // refuses a value the program built that is already of the target: cast<L>(a)
         // over a 1100-deep `type L = [`Nil, `Cons(i64, L)]` answers InvalidCast, while
         // `select a { L as _ => .. }` over the same value takes the arm. A cast and a
@@ -994,7 +994,11 @@ impl Type {
         // share the bound and the message should name the limit. probe:
         // design/review-2026-11-16/repro/t-rep-cast-refuses-deep-own-value.gx
         // (t-rep-03)
-        // CR claude for eric: [bug/medium] This bound also refuses a program's own
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.1a): drop the arbitrary
+        // depth cap from in-language `cast`/`pack` (guard recursion with
+        // `stack::ensure_sufficient`), keeping any format wire limits documented and
+        // naming the limit when hit.
+        // CR claude for claude: [bug/medium] This bound also refuses a program's own
         // value: `cast<L>(v)` of a `v: L` 1,100 conses deep (`` type L = [`Cons(i64,
         // L), `Nil] ``) is an `InvalidCast`, where a select reads the same value.
         // `pack::write_bytes` writes such a value and `pack::read` then refuses it, so
@@ -1004,6 +1008,10 @@ impl Type {
         // abstract values) and data.md says so, or the bound is for bytes being decoded
         // and not for a value already built. probe:
         // design/review-2026-11-16/repro/t-cast-depth-limit-roundtrip.gx (t-cast-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.1a): drop the arbitrary
+        // depth cap from in-language `cast`/`pack` (guard recursion with
+        // `stack::ensure_sufficient`) so program-built deep values round-trip, keeping
+        // format limits like JSON documented and clearly reported.
         if cx.depth == MAX_DATA_DEPTH {
             return Err(self.cast_fail("the data is nested too deep", v));
         }
@@ -1609,7 +1617,7 @@ impl Type {
                 }
             },
         };
-        // CR claude for eric: [risk/medium] `from_value` is handed `v` as its reader
+        // CR claude for claude: [risk/medium] `from_value` is handed `v` as its reader
         // holds it: marked by pack and db, stripped data by json, toml, netidx and
         // `cast`. So one `Cast` impl sees `(5, `Q)` under pack and `[5, "Q"]` under
         // JSON. A from_value that tests the shape its own to_value wrote (`select v {
@@ -1619,6 +1627,9 @@ impl Type {
         // mod.gxi that from_value must `cast` its argument and never test its shape.
         // probe: design/review-2026-11-16/repro/x-kind-markers-fromvalue-two-forms.gx
         // (x-kind-markers-05)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.2b): leave `pack`/`db`
+        // marked and document on the `Cast` trait in `core/mod.gxi` that `from_value`
+        // must `cast` its argument and never pattern-match its shape directly.
         match abstract_value::from_value(self, v) {
             None => Err(self.cast_fail("it has no Cast implementation", v)),
             Some(CastHook::Ran(None)) => {
@@ -1690,7 +1701,7 @@ impl Type {
                 })
                 .collect(),
         };
-        // CR claude for eric: [bug/low] A value whose static type is an array is still
+        // CR claude for claude: [bug/low] A value whose static type is an array is still
         // read as a writer's data when its elements need a conversion: this tier offers
         // none unless the input is `Marked`, so the cast falls to the tuple and struct
         // readings. `cast<[(i64, i64), Array<i64>]>` of an `Array<f64>` is the tuple
@@ -1700,6 +1711,9 @@ impl Type {
         // does for `Marked` input. probe:
         // design/review-2026-11-16/repro/t-cast-static-array-reads-as-tuple.gx
         // (t-cast-06)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.4a): convert statically
+        // typed arrays (`Array<f64>`) as `Array` in the converting tier before falling
+        // back to tuple/struct when the source element type is known (not `Any`).
         let mut refused = None;
         match self.tier(env, cx, src, v, &[&arrays], converts, &Holds::KEEPING) {
             Ok(r) => return Ok(r),
@@ -2539,7 +2553,7 @@ pub(super) fn shares_form(env: &Env, t: &Type) -> bool {
         Some(Type::Variant(_, ps, _)) if ps.is_empty() => false,
         Some(Type::Primitive(p)) => p.intersects(SHARED_PRIMS),
         Some(Type::Set(ts)) => ts.iter().any(|t| shares_form(env, t)),
-        // CR claude for eric: [bug/medium] This arm makes every tuple, struct and
+        // CR claude for claude: [bug/medium] This arm makes every tuple, struct and
         // payload variant share its form, which was true before kind markers. Now a
         // written test of a composite checks each part at run time, so a value of an
         // open member passes it only if it is that type. A composite shares a form only
@@ -2553,6 +2567,9 @@ pub(super) fn shares_form(env: &Env, t: &Type) -> bool {
         // `crosses` gains the same. probe:
         // design/review-2026-11-16/repro/x-kind-markers-open-member-composite.sh
         // (x-kind-markers-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.1a): recurse into Tuple,
+        // Struct, and payload Variant parts in `shares_form`/`crosses` (keeping `List`
+        // opaque since nil matches any list).
         Some(_) => true,
     })
 }

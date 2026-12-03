@@ -1749,7 +1749,7 @@ impl FoldSlots {
     }
 }
 
-// CR claude for eric: [perf/medium] A node-walked slot costs several KB. array::init +
+// CR claude for claude: [perf/medium] A node-walked slot costs several KB. array::init +
 // array::map(arr, |x| x + 1) over 1M elements is killed past 6 GB under --no-fusion,
 // while 500k fits (in 6.8 s) and init alone at 1M fits. With default flags, a 1M map
 // whose callback calls str::parse (node-walked, so the map cannot fuse) is killed the
@@ -1759,6 +1759,10 @@ impl FoldSlots {
 // decide that this per-element cost is the model to keep. Record the cost in
 // design/collection_intrinsics.md either way. probe:
 // design/review-2026-11-16/repro/x-rerun-5-nodewalk-slot-memory.sh (x-rerun-5-05)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.5a): accept the ~3 KB baseline
+// node-walked slot cost as the model and record it in
+// `design/collection_intrinsics.md` (with `x-engine-collections-01` fixing nested
+// collection calls).
 #[derive(Debug)]
 struct Slot {
     /// The variables its call reads of the collection ([`Args`]).
@@ -3495,7 +3499,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                     // A fresh slot is entered with its acc seeded by the chain's
                     // state as it stands.
                     if views.fresh(i) {
-                        // CR claude for eric: [bug/medium] A fresh slot's accumulator is
+                        // CR claude for claude: [bug/medium] A fresh slot's accumulator is
                         // seeded as a fire whatever feeds it, and deliver_acc_to_new_slot
                         // does the same in a kernel, so a fold fires in a cycle where
                         // nothing fired for it: at its arm's wake when its source grew
@@ -3519,11 +3523,15 @@ impl<C: MapCollection> Update for FoldQ<C> {
                         // depends on it. Options: (A) follow bind_driven_bodies.md in both engines
                         // and re-judge that pin (recommended, aligns fold with map/len), or (B) keep
                         // delivered-acc and document the exception in bind_driven_bodies.md.
+                        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a fresh fold
+                        // slot's `acc` with its feeder's tag (`init` for slot 0, previous slot for rest) in
+                        // both engines, update `kernel_instance_state.md`, and re-judge
+                        // `02_slot_birth_reads_standing.gx`.
                         let seed = match i {
                             0 if init.tag().is_bottom() => {
                                 TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
                             }
-                            // CR claude for eric: [bug/high] A fresh slot's acc is
+                            // CR claude for claude: [bug/high] A fresh slot's acc is
                             // delivered as a fire whatever its init did, so a fold whose
                             // callback reads `acc` fires when its slots are first built in
                             // a body entered after a birth (a select arm, a callee
@@ -3548,6 +3556,11 @@ impl<C: MapCollection> Update for FoldQ<C> {
                             // already `for eric`). Needs the same ruling between bind_driven_bodies.md
                             // (recommended: seed with feeder tag in both engines and re-judge
                             // 02_slot_birth_reads_standing.gx) vs kernel_instance_state.md.
+                            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q2a): bind-driven; seed a
+                            // fresh fold slot's `acc` with its feeder's tag (`init` for slot 0,
+                            // previous slot for rest) in both engines, update
+                            // `kernel_instance_state.md`, and re-judge
+                            // `02_slot_birth_reads_standing.gx`.
                             0 => TagValue::fired(init.value_cloned()),
                             _ => match &slots[i - 1].state {
                                 SlotState::Bottom => {

@@ -656,7 +656,7 @@ enum StopState {
 /// libstate: the stop signal (`tui::exit`, the stop keys), and the
 /// suspend channel (`tui::suspend`). The receiver is parked here until
 /// a display takes it, and handed back when that display ends.
-// CR claude for eric: [bug/medium] A request made while no display runs is kept for
+// CR claude for claude: [bug/medium] A request made while no display runs is kept for
 // whichever display starts next, including one from a program whose own display already
 // ended. request_exit records StopState::PendingExit after a stop key or an earlier
 // Requested left the state Idle, and install_stop then ends the next display at once. A
@@ -670,6 +670,8 @@ enum StopState {
 // display up should mean in a REPL is a ruling. probe:
 // design/review-2026-11-16/repro/tui-core-stale-exit.sh,
 // design/review-2026-11-16/repro/tui-core-stale-suspend.sh (tui-core-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.2a): when a display ends, drop
+// `request_exit` and refuse queued/later `suspend`s until the next display starts.
 struct TuiControlInner {
     stop: Mutex<StopState>,
     suspend_tx: mpsc::UnboundedSender<Suspend>,

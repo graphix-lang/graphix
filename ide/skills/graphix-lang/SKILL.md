@@ -334,7 +334,7 @@ no "Unexpected" `star
 no "Unexpected" type foo = i64; 0
 ```
 
-<!-- CR claude for eric: [doc-drift/low] This paragraph lists casts among the ways an
+<!-- CR claude for claude: [doc-drift/low] This paragraph lists casts among the ways an
 abstract type crosses data through `impl Cast`, but a cast only reads INTO one
 (design/abstract_cast.md lists casts under 'In' only). `cast<i64>(w)` and
 `cast<string>(w)` over an abstract value pass the check and answer InvalidCast 'an
@@ -344,6 +344,9 @@ a cast out of an abstract value with a Cast impl goes through to_value as the wr
 do, or the check refuses a cast whose source type is an abstract type the target cannot
 hold. Then say which here. probe:
 design/review-2026-11-16/repro/lang-skill-cast-out-of-abstract.gx (lang-skill-05) -->
+<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.3a): route `cast<T>(w)` out of
+an abstract value with `impl Cast` through `to_value`, and refuse statically when there
+is no `impl Cast`. -->
 Abstract (nominal) types: `type Counter = Abstract<i64>` as a whole
 typedef body; `Counter(x)` constructs, `c.0` reads the payload, pattern
 `Counter(p)` destructures — only where the definition is visible (the

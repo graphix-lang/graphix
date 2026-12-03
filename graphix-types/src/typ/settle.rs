@@ -106,7 +106,7 @@ impl TVar {
             return Ok(Ok(Witness::Lower(w)));
         }
         let mut candidates = false;
-        // CR claude for eric: [bug/medium] The witness search tries each conjunct and
+        // CR claude for claude: [bug/medium] The witness search tries each conjunct and
         // never their meet, so two bounds that overlap with neither holding the other
         // report "unsatisfiable constraints" though a type satisfies both. `let p = |s:
         // string| { let v = str::parse(s)$; f(v); g(v); v }; p("1")` over `f: 'a:
@@ -118,6 +118,9 @@ impl TVar {
         // probe:
         // design/review-2026-11-16/repro/t-settle-overlapping-bounds-unsatisfiable.gx
         // (t-settle-06)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.3a): settle cells with
+        // overlapping type conjuncts to their meet (`i64` for `Number & [i64,
+        // string]`).
         'cand: for c in cons.iter() {
             // A trait conjunct is a predicate, not a binding, and a
             // conjunct reaching this cell has no finite witness.

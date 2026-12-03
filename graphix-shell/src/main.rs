@@ -301,7 +301,7 @@ struct NetArgs {
 impl NetArgs {
     fn load(&self) -> Result<(Config, DesiredAuth)> {
         let cfg = match &self.config {
-            // CR claude for eric: [risk/medium] With no netidx config this falls back
+            // CR claude for claude: [risk/medium] With no netidx config this falls back
             // to netidx's local-only resolver. graphix binds 127.0.0.1:59200 and, when
             // any process already holds the port, uses that process as its resolver
             // with anonymous auth. When the bind succeeds, it re-executes itself as a
@@ -316,6 +316,10 @@ impl NetArgs {
             // section does not mention the fallback. probe:
             // design/review-2026-11-16/repro/x-security-netidx-local-only.sh
             // (x-security-01)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.1a): default to
+            // `NetConfig::Internal` (as `--no-netidx`) when no netidx config exists,
+            // add an explicit flag for the shared local resolver, and document in the
+            // book.
             None => Config::load_default_or_local_only(),
             Some(p) => Config::load(p),
         }

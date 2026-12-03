@@ -968,7 +968,7 @@ pub fn registered_native(scope: &ModPath, name: &str, native: &NativeTrait) -> b
 /// Where a declaration is written, the same in every process: its source
 /// and position, and a source named by its text alone (a REPL input, an
 /// embedded program) by the text too.
-// CR claude for eric: [bug/medium] For an Unspecified or Program origin the place is
+// CR claude for claude: [bug/medium] For an Unspecified or Program origin the place is
 // the text's hash and the position, not the origin's `load`. So a type a block or body
 // declares in a REPL input has the same `AbstractId` as one an earlier input with the
 // same text declared. Entering one line twice with `impl Eq for C` in a block is
@@ -979,6 +979,9 @@ pub fn registered_native(scope: &ModPath, name: &str, native: &NativeTrait) -> b
 // `ori.load` to the place here would give each input its own types, as it has its own
 // scopes. probe: design/review-2026-11-16/repro/x-leaks-repl-same-line-conflict.sh
 // (x-leaks-02)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.2a): include `ori.load` in
+// `AbstractId`'s place for `Program`/`Unspecified` origins so repeated REPL lines get
+// distinct types.
 pub fn declaration_place(ori: &Origin, pos: SourcePosition) -> CompactString {
     match &ori.source {
         Source::File(_) | Source::Vfs(_) | Source::Netidx(_) => {
@@ -1065,7 +1068,7 @@ impl AbstractId {
     /// This id, of a type `name` that the load `key` of a dynamic
     /// module's source declares and its interface does not: each load's
     /// type is its own ([`crate::env::LoadToken`]).
-    // CR claude for eric: [bug/medium] A load's own type takes an id hashed from its
+    // CR claude for claude: [bug/medium] A load's own type takes an id hashed from its
     // base id and the load's key, and values of different abstract types order by id,
     // so the order among the types one source declares changes with the load's number:
     // the same text, reloaded unchanged, sorts `[C(1), D(1), E(1), F(1)]` a different
@@ -1073,6 +1076,9 @@ impl AbstractId {
     // the own types of one load by their base ids (carry the base id beside the load in
     // what the value's ordering reads). probe:
     // design/review-2026-11-16/repro/x-dyn-modules-own-type-order.gx (x-dyn-modules-07)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.5a): order own dynamic
+    // abstract types deterministically by `(base_id, id)` on `GxAbstract` so sort order
+    // stays consistent across reloads and collection slots.
     pub(crate) fn in_load(self, key: &str) -> Self {
         let (_, lo) = abstract_uuid(&format_compact!("{:x}@{key}", self.0)).as_u64_pair();
         AbstractId(lo)
@@ -3897,7 +3903,7 @@ impl Type {
     pub fn err_chain(payload: Type) -> Type {
         static CORE: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["core"]));
         static NAME: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["ErrChain"]));
-        // CR claude for eric: [bug/medium] This reference is resolved by name in
+        // CR claude for claude: [bug/medium] This reference is resolved by name in
         // whatever env expands it, and a dynamic module's body compiled under
         // `Env::imported_view` has an empty `/core` unless its sig imports it. A body
         // that uses only syntax (`catch(e) select e.0.error { .. }; (x +? 1)?`) fails
@@ -3909,6 +3915,10 @@ impl Type {
         // and `Env::is_core_errchain` compares against that instead of the view's
         // `/core`. probe: design/review-2026-11-16/repro/t-typ-mod-errchain-sandbox.gx
         // (t-typ-mod-03)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.3a): carry core's
+        // `ErrChain` definition on the syntax ref (or grant it to every view) so
+        // `catch`/`?` syntax always works in sandboxed dynamic modules without
+        // importing `core`.
         Type::Ref(Arc::new(TypeRef::synthetic(
             CORE.clone(),
             NAME.clone(),

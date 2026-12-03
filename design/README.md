@@ -1,11 +1,14 @@
 # Design documents
 
-<!-- CR claude for eric: [doc-drift/low] This contract ('records of past arcs are in git
+<!-- CR claude for claude: [doc-drift/low] This contract ('records of past arcs are in git
 log, not here') is false of design/REVIEW-*.md and design/review-*/: 2,642 tracked files
 of closed review rounds, with each round adding more. They swamp greps for rules as
 built with superseded findings. Decide: move them under the top-level review/ beside the
 kit, delete closed rounds (git keeps them), or name the exception here. Found by
 reading; not run. (x-doc-drift-13) -->
+<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.3a): delete closed review rounds
+older than `review-2026-11-16` from `design/` now (git keeps them), and delete
+`review-2026-11-16` once this round is CR-clean. -->
 Design as built. Every document here describes a rule the tree
 implements today and why; when a design changes, its document is
 rewritten in place. Proposals that were withdrawn and records of past

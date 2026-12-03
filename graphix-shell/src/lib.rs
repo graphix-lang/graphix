@@ -233,7 +233,7 @@ impl Output {
     /// in a send while the channel is full, so the room is made here as the
     /// idle answer is waited for. `Continue(Some(code))` when the program
     /// asked to exit, shown through the cycle that asked.
-    // CR claude for eric: [bug/medium] A piped REPL ends at the first idle verdict
+    // CR claude for claude: [bug/medium] A piped REPL ends at the first idle verdict
     // (`GXHandle::wait_idle`), and wait_idle reads a pending timer as idle. So a line's
     // timer-gated `sys::exit` never runs. `printf
     // 'sys::exit(sys::time::after_idle(duration:100.ms, 3))\n' | graphix` exits 0, and
@@ -244,6 +244,9 @@ impl Output {
     // e.g. a settle that counts timers), or say in the book that piped input ends at
     // idle. probe: design/review-2026-11-16/repro/shell-piped-timer-exit-lost.sh
     // (shell-01)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.3a): keep piped REPL ending at
+    // `wait_idle` and clarify `book/src/shell.md` that piped input ends at idle (does
+    // not wait on pending timers).
     async fn process_ended(
         &mut self,
         gx: &GXHandle,

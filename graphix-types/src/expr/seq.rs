@@ -835,7 +835,7 @@ fn desugar_plain(
 /// event in the cycle it fires, so a request that arrives with it stays,
 /// unless the flush reads the run's request, which the queue produces:
 /// then the flush reaches the queue through a variable, a cycle late.
-// CR claude for eric: [bug/medium] A flush that fires after the queue released the next
+// CR claude for claude: [bug/medium] A flush that fires after the queue released the next
 // request, and before that request's run enters, drops neither. The queue no longer
 // holds the request, and run_event's armed gate drops the fire as one before the run's
 // entry. With a run every 4 cycles, a flush at k=12, 13 or 14 still lets request 3 run,
@@ -846,6 +846,9 @@ fn desugar_plain(
 // the machine treats a flush in its handoff as aborting the run it is about to enter).
 // Otherwise say so in §9 and the skill. probe:
 // design/review-2026-11-16/repro/x-rerun-5-flush-misses-dispatched.gx (x-rerun-5-04)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.2a): cancel an in-flight queue
+// release / abort the entering run when `flush` fires during the handoff window so
+// nothing pending survives a `flush`.
 fn run_events(
     out: &mut Vec<Expr>,
     spec: &Expr,
@@ -1399,7 +1402,7 @@ impl<'a> Machine<'a> {
 
     fn lower_stmt(&mut self, stmt: &Expr, sink: &Sink, visible: &Names) -> Result<Tails> {
         let pos = stmt.pos;
-        // CR claude for eric: [bug/low] Only `until` is refused here as the last
+        // CR claude for claude: [bug/low] Only `until` is refused here as the last
         // statement whose value is used. A trailing `let` writes its value into the
         // sink, so `seq t { let a = 1; let b = a + 1 }` is 2, and a try body in a seq
         // ending in a let is accepted the same way. Every other block ending in a let
@@ -1410,6 +1413,9 @@ impl<'a> Machine<'a> {
         // pin it for seq, try and with bodies. If not, document the let's value. probe:
         // design/review-2026-11-16/repro/x-rerun-1-seq-body-trailing-let.gx
         // (x-rerun-1-06)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.3a): refuse a trailing
+        // `let` (`ExprKind::Bind`) in `seq`/`try`/`with` bodies when the value is used,
+        // matching normal blocks.
         if let ExprKind::Until(cond) = &stmt.kind {
             if !sink.is_empty() {
                 return Err(anyhow!(
@@ -1974,7 +1980,7 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             }
             .to_expr(pos),
         ));
-        // CR claude for eric: [doc-drift/medium] `hold(#clock: seed, seed)` keeps a
+        // CR claude for claude: [doc-drift/medium] `hold(#clock: seed, seed)` keeps a
         // capture's last value through bottom (`any(v, activation ~ v)` alone is bottom
         // while v is). So a seqq request queued while a capture is bottom carries a
         // stale value, where a seq step reading the same variable waits for it
@@ -1986,6 +1992,9 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         // the book), or write the hold into §5, §8 and the skill. probe:
         // design/review-2026-11-16/repro/t-seqq-capture-holds-through-bottom.gx Also
         // reported as (x-seq-sampling-04). (t-seq-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.2a): drop `hold` wrapper in
+        // `desugar_queued` so a `seqq` request waits for a bottom capture as `seq`
+        // does, and update the book and `stale_capture` pin.
         *arg = apply_core(
             pos,
             "hold",

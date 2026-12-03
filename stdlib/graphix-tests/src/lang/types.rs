@@ -11587,7 +11587,7 @@ run!(
 // earlier parameter has paired the variables the members pair one way
 // only and the call runs, and where nothing has the members could pair
 // either way and the call is refused, naming the annotation.
-// CR claude for eric: [bug/medium] These tests pin verdicts that depend on how a
+// CR claude for claude: [bug/medium] These tests pin verdicts that depend on how a
 // typedef application spells its arguments, not on the union it names. F2<'d, 'c> and
 // F2<'c, 'd> are one type, [fn(q: 'c) -> i64, fn(q: 'd) -> i64], yet app(f, 1, "s") is
 // refused with one and runs with the other. G2 is F2 with its members listed in the
@@ -11605,6 +11605,8 @@ run!(
 // arrays), make applications_hold and the expansion agree with it, and pin a respelled
 // twin of each verdict. probe:
 // design/review-2026-11-16/repro/tests-types-c-union-member-order.sh (tests-types-c-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): repro already passes on main
+// under bounds-spike; verify and close with respelled twin pins.
 run!(
     union_of_functions_the_formals_spell_in_the_other_order_checks_after_a_param,
     r#"{
@@ -14976,7 +14978,7 @@ run!(
 // reaching every other: the union of an expansion asks one trial of an
 // order for its members, and the placement that trial allows walks the
 // applications below with no trial of their own.
-// CR claude for eric: [perf/medium] [perf/medium] This pin stops at 6 parameters, and
+// CR claude for claude: [perf/medium] [perf/medium] This pin stops at 6 parameters, and
 // the cost is already factorial there. The same two permuting definitions over open
 // cells check in 0.1 s at 6 parameters, 0.3 s at 7 and 2.3 s at 8; at 9 the check
 // passes a 6 GB memory cap within 11 s (debug build). The same happens when D has one
@@ -14989,6 +14991,9 @@ run!(
 // Type::applications_hold does for one definition. Then pin 9 or more parameters.
 // probe: design/review-2026-11-16/repro/tests-types-d-two-typedefs-nine-params.gx
 // (tests-types-d-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.4a): compare structurally alike
+// typedef bodies by arguments plus add a hard walk cap (like `setops::WALK_PAIRS`)
+// returning a clean refusal on cap hit, and pin 9+ parameters.
 run!(
     six_parameters_of_two_recursive_typedefs_with_one_body_check,
     r#"{

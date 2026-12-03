@@ -1736,7 +1736,7 @@ impl Module {
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
-        // CR claude for eric: [bug/medium] A trait default body written in a dynamic
+        // CR claude for claude: [bug/medium] A trait default body written in a dynamic
         // module's sig is program text, but this only declares the sig (bind_sig,
         // traits::method_decl). The default is spliced into the body and compiled at
         // each load. So --check and the build accept `val d: fn(self) -> i64 = |s|
@@ -1749,6 +1749,10 @@ impl Module {
         // sig. probe:
         // design/review-2026-11-16/repro/t-expr-core-dynamic-sig-default-unchecked.gx
         // (t-expr-core-01)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.1a): compile and check
+        // dynamic `sig` trait default bodies once with the `mod` statement in the
+        // `sig`'s env and splice the trait into the guest without re-compiling
+        // defaults.
         let sig_decls = bind_sig(&mut ctx.env, &mut ctx.pending_imports, &scope, &sig)
             .context("binding module signature")?;
         // the body sees what the sig imports and nothing else, so an import
@@ -1860,7 +1864,7 @@ impl Module {
     ) -> Result<()> {
         let load = ctx.env.block_types.next_load();
         let ori = Arc::new(Origin::new(None, Source::Unspecified, text).loaded(load));
-        // CR claude for eric: [bug/medium] A default method that a dynamic module's sig
+        // CR claude for claude: [bug/medium] A default method that a dynamic module's sig
         // writes is compiled only when a source loads: `add_interface_modules` splices
         // it into the loaded text and the body's `Trait::compile` builds it in the
         // body's imported view. So the program's check never sees it. A default with an
@@ -1873,6 +1877,9 @@ impl Module {
         // or refuse a default body in a dynamic sig in `bind_sig_item`. probe:
         // design/review-2026-11-16/repro/c-module-traits-dyn-sig-default-compiled-in-guest.gx
         // (c-module-traits-01)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.1a): compile and check dynamic
+        // `sig` trait default bodies once with the `mod` statement in the `sig`'s env and
+        // splice the trait into the guest without re-compiling defaults.
         let exprs = add_interface_modules(parser::parse((*ori).clone())?, &self.sig);
         // saved before the scrub, so a failure puts back the imports the
         // body that keeps running registered
@@ -1930,7 +1937,7 @@ impl Module {
             })
             .map_err(|e| input.refused(ctx, e))
             .and_then(|()| input.end(ctx, &self.loaded.env, None));
-        // CR claude for eric: [bug/medium] A loaded body's statements are never fused
+        // CR claude for claude: [bug/medium] A loaded body's statements are never fused
         // and the load drops what it added to the attribute census here unchecked, so
         // `#[native]` on a statement of a loaded source asserts nothing: `let v =
         // #[native] (count(k) + 1)` loads and node-walks where the same statement in a
@@ -1939,6 +1946,8 @@ impl Module {
         // on a loaded body's statement at the load, or fuse loaded bodies. probe:
         // design/review-2026-11-16/repro/x-dyn-modules-native-top-level.gx
         // (x-dyn-modules-09)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.2a): fuse loaded dynamic
+        // module top-level statements and enforce `#[native]` on them at load.
         ctx.attr_census.lock().truncate(census);
         ctx.pending_imports = pending;
         ctx.pending_names = names;

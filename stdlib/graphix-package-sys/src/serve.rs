@@ -432,7 +432,7 @@ impl<S: Service> Apply for Serve<S> {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
         let (addr, mut fired) = seam_arg(ctx, &mut from[S::ADDR]);
-        // CR claude for eric: [bug/medium] A wake counts as an argument fire, so the
+        // CR claude for claude: [bug/medium] A wake counts as an argument fire, so the
         // server restarts and its new handle goes out Fired. A reader in the woken arm
         // (a `<-` sampling the server, or a client built over it and the request after
         // that) acts at the wake with no event behind it, against 'a wake fires nothing
@@ -446,6 +446,10 @@ impl<S: Service> Apply for Serve<S> {
         // 2026-11-29 claude: Moved here unchanged from the http package with the server
         // node, now `Serve<S>` in sys: `sys::tcp::serve` restarts and fires at a
         // wake the same way, so a ruling covers both.
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
+        // wake-fires-nothing rule everywhere; rebuilt `Serve` handle emits `Tag::MOVED`
+        // on wake (`Fired` only on argument fire), and bottom arg at wake is stale
+        // bottom.
         fired |= woke;
         // a bottom argument bottoms the call, and no server runs
         let mut args: SmallVec<[Value; 8]> = SmallVec::new();

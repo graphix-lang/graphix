@@ -350,7 +350,7 @@ impl Apply for Subscribe {
         let res = got.map(|v| match v {
             // the pump's unsubscribe, or the publisher's own error
             Value::Error(e) => remote_err(&ERR_TAG, &e),
-            // CR claude for eric: [bug/medium] A subscription casts what arrives as
+            // CR claude for claude: [bug/medium] A subscription casts what arrives as
             // writer's data. No bound on `subscribe`'s 'a refuses a union whose members
             // write as the same data, as JsonData does for JSON; the same holds for
             // `publish`'s 'v and on_write 'a, `write`, `call` and `rpc`. So a Graphix
@@ -362,6 +362,9 @@ impl Apply for Subscribe {
             // to tag. probe:
             // design/review-2026-11-16/repro/x-kind-markers-netidx-union-roundtrip.gx
             // (x-kind-markers-01)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q11.3b): keep `sys::net`
+            // permissive for reading from non-Graphix netidx services (any shape the
+            // type fits is accepted) and document the union cast-order caveat.
             v => coretraits::with_display_hooks(ctx, |env| {
                 self.target.cast(env, v, unnamed(self.strict))
             }),

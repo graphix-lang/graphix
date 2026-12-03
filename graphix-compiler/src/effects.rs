@@ -64,7 +64,7 @@ impl LambdaFacts {
     /// What `#[pure]` asserts: what [`Self::sleeps`] refuses, but
     /// diagnostic output.
     pub fn is_pure_function(self) -> bool {
-        // CR claude for eric: [risk/medium] `#[pure]`, which core requires of every
+        // CR claude for claude: [risk/medium] `#[pure]`, which core requires of every
         // `Eq`, `Ord`, `Display` and `Cast` method, admits a body that reads a binding
         // something writes: this asks only for sync, stateless, no world and no event.
         // An `Ord::cmp` that reads `flip` is accepted. Once `flip <- true` lands, a
@@ -77,6 +77,9 @@ impl LambdaFacts {
         // implementation reads nothing that changes. probe:
         // design/review-2026-11-16/repro/c-module-traits-pure-method-reads-written-binding.gx
         // (c-module-traits-03)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.1a): refuse a `#[pure]` method
+        // (required on `Eq`/`Ord`/`Display`/`Cast`) that captures a written binding
+        // (`connect_targets`).
         self.is_pure() && !self.world && !self.event
     }
 

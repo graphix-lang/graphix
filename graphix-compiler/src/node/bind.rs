@@ -740,7 +740,7 @@ impl Bind {
                 }
                 None => Type::empty_tvar(),
             };
-            // CR claude for eric: [risk/medium] A `let rec` whose self-call sits
+            // CR claude for claude: [risk/medium] A `let rec` whose self-call sits
             // outside every select arm, nested lambda and seq step can never stop, and
             // nothing says so: a call is an activation whether or not its argument has
             // a value, so `walk(n.next$)` unfolds past the last node. The node-walk
@@ -752,6 +752,9 @@ impl Bind {
             // skill and the book. probe:
             // design/review-2026-11-16/repro/x-recursion-bottom-ended-recursion.gx
             // (x-recursion-02)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.3a): refuse a `let
+            // rec` whose self-call sits outside every `select` arm, nested lambda, and
+            // `seq` step (naming `select` as what ends a recursion).
             if *rec {
                 // the name is its definition's own signature while the
                 // definition is checked: its body, built then, calls that
@@ -1211,7 +1214,7 @@ impl Update for Bind {
         // initializer fired; otherwise a production publishes when it
         // fires, first, or quietly after a sleep.
         let mut held: SmallVec<[BindId; 4]> = SmallVec::new();
-        // CR claude for eric: [bug/medium] A written binding keeps its value at a seq
+        // CR claude for claude: [bug/medium] A written binding keeps its value at a seq
         // step's birth as at a wake, so a seq inside a function a step calls reads as
         // the last run's result until this run's lands: `pair(go)` returning (a slow
         // seq, a fast seq) completes its step on the fast one with the slow one's value
@@ -1224,6 +1227,9 @@ impl Update for Bind {
         // fires keeps its last value" is the rule this would change. probe:
         // design/review-2026-11-16/repro/x-engine-seq-errors-callee-seq-result-stands-across-runs.gx
         // (x-engine-seq-errors-05)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q4.2a): reset written bindings whose
+        // initializer is bottom (at least `seq` lowering's result cells) to bottom at step birth so
+        // callee `seq`s agree with inline `seq`s.
         if (woke || ctx.event.wake() || tag.moved()) && !tag.triggers() {
             self.pattern.ids(&mut |id| {
                 let holds =

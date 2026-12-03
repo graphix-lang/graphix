@@ -1481,7 +1481,7 @@ impl<C: Elements> Apply for IterQ<C> {
         self.var.release(ctx)
     }
 
-    // CR claude for eric: [bug/medium] A woken iterq delivers its last element a second
+    // CR claude for claude: [bug/medium] A woken iterq delivers its last element a second
     // time. This sleep remints the reply variable and takes back what was in flight,
     // but keeps `self.out`. When a select re-enters the arm because its scrutinee
     // fired, it emits the kept element again, and the reader counts it twice.
@@ -1495,7 +1495,10 @@ impl<C: Elements> Apply for IterQ<C> {
     // iter_reentry_emits_no_old_element. probe:
     // design/review-2026-11-16/repro/tests-lang-rest-d-iterq-wake-redelivers.gx
     // (tests-lang-rest-d-01)
-    // CR claude for eric: [bug/medium] iterq keeps its last element across a sleep, so
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.1a): clear `self.out`
+    // (`TagValue::phantom()`) at sleep in `iterq`, `queue`, and `group` (keeping queued
+    // contents/credits intact), update `design/async_sleep_outputs.md`, and pin.
+    // CR claude for claude: [bug/medium] iterq keeps its last element across a sleep, so
     // a select re-entering its arm fires that element again: array::iterq over [10..16]
     // in an arm that sleeps and wakes delivers [10, 10, 11, ..]. Iter::sleep clears
     // `out` because 'a kept event would be re-raised as if it were new'
@@ -1505,6 +1508,9 @@ impl<C: Elements> Apply for IterQ<C> {
     // TagValue::phantom()), fix the audit table to match, and pin it. probe:
     // design/review-2026-11-16/repro/collections-str-iterq-reentry-duplicate.gx
     // (collections-str-02)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.1a): clear `self.out`
+    // (`TagValue::phantom()`) at sleep in `iterq`, `queue`, and `group` (keeping queued
+    // contents/credits intact), update `design/async_sleep_outputs.md`, and pin.
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.var.remint(ctx);
         let back: SmallVec<[Value; 4]> = self.sent.take_back().collect();
@@ -2647,7 +2653,7 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
 
     /// Abort the calls in flight, drop those queued and release the ids
     /// of the calls replaced.
-    // CR claude for eric: [risk/medium] At a delete this aborts the calls of an eval
+    // CR claude for claude: [risk/medium] At a delete this aborts the calls of an eval
     // that is not cancel-safe, the ones a sleep lets finish because stopping them
     // mid-way loses what they did. The stream outlives the site: a read_exact that had
     // taken 4 of 10 bytes when its collection slot was deleted lost them (a sleep there
@@ -2656,6 +2662,9 @@ impl<T: EvalCachedAsync> CachedArgsAsync<T> {
     // without the abort race, or record why delete differs from sleep. probe:
     // design/review-2026-11-16/repro/x-async-io-delete-aborts-read-exact.gx
     // (x-async-io-06)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.1c): keep `delete` aborting
+    // non-`CANCEL_SAFE` evals and document why delete differs from sleep in
+    // `design/builtins.md`.
     fn drop_calls(&mut self, ctx: &mut ExecCtx<'_>) {
         self.abort = None;
         if let Some(kept) = &self.kept {
@@ -2925,7 +2934,7 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
-    // CR claude for eric: [bug/medium] A delete goes through `drop_calls`, which drops
+    // CR claude for claude: [bug/medium] A delete goes through `drop_calls`, which drops
     // `abort` for a site whose eval is not `CANCEL_SAFE` too. The eval is cut mid-way,
     // which is exactly the loss `CANCEL_SAFE = false` declares. In the probe, a
     // `read_exact` that had consumed 4 of its 8 bytes when its array::map slot was
@@ -2940,6 +2949,9 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
     // so this needs a ruling. probe:
     // design/review-2026-11-16/repro/core-lib-delete-aborts-unsafe-read.gx Also
     // reported as (x-concurrency-01). (core-lib-01)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.1c): keep `delete` aborting
+    // non-`CANCEL_SAFE` evals and document why delete differs from sleep in
+    // `design/builtins.md`.
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
@@ -3026,7 +3038,7 @@ impl Apply for Once {
         let res = match from.get_mut(crate::sig::core_once::index::v) {
             Some(v) => {
                 let x = v.update(ctx);
-                // CR claude for eric: [bug/high] A `let` over once stays bottom for
+                // CR claude for claude: [bug/high] A `let` over once stays bottom for
                 // good after its input's bottom spell, while the same call written
                 // inline recovers. When the input comes back after the shot is spent,
                 // update answers `self.out.ride()`, a quiet stale production. The value
@@ -3041,6 +3053,10 @@ impl Apply for Once {
                 // for once, take and filter. probe:
                 // design/review-2026-11-16/repro/lang-skill-once-stuck-bottom.gx
                 // (lang-skill-01)
+                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.2a): `once` and
+                // `take` latch once spent (stop going bottom when their input later
+                // goes bottom), and fix `filter` so `let` and inline agree across
+                // bottom recovery; pin all three.
                 if let Some(bottom) = self.out.eclipse([x.tag()]) {
                     return bottom;
                 }

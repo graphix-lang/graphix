@@ -2427,7 +2427,7 @@ impl CallSite {
         // identity is resolving is a self-call and shares that instance;
         // a different identity is a fresh instantiation.
         let identity = self.fn_arg_identity(ctx);
-        // CR claude for eric: [perf/medium] The knot tells instantiations apart by
+        // CR claude for claude: [perf/medium] The knot tells instantiations apart by
         // `FnArgIdentity` alone, which holds no types: `impl<'a: Total> Total for
         // Array<'a>` called on `Array<Array<i64>>` reaches its own definition at
         // `Array<i64>` while the outer instance resolves, and the inner site takes that
@@ -2441,6 +2441,9 @@ impl CallSite {
         // needs a bound that keeps the lazy edge, which is the decision here. probe:
         // design/review-2026-11-16/repro/c-lambda-generic-impl-reentry-not-native.gx
         // (c-lambda-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.4a): key static instance
+        // sharing by `(FnArgIdentity, parameter types)` with a depth cap falling back
+        // to lazy edges past the cap.
         let active = ctx.resolving(def.id, &identity);
         if let Some(active) = active {
             let scope = self.scope.clone();
@@ -2924,7 +2927,7 @@ impl CallSite {
                 // its body reads.
                 let owed = super::wake::deliver_owed(ctx, |r| f.refs(r));
                 let arg_refs = &mut self.arg_refs;
-                // CR claude for eric: [bug/high] A function value written while a seq
+                // CR claude for claude: [bug/high] A function value written while a seq
                 // step's call through it is pending (a dynamic module's reload, or any
                 // `<-` to a function variable) rebinds the call as a plain body entry:
                 // `step_due` is set only where the function was bottom at the issue, so
@@ -2937,6 +2940,11 @@ impl CallSite {
                 // must be left to answer: which of the two is the ruling asked. probe:
                 // design/review-2026-11-16/repro/x-dyn-modules-seq-wedge-on-reload.gx
                 // and x-dyn-modules-seq-wedge-fn-write.gx (x-dyn-modules-02)
+                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.1a): when a
+                // function value is overwritten/reloaded while a `seq` step call
+                // through it is pending, re-issue the pending step on the replacement
+                // instance (giving it the birth and fresh frame) and retire the old
+                // instance.
                 let tv = match (renew, mem::take(&mut self.step_due)) {
                     (true, _) => ctx.born(|ctx| f.update(ctx, arg_refs).clone()),
                     (false, true) => {
@@ -3797,7 +3805,7 @@ impl CallSite {
         Some((of, Use::Defaults { method, name, labels, level: current_level() }))
     }
 
-    // CR claude for eric: [bug/medium] [bug/medium] A variable held at two places of
+    // CR claude for claude: [bug/medium] [bug/medium] A variable held at two places of
     // one decided argument does not widen the way it does across two arguments. `widen`
     // probes the opened formal with `open.contains(typ)`, which binds the open copy to
     // the first part and then fails at the second, so it never sees the wider type.
@@ -3819,6 +3827,8 @@ impl CallSite {
     // is deleted with the old check: a call is checked by CallSite::check_by_bounds,
     // and a call the build makes by the same in a check of its own. Re-probe under the
     // new check before closing.
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): repro already passes on
+    // main under bounds-spike; verify and close with a regression pin.
 
     /// The check by bounds: each written argument is checked in the order
     /// written, then fits its parameter where the callee's type is decided

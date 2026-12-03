@@ -352,7 +352,7 @@ pub(super) struct InputHandlerW {
     handle_ref: Ref,
     handle: Option<Callable>,
     child: ChildW,
-    // CR claude for eric: [bug/medium] Events waiting for the handler live in this
+    // CR claude for claude: [bug/medium] Events waiting for the handler live in this
     // widget and are dropped with it. A key whose handler switches the tree (a select
     // over screens at the root, or a replaced child) has its answer held behind its
     // writes. The root's new value reaches Screen::update first, the old tree is
@@ -364,6 +364,9 @@ pub(super) struct InputHandlerW {
     // flight, and a rebuild ends the one in flight), or hand a dropped handler's queue
     // to its replacement. Where type-ahead goes across a rebuild is a ruling. probe:
     // design/review-2026-11-16/repro/tui-core-typeahead-lost.sh (tui-core-03)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q19.1a): hold undelivered terminal
+    // events above the widget tree in `Screen` (dispatch next event once no handler has
+    // one in flight; rebuild ends in-flight one).
     queued: VecDeque<Value>,
     in_flight: Option<(ExprId, Value)>,
 }

@@ -300,7 +300,7 @@ pub(super) fn pattern(i: &mut Input) -> R<Pattern> {
             Ok(t)
         })
     })?;
-    // CR claude for eric: [risk/medium] An arm written `string => ..` or `i64 => ..`
+    // CR claude for claude: [risk/medium] An arm written `string => ..` or `i64 => ..`
     // (the `as _` forgotten) parses as a catch-all bind named after the type, because
     // fname admits primitive type names. The refusals that follow ("unreachable arm",
     // "cannot compute [i64, string] + i64") never say why. With a null arm first,
@@ -309,6 +309,9 @@ pub(super) fn pattern(i: &mut Input) -> R<Pattern> {
     // Should an arm whose whole pattern is a bare primitive type name be refused
     // ("`string` binds a name; a type test is `string as _`"), or warned? probe:
     // design/review-2026-11-16/repro/t-parser-b-type-name-binds.sh (t-parser-b-04)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.5a): refuse a bare primitive
+    // type name as a whole `select` arm pattern (`string` binds a name; a type test is
+    // `string as _`).
     let structure_predicate = structure_pattern_or(i)?;
     let end = i.pos();
     let guard = i.optional(|i| {

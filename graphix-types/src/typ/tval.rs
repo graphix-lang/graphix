@@ -171,7 +171,7 @@ fn fmt_naked_capped(
                         }
                     },
                     None if crate::reference::cell(v).is_some() => write!(f, "&ref")?,
-                    // CR claude for eric: [bug/low] A function prints here as netidx's Debug
+                    // CR claude for claude: [bug/low] A function prints here as netidx's Debug
                     // wrapper, `Abstract(|x: i64| x)`, and as `abstract:` under `Any`
                     // (`NakedValue`, in `fmt_naked_capped`): two forms for one value, one of
                     // them the name of a Rust type, and both reach a program's strings through
@@ -182,6 +182,9 @@ fn fmt_naked_capped(
                     // 2026-12-02 claude: TVal now delegates to fmt_naked_capped, so typed and
                     // Any lambdas both print as `{a:?}` without diverging; awaiting eric's
                     // choice of printed form without the `Abstract(..)` wrapper.
+                    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.5a): print function
+                    // values as the lambda's text without the `Abstract(..)` wrapper in both
+                    // typed and `Any` walks.
                     None if !capped && AbstractTypeRegistry::is_a(a, "lambda") => {
                         write!(f, "{a:?}")?
                     }

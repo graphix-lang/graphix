@@ -156,7 +156,7 @@ pub(crate) fn offer(
     Ok(Offered { socket: path.to_path_buf() })
 }
 
-// CR claude for eric: [risk/medium] The Windows side of the debugger was written
+// CR claude for claude: [risk/medium] The Windows side of the debugger was written
 // with no Windows toolchain on the box: this `offer`, `open`, `socket_of` and
 // `offered` under cfg(windows), and `Debugger::listen_pipe` in graphix-rt, have never
 // been compiled or run. Build the workspace for a Windows target, then run the two
@@ -179,6 +179,9 @@ pub(crate) fn offer(
 // directory vs require explicit target / enumerate pipes). Recommendation: apply an
 // owner-only DACL on the named pipe and track offered pipes under `%LOCALAPPDATA%\graphix\debug`
 // so `graphix debug` discovers running targets on Windows too.
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.1a): implement owner-only DACL (current
+// user SID) on Windows named pipes, `%LOCALAPPDATA%\graphix\debug` target discovery, and the
+// Windows test twin; then readdress back to `for eric` solely for execution on Windows.
 /// Offer `gx`'s debugger on the named pipe `path`.
 #[cfg(windows)]
 pub(crate) fn offer(

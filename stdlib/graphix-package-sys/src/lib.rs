@@ -645,7 +645,7 @@ impl Halves {
     }
 
     /// [`Self::on_reader`] over the write half.
-    // CR claude for eric: [risk/medium] The order of operations on a stream half is
+    // CR claude for claude: [risk/medium] The order of operations on a stream half is
     // decided here, by which task reaches the lock first, not by the order the calls
     // were made in the cycle. Four write_exact sites firing in one cycle wrote ABCD in
     // 16 of 30 runs and four other orders in the rest; two writes and a close in one
@@ -656,6 +656,9 @@ impl Halves {
     // stream are unordered. probe:
     // design/review-2026-11-16/repro/x-async-io-same-cycle-writes-race.gx
     // (x-async-io-04)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.4a): order same-cycle
+    // operations on a stream half by cycle/text issue order via a ticket taken
+    // synchronously in `update`.
     pub(crate) async fn on_writer<T, E>(
         &self,
         fail: Fail<E>,

@@ -1019,7 +1019,7 @@ impl Strength {
     /// the outcome's kind for a program whose values are not comparable.
     pub fn of(pair: Pair, tier: OracleTier) -> Self {
         match tier {
-            // CR claude for eric: [bug/medium] At `Strength::Kind` an Excluded
+            // CR claude for claude: [bug/medium] At `Strength::Kind` an Excluded
             // program's comparisons still hold a Trace to a Timeout, yet whether a
             // random program terminates is one of its values. A `rand::pick` that
             // chooses a runaway in one run and not in the other was recorded as a
@@ -1041,6 +1041,10 @@ impl Strength {
             // For the rand::pick case above that makes a miss one in four where it was
             // one in two; the rule this CR asks Eric for (whether a Trace beside a
             // Timeout records at Strength::Kind) is still open.
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.2a): drop `Trace`
+            // beside `Timeout`/`RuntimeErr` at `Strength::Kind` (only compile verdicts
+            // or crashes record on `Excluded` programs) and reconcile
+            // `design/graphix_fuzz.md`.
             OracleTier::Excluded => Strength::Kind,
             OracleTier::FinalValues => Strength::Final,
             // the routes pace a program differently
@@ -2506,7 +2510,7 @@ impl<'a> Oracle<'a> {
         None
     }
 
-    // CR claude for eric: [test-gap/medium] When the serial node-walk is stopped by its
+    // CR claude for claude: [test-gap/medium] When the serial node-walk is stopped by its
     // budget, or dropped as SLOW, beside JIT traces, both `Pair::Engine` and
     // `Pair::Par(Mode::JitPar)` drop, and no comparison holds the forked JIT to the
     // serial JIT. The only reference `Pair::Par(JitPar)` has is the serial node-walk,
@@ -2518,6 +2522,10 @@ impl<'a> Oracle<'a> {
     // design/graphix_fuzz.md. probe:
     // design/review-2026-11-16/repro/fuzz-lib-a-forked-jit-unrefuted.gx (two CONTAINED
     // lines, then UNSURE). (fuzz-lib-a-03)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.3a): when serial node-walk is
+    // contained/dropped beside two JIT traces, compare `Mode::JitPar` against serial
+    // `Jit` (keeping Par stack-budget containment) and document in
+    // `design/graphix_fuzz.md`.
     fn runtime_contained(&self, pair: Pair, a: &Outcome, b: &Outcome) -> bool {
         let (ra, rb) = pair.runs().expect("a comparison");
         let reason = if ra.mode.node_walk()
@@ -4541,7 +4549,7 @@ pub fn outcome_mismatches(manifest: &str, r: &Regression) -> Vec<String> {
     let regressed = r.regressions.iter().map(|(n, _)| (n.as_str(), Measured::Elsewhere));
     manifest_diff(manifest, live.chain(regressed), |n, r: &Recorded, v| {
         let unsure = r.verdict == Verdict::Unsure || v.verdict == Verdict::Unsure;
-        // CR claude for eric: [risk/medium] A live `unsure` matches any recorded
+        // CR claude for claude: [risk/medium] A live `unsure` matches any recorded
         // verdict, although `run_regression` has already retried it alone at 4x, so it
         // is not load. A pin recorded `trace` whose node-walk now exceeds its
         // activation budget beside the JIT's trace is dropped as `runtime_contained`,
@@ -4550,6 +4558,9 @@ pub fn outcome_mismatches(manifest: &str, r: &Regression) -> Vec<String> {
         // unsure that survived the alone retry is a mismatch (an `unsure` row would
         // stay a wildcard). Found by reading; a `check` of a deep tail recursion past
         // the node-walk's budget prints UNSURE. (fuzz-lib-b-06)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.4a): treat a recorded
+        // confident verdict against a live `unsure` that survived the alone 4x retry
+        // as a `regress` mismatch (keeping recorded `unsure` rows as wildcards).
         (r != v && !unsure).then(|| format!("changed outcome: {n}: {r} -> {v}"))
     })
 }

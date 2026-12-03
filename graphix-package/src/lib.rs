@@ -2304,7 +2304,7 @@ impl GraphixPM {
     }
 
     /// Clean up graphix-previous-* binaries older than 1 week
-    // CR claude for eric: [perf/low] replace_exe keeps each replaced shell as
+    // CR claude for claude: [perf/low] replace_exe keeps each replaced shell as
     // graphix-previous-<stamp> in the exe's directory, and this deletes only backups
     // older than a week, and only after a later rebuild succeeds. Package development
     // (`add --path`, edit, `rebuild`) leaves one backup of roughly 100 MB per
@@ -2313,6 +2313,9 @@ impl GraphixPM {
     // only the newest one or two backups would bound it; whether a dated history is
     // wanted is your call. Found by reading; the directory listing is the observation.
     // (package-07)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.2a): bound
+    // `graphix-previous-<stamp>` backups in `replace_exe` to keep only the newest 2
+    // backups.
     async fn cleanup_old_binaries(&self) {
         let Ok(exe) = self.exe_path() else { return };
         let Some(bin_dir) = exe.parent() else { return };

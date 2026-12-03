@@ -505,7 +505,7 @@ fn tree_params_of_result_type(t: &Type) -> Option<&[Type]> {
 /// A key or value type as its tree's meta stores it: printed with every
 /// typedef expanded, a recursive one by name inside its own expansion, so
 /// two programs agree on the text exactly when they agree on the type.
-// CR claude for eric: [bug/medium] The stored text names a recursive typedef where its
+// CR claude for claude: [bug/medium] The stored text names a recursive typedef where its
 // cycle closes, so it depends on the name. A tree made as Tree<string, L>, with `type L
 // = [`Cons(i64, L), `Nil]`, refuses to open as M (the same body under another name) or
 // as W<i64>, though the check holds them equal (`let y: M = x` with x: L checks).
@@ -516,6 +516,9 @@ fn tree_params_of_result_type(t: &Type) -> Option<&[Type]> {
 // instead of by name, from one unrolling. That changes the stored text of every
 // recursive type, so it needs a META_VERSION decision. probe:
 // design/review-2026-11-16/repro/db2-recursive-type-meta-by-name.gx (db2-04)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q13.2a): print closed recursive cycles
+// as structural depth back-references (from one unrolling) in DB tree metadata and bump
+// `META_VERSION`.
 fn stored_type(t: &Type, env: &Env) -> ArcStr {
     const MAX_DEPTH: usize = 256;
     fn expand(t: &Type, env: &Env, open: &mut Vec<*const ()>) -> Type {

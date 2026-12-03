@@ -484,7 +484,7 @@ impl Type {
     /// members, that a TOML writer writes as the array of its `[key,
     /// value]` pairs (its key type is known and is not `string`), which a
     /// TOML document, a table, cannot be.
-    // CR claude for eric: [structure/low] TomlData's static rule that a TOML document
+    // CR claude for claude: [structure/low] TomlData's static rule that a TOML document
     // is a table covers only one non-table root: a map whose key type is known and is
     // not string. An i64, an array, a tuple or an Array<(string, T)> root is no table
     // either. Yet `toml::write_str(1)` and `toml::write_str([1])` pass the check and
@@ -495,6 +495,9 @@ impl Type {
     // it in a struct's field" remedy. probe:
     // design/review-2026-11-16/repro/book-modules-udt-toml-root-only-maps.sh
     // (book-modules-udt-13)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q11.1a): generalize `TomlData`
+    // root check to reject non-table roots (anything other than struct, string-keyed
+    // map, abstract, `Any`, or open var) plus `decimal`/`duration` on writes.
     pub fn toml_root_pairs(&self, env: &Env) -> Option<Type> {
         let walk = Walk::new(env);
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();

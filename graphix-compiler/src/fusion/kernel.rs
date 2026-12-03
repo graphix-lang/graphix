@@ -378,7 +378,7 @@ impl Update for FusedKernel {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        // CR claude for eric: [perf/medium] A kernel runs whole when any feeder fires,
+        // CR claude for claude: [perf/medium] A kernel runs whole when any feeder fires,
         // so a collection loop over an argument that did not fire is recomputed
         // whenever a sibling argument does; the node-walk's MapQ rides it. `f(mode, a)`
         // with `f = |m, xs| select m { `A => array::len(array::map(xs, |x| x + 1)), `B
@@ -390,6 +390,9 @@ impl Update for FusedKernel {
         // strict_fusion.md and the #[native] chapter. probe:
         // design/review-2026-11-16/repro/x-perf-runtime-kernel-reruns-standing-loop.sh
         // (x-perf-runtime-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.1a): cache each fused
+        // loop's last result and skip recomputing when its source and captures did not
+        // fire (and it is not a wake).
         let any_updated = tag.triggers();
         let any_moved = tag.moved();
         if crate::dbgenv::gxdbg_kpoll() {

@@ -209,7 +209,7 @@ pub(crate) fn transaction<T, E>(
 
 /// Send each change to its tree's watches under its key's prefix, a
 /// `late` one with the value its key holds now.
-// CR claude for eric: [bug/medium] send hands each change of a write to a watch as its
+// CR claude for claude: [bug/medium] send hands each change of a write to a watch as its
 // own message, and the watch task delivers whatever has arrived when the runtime has
 // room. So one commit or batch reaches a subscriber across several deliveries: in the
 // probe, 32 of 219 deliveries of 200 fifty-key commits held part of a commit. A
@@ -220,6 +220,9 @@ pub(crate) fn transaction<T, E>(
 // the book can go. A commit over two trees still reaches their subscriptions apart;
 // that would take one channel per database. probe:
 // design/review-2026-11-16/repro/db2-commit-torn-across-deliveries.gx (db2-03)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.4a): send each watch's share of a
+// write/commit as one pooled `Vec<Change>` message so per-tree watch delivery is
+// atomic, and update subscription docs.
 fn send(trees: &[(&Watches, &sled::Tree)], changes: &mut Changes, late: bool) {
     let lists: SmallVec<[_; 4]> = trees.iter().map(|(w, _)| w.list()).collect();
     for (tree, mut change) in changes.changes.drain(..) {

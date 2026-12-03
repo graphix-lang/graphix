@@ -129,7 +129,7 @@ pub(crate) struct TlsConnectEv {
 
 /// A client config trusting `ca_cert`'s certificates, else the webpki
 /// roots.
-// CR claude for eric: [risk/low] Without #ca_cert a sys::tls client trusts the
+// CR claude for claude: [risk/low] Without #ca_cert a sys::tls client trusts the
 // webpki-roots bundle compiled into the binary. http::client and default_client trust
 // the platform store through reqwest's rustls-platform-verifier, which on macOS and
 // Windows also checks revocation. So a server whose CA the OS trusts (an enterprise CA)
@@ -138,6 +138,8 @@ pub(crate) struct TlsConnectEv {
 // uses. Decide one default for both; rustls-platform-verifier is already in the
 // dependency tree, so sys::tls can use it the way reqwest does. Found by reading; not
 // run. (x-security-04)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q18.2a): unify `sys::tls` default CA
+// roots on `rustls-platform-verifier` (matching `http`) and document in `tls.gxi`.
 fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value> {
     let mut root_store = rustls::RootCertStore::empty();
     match ca_cert {

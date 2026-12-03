@@ -414,7 +414,7 @@ impl Type {
                         .collect::<Result<AndAc>>()?
                         .0)
             }
-            // CR claude for eric: [bug/high] Outside `shared`, could_match reads two
+            // CR claude for claude: [bug/high] Outside `shared`, could_match reads two
             // arrays (and lists, maps) as apart where their elements are, though the
             // empty one is a value of both and passes either's run-time test.
             // Type::narrow_pattern_inner keeps only the members could_match admits, so
@@ -427,6 +427,9 @@ impl Type {
             // member. probe:
             // design/review-2026-11-16/repro/t-contains-b-could-match-empty-array-narrowing.gx
             // (t-contains-b-01)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q8.2b): refuse arms whose
+            // collection type test (`Array`/`List`/`Map`) overlaps another union member on
+            // empty `[]`, naming the overlapping member.
             (Type::Array(t0), Type::Array(t1)) => t0.could_match_int(env, hist, t1),
             (Type::List(t0), Type::List(t1)) => t0.could_match_int(env, hist, t1),
             (Type::Primitive(p), Type::Array(_)) => Ok(p.contains(Typ::Array)),

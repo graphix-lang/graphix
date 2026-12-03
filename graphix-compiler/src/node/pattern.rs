@@ -933,7 +933,7 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
     })
 }
 
-// CR claude for eric: [readability/low] The refusal prints `ptyp`, the checker's
+// CR claude for claude: [readability/low] The refusal prints `ptyp`, the checker's
 // predicate for the pattern, whose cells nothing bound when the fit failed: `let (a, b)
 // = x` over `[(i64, i64), null]` says "('_8190: unbound, '_8191: unbound) matches only
 // part of [null, (i64, i64)]", and a refused abstract pattern "(W, '_8187: unbound)".
@@ -951,8 +951,11 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
 // wording, or thread the written `StructurePattern` into `destructure` / `bounds::select`
 // and re-pin those diagnostics + `outcome.manifest`. Recommendation: thread written
 // pattern text into `destructure` so `let` refusals name the pattern and `let`.
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.1a): thread the written pattern into
+// `destructure` so `let` refusals name `let` and the written pattern, and update pins +
+// `outcome.manifest`.
 
-// CR claude for eric: [readability/low] `let (a, b) = p` over `(i64, i64,
+// CR claude for claude: [readability/low] `let (a, b) = p` over `(i64, i64,
 // i64)` is refused as "match error (i64, i64, i64) can't be matched by ('_8145:
 // unbound, '_8146: unbound)". ptyp is the pattern's predicate, a fresh cell per
 // bind, so the author sees cell ids where they wrote `(a, b)`. Print the
@@ -976,6 +979,9 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
 // (`tuples_structs.rs:516`, `functions.rs:610,628`, `types.rs:10112`), and
 // `graphix-fuzz/outcome.manifest:449`. Recommendation: distinguish `let` destructure
 // refusals with the pattern as written and re-bless `outcome.manifest`.
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.1a): thread the written pattern
+// into `destructure` so `let` refusals name `let` and the written pattern, and
+// update pins + `outcome.manifest`.
 
 /// Bind a pattern's names to the parts of a value of type `t`: a select of
 /// one arm, so the pattern must take every value.
@@ -2967,7 +2973,7 @@ impl PatternNode {
         // select refuses a test over two of its instantiations
         match &type_predicate {
             Type::Fn(_) => bail!("can't match on Fn type"),
-            // CR claude for eric: [bug/critical] A test that holds a declared variable
+            // CR claude for claude: [bug/critical] A test that holds a declared variable
             // is judged once, in the definition's check, where the variable is rigid;
             // no call that instantiates it is judged. `|x: [(&i64, i64), i64], y: 't|
             // select x { ('t, i64) as (a, _) => a, _ => y }` types `a` as 't, and
@@ -2982,6 +2988,9 @@ impl PatternNode {
             // design/review-2026-11-16/repro/x-typecheck-patterns-declared-var-test-at-reference.gx,
             // design/review-2026-11-16/repro/x-typecheck-patterns-declared-var-test-at-function.gx
             // (x-typecheck-patterns-03)
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q8.1a): require `'t: Data` at the
+            // definition for any declared variable used in a runtime type test (or narrowing an
+            // `Any` bind), refusing references/functions cleanly at the definition.
             t if explicit && t.holds_fn(&ctx.env) => {
                 bail!(
                     "can't match on a type holding a function: a test tells a function from a value, not one signature from another"

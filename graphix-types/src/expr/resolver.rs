@@ -547,7 +547,7 @@ async fn resolve_from_package_files(
     }
 }
 
-// CR claude for eric: [bug/medium] A module file reached through a symlink is paired
+// CR claude for claude: [bug/medium] A module file reached through a symlink is paired
 // with the interface beside the link, never the one beside its real file, and its
 // submodules resolve beside the link. With `proj/common.gx -> ../shared/common.gx`, the
 // module loads with no interface even though `shared/common.gxi` exists: every item is
@@ -562,6 +562,9 @@ async fn resolve_from_package_files(
 // that path. probe:
 // design/review-2026-11-16/repro/t-format-resolver-linked-module-drops-interface.sh
 // (t-format-resolver-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.4a): follow symlinks consistently
+// across module loader, root loader, and LSP so `.gxi` and submodules always resolve
+// beside the real file.
 async fn resolve_from_files(
     parent: &Arc<Origin>,
     name: &Path,
@@ -864,7 +867,7 @@ impl RootFile {
             }
         };
         probe(&file, &Some(text.clone()));
-        // CR claude for eric: [bug/low] Only a root file read from disk has its `#!`
+        // CR claude for claude: [bug/low] Only a root file read from disk has its `#!`
         // line stripped. `parse_module` and the resolvers pass a module's text to
         // `parser::parse` as it is, and `GXRt::load_exprs` does the same for a netidx
         // root. So a file that `graphix --check` and `graphix fmt` accept as a script
@@ -876,6 +879,9 @@ impl RootFile {
         // says so. probe:
         // design/review-2026-11-16/repro/t-format-resolver-module-shebang.sh
         // (t-format-resolver-03)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q16.5a): strip `#!` at offset
+        // 0 for all files in `parse_all` (alongside BOM) and drop the disk-root special
+        // case.
         let text = parser::without_shebang(&text);
         let intf = file.with_extension("gxi");
         let interface = match file.extension().and_then(|s| s.to_str()) {

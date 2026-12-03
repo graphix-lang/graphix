@@ -517,7 +517,7 @@ impl ServerState {
             .ok()
             .map(|c| c.as_ref().map(|c| self.warned(c)).unwrap_or_default());
         let r = self.roots.entry(root.to_path_buf()).or_default();
-        // CR claude for eric: [bug/medium] A failed check keeps the last good check's
+        // CR claude for claude: [bug/medium] A failed check keeps the last good check's
         // warnings, and publish_files sends them with the document's current version at
         // ranges measured on the older text. An edit above a warning that leaves the
         // buffer unparseable (most keystrokes while typing a statement) moves its
@@ -528,6 +528,9 @@ impl ServerState {
         // shift them by the line diff. probe:
         // design/review-2026-11-16/repro/x-lsp-probe-stale-warning-ranges.py
         // (x-lsp-probe-04)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.1a): drop kept LSP
+        // warnings on files whose text changed since the warning was produced (keeping
+        // warnings on unmodified workspace files).
         if let (Ok(checked), Some(warnings)) = (result, warnings) {
             r.checked = checked;
             r.warnings = warnings;
@@ -644,7 +647,7 @@ impl ServerState {
 
     /// The check that answers queries about `path`: a root's whose last
     /// check succeeded, else the last successful check of any.
-    // CR claude for eric: [bug/medium] Queries answer only from a successful check, and
+    // CR claude for claude: [bug/medium] Queries answer only from a successful check, and
     // GXRt::check drops its IDE sink and env at the first error. So in a project with a
     // standing error, opened in this session, every file answers nothing: modules the
     // check compiled before the error, and statements above it, as well as the erring
@@ -654,6 +657,9 @@ impl ServerState {
     // answer from that until a check succeeds. probe:
     // design/review-2026-11-16/repro/x-lsp-probe-failed-check-answers-nothing.py
     // (x-lsp-probe-03)
+    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.2a): when a root has never
+    // checked clean, retain the partial IDE sink and env accumulated up to the first
+    // error until a check succeeds.
     pub(crate) fn checked_for(&self, path: &Path) -> Option<&Checked> {
         let roots = self.roots_of(path);
         let roots = || roots.iter().filter_map(|root| self.roots.get(root));

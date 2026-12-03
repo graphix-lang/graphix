@@ -2231,7 +2231,7 @@ fn own_access(
     let ids = detail == Detail::Ids;
     match x.view() {
         NodeView::ByRef(_) => s.makes_refs = true,
-        // CR claude for eric: [bug/high] A read is summarized as its own id, so a seq
+        // CR claude for claude: [bug/high] A read is summarized as its own id, so a seq
         // step that reads a binding derived from a variable the step before wrote is
         // planned into the cycle of the write and reads the value from before it. `let
         // b = a * 2; seq go { a <- 5; let d = b; let g = a; [d, g, b] }` answers [0, 5,
@@ -2245,6 +2245,10 @@ fn own_access(
         // so in the book and the skill. probe:
         // design/review-2026-11-16/repro/x-seq-sampling-derived-read-misses-own-write.gx
         // and x-seq-sampling-until-derived-stalls.gx (x-seq-sampling-02)
+        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q4.1a): close `seq` step reads
+        // transitively over initializers of unwritten bindings (and their static
+        // callees), and make any `seqq` capture whose closure meets the machine's writes
+        // live.
         NodeView::Ref(r) => {
             if ids {
                 s.reads.ids.insert(r.id);
@@ -3334,7 +3338,7 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 written.union(&s.writes);
             });
             for (id, c) in caps.iter() {
-                // CR claude for eric: [risk/medium] `Vars::names` is true for every
+                // CR claude for claude: [risk/medium] `Vars::names` is true for every
                 // capture once any step is opaque, so one call through a function value
                 // (`h.f(0)` over a struct of lambdas, a function from an array or a
                 // select) or one core-trait hook (interpolating or comparing an
@@ -3349,7 +3353,10 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 // probe:
                 // design/review-2026-11-16/repro/x-seq-sampling-seqq-dynamic-call-voids-captures.gx
                 // (x-seq-sampling-05)
-                // CR claude for eric: [bug/medium] A seqq step that calls a function
+                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.1a): narrow opaque writes so
+                // `#[pure]` hooks write nothing and untraced dynamic calls only taint bindings
+                // written by some lambda (optionally of a compatible type).
+                // CR claude for claude: [bug/medium] A seqq step that calls a function
                 // the compiler cannot trace (a function value from a select, or from a
                 // call such as `id(f)`) summarizes as writing every variable. Here that
                 // marks every capture live, so the run reads `k` as it stands, not as
@@ -3364,6 +3371,10 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 // state it in the book and the skill. probe:
                 // design/review-2026-11-16/repro/x-rerun-3-seqq-untraced-callee-live.gx
                 // (x-rerun-3-02)
+                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q5.1a): narrow opaque
+                // writes so `#[pure]` hooks write nothing and untraced dynamic calls
+                // only taint bindings written by some lambda (optionally of a
+                // compatible type).
                 let live = written.names(&c.live_id);
                 c.is_live.store(live, Ordering::Relaxed);
                 if live {

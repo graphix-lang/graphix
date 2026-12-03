@@ -268,7 +268,7 @@ macro_rules! compare_op {
                     }
                 }
                 let v = match &self.state {
-                    // CR claude for eric: [bug/medium] A comparison over a held copy of
+                    // CR claude for claude: [bug/medium] A comparison over a held copy of
                     // a moving reference keeps its answer after the reference moves:
                     // with `held <- once(&a[i])` and `i` moved from 0 to 2, `held ==
                     // &a[0]` still says true while `*held` reads a[2] and the same
@@ -281,6 +281,10 @@ macro_rules! compare_op {
                     // fires' in design/place_references.md. probe:
                     // design/review-2026-11-16/repro/x-refs-held-copy-stale-equality.gx
                     // (x-refs-04)
+                    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.2a): have
+                    // `==`/`!=` over references (`Equality::Targets`) subscribe to
+                    // operand reference cells' moves so held copies stay consistent
+                    // with `*held` and `r == &a[0]`.
                     Equality::Targets(t) if !$ordered => {
                         let lv = l.with_value(|v| ctx.ref_targets(t, v));
                         let rv = r.with_value(|v| ctx.ref_targets(t, v));

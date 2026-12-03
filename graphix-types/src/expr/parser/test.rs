@@ -1892,7 +1892,7 @@ fn print_bare_chains_round_trip() {
 
 // `<` must not swallow the `-` of a connect.
 
-// CR claude for eric: [risk/medium] `x<-1` is the connect `x <- 1`: BinOp::Lt refuses a
+// CR claude for claude: [risk/medium] `x<-1` is the connect `x <- 1`: BinOp::Lt refuses a
 // following `-`, and expr_knot tries `connect` first. A connect is ⊥-typed, so a
 // comparison with a negative literal written without a space passes the check wherever
 // a value is read: a guard `n if n<-1`, `let b: bool = x<-1`, `f(x<-1)`, `[x<-1,
@@ -1903,6 +1903,9 @@ fn print_bare_chains_round_trip() {
 // body, a lambda body or a block's last expression. Then pin the refusal beside this
 // test. probe: design/review-2026-11-16/repro/tests-parser-lt-neg-guard.gx
 // (tests-parser-01)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.6a): refuse a connect (`<-`) in
+// value positions (guards, operands, call args, collection elements, annotated
+// bindings), keeping it as a statement, arm body, lambda body, or block's last expr.
 #[test]
 fn connect_not_lt_neg() {
     let e = parse_one("a <- b").unwrap();

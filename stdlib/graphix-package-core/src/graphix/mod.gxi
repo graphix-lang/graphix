@@ -234,7 +234,7 @@ val and: fn(@args: bool) -> bool;
 /// return the number of times x has updated
 val count: fn(x: Any) -> i64;
 
-// CR claude for eric: [readability/low] filter_err 'gives nothing' for a success by
+// CR claude for claude: [readability/low] filter_err 'gives nothing' for a success by
 // going bottom (a select with a `never()` arm), while filter, which the skill pairs
 // with it as a gate, keeps its last pass standing. So `count(filter_err(r))`, and any
 // tuple, struct or string built from it, blanks whenever r is a success, where
@@ -243,6 +243,8 @@ val count: fn(x: Any) -> i64;
 // success: a value built from it blanks; sample on it'); if not, make filter_err a Sync
 // gate that rides, as filter does. probe:
 // design/review-2026-11-16/repro/gx-stdlib-filter-err-blanks.gx (gx-stdlib-06)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q3.3a): make `filter_err` a Sync gate
+// that rides its last error on `Ok`, matching `filter`.
 /// return e only if e is an error: a success value gives nothing, as an
 /// arm of `select e { error as e => e, _ => never() }` does
 val filter_err: fn(e: Result<'a, 'b>) -> Error<'b>;

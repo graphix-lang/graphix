@@ -21,7 +21,7 @@ pub(crate) enum TcpError {
     TCPError(ArcStr),
 }
 
-// CR claude for eric: [bug/medium] Because connect is not cancel-safe, a connect
+// CR claude for claude: [bug/medium] Because connect is not cancel-safe, a connect
 // still in flight when its arm sleeps runs on, and the Fifo site's next connect
 // waits for it (CachedArgsAsync::waits_on_old). Yet its reply is dropped unanswered
 // when it comes, so nothing it 'already did' survives. A connect to a host that
@@ -36,6 +36,8 @@ pub(crate) enum TcpError {
 // 2026-11-29 claude: TcpListenEv is gone: `sys::tcp::listen` and `accept` were
 // replaced by `sys::tcp::serve` (Eric, 11-29), whose socket is bound in the node,
 // not by an async call. The finding stands for connect.
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.2a): make `sys::tcp::connect`
+// `CANCEL_SAFE = true` and update `design/async_sleep_outputs.md`.
 #[builtin(cancel_safe = false)]
 pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Stream<TcpMark>, TcpError> {
     let stream = TcpStream::connect(&*addr).await.map_err(|e| {

@@ -737,7 +737,7 @@ fn sig_item_decorated(si: &SigItem) -> bool {
 /// exponent, an `f32` in its shortest form; a string escapes as an
 /// expression's does, and one inside another value as netidx's printer
 /// writes it.
-// CR claude for eric: [doc-drift/low] A literal written in hex, octal or binary comes
+// CR claude for claude: [doc-drift/low] A literal written in hex, octal or binary comes
 // back in decimal, because the parser keeps only the value: `u32:0o755` formats as
 // `u32:493` and `u32:0xff00ff00` as `u32:4278255360`. design/formatter.md's list of
 // what the formatter normalizes does not name this, and it drops a choice the author
@@ -745,6 +745,9 @@ fn sig_item_decorated(si: &SigItem) -> bool {
 // the literal (metadata that decides nothing) and print it under AsWritten, or list the
 // normalization in design/formatter.md. probe:
 // design/review-2026-11-16/repro/x-formatter-radix-lost.gx (x-formatter-04)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.3a): preserve hex/octal/binary
+// literal radix metadata and print it under `PrintFlag::AsWritten` (canonical output
+// unchanged).
 pub(crate) struct Literal<'a>(pub &'a Value);
 
 impl fmt::Display for Literal<'_> {

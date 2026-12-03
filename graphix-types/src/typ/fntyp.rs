@@ -1810,7 +1810,7 @@ impl fmt::Display for ArgPrefix<'_> {
             FnArgKind::Labeled { name, default: Some(_) } => write!(f, "?#{name}: "),
             FnArgKind::Labeled { name, default: None } => write!(f, "#{name}: "),
             FnArgKind::Positional { name: Some(n) } => write!(f, "{n}: "),
-            // CR claude for eric: [readability/low] A positional parameter with no
+            // CR claude for claude: [readability/low] A positional parameter with no
             // name (a pattern or `_` parameter) prints as its type alone, `fn((i64,
             // i64)) -> i64`, and the type parser refuses a positional parameter without
             // a name, so a type a diagnostic prints cannot be written back as an
@@ -1826,6 +1826,9 @@ impl fmt::Display for ArgPrefix<'_> {
             // `graphix-shell/tests/shell/lsp/mod.rs:119,123`,
             // `lang/types.rs:16638,16668`, `lang/test_builtins.rs:321`), or (B) printing
             // synthetic `arg<i>:` names and updating those 5 pins. Recommend (A).
+            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.4a): teach `typexp.rs`
+            // to parse unnamed positional parameter types `fn(T) -> U` so printed
+            // function types and hovers round-trip cleanly.
             FnArgKind::Positional { name: None } => Ok(()),
         }
     }

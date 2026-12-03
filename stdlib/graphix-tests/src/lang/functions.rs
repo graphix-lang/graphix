@@ -5776,7 +5776,7 @@ async fn generic_function_elements_elaborate_in_any_task_order() -> Result<()> {
 // call through either picks the quantifier anew: an unannotated
 // parameter the body unifies with the declared quantifier names its
 // cell under a second name, and nothing binds the quantifier.
-// CR claude for eric: [bug/medium] The comment above says copies of g in an array 'meet
+// CR claude for claude: [bug/medium] The comment above says copies of g in an array 'meet
 // as one generic member ... each call through either picks the quantifier anew'.
 // design/tvar_constraints.md and generics.md say a let of an array literal holding
 // functions is generalized, with an annotation deciding only its own read's copy. As
@@ -5791,6 +5791,9 @@ async fn generic_function_elements_elaborate_in_any_task_order() -> Result<()> {
 // this comment, and pin calls at two types. probe:
 // design/review-2026-11-16/repro/tests-functions-b-array-of-two-fns-not-generic.sh
 // (tests-functions-b-02)
+// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.0): `[|x| x, |y| y]` already
+// generalizes on main under bounds-spike; verify `[g, g]` with `+ Singleton` and close
+// with pins.
 const GENERIC_ADD: &str = "let g = 'q: Number + Singleton |x, y: 'q| -> 'q x + y;";
 
 run!(
