@@ -29,13 +29,18 @@ node-walk purely because the fired source resized — wrong values, worse
 than duplicate fires.
 
 It needs one word of memory that survives across kernel invocations
-and belongs to the kernel instance — never a value, never a selection.
-Under strict fusion (`strict_fusion.md`) this is the ONLY
-cross-invocation memory a kernel has: a select claims no word (a
-selection is derived fresh from the present scrutinee every
-invocation, organic firing), there is no replay cache, no DynCall site
-identity, no arm-lift re-seed. A kernel with `state_words == 0` and no
-site layout is bit-for-bit the pure function of its inputs.
+and belongs to the kernel instance — never a selection.
+Under strict fusion (`strict_fusion.md`), beside this firing-bookkeeping
+word, a fused collection loop may also hold a semantically transparent
+per-instance result cache (`SiteLeaf::loop_cache()`, keyed on the 62-bit
+monotonic `run_gen` in slot 0 and invalidated on birth, wake, source or
+capture fires/moves, `taint_mask` changes, skipped arms, aborts, or
+under tail loops) so a standing collection loop runs in O(1) when an
+unrelated sibling input fires. A select claims no word (a selection is
+derived fresh from the present scrutinee every invocation, organic
+firing), there is no replay cache, no DynCall site identity, no arm-lift
+re-seed. A kernel with `state_words == 0` and no site layout is
+bit-for-bit the pure function of its inputs.
 
 ## Zero means "no previous"
 
@@ -332,7 +337,8 @@ JIT's root word must be the slot's, never one shared by the slots.
 Not a mutable-state channel for user programs (`<-` is the only
 cross-cycle mutation, and a connect node-walks), not a second
 bottom/taint channel, and not selection memory. The words carry firing
-bookkeeping only, invisible to value semantics. The former slot 3 (a
+bookkeeping (plus the semantically transparent `SiteLeaf::loop_cache()`
+for standing fused loops), invisible to value semantics. The former slot 3 (a
 derivation-changed bit) died with the organic-firing ruling — firing
 needs no recursion machinery — and the selection words, DynCall
 identity words and arm-lift re-seed died with strict fusion.

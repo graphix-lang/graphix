@@ -114,10 +114,14 @@ a write, an effect, a capture's value and a stateful builtin at entry. `fresh k 
 at `k` (`fresh_blocks.md`): new state, born, then live, which is the rows for a callee, an event source
 or a component that must begin again when the arm is entered.
 
-The check warns where an arm acts on constants alone: a `<-`, a raise to a handler or an effectful call
-that reads no variable (`select.rs::warn_constant_action`), and a `seq` with no trigger or one whose
-trigger names no variable (`warn_triggerless_seq`). Such an arm acts only where it is taken in its
-root's first cycle. It also warns where an arm calls a builtin that consumes events and entering the
+The check warns where an arm — or an inline collection callback over a
+non-constant source (`ActionContext::Slot`, `with_slot_callback`;
+constant sources stay silent) — acts on constants alone: a `<-`, a raise
+to a handler or an effectful call that reads no variable
+(`select.rs::warn_constant_action`), and a `seq` with no trigger or one
+whose trigger names no variable (`warn_triggerless_seq`). Such an arm
+acts only where it is taken in its root's first cycle, and such a
+callback only in slots born with the collection. It also warns where an arm calls a builtin that consumes events and entering the
 arm fires nothing the call reads (`warn_stale_consumers`, `fresh_blocks.md`). A select of the seq
 machine's world is not warned (§4).
 

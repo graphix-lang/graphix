@@ -144,8 +144,10 @@ what `organic_deltas.rs` cites.
   trigger or a banked payment. A banking sample (`~`) drops its bank on
   `sleep` (as well as at a seq step's rebirth), so a wake never pays an
   unpaid trigger. A connect
-  writes when its RHS fires; a constant RHS in an arm fires only where
-  the arm is taken in its root's first cycle, and the definition's check
+  writes when its RHS fires; a constant RHS in an arm (or in an inline
+  collection callback over a non-constant source) fires only where
+  the arm is taken in its root's first cycle (or in slots born with the
+  collection), and the definition's check
   warns of it (and of a raise or an effect call reading no variable, or
   a `seq` with no trigger, there: `select.rs::warn_constant_action`,
   `warn_triggerless_seq`; not in a seq step, born at every run,
