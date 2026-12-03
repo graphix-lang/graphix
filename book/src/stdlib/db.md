@@ -21,13 +21,11 @@ is not `array::sort`'s order.
 
 ## Interface
 
-Stored values preserve tuple, struct, variant and list kinds, including in
-unions. This preserves structural kinds, not abstract identity: abstract
-values are stored as their `Cast` data. With `type B = Abstract<i64>` and
-the default `Cast` implementation, a `[B, i64]` holding `B(1)` reads back
-as `i64`, and an `[Array<B>, Array<i64>]` holding `[B(1), B(2)]` reads
-back as `Array<i64>`. Use distinct variant tags if those union members
-must remain distinguishable after a read.
+Stored values preserve tuple, struct, variant, list, and abstract kinds
+(using compact 1-byte kind framing), including in unions: abstract values
+carry their type name tag alongside their `Cast` data, so unions such as
+`[B, i64]`, `[Array<B>, Array<i64>]`, and `[Meters, Feet]` round-trip
+faithfully across keys, values, cursors, and subscriptions.
 
 Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.

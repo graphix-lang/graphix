@@ -28,11 +28,14 @@ Netidx is not changed. A Graphix tuple, struct, variant and list stays a
 - `[SMARK, ["x", 1], ["y", 2]]` for a struct;
 - `[VMARK, "A", p..]` for a payload variant;
 - `[VMARK, "A"]` for a bare variant;
-- `[LMARK, h, t]` for a list cell.
+- `[LMARK, h, t]` for a list cell;
+- `[AMARK, "Name", data]` for a marked-data abstract value (live
+  abstracts remain `GxAbstract`; `to_marked_data` wraps their `Cast` data
+  with `Kind::Abstract` and their unqualified type name).
 
 **The markers.** One Rust-registered netidx abstract, `Marker(Kind)`
-(`graphix-types/src/rep.rs`), represents all four kinds (`Tuple`,
-`Struct`, `Variant`, `List`) and no Graphix type can name it. It decodes
+(`graphix-types/src/rep.rs`), represents all five kinds (`Tuple`,
+`Struct`, `Variant`, `List`, `Abstract`) and no Graphix type can name it. It decodes
 only inside an image session (`ids::in_session`) or a scoped, validated
 binary data read (`rep::decode_marked_data` for pack and db), never in
 text or netidx data. So no array's element 0 is ever a marker, and
@@ -49,12 +52,18 @@ arrays need no tag.
 
 - Text and netidx writers strip markers through `to_data`; their reads
   reconstruct composites through the target's cast.
-- Pack and db values preserve composite kinds through `to_marked_data`.
-  `rep::decode_marked_data` enables marker decoding for that read and
-  validates the whole value iteratively: markers occur only in composite
-  headers, struct fields are sorted, variants have a tag and list tails
-  are lists. Other abstract values remain forbidden. Abstract values still
-  cross through `Cast`; their nominal identity is not written.
+- Pack and db values preserve composite and abstract kinds through
+  `to_marked_data`, encoded on the wire by `rep::encode_marked_data` with
+  compact 1-byte kind framing in `0x80..=0x87` (`TAG_TUPLE`,
+  `TAG_STRUCT`, `TAG_VARIANT`, `TAG_LIST`, `TAG_ABSTRACT`, `TAG_ARRAY`,
+  `TAG_MAP`, `TAG_ERROR`; flat list encoding). `rep::decode_marked_data`
+  decodes the compact wire format iteratively with an `owed`-byte OOM
+  guard, and still accepts legacy `< 0x80` `Value::decode` bytes under
+  `validate_marked_data` (markers only in composite headers, sorted
+  struct fields, variant tags, list tails, abstract tags). Other abstract
+  values remain forbidden. Abstract values cross through `Cast` and carry
+  their `Kind::Abstract` type name tag, so unions of abstracts (such as
+  `[B, i64]` and `[Meters, Feet]`) round-trip faithfully.
 - Rust readers (the derives, and the gui/tui hand impls that read a
   bare variant as a string) either see stripped values or learn the
   marker.
@@ -78,11 +87,12 @@ definition, as `==` refuses it today.
 ## As built
 
 **Forms** (`graphix-types/src/rep.rs`, `list.rs`). One registered abstract,
-`Marker(Kind)`, `Kind` one of `Tuple`, `Struct`, `Variant`, `List`; a
-`Value` per kind per thread (`rep::marker`), so pushing one is a refcount
-bump no other thread contends. A
-marker packs as its kind byte and decodes under an image session
-(`ids::in_session`) or a scoped, validated binary data read. `rep::kind` reads a value's marker; `TUPLE_BASE` and
+`Marker(Kind)`, `Kind` one of `Tuple`, `Struct`, `Variant`, `List`,
+`Abstract`; a `Value` per kind per thread (`rep::marker`), so pushing one
+is a refcount bump no other thread contends. On the pack/db wire,
+`rep::encode_marked_data` frames composites and tagged abstracts with
+1-byte tags `0x80..=0x87` (while `Marker`'s `Pack` impl still encodes
+under image sessions and legacy `< 0x80` reads). `rep::kind` reads a value's marker; `TUPLE_BASE` and
 `STRUCT_BASE` are 1. A list cell is `[LMARK, h, t]` and
 nil is `[LMARK]`, one value per thread, so `[]` and `[<>]` differ. The strict
 readers (`tuple_elems`, `struct_fields`, `variant`, `array_elems`) see only
@@ -258,15 +268,19 @@ values in Rust use `rep` or a `GraphixShape` derive.
 
 - **Composite forms** (`graphix-types/src/rep.rs`,
   `design/distinct_composite_forms.md`): a tuple, struct, variant (bare
-  included) and list cell is an array whose element 0 is its kind's
-  marker, a Rust-registered abstract; an array is unmarked. Only `rep.rs`
+  included), list cell, or marked-data abstract is an array whose element
+  0 is its kind's marker, a Rust-registered abstract (`Kind::{Tuple,
+  Struct, Variant, List, Abstract}`); an array is unmarked. Only `rep.rs`
   and `list.rs` know the layout. Text and netidx writers strip markers
   through `abstract_value::to_data` (`rep::strip`: a list as a flat array,
   a bare variant as its tag), and the reader's cast rebuilds the forms
   (`rep::read_*` report `Parts::Data`). Pack and db values keep composite
-  kinds through `to_marked_data`; their reader, `rep::decode_marked_data`,
-  admits markers only in well-formed composites, with no other abstract
-  value admitted. Image reads admit markers within the image session.
+  and abstract kinds through `to_marked_data` (encoded on the wire by
+  `rep::encode_marked_data` with compact 1-byte `0x80..=0x87` framing);
+  their reader, `rep::decode_marked_data`, decodes compact framing and
+  legacy `< 0x80` data, admitting markers only in well-formed composites
+  and tagged abstracts, with no other abstract value admitted. Image reads
+  admit markers within the image session.
   A primitive `array` holds
   arrays only; `cast<string>` of a bare variant is its tag.
 
