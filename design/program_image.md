@@ -136,10 +136,16 @@ or a module's snapshot carries the five persisted `Lexical` fields
 stdlib test image compact compared to the whole env.
 
 A definition's check table (`node::lambda::DefTable`, what its
-instances substitute) is an object, and a restored definition keeps
-only its ordinal: its first instance decodes it, from whatever compile
-task asks, through the session's shared decoder (`SharedDecoder`;
-`node::lambda::DefTables`). A lambda an instance defined is written
+instances substitute), source payload (`SourceData`: `body`, `spec`,
+`enclosing`), and `BodyShare` are all lazy image objects: a restored
+definition keeps only lightweight `DefKind`/`flags` and their ordinals
+(`DefTables`, `DefSource`, `DefShare`, sharing `image::decode_lazy_with`
+over `SharedDecoder`), so its first use decodes them on demand (`BodyShared::specs`
+is omitted from the image and re-seeded once on the first post-restore
+compile via `specs_seeded`/`seed_specs`). `Bind`, `Lambda`, `Block`, and
+`Module` likewise hold `image::LazySpec` (`image::expr_at`: zero-alloc
+`Ready` on cold compile, lazy ordinal on warm restore) so unreached
+bodies stay unloaded in both `ImageDefs` and `ImageNodes`. A lambda an instance defined is written
 with its rows renamed through the enclosing instance's map. Admin app,
 bench mode, realtime: the image grows from 7.5 to 8.4 MB (fusion on:
 8.1 to 9.0), and the warm start drops from 60.9 to 58.8 ms (fusion on:

@@ -614,9 +614,11 @@ undecided cell).
 
 - An implementation cell no use copies (a written `let`'s, an outer
   binding's, a call result's) cannot stand where `declared` has a rigid
-  variable: `bounds::fits` refuses it (naming an outer binding to annotate
-  when one holds the cell, or reporting that a declared type variable meets
-  a value from outside its definition). Pins:
+  variable: `bounds::fits` refuses it with `SealedSink`, which
+  `module.rs::check_val` downcasts and passes to `Holder::of` to name
+  the nearest captured holder (`Captured`, `Written`, `Instance`) with
+  tailored remedies (falling back to `SealedSink`'s `Display` for
+  `Lambda`/`NoLambda`). Pins:
   `lang::interfaces::*_over_an_outer_binding_refused`,
   `lang::interfaces::rank2_val_over_a_written_let_refused`,
   `graphix-shell/tests/shell/typedef_holder_remedy.rs`.
