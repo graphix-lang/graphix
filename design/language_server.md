@@ -20,8 +20,11 @@ runs, with its names at the root (`compile_script`); a root loads
 through `RootFile::load`, open
 buffers first, paired with its `.gxi`: a script's interface is spliced
 in and its `val`s and impls checked over the script's names, by the
-run as by the check (`check_script_sig`, right after the check); and under buffer overrides a path
-is never canonicalized (the editor's names rule). Checks are lazy and
+run as by the check (`check_script_sig`, right after the check); existing
+paths are canonicalized even under buffer overrides (`file_submodule_base`,
+`uri::canonical_path`) so `.gxi` interfaces and submodules resolve beside
+the real file, and the server keys its internal state by canonical path
+while keeping the client's `Document.uri` for diagnostics and query replies. Checks are lazy and
 coalesced: a change marks its roots dirty and `ServerState::flush`
 checks them when the client has nothing queued; a request will not wait
 for that quiet moment and first checks the roots of the document it
@@ -30,7 +33,11 @@ that document), and one that
 names no document checks nothing new; nothing is checked at startup.
 The last SUCCESSFUL check of a root (`Checked`: the env and the
 `Ide` sinks, `ide.rs`) answers every query, so a buffer that does not
-compile still answers, stale; bind ids mean something only within one
+compile still answers, stale — and while a root has never checked clean
+(`!ever_succeeded`), queries answer from the partial `Checked`
+accumulated up to the first error (`check_with_resolvers_partial`, with
+best-effort `typ::bounds::end` under `CheckOnly && lsp_mode`) until a
+check succeeds; bind ids mean something only within one
 `Checked`. A query resolves the cursor to a target (bind id, canonical
 module, canonical type) from the sinks and never by looking a word up:
 what the check did not record has no answer. Positions come from the
@@ -53,7 +60,9 @@ under a check with a sink, else to stderr as before. A check ends by
 warning on each import it added that no lookup went through
 (`Env::unused_imports_since`; `Env::lookup_at` marks them). The server
 publishes the warnings of a root's last SUCCESSFUL check and, when the
-current one failed, the error beside them. An error's position is its `ErrorSite`, the innermost wrap: contexts are
+current one failed, the error beside them — dropping kept warnings on any
+file whose text changed since the warning was produced
+(`prune_stale_warnings`) while unmodified workspace files keep theirs. An error's position is its `ErrorSite`, the innermost wrap: contexts are
 attached with `.at(&spec)` (`expr::At`), `wrap!` or `bailat!`, never
 `ErrorContext(..)` by hand. Its message is the chain's leaf, led by what
 the check told above it (`diagnostics::error_leaf_message`): a context
