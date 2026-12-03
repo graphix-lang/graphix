@@ -1393,20 +1393,6 @@ impl<'a> Machine<'a> {
 
     fn lower_stmt(&mut self, stmt: &Expr, sink: &Sink, visible: &Names) -> Result<Tails> {
         let pos = stmt.pos;
-        // CR claude for claude: [bug/low] Only `until` is refused here as the last
-        // statement whose value is used. A trailing `let` writes its value into the
-        // sink, so `seq t { let a = 1; let b = a + 1 }` is 2, and a try body in a seq
-        // ending in a let is accepted the same way. Every other block ending in a let
-        // is refused ('a let has none'), including one nested in a step since
-        // c-data-map-01's fix, and seq_blocks.md says that last statement must be an
-        // expression. Decide whether a seq body follows the block rule. If it does,
-        // refuse an ExprKind::Bind here when `sink` is not empty, as `until` is, and
-        // pin it for seq, try and with bodies. If not, document the let's value. probe:
-        // design/review-2026-11-16/repro/x-rerun-1-seq-body-trailing-let.gx
-        // (x-rerun-1-06)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.3a): refuse a trailing
-        // `let` (`ExprKind::Bind`) in `seq`/`try`/`with` bodies when the value is used,
-        // matching normal blocks.
         if let ExprKind::Until(cond) = &stmt.kind {
             if !sink.is_empty() {
                 return Err(anyhow!(
@@ -1423,10 +1409,17 @@ impl<'a> Machine<'a> {
             self.enter(k, snap);
             return Ok(Tails::from_iter([k]));
         }
-        if let ExprKind::Bind(b) = &stmt.kind
-            && b.rec
-        {
-            return Err(anyhow!("let rec is not a seq step").at(stmt));
+        if let ExprKind::Bind(b) = &stmt.kind {
+            if b.rec {
+                return Err(anyhow!("let rec is not a seq step").at(stmt));
+            }
+            if !sink.is_empty() {
+                return Err(anyhow!(
+                    "a let has no value: the last statement of a seq, or of a try \
+                     or with body whose value is used, must be an expression"
+                )
+                .at(stmt));
+            }
         }
         if let Some((spec, t)) = try_of(stmt) {
             if stmt.dec.as_ref().is_some_and(|d| !d.attrs.is_empty()) {
@@ -1644,6 +1637,15 @@ impl<'a> Machine<'a> {
                 "a `{{ .. }}` statement takes no attribute: annotate a statement in it"
             )
             .at(spec));
+        }
+        if let Some(last) = exprs.iter().rev().find(|e| !matches!(e.kind, ExprKind::NoOp))
+            && matches!(last.kind, ExprKind::Bind(_))
+        {
+            return Err(anyhow!(
+                "a block's value is its last statement, and a let has none: end the \
+                 block with an expression"
+            )
+            .at(last));
         }
         let pos = spec.pos;
         let res = self.res();

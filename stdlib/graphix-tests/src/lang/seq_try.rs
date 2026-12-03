@@ -275,11 +275,39 @@ async fn refusals() -> Result<()> {
             "{ let bad = |v| -> [i64, Error<`Oops>] error(`Oops); seq { try { bad(1)? } with(e: Error<`Oops>) { 0 } } }",
             "`Oops does not contain ErrChain<",
         ),
+        ("seq { let a = 1; let b = a + 1 }", "a let has no value"),
+        ("seqq 1 { let a = 1; let b = a + 1 }", "a let has no value"),
+        ("seq { let d = try { 1 } with(e) { 0 } }", "a let has no value"),
+        (
+            "seq { let d = try { let q = 1; let z = q + 1 } with(e) { 0 }; d }",
+            "a let has no value",
+        ),
+        ("seq { let d = try { 1 } with(e) { let z = 2 }; d }", "a let has no value"),
+        ("seq { try { let q = 1 } with(e) { 0 } }", "a let has no value"),
+        ("seq { try { 1 } with(e) { let z = 2 } }", "a let has no value"),
+        (
+            "seq { { let a = 1; let b = a + 1 } }",
+            "a block's value is its last statement, and a let has none",
+        ),
     ] {
         refused_everywhere(src, needle).await?;
     }
     Ok(())
 }
+
+// A statement-position try/with whose value is unused may end in a let.
+run!(
+    unused_try_and_with_may_end_in_let,
+    r#"{
+  let bad = |v: i64| -> [i64, Error<`Oops>] error(`Oops);
+  seq {
+    try { let q = 1 } with(e) { let z = 2 };
+    try { bad(1)? } with(e) { let z = 2 };
+    42
+  }
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::I64(42)))
+);
 
 // A lambda literal is its own dynamic scope: a catch inside it is
 // ordinary Graphix, not a seq statement, wherever the lambda sits.

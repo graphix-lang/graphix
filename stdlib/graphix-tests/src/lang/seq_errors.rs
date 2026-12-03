@@ -63,7 +63,7 @@ async fn final_output(mode: Mode) -> Result<()> {
     for form in ["seq", "seqq"] {
         for body in [
             "{ error(`Oops)?; 42 }",
-            "let x = { error(`Oops)?; 42 }",
+            "let x = { error(`Oops)?; 42 }; x",
             "n <- { error(`Oops)?; 42 }",
             "{ let x = 42; { error(`Oops)?; x } }",
             "bad(42)",
