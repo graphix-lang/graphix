@@ -9,8 +9,8 @@ use crate::{
     errf,
     expr::{
         At, BindSig, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath, ModuleKind, Name,
-        Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TypeDefBody,
-        TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
+        Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TraitExpr,
+        TraitMethod, TypeDefBody, TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
         declared::{declare_vals, method_sig_at},
         parser,
     },
@@ -1524,14 +1524,46 @@ enum Body {
     /// Loaded at run time from the text `source` produces. The program's
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
-    /// signature.
-    Dynamic { source: Node, sig_env: Lexical, reload_var: BindId },
+    /// signature. `sig_traits` holds the pre-compiled default method bodies of
+    /// any traits declared in `sig`, compiled and checked once in `sig_env`.
+    Dynamic {
+        source: Node,
+        sig_env: Lexical,
+        sig_traits: Box<[Node]>,
+        reload_var: BindId,
+    },
 }
 
 impl Body {
-    fn dynamic(source: Node, sig_env: Lexical) -> Self {
-        Body::Dynamic { source, sig_env, reload_var: BindId::new() }
+    fn dynamic(source: Node, sig_env: Lexical, sig_traits: Box<[Node]>) -> Self {
+        Body::Dynamic { source, sig_env, sig_traits, reload_var: BindId::new() }
     }
+}
+
+/// Copy `sig` with every trait default body removed so splicing a dynamic
+/// module's interface into loaded guest text re-declares dispatchers without
+/// re-compiling default bodies that were already compiled in the `sig`'s env.
+fn sig_without_trait_defaults(sig: &Sig) -> Sig {
+    let items = sig
+        .items
+        .iter()
+        .map(|si| match &si.kind {
+            SigKind::Trait(t) if t.methods.iter().any(|m| m.default.is_some()) => {
+                let methods = Arc::from_iter(
+                    t.methods.iter().map(|m| TraitMethod { default: None, ..m.clone() }),
+                );
+                SigItem {
+                    kind: SigKind::Trait(Arc::new(TraitExpr {
+                        methods,
+                        ..(**t).clone()
+                    })),
+                    ..si.clone()
+                }
+            }
+            _ => si.clone(),
+        })
+        .collect();
+    Sig { items, ..sig.clone() }
 }
 
 /// Check-time metadata recorded by `declare_vals` on a module's body and
@@ -1686,7 +1718,11 @@ impl Module {
         let flags = image::flags_decode(buf)?;
         let body = match u8::decode(buf)? {
             0 => Body::Static { task: TaskId::OUTSIDE },
-            1 => Body::dynamic(decode_node(ctx, buf)?, image::lexical_decode(buf)?),
+            1 => Body::dynamic(
+                decode_node(ctx, buf)?,
+                image::lexical_decode(buf)?,
+                decode_nodes(ctx, buf)?.into_boxed_slice(),
+            ),
             _ => return Err(PackError::UnknownTag),
         };
         let env = image::lexical_decode(buf)?;
@@ -1737,23 +1773,6 @@ impl Module {
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
-        // CR claude for claude: [bug/medium] A trait default body written in a dynamic
-        // module's sig is program text, but this only declares the sig (bind_sig,
-        // traits::method_decl). The default is spliced into the body and compiled at
-        // each load. So --check and the build accept `val d: fn(self) -> i64 = |s|
-        // T::m(s) + "x"`, and the error appears only as a DynamicLoadError at run time;
-        // a file module's .gxi refuses the same trait at the check. The default is also
-        // outside Expr::for_each_child (ModuleKind::Dynamic visits only `source`), so
-        // no walk over the program sees it. Either compile each sig trait default here,
-        // under the view the load gives the body (Env::imported_view of the sig's
-        // imports, the sig's traits declared), or refuse a default body in a dynamic
-        // sig. probe:
-        // design/review-2026-11-16/repro/t-expr-core-dynamic-sig-default-unchecked.gx
-        // (t-expr-core-01)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.1a): compile and check
-        // dynamic `sig` trait default bodies once with the `mod` statement in the
-        // `sig`'s env and splice the trait into the guest without re-compiling
-        // defaults.
         let sig_decls = bind_sig(&mut ctx.env, &mut ctx.pending_imports, &scope, &sig)
             .context("binding module signature")?;
         // the body sees what the sig imports and nothing else, so an import
@@ -1768,6 +1787,26 @@ impl Module {
                     .context(ParserContext { ori: e.ori.clone(), pos: e.pos }));
                 }
                 e.used.store(true, Ordering::Relaxed)
+            }
+        }
+        let mut sig_traits: LPooled<Vec<Node>> = LPooled::take();
+        for si in sig.items.iter() {
+            if let SigKind::Trait(t) = &si.kind
+                && t.methods.iter().any(|m| m.default.is_some())
+                && let Some(def) =
+                    sig_decls.traits.iter().find(|d| d.name == t.name.name).cloned()
+            {
+                let mut tspec = Expr::new(ExprKind::Trait(t.clone()), si.pos);
+                tspec.ori = si.ori.clone();
+                sig_traits.push(traits::Trait::compile_sig_defaults(
+                    ctx,
+                    flags,
+                    Arc::new(tspec),
+                    scope,
+                    t,
+                    def,
+                    top_id,
+                )?);
             }
         }
         let installed = ctx.env.names.get(&scope.lexical);
@@ -1799,7 +1838,11 @@ impl Module {
                 env.grant_trait(tid)
             }
         }
-        let body = Body::dynamic(source, ctx.env.lexical());
+        let body = Body::dynamic(
+            source,
+            ctx.env.lexical(),
+            sig_traits.drain(..).collect::<Vec<_>>().into_boxed_slice(),
+        );
         Ok(Node::new(Self::with(
             spec,
             flags,
@@ -1849,10 +1892,10 @@ impl Module {
     }
 
     /// Compile loaded text as the module's body, with the end of a
-    /// program statement's checks: a deferred import must name
-    /// something, and analysis checks the definition assertions it
-    /// reaches. A loaded body is never fused, so no fusion pass
-    /// reconciles its registry attributes. A failure leaves nothing it
+    /// program statement's checks: a deferred import must name something,
+    /// analysis checks the definition assertions it reaches, and when
+    /// fusion is on the loaded statements are fused and their registry
+    /// attributes (`#[native]`) verified. A failure leaves nothing it
     /// registered. `replaced` is the body this load takes the name of:
     /// it gives back what it registered in the global registries first,
     /// so the new source registers as the first load did, and `saved`
@@ -1865,23 +1908,8 @@ impl Module {
     ) -> Result<()> {
         let load = ctx.env.block_types.next_load();
         let ori = Arc::new(Origin::new(None, Source::Unspecified, text).loaded(load));
-        // CR claude for claude: [bug/medium] A default method that a dynamic module's sig
-        // writes is compiled only when a source loads: `add_interface_modules` splices
-        // it into the loaded text and the body's `Trait::compile` builds it in the
-        // body's imported view. So the program's check never sees it. A default with an
-        // undefined name and a type error passes `--check` and the build and fails
-        // every load, and a default that is right where it is written (`array::len`) is
-        // `not defined` at the load unless the sig also grants `array` to the guest. A
-        // static module's interface is refused at the check for the same default.
-        // Either compile and check a sig's defaults once with the module statement, in
-        // the env the sig is bound in, and splice the trait into a load without them,
-        // or refuse a default body in a dynamic sig in `bind_sig_item`. probe:
-        // design/review-2026-11-16/repro/c-module-traits-dyn-sig-default-compiled-in-guest.gx
-        // (c-module-traits-01)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.1a): compile and check dynamic
-        // `sig` trait default bodies once with the `mod` statement in the `sig`'s env and
-        // splice the trait into the guest without re-compiling defaults.
-        let exprs = add_interface_modules(parser::parse((*ori).clone())?, &self.sig);
+        let spliced_sig = sig_without_trait_defaults(&self.sig);
+        let exprs = add_interface_modules(parser::parse((*ori).clone())?, &spliced_sig);
         // saved before the scrub, so a failure puts back the imports the
         // body that keeps running registered
         let saved = Saved::take(ctx);
@@ -1899,6 +1927,13 @@ impl Module {
         // `names` is a global registry: a recompile must scrub the
         // previous source's imports or they accumulate
         ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref());
+        if let Body::Dynamic { sig_traits, .. } = &self.body {
+            for n in sig_traits.iter() {
+                if let Some(t) = n.downcast_ref::<traits::Trait>() {
+                    t.reinstall_sig_glob(&mut ctx.env);
+                }
+            }
+        }
         let env = self.loaded.env.clone();
         let interface = self.sig.items.iter().filter_map(|si| match &si.kind {
             SigKind::TypeDef(td) => Some(td.name.name.clone()),
@@ -1924,32 +1959,46 @@ impl Module {
         self.loaded.env.load = env.load.with_own(load.clone());
         let pending = mem::take(&mut ctx.pending_imports);
         let names = mem::take(&mut ctx.pending_names);
-        let census = ctx.attr_census.lock().len();
+        let census = mem::take(ctx.attr_census.get_mut());
+        let dispatched = mem::take(ctx.attr_dispatched.get_mut());
+        let absorbed = mem::take(ctx.attr_absorbed.get_mut());
         // the body is an input of its own, after the program that loads it
         let input = crate::Input::enter_in(arena);
         let res = self
             .compile_inner(ctx, &exprs)
             .and_then(|()| {
                 crate::check_pending_imports(ctx)?;
-                self.loaded
-                    .nodes
-                    .iter()
-                    .try_for_each(|n| crate::analysis::analyze(n, ctx).map(drop))
+                for n in self.loaded.nodes.iter() {
+                    crate::check_attribute_targets(n, ctx)?;
+                }
+                let mut loops: LPooled<Vec<crate::analysis::TailLoops>> = LPooled::take();
+                for n in self.loaded.nodes.iter() {
+                    loops.push(crate::analysis::analyze(n, ctx)?);
+                }
+                if crate::fusion_on(self.flags) {
+                    if ctx.fusion.available() {
+                        let top_id = self.top_id;
+                        crate::fusion::in_runtime_emission(ctx, top_id, |ctx| {
+                            ctx.with_restored_mut(&mut self.loaded.env, |ctx| {
+                                for n in self.loaded.nodes.iter_mut() {
+                                    crate::fusion::fuse(n, ctx)?;
+                                }
+                                Ok(())
+                            })
+                        })?;
+                        for (due, n) in loops.drain(..).zip(self.loaded.nodes.iter()) {
+                            crate::analysis::check_tail_loops(due, n)?;
+                        }
+                    }
+                    crate::check_attribute_census(ctx)?;
+                }
+                Ok(())
             })
             .map_err(|e| input.refused(ctx, e))
             .and_then(|()| input.end(ctx, &self.loaded.env, None));
-        // CR claude for claude: [bug/medium] A loaded body's statements are never fused
-        // and the load drops what it added to the attribute census here unchecked, so
-        // `#[native]` on a statement of a loaded source asserts nothing: `let v =
-        // #[native] (count(k) + 1)` loads and node-walks where the same statement in a
-        // script is refused, and a pure one is not fused either. Inside a function of
-        // the body the attribute is checked when an instance binds. Refuse `#[native]`
-        // on a loaded body's statement at the load, or fuse loaded bodies. probe:
-        // design/review-2026-11-16/repro/x-dyn-modules-native-top-level.gx
-        // (x-dyn-modules-09)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q14.2a): fuse loaded dynamic
-        // module top-level statements and enforce `#[native]` on them at load.
-        ctx.attr_census.lock().truncate(census);
+        *ctx.attr_census.get_mut() = census;
+        *ctx.attr_dispatched.get_mut() = dispatched;
+        *ctx.attr_absorbed.get_mut() = absorbed;
         ctx.pending_imports = pending;
         ctx.pending_names = names;
         if res.is_err() {
@@ -2477,15 +2526,17 @@ impl Update for Module {
     }
 
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        if let Body::Dynamic { source, .. } = &self.body {
-            f(source)
+        if let Body::Dynamic { source, sig_traits, .. } = &self.body {
+            f(source);
+            sig_traits.iter().for_each(&mut *f);
         }
         self.loaded.nodes.iter().for_each(f)
     }
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        if let Body::Dynamic { source, .. } = &mut self.body {
-            f(source)
+        if let Body::Dynamic { source, sig_traits, .. } = &mut self.body {
+            f(source);
+            sig_traits.iter_mut().for_each(&mut *f);
         }
         self.loaded.nodes.iter_mut().for_each(f)
     }
@@ -2504,10 +2555,11 @@ impl Update for Module {
         image::flags_encode(self.flags, buf)?;
         match &self.body {
             Body::Static { .. } => 0u8.encode(buf)?,
-            Body::Dynamic { source, sig_env, reload_var: _ } => {
+            Body::Dynamic { source, sig_env, sig_traits, reload_var: _ } => {
                 1u8.encode(buf)?;
                 source.image_encode(buf)?;
                 image::lexical_encode(sig_env, buf)?;
+                encode_nodes(sig_traits, buf)?;
             }
         }
         image::lexical_encode(&self.loaded.env, buf)?;
@@ -2531,7 +2583,10 @@ impl Update for Module {
         let mut failed = None;
         let src = match &mut self.body {
             Body::Static { .. } => None,
-            Body::Dynamic { source, .. } => {
+            Body::Dynamic { source, sig_traits, .. } => {
+                for n in sig_traits.iter_mut() {
+                    n.update(ctx);
+                }
                 let tv = source.update(ctx);
                 let tag = tv.tag();
                 if !tag.triggers() {
@@ -2635,8 +2690,11 @@ impl Update for Module {
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reload_var = match &mut self.body {
             Body::Static { .. } => None,
-            Body::Dynamic { source, reload_var, .. } => {
+            Body::Dynamic { source, sig_traits, reload_var, .. } => {
                 source.delete(ctx);
+                for n in sig_traits.iter_mut() {
+                    n.delete(ctx);
+                }
                 Some(*reload_var)
             }
         };
@@ -2680,8 +2738,11 @@ impl Update for Module {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        if let Body::Dynamic { source, .. } = &mut self.body {
+        if let Body::Dynamic { source, sig_traits, .. } = &mut self.body {
             source.sleep(ctx);
+            for n in sig_traits.iter_mut() {
+                n.sleep(ctx);
+            }
         }
         self.sleep_nodes(ctx);
     }
@@ -2701,7 +2762,7 @@ impl Update for Module {
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         match &mut self.body {
-            Body::Dynamic { source, sig_env, .. } => {
+            Body::Dynamic { source, sig_env, sig_traits, .. } => {
                 ctx.with_restored_mut(sig_env, |ctx| {
                     check_sig_decls(
                         &ctx.env,
@@ -2709,7 +2770,11 @@ impl Update for Module {
                         &self.sig,
                         &self.sig_binds,
                         &self.loaded.nodes,
-                    )
+                    )?;
+                    for n in sig_traits.iter_mut() {
+                        wrap!(n, n.typecheck0(ctx))?;
+                    }
+                    Ok(())
                 })
                 .at(&self.spec)?;
                 wrap!(source, source.typecheck0(ctx))?;
@@ -2760,8 +2825,14 @@ impl Update for Module {
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.declared = None;
-        if let Body::Dynamic { source, .. } = &mut self.body {
+        if let Body::Dynamic { source, sig_env, sig_traits, .. } = &mut self.body {
             wrap!(source, source.typecheck1(ctx))?;
+            ctx.with_restored_mut(sig_env, |ctx| -> Result<()> {
+                for n in sig_traits.iter_mut() {
+                    wrap!(n, n.typecheck1(ctx))?;
+                }
+                Ok(())
+            })?;
         }
         self.typecheck1_nodes(ctx)
     }
@@ -2771,9 +2842,14 @@ impl Update for Module {
     }
 
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
-        // A dynamic module's body compiles at run time (`compile_source`),
-        // after fusion, and is never fused; its loader is not fused here.
+        // A dynamic module's loaded body compiles and fuses at run time
+        // (`compile_source`); fuse any pre-compiled `sig` trait defaults here.
         let _module = profile::module(&self.scope.lexical);
+        if let Body::Dynamic { sig_traits, .. } = &mut self.body {
+            for n in sig_traits.iter_mut() {
+                crate::fusion::fuse(n, ctx)?;
+            }
+        }
         for child in self.loaded.nodes.iter_mut() {
             crate::fusion::fuse(child, ctx)?;
         }

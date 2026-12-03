@@ -1940,6 +1940,34 @@ fn calls_a_function(node: &Node, ctx: &CompileCtx) -> bool {
     calls
 }
 
+/// Run `f` with a local emission slot when called from a runtime cycle or
+/// forked branch (`NonEmitting`), linking any newly emitted kernels before
+/// restoring the slot.
+pub(crate) fn in_runtime_emission<T>(
+    ctx: &mut CompileCtx,
+    top_id: ExprId,
+    f: impl FnOnce(&mut CompileCtx) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    ctx.env.seed_typedef_refs();
+    let local = matches!(*ctx.fusion.emission.lock(), EmissionSlot::NonEmitting);
+    if local {
+        *ctx.fusion.emission.get_mut() = EmissionSlot::Local(None);
+    }
+    let top = ctx.fusion.top_id.replace(top_id);
+    let result = TypeMemo::scope(|| f(ctx));
+    ctx.fusion.top_id = top;
+    if matches!(
+        *ctx.fusion.emission.get_mut(),
+        EmissionSlot::Root(Some(_)) | EmissionSlot::Local(Some(_))
+    ) {
+        ctx.fusion.link();
+    }
+    if local {
+        *ctx.fusion.emission.get_mut() = EmissionSlot::NonEmitting;
+    }
+    result
+}
+
 /// Fuse `apply`, an instance of `def` bound at run time, or give it the
 /// kernels an earlier bind of a definition of its lambda expression built
 /// at its [`BoundKey`]. An instance whose walk fused nothing is walked
@@ -1973,24 +2001,9 @@ pub(crate) fn fuse_instance(
         Some(None) if !asserted => return Ok(()),
         Some(None) | None => (),
     }
-    ctx.env.seed_typedef_refs();
-    let local = matches!(*ctx.fusion.emission.lock(), EmissionSlot::NonEmitting);
-    if local {
-        *ctx.fusion.emission.get_mut() = EmissionSlot::Local(None);
-    }
-    let top = ctx.fusion.top_id.replace(top_id);
-    let result = TypeMemo::scope(|| share::fuse_prototype(ctx, |ctx| apply.fuse(ctx)));
-    ctx.fusion.top_id = top;
-    if matches!(
-        *ctx.fusion.emission.get_mut(),
-        EmissionSlot::Root(Some(_)) | EmissionSlot::Local(Some(_))
-    ) {
-        ctx.fusion.link();
-    }
-    if local {
-        *ctx.fusion.emission.get_mut() = EmissionSlot::NonEmitting;
-    }
-    let shared = result?;
+    let shared = in_runtime_emission(ctx, top_id, |ctx| {
+        share::fuse_prototype(ctx, |ctx| apply.fuse(ctx))
+    })?;
     if let Some((key, callees, abstract_ids)) = bound_key {
         let mut guard = def.shared.lock();
         guard.bound.retain(|_, entry| entry.is_live(ctx));

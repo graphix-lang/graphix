@@ -581,44 +581,33 @@ pub struct Trait {
     spec: Arc<Expr>,
     def: Arc<TraitDef>,
     defaults: Node,
+    /// Present when this node holds only the pre-compiled default methods of a
+    /// dynamic module's `sig` trait (its `TraitDef` and dispatchers belong to
+    /// `Module::sig_decls`), storing the defaults' scope so reloads preserve
+    /// its trait-dispatcher glob import across `clear_names_under`.
+    sig_dscope: Option<ModPath>,
 }
 
 impl Trait {
-    fn with(spec: Arc<Expr>, def: Arc<TraitDef>, defaults: Node) -> Node {
-        Node::new(Self { spec, def, defaults })
+    fn with(
+        spec: Arc<Expr>,
+        def: Arc<TraitDef>,
+        defaults: Node,
+        sig_dscope: Option<ModPath>,
+    ) -> Node {
+        Node::new(Self { spec, def, defaults, sig_dscope })
     }
 
-    pub(crate) fn compile(
+    fn compile_defaults_block(
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
-        spec: Arc<Expr>,
+        spec: &Arc<Expr>,
         scope: &Scope,
         t: &TraitExpr,
+        def: &Arc<TraitDef>,
         top_id: ExprId,
-    ) -> Result<Node> {
-        let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
-        trait_outside_functions(&ctx.env, &scope.lexical, &t.name).at(&spec)?;
-        let tref = trait_ref(&scope.lexical, &t.name, spec.pos, &spec.ori);
-        let mut sigs = t
-            .methods
-            .iter()
-            .map(|m| method_decl(&ctx.env, m, &tref, &scope.lexical, &t.name, spec.pos))
-            .collect::<Result<LPooled<Vec<_>>>>()
-            .at(&spec)?;
-        let def = ctx
-            .env
-            .deftrait(
-                &scope.lexical,
-                &t.name,
-                &supers,
-                t.sealed,
-                sigs.drain(..),
-                None,
-                t.name.pos_or(spec.pos),
-                spec.ori.clone(),
-            )
-            .at(&spec)?;
-        let dscope = scope.append_place("trait", &spec, None);
+    ) -> Result<(Node, ModPath)> {
+        let dscope = scope.append_place("trait", spec, None);
         ctx.env.import_glob(&dscope.lexical, Glob::Module(def.path.clone()));
         let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
         for (m, d) in t.methods.iter().zip(def.methods.iter()) {
@@ -660,10 +649,68 @@ impl Trait {
                 defaults_by_name.push((CompactString::from(n), *id));
             }
         }
+        ctx.env.set_trait_defaults(def.id, defaults_by_name.drain(..));
+        Ok((defaults, dscope.lexical))
+    }
+
+    pub(crate) fn compile(
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        spec: Arc<Expr>,
+        scope: &Scope,
+        t: &TraitExpr,
+        top_id: ExprId,
+    ) -> Result<Node> {
+        let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
+        trait_outside_functions(&ctx.env, &scope.lexical, &t.name).at(&spec)?;
+        let tref = trait_ref(&scope.lexical, &t.name, spec.pos, &spec.ori);
+        let mut sigs = t
+            .methods
+            .iter()
+            .map(|m| method_decl(&ctx.env, m, &tref, &scope.lexical, &t.name, spec.pos))
+            .collect::<Result<LPooled<Vec<_>>>>()
+            .at(&spec)?;
+        let def = ctx
+            .env
+            .deftrait(
+                &scope.lexical,
+                &t.name,
+                &supers,
+                t.sealed,
+                sigs.drain(..),
+                None,
+                t.name.pos_or(spec.pos),
+                spec.ori.clone(),
+            )
+            .at(&spec)?;
+        let (defaults, _) =
+            Self::compile_defaults_block(ctx, flags, &spec, scope, t, &def, top_id)?;
         // the node keeps its own declaration: deleting it removes the
         // dispatchers it minted, and the record only when it is the record
-        ctx.env.set_trait_defaults(def.id, defaults_by_name.drain(..));
-        Ok(Self::with(spec, def, defaults))
+        Ok(Self::with(spec, def, defaults, None))
+    }
+
+    /// Compile only the default methods of a trait declared in a dynamic
+    /// module's `sig`, in the `sig`'s env; `def` is already registered by
+    /// `bind_sig`.
+    pub(crate) fn compile_sig_defaults(
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        spec: Arc<Expr>,
+        scope: &Scope,
+        t: &TraitExpr,
+        def: Arc<TraitDef>,
+        top_id: ExprId,
+    ) -> Result<Node> {
+        let (defaults, dscope) =
+            Self::compile_defaults_block(ctx, flags, &spec, scope, t, &def, top_id)?;
+        Ok(Self::with(spec, def, defaults, Some(dscope)))
+    }
+
+    pub(crate) fn reinstall_sig_glob(&self, env: &mut Env) {
+        if let Some(dscope) = &self.sig_dscope {
+            env.import_glob(dscope, Glob::Module(self.def.path.clone()));
+        }
     }
 }
 
@@ -684,7 +731,8 @@ impl Trait {
         let spec = Arc::new(Expr::decode(buf)?);
         let def = Arc::<TraitDef>::decode(buf)?;
         let defaults = decode_node(ctx, buf)?;
-        Ok(Self::with(spec, def, defaults))
+        let sig_dscope = Option::<ModPath>::decode(buf)?;
+        Ok(Self::with(spec, def, defaults, sig_dscope))
     }
 }
 
@@ -710,7 +758,8 @@ impl Update for Trait {
         put_tag(NodeTag::Trait, buf);
         self.spec.encode(buf)?;
         self.def.encode(buf)?;
-        self.defaults.image_encode(buf)
+        self.defaults.image_encode(buf)?;
+        self.sig_dscope.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -779,6 +828,10 @@ impl Update for Trait {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        if self.sig_dscope.is_some() {
+            self.defaults.delete(ctx);
+            return;
+        }
         if ctx.env.lexical.load.own.is_none() {
             ctx.keep_trait(&self.def, std::iter::empty());
         }
@@ -797,7 +850,9 @@ impl Update for Trait {
     /// leaves it.
     fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.defaults.unregister(ctx);
-        ctx.env.unrecord_trait(&self.def);
+        if self.sig_dscope.is_none() {
+            ctx.env.unrecord_trait(&self.def);
+        }
     }
 
     fn typ(&self) -> &Type {

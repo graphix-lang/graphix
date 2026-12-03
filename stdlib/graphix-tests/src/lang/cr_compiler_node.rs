@@ -3348,3 +3348,141 @@ run!(
     is(Value::I64(2));
     FuseExpect::None
 );
+
+// Dynamic module `sig` trait default bodies compile and check once with the
+// `mod` statement in the `sig`'s env, and splice into loads without defaults.
+
+run!(
+    dynamic_sig_trait_default_type_error_refused_by_check,
+    r#"{
+    let st = mod m dynamic {
+        sig {
+            trait T {
+                val m: fn(self) -> i64;
+                val d: fn(self) -> i64 = |s| T::m(s) + "x"
+            };
+            impl T for i64;
+            val v: i64
+        };
+        source "impl T for i64 { let m = |s| s }; let v = T::d(5)"
+    };
+    (st, m::v)
+}"#,
+    refused("cannot compute");
+    FuseExpect::None
+);
+
+run!(
+    dynamic_sig_trait_default_undefined_name_refused_by_check,
+    r#"{
+    let st = mod m dynamic {
+        sig {
+            trait T {
+                val m: fn(self) -> i64;
+                val d: fn(self) -> i64 = |s| nosuch(T::m(s))
+            };
+            impl T for i64;
+            val v: i64
+        };
+        source "impl T for i64 { let m = |s| s }; let v = T::d(5)"
+    };
+    (st, m::v)
+}"#,
+    refused("nosuch not defined");
+    FuseExpect::None
+);
+
+run!(
+    dynamic_sig_trait_default_uses_host_scope_and_survives_reload,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 6 => s + 1, _ => never() };
+    let src = select step {
+        0 => "type C = Abstract<i64>; impl Sh for C { let sh = |c| c.0 }; let mk = |x| C(x)",
+        3 => "type C = Abstract<i64>; impl Sh for C { let sh = |c| c.0 * 10 }; let mk = |x| C(x)",
+        _ => never()
+    };
+    let st = mod m dynamic {
+        sig {
+            trait Sh {
+                val sh: fn(self) -> i64;
+                val twice: fn(self) -> i64 = |s| array::len([sh(s)]) + sh(s)
+            };
+            type C;
+            impl Sh for C;
+            val mk: fn(x: i64) -> C
+        };
+        source src
+    };
+    let out = select st { error as _ => -1, null as _ => m::Sh::twice(m::mk(2)) };
+    let seen = array::group(out, |n, _| n == 2);
+    seen
+}"#,
+    prints("[i64:3, i64:21]")
+);
+
+run!(
+    dynamic_sig_trait_default_does_not_leak_host_imports_to_guest,
+    r#"{
+    let st = mod m dynamic {
+        sig {
+            trait Sh {
+                val sh: fn(self) -> i64;
+                val twice: fn(self) -> i64 = |s| array::len([sh(s)]) + sh(s)
+            };
+            val v: i64
+        };
+        source "let v = array::len([1])"
+    };
+    select st { error as e => "[e]", null as _ => "ok" }
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("array::len not defined"))
+);
+
+// Dynamic module top-level statements enforce `#[native]` target placement
+// everywhere and fuse/verify `#[native]` when fusion is enabled.
+
+run!(
+    dynamic_module_top_level_native_placement_refused_in_all_modes,
+    r##"{
+    let st = mod foo dynamic {
+        sig { val v: i64 };
+        source "#\[native\]\nlet f = |x: i64| x + 1;\nlet v = f(2)"
+    };
+    select st { error as e => "[e]", null as _ => "ok" }
+}"##,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("not a function"))
+);
+
+run!(
+    dynamic_module_top_level_pure_native_loads_and_runs,
+    r##"{
+    let k = 5;
+    let st = mod foo dynamic {
+        sig { use core; use super::k; val v: i64 };
+        source "let v = #\[native\] (k + 1)"
+    };
+    select st { error as e => "err [e]", null as _ => "ok [foo::v]" }
+}"##,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "ok 6")
+);
+
+#[tokio::test]
+async fn dynamic_module_top_level_unfusable_native_refused_when_fused() {
+    let code = r##"{
+        let k = 5;
+        let st = mod foo dynamic {
+            sig { use core; use super::k; val v: i64 };
+            source "let v = #\[native\] (count(k) + 1)"
+        };
+        select st { error as e => "[e]", null as _ => "ok [foo::v]" }
+    }"##;
+    let (v, _) = graphix_package_core::testing::eval(code, crate::TEST_REGISTER)
+        .await
+        .expect("outer script compiles and returns DynamicLoadError");
+    let s = format!("{v}");
+    assert!(
+        s.contains("did not fully fuse") && s.contains("count"),
+        "expected #[native] refusal on loaded top-level statement, got: {s}"
+    );
+}
