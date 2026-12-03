@@ -2333,8 +2333,12 @@ impl CallSite {
         {
             let instance = g.instance_id();
             let instance_ftype = apply.typ();
-            // A recursive lazy bind: its body stays lazy.
-            let already_active = ctx.resolving(f.id, &identity).is_some();
+            // A recursive lazy bind: its body stays lazy once the same
+            // `(def, identity, param types)` is active or past the reentry cap.
+            let already_active = !matches!(
+                ctx.resolving(f.id, &identity, Some(instance_ftype.as_ref())),
+                crate::ResolvingMatch::None
+            );
             ctx.push_resolving(
                 f.id,
                 ResolvingLambda {
@@ -2442,40 +2446,28 @@ impl CallSite {
         def: &LambdaDef,
     ) -> Result<()> {
         // A site reached while an instantiation with the same fn-arg
-        // identity is resolving is a self-call and shares that instance;
-        // a different identity is a fresh instantiation.
+        // identity and parameter types is resolving is a self-call and
+        // shares that instance; distinct parameter types bind statically up
+        // to the reentry depth cap, falling back to a lazy dynamic edge past
+        // the cap.
         let identity = self.fn_arg_identity(ctx);
-        // CR claude for claude: [perf/medium] The knot tells instantiations apart by
-        // `FnArgIdentity` alone, which holds no types: `impl<'a: Total> Total for
-        // Array<'a>` called on `Array<Array<i64>>` reaches its own definition at
-        // `Array<i64>` while the outer instance resolves, and the inner site takes that
-        // instance, at the outer type, as its static target. The node-walk still
-        // answers right (the edge binds lazily at the site's own type), but no kernel
-        // is built: `#[native] Total::total(xs)` passes over `Array<i64>` and is
-        // refused over `Array<Array<i64>>` with "a self-call passes a formal a value of
-        // another shape", though the chain is three known instances. Share the active
-        // instance only where the site's parameter types are the active one's too and
-        // bind any other statically as a fresh instance; a recursion whose type grows
-        // needs a bound that keeps the lazy edge, which is the decision here. probe:
-        // design/review-2026-11-16/repro/c-lambda-generic-impl-reentry-not-native.gx
-        // (c-lambda-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q20.4a): key static instance
-        // sharing by `(FnArgIdentity, parameter types)` with a depth cap falling back
-        // to lazy edges past the cap.
-        let active = ctx.resolving(def.id, &identity);
-        if let Some(active) = active {
-            let scope = self.scope.clone();
-            self.prepare_bind(ctx, &scope, self.flags, def)?;
-            self.typecheck_static_defaults(ctx, def)?;
-            if self.ftype.is_none() {
-                bail!("statically resolving an untyped call site: {}", self.spec)
+        match ctx.resolving(def.id, &identity, self.ftype.as_deref()) {
+            crate::ResolvingMatch::Same(active) => {
+                let scope = self.scope.clone();
+                self.prepare_bind(ctx, &scope, self.flags, def)?;
+                self.typecheck_static_defaults(ctx, def)?;
+                if self.ftype.is_none() {
+                    bail!("statically resolving an untyped call site: {}", self.spec)
+                }
+                self.static_target = Some(StaticCallTarget {
+                    definition: def.id,
+                    instance: active.instance,
+                    ftype: TArc::new(active.ftype.resolve_tvars()),
+                });
+                return Ok(());
             }
-            self.static_target = Some(StaticCallTarget {
-                definition: def.id,
-                instance: active.instance,
-                ftype: TArc::new(active.ftype.resolve_tvars()),
-            });
-            return Ok(());
+            crate::ResolvingMatch::DepthCap => return Ok(()),
+            crate::ResolvingMatch::None => (),
         }
         let p = profile::phase(Phase::TaskFork);
         let mut task = ctx.fork();

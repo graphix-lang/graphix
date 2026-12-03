@@ -99,6 +99,159 @@ impl HolderReads {
     }
 }
 
+/// Refuse a `let rec` whose body contains a direct self-call outside every
+/// `select` arm, nested lambda, and `seq` step (naming `select` as what ends
+/// a recursion).
+fn check_unguarded_recursion(pat: &expr::StructurePattern, value: &Expr) -> Result<()> {
+    let mut scope: SmallVec<[(ArcStr, bool); 8]> = SmallVec::new();
+    pat.with_names(&mut |n| scope.push((n.clone(), true)));
+    if scope.is_empty() {
+        return Ok(());
+    }
+    check_unguarded_rec_value(value, &mut scope)
+}
+
+fn check_unguarded_rec_value(
+    e: &Expr,
+    scope: &mut SmallVec<[(ArcStr, bool); 8]>,
+) -> Result<()> {
+    match &e.unparen().kind {
+        ExprKind::Lambda(lam) => {
+            let mark = scope.len();
+            for arg in lam.args.iter() {
+                if let Some(d) = arg.kind.default() {
+                    walk_unguarded_rec(d, scope)?;
+                }
+                arg.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+            }
+            if let expr::LambdaBody::Expr(body) = &lam.body {
+                walk_unguarded_rec(body, scope)?;
+            }
+            scope.truncate(mark);
+            Ok(())
+        }
+        ExprKind::Block { exprs } => {
+            let Some((last, init)) = exprs.split_last() else { return Ok(()) };
+            let mark = scope.len();
+            for stmt in init {
+                if let ExprKind::Bind(b) = &stmt.kind {
+                    b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+                }
+            }
+            let r = check_unguarded_rec_value(last, scope);
+            scope.truncate(mark);
+            r
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_rec_name(path: &ModPath, scope: &[(ArcStr, bool)]) -> bool {
+    let mut parts = netidx_core::path::Path::parts(&path.0);
+    let Some(first) = parts.next() else { return false };
+    if parts.next().is_some() {
+        return false;
+    }
+    scope.iter().rev().find(|(n, _)| n.as_str() == first).is_some_and(|(_, rec)| *rec)
+}
+
+fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Result<()> {
+    use ExprKind::*;
+    crate::stack::ensure_sufficient(|| match &e.kind {
+        Lambda(_) => Ok(()),
+        Select(sel) => walk_unguarded_rec(&sel.arg, scope),
+        Seq(sq) => {
+            if let Some(a) = &sq.abort {
+                walk_unguarded_rec(a, scope)?;
+            }
+            if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                walk_unguarded_rec(f, scope)?;
+            }
+            if let Some(t) = &sq.trigger {
+                walk_unguarded_rec(t.expr(), scope)?;
+            }
+            Ok(())
+        }
+        SeqMachine(m) => walk_unguarded_rec(&m.pc, scope),
+        Apply(a) => {
+            if let Ref { name } = &a.function.unparen().kind
+                && is_rec_name(name, scope)
+            {
+                bailat!(
+                    e,
+                    "recursive call to `{name}` sits outside every `select` arm, \
+                     nested lambda, and `seq` step, so it cannot stop: guard the \
+                     recursive call in a `select` arm"
+                );
+            }
+            walk_unguarded_rec(&a.function, scope)?;
+            for (_, arg) in a.args.iter() {
+                walk_unguarded_rec(arg, scope)?;
+            }
+            Ok(())
+        }
+        Bind(b) => {
+            if b.rec {
+                b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+                walk_unguarded_rec(&b.value, scope)
+            } else {
+                walk_unguarded_rec(&b.value, scope)?;
+                let is_alias = matches!(
+                    &b.value.unparen().kind,
+                    Ref { name } if is_rec_name(name, scope)
+                );
+                if is_alias && let Some(n) = b.pattern.single_bind() {
+                    scope.push((n.clone(), true));
+                } else {
+                    b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+                }
+                Ok(())
+            }
+        }
+        Block { exprs } => {
+            let mark = scope.len();
+            let mut r = Ok(());
+            for stmt in exprs.iter() {
+                if r.is_ok() {
+                    r = walk_unguarded_rec(stmt, scope);
+                }
+            }
+            scope.truncate(mark);
+            r
+        }
+        Catch(c) => {
+            if let Some(m) = c.role.manual() {
+                walk_unguarded_rec(m, scope)?;
+            }
+            let mark = scope.len();
+            scope.push((c.bind.name.clone(), false));
+            let mut r = walk_unguarded_rec(&c.handler, scope);
+            if r.is_ok()
+                && let Some(a) = c.role.action()
+            {
+                r = walk_unguarded_rec(a, scope);
+            }
+            scope.truncate(mark);
+            r
+        }
+        Module { value, .. } => match &**value {
+            expr::ModuleKind::Dynamic { source, .. } => walk_unguarded_rec(source, scope),
+            expr::ModuleKind::Resolved { .. } | expr::ModuleKind::Unresolved { .. } => {
+                Ok(())
+            }
+        },
+        _ => {
+            let mut r = Ok(());
+            e.for_each_child(&mut |c| {
+                if r.is_ok() {
+                    r = walk_unguarded_rec(c, scope);
+                }
+            });
+            r
+        }
+    })
+}
+
 /// Whether `e` is a literal that holds its parts, under any grouping
 /// parentheses: an array, list, map, tuple, variant or struct.
 fn holds_literally(e: &Expr) -> bool {
@@ -740,21 +893,6 @@ impl Bind {
                 }
                 None => Type::empty_tvar(),
             };
-            // CR claude for claude: [risk/medium] A `let rec` whose self-call sits
-            // outside every select arm, nested lambda and seq step can never stop, and
-            // nothing says so: a call is an activation whether or not its argument has
-            // a value, so `walk(n.next$)` unfolds past the last node. The node-walk
-            // binds activations until a budget or memory ends it; fused, the tail loop
-            // spins in native code that no budget counts and prints nothing until the
-            // interrupt. The check accepts it with no warning. Either warn or refuse
-            // here where the body reaches a self-call with none of those three around
-            // it, naming `select` as what ends a recursion, or state the rule in the
-            // skill and the book. probe:
-            // design/review-2026-11-16/repro/x-recursion-bottom-ended-recursion.gx
-            // (x-recursion-02)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.3a): refuse a `let
-            // rec` whose self-call sits outside every `select` arm, nested lambda, and
-            // `seq` step (naming `select` as what ends a recursion).
             if *rec {
                 // the name is its definition's own signature while the
                 // definition is checked: its body, built then, calls that
@@ -1304,12 +1442,20 @@ impl Update for Bind {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id)) {
+        let res = match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id))
+        {
             (Err(e), Some((name, typ))) => {
                 Err(Told::over(e, &format_compact!("val {name} is declared {typ}")))
             }
             (res, _) => res,
+        };
+        res?;
+        if let ExprKind::Bind(b) = &self.spec.kind
+            && b.rec
+        {
+            check_unguarded_recursion(&b.pattern, &b.value)?;
         }
+        Ok(())
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {

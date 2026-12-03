@@ -16,7 +16,8 @@ use tokio::{sync::mpsc, time::Duration};
 
 /// An unbounded sync tail loop: `v + 1` wraps, so it spins forever
 /// within one cycle. Native in jit mode, node-walked in interp mode.
-const TAIL_LOOP: &str = "{ let rec f = |v: i64| -> i64 f(v + 1); f(0) }";
+const TAIL_LOOP: &str = "{ let rec f = |v: i64| -> i64 \
+     select v { -1 => 0, _ => f(v + 1) }; f(0) }";
 
 /// An unbounded recursion that is not a tail call: each level waits on
 /// the next, so the interrupt lands with every level still open.

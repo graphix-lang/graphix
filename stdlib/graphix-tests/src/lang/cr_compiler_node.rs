@@ -2991,3 +2991,181 @@ run!(
 }"#,
     prints("[i64:1, i64:1]")
 );
+
+// `==` and `!=` over references subscribe to operand reference cells' moves so
+// comparisons over held copies stay consistent with `*held` and live refs.
+
+run!(
+    ref_eq_and_ne_over_held_copy_tracks_moving_place,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 8 => s + 1, _ => never() };
+    let a = [10, 20, 30];
+    let i = 0;
+    let r = &a[i];
+    let held: &i64 = never();
+    held <- once(r);
+    i <- (select step { 3 => null, _ => never() }) ~ 2;
+    let eq_copy = held == &a[0];
+    let ne_copy = held != &a[0];
+    let eq_live = r == &a[0];
+    let tup_copy = (held, 1) == (&a[0], 1);
+    select step { 6 => (i, *held, eq_live, eq_copy, ne_copy, tup_copy), _ => never() }
+}"#,
+    prints("[i64:2, i64:30, false, false, true, false]")
+);
+
+run!(
+    ref_eq_over_held_copy_recomputes_quietly_on_arm_wake,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 10 => s + 1, _ => never() };
+    let a = [10, 20, 30];
+    let i = 0;
+    let r = &a[i];
+    let held: &i64 = never();
+    held <- once(r);
+    let is_on = true;
+    is_on <- select step { 2 => false, 6 => true, _ => never() };
+    i <- select step { 4 => 2, _ => never() };
+    let hits = 0;
+    let res = select is_on {
+        true => {
+            let eq = held == &a[0];
+            hits <- eq ~ hits + 1;
+            eq
+        },
+        false => true
+    };
+    select step { 9 => (res, hits), _ => never() }
+}"#,
+    prints("[false, i64:1]")
+);
+
+run!(
+    ref_eq_does_not_fire_on_in_place_referent_write,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 8 => s + 1, _ => never() };
+    let a = [10, 20, 30];
+    let i = 0;
+    let r = &a[i];
+    let held: &i64 = never();
+    held <- once(r);
+    a <- select step { 3 => [99, 20, 30], _ => never() };
+    let eq_live = r == &a[0];
+    let eq_copy = held == &a[0];
+    let eq_static = &a[0] == &a[0];
+    let hits_live = count(eq_live);
+    let hits_copy = count(eq_copy);
+    let hits_static = count(eq_static);
+    select step { 6 => (*held, eq_live, eq_copy, eq_static, hits_live, hits_copy, hits_static), _ => never() }
+}"#,
+    prints("[i64:99, true, true, true, i64:1, i64:1, i64:1]")
+);
+
+run!(
+    ref_eq_before_byref_in_same_block_tracks_move,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 10 => s + 1, _ => never() };
+    let a = [10, 20, 30];
+    let i = 0;
+    let held: &i64 = never();
+    let eq_copy = held == &a[0];
+    let hits = count(eq_copy);
+    let r = &a[i];
+    held <- once(r);
+    i <- select step { 4 => 2, _ => never() };
+    select step { 8 => (i, *held, eq_copy, hits), _ => never() }
+}"#,
+    prints("[i64:2, i64:30, false, i64:2]")
+);
+
+// `let rec` refuses direct self-calls outside every `select` arm, nested
+// lambda, and `seq` step (naming `select` as what ends a recursion).
+
+run!(
+    let_rec_unguarded_self_call_refused,
+    r#"{
+    type N = {v: i64, next: [N, null]};
+    let rec walk = |n: N| -> null { let _ = n.v; walk(n.next$) };
+    let l: N = {v: 1, next: null};
+    walk(l)
+}"#,
+    refused("guard the recursive call in a `select` arm");
+    FuseExpect::None
+);
+
+run!(
+    let_rec_unguarded_aliased_self_call_refused,
+    r#"{
+    let rec f = |n: i64| -> i64 { let g = f; g(n - 1) };
+    f(3)
+}"#,
+    refused("guard the recursive call in a `select` arm");
+    FuseExpect::None
+);
+
+run!(
+    let_rec_unguarded_self_call_in_select_scrutinee_refused,
+    r#"{
+    let rec f = |n: i64| -> i64 select f(n) { 0 => 0, _ => 1 };
+    f(3)
+}"#,
+    refused("guard the recursive call in a `select` arm");
+    FuseExpect::None
+);
+
+run!(
+    let_rec_guarded_in_select_nested_lambda_seq_and_collection_allowed,
+    r#"{
+    type T = Array<T>;
+    let rec sum_tree = |t: T| -> i64 1 + array::fold(array::map(t, sum_tree), 0, |a, b| a + b);
+    let rec down = |n: i64| -> i64 select n { 0 => 0, _ => n + down(n - 1) };
+    let rec delayed = |n: i64| -> i64 {
+        let th = |_| select n { 0 => 0, _ => delayed(n - 1) + 1 };
+        th(0)
+    };
+    let rec shadow = |shadow: fn(x: i64) -> i64| -> i64 shadow(9);
+    let rec step_rec = |n: i64| -> i64 seq n { select n { 0 => 0, _ => step_rec(n - 1) + 2 } };
+    (sum_tree([[], [[]]]), down(4), delayed(3), shadow(|x| x + 1), step_rec(2))
+}"#,
+    prints("[i64:4, i64:10, i64:3, i64:10, i64:4]")
+);
+
+// Static instance sharing keys on `(FnArgIdentity, parameter types)` with a
+// depth cap falling back to lazy edges past the cap, so nested generic impl
+// re-entry fuses natively while type-growing polymorphic recursion terminates.
+
+run!(
+    generic_impl_reentry_fuses_native_across_nested_arrays,
+    r#"{
+    trait Total { val total: fn(self) -> i64 };
+    impl Total for i64 { let total = |s| s };
+    impl<'a: Total> Total for Array<'a> {
+        let total = |s| array::fold(s, 0, |acc, e| acc + Total::total(e))
+    };
+    let one = |xs: Array<i64>| #[native] Total::total(xs);
+    let two = |xs: Array<Array<i64>>| #[native] Total::total(xs);
+    let three = |xs: Array<Array<Array<i64>>>| #[native] Total::total(xs);
+    (one([1, 2, 3]), two([[1, 2], [3]]), three([[[1], [2]], [[3]]]))
+}"#,
+    prints("[i64:6, i64:6, i64:6]")
+);
+
+run!(
+    polymorphic_type_growing_recursion_hits_cap_and_falls_back_lazily,
+    r#"{
+    trait Grow { val grow: fn(self, n: i64) -> i64 };
+    impl Grow for i64 {
+        let grow = |s, n| select n { 0 => 0, _ => 1 + Grow::grow([s], n - 1) }
+    };
+    impl<'a: Grow> Grow for Array<'a> {
+        let grow = |s, n| select n { 0 => 0, _ => 1 + Grow::grow([s], n - 1) }
+    };
+    Grow::grow(1, 20)
+}"#,
+    is(Value::I64(20));
+    FuseExpect::None
+);

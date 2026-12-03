@@ -17,7 +17,8 @@ use std::{
 
 /// A pure infinite tail recursion that wedges on the FIRST cycle,
 /// inside the shell's env load, before the input loop exists.
-const FIRST_CYCLE_WEDGE: &str = "{ let rec f = |v: i64| -> i64 f(v + i64:1); f(i64:0) }";
+const FIRST_CYCLE_WEDGE: &str = "{ let rec f = |v: i64| -> i64 \
+     select v { i64:-1 => i64:0, _ => f(v + i64:1) }; f(i64:0) }";
 
 /// Prints one value, then a timer moves `x` and the recursion spins
 /// inside a later cycle, while the input loop is live.

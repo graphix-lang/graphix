@@ -23,7 +23,8 @@ use std::{
 
 const RESET: &str = "interrupted: the session was reset";
 const BUSY: &str = "ctrl-c stops nothing";
-const WEDGE: &str = "{ let rec f = |v: i64| -> i64 f(v + i64:1); f(i64:0) }";
+const WEDGE: &str = "{ let rec f = |v: i64| -> i64 \
+     select v { i64:-1 => i64:0, _ => f(v + i64:1) }; f(i64:0) }";
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn collect(mut r: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {

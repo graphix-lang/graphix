@@ -1451,22 +1451,60 @@ impl Resolving {
     }
 }
 
+/// Maximum number of nested static instantiations of the same `(def, identity)`
+/// at distinct parameter types before falling back to a lazy dynamic edge.
+const MAX_REENTRY_DEPTH: usize = 16;
+
+/// Outcome of looking up `(def, identity, site_ftype)` on the active
+/// instantiation stack.
+pub(crate) enum ResolvingMatch {
+    None,
+    Same(ResolvingLambda),
+    DepthCap,
+}
+
+fn same_param_types(a: &FnType, b: &FnType) -> bool {
+    a.args.len() == b.args.len()
+        && a.args
+            .iter()
+            .zip(b.args.iter())
+            .all(|(x, y)| x.typ.resolve_tvars() == y.typ.resolve_tvars())
+        && match (&a.vargs, &b.vargs) {
+            (Some(x), Some(y)) => x.resolve_tvars() == y.resolve_tvars(),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 impl CompileCtx {
     pub(crate) fn instance_node_type(&mut self, id: ExprId) -> Option<Type> {
         self.body.as_mut()?.types.as_mut()?.typ(id)
     }
 
-    /// The active instantiation of `def` with exactly this identity.
+    /// The active instantiation of `def` with this identity and parameter types,
+    /// or `DepthCap` once nested instantiations at distinct parameter types
+    /// reach [`MAX_REENTRY_DEPTH`].
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
         identity: &FnArgIdentity,
-    ) -> Option<ResolvingLambda> {
+        site_ftype: Option<&FnType>,
+    ) -> ResolvingMatch {
         let stack = self.resolving_lambdas.lock();
-        stack
-            .iter()
-            .find(|f| f.def == def && f.r.identity == *identity)
-            .map(|f| f.r.clone())
+        let mut depth = 0usize;
+        for f in stack.iter() {
+            if f.def == def && f.r.identity == *identity {
+                if site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype)) {
+                    return ResolvingMatch::Same(f.r.clone());
+                }
+                depth += 1;
+            }
+        }
+        if depth >= MAX_REENTRY_DEPTH {
+            ResolvingMatch::DepthCap
+        } else {
+            ResolvingMatch::None
+        }
     }
 
     /// Enter the check of `id`'s default for `label`; false when it is
@@ -2345,9 +2383,34 @@ impl<'a> ExecCtx<'a> {
     /// is its own cell): equal results mean equal values, references
     /// equal when they name one place.
     pub fn ref_targets(&self, t: &Type, v: &Value) -> Value {
+        self.ref_targets_with(t, v, &mut |_| ())
+    }
+
+    /// [`Self::ref_targets`], also recording every moving place reference
+    /// cell encountered into `cells` (deduplicated).
+    pub(crate) fn ref_targets_collecting(
+        &self,
+        t: &Type,
+        v: &Value,
+        cells: &mut SmallVec<[BindId; 4]>,
+    ) -> Value {
+        self.ref_targets_with(t, v, &mut |cell| {
+            if self.rt.ref_path(&cell).is_some() && !cells.contains(&cell) {
+                cells.push(cell);
+            }
+        })
+    }
+
+    fn ref_targets_with(
+        &self,
+        t: &Type,
+        v: &Value,
+        on_cell: &mut dyn FnMut(BindId),
+    ) -> Value {
         use node::place::Step;
         t.map_refs(&self.env, v, &mut |r| match node::bind::ref_cell(r) {
             Some(cell) => {
+                on_cell(cell);
                 let (root, path) = node::bind::ref_target(self, cell);
                 let root = self.rt.var_of(root).id();
                 let steps = path.iter().map(|s| match s {

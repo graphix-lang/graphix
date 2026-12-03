@@ -1,6 +1,10 @@
-use super::{CFlag, WakeBit, compiler::compile, coretraits, dense_gate};
+use super::{
+    CFlag, VarRead, WakeBit, compiler::compile, coretraits, delivered_view, dense_gate,
+    place::RefPath, read_var_by,
+};
 use crate::{
-    CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, defetyp,
+    BindId, CompileCtx, ExecCtx, Node, NodeView, Refs, Scope, Tag, TagValue, Update,
+    defetyp,
     env::Env,
     expr::{Expr, ExprId, Told},
     fusion::{
@@ -15,6 +19,7 @@ use crate::{
         nodes::{NodeTag, decode_node, put_tag},
     },
     node::error::{diagnostic_site, report_failure},
+    prune::ReadStamp,
     typ::{Bound, TVar, Type, bounds},
     wrap,
 };
@@ -59,7 +64,7 @@ pub enum BoolOp {
 /// `typecheck_own`, which an instance runs again only for an operator that
 /// `settles` and whose row its definition's check did not record.
 macro_rules! binary_node {
-    ($name:ident, $typ:expr, $(state: $state:ty,)? $(settles: $settles:literal,)? { $($methods:tt)* }) => {
+    ($name:ident, $typ:expr, $(state: $state:ty,)? $(settles: $settles:literal,)? $(top_id: $has_top:ident,)? { $($methods:tt)* }) => {
         #[derive(Debug)]
         pub struct $name {
             pub(crate) spec: Arc<Expr>,
@@ -73,6 +78,7 @@ macro_rules! binary_node {
                 /// the operator's own
                 state: $state,
             )?
+            $($has_top: ExprId,)?
         }
 
         impl $name {
@@ -88,7 +94,8 @@ macro_rules! binary_node {
                 let lhs = compile(ctx, flags, lhs.clone(), scope, top_id)?;
                 let rhs = compile(ctx, flags, rhs.clone(), scope, top_id)?;
                 let typ = ctx.instance_node_type(spec.id).unwrap_or_else(|| $typ);
-                Ok(Self::node(spec, typ, lhs, rhs, Default::default()))
+                $(let $has_top = top_id;)?
+                Ok(Self::node(spec, typ, lhs, rhs, Default::default() $(, $has_top)?))
             }
 
             pub(crate) fn image_decode(
@@ -99,8 +106,9 @@ macro_rules! binary_node {
                 let typ = Type::decode(buf)?;
                 let lhs = decode_node(ctx, buf)?;
                 let rhs = decode_node(ctx, buf)?;
+                $(let $has_top = ExprId::decode(buf)?;)?
                 let fork = crate::cost::ForkSite::image_decode(buf)?;
-                Ok(Self::node(spec, typ, lhs, rhs, fork))
+                Ok(Self::node(spec, typ, lhs, rhs, fork $(, $has_top)?))
             }
 
             fn node(
@@ -109,6 +117,7 @@ macro_rules! binary_node {
                 lhs: Node,
                 rhs: Node,
                 fork: crate::cost::ForkSite,
+                $($has_top: ExprId,)?
             ) -> Node {
                 Node::new(Self {
                     spec,
@@ -119,19 +128,41 @@ macro_rules! binary_node {
                     slept: WakeBit::default(),
                     fork,
                     $(state: <$state>::default(),)?
+                    $($has_top,)?
                 })
             }
         }
 
         impl Update for $name {
             fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+                $(
+                    let _ = self.$has_top;
+                    if self.state.has_watched() {
+                        return Err(PackError::Application(crate::image::NOT_QUIESCENT));
+                    }
+                )?
                 put_tag(NodeTag::$name, buf);
                 self.spec.encode(buf)?;
                 self.typ.encode(buf)?;
                 self.lhs.image_encode(buf)?;
                 self.rhs.image_encode(buf)?;
+                $(self.$has_top.encode(buf)?;)?
                 self.fork.image_encode(buf)
             }
+
+            $(
+                fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+                    self.state.release(ctx, self.$has_top);
+                    self.lhs.delete(ctx);
+                    self.rhs.delete(ctx);
+                }
+
+                fn refs(&self, refs: &mut Refs) {
+                    self.lhs.refs(refs);
+                    self.rhs.refs(refs);
+                    self.state.refs(refs);
+                }
+            )?
 
             fn spec(&self) -> &Expr {
                 &self.spec
@@ -245,14 +276,73 @@ fn compared_by_bounds(env: &Env, lt: &Type, rt: &Type, holds: Bound) -> Result<(
 }
 
 macro_rules! compare_op {
-    ($name:ident, $op:tt, $ordered:literal) => {
+    ($name:ident, $op:tt, false) => {
+        binary_node!($name, Type::boolean(), state: Equality, top_id: top_id, {
+            fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+                if matches!(self.state, Equality::Undecided) {
+                    self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), false);
+                }
+                let woke = self.slept.take();
+                let (lhs, rhs) = (&mut self.lhs, &mut self.rhs);
+                self.fork.decide_siblings(ctx, 2, [&*lhs, &*rhs].into_iter());
+                let (l, r) = crate::branch::join2(
+                    &mut self.fork,
+                    ctx,
+                    |c| lhs.update(c),
+                    |c| rhs.update(c),
+                );
+                let mut tag = l.tag().join(r.tag());
+                if tag.is_bottom() {
+                    self.state.release(ctx, self.top_id);
+                    return self.resident.set_bottom_as(tag);
+                }
+                if let Equality::Targets(w) = &mut self.state {
+                    w.read.read(ctx.rt.cycle());
+                    tag = tag.join(w.watch_tag(ctx, self.top_id));
+                }
+                dense_gate!(self.resident, tag, false, woke);
+                let v = match &mut self.state {
+                    Equality::Targets(w) => {
+                        let mut cells: SmallVec<[BindId; 4]> = SmallVec::new();
+                        let lv = l.with_value(|v| ctx.ref_targets_collecting(&w.typ, v, &mut cells));
+                        let rv = r.with_value(|v| ctx.ref_targets_collecting(&w.typ, v, &mut cells));
+                        w.sync(ctx, self.top_id, &cells);
+                        coretraits::with_value_hooks(ctx, || (lv $op rv).into())
+                    }
+                    Equality::Values { hooks: false } => {
+                        l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
+                    }
+                    _ => coretraits::with_value_hooks(ctx, || {
+                        l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
+                    }),
+                };
+                let changed = self.resident.tag().is_bottom()
+                    || self.resident.with_value(|old| old != &v);
+                let tag = tag.moved_if(woke && !tag.triggers() && changed);
+                self.resident.set(TagValue::tagged(v, tag))
+            }
+
+            fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
+                emit_cmp_node(cx, CmpOp::$name, &self.lhs, &self.rhs)
+            }
+        });
+
+        impl $name {
+            fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+                let (lt, rt) = (self.lhs.typ(), self.rhs.typ());
+                wrap!(self, compared_by_bounds(&ctx.env, lt, rt, Bound::Discernible))?;
+                Ok(())
+            }
+        }
+    };
+    ($name:ident, $op:tt, true) => {
         binary_node!($name, Type::boolean(), state: Equality, {
             fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 if matches!(self.state, Equality::Undecided) {
-                    self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), $ordered);
+                    self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), true);
                 }
                 let (l, r, trig, tag) = gated_operands!(self, ctx);
-                if $ordered && matches!(self.state, Equality::Targets(_)) {
+                if matches!(self.state, Equality::Targets(_)) {
                     let valid = coretraits::with_value_hooks(ctx, || {
                         l.with_value(crate::reference::orderable)
                             && r.with_value(crate::reference::orderable)
@@ -268,28 +358,6 @@ macro_rules! compare_op {
                     }
                 }
                 let v = match &self.state {
-                    // CR claude for claude: [bug/medium] A comparison over a held copy of
-                    // a moving reference keeps its answer after the reference moves:
-                    // with `held <- once(&a[i])` and `i` moved from 0 to 2, `held ==
-                    // &a[0]` still says true while `*held` reads a[2] and the same
-                    // comparison over `tick ~ held` says false. The targets are
-                    // resolved only when an operand fires, and a copy does not fire
-                    // when its cell's path moves; `*held` follows the move because
-                    // Deref reads the cell with interest. Either the comparison reads
-                    // the cells of its operands with interest too, or the rule
-                    // 'compares by where it points now' is narrowed to 'when an operand
-                    // fires' in design/place_references.md. probe:
-                    // design/review-2026-11-16/repro/x-refs-held-copy-stale-equality.gx
-                    // (x-refs-04)
-                    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.2a): have
-                    // `==`/`!=` over references (`Equality::Targets`) subscribe to
-                    // operand reference cells' moves so held copies stay consistent
-                    // with `*held` and `r == &a[0]`.
-                    Equality::Targets(t) if !$ordered => {
-                        let lv = l.with_value(|v| ctx.ref_targets(t, v));
-                        let rv = r.with_value(|v| ctx.ref_targets(t, v));
-                        coretraits::with_value_hooks(ctx, || (lv $op rv).into())
-                    }
                     Equality::Values { hooks: false } => {
                         l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
                     }
@@ -308,11 +376,7 @@ macro_rules! compare_op {
         impl $name {
             fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 let (lt, rt) = (self.lhs.typ(), self.rhs.typ());
-                let holds = match $ordered {
-                    true => Bound::Ordered,
-                    false => Bound::Discernible,
-                };
-                wrap!(self, compared_by_bounds(&ctx.env, lt, rt, holds))?;
+                wrap!(self, compared_by_bounds(&ctx.env, lt, rt, Bound::Ordered))?;
                 Ok(())
             }
         }
@@ -326,6 +390,94 @@ compare_op!(Gt, >, true);
 compare_op!(Lte, <=, true);
 compare_op!(Gte, >=, true);
 
+/// Moving place reference cells watched by an `==`/`!=` over references so
+/// comparisons over held copies wake and recompute when a cell's path moves.
+#[derive(Debug)]
+struct TargetWatch {
+    typ: Type,
+    watched: SmallVec<[(BindId, RefPath); 2]>,
+    read: ReadStamp,
+}
+
+impl TargetWatch {
+    fn new(typ: Type) -> Self {
+        Self { typ, watched: SmallVec::new(), read: ReadStamp::default() }
+    }
+
+    fn watch_tag(&self, ctx: &ExecCtx<'_>, top_id: ExprId) -> Tag {
+        let mut out = Tag::STALE;
+        for (cell, prev) in self.watched.iter() {
+            if let crate::branch::RtView::Fork(f) = &ctx.rt {
+                f.note_read(*cell);
+            }
+            if ctx.rt.ref_path(cell) == Some(prev) {
+                continue;
+            }
+            if super::wake::owed(ctx, cell) {
+                out = out.join(Tag::FIRED);
+                continue;
+            }
+            let ctag = match read_var_by(ctx, cell, top_id, Some(&self.read)) {
+                Some(VarRead::Late(ctv)) => ctv.tag(),
+                Some(VarRead::Delivered(ctv)) => delivered_view(ctx.event, ctv).tag(),
+                Some(VarRead::Standing(..)) | None => Tag::STALE,
+            };
+            let etag = if ctag.triggers() {
+                Tag::FIRED
+            } else if ctag.moved() {
+                Tag::MOVED
+            } else {
+                Tag::STALE
+            };
+            out = out.join(etag);
+        }
+        out
+    }
+
+    fn sync(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId, cells: &[BindId]) {
+        let same_set = self.watched.len() == cells.len()
+            && self.watched.iter().all(|(c, _)| cells.contains(c));
+        if same_set {
+            for (cell, path) in self.watched.iter_mut() {
+                if let Some(cur) = ctx.rt.ref_path(cell)
+                    && cur != path
+                {
+                    *path = cur.clone();
+                }
+            }
+            return;
+        }
+        ctx.event.learned = true;
+        let reader = ctx.stamped_reader(top_id, Some(&self.read));
+        for (old, _) in self.watched.iter() {
+            if !cells.contains(old) {
+                ctx.unref_reader(*old, reader.clone());
+            }
+        }
+        for &new in cells.iter() {
+            if !self.watched.iter().any(|(c, _)| *c == new) {
+                ctx.ref_reader(new, reader.clone());
+            }
+        }
+        self.watched.clear();
+        for &cell in cells.iter() {
+            if let Some(cur) = ctx.rt.ref_path(&cell) {
+                self.watched.push((cell, cur.clone()));
+            }
+        }
+    }
+
+    fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
+        if self.watched.is_empty() {
+            return;
+        }
+        let reader = ctx.stamped_reader(top_id, Some(&self.read));
+        for (cell, _) in self.watched.drain(..) {
+            ctx.unref_reader(cell, reader.clone());
+        }
+    }
+}
+
 /// How a comparison compares, decided at the first update from the
 /// operand type: by value, through the core-trait hooks only where an
 /// operand can hold an abstract value, or (`==` and `!=`) with each
@@ -338,7 +490,7 @@ enum Equality {
     Values {
         hooks: bool,
     },
-    Targets(Type),
+    Targets(Box<TargetWatch>),
 }
 
 impl Equality {
@@ -349,12 +501,30 @@ impl Equality {
             compared_refs(env, lhs, rhs)
         };
         match refs {
-            Some(t) => Self::Targets(t.clone()),
+            Some(t) => Self::Targets(Box::new(TargetWatch::new(t.clone()))),
             None => Self::Values {
                 hooks: [lhs, rhs]
                     .into_iter()
                     .any(|t| t.has_unbound() || t.holds_abstract(env)),
             },
+        }
+    }
+
+    fn has_watched(&self) -> bool {
+        matches!(self, Self::Targets(w) if !w.watched.is_empty())
+    }
+
+    fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
+        if let Self::Targets(w) = self {
+            w.release(ctx, top_id);
+        }
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        if let Self::Targets(w) = self {
+            for (cell, _) in w.watched.iter() {
+                refs.read(*cell);
+            }
         }
     }
 }

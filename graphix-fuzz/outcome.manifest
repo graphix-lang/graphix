@@ -71,7 +71,7 @@ trace	composite-qop-jun2026/01_composite_success_qop_segv.gx
 trace	composite-qop-jun2026/02_borrowed_inner_qop.gx
 reject	N: fn(len: iN, x: [iN, Array<_>]) -> bool throws _ is not data: data holds no function and no reference	concrete-refusal-order-sep2026/00_open_parse_target.gx
 trace	connect-instance-identity-aug2026/01_write_only_let_in_slot_callback.gx
-contained	ActivationBudget/ActivationBudget	connect-instance-identity-aug2026/02_connect_in_rec_arg.gx
+reject	N: recursive call to `f` sits outside every `select` arm, nested lambda, and `seq` step, so it cannot stop: guard the recursive call in a `select` arm	connect-instance-identity-aug2026/02_connect_in_rec_arg.gx
 trace	connect-instance-identity-aug2026/03_self_connect_in_rec_arm.gx
 trace	const-body-firing-jul2026/p1_empty_static.gx
 trace	const-body-firing-jul2026/p4_no_taint.gx

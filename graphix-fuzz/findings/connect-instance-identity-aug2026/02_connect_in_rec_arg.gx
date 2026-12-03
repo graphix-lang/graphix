@@ -1,3 +1,4 @@
+// expect: reject
 // bisect: divergence (interp != jit) — FIXED, kept as regress pin.
 // Found by soak aug18a (katana divergence_000003), 2026-08-20,
 // campaign binary 1b1778b3. interp: quiet (the argument bottoms —

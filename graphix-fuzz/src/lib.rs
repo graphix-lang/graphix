@@ -7689,14 +7689,14 @@ let handler = |x: i64| -> null { println("born"); println("got [x]"); null };"#;
             "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 \
              select n { 0 => acc, _ => f(n - 1, *(&acc) + 1) }; f(10, 0) }",
             // the node-walk's run is a runaway the activation budget stops
-            "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 f(n, *(&acc)); \
-             f(0, 0) }",
+            "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 \
+             select n { -1 => acc, _ => f(n, *(&acc)) }; f(0, 0) }",
         ] {
             let r = judged(code, hang_guard, budget).await;
             assert!(matches!(r, CheckOutcome::Agree(_)), "{code}: {r:?}");
         }
         let runaway = "{ #[tail_recursive] let rec f = |n: i64, acc: i64| -> i64 \
-                       f(n, *(&acc)); f(0, 0) }";
+                       select n { -1 => acc, _ => f(n, *(&acc)) }; f(0, 0) }";
         let opts = RunOpts { activations: budget, ..RunOpts::default() };
         let o = run_subject(
             runaway,
@@ -9362,8 +9362,8 @@ mod fusecheck_test {
     /// cycle, so no abort can land before the count is read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_budget_abort_leaves_the_count() {
-        let at_birth = "{let rec f = |n: i64| -> i64 n + f(n + {let s = i64:0; \
-                        s <- i64:0}); f(i64:0)}";
+        let at_birth = "{let rec f = |n: i64| -> i64 select n { i64:-1 => i64:0, \
+                        _ => n + f(n + {let s = i64:0; s <- i64:0}) }; f(i64:0)}";
         let at_first_input = "{let x = array::iter([i64:0, i64:2, i64:0, i64:4]); \
                               let rec f = |n: i64| -> i64 select n {i64:0 => i64:0, \
                               _ => i64:4 - f(n - i64:1)}; f(x - i64:1)}";
