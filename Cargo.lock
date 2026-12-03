@@ -3273,6 +3273,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "triomphe",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

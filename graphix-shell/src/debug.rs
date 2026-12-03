@@ -73,6 +73,7 @@ const ATTACH_EVERY: Duration = Duration::from_millis(50);
 const SOURCE_LINES: usize = 4;
 
 /// The directory the shell's debugger sockets live in.
+#[cfg(unix)]
 pub fn socket_dir() -> PathBuf {
     match dirs::runtime_dir() {
         Some(dir) => dir.join("graphix"),
@@ -82,6 +83,18 @@ pub fn socket_dir() -> PathBuf {
             std::env::temp_dir().join(format_compact!("graphix-{user}").as_str())
         }
     }
+}
+
+/// The directory recording offered debugger named pipes on Windows
+/// (`%LOCALAPPDATA%\graphix\debug`).
+#[cfg(windows)]
+pub fn socket_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("graphix").join("debug")
 }
 
 /// Where the process `pid` offers its debugger when it is given no path.
@@ -95,6 +108,27 @@ pub fn socket_of(pid: u32) -> PathBuf {
     PathBuf::from(format_compact!(r"\\.\pipe\graphix-debug-{pid}").as_str())
 }
 
+#[cfg(any(windows, test))]
+fn pipe_marker_name(pid: u32) -> CompactString {
+    format_compact!("debug-{pid}.pipe")
+}
+
+#[cfg(any(windows, test))]
+fn is_pipe_marker(name: &str) -> bool {
+    name.starts_with("debug-") && name.ends_with(".pipe")
+}
+
+/// Build a UTF-16 NUL-terminated SDDL string granting `GENERIC_ALL` only
+/// to `sid_wide` (`D:P(A;;GA;;;<sid>)`), with no inherited ACEs.
+#[cfg(any(windows, test))]
+fn owner_sddl_wide(sid_wide: &[u16]) -> Vec<u16> {
+    let mut sddl: Vec<u16> = "D:P(A;;GA;;;".encode_utf16().collect();
+    sddl.extend_from_slice(sid_wide);
+    sddl.push(b')' as u16);
+    sddl.push(0);
+    sddl
+}
+
 /// The shell's debugger of `gx`, which says `program` of it.
 fn debugger(gx: &GXHandle, program: Option<ArcStr>) -> Debugger {
     let debugger = Debugger::new(gx.clone()).with_types(graphix_lsp::display_type);
@@ -105,16 +139,23 @@ fn debugger(gx: &GXHandle, program: Option<ArcStr>) -> Debugger {
 }
 
 /// What a shell offers its debugger on, given back when it is dropped:
-/// a unix socket's file is removed. A pipe goes with its last handle.
+/// a unix socket's file or a Windows discovery marker is removed. A pipe
+/// goes with its last handle.
 pub(crate) struct Offered {
     #[cfg(unix)]
     socket: PathBuf,
+    #[cfg(windows)]
+    marker: Option<PathBuf>,
 }
 
-#[cfg(unix)]
 impl Drop for Offered {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket);
+        #[cfg(windows)]
+        if let Some(marker) = &self.marker {
+            let _ = std::fs::remove_file(marker);
+        }
     }
 }
 
@@ -156,7 +197,7 @@ pub(crate) fn offer(
     Ok(Offered { socket: path.to_path_buf() })
 }
 
-// CR claude for claude: [risk/medium] The Windows side of the debugger was written
+// CR claude for eric: [risk/medium] The Windows side of the debugger was written
 // with no Windows toolchain on the box: this `offer`, `open`, `socket_of` and
 // `offered` under cfg(windows), and `Debugger::listen_pipe` in graphix-rt, have never
 // been compiled or run. Build the workspace for a Windows target, then run the two
@@ -182,28 +223,205 @@ pub(crate) fn offer(
 // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.1a): implement owner-only DACL (current
 // user SID) on Windows named pipes, `%LOCALAPPDATA%\graphix\debug` target discovery, and the
 // Windows test twin; then readdress back to `for eric` solely for execution on Windows.
-/// Offer `gx`'s debugger on the named pipe `path`.
+// 2026-12-02 claude: Implemented per D85 Q24.1a: owner-only protected DACL
+// (`D:P(A;;GA;;;<current-user-sid>)` + `reject_remote_clients(true)`) via `win_pipe`,
+// `%LOCALAPPDATA%\graphix\debug\debug-<pid>.pipe` target discovery markers (cleaned on
+// drop and pruned in `offerings()` when `NotFound`), `ERROR_PIPE_BUSY` retry in `open`,
+// and Windows test twin `the_default_pipe_is_found_and_cleaned_up` in
+// `graphix-shell/tests/shell/debugger.rs`. `x86_64-pc-windows-gnu` is not installed in
+// this environment (all Win32 API signatures verified against cached `windows-sys-0.61.2`
+// and `tokio-1.54.1` sources). Readdressed back to `for eric` solely to compile and run
+// `graphix-shell/tests/shell/debugger.rs` on Windows.
+#[cfg(windows)]
+mod win_pipe {
+    use super::owner_sddl_wide;
+    use std::{ffi::c_void, io, mem::size_of, path::Path, ptr};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER, TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open Win32 handle owned by this guard.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A Win32 allocation freed with `LocalFree` (e.g. a self-relative
+    /// security descriptor or wide SID string).
+    pub(super) struct LocalMem(*mut c_void);
+
+    // SAFETY: The self-relative security descriptor returned by
+    // `ConvertStringSecurityDescriptorToSecurityDescriptorW` is immutable
+    // once constructed and may be shared and freed via `LocalFree` from
+    // any thread.
+    unsafe impl Send for LocalMem {}
+    unsafe impl Sync for LocalMem {}
+
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 LocalAlloc-family API.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// Build a self-relative `SECURITY_DESCRIPTOR` whose protected DACL
+    /// grants `GENERIC_ALL` exclusively to the current process's user SID.
+    pub(super) fn owner_security_descriptor() -> io::Result<LocalMem> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the
+        // current process; `token` receives the opened token handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _token = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: Querying required buffer length with a null output buffer.
+        let ok = unsafe {
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed)
+        };
+        if ok != 0 {
+            return Err(io::Error::other("GetTokenInformation unexpectedly succeeded"));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            || (needed as usize) < size_of::<TOKEN_USER>()
+        {
+            return Err(err);
+        }
+
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        // SAFETY: `buf` is 8-byte aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER`
+        // at the start of `buf`.
+        let sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if sid.is_null() {
+            return Err(io::Error::other("process token has no user SID"));
+        }
+
+        let mut sid_wide: *mut u16 = ptr::null_mut();
+        // SAFETY: `sid` points into `buf` which stays live for this call.
+        if unsafe { ConvertSidToStringSidW(sid, &mut sid_wide) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _sid_mem = LocalMem(sid_wide.cast());
+        if sid_wide.is_null() {
+            return Err(io::Error::other("ConvertSidToStringSidW returned null"));
+        }
+        let mut sid_len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        while unsafe { *sid_wide.add(sid_len) } != 0 {
+            sid_len += 1;
+        }
+        // SAFETY: `sid_wide` is valid for `sid_len` UTF-16 code units.
+        let sid_slice = unsafe { std::slice::from_raw_parts(sid_wide, sid_len) };
+
+        let sddl = owner_sddl_wide(sid_slice);
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is a NUL-terminated UTF-16 SDDL string.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if sd.is_null() {
+            return Err(io::Error::other("null security descriptor"));
+        }
+        Ok(LocalMem(sd))
+    }
+
+    pub(super) fn create(
+        name: &Path,
+        sd: &LocalMem,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first).reject_remote_clients(true);
+        // SAFETY: `sa` and `sd.0` remain valid for the synchronous
+        // `CreateNamedPipeW` call inside `create_with_security_attributes_raw`.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+        }
+    }
+}
+
+/// Offer `gx`'s debugger on the named pipe `path` with an owner-only DACL,
+/// recording the default pipe in [`socket_dir`] for target discovery.
 #[cfg(windows)]
 pub(crate) fn offer(
     gx: &GXHandle,
     path: &Path,
     program: Option<ArcStr>,
 ) -> Result<Offered> {
-    use tokio::net::windows::named_pipe::ServerOptions;
+    let sd = triomphe::Arc::new(
+        win_pipe::owner_security_descriptor()
+            .context("building owner-only security descriptor for debugger pipe")?,
+    );
     let name = path.to_path_buf();
-    let first = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&name)
+    let first = win_pipe::create(&name, &sd, true)
         .with_context(|| format!("making the pipe {}", path.display()))?;
+    let marker = if path == socket_of(std::process::id()).as_path() {
+        let dir = socket_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("making {}", dir.display()))?;
+        let marker = dir.join(pipe_marker_name(std::process::id()).as_str());
+        std::fs::write(&marker, path.to_string_lossy().as_bytes())
+            .with_context(|| format!("writing {}", marker.display()))?;
+        Some(marker)
+    } else {
+        None
+    };
     let debugger = debugger(gx, program);
     tokio::spawn(async move {
-        let next = move || ServerOptions::new().create(&name);
+        let next = move || win_pipe::create(&name, &sd, false);
         if let Err(e) = debugger.listen_pipe(first, next).await {
             warn!("the debugger stopped listening: {e:#}")
         }
     });
     eprintln!("debugger: graphix debug {}", path.display());
-    Ok(Offered {})
+    Ok(Offered { marker })
 }
 
 #[cfg(unix)]
@@ -218,6 +436,16 @@ async fn open(path: &Path) -> io::Result<Stream> {
 
 #[cfg(windows)]
 async fn open(path: &Path) -> io::Result<Stream> {
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    for _ in 0..5 {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     tokio::net::windows::named_pipe::ClientOptions::new().open(path)
 }
 
@@ -247,9 +475,37 @@ async fn offerings() -> Vec<Offering> {
     live
 }
 
+/// The programs recorded under [`socket_dir`] (`%LOCALAPPDATA%\graphix\debug`)
+/// whose named pipes still answer; markers whose pipe is gone are removed.
 #[cfg(windows)]
 async fn offerings() -> Vec<Offering> {
-    Vec::new()
+    let mut live = Vec::new();
+    let Ok(dir) = std::fs::read_dir(socket_dir()) else { return live };
+    let mut entries = dir.filter_map(|e| e.ok()).map(|e| e.path()).collect::<Vec<_>>();
+    entries.sort();
+    for marker in entries {
+        let name = marker.file_name().unwrap_or_default().to_string_lossy();
+        if !is_pipe_marker(&name) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&marker) else { continue };
+        let pipe = raw.trim();
+        if pipe.is_empty() {
+            continue;
+        }
+        match open(Path::new(pipe)).await {
+            Ok(stream) => {
+                if let Ok(client) = Client::connect(stream).await {
+                    live.push(Offering { client });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(_) => (),
+        }
+    }
+    live
 }
 
 #[cfg(unix)]
@@ -1165,5 +1421,28 @@ pub fn run(args: Args) -> Result<()> {
         Err(e) => Err(e),
         Ok(true) => Ok(()),
         Ok(false) => std::process::exit(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_sddl_restricts_to_user_sid() {
+        let sid: Vec<u16> = "S-1-5-21-100-200-300-1001".encode_utf16().collect();
+        let wide = owner_sddl_wide(&sid);
+        assert_eq!(wide.last(), Some(&0));
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, "D:P(A;;GA;;;S-1-5-21-100-200-300-1001)");
+    }
+
+    #[test]
+    fn pipe_marker_naming() {
+        let name = pipe_marker_name(4242);
+        assert_eq!(name.as_str(), "debug-4242.pipe");
+        assert!(is_pipe_marker(&name));
+        assert!(!is_pipe_marker("debug-4242.sock"));
+        assert!(!is_pipe_marker("other.pipe"));
     }
 }

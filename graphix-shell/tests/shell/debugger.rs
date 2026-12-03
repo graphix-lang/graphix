@@ -40,7 +40,9 @@ impl Drop for Running {
 
 fn graphix(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphix"));
-    cmd.env("XDG_CACHE_HOME", dir.join("cache")).env("XDG_RUNTIME_DIR", dir.join("run"));
+    cmd.env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("LOCALAPPDATA", dir.join("localappdata"));
     cmd
 }
 
@@ -227,6 +229,43 @@ fn the_default_socket_is_the_owners_and_found() {
     let out = common::output(nobody);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("connecting to"), "{said}");
+}
+
+/// `--debug` alone offers a named pipe named for the process with an
+/// owner-only DACL and records it under `%LOCALAPPDATA%\graphix\debug`;
+/// `graphix debug` finds it by process id and with no target when it is
+/// the only one, and the marker is removed when the program ends.
+#[cfg(windows)]
+#[test]
+fn the_default_pipe_is_found_and_cleaned_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = Running::start(dir.path(), PROGRAM, &["--no-cache", "--debug"]);
+    let pid = run.child.id();
+    let pipe = PathBuf::from(format!(r"\\.\pipe\graphix-debug-{pid}"));
+    assert_eq!(run.socket, pipe);
+    let marker = dir
+        .path()
+        .join("localappdata")
+        .join("graphix")
+        .join("debug")
+        .join(format!("debug-{pid}.pipe"));
+    assert_eq!(
+        fs::read_to_string(&marker).expect("read pipe marker").trim(),
+        pipe.to_string_lossy()
+    );
+    for target in [format!("{pid}"), String::new()] {
+        let (answered, out) = run.debug(Some(&target), &["print price"]);
+        assert!(answered, "{target:?}: {out}");
+        has(&out, &["price: i64 = 10"]);
+    }
+    let mut nobody = graphix(dir.path());
+    nobody.args(["debug", "1", "--timeout", "0.2", "-c", "info"]);
+    let out = common::output(nobody);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("connecting to"), "{said}");
+    let _ = run.debug(None, &["set go = true"]);
+    assert!(run.ended().success());
+    assert!(!marker.exists(), "the pipe marker outlived its program");
 }
 
 /// `--debug-wait` holds a program before its first cycle. A session
