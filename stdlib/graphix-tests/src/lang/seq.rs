@@ -139,9 +139,9 @@ run!(
 );
 
 // A bare `trig ~ x` at an entry that finds `x` bottom banks the fire, and
-// the bank survives its arm's sleep: when `x` arrives while the arm is
-// awake again, `~` pays it (1), whereas `~!` does not (0).
-const SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE: &str = r#"
+// sleep drops that bank (as `~!` drops it immediately): when `x` arrives
+// after the arm wakes again, neither `~` nor `~!` pays it (both give 0).
+const SEQ_BARE_SAMPLE_DROPS_BANK_ACROSS_SLEEP: &str = r#"
 {
   let step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
@@ -164,15 +164,15 @@ const SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE: &str = r#"
 "#;
 
 run!(
-    seq_bare_sample_bank_outlives_a_passing_value,
-    SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE,
-    is(Value::I64(1));
+    seq_bare_sample_drops_bank_across_sleep,
+    SEQ_BARE_SAMPLE_DROPS_BANK_ACROSS_SLEEP,
+    is(Value::I64(0));
     FuseExpect::Jit
 );
 
 run!(
     seq_strict_sample_drops_bank_across_sleep,
-    SEQ_BARE_SAMPLE_BANK_OUTLIVES_A_PASSING_VALUE.replace("trig ~ x", "trig ~! x"),
+    SEQ_BARE_SAMPLE_DROPS_BANK_ACROSS_SLEEP.replace("trig ~ x", "trig ~! x"),
     is(Value::I64(0));
     FuseExpect::Jit
 );

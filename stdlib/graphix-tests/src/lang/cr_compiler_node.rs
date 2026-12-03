@@ -2841,3 +2841,153 @@ run!(
 }"#,
     prints("[[i64:0, i64:2], [i64:20, i64:22], [i64:40, i64:42]]")
 );
+
+// Strict wake-fires-nothing rule: banked `~` pays only on an actual firing of
+// its argument (never on a quiet/MOVED arrival) and drops its debt on sleep,
+// and `ConnectDeref` drops any pending pre-arrival write on sleep.
+
+run!(
+    banked_sample_drops_debt_on_sleep_and_does_not_pay_at_wake,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let late_asleep = never<i64>();
+    late_asleep <- select clk { 3 => 42, _ => never() };
+    let late_after = never<i64>();
+    late_after <- select clk { 7 => 99, _ => never() };
+    let is_on = true;
+    is_on <- select clk { 1 => false, 5 => true, _ => never() };
+    let w1 = 0;
+    let w2 = 0;
+    let cw1 = count(w1);
+    let cw2 = count(w2);
+    let _ = select is_on {
+        true => {
+            w1 <- once(clk) ~ late_asleep;
+            w2 <- once(clk) ~ late_after;
+            0
+        },
+        false => 1
+    };
+    select clk { 9 => (w1, cw1, w2, cw2), _ => never() }
+}"#,
+    prints("[i64:0, i64:1, i64:0, i64:1]")
+);
+
+run!(
+    banked_sample_does_not_pay_on_moved_arrival_outside_arm,
+    r#"{
+    let clk = array::iter(array::init(12, |i| i));
+    let late = never<i64>();
+    late <- select clk { 3 => 42, 9 => 100, _ => never() };
+    let sel = 0;
+    sel <- select clk { 1 => 1, 5 => 0, _ => never() };
+    let r = select sel { 0 => &(late + 1), _ => &(late + 100) };
+    let holder = once(r);
+    let s = once(clk) ~ *holder;
+    let w = 0;
+    w <- s;
+    let cw = count(w);
+    let snap = select clk { 7 | 11 => (w, cw), _ => never() };
+    array::group(snap, |n, _| n == 2)
+}"#,
+    prints("[[i64:0, i64:1], [i64:101, i64:2]]")
+);
+
+run!(
+    banked_sample_outside_arm_via_closure_not_paid_by_wake,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let is_on = select step { 0 | 1 | 7 | 8 | 9 => true, _ => false };
+    let src: i64 = never();
+    src <- select step { 4 => 100, _ => never() };
+    let h: fn(a: i64) -> i64 = never();
+    let _ = select is_on {
+        true => { let y = src + 1; h <- once(is_on) ~ (|a: i64| a + y); count(is_on) },
+        false => 0
+    };
+    let e = select step { 3 => step, _ => never() };
+    let s = e ~ h(1);
+    let plain = h(1);
+    let writes = 0;
+    writes <- s ~ writes + 1;
+    let pw = 0;
+    pw <- plain ~ pw + 1;
+    select step { 10 => (writes, pw), _ => never() }
+}"#,
+    prints("[i64:0, i64:0]")
+);
+
+run!(
+    connect_deref_drops_pending_write_on_sleep,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let x = 0;
+    let y = 0;
+    let cx = count(x);
+    let cy = count(y);
+    let rx: &mut i64 = never();
+    rx <- select clk { 3 => &mut x, _ => never() };
+    let ry: &mut i64 = never();
+    ry <- select clk { 7 => &mut y, _ => never() };
+    let is_on = true;
+    is_on <- select clk { 1 => false, 5 => true, _ => never() };
+    let _ = select is_on {
+        true => {
+            *rx <- once(clk) ~ 77;
+            *ry <- once(clk) ~ 88;
+            0
+        },
+        false => 1
+    };
+    select clk { 9 => (x, cx, y, cy), _ => never() }
+}"#,
+    prints("[i64:0, i64:1, i64:0, i64:1]")
+);
+
+// Pre-arrival `*r <- v` unifies absent and initial delivered-bottom across
+// `let`, formal parameters, and `select .. never()`, while post-arrival bottom
+// still drops writes.
+
+run!(
+    connect_deref_prearrival_write_unified_across_let_formal_and_select_never,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 8 => s + 1, _ => never() };
+    let a = 0;
+    let b = 0;
+    let c = 0;
+    let d = 0;
+    let ra = never<&mut i64>();
+    let rb = never<&mut i64>();
+    ra <- select step { 3 => step ~ &mut a, _ => never() };
+    rb <- select step { 3 => step ~ &mut b, _ => never() };
+    let rc = select step { k if k >= 4 => k ~ &mut c, _ => never() };
+    let go = select step { 4 => null, _ => never() };
+    let rd = go ~ &mut d;
+    let v = select step { 1 => step * 10, _ => never() };
+    { let r = ra; *r <- v };
+    let f = |r: &mut i64| { *r <- v; 0 };
+    let _ = f(rb);
+    *rc <- v;
+    *rd <- v;
+    select step { 8 => (a, b, c, d), _ => never() }
+}"#,
+    prints("[i64:10, i64:10, i64:10, i64:10]")
+);
+
+run!(
+    connect_deref_post_arrival_bottom_still_drops_writes,
+    r#"{
+    let step = 0;
+    step <- select step { s if s < 10 => s + 1, _ => never() };
+    let x = 1;
+    let y = 1;
+    let k: [&mut i64, null] = &mut x;
+    k <- select step { 2 => null, 6 => &mut y, _ => never() };
+    let wk = k$;
+    *wk <- select step { 4 => 99, _ => never() };
+    select step { 9 => (x, y), _ => never() }
+}"#,
+    prints("[i64:1, i64:1]")
+);

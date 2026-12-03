@@ -2344,10 +2344,11 @@ pub struct ConnectDeref {
     /// so a moving place writes where its key names then.
     pub(super) cell: Option<BindId>,
     pub(super) top_id: ExprId,
+    /// Whether the reference has resolved to a real cell since birth.
+    arrived: bool,
     /// The value the RHS wrote before the reference arrived: its first
-    /// target lands it. A reference that arrived naming no place (a key
-    /// that is bottom) drops the write, as any operation drops a bottom
-    /// input.
+    /// target lands it. A reference that goes bottom after having arrived
+    /// drops the write, as does sleeping before arrival.
     pending: Option<Value>,
     slept: WakeBit,
 }
@@ -2360,6 +2361,7 @@ impl ConnectDeref {
             src_id,
             cell: None,
             top_id,
+            arrived: false,
             pending: None,
             slept: WakeBit::default(),
         })
@@ -2425,7 +2427,7 @@ impl Update for ConnectDeref {
 
     /// `target` is resolved at update: a resolved one is runtime state.
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.cell.is_some() || self.pending.is_some() {
+        if self.cell.is_some() || self.arrived || self.pending.is_some() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         put_tag(NodeTag::ConnectDeref, buf);
@@ -2436,21 +2438,15 @@ impl Update for ConnectDeref {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        // a fired RHS writes; a write before the reference arrived lands at
-        // its first target; a bottom RHS or address never writes
-        // CR claude for claude: [bug/low] A write kept in `pending` because the reference
-        // had not arrived is made at the arm's wake when the reference arrived while
-        // the arm slept: `*r <- once(clk) ~ 77` writes in the wake cycle, in which
-        // neither the right side nor the reference fires. This is the banked `~`
-        // question (Sample::update) at a second site, and it takes the same ruling: if
-        // a wake fires nothing, drop `pending` in `sleep`; if the debt is meant to be
-        // paid, say so in place_references.md and pin it. probe:
-        // design/review-2026-11-16/repro/x-sleep-wake-deref-pending-write-at-wake.gx
-        // (x-sleep-wake-05)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-        // wake-fires-nothing rule everywhere; drop `pending` write in
-        // `ConnectDeref::sleep`.
+        // a fired RHS writes; a write before the reference first arrives
+        // lands when the reference fires its first target; a reference that
+        // goes bottom after arrival drops writes, and sleep drops pending
         let woke = self.slept.take();
+        if woke && ctx.event.born() {
+            self.cell = None;
+            self.arrived = false;
+            self.pending = None;
+        }
         let written = {
             let tv = self.rhs.update(ctx);
             if ctx.control.interrupted() {
@@ -2462,37 +2458,15 @@ impl Update for ConnectDeref {
         if let crate::branch::RtView::Fork(f) = &ctx.rt {
             f.note_read(self.src_id);
         }
-        // a reference that arrived naming no place (a place whose address
-        // is bottom) has nowhere to write
-        // CR claude for claude: [bug/medium] A write made before its reference arrives is
-        // held only while the reference binding has no standing value. A function
-        // formal over an argument that has not produced yet is delivered as bottom at
-        // the call's birth. read_var then finds it standing, Self::cell gives None, and
-        // addressless clears pending, so the write is dropped. Example: `let f = |r:
-        // &mut i64| { *r <- v; 0 }; f(rb)` with rb = never<&mut i64>() written at step
-        // 3 and v firing at step 1 never writes, while `{ let r = ra; *r <- v }` over
-        // the same kind of reference lands at the first target. A top-level `let rr =
-        // select .. { _ => never() }` drops it as well, the case the
-        // write_before_reference_arrives pin calls a bottom reference. Whether a write
-        // waits now depends on whether a bottom was delivered, which the text does not
-        // show. Decide where 'not yet arrived' ends (a parameter, a select over
-        // never()), make addressless follow that rule, and pin the let and formal
-        // spellings together. probe:
-        // design/review-2026-11-16/repro/x-rerun-2-prearrival-write-formal.gx
-        // (x-rerun-2-02)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.1a): unify absent and
-        // initial delivered-bottom for pre-arrival `*r <- v` so writes wait for `r`'s
-        // first real address across `let`, formal parameters, and `select .. never()`
-        // (and drop pending on sleep per Q1a).
-        let mut addressless = false;
+        let mut r_fired = false;
         if let Some(tv) = ctx
             .event
             .variables
             .get(&self.src_id)
             .or_else(|| late_fire(ctx, &self.src_id, self.top_id, None))
         {
+            r_fired = tv.tag().triggers();
             self.cell = Self::cell(tv);
-            addressless = self.cell.is_none();
         } else if self.cell.is_none() || woke {
             // an instance created after the reference value was
             // delivered, or woken after it moved, finds it standing
@@ -2503,34 +2477,20 @@ impl Update for ConnectDeref {
                     | VarRead::Standing((tv, _)) => tv,
                 };
                 self.cell = Self::cell(tv);
-                addressless = self.cell.is_none();
             }
         }
-        // CR claude for claude: [bug/medium] Whether a write fired while the reference
-        // has no value lands later depends on how the reference came to have none. A
-        // reference nothing was ever delivered to (`read_var` answers `None`: a sample
-        // not yet fired, a timer) keeps the write in `pending` for its first target;
-        // one that holds a delivered bottom (a select's `never()` arm, `k$` over null)
-        // sets `addressless` and drops it. `let r = select c { k if k >= 4 => k ~ &mut
-        // x, _ => never() }` and `let go = ..; let r = go ~ &mut x` are the same stream
-        // of values, and a `*r <- 99` fired before either arrives writes x through the
-        // second only. representable_bottom.md has one bottom and no pending channel,
-        // and dense_delivery.md reads an absent store entry as the phantom. Rule one
-        // answer for both: the write waits for the reference's first value however it
-        // is absent, or it is dropped. place_references.md and
-        // `lang::byref::write_before_reference_arrives` pin the split today. probe:
-        // design/review-2026-11-16/repro/c-node-mod-deref-write-absent-vs-bottom.sh
-        // (c-node-mod-02)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q7.1a): unify absent and
-        // initial delivered-bottom for pre-arrival `*r <- v` so writes wait for `r`'s
-        // first real address across `let`, formal parameters, and `select .. never()`
-        // (and drop pending on sleep per Q1a).
+        if self.cell.is_some() {
+            self.arrived = true;
+        }
+        let addressless = self.arrived && self.cell.is_none();
+        let rhs_fired = written.is_some();
         if addressless {
             self.pending = None;
-        } else if written.is_some() {
+        } else if rhs_fired {
             self.pending = written;
         }
         if let Some(cell) = self.cell
+            && (rhs_fired || r_fired)
             && let Some(v) = self.pending.take()
         {
             match ctx.write_target(cell) {
@@ -2565,6 +2525,7 @@ impl Update for ConnectDeref {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
+        self.pending = None;
         self.rhs.sleep(ctx);
     }
 
@@ -3264,7 +3225,7 @@ impl Update for Sample {
         }
         let trigger = self.trigger.update(ctx);
         let fired = trigger.is_fired();
-        self.arg.update(ctx);
+        let arg_tag = self.arg.update(ctx);
         let owed = match &mut self.banking {
             Banking::Strict => {
                 return match (fired, self.arg.value.as_ref(), self.arg.tag.is_bottom()) {
@@ -3288,74 +3249,9 @@ impl Update for Sample {
             }
         };
 
-        // CR claude for claude: [bug/medium] A banked payment is made whenever the
-        // argument is present, fired or not. A sample that banked a trigger and then
-        // slept pays at its arm's wake if the argument arrived meanwhile, and a sample
-        // outside pays when its argument leaves bottom by a wake's quiet recompute: a
-        // connect writes in a cycle in which nothing it reads fired. `hold` and `queue`
-        // with a banked clock, and 12 other consumers tried on the same input, do
-        // nothing there. Either pay only in a cycle the argument fires and drop a debt
-        // whose arrival was missed, or name this as the exception to "a wake fires
-        // nothing" in the docs and pin it. probe:
-        // design/review-2026-11-16/repro/x-sleep-wake-banked-sample-pays-at-wake.gx and
-        // x-sleep-wake-banked-sample-pays-on-moved.gx (x-sleep-wake-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-        // wake-fires-nothing rule everywhere; banked `~` only pays on an actual firing
-        // of its argument (never on a quiet/MOVED arrival) and drops its debt on sleep.
-        // CR claude for claude: [bug/medium] A debt is paid whenever the held argument is
-        // not bottom, so an argument that a wake recomputed quietly (moved, no fire)
-        // pays it and the sample fires: a wake fires an event. A banked `e ~ h(1)`
-        // outside a woken arm writes through `<-` at the wake, where a plain `h(1)`
-        // reader does not, a call over it does not fire and a seq step waiting for it
-        // stalls; the same sample inside the arm fires at its own wake. That
-        // contradicts "a wake fires nothing for anyone" and "a sample whose trigger did
-        // not fire rides" (bind_driven_bodies.md). Either pay only on a triggering
-        // production of the argument (or with a trigger fire) and keep the debt across
-        // a moved arrival, or write the exception into the rule; no pin covers a wake
-        // that finds the banked argument standing. probe:
-        // design/review-2026-11-16/repro/x-seq-sampling-bank-paid-by-wake.gx
-        // (x-seq-sampling-03)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-        // wake-fires-nothing rule everywhere; banked `~` only pays on an actual firing
-        // of its argument (never on a quiet/MOVED arrival) and drops its debt on sleep.
         let live = self.arg.value.as_ref().filter(|_| !self.arg.tag.is_bottom());
         match live {
-            // CR claude for claude: [bug/medium] A banked trigger is paid whenever the
-            // argument is present, fired or not, and the bank survives an arm's sleep.
-            // A sample in an arm whose argument arrived while the arm slept therefore
-            // fires at the wake: `let t = go ~ v; w <- t` writes at a cycle in which
-            // neither `go` nor `v` fires. CLAUDE.md says a wake fires nothing for
-            // anyone and nothing is kept for a body that does not run;
-            // organic_firing.md says only that the bank is kept. Which holds: the
-            // arrival the arm slept through is missed and the bank waits for the
-            // argument's next fire, or the wake pays and the docs name it as the
-            // exception? Pin the ruling beside
-            // banked_sample_payment_asleep_is_owed_nothing. probe:
-            // design/review-2026-11-16/repro/x-engine-firing-bank-pays-at-wake.gx
-            // (x-engine-firing-05)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-            // wake-fires-nothing rule everywhere; banked `~` only pays on an actual
-            // firing of its argument (never on a quiet/MOVED arrival) and drops its
-            // debt on sleep.
-            // CR claude for claude: [bug/medium] A bank is paid in the cycle its arm
-            // wakes when the argument arrived during the sleep: the held argument reads
-            // present, quietly, and `owed` fires the sample though nothing the arm
-            // reads fired. In the probe `hits <- (trig ~ v) ~ hits + 1` writes in a
-            // wake cycle in which only the select's scrutinee fires. CLAUDE.md has a
-            // wake fire nothing for anyone, organic_firing.md rule 3 has a sleeping
-            // body miss a value leaving bottom, and sleep_and_wake.md says `~` rides.
-            // `ConnectDeref::update` lands its `pending` write at a wake the same way.
-            // Either the bank is state whose payment is the one fire a wake may make
-            // (say so in sleep_and_wake.md and bind_driven_bodies.md), or a wake that
-            // finds the argument present with no fire drops the debt, the arrival
-            // having been missed. No pin holds either today. probe:
-            // design/review-2026-11-16/repro/c-node-mod-bank-paid-at-wake.gx
-            // (c-node-mod-03)
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q1a): strict
-            // wake-fires-nothing rule everywhere; banked `~` only pays on an actual
-            // firing of its argument (never on a quiet/MOVED arrival) and drops its
-            // debt on sleep.
-            Some(value) if *owed => {
+            Some(value) if *owed && (fired || arg_tag.triggers()) => {
                 *owed = false;
                 self.resident.set(TagValue::fired(value.clone()))
             }
@@ -3373,13 +3269,16 @@ impl Update for Sample {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
-        if let Banking::Each(pay) = &mut self.banking
-            && pay.sent > 0
-        {
-            ctx.release_var(pay.id, self.top_id);
-            pay.id = BindId::new();
-            ctx.ref_var(pay.id, self.top_id);
-            pay.sent = 0;
+        match &mut self.banking {
+            Banking::Strict => (),
+            Banking::One { owed } => *owed = false,
+            Banking::Each(pay) if pay.sent > 0 => {
+                ctx.release_var(pay.id, self.top_id);
+                pay.id = BindId::new();
+                ctx.ref_var(pay.id, self.top_id);
+                pay.sent = 0;
+            }
+            Banking::Each(_) => (),
         }
         self.arg.sleep(ctx);
         self.trigger.sleep(ctx);

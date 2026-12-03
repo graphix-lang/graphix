@@ -460,7 +460,7 @@ mod test {
             let r = select is_on {
                 true => array::group(x, |n, v| {
                     seen <- v ~ seen + 1;
-                    v ~ g
+                    g
                 }),
                 false => never()
             };

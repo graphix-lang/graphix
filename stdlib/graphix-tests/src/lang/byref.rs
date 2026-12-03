@@ -343,8 +343,8 @@ const PLACE_BOTTOM_KEY: &str = r#"
 run!(place_bottom_key, PLACE_BOTTOM_KEY, prints("[[i64:10, i64:20], [i64:10, i64:20], [i64:10, i64:20]]"); FuseExpect::Jit);
 
 // A write made before its reference first arrives waits for it and lands
-// at its first target (`x`); one made while its reference is bottom does
-// not happen, and the reference arriving later writes nothing (`y`).
+// at its first target whether the reference had never been delivered (`x`)
+// or held an initial delivered bottom (`y`).
 const WRITE_BEFORE_REFERENCE_ARRIVES: &str = r#"
 {
   let x = 1;
@@ -360,7 +360,7 @@ const WRITE_BEFORE_REFERENCE_ARRIVES: &str = r#"
 }
 "#;
 
-run!(write_before_reference_arrives, WRITE_BEFORE_REFERENCE_ARRIVES, prints("[i64:42, i64:1]"); FuseExpect::Jit);
+run!(write_before_reference_arrives, WRITE_BEFORE_REFERENCE_ARRIVES, prints("[i64:42, i64:42]"); FuseExpect::Jit);
 
 // A write before the reference arrives keeps its value: an event RHS,
 // bottom again when the reference arrives, still lands then.
