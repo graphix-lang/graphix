@@ -9,6 +9,11 @@ reading; not run. (x-doc-drift-13) -->
 <!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q24.3a): delete closed review rounds
 older than `review-2026-11-16` from `design/` now (git keeps them), and delete
 `review-2026-11-16` once this round is CR-clean. -->
+<!-- 2026-12-02 claude: Phase 1 done: deleted closed review rounds older than
+`review-2026-11-16` (`design/review-2026-10-{05,12,19,26}/` and
+`design/REVIEW-2026-10-*.md`); keeping `design/review-2026-11-16/` and
+`design/REVIEW-2026-11-16.md` intact until all remaining CRs land, then removing them
+and closing this CR in Phase 2. -->
 Design as built. Every document here describes a rule the tree
 implements today and why; when a design changes, its document is
 rewritten in place. Proposals that were withdrawn and records of past

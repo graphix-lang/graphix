@@ -1,3 +1,0 @@
-type T = i64;
-val x: T;
-trait Show { val show: fn(self) -> i64 };

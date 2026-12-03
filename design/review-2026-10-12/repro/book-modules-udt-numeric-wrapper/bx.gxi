@@ -1,3 +1,0 @@
-type Box<'a>;
-val wrap: fn(x: 'a) -> Box<'a>;
-val unwrap: fn(b: Box<'a>) -> 'a;

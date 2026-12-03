@@ -1,2 +1,0 @@
-let fs = [|x| x, |x| x + 1];
-array::map(fs, |f| f(1))

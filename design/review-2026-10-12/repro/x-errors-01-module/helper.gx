@@ -1,2 +1,0 @@
-let g = |a| a;
-let f = |x, x| x

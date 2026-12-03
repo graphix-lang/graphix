@@ -1,3 +1,0 @@
-let f = |#x = 1, y| x == y;
-let h: fn(y: string) -> bool = f;
-h("s")

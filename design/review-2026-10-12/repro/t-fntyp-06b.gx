@@ -1,3 +1,0 @@
-let f = |x: [(i64, string), (i64, bool), (f64, string)]| 0;
-let s: string = f;
-0

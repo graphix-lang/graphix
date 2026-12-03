@@ -1,3 +1,0 @@
-mod helper;
-let a = 1;
-helper::f(a)
