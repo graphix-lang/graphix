@@ -136,7 +136,7 @@ const NESTEDMATCH2: &str = r#"
 }
 "#;
 
-run!(nestedmatch2, NESTEDMATCH2, refused("missing match cases: nothing matches { bar: i64, baz: f64, foo: Array<f64> } (5:3)");
+run!(nestedmatch2, NESTEDMATCH2, refused("let pattern { foo: [x, y, ..], .. } does not match { bar: i64, baz: f64, foo: Array<f64> } (5:3)");
     FuseExpect::None);
 
 const NESTEDMATCH3: &str = r#"
@@ -6162,7 +6162,7 @@ run!(pattern_inside_an_unbounded_variable_bounded, r#"{
 run!(let_inside_an_unbounded_variable_refused, r#"{
   let g = |x: 'a| { let (n, s) = x; n };
   g((1, "a"))
-}"#, refused("type mismatch (Any, Any) does not contain 'a"); FuseExpect::None);
+}"#, refused("let pattern (n, s) does not match 'a (2:21)"); FuseExpect::None);
 
 run!(pattern_inside_a_variable_its_bound_names_typed_through_both_bounds, r#"{
   let g = 'a: [`A(i64), `B(i64)], 'b: ['a, null] |x: ('b, i64)| select x { (`A(z), _) => z + 1, _ => 0 };
@@ -9431,7 +9431,7 @@ run!(
 
 // a constructor over a union is refutable
 run!(constructor_over_union_refutable_in_let, "{ let v: [`A(i64), `B] = `B; let `A(x) = v; x }",
-    refused("type mismatch `A(Any) does not contain [`A(i64), `B]"); FuseExpect::None);
+    refused("let pattern `A(x) does not match [`A(i64), `B] (1:43)"); FuseExpect::None);
 
 // a slice of tuples under a written type covers no length of a
 // union of tuple shapes
@@ -10577,7 +10577,7 @@ run!(
 
 run!(
     an_or_pattern_short_of_its_union_refused,
-    refused("type mismatch ([`A, `B], Any) does not contain ([`A, `B, `C], i64)"),
+    refused("let pattern (`A | `B, x) does not match ([`A, `B, `C], i64) (3:9)"),
     "/test.gx" => r#"
         let p: ([`A, `B, `C], i64) = (`A, 1);
         let (`A | `B, x) = p;
@@ -12987,7 +12987,7 @@ run!(variable_in_an_array_below_a_reference_tested_at_run_time, r#"{
 run!(let_inside_a_variable_met_through_a_call_named_as_declared, r#"{
     let g = |x: 'a| { let id = |v| v; let (n, s) = id(x); n };
     g((1, "a"))
-}"#, refused("type mismatch (Any, Any) does not contain 'a"); FuseExpect::None);
+}"#, refused("let pattern (n, s) does not match 'a (2:39)"); FuseExpect::None);
 
 run!(written_test_inside_a_variable_in_an_array_named_as_declared, r#"{
     let g = 'b: [`A(i64), `B(i64)] |x: 'b| select [x] { Array<`A(_)> as [`A(z)] => z + 1.5, _ => 0.0 };

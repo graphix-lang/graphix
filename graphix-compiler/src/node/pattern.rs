@@ -13,7 +13,7 @@ use crate::{
     rep,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, IsAFlags, ShallowScrutinee, TVar, Type, TypeRef,
+        AbstractId, IsAFlags, ShallowScrutinee, TVar, Type, TypeMismatch, TypeRef,
         bounds::{Arm, FALSE, Pat, TRUE, Use, unsplit},
         tvar::{AtLevel, Level},
     },
@@ -933,56 +933,6 @@ fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
     })
 }
 
-// CR claude for claude: [readability/low] The refusal prints `ptyp`, the checker's
-// predicate for the pattern, whose cells nothing bound when the fit failed: `let (a, b)
-// = x` over `[(i64, i64), null]` says "('_8190: unbound, '_8191: unbound) matches only
-// part of [null, (i64, i64)]", and a refused abstract pattern "(W, '_8187: unbound)".
-// Print the pattern as written, which each caller holds in its spec. probe:
-// design/review-2026-11-16/repro/c-pattern-let-misfit-prints-cells.gx (c-pattern-07)
-// 2026-11-18 claude: On bounds-spike the old let fit is deleted with the old check; a
-// let's pattern is a one-arm select (destructure). Its refusal over [(i64, i64), null]
-// now reads 'type mismatch (Any, Any) does not contain [null, (i64, i64)]': no cell
-// ids, but still not the pattern as written.
-// 2026-12-02 claude: Readdressed to eric: the cell-id leak (`'_NNNN: unbound`) is gone
-// under bounds, and `destructure` deliberately routes `let` patterns through one-arm
-// `select` whose `"type mismatch"` / `"missing match cases"` wording is pinned across
-// `graphix-tests` (`tuples_structs.rs`, `functions.rs`, `types.rs`) and
-// `graphix-fuzz/outcome.manifest`. Needs design call: keep unified one-arm select
-// wording, or thread the written `StructurePattern` into `destructure` / `bounds::select`
-// and re-pin those diagnostics + `outcome.manifest`. Recommendation: thread written
-// pattern text into `destructure` so `let` refusals name the pattern and `let`.
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.1a): thread the written pattern into
-// `destructure` so `let` refusals name `let` and the written pattern, and update pins +
-// `outcome.manifest`.
-
-// CR claude for claude: [readability/low] `let (a, b) = p` over `(i64, i64,
-// i64)` is refused as "match error (i64, i64, i64) can't be matched by ('_8145:
-// unbound, '_8146: unbound)". ptyp is the pattern's predicate, a fresh cell per
-// bind, so the author sees cell ids where they wrote `(a, b)`. Print the
-// pattern as written ("the pattern (a, b) cannot bind a value of (i64, i64,
-// i64)"), and likewise at the other `match error` sites in this file. probe:
-// design/review-2026-11-16/repro/x-diagnostics-destructure-match-error.gx
-// (x-diagnostics-08)
-// 2026-11-18 claude: On bounds-spike the old let fit is deleted with the old
-// check; a let's pattern is a one-arm select (destructure). The probe now reads
-// 'type mismatch (Any, Any) does not contain (i64, i64, i64)': still not the
-// pattern as written.
-// 2026-11-23 claude: A refutable let pattern is refused as its one-arm select
-// is: `let [h, ..] = [1, 2]` says "missing match cases: nothing matches
-// Array<i64> (1:1)" where main said "refutable patterns are not allowed in
-// let". The text names no let and no pattern (the fuzz pin
-// seq-refusal-names-oct2026/00 records it). destructure knows it is a let: say
-// so there, with the pattern as written.
-// 2026-12-02 claude: Readdressed to eric: same diagnostic-wording decision as
-// c-pattern-07 above — changing `destructure` / `bounds::select`'s wording for `let`
-// patterns touches `graphix-types` (`bounds/select.rs`), `graphix-tests`
-// (`tuples_structs.rs:516`, `functions.rs:610,628`, `types.rs:10112`), and
-// `graphix-fuzz/outcome.manifest:449`. Recommendation: distinguish `let` destructure
-// refusals with the pattern as written and re-bless `outcome.manifest`.
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q21.1a): thread the written pattern
-// into `destructure` so `let` refusals name `let` and the written pattern, and
-// update pins + `outcome.manifest`.
-
 /// Bind a pattern's names to the parts of a value of type `t`: a select of
 /// one arm, so the pattern must take every value.
 pub(crate) fn destructure(
@@ -991,15 +941,47 @@ pub(crate) fn destructure(
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
+    destructure_with(ctx, pat, None, t, pos)
+}
+
+/// [`destructure`] for a `let` binding, carrying the pattern as written so
+/// refusals name `let` and the written pattern.
+pub(crate) fn destructure_let(
+    ctx: &CompileCtx,
+    pat: Pat,
+    written: &StructurePattern,
+    t: &Type,
+    pos: SourcePosition,
+) -> Result<()> {
+    destructure_with(ctx, pat, Some(written), t, pos)
+}
+
+fn destructure_with(
+    ctx: &CompileCtx,
+    pat: Pat,
+    written: Option<&StructurePattern>,
+    t: &Type,
+    pos: SourcePosition,
+) -> Result<()> {
+    let at = format_compact!("{}:{}", pos.line, pos.column);
     // a value nothing has decided is at most what the pattern admits
     if t.with_deref(|t| t.is_none())
         && let Some(shape) = pat.admits()
     {
-        solving(|s| s.constrain(&ctx.env, t, &unsplit(&shape)))?
+        solving(|s| s.constrain(&ctx.env, t, &unsplit(&shape))).map_err(|e| {
+            match (written, e.downcast_ref::<TypeMismatch>()) {
+                (Some(w), Some(m)) => {
+                    anyhow!("let pattern {w} does not match {} ({at})", m.actual())
+                }
+                _ => e,
+            }
+        })?
     }
-    let at = format_compact!("{}:{}", pos.line, pos.column);
     solving(|s| {
         let id = s.select(vec![Arm { pat, guarded: false }], at.as_str().into());
+        if let Some(w) = written {
+            s.destructure_written(id, format_compact!("{w}").as_str().into());
+        }
         s.watch(&ctx.env, t, Use::Select(id))
     })
 }

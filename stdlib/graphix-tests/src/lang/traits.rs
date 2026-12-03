@@ -156,7 +156,7 @@ run!(
 
 run!(
     binding_inside_a_trait_argument_told_by_the_trait,
-    refused("type mismatch `J does not contain Show"),
+    refused("let pattern `J does not match Show (4:29)"),
     "/test.gx" => r#"
         trait Show { val show: fn(self) -> string };
         impl Show for i64 { let show = |x| "i" };

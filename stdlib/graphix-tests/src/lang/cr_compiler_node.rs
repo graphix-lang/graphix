@@ -3565,3 +3565,66 @@ async fn non_constant_collection_slot_constant_action_and_triggerless_seq_warnin
     ctx.shutdown().await;
     Ok(())
 }
+
+// Refutable or shape-mismatched `let` destructuring patterns name `let` and
+// the written pattern, including through generic function instances, while
+// valid polymorphic destructuring still infers.
+
+run!(
+    let_destructure_union_misfit_names_let_and_written_pattern,
+    r#"{
+    let f = |x: [(i64, i64), null]| {
+        let (a, b) = x;
+        a
+    };
+    0
+}"#,
+    refused("let pattern (a, b) does not match [null, (i64, i64)]");
+    FuseExpect::None
+);
+
+run!(
+    let_destructure_wrong_arity_tuple_names_let_and_written_pattern,
+    r#"{
+    let p = (1, 2, 3);
+    let (a, b) = p;
+    a
+}"#,
+    refused("let pattern (a, b) does not match (i64, i64, i64)");
+    FuseExpect::None
+);
+
+run!(
+    let_destructure_refutable_array_prefix_names_let_and_written_pattern,
+    r#"{
+    let [h, ..] = [1, 2];
+    h
+}"#,
+    refused("let pattern [h, ..] does not match Array<i64>");
+    FuseExpect::None
+);
+
+run!(
+    let_destructure_in_generic_fn_preserves_written_pattern_at_call,
+    r#"{
+    let f = |xs| {
+        let [h, ..] = xs;
+        h
+    };
+    f([1, 2])
+}"#,
+    refused("let pattern [h, ..] does not match Array<i64>");
+    FuseExpect::None
+);
+
+run!(
+    let_destructure_valid_polymorphic_function_still_infers,
+    r#"{
+    let f = |x| {
+        let (a, b) = x;
+        a
+    };
+    (f((1, "s")), f(("hi", 2)))
+}"#,
+    prints("[i64:1, \"hi\"]")
+);

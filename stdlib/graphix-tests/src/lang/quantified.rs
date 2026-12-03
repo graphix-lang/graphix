@@ -1013,7 +1013,7 @@ run!(
 run!(
     a_destructured_holder_in_a_seq_step_is_refused_at_its_let,
     "seq { let (g, m, z) = (|x| x, 1); g(m) }",
-    refused_renumbered("type mismatch (Any, Any, Any) does not contain (fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, i64)");
+    refused_renumbered("let pattern (g, m, z) does not match (fn(x: '_0) -> '_1, i64) (1:20)");
     FuseExpect::None
 );
 

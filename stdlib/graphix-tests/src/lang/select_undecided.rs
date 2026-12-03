@@ -2121,7 +2121,7 @@ run!(annotated_let_over_a_declared_variable_below_a_reference, r#"{
 run!(let_binding_inside_an_unbounded_variable_below_a_reference_refused, r#"{
     let f = |x: 'a| { let r = &mut (x, 0); let ((a, b), c) = *r; c };
     f((1, 2))
-}"#, refused("type mismatch (Any, Any) does not contain 'a"); FuseExpect::None);
+}"#, refused("let pattern ((a, b), c) does not match 'a (2:44)"); FuseExpect::None);
 
 run!(let_binding_inside_a_declared_variable_a_read_passes_on_takes_its_bound, r#"{
     let f = 'a: (i64, i64) |x: 'a| {

@@ -1215,8 +1215,14 @@ impl Bind {
                 wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?;
                 if b.pattern.single_bind().is_none() {
                     let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
-                    super::pattern::destructure(ctx, pat, &self.typ, self.spec.pos)
-                        .at(&self.spec)?
+                    super::pattern::destructure_let(
+                        ctx,
+                        pat,
+                        &b.pattern,
+                        &self.typ,
+                        self.spec.pos,
+                    )
+                    .at(&self.spec)?
                 }
             }
             Held::Scheme => wrap!(node, node.typecheck0(ctx))?,

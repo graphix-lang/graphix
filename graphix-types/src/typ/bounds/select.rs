@@ -1635,6 +1635,9 @@ impl Solving {
             })
             .collect();
         let new = self.select(arms, of.at.clone());
+        if let Some(written) = &of.let_pattern {
+            self.destructure_written(new, written.clone());
+        }
         self.selects[new].instance = true;
         self.selects[new].made = self.site();
         new

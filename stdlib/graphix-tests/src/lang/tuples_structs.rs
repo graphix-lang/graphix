@@ -508,7 +508,7 @@ run!(
     let {w, ..} = g(1);
     w
 }"#,
-    refused("missing match cases: nothing matches { x: i64, y: i64 } (3:5)");
+    refused("let pattern { w, .. } does not match { x: i64, y: i64 } (3:5)");
     FuseExpect::None
 );
 
@@ -824,7 +824,7 @@ run!(
     let {a: [h, ..], ..} = v;
     h
 }"#,
-    refused("missing match cases: nothing matches [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
+    refused("let pattern { a: [h, ..], .. } does not match [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
     FuseExpect::None
 );
 
@@ -836,7 +836,7 @@ run!(
     let {a: [h, ..], c: _} = v;
     h
 }"#,
-    refused("missing match cases: nothing matches [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
+    refused("let pattern { a: [h, ..], c: _ } does not match [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
     FuseExpect::None
 );
 
@@ -850,7 +850,7 @@ run!(
     let {a: [h, ..], ..} = v;
     h
 }"#,
-    refused("missing match cases: nothing matches { a: Array<i64>, c: string } (6:5)");
+    refused("let pattern { a: [h, ..], .. } does not match { a: Array<i64>, c: string } (6:5)");
     FuseExpect::None
 );
 
@@ -862,7 +862,7 @@ run!(
     let ([h, ..], _) = v;
     h
 }"#,
-    refused("missing match cases: nothing matches [(Array<i64>, string), (Array<string>, string)] (4:5)");
+    refused("let pattern ([h, ..], _) does not match [(Array<i64>, string), (Array<string>, string)] (4:5)");
     FuseExpect::None
 );
 
@@ -993,7 +993,7 @@ run!(
 run!(let_over_a_union_refuses_a_member_it_misses, r#"{
   let f = |v: [(i64, string), (string, i64, bool)]| { let (x, y) = v; x };
   f((1, "s"))
-}"#, refused("type mismatch (Any, Any) does not contain [(i64, string), (string, i64, bool)]"); FuseExpect::None);
+}"#, refused("let pattern (x, y) does not match [(i64, string), (string, i64, bool)] (2:55)"); FuseExpect::None);
 
 // A let's pattern over a value the compile has no type for yet (a
 // select's, a call's) fits it at the check: each member of the union it
@@ -1017,7 +1017,7 @@ run!(let_over_a_later_typed_union_refuses_a_member_it_misses, r#"{
   let f = |x: i64| select x { 0 => (1, "x"), _ => ("y", 2) };
   let (1, y) = f(0);
   y
-}"#, refused("type mismatch (i64, Any) does not contain"); FuseExpect::None);
+}"#, refused("let pattern (1, y) does not match [(i64, string), (string, i64)] (3:3)"); FuseExpect::None);
 
 // A let of one name over a union keeps the value's type, so a writable
 // reference to it is no reference to a generalized binding; a
