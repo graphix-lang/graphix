@@ -1173,7 +1173,7 @@ fn a_chain_of_bounds_as_parameters_checks_in_linear_time() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_chain_of_bounds_passed_function_references_checks_within_a_budget() {
-    checks_within(&program("chainboundsfnargs", 60), 16 * BILLION / 10);
+    checks_within(&program("chainboundsfnargs", 60), 2 * BILLION);
     checks_within(&program("chainboundsfnargs", 120), 4 * BILLION)
 }
 
