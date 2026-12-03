@@ -1210,27 +1210,14 @@ impl Update for Bind {
         let tv = self.node.update(ctx);
         ctx.event.view = view;
         let tag = tv.tag();
-        // At a wake a `<-` target holding a value keeps it unless the
-        // initializer fired; otherwise a production publishes when it
-        // fires, first, or quietly after a sleep.
+        // At a wake (not a birth) a `<-` target holding a value keeps it
+        // unless the initializer fired; at a birth a written binding whose
+        // initializer is bottom resets to bottom.
         let mut held: SmallVec<[BindId; 4]> = SmallVec::new();
-        // CR claude for claude: [bug/medium] A written binding keeps its value at a seq
-        // step's birth as at a wake, so a seq inside a function a step calls reads as
-        // the last run's result until this run's lands: `pair(go)` returning (a slow
-        // seq, a fast seq) completes its step on the fast one with the slow one's value
-        // from the run before, (0, 30) for (20, 30), and the slow run is then aborted
-        // with the passed step, so it never answers again. The same seqs written in the
-        // step's own text give (20, 30), and design/seq_blocks.md 5 says the enclosing
-        // step completes only on this run's production. To decide: whether a birth
-        // returns a written binding whose initializer is bottom to bottom, for the
-        // lowering's result cell at least; the doc's "a let whose initializer never
-        // fires keeps its last value" is the rule this would change. probe:
-        // design/review-2026-11-16/repro/x-engine-seq-errors-callee-seq-result-stands-across-runs.gx
-        // (x-engine-seq-errors-05)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q4.2a): reset written bindings whose
-        // initializer is bottom (at least `seq` lowering's result cells) to bottom at step birth so
-        // callee `seq`s agree with inline `seq`s.
-        if (woke || ctx.event.wake() || tag.moved()) && !tag.triggers() {
+        if (woke || ctx.event.wake() || tag.moved())
+            && !tag.triggers()
+            && !(ctx.event.born() && tag.is_bottom())
+        {
             self.pattern.ids(&mut |id| {
                 let holds =
                     || ctx.rt.store_get(&id).is_some_and(|(tv, _)| !tv.tag().is_bottom());

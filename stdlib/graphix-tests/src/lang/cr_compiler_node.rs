@@ -2722,3 +2722,122 @@ fv(go)
     warm.shutdown().await;
     Ok(())
 }
+
+// Overwriting or reloading a function while a seq step's call through it is
+// pending re-issues the pending step on the replacement instance (with birth
+// and fresh frame) rather than wedging the seq.
+
+run!(
+    seq_step_fn_write_while_pending_reissues_on_replacement,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let slow1 = |x: i64| seq x { until live(step) >= x + 4; x };
+    let slow2 = |x: i64| seq x { until live(step) >= x + 6; x + 1000 };
+    let fv = slow1;
+    fv <- select step { 2 => step ~ slow2, _ => never() };
+    let go = select step { 1 => step, 12 => step, _ => never() };
+    let r = seq go { let a = fv(go); a + 1 };
+    array::group(r, |n, _| n == 2)
+}"#,
+    prints("[i64:1002, i64:1013]")
+);
+
+run!(
+    seq_step_dynamic_module_reload_while_pending_reissues,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let ver = select step { 0 | 1 => 0, _ => 1 };
+    let st = mod foo dynamic {
+        sig { use core; use super::step; val slow: fn(x: i64) -> i64 };
+        source "let slow = |x| seq x { until live(step) >= x + 5; x + [uniq(ver)] * 1000 }"
+    };
+    let go = select step { 1 => step, 14 => step, _ => never() };
+    let r = seq go { let a = foo::slow(go); a + 1 };
+    let _ = st;
+    array::group(r, |n, _| n == 2)
+}"#,
+    prints("[i64:1002, i64:1015]")
+);
+
+run!(
+    seq_step_fn_write_sync_replacement_while_pending_answers,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let slow1 = |x: i64| seq x { until live(step) >= x + 5; x };
+    let fast2 = |x: i64| x + 500;
+    let fv = slow1;
+    fv <- select step { 2 => step ~ fast2, _ => never() };
+    let go = select step { 1 => step, 10 => step, _ => never() };
+    let r = seq go { let a = fv(go); a + 1 };
+    array::group(r, |n, _| n == 2)
+}"#,
+    prints("[i64:502, i64:511]")
+);
+
+run!(
+    seq_step_fn_repeated_overwrite_while_pending_reissues,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let slow1 = |x: i64| seq x { until live(step) >= x + 5; x };
+    let slow2 = |x: i64| seq x { until live(step) >= x + 6; x + 1000 };
+    let slow3 = |x: i64| seq x { until live(step) >= x + 7; x + 2000 };
+    let fv = slow1;
+    fv <- select step { 2 => step ~ slow2, 3 => step ~ slow3, _ => never() };
+    let go = select step { 1 => step, 12 => step, _ => never() };
+    let r = seq go { let a = fv(go); a + 1 };
+    array::group(r, |n, _| n == 2)
+}"#,
+    prints("[i64:2002, i64:2013]")
+);
+
+run!(
+    seq_step_fn_bottom_then_same_fn_returns_while_pending_reissues,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let slow1 = |x: i64| seq x { until live(step) >= x + 5; x + 100 };
+    let fv = select step { 2 => never(), _ => slow1 };
+    let go = select step { 1 => step, 12 => step, _ => never() };
+    let r = seq go { let a = fv(go); a + 1 };
+    array::group(r, |n, _| n == 2)
+}"#,
+    prints("[i64:102, i64:113]")
+);
+
+// Written bindings whose initializer is bottom (including seq lowering result
+// cells) reset to bottom at step birth so callee and callback seqs agree with
+// inline seqs across runs.
+
+run!(
+    seq_step_callee_pair_of_seqs_resets_slow_result_on_birth,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let go = 0;
+    go <- select step { 1 | 10 | 20 => step, _ => never() };
+    let pair = |x: i64| (seq x { until live(step) > x + 4; x * 2 }, seq x { x * 3 });
+    let r = seq go { let p = pair(go); p };
+    array::group(r, |n, _| n == 3)
+}"#,
+    prints("[[i64:0, i64:0], [i64:20, i64:30], [i64:40, i64:60]]")
+);
+
+run!(
+    seq_step_collection_callback_seq_resets_result_on_birth,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let go = 0;
+    go <- select step { 10 | 20 => step, _ => never() };
+    let r = seq go {
+        let xs = array::map([go, go + 1], |x| seq x { until live(step) > x + 2; x * 2 });
+        xs
+    };
+    array::group(r, |n, _| n == 3)
+}"#,
+    prints("[[i64:0, i64:2], [i64:20, i64:22], [i64:40, i64:42]]")
+);

@@ -1509,8 +1509,9 @@ pub struct CallSite {
     pub(crate) share: Option<SlotShare>,
     /// The bound callee's function went bottom and its instance sleeps.
     absent: Option<Box<Absent>>,
-    /// A seq step issued this call while its function was bottom and
-    /// unbound: its bind, when the function returns, is the step's birth.
+    /// A seq step issued this call and has not yet received an answer: a
+    /// fresh bind (whether the function was bottom at issue or replaced while
+    /// pending) receives the step's birth and fresh frame.
     step_due: bool,
     kind: SiteKind,
     /// The imaged instance decoded at this update's dispatch: the sites
@@ -2378,23 +2379,37 @@ impl CallSite {
     }
 
     /// Run a fresh bind's compiled defaults for the first time through
-    /// `ExecCtx::enter_body`, standing quiet productions so the callee sees
-    /// their values.
+    /// `ExecCtx::enter_body` (or under `View::Birth` and a fresh frame when
+    /// re-issuing a pending seq step), standing quiet productions so the
+    /// callee sees their values.
     fn prime_bound(&mut self, ctx: &mut ExecCtx<'_>, set: &mut Published) {
-        ctx.enter_body(|ctx| {
+        let birth = self.step_due;
+        let run = |ctx: &mut ExecCtx<'_>| {
             for arg in self.args.values_mut() {
                 if arg.stage == ArgStage::Compiled
                     && let Some(node) = &mut arg.node
                 {
                     arg.stage = ArgStage::Running;
-                    let tv = node.update(ctx).clone();
+                    let tv = if birth && !super::wake::in_fresh_frame(ctx) {
+                        let frame = FreshFrame::open(ctx, |r| node.refs(r));
+                        let tv = node.update(ctx).clone();
+                        frame.close(ctx);
+                        tv
+                    } else {
+                        node.update(ctx).clone()
+                    };
                     let feeds = Feeds::Id(arg.id);
                     if publish_production(ctx, feeds, &tv, QuietAtRoot::Stand) {
                         set.push(arg.id);
                     }
                 }
             }
-        });
+        };
+        if birth {
+            ctx.under(View::Birth, run);
+        } else {
+            ctx.enter_body(run);
+        }
     }
 
     /// Pre-bind this CallSite to a statically known `LambdaDef` at compile
@@ -2839,6 +2854,10 @@ impl CallSite {
         // `fnode.update` runs every cycle for its effects; a `Static`
         // callee discards the value.
         let static_callee = matches!(self.callee, Callee::Static { .. });
+        let fresh_step = super::wake::in_fresh_frame(ctx);
+        if fresh_step && !static_callee {
+            self.step_due = true;
+        }
         let (fnode_tag, fnode_value) = {
             let tv = self.fnode.update(ctx);
             let tag = tv.tag();
@@ -2868,26 +2887,53 @@ impl CallSite {
             fnode_value.is_some_and(|v| self.rebind(ctx, v, &mut set, renew))
         };
         // a fresh bind's quiet arguments stand: a formal fires when its
-        // argument does, and an omitted default is a constant
+        // argument does, and an omitted default is a constant; when re-issuing
+        // a pending seq step on a replacement instance, given arguments fire
+        // again as in the step's original fresh frame
         if bound {
+            let reissue = self.step_due && !fresh_step;
             for arg in self.args.values() {
-                if arg.node.is_none()
-                    || !arg.stage.runs()
-                    || ctx.event.variables.contains_key(&arg.id)
-                {
+                if arg.node.is_none() || !arg.stage.runs() {
+                    continue;
+                }
+                if let Some(cur) = ctx.event.variables.get(&arg.id) {
+                    if reissue
+                        && !arg.stage.is_default()
+                        && !cur.tag().is_bottom()
+                        && !cur.tag().triggers()
+                    {
+                        let fired =
+                            TagValue::tagged(cur.value_cloned(), cur.tag().fresh());
+                        if publish_production(
+                            ctx,
+                            Feeds::Id(arg.id),
+                            &fired,
+                            QuietAtRoot::Stand,
+                        ) && !set.contains(&arg.id)
+                        {
+                            set.push(arg.id);
+                        }
+                    }
                     continue;
                 }
                 let tv = match prods.iter().find(|(id, _)| *id == arg.id) {
                     Some((_, tv)) => tv.clone(),
                     None if keep == Keep::Stored && !arg.stage.is_default() => {
                         let Some((tv, _)) = ctx.rt.store_get(&arg.id) else { continue };
-                        TagValue::tagged(tv.value_cloned(), tv.tag().quiet())
+                        let tag =
+                            if reissue { tv.tag().fresh() } else { tv.tag().quiet() };
+                        TagValue::tagged(tv.value_cloned(), tag)
                     }
                     None => continue,
                 };
                 if tv.tag().is_bottom() {
                     continue;
                 }
+                let tv = if reissue && !arg.stage.is_default() {
+                    TagValue::tagged(tv.value_cloned(), tv.tag().fresh())
+                } else {
+                    tv
+                };
                 if publish_production(ctx, Feeds::Id(arg.id), &tv, QuietAtRoot::Stand) {
                     set.push(arg.id);
                 }
@@ -2923,38 +2969,41 @@ impl CallSite {
             }
             Some(f) => {
                 // A fresh bind is a body's entry: nothing in it is born,
-                // unless a seq step issued the call, which is owed what
-                // its body reads.
-                let owed = super::wake::deliver_owed(ctx, |r| f.refs(r));
+                // unless a seq step issued the call (or its function was
+                // replaced while the step was pending), which runs with a
+                // birth and fresh frame.
                 let arg_refs = &mut self.arg_refs;
-                // CR claude for claude: [bug/high] A function value written while a seq
-                // step's call through it is pending (a dynamic module's reload, or any
-                // `<-` to a function variable) rebinds the call as a plain body entry:
-                // `step_due` is set only where the function was bottom at the issue, so
-                // the replacement instance is not born, nothing is owed to it, its
-                // arguments are not delivered again, and the step never answers. A
-                // `seq` then drops every later trigger and a `seqq` queues them
-                // forever; a write while the seq is idle is fine. A call a step issued
-                // that has not answered needs the birth and the fresh frame its first
-                // instance took when its function is replaced, or the retired instance
-                // must be left to answer: which of the two is the ruling asked. probe:
-                // design/review-2026-11-16/repro/x-dyn-modules-seq-wedge-on-reload.gx
-                // and x-dyn-modules-seq-wedge-fn-write.gx (x-dyn-modules-02)
-                // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q6.1a): when a
-                // function value is overwritten/reloaded while a `seq` step call
-                // through it is pending, re-issue the pending step on the replacement
-                // instance (giving it the birth and fresh frame) and retire the old
-                // instance.
-                let tv = match (renew, mem::take(&mut self.step_due)) {
-                    (true, _) => ctx.born(|ctx| f.update(ctx, arg_refs).clone()),
+                let tv = match (renew, self.step_due) {
+                    (true, _) => {
+                        let owed = super::wake::deliver_owed(ctx, |r| f.refs(r));
+                        let tv = ctx.born(|ctx| f.update(ctx, arg_refs).clone());
+                        TrackedFires::restore(ctx.event, owed);
+                        tv
+                    }
+                    (false, true) if !fresh_step => {
+                        let frame = FreshFrame::open(ctx, |r| {
+                            f.refs(r);
+                            arg_refs.iter().for_each(|n| n.refs(r))
+                        });
+                        let tv =
+                            ctx.under(View::Birth, |ctx| f.update(ctx, arg_refs).clone());
+                        frame.close(ctx);
+                        tv
+                    }
                     (false, true) => {
-                        ctx.under(View::Birth, |ctx| f.update(ctx, arg_refs).clone())
+                        let owed = super::wake::deliver_owed(ctx, |r| f.refs(r));
+                        let tv =
+                            ctx.under(View::Birth, |ctx| f.update(ctx, arg_refs).clone());
+                        TrackedFires::restore(ctx.event, owed);
+                        tv
                     }
                     (false, false) => {
-                        ctx.enter_body(|ctx| f.update(ctx, arg_refs).clone())
+                        let owed = super::wake::deliver_owed(ctx, |r| f.refs(r));
+                        let tv = ctx.enter_body(|ctx| f.update(ctx, arg_refs).clone());
+                        TrackedFires::restore(ctx.event, owed);
+                        tv
                     }
                 };
-                TrackedFires::restore(ctx.event, owed);
                 Some(tv)
             }
         };
@@ -2997,6 +3046,13 @@ impl CallSite {
         // a call born again with its step is written no function: the one
         // it holds is born with it, and its body says what fires
         let written = !static_callee && fnode_tag.is_fired() && (bound || !reborn);
+        if self.step_due
+            && res.as_ref().is_some_and(|tv| {
+                !tv.tag().is_bottom() && (tv.tag().triggers() || returned || written)
+            })
+        {
+            self.step_due = false;
+        }
         match res {
             Some(tv) if returned || written => {
                 let tag = tv.tag().fresh();
@@ -3056,12 +3112,12 @@ impl CallSite {
                 let view = ctx.event.view;
                 let frame = super::wake::in_fresh_frame(ctx);
                 absent.unborn = Some(Unborn { view, frame });
+            } else if self.step_due && absent.unborn.is_none() {
+                absent.unborn = Some(Unborn { view: View::Birth, frame: true });
             }
             absent.observe(ctx, set, instance_boundary(&*f));
             f.sleep(ctx);
             self.slept.set();
-        } else if super::wake::in_fresh_frame(ctx) {
-            self.step_due = true
         }
         for id in set.drain(..) {
             ctx.event.variables.remove(&id);
@@ -3618,6 +3674,9 @@ impl CallSite {
 /// The call's half of [`CallNode`]'s `Update`.
 impl CallSite {
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if self.step_due {
+            return Err(PackError::Application(image::NOT_QUIESCENT));
+        }
         let mode = self.callee_mode()?;
         put_tag(NodeTag::CallSite, buf);
         self.spec.encode(buf)?;
@@ -3705,6 +3764,7 @@ impl CallSite {
 
     pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
+        self.step_due = false;
         // A recursive edge deselected by a shrink deletes its callee, so
         // re-reaching this depth binds a fresh activation. A static callee
         // that has never been dispatched is not slept, matching an imaged
