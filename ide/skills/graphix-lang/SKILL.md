@@ -173,8 +173,10 @@ event that says the work is done (`sys::exit(written ~ 0)`).
   every run, its body born again reading its arguments and captures as
   they stand, so `let load = || sys::fs::read_all(path)` reads the file
   at each run. State inside the callee starts afresh each run (a `let`
-  takes its initializer again; one whose initializer never fires, and a
-  `catch`'s binder, which has none, keep their last value); what it
+  takes its initializer again, and a written `let` whose initializer is
+  bottom — such as `never()` or a nested `seq` — resets to bottom at step
+  birth, whereas at a wake it keeps its last value; a `catch`'s binder,
+  which has no initializer, keeps its last value); what it
   captures from outside keeps its value. A captured event is read as it
   stands too: a step's call to `|u| ev` answers `ev`'s last event at
   once, never waiting for the next. That holds for what the callee runs
@@ -737,7 +739,11 @@ no "will never match" |x: [(i64, i64), (f64, string), null]| select x { [(i64, i
 
 `x <- e` is the only way to make a cycle; the write lands next cycle.
 It is an expression form, not an operator: `x <- clock ~ x + 1` needs no
-parens. A `<-` writes when its right side fires. A pure arm has nothing
+parens. Connect is accepted in statement and sink positions (blocks,
+select arm bodies, lambda bodies, catch handlers/actions, `never(...)`
+arguments) and refused in value positions (guards, operands, call
+arguments, collections, `let` initializers, scrutinees) — write `< -1`
+with a space for less-than a negative number. A `<-` writes when its right side fires. A pure arm has nothing
 to pause; an arm with a `<-` sleeps when unselected.
 
 ## A block on one clock: `on`

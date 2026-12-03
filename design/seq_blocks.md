@@ -254,8 +254,9 @@ nothing when re-called. State inside the callee starts afresh, so a
 callee whose answer starts from a constant completes the step on that
 constant: `let counter = |t| { let n = 0; n <- t ~ n + 1; n }` makes
 `let a = counter(t)` 0 at every run, its count landing a cycle later,
-unseen. A let whose initializer never fires, and a catch's binder, which
-has no initializer, keep their last value. What the callee captures keeps
+unseen. A written `let` whose initializer is bottom (such as `never()` or
+a nested `seq`'s result cell) resets to bottom at step birth; a `catch`'s
+binder, which has no initializer, keeps its last value. What the callee captures keeps
 its value across runs: a count that must outlive the run lives outside
 the callee. A captured event stands like any value, so `|u| ev` answers
 `ev`'s last event at each run; it does not wait for the next one. The
@@ -472,7 +473,8 @@ the step's (`View::Step`), so the callee's body, slept since the last
 run, is born again: constants fire, its builtins are reborn, an async
 one holding no answer (`CachedArgsAsync::reborn`, `RpcCall::reborn`,
 `RpcCallQ::reborn`), so a previous run's answer is never this issue's;
-its `let`s take their initializers again, its selects forget their
+its `let`s take their initializers again (a written `let` whose
+initializer is bottom resets to bottom at step birth), its selects forget their
 entry history, and what is bound inside it (a `catch` binder, a nested
 seq's `pc`) reads stale, never re-raising a previous run's event. A fused call is its kernel run
 born, its interior memory cleared, over the same delivered inputs. What
@@ -481,7 +483,11 @@ function value is bottom at the issue sleeps until the function returns,
 and that dispatch is the birth it missed (`callsite.rs::Unborn`): under
 the view it was due and, inside an issued call, a fresh frame of its own
 over its callee's inputs and its arguments; a call in the callee meeting
-a bottom function at its birth is born the same way. A call outside a
+a bottom function at its birth is born the same way. If a dynamic call's
+function value is replaced (by a `<-` write or dynamic module reload)
+while the step's call is still pending before an answer lands, the old
+instance is retired and the pending step is re-issued on the replacement
+instance under `View::Birth` and a fresh frame (`CallSite::step_due`). A call outside a
 seq is never born again: a wake resumes it.
 The select watches the snapshot, not live inputs: once issued, a
 pending callee keeps running if an input later bottoms, and later
@@ -1122,12 +1128,16 @@ keyword earns its keep as the surface in §2.
   stands, its callee's captures and a callee it binds included, is
   delivered fired, and its callee's body, slept since the last run, is
   born again with the step (builtins reborn, an async one holding no
-  answer; lets take their initializers, so one whose initializer never
-  fires, and a catch's binder, which has none, keep their last value;
+  answer; lets take their initializers, with a written binding whose
+  initializer is bottom resetting to bottom at step birth, while a
+  catch's binder, which has none, keeps its last value;
   selects forget their entry history); what the callee captures keeps its
   value, an event's last fire included. A bound callee whose function value is bottom then is
   born so when the function returns (`callsite.rs::Unborn`), as is a
-  call in the callee meeting a bottom function at its birth. A call
+  call in the callee meeting a bottom function at its birth; replacing a
+  dynamic call's function value while the step is still pending retires
+  the old instance and re-issues the step on the replacement under
+  `View::Birth` and a fresh frame (`CallSite::step_due`). A call
   outside a seq is never born again.
   A `{ .. }` statement issues its statements together with local lets. `until`,
   `try { .. } with(e[: T]) { .. }` (the error branch; `catch` is refused
