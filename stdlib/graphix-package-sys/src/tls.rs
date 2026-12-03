@@ -1,4 +1,4 @@
-use crate::{BufferedRead, Halves, StreamKind, get_stream, wrap_tls};
+use crate::{BufferedRead, Halves, StreamKind, WholeStream, get_stream, wrap_tls};
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_compiler::{
@@ -20,9 +20,8 @@ use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// A successful take empties the old handle; the returned stream owns its bytes.
-async fn take_tcp(stream: &Halves) -> Result<BufferedRead<TcpStream>, Value> {
-    stream.stop_lines();
-    match stream.take().await {
+async fn take_tcp(stream: &WholeStream) -> Result<BufferedRead<TcpStream>, Value> {
+    match stream.take_stopping_lines().await {
         Some(whole) => whole
             .into_tcp()
             .ok_or_else(|| errf!("TLSError", "stream is not a plain TCP stream")),
@@ -31,12 +30,13 @@ async fn take_tcp(stream: &Halves) -> Result<BufferedRead<TcpStream>, Value> {
 }
 
 async fn handshake<T, F: Future<Output = Result<T, Value>>>(
-    stream: &Halves,
+    stream: WholeStream,
     limit: Duration,
     exchange: impl FnOnce(BufferedRead<TcpStream>) -> F,
 ) -> Result<T, Value> {
     match timeout(limit, async {
-        let tcp = take_tcp(stream).await?;
+        let tcp = take_tcp(&stream).await?;
+        drop(stream);
         exchange(tcp).await
     })
     .await
@@ -167,7 +167,7 @@ fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value>
 
 impl EvalCachedAsync for TlsConnectEv {
     type Args = Result<
-        (Arc<rustls::ClientConfig>, rustls::pki_types::ServerName<'static>, Arc<Halves>),
+        (Arc<rustls::ClientConfig>, rustls::pki_types::ServerName<'static>, WholeStream),
         Value,
     >;
 
@@ -196,7 +196,7 @@ impl EvalCachedAsync for TlsConnectEv {
                 Err(e) => return Some(Err(errf!("TLSError", "invalid hostname: {e}"))),
             };
         self.started.record(&sv);
-        Some(Ok((config, server_name, sv)))
+        Some(Ok((config, server_name, WholeStream::from_halves(sv))))
     }
 
     fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
@@ -206,7 +206,7 @@ impl EvalCachedAsync for TlsConnectEv {
                 Err(error) => return error,
             };
             let connector = TlsConnector::from(config);
-            match handshake(&sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
+            match handshake(sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
                 connector
                     .connect(server_name, tcp)
                     .await
@@ -251,7 +251,7 @@ fn server_config(
 }
 
 impl EvalCachedAsync for TlsAcceptEv {
-    type Args = Result<(Arc<rustls::ServerConfig>, Arc<Halves>), Value>;
+    type Args = Result<(Arc<rustls::ServerConfig>, WholeStream), Value>;
 
     const NAME: &str = crate::sig::sys_tls_accept::NAME;
     const CANCEL_SAFE: bool = false;
@@ -267,7 +267,7 @@ impl EvalCachedAsync for TlsAcceptEv {
             Err(e) => return Some(Err(e)),
         };
         self.started.record(&sv);
-        Some(Ok((config, sv)))
+        Some(Ok((config, WholeStream::from_halves(sv))))
     }
 
     fn eval(args: Self::Args) -> impl Future<Output = Value> + Send {
@@ -277,7 +277,7 @@ impl EvalCachedAsync for TlsAcceptEv {
                 Err(error) => return error,
             };
             let acceptor = TlsAcceptor::from(config);
-            match handshake(&sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
+            match handshake(sv, TLS_HANDSHAKE_TIMEOUT, |tcp| async move {
                 acceptor
                     .accept(tcp)
                     .await
@@ -352,11 +352,15 @@ mod test {
     #[tokio::test]
     async fn handshake_deadline_includes_stream_lock() {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let stream = Halves::new(StreamKind::duplex(file));
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
         let _reader = stream.reader().await;
         let result = timeout(
             Duration::from_millis(100),
-            handshake(&stream, Duration::from_millis(5), |_| std::future::ready(Ok(()))),
+            handshake(
+                WholeStream::from_halves(stream.clone()),
+                Duration::from_millis(5),
+                |_| std::future::ready(Ok(())),
+            ),
         )
         .await
         .expect("stream acquisition exceeded the handshake deadline");

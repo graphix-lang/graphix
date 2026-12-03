@@ -476,3 +476,55 @@ run!(
         r#"[["2024-02-29 13:05:09", "Thursday 29 February", true], [datetime:"2024-02-29 13:05:09 UTC", datetime:"2024-02-29 00:00:00 UTC"], [datetime:"2024-02-29 11:05:00 UTC", true, true], [i64:2024, i64:2, i64:29, i64:13, i64:5, i64:9, i64:500000000, "Thu"], [i64:1709211909, i64:-1]]"#
     )
 );
+
+// Same-cycle writes, seek, and read on a file execute in program text order.
+run!(
+    same_cycle_file_writes_seek_and_read_in_text_order,
+    r#"{
+  use sys::io::{Read, Write};
+  use sys::fs::Seek;
+  let td = sys::fs::tempdir::create(null)$;
+  let dir = sys::fs::tempdir::path(td);
+  let one = |i: i64| {
+    let path = sys::join_path(dir, "w[i].txt");
+    let f = sys::fs::open(path, `Create)$;
+    let a = Write::write_exact(f, buffer::from_string("A"))$;
+    let b = Write::write_exact(f, buffer::from_string("B"))$;
+    let c = Write::write_exact(f, buffer::from_string("C"))$;
+    let d = Write::write_exact(f, buffer::from_string("D"))$;
+    let s = Seek::seek(f, `Start(u64:0))$;
+    let got = Read::read_all_str(f)$;
+    select (a, b, c, d, s, got) {
+      (null, null, null, null, u64:0, text) => text,
+      _ => "bad"
+    }
+  };
+  [one(0), one(1), one(2), one(3), one(4), one(5), one(6), one(7)]
+}"#,
+    prints(r#"["ABCD", "ABCD", "ABCD", "ABCD", "ABCD", "ABCD", "ABCD", "ABCD"]"#);
+    FuseExpect::Jit
+);
+
+// Close followed by Read in the same cycle refuses the read as closed.
+run!(
+    same_cycle_close_before_read_refuses_read,
+    r#"{
+  use sys::io::{Read, Close};
+  let one = |i: i64| {
+    let c = sys::io::cursor(i ~ buffer::from_string("hello"));
+    let cl = Close::close(c)$;
+    let r = Read::read(c, u64:5);
+    let closed_err = select r {
+      error as e => select e.0 { `IOError(`Closed, _) => true, _ => false },
+      _ => false
+    };
+    select (cl, closed_err) {
+      (null, true) => true,
+      _ => false
+    }
+  };
+  [one(0), one(1), one(2), one(3), one(4), one(5)]
+}"#,
+    prints("[true, true, true, true, true, true]");
+    FuseExpect::Jit
+);

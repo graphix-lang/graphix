@@ -452,3 +452,81 @@ run!(
     prints(r#"[i64:1, "pong"]"#);
     FuseExpect::Jit
 );
+
+// Stream evals queue per stream, not per call site: a pending read on a
+// quiet stream does not head-of-line block reading a ready stream handed
+// to the same site.
+const READ_SITE_DOES_NOT_BLOCK_OTHER_STREAM: &str = r#"
+{
+  use sys::io::{Read, Write, Close};
+  let quiet_srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| Read::read_all(c)$)$;
+  let ready_srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {
+    let w = Write::write_exact(c, buffer::from_string("BBBB"))$;
+    Close::close(w ~ c)$
+  })$;
+  let a = sys::tcp::connect(sys::tcp::server_addr(quiet_srv))$;
+  let b = sys::tcp::connect(a ~ sys::tcp::server_addr(ready_srv))$;
+  let step = 0;
+  step <- a ~ 1;
+  step <- b ~ 2;
+  let s: sys::tcp::TcpStream = select step { 1 => a, 2 => b, _ => never() };
+  let got = once(select Read::read(s, u64:100) {
+    bytes as data => buffer::to_string_lossy(data),
+    `Eof => "<eof>",
+    error as _ => never()
+  });
+  let closed = Close::close(got ~ a)$;
+  closed ~ got
+}
+"#;
+
+run!(
+    read_site_does_not_block_other_stream,
+    READ_SITE_DOES_NOT_BLOCK_OTHER_STREAM,
+    prints(r#""BBBB""#);
+    FuseExpect::Jit
+);
+
+// Same-cycle writes and close on one stream run in program text order:
+// writes before close complete and land in order, and a write issued
+// after close in the same cycle sees the closed stream.
+const SAME_CYCLE_WRITES_BEFORE_CLOSE_DELIVER_ALL_BYTES: &str = r#"
+{
+  use sys::io::{Read, Write, Close};
+  let received: Array<string> = [];
+  let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {
+    let body = Read::read_all_str(c)$;
+    received <- body ~ array::push(received, body);
+    Close::close(body ~ c)$
+  })$;
+  let addr = sys::tcp::server_addr(srv);
+  let one = |trigger: string| {
+    let c = sys::tcp::connect(trigger)$;
+    let w1 = Write::write_exact(c, buffer::from_string("hello "));
+    let w2 = Write::write_exact(c, buffer::from_string("bye"));
+    let cl = Close::close(c);
+    let after = Write::write_exact(c, buffer::from_string("late"));
+    (w1, w2, cl, is_err(after))
+  };
+  let n = array::len(received);
+  let clients = [
+    one(once(addr)),
+    one(once(select n { 1 => addr, _ => never() })),
+    one(once(select n { 2 => addr, _ => never() })),
+    one(once(select n { 3 => addr, _ => never() })),
+    one(once(select n { 4 => addr, _ => never() }))
+  ];
+  let server_done = select n {
+    5 => received,
+    _ => never()
+  };
+  (clients, server_done)
+}
+"#;
+
+run!(
+    same_cycle_writes_before_close_deliver_all_bytes,
+    SAME_CYCLE_WRITES_BEFORE_CLOSE_DELIVER_ALL_BYTES,
+    prints(r#"[[[null, null, null, true], [null, null, null, true], [null, null, null, true], [null, null, null, true], [null, null, null, true]], ["hello bye", "hello bye", "hello bye", "hello bye", "hello bye"]]"#);
+    FuseExpect::Jit
+);

@@ -1,10 +1,11 @@
 use crate::{
-    AnyStream, FileMark, IoError, Stream, StreamKind, io_failed, ioerr,
+    FileMark, IoError, Stream, StreamKind, WholeStream, io_failed, ioerr,
     metadata::{Metadata, convert_metadata},
 };
 use arcstr::ArcStr;
 use bytes::Bytes;
 use graphix_derive::builtin;
+use graphix_package_core::Calls;
 use netidx_derive::FromValue;
 use std::io::{Error, ErrorKind, SeekFrom};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -51,10 +52,9 @@ pub(crate) enum Seek {
     Current(i64),
 }
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, IoError> {
-    s.stop_lines();
-    let Some(mut kind) = s.take().await else {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_fs_seek(s: WholeStream, pos: Seek) -> Result<u64, IoError> {
+    let Some(mut kind) = s.take_stopping_lines().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
     let pos = match pos {
@@ -78,8 +78,8 @@ pub(crate) async fn sys_fs_seek(s: AnyStream, pos: Seek) -> Result<u64, IoError>
     at.map_err(|e| io_failed(format_args!("seek failed"), &e))
 }
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Metadata, IoError> {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_fs_fstat(file: WholeStream) -> Result<Metadata, IoError> {
     let Some(kind) = file.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
@@ -91,8 +91,8 @@ pub(crate) async fn sys_fs_fstat(file: AnyStream) -> Result<Metadata, IoError> {
     Ok(convert_metadata(m))
 }
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_fs_truncate(file: AnyStream, len: u64) -> Result<(), IoError> {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_fs_truncate(file: WholeStream, len: u64) -> Result<(), IoError> {
     let Some(kind) = file.take().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
@@ -310,17 +310,19 @@ mod test {
 
     #[test]
     fn aborted_fstat_preserves_file() {
-        abort_file_op(|stream| sys_fs_fstat(AnyStream(stream)));
+        abort_file_op(|stream| sys_fs_fstat(WholeStream::from_halves(stream)));
     }
 
     #[test]
     fn aborted_seek_preserves_file() {
-        abort_file_op(|stream| sys_fs_seek(AnyStream(stream), Seek::Start(0)));
+        abort_file_op(|stream| {
+            sys_fs_seek(WholeStream::from_halves(stream), Seek::Start(0))
+        });
     }
 
     #[test]
     fn aborted_truncate_preserves_file() {
-        abort_file_op(|stream| sys_fs_truncate(AnyStream(stream), 5));
+        abort_file_op(|stream| sys_fs_truncate(WholeStream::from_halves(stream), 5));
     }
 
     #[tokio::test]
@@ -331,10 +333,18 @@ mod test {
         let stream =
             Arc::new(Halves::new(StreamKind::duplex(tokio::fs::File::from_std(file))));
         stream.reader().await.as_mut().unwrap().pending.extend_from_slice(b"hello");
-        assert_eq!(sys_fs_seek(AnyStream(stream.clone()), Seek::Current(0)).await, Ok(0));
-        assert!(
-            matches!(crate::io::IoReadEv::eval((stream.clone(), 5, stream.ticket())).await,
-            Value::Bytes(ref bytes) if &bytes[..] == b"hello")
+        assert_eq!(
+            sys_fs_seek(WholeStream::from_halves(stream.clone()), Seek::Current(0)).await,
+            Ok(0)
         );
+        assert!(matches!(
+            crate::io::IoReadEv::eval((
+                crate::ReadStream::from_halves(stream.clone()),
+                5,
+                stream.ticket(),
+            ))
+            .await,
+            Value::Bytes(ref bytes) if &bytes[..] == b"hello"
+        ));
     }
 }

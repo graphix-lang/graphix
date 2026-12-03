@@ -19,6 +19,7 @@ use std::{
     any::Any,
     cell::RefCell,
     cmp::Ordering,
+    collections::VecDeque,
     hash::{Hash, Hasher},
     io::{ErrorKind, Result as IoResult},
     marker::PhantomData,
@@ -490,6 +491,231 @@ impl FromValue for AnyStream {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Half {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Default)]
+struct TurnQueue {
+    next: u64,
+    queue: VecDeque<u64>,
+}
+
+impl TurnQueue {
+    fn take(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.queue.push_back(id);
+        id
+    }
+
+    fn is_front(&self, id: u64) -> bool {
+        self.queue.front().copied() == Some(id)
+    }
+
+    fn release(&mut self, id: u64) -> bool {
+        let was_front = self.is_front(id);
+        if was_front {
+            self.queue.pop_front();
+        } else if let Some(pos) = self.queue.iter().position(|x| *x == id) {
+            self.queue.remove(pos);
+        }
+        was_front
+    }
+}
+
+#[derive(Debug, Default)]
+struct TurnQueues {
+    r: TurnQueue,
+    w: TurnQueue,
+}
+
+/// One operation's place in a stream half's turn queue, taken synchronously
+/// when the call is issued and released on drop so cancelled calls never
+/// stall those behind them.
+#[derive(Debug)]
+pub(crate) struct HalfTurn {
+    stream: Arc<Halves>,
+    half: Half,
+    id: u64,
+}
+
+impl HalfTurn {
+    pub(crate) async fn wait(&self) {
+        let notify = match self.half {
+            Half::Read => &self.stream.r_turn_changed,
+            Half::Write => &self.stream.w_turn_changed,
+        };
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let ready = {
+                let turns = self.stream.turns.lock();
+                match self.half {
+                    Half::Read => turns.r.is_front(self.id),
+                    Half::Write => turns.w.is_front(self.id),
+                }
+            };
+            if ready {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for HalfTurn {
+    fn drop(&mut self) {
+        let wake = {
+            let mut turns = self.stream.turns.lock();
+            match self.half {
+                Half::Read => turns.r.release(self.id),
+                Half::Write => turns.w.release(self.id),
+            }
+        };
+        if wake {
+            match self.half {
+                Half::Read => self.stream.r_turn_changed.notify_waiters(),
+                Half::Write => self.stream.w_turn_changed.notify_waiters(),
+            }
+        }
+    }
+}
+
+/// A stream carrying a read-half turn taken synchronously when the call is
+/// issued.
+#[derive(Debug)]
+pub(crate) struct ReadStream {
+    stream: Arc<Halves>,
+    turn: HalfTurn,
+}
+
+impl ReadStream {
+    pub(crate) fn from_halves(stream: Arc<Halves>) -> Self {
+        let turn = stream.read_turn();
+        Self { stream, turn }
+    }
+
+    pub(crate) fn ticket(&self) -> Arc<ReadTicket> {
+        self.stream.ticket()
+    }
+
+    pub(crate) async fn on_reader<T, E>(
+        &self,
+        fail: Fail<E>,
+        what: &str,
+        op: impl AsyncFnOnce(&mut BufferedRead<ReadHalf<StreamKind>>) -> IoResult<T>,
+    ) -> Result<T, E> {
+        self.turn.wait().await;
+        self.stream.on_reader(fail, what, op).await
+    }
+}
+
+impl FromValue for ReadStream {
+    fn from_value(v: Value) -> anyhow::Result<Self> {
+        stream_of(&v)
+            .map(Self::from_halves)
+            .ok_or_else(|| anyhow::anyhow!("not a stream"))
+    }
+}
+
+/// A stream carrying a write-half turn taken synchronously when the call is
+/// issued.
+#[derive(Debug)]
+pub(crate) struct WriteStream {
+    stream: Arc<Halves>,
+    turn: HalfTurn,
+}
+
+impl WriteStream {
+    #[cfg(test)]
+    pub(crate) fn from_halves(stream: Arc<Halves>) -> Self {
+        let turn = stream.write_turn();
+        Self { stream, turn }
+    }
+
+    pub(crate) async fn on_writer<T, E>(
+        &self,
+        fail: Fail<E>,
+        what: &str,
+        op: impl AsyncFnOnce(&mut WriteHalf<StreamKind>) -> IoResult<T>,
+    ) -> Result<T, E> {
+        self.turn.wait().await;
+        self.stream.on_writer(fail, what, op).await
+    }
+}
+
+impl FromValue for WriteStream {
+    fn from_value(v: Value) -> anyhow::Result<Self> {
+        stream_of(&v)
+            .map(|stream| {
+                let turn = stream.write_turn();
+                Self { stream, turn }
+            })
+            .ok_or_else(|| anyhow::anyhow!("not a stream"))
+    }
+}
+
+/// A stream carrying both halves' turns taken atomically when the call is
+/// issued so whole-stream operations stay ordered with reads, writes and
+/// each other without inverting lock order across threads.
+#[derive(Debug)]
+pub(crate) struct WholeStream {
+    stream: Arc<Halves>,
+    read: HalfTurn,
+    write: HalfTurn,
+}
+
+impl WholeStream {
+    pub(crate) fn from_halves(stream: Arc<Halves>) -> Self {
+        let (read, write) = stream.whole_turn();
+        Self { stream, read, write }
+    }
+
+    async fn wait_turns(&self) {
+        self.read.wait().await;
+        self.write.wait().await;
+    }
+
+    pub(crate) async fn take(&self) -> Option<Whole<'_>> {
+        self.wait_turns().await;
+        self.stream.take().await
+    }
+
+    pub(crate) async fn take_stopping_lines(&self) -> Option<Whole<'_>> {
+        self.wait_turns().await;
+        self.stream.stop_lines();
+        self.stream.take().await
+    }
+
+    /// Wait for writes queued ahead of this close (up to `CLOSE_SHUTDOWN`),
+    /// then cancel any remaining readers/writers and release both halves;
+    /// reads and writes queued after this close stay behind its turns until
+    /// closing finishes.
+    pub(crate) async fn close(self) -> IoResult<()> {
+        let waited = tokio::time::timeout(CLOSE_SHUTDOWN, self.write.wait()).await;
+        let closed = self.stream.close().await;
+        drop(self.write);
+        drop(self.read);
+        match (waited, closed) {
+            (_, Err(e)) => Err(e),
+            (Err(_), Ok(())) => Err(ErrorKind::TimedOut.into()),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+impl FromValue for WholeStream {
+    fn from_value(v: Value) -> anyhow::Result<Self> {
+        stream_of(&v)
+            .map(Self::from_halves)
+            .ok_or_else(|| anyhow::anyhow!("not a stream"))
+    }
+}
+
 /// Which type of stream a handle is.
 ///
 /// One representation, a nominal Graphix type for each mark
@@ -523,6 +749,9 @@ const CLOSE_SHUTDOWN: Duration = Duration::from_secs(5);
 pub struct Halves {
     closing: AtomicBool,
     closed: Notify,
+    turns: parking_lot::Mutex<TurnQueues>,
+    r_turn_changed: Notify,
+    w_turn_changed: Notify,
     r: Mutex<Option<BufferedRead<ReadHalf<StreamKind>>>>,
     /// Bytes a read took that its site never answered, oldest first: the
     /// next taker of the read half reads them before the stream.
@@ -604,6 +833,9 @@ impl Halves {
         Self {
             closing: AtomicBool::new(false),
             closed: Notify::new(),
+            turns: parking_lot::Mutex::new(TurnQueues::default()),
+            r_turn_changed: Notify::new(),
+            w_turn_changed: Notify::new(),
             r: Mutex::new(Some(BufferedRead::new(r, GPooled::take()))),
             unread: parking_lot::Mutex::new(GPooled::take()),
             unsettled: std::sync::atomic::AtomicUsize::new(0),
@@ -644,21 +876,28 @@ impl Halves {
         self.on_half(self.reader().await, fail, what, op).await
     }
 
+    pub(crate) fn read_turn(self: &Arc<Self>) -> HalfTurn {
+        let id = self.turns.lock().r.take();
+        HalfTurn { stream: self.clone(), half: Half::Read, id }
+    }
+
+    pub(crate) fn write_turn(self: &Arc<Self>) -> HalfTurn {
+        let id = self.turns.lock().w.take();
+        HalfTurn { stream: self.clone(), half: Half::Write, id }
+    }
+
+    fn whole_turn(self: &Arc<Self>) -> (HalfTurn, HalfTurn) {
+        let (r_id, w_id) = {
+            let mut turns = self.turns.lock();
+            (turns.r.take(), turns.w.take())
+        };
+        (
+            HalfTurn { stream: self.clone(), half: Half::Read, id: r_id },
+            HalfTurn { stream: self.clone(), half: Half::Write, id: w_id },
+        )
+    }
+
     /// [`Self::on_reader`] over the write half.
-    // CR claude for claude: [risk/medium] The order of operations on a stream half is
-    // decided here, by which task reaches the lock first, not by the order the calls
-    // were made in the cycle. Four write_exact sites firing in one cycle wrote ABCD in
-    // 16 of 30 runs and four other orders in the rest; two writes and a close in one
-    // cycle lost the second write to broken pipe in 28 of 30 (repro
-    // x-async-io-close-cuts-same-cycle-writes.gx). Either order a half's operations by
-    // the cycle's text order (a place in line taken when the call is issued, which
-    // this, on_reader and close wait on), or document that same-cycle operations on one
-    // stream are unordered. probe:
-    // design/review-2026-11-16/repro/x-async-io-same-cycle-writes-race.gx
-    // (x-async-io-04)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.4a): order same-cycle
-    // operations on a stream half by cycle/text issue order via a ticket taken
-    // synchronously in `update`.
     pub(crate) async fn on_writer<T, E>(
         &self,
         fail: Fail<E>,

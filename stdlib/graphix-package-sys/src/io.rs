@@ -1,5 +1,6 @@
 use crate::{
-    AnyStream, Halves, IoError, ReadChunk, ReadTicket, StreamKind, eof,
+    HalfTurn, Halves, IoError, ReadChunk, ReadStream, ReadTicket, StreamKind,
+    WholeStream, WriteStream, eof,
     fed::{Chunk, Feed},
     get_stream, io_error, io_failed, ioerr,
     memory::Memory,
@@ -20,8 +21,8 @@ use graphix_compiler::{
 };
 use graphix_derive::builtin;
 use graphix_package_core::{
-    CachedArgs, CachedArgsAsync, CachedVals, ErrorText, EvalCached, EvalCachedAsync,
-    Reclaim, RtVar, seam_value,
+    CachedArgs, CachedArgsAsync, CachedVals, Calls, ErrorText, EvalCached,
+    EvalCachedAsync, Reclaim, RtVar, seam_value,
 };
 use netidx_core::pack::PackError;
 use netidx_value::{PBytes, ValArray, Value};
@@ -39,22 +40,12 @@ use tokio::{
 #[derive(Debug, Default)]
 pub(crate) struct IoReadEv;
 
-// CR claude for claude: [risk/medium] Fifo is per call site, so a read pending on a quiet
-// stream blocks this site's read of any other stream for as long as the first stays
-// quiet: a site handed a new connection never reads it until the old one yields or is
-// closed. The same holds for the other stream evals and for a write to a peer that does
-// not read. Queue the stream evals by the stream they act on (the half's lock already
-// orders one stream's calls), or document on Read and Write that a site serves one
-// stream at a time. probe:
-// design/review-2026-11-16/repro/x-async-io-read-site-head-of-line.gx (x-async-io-05)
-// 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q17.3a): queue stream evals per stream
-// rather than per call site so a quiet stream does not head-of-line block another
-// stream at the same site.
 impl EvalCachedAsync for IoReadEv {
-    type Args = (Arc<Halves>, u64, Arc<ReadTicket>);
+    type Args = (ReadStream, u64, Arc<ReadTicket>);
 
     const NAME: &str = crate::sig::sys_io_read::NAME;
     const CANCEL_SAFE: bool = false;
+    const CALLS: Calls = Calls::Concurrent;
 
     fn reclaim((_, _, ticket): &Self::Args) -> Option<Reclaim> {
         settle(ticket)
@@ -62,7 +53,7 @@ impl EvalCachedAsync for IoReadEv {
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
         use crate::sig::sys_io_read::index as a;
-        let stream = get_stream(cached, a::s)?;
+        let stream = ReadStream::from_halves(get_stream(cached, a::s)?);
         let ticket = stream.ticket();
         Some((stream, cached.get::<u64>(a::n)?, ticket))
     }
@@ -183,6 +174,7 @@ async fn send_lines(
 /// for the graph to take everything queued before reading another chunk.
 fn line_reader(
     stream: Arc<Halves>,
+    turn: HalfTurn,
     id: BindId,
     batched: bool,
     queue: Arc<LineQueue>,
@@ -190,10 +182,15 @@ fn line_reader(
     mut stopped: watch::Receiver<()>,
 ) -> impl Future<Output = ()> + Send {
     async move {
+        let mut turn = Some(turn);
         let read = async {
             queue.wait_empty().await;
             loop {
+                if let Some(t) = turn.as_ref() {
+                    t.wait().await;
+                }
                 let mut guard = stream.reader().await;
+                turn = None;
                 let Some(s) = guard.as_mut() else { break };
                 s.settle();
                 let has_unread_nl = s.scanned < s.pending.len()
@@ -406,8 +403,10 @@ impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
             let (tx, rx) = mpsc::channel(3);
             ctx.rt.watch_var(rx);
             let stopped = stream.lines_stopped();
+            let turn = stream.read_turn();
             let reader = line_reader(
                 stream.clone(),
+                turn,
                 self.var.id,
                 BATCHED,
                 queue.clone(),
@@ -451,10 +450,11 @@ impl<const BATCHED: bool> Apply for IoLines<BATCHED> {
 pub(crate) struct IoReadExactEv;
 
 impl EvalCachedAsync for IoReadExactEv {
-    type Args = (Arc<Halves>, u64, Arc<ReadTicket>);
+    type Args = (ReadStream, u64, Arc<ReadTicket>);
 
     const NAME: &str = crate::sig::sys_io_read_exact::NAME;
     const CANCEL_SAFE: bool = false;
+    const CALLS: Calls = Calls::Concurrent;
 
     fn reclaim((_, _, ticket): &Self::Args) -> Option<Reclaim> {
         settle(ticket)
@@ -462,7 +462,7 @@ impl EvalCachedAsync for IoReadExactEv {
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
         use crate::sig::sys_io_read_exact::index as a;
-        let stream = get_stream(cached, a::s)?;
+        let stream = ReadStream::from_halves(get_stream(cached, a::s)?);
         let ticket = stream.ticket();
         Some((stream, cached.get::<u64>(a::n)?, ticket))
     }
@@ -488,17 +488,21 @@ pub(crate) type IoReadExact = CachedArgsAsync<IoReadExactEv>;
 pub(crate) struct IoReadAllEv;
 
 impl EvalCachedAsync for IoReadAllEv {
-    type Args = (Arc<Halves>, Arc<ReadTicket>);
+    type Args = (ReadStream, Arc<ReadTicket>);
 
     const NAME: &str = crate::sig::sys_io_read_all::NAME;
     const CANCEL_SAFE: bool = false;
+    const CALLS: Calls = Calls::Concurrent;
 
     fn reclaim((_, ticket): &Self::Args) -> Option<Reclaim> {
         settle(ticket)
     }
 
     fn prepare_args(&mut self, cached: &CachedVals) -> Option<Self::Args> {
-        let stream = get_stream(cached, crate::sig::sys_io_read_all::index::s)?;
+        let stream = ReadStream::from_halves(get_stream(
+            cached,
+            crate::sig::sys_io_read_all::index::s,
+        )?);
         let ticket = stream.ticket();
         Some((stream, ticket))
     }
@@ -521,29 +525,29 @@ impl EvalCachedAsync for IoReadAllEv {
 
 pub(crate) type IoReadAll = CachedArgsAsync<IoReadAllEv>;
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_write(s: AnyStream, data: PBytes) -> Result<u64, IoError> {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_write(s: WriteStream, data: PBytes) -> Result<u64, IoError> {
     let n = s.on_writer(io_error, "write", async |w| w.write(&data).await).await?;
     Ok(n as u64)
 }
 
-#[builtin(cancel_safe = false)]
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
 pub(crate) async fn sys_io_write_exact(
-    s: AnyStream,
+    s: WriteStream,
     data: PBytes,
 ) -> Result<(), IoError> {
     s.on_writer(io_error, "write_exact", async |w| w.write_all(&data).await).await
 }
 
-#[builtin]
-pub(crate) async fn sys_io_flush(s: AnyStream) -> Result<(), IoError> {
+#[builtin(calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_flush(s: WriteStream) -> Result<(), IoError> {
     s.on_writer(io_error, "flush", async |w| w.flush().await).await
 }
 
 /// A begun close runs in its own task so sleeping or deleting the site
 /// never leaves the stream half-closed (`closing` set, fd still held).
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_close(s: AnyStream) -> Result<(), IoError> {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_close(s: WholeStream) -> Result<(), IoError> {
     tokio::spawn(async move { s.close().await })
         .await
         .map_err(|e| ioerr!(Other, "close task failed: {e}"))?
@@ -558,8 +562,8 @@ pub(crate) const MAX_FILL: u64 = 64 << 20;
 /// it holds nothing, and its end where that read finds none. The bytes
 /// stay the stream's, shared with the answer: a `consume`, or any read,
 /// takes them.
-#[builtin]
-pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<ReadChunk, IoError> {
+#[builtin(calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_fill(s: ReadStream, n: u64) -> Result<ReadChunk, IoError> {
     let bytes = s
         .on_reader(io_error, "read", async |r| {
             if r.held() == 0 {
@@ -571,8 +575,8 @@ pub(crate) async fn sys_io_fill(s: AnyStream, n: u64) -> Result<ReadChunk, IoErr
     Ok(to_read_chunk(bytes, 1))
 }
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_consume(s: AnyStream, n: u64) -> Result<(), IoError> {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_consume(s: ReadStream, n: u64) -> Result<(), IoError> {
     let consumed = s
         .on_reader(io_error, "consume", async |r| {
             Ok(usize::try_from(n).is_ok_and(|n| r.consume(n)))
@@ -735,10 +739,9 @@ impl EvalCached for IoCursorMutEv {
 
 pub(crate) type IoCursorMut = CachedArgs<IoCursorMutEv>;
 
-#[builtin(cancel_safe = false)]
-pub(crate) async fn sys_io_take(c: AnyStream) -> Result<PBytes, IoError> {
-    c.stop_lines();
-    let Some(mut kind) = c.take().await else {
+#[builtin(cancel_safe = false, calls = Calls::Concurrent)]
+pub(crate) async fn sys_io_take(c: WholeStream) -> Result<PBytes, IoError> {
+    let Some(mut kind) = c.take_stopping_lines().await else {
         return Err(ioerr!(Closed, "stream unavailable"));
     };
     match kind.downcast_mut::<Memory>() {
@@ -876,6 +879,7 @@ mod test {
         let (tx, mut rx) = mpsc::channel(3);
         let reader = tokio::spawn(line_reader(
             stream.clone(),
+            stream.read_turn(),
             BindId::new(),
             false,
             queue.clone(),
@@ -953,12 +957,20 @@ mod test {
         let stream =
             Arc::new(Halves::new(StreamKind::reader(child.stdout.take().unwrap())));
         {
-            let mut read = pin!(IoReadEv::eval((stream.clone(), 10, stream.ticket())));
+            let mut read = pin!(IoReadEv::eval((
+                ReadStream::from_halves(stream.clone()),
+                10,
+                stream.ticket(),
+            )));
             assert!(poll!(read.as_mut()).is_pending());
         }
         let value = timeout(
             Duration::from_secs(5),
-            IoReadEv::eval((stream.clone(), 10, stream.ticket())),
+            IoReadEv::eval((
+                ReadStream::from_halves(stream.clone()),
+                10,
+                stream.ticket(),
+            )),
         )
         .await
         .expect("the dropped read held up the next one");
@@ -971,7 +983,7 @@ mod test {
     async fn close_cancels_read() {
         close_pending_read(|stream| {
             let ticket = stream.ticket();
-            IoReadEv::eval((stream, 10, ticket))
+            IoReadEv::eval((ReadStream::from_halves(stream), 10, ticket))
         })
         .await;
     }
@@ -981,7 +993,7 @@ mod test {
     async fn close_cancels_read_exact() {
         close_pending_read(|stream| {
             let ticket = stream.ticket();
-            IoReadExactEv::eval((stream, 10, ticket))
+            IoReadExactEv::eval((ReadStream::from_halves(stream), 10, ticket))
         })
         .await;
     }
@@ -991,7 +1003,7 @@ mod test {
     async fn close_cancels_read_all() {
         close_pending_read(|stream| {
             let ticket = stream.ticket();
-            IoReadAllEv::eval((stream, ticket))
+            IoReadAllEv::eval((ReadStream::from_halves(stream), ticket))
         })
         .await;
     }
@@ -1044,15 +1056,20 @@ mod test {
     #[tokio::test]
     async fn close_cancels_write() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| sys_io_write(AnyStream(stream), data.into())).await;
+        close_pending_write(|stream| {
+            sys_io_write(WriteStream::from_halves(stream), data.into())
+        })
+        .await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn close_cancels_write_exact() {
         let data = Bytes::from_static(b"more");
-        close_pending_write(|stream| sys_io_write_exact(AnyStream(stream), data.into()))
-            .await;
+        close_pending_write(|stream| {
+            sys_io_write_exact(WriteStream::from_halves(stream), data.into())
+        })
+        .await;
     }
 
     #[cfg(unix)]
@@ -1063,6 +1080,7 @@ mod test {
         close_pending_read(|stream| {
             line_reader(
                 stream.clone(),
+                stream.read_turn(),
                 BindId::new(),
                 true,
                 queue,
@@ -1092,6 +1110,7 @@ mod test {
         let queue = Arc::new(LineQueue::new());
         let reader = line_reader(
             stream.clone(),
+            stream.read_turn(),
             BindId::new(),
             true,
             queue.clone(),
@@ -1112,7 +1131,7 @@ mod test {
         drop(whole);
         let value = timeout(
             Duration::from_secs(1),
-            IoReadEv::eval((stream.clone(), 2, stream.ticket())),
+            IoReadEv::eval((ReadStream::from_halves(stream.clone()), 2, stream.ticket())),
         )
         .await
         .expect("the line reader lost its partial bytes");
@@ -1120,7 +1139,7 @@ mod test {
         drop(stream.take().await.unwrap());
         let value = timeout(
             Duration::from_secs(1),
-            IoReadEv::eval((stream.clone(), 5, stream.ticket())),
+            IoReadEv::eval((ReadStream::from_halves(stream.clone()), 5, stream.ticket())),
         )
         .await
         .unwrap();
@@ -1146,6 +1165,7 @@ mod test {
         let queue = Arc::new(LineQueue::new());
         let reader = tokio::spawn(line_reader(
             stream.clone(),
+            stream.read_turn(),
             BindId::new(),
             false,
             queue.clone(),
@@ -1178,7 +1198,7 @@ mod test {
         let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
         let halves = Arc::new(Halves::new(StreamKind::duplex(file)));
         let reader_guard = halves.reader().await;
-        let close_fut = Box::pin(sys_io_close(crate::AnyStream(halves.clone())));
+        let close_fut = Box::pin(sys_io_close(WholeStream::from_halves(halves.clone())));
         let mut close_fut = close_fut;
         // Poll once so sys_io_close spawns its detached close task and parks on the lock.
         let waker = futures::task::noop_waker();
@@ -1196,6 +1216,50 @@ mod test {
         })
         .await
         .expect("detached close task did not finish after caller dropped");
+    }
+
+    #[test]
+    fn stream_evals_queue_per_stream_not_per_site() {
+        fn is_concurrent<T: EvalCachedAsync>() -> bool {
+            T::CALLS == Calls::Concurrent
+        }
+        assert!(is_concurrent::<IoReadEv>());
+        assert!(is_concurrent::<IoReadExactEv>());
+        assert!(is_concurrent::<IoReadAllEv>());
+        assert!(is_concurrent::<__sys_io_write_ev>());
+        assert!(is_concurrent::<__sys_io_write_exact_ev>());
+        assert!(is_concurrent::<__sys_io_flush_ev>());
+        assert!(is_concurrent::<__sys_io_close_ev>());
+        assert!(is_concurrent::<__sys_io_fill_ev>());
+        assert!(is_concurrent::<__sys_io_consume_ev>());
+        assert!(is_concurrent::<__sys_io_take_ev>());
+        assert!(is_concurrent::<crate::tcp::__sys_tcp_shutdown_ev>());
+        assert!(is_concurrent::<crate::fs::__sys_fs_seek_ev>());
+        assert!(is_concurrent::<crate::fs::__sys_fs_fstat_ev>());
+        assert!(is_concurrent::<crate::fs::__sys_fs_truncate_ev>());
+        assert!(is_concurrent::<crate::tls::TlsConnectEv>());
+        assert!(is_concurrent::<crate::tls::TlsAcceptEv>());
+    }
+
+    #[tokio::test]
+    async fn cancelled_middle_turn_does_not_stall_later_ops() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let stream = Arc::new(Halves::new(StreamKind::duplex(file)));
+        let t0 = stream.write_turn();
+        let t1 = stream.write_turn();
+        let t2 = stream.write_turn();
+        let waiter = tokio::spawn(async move {
+            t2.wait().await;
+        });
+        drop(t1);
+        drop(t0);
+        timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("dropping middle turn stalled later turn")
+            .unwrap();
     }
 
     graphix_package_core::run!(

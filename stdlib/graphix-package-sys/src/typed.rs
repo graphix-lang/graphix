@@ -1,8 +1,7 @@
 //! Typed reads of a stream: a format's values taken off the front of a
 //! stream's buffer by a task, and cast on the runtime's thread.
 
-use crate::{Halves, eof, io::MAX_FILL, stream_of};
-use crate::{io_failed, ioerr};
+use crate::{HalfTurn, Halves, eof, io::MAX_FILL, io_failed, ioerr, stream_of};
 use anyhow::Result;
 use bytes::Bytes;
 use futures::{SinkExt, channel::mpsc};
@@ -103,10 +102,12 @@ fn within(found: &[(Value, usize)], limit: usize) -> usize {
 /// parsed and cast on the runtime's thread, where they are used.
 async fn read_front(
     stream: Arc<Halves>,
+    turn: HalfTurn,
     id: BindId,
     mut tx: mpsc::Sender<Posts>,
     buf_size: usize,
 ) {
+    turn.wait().await;
     let mut guard = stream.reader().await;
     let mut more = guard.as_ref().is_some_and(|s| s.held() == 0);
     let mut at_end = false;
@@ -217,7 +218,8 @@ impl Site {
             ctx.rt.watch(rx);
             tx
         });
-        tokio::spawn(read_front(stream, self.var.id, tx.clone(), self.buf_size))
+        let turn = stream.read_turn();
+        tokio::spawn(read_front(stream, turn, self.var.id, tx.clone(), self.buf_size))
             .abort_handle()
     }
 

@@ -1,12 +1,12 @@
 use crate::{
-    AnyStream, Stream, StreamKind, TcpMark,
+    AnyStream, Stream, StreamKind, TcpMark, WriteStream,
     serve::{Post, Running, Serve, Service, max_connections},
     stream_of, wrap_tcp,
 };
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_derive::builtin;
-use graphix_package_core::{Held, Release, Reply};
+use graphix_package_core::{Calls, Held, Release, Reply};
 use netidx_derive::IntoValue;
 use netidx_value::Value;
 use std::{ops::Range, sync::Arc};
@@ -31,8 +31,8 @@ pub(crate) async fn sys_tcp_connect(addr: ArcStr) -> Result<Stream<TcpMark>, Tcp
     Ok(Stream::new(StreamKind::tcp(stream)))
 }
 
-#[builtin]
-pub(crate) async fn sys_tcp_shutdown(s: AnyStream) -> Result<(), TcpError> {
+#[builtin(calls = Calls::Concurrent)]
+pub(crate) async fn sys_tcp_shutdown(s: WriteStream) -> Result<(), TcpError> {
     use tokio::io::AsyncWriteExt;
     s.on_writer(
         |_, text| TcpError::TCPError(format_compact!("{text}").as_str().into()),
