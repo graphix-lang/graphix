@@ -20,4 +20,4 @@ pub use lsp_server::Connection;
 pub use position::PositionEncoding;
 pub use query::display_type;
 pub use server::{serve, workspace_roots};
-pub use state::{Checked, LspBackend};
+pub use state::{CheckError, Checked, LspBackend};

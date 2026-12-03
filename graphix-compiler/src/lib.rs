@@ -1711,6 +1711,9 @@ pub struct CompileCtx {
     pub(crate) boundary: Option<prune::BoundaryRef>,
     /// This task's share of the compile's profile ([`profile::Task`]).
     profile: profile::Task,
+    /// Environment snapshot taken just before unwinding a failed LSP check,
+    /// paired with the partial IDE sink in [`rt::CheckFailure`].
+    pub(crate) partial_env: Option<Env>,
     /// The fusion subsystem's state; see [`fusion::FusionCtx`].
     pub fusion: fusion::FusionCtx,
 }
@@ -1872,6 +1875,7 @@ impl CompileCtx {
             discarded: Vec::new(),
             boundary: self.boundary.clone(),
             profile: profile::Task::fork(),
+            partial_env: None,
             fusion: self.fusion.fork(),
         }
     }
@@ -1925,6 +1929,7 @@ impl CompileCtx {
             discarded,
             boundary: _,
             profile,
+            partial_env: _,
             fusion,
         } = fork;
         self.tags.join(tags);
@@ -2237,6 +2242,7 @@ impl ExecState {
                 discarded: Vec::new(),
                 boundary: None,
                 profile: profile::Task::default(),
+                partial_env: None,
                 fusion: fusion::FusionCtx::new(),
             },
             image_decoder: std::sync::OnceLock::new(),
@@ -3208,6 +3214,9 @@ fn check_and_fuse_inner(
         .typecheck0(ctx)
         .and_then(|()| before_end(ctx))
         .and_then(|()| typ::bounds::end(&ctx.env));
+    if checked.is_err() && flags.contains(CFlag::CheckOnly) && ctx.env.ide.is_lsp() {
+        let _ = typ::bounds::end(&ctx.env);
+    }
     drop(bounds);
     if let Err(e) =
         checked.and_then(|()| check_pending_names(ctx)).and_then(|()| verify(ctx, node))
@@ -4065,6 +4074,7 @@ impl Saved {
             discarded: _,
             boundary: _,
             profile: _,
+            partial_env: _,
             fusion: _,
         } = ctx;
         Saved {
@@ -4134,6 +4144,9 @@ fn compile_top(
             ctx.declared_returns.clear();
             ctx.declared_vals.clear();
             ctx.drop_deferred();
+            if ctx.env.ide.is_lsp() {
+                ctx.partial_env = Some(ctx.env.clone());
+            }
             saved.restore(ctx);
             return Err(e);
         }
@@ -4419,6 +4432,9 @@ fn abandon_stmt(
 ) -> anyhow::Error {
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
+    if ctx.env.ide.is_lsp() {
+        ctx.partial_env = Some(ctx.env.clone());
+    }
     node.delete(ctx);
     ctx.drop_deferred();
     saved.restore(ctx);

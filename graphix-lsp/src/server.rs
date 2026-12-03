@@ -339,7 +339,7 @@ mod tests {
             &self,
             _root: &Path,
             _package: Option<arcstr::ArcStr>,
-        ) -> Result<crate::Checked> {
+        ) -> std::result::Result<crate::Checked, crate::CheckError> {
             Ok(crate::Checked { env: Env::default(), ide: Default::default() })
         }
 

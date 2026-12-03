@@ -631,7 +631,7 @@ mod tests {
             &self,
             _root: &Path,
             _package: Option<ArcStr>,
-        ) -> anyhow::Result<Checked> {
+        ) -> Result<Checked, crate::CheckError> {
             Ok(self
                 .0
                 .lock()

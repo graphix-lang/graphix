@@ -97,6 +97,20 @@ pub struct CheckResult {
     pub ide: Ide,
 }
 
+/// Refusal from a typecheck-only pass, carrying any partial env and IDE
+/// records accumulated before the first error under `lsp_mode`.
+#[derive(Debug)]
+pub struct CheckFailure {
+    pub error: anyhow::Error,
+    pub partial: Option<CheckResult>,
+}
+
+impl From<anyhow::Error> for CheckFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self { error, partial: None }
+    }
+}
+
 pub struct Ref {
     pub id: ExprId,
     // the most recent value of the variable
@@ -411,7 +425,7 @@ enum ToGX {
         initial_scope: Option<ArcStr>,
         /// Record every checked node's type (`Ide::expr_types`).
         expr_types: bool,
-        res: oneshot::Sender<Result<CheckResult>>,
+        res: oneshot::Sender<std::result::Result<CheckResult, CheckFailure>>,
     },
     Compile {
         text: ArcStr,
@@ -804,15 +818,15 @@ impl GXHandle {
         path: Load,
         initial_scope: Option<ArcStr>,
     ) -> Result<CheckResult> {
-        Ok(self
-            .exec(|tx| ToGX::Check {
-                path,
-                resolvers: None,
-                initial_scope,
-                expr_types: false,
-                res: tx,
-            })
-            .await??)
+        self.exec(|tx| ToGX::Check {
+            path,
+            resolvers: None,
+            initial_scope,
+            expr_types: false,
+            res: tx,
+        })
+        .await?
+        .map_err(|f| f.error)
     }
 
     /// Like `check` but overrides the runtime's resolver chain for this
@@ -824,15 +838,28 @@ impl GXHandle {
         resolvers: Vec<ResolverRef>,
         initial_scope: Option<ArcStr>,
     ) -> Result<CheckResult> {
-        Ok(self
-            .exec(|tx| ToGX::Check {
-                path,
-                resolvers: Some(resolvers),
-                initial_scope,
-                expr_types: false,
-                res: tx,
-            })
-            .await??)
+        self.check_with_resolvers_partial(path, resolvers, initial_scope)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// Like `check_with_resolvers`, retaining any partial `CheckResult`
+    /// accumulated up to the first error under `lsp_mode`.
+    pub async fn check_with_resolvers_partial(
+        &self,
+        path: Load,
+        resolvers: Vec<ResolverRef>,
+        initial_scope: Option<ArcStr>,
+    ) -> std::result::Result<CheckResult, CheckFailure> {
+        self.exec(|tx| ToGX::Check {
+            path,
+            resolvers: Some(resolvers),
+            initial_scope,
+            expr_types: false,
+            res: tx,
+        })
+        .await
+        .map_err(CheckFailure::from)?
     }
 
     /// Like `check_with_resolvers`, and the result's `ide.expr_types`
@@ -844,15 +871,15 @@ impl GXHandle {
         resolvers: Vec<ResolverRef>,
         initial_scope: Option<ArcStr>,
     ) -> Result<CheckResult> {
-        Ok(self
-            .exec(|tx| ToGX::Check {
-                path,
-                resolvers: Some(resolvers),
-                initial_scope,
-                expr_types: true,
-                res: tx,
-            })
-            .await??)
+        self.exec(|tx| ToGX::Check {
+            path,
+            resolvers: Some(resolvers),
+            initial_scope,
+            expr_types: true,
+            res: tx,
+        })
+        .await?
+        .map_err(|f| f.error)
     }
 
     /// Compile and execute a graphix expression

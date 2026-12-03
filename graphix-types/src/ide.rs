@@ -396,6 +396,19 @@ impl Ide {
         self.held.append(held);
     }
 
+    /// Whether any IDE record was accumulated (excluding warnings and expr_types).
+    pub fn has_records(&self) -> bool {
+        !self.binds.is_empty()
+            || !self.typedefs.is_empty()
+            || !self.references.is_empty()
+            || !self.module_references.is_empty()
+            || !self.scope_map.is_empty()
+            || !self.type_refs.is_empty()
+            || !self.field_refs.is_empty()
+            || !self.sig_links.is_empty()
+            || !self.type_sig_links.is_empty()
+    }
+
     pub(crate) fn push_type_ref(&mut self, site: TypeRefSite) {
         let key = (Arc::as_ptr(&site.ori) as usize, site.pos.line, site.pos.column);
         if self.type_ref_sites.insert(key) {

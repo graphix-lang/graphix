@@ -1512,11 +1512,12 @@ impl GX {
         resolver_override: Option<Vec<ResolverRef>>,
         initial_scope: Option<ArcStr>,
         expr_types: bool,
-    ) -> Result<crate::rt::CheckResult> {
+    ) -> std::result::Result<crate::rt::CheckResult, crate::rt::CheckFailure> {
         let env = self.ctx.env.clone();
         let load = self.ctx.env.block_types.next_load();
         // a check runs nothing: everything it compiled is rolled back
         let saved = Saved::take(&mut self.ctx.cx);
+        self.ctx.cx.partial_env = None;
         if let IdeMode::Lsp(sink) = &mut self.ctx.cx.env.ide {
             *sink = Some(Arc::new(parking_lot::Mutex::new(Ide::new())));
         }
@@ -1552,7 +1553,11 @@ impl GX {
                         None,
                     )
                 }
-                (Some(_), _) => bail!("only a file can be checked as a package root"),
+                (Some(_), _) => {
+                    return Err(
+                        anyhow!("only a file can be checked as a package root").into()
+                    );
+                }
                 (None, _) => {
                     let (ori, exprs, sig) =
                         self.load_exprs(source, &resolvers_for_call, None, load).await?;
@@ -1595,10 +1600,21 @@ impl GX {
                 }
             };
             if let Err(e) = res {
+                let partial_env = self
+                    .ctx
+                    .cx
+                    .partial_env
+                    .take()
+                    .unwrap_or_else(|| self.ctx.env.clone());
+                let partial = self.ctx.env.ide.sink().and_then(|sink| {
+                    let ide = mem::replace(&mut *sink.lock(), Ide::new());
+                    ide.has_records()
+                        .then_some(crate::rt::CheckResult { env: partial_env, ide })
+                });
                 for mut n in nodes.drain(..) {
                     n.delete(&mut self.ctx.view());
                 }
-                return Err(e);
+                return Err(crate::rt::CheckFailure { error: e, partial });
             }
             let env = self.ctx.env.clone();
             let mut ide = match self.ctx.env.ide.sink() {
@@ -1628,9 +1644,13 @@ impl GX {
                     .copied()
                     .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
                     .unwrap_or("a panic");
-                Err(anyhow!("the check panicked: {what}"))
+                Err(crate::rt::CheckFailure {
+                    error: anyhow!("the check panicked: {what}"),
+                    partial: None,
+                })
             }
         };
+        self.ctx.cx.partial_env = None;
         saved.restore(&mut self.ctx.cx);
         res
     }

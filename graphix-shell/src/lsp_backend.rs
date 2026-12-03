@@ -5,13 +5,15 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use enumflags2::BitFlags;
-use graphix_compiler::rt::{CheckResult, GXConfig, GXEvent, GXHandle, GXRt};
+use graphix_compiler::rt::{
+    CheckFailure, CheckResult, GXConfig, GXEvent, GXHandle, GXRt,
+};
 use graphix_compiler::{
     CFlag,
     env::Env,
     expr::{BufferOverrides, FilesResolver, Load, ResolverRef},
 };
-use graphix_lsp::{Checked, Connection, LspBackend};
+use graphix_lsp::{CheckError, Checked, Connection, LspBackend};
 use graphix_package::{SourcePackage, register_packages_with_source};
 use parking_lot::Mutex;
 use poolshark::global::GPooled;
@@ -153,15 +155,19 @@ impl LspBackend for ShellLspBackend {
         &self,
         root: &Path,
         initial_scope: Option<ArcStr>,
-    ) -> Result<Checked> {
+    ) -> std::result::Result<Checked, CheckError> {
         let initial_scope =
             SourcePackage::scope_for_root(&self.source_packages, root).or(initial_scope);
-        let CheckResult { env, ide } =
-            self.rt_handle.block_on(self.gx.check_with_resolvers(
-                Load::File(root.to_path_buf()),
-                self.resolvers_for(root),
-                initial_scope,
-            ))?;
-        Ok(Checked { env, ide })
+        match self.rt_handle.block_on(self.gx.check_with_resolvers_partial(
+            Load::File(root.to_path_buf()),
+            self.resolvers_for(root),
+            initial_scope,
+        )) {
+            Ok(CheckResult { env, ide }) => Ok(Checked { env, ide }),
+            Err(CheckFailure { error, partial }) => Err(CheckError {
+                error,
+                partial: partial.map(|CheckResult { env, ide }| Checked { env, ide }),
+            }),
+        }
     }
 }

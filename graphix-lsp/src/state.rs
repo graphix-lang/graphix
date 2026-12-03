@@ -51,6 +51,19 @@ pub struct Checked {
     pub ide: Ide,
 }
 
+/// A failed project check: the error plus any partial check accumulated
+/// up to the first error.
+pub struct CheckError {
+    pub error: anyhow::Error,
+    pub partial: Option<Checked>,
+}
+
+impl From<anyhow::Error> for CheckError {
+    fn from(error: anyhow::Error) -> Self {
+        Self { error, partial: None }
+    }
+}
+
 /// Owns the graphix runtime and type-checks for the server. The server
 /// loop is synchronous; the backend drives any async runtime it needs.
 pub trait LspBackend: Send + Sync + 'static {
@@ -63,7 +76,7 @@ pub trait LspBackend: Send + Sync + 'static {
         &self,
         root: &Path,
         package: Option<ArcStr>,
-    ) -> anyhow::Result<Checked>;
+    ) -> Result<Checked, CheckError>;
     /// The open-buffer map the backend's resolvers read, which the
     /// server keeps equal to its open documents.
     fn buffer_overrides(&self) -> BufferOverrides;
@@ -81,11 +94,14 @@ pub type Diagnostics = Vec<Publish>;
 /// What one root's checks left.
 #[derive(Default)]
 struct Root {
-    /// The last successful check. A failed check leaves it standing:
-    /// queries over a buffer that does not compile answer from it.
+    /// The last successful check, or the partial check up to the first
+    /// error while this root has never checked clean.
     checked: Option<Checked>,
-    /// The warnings of the last successful check, by file.
-    warnings: AHashMap<PathBuf, Vec<Diagnostic>>,
+    /// Whether this root has ever checked clean.
+    ever_succeeded: bool,
+    /// The warnings of the last successful check, by file, each paired
+    /// with the file's text when the warnings were produced.
+    warnings: AHashMap<PathBuf, (ArcStr, Vec<Diagnostic>)>,
     /// The last check's error, when it failed.
     error: Option<(PathBuf, Diagnostic)>,
 }
@@ -462,6 +478,7 @@ impl ServerState {
                 files.extend(r.files().cloned());
             }
         }
+        self.prune_stale_warnings(&mut files);
         self.publish_files(files)
     }
 
@@ -492,17 +509,53 @@ impl ServerState {
         for root in roots {
             files.extend(self.check(&root));
         }
+        self.prune_stale_warnings(&mut files);
         self.publish_files(files)
     }
 
-    /// Check `root`, and the files its diagnostics change on. What stands
-    /// on its files afterwards is the warnings of its last successful
-    /// check and, when this one failed, the error: a buffer that stops
-    /// compiling keeps its warnings.
+    /// Drop kept warnings from non-dirty failing roots on any file whose text
+    /// has changed since the warning was produced, adding affected files to
+    /// `files` so their diagnostics are republished.
+    fn prune_stale_warnings(&mut self, files: &mut AHashSet<PathBuf>) {
+        let mut stale = Vec::new();
+        for (root, r) in &self.roots {
+            if r.error.is_none() || self.dirty.contains(root) {
+                continue;
+            }
+            for (file, (warned_text, _)) in &r.warnings {
+                if self.current_text(file).as_deref() != Some(warned_text.as_str()) {
+                    stale.push((root.clone(), file.clone()));
+                }
+            }
+        }
+        for (root, file) in stale {
+            if let Some(r) = self.roots.get_mut(&root) {
+                r.warnings.remove(&file);
+                files.insert(file);
+            }
+        }
+    }
+
+    /// Current text of `path`: open buffer first, else the workspace's
+    /// cached disk text, else a direct disk read.
+    fn current_text(&self, path: &Path) -> Option<ArcStr> {
+        if let Some(doc) = self.documents.get(path) {
+            return Some(doc.text.clone());
+        }
+        if let Some(wf) = self.disk_files.get(path) {
+            return Some(wf.text.clone());
+        }
+        std::fs::read_to_string(path).ok().map(ArcStr::from)
+    }
+
+    /// Check `root`, and the files its diagnostics change on. On failure,
+    /// kept warnings on unmodified files remain while those on edited files
+    /// are dropped, and a root that has never checked clean retains the
+    /// partial check accumulated before the error.
     fn check(&mut self, root: &Path) -> AHashSet<PathBuf> {
         let result = match root.extension().is_some_and(|e| e == "gxi") {
             // an interface with no implementation yet: only its syntax
-            true => self.parse_interface(root).map(|()| None),
+            true => self.parse_interface(root).map(|()| None).map_err(CheckError::from),
             false => {
                 self.backend.typecheck_project(root, detect_package_scope(root)).map(Some)
             }
@@ -511,32 +564,29 @@ impl ServerState {
         if let Some(r) = self.roots.get(root) {
             files.extend(r.files().cloned());
         }
-        let error = result.as_ref().err().map(|e| self.diagnostic(e, root));
-        let warnings = result
-            .as_ref()
-            .ok()
-            .map(|c| c.as_ref().map(|c| self.warned(c)).unwrap_or_default());
-        let r = self.roots.entry(root.to_path_buf()).or_default();
-        // CR claude for claude: [bug/medium] A failed check keeps the last good check's
-        // warnings, and publish_files sends them with the document's current version at
-        // ranges measured on the older text. An edit above a warning that leaves the
-        // buffer unparseable (most keystrokes while typing a statement) moves its
-        // squiggle onto unrelated text or past the end of a line, while claiming to be
-        // for the current version. Hovers answer from that check through the same
-        // shifted positions. Options: drop kept warnings on files whose text changed
-        // since they were found, publish them under the version they were found on, or
-        // shift them by the line diff. probe:
-        // design/review-2026-11-16/repro/x-lsp-probe-stale-warning-ranges.py
-        // (x-lsp-probe-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.1a): drop kept LSP
-        // warnings on files whose text changed since the warning was produced (keeping
-        // warnings on unmodified workspace files).
-        if let (Ok(checked), Some(warnings)) = (result, warnings) {
-            r.checked = checked;
-            r.warnings = warnings;
+        match result {
+            Ok(checked) => {
+                let warnings =
+                    checked.as_ref().map(|c| self.warned(c)).unwrap_or_default();
+                let r = self.roots.entry(root.to_path_buf()).or_default();
+                r.checked = checked;
+                r.ever_succeeded = true;
+                r.warnings = warnings;
+                r.error = None;
+                files.extend(r.files().cloned());
+            }
+            Err(CheckError { error, partial }) => {
+                let diag = self.diagnostic(&error, root);
+                let r = self.roots.entry(root.to_path_buf()).or_default();
+                if !r.ever_succeeded
+                    && let Some(partial) = partial
+                {
+                    r.checked = Some(partial);
+                }
+                r.error = Some(diag);
+                files.extend(r.files().cloned());
+            }
         }
-        r.error = error;
-        files.extend(r.files().cloned());
         files
     }
 
@@ -563,7 +613,8 @@ impl ServerState {
             for root in &roots {
                 let r = &self.roots[*root];
                 let error = r.error.iter().filter(|(f, _)| *f == file).map(|(_, e)| e);
-                let warnings = r.warnings.get(&file).into_iter().flatten();
+                let warnings =
+                    r.warnings.get(&file).into_iter().flat_map(|(_, ds)| ds.iter());
                 // roots that share the file find the same things on it
                 for d in error.chain(warnings) {
                     if !diagnostics.contains(d) {
@@ -591,16 +642,21 @@ impl ServerState {
         out
     }
 
-    /// The warnings of a check, by file.
-    fn warned(&self, checked: &Checked) -> AHashMap<PathBuf, Vec<Diagnostic>> {
-        let mut out: AHashMap<PathBuf, Vec<Diagnostic>> = AHashMap::default();
+    /// The warnings of a check, by file, each paired with the file's text
+    /// when the warning was produced.
+    fn warned(&self, checked: &Checked) -> AHashMap<PathBuf, (ArcStr, Vec<Diagnostic>)> {
+        let mut out: AHashMap<PathBuf, (ArcStr, Vec<Diagnostic>)> = AHashMap::default();
         let mut texts = LineIndexes::default();
         for w in checked.ide.warnings.iter() {
             let Source::File(path) = &w.ori.source else { continue };
             let (start, end) = (zero_based(w.pos), zero_based(w.end));
             let end = if end > start { end } else { extent(&w.ori.text, start) };
             let lines = texts.of(&w.ori.text);
-            out.entry(path.clone()).or_default().push(Diagnostic {
+            let entry = out.entry(path.clone()).or_insert_with(|| {
+                let text = self.current_text(path).unwrap_or_else(|| w.ori.text.clone());
+                (text, Vec::new())
+            });
+            entry.1.push(Diagnostic {
                 range: Range {
                     start: self.encode(lines, start),
                     end: self.encode(lines, end),
@@ -645,27 +701,19 @@ impl ServerState {
         (path, diag)
     }
 
-    /// The check that answers queries about `path`: a root's whose last
-    /// check succeeded, else the last successful check of any.
-    // CR claude for claude: [bug/medium] Queries answer only from a successful check, and
-    // GXRt::check drops its IDE sink and env at the first error. So in a project with a
-    // standing error, opened in this session, every file answers nothing: modules the
-    // check compiled before the error, and statements above it, as well as the erring
-    // one. Opening a project that has an error leaves the server with no hover,
-    // definition, references or types anywhere in it. Proposal: when a root has never
-    // checked clean, keep what the failed check's sink and env held at the error, and
-    // answer from that until a check succeeds. probe:
-    // design/review-2026-11-16/repro/x-lsp-probe-failed-check-answers-nothing.py
-    // (x-lsp-probe-03)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q22.2a): when a root has never
-    // checked clean, retain the partial IDE sink and env accumulated up to the first
-    // error until a check succeeds.
+    /// The check that answers queries about `path`: a root whose last check
+    /// succeeded, else one that has checked clean before, else a partial
+    /// check accumulated before the first error.
     pub(crate) fn checked_for(&self, path: &Path) -> Option<&Checked> {
         let roots = self.roots_of(path);
         let roots = || roots.iter().filter_map(|root| self.roots.get(root));
         let current =
             roots().find(|r| r.error.is_none()).and_then(|r| r.checked.as_ref());
-        current.or_else(|| roots().find_map(|r| r.checked.as_ref()))
+        current
+            .or_else(|| {
+                roots().find(|r| r.ever_succeeded).and_then(|r| r.checked.as_ref())
+            })
+            .or_else(|| roots().find_map(|r| r.checked.as_ref()))
     }
 
     /// An LSP position as (line, char column); unchanged when the
@@ -691,11 +739,13 @@ impl ServerState {
 mod tests {
     use super::*;
     use crate::uri::path_to_uri;
-    use std::sync::Mutex;
+    use graphix_types::{SourcePosition, ide::Warning};
+    use std::{collections::VecDeque, sync::Mutex};
 
     struct FakeBackend {
         overrides: BufferOverrides,
         checked: Mutex<Vec<PathBuf>>,
+        outcomes: Mutex<VecDeque<Result<Checked, CheckError>>>,
     }
 
     impl FakeBackend {
@@ -703,7 +753,12 @@ mod tests {
             Arc::new(Self {
                 overrides: BufferOverrides::default(),
                 checked: Mutex::new(Vec::new()),
+                outcomes: Mutex::new(VecDeque::new()),
             })
+        }
+
+        fn push_outcome(&self, outcome: Result<Checked, CheckError>) {
+            self.outcomes.lock().unwrap().push_back(outcome);
         }
 
         fn take_checked(&self) -> Vec<PathBuf> {
@@ -720,9 +775,11 @@ mod tests {
             &self,
             root: &Path,
             _package: Option<ArcStr>,
-        ) -> anyhow::Result<Checked> {
+        ) -> Result<Checked, CheckError> {
             self.checked.lock().unwrap().push(root.to_path_buf());
-            Ok(Checked { env: Env::default(), ide: Ide::default() })
+            self.outcomes.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Ok(Checked { env: Env::default(), ide: Ide::default() })
+            })
         }
 
         fn buffer_overrides(&self) -> BufferOverrides {
@@ -839,5 +896,138 @@ mod tests {
             typ: FileChangeType::CREATED,
         }]);
         assert!(state.workspace.files.contains_key(&extra_p));
+    }
+
+    fn warning_on(path: &Path, text: &str, msg: &str) -> Warning {
+        Warning {
+            pos: SourcePosition { line: 1, column: 1 },
+            end: SourcePosition { line: 1, column: 4 },
+            ori: triomphe::Arc::new(Origin::new(
+                None,
+                Source::File(path.to_path_buf()),
+                ArcStr::from(text),
+            )),
+            message: ArcStr::from(msg),
+        }
+    }
+
+    #[test]
+    fn failed_check_drops_warnings_on_modified_files_and_keeps_unmodified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main_p = root.join("main.gx");
+        let util_p = root.join("util.gx");
+        let main_v1 = "mod util;\nuse array::len;\nutil::v\n";
+        let util_v1 = "use array::len;\nlet v = 1;\n";
+        write(&main_p, main_v1);
+        write(&util_p, util_v1);
+
+        let backend = FakeBackend::new();
+        let mut ide = Ide::default();
+        ide.warnings.push(warning_on(&main_p, main_v1, "unused in main"));
+        ide.warnings.push(warning_on(&util_p, util_v1, "unused in util"));
+        backend.push_outcome(Ok(Checked { env: Env::default(), ide }));
+
+        let mut state = ServerState::new(
+            backend.clone(),
+            vec![root.to_path_buf()],
+            false,
+            PositionEncoding::Utf16,
+        );
+        let main_uri = path_to_uri(&main_p).unwrap();
+        let util_uri = path_to_uri(&util_p).unwrap();
+        state.set_document(main_uri.clone(), main_v1.into(), 1);
+        let pub1 = state.flush();
+        assert_eq!(pub1.len(), 2);
+
+        // Edit main.gx and fail the check: main's stale warning is dropped,
+        // while unmodified util.gx keeps its warning.
+        backend.push_outcome(Err(CheckError::from(anyhow::anyhow!("parse error"))));
+        state.set_document(main_uri.clone(), format!("let bad = (;\n{main_v1}"), 2);
+        let pub2 = state.flush();
+        let main_diags = &pub2.iter().find(|p| p.uri == main_uri).unwrap().diagnostics;
+        assert_eq!(main_diags.len(), 1);
+        assert_eq!(main_diags[0].severity, Some(DiagnosticSeverity::ERROR));
+        let util_diags = &pub2.iter().find(|p| p.uri == util_uri).unwrap().diagnostics;
+        assert_eq!(util_diags.len(), 1);
+        assert_eq!(util_diags[0].severity, Some(DiagnosticSeverity::WARNING));
+
+        // Now edit util.gx while main.gx still fails: util's stale warning
+        // from main's failed check clears too.
+        backend.push_outcome(Err(CheckError::from(anyhow::anyhow!("parse error"))));
+        let pub_retire = state.set_document(util_uri.clone(), format!("\n{util_v1}"), 1);
+        let pub3 = state.flush();
+        let all_util: Vec<&Diagnostic> = pub_retire
+            .iter()
+            .chain(pub3.iter())
+            .filter(|p| p.uri == util_uri)
+            .last()
+            .map(|p| p.diagnostics.iter().collect())
+            .unwrap_or_default();
+        assert!(
+            all_util.iter().all(|d| d.severity != Some(DiagnosticSeverity::WARNING)),
+            "expected no stale warning on edited util.gx: {all_util:?}"
+        );
+    }
+
+    #[test]
+    fn failed_check_retains_partial_only_until_a_check_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let main_p = root.join("main.gx");
+        write(&main_p, "let a = 1;\nlet b: string = a;\n");
+
+        let checked_with = |tag: &str| {
+            let mut ide = Ide::default();
+            ide.warnings.push(warning_on(&main_p, "", tag));
+            Checked { env: Env::default(), ide }
+        };
+        fn tag_of(c: Option<&Checked>) -> Option<&str> {
+            c.and_then(|c| c.ide.warnings.first().map(|w| w.message.as_str()))
+        }
+
+        let backend = FakeBackend::new();
+        let mut state = ServerState::new(
+            backend.clone(),
+            vec![root.to_path_buf()],
+            false,
+            PositionEncoding::Utf16,
+        );
+        let main_uri = path_to_uri(&main_p).unwrap();
+
+        // First check fails with a partial check: retained while never clean.
+        backend.push_outcome(Err(CheckError {
+            error: anyhow::anyhow!("type mismatch"),
+            partial: Some(checked_with("partial-1")),
+        }));
+        state.set_document(
+            main_uri.clone(),
+            "let a = 1;\nlet b: string = a;\n".into(),
+            1,
+        );
+        state.flush();
+        assert_eq!(tag_of(state.checked_for(&main_p)), Some("partial-1"));
+
+        // A later parse error (partial: None) keeps the prior partial check.
+        backend.push_outcome(Err(CheckError::from(anyhow::anyhow!("parse error"))));
+        state.set_document(main_uri.clone(), "let a = (;\n".into(), 2);
+        state.flush();
+        assert_eq!(tag_of(state.checked_for(&main_p)), Some("partial-1"));
+
+        // A clean check replaces the partial check and marks the root succeeded.
+        backend.push_outcome(Ok(checked_with("clean-1")));
+        state.set_document(main_uri.clone(), "let a = 1;\na\n".into(), 3);
+        state.flush();
+        assert_eq!(tag_of(state.checked_for(&main_p)), Some("clean-1"));
+
+        // After a clean check, a subsequent failure keeps the clean check rather
+        // than overwriting it with a partial one.
+        backend.push_outcome(Err(CheckError {
+            error: anyhow::anyhow!("type mismatch"),
+            partial: Some(checked_with("partial-2")),
+        }));
+        state.set_document(main_uri, "let a = 1;\nlet b: string = a;\n".into(), 4);
+        state.flush();
+        assert_eq!(tag_of(state.checked_for(&main_p)), Some("clean-1"));
     }
 }

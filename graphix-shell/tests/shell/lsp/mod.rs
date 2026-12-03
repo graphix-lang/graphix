@@ -670,9 +670,18 @@ fn an_unknown_builtin_is_a_warning() {
     assert!(w[0].1.starts_with("unknown builtin function demo_ping"), "{}", w[0].1);
     let h = c.hover(f, "|ping(n) +").unwrap();
     assert!(h.contains("ping: fn(n: i64) -> i64"), "{h}");
+    // Breaking another file leaves the unmodified file's warning standing.
+    let sub = "src/graphix/sub.gx";
+    c.open(sub);
+    c.replace(sub, "ping(n) * 3", "ping(\"no\") * 3");
+    assert_eq!(c.files_with_diagnostics(), [sub]);
+    assert_eq!(c.warnings(f).len(), 1, "unmodified file keeps its warning");
+    // Editing the warned file itself into a failing check drops its stale warning.
+    c.replace(sub, "ping(\"no\") * 3", "ping(n) * 3");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
     c.replace(f, "ping(n) + ping(n)", "ping(n) + ping(\"no\")");
     assert_eq!(c.files_with_diagnostics(), [f]);
-    assert_eq!(c.warnings(f).len(), 1, "a failed check keeps the last warnings");
+    assert!(c.warnings(f).is_empty(), "edited file drops stale warnings on failure");
 }
 
 #[test]
@@ -1806,4 +1815,105 @@ fn source_package_hover_and_package_scope() {
     let got = c2.hover("sub.gx", "package::|prefix");
     let sig = got.as_deref().and_then(|h| h.lines().nth(1));
     assert_eq!(sig, Some("package::prefix: string"), "hover: {got:?}");
+}
+
+/// On a failed check, kept warnings are dropped for any file whose text changed
+/// since they were produced, while unmodified workspace files keep theirs.
+#[test]
+fn stale_warning_dropped_on_edited_file_but_kept_on_unmodified_sibling() {
+    const MAIN_V1: &str = "mod util;\nuse array::len;\nlet x = util::v;\nx\n";
+    const UTIL_V1: &str = "use array::len;\nlet v = 1;\n";
+    let mut c = Client::start(&[("main.gx", MAIN_V1), ("util.gx", UTIL_V1)]);
+    c.open("main.gx");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    assert_eq!(c.warnings("main.gx").len(), 1);
+    assert_eq!(c.warnings("util.gx").len(), 1);
+
+    // Insert unparseable lines above the unused import in main.gx.
+    c.edit("main.gx", &format!("let a = (;\nlet b = 2;\n{MAIN_V1}"));
+    assert_eq!(c.files_with_diagnostics(), ["main.gx"]);
+    assert!(
+        c.warnings("main.gx").is_empty(),
+        "edited main.gx must drop its stale warning"
+    );
+    assert_eq!(
+        c.warnings("util.gx").len(),
+        1,
+        "unmodified util.gx must keep its warning"
+    );
+
+    // Editing util.gx while main.gx still fails drops main's stale warning on
+    // util.gx (so util.gx sees only fresh diagnostics from its own check, or
+    // none when util.gx itself fails to parse).
+    c.open("util.gx");
+    c.edit("util.gx", &format!("\n{UTIL_V1}"));
+    assert_eq!(
+        c.warnings("util.gx").len(),
+        1,
+        "edited util.gx must not retain main's stale line-0 warning alongside its fresh one"
+    );
+    c.edit("util.gx", &format!("let broken = (;\n{UTIL_V1}"));
+    assert!(
+        c.warnings("util.gx").is_empty(),
+        "edited failing util.gx must have no stale warnings"
+    );
+}
+
+/// Opening a project with a standing error retains the partial IDE sink and env
+/// accumulated before the first error until a clean check succeeds.
+#[test]
+fn standing_error_on_open_retains_partial_ide_until_clean_check() {
+    const UTIL_SRC: &str =
+        "let bump = |x: i64| -> i64 x + 1;\nlet twice = |x: i64| -> i64 bump(bump(x));\n";
+    const BROKEN_TYPE: &str =
+        "mod util;\nlet a = util::bump(1);\nlet b: string = a;\nb\n";
+    let mut c = Client::start(&[("main.gx", BROKEN_TYPE), ("util.gx", UTIL_SRC)]);
+    c.open("main.gx");
+    c.open("util.gx");
+    assert_eq!(c.files_with_diagnostics(), ["main.gx"]);
+
+    let h_bump = c.hover("util.gx", "bump(|bump(x))");
+    assert_eq!(
+        h_bump.as_deref().and_then(|h| h.lines().nth(1)),
+        Some("bump: fn(x: i64) -> i64"),
+        "hover bump in util.gx: {h_bump:?}"
+    );
+    assert_eq!(
+        c.definition("util.gx", "bump(|bump(x))"),
+        Some(c.site("util.gx", "let |bump ="))
+    );
+    hover_is(&mut c, "let |a =", "a: i64");
+    assert_eq!(
+        c.symbols("util.gx"),
+        vec![
+            ("bump".into(), Some("fn(x: i64) -> i64".into())),
+            ("twice".into(), Some("fn(x: i64) -> i64".into())),
+        ]
+    );
+
+    // Fixing the error transitions to a clean check, which then survives a later
+    // syntax error.
+    c.edit("main.gx", "mod util;\nlet a = util::bump(1);\nlet b: i64 = a;\nb\n");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    hover_is(&mut c, "let |b:", "b: i64");
+    c.edit(
+        "main.gx",
+        "mod util;\nlet a = util::bump(1);\nlet b: i64 = a;\nlet broken = (;\n",
+    );
+    assert_eq!(c.files_with_diagnostics(), ["main.gx"]);
+    hover_is(&mut c, "let |b:", "b: i64");
+
+    // A standing build-phase error (unbound name) also retains everything built
+    // before it.
+    const BROKEN_BUILD: &str =
+        "mod util;\nlet a = util::bump(1);\nlet b = missing_name;\na\n";
+    let mut c2 = Client::start(&[("main.gx", BROKEN_BUILD), ("util.gx", UTIL_SRC)]);
+    c2.open("main.gx");
+    c2.open("util.gx");
+    assert_eq!(c2.files_with_diagnostics(), ["main.gx"]);
+    assert_eq!(
+        c2.definition("main.gx", "util::|bump(1)"),
+        Some(c2.site("util.gx", "let |bump ="))
+    );
+    assert_eq!(c2.definition("main.gx", "mod |util;"), Some(("util.gx".into(), 0, 0)));
 }
