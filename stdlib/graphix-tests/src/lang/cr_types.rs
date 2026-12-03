@@ -377,17 +377,18 @@ run!(
     FuseExpect::Jit
 );
 
-// Serializing a user-defined value nested past the data depth limit is refused
-// at write time rather than producing bytes no reader can cast back.
+// A deep user-defined recursive variant round-trips through pack without an
+// arbitrary depth cap.
 run!(
-    deep_user_list_refused_by_pack_write,
+    deep_user_list_roundtrips_through_pack_write,
     r#"{
         type L = [`Nil, `Cons(i64, L)];
         let init: L = `Nil;
         let t: L = array::fold(array::init(1100, |i| i), init, |acc: L, i: i64| -> L `Cons(i, acc));
-        select pack::write_bytes(t) {
-            error as e => str::contains(#part: "more than 1024 levels deep", "[e]"),
-            _ => false
+        let back: Result<L, pack::ReadError> = pack::read(pack::write_bytes(t)$);
+        select back {
+            error as _ => false,
+            got => got == t
         }
     }"#,
     prints("true");

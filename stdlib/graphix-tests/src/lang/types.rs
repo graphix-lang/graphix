@@ -2040,8 +2040,8 @@ run!(
     }
 );
 
-// A cast reads data at most `MAX_DATA_DEPTH` (1024) values deep.
-const CAST_OF_DATA_NESTED_TOO_DEEP: &str = r#"
+// Deep program-built values cast and pack round-trip without an arbitrary depth cap.
+const CAST_OF_DEEP_DATA_ROUNDTRIPS: &str = r#"
 {
   type N = Array<N>;
   let rec mk = |n: i64| -> N select n { 0 => [], n => [mk(n - 1)] };
@@ -2049,13 +2049,19 @@ const CAST_OF_DATA_NESTED_TOO_DEEP: &str = r#"
     let a: Any = mk(n);
     select cast<N>(a) { error as e => "[e]", _ => "read" }
   };
-  (read(1023), str::contains(#part: "nested too deep", read(1024)))
+  let pack_rt = |n: i64| {
+    let v = mk(n);
+    let b = pack::write_bytes(v)$;
+    let r: Result<N, pack::ReadError> = pack::read(b);
+    select r { error as e => "[e]", _ => "packed" }
+  };
+  (read(1100), pack_rt(1100))
 }
 "#;
 run!(
-    cast_of_data_nested_too_deep,
-    CAST_OF_DATA_NESTED_TOO_DEEP,
-    prints(r#"["read", true]"#)
+    cast_of_deep_data_roundtrips,
+    CAST_OF_DEEP_DATA_ROUNDTRIPS,
+    prints(r#"["read", "packed"]"#)
 );
 
 // An arithmetic operand that is a union with an open member narrows the
@@ -19194,5 +19200,135 @@ run!(
     (fa(ea), fl(el), fm(em), fa(["a"]), fl([<"a">]), fm({"a" => "b"}))
 }"#,
     prints("[i64:1, i64:1, i64:1, i64:2, i64:2, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    deep_recursive_variant_cast_and_pack_roundtrip,
+    r#"{
+    type L = [`Nil, `Cons(i64, L)];
+    let rec mk = |n: i64, acc: L| -> L select n { 0 => acc, n => mk(n - 1, `Cons(n, acc)) };
+    let v = mk(1100, `Nil);
+    let a: Any = v;
+    let c = select cast<L>(a) { error as e => "[e]", _ => "cast" };
+    let b = pack::write_bytes(v)$;
+    let r: Result<L, pack::ReadError> = pack::read(b);
+    let p = select r { error as e => "[e]", _ => "pack" };
+    "[c] [p]"
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "cast pack");
+    FuseExpect::Jit
+);
+
+run!(
+    static_typed_array_converts_as_array_before_tuple_or_struct,
+    r#"{
+    type U = [(i64, i64), Array<i64>];
+    let show = |u: U| select u { (i64, i64) as _ => "tuple", Array<i64> as _ => "array" };
+    let a: Array<i64> = [1, 2];
+    let b: Array<f64> = [1.0, 2.0];
+    let c: Array<f64> = [1.0, 2.0, 3.0];
+    let d: Any = [1.0, 2.0];
+    let e: Array<string> = ["1", "2"];
+    let l = cast<[List<i64>, Array<string>]>(a)$;
+    let ls = select l { List<i64> as _ => "list", Array<string> as _ => "strings" };
+    "[show(cast<U>(a)$)] [show(cast<U>(b)$)] [show(cast<U>(c)$)] [show(cast<U>(d)$)] [show(cast<U>(e)$)] [ls]"
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "array array array tuple array list");
+    FuseExpect::Jit
+);
+
+run!(
+    open_member_beside_composite_parts_without_shared_form_checks,
+    r#"{
+    let f1 = |x: ['a, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, _ => 1 };
+    let f2 = |x: ['a, {n: i64}]| select x { {n: i64} as s => s.n, _ => 1 };
+    let f3 = |x: ['a, `Tick(i64)]| select x { `Tick(i64) as `Tick(n) => n, _ => 1 };
+    (f1((2, 3)), f1("s"), f2({n: 7}), f2("s"), f3(`Tick(9)), f3("s"))
+}"#,
+    prints("[i64:5, i64:1, i64:7, i64:1, i64:9, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    open_member_beside_list_still_refused,
+    r#"{
+    let f = |x: ['a, List<i64>]| select x { List<i64> as _ => 1, _ => 2 };
+    f([<1>])
+}"#,
+    refused("both have the same runtime form");
+    FuseExpect::None
+);
+
+run!(
+    open_member_beside_tuple_holding_array_still_refused,
+    r#"{
+    let f = |x: ['a, (Array<i64>, i64)]| select x { (Array<i64>, i64) as _ => 1, _ => 2 };
+    f(([1], 2))
+}"#,
+    refused("both have the same runtime form");
+    FuseExpect::None
+);
+
+run!(
+    cast_out_of_abstract_uses_to_value_and_preserves_matching_targets,
+    r#"{
+    type W = Abstract<i64>;
+    impl Cast for W {};
+    type S = Abstract<i64>;
+    impl Cast for S {
+        let to_value = |s: S| "v=[s.0]";
+        let from_value = |v| select cast<string>(v) { error as e => e, s => S(str::len(s)) }
+    };
+    type Other = Abstract<i64>;
+    impl Cast for Other {};
+    type Opaque = Abstract<i64>;
+    let w = W(42);
+    let s = S(7);
+    let o = Opaque(9);
+    let keep_w: [W, i64] = cast<[W, i64]>(w)$;
+    let keep_w2: [i64, W] = cast<[i64, W]>(w)$;
+    let keep_any: Any = cast<Any>(o)$;
+    let keep_id: S = cast<S>(s)$;
+    let is_w = |u: [W, i64]| select u { W as _ => "W", i64 as _ => "i64" };
+    let out_i64 = cast<i64>(w)$;
+    let out_union: [i64, string] = cast<[i64, string]>(w)$;
+    let out_str = cast<string>(s)$;
+    let out_other = cast<Other>(w)$;
+    "[out_i64] [out_union] [out_str] [out_other] [is_w(keep_w)] [is_w(keep_w2)] [keep_any] [keep_id]"
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "42 42 v=7 Other(42) W W Opaque(9) S(7)");
+    FuseExpect::Jit
+);
+
+run!(
+    cast_out_of_abstract_without_impl_refused_statically,
+    r#"{
+    type W = Abstract<i64>;
+    let w = W(1);
+    cast<i64>(w)
+}"#,
+    refused("has no Cast implementation");
+    FuseExpect::None
+);
+
+run!(
+    cast_out_of_tuple_holding_uncastable_abstract_refused_statically,
+    r#"{
+    type W = Abstract<i64>;
+    cast<(i64, i64)>((W(1), 2))
+}"#,
+    refused("has no Cast implementation");
+    FuseExpect::None
+);
+
+run!(
+    cast_out_of_cyclic_to_value_refused_by_depth_guard,
+    r#"{
+    type Same = Abstract<i64>;
+    impl Cast for Same { let to_value = |s: Same| s };
+    select cast<i64>(Same(1)) { error as e => "[e]", n => "[n]" }
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("Same is written as data more than 1024 abstract values deep"));
     FuseExpect::Jit
 );

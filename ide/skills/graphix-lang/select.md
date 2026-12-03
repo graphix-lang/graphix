@@ -77,12 +77,13 @@ the check refuses and what to write.
   name takes the value's own type"). `(_, i64) as (w, n)` over `('a,
   i64)` gives `w: 'a`; a variable only the test writes (`'q`) passes
   every value the same way. At the top a `_ as w` types `w` by the
-  bound: write the bare name. A test of a tuple, struct, variant or
-  array over a variable with no bound, or over a union that holds one
-  (`['b, (i64, i64)]`), is refused ("can't tell (i64, i64) from 'b:
-  both have the same runtime form"), since an instance may be any type:
-  declare the bound (`'b: i64`). A scalar test there (`i64 as n`)
-  checks.
+  bound: write the bare name. A test of an array, list, map, reference,
+  function or error — or a composite holding one (`(Array<i64>, i64)`) —
+  over a variable with no bound, or over a union that holds one
+  (`['b, (Array<i64>, i64)]`), is refused ("can't tell (Array<i64>, i64)
+  from 'b: both have the same runtime form"), since an instance may be
+  any type: declare the bound (`'b: i64`). A scalar test (`i64 as n`) or
+  a composite of distinct parts (`(i64, i64) as (a, b)`) checks.
 - A type test of an abstract type compares its parameters: over
   `W<'b>`, `W<(i64, string)> as W((n, s))` takes a `W` built at that
   type alone and covers nothing of `W<'b>`, so a catch-all follows.
@@ -228,10 +229,11 @@ ok 'b: [`A(i64), `B] |x: 'b| select x { 'c as `A(z) => z + 1, _ => 2 }
 ok let f = |v: [Array<'b>, i64]| -> 'b select v { Array<['c, null]> as [x, ..] => x, _ => never() }; f(["s"])
 no "does not contain Any" |z: 'a| -> 'a select z { _ as w => w }
 ok |z: 'a| -> 'a select z { w => w }
-no "can't tell (i64, string) from 'a" |x: 'a| select x { (i64, string) as (n, s) => n, _ => 0 }
+ok |x: 'a| select x { (i64, string) as (n, s) => n, _ => 0 }
 no "can't tell Array<i64> from 'a" |x: 'a| select x { Array<i64> as a => 0, _ => 0 }
 ok 'a: (i64, string) |x: 'a| select x { (i64, string) as (n, s) => n }
-no "can't tell (i64, i64) from 'b: both have the same runtime form" |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, _ => 0 }
+ok |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, _ => 0 }
+no "can't tell (Array<i64>, i64) from 'b: both have the same runtime form" |x: ['b, (Array<i64>, i64)]| select x { (Array<i64>, i64) as (a, b) => b, _ => 0 }
 ok 'b: i64 |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, v => v }
 ok |x: ['b, i64]| select x { i64 as n => n + 1, _ => 0 }
 ok type W<'a> = Abstract<'a>; |x: W<'b>| select x { W<(i64, string)> as W((n, s)) => n, _ => 0 }

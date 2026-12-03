@@ -2696,6 +2696,7 @@ impl Update for TypeCast {
                 self.target
             )
         }
+        self.target.check_cast_from(&ctx.env, self.n.typ()).at(&self.spec)?;
         Ok(())
     }
 

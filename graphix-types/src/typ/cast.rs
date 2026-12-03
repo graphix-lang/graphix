@@ -174,10 +174,6 @@ fn cast_elts<T>(
     Ok(out)
 }
 
-/// How many values deep a cast reads: data nested deeper is refused, so
-/// foreign data bounds neither the walk's stack nor its memory.
-pub const MAX_DATA_DEPTH: usize = 1024;
-
 /// The data a cast reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CastInput {
@@ -222,9 +218,9 @@ struct CastCx {
     /// consuming the value, which depends on the path: no reading that
     /// met one is remembered.
     cuts: usize,
-    /// The address of the value being cast and how many values deep it is.
-    at: usize,
-    depth: usize,
+    /// How many abstract values have been unwrapped through `Cast::to_value`
+    /// on the current path (guarded by `abstract_value::MAX_DEPTH`).
+    abstract_depth: usize,
     /// How much of a value a conversion may lose: a union tries its
     /// members at each in turn, the least first.
     holds: Holds,
@@ -361,8 +357,7 @@ impl CastCx {
             in_union: false,
             built: 0,
             cuts: 0,
-            at: 0,
-            depth: 0,
+            abstract_depth: 0,
             holds: Holds::Overflowed,
             overflow_refused: false,
             nums: NumReads::default(),
@@ -973,6 +968,23 @@ impl Type {
         })
     }
 
+    /// Refuse statically when `src` forces an abstract value with no `Cast`
+    /// implementation into a part of `self` that does not admit it directly.
+    pub fn check_cast_from(&self, env: &Env, src: &Type) -> Result<()> {
+        if let Some(bad) = uncastable_source(
+            env,
+            &mut RepSeen::default(),
+            &mut SmallVec::new(),
+            self,
+            src,
+        ) {
+            format_with_flags(PrintFlag::DerefTVars, || {
+                bail!("can't cast {src} to {self}: {bad} has no Cast implementation")
+            })?
+        }
+        Ok(())
+    }
+
     fn cast_int(
         &self,
         env: &Env,
@@ -980,47 +992,51 @@ impl Type {
         src: Option<&Type>,
         v: &Value,
     ) -> Cast {
-        let at = (v as *const Value).addr();
-        if at == cx.at {
-            return ensure_sufficient(|| self.cast_inner(env, cx, src, v));
+        ensure_sufficient(|| self.cast_inner(env, cx, src, v))
+    }
+
+    fn cast_out_abstract(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        g: &abstract_value::GxAbstract,
+        v: &Value,
+    ) -> Cast {
+        if cx.abstract_depth >= abstract_value::MAX_DEPTH {
+            return Err(self.cast_fail(
+                format!(
+                    "{} is written as data more than {} abstract values deep",
+                    g.name,
+                    abstract_value::MAX_DEPTH
+                ),
+                v,
+            ));
         }
-        // CR claude for claude: [bug/medium] This bound guards foreign data, but it also
-        // refuses a value the program built that is already of the target: cast<L>(a)
-        // over a 1100-deep `type L = [`Nil, `Cons(i64, L)]` answers InvalidCast, while
-        // `select a { L as _ => .. }` over the same value takes the arm. A cast and a
-        // type test disagree on one value. The refusal also names the leaf where the
-        // count ran out ("can't cast 76 to i64"), not the value or the limit. Decide
-        // whether an in-language cast is bounded at all. If it is, the type test should
-        // share the bound and the message should name the limit. probe:
-        // design/review-2026-11-16/repro/t-rep-cast-refuses-deep-own-value.gx
-        // (t-rep-03)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.1a): drop the arbitrary
-        // depth cap from in-language `cast`/`pack` (guard recursion with
-        // `stack::ensure_sufficient`), keeping any format wire limits documented and
-        // naming the limit when hit.
-        // CR claude for claude: [bug/medium] This bound also refuses a program's own
-        // value: `cast<L>(v)` of a `v: L` 1,100 conses deep (`` type L = [`Cons(i64,
-        // L), `Nil] ``) is an `InvalidCast`, where a select reads the same value.
-        // `pack::write_bytes` writes such a value and `pack::read` then refuses it, so
-        // the round trip fails; json's writer has a bound of its own, 128. No doc a
-        // program's author reads states either. Decide the rule: the writers refuse
-        // past the bound the readers have (as `abstract_value::nested` does for
-        // abstract values) and data.md says so, or the bound is for bytes being decoded
-        // and not for a value already built. probe:
-        // design/review-2026-11-16/repro/t-cast-depth-limit-roundtrip.gx (t-cast-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.1a): drop the arbitrary
-        // depth cap from in-language `cast`/`pack` (guard recursion with
-        // `stack::ensure_sufficient`) so program-built deep values round-trip, keeping
-        // format limits like JSON documented and clearly reported.
-        if cx.depth == MAX_DATA_DEPTH {
-            return Err(self.cast_fail("the data is nested too deep", v));
+        let data = match g.to_value() {
+            None => return Err(self.cast_fail("it has no Cast implementation", v)),
+            Some(CastHook::Representation) => g.payload.clone(),
+            Some(CastHook::Ran(None)) => {
+                return Err(self.cast_fail("its Cast implementation produced nothing", v));
+            }
+            Some(CastHook::Ran(Some(d))) => d,
+        };
+        cx.abstract_depth += 1;
+        let r = cx.over_built(|cx| self.cast_int(env, cx, None, &data));
+        cx.abstract_depth -= 1;
+        r.map(|c| Some(c.unwrap_or(data)))
+    }
+
+    fn union_has_abstract_id(&self, env: &Env, id: AbstractId) -> bool {
+        fn go(env: &Env, seen: &mut Expanded<Type>, t: &Type, id: AbstractId) -> bool {
+            ensure_sufficient(|| {
+                walk(seen, ref_at(t), false, |seen| match rep_head(env, t).as_deref() {
+                    Some(Type::Abstract { id: tid, .. }) => *tid == id,
+                    Some(Type::Set(ms)) => ms.iter().any(|m| go(env, seen, m, id)),
+                    _ => false,
+                })
+            })
         }
-        let outer = mem::replace(&mut cx.at, at);
-        cx.depth += 1;
-        let r = ensure_sufficient(|| self.cast_inner(env, cx, src, v));
-        cx.depth -= 1;
-        cx.at = outer;
-        r
+        go(env, &mut Expanded::default(), self, id)
     }
 
     fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
@@ -1041,23 +1057,82 @@ impl Type {
         v: &Value,
     ) -> Cast {
         match self {
-            Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(t) => t.cast_int(env, cx, src, v),
-                None => Ok(None),
-            },
-            Type::Hole => Err(self.cast_fail("a type constructor", v)),
-            Type::Bound(_) => Err(self.cast_fail("a constraint", v)),
-            Type::Bottom | Type::Any => Ok(cx.float_of(v)),
+            Type::App(c, a) => {
+                return match Type::app_filled(c, a) {
+                    Some(t) => t.cast_int(env, cx, src, v),
+                    None => Ok(None),
+                };
+            }
+            Type::TVar(tv) => {
+                return match tv.binding() {
+                    Some(t) => t.cast_int(env, cx, src, v),
+                    None => Ok(cx.float_of(v)),
+                };
+            }
+            // `cx` is the current path, not a visited set: a name met
+            // again on the same value expands without consuming it.
+            Type::Ref(tr) => {
+                let Some(key) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
+                else {
+                    return Err(self.cast_fail("undefined type", v));
+                };
+                let Some(t) = cx.expand(env, self, tr) else {
+                    return Err(self.cast_fail("undefined type", v));
+                };
+                if !cx.hist.insert(key.clone()) {
+                    cx.cuts += 1;
+                    return Err(
+                        self.cast_fail("the type recurses without consuming it", v)
+                    );
+                }
+                let r = t.cast_int(env, cx, src, v);
+                cx.hist.remove(&key);
+                return r;
+            }
+            Type::Hole => return Err(self.cast_fail("a type constructor", v)),
+            Type::Bound(_) => return Err(self.cast_fail("a constraint", v)),
+            Type::Bottom | Type::Any => return Ok(cx.float_of(v)),
+            Type::ByRef(..) => {
+                return Err(self.cast_fail("a reference can't be read from data", v));
+            }
+            Type::Abstract { .. } => {
+                return self.cast_abstract(
+                    env,
+                    cx,
+                    v,
+                    matches!(cx.input, CastInput::Text { .. }),
+                );
+            }
+            Type::Set(_) => {
+                if let Some(g) = abstract_value::get(v) {
+                    if self.is_a(env, v) {
+                        return Ok(None);
+                    }
+                    if !self.union_has_abstract_id(env, g.id) {
+                        return self.cast_out_abstract(env, cx, g, v);
+                    }
+                }
+            }
+            _ => {
+                if let Some(g) = abstract_value::get(v) {
+                    return self.cast_out_abstract(env, cx, g, v);
+                }
+            }
+        }
+        match self {
+            Type::App(..)
+            | Type::TVar(_)
+            | Type::Ref(_)
+            | Type::Hole
+            | Type::Bound(_)
+            | Type::Bottom
+            | Type::Any
+            | Type::ByRef(..)
+            | Type::Abstract { .. } => unreachable!("handled above"),
             Type::Fn(_) => match v {
                 Value::Abstract(a) if AbstractTypeRegistry::is_a(a, "lambda") => Ok(None),
                 _ => Err(self.cast_fail("not a function", v)),
             },
-            Type::Abstract { .. } => {
-                self.cast_abstract(env, cx, v, matches!(cx.input, CastInput::Text { .. }))
-            }
-            Type::ByRef(..) => {
-                Err(self.cast_fail("a reference can't be read from data", v))
-            }
             Type::Primitive(s) => {
                 if !s.intersects(Typ::integer() | Typ::Decimal | Typ::Duration)
                     && let Some(f) = cx.float_of(v)
@@ -1167,10 +1242,6 @@ impl Type {
                     None => Err(self.cast_fail("no primitive conversion", v)),
                 }
             }
-            Type::TVar(tv) => match tv.binding() {
-                Some(t) => t.cast_int(env, cx, src, v),
-                None => Ok(cx.float_of(v)),
-            },
             Type::Error(e) => {
                 let src = src_head(cx, src, env, v);
                 let src = match &src {
@@ -1502,26 +1573,6 @@ impl Type {
                     _ => Err(self.cast_fail("not a variant", v)),
                 }
             }
-            // `cx` is the current path, not a visited set: a name met
-            // again on the same value expands without consuming it.
-            Type::Ref(tr) => {
-                let Some(key) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
-                else {
-                    return Err(self.cast_fail("undefined type", v));
-                };
-                let Some(t) = cx.expand(env, self, tr) else {
-                    return Err(self.cast_fail("undefined type", v));
-                };
-                if !cx.hist.insert(key.clone()) {
-                    cx.cuts += 1;
-                    return Err(
-                        self.cast_fail("the type recurses without consuming it", v)
-                    );
-                }
-                let r = t.cast_int(env, cx, src, v);
-                cx.hist.remove(&key);
-                r
-            }
             // The members of the value's class come first: one it already
             // inhabits, a tuple or a struct its unmarked data reads back as,
             // then the rest of the class; then, for text, the members of the
@@ -1545,10 +1596,21 @@ impl Type {
                 }
                 let base = cx.nums;
                 let (in_union, cuts) = (mem::replace(&mut cx.in_union, true), cx.cuts);
-                let array = rep::array_elems(v).is_some()
-                    && (cx.input == CastInput::Marked
-                        || matches!(src_head(cx, src, env, v), Some(Type::Array(_))));
-                let r = self.cast_member(env, cx, src, v, ts, array);
+                let (array, array_converts) = match rep::array_elems(v) {
+                    None => (false, false),
+                    Some(_) if cx.input == CastInput::Marked => (true, true),
+                    Some(_) => match src_head(cx, src, env, v) {
+                        Some(Type::Array(ref elem)) => (
+                            true,
+                            !matches!(
+                                rep_head(env, elem).as_deref(),
+                                None | Some(Type::Any)
+                            ),
+                        ),
+                        _ => (false, false),
+                    },
+                };
+                let r = self.cast_member(env, cx, src, v, ts, array, array_converts);
                 cx.in_union = in_union;
                 if let Some(k) = key
                     && cx.cuts == cuts
@@ -1579,12 +1641,21 @@ impl Type {
             // a Rust-backed abstract is Rust's: only its own values
             return match self.is_a(env, v) {
                 true => Ok(None),
-                false => Err(self.cast_fail("not this abstract type", v)),
+                false => match abstract_value::get(v) {
+                    Some(g) => self.cast_out_abstract(env, cx, g, v),
+                    None => Err(self.cast_fail("not this abstract type", v)),
+                },
             };
         };
         let held = abstract_value::get(v).filter(|g| g.id == *id);
         if held.is_some_and(|g| g.params == *params) {
             return Ok(None);
+        }
+        if !wrapped
+            && held.is_none()
+            && let Some(g) = abstract_value::get(v)
+        {
+            return self.cast_out_abstract(env, cx, g, v);
         }
         let wrap = |payload: Option<Value>, data: &Value| {
             Ok(Some(abstract_value::wrap(
@@ -1617,19 +1688,6 @@ impl Type {
                 }
             },
         };
-        // CR claude for claude: [risk/medium] `from_value` is handed `v` as its reader
-        // holds it: marked by pack and db, stripped data by json, toml, netidx and
-        // `cast`. So one `Cast` impl sees `(5, `Q)` under pack and `[5, "Q"]` under
-        // JSON. A from_value that tests the shape its own to_value wrote (`select v {
-        // (i64, `Q) as (x, _) => .. }`) reads back from pack and fails from JSON.
-        // Decide: either hand from_value one form (strip `v` with `rep::strip` before
-        // the hook, so every reader agrees), or state on the `Cast` trait in core's
-        // mod.gxi that from_value must `cast` its argument and never test its shape.
-        // probe: design/review-2026-11-16/repro/x-kind-markers-fromvalue-two-forms.gx
-        // (x-kind-markers-05)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.2b): leave `pack`/`db`
-        // marked and document on the `Cast` trait in `core/mod.gxi` that `from_value`
-        // must `cast` its argument and never pattern-match its shape directly.
         match abstract_value::from_value(self, v) {
             None => Err(self.cast_fail("it has no Cast implementation", v)),
             Some(CastHook::Ran(None)) => {
@@ -1653,6 +1711,7 @@ impl Type {
     /// unmarked data a tuple of its length and then a struct first), then
     /// for text the members of the class of the scalar it parses as, then
     /// the rest, each group as [`Self::tier`] reads it.
+    #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &self,
         env: &Env,
@@ -1661,6 +1720,7 @@ impl Type {
         v: &Value,
         ts: &[Type],
         array: bool,
+        converts: bool,
     ) -> Cast {
         #[cfg(test)]
         CAST_MEMBERS.with(|n| n.set(n.get() + 1));
@@ -1690,7 +1750,7 @@ impl Type {
             by_class([own, as_parsed], &mut members);
         }
         let ts = || members.iter().map(|t| &**t);
-        let converts = cx.input == CastInput::Marked;
+        let marked = cx.input == CastInput::Marked;
         let arrays: SmallVec<[&Type; 4]> = match array {
             false => SmallVec::new(),
             true => ts()
@@ -1701,23 +1761,36 @@ impl Type {
                 })
                 .collect(),
         };
-        // CR claude for claude: [bug/low] A value whose static type is an array is still
-        // read as a writer's data when its elements need a conversion: this tier offers
-        // none unless the input is `Marked`, so the cast falls to the tuple and struct
-        // readings. `cast<[(i64, i64), Array<i64>]>` of an `Array<f64>` is the tuple
-        // `(1, 2)` for two elements and the array `[1, 2, 3]` for three, and the array
-        // `[1, 2]` for an `Array<i64>`: the kind of the result follows the data. Where
-        // the source's element type is known (not `Any`) this tier could convert, as it
-        // does for `Marked` input. probe:
-        // design/review-2026-11-16/repro/t-cast-static-array-reads-as-tuple.gx
-        // (t-cast-06)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.4a): convert statically
-        // typed arrays (`Array<f64>`) as `Array` in the converting tier before falling
-        // back to tuple/struct when the source element type is known (not `Any`).
+        let (own_arrays, rest_arrays): (SmallVec<[&Type; 4]>, SmallVec<[&Type; 4]>) =
+            match marked || converts {
+                false => (SmallVec::new(), SmallVec::new()),
+                true => arrays.iter().copied().partition(|t| in_own_class(env, t, v)),
+            };
         let mut refused = None;
-        match self.tier(env, cx, src, v, &[&arrays], converts, &Holds::KEEPING) {
-            Ok(r) => return Ok(r),
-            Err(e) => deepest(&mut refused, e),
+        if marked {
+            match self.tier(
+                env,
+                cx,
+                src,
+                v,
+                &[&own_arrays, &rest_arrays],
+                true,
+                &Holds::KEEPING,
+            ) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+        } else {
+            match self.tier(env, cx, src, v, &[&arrays], false, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+            if converts {
+                match self.tier(env, cx, src, v, &[&own_arrays], true, &Holds::KEEPING) {
+                    Ok(r) => return Ok(r),
+                    Err(e) => deepest(&mut refused, e),
+                }
+            }
         }
         // a member whose tag the value carries is tried first; on refusal
         // fall through so a member the value already inhabits can still read it
@@ -1754,7 +1827,11 @@ impl Type {
         };
         let mut groups: [SmallVec<[&Type; 4]>; 5] = Default::default();
         for t in ts() {
-            if tagged.iter().any(|u| std::ptr::eq(*u, t)) {
+            if tagged.iter().any(|u| std::ptr::eq(*u, t))
+                || (!marked
+                    && converts
+                    && rest_arrays.iter().any(|u| std::ptr::eq(*u, t)))
+            {
                 continue;
             }
             let g = match rank(t) {
@@ -1766,15 +1843,31 @@ impl Type {
             groups[g].push(t)
         }
         let [tuples, structs, own, as_parsed, rest] = groups;
-        for tier in [&[&tuples, &structs, &own][..], &[&as_parsed], &[&rest]] {
+        let rest_tier: &[&SmallVec<[&Type; 4]>] = match !marked && converts {
+            true => &[&rest_arrays, &rest],
+            false => &[&rest],
+        };
+        for tier in [&[&tuples, &structs, &own][..], &[&as_parsed], rest_tier] {
             match self.tier(env, cx, src, v, tier, true, &Holds::KEEPING) {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
             }
         }
         let none = SmallVec::new();
-        let arrays = if converts { &arrays } else { &none };
-        let last = [&tagged, arrays, &tuples, &structs, &own, &as_parsed, &rest];
+        let (last_own_arr, last_rest_arr) = match marked || converts {
+            true => (&own_arrays, &rest_arrays),
+            false => (&none, &none),
+        };
+        let last = [
+            &tagged,
+            last_own_arr,
+            &tuples,
+            &structs,
+            &own,
+            &as_parsed,
+            last_rest_arr,
+            &rest,
+        ];
         if cx.overflow_refused {
             match self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed]) {
                 Ok(r) => return Ok(r),
@@ -2541,37 +2634,223 @@ fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>> {
 /// The primitive tags a value of another type may share.
 const SHARED_PRIMS: BitFlags<Typ> = make_bitflags!(Typ::{Map | Error | Array});
 
+/// Whether `target` directly admits the abstract type `(id, params)` without
+/// converting it through `Cast::to_value`.
+fn target_admits_abstract(
+    env: &Env,
+    seen: &mut Expanded<Type>,
+    target: &Type,
+    id: AbstractId,
+    params: &Arc<[Type]>,
+) -> bool {
+    ensure_sufficient(|| {
+        walk(seen, ref_at(target), false, |seen| match rep_head(env, target).as_deref() {
+            None | Some(Type::Any | Type::Bottom) => true,
+            Some(Type::Abstract { id: tid, params: tparams }) if *tid == id => {
+                params.len() == tparams.len()
+                    && (params
+                        .iter()
+                        .zip(tparams.iter())
+                        .all(|(a, b)| union_identical_in(env, a, b))
+                        || env.casts_type(id, params))
+            }
+            Some(Type::Set(ms)) => {
+                ms.iter().any(|m| target_admits_abstract(env, seen, m, id, params))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// First abstract type in `src` with no `Cast` implementation that casting
+/// `src` to `target` would have to convert out of, or `None` if `src` can
+/// legitimately cast to `target`.
+fn uncastable_source(
+    env: &Env,
+    seen: &mut RepSeen,
+    beneath: &mut SmallVec<[usize; 8]>,
+    target: &Type,
+    src: &Type,
+) -> Option<Type> {
+    ensure_sufficient(|| {
+        let Some(t_head) = rep_head(env, target) else {
+            return None;
+        };
+        if matches!(&*t_head, Type::Any | Type::Bottom | Type::Hole | Type::Bound(_)) {
+            return None;
+        }
+        if let Type::TVar(tv) = src {
+            if let Some(b) = src.deref_cloned() {
+                return uncastable_source(env, seen, beneath, target, &b);
+            }
+            if let Some(c) = tv.open_cell() {
+                let addr = c.cell_addr();
+                if beneath.contains(&addr) {
+                    return None;
+                }
+                let lowers = c.cell_lower();
+                let mut first = None;
+                let mut any_non_bottom = false;
+                beneath.push(addr);
+                for l in lowers.iter() {
+                    if matches!(rep_head(env, l).as_deref(), Some(Type::Bottom)) {
+                        continue;
+                    }
+                    any_non_bottom = true;
+                    match uncastable_source(env, seen, beneath, target, l) {
+                        Some(bad) => {
+                            if first.is_none() {
+                                first = Some(bad);
+                            }
+                        }
+                        None => {
+                            beneath.pop();
+                            return None;
+                        }
+                    }
+                }
+                beneath.pop();
+                return any_non_bottom.then_some(first).flatten();
+            }
+            let bounds = tv.typed_bounds(env);
+            for b in bounds.iter() {
+                if let Some(bad) = uncastable_source(env, seen, beneath, target, b) {
+                    return Some(bad);
+                }
+            }
+            return None;
+        }
+        if let Type::App(c, a) = src {
+            return Type::app_filled(c, a)
+                .and_then(|f| uncastable_source(env, seen, beneath, target, &f));
+        }
+        let at = seen.pair_at(env, target, src);
+        walk(seen, at, None, |seen| {
+            let Some(s_head) = rep_head(env, src) else {
+                return None;
+            };
+            match &*s_head {
+                Type::Any | Type::Bottom => None,
+                Type::Set(ms) => {
+                    let mut first = None;
+                    let mut any_non_bottom = false;
+                    for m in ms.iter() {
+                        if matches!(rep_head(env, m).as_deref(), Some(Type::Bottom)) {
+                            continue;
+                        }
+                        any_non_bottom = true;
+                        match uncastable_source(env, seen, beneath, target, m) {
+                            Some(bad) => {
+                                if first.is_none() {
+                                    first = Some(bad);
+                                }
+                            }
+                            None => return None,
+                        }
+                    }
+                    any_non_bottom.then_some(first).flatten()
+                }
+                Type::Abstract { id, params } => {
+                    if target_admits_abstract(
+                        env,
+                        &mut Expanded::default(),
+                        target,
+                        *id,
+                        params,
+                    ) {
+                        return None;
+                    }
+                    if !env.casts_type(*id, params) {
+                        return Some(s_head.into_owned());
+                    }
+                    if env.written_as_representation_type(*id, params)
+                        && let Some(rep) = env.abstract_reps.get(id)
+                    {
+                        let inner = rep.instantiate_with(params);
+                        let pair = Some((
+                            seen.seen.param_id(target, env),
+                            seen.seen.param_id(&s_head, env),
+                        ));
+                        return walk(seen, pair, None, |seen| {
+                            uncastable_source(env, seen, beneath, target, &inner)
+                        });
+                    }
+                    None
+                }
+                _ => match (&*t_head, &*s_head) {
+                    (Type::Set(ts), _) => {
+                        let mut first = None;
+                        let mut any_non_bottom = false;
+                        for t in ts.iter() {
+                            if matches!(rep_head(env, t).as_deref(), Some(Type::Bottom)) {
+                                continue;
+                            }
+                            any_non_bottom = true;
+                            match uncastable_source(env, seen, beneath, t, src) {
+                                Some(bad) => {
+                                    if first.is_none() {
+                                        first = Some(bad);
+                                    }
+                                }
+                                None => return None,
+                            }
+                        }
+                        any_non_bottom.then_some(first).flatten()
+                    }
+                    (Type::Tuple(ts), Type::Tuple(ss)) if ts.len() == ss.len() => ts
+                        .iter()
+                        .zip(ss.iter())
+                        .find_map(|(t, s)| uncastable_source(env, seen, beneath, t, s)),
+                    (Type::Struct(ts), Type::Struct(ss)) => {
+                        ts.iter().find_map(|(tn, tt, _)| {
+                            ss.iter().find(|(sn, _, _)| sn == tn).and_then(
+                                |(_, st, _)| {
+                                    uncastable_source(env, seen, beneath, tt, st)
+                                },
+                            )
+                        })
+                    }
+                    (Type::Variant(tt, ts, _), Type::Variant(st, ss, _))
+                        if tt == st && ts.len() == ss.len() =>
+                    {
+                        ts.iter().zip(ss.iter()).find_map(|(t, s)| {
+                            uncastable_source(env, seen, beneath, t, s)
+                        })
+                    }
+                    (Type::Error(te), Type::Error(se)) => {
+                        uncastable_source(env, seen, beneath, te, se)
+                    }
+                    _ => None,
+                },
+            }
+        })
+    })
+}
+
 /// Whether a value of `t` may also be a value of a type `t` doesn't hold:
 /// a Rust-backed abstract's values carry only its id, so one with
-/// parameters shares its form with its other instantiations.
+/// parameters shares its form with its other instantiations. A tuple,
+/// struct or payload variant shares a form only where one of its parts
+/// does; a list does because nil passes any list's test.
 pub(super) fn shares_form(env: &Env, t: &Type) -> bool {
-    ensure_sufficient(|| match rep_head(env, t).as_deref() {
-        Some(Type::Abstract { id, params }) => {
-            !params.is_empty() && !env.abstract_reps.contains_key(id)
-        }
-        None | Some(Type::Bottom) => false,
-        Some(Type::Variant(_, ps, _)) if ps.is_empty() => false,
-        Some(Type::Primitive(p)) => p.intersects(SHARED_PRIMS),
-        Some(Type::Set(ts)) => ts.iter().any(|t| shares_form(env, t)),
-        // CR claude for claude: [bug/medium] This arm makes every tuple, struct and
-        // payload variant share its form, which was true before kind markers. Now a
-        // written test of a composite checks each part at run time, so a value of an
-        // open member passes it only if it is that type. A composite shares a form only
-        // where one of its parts does. Today `|x: ['a, (i64, i64)]| select x { (i64,
-        // i64) as (a, b) => .., _ => .. }` is refused "annotate it", with nothing a
-        // declared 'a can be annotated with. The inferred `` `Tick(n) `` refusal's
-        // advice (write `` `Tick(i64) as `Tick(n) ``) leads straight into this refusal.
-        // design/distinct_composite_forms.md lists only references, functions, errors,
-        // maps, arrays and Rust-backed abstracts. Fix: for Tuple, Struct and a payload
-        // Variant, recurse into the parts; keep List (nil passes any list's test).
-        // `crosses` gains the same. probe:
-        // design/review-2026-11-16/repro/x-kind-markers-open-member-composite.sh
-        // (x-kind-markers-04)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q9.1a): recurse into Tuple,
-        // Struct, and payload Variant parts in `shares_form`/`crosses` (keeping `List`
-        // opaque since nil matches any list).
-        Some(_) => true,
-    })
+    fn go(env: &Env, seen: &mut Expanded<Type>, t: &Type) -> bool {
+        ensure_sufficient(|| {
+            walk(seen, ref_at(t), false, |seen| match rep_head(env, t).as_deref() {
+                Some(Type::Abstract { id, params }) => {
+                    !params.is_empty() && !env.abstract_reps.contains_key(id)
+                }
+                None | Some(Type::Bottom) => false,
+                Some(Type::Variant(_, ps, _)) | Some(Type::Tuple(ps)) => {
+                    ps.iter().any(|p| go(env, seen, p))
+                }
+                Some(Type::Struct(fs)) => fs.iter().any(|(_, t, _)| go(env, seen, t)),
+                Some(Type::Primitive(p)) => p.intersects(SHARED_PRIMS),
+                Some(Type::Set(ts)) => ts.iter().any(|t| go(env, seen, t)),
+                Some(_) => true,
+            })
+        })
+    }
+    go(env, &mut Expanded::default(), t)
 }
 
 /// How a runtime-form judgment reads an open cell.

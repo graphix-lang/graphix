@@ -44,8 +44,7 @@ static ERRCHAIN_NAME: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["ErrCh
 pub mod bounds;
 mod cast;
 pub use cast::{
-    CastInput, Indiscernible, IsAFlags, MAX_DATA_DEPTH, Open, ShallowScrutinee, Unnamed,
-    numbers_ordered,
+    CastInput, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnamed, numbers_ordered,
 };
 mod contains;
 pub(crate) use contains::find_impl;

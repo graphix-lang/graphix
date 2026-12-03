@@ -193,14 +193,14 @@ impl GxAbstract {
 /// that writes its own type inside itself without end, and a map two of
 /// whose keys write as the same data (`"A"` and `` `A ``).
 pub fn to_data(v: &Value) -> Result<Value> {
-    Ok(rewrite(v, 0, 0, Forms::Strip)?.unwrap_or_else(|| v.clone()))
+    Ok(rewrite(v, 0, Forms::Strip)?.unwrap_or_else(|| v.clone()))
 }
 
 /// [`to_data`] with every tuple, struct, variant and list kept as a
 /// value, so what differs or orders apart as a value still does: a
 /// store's keys.
 pub fn to_marked_data(v: &Value) -> Result<Value> {
-    Ok(rewrite(v, 0, 0, Forms::Keep)?.unwrap_or_else(|| v.clone()))
+    Ok(rewrite(v, 0, Forms::Keep)?.unwrap_or_else(|| v.clone()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -210,19 +210,11 @@ enum Forms {
 }
 
 /// [`to_data`] or [`to_marked_data`] of `v`, `None` when nothing in it
-/// changed; `depth` counts the implementations written through so far, and
-/// `data_depth` counts container levels as `cast_int` counts them (a native
-/// list spine counts once).
+/// changed; `depth` counts the implementations written through so far.
 /// One walk: each level's markers go ([`crate::rep::strip_with`]) or stay
 /// ([`crate::rep::map_parts`]) and each abstract writes as its data.
-fn rewrite(
-    v: &Value,
-    depth: usize,
-    data_depth: usize,
-    forms: Forms,
-) -> Result<Option<Value>> {
-    let limit = crate::typ::MAX_DATA_DEPTH;
-    match v {
+fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
+    crate::stack::ensure_sufficient(|| match v {
         Value::Abstract(_)
             if forms == Forms::Keep && crate::rep::marker_kind(v).is_some() =>
         {
@@ -233,16 +225,10 @@ fn rewrite(
                 Written::Representation(g) => g.payload.clone(),
                 Written::Ran(d) => d,
             };
-            if data_depth >= limit {
-                return Err(anyhow!("the data is nested more than {limit} levels deep"));
-            }
-            Ok(Some(rewrite(&data, depth + 1, data_depth + 1, forms)?.unwrap_or(data)))
+            Ok(Some(rewrite(&data, depth + 1, forms)?.unwrap_or(data)))
         }
         v => {
-            if data_depth >= limit {
-                return Err(anyhow!("the data is nested more than {limit} levels deep"));
-            }
-            let mut part = |c: &Value| rewrite(c, depth, data_depth + 1, forms);
+            let mut part = |c: &Value| rewrite(c, depth, forms);
             let data = match forms {
                 Forms::Strip => crate::rep::strip_with(v, &mut part)?,
                 Forms::Keep => crate::rep::map_parts(v, &mut part)?,
@@ -255,7 +241,7 @@ fn rewrite(
             }
             Ok(data)
         }
-    }
+    })
 }
 
 /// What one abstract value is written as.
@@ -320,7 +306,7 @@ impl fmt::Debug for GxAbstract {
 /// How deeply abstract values may nest in bytes: each level is a reader
 /// around the last, which netidx walks recursively, so the writer refuses
 /// what no reader could read.
-const MAX_DEPTH: usize = 1024;
+pub(crate) const MAX_DEPTH: usize = 1024;
 
 thread_local! {
     static DECODE_DEPTH: Cell<usize> = const { Cell::new(0) };
