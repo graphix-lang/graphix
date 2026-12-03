@@ -160,8 +160,12 @@ fire-count or arrival-order sensitive (`<-`, `count(`, `hold(`,
 `group(`, and `iter(`, one element per cycle, so an async value
 landing beside it samples whichever element that cycle held; …), and
 one that makes a handle and reads the handles' order, a run's: no
-value comparison is sound at any strength, the shapes still run so
-crashes surface, and divergences never record. The Excluded list is empirical and
+value comparison is sound at any strength, so comparisons run at
+`Strength::Kind` (where `Trace` beside a runtime `Timeout` or
+`RuntimeErr` drops, since termination and runtime errors depend on
+values): the shapes still run so crashes surface, and only compile
+verdicts (`CompileErr` mismatches, `Pair::Check`, `Pair::Construction`),
+type soundness (`Pair::TypeSoundness`), and crashes record. The Excluded list is empirical and
 `selfcheck` polices it: a missing marker shows up as a finals-strength
 flake.
 
@@ -205,7 +209,12 @@ serial cycle's 2 MB worker pays a 32 MB segment early, a forked part's
 holds, so an `ActivationBudget` on the JIT side, or on either side of
 the forked node-walk's comparison (`Pair::Par(Mode::Par)`), stays a
 divergence; a serial node-walk's beside the forked JIT's trace is the
-engine containment above.
+engine containment above. When the serial node-walk is contained or
+dropped as `SLOW` beside the JIT runs, `Pair::JitPar` compares the
+forked JIT (`Mode::JitPar`) directly against the serial JIT
+(`Mode::Jit`) at the program's strength, keeping the `Pair::Par`
+stack-budget containment so forked-JIT bugs on programs past the
+node-walk's budget do not go unrefuted.
 The node-walk's frame per recursion level is kilobytes (`update_call`
 alone is 3.6KB under LTO) where a native kernel's is words, so a depth
 only the kernel reaches says nothing about either engine's answer. A
@@ -309,8 +318,11 @@ codec gap is a finding (`Pair::Cold`/`Pair::Warm`); a run whose JIT could
 not be built (`graphix_rt::JitUnavailable`: the environment, not the
 program) ran unfused and has no kernels to image, so its warm outcome is
 its cold one. An `Excluded`
-program runs its sessions too, compared in kind only: a builtin's image
-state is fuzzed even where values are not comparable. Every session restores one registration image built once per
+program runs its sessions too, at `Strength::Kind` (compile verdicts,
+type soundness, and crashes record; runtime `Trace`/`Timeout`/
+`RuntimeErr` disagreements drop): a builtin's image state is still
+exercised for compile/restore mismatches and crashes even where values
+are not comparable. Every session restores one registration image built once per
 process. The injected inputs live in their own `inputs` module so a
 program compiled as one block still publishes them by name
 (`input_scope`), with a callable's driver declarations beside them and
@@ -320,12 +332,16 @@ each compared at the program's tier like its engine pair.
 `GRAPHIX_FUZZ_SESSIONS=0` disables the runs, `N` samples every Nth
 batched subject; the individual path always runs them.
 
-**Forked runs** (`Pair::Par`): each engine runs again forked and is
-compared with the serial node-walk: the node-walk with every fork point
-forked (`ParMode::Force`), the JIT in the default mode (`ParMode::Auto`)
-over a threshold the fuzzer fixes tiny (`cost::fix_calibration`,
-`AUTO_T`), exercising `Auto`'s probes, fork shapes and feedback
-(a probe's first items in the parent, weighted ranges, a loop's chunks).
+**Forked runs** (`Pair::Par`, `Pair::JitPar`): each engine runs again
+forked and is compared with the serial node-walk: the node-walk with
+every fork point forked (`ParMode::Force`), the JIT in the default mode
+(`ParMode::Auto`) over a threshold the fuzzer fixes tiny
+(`cost::fix_calibration`, `AUTO_T`), exercising `Auto`'s probes, fork
+shapes and feedback (a probe's first items in the parent, weighted
+ranges, a loop's chunks). When the serial node-walk is contained or
+dropped beside the JIT runs, `Pair::JitPar` falls back to comparing
+`Mode::JitPar` against serial `Mode::Jit` at the program's strength,
+keeping `StackBudget` containment between schedules.
 `GRAPHIX_FUZZ_FORK=0` disables them. `GRAPHIX_FUZZ_PAR` is a different
 knob, the number of checks in flight (default 8 per core; `soak.sh` sets
 it to the memory-sized worker count).
@@ -507,7 +523,7 @@ matrix: engine pairs per route, each at the program's tier, then the
 route pair, the one comparison held to final values whatever the tier
 (the routes pace a program differently, `Strength::of`). `Divergence`
 carries which pair (`Pair`: the comparisons `Engine`, `EngineDispatch`,
-`Route`, `Cold`, `Warm`, `Par`, `Prune` and `Watched`, and the findings `Twin`, `Check`, `Rejected` and
+`Route`, `Cold`, `Warm`, `Par`, `JitPar`, `Prune` and `Watched`, and the findings `Twin`, `Check`, `Rejected` and
 `Accepted`). Callable
 programs batch like any other and never enter the mutation ring.
 
@@ -633,9 +649,10 @@ whether the program is bottom or merely starved. So each pin's verdict
 recorded in `graphix-fuzz/outcome.manifest`, and a `contained` or
 `reject` agreement the manifest records for the pin is trusted; any
 other non-trace agreement is retried alone at 4x. A verdict that moves
-between the confident classes is a mismatch, like a moved fusion count;
-`unsure` (a retry-settled, slow or nondeterministic agreement, and any
-contained callable) compares equal to anything. `regress --bless`
+from a confident recorded class (including to `unsure` after the alone
+4x retry) is a mismatch, like a moved fusion count; a recorded `unsure`
+row (a retry-settled, slow or nondeterministic agreement, or a
+contained callable) stays a wildcard and compares equal to anything. `regress --bless`
 re-records the verdicts, retrying every untrusted pin alone, so what it
 writes is the unloaded answer.
 A finding's pin commits to cross-mode agreement, not to a value, until
@@ -782,7 +799,9 @@ refusal lands, their FLIPs recorded as typeflips.
   per-cycle trace oracle, each engine also no-cache vs cold-image vs
   warm-image (`GRAPHIX_FUZZ_SESSIONS`) and forked against the serial
   node-walk (`Pair::Par`: the node-walk at `Force`, the JIT at `Auto`
-  over a fixed tiny threshold, `cost::fix_calibration`), and a program
+  over a fixed tiny threshold, `cost::fix_calibration`, falling back to
+  `Pair::JitPar` comparing `Mode::JitPar` against serial `Mode::Jit`
+  when the serial node-walk is contained or dropped), and a program
   both builds refuse
   also against the check alone (`Pair::Check`: elaboration refused what
   the check passed); every run on the shell's script
@@ -808,7 +827,9 @@ refusal lands, their FLIPs recorded as typeflips.
   (every untrusted pin retried alone) when a pin's class changes on
   purpose or a pin is added. `sys::`/`http::`
   programs compare settled values per epoch (`FinalValues`); the
-  `Excluded` markers (`oracle_tier`) never record a divergence.
+  `Excluded` markers (`oracle_tier`) run at `Strength::Kind`, dropping
+  runtime `Trace`/`Timeout`/`RuntimeErr` disagreements so only compile
+  verdicts, type soundness, and crashes record.
   Soaks run under `nice -n 19` from a campaign-private copy of the
   binary with output outside the repo; `graphix-fuzz/fleet.sh` deploys.
   A box in the rustc-dist build farm runs its farm profile `soak` while a

@@ -1009,7 +1009,9 @@ pub enum Strength {
     /// Each epoch's settled value.
     Final,
     /// Only what does not depend on values: two traces, compatible
-    /// containments, or matching rejections.
+    /// containments, or matching rejections; runtime `Trace`/`Timeout`/
+    /// `RuntimeErr` disagreements drop in [`Oracle::settle`], so only
+    /// compile verdicts, type soundness, and crashes record.
     Kind,
 }
 
@@ -1019,32 +1021,6 @@ impl Strength {
     /// the outcome's kind for a program whose values are not comparable.
     pub fn of(pair: Pair, tier: OracleTier) -> Self {
         match tier {
-            // CR claude for claude: [bug/medium] At `Strength::Kind` an Excluded
-            // program's comparisons still hold a Trace to a Timeout, yet whether a
-            // random program terminates is one of its values. A `rand::pick` that
-            // chooses a runaway in one run and not in the other was recorded as a
-            // divergence ("image bug": interp/nocache Timeout(ActivationBudget) vs
-            // interp/cold Trace) in two of four checks: the reference's single rerun
-            // catches the nondeterminism only half the time. design/graphix_fuzz.md
-            // says an Excluded program's divergences never record, while
-            // `Strength::Kind`'s doc and the doc's sessions paragraph say such programs
-            // compare in kind. Decide which rule holds. If kind comparison stays, a
-            // Trace beside a Timeout or a RuntimeErr at `Strength::Kind` should drop,
-            // since only a compile verdict or a crash is free of values, and the two
-            // sentences of the doc should agree. probe:
-            // design/review-2026-11-16/repro/fuzz-lib-a-excluded-kind-divergence.gx
-            // (fuzz-lib-a-02)
-            // 2026-11-26 claude: Soak nov26a: outside the Exact tier Oracle::settle now
-            // reruns the tested run as well as the reference and drops the comparison
-            // when either disagrees with its own rerun (pin
-            // tests::a_tested_run_that_does_not_repeat_is_dropped_where_replies_race).
-            // For the rand::pick case above that makes a miss one in four where it was
-            // one in two; the rule this CR asks Eric for (whether a Trace beside a
-            // Timeout records at Strength::Kind) is still open.
-            // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.2a): drop `Trace`
-            // beside `Timeout`/`RuntimeErr` at `Strength::Kind` (only compile verdicts
-            // or crashes record on `Excluded` programs) and reconcile
-            // `design/graphix_fuzz.md`.
             OracleTier::Excluded => Strength::Kind,
             OracleTier::FinalValues => Strength::Final,
             // the routes pace a program differently
@@ -1630,6 +1606,10 @@ pub enum Pair {
     /// kernel loops included, at `Auto` over [`AUTO_T`], exercising its
     /// probes and fork feedback (`Mode::JitPar`).
     Par(Mode),
+    /// Serial fused/JIT (`reference`) vs forked fused/JIT (`tested`),
+    /// compared when the serial node-walk is contained or dropped beside
+    /// the JIT runs.
+    JitPar,
     /// The node-walk walking every boundary (`reference`) vs the pruned
     /// node-walk (`tested`): skipping a boundary changed the program
     /// (`design/walk_pruning.md`).
@@ -1734,6 +1714,9 @@ impl Divergence {
             }
             (Pair::Par(_), _) => {
                 "parallel evaluation bug (forked fused/JIT != serial node-walk)"
+            }
+            (Pair::JitPar, _) => {
+                "parallel evaluation bug (forked fused/JIT != serial fused/JIT)"
             }
             (Pair::Route, _) => {
                 "route bug (in-language call != embedder-callable dispatch, interp)"
@@ -1905,6 +1888,7 @@ async fn judged(code: &str, timeout: Duration, activations: Option<u64>) -> Chec
         return CheckOutcome::Diverge(d);
     }
     let mut dropped = false;
+    let mut engine_dropped = false;
     for &pair in &pairs {
         o.make_group(&pairs, pair).await;
         if let Some(e) = o.harness_err() {
@@ -1913,24 +1897,19 @@ async fn judged(code: &str, timeout: Duration, activations: Option<u64>) -> Chec
         if let Some(d) = o.twin().await {
             return CheckOutcome::Diverge(d);
         }
-        match o.settle(pair).await {
-            Settled::Agree => {
-                if let Some(d) = o.type_violation() {
-                    return CheckOutcome::Diverge(d);
-                }
+        let res = o.settle(pair).await;
+        let was_dropped = matches!(res, Settled::Drop);
+        if pair == Pair::Engine && was_dropped {
+            engine_dropped = true;
+        }
+        if let Some(done) = o.step_settle(res, &mut dropped) {
+            return done;
+        }
+        if o.needs_jit_par_fallback(pair, engine_dropped, was_dropped) {
+            let res = o.settle(Pair::JitPar).await;
+            if let Some(done) = o.step_settle(res, &mut dropped) {
+                return done;
             }
-            Settled::Drop => {
-                if let Some(d) = o.type_violation() {
-                    return CheckOutcome::Diverge(d);
-                }
-                dropped = true;
-            }
-            Settled::Diverge(pair, reference, tested) => {
-                let d =
-                    Divergence { code: code.to_string(), reference, tested, tier, pair };
-                return CheckOutcome::Diverge(d);
-            }
-            Settled::Harness(e) => return CheckOutcome::Harness(e),
         }
     }
     if let Some(d) = o.type_violation() {
@@ -2069,6 +2048,7 @@ impl Pair {
             Pair::Construction => ("construction", "construction"),
             Pair::Unparsed => ("parse", "parse"),
             Pair::Par(m) => (mode_label(Mode::Interp), mode_label(m)),
+            Pair::JitPar => (mode_label(Mode::Jit), mode_label(Mode::JitPar)),
             Pair::Watched(m) => {
                 let watched = session_label(m, Route::InLanguage, Session::Watched);
                 return (mode_label(m).into(), watched);
@@ -2101,6 +2081,7 @@ impl Pair {
             }
             Pair::Route => (Run::plain(Mode::Interp, i), Run::plain(Mode::Interp, j)),
             Pair::Par(m) => (Run::plain(Mode::Interp, i), Run::plain(m, i)),
+            Pair::JitPar => (Run::plain(Mode::Jit, i), Run::plain(Mode::JitPar, i)),
             Pair::Prune => (Run::plain(Mode::Unpruned, i), Run::plain(Mode::Interp, i)),
             Pair::Watched(m) => (Run::plain(m, i), session(m, i, Session::Watched)),
             Pair::Cold(m, r) => (Run::plain(m, r), session(m, r, Session::Cold)),
@@ -2125,7 +2106,7 @@ impl Pair {
         match self {
             Pair::Cold(_, Route::InLanguage) | Pair::Warm(_, Route::InLanguage) => 1,
             Pair::Cold(_, Route::Dispatch) | Pair::Warm(_, Route::Dispatch) => 2,
-            Pair::Par(_) => 3,
+            Pair::Par(_) | Pair::JitPar => 3,
             Pair::Watched(_) => 4,
             _ => 0,
         }
@@ -2265,6 +2246,7 @@ async fn run_one_inner(code: &str, run: Run, budget: Duration) -> Outcome {
 }
 
 /// How one comparison came out.
+#[derive(Debug)]
 enum Settled {
     Agree,
     /// The ladder found nothing stable to say: containment, slowness or
@@ -2510,25 +2492,66 @@ impl<'a> Oracle<'a> {
         None
     }
 
-    // CR claude for claude: [test-gap/medium] When the serial node-walk is stopped by its
-    // budget, or dropped as SLOW, beside JIT traces, both `Pair::Engine` and
-    // `Pair::Par(Mode::JitPar)` drop, and no comparison holds the forked JIT to the
-    // serial JIT. The only reference `Pair::Par(JitPar)` has is the serial node-walk,
-    // and its sessions compare the forked JIT with itself. The programs the node-walk
-    // cannot finish are the ones whose fused loops `Auto` forks, so a forked-JIT bug
-    // there is never seen. When the node-walk reference is contained or dropped beside
-    // two JIT traces, compare `Mode::JitPar` with the serial JIT's run at the program's
-    // strength, keeping the Par stack-budget containment, and record the rule in
-    // design/graphix_fuzz.md. probe:
-    // design/review-2026-11-16/repro/fuzz-lib-a-forked-jit-unrefuted.gx (two CONTAINED
-    // lines, then UNSURE). (fuzz-lib-a-03)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.3a): when serial node-walk is
-    // contained/dropped beside two JIT traces, compare `Mode::JitPar` against serial
-    // `Jit` (keeping Par stack-budget containment) and document in
-    // `design/graphix_fuzz.md`.
+    fn step_settle(&self, settled: Settled, dropped: &mut bool) -> Option<CheckOutcome> {
+        match settled {
+            Settled::Agree => self.type_violation().map(CheckOutcome::Diverge),
+            Settled::Drop => {
+                if let Some(d) = self.type_violation() {
+                    return Some(CheckOutcome::Diverge(d));
+                }
+                *dropped = true;
+                None
+            }
+            Settled::Diverge(pair, reference, tested) => {
+                Some(CheckOutcome::Diverge(Divergence {
+                    code: self.code.to_string(),
+                    reference,
+                    tested,
+                    tier: self.tier,
+                    pair,
+                }))
+            }
+            Settled::Harness(e) => Some(CheckOutcome::Harness(e)),
+        }
+    }
+
+    /// Whether the serial node-walk was contained or dropped beside the
+    /// JIT runs, leaving `Mode::JitPar` unrefuted until compared against
+    /// serial `Mode::Jit`.
+    fn needs_jit_par_fallback(
+        &self,
+        pair: Pair,
+        engine_dropped: bool,
+        par_dropped: bool,
+    ) -> bool {
+        pair == Pair::Par(Mode::JitPar)
+            && (engine_dropped || par_dropped)
+            && matches!(
+                self.get(Run::plain(Mode::Interp, Route::InLanguage)),
+                Outcome::Timeout(_)
+            )
+    }
+
     fn runtime_contained(&self, pair: Pair, a: &Outcome, b: &Outcome) -> bool {
         let (ra, rb) = pair.runs().expect("a comparison");
-        let reason = if ra.mode.node_walk()
+        let is_runtime = |o: &Outcome| {
+            matches!(
+                o,
+                Outcome::Trace(_)
+                    | Outcome::RuntimeErr(_)
+                    | Outcome::Timeout(
+                        Containment::Deadline
+                            | Containment::StackBudget
+                            | Containment::ActivationBudget
+                    )
+            )
+        };
+        let reason = if Strength::of(pair, self.tier) == Strength::Kind
+            && is_runtime(a)
+            && is_runtime(b)
+        {
+            "an excluded program's runtime outcome depends on its values"
+        } else if ra.mode.node_walk()
             && !rb.mode.node_walk()
             && matches!(
                 a,
@@ -2539,7 +2562,7 @@ impl<'a> Oracle<'a> {
             && matches!(b, Outcome::Trace(_))
         {
             "the node-walk exceeded its stack or activation budget; the kernel's value stands unrefuted"
-        } else if matches!(pair, Pair::Par(_))
+        } else if matches!(pair, Pair::Par(_) | Pair::JitPar)
             && matches!(
                 (a, b),
                 (Outcome::Timeout(Containment::StackBudget), Outcome::Trace(_))
@@ -2568,7 +2591,8 @@ impl<'a> Oracle<'a> {
         // not. The node-walk again with the room to finish refutes a JIT
         // that, given the same room, does not finish too; another abort
         // says nothing.
-        if ra.mode.node_walk()
+        if s != Strength::Kind
+            && ra.mode.node_walk()
             && !rb.mode.node_walk()
             && ra.session == Session::NoCache
             && matches!(
@@ -4542,26 +4566,15 @@ fn manifest_diff<'a, V: FromStr + fmt::Display + 'a>(
     out
 }
 
-/// The live verdicts against the manifest. An `unsure` on either side
-/// compares equal: it records nothing about the program.
+/// The live verdicts against the manifest. A recorded `unsure` row
+/// compares equal to anything; a confident recorded verdict that went
+/// `unsure` (after `run_regression`'s alone retry) is a mismatch.
 pub fn outcome_mismatches(manifest: &str, r: &Regression) -> Vec<String> {
     let live = r.verdicts.iter().map(|(n, v)| (n.as_str(), Measured::Value(v)));
     let regressed = r.regressions.iter().map(|(n, _)| (n.as_str(), Measured::Elsewhere));
     manifest_diff(manifest, live.chain(regressed), |n, r: &Recorded, v| {
-        let unsure = r.verdict == Verdict::Unsure || v.verdict == Verdict::Unsure;
-        // CR claude for claude: [risk/medium] A live `unsure` matches any recorded
-        // verdict, although `run_regression` has already retried it alone at 4x, so it
-        // is not load. A pin recorded `trace` whose node-walk now exceeds its
-        // activation budget beside the JIT's trace is dropped as `runtime_contained`,
-        // ends unsure, and the gate passes. The same holds for any other drop in the
-        // settle ladder. Decide whether a confident recorded verdict against a live
-        // unsure that survived the alone retry is a mismatch (an `unsure` row would
-        // stay a wildcard). Found by reading; a `check` of a deep tail recursion past
-        // the node-walk's budget prints UNSURE. (fuzz-lib-b-06)
-        // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q23.4a): treat a recorded
-        // confident verdict against a live `unsure` that survived the alone 4x retry
-        // as a `regress` mismatch (keeping recorded `unsure` rows as wildcards).
-        (r != v && !unsure).then(|| format!("changed outcome: {n}: {r} -> {v}"))
+        (r.verdict != Verdict::Unsure && r != v)
+            .then(|| format!("changed outcome: {n}: {r} -> {v}"))
     })
 }
 
@@ -9395,5 +9408,202 @@ mod fusecheck_test {
         oracle.runs.extend([(ra, tv.clone()), (rb, tv)]);
         let div = oracle.type_violation().expect("excluded tier still flags soundness");
         assert_eq!(div.pair, Pair::TypeSoundness);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strength_kind_drops_runtime_disagreements_and_keeps_compile_verdicts() {
+        let pair = Pair::Cold(Mode::Interp, Route::InLanguage);
+        let (ra, rb) = pair.runs().unwrap();
+        let tr = Outcome::single(Value::I64(1));
+        let re = Outcome::RuntimeErr("err".to_string());
+        for other in [
+            Outcome::Timeout(Containment::ActivationBudget),
+            Outcome::Timeout(Containment::StackBudget),
+            Outcome::Timeout(Containment::Deadline),
+            re.clone(),
+        ] {
+            for (a, b) in [(tr.clone(), other.clone()), (other.clone(), tr.clone())] {
+                let mut oracle = Oracle::new(
+                    "rand::pick([1, 2])",
+                    OracleTier::Excluded,
+                    Duration::from_secs(2),
+                    None,
+                );
+                oracle.runs.extend([(ra, a.clone()), (rb, b.clone())]);
+                let settled = oracle.settle(pair).await;
+                assert!(
+                    matches!(settled, Settled::Drop),
+                    "Strength::Kind must drop {a:?} beside {b:?}, got {settled:?}"
+                );
+            }
+        }
+        // Timeout(runtime) beside RuntimeErr also drops at Strength::Kind.
+        let mut oracle = Oracle::new(
+            "rand::pick([1, 2])",
+            OracleTier::Excluded,
+            Duration::from_secs(2),
+            None,
+        );
+        oracle
+            .runs
+            .extend([(ra, Outcome::Timeout(Containment::ActivationBudget)), (rb, re)]);
+        assert!(matches!(oracle.settle(pair).await, Settled::Drop));
+
+        // Engine node-walk ActivationBudget beside JIT Deadline agrees at
+        // Strength::Kind without entering the 4x-activation rerun ladder.
+        let (ea, eb) = Pair::Engine.runs().unwrap();
+        let mut oracle = Oracle::new(
+            "rand::pick([1, 2])",
+            OracleTier::Excluded,
+            Duration::from_secs(2),
+            None,
+        );
+        oracle.runs.extend([
+            (ea, Outcome::Timeout(Containment::ActivationBudget)),
+            (eb, Outcome::Timeout(Containment::Deadline)),
+        ]);
+        assert!(matches!(oracle.settle(Pair::Engine).await, Settled::Agree));
+
+        // Compile verdicts and construction timeouts are NOT dropped at
+        // Strength::Kind; only runtime outcomes drop beside each other.
+        let ce_a = Outcome::CompileErr("a".to_string());
+        let ce_b = Outcome::CompileErr("b".to_string());
+        let tc = Outcome::Timeout(Containment::Compile);
+        assert!(!oracle.runtime_contained(Pair::Engine, &ce_a, &tr));
+        assert!(!oracle.runtime_contained(Pair::Engine, &tr, &ce_a));
+        assert!(!oracle.runtime_contained(Pair::Engine, &ce_a, &ce_b));
+        assert!(!oracle.runtime_contained(Pair::Engine, &tc, &tr));
+        assert!(!oracle.runtime_contained(Pair::Engine, &tr, &tc));
+
+        // Real Excluded program where `Interp` runs to a trace and `Jit`
+        // refuses at compile (`#[native]`): still diverges at Strength::Kind.
+        let native_excluded = "#[native] rand::pick([1, 2])";
+        assert_eq!(oracle_tier(native_excluded), OracleTier::Excluded);
+        let interp_o = run_one(native_excluded, ea, Duration::from_secs(10)).await;
+        let jit_o = run_one(native_excluded, eb, Duration::from_secs(10)).await;
+        assert!(matches!(interp_o, Outcome::Trace(_)), "{interp_o:?}");
+        assert!(matches!(jit_o, Outcome::CompileErr(_)), "{jit_o:?}");
+        let mut oracle = Oracle::new(
+            native_excluded,
+            OracleTier::Excluded,
+            Duration::from_secs(10),
+            None,
+        );
+        oracle.runs.extend([(ea, interp_o), (eb, jit_o)]);
+        assert!(matches!(
+            oracle.settle(Pair::Engine).await,
+            Settled::Diverge(Pair::Engine, ..)
+        ));
+
+        // Probe: random runaway vs trace never records a divergence.
+        let runaway = "\
+let rec spin = |n: i64| -> i64 1 + spin(n + 1);
+let r = rand::pick([true, false]);
+select r { true => spin(0), false => 1 }";
+        assert_eq!(oracle_tier(runaway), OracleTier::Excluded);
+        for _ in 0..4 {
+            match judged(runaway, Duration::from_secs(10), Some(100)).await {
+                CheckOutcome::Agree(_) => (),
+                other => panic!("Excluded runaway/trace must never diverge: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jit_par_fallback_compares_against_serial_jit_when_node_walk_contained() {
+        assert_eq!(Pair::JitPar.labels(), ("jit".into(), "jit/par".into()));
+        let (ra, rb) = Pair::JitPar.runs().unwrap();
+        let interp = Run::plain(Mode::Interp, Route::InLanguage);
+
+        // Fallback trigger check.
+        let mut oracle =
+            Oracle::new("1", OracleTier::Exact, Duration::from_secs(5), None);
+        oracle.runs.extend([
+            (interp, Outcome::Timeout(Containment::ActivationBudget)),
+            (ra, Outcome::single(Value::I64(1))),
+            (rb, Outcome::single(Value::I64(1))),
+        ]);
+        assert!(oracle.needs_jit_par_fallback(Pair::Par(Mode::JitPar), true, true));
+        assert!(oracle.needs_jit_par_fallback(Pair::Par(Mode::JitPar), true, false));
+        assert!(oracle.needs_jit_par_fallback(Pair::Par(Mode::JitPar), false, true));
+        assert!(!oracle.needs_jit_par_fallback(Pair::Par(Mode::JitPar), false, false));
+        assert!(!oracle.needs_jit_par_fallback(Pair::Par(Mode::Par), true, true));
+        assert!(matches!(oracle.settle(Pair::JitPar).await, Settled::Agree));
+
+        // When serial node-walk ran cleanly, no fallback is needed.
+        let mut clean = Oracle::new("1", OracleTier::Exact, Duration::from_secs(5), None);
+        clean.runs.push((interp, Outcome::single(Value::I64(1))));
+        assert!(!clean.needs_jit_par_fallback(Pair::Par(Mode::JitPar), false, true));
+
+        // Forked JIT disagreement against serial JIT diverges as Pair::JitPar.
+        let mut diverge =
+            Oracle::new("1", OracleTier::Exact, Duration::from_secs(5), None);
+        diverge.runs.extend([
+            (interp, Outcome::Timeout(Containment::ActivationBudget)),
+            (ra, Outcome::single(Value::I64(1))),
+            (rb, Outcome::single(Value::I64(2))),
+        ]);
+        let settled = diverge.settle(Pair::JitPar).await;
+        match settled {
+            Settled::Diverge(pair, reference, tested) => {
+                assert_eq!(pair, Pair::JitPar);
+                let d = Divergence {
+                    code: "1".to_string(),
+                    reference,
+                    tested,
+                    tier: OracleTier::Exact,
+                    pair,
+                };
+                assert!(d.bisect().contains("serial fused/JIT"), "{}", d.bisect());
+            }
+            other => panic!("expected Pair::JitPar divergence, got {other:?}"),
+        }
+
+        // Par StackBudget containment still holds on Pair::JitPar.
+        for (a, b) in [
+            (Outcome::single(Value::I64(1)), Outcome::Timeout(Containment::StackBudget)),
+            (Outcome::Timeout(Containment::StackBudget), Outcome::single(Value::I64(1))),
+        ] {
+            let mut sb =
+                Oracle::new("1", OracleTier::Exact, Duration::from_secs(5), None);
+            sb.runs.extend([(ra, a), (rb, b)]);
+            assert!(matches!(sb.settle(Pair::JitPar).await, Settled::Drop));
+        }
+    }
+
+    #[test]
+    fn outcome_mismatches_flags_confident_verdict_going_unsure() {
+        let manifest = "\
+trace\tp_trace
+contained\tActivationBudget/ActivationBudget\tp_contained
+reject\ttype error\tp_reject
+excluded\tp_excluded
+unsure\tp_wild_trace
+unsure\tp_wild_unsure
+";
+        let unsure = Recorded { verdict: Verdict::Unsure, why: None };
+        let r = Regression {
+            regressions: Vec::new(),
+            verdicts: vec![
+                ("p_trace".to_string(), unsure.clone()),
+                ("p_contained".to_string(), unsure.clone()),
+                ("p_reject".to_string(), unsure.clone()),
+                ("p_excluded".to_string(), unsure.clone()),
+                (
+                    "p_wild_trace".to_string(),
+                    Recorded { verdict: Verdict::Ran, why: None },
+                ),
+                ("p_wild_unsure".to_string(), unsure),
+            ],
+        };
+        assert_eq!(
+            outcome_mismatches(manifest, &r),
+            [
+                "changed outcome: p_trace: trace -> unsure",
+                "changed outcome: p_contained: contained\tActivationBudget/ActivationBudget -> unsure",
+                "changed outcome: p_reject: reject\ttype error -> unsure",
+                "changed outcome: p_excluded: excluded -> unsure",
+            ]
+        );
     }
 }
