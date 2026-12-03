@@ -208,5 +208,8 @@ builds a type as deep as the program is long.
 Pins: `graphix-compiler/tests/deep_drop.rs`,
 `graphix-shell/tests/deep_nesting.rs` (add a case for a new recursive
 construct). netidx-value has the same treatment for bracket literals.
-A cast reads data at most `typ::cast::MAX_DATA_DEPTH` values deep and
-refuses deeper data with an `InvalidCast`.
+In-language `cast` and `pack` guard recursion with
+`crate::stack::ensure_sufficient` rather than an arbitrary container
+depth cap (`json` retains its 128-container wire limit, and
+`Cast::to_value` retains `abstract_value::MAX_DEPTH` = 1024 as a cycle
+guard).

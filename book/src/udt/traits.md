@@ -442,7 +442,8 @@ trait Cast {
 };
 ```
 
-A writer writes what `to_value` returns, and a read makes the value
+A writer (or a `cast<T>(v)` out of the abstract type into another type)
+converts through `to_value`, and a read or cast into it makes the value
 with `from_value`, which may refuse the data:
 
 ```graphix,ignore
@@ -473,7 +474,8 @@ representation itself: `impl Cast for Point {}` reads and writes
 A representation that holds a function or a reference crosses no
 data, so its implementation writes both methods. A type with no
 implementation is refused by the compiler wherever data would carry
-it: as a cast's target, a read's target or a written value. A program
+it: as a cast's target, as a cast's source when the target cannot hold
+it directly, as a read's target, or as a written value. A program
 never calls `to_value` or `from_value` itself.
 
 A writer's value has the bound `'a: Data`: no function, no reference,

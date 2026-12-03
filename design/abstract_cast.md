@@ -24,7 +24,11 @@ trait Cast {
 - **Out.** Every writer (`json`, `toml`, `hbs`, `pack`,
   `sys::net::write`/`publish`/rpc replies and arguments, `db` keys and
   values) writes what `to_value` returns, through
-  `abstract_value::to_data`.
+  `abstract_value::to_data`. A cast out of an abstract value
+  (`cast<T>(w)`) whose target does not already admit that abstract type
+  directly (e.g. `Any`, `W`, `[W, i64]`) likewise converts through
+  `to_value` (`typ/cast.rs::cast_out_abstract`, sharing the
+  `abstract_value::MAX_DEPTH` = 1024 cycle guard).
 - **Only the defining module implements it.** The impl must sit where
   the representation is visible (`Env::abstract_rep`). A method the
   impl leaves out is the representation itself, so `impl Cast for T {}`
@@ -34,7 +38,9 @@ trait Cast {
   function or a reference is refused, since no data carries either.
 - **No impl, no crossing.** The check refuses all of these:
   - a cast whose target holds an abstract type with no impl
-    (`TypeCast::typecheck0`, `Type::holds_uncastable`);
+    (`TypeCast::typecheck0`, `Type::holds_uncastable`), or whose source
+    holds an abstract type with no impl that the target cannot admit
+    directly (`Type::check_cast_from`);
   - a read whose target does (`Concrete` now includes the rule);
   - a write whose value does (the `Data` bound below).
   A Rust-backed abstract takes no impl (`traits::check_target`, as

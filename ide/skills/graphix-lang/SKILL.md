@@ -337,19 +337,6 @@ no "Unexpected" `star
 no "Unexpected" type foo = i64; 0
 ```
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph lists casts among the ways an
-abstract type crosses data through `impl Cast`, but a cast only reads INTO one
-(design/abstract_cast.md lists casts under 'In' only). `cast<i64>(w)` and
-`cast<string>(w)` over an abstract value pass the check and answer InvalidCast 'an
-abstract value has no primitive form' at every run, with `impl Cast for W {}` or without
-it. Meanwhile json::write_str(w) writes the representation. Decide between two options:
-a cast out of an abstract value with a Cast impl goes through to_value as the writers
-do, or the check refuses a cast whose source type is an abstract type the target cannot
-hold. Then say which here. probe:
-design/review-2026-11-16/repro/lang-skill-cast-out-of-abstract.gx (lang-skill-05) -->
-<!-- 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q12.3a): route `cast<T>(w)` out of
-an abstract value with `impl Cast` through `to_value`, and refuse statically when there
-is no `impl Cast`. -->
 Abstract (nominal) types: `type Counter = Abstract<i64>` as a whole
 typedef body; `Counter(x)` constructs, `c.0` reads the payload, pattern
 `Counter(p)` destructures — only where the definition is visible (the
@@ -358,10 +345,13 @@ is visible in every instance of its defining body and nested scopes, but
 not in a sibling block or sibling lambda. `T as t` is a
 nominal tag test anywhere, including over a union of abstracts. One
 allocation per construction: handles and newtypes, not hot data. It
-crosses data (json/toml/pack reads and writers, casts, `sys::net`) only
-through `impl Cast for T {};` in its defining module (a method the impl
-leaves out uses the representation); without one, a value holding it is
-refused as a written value or a read target.
+crosses data (json/toml/pack reads and writers, casts in and out,
+`sys::net`) only through `impl Cast for T {};` in its defining module (a
+method the impl leaves out uses the representation; `cast<T>(w)` out of
+an abstract value goes through `to_value` unless the target already
+admits `w`'s type directly, e.g. `Any`, `W`, or `[W, i64]`); without
+`impl Cast`, a value holding it is refused statically as a written value,
+a read target, or a cast target or source the target cannot hold.
 
 ## Literals
 
