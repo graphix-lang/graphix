@@ -415,7 +415,16 @@ impl State {
         failed_at: SourcePosition,
         reason: &'static str,
     ) {
-        self.note(pos, None, Said::Before(failed_at), || CompactString::const_new(reason))
+        self.note_read_with(pos, failed_at, || CompactString::const_new(reason))
+    }
+
+    pub(super) fn note_read_with(
+        &mut self,
+        pos: SourcePosition,
+        failed_at: SourcePosition,
+        reason: impl FnOnce() -> CompactString,
+    ) {
+        self.note(pos, None, Said::Before(failed_at), reason)
     }
 
     /// [`State::note_reason`] of text read as a value literal from `pos`

@@ -2026,19 +2026,39 @@ fn control_keyword_bindings_still_refused() {
 }
 
 #[test]
-fn type_as_pattern_beats_keyword_bind() {
-    // `duration as d` is a type test; bare `duration` is a bind.
-    let p = parse_one("select x { duration as d => d, duration => duration }").unwrap();
+fn type_as_pattern_and_bare_primitive_type_arm_refusal() {
+    let p = parse_one(
+        "select x { duration as d => d, duration as duration => duration, _ => 0 }",
+    )
+    .unwrap();
     match &p.kind {
         ExprKind::Select(sel) => {
             assert!(sel.arms[0].0.type_predicate.is_some());
-            assert!(sel.arms[1].0.type_predicate.is_none());
+            assert!(sel.arms[1].0.type_predicate.is_some());
             assert!(matches!(
                 &sel.arms[1].0.structure_predicate,
                 StructurePattern::Bind(n) if &**n == "duration"
             ));
         }
         k => panic!("expected select, got {k:?}"),
+    }
+    // Nested primitive-type binds inside compound patterns remain valid.
+    assert!(parse_one("select x { (i64, string) => (i64, string) }").is_ok());
+    assert!(parse_one("select x { { duration, .. } => duration }").is_ok());
+    assert!(parse_one("select x { `A(string) => string }").is_ok());
+
+    // A bare primitive type name as a whole select arm pattern is refused.
+    for (src, name) in [
+        ("select x { string => 1, _ => 0 }", "string"),
+        ("select x { i64 => i64 + 1, _ => 0 }", "i64"),
+        ("select x { duration => duration, _ => 0 }", "duration"),
+        ("select x { error => 1, _ => 0 }", "error"),
+        ("select x { string if string != \"\" => 1, _ => 0 }", "string"),
+        ("select x { i64 | string => 1, _ => 0 }", "i64"),
+    ] {
+        let msg = parse_program(src);
+        let want = format!("`{name}` binds a name; a type test is `{name} as _`");
+        assert_leads_once(&msg, &want, src);
     }
 }
 

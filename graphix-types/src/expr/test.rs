@@ -838,15 +838,17 @@ fn structure_pattern_no_or() -> impl Strategy<Value = StructurePattern> {
 }
 
 fn pattern() -> impl Strategy<Value = Pattern> {
-    (option::of(typexp()), structure_pattern()).prop_map(
-        |(type_predicate, structure_predicate)| Pattern {
+    (option::of(typexp()), structure_pattern())
+        .prop_filter("bare primitive type name arm is refused", |(tp, sp)| {
+            tp.is_some() || parser::bare_primitive_type_bind(sp).is_none()
+        })
+        .prop_map(|(type_predicate, structure_predicate)| Pattern {
             type_predicate,
             structure_predicate,
             guard: None,
             pos: WrittenAt::NOWHERE,
             end: WrittenAt::NOWHERE,
-        },
-    )
+        })
 }
 
 /// A scrutinee that ends in a declaration is parenthesized: an impl or a

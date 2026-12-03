@@ -1,5 +1,6 @@
 use super::state::{Effects, Info, Labels, Mode, State};
 use crate::{AddrMap, AddrSet, SourcePosition, expr::Expr, stack::ensure_sufficient};
+use compact_str::CompactString;
 use netidx_value::parser::{Expected, Failure};
 use poolshark::local::LPooled;
 
@@ -304,6 +305,17 @@ impl<'a> Input<'a> {
         self.g.note_furthest(self.at.pos);
         self.g.note_read(pos, self.at.pos, why);
         self.because(why)
+    }
+
+    /// [`Input::refuse`] with a dynamically built message.
+    pub(super) fn refuse_with(
+        &mut self,
+        pos: SourcePosition,
+        why: impl FnOnce() -> CompactString,
+    ) -> Fail {
+        self.g.note_furthest(self.at.pos);
+        self.g.note_read_with(pos, self.at.pos, why);
+        self.fail()
     }
 
     /// [`Input::refuse`] of what started at `start`, standing there.

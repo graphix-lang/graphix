@@ -4,14 +4,15 @@ use super::{
     input::{Input, R},
     int_radix_of, int_range_note,
     interpolateexp::interpolated,
-    is_reserved_binding, name, not_prefix, raw_string, sep_by_tok, sep_by1_tok,
-    sort_unique,
+    is_primitive_type_name, is_reserved_binding, name, not_prefix, raw_string,
+    sep_by_tok, sep_by1_tok, sort_unique,
     typexp::{typ, typath},
 };
 use crate::expr::{
     Expr, ExprKind, Name, Pattern, StructurePattern, WrittenAt, WrittenForm,
 };
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use netidx_value::{Value, parser as value_parser};
 use poolshark::local::LPooled;
 use triomphe::Arc;
@@ -290,6 +291,14 @@ pub(super) fn structure_pattern_or(i: &mut Input) -> R<StructurePattern> {
     })
 }
 
+pub(in crate::expr) fn bare_primitive_type_bind(p: &StructurePattern) -> Option<&Name> {
+    match p {
+        StructurePattern::Bind(n) if is_primitive_type_name(&n.name) => Some(n),
+        StructurePattern::Or(alts) => alts.iter().find_map(bare_primitive_type_bind),
+        _ => None,
+    }
+}
+
 pub(super) fn pattern(i: &mut Input) -> R<Pattern> {
     let pos = i.pos();
     let type_predicate = i.optional(|i| {
@@ -301,18 +310,6 @@ pub(super) fn pattern(i: &mut Input) -> R<Pattern> {
             Ok(t)
         })
     })?;
-    // CR claude for claude: [risk/medium] An arm written `string => ..` or `i64 => ..`
-    // (the `as _` forgotten) parses as a catch-all bind named after the type, because
-    // fname admits primitive type names. The refusals that follow ("unreachable arm",
-    // "cannot compute [i64, string] + i64") never say why. With a null arm first,
-    // `string => "a string: [string]"` over `[i64, string, null]` checks and prints "a
-    // string: 1". No select arm in either repo binds a type name as its whole pattern.
-    // Should an arm whose whole pattern is a bare primitive type name be refused
-    // ("`string` binds a name; a type test is `string as _`"), or warned? probe:
-    // design/review-2026-11-16/repro/t-parser-b-type-name-binds.sh (t-parser-b-04)
-    // 2026-12-02 claude: Eric ruled (2026-12-02, D85 Q15.5a): refuse a bare primitive
-    // type name as a whole `select` arm pattern (`string` binds a name; a type test is
-    // `string as _`).
     let structure_predicate = structure_pattern_or(i)?;
     let end = i.pos();
     let guard = i.optional(|i| {
@@ -323,6 +320,18 @@ pub(super) fn pattern(i: &mut Input) -> R<Pattern> {
             expr(i)
         })
     })?;
+    if type_predicate.is_none()
+        && let Some(n) = bare_primitive_type_bind(&structure_predicate)
+        && i.look_ahead(|i| {
+            i.spaces();
+            choice!(i, |i| i.string("=>").map(drop), |i| i.eof())
+        })
+        .is_ok()
+    {
+        return Err(i.refuse_with(n.pos_or(pos), || {
+            format_compact!("`{}` binds a name; a type test is `{} as _`", n.name, n.name)
+        }));
+    }
     Ok(Pattern {
         type_predicate,
         structure_predicate,

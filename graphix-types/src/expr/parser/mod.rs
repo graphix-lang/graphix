@@ -1773,6 +1773,14 @@ pub fn is_reserved_binding(s: &str) -> bool {
     matches!(KEYWORDS.get(s), Some(Keyword::Construct | Keyword::Reserved))
 }
 
+/// A primitive type name (`i64`, `string`, `duration`, ..., or `error`).
+pub(super) fn is_primitive_type_name(s: &str) -> bool {
+    matches!(KEYWORDS.get(s), Some(Keyword::Type)) || s == "error"
+}
+
+#[cfg(test)]
+pub(in crate::expr) use patternexp::bare_primitive_type_bind;
+
 /// A letter that can begin a value name: any but an uppercase one, which
 /// begins a type name, so a caseless script names values.
 fn is_value_initial(c: char) -> bool {
