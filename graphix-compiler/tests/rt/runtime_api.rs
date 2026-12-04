@@ -629,9 +629,8 @@ async fn load_with_resolvers_cleans_up_between_programs() -> Result<()> {
         table.insert(Path::from("/m0.gx"), VfsEntry::from(ArcStr::from(m0)));
         let vfs: ResolverRef = VfsResolver::new(table).into();
         gx.trace_start(64, 64)?;
-        let res = gx
-            .load_with_resolvers(Load::Text(ArcStr::from(body)), vec![vfs])
-            .await?;
+        let res =
+            gx.load_with_resolvers(Load::Text(ArcStr::from(body)), vec![vfs]).await?;
         let eid = res.exprs[0].id;
         let seg = gx.trace_wait_idle().await?;
         let got = seg.events.iter().find_map(|e| match e {

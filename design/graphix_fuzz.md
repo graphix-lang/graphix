@@ -288,14 +288,32 @@ its keys to one have no marker as narrow, so the trace reports them: such
 a finding is the program's.
 
 **One route.** Every run reaches the runtime the way the shell's
-script path does (`GXConfig::program`: the subject's module table
-behind a resolver, the registration image restored, the program
-compiled or restored at construction, tracing armed there and anchored
-at the program root) — `run_subject`. The REPL's `rt.compile` route is
+script path does (`GXConfig::program` for fresh/session runs, or
+`GXHandle::load_with_resolvers` for persistent batch workers — both run
+`GX::load_program` over the subject's module table behind a resolver, with
+the registration image restored and tracing anchored at the program root).
+The REPL's `rt.compile` route is
 not fuzzed: it put the subject at the root scope where the script path
 puts it under a `do` block, and a bug in that difference agreed with
-itself. A batch child runs each subject on fresh runtimes; what it
-amortizes is the registration image, built once per process.
+itself. A batch child amortizes both the registration image and a
+`PersistentPool` of long-lived runtimes across its subjects for all
+non-session modes (`Interp`, `Jit`, `Par`, `JitPar`, `Unpruned`, and
+`Watched`), recycling a slot on timeout, `sys::exit`, leak, new
+top-level/static-module `AbstractRep` registration (which `Env` keeps
+for the lifetime of a runtime), or a 2 GiB resident-set soft cap;
+`Cold`/`Warm` image sessions still use fresh runtimes.
+
+**Cleanup and contamination.** After every clean `load_with_resolvers` →
+drive → `Delete` cycle on the plain `Interp` and `Jit` persistent slots, the
+batch child checks all 21 compiler/runtime resource counts (`Held`: `EnvStats`
+plus `Env` registry sizes, live roots, and outstanding tasks/timers/watches).
+Growth that persists across a second in-place cycle flags the subject for
+`check-one`, which confirms monotonic growth across three rounds
+(`Pair::Cleanup(Mode)`, disabled by `GRAPHIX_FUZZ_CLEANUP=0`), allowing the
+minimizer to shrink any cleanup leak automatically. If an `Exact`-tier
+divergence on the persistent pool agrees on fresh runtimes, the worker replays
+recent prior subjects on a fresh persistent pair to isolate and report
+cross-program state contamination (`V i C`) rather than dropping it as a flake.
 
 **Check vs build (the elaboration axis).** When both engines' builds
 refuse a program, `check` compiles it once more under
@@ -379,8 +397,9 @@ change that moves both engines (the print-firing ruling).
 Every campaign (`fuzz`, `generate`, `soak`) is one engine,
 `run_aggregator`: it issues WORK ORDERS (`gen-batch`: a source, a seed,
 a count, a ring sample) to children that generate their subjects and
-check them against one warmed runtime pair, reporting a verdict line per
-subject and the text only of a suspect or a ring-novel shape. For `fuzz`,
+check them against a persistent runtime pool (`PersistentPool`), reporting a
+verdict line per
+subject and the text only of a suspect, contamination witness, or ring-novel shape. For `fuzz`,
 the child pre-screens mutants with `--check` on one persistent check runtime
 and keeps drawing (up to `16 * count` attempts) until `count` typechecking
 mutants fill the batch, reporting each attempt by index so crash replay

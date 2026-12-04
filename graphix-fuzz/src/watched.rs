@@ -14,12 +14,14 @@ use graphix_compiler::rt::{
 };
 use poolshark::local::LPooled;
 use std::{collections::HashSet, time::Duration};
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{io::DuplexStream, sync::oneshot, task::JoinHandle};
+
+type DebugClient = Client<DuplexStream>;
 
 /// A debugger session paused ahead of a load on a persistent runtime.
 pub(crate) struct PausedWatcher {
     served: JoinHandle<Result<()>>,
-    client: Client,
+    client: DebugClient,
 }
 
 impl Drop for PausedWatcher {
@@ -57,7 +59,7 @@ impl PausedWatcher {
         ok && detached
     }
 
-    fn into_parts(self) -> (JoinHandle<Result<()>>, Client) {
+    fn into_parts(self) -> (JoinHandle<Result<()>>, DebugClient) {
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is not dropped, so moving both fields out once is sound.
         unsafe { (std::ptr::read(&this.served), std::ptr::read(&this.client)) }
@@ -67,7 +69,7 @@ impl PausedWatcher {
 /// A session watching a program, ended when this is dropped.
 pub(crate) struct Watcher {
     served: JoinHandle<Result<()>>,
-    heard: JoinHandle<Result<Client>>,
+    heard: JoinHandle<Result<DebugClient>>,
     stop: Option<oneshot::Sender<()>>,
     watch_ids: Vec<u64>,
     /// The session found a binding of the program's to watch.
@@ -171,7 +173,7 @@ pub(crate) async fn watch_all(rt: &GXHandle) -> Result<Watcher> {
 
 async fn install_watches(
     served: JoinHandle<Result<()>>,
-    mut client: Client,
+    mut client: DebugClient,
 ) -> Result<Watcher> {
     let Reply::Bindings { bindings, .. } =
         client.request(Command::List { scope: None }).await?

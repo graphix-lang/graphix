@@ -1727,14 +1727,12 @@ impl GX {
             None => self.resolvers.clone(),
         };
         let st = Instant::now();
-        let (ori, exprs, sig) =
-            self.load_exprs(source, &resolvers, probes, load).await?;
+        let (ori, exprs, sig) = self.load_exprs(source, &resolvers, probes, load).await?;
         info!("parse time: {:?}", st.elapsed());
         let st = Instant::now();
-        let exprs = join_in_order(
-            exprs.iter().map(|e| e.resolve_modules(&resolvers, probes)),
-        )
-        .await?;
+        let exprs =
+            join_in_order(exprs.iter().map(|e| e.resolve_modules(&resolvers, probes)))
+                .await?;
         info!("resolve time: {:?}", st.elapsed());
         let output = exprs.last().map(|e| is_output_kind(&e.kind)).unwrap_or(false);
         let stmts = Arc::from_iter(exprs.into_iter());

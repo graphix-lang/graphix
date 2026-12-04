@@ -2339,7 +2339,50 @@ async fn a_function_over_a_dropped_trait_bounding_a_typedefs_parameter_binds_its
     .await
 }
 
+/// A failed dynamic module reload leaves no orphaned core-trait hook bindings
+/// in `env.by_id` once the module is deleted.
+async fn a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings(
+    mode: Mode,
+) -> Result<()> {
+    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    ctx.rt.wait_idle().await?;
+    let base = held(&ctx).await?;
+    let prog = r#"{
+        let c = i64:0;
+        c <- select c < i64:4 { true => c + i64:1, false => never() };
+        let src: string = select c {
+            i64:1 => "type PrivC = Abstract<i64>; impl Eq for PrivC { let eq = |a, b| a.0 == b.0 }; let v = select PrivC(1) == PrivC(1) { true => 10, false => 0 }",
+            i64:3 => "let wrong = 1",
+            _ => never()
+        };
+        let st = mod d dynamic {
+            sig { use core; val v: i64 };
+            source src
+        };
+        let failed = false;
+        failed <- select st { error as e => e ~ true, null as _ => false };
+        select c { i64:4 => c ~ (d::v, failed), _ => never() }
+    }"#;
+    for _ in 0..3 {
+        let (eid, res) = compile_one(&ctx, prog).await?;
+        await_update(&ctx, &mut rx, eid, |v| {
+            matches!(v, Value::Array(t) if t[..] == [Value::I64(10), Value::Bool(true)])
+        })
+        .await?;
+        drop(res);
+        ctx.rt.wait_idle().await?;
+        assert_eq!(
+            held(&ctx).await?,
+            base,
+            "{mode:?}: failed dynamic reload leaked state"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
 modes!(
+    a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings,
     a_function_saved_across_reloads_keeps_nothing_once_dropped,
     a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped,
     a_function_saved_across_reloads_keeps_its_loads_type_no_longer,

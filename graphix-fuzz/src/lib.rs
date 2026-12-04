@@ -72,6 +72,12 @@ fn par_enabled() -> bool {
     std::env::var("GRAPHIX_FUZZ_FORK").map_or(true, |v| v != "0")
 }
 
+/// `GRAPHIX_FUZZ_CLEANUP=0` disables the post-delete cleanup/leak oracle
+/// (default on).
+fn cleanup_enabled() -> bool {
+    std::env::var("GRAPHIX_FUZZ_CLEANUP").map_or(true, |v| v != "0")
+}
+
 /// How a `callable-v1` program's dispatch epochs are delivered (see
 /// [`callable::CallSpec`]). Programs with no callable header behave
 /// identically on both routes.
@@ -530,18 +536,17 @@ struct Limits {
     activations: Option<u64>,
 }
 
-/// `subj`'s runtime under `mode`: its VFS, the fuzzer's fork and prune
-/// policy, `limits` and `seed` run over the context.
-fn session_config(
-    subj: &Subject,
+/// Runtime configuration under `mode` with `resolvers`, the fuzzer's fork
+/// and prune policy, `limits`, and `seed` run over the context.
+fn runtime_config(
+    resolvers: Vec<graphix_compiler::expr::ResolverRef>,
     mode: Mode,
     registration: RegistrationImage,
     limits: Limits,
     sub: mpsc::Sender<poolshark::global::GPooled<Vec<GXEvent>>>,
     seed: impl FnOnce(&mut TestState),
 ) -> anyhow::Result<GXConfigBuilder> {
-    let resolver = VfsResolver::new(subj.table.clone());
-    let cfg = config(sub, REGISTER, vec![resolver], move |ctx| {
+    let cfg = config(sub, REGISTER, resolvers, move |ctx| {
         seed(ctx);
         ctx.control.set_par_mode(fuzz_par(mode));
         ctx.control.set_prune_mode(mode.prune());
@@ -555,6 +560,20 @@ fn session_config(
         Some(trace) => cfg.trace(trace),
         None => cfg,
     })
+}
+
+/// `subj`'s runtime under `mode`: its VFS, the fuzzer's fork and prune
+/// policy, `limits` and `seed` run over the context.
+fn session_config(
+    subj: &Subject,
+    mode: Mode,
+    registration: RegistrationImage,
+    limits: Limits,
+    sub: mpsc::Sender<poolshark::global::GPooled<Vec<GXEvent>>>,
+    seed: impl FnOnce(&mut TestState),
+) -> anyhow::Result<GXConfigBuilder> {
+    let resolver = VfsResolver::new(subj.table.clone());
+    runtime_config(vec![resolver], mode, registration, limits, sub, seed)
 }
 
 /// Start `subj` under `mode` over its VFS, with a print sink, an exit
@@ -695,7 +714,29 @@ async fn drive(
     timeout: Duration,
     sink: &graphix_package_core::PrintSink,
 ) -> Outcome {
-    let mut outcome = drive_inner(ctx, rx, subj, route, timeout, sink).await;
+    let outcome = drive_inner(ctx, Some(rx), subj, route, timeout, sink, None).await;
+    finish_drive(ctx, exit, outcome)
+}
+
+async fn drive_loaded(
+    ctx: &TestCtx,
+    exit: &mut oneshot::Receiver<i32>,
+    subj: &Subject,
+    route: Route,
+    timeout: Duration,
+    sink: &graphix_package_core::PrintSink,
+    compiled: CompRes,
+) -> Outcome {
+    let outcome =
+        drive_inner(ctx, None, subj, route, timeout, sink, Some(compiled)).await;
+    finish_drive(ctx, exit, outcome)
+}
+
+fn finish_drive(
+    ctx: &TestCtx,
+    exit: &mut oneshot::Receiver<i32>,
+    mut outcome: Outcome,
+) -> Outcome {
     if let Outcome::Trace(t) = &mut outcome {
         t.exit = exit.try_recv().ok();
     }
@@ -704,15 +745,17 @@ async fn drive(
     if matches!(outcome, Outcome::RuntimeErr(_) | Outcome::CompileErr(_))
         && ctx.rt.budget_aborted()
     {
-        let control = ctx.rt.control();
-        return Outcome::Timeout(match control.stopped_by() {
-            Some(graphix_compiler::StopCause::Activations) => {
-                Containment::ActivationBudget
-            }
-            _ => Containment::StackBudget,
-        });
+        return budget_containment(ctx);
     }
     outcome
+}
+
+fn budget_containment(ctx: &TestCtx) -> Outcome {
+    let control = ctx.rt.control();
+    Outcome::Timeout(match control.stopped_by() {
+        Some(graphix_compiler::StopCause::Activations) => Containment::ActivationBudget,
+        _ => Containment::StackBudget,
+    })
 }
 
 /// Upper cap on one FinalValues epoch's reply-settle wait; the actual bound is
@@ -722,11 +765,12 @@ const MAX_EPOCH_REPLY_WAIT: Duration = Duration::from_secs(2);
 
 async fn drive_inner(
     ctx: &TestCtx,
-    rx: &mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>,
+    rx: Option<&mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>>,
     subj: &Subject,
     route: Route,
     timeout: Duration,
     sink: &graphix_package_core::PrintSink,
+    preloaded: Option<CompRes>,
 ) -> Outcome {
     let Subject { sched, spec, tier, .. } = subj;
     let (spec, tier) = (spec.as_ref(), *tier);
@@ -741,7 +785,9 @@ async fn drive_inner(
         + usize::from(spec.is_some() && route == Route::Dispatch);
     let mut epochs_left = total_epochs;
     let drain = async {
-        while rx.recv().await.is_some() {}
+        if let Some(rx) = rx {
+            while rx.recv().await.is_some() {}
+        }
         future::pending::<()>().await
     };
     tokio::pin!(drain);
@@ -834,14 +880,16 @@ async fn drive_inner(
             seg
         }};
     }
-    // Tracing was armed at the runtime's construction, before the
-    // compile (ToGX messages are FIFO), so a value emitted during the
-    // compile cycle is in the trace.
-    let compiled = step_or_timeout!(
-        program_result(ctx),
-        Ok(c) => c,
-        Err(e) => return Outcome::CompileErr(format!("{e:?}"))
-    );
+    // Tracing was armed before the compile/load (ToGX messages are FIFO),
+    // so a value emitted during the compile cycle is in the trace.
+    let compiled = match preloaded {
+        Some(c) => c,
+        None => step_or_timeout!(
+            program_result(ctx),
+            Ok(c) => c,
+            Err(e) => return Outcome::CompileErr(format!("{e:?}"))
+        ),
+    };
     // dropping it deletes the program's node
     let compiled = &compiled;
     let last = compiled.exprs.last().expect("compile returned no exprs");
@@ -1633,6 +1681,788 @@ fn restorable(cold: &Outcome, image: Result<Bytes, NoImage>) -> Result<Bytes, Ou
     }
 }
 
+/// Compiler/runtime resource counts checked after deleting a loaded program.
+/// Monotonic growth across repeated load → run → delete cycles is a leak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    store_len: usize,
+    aliases_len: usize,
+    ref_var_keys: usize,
+    ref_var_total: usize,
+    by_id_len: usize,
+    lambda_defs_len: usize,
+    lowerings_len: usize,
+    nodes_len: usize,
+    outstanding: usize,
+    trait_methods: usize,
+    trait_defs: usize,
+    impls: usize,
+    kept_traits: usize,
+    poly_binds: usize,
+    lexical_binds: usize,
+    lexical_typedefs: usize,
+    lexical_traits: usize,
+    lexical_modules: usize,
+    names: usize,
+    kept_impls: usize,
+    abstract_reps: usize,
+}
+
+impl Held {
+    async fn snapshot(ctx: &TestCtx) -> anyhow::Result<Self> {
+        let s = ctx.rt.env_stats().await?;
+        let env = ctx.rt.get_env().await?;
+        macro_rules! names {
+            ($m:expr) => {
+                (&$m).into_iter().map(|(_, names)| names.len()).sum::<usize>()
+            };
+        }
+        Ok(Held {
+            store_len: s.store_len,
+            aliases_len: s.aliases_len,
+            ref_var_keys: s.ref_var_keys,
+            ref_var_total: s.ref_var_total,
+            by_id_len: s.by_id_len,
+            lambda_defs_len: s.lambda_defs_len,
+            lowerings_len: s.lowerings_len,
+            nodes_len: s.nodes_len,
+            outstanding: s.outstanding,
+            trait_methods: env.trait_methods.len(),
+            trait_defs: env.trait_defs.len(),
+            impls: names!(*env.impls),
+            kept_traits: env.kept_traits.len(),
+            poly_binds: env.poly_binds.len(),
+            lexical_binds: names!(env.lexical.binds),
+            lexical_typedefs: names!(env.lexical.typedefs),
+            lexical_traits: names!(env.lexical.traits),
+            lexical_modules: env.lexical.modules.len(),
+            names: env.names.len(),
+            kept_impls: env.kept_impls.len(),
+            abstract_reps: env.abstract_reps.len(),
+        })
+    }
+
+    fn fields(&self) -> [(&'static str, usize); 21] {
+        [
+            ("store_len", self.store_len),
+            ("aliases_len", self.aliases_len),
+            ("ref_var_keys", self.ref_var_keys),
+            ("ref_var_total", self.ref_var_total),
+            ("by_id_len", self.by_id_len),
+            ("lambda_defs_len", self.lambda_defs_len),
+            ("lowerings_len", self.lowerings_len),
+            ("nodes_len", self.nodes_len),
+            ("outstanding", self.outstanding),
+            ("trait_methods", self.trait_methods),
+            ("trait_defs", self.trait_defs),
+            ("impls", self.impls),
+            ("kept_traits", self.kept_traits),
+            ("poly_binds", self.poly_binds),
+            ("lexical_binds", self.lexical_binds),
+            ("lexical_typedefs", self.lexical_typedefs),
+            ("lexical_traits", self.lexical_traits),
+            ("lexical_modules", self.lexical_modules),
+            ("names", self.names),
+            ("kept_impls", self.kept_impls),
+            ("abstract_reps", self.abstract_reps),
+        ]
+    }
+
+    fn grew_over(&self, base: &Self) -> bool {
+        self.fields().iter().zip(base.fields()).any(|((_, a), (_, b))| *a > b)
+    }
+
+    /// Fields that grew strictly monotonically across `base -> mid -> self`.
+    fn grew_same(
+        &self,
+        mid: &Self,
+        base: &Self,
+    ) -> Vec<(&'static str, usize, usize, usize)> {
+        self.fields()
+            .into_iter()
+            .zip(mid.fields())
+            .zip(base.fields())
+            .filter_map(|(((name, c), (_, b)), (_, a))| {
+                (b > a && c > b).then_some((name, a, b, c))
+            })
+            .collect()
+    }
+}
+
+/// A long-lived runtime reused sequentially across subjects in a batch child
+/// (or across confirmation rounds in [`cleanup_check`]).
+struct PersistentRt {
+    watched: bool,
+    check_cleanup: bool,
+    ctx: TestCtx,
+    sink: graphix_package_core::PrintSink,
+    exit: oneshot::Receiver<i32>,
+    drainer: tokio::task::JoinHandle<()>,
+    last_held: Held,
+}
+
+impl PersistentRt {
+    async fn start(
+        mode: Mode,
+        watched: bool,
+        activations: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Self, Outcome> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let sink = graphix_package_core::PrintSink::default();
+        let (exit_req, exit) = graphix_package_core::ExitRequest::new();
+        let seeded = sink.clone();
+        let registration = registration_image_source().await;
+        let limits = Limits { trace: None, activations };
+        let cfg = runtime_config(vec![], mode, registration, limits, tx, move |ctx| {
+            ctx.libstate.set(seeded);
+            ctx.libstate.set(exit_req);
+        });
+        let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let init = async move { TestCtx::start(cfg?).await };
+        let ctx = match tokio::time::timeout(timeout, init).await {
+            Ok(Ok(ctx)) => ctx,
+            Ok(Err(e)) if is_os_start_error(&e) => {
+                drainer.abort();
+                return Err(Outcome::HarnessErr(format!("runtime init failed: {e:?}")));
+            }
+            Ok(Err(e)) => {
+                drainer.abort();
+                return Err(Outcome::RuntimeErr(format!("runtime init failed: {e:?}")));
+            }
+            Err(_) => {
+                drainer.abort();
+                return Err(Outcome::Timeout(Containment::Compile));
+            }
+        };
+        if tokio::time::timeout(timeout, ctx.rt.wait_idle()).await.is_err() {
+            ctx.rt.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+            drainer.abort();
+            return Err(Outcome::Timeout(Containment::Compile));
+        }
+        let last_held = match tokio::time::timeout(timeout, Held::snapshot(&ctx)).await {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                ctx.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+                drainer.abort();
+                return Err(Outcome::RuntimeErr(format!("env_stats failed: {e:?}")));
+            }
+            Err(_) => {
+                ctx.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+                drainer.abort();
+                return Err(Outcome::Timeout(Containment::Compile));
+            }
+        };
+        let check_cleanup =
+            cleanup_enabled() && !watched && matches!(mode, Mode::Interp | Mode::Jit);
+        Ok(Self { watched, check_cleanup, ctx, sink, exit, drainer, last_held })
+    }
+
+    async fn shutdown(self) {
+        self.ctx.rt.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.ctx.shutdown()).await;
+        self.drainer.abort();
+    }
+
+    /// Load, run, and delete `subj` once, returning `(outcome, post_delete_held, reusable)`.
+    async fn run_once(
+        &mut self,
+        subj: &Subject,
+        route: Route,
+        timeout: Duration,
+    ) -> (Outcome, Option<Held>, bool) {
+        self.sink.take();
+        let paused = match self.watched {
+            false => None,
+            true => match tokio::time::timeout(
+                timeout,
+                watched::PausedWatcher::connect(&self.ctx.rt),
+            )
+            .await
+            {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(e)) => {
+                    return (
+                        Outcome::RuntimeErr(format!("debugger: {e:#}")),
+                        None,
+                        false,
+                    );
+                }
+                Err(_) => return (Outcome::Timeout(Containment::Compile), None, false),
+            },
+        };
+        if let Err(e) =
+            self.ctx.rt.trace_start(subj.sched.max_events, subj.sched.max_cycles)
+        {
+            return (Outcome::RuntimeErr(format!("trace_start: {e}")), None, false);
+        }
+        let vfs: graphix_compiler::expr::ResolverRef =
+            VfsResolver::new(subj.table.clone()).into();
+        let loaded = tokio::time::timeout(
+            timeout,
+            self.ctx.rt.load_with_resolvers(subj.program(), vec![vfs]),
+        )
+        .await;
+        let compiled = match loaded {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                if self.ctx.rt.budget_aborted() {
+                    return (budget_containment(&self.ctx), None, false);
+                }
+                let resumed = match paused {
+                    Some(p) => p.resume().await,
+                    None => true,
+                };
+                let _ = self.ctx.rt.trace_stop();
+                let (after, settled) = self.settle_after_delete(false).await;
+                return (
+                    Outcome::CompileErr(format!("{e:?}")),
+                    after,
+                    resumed && settled,
+                );
+            }
+            Err(_) => {
+                self.ctx.rt.abort();
+                return (Outcome::Timeout(Containment::Compile), None, false);
+            }
+        };
+        let watcher = match paused {
+            None => None,
+            Some(p) => match tokio::time::timeout(timeout, p.watch_all()).await {
+                Ok(Ok(w)) => Some(w),
+                Ok(Err(e)) => {
+                    drop(compiled);
+                    return (
+                        Outcome::RuntimeErr(format!("debugger: {e:#}")),
+                        None,
+                        false,
+                    );
+                }
+                Err(_) => {
+                    drop(compiled);
+                    self.ctx.rt.abort();
+                    return (Outcome::Timeout(Containment::Deadline), None, false);
+                }
+            },
+        };
+        let mut outcome = drive_loaded(
+            &self.ctx,
+            &mut self.exit,
+            subj,
+            route,
+            timeout,
+            &self.sink,
+            compiled,
+        )
+        .await;
+        let clean_detach = match watcher {
+            None => true,
+            Some(w) => {
+                let (err, ok) =
+                    w.finish_unwatching(matches!(outcome, Outcome::Trace(_))).await;
+                if let Some(e) = err {
+                    outcome = Outcome::RuntimeErr(format!("debugger: {e}"));
+                }
+                ok
+            }
+        };
+        let exited = matches!(&outcome, Outcome::Trace(t) if t.exit.is_some());
+        if exited
+            || !clean_detach
+            || matches!(
+                outcome,
+                Outcome::Timeout(_) | Outcome::RuntimeErr(_) | Outcome::HarnessErr(_)
+            )
+            || self.ctx.rt.budget_aborted()
+        {
+            if matches!(outcome, Outcome::Timeout(_)) {
+                self.ctx.rt.abort();
+            }
+            return (outcome, None, false);
+        }
+        if self.ctx.rt.trace_stop().is_err() {
+            return (outcome, None, false);
+        }
+        let (after, settled) = self.settle_after_delete(true).await;
+        (outcome, after, settled)
+    }
+
+    async fn settle_after_delete(
+        &mut self,
+        allow_cancel_grace: bool,
+    ) -> (Option<Held>, bool) {
+        if tokio::time::timeout(Duration::from_secs(2), self.ctx.rt.wait_idle())
+            .await
+            .is_err()
+        {
+            self.ctx.rt.abort();
+            return (None, false);
+        }
+        self.sink.take();
+        // Only plain `Interp` and `Jit` slots run full `Held` leak checks
+        // (matching `Pair::Cleanup` in `judged()`). Watched runtimes keep a
+        // bounded LOG_CYCLES ring buffer of logged values across detaches.
+        // Still recycle any slot that registered a permanent AbstractRep.
+        if !self.check_cleanup {
+            let reps = match tokio::time::timeout(
+                Duration::from_secs(2),
+                self.ctx.rt.with_ctx(|ctx| ctx.env.abstract_reps.len()),
+            )
+            .await
+            {
+                Ok(Ok(n)) => n,
+                _ => return (None, false),
+            };
+            return (None, reps <= self.last_held.abstract_reps);
+        }
+        let mut after =
+            match tokio::time::timeout(Duration::from_secs(2), Held::snapshot(&self.ctx))
+                .await
+            {
+                Ok(Ok(h)) => h,
+                _ => return (None, false),
+            };
+        // Cancelled tokio tasks from deleted async builtins may need one poll
+        // tick to finish dropping after `ToGX::Delete`.
+        if allow_cancel_grace && after.outstanding > self.last_held.outstanding {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if tokio::time::timeout(Duration::from_secs(2), self.ctx.rt.wait_idle())
+                .await
+                .is_err()
+            {
+                self.ctx.rt.abort();
+                return (None, false);
+            }
+            self.sink.take();
+            after = match tokio::time::timeout(
+                Duration::from_secs(2),
+                Held::snapshot(&self.ctx),
+            )
+            .await
+            {
+                Ok(Ok(h)) => h,
+                _ => return (None, false),
+            };
+        }
+        (Some(after), true)
+    }
+
+    /// Run `subj` on this persistent runtime, checking whether cleanup grew
+    /// `Held`. On first-time growth, runs a 2nd cycle in place to distinguish
+    /// one-time stdlib lazy init from a genuine leak.
+    async fn run_subject(
+        &mut self,
+        subj: &Subject,
+        route: Route,
+        timeout: Duration,
+    ) -> (Outcome, bool /* leaked */, bool /* healthy */) {
+        let before = self.last_held;
+        let (outcome, after, reusable) = self.run_once(subj, route, timeout).await;
+        if !reusable {
+            return (outcome, false, false);
+        }
+        let Some(h1) = after else {
+            return (outcome, false, true);
+        };
+        if !h1.grew_over(&before) {
+            self.last_held = h1;
+            return (outcome, false, true);
+        }
+        // Re-run once in place: one-time lazy stdlib init stabilizes on round 2,
+        // while a genuine leak keeps growing.
+        self.last_held = h1;
+        let (_, after2, reusable2) = self.run_once(subj, route, timeout).await;
+        if !reusable2 {
+            return (outcome, false, false);
+        }
+        let Some(h2) = after2 else {
+            return (outcome, false, false);
+        };
+        if h2.grew_over(&h1) {
+            (outcome, true, false)
+        } else if h2.abstract_reps > before.abstract_reps {
+            // Top-level/static-module `Abstract<...>` definitions intentionally
+            // remain in `env.abstract_reps` across delete to guard any held
+            // `Any` values; recycle the slot so unrelated later subjects
+            // reusing the same module/type name start clean.
+            (outcome, false, false)
+        } else {
+            self.last_held = h2;
+            (outcome, false, true)
+        }
+    }
+}
+
+/// Confirm whether `code` leaks runtime/compiler state monotonically across
+/// load → run → delete cycles under `mode`.
+async fn cleanup_check(
+    code: &str,
+    mode: Mode,
+    tier: OracleTier,
+    timeout: Duration,
+    activations: Option<u64>,
+) -> Option<Divergence> {
+    let subj = Subject::parse(code, "test").ok()?;
+    let mut rt = PersistentRt::start(mode, false, activations, timeout).await.ok()?;
+    let mut rounds = Vec::with_capacity(3);
+    for round in 0..3 {
+        let (o, after, ok) = rt.run_once(&subj, Route::InLanguage, timeout).await;
+        if !ok || !matches!(o, Outcome::Trace(_) | Outcome::CompileErr(_)) {
+            rt.shutdown().await;
+            return None;
+        }
+        let h = after?;
+        rt.last_held = h;
+        rounds.push(h);
+        if round == 1 && !rounds[1].grew_over(&rounds[0]) {
+            rt.shutdown().await;
+            return None;
+        }
+    }
+    rt.shutdown().await;
+    let grew = rounds[2].grew_same(&rounds[1], &rounds[0]);
+    if grew.is_empty() {
+        return None;
+    }
+    let key: String = grew.iter().map(|(k, ..)| *k).collect::<Vec<_>>().join("+");
+    let detail: String = grew
+        .iter()
+        .map(|(k, a, b, c)| format!("{k}: {a}->{b}->{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Divergence {
+        code: code.to_string(),
+        reference: Outcome::RuntimeErr(key),
+        tested: Outcome::RuntimeErr(detail),
+        tier,
+        pair: Pair::Cleanup(mode),
+    })
+}
+
+/// Resident memory of this process, when the OS reports it.
+fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf(_SC_PAGESIZE) is a pure read-only query.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
+        Some(pages.saturating_mul(page))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resident-set soft cap at which a persistent batch worker recycles its
+/// runtimes so accumulated JIT arenas or allocations stay well under the
+/// process address-space limit.
+const PERSISTENT_RSS_CAP: u64 = 2 << 30;
+const RECENT_CAP: usize = 16;
+
+fn slot_idx(mode: Mode, watched: bool) -> Option<usize> {
+    match (mode, watched) {
+        (Mode::Interp, false) => Some(0),
+        (Mode::Jit, false) => Some(1),
+        (Mode::Par, false) => Some(2),
+        (Mode::JitPar, false) => Some(3),
+        (Mode::Unpruned, false) => Some(4),
+        (Mode::Interp, true) => Some(5),
+        (Mode::Jit, true) => Some(6),
+        _ => None,
+    }
+}
+
+/// Pool of reusable runtimes owned by one batch child: one slot per
+/// non-session `(Mode, watched)` pair plus the persistent `--check` runtime.
+struct PersistentPool {
+    slots: [Option<PersistentRt>; 7],
+    check_rt: Option<TestCtx>,
+    recent: std::collections::VecDeque<String>,
+}
+
+impl PersistentPool {
+    fn new() -> Self {
+        Self {
+            slots: [None, None, None, None, None, None, None],
+            check_rt: None,
+            recent: std::collections::VecDeque::with_capacity(RECENT_CAP),
+        }
+    }
+
+    fn note_recent(&mut self, code: &str) {
+        if self.recent.len() >= RECENT_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(code.to_string());
+    }
+
+    async fn recycle_slots(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(rt) = slot.take() {
+                rt.shutdown().await;
+            }
+        }
+        self.recent.clear();
+    }
+
+    async fn maybe_recycle_on_rss(&mut self) {
+        if resident_bytes().is_some_and(|b| b > PERSISTENT_RSS_CAP) {
+            self.recycle_slots().await;
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.recycle_slots().await;
+        if let Some(ctx) = self.check_rt.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
+        }
+    }
+
+    /// Execute one non-session run on its persistent slot (starting lazily if
+    /// absent), returning `(outcome, leaked)`.
+    async fn run_one_persistent(
+        &mut self,
+        subj: &Subject,
+        r: Run,
+        timeout: Duration,
+    ) -> (Outcome, bool) {
+        let watched = r.session == Session::Watched;
+        let Some(idx) = slot_idx(r.mode, watched) else {
+            let opts = RunOpts { watched, ..RunOpts::default() };
+            let o = run_subject(
+                &subj.compile_text(),
+                r.mode,
+                r.route,
+                SessionImage::None,
+                timeout,
+                opts,
+            )
+            .await
+            .outcome;
+            return (o, false);
+        };
+        let mut rt = match self.slots[idx].take() {
+            Some(rt) => rt,
+            None => match PersistentRt::start(r.mode, watched, None, timeout).await {
+                Ok(rt) => rt,
+                Err(o) => return (o, false),
+            },
+        };
+        let (outcome, leaked, healthy) = rt.run_subject(subj, r.route, timeout).await;
+        if healthy {
+            self.slots[idx] = Some(rt);
+        } else {
+            rt.shutdown().await;
+        }
+        (outcome, leaked)
+    }
+
+    /// Execute a group of jobs: non-session runs execute on persistent slots
+    /// (concurrently across distinct slots unless `serial_runs()`), while
+    /// session jobs (`Cold`/`Warm`) still use fresh runtimes.
+    async fn run_jobs(
+        &mut self,
+        code: &str,
+        subj: &Subject,
+        jobs: Vec<Job>,
+        timeout: Duration,
+        opts: RunOpts,
+    ) -> (Vec<(Run, Outcome)>, bool /* any_leaked */) {
+        if serial_runs() {
+            let mut out = Vec::new();
+            let mut leaked = false;
+            for j in jobs {
+                match j {
+                    Job::Plain(r) => {
+                        let (o, l) = self.run_one_persistent(subj, r, timeout).await;
+                        leaked |= l;
+                        out.push((r, o));
+                    }
+                    Job::Sessions { .. } => {
+                        out.extend(do_job(code, j, timeout, opts).await);
+                    }
+                }
+            }
+            return (out, leaked);
+        }
+        // Extract distinct persistent slots so all jobs in the group can run
+        // concurrently via join_all, then put healthy runtimes back.
+        let mut taken: Vec<(usize, Option<PersistentRt>, Run)> = Vec::new();
+        let mut overflow_plain: Vec<Run> = Vec::new();
+        let mut session_jobs: Vec<Job> = Vec::new();
+        let mut used = [false; 7];
+        for j in jobs {
+            match j {
+                Job::Plain(r) => {
+                    let watched = r.session == Session::Watched;
+                    match slot_idx(r.mode, watched) {
+                        Some(idx) if !used[idx] => {
+                            used[idx] = true;
+                            taken.push((idx, self.slots[idx].take(), r));
+                        }
+                        _ => overflow_plain.push(r),
+                    }
+                }
+                Job::Sessions { .. } => session_jobs.push(j),
+            }
+        }
+        let persistent_futs = taken.into_iter().map(|(idx, rt_opt, r)| {
+            let watched = r.session == Session::Watched;
+            async move {
+                let mut rt = match rt_opt {
+                    Some(rt) => rt,
+                    None => {
+                        match PersistentRt::start(r.mode, watched, None, timeout).await {
+                            Ok(rt) => rt,
+                            Err(o) => return (idx, r, o, false, None),
+                        }
+                    }
+                };
+                let (o, l, healthy) = rt.run_subject(subj, r.route, timeout).await;
+                if healthy {
+                    (idx, r, o, l, Some(rt))
+                } else {
+                    rt.shutdown().await;
+                    (idx, r, o, l, None)
+                }
+            }
+        });
+        let session_futs =
+            session_jobs.into_iter().map(|j| do_job(code, j, timeout, opts));
+        let (p_done, s_done) = tokio::join!(
+            futures::future::join_all(persistent_futs),
+            futures::future::join_all(session_futs),
+        );
+        let mut out = Vec::new();
+        let mut leaked = false;
+        for (idx, r, o, l, rt_back) in p_done {
+            if let Some(rt) = rt_back {
+                self.slots[idx] = Some(rt);
+            }
+            leaked |= l;
+            out.push((r, o));
+        }
+        out.extend(s_done.into_iter().flatten());
+        for r in overflow_plain {
+            let (o, l) = self.run_one_persistent(subj, r, timeout).await;
+            leaked |= l;
+            out.push((r, o));
+        }
+        (out, leaked)
+    }
+}
+
+/// Replay `priors` then `subject` on a fresh persistent pair `(ra, rb)` to
+/// verify cross-program state contamination.
+async fn reproduces_after_priors(
+    priors: &[&str],
+    subject: &str,
+    ra: Run,
+    rb: Run,
+    strength: Strength,
+    timeout: Duration,
+) -> Option<(Outcome, Outcome)> {
+    let subj = Subject::parse(subject, "test").ok()?;
+    let mut pa =
+        PersistentRt::start(ra.mode, ra.session == Session::Watched, None, timeout)
+            .await
+            .ok()?;
+    let mut pb =
+        PersistentRt::start(rb.mode, rb.session == Session::Watched, None, timeout)
+            .await
+            .ok()?;
+    for &p in priors {
+        let Ok(ps) = Subject::parse(p, "test") else {
+            pa.shutdown().await;
+            pb.shutdown().await;
+            return None;
+        };
+        let ((_, _, oka), (_, _, okb)) = tokio::join!(
+            pa.run_subject(&ps, Route::InLanguage, timeout),
+            pb.run_subject(&ps, Route::InLanguage, timeout),
+        );
+        if !oka || !okb {
+            pa.shutdown().await;
+            pb.shutdown().await;
+            return None;
+        }
+    }
+    let ((oa, _, _), (ob, _, _)) = tokio::join!(
+        pa.run_subject(&subj, ra.route, timeout),
+        pb.run_subject(&subj, rb.route, timeout),
+    );
+    pa.shutdown().await;
+    pb.shutdown().await;
+    let comparable =
+        |o: &Outcome| matches!(o, Outcome::Trace(_) | Outcome::CompileErr(_));
+    if comparable(&oa) && comparable(&ob) && !oa.agrees_at(&ob, strength) {
+        Some((oa, ob))
+    } else {
+        None
+    }
+}
+
+/// If `(ra, rb)` diverged on a persistent pool for an `Exact` subject, check
+/// whether fresh runtimes agree and whether one of `recent` reproduces the
+/// contamination.
+async fn check_contamination(
+    recent: &[String],
+    code: &str,
+    pair: Pair,
+    strength: Strength,
+    timeout: Duration,
+) -> Option<String> {
+    if recent.is_empty() {
+        return None;
+    }
+    let (ra, rb) = pair.runs()?;
+    let (fa, fb) =
+        tokio::join!(run_one_inner(code, ra, timeout), run_one_inner(code, rb, timeout),);
+    if !fa.agrees_at(&fb, strength) {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let (la, lb) = pair.labels();
+    let format_report = |priors: &[&str], oa: &Outcome, ob: &Outcome| {
+        let mut s = format!(
+            "// contamination: {pair:?} ({la}: {} vs {lb}: {})\n",
+            render(oa),
+            render(ob),
+        );
+        for (idx, p) in priors.iter().enumerate() {
+            s.push_str(&format!("// prior-{idx}:\n{p}\n"));
+        }
+        s.push_str(&format!("// subject:\n{code}\n"));
+        s
+    };
+    for p in recent.iter().rev().take(8) {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        if let Some((oa, ob)) =
+            reproduces_after_priors(&[p.as_str()], code, ra, rb, strength, timeout).await
+        {
+            return Some(format_report(&[p.as_str()], &oa, &ob));
+        }
+    }
+    if recent.len() > 1 && tokio::time::Instant::now() < deadline {
+        let refs: Vec<&str> = recent.iter().map(String::as_str).collect();
+        if let Some((oa, ob)) =
+            reproduces_after_priors(&refs, code, ra, rb, strength, timeout).await
+        {
+            return Some(format_report(&refs, &oa, &ob));
+        }
+    }
+    None
+}
+
 /// The routes a subject's sessions run on.
 pub fn session_routes(code: &str) -> &'static [Route] {
     if callable::has_header(code) {
@@ -1755,6 +2585,9 @@ pub enum Pair {
     /// its checked type: detected within a run (`reference` and `tested`
     /// both hold it), catching soundness bugs both engines agree on.
     TypeSoundness,
+    /// Deleting a loaded program left compiler/runtime state growing
+    /// monotonically across repeated load → run → delete cycles under `Mode`.
+    Cleanup(Mode),
 }
 
 /// The label of one session run, for a finding's outcome fields.
@@ -1797,6 +2630,12 @@ impl Divergence {
             (Pair::TypeSoundness, _) => {
                 "type soundness bug (a traced value is not of the last expression's \
                      static type — a single-run finding)"
+            }
+            (Pair::Cleanup(Mode::Interp | Mode::Par | Mode::Unpruned), _) => {
+                "cleanup leak: deleting the program left runtime/env state growing (interp)"
+            }
+            (Pair::Cleanup(Mode::Jit | Mode::JitPar), _) => {
+                "cleanup leak: deleting the program left runtime/env state growing (jit)"
             }
             (Pair::Rejected, _) => {
                 "corpus pin rejected by both engines without `// expect: reject` \
@@ -2042,6 +2881,36 @@ async fn judged(code: &str, timeout: Duration, activations: Option<u64>) -> Chec
     if let Some(e) = o.harness_err() {
         return CheckOutcome::Harness(e);
     }
+    if cleanup_enabled() {
+        let (ea, eb) = Pair::Engine.runs().expect("Engine runs");
+        let eligible = match (o.get(ea), o.get(eb)) {
+            (Outcome::Trace(a), Outcome::Trace(b)) => {
+                a.exit.is_none() && b.exit.is_none()
+            }
+            (Outcome::CompileErr(_), Outcome::CompileErr(_)) => true,
+            _ => false,
+        };
+        if eligible {
+            let (di, dj) = if serial_runs() {
+                let di =
+                    cleanup_check(code, Mode::Interp, tier, timeout, activations).await;
+                let dj = if di.is_none() {
+                    cleanup_check(code, Mode::Jit, tier, timeout, activations).await
+                } else {
+                    None
+                };
+                (di, dj)
+            } else {
+                tokio::join!(
+                    cleanup_check(code, Mode::Interp, tier, timeout, activations),
+                    cleanup_check(code, Mode::Jit, tier, timeout, activations),
+                )
+            };
+            if let Some(d) = di.or(dj) {
+                return CheckOutcome::Diverge(d);
+            }
+        }
+    }
     CheckOutcome::Agree(match dropped {
         true => unsure(),
         false => o.recorded(),
@@ -2165,6 +3034,9 @@ impl Pair {
             Pair::EngineDispatch => ("interp/dispatch", "jit/dispatch"),
             Pair::Route => ("in-language", "dispatch"),
             Pair::Twin | Pair::TypeSoundness => ("trace", "trace"),
+            Pair::Cleanup(m) => {
+                return ("leaked".into(), format_compact!("{}/cleanup", mode_label(m)));
+            }
             Pair::Rejected | Pair::Accepted => ("interp", "jit"),
             Pair::Check => ("check", "build"),
             Pair::Prune => (mode_label(Mode::Unpruned), mode_label(Mode::Interp)),
@@ -2223,6 +3095,7 @@ impl Pair {
             }
             Pair::Twin
             | Pair::TypeSoundness
+            | Pair::Cleanup(_)
             | Pair::Rejected
             | Pair::Accepted
             | Pair::Check
@@ -2537,8 +3410,8 @@ impl<'a> Oracle<'a> {
         probe.stalled.then_some(probe.outcome)
     }
 
-    /// Make every run of `pairs` not made yet, concurrently.
-    async fn make(&mut self, pairs: &[Pair]) {
+    /// Jobs needed to produce every run of `pairs` not made yet.
+    fn plan_jobs(&self, pairs: &[Pair]) -> Vec<Job> {
         let mut jobs: Vec<Job> = Vec::new();
         for (a, b) in pairs.iter().filter_map(|p| p.runs()) {
             for r in [a, b] {
@@ -2594,6 +3467,12 @@ impl<'a> Oracle<'a> {
                 }
             }
         }
+        jobs
+    }
+
+    /// Make every run of `pairs` not made yet, concurrently.
+    async fn make(&mut self, pairs: &[Pair]) {
+        let jobs = self.plan_jobs(pairs);
         let (code, timeout, opts) = (self.code, self.timeout, self.opts());
         if serial_runs() {
             for j in jobs {
@@ -2608,11 +3487,42 @@ impl<'a> Oracle<'a> {
         }
     }
 
+    /// Make every run of `pairs` not made yet, reusing `pool` for non-session
+    /// runs. Returns `true` if any persistent run detected a cleanup leak.
+    async fn make_persistent(
+        &mut self,
+        pairs: &[Pair],
+        subj: &Subject,
+        pool: &mut PersistentPool,
+    ) -> bool {
+        let jobs = self.plan_jobs(pairs);
+        if jobs.is_empty() {
+            return false;
+        }
+        let (done, leaked) =
+            pool.run_jobs(self.code, subj, jobs, self.timeout, self.opts()).await;
+        self.runs.extend(done);
+        leaked
+    }
+
     /// Make the runs of every comparison in `pair`'s group.
     async fn make_group(&mut self, pairs: &[Pair], pair: Pair) {
         let group: Vec<Pair> =
             pairs.iter().copied().filter(|p| p.group() == pair.group()).collect();
         self.make(&group).await;
+    }
+
+    /// Make the runs of every comparison in `pair`'s group on `pool`.
+    async fn make_group_persistent(
+        &mut self,
+        pairs: &[Pair],
+        pair: Pair,
+        subj: &Subject,
+        pool: &mut PersistentPool,
+    ) -> bool {
+        let group: Vec<Pair> =
+            pairs.iter().copied().filter(|p| p.group() == pair.group()).collect();
+        self.make_persistent(&group, subj, pool).await
     }
 
     /// The node-walk's construction outlived the deadline, and again at
@@ -3111,46 +4021,69 @@ pub enum BatchVerdict {
     Other,
 }
 
+/// Internal outcome of one subject in a persistent batch worker.
+enum BatchOutcome {
+    Verdict(BatchVerdict),
+    /// Confirmed cross-program state contamination: an `Exact` divergence
+    /// that agreed on fresh runtimes and reproduced after a deleted prior
+    /// program from the batch.
+    Contaminated(String),
+}
+
 pub async fn run_batch(
     progs: &[String],
     timeout: Duration,
     mut report: impl FnMut(usize, BatchVerdict),
 ) {
-    let mut check_rt = None;
+    let mut pool = PersistentPool::new();
     for (i, code) in progs.iter().enumerate() {
         let verdict = match Subject::parse(code, "test") {
-            Ok(s) => {
-                first_pass_with(code, s.tier, sessions_sampled(i), timeout, &mut check_rt)
-                    .await
-            }
+            Ok(s) => match first_pass_persistent(
+                code,
+                &s,
+                sessions_sampled(i),
+                timeout,
+                &mut pool,
+            )
+            .await
+            {
+                BatchOutcome::Verdict(v) => v,
+                BatchOutcome::Contaminated(_) => BatchVerdict::Other,
+            },
             Err(_) => BatchVerdict::Other,
         };
         report(i, verdict);
     }
-    if let Some(ctx) = check_rt {
-        let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
-    }
+    pool.shutdown().await;
 }
 
-/// [`check_verdict`] without its ladder: an agreement only when every
-/// comparison agrees at once and no run timed out or failed; anything
-/// else goes back through the individual path, which confirms it.
-async fn first_pass_with(
+/// [`check_verdict`] without its ladder, running non-session comparisons on
+/// `pool`'s reusable runtimes: an agreement only when every comparison agrees
+/// at once, no run timed out or failed, and no runtime grew state across
+/// load → delete; anything else goes back through the individual path, except
+/// a confirmed cross-program contamination which comes back directly.
+async fn first_pass_persistent(
     code: &str,
-    tier: OracleTier,
+    subj: &Subject,
     sessions: bool,
     timeout: Duration,
-    check_rt: &mut Option<TestCtx>,
-) -> BatchVerdict {
+    pool: &mut PersistentPool,
+) -> BatchOutcome {
+    pool.maybe_recycle_on_rss().await;
+    let tier = subj.tier;
     let pairs = comparisons(code, sessions);
     let mut o = Oracle::new(code, tier, timeout, None);
-    o.make(&[Pair::Engine]).await;
-    if o.check_pair_with(Some(check_rt)).await.is_some() {
-        return BatchVerdict::Other;
+    let mut leaked = o.make_persistent(&[Pair::Engine], subj, pool).await;
+    if leaked {
+        return BatchOutcome::Verdict(BatchVerdict::Other);
+    }
+    if o.check_pair_with(Some(&mut pool.check_rt)).await.is_some() {
+        return BatchOutcome::Verdict(BatchVerdict::Other);
     }
     let (a, b) = Pair::Engine.runs().expect("a comparison");
     if matches!((o.get(a), o.get(b)), (Outcome::CompileErr(_), Outcome::CompileErr(_))) {
-        return BatchVerdict::Refused;
+        pool.note_recent(code);
+        return BatchOutcome::Verdict(BatchVerdict::Refused);
     }
     let suspect = |o: &Outcome| {
         matches!(
@@ -3162,18 +4095,30 @@ async fn first_pass_with(
         ) || (tier != OracleTier::Excluded && twin_violation(o))
     };
     for &pair in &pairs {
-        o.make_group(&pairs, pair).await;
-        let (a, b) = pair.runs().expect("a comparison");
-        if o.runs.iter().any(|(_, x)| suspect(x))
-            || !o.get(a).agrees_at(o.get(b), Strength::of(pair, tier))
-        {
-            return BatchVerdict::Other;
+        leaked |= o.make_group_persistent(&pairs, pair, subj, pool).await;
+        if leaked || o.runs.iter().any(|(_, x)| suspect(x)) {
+            return BatchOutcome::Verdict(BatchVerdict::Other);
+        }
+        let (pa, pb) = pair.runs().expect("a comparison");
+        let strength = Strength::of(pair, tier);
+        if !o.get(pa).agrees_at(o.get(pb), strength) {
+            let recent: Vec<String> = pool.recent.iter().cloned().collect();
+            // Recycle poisoned slots before probing contamination or continuing.
+            pool.recycle_slots().await;
+            if tier == OracleTier::Exact
+                && let Some(report) =
+                    check_contamination(&recent, code, pair, strength, timeout).await
+            {
+                return BatchOutcome::Contaminated(report);
+            }
+            return BatchOutcome::Verdict(BatchVerdict::Other);
         }
     }
     if o.runs.iter().any(|(_, x)| suspect(x)) {
-        return BatchVerdict::Other;
+        return BatchOutcome::Verdict(BatchVerdict::Other);
     }
-    match (o.get(a), o.get(b)) {
+    pool.note_recent(code);
+    let verdict = match (o.get(a), o.get(b)) {
         // the ring-admission bar, as the individual path's
         (Outcome::Trace(_), Outcome::Trace(_))
             if tier != OracleTier::Excluded && !callable::has_header(code) =>
@@ -3182,7 +4127,8 @@ async fn first_pass_with(
         }
         (Outcome::CompileErr(_), Outcome::CompileErr(_)) => BatchVerdict::Refused,
         _ => BatchVerdict::Agree,
-    }
+    };
+    BatchOutcome::Verdict(verdict)
 }
 
 /// Batch size for the campaign pool's batch children. 1 disables
@@ -3366,21 +4312,49 @@ fn fuzz_max_attempts(count: usize) -> usize {
 }
 
 /// The `gen-batch` child body: generate the order's subjects, run them
-/// against one warmed runtime pair, and report back only what the
+/// against a persistent runtime pool, and report back only what the
 /// parent cannot compute for itself: a verdict line per subject, and
-/// the program text only for a divergence or a ring-novel shape.
-pub async fn run_work_order(
+/// the program text only for a divergence, contamination, or ring-novel shape.
+pub async fn run_work_order<W: std::io::Write>(
     order: &WorkOrder,
     timeout: Duration,
-    out: &mut impl std::io::Write,
+    out: &mut W,
 ) {
     let mut next = order.generator();
     if order.kind == SourceKind::Typemorph {
         let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
         return typemorph_work_order(&progs, timeout, out).await;
     }
+    let mut pool = PersistentPool::new();
+    let emit = |out: &mut W, idx: usize, prog: &str, res: BatchOutcome, breed: bool| {
+        match res {
+            BatchOutcome::Contaminated(report) => {
+                let _ = writeln!(out, "V {idx} C");
+                write_program(out, "P", idx, &report);
+            }
+            BatchOutcome::Verdict(v) => {
+                let tag = match v {
+                    BatchVerdict::Ran => "R",
+                    BatchVerdict::Refused => "J",
+                    BatchVerdict::Agree => "A",
+                    BatchVerdict::Other => "O",
+                };
+                let _ = writeln!(out, "V {idx} {tag}");
+                if v == BatchVerdict::Other {
+                    write_program(out, "P", idx, prog);
+                } else if breed
+                    && v == BatchVerdict::Ran
+                    && let Some((sig, nodes, ok)) = mutate::shape_stats(prog)
+                    && ok
+                    && (8..=600).contains(&nodes)
+                {
+                    write_program(out, "N", sig, prog);
+                }
+            }
+        }
+        let _ = out.flush();
+    };
     if order.kind == SourceKind::Fuzz {
-        let mut check_rt = None;
         let max_attempts = fuzz_max_attempts(order.count);
         let mut accepted = 0usize;
         for attempt in 0..max_attempts {
@@ -3388,70 +4362,52 @@ pub async fn run_work_order(
                 break;
             }
             let prog = next();
-            let v = match check_only_with(&mut check_rt, &prog, timeout).await {
-                Ok(CheckOnly::Refused) => BatchVerdict::Refused,
+            let res = match check_only_with(&mut pool.check_rt, &prog, timeout).await {
+                Ok(CheckOnly::Refused) => BatchOutcome::Verdict(BatchVerdict::Refused),
                 Ok(CheckOnly::Panicked | CheckOnly::Timeout) | Err(_) => {
                     accepted += 1;
-                    BatchVerdict::Other
+                    BatchOutcome::Verdict(BatchVerdict::Other)
                 }
                 Ok(CheckOnly::Accept) => {
                     let i = accepted;
                     accepted += 1;
                     match Subject::parse(&prog, "test") {
                         Ok(s) => {
-                            first_pass_with(
+                            first_pass_persistent(
                                 &prog,
-                                s.tier,
+                                &s,
                                 sessions_sampled(i),
                                 timeout,
-                                &mut check_rt,
+                                &mut pool,
                             )
                             .await
                         }
-                        Err(_) => BatchVerdict::Other,
+                        Err(_) => BatchOutcome::Verdict(BatchVerdict::Other),
                     }
                 }
             };
-            let tag = match v {
-                BatchVerdict::Ran => "R",
-                BatchVerdict::Refused => "J",
-                BatchVerdict::Agree => "A",
-                BatchVerdict::Other => "O",
+            emit(out, attempt, &prog, res, true);
+        }
+    } else {
+        for i in 0..order.count {
+            let prog = next();
+            let res = match Subject::parse(&prog, "test") {
+                Ok(s) => {
+                    first_pass_persistent(
+                        &prog,
+                        &s,
+                        sessions_sampled(i),
+                        timeout,
+                        &mut pool,
+                    )
+                    .await
+                }
+                Err(_) => BatchOutcome::Verdict(BatchVerdict::Other),
             };
-            let _ = writeln!(out, "V {attempt} {tag}");
-            if v == BatchVerdict::Other {
-                write_program(out, "P", attempt, &prog);
-            } else if v == BatchVerdict::Ran
-                && let Some((sig, nodes, ok)) = mutate::shape_stats(&prog)
-                && ok
-                && (8..=600).contains(&nodes)
-            {
-                write_program(out, "N", sig, &prog);
-            }
-            let _ = out.flush();
+            emit(out, i, &prog, res, false);
         }
-        if let Some(ctx) = check_rt {
-            let _ = tokio::time::timeout(Duration::from_secs(5), ctx.shutdown()).await;
-        }
-        let _ = writeln!(out, "CPU {}", self_cpu().as_micros());
-        let _ = out.flush();
-        return;
     }
-    let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
-    run_batch(&progs, timeout, |i, v| {
-        let tag = match v {
-            BatchVerdict::Ran => "R",
-            BatchVerdict::Refused => "J",
-            BatchVerdict::Agree => "A",
-            BatchVerdict::Other => "O",
-        };
-        let _ = writeln!(out, "V {i} {tag}");
-        if v == BatchVerdict::Other {
-            write_program(out, "P", i, &progs[i]);
-        }
-        let _ = out.flush();
-    })
-    .await;
+    pool.shutdown().await;
     let _ = writeln!(out, "CPU {}", self_cpu().as_micros());
     let _ = out.flush();
 }
@@ -3512,12 +4468,15 @@ pub(crate) enum Suspect {
     /// The child died before its verdict, or could not judge it (a `P`
     /// line after `V i U`).
     Unjudged(String),
+    /// Confirmed cross-program state contamination from a persistent batch
+    /// worker (a `P` line after `V i C`), carrying the reproducing report.
+    Contaminated(String),
 }
 
 impl Suspect {
     fn prog(&self) -> &str {
         match self {
-            Suspect::Flagged(p, _) | Suspect::Unjudged(p) => p,
+            Suspect::Flagged(p, _) | Suspect::Unjudged(p) | Suspect::Contaminated(p) => p,
         }
     }
 }
@@ -3582,7 +4541,7 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
             *last_seen = Some(last_seen.map_or(i, |m| m.max(i)));
         }
     };
-    // the last `V i O|U` line: the subject its `P` line hands back
+    // the last `V i O|U|C` line: the subject its `P` line hands back
     let mut handed: Option<(Option<usize>, &str, Vec<String>)> = None;
     let mut finished = false;
     let mut rest = text;
@@ -3594,7 +4553,7 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
                 let i: Option<usize> = it.next().and_then(|v| v.parse().ok());
                 note_seen(&mut last_seen, i);
                 match it.next() {
-                    Some(v @ ("O" | "U")) => {
+                    Some(v @ ("O" | "U" | "C")) => {
                         handed = Some((i, v, it.map(String::from).collect()));
                     }
                     v => {
@@ -3625,6 +4584,7 @@ fn order_result(order: &WorkOrder, text: &str, exited_zero: bool) -> OrderResult
                     mark(&mut resolved, i);
                     res.suspect.push(match handed.take() {
                         Some((Some(j), "U", _)) if j == i => Suspect::Unjudged(prog),
+                        Some((Some(j), "C", _)) if j == i => Suspect::Contaminated(prog),
                         Some((Some(j), _, flips)) if j == i => {
                             Suspect::Flagged(prog, flips)
                         }
@@ -3692,9 +4652,12 @@ fn bucket(d: &Divergence) -> (&'static str, u8, u8, Option<trace::TraceDiff>) {
 /// build that refused what the check accepted, what it refused
 /// ([`refusal_class`]): two refusals are two bugs.
 fn finding_key(d: &Divergence) -> String {
-    match (d.pair, &d.tested) {
-        (Pair::Check, Outcome::CompileErr(e)) => {
+    match (d.pair, &d.reference, &d.tested) {
+        (Pair::Check, _, Outcome::CompileErr(e)) => {
             format!("{:?} {:?} {}", d.pair, bucket(d), refusal_class(e))
+        }
+        (Pair::Cleanup(_), Outcome::RuntimeErr(fields), _) => {
+            format!("{:?} {fields}", d.pair)
         }
         _ => format!("{:?} {:?}", d.pair, bucket(d)),
     }
@@ -6639,6 +7602,27 @@ async fn derive_suspect(
 ) -> (bool, Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     let prog = suspect.prog();
+    if let Suspect::Contaminated(report) = suspect {
+        tally.divergences.fetch_add(1, Relaxed);
+        let head = report.lines().next().unwrap_or("contamination");
+        let key = format!("Contamination {}", collapse_numbers(head));
+        if !corpus.claim(&key) {
+            tally.known.fetch_add(1, Relaxed);
+            return (true, Duration::ZERO);
+        }
+        let f = Finding {
+            key,
+            bisect: "cross-program contamination (a deleted program altered a later program on the same runtime)".into(),
+            labels: ("fresh".into(), "reused".into()),
+            reference: "agree (fresh runtime)".into(),
+            tested: head.into(),
+        };
+        if corpus.record(&f, report, report) {
+            println!("DIVERGENCE — {}", f.bisect);
+            println!("    detail: {head}");
+        }
+        return (true, Duration::ZERO);
+    }
     if kind == SourceKind::Typemorph {
         return confirm_typeflip(corpus, tally, suspect, timeout).await;
     }
@@ -6724,7 +7708,7 @@ async fn confirm_typeflip(
         }
     };
     let (flips, confirmed) = match (r, suspect) {
-        (Ok(rep), Suspect::Unjudged(_)) => {
+        (Ok(rep), Suspect::Unjudged(_) | Suspect::Contaminated(_)) => {
             let first = tm_flips(&rep);
             if first.is_empty() {
                 (Vec::new(), false)
@@ -9729,6 +10713,113 @@ mod order_test {
         let r0 = order_result(&order, "", false);
         assert!(!r0.clean);
         assert_eq!(r0.suspect, [Suspect::Unjudged(progs[0].clone())]);
+    }
+
+    #[test]
+    fn order_result_parses_contamination_verdict() {
+        let order = WorkOrder {
+            kind: SourceKind::Generate,
+            seed: 1,
+            count: 2,
+            ring: vec![],
+            pins: 0..0,
+        };
+        let rep = "// contamination: Engine\n// prior-0:\n1\n// subject:\n2\n";
+        let text = format!("V 0 R\nV 1 C\nP 1 {}\n{rep}\nCPU 5\n", rep.len());
+        let r = order_result(&order, &text, true);
+        assert!(r.clean);
+        assert_eq!(r.agreed, 1);
+        assert_eq!(r.suspect, [Suspect::Contaminated(rep.to_string())]);
+    }
+
+    #[test]
+    fn held_grew_same_requires_monotonic_growth() {
+        let base = Held {
+            store_len: 10,
+            aliases_len: 0,
+            ref_var_keys: 5,
+            ref_var_total: 5,
+            by_id_len: 20,
+            lambda_defs_len: 3,
+            lowerings_len: 1,
+            nodes_len: 1,
+            outstanding: 0,
+            trait_methods: 0,
+            trait_defs: 0,
+            impls: 0,
+            kept_traits: 0,
+            poly_binds: 0,
+            lexical_binds: 10,
+            lexical_typedefs: 0,
+            lexical_traits: 0,
+            lexical_modules: 0,
+            names: 0,
+            kept_impls: 0,
+            abstract_reps: 0,
+        };
+        // one-time cache warm on round 1 -> 2, stable on round 2 -> 3
+        let mut warm = base;
+        warm.lowerings_len = 2;
+        assert!(warm.grew_over(&base));
+        assert!(warm.grew_same(&warm, &base).is_empty());
+        // monotonic leak across all three rounds
+        let mut r2 = base;
+        r2.store_len = 12;
+        r2.lambda_defs_len = 4;
+        let mut r3 = r2;
+        r3.store_len = 14;
+        assert_eq!(r3.grew_same(&r2, &base), vec![("store_len", 10, 12, 14)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_pool_reuses_and_recycles_cleanly() {
+        let progs = [
+            "i64:1 + i64:2".to_string(),
+            "m0::k0\n// file-v1: m0.gx\nlet k0 = i64:7\n".to_string(),
+            "i64:1 + \"bad\"".to_string(),
+            "{ let n = 0; sys::exit(0); n }".to_string(),
+            "m0::k0\n// file-v1: m0.gx\nlet k0 = \"after_exit\"\n".to_string(),
+        ];
+        let mut got = Vec::new();
+        run_batch(&progs, Duration::from_secs(20), |i, v| got.push((i, v))).await;
+        assert_eq!(
+            got,
+            vec![
+                (0, BatchVerdict::Ran),
+                (1, BatchVerdict::Ran),
+                (2, BatchVerdict::Refused),
+                (3, BatchVerdict::Ran),
+                (4, BatchVerdict::Ran),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_pool_recycles_after_static_abstract_types() {
+        let progs = [
+            // First subject defines public `/m0::T = Abstract<i64>`
+            "m0::un(m0::mk(i64:7))\n// file-v1: m0.gx\n\
+             type T = Abstract<i64>;\nlet mk = |x: i64| -> T T(x);\nlet un = |t: T| -> i64 t.0;\n"
+                .to_string(),
+            // Second subject reuses `/m0::T` with a different representation
+            "m0::un(m0::mk(i64:7))\n// file-v1: m0.gx\n\
+             type T = Abstract<(i64, i64)>;\nlet mk = |x: i64| -> T T((x, x + i64:1));\n\
+             let un = |t: T| -> i64 { let T((a, _)) = t; a };\n"
+                .to_string(),
+            // Third subject hides `/m0::T` behind `.gxi` and attempts external construction (must refuse)
+            "m0::T(i64:1)\n// file-v1: m0.gxi\ntype T;\n// file-v1: m0.gx\ntype T = Abstract<i64>;\n"
+                .to_string(),
+        ];
+        let mut got = Vec::new();
+        run_batch(&progs, Duration::from_secs(20), |i, v| got.push((i, v))).await;
+        assert_eq!(
+            got,
+            vec![
+                (0, BatchVerdict::Ran),
+                (1, BatchVerdict::Ran),
+                (2, BatchVerdict::Refused),
+            ]
+        );
     }
 
     #[test]

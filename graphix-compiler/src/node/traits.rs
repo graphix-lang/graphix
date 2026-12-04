@@ -1905,6 +1905,16 @@ impl Impl {
         )
     }
 
+    fn unregister_impl(&self, env: &mut Env) {
+        match &self.fulfils {
+            None => env.unregister_impl(&self.def),
+            Some(Fulfils { entry, narrowed: Some(declared) }) => {
+                env.replace_impl(entry, declared.clone())
+            }
+            Some(Fulfils { narrowed: None, .. }) => (),
+        }
+    }
+
     /// Give back to the registry what this implementation registered:
     /// its own entry, or the declaration it narrowed. Another
     /// implementation's entry is not identified with this one, so a
@@ -1912,22 +1922,16 @@ impl Impl {
     /// finds nothing to give back. The hook sites of a type left with no
     /// implementation of a core trait go with it.
     fn give_back(&self, ctx: &mut ExecCtx<'_>) {
-        match &self.fulfils {
-            None => {
-                if self.def.load.is_none() {
-                    ctx.keep_impl(&self.def);
-                }
-                ctx.env.unregister_impl(&self.def);
-                if let Some(t) = CoreTrait::of_id(self.def.trait_id) {
-                    super::coretraits::drop_sites(ctx, |env, of, id| {
-                        of == t && !env.implements(t, id)
-                    })
-                }
-            }
-            Some(Fulfils { entry, narrowed: Some(declared) }) => {
-                ctx.env.replace_impl(entry, declared.clone())
-            }
-            Some(Fulfils { narrowed: None, .. }) => (),
+        if self.fulfils.is_none() && self.def.load.is_none() {
+            ctx.keep_impl(&self.def);
+        }
+        self.unregister_impl(&mut ctx.env);
+        if self.fulfils.is_none()
+            && let Some(t) = CoreTrait::of_id(self.def.trait_id)
+        {
+            super::coretraits::drop_sites(ctx, |env, of, id| {
+                of == t && !env.implements(t, id)
+            })
         }
     }
 
@@ -2073,7 +2077,7 @@ impl Update for Impl {
 
     fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.unregister(ctx));
-        self.give_back(ctx);
+        self.unregister_impl(&mut ctx.env);
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
