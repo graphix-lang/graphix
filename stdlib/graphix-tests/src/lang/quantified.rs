@@ -2134,3 +2134,14 @@ run!(
     refused("must be known here, a type-directed operation reads it");
     FuseExpect::None
 );
+
+run!(
+    unused_one_number_generic_default_elaborates,
+    r#"{
+    let f = 'a: [null, Number] + OneNumber |x: 'a| -> 'a x;
+    let b: [f64, null] = 0.0;
+    let outer = |#d = (|#d = f, x: i64| d)(0)(b), x: i64| d;
+    outer(0)
+}"#,
+    is(Value::F64(0.0))
+);

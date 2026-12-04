@@ -7374,3 +7374,17 @@ let f = |#d = {
 let result = f(0)
 "#; FuseExpect::None
 );
+
+run!(
+    union_trait_dispatch_under_narrowed_dynamic_call,
+    prints(r#"["string", "tag"]"#),
+    "/test.gx" => r#"
+        trait Show { val show: fn(self) -> string };
+        impl Show for string { let show = |s| "string" };
+        impl Show for `A { let show = |a| "tag" };
+        let d = |x: [string, `A]| Show::show(x);
+        let wrap = |a: i64| d;
+        let result = (wrap(0)("A"), wrap(0)(`A))
+    "#;
+    FuseExpect::None
+);

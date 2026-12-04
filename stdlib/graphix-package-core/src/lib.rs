@@ -1058,6 +1058,10 @@ impl Resident {
         }
     }
 
+    pub fn is_bottom(&self) -> bool {
+        self.out.tag().is_bottom()
+    }
+
     pub fn clear(&mut self) {
         self.out = TagValue::phantom();
         self.eclipsed = false;

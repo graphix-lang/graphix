@@ -381,6 +381,9 @@ impl Apply for WrapperApply {
             TagView::Stale(v) if v.tag().moved() => {
                 self.out.set(TagValue::tagged(v.value_cloned(), Tag::MOVED))
             }
+            TagView::Stale(v) if self.out.is_bottom() => {
+                self.out.set(TagValue::stale(v.value_cloned()))
+            }
             TagView::Stale(_) => self.out.ride(),
             // the wrapped call's bottom is the wrapper's
             TagView::FreshBottom => self.out.set_bottom(true),

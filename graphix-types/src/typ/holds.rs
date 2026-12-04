@@ -572,6 +572,7 @@ impl<'e> Holds<'e> {
         const MOST: usize = 256;
         let parts: &[Type] = match b {
             Type::Tuple(ts) | Type::Variant(_, ts, _) => ts,
+            Type::Error(t) => std::slice::from_ref(t),
             Type::Struct(_) => &[],
             _ => return Ok(false),
         };
@@ -597,6 +598,9 @@ impl<'e> Holds<'e> {
                 Type::Tuple(_) => Type::Tuple(triomphe::Arc::from_iter(chosen)),
                 Type::Variant(tag, _, at) => {
                     Type::Variant(tag.clone(), triomphe::Arc::from_iter(chosen), *at)
+                }
+                Type::Error(_) => {
+                    Type::Error(triomphe::Arc::new(chosen.into_iter().next().unwrap()))
                 }
                 Type::Struct(fs) => Type::Struct(triomphe::Arc::from_iter(
                     fs.iter().zip(chosen).map(|((n, _, at), t)| (n.clone(), t, *at)),
@@ -1118,6 +1122,9 @@ mod tests {
                 "fn<'c: NoError>(x: 'c) -> 'c",
                 false,
             ),
+            ("[Error<i64>, Error<string>]", "Error<[i64, string]>", true),
+            ("Error<[i64, string]>", "[Error<i64>, Error<string>]", true),
+            ("[Error<i64>, Error<bool>]", "Error<[i64, string]>", false),
         ] {
             let (s, t) = (parsed(&env, s), parsed(&env, t));
             let mut gates = vec![];

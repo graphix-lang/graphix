@@ -1752,7 +1752,7 @@ pub struct CompileCtx {
     pub(crate) pending_refs: AHashMap<(BindId, prune::Reader), usize>,
     /// What compiling abandoned, for the runtime to delete, each with the
     /// boundary it was compiled in.
-    discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
+    pub(crate) discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
     /// The boundary the compile is inside (`design/walk_pruning.md`).
     pub(crate) boundary: Option<prune::BoundaryRef>,
     /// This task's share of the compile's profile ([`profile::Task`]).
@@ -1764,7 +1764,7 @@ pub struct CompileCtx {
     pub fusion: fusion::FusionCtx,
 }
 
-enum Discarded {
+pub(crate) enum Discarded {
     Node(Node),
     Apply(Box<dyn Apply>),
     Stored(BindId),
@@ -2593,35 +2593,46 @@ impl<'a> ExecCtx<'a> {
     /// reference named it.
     pub fn release_references(&mut self) {
         let lives = self.control.lives().clone();
-        let rt = &self.rt;
-        let functions = &self.cx.bind_to_lambda;
-        lives.collect(
-            // a binding that is another's variable holds no value of its
-            // own: the variable's is walked once, as the val's. The record
-            // of what function it is holds the function value too.
-            |id, f| {
-                if rt.var(id) == id
-                    && let Some((tv, _)) = rt.store_get(&id)
-                    && !tv.tag().is_bottom()
-                {
-                    tv.with_value(|v| f(v))
-                }
-                if let Some(v) = functions.get(&id) {
-                    f(v)
-                }
-            },
-            |a| a.downcast_ref::<LambdaDef>().and_then(|d| d.captures.get()),
-        );
-        lives.released(|id| {
-            self.cx.env.byref_chain.remove(&id);
-            self.cx.env.by_id.remove(&id);
-            self.cx.env.poly_binds.remove(&id);
-            self.cx.env.release_dispatcher(id);
-            self.rt.clear_ref_path(&id);
-            self.release_kept(id);
-            self.forget_function_records(id);
-            self.rt.store_release(&id);
-        });
+        let release_one = |this: &mut Self, id: BindId| {
+            this.cx.env.byref_chain.remove(&id);
+            this.cx.env.by_id.remove(&id);
+            this.cx.env.poly_binds.remove(&id);
+            this.cx.env.release_dispatcher(id);
+            this.rt.clear_ref_path(&id);
+            this.release_kept(id);
+            this.forget_function_records(id);
+            this.rt.store_release(&id);
+        };
+        loop {
+            lives.released(|id| release_one(self, id));
+            let rt = &self.rt;
+            let functions = &self.cx.bind_to_lambda;
+            lives.collect(
+                // a binding that is another's variable holds no value of its
+                // own: the variable's is walked once, as the val's. The record
+                // of what function it is holds the function value too.
+                |id, f| {
+                    if rt.var(id) == id
+                        && let Some((tv, _)) = rt.store_get(&id)
+                        && !tv.tag().is_bottom()
+                    {
+                        tv.with_value(|v| f(v))
+                    }
+                    if let Some(v) = functions.get(&id) {
+                        f(v)
+                    }
+                },
+                |a| a.downcast_ref::<LambdaDef>().and_then(|d| d.captures.get()),
+            );
+            let mut any = false;
+            lives.released(|id| {
+                any = true;
+                release_one(self, id);
+            });
+            if !any {
+                break;
+            }
+        }
     }
 
     /// The same view, borrowed for a shorter time, over `event`.
@@ -4101,7 +4112,7 @@ pub struct Saved {
     fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
     connect_targets: TrackedSet<BindId>,
     batch_connect_targets: TrackedSet<BindId>,
-    bind_reads: nohash::IntMap<BindId, analysis::BindReads>,
+    bind_reads: Option<nohash::IntMap<BindId, analysis::BindReads>>,
     tags: TrackedSet<ArcStr>,
 }
 
@@ -4109,6 +4120,17 @@ impl Saved {
     /// Takes the mutable view: a branch's snapshot must be its own, the
     /// one [`Self::restore`] writes, never the parent's it reads through.
     pub fn take(ctx: &mut CompileCtx) -> Self {
+        Self::take_with(ctx, true)
+    }
+
+    /// O(1) snapshot for run-time binds: skips cloning `bind_reads` on the hot
+    /// path and prunes any newly added entries against the restored `env.by_id`
+    /// only if the bind fails.
+    pub(crate) fn take_runtime(ctx: &mut CompileCtx) -> Self {
+        Self::take_with(ctx, false)
+    }
+
+    fn take_with(ctx: &mut CompileCtx, save_bind_reads: bool) -> Self {
         // every field is named, so a new one is decided here: program
         // state a failed compile rolls back, or scratch
         let CompileCtx {
@@ -4158,7 +4180,7 @@ impl Saved {
             fn_forward_resolutions: fn_forward_resolutions.clone(),
             connect_targets: connect_targets.clone(),
             batch_connect_targets: batch_connect_targets.clone(),
-            bind_reads: bind_reads.lock().clone(),
+            bind_reads: save_bind_reads.then(|| bind_reads.lock().clone()),
             tags: tags.clone(),
         }
     }
@@ -4182,7 +4204,10 @@ impl Saved {
         ctx.fn_forward_resolutions = fn_forward_resolutions;
         ctx.connect_targets = connect_targets;
         ctx.batch_connect_targets = batch_connect_targets;
-        *ctx.bind_reads.lock() = bind_reads;
+        match bind_reads {
+            Some(br) => *ctx.bind_reads.lock() = br,
+            None => ctx.bind_reads.lock().retain(|id, _| ctx.env.by_id.contains_key(id)),
+        }
         ctx.tags = tags;
     }
 }

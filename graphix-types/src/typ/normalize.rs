@@ -147,6 +147,9 @@ pub(super) struct ResolveTvarsCx {
     /// An open inferred cell keeps its bounds, resolved,
     /// as a quantifier's copy does.
     bounded: bool,
+    /// A cell fixed solely from its upper bounds (`CellFact::Demanded`)
+    /// resolves to `Type::Bottom` rather than the demanded type.
+    demanded_bottom: bool,
     /// The open quantifiers of the function types met: their bounds are
     /// part of the type (`fn<'a: Function>(..)`), so a copy keeps them all.
     pub(super) quantifiers: LPooled<AddrSet>,
@@ -163,6 +166,7 @@ impl ResolveTvarsCx {
             memo: LPooled::take(),
             predicates: false,
             bounded: false,
+            demanded_bottom: false,
             quantifiers: LPooled::take(),
             opened: 0,
         }
@@ -534,6 +538,14 @@ impl Type {
         self.resolve_tvars_seen_int(&mut cx).unwrap_or_else(|| self.clone())
     }
 
+    /// [`Self::resolve_tvars`], resolving cells fixed solely from upper
+    /// bounds (`CellFact::Demanded`) to `Type::Bottom`.
+    #[doc(hidden)]
+    pub fn resolve_tvars_demanded_bottom(&self) -> Self {
+        let mut cx = ResolveTvarsCx { demanded_bottom: true, ..ResolveTvarsCx::take() };
+        self.resolve_tvars_seen_int(&mut cx).unwrap_or_else(|| self.clone())
+    }
+
     /// `None` = no TVar anywhere beneath — the caller keeps the original.
     pub(super) fn resolve_tvars_seen_int(&self, cx: &mut ResolveTvarsCx) -> Option<Self> {
         ensure_sufficient(|| self.resolve_tvars_seen(cx))
@@ -565,11 +577,15 @@ impl Type {
                 let resolve = |t: &Type, cx: &mut ResolveTvarsCx| {
                     t.resolve_tvars_seen_int(cx).unwrap_or_else(|| t.clone())
                 };
-                let ground = tv.ground_resolved(|t| {
-                    let opened = cx.opened;
-                    let r = resolve(t, cx);
-                    (r, cx.opened == opened)
-                });
+                let ground = if cx.demanded_bottom {
+                    if tv.is_demanded() { Some(Type::Bottom) } else { None }
+                } else {
+                    tv.ground_resolved(|t| {
+                        let opened = cx.opened;
+                        let r = resolve(t, cx);
+                        (r, cx.opened == opened)
+                    })
+                };
                 let r = match ground.or_else(|| tv.binding().map(|t| resolve(&t, cx))) {
                     Some(r) => {
                         cx.done.insert(addr, r.clone());

@@ -1091,14 +1091,23 @@ fn collect_candidate_abstracts(
             }
         }
         Type::TVar(tv) => {
-            if seen.insert(tv.cell_addr()) {
-                if let Some(b) = tv.binding() {
+            let parts = tv.peek_if_alive(|addr, c| {
+                seen.insert(addr).then(|| {
+                    (
+                        c.binding.clone(),
+                        SmallVec::<[Type; 1]>::from(c.above.all()),
+                        c.lower.clone(),
+                    )
+                })
+            });
+            if let Some(Some((binding, above, lower))) = parts {
+                if let Some(b) = binding {
                     collect_candidate_abstracts(&b, candidates, pinned, seen);
                 }
-                for c in tv.cell_above().iter() {
+                for c in above.iter() {
                     collect_candidate_abstracts(c, candidates, pinned, seen);
                 }
-                for l in tv.cell_lower().iter() {
+                for l in lower.iter() {
                     collect_candidate_abstracts(l, candidates, pinned, seen);
                 }
             }

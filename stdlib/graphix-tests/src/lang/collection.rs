@@ -1473,3 +1473,57 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+run!(
+    dynamic_collection_intrinsic_over_union_source_and_callback,
+    prints(r#"[[i64:11, i64:12], ["a", "b"], [i64:2, i64:3]]"#),
+    "/test.gx" => r#"
+        let amap_i = (|x: i64| array::map)(0);
+        let amap_s = (|x: i64| array::map)(0);
+        let amap_cb = (|x: i64| array::map)(0);
+        let xs: [Array<i64>, Array<string>] = [1, 2];
+        let ys: [Array<i64>, Array<string>] = ["a", "b"];
+        let cb1 = |x: i64| x + 1;
+        let cb2 = |x: i64| x * 2;
+        let cb = select true { true => cb1, false => cb2 };
+        let result = (
+            amap_i(xs, |v| select v { i64 as n => n + 10, string as _ => 0 }),
+            amap_s(ys, |v| select v { string as s => s, i64 as _ => "" }),
+            amap_cb([1, 2], cb)
+        )
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    collection_fold_implicit_throws_respects_bottom_demand,
+    is(Value::I64(0)),
+    "/test.gx" => r#"
+        let xs = [1];
+        let err: Error<Any> = never();
+        catch(e) err <- e;
+        let f = |#a: string, #b: i64| -> i64 Collection::fold(xs, 0, |x, y| x);
+        let _ = f(#a: "", #b: 0);
+        let h = |g: fn(#a: string, #b: i64) -> i64| -> i64 g(#a: "", #b: 0);
+        let result = h(f)
+    "#
+);
+
+run!(
+    claimed_outer_cell_lowers_feeders_for_collection_callback,
+    is(Value::I64(0)),
+    "/test.gx" => r#"
+        let i = 0;
+        let clock = sys::time::timer;
+        let q = queuefn(#clock, |x: i64| -> i64 x);
+        let _ = {
+            let f = |x: i64| array::map(array::init(4, |j| j), |y| (q(y) ~ i, y));
+            f(0)
+        };
+        let _ = {
+            let g = |#d = array::map(array::init(4, |j| j), |y| (q(y) ~ i, y)), x: i64| d;
+            g(0)
+        };
+        let result = i
+    "#
+);

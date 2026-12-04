@@ -408,6 +408,7 @@ impl DefTable {
             self.ftypes.remove(&id);
             self.lambdas.remove(&id);
             self.aux.remove(&id);
+            self.copies.remove(&id);
             self.ref_binds.remove(&id);
         }
     }

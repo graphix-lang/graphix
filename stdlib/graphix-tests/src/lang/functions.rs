@@ -7817,3 +7817,59 @@ run!(
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
+
+run!(
+    queuefn_constant_callee_in_dynamic_branch_delivers_on_entry,
+    r#"{
+    let c = 0;
+    c <- select c { n if n < 5 => n + 1, _ => never() };
+    let k = 100;
+    let f = |x: i64, y: i64| -> i64 { let g = |#d = x + y, z: i64| z; g(0) };
+    let q = queuefn(#clock: c, (|a: i64| f)(0));
+    let xs = select c { n if n < 2 => [1], _ => [1, 2] };
+    let rq = array::map(xs, |x| q(x, k));
+    select c { 5 => rq, _ => never() }
+}"#,
+    prints("[i64:0, i64:0]")
+);
+
+run!(
+    instance_above_skips_earlier_task_open_cells,
+    r#"{
+    let _ = {
+        "a" => 1,
+        "b" => 2,
+        "c" => {
+            let feedback: Any = never();
+            let qf = (|#d = queuefn(#clock: feedback, |x: i64| -> i64 x + 1), x: i64| d)(0);
+            let out = (|a: i64| (|b: i64| qf(array::iter([10, 20, 30])))(0))(never(""));
+            feedback <- out
+        }
+    };
+    1
+}"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    checked_default_handles_normalized_error_and_demanded_types,
+    r#"{
+    trait Ctor { val size: fn(self<'a>) -> i64 };
+    let f = { let g = |#d = 'c: Ctor |x: ['z, 'c<i64>]| 100, x: i64| d; g(0) };
+    let b = true;
+    let e: [Error<i64>, Error<string>] = {
+        let g = |#d = select b { true => error(1), false => error("x") }, x: i64| d;
+        g(0)
+    };
+    let t = never();
+    let u = never();
+    let _ = t + (|a: i64| (|#d = u, x: i64| x)(0))(0);
+    let _ = t < u;
+    let w = never();
+    let _ = w + w;
+    w <- 2.5;
+    (f(`C("a", 0)), select e { error as _ => 1 })
+}"#,
+    prints("[i64:100, i64:1]")
+);

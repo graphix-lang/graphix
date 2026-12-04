@@ -1749,7 +1749,11 @@ impl Solving {
             // with no cell on either side, open or declared, this is the
             // relation over decided types. A declared variable is not
             // handed over: there it could take a bound nobody declared.
-            _ if !a.has_unbound() && !b.has_unbound() && !at_bottom(&a) => {
+            _ if !self.signature
+                && !a.has_unbound()
+                && !b.has_unbound()
+                && !at_bottom(&a) =>
+            {
                 return match b.contains(env, &a)? {
                     true => Ok(()),
                     false => mismatch(env, &b, &a),
@@ -3350,6 +3354,43 @@ pub fn instance_of_owned(
     instance_above(env, def, at, leaves, Level::TOP.depth())
 }
 
+/// Replace `DefaultType::Of(_)` with `DefaultType::Param` on top-level labels
+/// of `def` whose defaults `fn_below` skips under `signature == true`.
+fn strip_unused_defaults(def: &Type, at: &Type, leaves: &[ArcStr]) -> Option<Type> {
+    let Type::Fn(f) = &shallow(def) else { return None };
+    let Type::Fn(g) = &shallow(at) else { return None };
+    let skip = |a: &FnArgType| {
+        let FnArgKind::Labeled { name, default: Some(DefaultType::Of(_)) } = &a.kind
+        else {
+            return false;
+        };
+        g.args
+            .iter()
+            .find(|ga| ga.label() == Some(name))
+            .is_some_and(|ga| !ga.kind.has_default() || !leaves.contains(name))
+    };
+    if !f.args.iter().any(skip) {
+        return None;
+    }
+    let mut f = (**f).clone();
+    let args: SmallVec<[FnArgType; 4]> = f
+        .args
+        .iter()
+        .map(|a| match skip(a) {
+            false => a.clone(),
+            true => FnArgType {
+                kind: FnArgKind::Labeled {
+                    name: a.label().unwrap().clone(),
+                    default: Some(DefaultType::Param),
+                },
+                typ: a.typ.clone(),
+            },
+        })
+        .collect();
+    f.args = Arc::from_iter(args);
+    Some(Type::Fn(Arc::new(f)))
+}
+
 /// [`instance`], copying the cells deeper than `above`.
 fn instance_above(
     env: &Env,
@@ -3365,6 +3406,8 @@ fn instance_above(
         ..Solving::default()
     };
     let mut copies = AHashMap::default();
+    let stripped = strip_unused_defaults(def, at, leaves);
+    let def = stripped.as_ref().unwrap_or(def);
     let one = solving.instantiate_into(def, above, Level::TOP, &mut copies);
     let derived = solving.constrain(env, &one, at).and_then(|()| solving.finish(env));
     solving.release();
@@ -4398,6 +4441,7 @@ fn fixes(v: &TVar, min: u32) -> bool {
     v.peek(|c| {
         c.binding.is_none()
             && c.rigid_gates == 0
+            && !super::tvar::earlier_task(c)
             && !c.solving.as_ref().is_some_and(|k| k.quantified)
             && c.level.depth() >= min
     })
@@ -5430,10 +5474,11 @@ impl Solving {
                 }
             }
             held.retain(|v: &mut TVar| fixes(v, 0) && v.level() == Level::TOP);
-            if held.is_empty() {
+            let before = self.cells.len();
+            held.iter().for_each(|v| self.track(v));
+            if self.cells.len() == before {
                 break;
             }
-            held.iter().for_each(|v| self.track(v));
             self.fix_scope(env, 0, true, 0)?
         }
         self.judge(env)?;
@@ -7143,6 +7188,7 @@ impl Solving {
                     false
                         if !unasked
                             && matches!(t, Type::Bottom)
+                            && demands.is_empty()
                             && variables.is_empty()
                             && !unread =>
                     {

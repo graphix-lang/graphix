@@ -14,10 +14,11 @@ use super::{
 };
 use crate::cost::{self, Parts, ProbeSite, SlotPlan, SlotSite};
 use crate::{
-    ApplyView, BindId, CompileCtx, Effect, ExecCtx, LambdaInstanceId, Node, NodeView,
-    Notify, ParMode, PruneMode, Refs, Scope, SourcePosition, Tag, TagValue, Update, View,
-    analysis,
+    AddrSet, ApplyView, BindId, CompileCtx, Effect, ExecCtx, LambdaInstanceId, Node,
+    NodeView, Notify, ParMode, PruneMode, Refs, Scope, SourcePosition, Tag, TagValue,
+    Update, View, analysis,
     dbgenv::gxdbg_slot,
+    env::Env,
     expr::{Expr, ExprId},
     fusion::{
         emit::{
@@ -36,7 +37,7 @@ use crate::{
         nodes::{NodeTag, decode_node, put_tag},
         scope_decode, scope_encode,
     },
-    typ::{FnArgType, FnType, Type},
+    typ::{FnArgKind, FnArgType, FnType, Type},
     wrap,
 };
 use anyhow::{Result, anyhow, bail};
@@ -174,7 +175,7 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
         None
     }
     /// The types of [`Self::slot_args`], from the intrinsic's signature.
-    fn slot_types(ft: &FnType) -> Result<ArgTypes>;
+    fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes>;
     /// The collection a source value holds; `fired` = the value was
     /// just produced, so a refusal is news worth logging.
     fn select(value: Value, fired: bool, spec: &Expr) -> Option<Self>;
@@ -207,9 +208,62 @@ fn element(args: Args) -> Option<Value> {
     args.into_iter().next()
 }
 
-/// The intrinsic's source argument type, dereferenced.
-fn source_type(ft: &FnType) -> Option<Type> {
-    ft.args[0].typ.deref_cloned()
+/// Collect element types from the intrinsic's source argument, walking
+/// unions, typedef references and bound type variables.
+fn collect_source_members(
+    env: &Env,
+    t: &Type,
+    kind: &str,
+    mut one: impl FnMut(&Type) -> bool,
+) -> Result<()> {
+    fn go(
+        env: &Env,
+        t: &Type,
+        seen: &mut AddrSet,
+        kind: &str,
+        one: &mut impl FnMut(&Type) -> bool,
+    ) -> Result<()> {
+        if let Type::Ref(r) = t
+            && let Some(k) = r.def_key()
+            && !seen.insert(k)
+        {
+            return Ok(());
+        }
+        if let Some(id) = t.shared_identity()
+            && !seen.insert(id)
+        {
+            return Ok(());
+        }
+        match t {
+            Type::Bottom => Ok(()),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => go(env, &b, seen, kind, one),
+                None => bail!("expected {kind}, got {t}"),
+            },
+            Type::Ref(_) => {
+                let expanded = t.lookup_ref(env)?;
+                go(env, &expanded, seen, kind, one)
+            }
+            Type::Set(ms) => {
+                for m in ms.iter() {
+                    go(env, m, seen, kind, one)?;
+                }
+                Ok(())
+            }
+            t if one(t) => Ok(()),
+            t => bail!("expected {kind}, got {t}"),
+        }
+    }
+    let mut seen: LPooled<AddrSet> = LPooled::take();
+    go(env, t, &mut seen, kind, &mut one)
+}
+
+fn union_elems(mut elems: LPooled<Vec<Type>>) -> Type {
+    match elems.len() {
+        0 => Type::Bottom,
+        1 => elems.pop().unwrap(),
+        _ => Type::Set(Arc::from_iter(elems.drain(..))).normalize(),
+    }
 }
 
 impl MapCollection for ValArray {
@@ -232,11 +286,16 @@ impl MapCollection for ValArray {
         }
     }
 
-    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
-        match &source_type(ft) {
-            Some(Type::Array(t)) => Ok(smallvec![(**t).clone()]),
-            _ => bail!("expected Array, got {}", ft.args[0].typ),
-        }
+    fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
+        let mut elems: LPooled<Vec<Type>> = LPooled::take();
+        collect_source_members(env, &ft.args[0].typ, "Array", |t| match t {
+            Type::Array(e) => {
+                elems.push((**e).clone());
+                true
+            }
+            _ => false,
+        })?;
+        Ok(smallvec![union_elems(elems)])
     }
 }
 
@@ -321,11 +380,18 @@ impl MapCollection for ValueMap {
         self.into_iter().map(|(k, v)| smallvec![k.clone(), v.clone()])
     }
 
-    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
-        match &source_type(ft) {
-            Some(Type::Map(m)) => Ok(smallvec![m.key.clone(), m.value.clone()]),
-            _ => bail!("expected Map, got {}", ft.args[0].typ),
-        }
+    fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
+        let mut ks: LPooled<Vec<Type>> = LPooled::take();
+        let mut vs: LPooled<Vec<Type>> = LPooled::take();
+        collect_source_members(env, &ft.args[0].typ, "Map", |t| match t {
+            Type::Map(m) => {
+                ks.push(m.key.clone());
+                vs.push(m.value.clone());
+                true
+            }
+            _ => false,
+        })?;
+        Ok(smallvec![union_elems(ks), union_elems(vs)])
     }
 
     /// The kept entries are the source's.
@@ -407,11 +473,16 @@ impl MapCollection for ListCollection {
         Some(Self { value, len })
     }
 
-    fn slot_types(ft: &FnType) -> Result<ArgTypes> {
-        match &source_type(ft) {
-            Some(Type::List(t)) => Ok(smallvec![(**t).clone()]),
-            _ => bail!("expected List, got {}", ft.args[0].typ),
-        }
+    fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
+        let mut elems: LPooled<Vec<Type>> = LPooled::take();
+        collect_source_members(env, &ft.args[0].typ, "List", |t| match t {
+            Type::List(e) => {
+                elems.push((**e).clone());
+                true
+            }
+            _ => false,
+        })?;
+        Ok(smallvec![union_elems(elems)])
     }
 }
 
@@ -464,7 +535,7 @@ impl MapCollection for IndexRange {
         Some(Self(n.max(0) as usize))
     }
 
-    fn slot_types(_: &FnType) -> Result<ArgTypes> {
+    fn slot_types(_: &Env, _: &FnType) -> Result<ArgTypes> {
         Ok(smallvec![Type::Primitive(Typ::I64.into())])
     }
 }
@@ -529,14 +600,15 @@ impl Callback {
     }
 
     /// The source's bind and the callback of an intrinsic whose formals
-    /// are `args`: the source first, the callback last, taking `arity`
-    /// arguments beside the labels it defaults, which its call fills.
+    /// are `args`: the source first, the callback last, taking `arg_types`
+    /// beside the labels it defaults, which its call fills.
     fn of_args(
+        env: &Env,
         scope: &Scope,
         top_id: ExprId,
         typ: &FnType,
         args: &[StructPatternNode],
-        arity: usize,
+        arg_types: &[Type],
     ) -> Result<(BindId, Self)> {
         let name = |p: &StructPatternNode, what: &str| {
             p.single_bind_id()
@@ -545,25 +617,77 @@ impl Callback {
         let (Some(source), Some(callback)) = (args.first(), args.last()) else {
             bail!("a collection intrinsic takes a source and a callback")
         };
-        let typ = match typ.args.last().map(|a| &a.typ) {
-            Some(Type::Fn(ft)) => ft.clone(),
-            Some(t) => bail!("collection callback must be a function, got {t}"),
-            None => bail!("a collection intrinsic takes a callback"),
+        let Some(cb_typ) = typ.args.last().map(|a| &a.typ) else {
+            bail!("a collection intrinsic takes a callback")
         };
-        let typ = match typ.args.iter().any(FnArgType::has_default) {
-            false => typ,
-            true => {
-                let passed = typ.args.iter().filter(|a| !a.has_default()).cloned();
-                Arc::new(FnType { args: Arc::from_iter(passed), ..(*typ).clone() })
+        let mut fns: LPooled<Vec<Arc<FnType>>> = LPooled::take();
+        collect_source_members(env, cb_typ, "function", |t| match t {
+            Type::Fn(ft) => {
+                fns.push(ft.clone());
+                true
+            }
+            _ => false,
+        })?;
+        let arity = arg_types.len();
+        let strip = |ft: Arc<FnType>| -> Result<Arc<FnType>> {
+            let ft = match ft.args.iter().any(FnArgType::has_default) {
+                false => ft,
+                true => {
+                    let passed = ft.args.iter().filter(|a| !a.has_default()).cloned();
+                    Arc::new(FnType { args: Arc::from_iter(passed), ..(*ft).clone() })
+                }
+            };
+            if ft.args.len() != arity {
+                let s = if arity == 1 { "" } else { "s" };
+                bail!(
+                    "this collection's callback takes {arity} argument{s}, but its type {ft} takes {}",
+                    ft.args.len()
+                )
+            }
+            Ok(ft)
+        };
+        let typ = match fns.len() {
+            0 => {
+                let args = arg_types.iter().map(|t| FnArgType {
+                    kind: FnArgKind::Positional { name: None },
+                    typ: t.clone(),
+                });
+                Arc::new(FnType {
+                    args: Arc::from_iter(args),
+                    vargs: None,
+                    rtype: Type::Bottom,
+                    throws: Type::Bottom,
+                    explicit_throws: false,
+                    quantifiers: Arc::from_iter([]),
+                    lambda_ids: Default::default(),
+                })
+            }
+            1 => strip(fns.pop().unwrap())?,
+            _ => {
+                let mut rtypes: LPooled<Vec<Type>> = LPooled::take();
+                let mut throws: LPooled<Vec<Type>> = LPooled::take();
+                let mut explicit_throws = false;
+                for ft in fns.drain(..) {
+                    let ft = strip(ft)?;
+                    rtypes.push(ft.rtype.clone());
+                    throws.push(ft.throws.clone());
+                    explicit_throws |= ft.explicit_throws;
+                }
+                let args = arg_types.iter().map(|t| FnArgType {
+                    kind: FnArgKind::Positional { name: None },
+                    typ: t.clone(),
+                });
+                Arc::new(FnType {
+                    args: Arc::from_iter(args),
+                    vargs: None,
+                    rtype: union_elems(rtypes),
+                    throws: union_elems(throws),
+                    explicit_throws,
+                    quantifiers: Arc::from_iter([]),
+                    lambda_ids: Default::default(),
+                })
             }
         };
-        if typ.args.len() != arity {
-            let s = if arity == 1 { "" } else { "s" };
-            bail!(
-                "this collection's callback takes {arity} argument{s}, but its type {typ} takes {}",
-                typ.args.len()
-            )
-        }
         let id = name(callback, "callback")?;
         let cb = Self::with(scope.clone(), id, typ, top_id, None, None);
         Ok((name(source, "source")?, cb))
@@ -2056,9 +2180,9 @@ impl<C: MapCollection> MapQ<C> {
         if typ.args.len() != 2 || args.len() != 2 {
             bail!("collection map intrinsic requires two arguments")
         }
-        let element_types = C::slot_types(typ)?;
-        let arity = element_types.len();
-        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, arity)?;
+        let element_types = C::slot_types(&ctx.env, typ)?;
+        let (source_id, callback) =
+            Callback::of_args(&ctx.env, scope, top_id, typ, args, &element_types)?;
         let source = genn::reference(ctx, source_id, typ.args[0].typ.clone(), top_id);
         let prototype =
             Slot::new(ctx, &callback, &element_types, CallKind::Prototype(prototype));
@@ -3129,13 +3253,16 @@ impl<C: MapCollection> FoldQ<C> {
         if typ.args.len() != 3 || args.len() != 3 {
             bail!("collection fold intrinsic requires three arguments")
         }
-        let element_types = C::slot_types(typ)?;
-        let arity = 1 + element_types.len();
-        let (source_id, callback) = Callback::of_args(scope, top_id, typ, args, arity)?;
+        let element_types = C::slot_types(&ctx.env, typ)?;
+        let acc_type = typ.args[1].typ.clone();
+        let mut cb_arg_types: SmallVec<[Type; 3]> = SmallVec::new();
+        cb_arg_types.push(acc_type.clone());
+        cb_arg_types.extend(element_types.iter().cloned());
+        let (source_id, callback) =
+            Callback::of_args(&ctx.env, scope, top_id, typ, args, &cb_arg_types)?;
         let init_id = args[1]
             .single_bind_id()
             .ok_or_else(|| anyhow!("collection init argument must be a name"))?;
-        let acc_type = typ.args[1].typ.clone();
         let source = genn::reference(ctx, source_id, typ.args[0].typ.clone(), top_id);
         let init = genn::reference(ctx, init_id, acc_type.clone(), top_id);
         let prototype = FoldSlot::new(

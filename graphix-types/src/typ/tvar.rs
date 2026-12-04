@@ -29,7 +29,7 @@ use std::{
     fmt::{self, Debug},
     hash::Hash,
     mem::{self, ManuallyDrop},
-    ops::{ControlFlow, Deref},
+    ops::{ControlFlow, Deref, DerefMut},
     sync::{
         self, LazyLock,
         atomic::{self, AtomicU64, AtomicUsize},
@@ -254,16 +254,14 @@ impl CellRef {
     }
 
     pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
-        a.data_ptr() == b.data_ptr()
+        a.addr() == b.addr()
     }
 
     /// How a var reaches this cell.
     pub(crate) fn link(&self) -> CellLink {
         match self {
             CellRef::Own(c) => CellLink::Own(c.clone()),
-            CellRef::Epoch(c) => {
-                CellLink::Epoch(sync::Arc::downgrade(c), c.data_ptr().addr())
-            }
+            CellRef::Epoch(c) => CellLink::Epoch(sync::Arc::downgrade(c), c.addr()),
         }
     }
 }
@@ -323,7 +321,7 @@ impl CellLink {
 
     fn addr(&self) -> usize {
         match self {
-            CellLink::Own(c) => c.data_ptr().addr(),
+            CellLink::Own(c) => c.addr(),
             CellLink::Epoch(_, addr) => *addr,
         }
     }
@@ -352,7 +350,7 @@ fn reaches_no_open_cell(
             }
             Type::TVar(tv) => {
                 let cell = tv.cell();
-                if !seen.insert(cell.data_ptr().addr()) {
+                if !seen.insert(cell.addr()) {
                     return true;
                 }
                 let (binding, cons, below) = {
@@ -398,7 +396,7 @@ fn mark_ground(cells: &mut Vec<CellRef>, epoch: u64) {
 }
 
 fn mark_one_ground(cell: &CellRef, epoch: u64) {
-    let mut c = cell.0.write();
+    let mut c = cell.lock.write();
     if c.binding.is_some() && c.ground < epoch {
         c.ground = epoch;
         c.kept = Kept::default();
@@ -423,7 +421,7 @@ fn keep_judgment(cell: &CellLock, epoch: u64, j: Judgment, found: bool) {
     if ground_epoch() != epoch {
         return;
     }
-    let mut c = cell.0.write();
+    let mut c = cell.lock.write();
     if c.ground == epoch {
         match found {
             true => c.kept.found |= j,
@@ -775,7 +773,7 @@ impl<'a> CycleWalk<'a> {
             false => Visits::Once(LPooled::take(), Numbering::toward(Some(cell))),
             true => Visits::PerState(LPooled::take()),
         };
-        Self { addr: cell.data_ptr().addr(), visits, bare: false }
+        Self { addr: cell.addr(), visits, bare: false }
     }
 
     fn tracking(&self) -> bool {
@@ -859,7 +857,7 @@ impl<'a> CycleWalk<'a> {
 
     fn cell(&mut self, tv: &TVar, toward: Toward, under: bool) -> ControlFlow<()> {
         let cell = tv.cell();
-        let cell_addr = cell.data_ptr().addr();
+        let cell_addr = cell.addr();
         if cell_addr == self.addr {
             if under || !self.tracking() {
                 return ControlFlow::Break(());
@@ -916,7 +914,7 @@ impl<'a> CycleWalk<'a> {
         };
         let Some(mut n) = by.take(numbering.walked.len() as u64, met) else { return };
         for (cell, was) in numbering.walked.drain(..) {
-            let mut cell = cell.0.write();
+            let mut cell = cell.lock.write();
             if !Place::same(was.as_ref(), cell.place.as_deref()) {
                 return;
             }
@@ -1041,35 +1039,75 @@ fn count_write() -> u64 {
     })
 }
 
+// Low 3 bits are 0b111: disjoint from aligned pointers (0b000) and
+// `node_addr` tags (0..=4), so cell ids never collide in mixed `AddrSet`s
+// and never suffer ABA reuse after a cell is freed.
+static CELL_IDS: AtomicUsize = AtomicUsize::new(7);
+
+#[inline]
+fn next_cell_id() -> usize {
+    CELL_IDS.fetch_add(8, atomic::Ordering::Relaxed)
+}
+
 /// A cell's lock: each write counts toward [`cell_writes`] and takes the
 /// cell's [`Place`], whatever it changes.
-#[derive(Debug, Default)]
-pub struct CellLock(RwLock<TCell>);
+#[derive(Debug)]
+pub struct CellLock {
+    id: usize,
+    lock: RwLock<TCell>,
+}
+
+impl Default for CellLock {
+    fn default() -> Self {
+        Self::new(TCell::default())
+    }
+}
+
+pub(crate) struct CellWriteGuard<'a> {
+    id: usize,
+    guard: RwLockWriteGuard<'a, TCell>,
+}
+
+impl Deref for CellWriteGuard<'_> {
+    type Target = TCell;
+
+    #[inline]
+    fn deref(&self) -> &TCell {
+        &self.guard
+    }
+}
+
+impl DerefMut for CellWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut TCell {
+        &mut self.guard
+    }
+}
 
 impl CellLock {
     pub(crate) fn new(cell: TCell) -> Self {
-        Self(RwLock::new(cell))
+        Self { id: next_cell_id(), lock: RwLock::new(cell) }
     }
 
     #[inline]
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, TCell> {
-        self.0.read()
+        self.lock.read()
     }
 
     #[inline]
-    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, TCell> {
+    pub(crate) fn write(&self) -> CellWriteGuard<'_> {
         let writes = count_write();
-        let mut cell = self.0.write();
+        let mut cell = self.lock.write();
         cell.written = writes;
         if let Some(place) = cell.place.take() {
             place.by.wrote(place.n)
         }
-        cell
+        CellWriteGuard { id: self.id, guard: cell }
     }
 
     #[inline]
-    pub(crate) fn data_ptr(&self) -> *mut TCell {
-        self.0.data_ptr()
+    pub(crate) fn addr(&self) -> usize {
+        self.id
     }
 }
 
@@ -1198,23 +1236,18 @@ pub(super) fn earlier_task(cell: &TCell) -> bool {
 /// cells it or a later task created: what an earlier one created (the
 /// enclosing body's, a sibling's) the check settled, and a concurrent
 /// sibling may be reading it.
-pub(super) fn written(cell: &TCell) {
-    written_of(cell.task, "cell", Some(cell_addr(cell)))
+pub(super) fn written(cell: &CellWriteGuard<'_>) {
+    written_of(cell.task, "cell", Some(cell.id))
 }
 
 /// A rigid gate opened or closed on `cell` by the running task, reported
 /// as [`written`] is, except by a top-level input's own check: inputs run
 /// one at a time, so its hold of an earlier input's cell for one
 /// comparison is seen by no other task.
-fn gated(cell: &TCell) {
+fn gated(cell: &CellWriteGuard<'_>) {
     if !in_input() {
         written(cell)
     }
-}
-
-/// A cell's identity while it lives, for naming what a write reached.
-fn cell_addr(cell: &TCell) -> usize {
-    cell as *const TCell as usize
 }
 
 /// A decision about a type (a binding, a conjunct, a merge, a mark) by
@@ -1222,8 +1255,8 @@ fn cell_addr(cell: &TCell) -> usize {
 /// [`OwnWrites`] a decision about what an earlier task created is
 /// recorded and not made: every module of a run that would make it is
 /// refused, whatever order they ran in, and none sees another's.
-pub(super) fn decided(cell: &TCell) -> bool {
-    decided_of(cell.task, "cell", Some(cell_addr(cell)), || None)
+pub(super) fn decided(cell: &CellWriteGuard<'_>) -> bool {
+    decided_of(cell.task, "cell", Some(cell.id), || None)
 }
 
 /// Whether `u` is a union that holds `t` as one of its members.
@@ -1232,8 +1265,8 @@ fn union_member(u: &Type, t: &Type) -> bool {
 }
 
 /// [`decided`], where the decision would make the cell `would`.
-pub(super) fn decided_as(cell: &TCell, would: &Type) -> bool {
-    decided_of(cell.task, "cell", Some(cell_addr(cell)), || Some(would.clone()))
+pub(super) fn decided_as(cell: &CellWriteGuard<'_>, would: &Type) -> bool {
+    decided_of(cell.task, "cell", Some(cell.id), || Some(would.clone()))
 }
 
 fn decided_of(
@@ -1528,7 +1561,7 @@ impl StandingEnds {
             self.at = writes;
         }
         let start = tv.cell();
-        let addr = start.data_ptr().addr();
+        let addr = start.addr();
         if let Some((_, end)) = self.ends.as_ref().and_then(|e| e.get(&addr)) {
             return *end;
         }
@@ -1539,7 +1572,7 @@ impl StandingEnds {
             #[cfg(test)]
             CHAIN_STEPS.with(|n| n.set(n.get() + 1));
             let next = match &cell.read().binding {
-                None => break Some(cell.data_ptr().addr()),
+                None => break Some(cell.addr()),
                 Some(Type::TVar(next)) => next.cell(),
                 Some(_) => break None,
             };
@@ -2447,12 +2480,18 @@ impl TVar {
                     c.binding.clone(),
                     SmallVec::<[Type; 1]>::from(c.above.all()),
                     c.lower.clone(),
+                    c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default(),
                 )
             })
         };
-        if let Some((binding, cons, below)) = lowered {
+        if let Some((binding, cons, below, feeders)) = lowered {
             for t in binding.iter().chain(cons.iter()).chain(below.iter()) {
                 lower(t, level)
+            }
+            for f in feeders.iter() {
+                if f.level() != Level::Generic {
+                    f.claim(level)
+                }
             }
         }
     }
@@ -2524,13 +2563,22 @@ impl TVar {
         self.read().cell.get().read().binding.clone()
     }
 
+    /// Read the cell's identity and contents if it is still alive; `None`
+    /// where its epoch's arena is gone.
+    pub(crate) fn peek_if_alive<R>(
+        &self,
+        f: impl FnOnce(usize, &TCell) -> R,
+    ) -> Option<R> {
+        match &self.read().cell {
+            CellLink::Own(c) => Some(f(c.addr(), &c.read())),
+            CellLink::Epoch(c, _) => c.upgrade().map(|c| f(c.addr(), &c.read())),
+        }
+    }
+
     /// [`Self::binding`] where the cell is still there; `None` where its
     /// epoch's arena is gone.
     pub(crate) fn binding_if_alive(&self) -> Option<Option<Type>> {
-        match &self.read().cell {
-            CellLink::Own(c) => Some(c.read().binding.clone()),
-            CellLink::Epoch(c, _) => c.upgrade().map(|c| c.read().binding.clone()),
-        }
+        self.peek_if_alive(|_, c| c.binding.clone())
     }
 
     pub fn is_bound(&self) -> bool {
@@ -2658,7 +2706,7 @@ impl TVar {
         };
         let (r, keep) = resolve(&binding);
         if keep && ground_epoch() == epoch {
-            let mut c = cell.0.write();
+            let mut c = cell.lock.write();
             let written = c.binding.as_ref().map(Type::shared_identity);
             if c.ground == epoch && written == Some(binding.shared_identity()) {
                 c.of_binding = Some(Box::new(OfBinding::Resolved(r.clone())))
@@ -3047,6 +3095,13 @@ impl TVar {
         self.mark(CellFact::Demanded)
     }
 
+    /// Whether the cell was fixed solely from its upper bounds; see
+    /// [`CellFact::Demanded`].
+    #[doc(hidden)]
+    pub fn is_demanded(&self) -> bool {
+        self.cell().read().facts.contains(CellFact::Demanded)
+    }
+
     /// Whether a ⊥ was produced into the cell while it was open: a
     /// binding over ⊥ that took its type from its first use.
     #[doc(hidden)]
@@ -3081,7 +3136,7 @@ impl TVar {
 
     /// The address of [`Self::end_cell`].
     pub fn stands_for(&self) -> usize {
-        self.end_cell().data_ptr().addr()
+        self.end_cell().addr()
     }
 
     /// Identity of the shared binding cell, for set membership tests.
@@ -6283,7 +6338,7 @@ mod tests {
         let target = TVar::empty_named(literal!("t")).cell();
         let mut walk = Numbering::toward(Some(&target));
         assert!(!walk.met(&above, 0));
-        target.0.write().place = Some(Box::new(Place { by, n: first }));
+        target.lock.write().place = Some(Box::new(Place { by, n: first }));
         assert!(walk.met(&above, 0));
         assert!(Numbering::toward(Some(&target)).met(&above, 0));
     }
@@ -6756,6 +6811,19 @@ mod tests {
     }
 
     #[test]
+    fn cell_addr_is_monotonic_and_disjoint_from_node_tags() {
+        let mut seen = ahash::AHashSet::default();
+        for _ in 0..64 {
+            let arena = crate::typ::tvar::Arena::new();
+            let _in = crate::typ::tvar::InArena::enter(arena);
+            let tv = TVar::default();
+            let addr = tv.cell_addr();
+            assert_eq!(addr & 0b111, 0b111);
+            assert!(seen.insert(addr), "cell_addr reused after arena drop: {addr}");
+        }
+    }
+
+    #[test]
     fn generated_cells_number_per_message_from_one() {
         let a = TVar::empty_named(literal!("_8144"));
         let b = TVar::empty_named(literal!("_9999"));
@@ -6779,7 +6847,7 @@ mod tests {
         top.set_level(Level::TOP);
         let by = Arc::new(ReachOrder::default());
         let n = by.take(1, None).unwrap();
-        top.cell().0.write().place = Some(Box::new(Place { by, n }));
+        top.cell().lock.write().place = Some(Box::new(Place { by, n }));
         assert!(top.cell().read().place.is_some());
         let before = cell_writes();
         let deeper = Level::Def { depth: 1, owner: LambdaId::new() };
@@ -7100,7 +7168,7 @@ fn cell_contents<R>(tv: &TVar, f: impl FnOnce(Option<&Type>, &[Type]) -> R) -> O
         }
     }
     let cell = tv.read().cell.upgrade();
-    let key = cell.data_ptr().addr();
+    let key = cell.addr();
     if WRITING.with_borrow(|w| w.contains(&key)) {
         return None;
     }

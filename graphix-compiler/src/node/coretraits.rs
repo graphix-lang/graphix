@@ -317,12 +317,21 @@ fn build_site(ctx: &mut ExecCtx<'_>, m: Method, h: &Hook) -> Result<HookSite> {
     let types = m.arg_types(&h.typ).into_iter();
     // built mid-cycle, as a run-time bind is: a task of its own, its
     // settles drained when it returns
+    let saved = crate::Saved::take_runtime(ctx);
     let call = super::as_runtime_bind(ctx, |ctx| {
         SynthCall::build(ctx, &Scope::root(), &prefix, h.bind, &h.ftype, types, top_id)
     });
-    ctx.apply_deferred();
-    let (call, _arena) = call?;
-    Ok(HookSite { call, _arena })
+    match call {
+        Ok((call, _arena)) => {
+            ctx.apply_deferred();
+            Ok(HookSite { call, _arena })
+        }
+        Err(e) => {
+            ctx.drop_deferred();
+            saved.restore(ctx);
+            Err(e)
+        }
+    }
 }
 
 /// What a dispatch found.

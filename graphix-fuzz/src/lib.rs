@@ -7227,7 +7227,9 @@ async fn died(
                         ref_run.token()
                     ));
                 }
-                if reference == IsolatedRun::CapDied && ref_run.mode.node_walk() {
+                if matches!(reference, IsolatedRun::CapDied | IsolatedRun::Contained)
+                    && ref_run.mode.node_walk()
+                {
                     node_walk_contained = true;
                 } else if !ref_run.mode.node_walk() {
                     let nw = r.node_walk();
@@ -7239,12 +7241,17 @@ async fn died(
                                 nw.token()
                             ));
                         }
-                        IsolatedRun::CapDied => node_walk_contained = true,
+                        IsolatedRun::CapDied | IsolatedRun::Contained => {
+                            node_walk_contained = true
+                        }
                         IsolatedRun::Other | IsolatedRun::Failed => (),
                     }
                 }
             }
-        } else if run_isolated(prog, r, timeout).await == IsolatedRun::CapDied {
+        } else if matches!(
+            run_isolated(prog, r, timeout).await,
+            IsolatedRun::CapDied | IsolatedRun::Contained
+        ) {
             node_walk_contained = true;
         }
     }
@@ -7264,7 +7271,9 @@ async fn died(
 enum IsolatedRun {
     /// Produced a trace.
     Trace,
-    /// Finished with a non-trace verdict.
+    /// Contained by a runtime budget (deadline, stack or activation cap).
+    Contained,
+    /// Finished with another non-trace verdict (compile error, compile timeout, etc.).
     Other,
     /// Died from the address-space cap after logging its `RUN` line.
     CapDied,
@@ -7281,6 +7290,7 @@ async fn run_isolated(prog: &str, run: Run, timeout: Duration) -> IsolatedRun {
     let c = run_child("run-one", &args, &env, prog, true, deadline).await;
     match c.verdict {
         Some(v) if v.trim() == "trace" => IsolatedRun::Trace,
+        Some(v) if v.trim() == "contained" => IsolatedRun::Contained,
         Some(_) => IsolatedRun::Other,
         None => {
             let started = c

@@ -2971,7 +2971,7 @@ impl SeedMemo {
             | Type::Bound(_) => (true, u32::MAX),
             Type::TVar(tv) => {
                 let cell = tv.cell();
-                self.visit_node(cell.data_ptr().addr(), |memo| {
+                self.visit_node(cell.addr(), |memo| {
                     let (binding, cons, lower) = {
                         let cell = cell.read();
                         (
@@ -3731,7 +3731,7 @@ impl Type {
                     }
                     Type::TVar(tv) => {
                         let cell = tv.cell();
-                        if !seen.insert(cell.data_ptr().addr()) {
+                        if !seen.insert(cell.addr()) {
                             return;
                         }
                         let (binding, cons, lower) = {

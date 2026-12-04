@@ -643,13 +643,16 @@ pub(crate) fn lower_over_operands(
     scope: &Scope,
     spec: &Expr,
     top_id: ExprId,
-    operands: impl IntoIterator<Item = (ArcStr, Node)>,
+    operands: impl IntoIterator<Item = (ArcStr, Node, Option<Type>)>,
     body: Expr,
 ) -> Result<Node> {
     let scope = scope.append_place("op", spec, None);
     let mut children: Vec<Node> = Vec::new();
-    for (name, node) in operands {
-        let typ = node.typ().clone();
+    for (name, node, override_typ) in operands {
+        let (typ, decl_typ) = match override_typ {
+            Some(t) => (t.clone(), Some(t)),
+            None => (node.typ().clone(), None),
+        };
         let pattern = StructPatternNode::compile(
             ctx,
             &typ,
@@ -664,7 +667,7 @@ pub(crate) fn lower_over_operands(
             ExprKind::Bind(Arc::new(expr::BindExpr {
                 rec: false,
                 pattern: expr::StructurePattern::Bind(name.into()),
-                typ: None,
+                typ: decl_typ,
                 value: node.spec().clone(),
             })),
         );

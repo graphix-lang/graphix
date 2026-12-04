@@ -2229,11 +2229,14 @@ impl Module {
         // previous source's imports or they accumulate
         ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref());
         if let Body::Dynamic { sig_traits, .. } = &self.body {
+            let outer =
+                mem::replace(&mut ctx.env.lexical.input, self.loaded.env.input.clone());
             for n in sig_traits.iter() {
                 if let Some(t) = n.downcast_ref::<traits::Trait>() {
                     t.reinstall_sig_glob(&mut ctx.env);
                 }
             }
+            ctx.env.lexical.input = outer;
         }
         let env = self.loaded.env.clone();
         let interface = self.sig.items.iter().filter_map(|si| match &si.kind {

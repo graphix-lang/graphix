@@ -2178,7 +2178,7 @@ impl CallSite {
                 return Err(why.at(&self.spec));
             }
             let members = Type::dispatch_arms_of(&ctx.env, def.id, &self_t)?;
-            return self.lower_trait_union(ctx, &def, tm.index, &members);
+            return self.lower_trait_union(ctx, &def, tm.index, &self_t, &members);
         }
         // A constructor trait selects by the receiver's outermost form.
         if def.hole {
@@ -2241,7 +2241,7 @@ impl CallSite {
             &scope,
             &spec,
             self.top_id,
-            operands.drain(..),
+            operands.drain(..).map(|(n, node)| (n, node, None)),
             e,
         )?;
         self.lowering(ctx, node).map(Some)
@@ -2328,7 +2328,7 @@ impl CallSite {
             &scope,
             &spec,
             self.top_id,
-            operands.drain(..),
+            operands.drain(..).map(|(n, node)| (n, node, None)),
             e,
         )?;
         self.lowering(ctx, node).map(Some)
@@ -2350,6 +2350,7 @@ impl CallSite {
         ctx: &mut CompileCtx,
         def: &TraitDef,
         index: usize,
+        self_t: &Type,
         members: &[Type],
     ) -> Result<Option<Node>> {
         let m = &def.methods[index];
@@ -2429,7 +2430,10 @@ impl CallSite {
             &scope,
             &spec,
             self.top_id,
-            operands.drain(..),
+            operands.drain(..).map(|(n, node)| {
+                let typ = (n == "#s").then(|| self_t.clone());
+                (n, node, typ)
+            }),
             select,
         )?;
         self.lowering(ctx, node).map(Some)

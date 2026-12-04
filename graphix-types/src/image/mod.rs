@@ -1486,7 +1486,7 @@ pub(crate) fn tvar_encode(tv: &TVar, buf: &mut impl BufMut) -> Result<(), PackEr
 }
 
 fn cell_encode(cell: &CellRef, buf: &mut impl BufMut) -> Result<(), PackError> {
-    let key = cell.data_ptr().addr();
+    let key = cell.addr();
     object_encode(
         &key,
         |k| (*k, cell.clone()),

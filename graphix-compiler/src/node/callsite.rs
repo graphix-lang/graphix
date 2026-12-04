@@ -322,11 +322,19 @@ fn checked_default(
         // what is left is to see that the instance was given what the
         // site was checked with, both decided by now
         Some(t) if judged => {
-            let (t, typ) = (t.resolve_tvars(), typ.resolve_tvars());
-            let decided = !t.has_unbound() && !typ.has_unbound();
-            match decided && !t.contains(&ctx.env, &typ)? {
+            let (rt, rtyp) =
+                (t.resolve_tvars().normalize(), typ.resolve_tvars().normalize());
+            let decided = !rt.has_unbound() && !rtyp.has_unbound();
+            let fits = || {
+                bounds::fits(&ctx.env, &rtyp, &rt, Level::TOP, false).is_ok() || {
+                    let dem = typ.resolve_tvars_demanded_bottom().normalize();
+                    dem != rtyp
+                        && bounds::fits(&ctx.env, &dem, &rt, Level::TOP, false).is_ok()
+                }
+            };
+            match decided && !rt.contains(&ctx.env, &rtyp)? && !fits() {
                 true => bail!(
-                    "type mismatch {t} does not contain {typ}: the default of #{name} \
+                    "type mismatch {rt} does not contain {rtyp}: the default of #{name} \
                      is passed where the call leaves #{name} out"
                 ),
                 false => Ok(()),
@@ -2167,6 +2175,7 @@ impl CallSite {
         // recorded, and its deletes cancel only its own pending refs
         self.clear_prepared_bind(ctx);
         ctx.apply_deferred();
+        let saved = crate::Saved::take_runtime(ctx);
         match self.build_bound(ctx, fv, f) {
             Ok(()) => {
                 ctx.control.rebuilt();
@@ -2175,6 +2184,7 @@ impl CallSite {
             Err(e) => {
                 self.clear_prepared_bind(ctx);
                 ctx.drop_deferred();
+                saved.restore(ctx);
                 return Err(e);
             }
         }
@@ -2201,8 +2211,20 @@ impl CallSite {
         if !ctx.lambda_defs.contains_key(&f.id) {
             return;
         }
+        let saved = crate::Saved::take_runtime(ctx);
+        let prev_refs = mem::take(&mut ctx.pending_refs);
+        let prev_discarded = mem::take(&mut ctx.discarded);
         match self.build_bound(ctx, fv.clone(), f) {
             Ok(()) => {
+                let mut new_refs = mem::replace(&mut ctx.pending_refs, prev_refs);
+                if new_refs.len() > ctx.pending_refs.len() {
+                    mem::swap(&mut new_refs, &mut ctx.pending_refs);
+                }
+                for (k, n) in new_refs {
+                    *ctx.pending_refs.entry(k).or_default() += n;
+                }
+                let new_discarded = mem::replace(&mut ctx.discarded, prev_discarded);
+                ctx.discarded.extend(new_discarded);
                 let Callee::DynamicBound { apply, .. } =
                     mem::replace(&mut self.callee, Callee::DynamicUnbound)
                 else {
@@ -2215,6 +2237,9 @@ impl CallSite {
                     format_compact!("{}: binding the callee failed: {e:#}", self.spec);
                 super::error::report_failure!(&msg);
                 self.clear_prepared_bind(ctx);
+                ctx.pending_refs = prev_refs;
+                ctx.discarded = prev_discarded;
+                saved.restore(ctx);
                 self.set_callee(Callee::Failed(fv));
             }
         }

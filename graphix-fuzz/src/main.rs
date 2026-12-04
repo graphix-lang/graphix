@@ -1016,7 +1016,13 @@ async fn main() -> Result<ExitCode> {
             let o = graphix_fuzz::run_named(code.trim(), &run, budget).await?;
             finish_child(
                 &args,
-                if matches!(o, Outcome::Trace(_)) { "trace" } else { "other" },
+                match o {
+                    Outcome::Trace(_) => "trace",
+                    Outcome::Timeout(c) if c != graphix_fuzz::Containment::Compile => {
+                        "contained"
+                    }
+                    _ => "other",
+                },
             )?;
             Ok(ExitCode::SUCCESS)
         }

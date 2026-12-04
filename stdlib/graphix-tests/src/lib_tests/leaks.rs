@@ -2381,7 +2381,142 @@ async fn a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings(
     Ok(())
 }
 
+async fn let_rec_nested_closures_leave_no_orphaned_bindings(mode: Mode) -> Result<()> {
+    let (ctx, _rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    ctx.rt.wait_idle().await?;
+    let base = held(&ctx).await?;
+    let prog = r#"{
+        let rec loop = |f: fn(x: i64) -> i64, n: i64, acc: i64| -> i64 select n {
+            0 => acc,
+            _ => {
+                let tm_f = |tm_a: i64| {
+                    let tm_g = |tm_b: i64| (loop(f, n - 1, acc % f(n)));
+                    tm_g(0)
+                };
+                {
+                    let tm_f = |tm_a: i64| {
+                        let tm_g = |tm_b: i64| (tm_f(0));
+                        tm_g(0)
+                    };
+                    tm_f({ let tm_f = |tm_x: i64| (0); tm_f(0) })
+                }
+            }
+        };
+        let rec h = |x: i64| -> i64 select x {
+            0 => 0,
+            _ => {
+                let k = |y: i64| {
+                    let tm_f = |tm_a: i64| {
+                        let tm_g = |tm_b: i64| (h(y - 1));
+                        tm_g(0)
+                    };
+                    tm_f(0)
+                };
+                k(x)
+            }
+        };
+        (loop(h, 3, 0), loop(|x| x, 3, 0))
+    }"#;
+    for _ in 0..3 {
+        let (_eid, res) = compile_one(&ctx, prog).await?;
+        ctx.rt.wait_idle().await?;
+        drop(res);
+        ctx.rt.wait_idle().await?;
+        assert_eq!(
+            held(&ctx).await?,
+            base,
+            "{mode:?}: deleted let rec with nested closures leaked state"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+async fn dynamic_module_trait_reload_keeps_no_orphaned_names(mode: Mode) -> Result<()> {
+    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    ctx.rt.wait_idle().await?;
+    let base = held(&ctx).await?;
+    let prog = r#"{
+        let c = i64:0;
+        c <- select c < i64:2 { true => c + i64:1, false => never() };
+        let src: string = select c {
+            i64:0 => "impl Show for i64 { let show = |x| \"a\" }; let v = Show::show(1)",
+            _ => "impl Show for i64 { let show = |x| \"b\" }; let v = Show::show(2)"
+        };
+        let st = mod d dynamic {
+            sig {
+                use core;
+                trait Show { val show: fn(self) -> string };
+                impl Show for i64;
+                val v: string
+            };
+            source src
+        };
+        (select c { i64:2 => c, _ => never() }) ~ (st, d::v)
+    }"#;
+    for _ in 0..3 {
+        let (eid, res) = compile_one(&ctx, prog).await?;
+        await_update(&ctx, &mut rx, eid, |v| {
+            matches!(v, Value::Array(t) if t[0] == Value::Null && matches!(&t[1], Value::String(s) if &**s == "b"))
+        })
+        .await?;
+        drop(res);
+        ctx.rt.wait_idle().await?;
+        assert_eq!(
+            held(&ctx).await?,
+            base,
+            "{mode:?}: dynamic module trait reload leaked env.names"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+async fn orphaned_arena_bind_and_dynamic_calls_keep_no_leaks(mode: Mode) -> Result<()> {
+    let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+    ctx.rt.wait_idle().await?;
+    let base = held(&ctx).await?;
+    let prog = r#"{
+        type W = fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>>;
+        |k: i64| -> W |#d = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (error(`E)?); tm_g(0) }; tm_f(0) }, x| {
+            let tm_f = |#tm_d = (d / x), tm_x: i64| tm_d;
+            tm_f(0)
+        };
+        let r = 0;
+        {
+            catch(e) e ~ {
+                use Collection::*;
+                let f = |c: Collection, y| cast<(Array<i64>, Array<Any>)>((map(c, |x| 1), map(c, |x| y)));
+                let v = 5;
+                f([1, 2], &v)
+            };
+            let s = mod m dynamic {
+                sig { type T; val mk: fn(x: i64) -> T; val get: fn(t: T) -> i64 };
+                source "type T = Abstract<i64>; let mk = |x: i64| -> T T(x); let get = |t: T| -> i64 t.0"
+            };
+            select s { error as e => never(e), null as _ => m::get(m::mk(41)) }
+        };
+        r
+    }"#;
+    for _ in 0..3 {
+        let (eid, res) = compile_one(&ctx, prog).await?;
+        await_update(&ctx, &mut rx, eid, |v| *v == Value::I64(0)).await?;
+        drop(res);
+        ctx.rt.wait_idle().await?;
+        assert_eq!(
+            held(&ctx).await?,
+            base,
+            "{mode:?}: orphaned bind/dynamic module leaked state"
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
 modes!(
+    dynamic_module_trait_reload_keeps_no_orphaned_names,
+    orphaned_arena_bind_and_dynamic_calls_keep_no_leaks,
+    let_rec_nested_closures_leave_no_orphaned_bindings,
     a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings,
     a_function_saved_across_reloads_keeps_nothing_once_dropped,
     a_dispatching_function_saved_across_reloads_keeps_nothing_once_dropped,
