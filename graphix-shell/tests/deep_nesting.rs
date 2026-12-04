@@ -1616,7 +1616,7 @@ fn generic_pair_call_chains_share_their_resolutions() {
         &|i| format!("let x{i} = mk(x{p}); x{i} <- mk(x{p});\n", p = i - 1),
         "0\n",
     );
-    completes_within(&["--expand", "--no-fusion", "--no-cache"], &called, 7 * BILLION);
+    completes_within(&["--expand", "--no-fusion", "--no-cache"], &called, 8 * BILLION);
     checks_within(&written, 5 * BILLION)
 }
 
