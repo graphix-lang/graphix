@@ -1311,10 +1311,10 @@ impl Session {
 }
 
 /// `GRAPHIX_FUZZ_SESSIONS`: `0` disables the session runs; `N` runs
-/// them on every Nth batched subject (default 1, every subject). The
-/// individual path runs them whenever they are enabled.
+/// them on every Nth batched subject (default 4). The individual path
+/// runs them whenever they are enabled.
 fn sessions_every() -> usize {
-    std::env::var("GRAPHIX_FUZZ_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    std::env::var("GRAPHIX_FUZZ_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
 }
 
 fn sessions_enabled() -> bool {

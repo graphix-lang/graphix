@@ -309,8 +309,7 @@ pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
         }
         return Value::Map(m);
     }
-    // insert_many keeps the first of equal keys, so it sees them last first.
-    Value::Map(CMap::from_iter(kv.drain(..).rev()))
+    Value::Map(CMap::from_iter(kv.drain(..)))
 }
 
 impl MapCollection for ValueMap {

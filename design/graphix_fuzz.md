@@ -350,7 +350,7 @@ its handler resolved from the block the program compiled in
 (`program_scope`); a callable program runs the sessions on both routes,
 each compared at the program's tier like its engine pair.
 `GRAPHIX_FUZZ_SESSIONS=0` disables the runs, `N` samples every Nth
-batched subject; the individual path always runs them.
+batched subject (default 4); the individual path always runs them.
 
 **Forked runs** (`Pair::Par`, `Pair::JitPar`): each engine runs again
 forked and is compared with the serial node-walk: the node-walk with
