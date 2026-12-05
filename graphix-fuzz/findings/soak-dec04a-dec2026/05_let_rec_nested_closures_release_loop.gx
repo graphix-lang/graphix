@@ -1,0 +1,4 @@
+// `ExecCtx::release_references` loops until quiescent so `let rec` closure
+// cycles release all bindings cleanly without leaking store, `by_id`, `poly_binds`, or `names`.
+// Found by dec04a (ryouko).
+{ let rec loop = |f: fn(x: i64) -> i64, n: i64, acc: i64| -> i64 select n { 0 => acc, _ => { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (loop(f, n - 1, acc % f(n))); tm_g(0) }; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f(0)); tm_g(0) }; tm_f({ let tm_f = |tm_x: i64| (0); tm_f(0) }) } } }; let rec h = |x: i64| -> i64 select x { 0 => 0, _ => { let k = |y: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (h(y - 1)); tm_g(0) }; tm_f(0) }; k(x) } }; (loop(h, 3, 0), loop(|x| x, 3, 0)) }

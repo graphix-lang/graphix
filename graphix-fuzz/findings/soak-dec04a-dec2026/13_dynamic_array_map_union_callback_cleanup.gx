@@ -1,0 +1,4 @@
+// Dynamic `array::map` over a union callback (`[g1, g2]`) with `queuefn`
+// binds and cleans up cleanly without leaking `env.by_id`.
+// Found by dec04a (washu-chan).
+{ let clk = sys::time::timer; let n = 0; let got: Array<i64> = { let tm_f = |#tm_d = ([]), tm_x: i64| tm_d; tm_f(0) }; let pop = clk; let q = queuefn(#clock: pop, |x: i64| -> i64 got <- x ~ array::push(got, x)); let g1 = |x: i64| -> i64 x; let g2 = |x: i64| -> i64 q(x); let f = select n { k if k < 3 => g1, _ => g2 }; ({ let tm_f = |tm_x: i64| (array::map); tm_f(0) })(array::init(8, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|j| j + 100 * n); tm_g(0) }; tm_f(0) }), f); { let tm_f = |#tm_d = (n), tm_x: i64| tm_x; tm_f(0) } }

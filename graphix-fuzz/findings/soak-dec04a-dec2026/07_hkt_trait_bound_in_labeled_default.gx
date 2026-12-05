@@ -1,0 +1,4 @@
+// Higher-kinded trait-bounded lambdas inside labeled defaults elaborate
+// identically in check and build.
+// Found by dec04a (ryouko).
+{ type L<'a> = [`C('a, L<'a>), `N]; trait Ctor { val size: fn(self<'a>) -> i64 }; let f = { let tm_f = |#tm_d = 'c: Ctor |x: ['z, 'c<i64>]| 0, tm_x: i64| tm_d; tm_f(0) }; let g = |y| ({ let tm_f = |tm_x: i64| (f); tm_f(0) })(`C("a", y)); g(1) }

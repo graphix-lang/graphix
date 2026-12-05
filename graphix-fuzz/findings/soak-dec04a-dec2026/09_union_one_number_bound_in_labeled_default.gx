@@ -1,0 +1,4 @@
+// A function constrained by `[null, Number] + OneNumber` passed through nested
+// labeled defaults checks and builds identically.
+// Found by dec04a (ryouko).
+{ let f = 'a: [null, Number] + OneNumber |x: 'a| -> 'a x; let b: [f64, null] = 0.0; { let tm_f = |#tm_d = ({ let tm_f = |#tm_d = (f), tm_x: i64| tm_d; tm_f(0) })(b), tm_x: i64| tm_d; tm_f(0) } }

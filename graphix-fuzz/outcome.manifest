@@ -489,6 +489,29 @@ trace	soak-dec03b-dec2026/09_block_wrap_type_directed_scheme_ref.gx
 trace	soak-dec03b-dec2026/10_block_wrap_singleton_propagation.gx
 trace	soak-dec03b-dec2026/11_errchain_rethrow_stmt_order.gx
 reject	N: infinite type: a variable holds itself in fn(x: '_N) -> '_N	soak-dec03b-dec2026/12_nested_lambda_outer_capture_cycle_refused.gx
+trace	soak-dec04a-dec2026/01_dynamic_module_trait_reload_orphaned_names.gx
+excluded	soak-dec04a-dec2026/02_claimed_outer_cell_feeders_in_labeled_default.gx
+excluded	soak-dec04a-dec2026/03_dynamic_array_map_union_source_cleanup.gx
+trace	soak-dec04a-dec2026/04_trait_union_narrowed_self_cleanup.gx
+trace	soak-dec04a-dec2026/05_let_rec_nested_closures_release_loop.gx
+trace	soak-dec04a-dec2026/06_queuefn_constant_callee_in_dynamic_branch.gx
+trace	soak-dec04a-dec2026/07_hkt_trait_bound_in_labeled_default.gx
+trace	soak-dec04a-dec2026/08_dynamic_array_map_returning_closures_cleanup.gx
+trace	soak-dec04a-dec2026/09_union_one_number_bound_in_labeled_default.gx
+trace	soak-dec04a-dec2026/10_strip_unused_defaults_and_fold_bottom_demand.gx
+trace	soak-dec04a-dec2026/11_error_distribution_in_labeled_default.gx
+trace	soak-dec04a-dec2026/12_orphaned_epoch_arena_in_sweep_names.gx
+excluded	soak-dec04a-dec2026/13_dynamic_array_map_union_callback_cleanup.gx
+trace	soak-dec04a-dec2026/14_demanded_bottom_fallback_in_checked_default.gx
+trace	soak-dec04a-dec2026/15_fresh_nested_with_error_tuple_fusion.gx
+trace	soak-dec04a-dec2026/16_earlier_task_cells_in_fixes_no_hang.gx
+reject	N: type mismatch iN does not contain fn(x: '_N: unbound within '_N: unbound) -> '_N: unbound	soak-dec04b-dec2026/01_writable_abstract_and_error_payload_refused.gx
+trace	soak-dec04b-dec2026/02_runtime_bind_dropping_arena_keeps_outer_scheme.gx
+trace	soak-dec04b-dec2026/03_await_over_nested_defaulted_lambda.gx
+excluded	soak-dec04b-dec2026/04_failed_dynamic_reload_preserves_live_core_hooks.gx
+trace	soak-dec04b-dec2026/05_holder_literal_does_not_hoist_deeper_inner_scheme.gx
+trace	soak-dec04b-dec2026/06_nested_union_with_open_fn_param_in_below_union.gx
+trace	soak-dec04b-dec2026/07_retype_reference_union_discernible_refusal.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

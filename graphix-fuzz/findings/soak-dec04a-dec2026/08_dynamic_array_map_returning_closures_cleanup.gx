@@ -1,0 +1,4 @@
+// Dynamic `array::map` producing closures that are saved and called later
+// rolls back failed runtime binds cleanly without leaking `env.by_id`.
+// Found by dec04a (ryouko).
+{ let n = 0; let src = select n { k if k < 2 => [10], _ => [] }; let gs = ({ let tm_f = |tm_x: i64| (array::map); tm_f(-100) })(src, |k| |x: i64| -> i64 x * k); let saved: fn(x: i64) -> i64 = never(); saved <- gs[n]$; select n { k if k >= 4 => saved(k), _ => never() } }

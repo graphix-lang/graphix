@@ -1,0 +1,4 @@
+// Dynamic `array::map` over a union source (`[Array<i64>, Array<Array<i64>>]`)
+// handles union sources cleanly and leaves no leaked `env.by_id` entries on delete.
+// Found by dec04a (ryouko/washu-chan).
+{ type B<'p> = Abstract<'p>; let t = sys::time::timer(duration:10.ms, false); let x = { let tm_f = |#tm_d = (never()), tm_x: i64| tm_x; tm_f(0) }; let b = B([x]); b <- B([[x]]); let v = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (array::map); tm_g(0) }; tm_f(0) })(b.0, |e| select e { i64 as n => n + 2, Array<i64> as a => array::len(a) * 100 }); x <- t ~ 1; let seen = []; select array::len(seen) { 2 => seen, _ => never() } }

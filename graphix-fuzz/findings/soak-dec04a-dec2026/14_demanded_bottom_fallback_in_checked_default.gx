@@ -1,0 +1,4 @@
+// `checked_default` falls back cleanly when a labeled default is demanded at
+// `Bottom`, keeping check and build in agreement.
+// Found by dec04a (washu-chan).
+{ let t = never(); let u = never(); let a = t + { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |#tm_d = (u), tm_x: i64| tm_x; tm_f(0) }); tm_g(0) }; { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } }; let d = t < u; let w = never(); let e = w + w; w <- 2.5; e }

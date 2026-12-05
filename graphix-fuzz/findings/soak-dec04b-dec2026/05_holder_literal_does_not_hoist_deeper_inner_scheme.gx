@@ -1,0 +1,5 @@
+// `HolderReads` is scoped across inner definitions and excludes bindings from
+// non-enclosing scopes so local schemes with deeper cells are not instantiated
+// at an outer holder's level.
+// Found by dec04b (washu-chan).
+[math::pow, { let r = &{ let tm_f = |tm_x: i64| ({ let tm_f = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|tm_a| { let tm_g = |tm_b: i64| (1); tm_g(0) }); tm_g(0) }; tm_f(0) }; tm_f({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (0); tm_g(0) }; { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } }) }, { let tm_f = { let tm_f = |tm_x: i64| (|#tm_d = ({ let tm_f = |#tm_d = (2), tm_x: i64| tm_x; tm_f(0) }), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_d); tm_g(-100) }; tm_f(0) }); tm_g(0) }; ({ let tm_f = |#tm_d = (tm_f), tm_x: i64| tm_d; tm_f(0) })({ let tm_f = |#tm_d = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (0); tm_g(0) }; tm_f(0) }), tm_x: i64| tm_d; tm_f(0) }) }); tm_f(0) }; tm_f(0) }); tm_f(0) }; let t = *r; t }]

@@ -1,0 +1,6 @@
+// A standing formal initialized quietly carries `Stamp::NEVER` instead of a
+// fabricated earlier cycle stamp, so `await` over a nested defaulted lambda
+// waits for the next delivery across interp and JIT.
+// Found by dec04b (washu-chan).
+// schedule-v1: cap=64 events=512; in0=i64:1; in1=i64:10
+{ let v = seq in0 { let a = await(in1); let b = await({ let tm_f = |#tm_d = (in1), tm_x: i64| { let tm_f = |tm_x: i64| (tm_d); tm_f(0) }; tm_f(0) }); ("moved", a, b) }; { let tm_f = |tm_x: i64| (v); tm_f(0) } }

@@ -1,0 +1,4 @@
+// Lowering a trait method over a union self type keeps the narrowed self type
+// per arm and leaves no orphaned `env.by_id` entries when deleted.
+// Found by dec04a (ryouko).
+{ trait Show { val show: fn(self) -> string }; impl Show for string { let show = |s| "string" }; impl Show for `A { let show = |a| "tag" }; let d = |x: [string, `A]| Show::show(x); ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (d); tm_g(0) }; tm_f(0) })("A") }

@@ -1,0 +1,5 @@
+// Standalone bounds solvers (`isolated()`) leave cells from earlier tasks
+// untouched so dropping an ephemeral runtime-bind epoch arena leaves outer
+// scheme cells intact.
+// Found by dec04b (washu-chan).
+{ let rec f = |k: i64, a: Array<Array<i64>>| -> i64 select k { 0 => 0, _ => ({ let tm_f = |tm_x| (array::len); tm_f(0) })(array::map([], |r| array::map(r, |x| "c"))) + f({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (k); tm_g(0) }; tm_f({ let tm_f = |#tm_d = (0), tm_x: i64| tm_d; tm_f(0) }) } - 1, a) }; let d = array::iter([20, 1, 20, 1, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| { let tm_f = |tm_x: i64| ((3)); tm_f(0) }; tm_g(0) }; tm_f(0) }]); let r = f(d, [{ let tm_f = |tm_x: i64| ([{ let tm_f = |#tm_d = (1), tm_x: i64| tm_d; tm_f(0) }, 2]); tm_f(0) }, [3, 4]]); select count(r) { 5 => r, _ => never() } }

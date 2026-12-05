@@ -1,0 +1,5 @@
+// `bounds::fixes` skips earlier-task open cells and `Solving::finish` guards
+// against stalled iterations so feedback `queuefn` over `never("")` terminates
+// checking promptly instead of hanging.
+// Found by dec04a (washu-chan).
+{ let m = {"a" => 1, "b" => 2, "c" => { let feedback: Any = never(); let qf = { let tm_f = |#tm_d = (queuefn(#clock: feedback, |x: i64| -> i64 x + 1)), tm_x: i64| tm_d; tm_f(0) }; let out = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (qf(array::iter([10, { let tm_f = |#tm_d = (20), tm_x: i64| tm_d; tm_f(0) }, { let tm_f = |tm_a: i64| { let tm_g = { let tm_f = |tm_x: i64| (|tm_b: i64| (30)); tm_f(0) }; tm_g(0) }; ({ let tm_f = |#tm_d = (tm_f), tm_x: i64| tm_d; tm_f(0) })(0) }, 40, 1]))); tm_g(0) }; tm_f(never("")) }; feedback <- out }}; m }

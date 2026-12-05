@@ -1,0 +1,5 @@
+// `instance_above` strips unused optional defaults and `Collection::fold`
+// respects explicit `Bottom` throws demand when passing a function with an
+// optional labeled default to a higher-order parameter omitting that label.
+// Found by dec04a (ryouko/washu-chan).
+{ let xs = [1]; let err: Error<Any> = never(); catch(e) err <- e; let f = |#a: f64, #b: f64 = 1.0, #c: f64, x: i64| -> i64 Collection::fold(xs, x, |acc, _| acc); let _ = f(#a: 0.0, #b: 2.0, #c: 3.0, 4); let h = |g: fn(#a: f64, #c: f64, x: i64) -> i64| -> i64 g(#a: 0.0, #c: 3.0, 4); h(f) }

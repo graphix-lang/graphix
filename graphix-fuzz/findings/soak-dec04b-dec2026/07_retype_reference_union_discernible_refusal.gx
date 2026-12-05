@@ -1,0 +1,5 @@
+// Retyping a binding inside a reference-union equality comparison trips
+// `Discernible` ("the same runtime form"), which `Family::Retype` accepts as
+// an expected refusal (`typemorph`).
+// Found by dec04b (ryouko).
+{ let x = 1; let y = 2; let a = [1, 2]; let s = { let tm_f = |tm_x: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |#tm_d = ({ f: 9223372036854775807, g: 2 }), tm_x: i64| tm_d; tm_f(0) }); tm_g(0) }; tm_f(0) }); tm_f(0) }; let r = &x; let f = |p: &i64| p; let eq = |p, q| p == q; let t1 = { n: 1, r: &x }; let t2 = { n: 1, r: &x }; [&x == &x, r == &x, f(&x) == r, &x == &y, &x != &y, &a[0] == &a[0], 3, &s.f == &s.g, eq(&x, &x), eq(&x, &y), [&x, y < 5] == [&x, &y], t1 == t2, &mut 0 != &mut 100, &a[-1] == &a[1]] }

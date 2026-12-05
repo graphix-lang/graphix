@@ -1,0 +1,5 @@
+// `Holds::distributed_by` distributes `Error` over union payloads so a
+// `select` returning `[Error<i64>, Error<string>]` inside a labeled default
+// matches its annotation in both check and build.
+// Found by dec04a (ryouko).
+{ let b = true; let e: [Error<i64>, Error<string>] = { let tm_f = |#tm_d = select b { true => error(1), false => error("x") }, tm_x: i64| tm_d; tm_f(0) }; e }

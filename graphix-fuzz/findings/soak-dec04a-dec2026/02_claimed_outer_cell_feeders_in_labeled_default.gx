@@ -1,0 +1,4 @@
+// Claiming an outer cell lowers its feeders so `array::map` over `array::init`
+// with a `queuefn` call inside a labeled default elaborates identically in check and build.
+// Found by dec04a (ryouko).
+{ let i = 0; let clock = sys::time::timer; let q = queuefn(#clock, |x: i64| -> i64 x); let r = { let tm_f = |#tm_d = array::map(array::init(16, |j| j), |x| (q(x) ~ i, x)), tm_x: i64| tm_d; tm_f(0) }; i }

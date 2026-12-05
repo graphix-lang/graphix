@@ -1,0 +1,5 @@
+// Reloading a dynamic module whose signature declares a trait and impl
+// restores the outer `lexical.input` around `sig_traits` reinstall so
+// `env.names` keeps no orphaned entries across delete cycles.
+// Found by dec04a (ryouko/washu-chan).
+{ let c = i64:0; c <- select c < i64:2 { true => c + i64:1, false => never() }; let src: string = select c { i64:0 => "impl Show for i64 { let show = |x| \"a\" }; let v = Show::show(1)", _ => "impl Show for i64 { let show = |x| \"b\" }; let v = Show::show(2)" }; let st = mod d dynamic { sig { use core; trait Show { val show: fn(self) -> string }; impl Show for i64; val v: string }; source src }; (select c { i64:2 => c, _ => never() }) ~ (st, d::v) }

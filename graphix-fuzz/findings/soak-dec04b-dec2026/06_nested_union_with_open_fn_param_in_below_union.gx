@@ -1,0 +1,5 @@
+// `Solving::below_union` flattens nested `Type::Set` and `Type::Ref` members
+// so a function type with an open parameter matches a function member inside
+// a nested union identically in check and build.
+// Found by dec04b (washu-chan).
+{ let a = [|x| 0, "bar", 0, 2, 3]; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_x: i64| (a[{ let tm_f = |tm_x: i64| (2); tm_f(0) }]); tm_f(0) }?); tm_g(0) }; tm_f(0) } }

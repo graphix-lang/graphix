@@ -1,0 +1,4 @@
+// `queuefn` `WrapperApply` accepts a quiet non-bottom production when its
+// resident output is still bottom, matching constant-callee JIT fusion.
+// Found by dec04a (ryouko).
+{ let c = 0; c <- select c { n if n < 5 => n + 1, _ => never() }; let k = 100; let f = |x: i64, y: i64| -> i64 { let tm_f = |#tm_d = (x + y), tm_x: i64| tm_x; tm_f(0) }; let q = queuefn(#clock: c, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (f); tm_g(0) }; tm_f(0) }); let xs = select c { n if n < 2 => [1], _ => [1, 2] }; let rq = array::map(xs, |x| q(x, k)); select c { 5 => rq, _ => never() } }

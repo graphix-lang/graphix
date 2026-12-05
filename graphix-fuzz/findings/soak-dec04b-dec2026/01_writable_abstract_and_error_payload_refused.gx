@@ -1,0 +1,5 @@
+// expect: reject
+// A writable `.0` place on an `Abstract` or `Error` value is invariant in its
+// payload type (`Solving::part`), refusing writes of an incompatible type.
+// Found by dec04b (washu-chan).
+{ let step = 0; step <- select step { s if true => s + 1, _ => never() }; type C = Abstract<i64>; let c = C(5); let e: Error<i64> = error(1); let rc = &mut c.0; let re = &mut e.0; let before = once; let t1 = step; *rc <- |x| x; let t2 = step; (before, c.0, { let tm_f = |tm_x: i64| (e.0); tm_f(0) }, *rc, *re) }
