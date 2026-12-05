@@ -1,3 +1,79 @@
+# 0.10.0
+
+## Language and type system
+
+- **Traits and nominal abstract types** — `trait` / `impl` declarations (including
+  default methods and higher-kinded traits), built-in `Eq`, `Ord`, `Display`,
+  `Cast`, and `Collection` traits, and nominal `type T = Abstract<rep>` with
+  module-scoped representation visibility and `Data` / `Concrete` bounds
+- **Structured reactivity** — `seq` / `seqq` sequential step blocks (with `await`,
+  `until`, and `try ... with`), `on e { ... }` event-clocked blocks, and
+  `fresh e { ... }` resettable live blocks
+- **References and patterns** — read-only (`&T`) vs. writable (`&mut T`) references,
+  place references (`&s.f`, `&a[i]`, `&t.0`, `&m{k}`), native `List` literals and
+  patterns (`[<...>]`), or-patterns (`p1 | p2`), `name@` captures, and `select`
+  exhaustiveness checking
+- **Bounds-based type inference and modules** — rebuilt constraint-based type
+  checker with DAG-scaled type operations, Rust-2018-style `use` (`self`, `super`,
+  `package`), `catch(e) expr` error handlers, and `#[parallel]`, `#[serial]`,
+  `#[native]`, and `#[pure]` attributes
+
+## Compiler, JIT, and runtime
+
+- **Cranelift JIT fusion** — compiles pure expression graphs, native lists, and
+  inline collection and tail-recursive loops to native code with automatic kernel
+  eviction and memory relocation
+- **Parallel compilation and evaluation** — parallel module checking and code
+  generation, plus automatic serial-equivalent parallel subtree evaluation
+- **Session image caching** — caches compiled startup images on disk (`--no-cache`
+  to bypass) for fast cold starts
+- **Refined runtime semantics** — exact firing/bottom delivery algebra, boundary
+  walk pruning, pause-resume sleep/wake semantics, unbounded recursion with
+  activation and stack containment budgets, and a network-free core runtime
+  (`netidx` networking isolated to `sys::net`)
+
+## Tooling
+
+- **Live debugger** — `graphix --debug FILE` and `graphix debug` attach to a
+  running program for `print`, `list`, `watch`, `set`, `why`, `pause`, `step`,
+  and live Graphix evaluation
+- **Formatter and CLI** — `graphix fmt` canonical formatter (`--check`,
+  `--stdout`), `--check` and `--expand` modes, and unified checker/LSP query
+  resolution in `graphix lsp`
+
+## Standard library
+
+- **`sys::process`** — subprocess spawning, stdio redirection, `wait`, `pid`, and
+  `kill`
+- **Trait-based `sys::io`** — `Read`, `BufRead`, `Lines`, `Write`, and `Close`
+  traits across files, TCP, TLS, stdio, processes, and new in-memory `Cursor`,
+  `CursorMut`, and `Buffered` types with structured `IOErrorKind`
+- **`tui` additions** — new `tui::overlay`, `tui::line_edit`, and `tui::form`
+  modules, plus `tui::suspend` and `tui::exit`
+- **`core` updates** — `Collection` for arrays and lists, `core::range`, and
+  `#flush` / `#flush_before` options on `queue`
+
+## Breaking changes
+
+- `core::seq` renamed to `core::range` (`seq` is now a keyword); `queuefn`
+  `#trigger` renamed to `#clock`; `catch` syntax changed to `catch(e) expr`
+- References split into `&T` and `&mut T` (writable props such as
+  `gui::window(#size)` and `tui::mouse` now require `&mut`)
+- `sys::io` replaces `Stream<...>` with concrete types implementing the I/O
+  traits; `Result<'r: NoError, 'e>` constrains its ok branch; `print` / `println`
+  / `log` return `null`
+- Rust embedder crates: `graphix-rt` merged into `graphix-compiler`, and static
+  syntax/types extracted into `graphix-types`
+
+# 0.9.0
+
+- Replaced `fxhash` with `ahash` and `nohash` across the workspace
+- Upgraded `reedline` and workspace dependencies
+- Fixed a sorting bug in `gui::data_table` with large tables and updated
+  `data_table` examples
+- Fixed `tree-sitter-graphix` package dependencies, Emacs `graphix-mode.el`,
+  dev dependencies, and the package skeleton template
+
 # 0.8.0
 
 ## Editor tooling
