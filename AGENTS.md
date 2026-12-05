@@ -344,11 +344,13 @@ off-topic failure is discussed with Eric before it is fixed.
   `design/testing.md`.
 - **graphix-fuzz** (`design/graphix_fuzz.md`): node-walk vs JIT with a
   per-cycle trace oracle, cold and warm images, forked against serial,
-  watched by a debugger against alone, and check against build. Its `findings/` corpus is the regression gate:
-  `regress` runs every pin and compares its fused-region count and verdict
-  with `fusecheck.manifest` and `outcome.manifest`; after an intended
-  change, `fusecheck --bless` and `regress --bless` rewrite them (rebuild
-  to embed) and the diff is reviewed like code. Typemorph's must-reject
+  watched by a debugger against alone, and check against build. Its
+  `findings/` corpus is the regression gate: every fixed soak finding is
+  promoted as a pin under `findings/`, and `regress` runs every pin and
+  compares its fused-region count and verdict with `fusecheck.manifest`
+  and `outcome.manifest`; after adding pins or making an intended change,
+  `fusecheck --bless` and `regress --bless` rewrite them (rebuild to
+  embed) and the diff is reviewed like code. Typemorph's must-reject
   families each cite a checker rule (`design/must_reject.md`): a rule
   change updates its family in the same commit.
 - Soaks run under `nice -n 19` from a campaign-private copy of the binary,
