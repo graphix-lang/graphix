@@ -2306,18 +2306,19 @@ impl Module {
         ctx.pending_imports = pending;
         ctx.pending_names = names;
         if res.is_err() {
-            // before `drop_deferred`: a reference the body took under the
-            // module's statement cancels while it is still pending
-            let failed = self.set_aside();
-            self.retire(ctx, failed, Retire::Rollback);
-            ctx.drop_deferred();
-            self.loaded.env = env;
-            if let (Body::Dynamic { sig_env, .. }, Some(saved_sig)) =
-                (&mut self.body, sig_env)
-            {
-                *sig_env = saved_sig;
-            }
-            saved.restore(ctx);
+            saved.rollback(ctx, |ctx| {
+                // before `drop_deferred`: a reference the body took under the
+                // module's statement cancels while it is still pending
+                let failed = self.set_aside();
+                self.retire(ctx, failed, Retire::Rollback);
+                ctx.drop_deferred();
+                self.loaded.env = env;
+                if let (Body::Dynamic { sig_env, .. }, Some(saved_sig)) =
+                    (&mut self.body, sig_env)
+                {
+                    *sig_env = saved_sig;
+                }
+            });
         } else {
             load.keep_names(ctx.env.names_under(&self.scope.lexical));
         }
@@ -2753,7 +2754,9 @@ impl Module {
                 n.delete(ctx)
             }
         });
-        if let Some(own_types) = own_types {
+        if let Some(own_types) = own_types
+            && !matches!(kind, Retire::Rollback)
+        {
             for id in &own_types {
                 ctx.env.abstract_reps.remove(id);
             }
@@ -3090,10 +3093,12 @@ impl Update for Module {
                 let task = InTask::enter(task_id);
                 let _module = profile::module(&self.scope.lexical);
                 let writes = OwnWrites::enter(task_id);
+                let saved_reads = ctx.holder_reads.take();
                 let (checked, solved) =
                     bounds::in_task(bounds::checking(), Keeps::Before(task_id), || {
                         self.check_body(ctx)
                     });
+                ctx.holder_reads = saved_reads;
                 let res = match (checked, writes.foreign()) {
                     (res, None) => res,
                     (res, Some(w)) => {

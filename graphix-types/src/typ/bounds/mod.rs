@@ -15,7 +15,7 @@ use crate::{
         cast::numbers_ordered,
         cell_hash, node_addr, node_hash,
         setops::{WALK_PAIRS, strictly_identical, union_identical},
-        tvar::{AtLevel, Level, ShortName, TaskId, bind_epoch},
+        tvar::{AtLevel, Level, ShortName, TaskId, bind_epoch, current_task},
         variance,
     },
 };
@@ -1331,7 +1331,7 @@ impl Solving {
                 let mut c = cell.write();
                 // what flows into a cell an earlier task made widens a type
                 // the code around this one decides: refused, and not made
-                if !super::tvar::decided(&c) {
+                if !super::tvar::decided(&c) || self.keeps(&c) {
                     return None;
                 }
                 c.lower.push(t.clone());
@@ -2329,7 +2329,8 @@ impl Solving {
                             false => {
                                 let made = {
                                     let mut c = cell.write();
-                                    let made = super::tvar::decided(&c);
+                                    let made =
+                                        super::tvar::decided(&c) && !self.keeps(&c);
                                     if made {
                                         c.lower.push(Type::TVar(n.clone()))
                                     }
@@ -2431,18 +2432,25 @@ impl Solving {
     /// `a`, which is no open cell and no union, fits a member of the union
     /// `b`, whose members are `ms`.
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> Result<()> {
-        // a member that is a typedef's name is met as what it stands for
+        // a member that is a typedef's name or a nested union is met as its members
         let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-        for m in ms.iter().map(shallow) {
-            match &m {
-                Type::Ref(_) => members.push(m.lookup_ref(env)?),
-                _ => members.push(m),
+        let mut seen: Option<LPooled<AHashSet<Type>>> = None;
+        let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
+        while let Some(m) = stack.pop() {
+            match shallow(&m) {
+                Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
+                named @ Type::Ref(_) => {
+                    if seen.get_or_insert_with(LPooled::take).insert(named.clone()) {
+                        stack.push(named.lookup_ref(env)?);
+                    }
+                }
+                t => members.push(t),
             }
         }
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
         };
-        if members.iter().any(|m| strictly_identical(m, a))
+        if members.iter().any(|m| matches!(m, Type::Any) || strictly_identical(m, a))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))
         {
@@ -3322,7 +3330,13 @@ pub fn instantiate_through(
     if let Some(t) = with(|s| s.instantiate_into(&t, above, at, copies)) {
         return t;
     }
-    Solving::default().instantiate_into(&t, above, at, copies)
+    isolated().instantiate_into(&t, above, at, copies)
+}
+
+/// A standalone solver that leaves cells from earlier tasks untouched so an
+/// ephemeral epoch arena never leaks references into a longer-lived cell.
+fn isolated() -> Solving {
+    Solving { keeps: Keeps::Before(current_task()), ..Solving::default() }
 }
 
 /// Whether `t` holds an open cell no definition owns, which a use copies
@@ -3403,7 +3417,7 @@ fn instance_above(
         deriving: true,
         leaves: leaves.iter().cloned().collect(),
         signature: true,
-        ..Solving::default()
+        ..isolated()
     };
     let mut copies = AHashMap::default();
     let stripped = strip_unused_defaults(def, at, leaves);
@@ -3495,7 +3509,7 @@ pub fn fits(
     };
     match with(fits) {
         Some(r) => r,
-        None => fits(&mut Solving::default()),
+        None => fits(&mut isolated()),
     }
 }
 
@@ -7530,7 +7544,7 @@ pub(crate) fn meet_types(env: &Env, ts: &[Type]) -> Option<Type> {
     if ts.is_empty() {
         return None;
     }
-    let mut s = Solving::default();
+    let mut s = isolated();
     s.meet(env, ts).ok().filter(|t| !matches!(t, Type::Bottom))
 }
 
@@ -7739,17 +7753,17 @@ impl Solving {
                 let updated = Type::Struct(Arc::from_iter(fs));
                 self.constrain(env, &updated, out).map(|()| true)
             }
-            (Type::Abstract { id, params }, Use::Index { i: 0, out, from, .. }) => {
+            (Type::Abstract { id, params }, Use::Index { i: 0, out, write, from }) => {
                 match env.abstract_rep(*id, from).and_then(|_| rep(env, id, params)) {
-                    Some(rep) => self.constrain(env, &rep, out).map(|()| true),
+                    Some(rep) => self.part(env, &rep, out, *write).map(|()| true),
                     None => bail!(
                         "the definition of {a} is not visible here, so its payload \
                          cannot be read"
                     ),
                 }
             }
-            (Type::Error(t), Use::Index { i: 0, out, .. }) => {
-                self.constrain(env, t, out).map(|()| true)
+            (Type::Error(t), Use::Index { i: 0, out, write, .. }) => {
+                self.part(env, t, out, *write).map(|()| true)
             }
             (Type::Tuple(ts), Use::Index { i, out, write, .. }) => match ts.get(*i) {
                 Some(t) => self.part(env, t, out, *write).map(|()| true),

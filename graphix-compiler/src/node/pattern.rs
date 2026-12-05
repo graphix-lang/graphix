@@ -1,6 +1,7 @@
 use crate::{
     BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Scope, SourcePosition, Tag,
     TagValue, abstract_value,
+    branch::Stamp,
     env::{ChangesLater, Env, scope_kind},
     expr::{
         AbstractOf, Apart, ExprId, ManyMembers, Name, Origin, Pattern, StructurePattern,
@@ -3038,7 +3039,7 @@ impl PatternNode {
         v: &Value,
         tag: Tag,
         held: bool,
-    ) -> SmallVec<[(BindId, Option<(TagValue, u64)>); 4]> {
+    ) -> SmallVec<[(BindId, Option<(TagValue, Stamp)>); 4]> {
         let mut saved = SmallVec::new();
         self.structure_predicate
             .ids(&mut |id| saved.push((id, ctx.rt.store_get(&id).cloned())));
@@ -3071,7 +3072,7 @@ impl PatternNode {
     pub(super) fn retract(
         &self,
         ctx: &mut ExecCtx<'_>,
-        saved: SmallVec<[(BindId, Option<(TagValue, u64)>); 4]>,
+        saved: SmallVec<[(BindId, Option<(TagValue, Stamp)>); 4]>,
     ) {
         for (id, prev) in saved {
             ctx.event.variables.remove(&id);

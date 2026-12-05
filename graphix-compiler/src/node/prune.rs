@@ -109,8 +109,8 @@ impl Prune {
     /// save/restore (such as `PatternNode::retract` putting back a prior
     /// cycle's entry verbatim) or a quiet standing rewrite of the same value.
     fn store_unchanged(
-        pre: Option<&(TagValue, u64)>,
-        post: Option<&(TagValue, u64)>,
+        pre: Option<&(TagValue, branch::Stamp)>,
+        post: Option<&(TagValue, branch::Stamp)>,
     ) -> bool {
         match (pre, post) {
             (None, None) => true,

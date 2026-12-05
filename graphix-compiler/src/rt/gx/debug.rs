@@ -292,7 +292,7 @@ pub(crate) fn held(ctx: &ExecState, bind: &Arc<Bind>) -> Option<Held> {
     Some(Held {
         bind,
         value: entry.filter(|(tv, _)| !tv.is_bottom()).map(|(tv, _)| tv.value_cloned()),
-        written: entry.map(|(_, at)| *at),
+        written: entry.and_then(|(_, at)| at.cycle()),
     })
 }
 
@@ -586,7 +586,7 @@ impl GX {
         for w in self.debug.watches.iter() {
             let var = self.ctx.rt.var_of(w.bind.id());
             let Some((tv, at)) = self.ctx.rt.store.get(&var.id()) else { continue };
-            if *at == cycle {
+            if at.delivered_in(cycle) {
                 let value = (!tv.is_bottom()).then(|| tv.value_cloned());
                 if !quiet && w.stop.as_ref().is_some_and(|s| s.met(value.as_ref())) {
                     stop = stop.or(Some(Paused::Break { watch: w.n }))

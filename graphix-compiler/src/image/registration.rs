@@ -320,12 +320,13 @@ impl ExecCtx<'_> {
                 Ok(Registration { nodes, scope, program })
             }
             Err(e) => {
-                for (_, mut n) in nodes {
-                    n.delete(self);
-                }
-                self.drop_deferred();
-                self.fusion.forget_restored_since(mark);
-                saved.restore(self);
+                saved.rollback(self, |ctx| {
+                    for (_, mut n) in nodes {
+                        n.delete(ctx);
+                    }
+                    ctx.drop_deferred();
+                    ctx.fusion.forget_restored_since(mark);
+                });
                 Err(e)
             }
         }

@@ -1,6 +1,6 @@
 use crate::{
     BindId, CustomBuiltinType, ExecState, TagValue,
-    branch::{Var, VarAliases},
+    branch::{Stamp, Var, VarAliases},
     expr::{Expr, ExprId},
     node::place::{Path, RefPath, VarUpdate},
     prune::Reader,
@@ -360,7 +360,7 @@ impl Readers {
 pub struct GXRt {
     /// The (production, cycle-stamp) of every bound variable's last
     /// delivery; the cross-cycle read is [`GXRt::store`].
-    pub(super) store: IntMap<BindId, (TagValue, u64)>,
+    pub(super) store: IntMap<BindId, (TagValue, Stamp)>,
     /// Bumped after each cycle's nodes ran; also the trace
     /// recorder's cycle number.
     pub(super) cycle: u64,
@@ -400,7 +400,7 @@ pub struct GXRt {
 
 impl GXRt {
     /// The whole store.
-    pub fn store(&self) -> &IntMap<BindId, (TagValue, u64)> {
+    pub fn store(&self) -> &IntMap<BindId, (TagValue, Stamp)> {
         &self.store
     }
 
@@ -468,7 +468,7 @@ impl Default for GXRt {
 }
 
 impl GXRt {
-    pub fn store_get(&self, var: Var) -> Option<&(TagValue, u64)> {
+    pub fn store_get(&self, var: Var) -> Option<&(TagValue, Stamp)> {
         self.store.get(&var.id())
     }
 
@@ -514,7 +514,7 @@ impl GXRt {
     }
 
     pub fn store_insert(&mut self, var: Var, tv: TagValue) {
-        self.store.insert(var.id(), (tv, self.cycle));
+        self.store.insert(var.id(), (tv, Stamp::at(self.cycle)));
     }
 
     pub fn store_remove(&mut self, var: Var) {
@@ -531,7 +531,7 @@ impl GXRt {
         }
     }
 
-    pub fn store_put(&mut self, var: Var, entry: Option<(TagValue, u64)>) {
+    pub fn store_put(&mut self, var: Var, entry: Option<(TagValue, Stamp)>) {
         let id = var.id();
         match entry {
             None => self.store.remove(&id),

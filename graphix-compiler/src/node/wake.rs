@@ -5,7 +5,9 @@
 
 use super::{VarRead, read_var};
 use crate::{
-    BindId, Event, ExecCtx, Refs, TagValue, View, branch::Prior, env::Env,
+    BindId, Event, ExecCtx, Refs, TagValue, View,
+    branch::{Prior, Stamp},
+    env::Env,
     prune::BoundaryRef,
 };
 use nohash::{IntMap, IntSet};
@@ -81,6 +83,13 @@ pub(crate) struct CatchUp {
 }
 
 impl CatchUp {
+    /// Whether a store entry with `stamp` reaches this catch-up scope: a
+    /// fresh frame takes any standing value, while a tracker scope takes
+    /// only values actually delivered from `unseen` on.
+    fn reached_by(&self, stamp: Stamp) -> bool {
+        matches!(self.kind, CatchUpKind::Fresh) || stamp.delivered_since(self.unseen)
+    }
+
     /// Whether a fire of `id` no reader saw is this evaluation's: by the
     /// bit of the innermost select that tracks `id`, which it takes.
     fn owes(&self, id: &BindId) -> bool {
@@ -181,7 +190,7 @@ pub(crate) fn owed(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
         && ctx
             .rt
             .store_get(id)
-            .is_some_and(|(tv, stamp)| *stamp >= scope.unseen && !tv.tag().is_bottom())
+            .is_some_and(|(tv, stamp)| scope.reached_by(*stamp) && !tv.tag().is_bottom())
         && scope.owes(id)
 }
 
@@ -202,13 +211,13 @@ pub(crate) fn stands_since(
     ctx: &ExecCtx<'_>,
     id: &BindId,
     delivered: &TagValue,
-) -> Option<u64> {
+) -> Option<Stamp> {
     let tag = delivered.tag();
     if !ctx.event.wake() || tag.triggers() || tag.moved() || ctx.catch_up.is_none() {
         return None;
     }
     let (_, stamp) = ctx.rt.store_get_var(ctx.rt.var_of(*id))?;
-    (*stamp < ctx.rt.cycle()).then_some(*stamp)
+    (!stamp.delivered_in(ctx.rt.cycle())).then_some(*stamp)
 }
 
 /// Deliver, fired at its standing value, each input `fill` names that the
@@ -502,7 +511,10 @@ impl TrackedFires {
                 if !learned[i].contains(id)
                     && pending.contains(id)
                     && let Some(woke) = woke
-                    && ctx.rt.store_get(id).is_some_and(|(_, stamp)| *stamp >= woke)
+                    && ctx
+                        .rt
+                        .store_get(id)
+                        .is_some_and(|(_, stamp)| stamp.delivered_since(woke))
                 {
                     Arc::make_mut(pending).remove(id);
                 }
@@ -863,7 +875,9 @@ impl TrackedFires {
             return;
         }
         let stale = |id: &BindId| {
-            ctx.rt.store_get(id).is_none_or(|(_, written)| *written < since)
+            ctx.rt
+                .store_get(id)
+                .is_none_or(|(_, written)| !written.delivered_since(since))
         };
         if inputs.iter().any(|id| self.pending.contains(id) && stale(id)) {
             Arc::make_mut(&mut self.pending)

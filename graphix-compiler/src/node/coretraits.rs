@@ -22,6 +22,7 @@ use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use netidx_value::Value;
+use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -277,6 +278,23 @@ pub struct CoreHookSites {
     /// Bumped at each dynamic module load: a site built before it may
     /// call a method binding the load rebound.
     generation: u64,
+    /// Depth of active compile rollbacks: while non-zero, [`drop_sites`]
+    /// leaves live hook sites alone so [`crate::Saved::restore`] never
+    /// resurrects deleted hook bindings in `env.by_id`.
+    rolling_back: usize,
+}
+
+pub(crate) struct RollbackGuard<'a>(&'a Mutex<CoreHookSites>);
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().rolling_back -= 1;
+    }
+}
+
+pub(crate) fn enter_rollback(sites: &Mutex<CoreHookSites>) -> RollbackGuard<'_> {
+    sites.lock().rolling_back += 1;
+    RollbackGuard(sites)
 }
 
 impl CoreHookSites {
@@ -301,7 +319,7 @@ impl CoreHookSites {
 
 impl Default for CoreHookSites {
     fn default() -> Self {
-        Self { sites: AHashMap::new(), spare: Vec::new(), generation: 0 }
+        Self { sites: AHashMap::new(), spare: Vec::new(), generation: 0, rolling_back: 0 }
     }
 }
 
@@ -505,6 +523,9 @@ pub(crate) fn drop_sites(
 ) {
     let mut dropped: LPooled<Vec<SiteEntry>> = {
         let mut reg = ctx.core_hook_sites.lock();
+        if reg.rolling_back > 0 {
+            return;
+        }
         let env = &ctx.cx.env;
         let keys: LPooled<Vec<(Method, AbstractId)>> =
             reg.sites.keys().filter(|(m, id)| gone(env, m.of(), *id)).copied().collect();

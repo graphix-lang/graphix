@@ -648,3 +648,64 @@ async fn load_with_resolvers_cleans_up_between_programs() -> Result<()> {
     }
     Ok(())
 }
+
+/// Embedder writes arriving in the same input batch before `Delete`, or after
+/// `Delete`, never re-insert a deleted binding into `rt.store`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedder_writes_to_deleted_bindings_do_not_leak_store() -> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    gx.wait_idle().await?;
+    let base = gx.env_stats().await?;
+    let path_x = ModPath::from(["x"]);
+    let path_s = ModPath::from(["s"]);
+    let path_r = ModPath::from(["r"]);
+    for _ in 0..3 {
+        let m = gx
+            .compile(literal!("let x: i64 = 0; let s = {a: 1, b: 2}; let r = &mut s.a"))
+            .await?;
+        gx.wait_idle().await?;
+        let env = gx.get_env().await?;
+        let x_bid = env.lookup_bind(&Scope::root().lexical, &path_x)?.context("x")?.1.id;
+        let s_bid = env.lookup_bind(&Scope::root().lexical, &path_s)?.context("s")?.1.id;
+        let r_ref = gx.compile_ref_by_name(&env, &Scope::root(), &path_r).await?;
+        let cell = r_ref.last.clone().context("r has no value")?.cast_to::<BindId>()?;
+        drop(r_ref);
+        gx.wait_idle().await?;
+
+        // Hold the runtime inside `process_input_batch` so `Set`, `SetMany`,
+        // `SetDeref`, and `Delete` are drained together in the next batch.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gx_hold = gx.clone();
+        let hold = tokio::spawn(async move {
+            gx_hold
+                .with_ctx(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+        });
+        entered_rx.await?;
+        let sv = rep::structure([
+            (literal!("a"), Value::I64(3)),
+            (literal!("b"), Value::I64(4)),
+        ]);
+        gx.set(x_bid, Value::I64(1))?;
+        gx.set_many([(x_bid, Value::I64(2)), (s_bid, sv)])?;
+        gx.set_deref(cell, Value::I64(4))?;
+        drop(m);
+        let _ = release_tx.send(());
+        hold.await??;
+        gx.wait_idle().await?;
+        assert_eq!(gx.env_stats().await?, base, "same-batch write + delete leaked");
+
+        // Writes arriving after `Delete` are refused and do not touch `store`.
+        gx.set(x_bid, Value::I64(5))?;
+        gx.set_many([(x_bid, Value::I64(6))])?;
+        gx.set_deref(cell, Value::I64(7))?;
+        gx.wait_idle().await?;
+        assert_eq!(gx.env_stats().await?, base, "post-delete write leaked");
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
 use crate::{
     BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, Event, ExecCtx, Node, NodeView,
     ParMode, PrintFlag, Refs, Restore, Scope, Tag, TagValue, Update, View,
-    branch::{Live, as_part, fork_point, on_pool, timed},
+    branch::{Live, Stamp, as_part, fork_point, on_pool, timed},
     cost::{ForkSite, Meter},
     defer_unresolved_names, env, errf,
     explain::{self, Because, Explain, Note},
@@ -102,7 +102,7 @@ pub(crate) enum VarRead<'a> {
     Late(&'a TagValue),
     /// A standing store entry, stamped in an earlier cycle: the value
     /// channel. Readers view it Stale, or Fired at a birth.
-    Standing(&'a (TagValue, u64)),
+    Standing(&'a (TagValue, Stamp)),
 }
 
 impl<'a> VarRead<'a> {
@@ -114,7 +114,7 @@ impl<'a> VarRead<'a> {
         &self,
         ctx: &ExecCtx<'_>,
         id: &BindId,
-    ) -> Option<(&'a TagValue, u64)> {
+    ) -> Option<(&'a TagValue, Stamp)> {
         match *self {
             VarRead::Standing((tv, stamp)) => Some((tv, *stamp)),
             VarRead::Delivered(tv) => wake::stands_since(ctx, id, tv).map(|s| (tv, s)),
@@ -155,7 +155,9 @@ pub(crate) fn read_var<'a>(ctx: &'a ExecCtx<'_>, id: &BindId) -> Option<VarRead<
         return Some(VarRead::Delivered(tv));
     }
     match ctx.rt.store_get_var(ctx.rt.var_of(*id)) {
-        Some((tv, stamp)) if *stamp == ctx.rt.cycle() => Some(VarRead::Delivered(tv)),
+        Some((tv, stamp)) if stamp.delivered_in(ctx.rt.cycle()) => {
+            Some(VarRead::Delivered(tv))
+        }
         Some(standing) => Some(VarRead::Standing(standing)),
         None => None,
     }

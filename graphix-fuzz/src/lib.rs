@@ -8232,6 +8232,8 @@ mod tests {
                 "{ let m = 1; let src = [m]; src <- [2]; let w = m + 1; (src, w) }",
                 "retype#",
             ),
+            // retyping `y` makes the reference union collide on runtime form at `==`
+            ("{ let x = 1; let y = 2; [&x, y < 5] == [&x, &y] }", "retype#"),
             ("{ let x = 1; let r = &mut x; let y = 2; *r <- 5; x + y }", "ref-write#"),
             // a use before the write that needs `r` writable refuses first
             (

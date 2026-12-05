@@ -1526,3 +1526,18 @@ run!(
     refused("can't write through a read-only reference (&Array<i64>)");
     FuseExpect::None
 );
+
+// A writable `.0` place on an abstract or error value is invariant in its
+// payload type, matching tuple places.
+run!(
+    writable_abstract_payload_is_held_to_the_declared_rep,
+    "{ type Box = Abstract<i64>; let b: Box = Box(1); let r = &mut b.0; *r <- \"s\"; b.0 + 1 }",
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+run!(
+    writable_error_payload_is_held_to_the_declared_payload,
+    "{ let e: Error<i64> = error(1); let r = &mut e.0; *r <- \"s\"; e.0 + 1 }",
+    refused("i64 does not contain string");
+    FuseExpect::None
+);

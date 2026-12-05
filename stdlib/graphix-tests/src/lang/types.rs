@@ -19496,3 +19496,59 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    runtime_bind_dropping_arena_leaves_outer_scheme_cells_intact,
+    r#"{
+    let rec f = |k: i64| -> i64 select k {
+        0 => 0,
+        _ => ({ let g = |u| array::len; g(0) })(array::map([], |r| array::map(r, |x| "c"))) + f(k - 1)
+    };
+    let d = array::iter([20, 1, 20, 1, 3]);
+    let r = f(d);
+    select count(r) { 5 => r, _ => never() }
+}"#,
+    prints("i64:0");
+    FuseExpect::None
+);
+
+run!(
+    holder_literal_does_not_hoist_inner_scheme_with_deeper_cells,
+    r#"[math::pow, {
+    let r = &{
+        let outer = |x: i64| (
+            {
+                let make = |y: i64| (
+                    |#d = 2, z: i64| {
+                        let inner = |a: i64| d;
+                        ({ let h = |#p = inner, b: i64| p; h(0) })(0)
+                    }
+                );
+                let cur = make(0);
+                cur(0)
+            }
+        );
+        outer(0)
+    };
+    *r
+}][1]$"#,
+    prints("i64:2");
+    FuseExpect::None
+);
+
+run!(
+    nested_union_with_open_function_parameter_matches_member,
+    r#"{
+    let a = [|x| 0, "bar", 1, 2];
+    let outer = |u: i64| {
+        let mid = |v: i64| ({
+            let inner = |w: i64| a[2];
+            inner(0)
+        }?);
+        mid(0)
+    };
+    outer(0)
+}"#,
+    prints("i64:1");
+    FuseExpect::None
+);

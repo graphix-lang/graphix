@@ -4143,3 +4143,48 @@ run!(
     refused("no module `super::sys` in scope");
     FuseExpect::None
 );
+
+// Rolling back a failed dynamic reload leaves live core-trait hook sites
+// intact so restoring `env` never resurrects deleted hook bindings in `by_id`.
+async fn failed_dynamic_reload_preserves_live_core_hook_bindings(
+    mode: Mode,
+) -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{fixture_runtime, next_update};
+
+    let code = ArcStr::from(
+        r##"{
+            let ep = 0;
+            ep <- select ep { n if n < 8 => n + 1, _ => never() };
+            let src: string = never();
+            src <- select ep {
+                1 => r#"type C = Abstract<i64>; impl Display for C { let fmt = |c| "A<[c.0]>" }; let f = |x: i64| str::len("[C(x)]")"#,
+                3 => r#"type C = Abstract<string>; impl Display for C { let fmt = |c| "B<[c.0]>" }; let other = 1"#,
+                5 => r#"let f = |x: i64| x"#,
+                _ => never()
+            };
+            let st = mod d dynamic {
+                sig { use core; use str; val f: fn(x: i64) -> i64 };
+                source src
+            };
+            let v = d::f(ep);
+            select ep { 8 => ep ~ v, _ => never() }
+        }"##,
+    );
+    let (ctx, mut rx) = fixture_runtime([], &crate::TEST_REGISTER, mode, |_| {}).await?;
+    let mut after = [0usize; 3];
+    for slot in &mut after {
+        let compiled = ctx.rt.compile(code.clone()).await?;
+        let val = next_update(&ctx.rt, &mut rx, compiled.exprs[0].id).await?;
+        assert_eq!(val, Value::I64(8), "{mode:?}");
+        drop(compiled);
+        ctx.rt.wait_idle().await?;
+        *slot = ctx.rt.env_stats().await?.by_id_len;
+    }
+    ctx.shutdown().await;
+    assert_eq!(after[0], after[1], "{mode:?}: by_id_len grew: {after:?}");
+    assert_eq!(after[1], after[2], "{mode:?}: by_id_len grew: {after:?}");
+    Ok(())
+}
+
+modes!(failed_dynamic_reload_preserves_live_core_hook_bindings);

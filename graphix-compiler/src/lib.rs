@@ -4185,6 +4185,21 @@ impl Saved {
         }
     }
 
+    /// Tear down nodes compiled since [`Self::take`] and restore the saved
+    /// compiler state. Live core-trait hook sites are kept intact across
+    /// `teardown`: nodes that never ran built none, and dropping a live site
+    /// before [`Self::restore`] would resurrect its `env.by_id` bindings.
+    pub(crate) fn rollback<'a>(
+        self,
+        ctx: &mut ExecCtx<'a>,
+        teardown: impl FnOnce(&mut ExecCtx<'a>),
+    ) {
+        let _guard = node::coretraits::enter_rollback(ctx.core_hook_sites);
+        teardown(ctx);
+        drop(_guard);
+        self.restore(ctx);
+    }
+
     pub fn restore(self, ctx: &mut CompileCtx) {
         let Saved {
             env,
@@ -4553,9 +4568,10 @@ fn abandon_stmt(
     if ctx.env.ide.is_lsp() {
         ctx.partial_env = Some(ctx.env.clone());
     }
-    node.delete(ctx);
-    ctx.drop_deferred();
-    saved.restore(ctx);
+    saved.rollback(ctx, |ctx| {
+        node.delete(ctx);
+        ctx.drop_deferred();
+    });
     e
 }
 

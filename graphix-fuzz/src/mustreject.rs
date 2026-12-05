@@ -114,6 +114,7 @@ impl Family {
                 "does not contain",
                 "will never match",
                 "refuses",
+                "the same runtime form",
             ],
             Family::FunctionBound => &["must be Function here"],
             Family::RefWrite => &["read-only reference", "does not contain &"],

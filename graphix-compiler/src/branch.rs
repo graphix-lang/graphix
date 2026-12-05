@@ -42,8 +42,42 @@ use triomphe::Arc;
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
+/// The cycle a store entry was last delivered (fired or moved), or
+/// [`Self::NEVER`] for a quiet standing entry that has never been delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp(u64);
+
+impl Stamp {
+    pub const NEVER: Self = Self(u64::MAX);
+
+    #[inline]
+    pub const fn at(cycle: u64) -> Self {
+        Self(cycle)
+    }
+
+    #[inline]
+    pub const fn cycle(self) -> Option<u64> {
+        if self.0 == u64::MAX { None } else { Some(self.0) }
+    }
+
+    #[inline]
+    pub const fn delivered_in(self, cycle: u64) -> bool {
+        self.0 == cycle
+    }
+
+    #[inline]
+    pub const fn delivered_since(self, cycle: u64) -> bool {
+        self.0 != u64::MAX && self.0 >= cycle
+    }
+
+    #[inline]
+    pub const fn delivered_after(self, cycle: u64) -> bool {
+        self.0 != u64::MAX && self.0 > cycle
+    }
+}
+
 /// The value of a store entry; `None` for a bottom or no entry.
-pub(crate) fn stored_value(e: Option<&(TagValue, u64)>) -> Option<Value> {
+pub(crate) fn stored_value(e: Option<&(TagValue, Stamp)>) -> Option<Value> {
     e.and_then(
         |(tv, _)| if tv.tag().is_bottom() { None } else { Some(tv.value_cloned()) },
     )
@@ -51,12 +85,12 @@ pub(crate) fn stored_value(e: Option<&(TagValue, u64)>) -> Option<Value> {
 
 /// The stamp of a standing entry replacing `e` in `cycle`: a standing
 /// entry is no delivery, so it keeps the stamp of the last one from an
-/// earlier cycle, else an earlier cycle's, which no same-cycle reader
-/// sees as delivered.
-pub(crate) fn standing_stamp(e: Option<&(TagValue, u64)>, cycle: u64) -> u64 {
+/// earlier cycle, else [`Stamp::NEVER`], which no same-cycle reader sees
+/// as delivered and no catch-up scope takes for a fire.
+pub(crate) fn standing_stamp(e: Option<&(TagValue, Stamp)>, cycle: u64) -> Stamp {
     match e {
-        Some((_, stamp)) if *stamp < cycle => *stamp,
-        _ => cycle.wrapping_sub(1),
+        Some((_, stamp)) if !stamp.delivered_in(cycle) => *stamp,
+        _ => Stamp::NEVER,
     }
 }
 
@@ -445,7 +479,7 @@ pub struct ForkRt {
     cycle: u64,
     /// Under `GRAPHIX_PAR_AUDIT`, every variable this branch read.
     reads: Option<Mutex<IntSet<BindId>>>,
-    store: IntMap<BindId, Option<(TagValue, u64)>>,
+    store: IntMap<BindId, Option<(TagValue, Stamp)>>,
     ref_paths: IntMap<BindId, Option<RefPath>>,
     /// The readers this branch registered, which the runtime learns only
     /// at the merge: a delivery this cycle marks them too.
@@ -757,12 +791,12 @@ impl<'a> RtView<'a> {
     /// The (production, cycle stamp) of `id`'s last delivery; see
     /// [`crate::rt::GXRt::store_get`].
     #[inline]
-    pub fn store_get(&self, id: &BindId) -> Option<&(TagValue, u64)> {
+    pub fn store_get(&self, id: &BindId) -> Option<&(TagValue, Stamp)> {
         self.store_get_var(self.var_of(*id))
     }
 
     #[inline]
-    pub fn store_get_var(&self, var: Var) -> Option<&(TagValue, u64)> {
+    pub fn store_get_var(&self, var: Var) -> Option<&(TagValue, Stamp)> {
         let mut view: &RtView<'_> = self;
         loop {
             match view {
@@ -796,7 +830,7 @@ impl<'a> RtView<'a> {
         match self {
             Self::Root(r) => r.store_insert(var, tv),
             Self::Fork(f) => {
-                f.store.insert(var.0, Some((tv, f.cycle)));
+                f.store.insert(var.0, Some((tv, Stamp::at(f.cycle))));
             }
         }
     }
@@ -851,11 +885,11 @@ impl<'a> RtView<'a> {
     }
 
     /// See [`crate::rt::GXRt::store_put`].
-    pub fn store_put(&mut self, id: BindId, entry: Option<(TagValue, u64)>) {
+    pub fn store_put(&mut self, id: BindId, entry: Option<(TagValue, Stamp)>) {
         self.store_put_var(self.var_of(id), entry)
     }
 
-    fn store_put_var(&mut self, var: Var, entry: Option<(TagValue, u64)>) {
+    fn store_put_var(&mut self, var: Var, entry: Option<(TagValue, Stamp)>) {
         match self {
             Self::Root(r) => r.store_put(var, entry),
             Self::Fork(f) => {
@@ -1580,7 +1614,7 @@ pub(crate) struct AloneAudit {
     pub(crate) effects: SmallVec<[&'static str; 4]>,
     pub(crate) own: LPooled<Vec<(BindId, TagValue, Option<TagValue>)>>,
     pub(crate) store_deltas:
-        LPooled<Vec<(BindId, Option<(TagValue, u64)>, Option<(TagValue, u64)>)>>,
+        LPooled<Vec<(BindId, Option<(TagValue, Stamp)>, Option<(TagValue, Stamp)>)>>,
     pub(crate) paths_changed: LPooled<Vec<BindId>>,
 }
 
@@ -2359,7 +2393,7 @@ mod tests {
         let mut right = unsafe { Branch::new(&ctx) };
         left.rt.reads = Some(Mutex::new(IntSet::from_iter([x])));
         right.rt.reads = Some(Mutex::new(IntSet::default()));
-        right.rt.store.insert(x, Some((TagValue::fired(Value::I64(1)), 0)));
+        right.rt.store.insert(x, Some((TagValue::fired(Value::I64(1)), Stamp::at(0))));
         audit_in_order(&[&left, &right]);
     }
 

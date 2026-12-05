@@ -240,7 +240,9 @@ took from `v` stays affected past the rebinding); one that only may (a
 module) hides nothing for sure, and a lambda's parameter or an arm's name
 binds inside its own expression. A data-predicate refusal (`'a: JsonData
 refuses ..`) is the mutation's too, where the retyped value is written
-out. A `let`
+out, and so is a same-runtime-form refusal (`Discernible`), where
+retyping a binding makes a reference union built from it collide at a
+comparison or match. A `let`
 over ⊥ is skipped: its type is a cell the first use decides, so an
 inserted writer decides it (`ExprTypeSite::cell` marks it). So is a
 `let` over a call whose callee's declared type returns a cell that no

@@ -261,7 +261,10 @@ impl SeqMachine {
             // so write `pc` directly and notify external readers once after
             // the loop.
             let tv = TagValue::fired(at.clone());
-            ctx.rt.store_put(*pc_id, Some((tv.clone(), ctx.rt.cycle())));
+            ctx.rt.store_put(
+                *pc_id,
+                Some((tv.clone(), crate::branch::Stamp::at(ctx.rt.cycle()))),
+            );
             ctx.event.variables.insert(*pc_id, tv);
             handoff_pc = Some(at);
             *current = Some(n);

@@ -88,6 +88,10 @@ pub(crate) struct HolderReads {
     /// The binding read, its scheme, and the copy: a binding that is
     /// another's scheme as it is (`let t = x`) shares that one's copy.
     copies: SmallVec<[(BindId, Type, Type); 4]>,
+    /// Bindings defined inside a scope not enclosing `level` (and scheme
+    /// aliases of them): their schemes may hold cells outside `level`'s
+    /// ancestry and must not be instantiated at `level`.
+    excluded: SmallVec<[BindId; 4]>,
 }
 
 impl HolderReads {
@@ -595,14 +599,22 @@ fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type>
 
 /// A `Held::Scheme` binding forwards the target binding's scheme without
 /// instantiating a throwaway copy at the forwarding `Ref`.
-fn forward_scheme_ref(node: &mut Node, ctx: &CompileCtx, scheme: &Type) {
+fn forward_scheme_ref(
+    node: &mut Node,
+    ctx: &CompileCtx,
+    scheme: &Type,
+) -> Option<BindId> {
     if let Some(r) = node.downcast_mut::<Ref>() {
         if ctx.env.poly_binds.contains(&r.id) {
             r.typ = scheme.clone();
             r.signature = Signature::Decided;
+            return Some(r.id);
         }
+        None
     } else if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
-        forward_scheme_ref(&mut p.n, ctx, scheme);
+        forward_scheme_ref(&mut p.n, ctx, scheme)
+    } else {
+        None
     }
 }
 
@@ -751,7 +763,7 @@ impl Bind {
         self.pattern.ids(&mut |id| {
             if !ctx.event.variables.contains_key(&id)
                 && let Some((tv, stamp)) = ctx.rt.store_get(&id)
-                && *stamp > slept_at
+                && stamp.delivered_after(slept_at)
                 && !tv.tag().is_bottom()
             {
                 late.push((id, TagValue::fired(tv.value_cloned())))
@@ -1142,13 +1154,14 @@ impl Bind {
                     solving(|s| s.generalize(&ctx.env, t, depth, mark))
                 };
                 let _at = AtLevel::enter(level);
-                let opens = single
-                    && b.typ.is_none()
-                    && ctx.holder_reads.is_none()
-                    && holds_literally(&b.value);
+                let saved_reads = ctx.holder_reads.take();
+                let opens = single && b.typ.is_none() && holds_literally(&b.value);
                 if opens {
-                    ctx.holder_reads =
-                        Some(HolderReads { level, copies: SmallVec::new() })
+                    ctx.holder_reads = Some(HolderReads {
+                        level,
+                        copies: SmallVec::new(),
+                        excluded: SmallVec::new(),
+                    })
                 }
                 // a recursive definition's name is its own signature while
                 // it is checked, whatever its let writes: its body calls
@@ -1161,8 +1174,12 @@ impl Bind {
                 if own.is_some() {
                     self.pattern.ids(&mut |id| ctx.env.retype(id, self.typ.clone()))
                 }
-                if opens {
-                    ctx.holder_reads = None
+                ctx.holder_reads = saved_reads;
+                if let Some(r) = ctx.holder_reads.as_mut()
+                    && around.depth() >= r.level.depth()
+                    && around != r.level
+                {
+                    self.pattern.ids(&mut |id| r.excluded.push(id));
                 }
                 checked?;
                 let value = node.typ().clone();
@@ -1247,7 +1264,12 @@ impl Bind {
                 }
             }
             Held::Scheme => {
-                forward_scheme_ref(node, ctx, &self.typ);
+                let target = forward_scheme_ref(node, ctx, &self.typ);
+                if let Some(r) = ctx.holder_reads.as_mut()
+                    && target.is_some_and(|id| r.excluded.contains(&id))
+                {
+                    self.pattern.ids(&mut |id| r.excluded.push(id));
+                }
                 wrap!(node, node.typecheck0(ctx))?
             }
         }
@@ -1804,7 +1826,10 @@ impl Ref {
             bail!("BUG missing bind {:?}", self.id)
         };
         let mut copies = AHashMap::default();
-        let mut reads = ctx.holder_reads.as_mut().filter(|_| shared);
+        let mut reads = ctx
+            .holder_reads
+            .as_mut()
+            .filter(|r| shared && !r.excluded.contains(&self.id));
         let one = match reads.as_ref().and_then(|r| r.copy_of(self.id, &scheme)) {
             Some(one) => one.clone(),
             None => {

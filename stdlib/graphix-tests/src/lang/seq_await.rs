@@ -183,3 +183,19 @@ async fn idle_live_step_warning(mode: Mode) -> Result<()> {
 }
 
 modes!(idle_live_step_warning);
+
+// A standing formal initialized quietly from an already-read event is no
+// delivery, so a nested call inside a second await waits for the next event.
+run!(
+    await_over_nested_defaulted_lambda_waits_for_next_event,
+    clocked!(
+        "ev <- select step { 4 => 40, 9 => 90, _ => never() }; \
+         let t = select step { 2 => null, _ => never() }; \
+         seq t { \
+             let a = await(ev); \
+             let b = await({ let f = |#d = ev, x: i64| { let g = |y: i64| d; g(0) }; f(0) }); \
+             (a, b, live(step)) \
+         }"
+    ),
+    prints("[i64:40, i64:90, i64:10]")
+);

@@ -2182,9 +2182,10 @@ impl CallSite {
                 ctx.apply_deferred();
             }
             Err(e) => {
-                self.clear_prepared_bind(ctx);
-                ctx.drop_deferred();
-                saved.restore(ctx);
+                saved.rollback(ctx, |ctx| {
+                    self.clear_prepared_bind(ctx);
+                    ctx.drop_deferred();
+                });
                 return Err(e);
             }
         }

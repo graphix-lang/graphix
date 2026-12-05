@@ -207,9 +207,11 @@ fn check_callable_args(
 }
 
 /// An embedder's write, landed in arrival order with the others of its
-/// cycle: a set of variables, or a patch through a place reference.
+/// cycle: a set of bindings, a callable invocation, or a patch through a
+/// place reference.
 enum EmbedderWrite {
     Set(GPooled<Vec<(BindId, Value)>>),
+    Call(GPooled<Vec<(BindId, Value)>>),
     Patch(BindId, place::Path, Value),
 }
 
@@ -846,7 +848,7 @@ impl GX {
         }
         for w in sets.drain(..) {
             match w {
-                EmbedderWrite::Set(set) => self.write_set(set),
+                EmbedderWrite::Set(set) | EmbedderWrite::Call(set) => self.write_set(set),
                 EmbedderWrite::Patch(root, path, v) => {
                     self.write(root, VarUpdate::Patch(path, v, None), Via::Write)
                 }
@@ -891,6 +893,7 @@ impl GX {
         self.ctx.fusion.relocate_kernels();
         self.ctx.view().apply_deferred();
         self.ctx.view().release_references();
+        self.scrub_dead_writes(sets);
         let mut answering: LPooled<Vec<(ExprId, ExprId)>> = LPooled::take();
         let parked = match quiet {
             false => {
@@ -1012,8 +1015,24 @@ impl GX {
                 error!("a write of {v} to {} was refused: it is not a {}", b.name, b.typ);
                 false
             }
-            _ => true,
+            Some(_) => true,
+            None => false,
         }
+    }
+
+    /// Drop queued writes whose target bindings are no longer live in
+    /// `env.by_id`. Callable writes are scrubbed by [`Self::delete_callable`].
+    fn scrub_dead_writes(&self, sets: &mut Vec<EmbedderWrite>) {
+        let by_id = &self.ctx.env.by_id;
+        for w in sets.iter_mut() {
+            if let EmbedderWrite::Set(set) = w {
+                set.retain(|(id, _)| by_id.contains_key(id));
+            }
+        }
+        sets.retain(|w| match w {
+            EmbedderWrite::Set(set) | EmbedderWrite::Call(set) => !set.is_empty(),
+            EmbedderWrite::Patch(root, _, _) => by_id.contains_key(root),
+        });
     }
 
     /// A write through the reference `cell` (`ExecCtx::ref_target`): a
@@ -1029,6 +1048,9 @@ impl GX {
         };
         match path {
             Some(path) => {
+                if !self.ctx.env.by_id.contains_key(&id) {
+                    return;
+                }
                 let patched =
                     self.ctx.rt.store_value(self.ctx.rt.var_of(id)).and_then(|cur| {
                         coretraits::with_hooks(&mut self.ctx.view(), || {
@@ -1285,6 +1307,7 @@ impl GX {
                     if deleted {
                         self.ctx.view().release_references();
                         self.ctx.env.sweep_names();
+                        self.scrub_dead_writes(sets);
                         deleted = false;
                     }
                     let by_id_len = self.ctx.env.by_id.len();
@@ -1344,6 +1367,7 @@ impl GX {
         if deleted {
             self.ctx.view().release_references();
             self.ctx.env.sweep_names();
+            self.scrub_dead_writes(sets);
         }
     }
 
@@ -1453,11 +1477,12 @@ impl GX {
             }
         }
         if let Some(e) = failed {
-            for mut n in nodes.drain(..) {
-                n.delete(&mut self.ctx.view());
-            }
+            saved.rollback(&mut self.ctx.view(), |ctx| {
+                for mut n in nodes.drain(..) {
+                    n.delete(ctx);
+                }
+            });
             self.scope = scope;
-            saved.restore(&mut self.ctx.cx);
             return Err(e);
         }
         let comp_exprs = exprs
@@ -1605,9 +1630,6 @@ impl GX {
                     ide.has_records()
                         .then_some(crate::rt::CheckResult { env: partial_env, ide })
                 });
-                for mut n in nodes.drain(..) {
-                    n.delete(&mut self.ctx.view());
-                }
                 return Err(crate::rt::CheckFailure { error: e, partial });
             }
             let env = self.ctx.env.clone();
@@ -1618,21 +1640,15 @@ impl GX {
             if expr_types {
                 crate::record_expr_types(&nodes, &mut ide.expr_types);
             }
-            for mut n in nodes.drain(..) {
-                n.delete(&mut self.ctx.view());
-            }
             Ok(crate::rt::CheckResult { env, ide })
         };
         // a checker bug in one buffer must not end the runtime: the check
         // answers the panic and the session is put back
+        let mut panicked = false;
         let res = match AssertUnwindSafe(go).catch_unwind().await {
             Ok(res) => res,
             Err(panic) => {
-                for mut n in nodes.drain(..) {
-                    n.delete(&mut self.ctx.view());
-                }
-                self.ctx.view().drop_deferred();
-                self.ctx.view().clear_resolution_scratch();
+                panicked = true;
                 let what = panic
                     .downcast_ref::<&str>()
                     .copied()
@@ -1645,7 +1661,15 @@ impl GX {
             }
         };
         self.ctx.cx.partial_env = None;
-        saved.restore(&mut self.ctx.cx);
+        saved.rollback(&mut self.ctx.view(), |ctx| {
+            for mut n in nodes.drain(..) {
+                n.delete(ctx);
+            }
+            if panicked {
+                ctx.drop_deferred();
+                ctx.clear_resolution_scratch();
+            }
+        });
         res
     }
 
@@ -1839,7 +1863,7 @@ impl GX {
         });
         let mut set = SETS.take();
         set.extend(c.args.iter().zip(args.iter()).map(|(id, v)| (*id, v.clone())));
-        sets.push(EmbedderWrite::Set(set));
+        sets.push(EmbedderWrite::Call(set));
         Ok(())
     }
 
@@ -1873,11 +1897,11 @@ impl GX {
                 call.arg = None
             }
             for w in sets.iter_mut() {
-                if let EmbedderWrite::Set(set) = w {
+                if let EmbedderWrite::Call(set) = w {
                     set.retain(|(id, _)| !c.args.contains(id));
                 }
             }
-            sets.retain(|w| !matches!(w, EmbedderWrite::Set(set) if set.is_empty()));
+            sets.retain(|w| !matches!(w, EmbedderWrite::Call(set) if set.is_empty()));
             for a in c.args.iter() {
                 self.ctx.rt.forget_writes(*a);
                 self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
