@@ -21,11 +21,10 @@
 // on-disk corpus per campaign, shared by every source. It lives on the
 // host row — showing it per lane made one finding light up every lane.
 // diverge / crash are per-source and stay on the lane rows.
-
 use tui::{block::block, line, style, table::{cell, row, table}};
-use sys::io::{Write, Close, Lines};
 
-let hosts = ["washu-chan", "katana", "aieka", "ryouko"];
+use sys::io::{Close, Lines, Write};
+let hosts = ["washu-chan", "katana", "ryouko"];
 
 // Runs on the remote box, fed through `bash -s` on stdin rather than as
 // an ssh command line: three of these boxes have fish login shells, and
@@ -42,7 +41,8 @@ let hosts = ["washu-chan", "katana", "aieka", "ryouko"];
 //
 // The last counter line of each source is republished every few seconds.
 // That reduction belongs here, next to the log, not in the dashboard.
-let remote = r#"
+let remote =
+    r#"
 while :; do
   # Re-resolve the campaign EVERY cycle. Binding it once at connect time
   # meant a probe kept watching whichever campaign existed when it
@@ -68,94 +68,105 @@ done
 "#;
 
 type Lane = {
-  runs: string,
-  div: string,
-  crash: string,
-  corp: string,
-  novel: string,
-  cpu: string
+    runs: string,
+    div: string,
+    crash: string,
+    corp: string,
+    novel: string,
+    cpu: string
 };
 
 type Box = {
-  host: string,
-  camp: string,
-  lanes: Map<string, Lane>,
-  alive: bool,
-  age: string
+    host: string,
+    camp: string,
+    lanes: Map<string, Lane>,
+    alive: bool,
+    age: string
 };
 
 // One box: an ssh that reconnects when it dies, and the last line seen
 // per source.
 let probe = |host: string| -> Box {
-  // Respawn the ssh whenever the previous one exits. The exit itself is
-  // the trigger, throttled so a fast-failing connection (bad DNS, auth)
-  // retries at most every 5s; a host that is genuinely down paces
-  // itself on ConnectTimeout anyway.
-  let attempt = 0;
-  let child = sys::process::spawn(attempt ~ sys::process::options(
-    #args: [
-      "-o", "BatchMode=yes",
-      "-o", "ConnectTimeout=10",
-      "-o", "ServerAliveInterval=20",
-      "-o", "ServerAliveCountMax=3",
-      host, "bash -s"
-    ],
-    #stdio: sys::process::stdio(#stdin: `Pipe, #stdout: `Pipe, #stderr: `Null),
-    #kill_on_drop: true,
-    "ssh"
-  ))$;
-  let sin = child.stdin$;
-  let sout = child.stdout$;
-  // Close after the write lands, so the remote bash sees EOF and starts.
-  let wrote = Write::write_exact(sin, buffer::from_string(remote))$;
-  Close::close(wrote ~ sin)$;
-  // `$`, not `?`: one box's stream failing must not take down the
-  // dashboard. That box stops producing lines until its ssh exits and
-  // the respawn brings a fresh stream.
-  let line = select Lines::lines(sout)$ {
-    `Eof => never(),
-    string as l => l
-  };
-  let camp = "-";
-  let lanes = {};
-  let running = false;
-  let age = "0";
-  select str::split(#pat: " ", line) {
-    [k, c, src, runs, div, crash, corp, novel, cpu] if k == "LANE" => {
-      camp <- uniq(c);
-      lanes <- map::insert(line ~ lanes, src, {runs, div, crash, corp, novel, cpu});
-      null
-    },
-    [k, c, l, a] if k == "LIVE" => {
-      camp <- uniq(c);
-      running <- uniq(l == "yes");
-      age <- a;
-      null
-    },
-    _ => null
-  };
-  // The ssh exiting is the connection going away — say DOWN rather than
-  // freeze on the last good numbers — and is also the respawn trigger.
-  // A fresh child flips it back as soon as the spawn lands.
-  // Up means BOTH: this connection is answering AND the campaign it
-  // reports on is actually running.
-  let connected = false;
-  connected <- child ~ true;
-  let exited = sys::process::wait(child.proc)$;
-  connected <- exited ~ false;
-  attempt <- throttle(#rate: duration:5.s, exited ~ (attempt + 1));
-  let alive = connected && running;
-  { host, camp, lanes, alive, age }
+    // Respawn the ssh whenever the previous one exits. The exit itself is
+    // the trigger, throttled so a fast-failing connection (bad DNS, auth)
+    // retries at most every 5s; a host that is genuinely down paces
+    // itself on ConnectTimeout anyway.
+    let attempt = 0;
+    let child = sys::process::spawn(
+        attempt ~
+        sys::process::options(
+            #args: [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=20",
+                "-o",
+                "ServerAliveCountMax=3",
+                host,
+                "bash -s"
+            ],
+            #stdio: sys::process::stdio(#stdin: `Pipe, #stdout: `Pipe, #stderr: `Null),
+            #kill_on_drop: true,
+            "ssh"
+        )
+    )$;
+    let sin = child.stdin$;
+    let sout = child.stdout$;
+    // Close after the write lands, so the remote bash sees EOF and starts.
+    let wrote = Write::write_exact(sin, buffer::from_string(remote))$;
+    Close::close(wrote ~ sin)$;
+    // `$`, not `?`: one box's stream failing must not take down the
+    // dashboard. That box stops producing lines until its ssh exits and
+    // the respawn brings a fresh stream.
+    let line = select Lines::lines(sout)$ { `Eof => never(), string as l => l };
+    let camp = "-";
+    let lanes = {};
+    let running = false;
+    let age = "0";
+    select str::split(#pat: " ", line) {
+        [k, c, src, runs, div, crash, corp, novel, cpu] if k == "LANE" => {
+            camp <- uniq(c);
+            lanes <- map::insert(
+                line ~ lanes,
+                src,
+                { runs, div, crash, corp, novel, cpu }
+            );
+            null
+        },
+        [k, c, l, a] if k == "LIVE" => {
+            camp <- uniq(c);
+            running <- uniq(l == "yes");
+            age <- a;
+            null
+        },
+        _ => null
+    };
+    // The ssh exiting is the connection going away — say DOWN rather than
+    // freeze on the last good numbers — and is also the respawn trigger.
+    // A fresh child flips it back as soon as the spawn lands.
+    // Up means BOTH: this connection is answering AND the campaign it
+    // reports on is actually running.
+    let connected = false;
+    connected <- child ~ true;
+    let exited = sys::process::wait(child.proc)$;
+    connected <- exited ~ false;
+    attempt <- throttle(#rate: duration:5.s, exited ~ (attempt + 1));
+    let alive = connected && running;
+    { host, camp, lanes, alive, age }
 };
 
 // Runs per second averaged over the campaign so far. The counter line
 // is republished every 1000 runs, so this lags a little; "-" until both
 // numbers exist.
-let rate = |runs: string, age: string| -> string
-  select (cast<f64>(runs), cast<f64>(age)) {
+let rate = |runs: string, age: string| -> string select (
+        cast<f64>(runs),
+        cast<f64>(age)
+    ) {
     (f64, f64) as (n, a) if a > 0.0 => str::sprintf("%.1f", n / a)$,
     _ => "-"
-  };
+};
 
 let blank = cell(line(""));
 
@@ -164,75 +175,88 @@ let blank = cell(line(""));
 let box_corpus = |h: Box| map::fold_kv(h.lanes, "-", |acc, _, f| f.corp);
 
 let host_row = |h: Box| {
-  let corpus = box_corpus(h);
-  row(
-    #style: select h.alive {
-      false => style(#fg: `Red, #add_modifier: [`Bold]),
-      true => select corpus != "0" && corpus != "-" {
-        true => style(#fg: `Yellow, #add_modifier: [`Bold]),
-        false => style(#fg: `Green)
-      }
-    },
-    [
-      cell(line(h.host)),
-      cell(line(h.camp)),
-      cell(line(select h.alive { true => "up", false => "DOWN" })),
-      blank, blank, blank,
-      cell(line(corpus)),
-      blank
-    ]
-  )
+    let corpus = box_corpus(h);
+    row(
+        #style: select h.alive {
+            false => style(#fg: `Red, #add_modifier: [`Bold]),
+            true => select corpus != "0" && corpus != "-" {
+                true => style(#fg: `Yellow, #add_modifier: [`Bold]),
+                false => style(#fg: `Green)
+            }
+        },
+        [
+            cell(line(h.host)),
+            cell(line(h.camp)),
+            cell(line(select h.alive { true => "up", false => "DOWN" })),
+            blank,
+            blank,
+            blank,
+            cell(line(corpus)),
+            blank
+        ]
+    )
 };
 
 // Colour carries the only thing worth seeing from across the room: a
 // source that has logged something of its own.
 let lane_row = |age: string, src: string, f: Lane| row(
-  #style: select f.div != "0" || f.crash != "0" {
-    true => style(#fg: `Red, #add_modifier: [`Bold]),
-    false => style(#fg: `DarkGray)
-  },
-  [
-    blank,
-    cell(line(str::concat("  ", src))),
-    cell(line(f.runs)),
-    cell(line(rate(f.runs, age))),
-    cell(line(f.div)),
-    cell(line(f.crash)),
-    blank,
-    cell(line(f.cpu))
-  ]
+    #style: select f.div != "0" || f.crash != "0" {
+        true => style(#fg: `Red, #add_modifier: [`Bold]),
+        false => style(#fg: `DarkGray)
+    },
+    [
+        blank,
+        cell(line(str::concat("  ", src))),
+        cell(line(f.runs)),
+        cell(line(rate(f.runs, age))),
+        cell(line(f.div)),
+        cell(line(f.crash)),
+        blank,
+        cell(line(f.cpu))
+    ]
 );
 
-let rows = array::flat_map(array::map(hosts, |h| probe(h)), |h|
-  array::push_front(
-    map::fold_kv(h.lanes, [], |acc, src, f| array::push(acc, lane_row(h.age, src, f))),
-    host_row(h)
-  )
+let rows = array::flat_map(
+    array::map(hosts, |h| probe(h)),
+    |h| array::push_front(
+        map::fold_kv(
+            h.lanes,
+            [],
+            |acc, src, f| array::push(acc, lane_row(h.age, src, f))
+        ),
+        host_row(h)
+    )
 );
 
 let header = row(
-  #style: style(#fg: `Black, #bg: `Cyan),
-  [
-    cell(line("box")),
-    cell(line("campaign / source")),
-    cell(line("runs")),
-    cell(line("runs/s")),
-    cell(line("diverge")),
-    cell(line("crash")),
-    cell(line("corpus")),
-    cell(line("cpu"))
-  ]
+    #style: style(#fg: `Black, #bg: `Cyan),
+    [
+        cell(line("box")),
+        cell(line("campaign / source")),
+        cell(line("runs")),
+        cell(line("runs/s")),
+        cell(line("diverge")),
+        cell(line("crash")),
+        cell(line("corpus")),
+        cell(line("cpu"))
+    ]
 );
 
 block(
-  #border: &`All,
-  #title: &line("graphix soak fleet — ctrl-c to quit"),
-  &table(
-    #header: &header,
-    #widths: &[
-      `Length(9), `Length(24), `Length(12), `Length(7),
-      `Length(9), `Length(8), `Length(8), `Length(6)
-    ],
-    &array::map(rows, |r| &r)
-  )
+    #border: &`All,
+    #title: &line("graphix soak fleet — ctrl-c to quit"),
+    &table(
+        #header: &header,
+        #widths: &[
+            `Length(9),
+            `Length(24),
+            `Length(12),
+            `Length(7),
+            `Length(9),
+            `Length(8),
+            `Length(8),
+            `Length(6)
+        ],
+        &array::map(rows, |r| &r)
+    )
 )
