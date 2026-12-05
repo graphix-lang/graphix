@@ -2922,6 +2922,7 @@ impl<'a> ExecCtx<'a> {
 pub(crate) struct PendingImport {
     pub(crate) scope: ModPath,
     pub(crate) key: compact_str::CompactString,
+    pub(crate) entry: env::ImportEntry,
     pub(crate) pos: crate::SourcePosition,
     pub(crate) ori: triomphe::Arc<expr::Origin>,
 }
@@ -3303,6 +3304,7 @@ fn check_and_fuse_inner(
     if let Err(e) = checked
         .and_then(|()| check_attribute_targets(node, ctx))
         .and_then(|()| check_pending_names(ctx))
+        .and_then(|()| check_pending_imports(ctx))
         .and_then(|()| verify(ctx, node))
     {
         let e = resite_pending_name(ctx, e);
@@ -3610,10 +3612,12 @@ fn warn_later_block_name(
 /// something by the end of the compile that deferred it.
 pub(crate) fn check_pending_imports(ctx: &mut ExecCtx<'_>) -> Result<()> {
     for p in mem::take(&mut ctx.pending_imports) {
-        let Some(e) = ctx.env.names.get(&p.scope).and_then(|sn| sn.imports.get(&p.key))
-        else {
-            continue;
-        };
+        let e = ctx
+            .env
+            .names
+            .get(&p.scope)
+            .and_then(|sn| sn.imports.get(&p.key))
+            .unwrap_or(&p.entry);
         if !ctx.env.import_target_exists(e) {
             return Err(::anyhow::anyhow!("use: no `{}` in `{}`", e.name, e.scope)
                 .context(expr::ParserContext { ori: p.ori.clone(), pos: p.pos }));
@@ -4468,8 +4472,18 @@ fn settle_input(
         .collect();
     made.sort_unstable_by_key(|b| b.id);
     made.dedup_by_key(|b| b.id);
-    let mut types: LPooled<Vec<&Type>> = made.iter().map(|b| &b.typ).collect();
-    types.extend(typ);
+    let survives = |scope: &ModPath| {
+        !netidx_core::path::Path::parts(&scope.0).any(is_block_component)
+            || named.modules.iter().any(|m| {
+                m.0.as_ref() == scope.0.as_ref()
+                    || m.0
+                        .strip_prefix(scope.0.as_ref())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    let mut types: LPooled<Vec<(&Type, bool)>> =
+        made.iter().map(|b| (&b.typ, survives(&b.scope))).collect();
+    types.extend(typ.map(|t| (t, true)));
     typ::settle::settle_input(&ctx.env, &types).map_err(|(i, e)| match made.get(i) {
         Some(b) => Told::over(
             e,

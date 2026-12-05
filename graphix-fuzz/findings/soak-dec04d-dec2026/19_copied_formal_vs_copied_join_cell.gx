@@ -1,0 +1,4 @@
+// `constrains_by_siblings` checks `copied_formal` rather than `copied` so a
+// copied join cell with lower bounds is not narrowed by sibling feeders.
+// Found by dec04d (washu-chan).
+{ let f = { let tm_f = |tm_x: i64| ({ let tm_f = |#tm_d = { let tm_f = |tm_x: i64| ((|g, x| ({ let tm_f = |tm_x: i64| (g); tm_f(0) })(g, [`Node(`Leaf(((((2, { let tm_f = { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| never(); tm_g(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) }), (0, 4)), ({ let n = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (0); tm_g(0) }; tm_f(0) }; let r = { println("A"); n }; r }, (0, 8))), (0, ((5, 1), (-9223372036854775808, 0)))))), g]))); { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f(0)); ({ let tm_f = |tm_x: i64| (tm_g); tm_f(0) })(0) }; tm_f(0) } }, tm_x: i64| tm_d; tm_f(0) }); tm_f(0) }; 0 }

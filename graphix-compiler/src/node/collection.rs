@@ -1353,23 +1353,23 @@ fn inspect_pure_call(
     ))
 }
 
-/// Reset per-element selection state on every `Select` inside a pure runner.
-fn reset_selects(n: &mut Node) {
+/// Visit every `Select` inside a pure runner's call tree.
+fn walk_selects(n: &mut Node, f: &mut impl FnMut(&mut Select)) {
     if let Some(p) = n.as_prune_mut() {
-        return reset_selects(p.child_mut());
+        return walk_selects(p.child_mut(), f);
     }
     if let Some(CallNode::Lowered(inner, _)) = n.downcast_mut::<CallNode>() {
-        return reset_selects(inner);
+        return walk_selects(inner, f);
     }
     if let Some(sel) = n.downcast_mut::<Select>() {
-        sel.reset_for_reuse();
+        f(sel);
     }
     if let Some(cs) = n.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
         && let Some(apply) = cs.callee.apply_mut()
     {
-        apply.for_each_body_mut(&mut |body| reset_selects(body));
+        apply.for_each_body_mut(&mut |body| walk_selects(body, f));
     }
-    n.for_each_child_mut(&mut |c| reset_selects(c));
+    n.for_each_child_mut(&mut |c| walk_selects(c, f));
 }
 
 /// Activation-budget charge for a collection slot whose call does not hold its
@@ -1506,12 +1506,18 @@ impl PureRunner {
         }
     }
 
+    fn begin_pass(&mut self) {
+        walk_selects(&mut self.call, &mut Select::set_arms_dormant);
+    }
+
     fn reset(&mut self, ctx: &mut ExecCtx<'_>, has_select: bool) {
         self.clear_locals(ctx);
-        self.call.sleep(ctx);
         if has_select {
-            reset_selects(&mut self.call);
+            // Clear `selected` before `sleep` so `Select::sleep` does not
+            // mark arms taken by earlier elements of this pass dormant.
+            walk_selects(&mut self.call, &mut Select::reset_for_reuse);
         }
+        self.call.sleep(ctx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1564,7 +1570,10 @@ impl PureRunner {
         self.call.refs(refs);
     }
 
-    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>, has_select: bool) {
+        if has_select {
+            walk_selects(&mut self.call, &mut Select::set_arms_dormant);
+        }
         self.call.sleep(ctx);
     }
 
@@ -1730,8 +1739,9 @@ impl PureMap {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        let has_select = self.info.has_select;
         for r in self.runners.iter_mut() {
-            r.sleep(ctx);
+            r.sleep(ctx, has_select);
         }
     }
 
@@ -1841,7 +1851,7 @@ impl FoldSlots {
                     slot.call.sleep(ctx);
                 }
             }
-            Self::Pure(pure) => pure.runner.sleep(ctx),
+            Self::Pure(pure) => pure.runner.sleep(ctx, pure.info.has_select),
         }
     }
 
@@ -2659,6 +2669,11 @@ impl<C: MapCollection> Update for MapQ<C> {
             let mut out: LPooled<Vec<SlotState>> = LPooled::take();
             out.resize_with(new_len, || SlotState::Bottom);
             let has_select = pure.info.has_select;
+            if has_select {
+                for r in pure.runners.iter_mut() {
+                    r.begin_pass();
+                }
+            }
             let elem_tag = su.tag;
             let (callback, element_types, prototype, current, fork) = (
                 &self.callback,
@@ -3459,6 +3474,9 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 prod = merge_tag(prod, su.tag.moved_if(true));
             }
             let has_select = pure.info.has_select;
+            if has_select {
+                pure.runner.begin_pass();
+            }
             let elem_tag = su.tag;
             let current = &self.current;
             let mut acc = init;

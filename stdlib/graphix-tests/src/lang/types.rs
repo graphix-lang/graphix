@@ -19552,3 +19552,218 @@ run!(
     prints("i64:1");
     FuseExpect::None
 );
+
+// Re-entering a fresh block declaring a parameterized typedef allocates fresh
+// typedef cells outside the previous epoch's dropped arena.
+run!(
+    fresh_block_parameterized_typedef_across_reentries,
+    r#"{
+    let x = array::iter([1, 3]);
+    let v = fresh let p = x {
+        type P<'p, 'q> = [Array<'p>, Array<'q>];
+        let r = fresh x { (|_: i64| count)(0)(x) + p };
+        r
+    };
+    array::group(v, |n, _| n == 2)
+}"#,
+    prints("[i64:2, i64:4]");
+    FuseExpect::None
+);
+
+// A covered select over a Result holding an open type variable stays covered
+// when the surrounding lambda generalizes.
+run!(
+    covered_select_over_result_with_open_tvar,
+    r#"{
+    let f = |_: i64| {
+        let a = [1, 2, 1];
+        let r: Result<[i64, 'x], `E> = a;
+        select r { error as _ => 0, _ => 1 }
+    };
+    f(0)
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+// Coinductive containment terminates on cyclic self-referential open cells
+// and cyclic StructWith updates carrying polymorphic lambdas.
+run!(
+    coinductive_holds_terminates_on_self_applied_never,
+    r#"{
+    let f = |_: i64| {
+        let a = never()(never());
+        a[0]? % a[1]?
+    };
+    any(f(0), 42)
+}"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    cyclic_struct_with_polymorphic_lambda_terminates,
+    r#"{
+    let selected = { x: 0, y: 0 };
+    let handle = |e: `Up| -> `Stop select e {
+        e@ `Up => {
+            selected <- e ~ { selected with y: |x: [`A('a, i64), `A(Array<i64>, string)], d: 'a| -> 'a d };
+            `Stop
+        }
+    };
+    handle(array::iter([`Up]));
+    0
+}"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+// A rigid quantifier cannot be unified with an outer cell through a
+// polymorphic helper (`g(y, x)` where `y` is outer and `x: 'a` is rigid).
+run!(
+    rigid_quantifier_escape_through_helper_refused,
+    r#"{
+    let y = never();
+    let g = |#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d;
+    let f = 'a: Any |x| -> 'a {
+        (|_: i64| g(0)(y, x))(0);
+        (|_: i64| x)(0)
+    };
+    let t = f("s");
+    y <- 5;
+    (f(1), t)
+}"#,
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)");
+    FuseExpect::None
+);
+
+// Outer-fed cells reached through nested lambdas, non-kept local cells,
+// `.field` uses, `opt::ok_or`, and `Collection::map` agree between check and
+// elaboration.
+run!(
+    outer_fed_cells_through_nested_lambdas_and_uses,
+    r#"{
+    use Collection::*;
+    let map_twice = |c, y| {
+        let g = |_: i64| (map(c, |_| 1), map((|_: i64| c)(0), |_| y));
+        g(0)
+    };
+    let strip_and_field = |r: Result<{a: [i64, null]}, `E>| {
+        let v = r?;
+        let g = |_: i64| opt::ok_or(v.a, `Missing);
+        g(0)
+    };
+    let nested_field = |p| {
+        let g = |_: i64| {
+            let h = |_: i64| p.x + 1;
+            h(0)
+        };
+        g(0)
+    };
+    (map_twice([10, 20], "k"), strip_and_field({a: 7}), nested_field({x: 41}))
+}"#,
+    prints(r#"[[[i64:1, i64:1], ["k", "k"]], i64:7, i64:42]"#);
+    FuseExpect::Jit
+);
+
+// Fixing an open scrutinee's tuple pattern binds checks `open_below` after
+// settling upper bounds so check and elaboration agree.
+run!(
+    open_below_recheck_in_select_pattern,
+    r#"{
+    let a = never();
+    let limit = 5;
+    let _ = select a {
+        ((x, y), z) if x > (|_| limit)(0) =>
+            x + (|#d = y, _| d)(0) + (|_: i64| {
+                let g = |_: i64| z;
+                (|#d = g, _: i64| d)(0)(0)
+            })(0),
+        _ => 0
+    };
+    1
+}"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+// `held_below` respects `fixing_min` when an outer open binding flows into
+// both a place index and a nested lambda's omitted default.
+run!(
+    fixing_min_scopes_held_below_for_nested_default,
+    r#"{
+    let run = |_: i64| {
+        let step = 0;
+        let a = never();
+        let n = 0;
+        let _ = (|_: i64| (|_| &a[{ n <- (|#d = a, _: i64| 0)(0) ~ (|#d = n, _| d)(0) + step; 0 }])(0))(0);
+        step ~ count(n)
+    };
+    run(0)
+}"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+// A copied join cell with lower bounds is not treated as a copied formal in
+// `constrains_by_siblings`.
+run!(
+    copied_join_cell_not_treated_as_copied_formal,
+    r#"{
+    let mk = |_: i64| (|g, x| (|_: i64| g)(0)(g, [`Node(1), g]));
+    let wrap = |_: i64| {
+        let h = |_: i64| mk(0);
+        (|_: i64| h)(0)
+    };
+    let _ = wrap(0);
+    0
+}"#,
+    is(Value::I64(0));
+    FuseExpect::None
+);
+
+// Higher-kinded `Type::App` unions and un-fed trait-bounded optional params
+// agree between check and elaboration when returned through nested lambdas.
+run!(
+    hkt_app_and_trait_bounded_optional_through_nested_lambdas,
+    r#"{
+    type L<'a> = [`C('a, L<'a>), `N];
+    trait Ctor { val size: fn(self<'a>) -> i64 };
+    let f = 'c: Ctor |x: ['z, 'c<i64>]| x;
+    let g = |y| (|_: i64| (|_: i64| f)(0))(0)(`C("a", y));
+    trait R { val read: fn(self) -> i64 };
+    let req = 'r: R |#body: [null, string, 'r] = null, x: i64| -> i64 x;
+    let call_req = |_: i64| (|_: i64| (|_: i64| req)(0))(0);
+    (g(1), call_req(0)(42))
+}"#,
+    prints(r#"[["C", "a", i64:1], i64:42]"#);
+    FuseExpect::None
+);
+
+// Bindings local to a closed block do not survive into top-level input
+// settling, so an unused polymorphic builtin bound inside a block needs no
+// annotation.
+run!(
+    closed_block_local_binding_not_settled_as_top_level,
+    r#"{
+    { let f = |_: i64| str::parse; { let g = f(0); g } };
+    1
+}"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+// Detaching a `late` cell from a `kept` scheme variable preserves later
+// outer writes to every instantiated copy of the scheme.
+run!(
+    late_write_to_outer_array_reaches_copied_lambda_param,
+    r#"{
+    let b = [1];
+    let f = |x| { x <- b[0]$; x };
+    let r = f(1);
+    b <- ["hello"];
+    r + 1
+}"#,
+    refused("both operands must be one numeric type");
+    FuseExpect::None
+);

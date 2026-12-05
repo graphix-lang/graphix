@@ -3009,3 +3009,28 @@ run!(
     prints("[f64:7.5, i64:3]");
     FuseExpect::Jit
 );
+
+// A fused callee returning a wider Value pair narrows to the callsite's
+// scalar, string, array or null shape.
+run!(
+    callee_value_return_narrowed_at_callsite,
+    r#"{
+        let opt = |#d = 10, x: i64| d;
+        let wrap = |a| { let inner = |b: i64| 10; inner(0) };
+        let log = [];
+        catch(e) log <- e ~ array::push(log, select e.0.error { `Bad(n) => n });
+        let mapped = #[native] array::map([1, 2, 3, 4], |x| {
+            let r: [i64, Error<`Bad(i64)>] = select x % 2 { 0 => error(`Bad(x)), _ => x };
+            r? * wrap(0)
+        });
+        let narrowed = #[native] (
+            opt(0) + 1,
+            str::len(opt(#d: "hi", 0)),
+            array::len(opt(#d: [1, 2, 3], 0)),
+            opt(#d: null, 0)
+        );
+        select array::len(log) { 2 => (log, narrowed), _ => never() }
+    }"#,
+    prints("[[i64:2, i64:4], [i64:11, i64:2, i64:3, null]]");
+    FuseExpect::Jit
+);

@@ -211,8 +211,13 @@ pub(crate) fn settle_list_imports(ctx: &mut CompileCtx, mark: usize) {
     let mut i = mark;
     while i < ctx.pending_imports.len() {
         let p = &ctx.pending_imports[i];
-        let entry = ctx.env.names.get(&p.scope).and_then(|sn| sn.imports.get(&p.key));
-        match entry.is_none_or(|e| ctx.env.import_target_exists(e)) {
+        let e = ctx
+            .env
+            .names
+            .get(&p.scope)
+            .and_then(|sn| sn.imports.get(&p.key))
+            .unwrap_or(&p.entry);
+        match ctx.env.import_target_exists(e) {
             true => drop(ctx.pending_imports.remove(i)),
             false => i += 1,
         }
@@ -334,6 +339,7 @@ pub(crate) fn compile_use_items(
                     pending.push(PendingImport {
                         scope: scope.lexical.clone(),
                         key: key.clone(),
+                        entry: entry.clone(),
                         pos,
                         ori: ori.clone(),
                     });

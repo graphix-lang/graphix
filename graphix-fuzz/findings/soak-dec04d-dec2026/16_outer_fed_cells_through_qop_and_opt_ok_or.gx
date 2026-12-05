@@ -1,0 +1,4 @@
+// An outer `?`-stripped struct flowing through nested lambdas into `.field`
+// and `opt::ok_or` claims its intermediates so check and build agree.
+// Found by dec04d (ryouko).
+{ let mk = || -> Result<{ stdout: [i64, null] }, `Err> { stdout: 7 }; let child = mk()?; let stdout = { let tm_f = |tm_x: i64| opt::ok_or(({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (child); tm_g(0) }; tm_f(0) }).stdout, `Null("stdout")); tm_f(0) }?; stdout }

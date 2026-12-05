@@ -2507,7 +2507,7 @@ impl CallSite {
     }
 
     /// The labels of `def` with a default this site does not pass.
-    fn omitted_labels(&self, def: &LambdaDef) -> SmallVec<[ArcStr; 2]> {
+    pub(crate) fn omitted_labels(&self, def: &LambdaDef) -> SmallVec<[ArcStr; 2]> {
         def.typ
             .args
             .iter()

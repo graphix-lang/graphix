@@ -8,7 +8,7 @@ use crate::{
     expr::ExprId,
     fusion::{
         self, LambdaCallInfo,
-        kernel_abi::{self, AbiKind},
+        kernel_abi::{self, AbiKind, PrimType},
         lowering::{BuiltinCallSiteInfo, CaptureSlot, SiteDispatch, formal_arg},
     },
     node::callsite::CallSite,
@@ -28,8 +28,8 @@ use smallvec::SmallVec;
 use super::{
     abi::{
         CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, STALE, TAINT, ValueVar,
-        clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc, scalar_disc,
-        value_disc,
+        clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc, propagate_flags,
+        scalar_disc, value_disc,
     },
     body::{BodyCx, emit_into_slot, node_composite_source, node_is_bottom},
     lower::{
@@ -37,8 +37,7 @@ use super::{
         TruncRec,
     },
     nodes::{
-        call_result_needs_value_widening, emit_bottom_placeholder, emit_const_node,
-        read_local_as,
+        emit_bottom_placeholder, emit_const_node, narrow_value_to_kind, read_local_as,
     },
     record::KernelConst,
     scalar::{cast_u64_to_prim, prim_to_clif},
@@ -882,6 +881,74 @@ pub(crate) enum Called<'a> {
     Own(OwnCall<'a>),
 }
 
+enum CallRetFit {
+    UnpackScalar(PrimType),
+    PassThrough,
+    Narrow(AbiKind),
+    DropToUnit(Option<LocalKind>),
+}
+
+fn classify_call_ret_fit(
+    cx: &BodyCx,
+    site_typ: &Type,
+    ret: &Type,
+    fn_name: &str,
+) -> Result<CallRetFit> {
+    let Some(ret_k) = kernel_abi::abi_kind(ret) else {
+        return Err(anyhow!(
+            "lambda call `{fn_name}`: return shape None not lowered — subtree node-walks"
+        ));
+    };
+    let Some(site_k) = cx.node_kind(site_typ) else {
+        return Err(anyhow!(
+            "lambda call `{fn_name}`: call site of type {site_typ} has no kernel shape"
+        ));
+    };
+    match (ret_k, site_k) {
+        (AbiKind::Scalar(p1), AbiKind::Scalar(p2)) if p1 == p2 => {
+            Ok(CallRetFit::UnpackScalar(p1))
+        }
+        (AbiKind::Scalar(_), AbiKind::Variant | AbiKind::Nullable | AbiKind::Value)
+        | (
+            AbiKind::Array | AbiKind::Tuple | AbiKind::Struct,
+            AbiKind::Array
+            | AbiKind::Tuple
+            | AbiKind::Struct
+            | AbiKind::Variant
+            | AbiKind::Nullable
+            | AbiKind::Value,
+        )
+        | (
+            AbiKind::String,
+            AbiKind::String | AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        )
+        | (
+            AbiKind::Null,
+            AbiKind::Null | AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        )
+        | (
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        ) => Ok(CallRetFit::PassThrough),
+        (
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+            target @ (AbiKind::Array
+            | AbiKind::Tuple
+            | AbiKind::Struct
+            | AbiKind::String
+            | AbiKind::Scalar(_)
+            | AbiKind::Null),
+        ) => Ok(CallRetFit::Narrow(target)),
+        (ret_k, AbiKind::Unit) if ret_k != AbiKind::Unit => {
+            Ok(CallRetFit::DropToUnit(owned_drop_kind(ret_k, CompositeSource::Owned)))
+        }
+        (ret_k, site_k) => Err(anyhow!(
+            "lambda call `{fn_name}`: return shape {ret_k:?} does not match call site \
+             shape {site_k:?} — subtree node-walks"
+        )),
+    }
+}
+
 pub(crate) fn emit_lambda_call_node(
     cx: &mut BodyCx,
     cs: &CallSite,
@@ -895,9 +962,7 @@ pub(crate) fn emit_lambda_call_node(
     let fn_name = &info.kernel.fn_name;
     let slots = call_slots(cs, info)?;
     let ret = &info.kernel.return_type;
-    // the callsite node's type may promise a 2-word Value where the
-    // callee ABI returns a narrower shape
-    let widen = call_result_needs_value_widening(cx, cs.typ(), ret)?;
+    let ret_fit = classify_call_ret_fit(cx, cs.typ(), ret, fn_name)?;
     let (slot_cvs, drops) = marshal_args(cx, cs, &slots, fn_name)?;
     let mut clif_args: SmallVec<[ClifValue; 24]> =
         SmallVec::with_capacity(slot_cvs.len() * 2 + kernel_abi::CTX_WIRE_SLOTS);
@@ -945,29 +1010,25 @@ pub(crate) fn emit_lambda_call_node(
         cx.b.switch_to_block(cont_bl);
         cx.b.seal_block(cont_bl);
     }
-    let result = match kernel_abi::abi_kind(ret) {
-        Some(AbiKind::Scalar(p)) if !widen => {
+    emit_owned_drops(cx.b, cx.ctx, &drops)?;
+    let result = match ret_fit {
+        CallRetFit::UnpackScalar(p) => {
             CompiledExpr::new(r0, cast_u64_to_prim(cx.b, r1, p))
         }
-        Some(
-            AbiKind::Scalar(_)
-            | AbiKind::Array
-            | AbiKind::Tuple
-            | AbiKind::Struct
-            | AbiKind::String
-            | AbiKind::Variant
-            | AbiKind::Nullable
-            | AbiKind::Value
-            | AbiKind::Null,
-        ) => CompiledExpr::new(r0, r1),
-        other => {
-            return Err(anyhow!(
-                "lambda call `{fn_name}`: return shape {other:?} not \
-                 lowered — subtree node-walks"
-            ));
+        CallRetFit::PassThrough => CompiledExpr::new(r0, r1),
+        CallRetFit::Narrow(target) => {
+            narrow_value_to_kind(cx, CompiledExpr::new(r0, r1), target)?
+        }
+        CallRetFit::DropToUnit(drop_kind) => {
+            if let Some(k) = drop_kind {
+                emit_owned_drop(cx.b, cx.ctx, k, CompiledExpr::new(r0, r1))?;
+            }
+            let base = cx.b.ins().iconst(types::I64, value_disc::NULL);
+            let disc = propagate_flags(cx.b, base, &[r0]);
+            let zero = cx.b.ins().iconst(types::I64, 0);
+            CompiledExpr::new(disc, zero)
         }
     };
-    emit_owned_drops(cx.b, cx.ctx, &drops)?;
     #[cfg(debug_assertions)]
     if crate::dbgenv::gxdbg_callret() {
         use crate::fusion::emit_helpers::CallRetTag;

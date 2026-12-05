@@ -1,0 +1,5 @@
+// expect: reject
+// `check_pending_imports` runs inside `check_and_fuse_inner` and retains the
+// `ImportEntry` so unresolved `use` statements in lambda defaults are refused.
+// Found by dec04d (ryouko).
+{ let tm_f = |#tm_d = ({ use core::N; "bar" }), tm_x| { let tm_f = |tm_x: i64| ({ let tm_f = |tm_x: i64| (tm_x); tm_f(0) }); tm_f(0) }; tm_f(0) }

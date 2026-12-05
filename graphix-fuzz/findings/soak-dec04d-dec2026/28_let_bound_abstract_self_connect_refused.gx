@@ -1,0 +1,5 @@
+// expect: reject
+// A `let`-bound lambda writing an enclosing abstract payload into its own
+// parameter is refused as an infinite type, matching the inlined form.
+// Found by dec04d (ryouko).
+{ type B<'p> = Abstract<'p>; let t = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (sys::time::timer); tm_g(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) })(duration:10.ms, false); let b = B(|x| 1); let f = |x| { let tm_f = |#tm_d = ({ x <- { let tm_f = |tm_x: i64| (t ~ b.0); tm_f(0) }; 2 }), tm_x: i64| tm_d; tm_f(0) }; b <- B(f); 0 }

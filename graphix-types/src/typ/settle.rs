@@ -179,16 +179,17 @@ impl FnType {
 }
 
 /// The end of the check of an input (a REPL input, a script, a dynamic
-/// load), over `types`, the types of what it made that a later input can
-/// reach: every open top-level cell of the input's own they reach settles
-/// as a terminal settle does, to ⊥ where nothing bounds it, and is
-/// [`CellFact::Settled`]. A scheme's cells stay open, as do a quantifier of
-/// a function type they hold and what its bound reaches: each use copies
-/// them. Each part is walked once, whichever type reaches it first; a
-/// refusal comes with the index of that type.
+/// load), over `types`, each paired with whether a later input can reach
+/// it: every open top-level cell of the input's own they reach settles as
+/// a terminal settle does, to ⊥ where nothing bounds it, and is
+/// [`CellFact::Settled`], and surviving monomorphic functions are refused
+/// when a return holds a type-directed cell settled to ⊥. A scheme's cells
+/// stay open, as do a quantifier of a function type they hold and what its
+/// bound reaches: each use copies them. Each part is walked once, whichever
+/// type reaches it first; a refusal comes with the index of that type.
 pub fn settle_input(
     env: &Env,
-    types: &[&Type],
+    types: &[(&Type, bool)],
 ) -> std::result::Result<(), (usize, anyhow::Error)> {
     let mut seen: LPooled<AddrSet> = LPooled::take();
     let mut nodes: LPooled<AddrSet> = LPooled::take();
@@ -213,7 +214,7 @@ pub fn settle_input(
                 }
             }
         };
-    for (i, t) in types.iter().enumerate() {
+    for (i, (t, _)) in types.iter().enumerate() {
         reach_new(t, i, &mut seen, &mut nodes, &mut reached);
         collect_quantifiers(t, &mut walked, &mut quantifiers);
     }
@@ -254,9 +255,11 @@ pub fn settle_input(
     if !bottom_td.is_empty() {
         let mut fn_seen: LPooled<AddrSet> = LPooled::take();
         let empty: LPooled<AddrSet> = LPooled::take();
-        for (i, t) in types.iter().enumerate() {
-            check_settled_fn_returns(t, &empty, &bottom_td, &mut fn_seen)
-                .map_err(|e| (i, e))?;
+        for (i, (t, survives)) in types.iter().enumerate() {
+            if *survives {
+                check_settled_fn_returns(t, &empty, &bottom_td, &mut fn_seen)
+                    .map_err(|e| (i, e))?;
+            }
         }
     }
     for (_, tv) in reached.iter() {
@@ -671,7 +674,7 @@ mod tests {
         top.add_cell_constraint(Type::Array(Arc::new(Type::TVar(inner.clone()))));
 
         let t = Type::TVar(top.clone());
-        settle_input(&env, &[&t]).unwrap();
+        settle_input(&env, &[(&t, true)]).unwrap();
 
         let Some(Type::Array(ref outer)) = top.binding() else {
             panic!("expected Array binding on top cell, got {:?}", top.binding());
@@ -753,7 +756,7 @@ mod tests {
             lambda_ids: Default::default(),
         }));
         let pair = Type::Tuple(Arc::from_iter([wrapper, shared_g, keep_b]));
-        assert!(settle_input(&env, &[&pair]).is_err());
+        assert!(settle_input(&env, &[(&pair, true)]).is_err());
     }
 
     #[test]

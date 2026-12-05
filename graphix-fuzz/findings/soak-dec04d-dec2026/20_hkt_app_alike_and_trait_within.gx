@@ -1,0 +1,4 @@
+// `alike` matches `Type::App` pairs so an un-fed higher-kinded union cell
+// returned through nested lambdas checks and elaborates alike.
+// Found by dec04d (katana).
+{ type L<'a> = [`C('a, L<'a>), `N]; trait Ctor { val size: fn(self<'a>) -> i64 }; let f = 'c: Ctor |x: ['z, 'c<i64>]| x; let g = |y| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (f); tm_g(0) }; tm_f(0) })(`C("a", y)); g(1) }

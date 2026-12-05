@@ -1,0 +1,5 @@
+// Resetting a typedef's type variables allocates outside any epoch arena
+// (`InArena::outside`) so re-entering a `fresh` block leaves no dangling cell.
+// Found by dec04d (washu-chan).
+// schedule-v1: cap=64 events=512; in0=i64:1 in1=i64:10; in0=i64:3
+{ let out = 0; let v = fresh let p = in0 { type P<'p, 'q> = [Array<'p>, Array<'q>]; let r = fresh in1 { ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (count); tm_g(0) }; tm_f(0) })(in1) + p }; r }; (out, v) }

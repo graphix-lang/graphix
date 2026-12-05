@@ -1,0 +1,5 @@
+// `within` filters demanded union members by trait bounds on un-fed copied
+// cells so a trait-bounded optional parameter returned through nested lambdas
+// checks and elaborates alike.
+// Found by dec04d (washu-chan).
+{ trait R { val read: fn(self) -> i64 }; let req = 'r: R |#body: [null, string, 'r] = null, x: i64| -> i64 x; array::init(4, |i| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (({ let tm_f = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|tm_x: i64| (req)); tm_g(0) }; tm_f(0) }; tm_f(0) })(i)); tm_g(0) }; tm_f(0) })) }

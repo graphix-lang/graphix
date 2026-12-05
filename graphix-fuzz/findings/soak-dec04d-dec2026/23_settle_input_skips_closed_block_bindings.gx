@@ -1,0 +1,4 @@
+// `settle_input` ignores bindings inside closed block scopes so block-wrapping
+// an unused polymorphic builtin needs no annotation.
+// Found by dec04d (washu-chan).
+{ { let tm_f = |tm_x: i64| (str::parse); { let tm__0 = tm_f(0); tm__0 } }; let s2 = 2; { let tm_f = `E; { let tm_f = array::map; 1 } } }

@@ -22,9 +22,7 @@ use crate::{
     },
     fusion::{
         self,
-        emit::{
-            BodyCx, CompiledExpr, call_result_needs_value_widening, widen_result_to_value,
-        },
+        emit::{BodyCx, CompiledExpr, adapt_call_result},
     },
     ide::{ExprTypeSite, HeldSpan, Ide, ModuleRefSite},
     image::{
@@ -1892,6 +1890,41 @@ impl Pack for LambdaDef {
     }
 }
 
+/// One runtime activation-budget charge (`stack::activation_born`), released
+/// on `delete` or if dropped while that runtime's cycle is still active.
+#[derive(Debug)]
+struct ActivationCharge(Option<NonZeroUsize>);
+
+impl ActivationCharge {
+    fn born() -> Self {
+        Self(crate::stack::activation_born().and_then(NonZeroUsize::new))
+    }
+
+    fn none() -> Self {
+        Self(None)
+    }
+
+    fn release(&mut self, control: &Arc<crate::Control>) {
+        if self.0.take().map(NonZeroUsize::get) == Some(Arc::as_ptr(control) as usize) {
+            control.activation_died();
+        }
+    }
+}
+
+impl Drop for ActivationCharge {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            crate::stack::with_current_control(|c| {
+                if let Some(c) = c
+                    && (c as *const crate::Control as usize) == p.get()
+                {
+                    c.activation_died();
+                }
+            });
+        }
+    }
+}
+
 /// A call-site instance of a Graphix lambda, produced by
 /// [`LambdaDef::init`] when a `CallSite` resolves to it (lazily at
 /// runtime or statically in `typecheck1`). Fusion reaches the body
@@ -1919,7 +1952,7 @@ pub struct GXLambda {
     typing: Typing,
     /// The runtime this activation counts against, when a cycle bound it
     /// (`stack::activation_born`).
-    charged: Option<NonZeroUsize>,
+    charged: ActivationCharge,
 }
 
 impl GXLambda {
@@ -2263,19 +2296,11 @@ impl Apply for GXLambda {
             NodeView::FoldQ(fold) => fold.emit_clif_call(callsite, recursion, cx)?,
             _ => None,
         };
-        // the loop emits the lambda's own return shape; a callsite widened
-        // to a union must hand its consumers a Value pair
         match res {
-            Some(cv)
-                if call_result_needs_value_widening(
-                    cx,
-                    callsite.typ(),
-                    &self.typ.rtype,
-                )? =>
-            {
-                Ok(Some(widen_result_to_value(cx, &self.typ.rtype, cv)?))
+            Some(cv) => {
+                Ok(Some(adapt_call_result(cx, callsite.typ(), &self.typ.rtype, cv)?))
             }
-            res => Ok(res),
+            None => Ok(None),
         }
     }
 
@@ -2311,11 +2336,7 @@ impl Apply for GXLambda {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        if self.charged.take().map(NonZeroUsize::get)
-            == Some(Arc::as_ptr(&ctx.control) as usize)
-        {
-            ctx.control.activation_died()
-        }
+        self.charged.release(&ctx.control);
         self.body.delete(ctx);
         for n in &self.args {
             n.ids(&mut |id| {
@@ -2344,7 +2365,7 @@ impl GXLambda {
         self_call: Option<SelfCall>,
         env: Lexical,
         typing: Typing,
-        charged: Option<NonZeroUsize>,
+        charged: ActivationCharge,
     ) -> Self {
         Self {
             slept: WakeBit::default(),
@@ -2572,7 +2593,7 @@ impl GXLambda {
             None,
             Lexical { binds, ..ctx.env.lexical() },
             typing,
-            crate::stack::activation_born().and_then(NonZeroUsize::new),
+            ActivationCharge::born(),
         ))
     }
 
@@ -2597,7 +2618,7 @@ impl GXLambda {
             self_call,
             env,
             Typing::Restored,
-            None,
+            ActivationCharge::none(),
         ))
     }
 }
@@ -2768,6 +2789,7 @@ pub struct Lambda {
     around: Level,
     /// A lambda literal is a constant: present from birth (see Constant).
     resident: TagValue,
+    charged: ActivationCharge,
 }
 
 impl Lambda {
@@ -3142,7 +3164,7 @@ impl Lambda {
             enclosing,
         ));
         ctx.lambda_defs.insert(id, def.clone());
-        Ok(Self::with(spec, def, Type::Fn(typ), around))
+        Ok(Self::with(spec, def, Type::Fn(typ), around, ActivationCharge::born()))
     }
 }
 
@@ -3155,7 +3177,7 @@ impl Lambda {
         let id = LambdaId::decode(buf)?;
         let typ = Type::decode(buf)?;
         let def = ctx.lambda_defs.get(&id).ok_or(PackError::InvalidFormat)?.clone();
-        Ok(Self::with(spec, def, typ, Level::TOP))
+        Ok(Self::with(spec, def, typ, Level::TOP, ActivationCharge::none()))
     }
 
     fn with(
@@ -3163,6 +3185,7 @@ impl Lambda {
         def: Value,
         typ: Type,
         around: Level,
+        charged: ActivationCharge,
     ) -> Node {
         Node::new(Self {
             spec: spec.into(),
@@ -3171,6 +3194,7 @@ impl Lambda {
             named: false,
             around,
             resident: TagValue::stale(def),
+            charged,
         })
     }
 
@@ -3589,6 +3613,7 @@ impl Update for Lambda {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charged.release(&ctx.control);
         if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
             let share = def.shared.get();
             let (held, nested) = {

@@ -626,7 +626,9 @@ pub(crate) fn analyze_bound_callee(
 ) -> TailLoops {
     let _profile = profile::phase(Phase::Analysis);
     let mut graph = collect_static_graph(g.body(), Some(g));
-    if let Some(sb) = self_bind {
+    if let Some(sb) = self_bind
+        && !ctx.rebinds(sb)
+    {
         graph.add_self_bind(sb, g.instance_id());
     }
     let facts = infer_effects(&graph, ctx);
@@ -1888,7 +1890,9 @@ fn callee_own_facts(
         return instance(g.instance_id(), g.id());
     }
     if let NodeView::Ref(r) = cs.fnode().view() {
-        if let Some(ids) = graph.and_then(|graph| graph.self_binds.get(&r.id)) {
+        if let Some(ids) = graph.and_then(|graph| graph.self_binds.get(&r.id))
+            && can_use_self_bind(cs, r.id, ctx)
+        {
             ids.iter().for_each(|iid| pending(*iid));
             return LambdaFacts::PURE;
         }
@@ -2028,6 +2032,39 @@ pub(crate) fn lambda_def<'a>(
     lid: LambdaId,
 ) -> Option<&'a LambdaDef> {
     ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>())
+}
+
+/// Whether an unbound call `cs` naming `bind` can reuse the summary or
+/// effect facts of statically-resolved instances of `bind` (`self_binds`):
+/// only when `bind` cannot be rebound, is not a collection, has no trait
+/// constraints or omitted defaults at `cs`, and neither `cs`'s arguments
+/// nor its return type can carry a function, reference, or abstract type
+/// whose specialization could differ from another instance of `bind`.
+fn can_use_self_bind(cs: &CallSite, bind: BindId, ctx: &CompileCtx) -> bool {
+    if ctx.rebinds(bind) {
+        return false;
+    }
+    let Some(def) =
+        ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
+    else {
+        return false;
+    };
+    if def.is_collection()
+        || !def.typ.quantifiers.is_empty()
+        || !cs.omitted_labels(def).is_empty()
+        || cs.typ().holds_abstract(&ctx.env)
+        || def.typ.args.iter().any(|a| a.typ.reaches_out(&ctx.env))
+    {
+        return false;
+    }
+    let mut cells: LPooled<AddrSet> = LPooled::take();
+    let mut traits: SmallVec<[crate::typ::TraitId; 2]> = SmallVec::new();
+    Type::Fn(def.typ.clone()).named_traits(&mut cells, &mut traits);
+    if !traits.is_empty() {
+        return false;
+    }
+    !cs.arg_nodes()
+        .any(|a| a.typ().reaches_out(&ctx.env) || a.typ().holds_abstract(&ctx.env))
 }
 
 /// Whether an untaken arm must sleep: pure computation with no
@@ -2412,6 +2449,7 @@ fn own_access(
             }
             if let NodeView::Ref(r) = cs.fnode().view()
                 && let Some(ids) = graph.self_binds.get(&r.id)
+                && can_use_self_bind(cs, r.id, ctx)
             {
                 return callees.extend(ids.iter().copied());
             }

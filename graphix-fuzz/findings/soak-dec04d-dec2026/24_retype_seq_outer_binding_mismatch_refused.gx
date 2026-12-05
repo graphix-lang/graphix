@@ -1,0 +1,5 @@
+// expect: reject
+// Retyping an outer binding read inside a `seq` under a lambda refuses the
+// mismatched `<` comparison rather than leaking through quantification.
+// Found by dec04d (washu-chan).
+{ let c = 0; c <- select c < 180 { true => c + 1, false => never() }; let n = "tm"; let f = 0; f <- { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (select c % 7 { 0 => c ~ f + { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (1); tm_g(1) }; tm_f(0) }, _ => never() }); tm_g(0) }; tm_f(0) }; let probe = |t: i64| seq let k = n { n < 3; k }; [probe(24), { let tm_f = |tm_x: i64| (probe(25)); tm_f(0) }, { let tm_f = |#tm_d = (count(26)), tm_x: i64| tm_x; tm_f(0) }, probe(27), { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (probe(28)); tm_g(0) }; tm_f(0) }, probe(29), probe(30), probe({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (31); tm_g(0) }; tm_f(0) }), probe(32), 0.0, probe(34)] }

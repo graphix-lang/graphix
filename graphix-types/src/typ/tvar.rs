@@ -1755,6 +1755,18 @@ impl Above {
         }
     }
 
+    /// Keep only upper bounds matching `f`, leaving declared bounds intact.
+    pub(crate) fn retain_upper(&mut self, mut f: impl FnMut(&Type) -> bool) {
+        let mut i = self.declared as usize;
+        while i < self.all.len() {
+            if f(&self.all[i]) {
+                i += 1;
+            } else {
+                self.all.remove(i);
+            }
+        }
+    }
+
     /// `declared`, then `upper`, in place of what the cell had.
     pub(crate) fn set(
         &mut self,
@@ -2464,16 +2476,19 @@ impl TVar {
         c.level = level
     }
 
-    /// Claim the cell, generic or not, for `level` unless it already
-    /// belongs at that depth or shallower.
+    /// Claim the cell, generic or not, for `level` unless it is held rigid
+    /// or already belongs at that depth or shallower.
     pub(crate) fn claim(&self, level: Level) {
         let cell = self.cell();
-        if cell.read().level.depth() <= level.depth() {
-            return;
+        {
+            let c = cell.read();
+            if c.rigid_gates > 0 || c.level.depth() <= level.depth() {
+                return;
+            }
         }
         let lowered = {
             let mut c = cell.write();
-            (c.level.depth() > level.depth()).then(|| {
+            (c.rigid_gates == 0 && c.level.depth() > level.depth()).then(|| {
                 written(&c);
                 c.level = level;
                 (
@@ -5642,13 +5657,14 @@ impl Type {
             .unwrap_or_else(|| self.clone())
     }
 
-    /// A typedef's params and body over fresh cells this task owns, with
-    /// their alias topology: what [`crate::env::Env::deftype`] aliases and
-    /// freezes in place, so a definition built elsewhere is never written.
+    /// A typedef's params and body over fresh cells outside any epoch,
+    /// with their alias topology: what [`crate::env::Env::deftype`] aliases
+    /// and freezes in place, shared across epochs through [`crate::env::BlockTypes`].
     pub fn reset_typedef_tvars(
         params: &[(TVar, Option<Type>)],
         body: &TypeDefBody,
     ) -> (Arc<[(TVar, Option<Type>)]>, TypeDefBody) {
+        let _outside = InArena::outside();
         let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         let mut copy = |t: &Type| {
             t.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or_else(|| t.clone())

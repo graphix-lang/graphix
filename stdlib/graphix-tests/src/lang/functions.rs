@@ -5649,6 +5649,27 @@ async fn activation_budget_stops_a_fused_runaway_loop_that_raises() -> anyhow::R
     .await
 }
 
+/// Runaway recursion that allocates fresh closures per frame counts each
+/// closure against the activation budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_budget_stops_closure_heavy_runaway_recursion() -> anyhow::Result<()> {
+    budget_stops(
+        Default::default(),
+        r#"{
+            let rec f = |n: i64| -> i64 {
+                let g = |#d = select n {
+                    0 => 0,
+                    _ => n + f(n - (|_: i64| { let h = |_: i64| 1; f(7) })(0))
+                }, x: i64| d;
+                g(0)
+            };
+            f(10)
+        }"#,
+        2000..15_000,
+    )
+    .await
+}
+
 // A sampled function value is written without parens: a lambda is the last
 // operand of its chain.
 run!(lambda_sampled_on_a_trigger, r#"{

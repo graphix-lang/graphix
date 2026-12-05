@@ -844,26 +844,33 @@ fn bound_by(pat: &PatternNode, r: &mut Refs) {
 
 impl Select {
     /// Clear per-element selection state before reusing a pure `Select`
-    /// for another collection element.
+    /// for another collection element, preserving arm dormancy across the
+    /// collection pass so any arm taken by an earlier element stays active.
     pub(crate) fn reset_for_reuse(&mut self) {
         self.selected = None;
         self.arg.value = None;
         self.arg.tag = Tag::FIRED;
         self.consulted_guard_mask.clear(self.arms.len());
-        let dormant = !seq_world(self.flags);
         for arm in &mut self.arms {
             if let Some(guard) = &mut arm.0.guard {
                 guard.value = None;
                 guard.tag = Tag::FIRED;
-            }
-            if dormant {
-                set_arm_dormant(arm, true);
             }
         }
         if let Some(facts) = &mut self.arm_facts {
             facts.entered.clear(self.arms.len());
             facts.guard_ran.clear(self.arms.len());
             facts.guard_shaped = false;
+        }
+    }
+
+    /// Mark every arm boundary dormant at the start of a collection pass or
+    /// when a shared pure runner sleeps.
+    pub(crate) fn set_arms_dormant(&mut self) {
+        if !seq_world(self.flags) {
+            for arm in &self.arms {
+                set_arm_dormant(arm, true);
+            }
         }
     }
 

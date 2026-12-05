@@ -957,83 +957,138 @@ pub(crate) fn emit_owned_value_operand_node(
     }
 }
 
-/// Widen a call result emitted in the callee's return shape into the
-/// owned Value the callsite node's type promises (inference may widen
-/// a call's type to a union the callee's return is one member of). The
-/// result stays owned; flags fold from the produced disc.
-pub(crate) fn widen_result_to_value(
-    cx: &mut BodyCx,
-    produced: &Type,
-    cv: CompiledExpr,
-) -> Result<CompiledExpr> {
-    match kernel_abi::abi_kind(produced) {
-        Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null) => {
-            Ok(cv)
-        }
-        Some(AbiKind::Scalar(p)) => {
-            let payload = scalar_to_payload_i64(cx.b, p, cv.payload);
-            Ok(CompiledExpr::new(cv.disc, payload))
-        }
-        Some(AbiKind::String | AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
-            // A composite/string pair is already a genuine Value.
-            Ok(cv)
-        }
-        other => Err(anyhow!(
-            "emit_clif: call result shape {other:?} cannot widen to a \
-             value-typed node — subtree node-walks"
-        )),
-    }
-}
-
-/// An owned value-shaped production bound where its type is a composite
-/// (a select over arrays of different element types, under an array
-/// annotation): a present value's payload, which the types make the
-/// composite's bits, and an owned empty placeholder for a tainted one,
-/// whose payload need not be an array.
-pub(crate) fn narrow_value_to_composite(
+/// An owned value-shaped production narrowed to a specific target ABI
+/// kind (`Array`/`Tuple`/`Struct`, `String`, `Scalar`, or `Null`): a
+/// present value's payload is decoded as `target`, and a tainted one
+/// drops whatever owned value it held and produces an owned empty
+/// placeholder of `target`.
+pub(crate) fn narrow_value_to_kind(
     cx: &mut BodyCx,
     cv: CompiledExpr,
+    target: AbiKind,
 ) -> Result<CompiledExpr> {
+    let pay_ty = match target {
+        AbiKind::Scalar(p) => prim_to_clif(p),
+        AbiKind::Array
+        | AbiKind::Tuple
+        | AbiKind::Struct
+        | AbiKind::String
+        | AbiKind::Null => types::I64,
+        other => bail!("emit_clif: cannot narrow Value to {other:?}"),
+    };
     let tainted = is_tainted(cx.b, cv.disc);
     let keep_bl = cx.b.create_block();
     let skip_bl = cx.b.create_block();
     let merge = cx.b.create_block();
-    cx.b.append_block_param(merge, types::I64);
+    cx.b.append_block_param(merge, pay_ty);
     cx.b.ins().brif(tainted, skip_bl, &[], keep_bl, &[]);
     cx.b.switch_to_block(keep_bl);
     cx.b.seal_block(keep_bl);
-    cx.b.ins().jump(merge, &[BlockArg::Value(cv.payload)]);
+    let kept = match target {
+        AbiKind::Scalar(p) => cast_u64_to_prim(cx.b, cv.payload, p),
+        AbiKind::Array | AbiKind::Tuple | AbiKind::Struct | AbiKind::String => cv.payload,
+        AbiKind::Null => cx.b.ins().iconst(types::I64, 0),
+        _ => unreachable!(),
+    };
+    cx.b.ins().jump(merge, &[BlockArg::Value(kept)]);
     cx.b.switch_to_block(skip_bl);
     cx.b.seal_block(skip_bl);
     emit_owned_drop(cx.b, cx.ctx, LocalKind::Value, cv)?;
-    let empty = cx.call_helper("graphix_valarray_empty", &[])?[0];
+    let empty = match target {
+        AbiKind::Scalar(p) => zero_const(cx.b, p),
+        AbiKind::Array | AbiKind::Tuple | AbiKind::Struct => {
+            cx.call_helper("graphix_valarray_empty", &[])?[0]
+        }
+        AbiKind::String => cx.call_helper("graphix_arcstr_empty", &[])?[0],
+        AbiKind::Null => cx.b.ins().iconst(types::I64, 0),
+        _ => unreachable!(),
+    };
     cx.b.ins().jump(merge, &[BlockArg::Value(empty)]);
     cx.b.switch_to_block(merge);
     cx.b.seal_block(merge);
     let payload = cx.b.block_params(merge)[0];
-    let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
+    let base = match target {
+        AbiKind::Scalar(p) => scalar_disc(cx.b, p),
+        AbiKind::Array | AbiKind::Tuple | AbiKind::Struct => {
+            cx.b.ins().iconst(types::I64, value_disc::ARRAY)
+        }
+        AbiKind::String => cx.b.ins().iconst(types::I64, value_disc::STRING),
+        AbiKind::Null => cx.b.ins().iconst(types::I64, value_disc::NULL),
+        _ => unreachable!(),
+    };
     let disc = propagate_flags(cx.b, base, &[cv.disc]);
     Ok(CompiledExpr::new(disc, payload))
 }
 
-/// True iff a callsite whose node type is `node_typ` needs
-/// [`widen_result_to_value`] on a result produced in the callee's `ret`
-/// shape. `Null` is exempt: its pair is already a valid Value.
-pub(crate) fn call_result_needs_value_widening(
-    cx: &BodyCx,
-    node_typ: &Type,
-    ret: &Type,
-) -> Result<bool> {
-    let Some(node) = cx.node_kind(node_typ) else {
+/// Adapt an owned in-register call result produced in `produced_typ`'s
+/// ABI shape to the `site_typ` shape the callsite promises (widening a
+/// scalar to a Value, narrowing a Value to a specific shape, or dropping
+/// to Unit).
+pub(crate) fn adapt_call_result(
+    cx: &mut BodyCx,
+    site_typ: &Type,
+    produced_typ: &Type,
+    cv: CompiledExpr,
+) -> Result<CompiledExpr> {
+    let Some(site) = cx.node_kind(site_typ) else {
         return Err(anyhow!(
-            "emit_clif: a call site of type {node_typ} has no kernel shape"
+            "emit_clif: a call site of type {site_typ} has no kernel shape"
         ));
     };
-    Ok(matches!(node, AbiKind::Variant | AbiKind::Nullable | AbiKind::Value)
-        && !matches!(
-            cx.node_kind(ret),
-            Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null)
-        ))
+    let Some(prod) = cx.node_kind(produced_typ) else {
+        return Err(anyhow!(
+            "emit_clif: call result type {produced_typ} has no kernel shape"
+        ));
+    };
+    match (prod, site) {
+        (AbiKind::Scalar(p1), AbiKind::Scalar(p2)) if p1 == p2 => Ok(cv),
+        (AbiKind::Scalar(p), AbiKind::Variant | AbiKind::Nullable | AbiKind::Value) => {
+            Ok(CompiledExpr::new(cv.disc, scalar_to_payload_i64(cx.b, p, cv.payload)))
+        }
+        (
+            AbiKind::Array | AbiKind::Tuple | AbiKind::Struct,
+            AbiKind::Array
+            | AbiKind::Tuple
+            | AbiKind::Struct
+            | AbiKind::Variant
+            | AbiKind::Nullable
+            | AbiKind::Value,
+        )
+        | (
+            AbiKind::String,
+            AbiKind::String | AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        )
+        | (
+            AbiKind::Null,
+            AbiKind::Null | AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        )
+        | (
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+        ) => Ok(cv),
+        (
+            AbiKind::Variant | AbiKind::Nullable | AbiKind::Value,
+            target @ (AbiKind::Array
+            | AbiKind::Tuple
+            | AbiKind::Struct
+            | AbiKind::String
+            | AbiKind::Scalar(_)
+            | AbiKind::Null),
+        ) => narrow_value_to_kind(cx, cv, target),
+        (prod_k, AbiKind::Unit) => {
+            if let Some(k) = owned_drop_kind(prod_k, CompositeSource::Owned) {
+                emit_owned_drop(cx.b, cx.ctx, k, cv)?;
+            }
+            let base = cx.b.ins().iconst(types::I64, value_disc::NULL);
+            let disc = propagate_flags(cx.b, base, &[cv.disc]);
+            let zero = cx.b.ins().iconst(types::I64, 0);
+            Ok(CompiledExpr::new(disc, zero))
+        }
+        (prod_k, site_k) => Err(anyhow!(
+            "emit_clif: call result shape {prod_k:?} does not match call site shape \
+             {site_k:?} — subtree node-walks"
+        )),
+    }
 }
 
 /// Compile one producer field and push it into `buf`

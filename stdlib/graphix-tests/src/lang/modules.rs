@@ -4188,3 +4188,25 @@ async fn failed_dynamic_reload_preserves_live_core_hook_bindings(
 }
 
 modes!(failed_dynamic_reload_preserves_live_core_hook_bindings);
+
+// Unresolved `use` statements inside a lambda default or lambda body are
+// refused by check and compile alike.
+run!(
+    missing_import_in_lambda_default_refused,
+    r#"{
+        let f = |#d = ({ use core::no_such_thing; "bar" }), x| x;
+        f(0)
+    }"#,
+    refused("no `no_such_thing` in `core`");
+    FuseExpect::None
+);
+
+run!(
+    missing_import_in_lambda_body_refused,
+    r#"{
+        let f = |x: i64| { use core::no_such_thing; x };
+        f(0)
+    }"#,
+    refused("no `no_such_thing` in `core`");
+    FuseExpect::None
+);

@@ -39,7 +39,7 @@ use super::{
         Channel, ClosedFrame, LowerCtx, SiteLayout, SlotTable, SlotTableFrame, StateSite,
         StateWord, TruncAnchor, TruncLeaf, TruncRec, freeze_node_typ,
     },
-    nodes::{emit_owned_value_operand_node, narrow_value_to_composite},
+    nodes::{emit_owned_value_operand_node, narrow_value_to_kind},
     record::{ConstructSite, EmitConst, KernelConst, KernelType},
     scalar::scalar_to_payload_i64,
 };
@@ -1066,9 +1066,9 @@ enum SlotFit {
     /// A scalar into a value slot: widened to the Value encoding,
     /// which owns nothing.
     Widen(PrimType),
-    /// A value-shaped production into a composite slot: made owned,
-    /// then narrowed, a bottom's placeholder to the empty array.
-    Narrow,
+    /// A value-shaped production into a narrower slot: made owned,
+    /// then narrowed (a bottom's placeholder to the target's empty).
+    Narrow(AbiKind),
     /// The production as it is.
     Same,
 }
@@ -1079,7 +1079,15 @@ fn slot_fit(cx: &BodyCx, node: &Node, slot: LocalKind) -> SlotFit {
         (
             Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value),
             LocalKind::Composite,
-        ) => SlotFit::Narrow,
+        ) => SlotFit::Narrow(AbiKind::Array),
+        (
+            Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value),
+            LocalKind::String,
+        ) => SlotFit::Narrow(AbiKind::String),
+        (
+            Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value),
+            LocalKind::Scalar(p),
+        ) => SlotFit::Narrow(AbiKind::Scalar(p)),
         _ => SlotFit::Same,
     }
 }
@@ -1124,13 +1132,13 @@ pub(super) fn emit_into_slot(
             source: CompositeSource::Owned,
             owns: None,
         },
-        SlotFit::Narrow => {
+        SlotFit::Narrow(target) => {
             let (disc, payload) =
                 ensure_owned_value_src(cx, source, cv.disc, cv.payload)?;
             Slotted {
-                cv: narrow_value_to_composite(cx, CompiledExpr::new(disc, payload))?,
+                cv: narrow_value_to_kind(cx, CompiledExpr::new(disc, payload), target)?,
                 source: CompositeSource::Owned,
-                owns: Some(LocalKind::Composite),
+                owns: owned_drop_kind(target, CompositeSource::Owned),
             }
         }
         SlotFit::Same => Slotted {
@@ -1190,6 +1198,27 @@ pub(super) fn emit_return_from_node(
         Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
             let s = emit_into_slot(cx, node, LocalKind::Composite)?;
             emit_kernel_return(cx, return_type, s.cv, s.source)
+        }
+        Some(AbiKind::String) => {
+            let s = emit_into_slot(cx, node, LocalKind::String)?;
+            emit_kernel_return(cx, return_type, s.cv, s.source)
+        }
+        Some(AbiKind::Scalar(p)) => {
+            let s = emit_into_slot(cx, node, LocalKind::Scalar(p))?;
+            emit_kernel_return(cx, return_type, s.cv, s.source)
+        }
+        Some(AbiKind::Null) => {
+            let cv = node.emit_clif(cx)?;
+            let src = node_composite_source(node);
+            if matches!(
+                cx.node_kind(node.typ()),
+                Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value)
+            ) && src == CompositeSource::Owned
+            {
+                let cv = narrow_value_to_kind(cx, cv, AbiKind::Null)?;
+                return emit_kernel_return(cx, return_type, cv, CompositeSource::Owned);
+            }
+            emit_kernel_return(cx, return_type, cv, src)
         }
         _ => {
             let cv = node.emit_clif(cx)?;

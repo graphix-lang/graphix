@@ -512,6 +512,34 @@ excluded	soak-dec04b-dec2026/04_failed_dynamic_reload_preserves_live_core_hooks.
 trace	soak-dec04b-dec2026/05_holder_literal_does_not_hoist_deeper_inner_scheme.gx
 trace	soak-dec04b-dec2026/06_nested_union_with_open_fn_param_in_below_union.gx
 trace	soak-dec04b-dec2026/07_retype_reference_union_discernible_refusal.gx
+trace	soak-dec04d-dec2026/01_narrow_callee_value_return_in_jit.gx
+trace	soak-dec04d-dec2026/02_fresh_block_typedef_outside_arena.gx
+trace	soak-dec04d-dec2026/03_covered_select_over_result_with_open_tvar.gx
+trace	soak-dec04d-dec2026/04_image_roundtrip_select_over_variant_callee.gx
+trace	soak-dec04d-dec2026/05_coinductive_holds_self_applied_never.gx
+trace	soak-dec04d-dec2026/06_coinductive_holds_cyclic_struct_with.gx
+reject	N: a declared type variable meets a value from outside the definition that declares it ('a)	soak-dec04d-dec2026/07_rigid_quantifier_escape_via_helper_refused.gx
+reject	N: a declared type variable meets a value from outside the definition that declares it ('a)	soak-dec04d-dec2026/08_rigid_quantifier_escape_in_default_refused.gx
+contained	ActivationBudget/ActivationBudget	soak-dec04d-dec2026/09_closure_heavy_recursion_activation_budget.gx
+trace	soak-dec04d-dec2026/10_pure_runner_select_arm_capture_wake.gx
+trace	soak-dec04d-dec2026/11_pure_runner_list_filter_select_wake.gx
+trace	soak-dec04d-dec2026/12_parallel_self_binds_guard_for_collections.gx
+trace	soak-dec04d-dec2026/13_cyclic_struct_with_scheme_lambda_terminates.gx
+trace	soak-dec04d-dec2026/14_outer_fed_cells_through_nested_collection_map.gx
+trace	soak-dec04d-dec2026/15_outer_fed_cells_through_default_collection_map.gx
+trace	soak-dec04d-dec2026/16_outer_fed_cells_through_qop_and_opt_ok_or.gx
+trace	soak-dec04d-dec2026/17_open_below_recheck_in_fixed.gx
+trace	soak-dec04d-dec2026/18_fixing_min_scopes_held_below.gx
+trace	soak-dec04d-dec2026/19_copied_formal_vs_copied_join_cell.gx
+trace	soak-dec04d-dec2026/20_hkt_app_alike_and_trait_within.gx
+trace	soak-dec04d-dec2026/21_trait_bounded_optional_through_nested_lambdas.gx
+reject	N: use: no `N` in `core`	soak-dec04d-dec2026/22_pending_import_in_lambda_default_refused.gx
+trace	soak-dec04d-dec2026/23_settle_input_skips_closed_block_bindings.gx
+reject	N: cannot order string against iN: neither type holds the other, so the answer never depends on the values	soak-dec04d-dec2026/24_retype_seq_outer_binding_mismatch_refused.gx
+trace	soak-dec04d-dec2026/25_let_inline_select_tail_array_union.gx
+trace	soak-dec04d-dec2026/26_outer_fed_default_and_qop_throws.gx
+trace	soak-dec04d-dec2026/27_outer_fed_select_arm_nested_default.gx
+reject	N: infinite type: a variable holds itself in fn(x: '_N) -> '_N	soak-dec04d-dec2026/28_let_bound_abstract_self_connect_refused.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

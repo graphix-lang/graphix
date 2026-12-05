@@ -136,7 +136,13 @@ impl Prune {
     ) -> TagValue {
         let mut expected = resident.clone();
         expected.ride();
+        if ctx.control.interrupted() {
+            return expected;
+        }
         let (tv, audit) = branch::alone_audited(ctx, |ctx| child.update(ctx).clone());
+        if ctx.control.interrupted() {
+            return expected;
+        }
         let published: LPooled<Vec<(BindId, TagValue)>> = audit
             .own
             .iter()
@@ -194,6 +200,9 @@ impl Update for Prune {
         *walked = true;
         ctx.control.note_boundary(true);
         let tv = ctx.in_boundary(Some(boundary), |ctx| child.update(ctx).clone());
+        if ctx.control.interrupted() {
+            return resident.ride();
+        }
         resident.set(tv)
     }
 

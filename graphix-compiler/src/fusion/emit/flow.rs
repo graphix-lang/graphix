@@ -35,10 +35,7 @@ use super::{
         fold_consumed, node_composite_source, scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local, emit_owned_drop, owned_drop_kind},
-    nodes::{
-        emit_bottom_placeholder, emit_bottom_placeholder_of_kind, emit_never,
-        widen_result_to_value,
-    },
+    nodes::{emit_bottom_placeholder, emit_bottom_placeholder_of_kind, emit_never},
     scalar::cast_u64_to_prim,
     select::{classify_select_scrutinee, emit_let_binds, emit_select_arms},
 };
@@ -363,12 +360,12 @@ fn emit_let_node(
         Some(AbiKind::Scalar(p)) => {
             // The disc carries the binding's taint; an unconsumed bottom is
             // dropped, never bottoming.
-            let cv = value.emit_clif(cx)?;
+            let s = emit_into_slot(cx, value, LocalKind::Scalar(p))?;
             bind_local(
                 cx,
                 name.clone(),
-                cv.disc,
-                cv.payload,
+                s.cv.disc,
+                s.cv.payload,
                 LocalKind::Scalar(p),
                 bind_id,
             );
@@ -376,33 +373,25 @@ fn emit_let_node(
         Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
             let s = emit_into_slot(cx, value, LocalKind::Composite)?;
             let owned = ensure_owned_composite_src(cx, s.source, s.cv.payload)?;
-            let cv = CompiledExpr::new(s.cv.disc, owned);
-            bind_local(
-                cx,
-                name.clone(),
-                cv.disc,
-                cv.payload,
-                LocalKind::Composite,
-                bind_id,
-            );
+            bind_local(cx, name.clone(), s.cv.disc, owned, LocalKind::Composite, bind_id);
         }
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null) => {
-            let cv = value.emit_clif(cx)?;
-            let produced = kernel_abi::freeze_for_abi_normalized(value.typ())
-                .unwrap_or_else(|| value.typ().clone());
-            let cv = widen_result_to_value(cx, &produced, cv)?;
-            let (disc, payload) = ensure_owned_value_src(
-                cx,
-                node_composite_source(value),
-                cv.disc,
-                cv.payload,
-            )?;
+            let s = emit_into_slot(cx, value, LocalKind::Value)?;
+            let (disc, payload) =
+                ensure_owned_value_src(cx, s.source, s.cv.disc, s.cv.payload)?;
             bind_local(cx, name.clone(), disc, payload, LocalKind::Value, bind_id);
         }
         Some(AbiKind::String) => {
             // String reads/consts are already owned clones.
-            let cv = value.emit_clif(cx)?;
-            bind_local(cx, name.clone(), cv.disc, cv.payload, LocalKind::String, bind_id);
+            let s = emit_into_slot(cx, value, LocalKind::String)?;
+            bind_local(
+                cx,
+                name.clone(),
+                s.cv.disc,
+                s.cv.payload,
+                LocalKind::String,
+                bind_id,
+            );
         }
         // A kernel calls a local lambda statically and never reads it as
         // a value; a value read is an undefined local, refused.

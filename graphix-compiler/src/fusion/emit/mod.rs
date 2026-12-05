@@ -54,13 +54,13 @@ pub use self::jit::{
 };
 pub(crate) use self::lower::resolve_node_typ;
 pub(crate) use self::nodes::{
-    FieldOf, call_result_needs_value_widening, emit_abstract_ref_node, emit_arith_node,
+    FieldOf, adapt_call_result, emit_abstract_ref_node, emit_arith_node,
     emit_array_ref_node, emit_array_slice_node, emit_bool_node, emit_cast_node,
     emit_checked_arith_node, emit_cmp_node, emit_const_node, emit_construct_node,
     emit_field_ref_node, emit_list_new_node, emit_map_new_node, emit_map_ref_node,
     emit_neg_node, emit_never_node, emit_not_node, emit_owned_value_operand_node,
     emit_ref_node, emit_seq_new_node, emit_string_interpolate_node, emit_struct_new_node,
-    emit_struct_with_node, emit_variant_new_node, widen_result_to_value,
+    emit_struct_with_node, emit_variant_new_node,
 };
 pub(crate) use self::record::{BodyRecord, ConstructSite, KernelType, NoMatchSite};
 pub(crate) use self::{scaffold::loop_body, select::emit_select_node};

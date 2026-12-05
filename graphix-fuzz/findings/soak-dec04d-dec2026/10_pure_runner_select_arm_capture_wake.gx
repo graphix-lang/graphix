@@ -1,0 +1,5 @@
+// `PureRunner` resets `Select::selected` before sleeping between elements so
+// arms taken by earlier elements stay active for walk-pruning wakeups.
+// Found by dec04d (ryouko).
+// schedule-v1: cap=256 events=2048; in0=bool:false
+{ let v0 = 0; v0 <- in0 ~ (select in0 { true => v0 + 1, false => v0 }); let v1: Map<i64, bool> = map::filter_map_kv({7 => false, 2 => true}, |v1, v2| select v2 { true => `Keep((v0, true)), false => null }); let v2 = 0; let v3 = 0; println("[v1]"); println("[v2]"); println("[v3]") }

@@ -1,0 +1,4 @@
+// Outer-fed cells reaching nested `Collection::map` calls through non-`kept`
+// local intermediates are claimed before quantification so check and build agree.
+// Found by dec04d (washu-chan).
+{ use Collection::*; let f = |c, y| { let tm_f = |tm_x: i64| ((map(c, |x| 1), map({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (c); tm_g(0) }; tm_f(0) }, |x| y))); { let tm_f = |#tm_d = (tm_f(0)), tm_x: i64| tm_x; tm_f(0) } }; let v = 5; f([1, 2], &v) }

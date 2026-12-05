@@ -1,0 +1,4 @@
+// Outer-fed cells inside a defaulted tuple of `Collection::map` calls promote
+// lowered `shallow_flow` targets into `cell_above` so check and build agree.
+// Found by dec04d (washu-chan).
+{ use Collection::*; let f = |c, y| { let tm_f = |#tm_d = ((map({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (c); tm_g(0) }; { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } }, never()), map(c, |x| y))), tm_x: i64| tm_x; tm_f(0) }; let v = 5; f([1, 2], &v) }

@@ -1,0 +1,5 @@
+// expect: reject
+// Rigid cells never lower in `TVar::claim`, so an outer open cell flowing
+// into a declared quantifier through a helper is refused by `escapes`.
+// Found by dec04d (ryouko).
+{ let y = never(); let g = { let tm_f = |#tm_d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, tm_x: i64| tm_d; tm_f(0) }; let f = 'a: Any |x| -> 'a { { let tm_f = |tm_x: i64| (g(y, x)); tm_f(0) }; { let tm_f = |tm_x: i64| (x); tm_f(0) } }; let t = f("s"); y <- 5; f(1) }

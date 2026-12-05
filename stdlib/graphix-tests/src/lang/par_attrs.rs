@@ -862,3 +862,21 @@ async fn losing_instance_forks_back_off() -> Result<()> {
     assert!(auto.forks < 20, "Auto forked {} times", auto.forks);
     Ok(())
 }
+
+// Sibling collection calls inside a bound callee where one callback binds
+// dynamically never reuse the other call's self_binds summary.
+#[tokio::test(flavor = "current_thread")]
+async fn sibling_collections_with_dynamic_callback_fork_as_serial() -> Result<()> {
+    let code = r#"{
+        let run = |_: i64| {
+            let m = |a, f: fn(x: 'a) -> 'b| -> Array<'b> array::map(a, |v| f(v));
+            let n = |a, f: fn(x: 'a) -> 'b| -> Array<'b> {
+                let g = f;
+                array::map(a, |v| (|_| g)(0)(v))
+            };
+            (m([1, 2], |_| `Nil), n(["a"], |s| "[s]!"))
+        };
+        run(0)
+    }"#;
+    forks_as_serial(code).await
+}

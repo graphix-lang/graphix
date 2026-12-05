@@ -1,0 +1,4 @@
+// `Solving::watch` normalizes `Use::With` replacement types once so a cyclic
+// `StructWith` holding a scheme lambda terminates without hanging the check.
+// Found by dec04d (katana).
+{ let selected = { x: 0, y: 0 }; let handle = |e: `Up| -> `Stop select e { e@ `Up => { selected <- e ~ { let tm__0 = { selected with y: |x: [`A('a, i64), `A(Array<i64>, string)], d: 'a| -> 'a d }; tm__0 }; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (`Stop); tm_g(0) }; tm_f(9223372036854775807) } } }; handle(array::iter([`Up])); [7] }

@@ -435,6 +435,7 @@ impl Known {
             demanded,
             made,
             copied,
+            copied_formal,
             listed: _,
             uses,
             left,
@@ -446,6 +447,7 @@ impl Known {
         demanded.encode(buf)?;
         made.encode(buf)?;
         copied.encode(buf)?;
+        copied_formal.encode(buf)?;
         put_len(uses.len(), buf);
         for (u, met) in uses.iter() {
             u.image_encode(buf)?;
@@ -457,7 +459,8 @@ impl Known {
 
     pub(crate) fn image_decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let (feeders, sinks, from) = (get_all(buf)?, get_all(buf)?, get_all(buf)?);
-        let (quantified, demanded, made, copied) = (
+        let (quantified, demanded, made, copied, copied_formal) = (
+            bool::decode(buf)?,
             bool::decode(buf)?,
             bool::decode(buf)?,
             bool::decode(buf)?,
@@ -477,6 +480,7 @@ impl Known {
             demanded,
             made,
             copied,
+            copied_formal,
             listed: false,
             uses,
             left,

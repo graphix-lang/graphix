@@ -1,0 +1,4 @@
+// `Lambda` definitions allocated during a cycle charge the activation budget
+// so closure-heavy runaway recursion is contained cleanly without OOM.
+// Found by dec04d (katana).
+{ let tm_f = |tm_x: i64| ({ let rec f = |n: i64| -> i64 { let tm_f = |#tm_d = (select n { 0 => 0, _ => n + f(n - { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (1); f(7) }; tm_f(0) }) }), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_d); tm_g(0) }; tm_f(0) }; tm_f(0) }; f(10) }); tm_f(0) }

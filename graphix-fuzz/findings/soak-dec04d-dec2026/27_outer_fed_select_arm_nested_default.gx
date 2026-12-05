@@ -1,0 +1,4 @@
+// An outer-fed select arm holding a nested defaulted lambda agrees between
+// check and elaboration.
+// Found by dec04d (washu-chan).
+{ let tm_f = |tm_x: i64| ({ let x = 5; let g = |v| println; let s: [`A, `B] = { let tm_f = |tm_a: i64| { let tm_f = |tm_x: i64| { let tm_g = |tm_b: i64| (`A); tm_g(0) }; tm_f(0) }; tm_f(0) }; { let tm_f = |#tm_d = { let tm_f = |tm_a: i64| { let tm_g = |tm_b| ((select { let tm_f = |tm_x: i64| (s); tm_f(0) } { `A => 0, k@ `B => { g({ let tm_f = |tm_x: i64| (x); ({ let tm_f = { let tm_f = |tm_a| { let tm_g = |tm_b: i64| (|#tm_d = ({ let tm_f = |#tm_d = (tm_f), tm_x: i64| tm_d; tm_f(0) }), tm_x: i64| tm_d); tm_g(0) }; tm_f(0) }; tm_f({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (0); tm_g(0) }; tm_f(1) }) })(2) } - { let tm_f = |tm_a: i64| u64:18446744073709551615; 1 }); x } })); tm_g(0) }; tm_f(0) }, tm_x: i64| tm_d; tm_f(1) } }); tm_f(0) }

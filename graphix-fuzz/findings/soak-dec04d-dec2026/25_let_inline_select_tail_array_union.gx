@@ -1,0 +1,4 @@
+// Inlining a `select` over a mixed array into a nested lambda preserves the
+// outer array element union across `given_late` and quantification.
+// Found by dec04d (ryouko).
+{ let a = [0, ("foo", 42.0)]; { let tm_f = |tm_x: i64| ("[array::group((select a { [x, tl..] => tl, _ => [9223372036854775807, 6, 7, 100] }), |i, x| true)]"); tm_f(0) } }

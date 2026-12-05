@@ -465,6 +465,7 @@ pub(crate) fn probes_with_types(
                 if let (ArgKind::Defaulted(d), StructurePattern::Bind(label)) =
                     (&a.kind, &a.pattern)
                     && reads_no_name(d)
+                    && !leaks_binds(d)
                 {
                     defaults.push((si, f.name.clone(), label.name.clone(), d.clone()));
                 }
@@ -573,6 +574,7 @@ fn value_pos(k: &ExprKind) -> bool {
         | ExprKind::TryWith(_)
         // a step of its seq: the whole of a statement's value, nothing inside one
         | ExprKind::Await(_) => false,
+        ExprKind::ExplicitParens(e) => value_pos(&e.kind),
         // a seq's statement group may end in a `let`, and has no value then
         ExprKind::Block { exprs } => exprs.last().is_none_or(|e| value_pos(&e.kind)),
         _ => true,
@@ -1552,5 +1554,32 @@ mod test {
                 "must not extract out of the callback's scope: {body}"
             );
         }
+    }
+
+    #[test]
+    fn block_wrap_skips_parenthesized_connect() {
+        let body = "{ let a = 0; ((a <- 1)); a }";
+        let (probes, noparse) = probes(body, 16);
+        assert_eq!(noparse, 0);
+        for p in &probes {
+            if p.kind == TmKind::BlockWrap {
+                assert!(
+                    !p.body.contains("tm__0 = (a <- 1)"),
+                    "wrapped connect: {}",
+                    p.body
+                );
+                assert!(
+                    !p.body.contains("tm__0 = a <- 1"),
+                    "wrapped connect: {}",
+                    p.body
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_materialize_skips_leaking_defaults() {
+        let body = r#"{ let f = |#d = mod m dynamic { sig { val x: i64 }; source "let x = 1" }, y: i64| d; f(0) }"#;
+        assert!(bodies(body, TmKind::DefaultMaterialize).is_empty());
     }
 }

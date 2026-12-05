@@ -388,3 +388,29 @@ async fn a_guard_holding_its_bind_skips_as_its_scrutinee_twin() -> Result<()> {
     }
     Ok(())
 }
+
+// A pure collection callback with a select wakes whenever a capture read by
+// any element's arm fires, not only the last element's arm.
+#[tokio::test(flavor = "multi_thread")]
+async fn pure_runner_select_wakes_on_earlier_elements_arm_capture() -> Result<()> {
+    let code = r#"{
+  let v0 = 0;
+  v0 <- select v0 { n if n < 3 => n + 1, _ => never() };
+  let m = map::filter_map_kv({2 => true, 7 => false}, |_, b| select b {
+    true => `Keep((v0, true)),
+    false => null
+  });
+  let a = array::map([true, false], |b| select b { true => v0, false => -1 });
+  (m, a)
+}"#;
+    agrees(
+        code,
+        &[
+            "[{0 => true}, [0, -1]]",
+            "[{1 => true}, [1, -1]]",
+            "[{2 => true}, [2, -1]]",
+            "[{3 => true}, [3, -1]]",
+        ],
+    )
+    .await
+}

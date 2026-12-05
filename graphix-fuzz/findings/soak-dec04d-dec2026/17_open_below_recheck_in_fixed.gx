@@ -1,0 +1,4 @@
+// `Solving::fixed` re-checks `open_below` after walking upper bounds so newly
+// settled lower bounds are joined rather than dropped.
+// Found by dec04d (ryouko).
+{ let a = never(); let limit = 5; select a { ((x, y), z) if x > { let tm_f = |tm_x| (limit); tm_f(0) } => x + { let tm_f = |#tm_d = (y), tm_x| tm_d; tm_f(0) } + { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (z); ({ let tm_f = { let tm_f = |tm_x: i64| (|#tm_d = (tm_g), tm_x: i64| tm_d); tm_f(0) }; tm_f(0) })(0) }; tm_f({ count(x); tm_f(0) }) }, _ => 0 } }

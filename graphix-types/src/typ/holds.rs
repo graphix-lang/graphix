@@ -51,6 +51,7 @@ pub fn holds(env: &Env, a: &Type, b: &Type) -> Result<bool> {
 enum Undo {
     Memo((usize, usize, bool, usize)),
     Name((Side, Side)),
+    CellPair((usize, usize, bool, usize)),
     Inst(usize),
 }
 
@@ -69,6 +70,13 @@ struct Holds<'e> {
     /// time: the pair under a walk, by its depth, and each one a walk
     /// found to hold, by the outermost assumption it relied on.
     names: LPooled<AHashMap<(Side, Side), usize>>,
+    /// Open/made cell pairs under or answered by this walk, breaking cycles
+    /// in mutual TVar bounds with the same assumption tracking as [`Self::names`].
+    cell_pairs: LPooled<AHashMap<(usize, usize, bool, usize), usize>>,
+    /// Active `(open_cell, rhs_ident, invariant, inst_ver, depth)` walks.
+    open_through: SmallVec<[(usize, Side, bool, usize, usize); 8]>,
+    /// Active rigid cells being expanded in [`Self::by_bounds`].
+    through: SmallVec<[usize; 8]>,
     /// Each node's identity per substitution version, once.
     idents: LPooled<AHashMap<(usize, usize), Side>>,
     /// Answers by pair of nodes and substitution version, the nodes kept so
@@ -136,6 +144,9 @@ impl<'e> Holds<'e> {
         Holds {
             env,
             names: LPooled::take(),
+            cell_pairs: LPooled::take(),
+            open_through: SmallVec::new(),
+            through: SmallVec::new(),
             memo: LPooled::take(),
             trail: LPooled::take(),
             inst: LPooled::take(),
@@ -305,6 +316,9 @@ impl<'e> Holds<'e> {
                     Undo::Name(n) => {
                         self.names.remove(&n);
                     }
+                    Undo::CellPair(k) => {
+                        self.cell_pairs.remove(&k);
+                    }
                     Undo::Inst(addr) => {
                         if let Some(slot) = self.inst.get_mut(&addr) {
                             *slot = None;
@@ -410,27 +424,66 @@ impl<'e> Holds<'e> {
                 // at least (its lower bounds), and what it may be at most
                 // where it says (one of its own bounds)
                 _ => {
-                    let (lower, upper) = (y.cell_lower(), y.cell_above());
-                    for c in x.cell_above().iter() {
-                        for l in lower.iter() {
-                            if !self.go(c, l)? {
-                                return Ok(false);
-                            }
+                    let key =
+                        (x.cell_addr(), y.cell_addr(), self.invariant, self.inst_ver);
+                    match self.cell_pairs.get(&key) {
+                        Some(&REFUSED) => return Ok(false),
+                        Some(&d) => {
+                            self.relied = self.relied.min(d);
+                            return Ok(true);
                         }
-                        if !upper.is_empty() {
-                            let mut held = false;
-                            for u in upper.iter() {
-                                if self.attempt(c, u)? {
-                                    held = true;
-                                    break;
+                        None => (),
+                    }
+                    let depth = self.depth;
+                    self.cell_pairs.insert(key, depth);
+                    let before = std::mem::replace(&mut self.relied, NONE);
+                    let res = (|| -> Result<bool> {
+                        let (lower, upper) = (y.cell_lower(), y.cell_above());
+                        for c in x.cell_above().iter() {
+                            for l in lower.iter() {
+                                if !self.go(c, l)? {
+                                    return Ok(false);
                                 }
                             }
-                            if !held {
-                                return Ok(false);
+                            if !upper.is_empty() {
+                                let mut held = false;
+                                for u in upper.iter() {
+                                    if self.attempt(c, u)? {
+                                        held = true;
+                                        break;
+                                    }
+                                }
+                                if !held {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })();
+                    let relied = match self.relied {
+                        d if d >= depth => NONE,
+                        d => d,
+                    };
+                    self.relied = before.min(relied);
+                    if self.inst_ver != key.3 {
+                        self.cell_pairs.remove(&key);
+                    } else {
+                        match &res {
+                            Ok(true) => {
+                                self.cell_pairs.insert(key, relied);
+                                if relied != NONE {
+                                    self.trail.push(Undo::CellPair(key));
+                                }
+                            }
+                            Ok(false) => {
+                                self.cell_pairs.insert(key, REFUSED);
+                            }
+                            Err(_) => {
+                                self.cell_pairs.remove(&key);
                             }
                         }
                     }
-                    Ok(true)
+                    res
                 }
             },
             (T::TVar(x), b) => match self.cell(x) {
@@ -441,12 +494,27 @@ impl<'e> Holds<'e> {
                     _ => Ok(false),
                 },
                 Cell::Open => {
-                    for c in x.cell_above().iter() {
-                        if !self.go(c, b)? {
-                            return Ok(false);
-                        }
+                    let b_id = self.ident(b);
+                    let key = (x.cell_addr(), b_id, self.invariant, self.inst_ver);
+                    if let Some(&(_, _, _, _, d)) = self
+                        .open_through
+                        .iter()
+                        .find(|&&(a, bi, inv, ver, _)| (a, bi, inv, ver) == key)
+                    {
+                        self.relied = self.relied.min(d);
+                        return Ok(true);
                     }
-                    Ok(true)
+                    self.open_through.push((key.0, key.1, key.2, key.3, self.depth));
+                    let res = (|| -> Result<bool> {
+                        for c in x.cell_above().iter() {
+                            if !self.go(c, b)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })();
+                    self.open_through.pop();
+                    res
                 }
             },
             (a, T::TVar(y)) => match self.cell(y) {
@@ -673,15 +741,24 @@ impl<'e> Holds<'e> {
 
     /// A declared variable is held by what holds one of its bounds.
     fn by_bounds(&mut self, a: &Type, y: &TVar) -> Result<bool> {
-        for c in y.cell_above().iter() {
-            if matches!(c, Type::Bound(_)) {
-                continue;
-            }
-            if self.attempt(a, c)? {
-                return Ok(true);
-            }
+        let addr = y.cell_addr();
+        if self.through.contains(&addr) {
+            return Ok(false);
         }
-        Ok(false)
+        self.through.push(addr);
+        let res = (|| -> Result<bool> {
+            for c in y.cell_above().iter() {
+                if matches!(c, Type::Bound(_)) {
+                    continue;
+                }
+                if self.attempt(a, c)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        self.through.pop();
+        res
     }
 
     /// Typedefs by their expansion; one name (or structurally embedding

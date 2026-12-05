@@ -1,0 +1,4 @@
+// `held_below` spans depths from `fixing_min` up to `v`'s depth so an outer
+// open binding shared between a place index and a nested default fixes together.
+// Found by dec04d (ryouko).
+{ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let step = 0; let a = never(); let n = 0; let r = { let tm_f = |tm_a: i64| { let tm_g = |tm_b| &a[{ n <- { let tm_f = |#tm_d = (a), tm_x: i64| tm_x; tm_f(0) } ~ { let tm_f = |#tm_d = (n), tm_x| tm_d; tm_f(-100) } + step; { let tm_f = |tm_x: i64| (0); tm_f(2) } }]; tm_g(0) }; tm_f(0) }; let t = step; t ~ { let tm_f = |tm_x: i64| (({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (count); tm_g(0) }; tm_f(0) })(n)); tm_f(0) } }); tm_g(0) }; tm_f(0) }
