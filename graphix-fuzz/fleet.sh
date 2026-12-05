@@ -37,7 +37,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # its cores with far fewer: aieka does 55 runs/s at 32 and 44 at 80.
 
 HOSTS=(
-    "katana:12:4:darwin"
+    "katana:12:4:linux"
     "washu-chan:24:1:linux"
     "ryouko:24:1:linux"
 )
