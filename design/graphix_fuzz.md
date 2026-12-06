@@ -472,7 +472,10 @@ Three rules learned from a campaign that died of its own exhaust:
   child. macOS enforces no `RLIMIT_AS`, so a darwin child instead
   watches its own resident size (`task_info`, every 100ms) and aborts
   past the same cap, with a line the parent reads as it reads a failed
-  allocation (`cap_death`).
+  allocation (`cap_death`). Every `graphix-fuzz` process and `soak.sh`
+  also sets `RLIMIT_CORE = 0` so cap-aborts and crashes skip core dump
+  generation and ELF unwinding while keeping `/proc/<pid>/exe` readable
+  to `soak.sh`.
 - **Other knobs.** `GRAPHIX_FUZZ_TIMEOUT_SCALE` multiplies every
   deadline (an integer, 1 to 100; `fleet.sh` sets it per host);
   `GRAPHIX_FUZZ_BATCH` is the pool's batch size (64; 1 disables

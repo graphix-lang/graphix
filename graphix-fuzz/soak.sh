@@ -161,6 +161,7 @@ launch() {
         binary=$5
         shift 5
         printf "%s\n" "$$" > "$pidfile"
+        ulimit -c 0 2>/dev/null || true
         renice -n "$nice_level" -p "$$" >/dev/null
         exec env \
             GRAPHIX_FUZZ_GATED=1 \
@@ -262,6 +263,7 @@ start() {
     # right after passing its gate ("child spawn failed: Too many open
     # files").
     ulimit -n 10240 2>/dev/null || true
+    ulimit -c 0 2>/dev/null || true
 
     # Built where this box's cargo builds (~/tmp/target on the Linux
     # boxes, /Volumes/Games/cargo on katana).

@@ -685,6 +685,8 @@ const CHILD_MEMORY: u64 = 8 << 30;
 fn run_child(shape: &str, depth: usize, mode: &str) {
     #[cfg(unix)]
     unsafe {
+        let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &no_core);
         let limit = libc::rlimit { rlim_cur: CHILD_MEMORY, rlim_max: CHILD_MEMORY };
         libc::setrlimit(libc::RLIMIT_AS, &limit);
     }

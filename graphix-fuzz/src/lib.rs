@@ -6711,6 +6711,17 @@ pub fn set_budgets() {
     }
 }
 
+/// Disable core dumps for this process and its children while keeping
+/// `/proc/<pid>/exe` readable to `soak.sh`.
+pub fn disable_core_dumps() {
+    #[cfg(unix)]
+    {
+        let rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `setrlimit` reads the `rlimit` struct it is passed.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rl) };
+    }
+}
+
 /// The child's own address-space limit, applied by the child itself
 /// rather than through a `pre_exec` hook so the parent keeps
 /// posix_spawn's vfork fast path. Called once at startup by every
@@ -8767,6 +8778,17 @@ mod tests {
              8589934592-byte cap";
         assert_eq!(cap_death(resident, cap), Some(false));
         assert_eq!(cap_death("thread 'main' panicked at src/lib.rs:1:1:", cap), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disable_core_dumps_zeroes_rlimit_core() {
+        disable_core_dumps();
+        let mut rl = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+        // SAFETY: `getrlimit` initializes `rl` on success.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rl) }, 0);
+        assert_eq!(rl.rlim_cur, 0);
+        assert_eq!(rl.rlim_max, 0);
     }
 
     #[test]

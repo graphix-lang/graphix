@@ -847,6 +847,7 @@ async fn cmd_run_or_check(cmd: &str, args: &[String]) -> Result<ExitCode> {
 // (measured: per-core sizing was a 7.5x throughput regression).
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<ExitCode> {
+    graphix_fuzz::disable_core_dumps();
     // Before anything allocates: the child half of the sandbox's
     // address-space limit.
     graphix_fuzz::apply_mem_limit();

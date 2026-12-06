@@ -82,6 +82,8 @@ list() {
         | grep -v '/gui/' | grep -v '/tui/' | grep -v '/net/'
 }
 
+ulimit -c 0 2>/dev/null || true
+
 export BASELINE_REPO=$repo BASELINE_OUTDIR=$outdir BASELINE_BIN=$bin \
     BASELINE_SECS=$timeout_secs BASELINE_MODE="${mode_args[*]-}"
 
