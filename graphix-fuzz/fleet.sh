@@ -39,7 +39,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 HOSTS=(
     "katana:12:4:linux"
     "washu-chan:24:1:linux"
-    "ryouko:24:1:linux"
+    "ryouko:32:1:linux"
 )
 
 MIX=${FLEET_MIX:-}                   # empty: the binary's DEFAULT_MIX
