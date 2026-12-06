@@ -1,0 +1,5 @@
+// expect: reject
+// Comparing `i64 < List<i64>` inside a lambda default is rejected at check
+// time rather than orphaned behind an outer cell during quantification.
+// Found by dec05b (washu-chan/divergence_000000).
+{ let x = 0; { let tm_f = |#tm_d = select x { n if n < list::init(5, |i| i * 2) => n + 1, _ => never() }, tm_x: i64| tm_x; tm_f(0) }; let seen = 1; seen }

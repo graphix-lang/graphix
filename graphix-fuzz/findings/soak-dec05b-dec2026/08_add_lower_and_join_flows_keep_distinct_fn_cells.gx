@@ -1,0 +1,5 @@
+// `TVar::add_lower` and `join_flows` deduplicate by `strictly_identical`
+// rather than `union_identical`, keeping distinct function types whose return
+// cells belong to an enclosing scheme.
+// Found by dec05b (ryouko/divergence_000001, ryouko/divergence_000002).
+{ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| { let f = |x| 0; f <- |x| [1, 2, 3]; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (f); tm_g(0) }; tm_f(0) })(0) }; tm_g(0) }; tm_f(0) }

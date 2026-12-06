@@ -1502,7 +1502,9 @@ pub(crate) fn noted_items(t: &Type, f: &mut impl FnMut(SourcePosition)) {
 
 /// A name where it is declared or selected: the identifier and where it
 /// was written. A `Name` is its identifier to every comparison, hash
-/// and encoding (see [`WrittenAt`]).
+/// and syntax encoding (see [`WrittenAt`]); under an image session its
+/// written position travels with it so restored definitions report the
+/// same positions.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Name {
     pub name: ArcStr,
@@ -1562,14 +1564,27 @@ impl PartialEq<str> for Name {
 impl netidx_core::pack::Pack for Name {
     fn encoded_len(&self) -> usize {
         self.name.encoded_len()
+            + match crate::image::is_encoding() {
+                false => 0,
+                true => crate::image::pos_len(&self.at.0),
+            }
     }
 
     fn encode(&self, buf: &mut impl bytes::BufMut) -> result::Result<(), PackError> {
-        self.name.encode(buf)
+        self.name.encode(buf)?;
+        if crate::image::is_encoding() {
+            crate::image::pos_encode(&self.at.0, buf)?;
+        }
+        Ok(())
     }
 
     fn decode(buf: &mut impl bytes::Buf) -> result::Result<Self, PackError> {
-        Ok(Self::from(ArcStr::decode(buf)?))
+        let name = ArcStr::decode(buf)?;
+        let at = match crate::image::is_decoding() {
+            false => WrittenAt::NOWHERE,
+            true => WrittenAt(crate::image::pos_decode(buf)?),
+        };
+        Ok(Self { name, at })
     }
 }
 

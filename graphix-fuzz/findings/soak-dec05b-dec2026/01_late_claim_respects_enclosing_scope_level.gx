@@ -1,0 +1,5 @@
+// Claiming a late cell that also depends on an enclosing scope's binding
+// clamps to the deepest enclosing level and picks the deepest feeder
+// deterministically, leaving the enclosing rigid variable at its own scope.
+// Found by dec05b (katana/divergence_000001).
+{ let y = never(); let f = 'a: Any |x| -> 'a { let tm_f = |tm_x: i64| ({ let r = [y, x]; { let tm_f = |tm_x: i64| (x); tm_f(0) } }); tm_f(0) }; let t = f("s"); y <- 5; (t, y + 1) }

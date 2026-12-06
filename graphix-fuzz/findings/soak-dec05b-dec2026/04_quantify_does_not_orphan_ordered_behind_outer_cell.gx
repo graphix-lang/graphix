@@ -1,0 +1,5 @@
+// expect: reject
+// `quantify_in` does not orphan an `Ordered` constraint on an array element
+// union containing a function behind an outer cell.
+// Found by dec05b (ryouko/divergence_000006, ryouko/divergence_000007).
+{ let a = [-9223372036854775808, 2, [4, 5, 6], { let tm_f = |#tm_d = array::filter([(({ let tm_f = |#tm_d = (1), tm_x: i64| tm_d; tm_f(0) }, 2), 0), ((5, 6), 1)], |(pt, n)| pt.1 > 9), tm_x: i64| tm_d; tm_f({ let tm_f = |tm_x| (0); tm_f(0) }) }, 2, 6, { let tm_f = |#tm_d = { let tm_f = |tm_x: i64| ((7)); tm_f(0) }, tm_x: i64| { let tm_f = |#tm_d = (tm_x), tm_x: i64| tm_d; |n: u64| buffer::len(buffer::encode([`Pad(n)])) }; tm_f(0) }, -1]; { let tm_f = |#tm_d = array::filter({ let tm_f = |tm_x: i64| (a); tm_f(0) }, |x| { let tm_f = |tm_x| (x > 3); tm_f(100) }), tm_x: i64| tm_d; tm_f(0) } }

@@ -1,0 +1,4 @@
+// `array::find_map` callback inside a nested lambda guard keeps its return
+// cell reachable instead of orphaning it as an uncopied `Generic Q` cell.
+// Found by dec05b (ryouko/divergence_000003).
+{ let step = 0; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (select step { s if s <= { type T = (string, i64); let a: Array<T> = [{ let tm_f = |#tm_d = (("foo", 1)), tm_x: i64| tm_d; tm_f(0) }, ("bar", 2), ({ let tm_f = |tm_x: i64| ("baz"); tm_f(0) }, 3)]; array::find_map(a, |(k, v): T| select k == "bar" { true => v, false => 1 }) } => s + 1, _ => never() }); tm_g(0) }; tm_f(0) }; step }

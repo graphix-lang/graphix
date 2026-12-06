@@ -19855,3 +19855,112 @@ run!(
     is(Value::I64(0));
     FuseExpect::Jit
 );
+
+// Claiming a late cell that also depends on an enclosing scope's binding
+// clamps to that enclosing scope's level instead of dragging it to Top.
+run!(
+    late_claim_respects_enclosing_scope_level,
+    r#"{
+    let y = never();
+    let f = 'a: Any |x| -> 'a {
+        let g = |_: i64| {
+            let _ = [y, x];
+            (|_: i64| x)(0)
+        };
+        g(0)
+    };
+    let t = f("s");
+    y <- 5;
+    (t, y + 1)
+}"#,
+    prints(r#"["s", i64:6]"#);
+    FuseExpect::Jit
+);
+
+// `quantify_in` does not orphan unreachable deep cells behind outer cells:
+// a call on an `i64` inside a guarded or-pattern is rejected at check time.
+run!(
+    quantify_rejects_call_use_behind_outer_cell,
+    r#"{
+    let p = ((|#d = 2, _: i64| 0)(0), 2);
+    (|_: i64| select p {
+        (1, y) | (y, 2) if {
+            let f = |_: i64| {
+                let g = (|_: i64| |_: i64| (|_: i64| (|#d = (|_: i64| (|_: i64| y)(0))(0), _: i64| (|_: i64| (|_: i64| d(0))(0))(0))(0))(0))(0);
+                g(0)
+            };
+            ({ `A; f(0) })(0)
+        } > 0 => y,
+        _ => (0, 42, 84.0)
+    })(0)
+}"#,
+    refused("does not contain i64");
+    FuseExpect::None
+);
+
+// `copy_in` queues the copied feeder type into `pending_replay` rather than
+// re-replaying a bound TVar still holding uncopied generic cells, and rejects
+// ordering a union containing a function.
+run!(
+    drain_outer_replay_rejects_ordered_fn_without_recursing,
+    r#"{
+    let f = |#d = (array::find([2, array::init], |x| x > 1)$), x: i64| x;
+    f(0)
+}"#,
+    refused("must be Ordered here");
+    FuseExpect::None
+);
+
+// Lower bounds and `join_flows` keep distinct function types whose return
+// cells belong to an enclosing scheme rather than collapsing them by position.
+run!(
+    fn_union_keeps_distinct_enclosing_scheme_return_cells,
+    r#"{
+    let g = |x, y| {
+        let f = |_: i64| x;
+        f <- |_: i64| y;
+        let h = |_: i64| f;
+        h(0)(0)
+    };
+    let a = (|_: i64| (|_: i64| {
+        let f = |_: i64| 0;
+        f <- |_: i64| [1, 2, 3];
+        (|_: i64| (|_: i64| f)(0))(0)(0)
+    })(0))(0);
+    (g(1, "hi"), a)
+}"#,
+    prints("[i64:1, i64:0]");
+    FuseExpect::None
+);
+
+// A negative extruded twin follows its unread target cell to bottom instead
+// of fixing wider than the target.
+run!(
+    negative_extruded_twin_follows_unread_target,
+    r#"{
+    let t = |x| [x, x];
+    t <- never();
+    (|_: i64| (
+        array::flat_map((|_: i64| [1])(0), t),
+        (|_: i64| (|#d = array::flat_map([|(pt, n)| pt.1 > 0], t), x: i64| x)(0))(0)
+    ))(0)
+}"#,
+    prints("[[i64:1, i64:1], i64:0]");
+    FuseExpect::Jit
+);
+
+// Deriving an instance preserves `Left::Compared` for `constrains_by_siblings`
+// so comparison cells fix identically during elaboration and check.
+run!(
+    deriving_preserves_comparisons_for_constrains_by_siblings,
+    r#"{
+    let f = |#d = |x| {
+        let _ = |_: i64| x > 10;
+        ({ let h = x; h(0) })(0)(0)
+    }, x: i64| d;
+    let wrap = |#w = ({ let a = |_: i64| f; a(0) })(0), z: i64| z;
+    wrap(0)
+}"#,
+    is(Value::I64(0));
+    FuseExpect::None
+);

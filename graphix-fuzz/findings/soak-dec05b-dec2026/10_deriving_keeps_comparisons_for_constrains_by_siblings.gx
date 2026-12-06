@@ -1,0 +1,5 @@
+// `instantiate_into` preserves `Left::Compared` during `deriving` so
+// `constrains_by_siblings` treats comparison join cells identically to the
+// check, while `judge` still skips re-judging comparisons during `deriving`.
+// Found by dec05b (ryouko/divergence_000000).
+{ let tm_f = |#tm_d = |x| { let g = |y: i64| x > 10; ({ let h = x; h(0) })(0)(0) }, tm_x: i64| tm_d; let wrap = |#w = ({ let a = |tm_a: i64| tm_f; a(0) })(0), z: i64| z; wrap(0) }

@@ -1,0 +1,6 @@
+// expect: reject
+// `copy_in` queues the already-copied feeder type (not the raw bound feeder
+// TVar still holding uncopied `Generic Q` cells) into `pending_replay`, and
+// `drain_outer_replay` is non-reentrant, preventing infinite replay recursion.
+// Found by dec05b (ryouko/crash_000004).
+{ let tm_f = |#tm_d = (array::find([2, array::init], |x| x > 1)$), tm_x: i64| tm_x; tm_f(0) }

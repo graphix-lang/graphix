@@ -1,0 +1,5 @@
+// A Name preserves its written position across session image roundtrips so
+// restored definitions report identical binding positions in dynamic load
+// errors.
+// Found by dec05b (ryouko/divergence_000008).
+{ let mk = |k: Result<i64, 'e>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<'e>> |#d = { let tm_f = |tm_a: i64| { let tm_g = { let tm_f = |#tm_d = (|tm_b: i64| (k)), tm_x: i64| tm_d; tm_f(0) }; tm_g(0) }; tm_f({ let y = never(); let r = &mut y; let status = mod d dynamic { sig { use super::y; use super::r; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 }; source "let h = |x| { *super::r <- x; x }; let g = |u: i64| -> i64 u + super::y" }; select status { error as e => never(dbg(e)), null as _ => d::g(d::h(5)) } }) }?, x: i64| d + x; let r: [null, string] = null; { catch(e) 2; mk(error(`E))(7) } }

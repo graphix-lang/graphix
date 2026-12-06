@@ -1,0 +1,6 @@
+// expect: reject
+// `quantify_in` only quantifies cells reachable without crossing cells at or
+// above `depth`, so a call use behind an outer cell is never orphaned as a
+// `Generic Q` cell and calling an `i64` is rejected at check time.
+// Found by dec05b (ryouko/crash_000005).
+{ let p = ({ let tm_f = |#tm_d = 2, tm_x: i64| 0; tm_f(0) }, 2); { let tm_f = |tm_x: i64| select p { (1, y) | (y, 2) if { let tm_f = |tm_a: i64| { let tm_g = { let tm_f = |tm_x: i64| (|tm_b: i64| ({ let tm_f = |tm_x: i64| ({ let tm_f = |#tm_d = ({ let tm_f = |tm_x: i64| ({ let tm_f = |tm_x: i64| (y); tm_f(0) }); tm_f(0) }), tm_x: i64| tm_d; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f(0)); tm_g(0) }; tm_f(0) } }); tm_f(0) })); tm_f(0) }; tm_g(0) }; ({ `A; tm_f(0) })(0) } > 0 => y, _ => ({ let tm_f = |#tm_d = ("bar"), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_x); tm_g(0) }; ({ let tm_f = |#tm_d = (tm_f), tm_x: i64| tm_d; tm_f(0) })(0) }; tm_f(0) }, 42, 84.0) }; tm_f(0) } }

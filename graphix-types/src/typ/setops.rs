@@ -741,6 +741,11 @@ struct Identity<'a> {
     /// ([`Type::same_up_to_renaming`]); `None` for a walk that tells names
     /// apart by their definitions.
     expanding: Option<SmallVec<[(usize, usize); 4]>>,
+    /// Walking `cell_lower` of a paired cell outside `throws`: do not invent a
+    /// new cell pair for distinct open feeders not already paired by `args`.
+    in_lower: bool,
+    /// Walking a function type's `throws` component.
+    in_throws: bool,
 }
 
 impl<'a> Identity<'a> {
@@ -759,6 +764,8 @@ impl<'a> Identity<'a> {
             settled: None,
             read_cell: false,
             expanding: None,
+            in_lower: false,
+            in_throws: false,
         }
     }
 
@@ -1008,8 +1015,9 @@ impl<'a> Identity<'a> {
                         }
                         // two live cells are one only where they are; making them
                         // one would decide what neither has decided
-                        if matches!(self.pairing, Pairing::Collapsing(_))
-                            && !a.level().is_generic()
+                        if self.in_lower
+                            || (matches!(self.pairing, Pairing::Collapsing(_))
+                                && !a.level().is_generic())
                         {
                             return false;
                         }
@@ -1018,7 +1026,19 @@ impl<'a> Identity<'a> {
                         self.paired += 1;
                         let (ca, cb) = (a.cell_above(), b.cell_above());
                         if !across {
-                            return self.all(&ca, &cb);
+                            if !self.all(&ca, &cb) {
+                                return false;
+                            }
+                            let (la, lb) = (a.cell_lower(), b.cell_lower());
+                            if la.is_empty() && lb.is_empty() {
+                                return true;
+                            }
+                            let next_in_lower = self.in_lower
+                                || (!self.in_throws && self.expanding.is_none());
+                            let prev = mem::replace(&mut self.in_lower, next_in_lower);
+                            let ok = self.all(&la, &lb);
+                            self.in_lower = prev;
+                            return ok;
                         }
                         let kept = self.pairs.as_ref().map_or(0, |p| p.len());
                         if !self.all(&ca, &cb)
@@ -1137,7 +1157,12 @@ impl<'a> Identity<'a> {
                         _ => false,
                     }
                     && self.same(&f0.rtype, &f1.rtype)
-                    && self.same(&f0.throws, &f1.throws);
+                    && {
+                        let prev = mem::replace(&mut self.in_throws, true);
+                        let ok = self.same(&f0.throws, &f1.throws);
+                        self.in_throws = prev;
+                        ok
+                    };
                 if outer {
                     self.pairs = None;
                     self.found_in_fn.clear();

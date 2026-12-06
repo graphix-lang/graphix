@@ -1729,3 +1729,27 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
     }
     Ok(())
 }
+
+/// Restored definitions keep each binding `Name`'s written position so dynamic
+/// load diagnostics name the exact same source column warm and cold.
+#[tokio::test]
+async fn program_image_preserves_bind_name_position() -> Result<()> {
+    let prog = r#"{
+        let mk = |k: i64| -> fn(?#d: string, x: i64) -> string |#d = {
+            let y = never();
+            let r = &mut y;
+            let status = mod d dynamic {
+                sig { use super::y; use super::r; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 };
+                source "let h = |x| { *super::r <- x; x }; let g = |u: i64| -> i64 u + super::y"
+            };
+            select status { error as e => "[e]", null as _ => "[d::g(d::h(k))]" }
+        }, x: i64| "[d]:[x]";
+        mk(5)(7)
+    }"#;
+    let ((_, cold), (_, warm)) = cold_and_warm(prog).await?;
+    assert_eq!(cold, warm);
+    let last = format!("{}", cold.last().expect("program produced error string"));
+    assert!(last.contains("annotate `y`"), "{last}");
+    assert!(last.contains("column 17"), "expected `y` column 17, got: {last}");
+    Ok(())
+}

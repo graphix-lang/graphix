@@ -1,0 +1,5 @@
+// A negative extruded twin (`n <= orig`) follows `orig` in `Solving::fixed`
+// so `n` fixes to bottom whenever `orig` is unread/bottom rather than fixing
+// wider than `orig`.
+// Found by dec05b (katana/divergence_000000).
+{ let t = |x| [x, x]; t <- never(); { let tm_f = |tm_x: i64| (array::flat_map({ let tm_f = |tm_x: i64| ([1]); tm_f(0) }, t), { let tm_f = |tm_x: i64| ({ let tm_f = |#tm_d = (array::flat_map([|(pt, n)| pt.1 > 0], t)), tm_x: i64| tm_x; tm_f(0) }); tm_f(0) }); tm_f(0) } }

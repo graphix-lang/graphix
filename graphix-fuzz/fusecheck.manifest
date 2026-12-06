@@ -548,6 +548,17 @@
 0	soak-dec05a-dec2026/06_late_outer_field_into_declared_rigid_refused.gx
 0	soak-dec05a-dec2026/07_bound_of_self_cycle_in_select_narrowing.gx
 4	soak-dec05a-dec2026/08_pure_runner_rejects_var_written_behind_fused_lambda.gx
+2	soak-dec05b-dec2026/01_late_claim_respects_enclosing_scope_level.gx
+0	soak-dec05b-dec2026/02_warm_image_preserves_bind_name_position.gx
+0	soak-dec05b-dec2026/03_quantify_does_not_orphan_call_use_behind_outer_cell.gx
+0	soak-dec05b-dec2026/04_quantify_does_not_orphan_ordered_behind_outer_cell.gx
+0	soak-dec05b-dec2026/05_quantify_does_not_orphan_list_comparison_behind_outer_cell.gx
+1	soak-dec05b-dec2026/06_quantify_does_not_orphan_find_map_option_behind_outer_cell.gx
+0	soak-dec05b-dec2026/07_drain_outer_replay_uses_copied_feeder_type.gx
+0	soak-dec05b-dec2026/08_add_lower_and_join_flows_keep_distinct_fn_cells.gx
+1	soak-dec05b-dec2026/09_negative_extruded_twin_follows_unread_target.gx
+0	soak-dec05b-dec2026/10_deriving_keeps_comparisons_for_constrains_by_siblings.gx
+7	soak-dec05b-dec2026/11_seq_tail_loop_linear_catch_up_budget.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

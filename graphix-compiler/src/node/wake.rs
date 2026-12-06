@@ -78,6 +78,8 @@ enum CatchUpKind {
 pub(crate) struct CatchUp {
     /// The first cycle whose writes the evaluating arm did not see.
     unseen: u64,
+    /// Whether this scope or any enclosing scope is a [`CatchUpKind::Fresh`] frame.
+    fresh: bool,
     kind: CatchUpKind,
     outer: Option<Arc<CatchUp>>,
 }
@@ -124,11 +126,14 @@ pub(crate) fn in_body<T>(
     f: impl FnOnce(&mut ExecCtx<'_>) -> T,
 ) -> T {
     let outer = match &ctx.catch_up {
-        Some(outer) if ctx.event.init() => outer.clone(),
+        Some(outer) if ctx.event.init() && !matches!(outer.kind, CatchUpKind::Body) => {
+            outer.clone()
+        }
         _ => return f(ctx),
     };
     let scope = CatchUp {
         unseen: outer.unseen,
+        fresh: outer.fresh,
         kind: CatchUpKind::Body,
         outer: Some(outer.clone()),
     };
@@ -150,8 +155,12 @@ pub(crate) struct FreshFrame {
 impl FreshFrame {
     /// Open the frame around the update of the call `fill` collects.
     pub(crate) fn open(ctx: &mut ExecCtx<'_>, fill: impl FnOnce(&mut Refs)) -> Self {
-        let scope =
-            CatchUp { unseen: 0, kind: CatchUpKind::Fresh, outer: ctx.catch_up.clone() };
+        let scope = CatchUp {
+            unseen: 0,
+            fresh: true,
+            kind: CatchUpKind::Fresh,
+            outer: ctx.catch_up.clone(),
+        };
         let outer = mem::replace(&mut ctx.catch_up, Some(Arc::new(scope)));
         let injected = deliver_owed(ctx, fill);
         Self { outer, injected }
@@ -165,15 +174,9 @@ impl FreshFrame {
 }
 
 /// Whether the evaluation runs inside a call a seq step issues.
+#[inline]
 pub(crate) fn in_fresh_frame(ctx: &ExecCtx<'_>) -> bool {
-    let mut scope = ctx.catch_up.as_deref();
-    while let Some(s) = scope {
-        if matches!(s.kind, CatchUpKind::Fresh) {
-            return true;
-        }
-        scope = s.outer.as_deref();
-    }
-    false
+    ctx.catch_up.as_deref().is_some_and(|s| s.fresh)
 }
 
 /// Whether the catch-up scope owes `id` a fire: it was written while the
@@ -740,6 +743,7 @@ impl TrackedFires {
         };
         let scope = CatchUp {
             unseen,
+            fresh: ctx.catch_up.as_deref().is_some_and(|o| o.fresh),
             kind: CatchUpKind::Tracker {
                 tracked: self.all.keys.clone(),
                 pending: self.pending.clone(),
