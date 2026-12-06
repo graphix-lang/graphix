@@ -1,0 +1,5 @@
+// An already-bound join cell above a cell being fixed must not be bypassed
+// in `Solving::fixed`: walking past `list::cons`'s bound `'a := i64` into an
+// outer wider join binds `list::nil`'s `'a` wider than `i64`.
+// Found by dec05a (ryouko/divergence_000000, washu-chan/divergence_000001).
+list::to_array({ let tm_f = |tm_x: i64| list::cons(`T(0), list::cons(3, list::nil(null))); tm_f(0) })

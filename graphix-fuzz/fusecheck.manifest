@@ -540,6 +540,14 @@
 4	soak-dec04d-dec2026/26_outer_fed_default_and_qop_throws.gx
 2	soak-dec04d-dec2026/27_outer_fed_select_arm_nested_default.gx
 0	soak-dec04d-dec2026/28_let_bound_abstract_self_connect_refused.gx
+1	soak-dec05a-dec2026/01_bound_join_cell_not_bypassed_by_nested_list_cons.gx
+1	soak-dec05a-dec2026/02_bound_join_cell_array_init_list_cons.gx
+1	soak-dec05a-dec2026/03_declared_upper_detached_from_late_cell_in_quantify.gx
+1	soak-dec05a-dec2026/04_declared_upper_detached_undecided_outer_never.gx
+3	soak-dec05a-dec2026/05_compound_lower_late_cell_and_outer_feeder_replay.gx
+0	soak-dec05a-dec2026/06_late_outer_field_into_declared_rigid_refused.gx
+0	soak-dec05a-dec2026/07_bound_of_self_cycle_in_select_narrowing.gx
+4	soak-dec05a-dec2026/08_pure_runner_rejects_var_written_behind_fused_lambda.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

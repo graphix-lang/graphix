@@ -1,0 +1,5 @@
+// Local cells fed by a compound lower bound containing a scheme variable
+// (`[y, [x]]`) stay out of `late`, and outer feeders wired to copied scheme
+// cells replay already-arrived values into the copy's upper bounds.
+// Synthesized from dec05a cluster 2.
+{ let y = never(); let f1 = 'a: Any |x| -> 'a { let _ = [y, [x]]; x }; let f2 = 'a: Any |b: bool, x| -> 'a select b { true => y.a, false => x }; let t1 = f1("s"); let t2 = f2(false, "s"); y <- { a: 0 }; (f1(1), t1, t2, f2(true, "z")) }

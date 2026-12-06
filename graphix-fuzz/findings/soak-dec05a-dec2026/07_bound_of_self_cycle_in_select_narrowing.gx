@@ -1,0 +1,4 @@
+// `Solving::bound_of` guards against cycles when a rigid variable holds an
+// upper-bound cell that was fixed back to that same rigid variable.
+// Found by dec05a (ryouko/crash_000003).
+'a: [(i64, f64, bool), (i64, string)] |x: 'a, y: i64| -> i64 { let tm_f = |tm_x: i64| select ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (x); tm_g(0) }; tm_f(0) }, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|#tm_d = (y), tm_x: i64| tm_x); tm_g(0) }; tm_f(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) }) { ([(i64, f64, bool), (i64, string)], i64) as ((a, _) | (a, _, _), n) => { let tm_f = |#tm_d = (a + { let tm_f = |tm_x: i64| (n); tm_f({ let tm_f = |tm_x: i64| (0); tm_f(0) }) }), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_d); tm_g(0) }; tm_f(0) }; tm_f(0) } }; 0 }

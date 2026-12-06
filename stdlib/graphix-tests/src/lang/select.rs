@@ -4135,6 +4135,37 @@ run!(
     FuseExpect::Jit
 );
 
+// Even when `&mut x` lives inside an uncalled nested lambda that fuses away,
+// `x` is still `var_written`, so the collection callback keeps per-element
+// slots rather than running under `PureRunner`.
+const WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUSED_CALLBACK: &str = r#"
+{
+  let s = array::iter([0, 1, 4, 2, 3]);
+  let inp = 0;
+  inp <- select s { 1 => s ~ 100, _ => never() };
+  let awake = select s { 1 | 4 => false, _ => true };
+  let inner = select awake {
+    true => (
+      array::map([1, 2], |e| {
+        let x = inp + e;
+        { let f = |_: i64| { let g = |_: i64| `U8(&mut x); 0 }; f(0) };
+        x
+      }),
+      inp
+    ),
+    false => ([-1, -1], -1)
+  };
+  select s { 3 => s ~ inner.0[0]$ * 10000 + inner.0[1]$ * 1000 + inner.1, _ => never() }
+}
+"#;
+
+run!(
+    wake_keeps_a_mut_referent_in_a_fused_callback,
+    WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUSED_CALLBACK,
+    is(Value::I64(12100));
+    FuseExpect::Jit
+);
+
 // A reference cell born in a sleepable arm delivers the cycle it is
 // born: the deref fires and `dbg` runs.
 // findings/byref-wake-view-sep2026/

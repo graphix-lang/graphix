@@ -25,13 +25,14 @@ use crate::{
     },
     seek::BoundBy,
     typ::{
-        CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, TVar, Type, bounds,
+        CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, TVar, Type,
+        bounds::{self, SealedSink},
         tvar::{AtLevel, Level, current_level},
     },
     wrap,
 };
 use ahash::{AHashMap, AHashSet};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
@@ -1497,6 +1498,17 @@ impl Update for Bind {
         let res = match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id))
         {
             (Err(e), Some((name, typ))) => {
+                let e = match e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<SealedSink>())
+                    .and_then(|sink| {
+                        self.pattern.single_bind_id().and_then(|id| {
+                            super::module::format_sealed_sink(ctx, id, sink)
+                        })
+                    }) {
+                    Some(msg) => anyhow!("{msg}"),
+                    None => e,
+                };
                 Err(Told::over(e, &format_compact!("val {name} is declared {typ}")))
             }
             (res, _) => res,

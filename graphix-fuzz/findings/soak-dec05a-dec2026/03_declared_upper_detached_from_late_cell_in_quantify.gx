@@ -1,0 +1,5 @@
+// Detaching bare `late -> kept` edges in `quantify_in` must inspect declared
+// bounds as well as upper bounds (`p.cell_above()`), so claiming `'b` does
+// not drag `'c` and unannotated `x` (holding rigid `'a`) out of the scheme.
+// Found by dec05a (ryouko/crash_000002).
+{ let y = 0; let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q; let f = 'a: Any |x| -> 'a { g(y, x); x }; let t = f("s"); f(1) }

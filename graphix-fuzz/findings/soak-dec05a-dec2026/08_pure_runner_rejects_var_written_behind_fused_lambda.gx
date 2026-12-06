@@ -1,0 +1,5 @@
+// `inspect_pure_call` rejects callbacks that bind any `var_written` local
+// even when the `&mut x` lives inside a fused uncalled nested lambda, so
+// per-element wake state is preserved across sleep/wake.
+// Found by dec05a (ryouko/divergence_000001).
+{ let s = array::iter([0, 1, 4, 2, 3]); let inp = 0; inp <- select s { 1 => s ~ 100, _ => never() }; let awake = select s { 1 | 4 => false, _ => true }; let inner = select awake { true => (array::map([1, 2], |e| { let x = inp + e; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (`U8(&mut x)); 0 }; tm_f(0) }; x }), inp), false => ([-1, -1], -1) }; s ~ inner.0[0]$ * 10000 + inner.0[1]$ * 1000 + inner.1 }

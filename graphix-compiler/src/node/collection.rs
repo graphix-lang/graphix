@@ -1337,6 +1337,9 @@ fn inspect_pure_call(
     let mut refs = Refs::default();
     refs.bound.extend(slot_ids.iter().copied());
     call.refs(&mut refs);
+    if refs.bound.iter().any(|&id| ctx.var_written(id)) {
+        return None;
+    }
     let own_binds: Box<[BindId]> = refs.bound.iter().copied().collect();
     let external_ids: Box<[BindId]> = refs
         .refed

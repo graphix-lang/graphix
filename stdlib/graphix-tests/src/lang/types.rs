@@ -19624,9 +19624,9 @@ run!(
     rigid_quantifier_escape_through_helper_refused,
     r#"{
     let y = never();
-    let g = |#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d;
+    let g = (|#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d)(0);
     let f = 'a: Any |x| -> 'a {
-        (|_: i64| g(0)(y, x))(0);
+        (|_: i64| g(y, x))(0);
         (|_: i64| x)(0)
     };
     let t = f("s");
@@ -19766,4 +19766,92 @@ run!(
 }"#,
     refused("both operands must be one numeric type");
     FuseExpect::None
+);
+
+// Already-bound join cells above a cell being fixed are kept as upper bounds
+// rather than bypassed into wider outer joins.
+run!(
+    nested_list_cons_respects_bound_join_cell,
+    r#"{
+    let a = list::to_array({ let f = |_: i64| list::cons(`T(0), list::cons(3, list::nil(null))); f(0) });
+    let b = list::to_array(list::cons(0, { let f = |_: i64| list::cons(array::init(0, |i| i), list::nil(1)); f(0) }));
+    (a, b)
+}"#,
+    prints(r#"[[["T", i64:0], i64:3], [i64:0, []]]"#);
+    FuseExpect::Jit
+);
+
+// Declared bounds on `late` cells detach from `kept` scheme cells, compound
+// lower bounds containing scheme cells stay out of `late`, and wired outer
+// feeders replay existing arrivals into newly copied instances.
+run!(
+    late_declared_upper_compound_lower_and_outer_replay,
+    r#"{
+    let y = 0;
+    let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
+    let f1 = 'a: Any |x| -> 'a { g(y, x); x };
+    let t1 = f1("s");
+    let f2 = 'a: Any |x| -> 'a { let _ = [y, [x]]; x };
+    let t2 = f2("s");
+    let z = never();
+    let f3 = 'a: Any |b: bool, x| -> 'a select b { true => z.a, false => x };
+    let t3 = f3(false, "s");
+    z <- { a: 42 };
+    (f1(1), t1, f2(2), t2, t3, f3(true, "z"))
+}"#,
+    prints(r#"[i64:1, "s", i64:2, "s", "s", i64:42]"#);
+    FuseExpect::Jit
+);
+
+// An outer feeder that already received an arrival replays it into a later
+// call's copied upper bounds, refusing a narrower target annotation.
+run!(
+    outer_feeder_replay_refuses_narrower_return_annotation,
+    r#"{
+    let y = never();
+    let f = 'a: Any |b: bool, x| -> 'a select b { true => y.a, false => x };
+    let _ = f(false, "s");
+    y <- { a: 0 };
+    let s: string = f(true, "z");
+    s
+}"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+// A late cell produced from an outer undecided binding cannot flow into a
+// declared rigid type variable, even when explicit `throws` leaves no deep
+// open cells in the signature.
+run!(
+    late_outer_field_into_declared_rigid_refused,
+    r#"{
+    let y = never();
+    let f = 'a: Any || -> 'a throws i64 y.a;
+    let t: string = f();
+    y <- { a: 0 };
+    (t, f())
+}"#,
+    refused("a declared type variable meets a value from outside");
+    FuseExpect::None
+);
+
+// `Solving::bound_of` terminates cleanly when a rigid variable holds an
+// upper-bound cell fixed back to that rigid variable.
+run!(
+    bound_of_handles_self_bound_rigid_variable,
+    r#"{
+    let f = 'a: [(i64, f64, bool), (i64, string)] |x: 'a, y: i64| -> i64 {
+        let g = |_: i64| select (
+            (|_: i64| (|_: i64| x)(0))(0),
+            (|_: i64| (|_: i64| (|#d = y, z: i64| z)(0))(0))(0)
+        ) {
+            ([(i64, f64, bool), (i64, string)], i64) as ((a, _) | (a, _, _), n) =>
+                (|#d = a + n, _: i64| d)(0)
+        };
+        0
+    };
+    f((1, "a"), 2)
+}"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
 );

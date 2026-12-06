@@ -1755,14 +1755,17 @@ impl Above {
         }
     }
 
-    /// Keep only upper bounds matching `f`, leaving declared bounds intact.
-    pub(crate) fn retain_upper(&mut self, mut f: impl FnMut(&Type) -> bool) {
-        let mut i = self.declared as usize;
+    /// Keep only bounds matching `f`, updating the declared prefix count.
+    pub(crate) fn retain_all(&mut self, mut f: impl FnMut(&Type) -> bool) {
+        let mut i = 0;
         while i < self.all.len() {
             if f(&self.all[i]) {
                 i += 1;
             } else {
                 self.all.remove(i);
+                if i < self.declared as usize {
+                    self.declared -= 1;
+                }
             }
         }
     }

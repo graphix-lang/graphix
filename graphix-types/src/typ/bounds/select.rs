@@ -581,6 +581,9 @@ pub(super) struct Walks {
     wrong: [bool; 2],
     /// A pair met again gives every value it could, by [`Walk::kind`].
     whole: [bool; 2],
+    /// Declared variables whose bounds are currently being computed, so a
+    /// bound cycle (`'a <= '_ (:= 'a)`) resolves to `Any` (identity of `both`).
+    bounds_of: SmallVec<[usize; 4]>,
 }
 /// Whether `t` is a residual's marker around the type it is a part of.
 fn marked(t: &Type) -> bool {
@@ -1705,14 +1708,27 @@ impl Solving {
     /// What a declared variable is known to be: its bounds, anything with
     /// none.
     fn bound_of(&self, env: &Env, v: &TVar) -> Type {
-        v.cell_above()
+        let addr = v.cell_addr();
+        {
+            let mut walks = self.walks.borrow_mut();
+            if walks.bounds_of.contains(&addr) {
+                return Type::Any;
+            }
+            walks.bounds_of.push(addr);
+        }
+        let res = v
+            .cell_above()
             .iter()
             .filter(|u| {
-                open(&shallow(u)).is_none()
+                let s = shallow(u);
+                open(&s).is_none()
+                    && !matches!(&s, Type::TVar(w) if w.same_cell(v))
                     && !matches!(u, Type::Bound(_))
                     && !u.is_trait_ref(env)
             })
-            .fold(Type::Any, |b, u| self.both(env, true, &b, &split(&deep(u))))
+            .fold(Type::Any, |b, u| self.both(env, true, &b, &split(&deep(u))));
+        self.walks.borrow_mut().bounds_of.pop();
+        res
     }
 
     /// The values in both `a` and `b`; where `b` is a `test`, the values

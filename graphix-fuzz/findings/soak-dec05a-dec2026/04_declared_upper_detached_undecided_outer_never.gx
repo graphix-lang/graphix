@@ -1,0 +1,4 @@
+// Same declared-bound detachment with an undecided `never()` outer binding
+// and wrapped callee instantiation.
+// Found by dec05a (washu-chan/crash_000000).
+{ let y = never(); let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q; let f = 'a: Any |x| -> 'a { let r = g(y, x); x }; let t = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (f); tm_g(0) }; tm_f(0) })("s"); (f(1), t, y + 1) }

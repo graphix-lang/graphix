@@ -798,6 +798,55 @@ fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString
     walk(env, t0, t1, &mut LPooled::take())
 }
 
+/// Format a [`SealedSink`] refusal naming the nearest captured binding holding
+/// the receiving cell for `impl_id`, or `None` when no captured holder exists.
+pub(crate) fn format_sealed_sink(
+    ctx: &CompileCtx,
+    impl_id: BindId,
+    sink: &SealedSink,
+) -> Option<CompactString> {
+    let v = sink.var_name();
+    let generalized = generalized_impl(ctx, impl_id);
+    match (generalized, Holder::of(ctx, impl_id, &sink.receiver)) {
+        (true, Holder::Captured(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let, \
+             which has one type all uses share: give {b} a type that holds \
+             every {v}, or declare the val at one type"
+        )),
+        (false, Holder::Captured(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let, \
+             which has one type all uses share: declare the val at one type"
+        )),
+        (true, Holder::Written(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let that \
+             something writes, which holds one type for every reader: give \
+             {b} a type that holds every {v}, or declare the val at one type"
+        )),
+        (false, Holder::Written(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let that \
+             something writes: declare the val at one type"
+        )),
+        (true, Holder::Instance(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let \
+             holding a function that is one instance, as a call's result is: \
+             declare the val at one type, or write a lambda over variables of \
+             its own in that function's place"
+        )),
+        (false, Holder::Instance(b)) => Some(format_compact!(
+            "where the signature declares {v}, a type each use picks, the \
+             implementation writes it to {b}, a binding outside its let \
+             holding a function that is one instance, as a call's result is: \
+             declare the val at one type"
+        )),
+        (_, Holder::Lambda | Holder::NoLambda) => None,
+    }
+}
+
 /// Refuse an implementation of `val name` whose type `typ` does not fit
 /// the declared `declared` (`bounds::fits`), naming the nearest holding
 /// capture when a declared signature variable sinks into a cell outside its `let`.
@@ -817,51 +866,10 @@ fn check_val(
         let typ_str = format_with_flags(PrintFlag::DerefTVars, || {
             format_compact!("{}", Brief(typ))
         });
-        let err_str = match e.downcast_ref::<SealedSink>() {
-            Some(sink) => {
-                let v = sink.var_name();
-                let generalized = generalized_impl(ctx, impl_id);
-                match (generalized, Holder::of(ctx, impl_id, &sink.receiver)) {
-                    (true, Holder::Captured(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let, \
-                         which has one type all uses share: give {b} a type that holds \
-                         every {v}, or declare the val at one type"
-                    ),
-                    (false, Holder::Captured(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let, \
-                         which has one type all uses share: declare the val at one type"
-                    ),
-                    (true, Holder::Written(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let that \
-                         something writes, which holds one type for every reader: give \
-                         {b} a type that holds every {v}, or declare the val at one type"
-                    ),
-                    (false, Holder::Written(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let that \
-                         something writes: declare the val at one type"
-                    ),
-                    (true, Holder::Instance(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let \
-                         holding a function that is one instance, as a call's result is: \
-                         declare the val at one type, or write a lambda over variables of \
-                         its own in that function's place"
-                    ),
-                    (false, Holder::Instance(b)) => format_compact!(
-                        "where the signature declares {v}, a type each use picks, the \
-                         implementation writes it to {b}, a binding outside its let \
-                         holding a function that is one instance, as a call's result is: \
-                         declare the val at one type"
-                    ),
-                    (_, Holder::Lambda | Holder::NoLambda) => format_compact!("{e:#}"),
-                }
-            }
-            None => format_compact!("{e:#}"),
-        };
+        let err_str = e
+            .downcast_ref::<SealedSink>()
+            .and_then(|sink| format_sealed_sink(ctx, impl_id, sink))
+            .unwrap_or_else(|| format_compact!("{e:#}"));
         let apart = match !err_str.contains("different definitions") {
             true => match same_name_apart_note(env, declared, typ) {
                 Some(n) => format_compact!(": {n}"),

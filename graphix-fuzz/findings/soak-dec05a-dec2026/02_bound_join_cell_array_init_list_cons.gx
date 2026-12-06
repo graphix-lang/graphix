@@ -1,0 +1,4 @@
+// Same bound-join bypass with `array::init` inside nested `list::cons` +
+// `list::nil` inside a lambda.
+// Found by dec05a (ryouko/divergence_000004, katana/divergence_000000).
+list::cons(0, { let tm_f = |tm_x: i64| list::cons(array::init(0, |i| i), list::nil(1)); tm_f(0) })

@@ -1,0 +1,6 @@
+// expect: reject
+// A late cell produced from an outer undecided binding flowing into a
+// declared rigid variable of a definition with explicit throws must be
+// refused by `outlived` rather than leaking `'a` into a top-level cell.
+// Synthesized from dec05a cluster 2.
+{ let y = never(); let f = 'a: Any || -> 'a throws i64 y.a; let t: string = f(); y <- { a: 0 }; (t, f()) }
