@@ -1,0 +1,4 @@
+// `infer_effects` does not write a call site's callback effect into a
+// collection or higher-order `LambdaDef.facts`, so an async callback at one
+// call site does not taint a later `#[sync]` caller.
+{ let a = 1; let _ = array::init(1, |i| a ~ i); #[sync] let f = |n| { let r = &array::init(n, |i| i); 1 }; f(1) }

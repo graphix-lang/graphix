@@ -1,0 +1,4 @@
+// `Solving::relate` handles `(Type::Primitive(p), Type::Primitive(q))` directly
+// under `signature: true` (`instance_above`), so `i64 <= Number` succeeds during
+// elaboration just as it does during check.
+{ let x = never(); let f = |i| array::map(x, |j| i + j); array::map([2], f); 1 }

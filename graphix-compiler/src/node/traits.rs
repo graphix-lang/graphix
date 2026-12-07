@@ -263,7 +263,9 @@ fn check_method_assertions<'a>(
         };
         for name in method.requires.iter() {
             let kind = DefAssertionKind::from_name(name).expect("method requirement");
-            if let Some(message) = crate::analysis::assertion_failure(kind, def, ctx) {
+            if let Some(message) =
+                crate::analysis::assertion_failure(kind, def, None, ctx)
+            {
                 return Err(anyhow!(
                     "method {} of trait {trait_name} requires {message}",
                     method.name

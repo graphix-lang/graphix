@@ -4318,6 +4318,33 @@ impl Type {
             (Type::App(c, x), Type::App(d, y)) => {
                 c.take_row_at(d, lenient, seen) & x.take_row_at(y, lenient, seen)
             }
+            (Type::App(c, x), row) => match Type::app_filled(c, x) {
+                Some(filled) => filled.take_row_at(row, lenient, seen),
+                None => {
+                    let parts = row.decompose().or_else(|| match row {
+                        Type::Ref(tr) if tr.params.is_empty() => {
+                            tr.resolved().and_then(|def| def.typ.decompose())
+                        }
+                        _ => None,
+                    });
+                    match parts {
+                        Some((d, y)) => {
+                            c.take_row_at(&d, lenient, seen)
+                                & x.take_row_at(&y, lenient, seen)
+                        }
+                        None => !self.has_unbound(),
+                    }
+                }
+            },
+            (t, Type::App(d, y)) => match Type::app_filled(d, y) {
+                Some(filled) => t.take_row_at(&filled, lenient, seen),
+                None => match t.decompose() {
+                    Some((c, x)) => {
+                        c.take_row_at(d, lenient, seen) & x.take_row_at(y, lenient, seen)
+                    }
+                    None => !t.has_unbound(),
+                },
+            },
             (Type::Set(a), Type::Set(b)) | (Type::Tuple(a), Type::Tuple(b)) => {
                 each(a, b, seen)
             }

@@ -518,7 +518,7 @@ pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     // An assertion whose definition is not yet reached stays pending
     // for a later compile or a runtime bind.
     let mut due = TailLoops::default();
-    check_def_assertions(&graph, ctx, &mut due, false)?;
+    check_def_assertions(&graph, &facts, ctx, &mut due, false)?;
     Ok(due)
 }
 
@@ -640,7 +640,7 @@ pub(crate) fn analyze_bound_callee(
         graph.parallels.iter().try_for_each(|f| check_parallel(&f.spec, &f.n, ctx));
     let mut due = TailLoops::default();
     if let Err(e) =
-        parallels.and_then(|()| check_def_assertions(&graph, ctx, &mut due, true))
+        parallels.and_then(|()| check_def_assertions(&graph, &facts, ctx, &mut due, true))
     {
         crate::node::error::report_failure!(&format_compact!("{e:#}"));
     }
@@ -656,6 +656,7 @@ pub(crate) fn analyze_bound_callee(
 /// each failure is reported once. Stops at the first failure.
 fn check_def_assertions(
     graph: &StaticCallGraph<'_>,
+    facts: &InstanceFacts,
     ctx: &CompileCtx,
     due: &mut TailLoops,
     runtime_bind: bool,
@@ -673,7 +674,12 @@ fn check_def_assertions(
             i += 1;
             continue;
         };
-        if let Some(msg) = assertion_failure(pending[i].kind, d, ctx) {
+        let d_facts = graph
+            .instances
+            .iter()
+            .filter(|(_, g)| g.id() == d.id)
+            .fold(def_facts(d), |acc, (iid, _)| acc.join(facts[iid]));
+        if let Some(msg) = assertion_failure(pending[i].kind, d, Some(d_facts), ctx) {
             if runtime_bind {
                 if pending[i].said {
                     i += 1;
@@ -684,7 +690,7 @@ fn check_def_assertions(
             return Err(anyhow!("{msg}").at(&pending[i].spec));
         }
         let a = &mut pending[i];
-        if a.kind == DefAssertionKind::Pure && !a.said && def_facts(d).io {
+        if a.kind == DefAssertionKind::Pure && !a.said && d_facts.io {
             a.said = true;
             let (pos, end) = (a.spec.pos, a.spec.end.0);
             ctx.env.warn(
@@ -740,13 +746,15 @@ fn captures_written(d: &LambdaDef, ctx: &CompileCtx) -> bool {
 pub(crate) fn assertion_failure(
     kind: DefAssertionKind,
     d: &LambdaDef,
+    facts: Option<LambdaFacts>,
     ctx: &CompileCtx,
 ) -> Option<CompactString> {
-    let effect = d.facts.lock().effect;
+    let d_facts = facts.unwrap_or_else(|| def_facts(d));
+    let effect = d_facts.effect;
     let said = |s: &str| Some(CompactString::from(s));
     match kind {
         DefAssertionKind::Pure => {
-            (!def_facts(d).is_pure_function() || captures_written(d, ctx)).then(|| {
+            (!d_facts.is_pure_function() || captures_written(d, ctx)).then(|| {
                 CompactString::from(
                     "#[pure]: this function is not a pure function of its arguments — \
                      its body holds state (a stateful builtin such as `count`, a `<-` to \
@@ -772,7 +780,7 @@ pub(crate) fn assertion_failure(
         DefAssertionKind::TailLoop => None,
         DefAssertionKind::TailRecursive => match *d.recursion.lock() {
             RecursionKind::TailRecursive => None,
-            RecursionKind::TailCalls if !def_facts(d).is_pure() => said(
+            RecursionKind::TailCalls if !d_facts.is_pure() => said(
                 "#[tail_recursive]: this function's body is stateful or async (a \
                  stateful builtin such as `count`, a `<-` to one of its own \
                  bindings, an async operation, or such a callee) — every \
@@ -858,7 +866,10 @@ fn infer_effects(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> InstanceFacts
         }
     }
     for (iid, b) in bodies.iter() {
-        if let Some(d) = lambda_def(ctx, b.lambda) {
+        if let Some(d) = lambda_def(ctx, b.lambda)
+            && !d.is_collection()
+            && !d.calls_param()
+        {
             d.join_facts(eff[iid]);
         }
     }
@@ -909,7 +920,9 @@ pub(crate) fn def_body_facts(
             _ => false,
         })
     };
-    let unresolved = Unresolved { params: &own, facts: LambdaFacts::ASYNC };
+    let open_param =
+        |id: BindId| params.contains(&id) || ctx.def_gate_params.contains_key(&id);
+    let unresolved = Unresolved { params: &open_param, facts: LambdaFacts::ASYNC };
     let mut calls = ParamCalls::default();
     let param = |id: BindId, calls: &mut ParamCalls| {
         if own(id) {
@@ -938,7 +951,7 @@ pub(crate) fn def_body_facts(
                 && !d.is_builtin()
             {
                 let dc = d.param_calls.lock();
-                callee_calls_own = dc.own;
+                callee_calls_own = dc.own || d.is_collection();
                 for &id in dc.captured.iter() {
                     param(id, &mut calls);
                 }
@@ -961,11 +974,7 @@ pub(crate) fn def_body_facts(
                     }
                 }
             }
-            let facts = callee_facts(cs, None, ctx, &unresolved, &mut |_| ());
-            match callee_calls_own && !builtin {
-                true => facts.join(callback_facts(cs, ctx, &unresolved)),
-                false => facts,
-            }
+            callee_facts(cs, None, ctx, &unresolved, &mut |_| ())
         }
     });
     (facts, calls)
@@ -1150,8 +1159,18 @@ fn callee_facts(
     unresolved: &Unresolved,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
-    let facts = callee_own_facts(cs, graph, ctx, unresolved.facts, pending);
-    match calls_builtin(cs, ctx) {
+    let mut deferred = false;
+    let facts = callee_own_facts(cs, graph, ctx, unresolved, &mut |iid| {
+        deferred = true;
+        pending(iid);
+    });
+    if deferred {
+        return facts;
+    }
+    let passes_callbacks = calls_builtin(cs, ctx)
+        || callee_def(cs, ctx)
+            .is_some_and(|d| d.is_collection() || d.param_calls.lock().own);
+    match passes_callbacks {
         true => facts.join(callback_facts(cs, ctx, unresolved)),
         false => facts,
     }
@@ -1803,21 +1822,14 @@ impl DefWalker<'_> {
     }
 }
 
-/// The facts of the functions a builtin call is handed: each argument of
-/// function type, by the definition it is, else `unresolved`'s.
-fn callback_facts(
-    cs: &CallSite,
+fn captured_param_facts(
+    d: &LambdaDef,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
 ) -> LambdaFacts {
-    // a definition handed over: its own facts, joined with those of the
-    // function parameters its body calls, which its check left open
-    let of_def = |d: &LambdaDef| -> LambdaFacts {
-        let calls = d.param_calls.lock();
-        // the builtin supplies the definition's own parameters from data;
-        // an enclosing definition's resolve per instance, or are its
-        // caller's to judge
-        let captured = |id: &BindId| match (unresolved.params)(*id) {
+    let calls = d.param_calls.lock();
+    calls.captured.iter().fold(LambdaFacts::PURE, |acc, id| {
+        let f = match (unresolved.params)(*id) {
             true => LambdaFacts::PURE,
             false if ctx.var_written(*id) => unresolved.facts,
             false => ctx
@@ -1826,12 +1838,26 @@ fn callback_facts(
                 .and_then(|lid| lambda_def(ctx, *lid))
                 .map_or(unresolved.facts, def_facts),
         };
-        let own = match calls.own {
+        acc.join(f)
+    })
+}
+
+/// The facts of the functions a builtin, collection, or higher-order call is
+/// handed: each argument of function type, by the definition it is, else
+/// `unresolved`'s.
+fn callback_facts(
+    cs: &CallSite,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+) -> LambdaFacts {
+    // a definition handed over: its own facts, joined with those of the
+    // function parameters its body calls, which its check left open
+    let of_def = |d: &LambdaDef| -> LambdaFacts {
+        let own = match d.is_collection() || d.param_calls.lock().own {
             true => LambdaFacts::ASYNC,
             false => LambdaFacts::PURE,
         };
-        let base = def_facts(d).join(own);
-        calls.captured.iter().map(captured).fold(base, |a, f| a.join(f))
+        def_facts(d).join(own).join(captured_param_facts(d, ctx, unresolved))
     };
     let function = |n: &Node| -> LambdaFacts {
         match n.view() {
@@ -1870,11 +1896,13 @@ fn callee_own_facts(
     cs: &CallSite,
     graph: Option<&StaticCallGraph<'_>>,
     ctx: &CompileCtx,
-    unresolved: LambdaFacts,
+    unresolved: &Unresolved,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
     let of_def = |lid: LambdaId| -> LambdaFacts {
-        lambda_def(ctx, lid).map(def_facts).unwrap_or(unresolved)
+        lambda_def(ctx, lid)
+            .map(|d| def_facts(d).join(captured_param_facts(d, ctx, unresolved)))
+            .unwrap_or(unresolved.facts)
     };
     let mut instance = |iid: LambdaInstanceId, lid: LambdaId| match graph {
         Some(graph) if graph.instances.contains_key(&iid) => {
@@ -1913,7 +1941,7 @@ fn callee_own_facts(
     if gxdbg_effect() {
         eprintln!("EFFECT-ASYNC-FALLBACK cs={}", cs.fnode().spec());
     }
-    unresolved
+    unresolved.facts
 }
 
 fn mark_recursion(graph: &StaticCallGraph<'_>, facts: &InstanceFacts, ctx: &CompileCtx) {

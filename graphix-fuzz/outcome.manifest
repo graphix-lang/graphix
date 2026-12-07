@@ -564,6 +564,11 @@ trace	soak-dec06a-dec2026/02_place_held_waits_for_open_select_and_dedups_union.g
 trace	soak-dec06a-dec2026/03_written_formal_param_in_nested_lambda.gx
 trace	soak-dec06a-dec2026/04_block_wrap_unread_select_behind_fixing_cell.gx
 trace	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
+trace	soak-dec06c-dec2026/01_closing_scheme_cell_through_strip_mut_ref.gx
+trace	soak-dec06c-dec2026/02_instance_above_primitive_supertype.gx
+trace	soak-dec06c-dec2026/03_take_row_through_collection_app.gx
+reject	N: cannot compare iN with fn(n: '_N) -> '_N: neither type holds the other, so the two are never equal	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
+trace	soak-dec06c-dec2026/05_collection_async_does_not_taint_sync.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

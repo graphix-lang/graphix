@@ -564,6 +564,11 @@
 0	soak-dec06a-dec2026/03_written_formal_param_in_nested_lambda.gx
 0	soak-dec06a-dec2026/04_block_wrap_unread_select_behind_fixing_cell.gx
 3	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
+4	soak-dec06c-dec2026/01_closing_scheme_cell_through_strip_mut_ref.gx
+1	soak-dec06c-dec2026/02_instance_above_primitive_supertype.gx
+6	soak-dec06c-dec2026/03_take_row_through_collection_app.gx
+0	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
+1	soak-dec06c-dec2026/05_collection_async_does_not_taint_sync.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

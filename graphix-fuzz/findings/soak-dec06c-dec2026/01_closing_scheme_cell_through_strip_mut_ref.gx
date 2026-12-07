@@ -1,0 +1,4 @@
+// During `generalize`'s `fix_scope`, a deferred strip on a closing scheme cell
+// keeps that cell's effective depth at `fixing_min` instead of instantiating a
+// disconnected copy, so a mutable-ref write through `holder$` widens `target`.
+{ let tm_f = |tm_x: i64| ({ let step = 0; let input = 0; let holder = null; let result = { let alias = { let tm_f = |#tm_d = (input), tm_x: i64| tm_x; tm_f({ let tm_f = |tm_x: i64| (0); tm_f(0) }) } % 0; let target = alias; holder <- &mut target; target }; let h = { let tm_f = |#tm_d = (holder$), tm_x: i64| tm_d; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f); tm_g(0) }; tm_f(0) })(0) }; *h <- { let res = never(); catch(e) select e.0.error { `ArithError(s) => res <- s }; (0 /? 0)?; res }; select step { 8 => result, _ => never() } }); tm_f(0) }

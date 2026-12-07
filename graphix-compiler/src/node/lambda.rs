@@ -1681,6 +1681,12 @@ impl LambdaDef {
         matches!(self.origin, DefOrigin::Source { kind: DefKind::Collection(_), .. })
     }
 
+    /// Whether the definition's body calls a function parameter (its own or captured).
+    pub(crate) fn calls_param(&self) -> bool {
+        let pc = self.param_calls.lock();
+        pc.own || !pc.captured.is_empty()
+    }
+
     /// The Rust builtin the definition is, by its registered name.
     pub(crate) fn builtin_name(&self) -> Option<&ArcStr> {
         match &self.origin {

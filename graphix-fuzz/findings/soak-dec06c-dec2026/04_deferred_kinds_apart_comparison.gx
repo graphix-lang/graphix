@@ -1,0 +1,4 @@
+// expect: reject
+// A scheme comparison holding an unquantified outer cell defers its kind check
+// until the outer cell fixes, matching the inlined expression (`let-inline`).
+{ let x = array::iter([1, 2, 3, 4]); let m = x / 3; let rec f = |n| select n { 0 => select 0 { 0 if m == f => 100, _ => 2 }, _ => f(n - -1) }; array::group(1, |n, _| n == 3) }

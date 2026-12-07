@@ -962,3 +962,66 @@ async fn dynamic_native_kernels_are_shared() -> Result<()> {
     }
     Ok(())
 }
+
+run!(
+    collection_and_hof_async_call_does_not_taint_sync_caller,
+    r#"{
+    let apply = |g, x| g(x);
+    let a = 1;
+    let _ = array::init(1, |i| a ~ i);
+    let _ = apply(|i| a ~ i, 1);
+    #[sync]
+    let f = |n| {
+        let r = &array::init(n, |i| i);
+        let v = apply(|x| x + 1, n);
+        (*r)[0]$ + v
+    };
+    f(1)
+}"#,
+    is(Value::I64(2));
+    FuseExpect::Jit
+);
+
+run!(
+    sync_hof_still_refuses_async_callback,
+    r#"{
+    let a = 1;
+    #[sync]
+    let apply = |g, x| g(x);
+    apply(|i| a ~ i, 1)
+}"#,
+    refused("#[sync]: this function is async");
+    FuseExpect::None;
+    build_only
+);
+
+#[tokio::test]
+async fn collection_async_prior_input_does_not_taint_later_sync_input() -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{Collect, Mode, fixture_runtime, updates_until};
+
+    for mode in [Mode::Interp, Mode::Jit, Mode::Par, Mode::JitPar] {
+        let (ctx, mut rx) =
+            fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
+        let prior = ctx
+            .rt
+            .compile(literal!("{ let a = 1; let _ = array::init(1, |i| a ~ i); 0 }"))
+            .await?;
+        let _ =
+            updates_until(&ctx.rt, &mut rx, prior.exprs[0].id, Collect::Settled).await?;
+        drop(prior);
+
+        let subject = ctx
+            .rt
+            .compile(literal!(
+                "{ #[sync] let f = |n| { let r = &array::init(n, |i| i); 1 }; f(1) }"
+            ))
+            .await?;
+        let values =
+            updates_until(&ctx.rt, &mut rx, subject.exprs[0].id, Collect::Settled)
+                .await?;
+        assert_eq!(values, [Value::I64(1)], "{mode:?}");
+        ctx.shutdown().await;
+    }
+    Ok(())
+}

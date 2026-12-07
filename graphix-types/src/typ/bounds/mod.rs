@@ -826,6 +826,11 @@ pub struct Solving {
     shallow_to_deep: AHashMap<usize, (TVar, SmallVec<[TVar; 2]>)>,
     /// Minimum cell depth owned by the currently executing `fix_scope`.
     fixing_min: u32,
+    /// Cells newly quantified by the currently closing `generalize` call,
+    /// active during its `fix_scope` so their effective depth stays `fixing_min`.
+    closing: Option<LPooled<AHashSet<usize>>>,
+    /// Whether `fix_scope` in the currently closing `generalize` touched a closing cell.
+    closing_touched: bool,
     /// Cross-depth subtyping flows `from <= to` where `to` is deeper than
     /// `from` so `from.upper` omits `to`; and those recorded during an attempt
     /// for rollback.
@@ -906,6 +911,9 @@ pub struct Solving {
     judged: Vec<TVar>,
     /// The comparisons judged with the fixed cells ([`Self::compare`]).
     compared: Vec<Comparison>,
+    /// Deferred kind-compatibility checks for scheme comparisons holding an
+    /// unquantified outer cell when the scheme closed.
+    compared_kinds: Vec<Comparison>,
     /// A flow left out of a cell's fixing because its source was being
     /// fixed around it: the source and the cell, checked once both are
     /// fixed ([`Self::fix`]).
@@ -1416,6 +1424,8 @@ impl Solving {
             late_selects,
             shallow_to_deep,
             fixing_min: _,
+            closing: _,
+            closing_touched: _,
             shallow_flow,
             shallow_flowed: _,
             pending_replay,
@@ -1442,6 +1452,7 @@ impl Solving {
             signature: _,
             judged,
             compared,
+            compared_kinds,
             cycles,
             after,
             asked,
@@ -1481,6 +1492,7 @@ impl Solving {
         self.neg_twin_of.extend(neg_twin_of);
         self.judged.extend(judged);
         self.compared.extend(compared);
+        self.compared_kinds.extend(compared_kinds);
         self.cycles.extend(cycles);
         self.after.extend(after);
         self.asked.extend(asked);
@@ -2040,10 +2052,22 @@ impl Solving {
                     .try_for_each(|(_, (x, y))| self.equal(env, x, y))
             }
             (Type::Fn(f), Type::Fn(g)) => self.fn_below(env, f, g),
-            // the primitive `error` holds every error and `array` every
-            // array, whatever they are of
+            (Type::Primitive(p), Type::Primitive(q)) if q.contains(*p) => Ok(()),
+            // the primitive `error`, `array`, and `map` hold every value of
+            // that constructor, whatever its type parameters
             (Type::Error(_), Type::Primitive(p)) if p.contains(Typ::Error) => Ok(()),
             (Type::Array(_), Type::Primitive(p)) if p.contains(Typ::Array) => Ok(()),
+            (Type::Map(_), Type::Primitive(p)) if p.contains(Typ::Map) => Ok(()),
+            (Type::Primitive(p), Type::Array(e)) if *p == Typ::Array => {
+                self.constrain(env, &Type::Any, e)
+            }
+            (Type::Primitive(p), Type::Map(m)) if *p == Typ::Map => {
+                self.constrain(env, &Type::Any, &m.key)?;
+                self.constrain(env, &Type::Any, &m.value)
+            }
+            (Type::Primitive(p), Type::Error(e)) if *p == Typ::Error => {
+                self.constrain(env, &Type::Any, e)
+            }
             _ => mismatch(env, &b, &a),
         }
     }
@@ -2054,14 +2078,82 @@ impl Solving {
         self.constrain(env, b, a)
     }
 
+    fn cell_depth(&self, v: &TVar) -> u32 {
+        match &self.closing {
+            Some(closing) if closing.contains(&v.cell_addr()) => self.fixing_min,
+            _ => v.level().depth(),
+        }
+    }
+
+    fn effective_depth_of(&self, t: &Type) -> (u32, bool) {
+        let Some(closing) = &self.closing else { return (depth(t), false) };
+        fn go(
+            closing: &AHashSet<usize>,
+            min: u32,
+            t: &Type,
+            deepest: &mut u32,
+            hit: &mut bool,
+            seen: &mut AHashSet<usize>,
+        ) {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => go(closing, min, &b, deepest, hit, seen),
+                    None => {
+                        let d = match closing.contains(&tv.cell_addr()) {
+                            true => {
+                                *hit = true;
+                                min
+                            }
+                            false => tv.level().depth(),
+                        };
+                        *deepest = (*deepest).max(d);
+                    }
+                },
+                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t => {
+                    let _ = t.try_for_each_child::<()>(&mut |c| {
+                        go(closing, min, c, deepest, hit, seen);
+                        ControlFlow::Continue(())
+                    });
+                }
+            })
+        }
+        let mut deepest = 0;
+        let mut hit = false;
+        go(closing, self.fixing_min, t, &mut deepest, &mut hit, &mut LPooled::take());
+        (deepest, hit)
+    }
+
+    fn effective_depth(&mut self, t: &Type) -> u32 {
+        let (d, hit) = self.effective_depth_of(t);
+        self.closing_touched |= hit;
+        d
+    }
+
+    fn external_scheme(&self, t: &Type) -> bool {
+        let Some(closing) = &self.closing else { return scheme(t) };
+        let mut cells: SmallVec<[TVar; 4]> = SmallVec::new();
+        cells_of(t, true, &mut cells);
+        cells.iter().any(|v| quantified(v) && !closing.contains(&v.cell_addr()))
+    }
+
     /// `a` or `b` is an open cell. A bound is kept by the deeper of the two
     /// sides, so nothing a cell holds is deeper than the cell: where the
     /// other side is deeper, it is first copied out to the cell's depth.
     fn cells(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
         let (va, vb) = (open(a), open(b));
         let at = va.or(vb).unwrap().level();
+        if let Some(closing) = &self.closing
+            && (va.is_some_and(|v| closing.contains(&v.cell_addr()))
+                || vb.is_some_and(|v| closing.contains(&v.cell_addr())))
+        {
+            self.closing_touched = true;
+        }
         match (va, vb) {
-            (Some(v), _) if depth(b) <= at.depth() => {
+            (Some(v), _)
+                if vb.map_or_else(|| self.effective_depth(b), |w| w.level().depth())
+                    <= at.depth() =>
+            {
                 self.meets_demands(env, v, b)?;
                 let Some(lower) = self.record(v, b, false) else { return Ok(()) };
                 self.track(v);
@@ -2075,7 +2167,7 @@ impl Solving {
                     self.sent(w, v)
                 }
                 if let Some(w) = vb {
-                    if w.level().depth() == at.depth() {
+                    if w.level().depth() == self.cell_depth(v) {
                         self.write(w, Kept::Feeder(v.clone()))
                     }
                 } else {
@@ -2089,7 +2181,7 @@ impl Solving {
             }
             (Some(_), Some(w)) => self.arrive(env, w, a),
             (Some(v), None) => {
-                let b = match scheme(b) {
+                let b = match self.external_scheme(b) {
                     true => self.instantiate(b, Level::GENERIC.depth() - 1, at),
                     false => b.clone(),
                 };
@@ -2098,9 +2190,11 @@ impl Solving {
                 self.sinks_sealed(v)?;
                 self.constrain(env, a, &b)
             }
-            (None, Some(w)) if depth(a) <= at.depth() => self.arrive(env, w, a),
+            (None, Some(w)) if self.effective_depth(a) <= at.depth() => {
+                self.arrive(env, w, a)
+            }
             (None, Some(w)) => {
-                let a = match scheme(a) {
+                let a = match self.external_scheme(a) {
                     true => self.instantiate(a, Level::GENERIC.depth() - 1, at),
                     false => a.clone(),
                 };
@@ -2340,7 +2434,7 @@ impl Solving {
     /// there however often it is copied out. A declared variable has a
     /// twin only where its values flow out.
     fn extrude(&mut self, t: &Type, pos: bool, at: Level) -> Type {
-        if depth(t) <= at.depth() {
+        if self.effective_depth(t) <= at.depth() {
             return t.clone();
         }
         let twin = |of: &TVar| {
@@ -2484,7 +2578,7 @@ impl Solving {
     /// What is still deeper than `at` once its cells have twins there is a
     /// declared variable of a definition `at` is outside of.
     fn escapes(&self, t: &Type, at: Level) -> Result<()> {
-        if depth(t) > at.depth() {
+        if self.effective_depth_of(t).0 > at.depth() {
             bail!(
                 "a declared type variable meets a value from outside the definition that declares it ({t})"
             )
@@ -5096,7 +5190,7 @@ impl Solving {
     /// wherever it stands.
     pub fn quantify(&mut self, t: &Type, depth: u32) {
         let mut kept = Cells::new();
-        let _ = self.quantify_in(t, depth, &mut kept, false);
+        let _ = self.quantify_in(t, depth, &mut kept, false, None);
     }
 
     fn quantify_in(
@@ -5105,6 +5199,7 @@ impl Solving {
         depth: u32,
         kept: &mut Cells,
         closing: bool,
+        mut newly: Option<&mut AHashSet<usize>>,
     ) -> Cells {
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
@@ -5244,6 +5339,12 @@ impl Solving {
                 debug(|| format!("quantify '{}", ShortName(&v.name)));
                 known_mut(v, |k| k.quantified = true);
                 v.generalize();
+                if let Some(newly) = &mut newly {
+                    newly.insert(v.cell_addr());
+                } else if let Some(active) = &mut self.closing {
+                    active.insert(v.cell_addr());
+                    self.closing_touched = true;
+                }
                 out.insert(v);
             }
         }
@@ -5565,33 +5666,13 @@ impl Solving {
         }
     }
 
-    /// Close the definition of a generic binding of type `t`, checked one
-    /// level deeper than `depth`: what `t` reaches stays, as the scheme's
-    /// variables; every other cell the check has met since `mark` is
-    /// fixed.
-    pub fn generalize(
-        &mut self,
+    fn check_scheme_own(
+        &self,
         env: &Env,
-        t: &Type,
+        own: &[TVar],
+        declared: &[TVar],
         depth: u32,
-        mark: usize,
     ) -> Result<()> {
-        let mut declared: SmallVec<[TVar; 4]> = SmallVec::new();
-        cells_of(t, true, &mut declared);
-        declared.retain(|v| {
-            v.is_rigid() && v.level().depth() > depth && !v.level().is_generic()
-        });
-        debug(|| format!("generalize {t} over depth {depth}"));
-        let mut kept = Cells::new();
-        let mut scheme_vars = self.quantify_in(t, depth, &mut kept, true);
-        if !scheme_vars.is_empty() {
-            self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept);
-        }
-        let own: SmallVec<[TVar; 8]> = kept
-            .iter()
-            .filter(|v| v.level().depth() > depth && !v.is_bound())
-            .cloned()
-            .collect();
         finite_all(own.iter())?;
         for v in own.iter() {
             self.meetable(env, v, depth)?;
@@ -5617,7 +5698,7 @@ impl Solving {
                 if !predicates.is_empty() {
                     for l in v.cell_lower().iter() {
                         for p in predicates.iter() {
-                            self.hold_declared_in(env, l, p, Some(&declared))
+                            self.hold_declared_in(env, l, p, Some(declared))
                                 .map_err(|e| self.placed_at(v, e))?;
                         }
                     }
@@ -5640,7 +5721,64 @@ impl Solving {
                 }
             }
         }
-        self.fix_scope(env, depth + 1, false, mark)?;
+        Ok(())
+    }
+
+    /// Close the definition of a generic binding of type `t`, checked one
+    /// level deeper than `depth`: what `t` reaches stays, as the scheme's
+    /// variables; every other cell the check has met since `mark` is
+    /// fixed.
+    pub fn generalize(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        depth: u32,
+        mark: usize,
+    ) -> Result<()> {
+        let mut declared: SmallVec<[TVar; 4]> = SmallVec::new();
+        cells_of(t, true, &mut declared);
+        declared.retain(|v| {
+            v.is_rigid() && v.level().depth() > depth && !v.level().is_generic()
+        });
+        debug(|| format!("generalize {t} over depth {depth}"));
+        let mut kept = Cells::new();
+        let mut newly: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut scheme_vars =
+            self.quantify_in(t, depth, &mut kept, true, Some(&mut newly));
+        if !scheme_vars.is_empty() {
+            self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept, Some(&mut newly));
+        }
+        let own: SmallVec<[TVar; 8]> = kept
+            .iter()
+            .filter(|v| v.level().depth() > depth && !v.is_bound())
+            .cloned()
+            .collect();
+        self.check_scheme_own(env, &own, &declared, depth)?;
+        let prev_closing = match newly.is_empty() {
+            true => self.closing.take(),
+            false => self.closing.replace(newly),
+        };
+        let prev_touched = std::mem::replace(&mut self.closing_touched, false);
+        let res = self.fix_scope(env, depth + 1, false, mark);
+        let touched = std::mem::replace(&mut self.closing_touched, prev_touched);
+        self.closing = prev_closing;
+        res?;
+        if touched {
+            let mut after_kept = Cells::new();
+            let after_scheme = self.quantify_in(t, depth, &mut after_kept, true, None);
+            for v in after_scheme.iter() {
+                scheme_vars.insert(v);
+            }
+            if !scheme_vars.is_empty() {
+                self.quantify_fed(depth, mark, &mut scheme_vars, &mut after_kept, None);
+            }
+            let after_own: SmallVec<[TVar; 8]> = after_kept
+                .iter()
+                .filter(|v| v.level().depth() > depth && !v.is_bound())
+                .cloned()
+                .collect();
+            self.check_scheme_own(env, &after_own, &declared, depth)?;
+        }
         self.outlived(env, &declared, depth, mark)?;
         // Cells bound by waiting selects whose waiting values depend on the
         // scheme are also each instance's to decide.
@@ -5769,12 +5907,32 @@ impl Solving {
                 false => self.compared.push(c),
             }
         }
+        let outer = |t: &Type| {
+            open(t).is_some_and(|v| !quantified(v) && v.level().depth() <= depth)
+        };
+        for c in std::mem::take(&mut self.compared_kinds) {
+            let (da, db) = (deep(&c.a), deep(&c.b));
+            if kinds_apart(env, &da, &db)? {
+                return Err(placed(&c.made, incomparable(&da, &db, c.ordered)));
+            }
+            if outer(&da) || outer(&db) {
+                self.compared_kinds.push(c);
+            }
+        }
         for (Comparison { a, b, ordered, made }, waiting) in left {
             // two constructors of different kinds hold one another at no
             // instance, whatever the cells under them become
             let (da, db) = (deep(&a), deep(&b));
             if kinds_apart(env, &da, &db)? {
                 return Err(placed(&made, incomparable(&da, &db, ordered)));
+            }
+            if outer(&da) || outer(&db) {
+                self.compared_kinds.push(Comparison {
+                    a: a.clone(),
+                    b: b.clone(),
+                    ordered,
+                    made: made.clone(),
+                });
             }
             let pair = Arc::new((a, b, ordered));
             let judges = |ls: &[Left]| {
@@ -5920,6 +6078,7 @@ impl Solving {
         mark: usize,
         scheme: &mut Cells,
         kept: &mut Cells,
+        mut newly: Option<&mut AHashSet<usize>>,
     ) {
         let mut found = true;
         while found {
@@ -5941,6 +6100,12 @@ impl Solving {
                 }
                 known_mut(&v, |k| k.quantified = true);
                 v.generalize();
+                if let Some(newly) = &mut newly {
+                    newly.insert(v.cell_addr());
+                } else if let Some(active) = &mut self.closing {
+                    active.insert(v.cell_addr());
+                    self.closing_touched = true;
+                }
                 scheme.insert(&v);
                 for w in vars.iter() {
                     self.write(w, Kept::Upper(Type::TVar(v.clone())))
@@ -6148,6 +6313,7 @@ impl Solving {
         // a variable the definition declared is decided by each instance
         let open = |v: &TVar| {
             !quantified(v)
+                || self.closing.as_ref().is_some_and(|c| c.contains(&v.cell_addr()))
                 || v.is_rigid()
                 || !v.name.starts_with('_')
                 || barred.contains(&v.cell_addr())
@@ -6259,6 +6425,7 @@ impl Solving {
                 &mut *own
             }
         };
+        let closing = self.closing.as_deref();
         let copied = &mut self.copied;
         let t = map_cells_in(
             t,
@@ -6266,7 +6433,9 @@ impl Solving {
                 if let Some(n) = copies.get(&v.cell_addr()) {
                     return Some(Type::TVar(n.clone()));
                 }
-                if v.level().depth() <= above {
+                if v.level().depth() <= above
+                    || closing.is_some_and(|c| c.contains(&v.cell_addr()))
+                {
                     return None;
                 }
                 let n = {
@@ -7275,6 +7444,7 @@ impl Solving {
         }
         if self.deriving {
             self.compared.clear();
+            self.compared_kinds.clear();
         } else {
             let number = Type::Primitive(Typ::number());
             for Comparison { a, b, ordered, made } in std::mem::take(&mut self.compared) {
@@ -7285,6 +7455,14 @@ impl Solving {
                 }
                 if !a.contains(env, &b)? && !b.contains(env, &a)? {
                     return Err(placed(&made, incomparable(&a, &b, ordered)));
+                }
+            }
+            for Comparison { a, b, ordered, made } in
+                std::mem::take(&mut self.compared_kinds)
+            {
+                let (da, db) = (deep(&a), deep(&b));
+                if kinds_apart(env, &da, &db)? {
+                    return Err(placed(&made, incomparable(&da, &db, ordered)));
                 }
             }
         }

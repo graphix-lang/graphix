@@ -20029,3 +20029,93 @@ run!(
     refused("nothing can be passed for it");
     FuseExpect::None
 );
+
+run!(
+    closing_scheme_cell_through_strip_mut_ref_widens_target,
+    r#"{
+    let f = |_: i64| {
+        let step = 0;
+        let holder = null;
+        let target = 0;
+        holder <- &mut target;
+        let h = holder$;
+        *h <- "updated";
+        select step { 0 => target, _ => never() }
+    };
+    f(0)
+}"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+run!(
+    closing_scheme_param_through_strip_soundness_refused,
+    r#"{
+    let f = |p| {
+        let x = null;
+        x <- [p];
+        let y = x$;
+        let _ = y[0]$ + 1;
+        p
+    };
+    f("hello")
+}"#,
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    closing_scheme_param_through_strip_valid_accepted,
+    r#"{
+    let f = |p| {
+        let x = null;
+        x <- [p];
+        let y = x$;
+        let _ = y[0]$ + 1;
+        p
+    };
+    f(41)
+}"#,
+    is(Value::I64(41));
+    FuseExpect::Jit
+);
+
+run!(
+    instance_above_primitive_supertype_relation,
+    r#"{
+    let x = never();
+    let f = |i| array::map(x, |j| i + j);
+    array::map([2], f);
+    1
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    take_row_through_collection_app,
+    r#"{
+    let outer = array::map([1], |_| {
+        let src = [[10, 20]];
+        array::map(src, |c: Collection| cast<Array<i64>>(c))
+    });
+    outer
+}"#,
+    prints("[[[i64:10, i64:20]]]");
+    FuseExpect::Jit
+);
+
+run!(
+    uncalled_scheme_comparison_with_outer_cell_refused,
+    r#"{
+    let x = 3;
+    let m = x / 3;
+    let rec f = |n| select n {
+        0 => select 0 { 0 if m == f => 100, _ => 2 },
+        _ => f(n - 1)
+    };
+    0
+}"#,
+    refused_renumbered("cannot compare i64 with fn(n: '_0) -> '_1");
+    FuseExpect::None
+);
