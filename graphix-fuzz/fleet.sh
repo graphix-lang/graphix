@@ -38,7 +38,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 
 HOSTS=(
     "katana:12:4:linux"
-    "washu-chan:24:1:linux"
+    "washu-chan:24:2:linux"
     "ryouko:32:1:linux"
 )
 
