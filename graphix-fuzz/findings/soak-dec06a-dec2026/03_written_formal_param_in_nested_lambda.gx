@@ -1,0 +1,3 @@
+// A formal parameter written via `<-` inside a nested lambda is marked as a
+// connect target ahead of body compilation and skipped by static fn-param binding.
+{ let apply2 = |#k = 0, f: fn(x: i64) -> i64, g: fn(x: i64) -> i64| f(k) + g({ let tm_f = |tm_x: i64| (f <- { let tm_f = |#tm_d = (0 ~ g), tm_x: i64| tm_d; tm_f(0) }); tm_f(0) }); apply2(|x| x, { let tm_f = |tm_x: i64| |x| x + 2; tm_f(0) }) }

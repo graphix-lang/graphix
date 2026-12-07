@@ -809,6 +809,9 @@ pub struct Solving {
     places: bool,
     /// The cells being fixed, by address.
     fixing: AHashSet<usize>,
+    /// Join cells held in `deferred_flowing` during the current `fix_round`
+    /// while `ready_flowing` and `empty` run.
+    deferred: AHashSet<usize>,
     /// Cells inside a generic definition that take more than one value
     /// and whose one type its variables decide: each instance checks a
     /// copy.
@@ -1407,6 +1410,7 @@ impl Solving {
             has_type_directed,
             places: _,
             fixing: _,
+            deferred: _,
             singles,
             selects,
             late_selects,
@@ -2515,7 +2519,11 @@ impl Solving {
                         stack.push(named.lookup_ref(env)?);
                     }
                 }
-                t => members.push(t),
+                t => {
+                    if !members.iter().any(|x| strictly_identical(x, &t)) {
+                        members.push(t)
+                    }
+                }
             }
         }
         let primitive = |bit: Typ| {
@@ -6882,8 +6890,24 @@ impl Solving {
             }
             Ok(any)
         };
-        fixed |= fix_pass(self, ready_flowing)?;
-        fixed |= fix_pass(self, empty)?;
+        let prev_deferred = if self.deferred.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.deferred))
+        };
+        if !deferred_flowing.is_empty() {
+            self.deferred.extend(deferred_flowing.iter().map(|v| v.cell_addr()));
+        }
+        let res = (|| -> Result<()> {
+            fixed |= fix_pass(self, ready_flowing)?;
+            fixed |= fix_pass(self, empty)?;
+            Ok(())
+        })();
+        self.deferred.clear();
+        if let Some(prev) = prev_deferred {
+            self.deferred = prev;
+        }
+        res?;
         if !fixed && (force || !last) {
             fixed |= fix_pass(self, deferred_flowing)?;
         }
@@ -7001,7 +7025,25 @@ impl Solving {
                     !matches!(u, Type::TVar(_) | Type::Bound(_)) && !u.is_trait_ref(env)
                 })
         };
-        for v in avs.iter().filter(|v| said(v)) {
+        let mut waiting = Cells::new();
+        for u in avs.iter().filter(|v| !said(v)) {
+            for (use_, met) in uses(u) {
+                if !met {
+                    for o in use_outs(&use_).iter() {
+                        self.reach(&Type::TVar(o.clone()), &mut waiting);
+                    }
+                    if let Use::Select(id) | Use::Routed(id, _) = &use_
+                        && *id < self.selects.len()
+                    {
+                        for o in self.select_cells(*id) {
+                            self.reach(&Type::TVar(o), &mut waiting);
+                        }
+                    }
+                }
+            }
+            self.reach(&Type::TVar(u.clone()), &mut waiting);
+        }
+        for v in avs.iter().filter(|v| said(v) && !waiting.has(v)) {
             self.fix(env, v)?
         }
         let (a, union) = (deep(a), deep(b));
@@ -7564,13 +7606,19 @@ impl Solving {
                         && !c.is_bound()
                         && !c.is_rigid()
                         && !quantified(c)
-                        && !self.constrains_by_siblings(c)
+                        && (!self.constrains_by_siblings(c)
+                            || (self.fixing.contains(&c.cell_addr()) && !singleton(c)))
                     {
                         if seen_above.insert(c.cell_addr()) {
                             if !unread_above && self.unread(c).is_err() && !decided(c) {
                                 unread_above = true;
                             }
-                            above_work.extend(c.cell_above());
+                            let c_unread = !decided(c)
+                                && (copied(c) || !made_at(c))
+                                && uses(c).iter().any(|(_, met)| !met);
+                            if !c_unread {
+                                above_work.extend(c.cell_above());
+                            }
                             push_neg_twin(
                                 &self.neg_twin_of,
                                 c.cell_addr(),
@@ -7902,7 +7950,7 @@ impl Solving {
                     if self.fixing.contains(&u.cell_addr()) {
                         bail!("infinite type: a variable holds itself in {l}")
                     }
-                    if decided(&u) {
+                    if decided(&u) && !self.deferred.contains(&u.cell_addr()) {
                         self.fix(env, &u)?
                     }
                 }

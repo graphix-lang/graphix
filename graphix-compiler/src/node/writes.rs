@@ -44,6 +44,20 @@ pub(super) fn written_ahead(
     written_lets(&exprs, None)
 }
 
+/// The names among `argspec`'s formal parameters that `body` writes via
+/// `<-` or `&mut`, nested lambda bodies included.
+pub(super) fn written_formal_names(
+    argspec: &[expr::Arg],
+    body: &Expr,
+) -> LPooled<AHashSet<CompactString>> {
+    let mut w = Writes::new(None);
+    for a in argspec {
+        w.declare(body.id, &a.pattern);
+    }
+    w.expr(body);
+    w.written.drain().map(|(_, n)| n).collect()
+}
+
 /// Per block being compiled, innermost last, the lets something in it
 /// writes ([`written_lets`]).
 #[derive(Default)]

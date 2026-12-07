@@ -1,0 +1,3 @@
+// `below_union` deduplicates identical function members and `place_held` defers
+// fixing cells reachable from an undecided `select` scrutinee in the same cycle.
+{ let rec sum_to = |n, acc| select 0 { 0 => acc, _ => sum_to(2, |x| select x { 0 => null, n => n }) }; sum_to(3, buffer::to_string)(buffer::from_string("hi")) }

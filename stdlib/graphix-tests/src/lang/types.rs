@@ -19964,3 +19964,68 @@ run!(
     is(Value::I64(0));
     FuseExpect::None
 );
+
+run!(
+    unread_element_use_behind_fixing_cell,
+    r#"{
+    let first = (|_: i64| |xs| xs[0]$)(-100);
+    let second = |acc, xs| (|#d = xs, _: i64| d)(0)[1]$;
+    let _ = array::fold([never()], "x", second);
+    first(["a"])
+}"#,
+    is(Value::String(arcstr::literal!("a")));
+    FuseExpect::None
+);
+
+run!(
+    unread_select_use_behind_fixing_cell,
+    r#"{
+    let _ = filter(|x| select { let y = x; y } { 1 => x, n => [n, n] }, |x| true);
+    let f = filter(|x| select { let y = x; y } { 1 => x, n => [n, n] }, |x| true);
+    (f(1), f(2))
+}"#,
+    prints("[i64:1, [i64:2, i64:2]]");
+    FuseExpect::None
+);
+
+run!(
+    place_held_waits_on_open_select_and_dedups_fn_union,
+    r#"{
+    let rec sum_to = |n, acc| select 0 {
+        0 => acc,
+        _ => sum_to(2, |x| select x { 0 => null, n => n })
+    };
+    sum_to(3, buffer::to_string)(buffer::from_string("hi"))
+}"#,
+    is(Value::String(arcstr::literal!("hi")));
+    FuseExpect::None
+);
+
+run!(
+    collection_app_upper_bounds_meetable,
+    r#"{
+    let m = Collection::map;
+    let f = |c, y| {
+        let a = m((|#d = c, _: i64| d)(0), |_| 1);
+        let b = m({ let w = c; w }, |_| y);
+        (a, b)
+    };
+    let g = |c| (m(c, |x| x + 1), (|xs: Array<i64>| xs)(c));
+    let (a, b) = f([1, 2], 5);
+    let (c, d) = g([3, 4]);
+    (a, b, c, d)
+}"#,
+    prints("[[i64:1, i64:1], [i64:5, i64:5], [i64:4, i64:5], [i64:3, i64:4]]");
+    FuseExpect::Jit
+);
+
+run!(
+    collection_app_and_scalar_upper_bounds_refused,
+    r#"{
+    let m = Collection::map;
+    let f = |c| (m(c, |_| 1), (|s: string| s)(c));
+    0
+}"#,
+    refused("nothing can be passed for it");
+    FuseExpect::None
+);

@@ -559,6 +559,11 @@ trace	soak-dec05b-dec2026/08_add_lower_and_join_flows_keep_distinct_fn_cells.gx
 trace	soak-dec05b-dec2026/09_negative_extruded_twin_follows_unread_target.gx
 trace	soak-dec05b-dec2026/10_deriving_keeps_comparisons_for_constrains_by_siblings.gx
 unsure	soak-dec05b-dec2026/11_seq_tail_loop_linear_catch_up_budget.gx
+trace	soak-dec06a-dec2026/01_unread_element_use_behind_fixing_cell.gx
+trace	soak-dec06a-dec2026/02_place_held_waits_for_open_select_and_dedups_union.gx
+trace	soak-dec06a-dec2026/03_written_formal_param_in_nested_lambda.gx
+trace	soak-dec06a-dec2026/04_block_wrap_unread_select_behind_fixing_cell.gx
+trace	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

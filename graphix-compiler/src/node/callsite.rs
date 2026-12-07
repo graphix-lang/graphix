@@ -2821,6 +2821,9 @@ impl CallSite {
             let Some(id) = pat.single_bind_id() else { continue };
             let k = (lid, i as u32);
             params.formals.push((k, ctx.instance_fn_params.insert(k, id)));
+            if ctx.rebinds(id) {
+                continue;
+            }
             let param_binds = &mut params.binds;
             let Some(arg) = self.args.get(&key) else { continue };
             ctx.fn_param_args.insert(id, arg.spec.clone());

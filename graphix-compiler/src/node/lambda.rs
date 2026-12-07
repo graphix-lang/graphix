@@ -34,8 +34,8 @@ use crate::{
     reference::{Captures, Lives},
     stack::ensure_sufficient,
     typ::{
-        DefaultType, FnArgKind, FnArgType, FnType, Mutability, ResolvedRef, TVar,
-        TraitId, Type, TypeMismatch, bounds, check_bounds_acyclic,
+        DefaultType, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, TraitId, Type,
+        TypeMismatch, bounds, check_bounds_acyclic,
         tvar::{AtLevel, Declaring, Level, RigidGate, current_level},
     },
     wrap,
@@ -217,34 +217,18 @@ impl DefTable {
         }
     }
 
-    /// Which of `argspec`'s parameters `body`'s text writes: a connect to
-    /// one bound by name, or a `&mut` of it or of a part of it. A name the
-    /// body binds again is counted too.
+    /// Which of `argspec`'s parameters `body` writes via `<-` or `&mut`.
     fn written(&self, argspec: &[Arg], body: &Expr) -> &[bool] {
         self.written.get_or_init(|| {
-            let named = |p: &ModPath, name: &str| Path::parts(&p.0).next() == Some(name);
-            let writes = |name: &ArcStr| {
-                body.fold(false, &mut |found, e| {
-                    found
-                        || match &e.kind {
-                            expr::ExprKind::Connect {
-                                name: to, deref: false, ..
-                            } => named(to, name),
-                            expr::ExprKind::ByRef(Mutability::Mut, of) => {
-                                of.fold(false, &mut |found, e| {
-                                    found
-                                        || matches!(
-                                            &e.kind,
-                                            expr::ExprKind::Ref { name: read }
-                                                if named(read, name)
-                                        )
-                                })
-                            }
-                            _ => false,
-                        }
+            let written = super::writes::written_formal_names(argspec, body);
+            argspec
+                .iter()
+                .map(|a| {
+                    let mut hit = false;
+                    a.pattern.with_names(&mut |n| hit |= written.contains(n.as_str()));
+                    hit
                 })
-            };
-            argspec.iter().map(|a| a.pattern.single_bind().is_some_and(writes)).collect()
+                .collect()
         })
     }
 
@@ -2427,7 +2411,26 @@ impl GXLambda {
             _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let build = |ctx: &mut CompileCtx, _: &[StructPatternNode]| {
+        let written_params = super::writes::written_formal_names(&argspec, &body);
+        let build = |ctx: &mut CompileCtx, argpats: &[StructPatternNode]| {
+            if !written_params.is_empty() {
+                for pat in argpats {
+                    let mut targets: SmallVec<[BindId; 4]> = SmallVec::new();
+                    pat.ids(&mut |id| {
+                        if ctx
+                            .env
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|b| written_params.contains(&b.name))
+                        {
+                            targets.push(id);
+                        }
+                    });
+                    for id in targets {
+                        ctx.mark_connect_target(id).at(&body)?;
+                    }
+                }
+            }
             let outer = ctx.body.as_mut().map(|b| {
                 let around = &b.around;
                 let declared = match written.is_empty() {

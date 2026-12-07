@@ -1350,7 +1350,7 @@ run!(
 // No pairing of the union fits the rest of the signature: refused.
 run!(
     open_union_without_a_pairing_is_refused,
-    refused("val f is declared fn(x: [A<'a>, B<'b>], y: 'a, z: 'a) -> 'a but implemented fn(x: [A<'b: unbound>, B<'a: unbound>], y: 'a: unbound, z: 'b: unbound) -> 'a: unbound: type mismatch [A<'a: unbound>, B<'a: unbound>] does not contain Array<'b: unbound>"),
+    refused("val f is declared fn(x: [A<'a>, B<'b>], y: 'a, z: 'a) -> 'a but implemented fn(x: [A<'b: unbound>, B<'a: unbound>], y: 'a: unbound, z: 'b: unbound) -> 'a: unbound: type mismatch 'a: unbound does not contain 'b: unbound"),
     "/test.gx" => "mod m; let result = m::f([1], 2, 3)",
     "/test/m.gxi" => "type A<'x> = Array<'x>;\ntype B<'x> = Array<'x>;\nval f: fn(x: [A<'a>, B<'b>], y: 'a, z: 'a) -> 'a;",
     "/test/m.gx" => "let f = |x: [A<'b>, B<'a>], y: 'a, z: 'b| -> 'a y"

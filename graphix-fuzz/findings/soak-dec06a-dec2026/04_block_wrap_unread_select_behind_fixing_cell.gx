@@ -1,0 +1,3 @@
+// `Solving::settled` defers non-constraining join cells with undecided feeders
+// so a `select` result cannot leak a sibling arm's type into an unread scrutinee.
+filter(|x| select { let tm__0 = x; tm__0 } { 1 => x, n => [n, n] }, |x| true)

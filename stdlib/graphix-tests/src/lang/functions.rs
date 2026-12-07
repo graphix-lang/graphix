@@ -7894,3 +7894,24 @@ run!(
 }"#,
     prints("[i64:100, i64:1]")
 );
+
+run!(
+    written_formal_in_nested_lambda_not_statically_bound,
+    r#"{
+    let apply2 = |#k = 0, f: fn(x: i64) -> i64, g: fn(x: i64) -> i64| {
+        let r = f(k);
+        let w = |_: i64| { f <- g; 0 };
+        let _ = g(w(0));
+        select r { 2 => r, _ => never() }
+    };
+    let shadowed = |f: fn(x: i64) -> i64| {
+        let a = f(1);
+        let f = |x: i64| x + 10;
+        f <- |x: i64| x + 20;
+        select f(1) { 21 => a + 21, _ => never() }
+    };
+    (apply2(|x| x, |x| x + 2), shadowed(|x| x + 1))
+}"#,
+    prints("[i64:2, i64:23]");
+    FuseExpect::Jit
+);

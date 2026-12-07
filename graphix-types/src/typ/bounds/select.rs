@@ -1700,6 +1700,10 @@ impl Solving {
                 Ok(e) => ensure_sufficient(|| self.expand(env, &split(&e))),
                 Err(_) => t,
             },
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(filled) => ensure_sufficient(|| self.expand(env, &split(&filled))),
+                None => t,
+            },
             t if empty(t) => Type::Bottom,
             _ => t,
         }
@@ -1909,6 +1913,22 @@ impl Solving {
                 Some(false) => Type::Bottom,
                 None => b,
             },
+            (Type::App(c, x), Type::App(_, y)) => {
+                Type::App(c.clone(), Arc::new(self.both(env, test, x, y)))
+            }
+            (Type::App(_, x), t) | (t, Type::App(_, x)) => {
+                if has(t, Typ::Array) || has(t, Typ::Map) {
+                    t.clone()
+                } else if let Ok(Some((ctor, elem))) = Type::app_split(t, env) {
+                    let e = self.both(env, test, x, &elem);
+                    match &ctor {
+                        Type::Abstract { .. } if nothing(&e) => Type::Bottom,
+                        _ => ctor.fill_hole(&e).unwrap_or(Type::Bottom),
+                    }
+                } else {
+                    Type::Bottom
+                }
+            }
             _ => Type::Bottom,
         }
     }
