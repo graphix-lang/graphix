@@ -257,15 +257,24 @@ pub fn self_block_freed() {
 /// own thread and each evaluation worker.
 pub const WORKER_STACK: usize = 16 << 20;
 
-/// `GRAPHIX_EVAL_THREADS`, else one worker a core: the workers an
-/// evaluation pool is built with.
-pub fn eval_threads() -> usize {
-    static THREADS: LazyLock<usize> = LazyLock::new(|| {
+/// The worker count a new evaluation pool starts with:
+/// `GRAPHIX_EVAL_THREADS`, the last [`set_eval_threads`], or one worker a core.
+static DEFAULT_EVAL_THREADS: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    AtomicUsize::new(
         env_count("GRAPHIX_EVAL_THREADS", 1, "using one worker a core").unwrap_or_else(
             || std::thread::available_parallelism().map_or(1, |n| n.get()),
-        )
-    });
-    *THREADS
+        ),
+    )
+});
+
+/// The workers a new evaluation pool is built with.
+pub fn eval_threads() -> usize {
+    DEFAULT_EVAL_THREADS.load(Ordering::Relaxed)
+}
+
+/// Set the worker count evaluation pools built from now on start with.
+pub fn set_eval_threads(threads: usize) {
+    DEFAULT_EVAL_THREADS.store(threads.max(1), Ordering::Relaxed);
 }
 
 /// A pool of `threads` workers, each started by `spawn`, else of as
@@ -918,6 +927,10 @@ mod test {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         if std::env::var_os(CHILD).is_some() {
             assert_eq!(eval_threads(), cores);
+            set_eval_threads(2);
+            assert_eq!(eval_threads(), 2);
+            set_eval_threads(0);
+            assert_eq!(eval_threads(), 1);
             assert_eq!(DEFAULT_ACTIVATIONS.load(Ordering::Relaxed), u64::MAX);
             return;
         }

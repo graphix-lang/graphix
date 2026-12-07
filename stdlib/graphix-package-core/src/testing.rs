@@ -95,7 +95,7 @@ impl TestCtx {
     }
 
     pub async fn shutdown(self) {
-        drop(self.rt);
+        self.rt.shutdown().await;
     }
 
     /// Snapshot the compile-time fusion outcome counters. See

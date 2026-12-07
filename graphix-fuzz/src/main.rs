@@ -106,8 +106,9 @@ where
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(std::thread::available_parallelism().map_or(4, |n| n.get()))
+            .worker_threads(workers)
             .enable_all()
             .build()
             .expect("the gate runtime");

@@ -777,6 +777,16 @@ impl GXHandle {
         }
     }
 
+    /// Stop the runtime, drop this handle, and wait for its thread to finish.
+    pub async fn shutdown(self) {
+        self.abort();
+        let task = self.0.task.lock().take();
+        drop(self);
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
     async fn exec<R, F: FnOnce(oneshot::Sender<R>) -> ToGX>(&self, f: F) -> Result<R> {
         let (tx, rx) = oneshot::channel();
         self.0.tx.send(f(tx)).map_err(|_| self.stopped("runtime is dead"))?;

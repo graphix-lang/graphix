@@ -6436,14 +6436,16 @@ fn total_memory_bytes() -> Option<u64> {
     }
 }
 
-/// [`parallelism`] bounded by memory for the in-process regress gate:
-/// each slot runs both engines in this process and the runaway pins grow
-/// toward the stack budget, so 3GB per slot against half of RAM. The
-/// cap applies even under an explicit `GRAPHIX_FUZZ_PAR`, which shares
-/// child-process load, not this process's memory.
+/// [`parallelism`] bounded by memory and cores for the in-process regress
+/// gate: each slot runs several runtimes concurrently in this process and
+/// runaway pins grow toward the activation/stack budget, so cap at 3 GB per
+/// slot against half of RAM and a quarter of cores.
 fn regress_parallelism() -> usize {
     let mem = total_memory_bytes().unwrap_or(16 << 30);
-    parallelism().min((((mem / 2) / (3 << 30)) as usize).max(2))
+    let ncpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let by_mem = (((mem / 2) / (3 << 30)) as usize).max(2);
+    let by_cpu = (ncpus / 4).max(2);
+    parallelism().min(by_mem).min(by_cpu)
 }
 
 /// Generate valid programs from scratch (type-directed) and run each
@@ -6482,11 +6484,15 @@ fn child_exe() -> std::path::PathBuf {
     return std::env::current_exe().expect("current_exe");
 }
 
-/// Compile threads, and evaluation workers, per child. A campaign runs a
-/// child per slot, and a fuzzed program is too small for its compile to
-/// gain from more; every thread costs the child its own allocator arena
-/// and pools. Two keep the compile's tasks and link batches concurrent.
-const CHILD_COMPILE_THREADS: &str = "2";
+/// Compile threads and evaluation workers per runtime: both campaign
+/// children and in-process gates run many runtimes concurrently, so two
+/// workers keep forks concurrent without oversubscribing cores or stacks.
+const CHILD_EVAL_THREADS: usize = 2;
+
+/// glibc arena cap for campaign children and in-process gates: glibc
+/// reserves 64 MB per arena and retains dirty arenas across ephemeral
+/// runtime threads.
+const MALLOC_ARENA_CAP: i32 = 8;
 
 /// Spawn a harness child. A spawn failure (fd or process exhaustion)
 /// is a broken harness, not a program's doing: recording it would flood
@@ -6599,16 +6605,13 @@ fn child_command() -> tokio::process::Command {
     // a select no arm matches is a hole in the check: a crash, a finding
     cmd.env("GRAPHIX_ABORT_ON_NO_MATCH", "1");
     if std::env::var_os("GRAPHIX_EVAL_THREADS").is_none() {
-        cmd.env("GRAPHIX_EVAL_THREADS", CHILD_COMPILE_THREADS);
+        cmd.env("GRAPHIX_EVAL_THREADS", CHILD_EVAL_THREADS.to_string());
     }
     if let Some(o) = std::env::var_os("GRAPHIX_FUZZ_CHILD_ASAN_OPTIONS") {
         cmd.env("ASAN_OPTIONS", o);
     }
-    // glibc reserves 64 MB of address space per arena; capping at 8 keeps
-    // concurrent runs off arena-lock contention while staying well under
-    // the 8 GiB address-space cap
     if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        cmd.env("MALLOC_ARENA_MAX", "8");
+        cmd.env("MALLOC_ARENA_MAX", MALLOC_ARENA_CAP.to_string());
     }
     cmd
 }
@@ -6700,14 +6703,24 @@ fn cap_death(stderr: &str, cap: u64) -> Option<bool> {
 }
 
 /// Cap this process like the children, unless the environment says
-/// otherwise, so an in-process runaway recursion aborts to a containment
-/// instead of growing stack segments or activations.
+/// otherwise, so in-process runs contain runaway recursions, evaluation
+/// thread pools, and glibc arena retention.
 pub fn set_budgets() {
     if std::env::var_os("GRAPHIX_STACK_BUDGET").is_none() {
         graphix_compiler::set_stack_budget(1 << 30);
     }
     if std::env::var_os("GRAPHIX_ACTIVATION_BUDGET").is_none() {
         graphix_compiler::set_activation_budget(ACTIVATION_BUDGET);
+    }
+    if std::env::var_os("GRAPHIX_EVAL_THREADS").is_none() {
+        graphix_compiler::set_eval_threads(CHILD_EVAL_THREADS);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: `mallopt` configures glibc's maximum arena count.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, MALLOC_ARENA_CAP);
+        }
     }
 }
 

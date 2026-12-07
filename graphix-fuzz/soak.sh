@@ -305,9 +305,9 @@ start() {
     # The campaign's one gate: the corpus, the outcome and fusion manifests;
     # the launched soak skips its own (GRAPHIX_FUZZ_GATED). Then the
     # generator's compile rate, which no finding would reveal.
-    "$binary" regress
-    "$binary" gen-check 200 1
-    "$binary" gen-check --reactive 200 1
+    nice -n "$nice_level" "$binary" regress
+    nice -n "$nice_level" "$binary" gen-check 200 1
+    nice -n "$nice_level" "$binary" gen-check --reactive 200 1
 
     mkdir -p "$dir/state" "$dir/corpus"
     cp "$binary" "$dir/graphix-fuzz"
