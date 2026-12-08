@@ -1,12 +1,12 @@
 use crate::{
     AddrMap, AddrSet, LambdaId,
-    env::{Bind, Env},
+    env::{Bind, Env, EphemeralAbstract},
     expr::{ModPath, Origin, TypeDefBody},
     image,
     stack::ensure_sufficient,
     typ::{
-        Bound, FnType, Mutability, NodeKey, NodePairs, PRINT_FLAGS, PrintFlag, RefKey,
-        TVarsSeen, Type,
+        AbstractId, Bound, FnType, Mutability, NodeKey, NodePairs, PRINT_FLAGS,
+        PrintFlag, RefKey, TVarsSeen, Type,
         contains::{cell_admits, find_open_cell},
         node_addr,
         setops::{union_identical, written_identical},
@@ -31,7 +31,7 @@ use std::{
     mem::{self, ManuallyDrop},
     ops::{ControlFlow, Deref, DerefMut},
     sync::{
-        self, LazyLock,
+        self,
         atomic::{self, AtomicU64, AtomicUsize},
     },
 };
@@ -78,80 +78,95 @@ pub(crate) fn bind_epoch() -> u64 {
     BIND_EPOCH.load(atomic::Ordering::SeqCst)
 }
 
+/// Serializes cycle check + edge insertion in `Arena::depend_on`; never
+/// acquired on `Arena::new` or `Arena::drop`.
+static DEPEND_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct ArenaExtras {
+    abstracts: Vec<Arc<EphemeralAbstract>>,
+    deps: SmallVec<[ArenaRef; 2]>,
+    has_dependents: bool,
+}
+
+struct ArenaInner {
+    cells: Vec<sync::Arc<CellLock>>,
+    extras: Option<Box<ArenaExtras>>,
+}
+
 /// The cells one compile epoch made, and their one owner: every other
 /// reference to one keeps nothing ([`CellLink::Epoch`]), so the cycles
 /// their bounds form cost nothing. What keeps the epoch's work (the env
 /// it made, the function values it made) keeps the arena, and the cells
 /// go with it.
-/// Out-of-line ephemeral abstract guards keyed by `Arena` address so `Arena`
-/// stays one `Mutex<Vec<_>>` wide for the common case with no block abstracts.
-static ARENA_ABSTRACTS: LazyLock<
-    Mutex<AddrMap<Vec<Arc<crate::env::EphemeralAbstract>>>>,
-> = LazyLock::new(|| Mutex::new(AddrMap::default()));
-static LIVE_ARENA_ABSTRACTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Out-of-line arena dependencies keyed by `Arena` address so `Arena` stays
-/// one `Mutex<Vec<_>>` wide for the common case with no cross-epoch captures.
-static ARENA_DEPS: LazyLock<Mutex<AddrMap<SmallVec<[ArenaRef; 2]>>>> =
-    LazyLock::new(|| Mutex::new(AddrMap::default()));
-static LIVE_ARENA_DEPS: AtomicUsize = AtomicUsize::new(0);
-
 pub struct Arena {
-    cells: Mutex<Vec<sync::Arc<CellLock>>>,
+    inner: Mutex<ArenaInner>,
 }
 
 pub type ArenaRef = sync::Arc<Arena>;
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        let key = self as *const Self as usize;
-        if LIVE_ARENA_ABSTRACTS.load(atomic::Ordering::Acquire) != 0 {
-            let removed = {
-                let mut map = ARENA_ABSTRACTS.lock();
-                let removed = map.remove(&key);
-                if removed.is_some() {
-                    LIVE_ARENA_ABSTRACTS.fetch_sub(1, atomic::Ordering::AcqRel);
-                }
-                removed
-            };
-            drop(removed);
+        let Some(extras) = self.inner.get_mut().extras.take() else {
+            return;
+        };
+        drop(extras.abstracts);
+        if extras.deps.is_empty() {
+            return;
         }
-        if LIVE_ARENA_DEPS.load(atomic::Ordering::Acquire) != 0 {
-            let removed = {
-                let mut map = ARENA_DEPS.lock();
-                let removed = map.remove(&key);
-                if removed.is_some() {
-                    LIVE_ARENA_DEPS.fetch_sub(1, atomic::Ordering::AcqRel);
-                }
-                removed
-            };
-            drop(removed);
+        let mut stack = extras.deps;
+        while let Some(mut dep) = stack.pop() {
+            if let Some(arena) = sync::Arc::get_mut(&mut dep)
+                && let Some(ex) = arena.inner.get_mut().extras.take()
+            {
+                drop(ex.abstracts);
+                stack.extend(ex.deps);
+            }
         }
     }
 }
 
 impl Arena {
     pub fn new() -> ArenaRef {
-        ArenaRef::new(Arena { cells: Mutex::new(Vec::new()) })
+        ArenaRef::new(Arena {
+            inner: Mutex::new(ArenaInner { cells: Vec::new(), extras: None }),
+        })
     }
 
-    fn reaches_locked(
-        map: &AddrMap<SmallVec<[ArenaRef; 2]>>,
-        from: usize,
-        target: usize,
-    ) -> bool {
-        let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
-        let mut work: SmallVec<[usize; 4]> = SmallVec::from_iter([from]);
-        while let Some(addr) = work.pop() {
-            if addr == target {
+    fn has_dep(&self, dep: &ArenaRef) -> bool {
+        let inner = self.inner.lock();
+        inner
+            .extras
+            .as_ref()
+            .is_some_and(|ex| ex.deps.iter().any(|d| sync::Arc::ptr_eq(d, dep)))
+    }
+
+    fn has_dependents(&self) -> bool {
+        self.inner.lock().extras.as_ref().is_some_and(|ex| ex.has_dependents)
+    }
+
+    fn reaches(&self, target: &Arena) -> bool {
+        let target_addr = target as *const Arena as usize;
+        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut work: LPooled<Vec<ArenaRef>> = LPooled::take();
+        {
+            let inner = self.inner.lock();
+            match &inner.extras {
+                Some(ex) => work.extend(ex.deps.iter().cloned()),
+                None => return false,
+            }
+        }
+        while let Some(a) = work.pop() {
+            let addr = sync::Arc::as_ptr(&a) as usize;
+            if addr == target_addr {
                 return true;
             }
-            if seen.contains(&addr) {
+            if !seen.insert(addr) {
                 continue;
             }
-            seen.push(addr);
-            if let Some(deps) = map.get(&addr) {
-                work.extend(deps.iter().map(|d| sync::Arc::as_ptr(d) as usize));
+            let inner = a.inner.lock();
+            if let Some(ex) = &inner.extras {
+                work.extend(ex.deps.iter().cloned());
             }
         }
         false
@@ -161,58 +176,36 @@ impl Arena {
     /// definition tables embed cells owned by `dep` must outlive `dep`'s
     /// arena. Cycles are skipped so arenas always drop cleanly.
     pub fn depend_on(self: &ArenaRef, dep: &ArenaRef) {
-        let self_key = sync::Arc::as_ptr(self) as usize;
-        let dep_key = sync::Arc::as_ptr(dep) as usize;
-        if self_key == dep_key {
+        if sync::Arc::ptr_eq(self, dep) || self.has_dep(dep) {
             return;
         }
-        let mut map = ARENA_DEPS.lock();
-        if map
-            .get(&self_key)
-            .is_some_and(|ds| ds.iter().any(|d| sync::Arc::ptr_eq(d, dep)))
-        {
+        let _guard = DEPEND_LOCK.lock();
+        if self.has_dep(dep) || (self.has_dependents() && dep.reaches(self)) {
             return;
         }
-        if Self::reaches_locked(&map, dep_key, self_key) {
-            return;
-        }
-        let entry = map.entry(self_key);
-        if matches!(entry, Entry::Vacant(_)) {
-            LIVE_ARENA_DEPS.fetch_add(1, atomic::Ordering::Release);
-        }
-        entry.or_default().push(dep.clone());
+        self.inner.lock().extras.get_or_insert_default().deps.push(dep.clone());
+        dep.inner.lock().extras.get_or_insert_default().has_dependents = true;
     }
 
-    pub(crate) fn keep_abstract(&self, eph: Arc<crate::env::EphemeralAbstract>) {
-        let mut map = ARENA_ABSTRACTS.lock();
-        let entry = map.entry(self as *const Self as usize);
-        if matches!(entry, Entry::Vacant(_)) {
-            LIVE_ARENA_ABSTRACTS.fetch_add(1, atomic::Ordering::Release);
-        }
-        entry.or_default().push(eph);
+    pub(crate) fn keep_abstract(&self, eph: Arc<EphemeralAbstract>) {
+        self.inner.lock().extras.get_or_insert_default().abstracts.push(eph);
     }
 
-    pub(crate) fn sweep_abstracts(&self, keep: impl Fn(crate::typ::AbstractId) -> bool) {
-        if LIVE_ARENA_ABSTRACTS.load(atomic::Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut dropped: LPooled<Vec<Arc<crate::env::EphemeralAbstract>>> =
-            LPooled::take();
+    pub(crate) fn sweep_abstracts(&self, keep: impl Fn(AbstractId) -> bool) {
+        let mut dropped: LPooled<Vec<Arc<EphemeralAbstract>>> = LPooled::take();
         {
-            let mut map = ARENA_ABSTRACTS.lock();
-            let key = self as *const Self as usize;
-            if let Some(list) = map.get_mut(&key) {
+            let mut inner = self.inner.lock();
+            if let Some(ex) = inner.extras.as_deref_mut() {
                 let mut i = 0;
-                while i < list.len() {
-                    if keep(list[i].id()) {
+                while i < ex.abstracts.len() {
+                    if keep(ex.abstracts[i].id()) {
                         i += 1;
                     } else {
-                        dropped.push(list.swap_remove(i));
+                        dropped.push(ex.abstracts.swap_remove(i));
                     }
                 }
-                if list.is_empty() {
-                    map.remove(&key);
-                    LIVE_ARENA_ABSTRACTS.fetch_sub(1, atomic::Ordering::AcqRel);
+                if ex.abstracts.is_empty() && ex.deps.is_empty() && !ex.has_dependents {
+                    inner.extras = None;
                 }
             }
         }
@@ -224,7 +217,8 @@ impl Arena {
     /// a new link is made from a held cell. Dropping one can leave others
     /// so, hence the passes.
     pub fn sweep(&self) {
-        let mut cells = self.cells.lock();
+        let mut inner = self.inner.lock();
+        let cells = &mut inner.cells;
         // each pass in the other order: a chain of links that run one way
         // is freed in the pass that walks the same way
         let mut newest_first = true;
@@ -247,7 +241,7 @@ impl Arena {
 
 impl fmt::Debug for Arena {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Arena({} cells)", self.cells.lock().len())
+        write!(f, "Arena({} cells)", self.inner.lock().cells.len())
     }
 }
 
@@ -312,7 +306,7 @@ impl CellRef {
         let cell = sync::Arc::new(cell);
         match current_arena() {
             Some(a) => {
-                a.cells.lock().push(cell.clone());
+                a.inner.lock().cells.push(cell.clone());
                 CellRef::Epoch(cell)
             }
             None => CellRef::Own(cell),
@@ -6382,6 +6376,45 @@ mod tests {
         let z = TVar::empty_named(literal!("z"));
         z.add_body_bound(&env, Type::TVar(z.clone())).unwrap();
         assert!(z.cell_above().is_empty());
+    }
+
+    #[test]
+    fn arena_depend_on_keeps_dep_skips_cycles_and_drops_deep_chains() {
+        let a = Arena::new();
+        let b = Arena::new();
+        let c = Arena::new();
+        let tv = {
+            let _in = InArena::enter(a.clone());
+            TVar::empty_named(literal!("a"))
+        };
+        let weak_a = sync::Arc::downgrade(&a);
+        let weak_b = sync::Arc::downgrade(&b);
+        let weak_c = sync::Arc::downgrade(&c);
+        c.depend_on(&b);
+        b.depend_on(&a);
+        // direct and transitive cycle edges are skipped so dropping all frees all arenas
+        a.depend_on(&b);
+        a.depend_on(&c);
+        drop(a);
+        drop(b);
+        assert!(weak_a.upgrade().is_some());
+        assert!(weak_b.upgrade().is_some());
+        assert!(tv.binding().is_none());
+        drop(c);
+        assert!(weak_a.upgrade().is_none());
+        assert!(weak_b.upgrade().is_none());
+        assert!(weak_c.upgrade().is_none());
+
+        // deep dependency chain drops iteratively without stack overflow
+        let mut prev = Arena::new();
+        let weak_root = sync::Arc::downgrade(&prev);
+        for _ in 0..20_000 {
+            let next = Arena::new();
+            next.depend_on(&prev);
+            prev = next;
+        }
+        drop(prev);
+        assert!(weak_root.upgrade().is_none());
     }
 
     /// A var a merge left forwarding to another cell is that cell to an
