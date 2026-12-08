@@ -2449,6 +2449,20 @@ impl Solving {
                     // the arrays of this length it does not take are
                     // kept as the tuples of their elements, for the arms
                     // after to take
+                    // CR gemini for claude: [bug/high] Exponential O(2^d) recursion in
+                    // `Solving::route_in` on nested slice patterns (`[[[...x...]]]`).
+                    // `rs` above already routes each element pattern against `e`, then
+                    // this branch allocates a fresh `Pat::Tuple(None, elems.to_vec())`
+                    // and calls `Solving::route_memo` with `None` (no memo), re-routing
+                    // depth `d - 1` a second time at every nesting level. Repro:
+                    // `GRAPHIX_DEEP_SHAPE=slicepat GRAPHIX_DEEP_DEPTH=331 GRAPHIX_DEEP_MODE=check`
+                    // with `deep_nesting_does_not_overflow --exact --include-ignored`
+                    // hangs >4m at 99.9% CPU (`gdb` SIGXCPU stack loops through
+                    // `Solving::route_in` -> `Solving::route_memo` -> `elems`), blocking
+                    // the `slow-tests` release gate across all 5 non-`fmt` modes.
+                    // Compute the tuple remainder directly from the already-computed `rs`
+                    // (`r.part` / `r.rest`) instead of re-routing `elems` through a
+                    // synthetic `Pat::Tuple`. (select-slicepat-01)
                     (false, None) if n < 64 => {
                         let each =
                             Type::Tuple(GcSlice::from_iter((0..n).map(|_| (*e).clone())));
