@@ -3215,7 +3215,11 @@ impl Solving {
                     if cells.iter().any(|v| awaited(id, v)) {
                         break true;
                     }
-                    cells.iter().try_for_each(|v| self.fix(env, v))?;
+                    let mark = self.fixing_looked.len();
+                    self.fixing_looked.extend(cells.iter().map(|v| v.cell_addr()));
+                    let res = cells.iter().try_for_each(|v| self.fix(env, v));
+                    self.fixing_looked.truncate(mark);
+                    res?;
                     if !cells.iter().any(|v| v.is_bound()) {
                         break true;
                     }

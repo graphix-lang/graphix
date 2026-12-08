@@ -258,8 +258,8 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     let mut tv = tv.clone();
     if tag.moved() {
         let tag = match event.view {
-            View::Birth => tag.fresh(),
-            View::Step => tag.quiet(),
+            View::Birth if !tag.is_bottom() => tag.fresh(),
+            View::Birth | View::Step => tag.quiet(),
             View::Cycle | View::Wake => tag,
         };
         tv.retag(tag);
@@ -267,11 +267,15 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     tv
 }
 
-/// A standing entry as a reader sees it: fresh at a birth only. A wake
-/// or a step reads it stale: its value is a past event the graph
-/// already consumed.
+/// A standing entry as a reader sees it: fresh at a birth only (standing
+/// bottoms stay stale, as an absent phantom does). A wake or a step reads
+/// it stale: its value is a past event the graph already consumed.
 pub(crate) fn standing_view(event: &Event, tv: &TagValue) -> TagValue {
-    let tag = if event.view == View::Birth { tv.tag().fresh() } else { tv.tag().quiet() };
+    let tag = if event.view == View::Birth && !tv.tag().is_bottom() {
+        tv.tag().fresh()
+    } else {
+        tv.tag().quiet()
+    };
     let mut tv = tv.clone();
     tv.retag(tag);
     tv

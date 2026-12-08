@@ -265,3 +265,21 @@ run!(
     "{ let x = 0; on { x <- 1 } }",
     refused("an on block names the event that clocks it")
 );
+
+run!(
+    on_block_nested_typedef_in_block_wrapped_cast,
+    r#"{
+    let k = 1;
+    let f = |n: i64| on n {
+        select n % 2 {
+            0 => (0, 0),
+            _ => {
+                type F = f32;
+                (cast<[i64, F]>(3.0)$, { let c = cast<[i64, F]>("3.0"); c }$)
+            }
+        }
+    };
+    f(k)
+}"#,
+    prints("[f32:3., f32:3.]")
+);

@@ -7915,3 +7915,43 @@ run!(
     prints("[i64:2, i64:23]");
     FuseExpect::Jit
 );
+
+run!(
+    escaped_closure_outlives_deleted_map_slot_arena,
+    r#"{
+    let n = 0;
+    n <- select n { k if k < 6 => k + 1, _ => never() };
+    let src = select n { k if k < 2 => [10], _ => [] };
+    let gs = array::map(src, |k| {
+        let f = {
+            let g = |#d = (|_: i64| (|x: i64| -> i64 x * k)), _: i64| d;
+            g(0)
+        };
+        f(0)
+    });
+    let saved: fn(x: i64) -> i64 = never();
+    saved <- gs[0]$;
+    select n { 4 => saved(4), _ => never() }
+}"#,
+    is(Value::I64(40))
+);
+
+run!(
+    deferred_unknown_label_placed_at_call_site,
+    "{\n    let f = never();\n    let res = f(#unknown: 1, 1);\n    f <- |#foo = 42, x| foo + x;\n    res\n}",
+    |v: Result<&Value>| match v {
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let line = e
+                .downcast_ref::<graphix_compiler::expr::ErrorSite>()
+                .map(|s| s.expr().pos.line)
+                .or_else(|| {
+                    e.downcast_ref::<graphix_compiler::expr::ParserContext>()
+                        .map(|p| p.pos.line)
+                });
+            msg.contains("no argument #unknown") && line == Some(3)
+        }
+        Ok(_) => false,
+    };
+    FuseExpect::None
+);

@@ -449,7 +449,7 @@ impl Known {
         copied.encode(buf)?;
         copied_formal.encode(buf)?;
         put_len(uses.len(), buf);
-        for (u, met) in uses.iter() {
+        for (u, met, _) in uses.iter() {
             u.image_encode(buf)?;
             met.encode(buf)?
         }
@@ -467,7 +467,7 @@ impl Known {
             bool::decode(buf)?,
         );
         let uses = (0..get_len(buf)?)
-            .map(|_| Ok((Use::image_decode(buf)?, bool::decode(buf)?)))
+            .map(|_| Ok((Use::image_decode(buf)?, bool::decode(buf)?, None)))
             .collect::<Result<_, PackError>>()?;
         let left = (0..get_len(buf)?)
             .map(|_| Left::image_decode(buf))

@@ -223,3 +223,26 @@ run!(
     prints("[i64:0, i64:1, i64:2, i64:3]");
     FuseExpect::None
 );
+
+run!(
+    fresh_standing_bottom_through_lambda_default_stays_stale,
+    r#"{
+    let step = 0;
+    step <- select step { k if k < 6 => k + 1, _ => never() };
+    let ev = select step { 0 => 2, 4 => 3, _ => never() };
+    let out = 42;
+    let v = fresh let p = ev {
+        out <- p;
+        let d1 = 0;
+        let t1 = select d1 { 1 => 1, _ => never() };
+        d1 <- 1;
+        let d2 = 0;
+        let t2 = select d2 { 1 => 1, _ => never() };
+        d2 <- t1;
+        let r = t2 ~ 0;
+        { let f = |#d = (r), x: i64| d; f(0) }
+    };
+    array::group((out, v), |n, _| n == 3)
+}"#,
+    prints("[[i64:2, i64:0], [i64:3, i64:0], [i64:3, i64:0]]")
+);

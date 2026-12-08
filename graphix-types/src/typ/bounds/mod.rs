@@ -344,9 +344,9 @@ pub struct Known {
     pub(crate) copied_formal: bool,
     /// The check that bounded it has it in its list.
     pub(crate) listed: bool,
-    /// The uses waiting on what flows into the cell, and whether each has
-    /// met a value.
-    pub(crate) uses: SmallVec<[(Use, bool); 1]>,
+    /// The uses waiting on what flows into the cell, whether each has met a
+    /// value, and where the use was written.
+    pub(crate) uses: SmallVec<[(Use, bool, Option<Made>); 1]>,
     /// For a scheme's variable: what its definition left to each
     /// instance, which a use of the scheme takes a copy of with the cell.
     pub(crate) left: SmallVec<[Left; 0]>,
@@ -809,6 +809,9 @@ pub struct Solving {
     places: bool,
     /// The cells being fixed, by address.
     fixing: AHashSet<usize>,
+    /// Cells currently being fixed by `select_waiting` because an arm looks
+    /// into them, by address.
+    fixing_looked: SmallVec<[usize; 4]>,
     /// Join cells held in `deferred_flowing` during the current `fix_round`
     /// while `ready_flowing` and `empty` run.
     deferred: AHashSet<usize>,
@@ -958,7 +961,7 @@ enum Kept {
     Feeder(TVar),
     Sink(TVar),
     From(TVar),
-    Use(Use, bool),
+    Use(Use, bool, Option<Made>),
     /// The use at this index has met a value.
     Met(usize),
     Made,
@@ -983,7 +986,9 @@ impl Kept {
             Kept::Feeder(w) => c.solving.get_or_insert_default().feeders.push(w),
             Kept::Sink(n) => c.solving.get_or_insert_default().sinks.push(n),
             Kept::From(u) => c.solving.get_or_insert_default().from.push(u),
-            Kept::Use(u, met) => c.solving.get_or_insert_default().uses.push((u, met)),
+            Kept::Use(u, met, made) => {
+                c.solving.get_or_insert_default().uses.push((u, met, made))
+            }
             Kept::Met(i) => c.solving.get_or_insert_default().uses[i].1 = true,
             Kept::Made => c.solving.get_or_insert_default().made = true,
             Kept::Demanded => c.solving.get_or_insert_default().demanded = true,
@@ -1358,7 +1363,10 @@ impl Solving {
                 let mut c = cell.write();
                 // what flows into a cell an earlier task made widens a type
                 // the code around this one decides: refused, and not made
-                if !super::tvar::decided(&c) || self.keeps(&c) {
+                if !super::tvar::decided(&c)
+                    || super::tvar::earlier_task(&c)
+                    || self.keeps(&c)
+                {
                     return None;
                 }
                 c.lower.push(t.clone());
@@ -1392,6 +1400,12 @@ impl Solving {
             drop(c);
             return self.kept.push((v.clone(), k));
         }
+        if super::tvar::earlier_task(&c) {
+            if matches!(k, Kept::Upper(_) | Kept::Use(..) | Kept::Sink(_)) {
+                let _ = super::tvar::decided(&c);
+            }
+            return;
+        }
         let added = k.added();
         k.make(&mut c);
         drop(c);
@@ -1418,6 +1432,7 @@ impl Solving {
             has_type_directed,
             places: _,
             fixing: _,
+            fixing_looked: _,
             deferred: _,
             singles,
             selects,
@@ -2272,8 +2287,8 @@ impl Solving {
         };
         for a in met.iter() {
             for i in 0..uses(w).len() {
-                let u = uses(w)[i].0.clone();
-                if self.apply(env, &u, a)? {
+                let (u, _, made) = uses(w)[i].clone();
+                if self.apply(env, &u, a).map_err(|e| placed(&made, e))? {
                     self.write(w, Kept::Met(i))
                 }
             }
@@ -2498,8 +2513,9 @@ impl Solving {
                             false => {
                                 let made = {
                                     let mut c = cell.write();
-                                    let made =
-                                        super::tvar::decided(&c) && !self.keeps(&c);
+                                    let made = super::tvar::decided(&c)
+                                        && !super::tvar::earlier_task(&c)
+                                        && !self.keeps(&c);
                                     if made {
                                         c.lower.push(Type::TVar(n.clone()))
                                     }
@@ -2994,6 +3010,7 @@ impl Solving {
             let cell = v.cell();
             let mut c = cell.write();
             self.keeps(&c)
+                || super::tvar::earlier_task(&c)
                 || std::mem::replace(&mut c.solving.get_or_insert_default().listed, true)
         };
         if !listed {
@@ -4642,13 +4659,14 @@ fn produced_from_outside(v: &TVar, depth: u32) -> Option<TVar> {
             continue;
         }
         if w.level().depth() <= depth {
-            if uses(&w).iter().any(|(u, _)| use_outs(u).iter().any(|p| p.same_cell(v))) {
+            if uses(&w).iter().any(|(u, _, _)| use_outs(u).iter().any(|p| p.same_cell(v)))
+            {
                 return Some(w);
             }
         } else if !w.level().is_generic()
             && uses(&w)
                 .iter()
-                .any(|(u, _)| projection_outs(u).iter().any(|p| p.same_cell(v)))
+                .any(|(u, _, _)| projection_outs(u).iter().any(|p| p.same_cell(v)))
             && !seen.contains(&w.cell_addr())
         {
             seen.push(w.cell_addr());
@@ -4699,6 +4717,18 @@ fn made_at(v: &TVar) -> bool {
 
 fn singleton(v: &TVar) -> bool {
     v.cell_above().iter().any(|c| matches!(c, Type::Bound(Bound::Singleton)))
+}
+
+fn has_any(t: &Type) -> bool {
+    ensure_sufficient(|| match t {
+        Type::Any => true,
+        _ => t
+            .try_for_each_child(&mut |c| match has_any(c) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            })
+            .is_break(),
+    })
 }
 
 /// Whether `t` is one type: a single primitive, or one constructor (an
@@ -5120,7 +5150,7 @@ impl Solving {
         });
         lower.iter().chain(upper.iter()).for_each(|b| cells_of(b, false, out));
         out.extend(feeders.into_iter().filter(|u| u.is_open()));
-        uses.iter().for_each(|(u, _)| out.extend(use_outs(u)))
+        uses.iter().for_each(|(u, _, _)| out.extend(use_outs(u)))
     }
 
     /// Of the cells reachable from `from`, those a definition closing at
@@ -5415,7 +5445,7 @@ impl Solving {
             {
                 continue;
             }
-            for (u, _) in uses(w) {
+            for (u, _, _) in uses(w) {
                 for p in use_outs(&u) {
                     push_late(&mut late, p, w);
                 }
@@ -5430,7 +5460,7 @@ impl Solving {
             {
                 continue;
             }
-            for (u, _) in uses(w) {
+            for (u, _, _) in uses(w) {
                 for p in use_outs(&u) {
                     push_late(&mut late, p, w);
                 }
@@ -5558,7 +5588,7 @@ impl Solving {
                         }
                     }
                 }
-                uses(&p).iter().for_each(|(u, _)| given.extend(use_outs(u)));
+                uses(&p).iter().for_each(|(u, _, _)| given.extend(use_outs(u)));
                 for c in given {
                     push_late(&mut late, c, &w);
                 }
@@ -5658,18 +5688,89 @@ impl Solving {
                     | Use::Element { .. }
             )
         };
-        match uses(v).iter().find(|(u, met)| !met && waits(u)) {
+        match uses(v).iter().find(|(u, met, _)| !met && waits(u)) {
             None => Ok(()),
-            Some((u, _)) => {
-                bail!("{} needs its type known here: annotate the binding", u.needs())
-            }
+            Some((u, _, made)) => Err(placed(
+                made,
+                anyhow!("{} needs its type known here: annotate the binding", u.needs()),
+            )),
         }
     }
 
+    /// When a `Singleton` cell in a closing scheme meets multiple enclosing-scope
+    /// lower bounds and at least one is still open, keep a witness `Singleton`
+    /// cell at their deepest enclosing level so later flows into those outer
+    /// cells are still checked to be one type even if the scheme is never called.
+    fn preserve_outer_singleton(
+        &mut self,
+        env: &Env,
+        v: &TVar,
+        declared: &[TVar],
+        depth: u32,
+    ) -> Result<()> {
+        if !singleton(v) {
+            return Ok(());
+        }
+        let mut outer_lowers: SmallVec<[Type; 4]> = SmallVec::new();
+        let mut target_level: Option<Level> = None;
+        for l in v.cell_lower().iter().map(deep) {
+            if matches!(l, Type::Bottom) {
+                continue;
+            }
+            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+            cells_of(&l, true, &mut cs);
+            let outer_only = cs.iter().all(|c| {
+                !quantified(c)
+                    && !c.level().is_generic()
+                    && c.level().depth() <= depth
+                    && !declared.iter().any(|d| d.same_cell(c))
+            });
+            if !outer_only {
+                continue;
+            }
+            for c in cs.iter().filter(|c| c.is_open()) {
+                let lv = c.level();
+                if target_level.is_none_or(|cur| lv.depth() > cur.depth()) {
+                    target_level = Some(lv);
+                }
+            }
+            outer_lowers.push(l);
+        }
+        let Some(target) = target_level else {
+            return Ok(());
+        };
+        if outer_lowers.len() < 2
+            && !outer_lowers.iter().any(|l| matches!(l, Type::Set(_)))
+        {
+            return Ok(());
+        }
+        let made = self
+            .cells
+            .iter()
+            .position(|c| c.same_cell(v))
+            .and_then(|i| self.made_at[i].clone());
+        let w = {
+            let _at = AtLevel::enter(target);
+            TVar::default()
+        };
+        self.declare(&w, Type::Bound(Bound::Singleton));
+        if let Some(m) = made
+            && let Some(i) = self.cells.iter().position(|c| c.same_cell(&w))
+        {
+            self.made_at[i] = Some(m);
+        }
+        let wt = Type::TVar(w);
+        for l in outer_lowers {
+            self.constrain(env, &l, &wt)?;
+        }
+        Ok(())
+    }
+
     fn check_scheme_own(
-        &self,
+        &mut self,
         env: &Env,
         own: &[TVar],
+        newly: &AHashSet<usize>,
         declared: &[TVar],
         depth: u32,
     ) -> Result<()> {
@@ -5719,6 +5820,9 @@ impl Solving {
                         not_one(env, &t)?
                     }
                 }
+                if newly.contains(&v.cell_addr()) {
+                    self.preserve_outer_singleton(env, v, declared, depth)?;
+                }
             }
         }
         Ok(())
@@ -5753,7 +5857,7 @@ impl Solving {
             .filter(|v| v.level().depth() > depth && !v.is_bound())
             .cloned()
             .collect();
-        self.check_scheme_own(env, &own, &declared, depth)?;
+        self.check_scheme_own(env, &own, &newly, &declared, depth)?;
         let prev_closing = match newly.is_empty() {
             true => self.closing.take(),
             false => self.closing.replace(newly),
@@ -5765,19 +5869,31 @@ impl Solving {
         res?;
         if touched {
             let mut after_kept = Cells::new();
-            let after_scheme = self.quantify_in(t, depth, &mut after_kept, true, None);
+            let mut after_newly: LPooled<AHashSet<usize>> = LPooled::take();
+            let after_scheme =
+                self.quantify_in(t, depth, &mut after_kept, true, Some(&mut after_newly));
             for v in after_scheme.iter() {
                 scheme_vars.insert(v);
             }
             if !scheme_vars.is_empty() {
-                self.quantify_fed(depth, mark, &mut scheme_vars, &mut after_kept, None);
+                self.quantify_fed(
+                    depth,
+                    mark,
+                    &mut scheme_vars,
+                    &mut after_kept,
+                    Some(&mut after_newly),
+                );
             }
             let after_own: SmallVec<[TVar; 8]> = after_kept
                 .iter()
-                .filter(|v| v.level().depth() > depth && !v.is_bound())
+                .filter(|v| {
+                    v.level().depth() > depth
+                        && !v.is_bound()
+                        && !own.iter().any(|o| o.same_cell(v))
+                })
                 .cloned()
                 .collect();
-            self.check_scheme_own(env, &after_own, &declared, depth)?;
+            self.check_scheme_own(env, &after_own, &after_newly, &declared, depth)?;
         }
         self.outlived(env, &declared, depth, mark)?;
         // Cells bound by waiting selects whose waiting values depend on the
@@ -5811,6 +5927,7 @@ impl Solving {
                 }
             }
         }
+        let mut pending_singles: SmallVec<[TVar; 4]> = SmallVec::new();
         for v in self.cells[mark..].iter() {
             let pending = open_own(v, depth)
                 && v.cell_above().iter().any(|c| matches!(c, Type::Bound(_)));
@@ -5822,6 +5939,7 @@ impl Solving {
             if !self.reaches_variable(v, &scheme_vars) {
                 continue;
             }
+            pending_singles.push(v.clone());
             self.singles.push(v.clone());
             // each instance whose variables it reaches checks a copy
             let reached = self.instances_own(v, depth);
@@ -5831,6 +5949,9 @@ impl Solving {
                     (!ls.iter().any(same)).then(|| Left::Single(v.clone()))
                 })
             }
+        }
+        for v in pending_singles {
+            self.preserve_outer_singleton(env, &v, &declared, depth)?;
         }
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
@@ -6134,7 +6255,10 @@ impl Solving {
     fn leave(&self, t: &Type, left: impl Fn(&[Left]) -> Option<Left>) {
         let mut cells = SmallVec::new();
         cells_of(t, true, &mut cells);
-        for v in cells.iter().filter(|v| v.is_rigid() || v.level().is_generic()) {
+        for v in cells
+            .iter()
+            .filter(|v| (v.is_rigid() || v.level().is_generic()) && !v.earlier_task())
+        {
             // `left` reads cells, `v` among them, so not under its lock
             let ls = known(v, |k| k.left.clone());
             if let Some(l) = left(&ls) {
@@ -6293,7 +6417,7 @@ impl Solving {
             v.cell_lower().iter().for_each(|l| inside(l, &mut named));
             v.cell_above().iter().for_each(|u| inside(u, &mut named));
             let (used, left) = known(v, |k| (k.uses.clone(), k.left.clone()));
-            for (u, _) in used.iter() {
+            for (u, _, _) in used.iter() {
                 u.each(&mut |t| cells_of(t, true, &mut named));
                 if let Use::Routed(_, of) = u {
                     of.cells(&mut named)
@@ -6579,7 +6703,7 @@ impl Solving {
             }
             // the copy is used as the original is: what flows into it in
             // this instance meets the same reads and calls
-            for (u, met) in used.iter() {
+            for (u, met, orig_made) in used.iter() {
                 let u = match u {
                     Use::Routed(_, of) if self.scheming => {
                         let of = self.template_copy(of, &mut |s, v| {
@@ -6622,7 +6746,8 @@ impl Solving {
                         u,
                         Use::Select(_) | Use::Routed(..) | Use::Method { .. }
                     );
-                known_mut(&n, |k| k.uses.push((u, met)))
+                let made = self.site().or_else(|| orig_made.clone());
+                known_mut(&n, |k| k.uses.push((u, met, made)))
             }
             if !self.scheming {
                 self.track(&n);
@@ -6958,7 +7083,7 @@ impl Solving {
             // pattern binds, a field read's result
             for v in self.cells[mark..].iter().filter(|v| !v.is_bound() && !quantified(v))
             {
-                for (u, _) in uses(v).iter().filter(|(_, met)| !met) {
+                for (u, _, _) in uses(v).iter().filter(|(_, met, _)| !met) {
                     for o in use_outs(u).iter() {
                         self.reach(&Type::TVar(o.clone()), &mut waiting)
                     }
@@ -7196,7 +7321,7 @@ impl Solving {
         };
         let mut waiting = Cells::new();
         for u in avs.iter().filter(|v| !said(v)) {
-            for (use_, met) in uses(u) {
+            for (use_, met, _) in uses(u) {
                 if !met {
                     for o in use_outs(&use_).iter() {
                         self.reach(&Type::TVar(o.clone()), &mut waiting);
@@ -7304,7 +7429,7 @@ impl Solving {
         // handler's argument) they are of that type: a select waiting on
         // the cell routes it
         let routes =
-            || uses(v).iter().any(|(u, met)| !met && matches!(u, Use::Routed(..)));
+            || uses(v).iter().any(|(u, met, _)| !met && matches!(u, Use::Routed(..)));
         if v.cell_lower().is_empty()
             && !matches!(r, Type::Bottom)
             && routes()
@@ -7763,7 +7888,7 @@ impl Solving {
                                 && !orig.is_bound()
                                 && !decided(orig)
                                 && (copied(orig) || !made_at(orig))
-                                && uses(orig).iter().any(|(_, met)| !met)
+                                && uses(orig).iter().any(|(_, met, _)| !met)
                             {
                                 *unread_above = true;
                             }
@@ -7793,7 +7918,7 @@ impl Solving {
                             }
                             let c_unread = !decided(c)
                                 && (copied(c) || !made_at(c))
-                                && uses(c).iter().any(|(_, met)| !met);
+                                && uses(c).iter().any(|(_, met, _)| !met);
                             if !c_unread {
                                 above_work.extend(c.cell_above());
                             }
@@ -7899,9 +8024,23 @@ impl Solving {
                 // a variable no value reaches, a use of which read nothing
                 // (an element read, a select's arms): fixed at what the use
                 // demands, the use would be given a value the check never
-                // passed down it
-                let unread = (copied(v) || !made)
-                    && (unread_above || uses(v).iter().any(|(_, met)| !met));
+                // passed down it. A waiting select looking into an empty
+                // unmade cell whose demand contains `Any` (from pattern
+                // wildcards) likewise stays bottom rather than feeding `Any`
+                // back into the arm.
+                let unread_use = (copied(v) || !made)
+                    && (unread_above || uses(v).iter().any(|(_, met, _)| !met));
+                let unread_select = !made
+                    && has_any(&t)
+                    && (self.fixing_looked.contains(&v.cell_addr())
+                        || (0..self.selects.len()).any(|id| {
+                            self.selects[id].waiting.iter().any(|wt| {
+                                self.looked(env, id, &deep(wt))
+                                    .iter()
+                                    .any(|c| c.same_cell(v))
+                            })
+                        }));
+                let unread = unread_use || unread_select;
                 let t = match unread {
                     true => Type::Bottom,
                     false => t,
@@ -8340,7 +8479,7 @@ enum Held {
     After(TVar),
 }
 
-fn uses(v: &TVar) -> SmallVec<[(Use, bool); 1]> {
+fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
     v.peek(|c| c.solving.as_ref().map(|k| k.uses.clone()).unwrap_or_default())
 }
 
@@ -8408,7 +8547,8 @@ impl Solving {
         for p in use_outs(&u).iter() {
             self.sent(p, &v)
         }
-        self.write(&v, Kept::Use(u, met));
+        let site = self.site();
+        self.write(&v, Kept::Use(u, met, site));
         self.track(&v);
         // where nothing has flowed in, a shape demanded of the cell
         // serves, since nothing wider can
@@ -8430,7 +8570,7 @@ impl Solving {
             b => b,
         };
         for i in 0..uses(v).len() {
-            let (u, met) = uses(v)[i].clone();
+            let (u, met, made) = uses(v)[i].clone();
             if met {
                 continue;
             }
@@ -8442,7 +8582,7 @@ impl Solving {
                     | (Use::Call { .. }, Type::Fn(_))
                     | (Use::Write { .. }, Type::ByRef(Mutability::Mut, _))
             );
-            if shaped && self.apply(env, &u, &b)? {
+            if shaped && self.apply(env, &u, &b).map_err(|e| placed(&made, e))? {
                 self.write(v, Kept::Met(i))
             }
         }

@@ -29,8 +29,8 @@ use std::any::Any;
 
 use super::{
     abi::{
-        CompiledExpr, JitEnv, LocalKind, MOVED, STALE, ValueVar, emit_untainted_i64,
-        propagate_flags, scalar_disc, value_disc,
+        CompiledExpr, JitEnv, LocalKind, MOVED, STALE, TAINT, ValueVar,
+        emit_untainted_i64, propagate_flags, scalar_disc, value_disc,
     },
     call::{CompositeSource, emit_drop_local, emit_pending_abort, owned_drop_kind},
     flow::{emit_body_tail, emit_scope_drops},
@@ -332,7 +332,13 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     pub(super) fn read_disc(&mut self, index: usize) -> ClifValue {
         let disc = self.b.use_var(self.env.locals[index].words.disc);
         match self.env.slot {
-            Some(s) if index < s.mark => self.b.ins().band(disc, s.standing),
+            Some(s) if index < s.mark => {
+                const _: () = assert!((TAINT as u64) >> 1 == STALE as u64);
+                let taint = self.b.ins().band_imm_u(disc, TAINT);
+                let keep_bottom_stale = self.b.ins().ushr_imm_u(taint, 1);
+                let mask = self.b.ins().bor(s.standing, keep_bottom_stale);
+                self.b.ins().band(disc, mask)
+            }
             _ => disc,
         }
     }

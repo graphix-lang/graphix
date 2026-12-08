@@ -1549,6 +1549,10 @@ impl Arenas {
         }
     }
 
+    pub fn holds(&self, a: &ArenaRef) -> bool {
+        self.0.iter().any(|b| ArenaRef::ptr_eq(a, b))
+    }
+
     pub fn join(&mut self, other: &Arenas) {
         other.0.iter().for_each(|a| self.hold(a))
     }

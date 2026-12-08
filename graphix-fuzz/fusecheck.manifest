@@ -569,6 +569,13 @@
 6	soak-dec06c-dec2026/03_take_row_through_collection_app.gx
 0	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
 1	soak-dec06c-dec2026/05_collection_async_does_not_taint_sync.gx
+4	soak-dec07a-dec2026/01_escaped_closure_arena_dep.gx
+2	soak-dec07a-dec2026/02_failed_dynamic_module_earlier_epoch_write.gx
+2	soak-dec07a-dec2026/03_fresh_standing_bottom_lambda_default_pacing.gx
+2	soak-dec07a-dec2026/04_select_wrapped_scrutinee_empty_subcell.gx
+0	soak-dec07a-dec2026/05_uncalled_scheme_outer_singleton_witness.gx
+1	soak-dec07a-dec2026/06_on_block_nested_typedef_not_hoisted.gx
+0	soak-dec07a-dec2026/07_deferred_call_unknown_label_site.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

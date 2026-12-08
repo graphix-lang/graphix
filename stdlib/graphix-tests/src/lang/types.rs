@@ -20119,3 +20119,58 @@ run!(
     refused_renumbered("cannot compare i64 with fn(n: '_0) -> '_1");
     FuseExpect::None
 );
+
+run!(
+    select_wrapped_scrutinee_with_empty_subcell_stays_bottom,
+    r#"{
+    let p = { left: 1, right: 2 };
+    let make = |_: i64| never();
+    let f = make(0);
+    let _ = select (p, f(0)) {
+        (w@ { left, right: _ }, u@ (_, n)) => left + w.right + u.0 + n
+    };
+    let _ = select { let t = (p, f(0)); t } {
+        (w@ { left, right: _ }, u@ (_, n)) => left + w.right + u.0 + n
+    };
+    1
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    uncalled_scheme_singleton_with_outer_cell_and_concrete_refused,
+    r#"{
+    let x = never();
+    let f = |y: i64| { let z = x; z + { let k = u64:3; k } };
+    x <- 1;
+    0
+}"#,
+    refused("cannot compute with [u64, i64]: both operands must be one numeric type");
+    FuseExpect::None
+);
+
+run!(
+    uncalled_polymorphic_scheme_singleton_with_outer_cell_refused,
+    r#"{
+    let x = never();
+    let f = |y| { let z = x; z + { let k = u64:3; k } + y };
+    x <- 1;
+    0
+}"#,
+    refused("cannot compute with [u64, i64]: both operands must be one numeric type");
+    FuseExpect::None
+);
+
+run!(
+    uncalled_scheme_singleton_with_two_outer_cells_refused,
+    r#"{
+    let x = never();
+    let y = never();
+    let f = |p: i64| { let a = x; let b = y; a + b };
+    x <- i64:1;
+    y <- u64:2;
+    0
+}"#,
+    refused("both operands must be one numeric type");
+    FuseExpect::None
+);

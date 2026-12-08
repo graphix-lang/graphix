@@ -1,0 +1,4 @@
+// An `on` block does not hoist a constant naming a nested local type
+// declaration ahead of the block body where that typedef is out of scope.
+// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:4; in0=i64:3
+{ let sel = 0; let menu = 9; let keys = |k: i64| on k { select k % 2 { 0 => { sel <- sel % { let tm_f = |#tm_d = (1), tm_x: i64| tm_d; tm_f(0) }; menu <- 0; { let tm_f = |tm_x: i64| (`Stop); tm_f(0) } }, _ => { type F = f32; let p: Result<Array<[u8, f32]>, `ParseError(string)> = str::parse("\[3.0, 4.5\]"); (p$, cast<Array<[u8, f32]>>([3.0, 4.5])$, cast<[i64, F]>(3.0)$, { let tm__0 = cast<[i64, F]>("3.0"); tm__0 }$) } } }; let ans = list::nth; (in0 ~ { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (ans); tm_g(0) }; tm_f(0) }, sel, { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (menu); tm_g(0) }; tm_f(0) }) }

@@ -90,6 +90,12 @@ static ARENA_ABSTRACTS: LazyLock<
 > = LazyLock::new(|| Mutex::new(AddrMap::default()));
 static LIVE_ARENA_ABSTRACTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Out-of-line arena dependencies keyed by `Arena` address so `Arena` stays
+/// one `Mutex<Vec<_>>` wide for the common case with no cross-epoch captures.
+static ARENA_DEPS: LazyLock<Mutex<AddrMap<SmallVec<[ArenaRef; 2]>>>> =
+    LazyLock::new(|| Mutex::new(AddrMap::default()));
+static LIVE_ARENA_DEPS: AtomicUsize = AtomicUsize::new(0);
+
 pub struct Arena {
     cells: Mutex<Vec<sync::Arc<CellLock>>>,
 }
@@ -98,12 +104,24 @@ pub type ArenaRef = sync::Arc<Arena>;
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        let key = self as *const Self as usize;
         if LIVE_ARENA_ABSTRACTS.load(atomic::Ordering::Acquire) != 0 {
             let removed = {
                 let mut map = ARENA_ABSTRACTS.lock();
-                let removed = map.remove(&(self as *const Self as usize));
+                let removed = map.remove(&key);
                 if removed.is_some() {
                     LIVE_ARENA_ABSTRACTS.fetch_sub(1, atomic::Ordering::AcqRel);
+                }
+                removed
+            };
+            drop(removed);
+        }
+        if LIVE_ARENA_DEPS.load(atomic::Ordering::Acquire) != 0 {
+            let removed = {
+                let mut map = ARENA_DEPS.lock();
+                let removed = map.remove(&key);
+                if removed.is_some() {
+                    LIVE_ARENA_DEPS.fetch_sub(1, atomic::Ordering::AcqRel);
                 }
                 removed
             };
@@ -115,6 +133,54 @@ impl Drop for Arena {
 impl Arena {
     pub fn new() -> ArenaRef {
         ArenaRef::new(Arena { cells: Mutex::new(Vec::new()) })
+    }
+
+    fn reaches_locked(
+        map: &AddrMap<SmallVec<[ArenaRef; 2]>>,
+        from: usize,
+        target: usize,
+    ) -> bool {
+        let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut work: SmallVec<[usize; 4]> = SmallVec::from_iter([from]);
+        while let Some(addr) = work.pop() {
+            if addr == target {
+                return true;
+            }
+            if seen.contains(&addr) {
+                continue;
+            }
+            seen.push(addr);
+            if let Some(deps) = map.get(&addr) {
+                work.extend(deps.iter().map(|d| sync::Arc::as_ptr(d) as usize));
+            }
+        }
+        false
+    }
+
+    /// Keep `dep` alive as long as this arena lives: an epoch whose types or
+    /// definition tables embed cells owned by `dep` must outlive `dep`'s
+    /// arena. Cycles are skipped so arenas always drop cleanly.
+    pub fn depend_on(self: &ArenaRef, dep: &ArenaRef) {
+        let self_key = sync::Arc::as_ptr(self) as usize;
+        let dep_key = sync::Arc::as_ptr(dep) as usize;
+        if self_key == dep_key {
+            return;
+        }
+        let mut map = ARENA_DEPS.lock();
+        if map
+            .get(&self_key)
+            .is_some_and(|ds| ds.iter().any(|d| sync::Arc::ptr_eq(d, dep)))
+        {
+            return;
+        }
+        if Self::reaches_locked(&map, dep_key, self_key) {
+            return;
+        }
+        let entry = map.entry(self_key);
+        if matches!(entry, Entry::Vacant(_)) {
+            LIVE_ARENA_DEPS.fetch_add(1, atomic::Ordering::Release);
+        }
+        entry.or_default().push(dep.clone());
     }
 
     pub(crate) fn keep_abstract(&self, eph: Arc<crate::env::EphemeralAbstract>) {

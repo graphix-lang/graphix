@@ -43,12 +43,18 @@ struct Clock<'a> {
 impl Clock<'_> {
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it names what no cell ahead of the body reaches (a
-    /// function the block defines).
+    /// function or local declaration the block defines).
     fn fired(&mut self, constant: Expr) -> Expr {
         let mut read: LPooled<AHashSet<ArcStr>> = LPooled::take();
-        names_read(&constant, &mut read);
+        constant.fold((), &mut |(), x| {
+            if let ExprKind::Ref { name } | ExprKind::Connect { name, .. } = &x.kind {
+                read.insert(ArcStr::from(ref_key(name)));
+            }
+        });
         let reached = !read.iter().any(|n| self.bound.contains(n));
-        if !(read.is_empty() || (reached && !self.declares_below)) {
+        let needs_scope =
+            self.declares_below && (!read.is_empty() || names_declared(&constant));
+        if !reached || needs_scope {
             return at(self.name, constant);
         }
         let pos = constant.pos;
@@ -57,6 +63,45 @@ impl Clock<'_> {
         self.fired.push((cell.clone(), constant));
         r#ref(pos, &cell)
     }
+}
+
+/// Whether `t` names any type reference (`Type::Ref`), which a nested
+/// `type` or `use` declaration in the block could define.
+fn has_type_ref(t: &crate::typ::Type) -> bool {
+    ensure_sufficient(|| match t {
+        crate::typ::Type::Ref(_) => true,
+        _ => t
+            .try_for_each_child(&mut |c| match has_type_ref(c) {
+                true => std::ops::ControlFlow::Break(()),
+                false => std::ops::ControlFlow::Continue(()),
+            })
+            .is_break(),
+    })
+}
+
+/// Whether `e` mentions a type reference, constructor, trait, or impl
+/// that a nested declaration below the block's top level could resolve.
+fn names_declared(e: &Expr) -> bool {
+    let mut found = false;
+    e.fold((), &mut |(), x| {
+        if found {
+            return;
+        }
+        if matches!(
+            x.kind,
+            ExprKind::Construct { .. } | ExprKind::Trait(_) | ExprKind::Impl(_)
+        ) {
+            found = true;
+            return;
+        }
+        let _ = x.map_written_types(&mut |t| {
+            if has_type_ref(t) {
+                found = true;
+            }
+            None
+        });
+    });
+    found
 }
 
 fn refuse(e: &Expr) -> Result<()> {

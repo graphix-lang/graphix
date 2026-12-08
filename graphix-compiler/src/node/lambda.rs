@@ -36,7 +36,7 @@ use crate::{
     typ::{
         DefaultType, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, TraitId, Type,
         TypeMismatch, bounds, check_bounds_acyclic,
-        tvar::{AtLevel, Declaring, Level, RigidGate, current_level},
+        tvar::{AtLevel, Declaring, Level, RigidGate, current_arena, current_level},
     },
     wrap,
 };
@@ -831,6 +831,11 @@ impl InstanceTypes {
         root: ExprId,
         site: Option<&FnType>,
     ) -> Result<Self> {
+        if let (Some(cur), Some(dep)) = (current_arena(), &def.arena)
+            && !ctx.env.arenas.holds(dep)
+        {
+            cur.depend_on(dep);
+        }
         // a default the compile rewrites (a seq, a trait method named as a
         // value) has its rows at the rewrite's root
         let root = def.shared.get().lock().lowerings.get(&root).map_or(root, |e| e.id);
@@ -1440,7 +1445,7 @@ impl LambdaDef {
     ) -> Self {
         LambdaDef {
             id,
-            arena: crate::typ::tvar::current_arena(),
+            arena: current_arena(),
             env,
             scope,
             argspec,
@@ -1704,6 +1709,11 @@ impl LambdaDef {
         mode: BindMode<'_>,
         tid: ExprId,
     ) -> Result<Box<dyn Apply>> {
+        if let (Some(cur), Some(dep)) = (current_arena(), &self.arena)
+            && !ctx.env.arenas.holds(dep)
+        {
+            cur.depend_on(dep);
+        }
         let DefOrigin::Source { flags, data, body_lexical, .. } = &self.origin else {
             let DefOrigin::Runtime(init) = &self.origin else { unreachable!() };
             return init(scope, ctx, args, mode, tid);

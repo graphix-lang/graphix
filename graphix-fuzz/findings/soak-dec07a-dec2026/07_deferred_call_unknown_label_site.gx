@@ -1,0 +1,4 @@
+// expect: reject
+// A deferred Use::Call refusal (unknown label on a function cell written
+// later) places its error at the call site rather than the write site.
+{ let f = never(); let res = f(#tm__0: 1, 1); f <- |#foo = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (42); tm_g(0) }; tm_f(0) }, x| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (foo); tm_g(0) }; tm_f(0) } + x; res }

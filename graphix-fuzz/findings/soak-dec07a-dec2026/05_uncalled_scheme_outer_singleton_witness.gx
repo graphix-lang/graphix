@@ -1,0 +1,4 @@
+// expect: reject
+// A quantified Singleton cell meeting an outer open cell and a concrete
+// lower bound preserves an enclosing-scope Singleton witness even if uncalled.
+{ type T = [`A(Array<i64>), `B]; let v: T = `A([10, 20, { let tm_f = |#tm_d = (30), tm_x: i64| tm_d; tm_f(0) }]); select v { `A(xs) => { let tm_f = |#tm_d = (({ let tm_f = |tm_x: i64| (xs); tm_f(0) })[1]$ + { let b = buffer::encode([`Bytes(buffer::from_string("hi")), `Pad(u64:3)]); buffer::len(b) }), tm_x: i64| tm_d; { let tm_f = |x: i64| { let tm_f = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|#tm_d = (|q: i64| q + x), tm_x| tm_x); tm_g(0) }; tm_f(0) }; tm_f(0) }; tm_f(0) } }, `B => 2 } }

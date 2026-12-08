@@ -4210,3 +4210,31 @@ run!(
     refused("no `no_such_thing` in `core`");
     FuseExpect::None
 );
+
+run!(
+    failed_dynamic_module_in_default_leaves_earlier_epoch_cells_clean,
+    r#"{
+        let g = |b: bool| {
+            let f = |#d = ({
+                let y = never();
+                let r = &mut y;
+                let status = mod d dynamic {
+                    sig {
+                        use super::y;
+                        use super::r;
+                        val h: fn(x: i64) -> i64;
+                        val g: fn(u: i64) -> i64
+                    };
+                    source "let h = |x| { *super::r <- x; x }; let g = |u: i64| -> i64 u + super::y"
+                };
+                select status {
+                    error as _ => never(),
+                    null as _ => d::g(d::h(5))
+                }
+            }), x: i64| x;
+            f(0)
+        };
+        g(true) + g(false)
+    }"#,
+    is(Value::I64(0))
+);

@@ -48,7 +48,7 @@ use crate::{
         bounds::{self, Use},
         tvar::{
             AtLevel, BoundAt, InArena, InTask, Judgment, Level, RigidGate, StandingEnds,
-            current_level, new_task,
+            current_arena, current_level, new_task,
         },
     },
     wrap,
@@ -269,6 +269,11 @@ fn checked_default(
     judge: Judge,
     join: Option<&mut Join<'_>>,
 ) -> Result<Node> {
+    if let (Some(cur), Some(dep)) = (current_arena(), &f.arena)
+        && !ctx.env.arenas.holds(dep)
+    {
+        cur.depend_on(dep);
+    }
     let restored = f.restore_captures(&mut ctx.env);
     let compiled = ctx.with_restored(f.env.clone(), |ctx| {
         let local_scope = Scope {
@@ -2053,6 +2058,11 @@ impl CallSite {
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
     ) -> Result<(Box<dyn Apply>, FnParams)> {
+        if let (Some(cur), Some(dep)) = (current_arena(), &f.arena)
+            && !ctx.env.arenas.holds(dep)
+        {
+            cur.depend_on(dep);
+        }
         self.prepare_bind(ctx, scope, flags, f)?;
         let context =
             |spec: &Expr| format_compact!("a run-time bind at {spec} did not type");
