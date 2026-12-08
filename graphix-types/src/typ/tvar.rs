@@ -2,7 +2,7 @@ use crate::{
     AddrMap, AddrSet, Gc, GcSlice, LambdaId,
     env::{Bind, Env},
     expr::{ModPath, Origin, TypeDefBody},
-    gc::{GcRwLock, GcRwLockReadGuard, GcRwLockWriteGuard, Trace, TraceResult, Visitor},
+    gc::{GcRwLock, GcRwLockReadGuard, GcRwLockWriteGuard, Trace},
     image,
     stack::ensure_sufficient,
     typ::{
@@ -805,23 +805,11 @@ fn next_cell_id() -> usize {
 
 /// A cell's lock: each write counts toward [`cell_writes`] and takes the
 /// cell's [`Place`], whatever it changes.
-#[derive(Debug)]
+#[derive(Debug, Trace)]
+#[trace(cyclic)]
 pub struct CellLock {
     id: usize,
     lock: GcRwLock<TCell>,
-}
-
-unsafe impl Trace for CellLock {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        ensure_sufficient(|| self.lock.trace(visitor))
-    }
 }
 
 impl Default for CellLock {
@@ -1473,7 +1461,7 @@ pub(crate) enum Fresh {
 /// it (a signature's bound and predicates, what a body needs of a variable
 /// its definition writes without declaring), then the upper bounds the
 /// check learned it flows to.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Trace)]
 pub(crate) struct Above {
     all: SmallVec<[Type; 1]>,
     declared: u16,
@@ -1552,17 +1540,11 @@ impl Above {
     }
 }
 
-unsafe impl Trace for Above {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.all.trace(visitor)
-    }
-}
-
 /// The shared binding cell: aliased `TVar`s hold one `Gc` of this.
 /// `constraints` is a conjunction — everything the cell is ever bound
 /// to must be contained by every member (empty = unconstrained); each
 /// bind site checks it where an `Env` exists.
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub struct TCell {
     /// Written through [`Self::set_binding`] while a walk may watch.
     pub(crate) binding: Option<Type>,
@@ -1574,6 +1556,7 @@ pub struct TCell {
     pub(crate) lower: SmallVec<[Type; 1]>,
     /// What the checks learned of the cell ([`CellFact`]): every copy, merge
     /// and image carries the whole set.
+    #[trace(ignore)]
     pub(crate) facts: BitFlags<CellFact>,
     /// Nonzero while a declared (named) lambda tvar is inside its def's
     /// body check: a rigid unbound cell never binds, so the body must
@@ -1581,19 +1564,23 @@ pub struct TCell {
     pub(crate) rigid_gates: u32,
     /// Where the cell belongs ([`Level`]); everything it reaches is at
     /// its depth or shallower.
+    #[trace(ignore)]
     pub(crate) level: Level,
     /// The compile task that created the cell ([`written`]).
+    #[trace(ignore)]
     pub(crate) task: TaskId,
     /// The latest [`GROUND_EPOCH`] at which the cell, bound, was proved to
     /// reach no open cell; 0, never.
     pub(crate) ground: u64,
     /// The judgments of the ground binding the cell keeps while the proof
     /// at `ground` stands.
+    #[trace(ignore)]
     pub(crate) kept: Kept,
     /// What is kept of the binding until it is written ([`OfBinding`]).
     pub(crate) of_binding: Option<Box<OfBinding>>,
     /// The cell's number by what it reaches, until its next write: boxed,
     /// so a cell no walk numbers pays one word for it.
+    #[trace(ignore)]
     pub(crate) place: Option<Box<Place>>,
     /// The [`cell_writes`] count of the thread that last wrote the cell.
     pub(crate) written: u64,
@@ -1602,18 +1589,8 @@ pub struct TCell {
     pub(crate) solving: Option<Box<super::bounds::Known>>,
 }
 
-unsafe impl Trace for TCell {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.binding.trace(visitor)?;
-        self.above.trace(visitor)?;
-        self.lower.trace(visitor)?;
-        self.of_binding.trace(visitor)?;
-        self.solving.trace(visitor)
-    }
-}
-
 /// What a bound cell keeps of its binding until the binding is written.
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub(crate) enum OfBinding {
     /// Its resolved form ([`TVar::ground_resolved`]), while the proof at
     /// [`TCell::ground`] stands.
@@ -1622,29 +1599,14 @@ pub(crate) enum OfBinding {
     OpenBelow(OpenBelow),
 }
 
-unsafe impl Trace for OfBinding {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match self {
-            OfBinding::Resolved(t) => t.trace(visitor),
-            OfBinding::OpenBelow(o) => o.trace(visitor),
-        }
-    }
-}
-
 /// The open cells a bound cell's binding reaches, each once in the order
 /// a walk meets them, found at a [`GROUND_EPOCH`]: they hold while that
 /// epoch stands and each is still open, as only a change to a bound cell
 /// or the binding of an open one changes what a binding reaches.
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub(crate) struct OpenBelow {
     epoch: u64,
     cells: SmallVec<[TVar; 4]>,
-}
-
-unsafe impl Trace for OpenBelow {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.cells.trace(visitor)
-    }
 }
 
 // Every node-walked activation holds a cell.
@@ -1944,54 +1906,23 @@ impl fmt::Display for BoundAt<'_> {
 }
 
 /// A var's link to its binding cell, which other vars may share.
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub struct TVarLink {
+    #[trace(ignore)]
     pub(crate) id: TVarId,
     pub(crate) cell: CellRef,
     /// The [`cell_writes`] count of the thread that last wrote the link.
     written: u64,
 }
 
-unsafe impl Trace for TVarLink {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.cell.trace(visitor)
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub struct TVarInner {
     pub name: ArcStr,
     pub(crate) link: GcRwLock<TVarLink>,
 }
 
-unsafe impl Trace for TVarInner {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        ensure_sufficient(|| self.link.trace(visitor))
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Trace)]
 pub struct TVar(ManuallyDrop<Gc<TVarInner>>);
-
-unsafe impl Trace for TVar {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        (*self.0).trace(visitor)
-    }
-}
 
 /// A cell's constraints hold types that hold cells, so teardown
 /// recurses and must run inside the stack guard.

@@ -17,6 +17,7 @@ pub use trashpit::{
 
 /// Thread-safe 8-byte cycle-collecting shared pointer with `Arc`-compatible
 /// formatting, ordering, hashing, and `Pack` codecs.
+#[derive(Trace)]
 #[repr(transparent)]
 pub struct Gc<T: Trace + 'static>(trashpit::Gc<T>);
 
@@ -72,20 +73,6 @@ impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
     #[inline]
     pub fn make_mut(this: &mut Self) -> &mut T {
         trashpit::Gc::make_mut(&mut this.0)
-    }
-}
-
-unsafe impl<T: Trace + 'static> Trace for Gc<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.0.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)
     }
 }
 
@@ -207,6 +194,7 @@ impl<T: Pack + Trace + Send + Sync + 'static> Pack for Gc<T> {
 // ---------------------------------------------------------------------------
 
 /// Single-word (8-byte) cycle-collected slice backed by [`trashpit::GcSlice`].
+#[derive(Trace)]
 #[repr(transparent)]
 pub struct GcSlice<T: Trace + 'static>(trashpit::GcSlice<T>);
 
@@ -246,20 +234,6 @@ impl<T: Trace + 'static> GcSlice<T> {
         I: ExactSizeIterator<Item = T>,
     {
         Self(trashpit::ThinGc::from_header_and_iter((), items))
-    }
-}
-
-unsafe impl<T: Trace + 'static> Trace for GcSlice<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.0.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)
     }
 }
 

@@ -4,7 +4,7 @@ use crate::{
     env::Env,
     expr::{ModPath, Origin, Source, WrittenAt},
     format_with_flags,
-    gc::{Trace, TraceResult, Visitor},
+    gc::Trace,
     image::{self, KeyedNode},
     stack::ensure_sufficient,
 };
@@ -905,7 +905,17 @@ impl Unguarded {
 /// [`abstract_uuid`] of its canonical path. Its `Pack` impl is
 /// `uuid_id_codec!`'s.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Trace,
 )]
 pub struct AbstractId(u64);
 
@@ -1434,25 +1444,19 @@ pub enum Resolution {
 /// never resolves again. The cell depends on (scope, name, env) but not
 /// `params`: [`TypeRef::with_params`] shares it, [`TypeRef::with_scope`]
 /// mints a new one. Never overwrite a filled cell — clones share it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace)]
 pub struct TypeRef {
+    #[trace(ignore)]
     pub scope: ModPath,
+    #[trace(ignore)]
     pub name: ModPath,
     pub params: GcSlice<Type>,
+    #[trace(ignore)]
     pub pos: Option<SourcePosition>,
+    #[trace(ignore)]
     pub ori: Option<Arc<Origin>>,
+    #[trace(ignore)]
     pub(in crate::typ) resolved: Arc<Mutex<Resolution>>,
-}
-
-unsafe impl Trace for TypeRef {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        GcSlice::is_acyclic(&self.params)
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.params.trace(visitor)
-    }
 }
 
 impl TypeRef {
@@ -1992,7 +1996,7 @@ impl Ord for TypeRef {
 
 /// A bound a cell's constraints may hold beside its types: what a type
 /// binding the cell must be, judged as a whole rather than contained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
 pub enum Bound {
     /// The conjunct `'a: Concrete`: whatever binds the cell is fully known,
     /// with no open cell and no ⊥ in it, so a type-directed builtin can act
@@ -2036,10 +2040,11 @@ pub enum Bound {
 /// = [x1]; ..` builds a type as deep as the program is long), so every
 /// recursive walk, `Eq`, `Ord`, `Hash` and `Debug` included, runs under
 /// [`ensure_sufficient`].
-#[derive(Clone)]
+#[derive(Clone, Trace)]
 pub enum Type {
     Bottom,
     Any,
+    #[trace(ignore)]
     Primitive(BitFlags<Typ>),
     /// Boxed: inline, a ref (two paths, params, position, origin and
     /// cell) would make every type half again as large.
@@ -2077,76 +2082,12 @@ pub enum Type {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Type>() <= 32);
 
-unsafe impl Trace for Type {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        match self {
-            Type::Bottom
-            | Type::Any
-            | Type::Primitive(_)
-            | Type::Hole
-            | Type::Bound(_) => true,
-            Type::TVar(_) => false,
-            Type::Ref(r) => Gc::is_acyclic(r),
-            Type::Fn(f) => Gc::is_acyclic(f),
-            Type::Set(ts)
-            | Type::Tuple(ts)
-            | Type::Variant(_, ts, _)
-            | Type::Abstract { params: ts, .. } => GcSlice::is_acyclic(ts),
-            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
-                Gc::is_acyclic(t)
-            }
-            Type::Struct(fs) => GcSlice::is_acyclic(fs),
-            Type::Map(m) => Gc::is_acyclic(m),
-            Type::App(c, a) => Gc::is_acyclic(c) && Gc::is_acyclic(a),
-        }
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        ensure_sufficient(|| match self {
-            Type::Bottom
-            | Type::Any
-            | Type::Primitive(_)
-            | Type::Hole
-            | Type::Bound(_) => Ok(()),
-            Type::Ref(r) => r.trace(visitor),
-            Type::Fn(f) => f.trace(visitor),
-            Type::Set(ts)
-            | Type::Tuple(ts)
-            | Type::Variant(_, ts, _)
-            | Type::Abstract { params: ts, .. } => ts.trace(visitor),
-            Type::TVar(tv) => tv.trace(visitor),
-            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
-                t.trace(visitor)
-            }
-            Type::Struct(fs) => fs.trace(visitor),
-            Type::Map(m) => m.trace(visitor),
-            Type::App(c, a) => {
-                c.trace(visitor)?;
-                a.trace(visitor)
-            }
-        })
-    }
-}
-
 /// A map type's key and value types, in one allocation so a map many
 /// paths share is one node ([`node_addr`]).
-#[derive(Debug)]
+#[derive(Debug, Trace)]
 pub struct MapType {
     pub key: Type,
     pub value: Type,
-}
-
-unsafe impl Trace for MapType {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.key.is_acyclic() && self.value.is_acyclic()
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.key.trace(visitor)?;
-        self.value.trace(visitor)
-    }
 }
 
 impl Debug for Type {
@@ -2197,7 +2138,7 @@ impl Debug for Type {
 /// Whether a reference may be written through: `&T` reads, `&mut T`
 /// also writes.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, netidx_derive::Pack,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, netidx_derive::Pack, Trace,
 )]
 pub enum Mutability {
     Shared,

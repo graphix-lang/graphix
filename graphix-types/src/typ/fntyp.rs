@@ -5,7 +5,7 @@ use crate::{
         ModPath,
         print::{PrettyBuf, PrettyDisplay},
     },
-    gc::{Trace, TraceResult, Visitor},
+    gc::Trace,
     image,
     typ::{
         Mutability, TVar, TVarsSeen, Type, bounds, key_text,
@@ -41,32 +41,15 @@ use triomphe::Arc;
 /// call-site key. A labeled argument a call may leave out has a
 /// `default`: the type of the value a call that leaves it out passes in
 /// its place, as if the caller had written it. It is part of the type.
-#[derive(Debug, Clone, Pack)]
+#[derive(Debug, Clone, Pack, Trace)]
 #[pack(unwrapped)]
 pub enum FnArgKind {
     Positional { name: Option<ArcStr> },
     Labeled { name: ArcStr, default: Option<DefaultType> },
 }
 
-unsafe impl Trace for FnArgKind {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        match self {
-            FnArgKind::Positional { .. } => true,
-            FnArgKind::Labeled { default, .. } => default.is_acyclic(),
-        }
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match self {
-            FnArgKind::Positional { .. } => Ok(()),
-            FnArgKind::Labeled { default, .. } => default.trace(visitor),
-        }
-    }
-}
-
 /// The type of what a call that leaves a label out passes.
-#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
 #[pack(unwrapped)]
 pub enum DefaultType {
     /// The parameter's own: a written `?#d: T`.
@@ -77,23 +60,6 @@ pub enum DefaultType {
     /// A trait method's own label: a call that leaves it out passes the
     /// default of the implementation its receiver picks, whatever its type.
     Each,
-}
-
-unsafe impl Trace for DefaultType {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        match self {
-            DefaultType::Param | DefaultType::Each => true,
-            DefaultType::Of(t) => t.is_acyclic(),
-        }
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match self {
-            DefaultType::Param | DefaultType::Each => Ok(()),
-            DefaultType::Of(t) => t.trace(visitor),
-        }
-    }
 }
 
 impl DefaultType {
@@ -220,23 +186,11 @@ impl Hash for FnArgKind {
     }
 }
 
-#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
 #[pack(unwrapped)]
 pub struct FnArgType {
     pub kind: FnArgKind,
     pub typ: Type,
-}
-
-unsafe impl Trace for FnArgType {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.kind.is_acyclic() && self.typ.is_acyclic()
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.kind.trace(visitor)?;
-        self.typ.trace(visitor)
-    }
 }
 
 impl FnArgType {
@@ -291,7 +245,7 @@ impl LambdaIds {
 /// A function signature. Constraints live only in the tvar cells: a
 /// quantifier like `fn<'a: Number>` seeds `'a`'s cell conjunction, and
 /// [`FnType::constraint_view`] derives the listing from reachable cells.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace)]
 pub struct FnType {
     pub args: GcSlice<FnArgType>,
     pub vargs: Option<Type>,
@@ -302,26 +256,11 @@ pub struct FnType {
     /// order (the constraint types live in the cells). They decide which
     /// cells a call freshens or holds rigid, and which conjuncts
     /// `constraint_view`, and so Eq and Ord, see; the image keys them.
+    #[trace(ignore)]
     pub quantifiers: Arc<[ArcStr]>,
     /// Every LambdaId this type might represent.
+    #[trace(ignore)]
     pub lambda_ids: LambdaIds,
-}
-
-unsafe impl Trace for FnType {
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        GcSlice::is_acyclic(&self.args)
-            && self.vargs.is_acyclic()
-            && self.rtype.is_acyclic()
-            && self.throws.is_acyclic()
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.args.trace(visitor)?;
-        self.vargs.trace(visitor)?;
-        self.rtype.trace(visitor)?;
-        self.throws.trace(visitor)
-    }
 }
 
 /// Signature vars in their deterministic order, by (name, TVarId):

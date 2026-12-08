@@ -13,7 +13,7 @@ use crate::{
     Gc, GcSlice,
     env::Env,
     expr::{At, Expr, WrittenAt},
-    gc::{Trace, TraceResult, Visitor},
+    gc::Trace,
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, TVar, Type, TypeRef, cast::Indiscernible, node_addr,
@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 use std::ops::ControlFlow;
 use triomphe::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Trace)]
 pub enum Pat {
     /// Admits everything; binds it where named.
     Any(Option<TVar>),
@@ -41,7 +41,7 @@ pub enum Pat {
     Lit(Type, bool),
     /// A literal carrying its exact value so duplicate literals are detected
     /// structurally; `Value::Null` is whole for `null`.
-    LitVal(Type, Value),
+    LitVal(Type, #[trace(ignore)] Value),
     Tuple(Option<TVar>, Vec<Pat>),
     Variant(Option<TVar>, ArcStr, Vec<Pat>),
     /// The named fields; `exhaustive` where the pattern names every field.
@@ -73,51 +73,6 @@ pub enum Pat {
     Abs(Option<TVar>, AbstractId, Box<Pat>),
     /// A pattern, and a cell that takes the whole of what it admits.
     Whole(TVar, Box<Pat>),
-}
-
-unsafe impl Trace for Pat {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        ensure_sufficient(|| match self {
-            Pat::Any(v) => v.trace(visitor),
-            Pat::Test(t, p) => {
-                t.trace(visitor)?;
-                p.trace(visitor)
-            }
-            Pat::Lit(t, _) | Pat::LitVal(t, _) => t.trace(visitor),
-            Pat::Tuple(v, ps) | Pat::Variant(v, _, ps) => {
-                v.trace(visitor)?;
-                ps.trace(visitor)
-            }
-            Pat::Struct(v, fs, _) => {
-                v.trace(visitor)?;
-                fs.trace(visitor)
-            }
-            Pat::Elems { all, elems, open, .. } => {
-                all.trace(visitor)?;
-                elems.trace(visitor)?;
-                open.trace(visitor)
-            }
-            Pat::ElemsPrefix { all, elems, tail, .. } => {
-                all.trace(visitor)?;
-                elems.trace(visitor)?;
-                tail.trace(visitor)
-            }
-            Pat::ElemsSuffix { all, head, elems, .. } => {
-                all.trace(visitor)?;
-                head.trace(visitor)?;
-                elems.trace(visitor)
-            }
-            Pat::Or(ps) => ps.trace(visitor),
-            Pat::Abs(v, _, p) => {
-                v.trace(visitor)?;
-                p.trace(visitor)
-            }
-            Pat::Whole(v, p) => {
-                v.trace(visitor)?;
-                p.trace(visitor)
-            }
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -413,16 +368,10 @@ fn blind(env: &Env, id: &AbstractId, captured: bool) -> Option<ArcStr> {
     (captured && !made.widest_holds_each(env)).then(|| made.name.clone())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Trace)]
 pub struct Arm {
     pub pat: Pat,
     pub guarded: bool,
-}
-
-unsafe impl Trace for Arm {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.pat.trace(visitor)
-    }
 }
 
 /// Inside a select `bool` is the union of two tags, so that `true` and
@@ -709,17 +658,11 @@ pub fn admitted(arms: &[Arm]) -> Option<Type> {
 
 /// A select as written: its arms, and where it is. A use of a scheme's
 /// variable holds it, so each instance routes its own values down a copy.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Trace)]
 pub struct Template {
     pub(super) arms: Vec<Arm>,
     at: ArcStr,
     let_pattern: Option<ArcStr>,
-}
-
-unsafe impl Trace for Template {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.arms.trace(visitor)
-    }
 }
 
 impl Template {

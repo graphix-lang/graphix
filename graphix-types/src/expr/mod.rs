@@ -1317,22 +1317,8 @@ impl Origin {
 /// every other, hashes to nothing and packs to nothing, so a type that
 /// holds one derives its own comparisons as if it did not. So
 /// `at == WrittenAt::NOWHERE` is always true: ask [`WrittenAt::get`].
-#[derive(Debug, Clone, Copy)]
-pub struct WrittenAt(pub SourcePosition);
-
-unsafe impl crate::gc::Trace for WrittenAt {
-    const MAY_CYCLE: bool = false;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn trace(&self, _visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        Ok(())
-    }
-}
+#[derive(Debug, Clone, Copy, crate::gc::Trace)]
+pub struct WrittenAt(#[trace(ignore)] pub SourcePosition);
 
 impl Default for WrittenAt {
     fn default() -> Self {

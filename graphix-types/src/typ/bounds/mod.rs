@@ -8,7 +8,7 @@ use crate::{
     Gc, GcSlice, LambdaId, SourcePosition,
     env::{Env, TraitMethodRef},
     expr::{At, Expr, ModPath, Origin, Told, WrittenAt},
-    gc::{Trace, TraceResult, Visitor},
+    gc::Trace,
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability,
@@ -316,7 +316,7 @@ pub fn absorb(task: Tasked) {
 }
 
 /// What the solver keeps of an open cell beside its bounds.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Trace)]
 pub struct Known {
     /// The cells at this one's depth that flow into it. What flows into
     /// them is passed on as it arrives, so this is a record for fixing.
@@ -430,19 +430,12 @@ impl Left {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) struct Asked(pub Type, pub SmallVec<[Type; 1]>, pub ArcStr);
-
-unsafe impl Trace for Asked {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)?;
-        self.1.trace(visitor)
-    }
-}
 
 /// A check a generic definition could not finish, because the types its
 /// instances give its variables decide it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace)]
 pub(crate) enum Left {
     /// A type below a union more than one of whose members could take
     /// it.
@@ -461,46 +454,25 @@ pub(crate) enum Left {
     Asked(Gc<Asked>),
 }
 
-unsafe impl Trace for Known {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.feeders.trace(visitor)?;
-        self.sinks.trace(visitor)?;
-        self.from.trace(visitor)?;
-        for (u, _, _) in self.uses.iter() {
-            u.trace(visitor)?;
-        }
-        self.left.trace(visitor)
-    }
-}
-
-unsafe impl Trace for Left {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match self {
-            Left::Held(p) => p.trace(visitor),
-            Left::Single(v) => v.trace(visitor),
-            Left::Waiting(of, t) => {
-                of.trace(visitor)?;
-                t.trace(visitor)
-            }
-            Left::Compared(p) => p.trace(visitor),
-            Left::Asked(a) => a.trace(visitor),
-        }
-    }
-}
-
 /// A call's argument: its label, if it is passed by one, and its type.
 pub type Arg = (Option<ArcStr>, Type);
 
 /// A use that needs the shape of what it is given: it is applied to each
 /// decided type that flows into the cell it waits on, as that type
 /// arrives.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Trace)]
 pub enum Use {
     /// A read of the field, which goes to `out`.
     Field { field: ArcStr, out: Type, write: bool },
     /// A read of a tuple's element, or of a payload: an error's, or an
     /// abstract type's where its definition is visible from `from`.
-    Index { i: usize, out: Type, write: bool, from: ModPath },
+    Index {
+        i: usize,
+        out: Type,
+        write: bool,
+        #[trace(ignore)]
+        from: ModPath,
+    },
     /// A read of an element by its position: an array's element, or a
     /// byte of `bytes`.
     Element { out: Type },
@@ -518,9 +490,11 @@ pub enum Use {
     /// implementation the receiver's type decides passes its own default,
     /// of its parameter's type. Its typing's cells are made at `level`.
     Defaults {
+        #[trace(ignore)]
         method: TraitMethodRef,
         name: ArcStr,
         labels: SmallVec<[(ArcStr, Type); 1]>,
+        #[trace(ignore)]
         level: Level,
     },
     /// The scrutinee of a select ([`Solving::select`]).
@@ -542,37 +516,9 @@ pub enum Use {
         args: SmallVec<[Arg; 4]>,
         out: Type,
         throws: Type,
+        #[trace(ignore)]
         level: Level,
     },
-}
-
-unsafe impl Trace for Use {
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match self {
-            Use::Field { out, .. }
-            | Use::Index { out, .. }
-            | Use::Element { out }
-            | Use::Write { value: out } => out.trace(visitor),
-            Use::Call { args, out, throws } => {
-                args.trace(visitor)?;
-                out.trace(visitor)?;
-                throws.trace(visitor)
-            }
-            Use::With { fields, out } => {
-                fields.trace(visitor)?;
-                out.trace(visitor)
-            }
-            Use::Defaults { labels, .. } => labels.trace(visitor),
-            Use::Select(_) => Ok(()),
-            Use::Routed(_, of) => of.trace(visitor),
-            Use::Method { typings, args, out, throws, .. } => {
-                typings.trace(visitor)?;
-                args.trace(visitor)?;
-                out.trace(visitor)?;
-                throws.trace(visitor)
-            }
-        }
-    }
 }
 
 impl Use {
@@ -760,13 +706,14 @@ impl Prints {
 
 /// Where a cell was first bounded: the file and place of the expression
 /// then being checked.
-type Made = (Arc<Origin>, SourcePosition);
+#[derive(Debug, Clone, PartialEq, Trace)]
+pub(crate) struct Made(#[trace(ignore)] Arc<Origin>, #[trace(ignore)] SourcePosition);
 
 /// `e`, a refusal found with no expression at hand, placed at `made`
 /// unless it says where it arose.
 fn placed(made: &Option<Made>, e: anyhow::Error) -> anyhow::Error {
     match made {
-        Some((ori, pos)) => e.placed(ori, *pos),
+        Some(Made(ori, pos)) => e.placed(ori, *pos),
         None => e,
     }
 }
@@ -797,10 +744,10 @@ impl Site {
     pub fn enter(spec: &Expr) -> Self {
         SITE.with_borrow_mut(|site| match site {
             // one file's expressions share its origin
-            Some((ori, pos)) if Arc::ptr_eq(ori, &spec.ori) => {
+            Some(Made(ori, pos)) if Arc::ptr_eq(ori, &spec.ori) => {
                 Site(Was::At(std::mem::replace(pos, spec.pos)))
             }
-            site => Site(Was::In(site.replace((spec.ori.clone(), spec.pos)))),
+            site => Site(Was::In(site.replace(Made(spec.ori.clone(), spec.pos)))),
         })
     }
 
