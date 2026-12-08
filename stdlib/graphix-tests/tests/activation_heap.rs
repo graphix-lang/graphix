@@ -122,6 +122,7 @@ async fn run(program: CompactString, expected: Value, fused: bool) -> Result<i64
         false => CFlag::FusionDisabled.into(),
     };
     let ctx = TestCtx::start(cfg.flags(flags)).await?;
+    graphix_compiler::gc::collect();
     let base = HEAP.with(|h| {
         let live = h.get().live;
         h.set(Heap { live, peak: live });
@@ -133,6 +134,7 @@ async fn run(program: CompactString, expected: Value, fused: bool) -> Result<i64
     assert_eq!(v, expected, "{program}");
     drop(res);
     ctx.shutdown().await;
+    graphix_compiler::gc::collect();
     Ok(peak - base)
 }
 

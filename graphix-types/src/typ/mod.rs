@@ -1,9 +1,10 @@
 use crate::{
-    AddrMap, AddrSet, PRINT_FLAGS, PrintFlag, SourcePosition,
+    AddrMap, AddrSet, Gc, GcSlice, PRINT_FLAGS, PrintFlag, SourcePosition,
     dbgenv::gxdbg_typeref,
     env::Env,
     expr::{ModPath, Origin, Source, WrittenAt},
     format_with_flags,
+    gc::{Trace, TraceResult, Visitor},
     image::{self, KeyedNode},
     stack::ensure_sufficient,
 };
@@ -93,7 +94,7 @@ impl Type {
     pub fn shared_identity(&self) -> Option<usize> {
         match self {
             Type::TVar(tv) => Some(tv.cell_addr()),
-            Type::Ref(r) => Some(Arc::as_ptr(r).addr()),
+            Type::Ref(r) => Some(Gc::as_ptr(r).addr()),
             t => node_addr(t),
         }
     }
@@ -168,7 +169,7 @@ impl Type {
             Type::Primitive(p) => out.extend([4, p.bits() as usize]),
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
             Type::Fn(f) if !f.quantifiers.is_empty() => {
-                out.extend([6, Arc::as_ptr(f).addr()])
+                out.extend([6, Gc::as_ptr(f).addr()])
             }
             Type::Ref(r) => {
                 let known = match r.params.is_empty() {
@@ -423,8 +424,8 @@ impl Type {
 /// parameter among them, and for `App`, whose content is two allocations.
 pub(super) fn node_addr(t: &Type) -> Option<usize> {
     const _: () = assert!(align_of::<Type>() >= 8);
-    let slice = |a: &Arc<[Type]>, kind: usize| (**a).as_ptr().addr() | kind;
-    let boxed = |a: &Arc<Type>, kind: usize| (&**a as *const Type).addr() | kind;
+    let slice = |a: &GcSlice<Type>, kind: usize| (**a).as_ptr().addr() | kind;
+    let boxed = |a: &Gc<Type>, kind: usize| (&**a as *const Type).addr() | kind;
     match t {
         Type::Set(a) => Some(slice(a, 0)),
         Type::Tuple(a) => Some(slice(a, 1)),
@@ -438,7 +439,7 @@ pub(super) fn node_addr(t: &Type) -> Option<usize> {
         Type::ByRef(Mutability::Shared, a) => Some(boxed(a, 3)),
         Type::ByRef(Mutability::Mut, a) => Some(boxed(a, 4)),
         Type::Map(m) => Some((&**m as *const MapType).addr()),
-        Type::Ref(r) if !r.params.is_empty() => Some(Arc::as_ptr(r).addr()),
+        Type::Ref(r) if !r.params.is_empty() => Some(Gc::as_ptr(r).addr()),
         Type::Ref(_)
         | Type::App(..)
         | Type::Hole
@@ -544,7 +545,7 @@ struct RefHist<H: IsoPoolable> {
     ref_defs: Lazy<AddrMap<sync::Arc<ResolvedRef>>>,
     /// (Definition key, param list address) → the param list, pinned,
     /// and its application's id: a ref met again keeps its id.
-    ref_nodes: Lazy<AHashMap<(usize, usize), (Arc<[Type]>, usize)>>,
+    ref_nodes: Lazy<AHashMap<(usize, usize), (GcSlice<Type>, usize)>>,
     /// (Definition key, the params' [`Self::param_id`]s) → id.
     ref_apps: Lazy<AHashMap<(usize, SmallVec<[usize; 4]>), usize>>,
     /// Content identity → id for non-Ref types, so the cycle memo does
@@ -1437,10 +1438,21 @@ pub enum Resolution {
 pub struct TypeRef {
     pub scope: ModPath,
     pub name: ModPath,
-    pub params: Arc<[Type]>,
+    pub params: GcSlice<Type>,
     pub pos: Option<SourcePosition>,
     pub ori: Option<Arc<Origin>>,
     pub(in crate::typ) resolved: Arc<Mutex<Resolution>>,
+}
+
+unsafe impl Trace for TypeRef {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        GcSlice::is_acyclic(&self.params)
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.params.trace(visitor)
+    }
 }
 
 impl TypeRef {
@@ -1448,13 +1460,13 @@ impl TypeRef {
     /// element, which a parameter typed by it (`c: Collection<string>`)
     /// writes beside it.
     pub fn unapplied(&self) -> TypeRef {
-        TypeRef { params: Arc::from_iter([]), ..self.clone() }
+        TypeRef { params: GcSlice::from_iter([]), ..self.clone() }
     }
 }
 
 /// A type reference as a path walk keys it: its definition and the
 /// parameters it is applied to, so `Id<i64>` and `Id<&i64>` are two.
-pub(crate) type RefKey = (usize, Arc<[Type]>);
+pub(crate) type RefKey = (usize, GcSlice<Type>);
 
 pub(crate) fn resolved_encode(
     r: &ResolvedRef,
@@ -1546,7 +1558,7 @@ impl TypeRef {
     pub fn new(
         scope: ModPath,
         name: ModPath,
-        params: Arc<[Type]>,
+        params: GcSlice<Type>,
         pos: Option<SourcePosition>,
         ori: Option<Arc<Origin>>,
     ) -> Self {
@@ -1554,13 +1566,13 @@ impl TypeRef {
     }
 
     /// A `TypeRef` with no source-position info.
-    pub fn synthetic(scope: ModPath, name: ModPath, params: Arc<[Type]>) -> Self {
+    pub fn synthetic(scope: ModPath, name: ModPath, params: GcSlice<Type>) -> Self {
         Self::new(scope, name, params, None, None)
     }
 
     /// This ref with different `params`, sharing the resolution cell.
     #[doc(hidden)]
-    pub fn with_params(&self, params: Arc<[Type]>) -> Self {
+    pub fn with_params(&self, params: GcSlice<Type>) -> Self {
         Self { params, ..self.clone() }
     }
 
@@ -1568,7 +1580,7 @@ impl TypeRef {
     /// this ref's cell when that is resolved (a filled cell is the
     /// name's final target; a new scope may not even reach it). An
     /// unfilled cell stays fresh.
-    pub(crate) fn with_scope(&self, scope: ModPath, params: Arc<[Type]>) -> Self {
+    pub(crate) fn with_scope(&self, scope: ModPath, params: GcSlice<Type>) -> Self {
         Self {
             scope,
             name: self.name.clone(),
@@ -1937,7 +1949,7 @@ impl Default for TypeRef {
         Self {
             scope: ModPath::root(),
             name: ModPath::root(),
-            params: Arc::from(Vec::<Type>::new()),
+            params: GcSlice::from(Vec::<Type>::new()),
             pos: None,
             ori: None,
             resolved: Arc::default(),
@@ -2031,29 +2043,29 @@ pub enum Type {
     Primitive(BitFlags<Typ>),
     /// Boxed: inline, a ref (two paths, params, position, origin and
     /// cell) would make every type half again as large.
-    Ref(Arc<TypeRef>),
-    Fn(Arc<FnType>),
-    Set(Arc<[Type]>),
+    Ref(Gc<TypeRef>),
+    Fn(Gc<FnType>),
+    Set(GcSlice<Type>),
     TVar(TVar),
-    Error(Arc<Type>),
-    Array(Arc<Type>),
+    Error(Gc<Type>),
+    Array(Gc<Type>),
     /// The native linked list. The runtime rep is private to
     /// `node::list`.
-    List(Arc<Type>),
-    ByRef(Mutability, Arc<Type>),
-    Tuple(Arc<[Type]>),
-    Struct(Arc<[(ArcStr, Type, WrittenAt)]>),
-    Variant(ArcStr, Arc<[Type]>, WrittenAt),
-    Map(Arc<MapType>),
+    List(Gc<Type>),
+    ByRef(Mutability, Gc<Type>),
+    Tuple(GcSlice<Type>),
+    Struct(GcSlice<(ArcStr, Type, WrittenAt)>),
+    Variant(ArcStr, GcSlice<Type>, WrittenAt),
+    Map(Gc<MapType>),
     Abstract {
         id: AbstractId,
-        params: Arc<[Type]>,
+        params: GcSlice<Type>,
     },
     /// A type constructor applied to one argument (`self<'a>`,
     /// `'c<i64>`). The constructor is a type variable that binds to a
     /// type with a [`Type::Hole`] in its last parameter; once bound the
     /// application is its filled type ([`Type::app`]).
-    App(Arc<Type>, Arc<Type>),
+    App(Gc<Type>, Gc<Type>),
     /// The hole in a type constructor, written `'_` (`impl Collection
     /// for Array<'_>`). Legal nowhere else.
     Hole,
@@ -2062,12 +2074,79 @@ pub enum Type {
     Bound(Bound),
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Type>() <= 32);
+
+unsafe impl Trace for Type {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => true,
+            Type::TVar(_) => false,
+            Type::Ref(r) => Gc::is_acyclic(r),
+            Type::Fn(f) => Gc::is_acyclic(f),
+            Type::Set(ts)
+            | Type::Tuple(ts)
+            | Type::Variant(_, ts, _)
+            | Type::Abstract { params: ts, .. } => GcSlice::is_acyclic(ts),
+            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                Gc::is_acyclic(t)
+            }
+            Type::Struct(fs) => GcSlice::is_acyclic(fs),
+            Type::Map(m) => Gc::is_acyclic(m),
+            Type::App(c, a) => Gc::is_acyclic(c) && Gc::is_acyclic(a),
+        }
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        ensure_sufficient(|| match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => Ok(()),
+            Type::Ref(r) => r.trace(visitor),
+            Type::Fn(f) => f.trace(visitor),
+            Type::Set(ts)
+            | Type::Tuple(ts)
+            | Type::Variant(_, ts, _)
+            | Type::Abstract { params: ts, .. } => ts.trace(visitor),
+            Type::TVar(tv) => tv.trace(visitor),
+            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                t.trace(visitor)
+            }
+            Type::Struct(fs) => fs.trace(visitor),
+            Type::Map(m) => m.trace(visitor),
+            Type::App(c, a) => {
+                c.trace(visitor)?;
+                a.trace(visitor)
+            }
+        })
+    }
+}
+
 /// A map type's key and value types, in one allocation so a map many
 /// paths share is one node ([`node_addr`]).
 #[derive(Debug)]
 pub struct MapType {
     pub key: Type,
     pub value: Type,
+}
+
+unsafe impl Trace for MapType {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        self.key.is_acyclic() && self.value.is_acyclic()
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.key.trace(visitor)?;
+        self.value.trace(visitor)
+    }
 }
 
 impl Debug for Type {
@@ -2179,7 +2258,7 @@ pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
     out.put_slice(s.as_bytes());
 }
 
-fn key_list(ts: &Arc<[Type]>, out: &mut Vec<u8>) {
+fn key_list(ts: &GcSlice<Type>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Types(ts.clone());
     image::shared_key(<[Type]>::as_ptr(ts) as usize, keep, out, |out| {
         encode_varint(ts.len() as u64, out);
@@ -2189,17 +2268,17 @@ fn key_list(ts: &Arc<[Type]>, out: &mut Vec<u8>) {
     })
 }
 
-fn key_map(m: &Arc<MapType>, out: &mut Vec<u8>) {
+fn key_map(m: &Gc<MapType>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Map(m.clone());
-    image::shared_key(Arc::as_ptr(m) as usize, keep, out, |out| {
+    image::shared_key(Gc::as_ptr(m) as usize, keep, out, |out| {
         m.key.content_key(out);
         m.value.content_key(out)
     })
 }
 
-fn key_one(t: &Arc<Type>, out: &mut Vec<u8>) {
+fn key_one(t: &Gc<Type>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Type(t.clone());
-    image::shared_key(Arc::as_ptr(t) as usize, keep, out, |out| t.content_key(out))
+    image::shared_key(Gc::as_ptr(t) as usize, keep, out, |out| t.content_key(out))
 }
 
 impl TypeRef {
@@ -2255,7 +2334,7 @@ impl Type {
             Type::Fn(f) => {
                 out.put_u8(tag::FN);
                 let keep = || KeyedNode::Fn(f.clone());
-                image::shared_key(Arc::as_ptr(f) as usize, keep, out, |out| {
+                image::shared_key(Gc::as_ptr(f) as usize, keep, out, |out| {
                     f.content_key(out)
                 });
             }
@@ -2290,7 +2369,7 @@ impl Type {
             Type::Struct(fs) => {
                 out.put_u8(tag::STRUCT);
                 image::shared_key(
-                    <[(ArcStr, Type, WrittenAt)]>::as_ptr(fs) as usize,
+                    (**fs).as_ptr().addr(),
                     || KeyedNode::Fields(fs.clone()),
                     out,
                     |out| {
@@ -2558,11 +2637,11 @@ impl Eq for Type {}
 
 impl Type {
     fn eq_composite(&self, other: &Self) -> bool {
-        fn slice_eq(a: &Arc<[Type]>, b: &Arc<[Type]>) -> bool {
-            (**a).as_ptr() == (**b).as_ptr() || **a == **b
+        fn slice_eq(a: &GcSlice<Type>, b: &GcSlice<Type>) -> bool {
+            GcSlice::ptr_eq(a, b) || **a == **b
         }
-        fn one_eq(a: &Arc<Type>, b: &Arc<Type>) -> bool {
-            Arc::ptr_eq(a, b) || a == b
+        fn one_eq(a: &Gc<Type>, b: &Gc<Type>) -> bool {
+            Gc::ptr_eq(a, b) || a == b
         }
         match self {
             Type::Bottom => matches!(other, Type::Bottom),
@@ -2587,7 +2666,7 @@ impl Type {
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
             Type::Ref(a) => matches!(other, Type::Ref(b) if a == b),
             Type::Fn(a) => {
-                matches!(other, Type::Fn(b) if Arc::ptr_eq(a, b) || a == b)
+                matches!(other, Type::Fn(b) if Gc::ptr_eq(a, b) || a == b)
             }
             Type::Set(a) => matches!(other, Type::Set(b) if slice_eq(a, b)),
             Type::TVar(a) => matches!(other, Type::TVar(b) if a == b),
@@ -2600,14 +2679,14 @@ impl Type {
             Type::Tuple(a) => matches!(other, Type::Tuple(b) if slice_eq(a, b)),
             Type::Struct(a) => matches!(
                 other,
-                Type::Struct(b) if (**a).as_ptr() == (**b).as_ptr() || **a == **b
+                Type::Struct(b) if GcSlice::ptr_eq(a, b) || **a == **b
             ),
             Type::Variant(t0, a, _) => {
                 matches!(other, Type::Variant(t1, b, _) if t0 == t1 && slice_eq(a, b))
             }
             Type::Map(m0) => matches!(
                 other,
-                Type::Map(m1) if Arc::ptr_eq(m0, m1)
+                Type::Map(m1) if Gc::ptr_eq(m0, m1)
                     || (m0.key == m1.key && m0.value == m1.value)
             ),
             Type::Abstract { id: i0, params: p0 } => matches!(
@@ -2657,11 +2736,11 @@ impl Type {
 
     /// Two types of one variant, field by field in declaration order.
     fn cmp_fields(&self, other: &Self) -> Ordering {
-        fn slice_cmp<T: Ord>(a: &Arc<[T]>, b: &Arc<[T]>) -> Ordering {
-            if (**a).as_ptr() == (**b).as_ptr() { Ordering::Equal } else { a.cmp(b) }
+        fn slice_cmp<T: Trace + Ord>(a: &GcSlice<T>, b: &GcSlice<T>) -> Ordering {
+            if GcSlice::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
         }
-        fn one_cmp<T: Ord>(a: &Arc<T>, b: &Arc<T>) -> Ordering {
-            if Arc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
+        fn one_cmp<T: Trace + Ord>(a: &Gc<T>, b: &Gc<T>) -> Ordering {
+            if Gc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
         }
         match (self, other) {
             (Type::Primitive(a), Type::Primitive(b)) => a.cmp(b),
@@ -2679,7 +2758,7 @@ impl Type {
             (Type::Variant(t0, a, w0), Type::Variant(t1, b, w1)) => {
                 t0.cmp(t1).then_with(|| slice_cmp(a, b)).then_with(|| w0.cmp(w1))
             }
-            (Type::Map(m0), Type::Map(m1)) if Arc::ptr_eq(m0, m1) => Ordering::Equal,
+            (Type::Map(m0), Type::Map(m1)) if Gc::ptr_eq(m0, m1) => Ordering::Equal,
             (Type::Map(m0), Type::Map(m1)) => {
                 m0.key.cmp(&m1.key).then_with(|| m0.value.cmp(&m1.value))
             }
@@ -2773,7 +2852,7 @@ impl Type {
     pub fn of_literal(v: &netidx_value::Value) -> Result<Type> {
         use netidx_value::Value;
         ensure_sufficient(|| match v {
-            Value::Error(p) => Ok(Type::Error(Arc::new(Type::of_literal(p)?))),
+            Value::Error(p) => Ok(Type::Error(Gc::new(Type::of_literal(p)?))),
             Value::Abstract(_) => {
                 bail!(
                     "an abstract value literal has no type: build it with its constructor"
@@ -3179,7 +3258,7 @@ impl Type {
         &self,
         env: &Env,
         taken: bool,
-        seen: &mut SmallVec<[(usize, bool, Arc<[Type]>); 4]>,
+        seen: &mut SmallVec<[(usize, bool, GcSlice<Type>); 4]>,
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
@@ -3213,27 +3292,9 @@ impl Type {
         })
     }
 
-    /// Whether every cell this type reaches through the bindings of its
-    /// variables is still there. The record of a binding a run-time bind
-    /// made can outlast the arena of the epoch that made its type; a
-    /// reader that did not make the type asks this before it reads it.
-    /// Sound only where no epoch can end meanwhile: on the thread that
-    /// ends them.
+    /// Cells are garbage-collected and stay alive while referenced.
     pub fn alive(&self) -> bool {
-        ensure_sufficient(|| match self {
-            Type::TVar(tv) => match tv.binding_if_alive() {
-                None => false,
-                Some(None) => true,
-                Some(Some(t)) => t.alive(),
-            },
-            t => {
-                let part = &mut |c: &Type| match c.alive() {
-                    true => ControlFlow::Continue(()),
-                    false => ControlFlow::Break(()),
-                };
-                t.try_for_each_child(part).is_continue()
-            }
-        })
+        true
     }
 
     /// [`Self::try_for_each_child`] without early exit.
@@ -3364,13 +3425,13 @@ impl Type {
                 )),
             },
             Type::Ref(tr) => Type::cow_slice(&tr.params, |t| f(t))
-                .map(|params| Type::Ref(Arc::new(tr.with_params(params)))),
+                .map(|params| Type::Ref(Gc::new(tr.with_params(params)))),
             Type::Abstract { id, params } => Type::cow_slice(params, |t| f(t))
                 .map(|params| Type::Abstract { id: *id, params }),
-            Type::Error(t) => f(t).map(|t| Type::Error(Arc::new(t))),
-            Type::Array(t) => f(t).map(|t| Type::Array(Arc::new(t))),
-            Type::List(t) => f(t).map(|t| Type::List(Arc::new(t))),
-            Type::ByRef(m, t) => f(t).map(|t| Type::ByRef(*m, Arc::new(t))),
+            Type::Error(t) => f(t).map(|t| Type::Error(Gc::new(t))),
+            Type::Array(t) => f(t).map(|t| Type::Array(Gc::new(t))),
+            Type::List(t) => f(t).map(|t| Type::List(Gc::new(t))),
+            Type::ByRef(m, t) => f(t).map(|t| Type::ByRef(*m, Gc::new(t))),
             Type::Map(m) => match (f(&m.key), f(&m.value)) {
                 (None, None) => None,
                 (k, v) => Some(Type::map(
@@ -3386,7 +3447,7 @@ impl Type {
                 Type::cow_slice(fs, |(n, t, at)| f(t).map(|t| (n.clone(), t, *at)))
                     .map(Type::Struct)
             }
-            Type::Fn(ft) => ft.cow_walk(|t| f(t)).map(|ft| Type::Fn(Arc::new(ft))),
+            Type::Fn(ft) => ft.cow_walk(|t| f(t)).map(|ft| Type::Fn(Gc::new(ft))),
         }
     }
 
@@ -3395,7 +3456,7 @@ impl Type {
     }
 
     pub fn map(key: Type, value: Type) -> Type {
-        Type::Map(Arc::new(MapType { key, value }))
+        Type::Map(Gc::new(MapType { key, value }))
     }
 
     /// Apply a constructor to an argument: a concrete constructor (a
@@ -3403,10 +3464,10 @@ impl Type {
     /// until it binds.
     pub fn app(ctor: Type, arg: Type) -> Type {
         match &ctor {
-            Type::TVar(_) => Type::App(Arc::new(ctor), Arc::new(arg)),
+            Type::TVar(_) => Type::App(Gc::new(ctor), Gc::new(arg)),
             c => c
                 .fill_hole(&arg)
-                .unwrap_or_else(|| Type::App(Arc::new(ctor), Arc::new(arg))),
+                .unwrap_or_else(|| Type::App(Gc::new(ctor), Gc::new(arg))),
         }
     }
 
@@ -3480,7 +3541,7 @@ impl Type {
             .and_then(|tid| env.trait_def(tid))
             .is_some_and(|d| d.hole);
         let applied =
-            |elem: Type| Type::App(Arc::new(Type::TVar(tv.clone())), Arc::new(elem));
+            |elem: Type| Type::App(Gc::new(Type::TVar(tv.clone())), Gc::new(elem));
         match (hole, &tr.params[..]) {
             (true, []) => Ok(applied(Type::empty_tvar())),
             (true, [elem]) => Ok(applied(elem.clone())),
@@ -3523,14 +3584,13 @@ impl Type {
 
     fn apply_ctor_quantifiers_int(&self, ctors: &[(ArcStr, Type)]) -> Option<Type> {
         ensure_sufficient(|| match self {
-            Type::TVar(tv) => {
-                ctors.iter().find(|(name, _)| *name == tv.name).map(|(_, elem)| {
-                    Type::App(Arc::new(self.clone()), Arc::new(elem.clone()))
-                })
-            }
+            Type::TVar(tv) => ctors
+                .iter()
+                .find(|(name, _)| *name == tv.name)
+                .map(|(_, elem)| Type::App(Gc::new(self.clone()), Gc::new(elem.clone()))),
             Type::App(c, a) => a
                 .apply_ctor_quantifiers_int(ctors)
-                .map(|a| Type::App(c.clone(), Arc::new(a))),
+                .map(|a| Type::App(c.clone(), Gc::new(a))),
             t => t.cow_children(&mut |c| c.apply_ctor_quantifiers_int(ctors)),
         })
     }
@@ -3549,19 +3609,19 @@ impl Type {
     /// parameters. Syntactic: a reference is taken by name.
     pub fn decompose(&self) -> Option<(Type, Type)> {
         match self {
-            Type::Array(t) => Some((Type::Array(Arc::new(Type::Hole)), (**t).clone())),
-            Type::List(t) => Some((Type::List(Arc::new(Type::Hole)), (**t).clone())),
+            Type::Array(t) => Some((Type::Array(Gc::new(Type::Hole)), (**t).clone())),
+            Type::List(t) => Some((Type::List(Gc::new(Type::Hole)), (**t).clone())),
             Type::Map(m) => Some((Type::map(m.key.clone(), Type::Hole), m.value.clone())),
             Type::Ref(tr) if !tr.params.is_empty() => {
                 let n = tr.params.len() - 1;
-                let params = Arc::from_iter(
+                let params = GcSlice::from_iter(
                     tr.params.iter().take(n).cloned().chain(iter::once(Type::Hole)),
                 );
-                Some((Type::Ref(Arc::new(tr.with_params(params))), tr.params[n].clone()))
+                Some((Type::Ref(Gc::new(tr.with_params(params))), tr.params[n].clone()))
             }
             Type::Abstract { id, params } if !params.is_empty() => {
                 let n = params.len() - 1;
-                let ps = Arc::from_iter(
+                let ps = GcSlice::from_iter(
                     params.iter().take(n).cloned().chain(iter::once(Type::Hole)),
                 );
                 Some((Type::Abstract { id: *id, params: ps }, params[n].clone()))
@@ -3766,7 +3826,7 @@ impl Type {
             t: &Type,
             env: &Env,
             def: usize,
-            seen: &mut SmallVec<[(usize, Arc<[Type]>); 8]>,
+            seen: &mut SmallVec<[(usize, GcSlice<Type>); 8]>,
         ) -> Unguarded {
             let any = |ts: &mut dyn Iterator<Item = Unguarded>| {
                 ts.fold(Unguarded::Guarded, |acc, u| acc.or(u))
@@ -3938,10 +3998,10 @@ impl Type {
 
     /// Core's `ErrChain<payload>`.
     pub fn err_chain(payload: Type) -> Type {
-        Type::Ref(Arc::new(TypeRef::synthetic(
+        Type::Ref(Gc::new(TypeRef::synthetic(
             CORE_SCOPE.clone(),
             ERRCHAIN_NAME.clone(),
-            Arc::from_iter([payload]),
+            GcSlice::from_iter([payload]),
         )))
     }
 
@@ -4020,7 +4080,7 @@ impl Type {
                 match errors.len() {
                     0 => Ok(None),
                     1 => Ok(errors.pop()),
-                    _ => Ok(Some(Type::Set(Arc::from_iter(errors.drain(..))))),
+                    _ => Ok(Some(Type::Set(GcSlice::from_iter(errors.drain(..))))),
                 }
             }
             _ => Ok(None),
@@ -4342,17 +4402,17 @@ impl Type {
                                 None => format_compact!("#arg{i}").as_str().into(),
                             };
                             let tv = TVar::empty_generic(name.clone());
-                            tv.add_cell_constraint(Type::Ref(Arc::new(tr.unapplied())));
+                            tv.add_cell_constraint(Type::Ref(Gc::new(tr.unapplied())));
                             let t = match &Type::trait_param(env, tv, tr)? {
                                 Type::App(c, elem) if !tr.params.is_empty() => {
-                                    Type::App(c.clone(), Arc::new(part(elem)?))
+                                    Type::App(c.clone(), Gc::new(part(elem)?))
                                 }
                                 // a fn type's element is a quantifier, copied per call
                                 Type::App(c, _) => {
                                     let elem = Type::elem_name(&name);
                                     quantifiers.push(elem.clone());
                                     let elem = Type::TVar(TVar::empty_generic(elem));
-                                    Type::App(c.clone(), Arc::new(elem))
+                                    Type::App(c.clone(), Gc::new(elem))
                                 }
                                 t => t.clone(),
                             };
@@ -4388,7 +4448,7 @@ impl Type {
                 }
                 quantifiers.extend(ctors.iter().map(|(q, _)| Type::elem_name(q)));
                 let ft = FnType {
-                    args: Arc::from_iter(args.drain(..)),
+                    args: GcSlice::from_iter(args.drain(..)),
                     vargs,
                     rtype,
                     throws,
@@ -4397,11 +4457,11 @@ impl Type {
                     lambda_ids: ft.lambda_ids.clone(),
                 };
                 if ctors.is_empty() {
-                    return Ok(Some(Type::Fn(Arc::new(ft))));
+                    return Ok(Some(Type::Fn(Gc::new(ft))));
                 }
                 let ft =
                     ft.cow_walk(|t| t.apply_ctor_quantifiers_int(&ctors)).unwrap_or(ft);
-                Ok(Some(Type::Fn(Arc::new(ft))))
+                Ok(Some(Type::Fn(Gc::new(ft))))
             }
             t => {
                 let mut err = None;
@@ -4519,13 +4579,13 @@ impl Type {
                 Some(Type::TVar(fresh))
             }
             Type::Ref(tr) => {
-                let params = Arc::from_iter(tr.params.iter().map(|t| {
+                let params = GcSlice::from_iter(tr.params.iter().map(|t| {
                     t.scope_refs_int(scope, copies).unwrap_or_else(|| t.clone())
                 }));
                 let scope = scope.unwrap_or(&tr.scope).clone();
-                Some(Type::Ref(Arc::new(tr.with_scope(scope, params))))
+                Some(Type::Ref(Gc::new(tr.with_scope(scope, params))))
             }
-            Type::Fn(ft) => Some(Type::Fn(Arc::new(ft.scope_refs_in(scope, copies)))),
+            Type::Fn(ft) => Some(Type::Fn(Gc::new(ft.scope_refs_in(scope, copies)))),
             t => t.cow_children(&mut |c| c.scope_refs_int(scope, copies)),
         }
     }

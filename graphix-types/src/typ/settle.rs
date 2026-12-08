@@ -2,7 +2,7 @@
 //! input can reach, decided as the check decides a cell and marked settled.
 
 use crate::{
-    AddrSet,
+    AddrSet, GcSlice,
     env::Env,
     typ::{
         Bound, FnType, TVar, Type,
@@ -512,7 +512,7 @@ impl Type {
 
 /// The typedefs a walk is expanding, by key, with their parameters.
 #[derive(Default)]
-struct Expanding(SmallVec<[(usize, triomphe::Arc<[Type]>); 4]>);
+struct Expanding(SmallVec<[(usize, GcSlice<Type>); 4]>);
 
 /// How a walk meets a reference to a typedef ([`Expanding::meets`]).
 enum Meeting {
@@ -657,6 +657,7 @@ impl Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Gc;
     use arcstr::literal;
     use triomphe::Arc;
 
@@ -667,11 +668,11 @@ mod tests {
         inner.set_level(Level::Top);
         let leaf = TVar::empty_named(literal!("a2"));
         leaf.set_level(Level::Top);
-        inner.add_cell_constraint(Type::Array(Arc::new(Type::TVar(leaf.clone()))));
+        inner.add_cell_constraint(Type::Array(Gc::new(Type::TVar(leaf.clone()))));
 
         let top = TVar::empty_named(literal!("w"));
         top.set_level(Level::Top);
-        top.add_cell_constraint(Type::Array(Arc::new(Type::TVar(inner.clone()))));
+        top.add_cell_constraint(Type::Array(Gc::new(Type::TVar(inner.clone()))));
 
         let t = Type::TVar(top.clone());
         settle_input(&env, &[(&t, true)]).unwrap();
@@ -698,7 +699,7 @@ mod tests {
         gen1.set_level(Level::Generic);
         let top = TVar::empty_named(literal!("w"));
         top.set_level(Level::Top);
-        top.add_cell_constraint(Type::Array(Arc::new(Type::TVar(gen1.clone()))));
+        top.add_cell_constraint(Type::Array(Gc::new(Type::TVar(gen1.clone()))));
 
         let w = top.witness(&env).unwrap().unwrap();
         let Type::Array(ref elem) = w else {
@@ -722,8 +723,8 @@ mod tests {
         b.set_level(Level::Top);
         b.add_cell_constraint(Type::Bound(Bound::Concrete));
 
-        let shared_g = Type::Fn(Arc::new(FnType {
-            args: Arc::from_iter([]),
+        let shared_g = Type::Fn(Gc::new(FnType {
+            args: GcSlice::from_iter([]),
             vargs: None,
             rtype: Type::TVar(a.clone()),
             quantifiers: Arc::from_iter([]),
@@ -731,8 +732,8 @@ mod tests {
             explicit_throws: false,
             lambda_ids: Default::default(),
         }));
-        let wrapper = Type::Fn(Arc::new(FnType {
-            args: Arc::from_iter([FnArgType {
+        let wrapper = Type::Fn(Gc::new(FnType {
+            args: GcSlice::from_iter([FnArgType {
                 kind: FnArgKind::Positional { name: Some(literal!("y")) },
                 typ: Type::TVar(a.clone()),
             }]),
@@ -743,8 +744,8 @@ mod tests {
             explicit_throws: false,
             lambda_ids: Default::default(),
         }));
-        let keep_b = Type::Fn(Arc::new(FnType {
-            args: Arc::from_iter([FnArgType {
+        let keep_b = Type::Fn(Gc::new(FnType {
+            args: GcSlice::from_iter([FnArgType {
                 kind: FnArgKind::Positional { name: Some(literal!("z")) },
                 typ: Type::TVar(b.clone()),
             }]),
@@ -755,7 +756,7 @@ mod tests {
             explicit_throws: false,
             lambda_ids: Default::default(),
         }));
-        let pair = Type::Tuple(Arc::from_iter([wrapper, shared_g, keep_b]));
+        let pair = Type::Tuple(GcSlice::from_iter([wrapper, shared_g, keep_b]));
         assert!(settle_input(&env, &[(&pair, true)]).is_err());
     }
 

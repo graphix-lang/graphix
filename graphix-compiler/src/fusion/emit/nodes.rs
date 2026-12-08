@@ -1282,7 +1282,7 @@ pub(crate) fn emit_struct_with_node(
             let outer = open_value_buf(cx, cap)?;
             push_marker(cx, outer, rep::Kind::Struct)?;
             // a field's `[name, value]` pair is an unmarked array
-            let pair = Type::Array(triomphe::Arc::new(Type::Any));
+            let pair = Type::Array(crate::Gc::new(Type::Any));
             for (i, (name, _)) in fields.iter().enumerate() {
                 match replace.iter().find(|r| r.index == Some(i)) {
                     Some(r) => {

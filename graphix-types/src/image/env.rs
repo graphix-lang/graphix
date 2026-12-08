@@ -482,7 +482,6 @@ pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
 impl Pack for Env {
     fn encoded_len(&self) -> usize {
         let Env {
-            arenas: _,
             by_id,
             byref_chain,
             lexical,
@@ -519,7 +518,6 @@ impl Pack for Env {
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
         let Env {
-            arenas: _,
             by_id,
             byref_chain,
             lexical,
@@ -570,10 +568,6 @@ impl Pack for Env {
             lexical,
             ..Env::default()
         };
-        // its types' cells are the decode's epoch's
-        if let Some(arena) = crate::typ::tvar::current_arena() {
-            env.arenas.hold(&arena)
-        }
         env.core_errchain = env.capture_core_errchain();
         Ok(env)
     }

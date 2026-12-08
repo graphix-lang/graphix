@@ -10,8 +10,10 @@ use super::{
     union_of,
 };
 use crate::{
+    Gc, GcSlice,
     env::Env,
     expr::{At, Expr, WrittenAt},
+    gc::{Trace, TraceResult, Visitor},
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, TVar, Type, TypeRef, cast::Indiscernible, node_addr,
@@ -71,6 +73,51 @@ pub enum Pat {
     Abs(Option<TVar>, AbstractId, Box<Pat>),
     /// A pattern, and a cell that takes the whole of what it admits.
     Whole(TVar, Box<Pat>),
+}
+
+unsafe impl Trace for Pat {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        ensure_sufficient(|| match self {
+            Pat::Any(v) => v.trace(visitor),
+            Pat::Test(t, p) => {
+                t.trace(visitor)?;
+                p.trace(visitor)
+            }
+            Pat::Lit(t, _) | Pat::LitVal(t, _) => t.trace(visitor),
+            Pat::Tuple(v, ps) | Pat::Variant(v, _, ps) => {
+                v.trace(visitor)?;
+                ps.trace(visitor)
+            }
+            Pat::Struct(v, fs, _) => {
+                v.trace(visitor)?;
+                fs.trace(visitor)
+            }
+            Pat::Elems { all, elems, open, .. } => {
+                all.trace(visitor)?;
+                elems.trace(visitor)?;
+                open.trace(visitor)
+            }
+            Pat::ElemsPrefix { all, elems, tail, .. } => {
+                all.trace(visitor)?;
+                elems.trace(visitor)?;
+                tail.trace(visitor)
+            }
+            Pat::ElemsSuffix { all, head, elems, .. } => {
+                all.trace(visitor)?;
+                head.trace(visitor)?;
+                elems.trace(visitor)
+            }
+            Pat::Or(ps) => ps.trace(visitor),
+            Pat::Abs(v, _, p) => {
+                v.trace(visitor)?;
+                p.trace(visitor)
+            }
+            Pat::Whole(v, p) => {
+                v.trace(visitor)?;
+                p.trace(visitor)
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -265,8 +312,8 @@ impl Pat {
     /// The widest type the pattern admits, the bound a test puts on a
     /// scrutinee nothing has decided; none where it admits anything.
     pub fn admits(&self) -> Option<Type> {
-        let all = |ps: &[Pat]| -> Arc<[Type]> {
-            Arc::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
+        let all = |ps: &[Pat]| -> GcSlice<Type> {
+            GcSlice::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
         };
         match self {
             Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
@@ -276,20 +323,18 @@ impl Pat {
                 Some(Type::Variant(tag.clone(), all(ps), WrittenAt::default()))
             }
             Pat::Struct(_, fs, true) => {
-                Some(Type::Struct(Arc::from_iter(fs.iter().map(|(n, p)| {
+                Some(Type::Struct(GcSlice::from_iter(fs.iter().map(|(n, p)| {
                     (n.clone(), p.admits().unwrap_or(Type::Any), WrittenAt::default())
                 }))))
             }
             Pat::Elems { list: false, .. }
             | Pat::ElemsPrefix { list: false, .. }
             | Pat::ElemsSuffix { list: false, .. } => {
-                Some(Type::Array(Arc::new(Type::Any)))
+                Some(Type::Array(Gc::new(Type::Any)))
             }
             Pat::Elems { list: true, .. }
             | Pat::ElemsPrefix { list: true, .. }
-            | Pat::ElemsSuffix { list: true, .. } => {
-                Some(Type::List(Arc::new(Type::Any)))
-            }
+            | Pat::ElemsSuffix { list: true, .. } => Some(Type::List(Gc::new(Type::Any))),
             Pat::Or(ps) => {
                 let ts: Option<SmallVec<[Type; 4]>> =
                     ps.iter().map(|p| p.admits()).collect();
@@ -374,13 +419,19 @@ pub struct Arm {
     pub guarded: bool,
 }
 
+unsafe impl Trace for Arm {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.pat.trace(visitor)
+    }
+}
+
 /// Inside a select `bool` is the union of two tags, so that `true` and
 /// `false` arms each take their half.
 pub const TRUE: ArcStr = literal!("#true");
 pub const FALSE: ArcStr = literal!("#false");
 
 fn tag(name: &ArcStr, parts: impl IntoIterator<Item = Type>) -> Type {
-    Type::Variant(name.clone(), Arc::from_iter(parts), WrittenAt::default())
+    Type::Variant(name.clone(), GcSlice::from_iter(parts), WrittenAt::default())
 }
 
 /// `t` with each part `f` answers for replaced, a part's own parts after
@@ -665,6 +716,12 @@ pub struct Template {
     let_pattern: Option<ArcStr>,
 }
 
+unsafe impl Trace for Template {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.arms.trace(visitor)
+    }
+}
+
 impl Template {
     pub(super) fn parts(&self) -> (&[Arm], &ArcStr, &Option<ArcStr>) {
         (&self.arms, &self.at, &self.let_pattern)
@@ -715,7 +772,7 @@ impl Select {
 }
 
 pub(super) struct Select {
-    pub(super) template: Arc<Template>,
+    pub(super) template: Gc<Template>,
     hit: Vec<bool>,
     pub(super) routed: bool,
     /// A copy made for an instance of a generic definition: an arm
@@ -1596,7 +1653,7 @@ impl Solving {
         let made = self.site();
         let id = self.selects.len();
         self.selects.push(Select {
-            template: Arc::new(Template { arms, at, let_pattern: None }),
+            template: Gc::new(Template { arms, at, let_pattern: None }),
             hit,
             routed: false,
             instance: false,
@@ -1615,7 +1672,7 @@ impl Solving {
     /// Record the written pattern text for a one-arm `let` destructure select
     /// so non-exhaustive refusals name `let` and the written pattern.
     pub fn destructure_written(&mut self, id: usize, written: ArcStr) {
-        Arc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
+        Gc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
     }
 
     /// Name the arms of the select `id` as they are written.
@@ -1654,7 +1711,7 @@ impl Solving {
         &mut self,
         of: &Template,
         f: &mut dyn FnMut(&mut Self, &TVar) -> TVar,
-    ) -> Arc<Template> {
+    ) -> Gc<Template> {
         let arms = of
             .arms
             .iter()
@@ -1663,11 +1720,7 @@ impl Solving {
                 guarded: a.guarded,
             })
             .collect();
-        Arc::new(Template {
-            arms,
-            at: of.at.clone(),
-            let_pattern: of.let_pattern.clone(),
-        })
+        Gc::new(Template { arms, at: of.at.clone(), let_pattern: of.let_pattern.clone() })
     }
 
     /// The cells a select's patterns bind.
@@ -1815,10 +1868,10 @@ impl Solving {
 
     fn both_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
         let (a, b) = (plain(self.expand(env, a)), plain(self.expand(env, b)));
-        let each = |xs: &[Type], ys: &[Type]| -> Option<Arc<[Type]>> {
+        let each = |xs: &[Type], ys: &[Type]| -> Option<GcSlice<Type>> {
             let ts: SmallVec<[Type; 4]> =
                 xs.iter().zip(ys).map(|(x, y)| self.both(env, test, x, y)).collect();
-            (!ts.iter().any(nothing)).then(|| Arc::from_iter(ts))
+            (!ts.iter().any(nothing)).then(|| GcSlice::from_iter(ts))
         };
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => a,
@@ -1865,10 +1918,10 @@ impl Solving {
                 _ => b,
             },
             (Type::Array(x), Type::Array(y)) => {
-                Type::Array(Arc::new(self.both(env, test, x, y)))
+                Type::Array(Gc::new(self.both(env, test, x, y)))
             }
             (Type::List(x), Type::List(y)) => {
-                Type::List(Arc::new(self.both(env, test, x, y)))
+                Type::List(Gc::new(self.both(env, test, x, y)))
             }
             (Type::Map(_), p) | (p, Type::Map(_)) if has(p, Typ::Map) => match &a {
                 Type::Map(_) => a,
@@ -1881,7 +1934,7 @@ impl Solving {
             ),
             (Type::Error(x), Type::Error(y)) => match self.both(env, test, x, y) {
                 t if nothing(&t) => Type::Bottom,
-                t => Type::Error(Arc::new(t)),
+                t => Type::Error(Gc::new(t)),
             },
             (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
                 each(xs, ys).map(Type::Tuple).unwrap_or(Type::Bottom)
@@ -1900,7 +1953,7 @@ impl Solving {
                     .collect();
                 match fs.iter().any(|(_, t, _)| nothing(t)) {
                     true => Type::Bottom,
-                    false => Type::Struct(Arc::from_iter(fs)),
+                    false => Type::Struct(GcSlice::from_iter(fs)),
                 }
             }
             // a value of an abstract type passes a test of it where its
@@ -1914,7 +1967,7 @@ impl Solving {
                 None => b,
             },
             (Type::App(c, x), Type::App(_, y)) => {
-                Type::App(c.clone(), Arc::new(self.both(env, test, x, y)))
+                Type::App(c.clone(), Gc::new(self.both(env, test, x, y)))
             }
             (Type::App(_, x), t) | (t, Type::App(_, x)) => {
                 if has(t, Typ::Array) || has(t, Typ::Map) {
@@ -1973,7 +2026,7 @@ impl Solving {
         let (a, b) = (plain(self.expand(env, a)), plain(self.expand(env, b)));
         // a product less a product: the products that differ from it in a
         // first component
-        let product = |xs: &[Type], ys: &[Type], wrap: &dyn Fn(Arc<[Type]>) -> Type| {
+        let product = |xs: &[Type], ys: &[Type], wrap: &dyn Fn(GcSlice<Type>) -> Type| {
             let mut out: SmallVec<[Type; 4]> = SmallVec::new();
             for i in 0..xs.len() {
                 let left = self.less(env, test, &xs[i], &ys[i]);
@@ -1986,7 +2039,7 @@ impl Solving {
                     ts.push(left);
                     ts.extend(xs[i + 1..].iter().cloned());
                     if !ts.iter().any(nothing) {
-                        out.push(wrap(Arc::from_iter(ts)))
+                        out.push(wrap(GcSlice::from_iter(ts)))
                     }
                 }
             }
@@ -2040,7 +2093,7 @@ impl Solving {
             // of what is left of that
             (Type::Error(x), Type::Error(y)) => match self.less(env, test, x, y) {
                 left if nothing(&left) => Type::Bottom,
-                left => Type::Error(Arc::new(left)),
+                left => Type::Error(Gc::new(left)),
             },
             (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
                 product(xs, ys, &Type::Tuple)
@@ -2057,7 +2110,7 @@ impl Solving {
                     .unzip();
                 product(&xs, &ys, &|ts| {
                     let fields = fs.iter().zip(ts.iter());
-                    Type::Struct(Arc::from_iter(
+                    Type::Struct(GcSlice::from_iter(
                         fields.map(|(f, t)| (f.0.clone(), t.clone(), f.2)),
                     ))
                 })
@@ -2317,7 +2370,7 @@ impl Solving {
             (Pat::Abs(all, id, p), Type::Any) => match env.abstract_reps.get(id) {
                 Some(_) if blind(env, id, self.captures.get() > 0).is_some() => none(),
                 Some(made) => {
-                    let params: Arc<[Type]> = Arc::from_iter(made.widest());
+                    let params: GcSlice<Type> = GcSlice::from_iter(made.widest());
                     let whole = Type::Abstract { id: *id, params };
                     let r =
                         self.route_memo(env, p, &split(&made.at_any_instance(env)), memo);
@@ -2455,7 +2508,7 @@ impl Solving {
                     // after to take
                     (false, None) if n < 64 => {
                         let each =
-                            Type::Tuple(Arc::from_iter((0..n).map(|_| (*e).clone())));
+                            Type::Tuple(GcSlice::from_iter((0..n).map(|_| (*e).clone())));
                         let tuple = Pat::Tuple(None, elems.to_vec());
                         let rest = self.route_memo(env, &tuple, &each, None).rest;
                         union_of([
@@ -2476,7 +2529,7 @@ impl Solving {
                 | Pat::ElemsSuffix { list, .. },
                 Type::Any,
             ) => {
-                let e = Arc::new(Type::Any);
+                let e = Gc::new(Type::Any);
                 let r = self.route_memo(
                     env,
                     pat,
@@ -2490,7 +2543,7 @@ impl Solving {
             }
             (Pat::Tuple(all, ps), Type::Tuple(xs)) if ps.len() == xs.len() => {
                 product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
-                    Type::Tuple(Arc::from(ts))
+                    Type::Tuple(GcSlice::from(ts))
                 })
             }
             (Pat::Tuple(all, ps), Type::Any) => {
@@ -2499,7 +2552,7 @@ impl Solving {
                     &ps.iter().collect::<SmallVec<[_; 4]>>(),
                     &any(ps.len()),
                     memo,
-                    &|ts| Type::Tuple(Arc::from(ts)),
+                    &|ts| Type::Tuple(GcSlice::from(ts)),
                 );
                 Routed { rest: Type::Any, ..r }
             }
@@ -2507,7 +2560,7 @@ impl Solving {
                 if name == have && ps.len() == xs.len() =>
             {
                 product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
-                    Type::Variant(name.clone(), Arc::from(ts), *at)
+                    Type::Variant(name.clone(), GcSlice::from(ts), *at)
                 })
             }
             (Pat::Variant(all, name, ps), Type::Any) => {
@@ -2535,7 +2588,7 @@ impl Solving {
                     xs.iter().map(|(_, t, _)| t.clone()).collect();
                 product(all, &ps, &ts, memo, &|ts| {
                     let fields = xs.iter().zip(ts);
-                    Type::Struct(Arc::from_iter(
+                    Type::Struct(GcSlice::from_iter(
                         fields.map(|(x, t)| (x.0.clone(), t, x.2)),
                     ))
                 })
@@ -2545,7 +2598,7 @@ impl Solving {
             (Pat::Struct(all, fs, true), Type::Any) => {
                 let ps: SmallVec<[&Pat; 4]> = fs.iter().map(|(_, p)| p).collect();
                 let r = product(all, &ps, &any(fs.len()), memo, &|ts| {
-                    Type::Struct(Arc::from_iter(
+                    Type::Struct(GcSlice::from_iter(
                         fs.iter()
                             .zip(ts)
                             .map(|((n, _), t)| (n.clone(), t, WrittenAt::default())),
@@ -3397,7 +3450,7 @@ impl Solving {
 mod tests {
     use super::{Arm, FALSE, Pat, Solving, TRUE, Use};
     use crate::{
-        LambdaId,
+        GcSlice, LambdaId,
         env::Env,
         typ::{
             TVar, Type,
@@ -3410,7 +3463,6 @@ mod tests {
     use compact_str::format_compact;
     use netidx_value::Value;
     use std::time::Instant;
-    use triomphe::Arc;
 
     fn var(name: &str) -> (TVar, Type) {
         let _at = AtLevel::enter(Level::TOP);
@@ -3724,7 +3776,7 @@ mod tests {
                 let tag = format_compact!("`V{i}");
                 Type::Variant(
                     ArcStr::from(tag.as_str()),
-                    Arc::from_iter([parsed(&env, "i64")]),
+                    GcSlice::from_iter([parsed(&env, "i64")]),
                     Default::default(),
                 )
             })

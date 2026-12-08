@@ -6,6 +6,7 @@ use super::{
     Name, Sig, SigKind, StructurePattern, TypeDefBody, WrittenAt,
 };
 use crate::{
+    Gc,
     stack::ensure_sufficient,
     typ::{FnArgKind, FnType, TVar, Type},
 };
@@ -137,7 +138,7 @@ pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
         FnType { quantifiers: Arc::from_iter(names.iter().cloned()), ..sig.clone() };
     let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     known.insert(literal!("self"), target.clone());
-    let at = Type::Fn(Arc::new(own)).replace_tvars(&known);
+    let at = Type::Fn(Gc::new(own)).replace_tvars(&known);
     let Type::Fn(at) = &at else {
         unreachable!("a substituted function type is a function type")
     };
@@ -264,7 +265,7 @@ fn has_lambda_tail(mut value: &Expr) -> bool {
 
 /// Expand `t` through resolved type aliases (or unapplied aliases in
 /// `sig` itself) to its underlying function signature, if it is one.
-fn fn_sig(sig: &Sig, t: &Type) -> Option<Arc<FnType>> {
+fn fn_sig(sig: &Sig, t: &Type) -> Option<Gc<FnType>> {
     let mut cur = t.clone();
     for _ in 0..32 {
         match &cur {

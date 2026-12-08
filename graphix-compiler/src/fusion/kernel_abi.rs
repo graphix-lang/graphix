@@ -7,7 +7,7 @@
 //! from.
 
 use crate::{
-    BindId,
+    BindId, Gc, GcSlice,
     expr::WrittenAt,
     profile::{self, Phase},
     typ::{Type, TypeRef},
@@ -172,7 +172,7 @@ fn is_single_prim(t: &Type, which: Typ) -> bool {
 /// bound cell as its binding and takes two open cells as one: the walks
 /// keyed here read a type through its bindings and an open cell as no
 /// type, so applications `==` alike get one answer.
-struct Applied<V>(Option<LPooled<AHashMap<usize, SmallVec<[(Arc<[Type]>, V); 1]>>>>);
+struct Applied<V>(Option<LPooled<AHashMap<usize, SmallVec<[(GcSlice<Type>, V); 1]>>>>);
 
 impl<V> Default for Applied<V> {
     fn default() -> Self {
@@ -186,7 +186,7 @@ impl<V: Copy> Applied<V> {
         applied.iter().find(|(ps, _)| **ps == *params).map(|(_, v)| *v)
     }
 
-    fn set(&mut self, def: usize, params: &Arc<[Type]>, v: V) {
+    fn set(&mut self, def: usize, params: &GcSlice<Type>, v: V) {
         let applied = self.0.get_or_insert_with(LPooled::take).entry(def).or_default();
         match applied.iter_mut().find(|(ps, _)| **ps == **params) {
             Some((_, old)) => *old = v,
@@ -260,7 +260,7 @@ fn primitive_union(members: &[Type], folds: &mut Folds) -> Option<Type> {
     }
     Some(match rest.is_empty() {
         true => Type::Primitive(acc),
-        false => Type::Set(Arc::from_iter(
+        false => Type::Set(GcSlice::from_iter(
             std::iter::once(Type::Primitive(acc)).chain(rest.drain(..)),
         )),
     })
@@ -462,7 +462,7 @@ pub fn nullable_error_marked(t: &Type) -> Option<bool> {
 /// a type. Only following a `Ref` to its definition extends it, so a
 /// recurring key means true type recursion, not structural depth.
 pub(crate) struct Seen<'a> {
-    key: Arc<TypeRef>,
+    key: Gc<TypeRef>,
     /// [`expand_key_fp`] of `key`; membership compares it before full equality.
     fp: u64,
     prev: Option<&'a Seen<'a>>,
@@ -486,7 +486,7 @@ pub(crate) fn key_closed(key: &TypeRef) -> bool {
 }
 
 impl<'a> Seen<'a> {
-    pub(crate) fn push(prev: Option<&'a Seen<'a>>, key: Arc<TypeRef>) -> Self {
+    pub(crate) fn push(prev: Option<&'a Seen<'a>>, key: Gc<TypeRef>) -> Self {
         let fp = expand_key_fp(&key);
         Self { key, fp, prev }
     }
@@ -630,7 +630,7 @@ struct Freeze {
 /// open becomes a leaf and nothing else turns on the path, so a form
 /// holds wherever the same refs of those it met are open.
 struct Expansions {
-    key: Arc<TypeRef>,
+    key: Gc<TypeRef>,
     frozen: SmallVec<[(RefSet, LPooled<AHashMap<RefSet, Type>>); 1]>,
 }
 
@@ -715,7 +715,7 @@ impl Freeze {
     fn expand(
         &self,
         fp: u64,
-        tr: &Arc<TypeRef>,
+        tr: &Gc<TypeRef>,
         r: Option<usize>,
     ) -> Result<Type, FreezeError> {
         let expanded = tr.expand_cell().ok_or(FreezeError::Unresolved)?;
@@ -768,18 +768,18 @@ impl Freeze {
                 }
                 Type::Array(inner) => {
                     let inner = self.freeze(inner)?;
-                    Ok(Type::Array(Arc::new(inner)))
+                    Ok(Type::Array(Gc::new(inner)))
                 }
                 Type::List(inner) => {
                     let inner =
                         self.freeze(inner).unwrap_or_else(|_| inner.resolve_tvars());
-                    Ok(Type::List(Arc::new(inner)))
+                    Ok(Type::List(Gc::new(inner)))
                 }
                 Type::Tuple(elems) => {
                     let frozen: Result<LPooled<Vec<Type>>, FreezeError> =
                         elems.iter().map(|e| self.freeze(e)).collect();
                     let mut frozen = frozen?;
-                    Ok(Type::Tuple(Arc::from_iter(frozen.drain(..))))
+                    Ok(Type::Tuple(GcSlice::from_iter(frozen.drain(..))))
                 }
                 Type::Struct(fields) => {
                     let frozen: Result<
@@ -790,13 +790,17 @@ impl Freeze {
                         .map(|(n, ft, at)| self.freeze(ft).map(|t| (n.clone(), t, *at)))
                         .collect();
                     let mut frozen = frozen?;
-                    Ok(Type::Struct(Arc::from_iter(frozen.drain(..))))
+                    Ok(Type::Struct(GcSlice::from_iter(frozen.drain(..))))
                 }
                 Type::Variant(tag, payloads, at) => {
                     let frozen: Result<LPooled<Vec<Type>>, FreezeError> =
                         payloads.iter().map(|p| self.freeze(p)).collect();
                     let mut frozen = frozen?;
-                    Ok(Type::Variant(tag.clone(), Arc::from_iter(frozen.drain(..)), *at))
+                    Ok(Type::Variant(
+                        tag.clone(),
+                        GcSlice::from_iter(frozen.drain(..)),
+                        *at,
+                    ))
                 }
                 Type::Set(members) => {
                     let folded = primitive_union(members, &mut self.folds.borrow_mut());
@@ -809,7 +813,7 @@ impl Freeze {
                             true => [frozen_succ, members[1].resolve_tvars()],
                             false => [members[0].resolve_tvars(), frozen_succ],
                         };
-                        return Ok(Type::Set(Arc::from_iter(both)));
+                        return Ok(Type::Set(GcSlice::from_iter(both)));
                     }
                     let variant =
                         |m: &Type| m.with_deref(|r| matches!(r, Some(Type::Variant(..))));
@@ -837,7 +841,7 @@ impl Freeze {
                             _ => frozen.push(m),
                         }
                     }
-                    let set = Type::Set(Arc::from_iter(frozen.drain(..)));
+                    let set = Type::Set(GcSlice::from_iter(frozen.drain(..)));
                     if !spliced {
                         return Ok(set);
                     }
@@ -858,7 +862,7 @@ impl Freeze {
                     }
                     Ok(Type::Abstract {
                         id: *id,
-                        params: Arc::from_iter(frozen.drain(..)),
+                        params: GcSlice::from_iter(frozen.drain(..)),
                     })
                 }
                 // An application the deref left is one it cannot fill: its
@@ -877,8 +881,8 @@ impl Freeze {
                                 tr.params.iter().map(|p| self.freeze(p)).collect();
                             let mut frozen = frozen?;
                             let outer = self.refs.borrow()[r].key.clone();
-                            Ok(Type::Ref(Arc::new(
-                                outer.with_params(Arc::from_iter(frozen.drain(..))),
+                            Ok(Type::Ref(Gc::new(
+                                outer.with_params(GcSlice::from_iter(frozen.drain(..))),
                             )))
                         }
                         Some(r) if let Some(t) = self.memoized(r) => Ok(t),
@@ -1324,10 +1328,10 @@ mod tests {
     /// payload allocation are two nodes.
     #[test]
     fn shallow_same_tells_apart_variants_over_one_payload() {
-        let ts: Arc<[Type]> = Arc::from_iter([i64_t()]);
+        let ts: GcSlice<Type> = GcSlice::from_iter([i64_t()]);
         let v = |tag| Type::Variant(tag, ts.clone(), Default::default());
-        let a = Type::Tuple(Arc::from_iter([v(literal!("A"))]));
-        let b = Type::Tuple(Arc::from_iter([v(literal!("B"))]));
+        let a = Type::Tuple(GcSlice::from_iter([v(literal!("A"))]));
+        let b = Type::Tuple(GcSlice::from_iter([v(literal!("B"))]));
         assert!(!shallow_same(&a, &b));
     }
 
@@ -1338,7 +1342,7 @@ mod tests {
     fn shared_type_refused_without_unfolding() {
         let mut t = i64_t();
         for _ in 0..40 {
-            t = Type::Tuple(Arc::from_iter([t.clone(), t.clone()]));
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
         }
         assert_eq!(try_freeze_for_abi_normalized(&t), Err(FreezeError::Unsupported));
     }
@@ -1349,7 +1353,7 @@ mod tests {
     fn deep_finite_type_freezes() {
         let mut t = i64_t();
         for _ in 0..40 {
-            t = Type::Array(Arc::new(t));
+            t = Type::Array(Gc::new(t));
         }
         assert!(
             freeze_for_abi(&t).is_some(),
@@ -1359,18 +1363,18 @@ mod tests {
 
     #[test]
     fn normalized_freeze_preserves_shared_cells() {
-        let raw = Type::Set(Arc::from_iter([i64_t(), i64_t()]));
+        let raw = Type::Set(GcSlice::from_iter([i64_t(), i64_t()]));
         let cell = TVar::named(literal!("payload"), raw.clone());
         let typ = Type::Variant(
             literal!("V"),
-            Arc::from_iter([Type::TVar(cell.clone())]),
+            GcSlice::from_iter([Type::TVar(cell.clone())]),
             WrittenAt::NOWHERE,
         );
         assert_eq!(
             freeze_for_abi_normalized(&typ),
             Some(Type::Variant(
                 literal!("V"),
-                Arc::from_iter([i64_t()]),
+                GcSlice::from_iter([i64_t()]),
                 WrittenAt::NOWHERE,
             ))
         );
@@ -1381,11 +1385,13 @@ mod tests {
     /// collapse it without normalizing the cells its members bind.
     #[test]
     fn composite_union_freeze_preserves_shared_cells() {
-        let raw =
-            Type::Tuple(Arc::from_iter([Type::Set(Arc::from_iter([i64_t(), i64_t()]))]));
+        let raw = Type::Tuple(GcSlice::from_iter([Type::Set(GcSlice::from_iter([
+            i64_t(),
+            i64_t(),
+        ]))]));
         let cell = TVar::named(literal!("payload"), raw.clone());
-        let pair = Type::Tuple(Arc::from_iter([i64_t(), i64_t()]));
-        let typ = Type::Set(Arc::from_iter([Type::TVar(cell.clone()), pair]));
+        let pair = Type::Tuple(GcSlice::from_iter([i64_t(), i64_t()]));
+        let typ = Type::Set(GcSlice::from_iter([Type::TVar(cell.clone()), pair]));
         assert!(freeze_for_abi(&typ).is_some());
         assert_eq!(Type::TVar(cell).deref_cloned(), Some(raw));
     }
@@ -1630,8 +1636,8 @@ mod tests {
     #[test]
     fn constructor_union_normalizes() {
         let typ = Type::App(
-            Arc::new(Type::Set(Arc::from_iter([Type::Hole, Type::Hole]))),
-            Arc::new(i64_t()),
+            Gc::new(Type::Set(GcSlice::from_iter([Type::Hole, Type::Hole]))),
+            Gc::new(i64_t()),
         );
         assert_eq!(freeze_for_abi(&typ), Some(i64_t()));
         assert_eq!(freeze_for_abi_normalized(&typ), Some(i64_t()));
@@ -1641,34 +1647,34 @@ mod tests {
     /// hole freezes as its normalized form, the union collapsed to the hole.
     #[test]
     fn constructor_union_with_hole_cell_normalizes() {
-        let arg = abstract_type(Arc::from_iter([]));
+        let arg = abstract_type(GcSlice::from_iter([]));
         let typ = Type::App(
-            Arc::new(Type::Set(Arc::from_iter([
+            Gc::new(Type::Set(GcSlice::from_iter([
                 Type::Hole,
                 Type::TVar(TVar::named(literal!("a"), Type::Hole)),
             ]))),
-            Arc::new(arg.clone()),
+            Gc::new(arg.clone()),
         );
         assert_eq!(freeze_for_abi(&typ.resolve_tvars().normalize()), Some(arg.clone()));
         assert_eq!(freeze_for_abi_normalized(&typ), Some(arg));
     }
 
-    fn unresolved_ref(params: Arc<[Type]>) -> Type {
-        Type::Ref(Arc::new(TypeRef::synthetic(
+    fn unresolved_ref(params: GcSlice<Type>) -> Type {
+        Type::Ref(Gc::new(TypeRef::synthetic(
             ModPath::root(),
             ModPath::from(["T"]),
             params,
         )))
     }
 
-    fn abstract_type(params: Arc<[Type]>) -> Type {
+    fn abstract_type(params: GcSlice<Type>) -> Type {
         Type::Abstract { id: AbstractId::of(&ModPath::root(), "A"), params }
     }
 
     fn abi_types() -> impl Strategy<Value = Type> {
         prop_oneof![
-            Just(unresolved_ref(Arc::from_iter([]))),
-            Just(abstract_type(Arc::from_iter([]))),
+            Just(unresolved_ref(GcSlice::from_iter([]))),
+            Just(abstract_type(GcSlice::from_iter([]))),
             Just(i64_t()),
             Just(Type::Primitive((Typ::I64 | Typ::Null).into())),
             Just(Type::Primitive(Typ::Null.into())),
@@ -1677,32 +1683,40 @@ mod tests {
             Just(Type::Bottom),
             Just(Type::Hole),
             Just(Type::empty_tvar()),
-            Just(Type::Fn(Arc::new(FnType::default()))),
+            Just(Type::Fn(Gc::new(FnType::default()))),
         ]
         .prop_recursive(4, 64, 4, |inner| {
             prop_oneof![
-                inner.clone().prop_map(|t| Type::Array(Arc::new(t))),
+                inner.clone().prop_map(|t| Type::Array(Gc::new(t))),
                 inner.clone().prop_map(|t| Type::ByRef(
                     crate::typ::Mutability::Shared,
-                    Arc::new(t)
+                    Gc::new(t)
                 )),
-                inner.clone().prop_map(|t| Type::Error(Arc::new(t))),
+                inner.clone().prop_map(|t| Type::Error(Gc::new(t))),
                 inner.clone().prop_map(|t| Type::TVar(TVar::named(literal!("a"), t))),
-                inner.clone().prop_map(|t| unresolved_ref(Arc::from_iter([t]))),
-                inner.clone().prop_map(|t| abstract_type(Arc::from_iter([t]))),
+                inner.clone().prop_map(|t| unresolved_ref(GcSlice::from_iter([t]))),
+                inner.clone().prop_map(|t| abstract_type(GcSlice::from_iter([t]))),
                 inner.clone().prop_map(|t| {
-                    Type::Struct(Arc::from_iter([(literal!("f"), t, WrittenAt::NOWHERE)]))
+                    Type::Struct(GcSlice::from_iter([(
+                        literal!("f"),
+                        t,
+                        WrittenAt::NOWHERE,
+                    )]))
                 }),
                 inner.clone().prop_map(|t| {
-                    Type::Variant(literal!("V"), Arc::from_iter([t]), WrittenAt::NOWHERE)
+                    Type::Variant(
+                        literal!("V"),
+                        GcSlice::from_iter([t]),
+                        WrittenAt::NOWHERE,
+                    )
                 }),
                 (inner.clone(), inner.clone()).prop_map(|(a, b)| { Type::map(a, b) }),
                 (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Type::Tuple(Arc::from_iter([a, b]))),
+                    .prop_map(|(a, b)| Type::Tuple(GcSlice::from_iter([a, b]))),
                 (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Type::App(Arc::new(a), Arc::new(b))),
+                    .prop_map(|(a, b)| Type::App(Gc::new(a), Gc::new(b))),
                 proptest::collection::vec(inner, 0..4)
-                    .prop_map(|ts| Type::Set(Arc::from_iter(ts))),
+                    .prop_map(|ts| Type::Set(GcSlice::from_iter(ts))),
             ]
         })
     }
@@ -1725,7 +1739,7 @@ mod tests {
         let mut levels = vec![i64_t()];
         for _ in 0..200_000 {
             let inner = levels.last().unwrap().clone();
-            levels.push(Type::Set(Arc::from_iter([
+            levels.push(Type::Set(GcSlice::from_iter([
                 inner,
                 Type::Primitive(Typ::I32.into()),
             ])));

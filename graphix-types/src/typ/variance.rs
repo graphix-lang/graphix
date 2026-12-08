@@ -17,6 +17,7 @@
 //! of core's `ErrChain`, where a chain of a chain is that chain.
 
 use crate::{
+    Gc, GcSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -569,7 +570,7 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
                 Type::Fn(f) => self.function(f, above),
                 Type::ByRef(Mutability::Mut, _) if !above => Type::Bottom,
                 Type::ByRef(_, x) => {
-                    Type::ByRef(Mutability::Shared, Arc::new(self.of(x, above)))
+                    Type::ByRef(Mutability::Shared, Gc::new(self.of(x, above)))
                 }
                 Type::Ref(tr) => self.named(tr, above),
                 Type::Abstract { .. } | Type::App(..) => all(above),
@@ -595,8 +596,8 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
                 kind: a.kind.clone(),
                 typ: self.of(&a.typ, !above),
             });
-            let args = Arc::from_iter(args.collect::<SmallVec<[FnArgType; 4]>>());
-            Type::Fn(Arc::new(FnType {
+            let args = GcSlice::from_iter(args.collect::<SmallVec<[FnArgType; 4]>>());
+            Type::Fn(Gc::new(FnType {
                 args,
                 vargs: f.vargs.as_ref().map(|t| self.of(t, !above)),
                 rtype: self.of(&f.rtype, above),
@@ -618,8 +619,8 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
             if tr.params.iter().zip(inner.iter()).all(|(a, m)| read(m) || !self.holds(a))
             {
                 let params = tr.params.iter().map(|a| self.of(a, above));
-                let params = Arc::from_iter(params.collect::<SmallVec<[Type; 4]>>());
-                return Type::Ref(Arc::new(tr.with_params(params)));
+                let params = GcSlice::from_iter(params.collect::<SmallVec<[Type; 4]>>());
+                return Type::Ref(Gc::new(tr.with_params(params)));
             }
             let Some(known) = c.bindings(&tr.params) else { return all(above) };
             if self.active.contains(&c.def_key()) {

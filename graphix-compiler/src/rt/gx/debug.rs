@@ -286,6 +286,9 @@ pub(crate) struct Watching {
 /// `bind` as it stands; `None` where its type can no longer be read
 /// ([`Named::of`]).
 pub(crate) fn held(ctx: &ExecState, bind: &Arc<Bind>) -> Option<Held> {
+    if ctx.control.lives().is_deleted(bind.id) {
+        return None;
+    }
     let bind = Named::of(bind)?;
     let var = ctx.rt.var_of(bind.id());
     let entry = ctx.rt.store.get(&var.id());
@@ -525,7 +528,11 @@ impl GX {
                 self.debug.watched += 1;
                 let n = self.debug.watched;
                 let env = &self.ctx.env;
-                let named = ids.iter().filter_map(|id| Named::of(env.by_id.get(id)?));
+                let lives = self.ctx.control.lives();
+                let named = ids
+                    .iter()
+                    .filter(|id| !lives.is_deleted(**id))
+                    .filter_map(|id| Named::of(env.by_id.get(id)?));
                 let watches = named.map(|bind| Watch { n, bind, stop: stop.clone() });
                 self.debug.watches.extend(watches);
                 let _ = res.send(n);
@@ -629,10 +636,11 @@ impl GX {
         let mut delivered = Vec::new();
         let mut more = 0;
         let env = &self.ctx.env;
+        let lives = self.ctx.control.lives();
         let known = &mut self.debug.known;
         for (id, tv) in self.ctx.event.variables.own() {
             let tag = tv.tag();
-            if !tag.triggers() {
+            if !tag.triggers() || lives.is_deleted(id) {
                 continue;
             }
             let Some(bind) = known.entry(id).or_insert_with(|| logs(env, id)) else {
@@ -647,7 +655,7 @@ impl GX {
             }
         }
         if known.len() > self.debug.known_cap {
-            known.retain(|id, _| env.by_id.contains_key(id));
+            known.retain(|id, _| env.by_id.contains_key(id) && !lives.is_deleted(*id));
             self.debug.known_cap = (2 * known.len()).max(KNOWN)
         }
         delivered.sort_by_key(|(b, _)| b.id());
@@ -735,6 +743,7 @@ impl GX {
                     todo.extend(relevant(&s, false).iter().rev().copied())
                 }
             } else if authored(&self.ctx.env, bind)
+                && !self.ctx.control.lives().is_deleted(id)
                 && bind.typ.alive()
                 && !is_fn(&bind.typ)
                 && !out.contains(&id)

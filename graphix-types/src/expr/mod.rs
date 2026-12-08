@@ -1,5 +1,5 @@
 use crate::{
-    PRINT_FLAGS, PrintFlag, SourcePosition,
+    Gc, PRINT_FLAGS, PrintFlag, SourcePosition,
     expr::print::{PrettyBuf, PrettyDisplay},
     list, rep,
     typ::{FnType, Mutability, TVar, Type},
@@ -330,7 +330,7 @@ pub struct TraitMethod {
     /// `#[sync]`): definition assertions its bodies inherit.
     pub attrs: Arc<[Attr]>,
     pub name: Name,
-    pub typ: Arc<FnType>,
+    pub typ: Gc<FnType>,
     /// Index of the positional `self` parameter in `typ.args` — the
     /// argument whose type selects the implementation at a call; `None`
     /// for a method whose `self` is only its result, which no call
@@ -1319,6 +1319,20 @@ impl Origin {
 /// `at == WrittenAt::NOWHERE` is always true: ask [`WrittenAt::get`].
 #[derive(Debug, Clone, Copy)]
 pub struct WrittenAt(pub SourcePosition);
+
+unsafe impl crate::gc::Trace for WrittenAt {
+    const MAY_CYCLE: bool = false;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn trace(&self, _visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
+        Ok(())
+    }
+}
 
 impl Default for WrittenAt {
     fn default() -> Self {

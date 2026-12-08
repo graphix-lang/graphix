@@ -10,7 +10,7 @@ use super::{
     delivered_view, read_var_by, solving,
 };
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, Tag,
+    BindId, CFlag, CompileCtx, ExecCtx, Gc, Node, NodeView, Notify, Refs, Scope, Tag,
     TagValue, Update, abstract_value,
     compiler::compile,
     env,
@@ -668,7 +668,7 @@ impl Place {
                 PlaceStep::Index(i) => {
                     super::array::check_index(&ctx.env, i)?;
                     let et = Type::empty_tvar();
-                    let at = Type::Array(Arc::new(et.clone()));
+                    let at = Type::Array(Gc::new(et.clone()));
                     at.check_contains(&ctx.env, &cur)?;
                     if writable {
                         cur.check_contains(&ctx.env, &at)?
@@ -806,7 +806,7 @@ impl ByRef {
                 }
                 (
                     Referent::Place(place),
-                    Type::ByRef(mutability, Arc::new(Type::empty_tvar())),
+                    Type::ByRef(mutability, Gc::new(Type::empty_tvar())),
                 )
             }
             None => {
@@ -837,7 +837,7 @@ impl ByRef {
                     };
                     ctx.env.by_id.insert(id, Arc::new(cell));
                 }
-                (Referent::Channel(child), Type::ByRef(mutability, Arc::new(referent)))
+                (Referent::Channel(child), Type::ByRef(mutability, Gc::new(referent)))
             }
         };
         // a binding a writable reference names is written as a `<-` target
@@ -1485,7 +1485,7 @@ impl ByRef {
                 wrap!(self, p.elem_type(ctx, &self.spec, writable))?
             }
         };
-        let rtype = Type::ByRef(*mutability, Arc::new(t));
+        let rtype = Type::ByRef(*mutability, Gc::new(t));
         wrap!(self, self.typ.check_contains(&ctx.env, &rtype))
     }
 }
@@ -1501,7 +1501,7 @@ impl Deref {
         if !check {
             return Ok(());
         }
-        let read = Type::ByRef(Mutability::Shared, Arc::new(self.typ.clone()));
+        let read = Type::ByRef(Mutability::Shared, Gc::new(self.typ.clone()));
         wrap!(self, read.check_contains(&ctx.env, self.child.typ()))
     }
 }

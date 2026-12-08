@@ -9,7 +9,7 @@ use super::{
     sep_by1_tok_trailing, sort_unique, typname,
 };
 use crate::{
-    SourcePosition,
+    Gc, GcSlice, SourcePosition,
     expr::{
         Comment, Comments, Eol, ItemComments, ModPath, Name, TypeDefBody, TypeDefExpr,
         TypeNote, TypeNotes, WrittenAt, WrittenPath, get_origin, noted_items,
@@ -184,7 +184,7 @@ fn fnpositional(i: &mut Input) -> R<FnArgType> {
                 kind: FnArgKind::Positional { name: Some(literal!("self")) },
                 typ: match arg {
                     None => self_tvar(),
-                    Some(arg) => Type::App(Arc::new(self_tvar()), Arc::new(arg)),
+                    Some(arg) => Type::App(Gc::new(self_tvar()), Gc::new(arg)),
                 },
             })
         },
@@ -227,10 +227,10 @@ fn fnargs(i: &mut Input) -> R<LPooled<Vec<(SourcePosition, Either<FnArgType, Typ
 }
 
 pub(super) fn fntype(i: &mut Input) -> R<FnType> {
-    fnshared(i).map(Arc::unwrap_or_clone)
+    fnshared(i).map(|ft| (*ft).clone())
 }
 
-fn fnshared(i: &mut Input) -> R<Arc<FnType>> {
+fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     keyword(i, "fn")?;
     let nest = ParseDepth::enter();
     let constraints = fnconstraints(i, &nest)?;
@@ -271,7 +271,7 @@ fn fnshared(i: &mut Input) -> R<Arc<FnType>> {
     })) {
         return Err(i.refuse(at, LABELED_FIRST));
     }
-    let args = Arc::from_iter(args.drain(..).map(|(_, t)| match t {
+    let args = GcSlice::from_iter(args.drain(..).map(|(_, t)| match t {
         Either::Left(t) => t,
         Either::Right(_) => unreachable!(),
     }));
@@ -319,7 +319,7 @@ fn varianttyp(i: &mut Input) -> R<Type> {
         })
     })?;
     let mut t = typs.unwrap_or_else(LPooled::take);
-    Ok(Type::Variant(tag, Arc::from_iter(t.drain(..)), WrittenAt(pos)))
+    Ok(Type::Variant(tag, GcSlice::from_iter(t.drain(..)), WrittenAt(pos)))
 }
 
 /// A refusal of what was read at a position, or what was parsed.
@@ -380,7 +380,7 @@ fn tupletyp(i: &mut Input) -> R<Type> {
     match exps.len() {
         1 if trailing => Err(i.refuse(end, ONE_TUPLE)),
         1 => Ok(exps.pop().unwrap()),
-        _ => Ok(Type::Tuple(Arc::from_iter(exps.drain(..)))),
+        _ => Ok(Type::Tuple(GcSlice::from_iter(exps.drain(..)))),
     }
 }
 
@@ -395,9 +395,9 @@ fn typref(i: &mut Input) -> R<Type> {
         }
     };
     let params = params
-        .map(|mut a| Arc::from_iter(a.drain(..)))
-        .unwrap_or_else(|| Arc::from_iter([]));
-    Ok(Type::Ref(Arc::new(TypeRef::new(
+        .map(|mut a| GcSlice::from_iter(a.drain(..)))
+        .unwrap_or_else(|| GcSlice::from_iter([]));
+    Ok(Type::Ref(Gc::new(TypeRef::new(
         ModPath::root(),
         n,
         params,
@@ -420,7 +420,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
             |i| {
                 i.token('&')?;
                 let m = mutability(i)?;
-                typ(i).map(|t| Type::ByRef(m, Arc::new(t)))
+                typ(i).map(|t| Type::ByRef(m, Gc::new(t)))
             },
             |i| i.token('_').map(|_| Type::Bottom),
             |i| uniontyp(i, false).map(|(t, _)| t),
@@ -428,8 +428,8 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
             |i| structtyp(i, false).map(|(t, _)| t),
             varianttyp,
             |i| fnshared(i).map(Type::Fn),
-            |i| applied(i, "Array").map(|t| Type::Array(Arc::new(t))),
-            |i| applied(i, "List").map(|t| Type::List(Arc::new(t))),
+            |i| applied(i, "Array").map(|t| Type::Array(Gc::new(t))),
+            |i| applied(i, "List").map(|t| Type::List(Gc::new(t))),
             |i| keyword(i, "Any").map(|_| Type::Any),
             |i| {
                 keyword(i, "Map")?;
@@ -440,7 +440,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 })?;
                 Ok(Type::map(k, v))
             },
-            |i| applied(i, "Error").map(|t| Type::Error(Arc::new(t))),
+            |i| applied(i, "Error").map(|t| Type::Error(Gc::new(t))),
             |i| {
                 keyword(i, "Abstract")?;
                 Err(i.because(
@@ -460,7 +460,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 })?;
                 Ok(match i.optional(|i| i.attempt(|i| angles(i, typ)))? {
                     None => self_tvar(),
-                    Some(arg) => Type::App(Arc::new(self_tvar()), Arc::new(arg)),
+                    Some(arg) => Type::App(Gc::new(self_tvar()), Gc::new(arg)),
                 })
             },
             |i| keyword(i, "'_").map(|_| Type::Hole),
@@ -468,7 +468,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 let tv = tvar(i)?;
                 Ok(match i.optional(|i| i.attempt(|i| angles(i, typ)))? {
                     None => Type::TVar(tv),
-                    Some(arg) => Type::App(Arc::new(Type::TVar(tv)), Arc::new(arg)),
+                    Some(arg) => Type::App(Gc::new(Type::TVar(tv)), Gc::new(arg)),
                 })
             },
             typref
@@ -668,7 +668,7 @@ pub(super) fn struct_fields(
         let (_, name, typ) = i.item;
         fields.push((name, typ, WrittenAt(at)));
     }
-    Ok((Type::Struct(Arc::from_iter(fields.drain(..))), notes))
+    Ok((Type::Struct(GcSlice::from_iter(fields.drain(..))), notes))
 }
 
 /// Build a union type from its listed members, validating and collecting their

@@ -534,10 +534,10 @@ pub(crate) fn probes_with_types(
             let nb = ExprKind::Bind(Arc::new(BindExpr {
                 rec: b.rec,
                 pattern: b.pattern.clone(),
-                typ: Some(Type::Ref(Arc::new(TypeRef::synthetic(
+                typ: Some(Type::Ref(graphix_compiler::Gc::new(TypeRef::synthetic(
                     ModPath::root(),
                     mp(TYP),
-                    Arc::from_iter(std::iter::empty::<Type>()),
+                    graphix_compiler::GcSlice::from_iter(std::iter::empty::<Type>()),
                 )))),
                 value: b.value.clone(),
             }))
@@ -1189,7 +1189,10 @@ mod test {
         let fn_of = |a: Type, c: Type| {
             let args =
                 [arg("a", a), arg("b", Type::Primitive(Typ::String.into())), arg("c", c)];
-            Type::Fn(Arc::new(FnType { args: Arc::from_iter(args), ..FnType::default() }))
+            Type::Fn(graphix_compiler::Gc::new(FnType {
+                args: graphix_compiler::GcSlice::from_iter(args),
+                ..FnType::default()
+            }))
         };
         let f64_ = Type::Primitive(Typ::F64.into());
         let typed =
@@ -1211,8 +1214,8 @@ mod test {
         let typed =
             extract_typed(body, site, |_| Some(fn_of(f64_.clone(), Type::TVar(bounded))));
         assert_eq!(typed, None);
-        let short = Type::Fn(Arc::new(FnType {
-            args: Arc::from_iter([arg("a", f64_)]),
+        let short = Type::Fn(graphix_compiler::Gc::new(FnType {
+            args: graphix_compiler::GcSlice::from_iter([arg("a", f64_)]),
             ..FnType::default()
         }));
         assert_eq!(extract_typed(body, site, |_| Some(short)), None);

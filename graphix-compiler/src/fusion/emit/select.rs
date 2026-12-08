@@ -2,7 +2,7 @@
 //! conditions, arm dispatch, and the merge-shape protocol.
 
 use crate::{
-    BindId, Node, NodeView, Refs, Update,
+    BindId, Gc, GcSlice, Node, NodeView, Refs, Update,
     env::Env,
     expr::{ExprId, union_members},
     fusion::{
@@ -998,7 +998,7 @@ fn one_form(members: &[Type]) -> Option<Type> {
                 Type::Array(e) => Some((**e).clone()),
                 _ => None,
             })?;
-            Some(Type::Array(Arc::new(elt)))
+            Some(Type::Array(Gc::new(elt)))
         }
         Type::Tuple(ts) => {
             let at = |i: usize| {
@@ -1008,7 +1008,7 @@ fn one_form(members: &[Type]) -> Option<Type> {
                 })
             };
             let parts = (0..ts.len()).map(at).collect::<Option<SmallVec<[Type; 8]>>>()?;
-            Some(Type::Tuple(Arc::from_iter(parts)))
+            Some(Type::Tuple(GcSlice::from_iter(parts)))
         }
         Type::Struct(fs) => {
             let at = |i: usize| {
@@ -1027,7 +1027,7 @@ fn one_form(members: &[Type]) -> Option<Type> {
                 .enumerate()
                 .map(|(i, (n, _, w))| Some((n.clone(), at(i)?, w.clone())))
                 .collect::<Option<SmallVec<[_; 8]>>>()?;
-            Some(Type::Struct(Arc::from_iter(fields)))
+            Some(Type::Struct(GcSlice::from_iter(fields)))
         }
         _ => None,
     }
@@ -1882,7 +1882,7 @@ fn list_pattern_type(cx: &BodyCx, scrut_typ: &Type) -> Result<(Type, bool)> {
     if elems.is_empty() {
         bail!("emit_clif: list pattern over non-list {scrut_typ}");
     }
-    Ok((Type::List(Arc::new(union_of(elems))), false))
+    Ok((Type::List(Gc::new(union_of(elems))), false))
 }
 
 fn emit_list_pattern_cond(
@@ -2704,7 +2704,7 @@ fn or_arm(
             match &held[..] {
                 [] => pred.clone(),
                 [m] => m.clone(),
-                _ => Type::Set(Arc::from_iter(held)),
+                _ => Type::Set(GcSlice::from_iter(held)),
             }
         })
         .collect();

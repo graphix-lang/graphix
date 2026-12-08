@@ -2,7 +2,10 @@
 //! `type T = Abstract<rep>` is a `Value::Abstract` carrying the type's
 //! identity and its payload, minted only by the constructor `T(..)`.
 
-use crate::typ::{AbstractId, Type};
+use crate::{
+    GcSlice,
+    typ::{AbstractId, Type},
+};
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
@@ -119,7 +122,7 @@ pub struct GxAbstract {
     /// The type arguments the value was constructed at, so a core-trait
     /// implementation for one instantiation is told from another's.
     #[doc(hidden)]
-    pub params: Arc<[Type]>,
+    pub params: GcSlice<Type>,
     #[doc(hidden)]
     pub payload: Value,
     /// `params` read as regular trees ([`crate::typ::regular`]), made at
@@ -130,14 +133,14 @@ pub struct GxAbstract {
 }
 
 impl GxAbstract {
-    fn new(id: AbstractId, name: ArcStr, params: Arc<[Type]>, payload: Value) -> Self {
+    fn new(id: AbstractId, name: ArcStr, params: GcSlice<Type>, payload: Value) -> Self {
         Self::new_with_key(id, name, params, Arc::new(OnceLock::new()), payload)
     }
 
     fn new_with_key(
         id: AbstractId,
         name: ArcStr,
-        params: Arc<[Type]>,
+        params: GcSlice<Type>,
         params_key: ParamsKey,
         payload: Value,
     ) -> Self {
@@ -453,7 +456,12 @@ pub fn register() {
 
 /// Mint a value of the abstract type `id<params>` around `payload`.
 #[doc(hidden)]
-pub fn wrap(id: AbstractId, name: ArcStr, params: Arc<[Type]>, payload: Value) -> Value {
+pub fn wrap(
+    id: AbstractId,
+    name: ArcStr,
+    params: GcSlice<Type>,
+    payload: Value,
+) -> Value {
     WRAPPER.wrap(GxAbstract::new(id, name, params, payload))
 }
 
@@ -463,7 +471,7 @@ pub fn wrap(id: AbstractId, name: ArcStr, params: Arc<[Type]>, payload: Value) -
 pub fn wrap_with_key(
     id: AbstractId,
     name: ArcStr,
-    params: Arc<[Type]>,
+    params: GcSlice<Type>,
     params_key: ParamsKey,
     payload: Value,
 ) -> Value {
@@ -505,7 +513,7 @@ mod test {
         GxAbstract::new(
             AbstractId::of(&crate::expr::ModPath::from(["m"]), "T"),
             arcstr::literal!("T"),
-            Arc::from_iter([]),
+            GcSlice::from_iter([]),
             Value::I64(payload),
         )
     }
@@ -560,7 +568,7 @@ mod test {
                 vals.push(GxAbstract::new(
                     id,
                     ArcStr::from(name),
-                    Arc::from_iter([]),
+                    GcSlice::from_iter([]),
                     Value::I64(1),
                 ));
             }

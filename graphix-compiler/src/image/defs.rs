@@ -218,7 +218,6 @@ pub(crate) fn def_encode(
 ) -> Result<(), PackError> {
     let LambdaDef {
         id,
-        arena: _,
         env,
         scope,
         argspec,
@@ -265,7 +264,7 @@ pub(crate) fn def_decode(
     let env = lexical_decode(buf)?;
     let scope = scope_decode(buf)?;
     let argspec: Arc<[Arg]> = Pack::decode(buf)?;
-    let typ: Arc<FnType> = Pack::decode(buf)?;
+    let typ: crate::Gc<FnType> = Pack::decode(buf)?;
     let facts = LambdaFacts::decode(buf)?;
     let param_calls = super::super::node::lambda::ParamCalls::decode(buf)?;
     let recursion = Pack::decode(buf)?;

@@ -1,6 +1,6 @@
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Notify, PrintFlag, Scope, SourcePosition, Tag,
-    TagValue, abstract_value,
+    BindId, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, Notify, PrintFlag, Scope,
+    SourcePosition, Tag, TagValue, abstract_value,
     branch::Stamp,
     env::{ChangesLater, Env, scope_kind},
     expr::{
@@ -263,7 +263,7 @@ fn bind_all(
 
 /// The members of an inferred Set, one per child: an or-pattern's
 /// alternatives, or a slice's elements followed by its rest.
-pub(crate) fn set_members(typ: &Type, n: usize) -> Option<Arc<[Type]>> {
+pub(crate) fn set_members(typ: &Type, n: usize) -> Option<GcSlice<Type>> {
     typ.with_deref(|t| match t {
         Some(Type::Set(ts)) if ts.len() == n => Some(ts.clone()),
         _ => None,
@@ -286,7 +286,7 @@ fn union_of(mut parts: SmallVec<[Type; 4]>) -> Option<Type> {
     match parts.len() {
         0 => None,
         1 => parts.pop(),
-        _ => Some(Type::Set(Arc::from_iter(parts)).normalize()),
+        _ => Some(Type::Set(GcSlice::from_iter(parts)).normalize()),
     }
 }
 
@@ -313,7 +313,7 @@ fn decided_head(env: &Env, typ: &Type) -> bool {
     })
 }
 
-fn struct_fields(env: &Env, typ: &Type) -> Option<Arc<[(ArcStr, Type, WrittenAt)]>> {
+fn struct_fields(env: &Env, typ: &Type) -> Option<GcSlice<(ArcStr, Type, WrittenAt)>> {
     typ.with_deref(|t| match t {
         Some(t @ Type::Ref(_)) => match &t.lookup_ref(env) {
             Ok(Type::Struct(elts)) => Some(elts.clone()),
@@ -794,7 +794,7 @@ fn rigid_written(
         [] => t,
         _ if held.len() == members.len() => t,
         [m] => m.clone(),
-        _ => Type::Set(Arc::from_iter(held)),
+        _ => Type::Set(GcSlice::from_iter(held)),
     };
     Some(abstract_parts_held(env, ids, pat, &t))
 }
@@ -809,7 +809,7 @@ fn abstract_parts_held(
     t: &Type,
 ) -> Type {
     use StructurePattern as P;
-    let parts = |ps: &[StructurePattern], ts: &[Type]| -> Arc<[Type]> {
+    let parts = |ps: &[StructurePattern], ts: &[Type]| -> GcSlice<Type> {
         ps.iter()
             .zip(ts.iter())
             .map(|(p, t)| abstract_parts_held(env, ids, p, t))
@@ -1101,7 +1101,7 @@ impl StructPatternNode {
             })?;
             match inferred {
                 true => set_members(&et, n + rest as usize),
-                false => Some(Arc::from_iter((0..n).map(|_| et.clone()))),
+                false => Some(GcSlice::from_iter((0..n).map(|_| et.clone()))),
             }
         };
         match self {
@@ -1419,7 +1419,7 @@ impl StructPatternNode {
                             })
                         })
                     };
-                    let any = Arc::new(Type::Any);
+                    let any = Gc::new(Type::Any);
                     admitted
                         .then(|| if list { Type::List(any) } else { Type::Array(any) })
                 }
@@ -1485,11 +1485,11 @@ impl StructPatternNode {
         };
         match self {
             Self::Slice { kind: SliceKind::Tuple, .. } => {
-                Some(Type::Tuple(Arc::from_iter(parts()?)))
+                Some(Type::Tuple(GcSlice::from_iter(parts()?)))
             }
             Self::Variant { tag, .. } => Some(Type::Variant(
                 tag.clone(),
-                Arc::from_iter(parts()?),
+                GcSlice::from_iter(parts()?),
                 WrittenAt::NOWHERE,
             )),
             Self::Struct { binds, width, .. } => {
@@ -1504,7 +1504,7 @@ impl StructPatternNode {
                     Some((n.clone(), t, *at))
                 });
                 let fields = fields.collect::<Option<SmallVec<[_; 8]>>>()?;
-                Some(Type::Struct(Arc::from_iter(fields)))
+                Some(Type::Struct(GcSlice::from_iter(fields)))
             }
             _ => parts().map(|_| match m {
                 Type::Abstract { id, params } => Type::Abstract {
@@ -1626,7 +1626,7 @@ impl StructPatternNode {
             {
                 return self.realign_with(env, typ, true);
             }
-            let taken = |fs: &Arc<[(ArcStr, Type, WrittenAt)]>| {
+            let taken = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>| {
                 width.admits(fs.len())
                     && binds.iter().all(|(n, _, _)| fs.iter().any(|(f, _, _)| f == n))
             };
@@ -1636,7 +1636,7 @@ impl StructPatternNode {
                 .filter(taken)
                 .collect();
             let Some(first) = structs.first() else { return Ok(()) };
-            let place = |fs: &Arc<[(ArcStr, Type, WrittenAt)]>, name: &ArcStr| {
+            let place = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>, name: &ArcStr| {
                 fs.iter().position(|(f, _, _)| f == name)
             };
             let agree = structs.iter().all(|fs| {
@@ -1846,9 +1846,9 @@ impl StructPatternNode {
         mut mode: BindMode,
     ) -> Result<(Option<BindId>, Option<BindId>, Box<[Self]>)> {
         let want = if list {
-            Type::List(Arc::new(Type::empty_tvar()))
+            Type::List(Gc::new(Type::empty_tvar()))
         } else {
-            Type::Array(Arc::new(Type::empty_tvar()))
+            Type::Array(Gc::new(Type::empty_tvar()))
         };
         typ.check_contains(&ctx.env, &want)?;
         let et = typ.with_deref(|t| match t {
@@ -2114,7 +2114,7 @@ impl StructPatternNode {
                 if !matches!(type_predicate.deref_cloned(), Some(Type::Tuple(_))) {
                     type_predicate.check_contains(
                         &ctx.env,
-                        &Type::Tuple(Arc::from_iter(
+                        &Type::Tuple(GcSlice::from_iter(
                             binds.iter().map(|_| Type::empty_tvar()),
                         )),
                     )?;
@@ -2141,7 +2141,7 @@ impl StructPatternNode {
                         &ctx.env,
                         &Type::Variant(
                             tag.clone(),
-                            Arc::from_iter(binds.iter().map(|_| Type::empty_tvar())),
+                            GcSlice::from_iter(binds.iter().map(|_| Type::empty_tvar())),
                             WrittenAt::NOWHERE,
                         ),
                     )?;
@@ -2213,7 +2213,7 @@ impl StructPatternNode {
                     _ if *exhaustive => {
                         type_predicate.check_contains(
                             &ctx.env,
-                            &Type::Struct(Arc::from_iter(binds.iter().map(
+                            &Type::Struct(GcSlice::from_iter(binds.iter().map(
                                 |(name, _, _)| {
                                     (name.clone(), Type::empty_tvar(), WrittenAt::NOWHERE)
                                 },
@@ -2555,7 +2555,7 @@ impl StructPatternNode {
                 .zip(ts.iter())
                 .map(|(b, t)| b.part(env, t, heads))
                 .collect::<Option<SmallVec<[Type; 8]>>>()?;
-            Some(Arc::from_iter(parts))
+            Some(GcSlice::from_iter(parts))
         };
         let literal = |typ_of: Typ| {
             let t = Type::Primitive(typ_of.into());
@@ -2596,7 +2596,7 @@ impl StructPatternNode {
                             Some((n.clone(), t, *at))
                         })
                         .collect::<Option<SmallVec<[_; 8]>>>()?;
-                    Some(Type::Struct(Arc::from_iter(fields)))
+                    Some(Type::Struct(GcSlice::from_iter(fields)))
                 }
                 t => self.members_part(env, t, heads),
             },
@@ -3497,13 +3497,13 @@ mod tests {
         )?;
         let a = TVar::empty_named(arcstr::literal!("a"));
         let b_tv = TVar::empty_named(arcstr::literal!("b"));
-        let scr = Type::Set(Arc::from_iter([
-            Type::Tuple(Arc::from_iter([
-                Type::Array(Arc::new(Type::TVar(a.clone()))),
+        let scr = Type::Set(GcSlice::from_iter([
+            Type::Tuple(GcSlice::from_iter([
+                Type::Array(Gc::new(Type::TVar(a.clone()))),
                 Type::Primitive(Typ::I64.into()),
             ])),
-            Type::Tuple(Arc::from_iter([
-                Type::Array(Arc::new(Type::TVar(b_tv.clone()))),
+            Type::Tuple(GcSlice::from_iter([
+                Type::Array(Gc::new(Type::TVar(b_tv.clone()))),
                 Type::Primitive(Typ::I64.into()),
             ])),
         ]));

@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use graphix_compiler::{
-    BindId, CompileCtx, ExecCtx, LambdaId, Node, Notify, Refs, Scope, TagValue, TagView,
-    branch,
+    BindId, CompileCtx, ExecCtx, Gc, LambdaId, Node, Notify, Refs, Scope, TagValue,
+    TagView, branch,
     cost::SlotSite,
     errf,
     expr::ExprId,
@@ -13,7 +13,6 @@ use graphix_compiler::{
 use netidx::subscriber::Value;
 use netidx_core::pack::{Pack, PackError};
 use std::sync::atomic::{AtomicBool, Ordering};
-use triomphe::Arc;
 
 /// Where a request's answer goes.
 pub trait Reply: Send + 'static {
@@ -173,7 +172,7 @@ pub struct Handler<Q> {
     proto: Request,
     /// The function's value.
     pid: BindId,
-    ftyp: Arc<FnType>,
+    ftyp: Gc<FnType>,
     scope: Scope,
     top_id: ExprId,
     /// Requests not yet given an instance.
@@ -203,7 +202,7 @@ impl Request {
     fn new(
         ctx: &mut CompileCtx,
         function: Result<BindId, Value>,
-        ftyp: &Arc<FnType>,
+        ftyp: &Gc<FnType>,
         scope: &Scope,
         top_id: ExprId,
     ) -> Self {
@@ -252,7 +251,7 @@ impl<Q: Reply> Handler<Q> {
     fn with(
         proto: Request,
         pid: BindId,
-        ftyp: Arc<FnType>,
+        ftyp: Gc<FnType>,
         scope: Scope,
         top_id: ExprId,
     ) -> Self {
@@ -423,7 +422,7 @@ impl<Q: Reply> Handler<Q> {
         let call = genn::Callback::image_decode(ctx, buf)?;
         let relay = ErrorRelay::image_decode(ctx, buf)?;
         let pid = BindId::decode(buf)?;
-        let ftyp = Arc::new(FnType::decode(buf)?);
+        let ftyp = Gc::new(FnType::decode(buf)?);
         let scope = image::scope_decode(buf)?;
         let top_id = ExprId::decode(buf)?;
         Ok(Self::with(Request::with(call, relay), pid, ftyp, scope, top_id))

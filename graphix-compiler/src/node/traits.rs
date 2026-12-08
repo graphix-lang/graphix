@@ -16,8 +16,8 @@ use super::{
     lambda::LambdaDef,
 };
 use crate::{
-    BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Scope,
-    SourcePosition, TagValue, Update, bailat,
+    BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Gc, GcSlice, Node, NodeView,
+    Scope, SourcePosition, TagValue, Update, bailat,
     env::{
         Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
         TraitMethodSig, scope_is_under,
@@ -69,7 +69,7 @@ pub(crate) fn scoped_sig(
     scope: &ModPath,
     known: &mut AHashMap<ArcStr, TVar>,
 ) -> Result<FnType> {
-    let parsed = Type::Fn(Arc::new(parsed.scope_refs_named(scope, known)));
+    let parsed = Type::Fn(Gc::new(parsed.scope_refs_named(scope, known)));
     parsed.seed_refs(env);
     match &parsed.rewrite_declared_args(env)? {
         Type::Fn(ft) => Ok((**ft).clone()),
@@ -109,7 +109,7 @@ pub(crate) fn method_sig(
         _ => a.clone(),
     });
     Ok(FnType {
-        args: Arc::from_iter(args),
+        args: GcSlice::from_iter(args),
         quantifiers: Arc::from_iter(quantifiers.drain(..)),
         ..ft
     })
@@ -163,7 +163,7 @@ pub(crate) fn method_decl(
     Ok(TraitMethodSig {
         name: m.name.name.clone(),
         pos: m.name.pos_or(pos),
-        typ: Arc::new(method_sig(env, &m.typ, tref, scope)?),
+        typ: Gc::new(method_sig(env, &m.typ, tref, scope)?),
         self_index: m.self_index,
         requires: Arc::from_iter(requires),
     })
@@ -587,7 +587,7 @@ fn reads_binding(value: &Expr) -> bool {
 /// is, so it carries a generic binding's scheme, and [`implements`] holds
 /// it to `sig`.
 fn signature_of(value: &Expr, sig: &FnType) -> Option<Type> {
-    (!reads_binding(value)).then(|| Type::Fn(Arc::new(sig.clone())))
+    (!reads_binding(value)).then(|| Type::Fn(Gc::new(sig.clone())))
 }
 
 /// A method's written type holding a variable of its own beside a member
@@ -619,10 +619,10 @@ pub(crate) fn trait_ref(
     pos: SourcePosition,
     ori: &Arc<Origin>,
 ) -> Type {
-    Type::Ref(Arc::new(TypeRef::new(
+    Type::Ref(Gc::new(TypeRef::new(
         scope.clone(),
         ModPath::from([name.clone()]),
-        Arc::from_iter([]),
+        GcSlice::from_iter([]),
         Some(pos),
         Some(ori.clone()),
     )))
@@ -2016,7 +2016,7 @@ impl Update for Impl {
         for d in self.trait_def.methods.iter() {
             let Some(id) = self.def.methods.get(d.name.as_str()) else { continue };
             let Some(bind) = ctx.env.by_id.get(id) else { continue };
-            let declared = Type::Fn(Arc::new(method_sig_at(&d.typ, &self.def.target)));
+            let declared = Type::Fn(Gc::new(method_sig_at(&d.typ, &self.def.target)));
             let told = |e: anyhow::Error| {
                 let told = format_compact!(
                     "method {} of impl {} for {} does not implement the declared {}",
@@ -2196,8 +2196,8 @@ impl CallSite {
                                 if j == i { receiver.clone() } else { a.typ.clone() };
                             FnArgType { kind: a.kind.clone(), typ }
                         });
-                        let args = Arc::from_iter(args);
-                        self.ftype = Some(Arc::new(FnType { args, ..(**ftype).clone() }))
+                        let args = GcSlice::from_iter(args);
+                        self.ftype = Some(Gc::new(FnType { args, ..(**ftype).clone() }))
                     }
                     ctor
                 }
@@ -2363,7 +2363,7 @@ impl CallSite {
                     self.spec,
                     "no implementation of {} for {mem}, a member of the self type {}",
                     def.name,
-                    Type::Set(Arc::from_iter(members.iter().cloned()))
+                    Type::Set(GcSlice::from_iter(members.iter().cloned()))
                 )
             };
             let bind = method_bind(def, m, &im, mem).at(&self.spec)?;

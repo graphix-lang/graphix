@@ -5,9 +5,10 @@
 //! consistent with each other.
 
 use crate::{
-    LambdaId, SourcePosition,
+    Gc, GcSlice, LambdaId, SourcePosition,
     env::{Env, TraitMethodRef},
     expr::{At, Expr, ModPath, Origin, Told, WrittenAt},
+    gc::{Trace, TraceResult, Visitor},
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability,
@@ -238,7 +239,9 @@ pub(super) fn match_head(
                         .or_else(|| match &p.cell_lower()[..] {
                             [] => None,
                             [one] => Some(one.clone()),
-                            many => Some(Type::Set(Arc::from_iter(many.iter().cloned()))),
+                            many => {
+                                Some(Type::Set(GcSlice::from_iter(many.iter().cloned())))
+                            }
                         })
                         .or_else(|| match &p.cell_above()[..] {
                             [] => None,
@@ -410,20 +413,30 @@ impl Left {
         let id = strictly_identical;
         match (self, other) {
             (Left::Held(p), Left::Held(q)) => {
-                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1))
+                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1))
             }
             (Left::Compared(p), Left::Compared(q)) => {
-                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1) && p.2 == q.2)
+                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1) && p.2 == q.2)
             }
             (Left::Asked(p), Left::Asked(q)) => {
-                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && p.2 == q.2)
+                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && p.2 == q.2)
             }
             (Left::Single(u), Left::Single(w)) => u.same_cell(w),
             (Left::Waiting(s, u), Left::Waiting(t, w)) => {
-                (Arc::ptr_eq(s, t) || s.written_at(t)) && id(u, w)
+                (Gc::ptr_eq(s, t) || s.written_at(t)) && id(u, w)
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Asked(pub Type, pub SmallVec<[Type; 1]>, pub ArcStr);
+
+unsafe impl Trace for Asked {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.0.trace(visitor)?;
+        self.1.trace(visitor)
     }
 }
 
@@ -433,19 +446,46 @@ impl Left {
 pub(crate) enum Left {
     /// A type below a union more than one of whose members could take
     /// it.
-    Held(Arc<(Type, Type)>),
+    Held(Gc<(Type, Type)>),
     /// A cell inside the definition that takes more than one value, and
     /// must be of one type in each instance.
     Single(TVar),
     /// A select waiting on a type.
-    Waiting(Arc<Template>, Type),
+    Waiting(Gc<Template>, Type),
     /// The operands of a comparison, one of whose types must hold the
     /// other's, and whether it is an ordering.
-    Compared(Arc<(Type, Type, bool)>),
+    Compared(Gc<(Type, Type, bool)>),
     /// A type one of the definition's cells was fixed to, the predicates
     /// that cell carries and its name: they hold of what the type is in
     /// each instance.
-    Asked(Arc<(Type, SmallVec<[Type; 1]>, ArcStr)>),
+    Asked(Gc<Asked>),
+}
+
+unsafe impl Trace for Known {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.feeders.trace(visitor)?;
+        self.sinks.trace(visitor)?;
+        self.from.trace(visitor)?;
+        for (u, _, _) in self.uses.iter() {
+            u.trace(visitor)?;
+        }
+        self.left.trace(visitor)
+    }
+}
+
+unsafe impl Trace for Left {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        match self {
+            Left::Held(p) => p.trace(visitor),
+            Left::Single(v) => v.trace(visitor),
+            Left::Waiting(of, t) => {
+                of.trace(visitor)?;
+                t.trace(visitor)
+            }
+            Left::Compared(p) => p.trace(visitor),
+            Left::Asked(a) => a.trace(visitor),
+        }
+    }
 }
 
 /// A call's argument: its label, if it is passed by one, and its type.
@@ -487,7 +527,7 @@ pub enum Use {
     Select(usize),
     /// [`Use::Select`] as a cell keeps it: with the select as written,
     /// which a later copy of the cell is routed down a copy of.
-    Routed(usize, Arc<Template>),
+    Routed(usize, Gc<Template>),
     /// The receiver of a call of a method whose type the receiver's
     /// decides (a trait whose `self` is a constructor): `typings` is the
     /// method as each implementation types it, a scheme each; the call
@@ -496,7 +536,7 @@ pub enum Use {
     /// goes to `throws`, and the typing's cells are made at `level`.
     Method {
         name: ArcStr,
-        typings: Arc<[Type]>,
+        typings: GcSlice<Type>,
         receiver: usize,
         at: usize,
         args: SmallVec<[Arg; 4]>,
@@ -504,6 +544,35 @@ pub enum Use {
         throws: Type,
         level: Level,
     },
+}
+
+unsafe impl Trace for Use {
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        match self {
+            Use::Field { out, .. }
+            | Use::Index { out, .. }
+            | Use::Element { out }
+            | Use::Write { value: out } => out.trace(visitor),
+            Use::Call { args, out, throws } => {
+                args.trace(visitor)?;
+                out.trace(visitor)?;
+                throws.trace(visitor)
+            }
+            Use::With { fields, out } => {
+                fields.trace(visitor)?;
+                out.trace(visitor)
+            }
+            Use::Defaults { labels, .. } => labels.trace(visitor),
+            Use::Select(_) => Ok(()),
+            Use::Routed(_, of) => of.trace(visitor),
+            Use::Method { typings, args, out, throws, .. } => {
+                typings.trace(visitor)?;
+                args.trace(visitor)?;
+                out.trace(visitor)?;
+                throws.trace(visitor)
+            }
+        }
+    }
 }
 
 impl Use {
@@ -928,7 +997,7 @@ pub struct Solving {
     /// What a definition asked of a type its variables decide, which
     /// this instance of it judges: the type, the predicates and the name
     /// of the variable they bound.
-    asked: Vec<Arc<(Type, SmallVec<[Type; 1]>, ArcStr)>>,
+    asked: Vec<Gc<Asked>>,
     /// Which of its writes this solver keeps for the check around it.
     keeps: Keeps,
     /// The writes it kept ([`Kept`]), in order.
@@ -2562,8 +2631,8 @@ impl Solving {
                     },
                     typ: self.extrude(&a.typ, !pos, at),
                 });
-                let args = Arc::from_iter(args);
-                Type::Fn(Arc::new(FnType {
+                let args = GcSlice::from_iter(args);
+                Type::Fn(Gc::new(FnType {
                     args,
                     vargs: ft.vargs.as_ref().map(|t| self.extrude(t, !pos, at)),
                     rtype: self.extrude(&ft.rtype, pos, at),
@@ -3075,7 +3144,7 @@ pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type;
     // text; over an operand no value reaches there is none to take
     if raises && null && nulls {
         let text = Type::Primitive(Typ::String.into());
-        let raised = (ArcStr::from("NullError"), Arc::from_iter([text]));
+        let raised = (ArcStr::from("NullError"), GcSlice::from_iter([text]));
         payloads.push(Type::Variant(raised.0, raised.1, Default::default()))
     }
     // a raise extends a chain rather than nesting it: an error that is a
@@ -3136,7 +3205,7 @@ fn undecided_member(env: &Env, u: &Type) -> Result<bool> {
                 true => Type::Any,
                 false => p.clone(),
             });
-            let any = Type::Ref(Arc::new(r.with_params(Arc::from_iter(params))));
+            let any = Type::Ref(Gc::new(r.with_params(GcSlice::from_iter(params))));
             matches!(stands_for(env, &any)?, Type::Any)
         }
         _ => false,
@@ -3591,8 +3660,8 @@ fn strip_unused_defaults(def: &Type, at: &Type, leaves: &[ArcStr]) -> Option<Typ
             },
         })
         .collect();
-    f.args = Arc::from_iter(args);
-    Some(Type::Fn(Arc::new(f)))
+    f.args = GcSlice::from_iter(args);
+    Some(Type::Fn(Gc::new(f)))
 }
 
 /// [`instance`], copying the cells deeper than `above`.
@@ -5999,10 +6068,10 @@ impl Solving {
                 .filter(|c| matches!(c, Type::Bound(_)))
                 .collect();
             self.hold_shape(env, &v, &t)?;
-            let asked = Arc::new((t, predicates, v.name.clone()));
+            let asked = Gc::new(Asked(t, predicates, v.name.clone()));
             self.leave(&asked.0, |ls| {
                 let same =
-                    |l: &Left| matches!(l, Left::Asked(a) if Arc::ptr_eq(a, &asked));
+                    |l: &Left| matches!(l, Left::Asked(a) if Gc::ptr_eq(a, &asked));
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
@@ -6055,10 +6124,10 @@ impl Solving {
                     made: made.clone(),
                 });
             }
-            let pair = Arc::new((a, b, ordered));
+            let pair = Gc::new((a, b, ordered));
             let judges = |ls: &[Left]| {
                 let same =
-                    |l: &Left| matches!(l, Left::Compared(p) if Arc::ptr_eq(p, &pair));
+                    |l: &Left| matches!(l, Left::Compared(p) if Gc::ptr_eq(p, &pair));
                 (!ls.iter().any(same)).then(|| Left::Compared(pair.clone()))
             };
             // the variables a waiting cell reaches carry it to each copy
@@ -6078,7 +6147,7 @@ impl Solving {
                 let waits = |ls: &[Left]| {
                     let same = |l: &Left| match l {
                         Left::Waiting(t, u) => {
-                            Arc::ptr_eq(t, &of) && strictly_identical(u, &w)
+                            Gc::ptr_eq(t, &of) && strictly_identical(u, &w)
                         }
                         _ => false,
                     };
@@ -6370,7 +6439,11 @@ impl Solving {
                     }
                     Left::Asked(asked) => {
                         let t = self.copy(&asked.0, above, at, copies);
-                        self.asked.push(Arc::new((t, asked.1.clone(), asked.2.clone())))
+                        self.asked.push(Gc::new(Asked(
+                            t,
+                            asked.1.clone(),
+                            asked.2.clone(),
+                        )))
                     }
                     Left::Single(u) => {
                         self.copy(&Type::TVar(u.clone()), above, at, copies);
@@ -6756,16 +6829,16 @@ impl Solving {
             let left = v.cell().read().solving.as_ref().map(|k| k.left.clone());
             for l in left.into_iter().flatten() {
                 let l = match l {
-                    Left::Held(pair) => Left::Held(Arc::new((
+                    Left::Held(pair) => Left::Held(Gc::new((
                         self.copy(&pair.0, above, at, copies),
                         self.copy(&pair.1, above, at, copies),
                     ))),
-                    Left::Compared(pair) => Left::Compared(Arc::new((
+                    Left::Compared(pair) => Left::Compared(Gc::new((
                         self.copy(&pair.0, above, at, copies),
                         self.copy(&pair.1, above, at, copies),
                         pair.2,
                     ))),
-                    Left::Asked(asked) => Left::Asked(Arc::new((
+                    Left::Asked(asked) => Left::Asked(Gc::new(Asked(
                         self.copy(&asked.0, above, at, copies),
                         asked.1.clone(),
                         asked.2.clone(),
@@ -6963,7 +7036,7 @@ impl Solving {
                     }
                 } else if avs.iter().chain(bvs.iter()).any(quantified) {
                     self.held[i].2 = true;
-                    let pair = Type::Tuple(Arc::from_iter([a.clone(), b.clone()]));
+                    let pair = Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
                     self.leave(&pair, |ls| {
                         let same = |l: &Left| match l {
                             Left::Held(p) => {
@@ -6973,7 +7046,7 @@ impl Solving {
                             _ => false,
                         };
                         (!ls.iter().any(same))
-                            .then(|| Left::Held(Arc::new((a.clone(), b.clone()))))
+                            .then(|| Left::Held(Gc::new((a.clone(), b.clone()))))
                     })
                 }
             }
@@ -7564,7 +7637,7 @@ impl Solving {
             self.judge_cell(env, &v).map_err(|e| self.placed_at(&v, e))?
         }
         for asked in std::mem::take(&mut self.asked) {
-            let (t, predicates, name) = &*asked;
+            let Asked(t, predicates, name) = &*asked;
             self.hold(env, name, predicates, &deep(t))?
         }
         if self.deriving {
@@ -8687,7 +8760,7 @@ impl Solving {
                 let fs = fs
                     .iter()
                     .map(|(n, t, at)| (n.clone(), new(n).unwrap_or(t).clone(), *at));
-                let updated = Type::Struct(Arc::from_iter(fs));
+                let updated = Type::Struct(GcSlice::from_iter(fs));
                 self.constrain(env, &updated, out).map(|()| true)
             }
             (Type::Abstract { id, params }, Use::Index { i: 0, out, write, from }) => {

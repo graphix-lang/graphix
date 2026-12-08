@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
-    Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, InitFn, LambdaId,
+    Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, Gc, InitFn, LambdaId,
     Node, Notify, Refs, Scope, Tag, TagValue, TagView, WriteTarget,
     env::Env,
     expr::{Arg, ArgKind, ExprId, StructurePattern, WrittenAt},
@@ -249,7 +249,7 @@ struct WrapperApply {
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
     call: genn::Callback,
     arg_state: SmallVec<[ArgState; 4]>,
-    typ: Arc<FnType>,
+    typ: Gc<FnType>,
     out: Resident,
 }
 
@@ -395,8 +395,8 @@ impl Apply for WrapperApply {
         self.call.typecheck0(ctx)
     }
 
-    fn typ(&self) -> Arc<FnType> {
-        Arc::clone(&self.typ)
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
     }
 
     fn refs(&self, refs: &mut Refs) {
@@ -457,7 +457,7 @@ pub(crate) struct QueueFn {
     fid: BindId,
     /// Resolved fn type of `f`. Filled in during the CallSite typecheck
     /// phase.
-    ftyp: Option<Arc<FnType>>,
+    ftyp: Option<Gc<FnType>>,
     /// The wrapped LambdaDef value, emitted as the queuefn call site's
     /// output. Built lazily once `ftyp` and `f`'s value are known.
     lambda: Option<Value>,
@@ -477,7 +477,7 @@ impl BuiltIn for QueueFn {
         let last_written_depth = i64::decode(buf)?;
         let fid = BindId::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
-        let ftyp = Option::<FnType>::decode(buf)?.map(Arc::new);
+        let ftyp = Option::<FnType>::decode(buf)?.map(Gc::new);
         let scope = image::scope_decode(buf)?;
         ctx.record_ref(fid, top_id);
         let state = Arc::new(Mutex::new(QueueState::with(
@@ -516,7 +516,7 @@ impl QueueFn {
     fn with(
         state: StateRef,
         fid: BindId,
-        ftyp: Option<Arc<FnType>>,
+        ftyp: Option<Gc<FnType>>,
         top_id: ExprId,
         scope: Scope,
     ) -> Self {
@@ -628,7 +628,7 @@ impl Apply for QueueFn {
             // `f` value carries the LambdaDef to derive the type from.
             if self.ftyp.is_none() {
                 if let Some(def) = v.downcast_ref::<LambdaDef>() {
-                    self.ftyp = Some(Arc::new(def.typ.reset_tvars()));
+                    self.ftyp = Some(Gc::new(def.typ.reset_tvars()));
                 }
             }
             ctx.deliver(self.fid, TagValue::tagged(v, tag), Notify::Walk);
@@ -711,7 +711,7 @@ fn build_wrapper_apply(
     _args: &mut [Node],
     state: StateRef,
     fid: BindId,
-    ftyp: Arc<FnType>,
+    ftyp: Gc<FnType>,
     tid: ExprId,
 ) -> Result<Box<dyn Apply>> {
     let scope = scope.append(&format_compact!("qfn{}", LambdaId::new().inner()));
@@ -732,7 +732,7 @@ fn build_wrapper_apply(
 
 /// The function type `ft.args[idx]` holds, through bindings and type
 /// references: the signature's `Function` bound promises one.
-fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<Arc<FnType>> {
+fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<Gc<FnType>> {
     let mut typ = ft.args.get(idx)?.typ.with_deref(|t| t.cloned())?;
     loop {
         typ = match &typ {

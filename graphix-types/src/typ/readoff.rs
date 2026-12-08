@@ -390,8 +390,9 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
                 }
             },
             Type::Set(ms) => {
-                let ms = Type::cow_slice(ms, |m| go(m, subst, active))?;
-                Some(Type::flatten_set(ms.iter().cloned()))
+                let mut ms: LPooled<Vec<_>> =
+                    Type::cow_slice(ms, |m| go(m, subst, active))?;
+                Some(Type::flatten_set(ms.drain(..)))
             }
             t => t.cow_children(&mut |c| go(c, subst, active)),
         })

@@ -1799,7 +1799,7 @@ impl GX {
                 genn::reference(&mut self.ctx.view(), *id, arg.typ.clone(), eid)
             })
             .collect::<smallvec::SmallVec<[_; 2]>>();
-        let fnode = genn::constant(v.clone(), Type::Fn(Arc::new(callee)));
+        let fnode = genn::constant(v.clone(), Type::Fn(crate::Gc::new(callee)));
         let mut n = genn::apply(fnode, Scope::root(), argn, &ftype, eid)?;
         self.ctx.view().open_compile_frame(eid);
         if let Err(e) = crate::check_and_fuse_with(

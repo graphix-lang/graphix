@@ -17,13 +17,13 @@ mod env;
 pub use env::{lexical_decode, lexical_encode};
 
 use crate::{
-    BindId, CFlag, LambdaId, LambdaInstanceId, SourcePosition,
+    BindId, CFlag, Gc, GcSlice, LambdaId, LambdaInstanceId, SourcePosition,
     expr::{Expr, ExprId, ModPath, Origin, Source, WrittenAt},
     ids::{IdRelocation, IdSpan, IdSpans},
     typ::{
         FnType, MapType, ResolvedRef, TVar, Type,
         fntyp::LambdaIds,
-        tvar::{Arena, ArenaRef, CellLock, CellRef, InArena, TCell, TVarId},
+        tvar::{CellLock, CellRef, TCell, TVarId},
     },
 };
 use ahash::AHashMap;
@@ -431,9 +431,6 @@ pub struct ImageDecoder {
     /// The handle the session holds this decoder by, for a definition
     /// that decodes part of the image later.
     shared: Weak<Mutex<ImageDecoder>>,
-    /// The epoch the image's cells are made in: every decode enters it,
-    /// and what it restores (the env, the definitions) keeps it.
-    arena: ArenaRef,
 }
 
 /// A session's decoder as the context and its restored definitions
@@ -491,7 +488,6 @@ impl ImageDecoder {
             relocations,
             ext: None,
             shared: Weak::new(),
-            arena: Arena::new(),
         })
     }
 
@@ -582,7 +578,6 @@ impl Drop for EncodeImage<'_> {
 pub struct DecodeImage<'a> {
     prev: Option<NonNull<ImageDecoder>>,
     prev_ids: Relocations,
-    _in_arena: crate::typ::tvar::InArena,
     _decoder: PhantomData<&'a mut ImageDecoder>,
 }
 
@@ -595,10 +590,9 @@ impl<'a> DecodeImage<'a> {
 
     fn new(decoder: &'a mut ImageDecoder) -> Self {
         let relocations = decoder.relocations;
-        let _in_arena = InArena::enter(decoder.arena.clone());
         let prev = DECODER.replace(Some(NonNull::from(decoder)));
         let prev_ids = relocations.install();
-        DecodeImage { prev, prev_ids, _in_arena, _decoder: PhantomData }
+        DecodeImage { prev, prev_ids, _decoder: PhantomData }
     }
 }
 
@@ -1348,11 +1342,11 @@ pub fn unknown_tag<T>(_: u8) -> Result<T, PackError> {
 /// another node's key.
 #[allow(dead_code)]
 pub(crate) enum KeyedNode {
-    Types(Arc<[Type]>),
-    Type(Arc<Type>),
-    Fn(Arc<FnType>),
-    Fields(Arc<[(ArcStr, Type, WrittenAt)]>),
-    Map(Arc<MapType>),
+    Types(GcSlice<Type>),
+    Type(Gc<Type>),
+    Fn(Gc<FnType>),
+    Fields(GcSlice<(ArcStr, Type, WrittenAt)>),
+    Map(Gc<MapType>),
 }
 
 /// Append the interned key of the shared type node at `ptr`, walking
@@ -1560,7 +1554,7 @@ pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
             let tv = TVar::from_parts_placeholder(name, id);
             enter(Obj::TVar(tv.clone()))?;
             let cell = cell_decode(sub)?;
-            tv.write().cell = cell.link();
+            tv.write().cell = cell;
             Ok(tv)
         },
         |b| tvar_decode(b),
@@ -1980,7 +1974,7 @@ mod tests {
     #[test]
     fn a_self_constrained_tvar_is_one_wrapper() {
         let a = TVar::empty_named(literal!("a"));
-        a.add_cell_constraint(Type::Array(Arc::new(Type::TVar(a.clone()))));
+        a.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
         let mut enc = ImageEncoder::new();
         let packed = pack_all(&[Type::TVar(a)], &mut enc);
         let mut dec = packed.decoder(&enc);
@@ -2022,7 +2016,7 @@ mod tests {
         let b = a.renamed(literal!("b"));
         assert!(a.same_cell(&b));
         let c = TVar::named(literal!("c"), Type::TVar(a.clone()));
-        let typ = Type::Tuple(Arc::from_iter([
+        let typ = Type::Tuple(GcSlice::from_iter([
             Type::TVar(a.clone()),
             Type::TVar(b.clone()),
             Type::TVar(a.clone()),
@@ -2135,14 +2129,14 @@ mod tests {
         use netidx_value::Typ;
         let a = TVar::empty_named(literal!("a"));
         let tuple = |tv: &TVar| {
-            Type::Tuple(Arc::from_iter([
+            Type::Tuple(GcSlice::from_iter([
                 Type::Primitive(Typ::I64.into()),
                 Type::TVar(tv.clone()),
             ]))
         };
         let (t1, t2) = (tuple(&a), tuple(&a));
         let other = tuple(&TVar::empty_named(literal!("a")));
-        assert!(!Arc::ptr_eq(
+        assert!(!GcSlice::ptr_eq(
             match &t1 {
                 Type::Tuple(x) => x,
                 _ => unreachable!(),
@@ -2168,8 +2162,8 @@ mod tests {
             else {
                 panic!("{d1:?} {d2:?} {d3:?}")
             };
-            assert!(Arc::ptr_eq(x1, x2), "equal types decode to one value");
-            assert!(!Arc::ptr_eq(x1, x3));
+            assert!(GcSlice::ptr_eq(x1, x2), "equal types decode to one value");
+            assert!(!GcSlice::ptr_eq(x1, x3));
             let (Type::TVar(v1), Type::TVar(v3)) = (&x1[1], &x3[1]) else { panic!() };
             assert_ne!(
                 v1.wrapper_addr(),
@@ -2309,9 +2303,11 @@ mod decode_tests {
     fn knot() -> (Bytes, Vec<(u64, u64)>, IdCounts, usize) {
         let a = TVar::empty_named(literal!("a"));
         let b = TVar::empty_named(literal!("b"));
-        let tup =
-            Type::Tuple(Arc::from_iter([Type::TVar(a.clone()), Type::TVar(b.clone())]));
-        let t = Type::Set(Arc::from_iter([Type::Primitive(Typ::I64.into()), tup]));
+        let tup = Type::Tuple(GcSlice::from_iter([
+            Type::TVar(a.clone()),
+            Type::TVar(b.clone()),
+        ]));
+        let t = Type::Set(GcSlice::from_iter([Type::Primitive(Typ::I64.into()), tup]));
         a.add_cell_constraint(t.clone());
         b.add_cell_constraint(t.clone());
         let mut enc = ImageEncoder::new();
@@ -2348,7 +2344,7 @@ mod decode_tests {
             assert_eq!(cs.len(), 1, "{t:?}");
             // one ordinal, one value: the read's result is the stored type
             let Type::Set(cms) = &cs[0] else { panic!("{:?}", cs[0]) };
-            assert!(Arc::ptr_eq(ms, cms), "the read returned a second copy of X");
+            assert!(GcSlice::ptr_eq(ms, cms), "the read returned a second copy of X");
         }
     }
 
@@ -2471,10 +2467,10 @@ mod decode_tests {
         let core = ModPath::from(["core"]);
         env.lexical.modules.insert_cow(core.clone());
         let param = TVar::empty_named(literal!("a"));
-        let body = Type::Struct(Arc::from_iter([
+        let body = Type::Struct(GcSlice::from_iter([
             (
                 literal!("cause"),
-                Type::Set(Arc::from_iter([
+                Type::Set(GcSlice::from_iter([
                     Type::err_chain(Type::TVar(param.clone())),
                     Type::Primitive(netidx_value::Typ::Null.into()),
                 ])),
@@ -2497,7 +2493,7 @@ mod decode_tests {
         let a_var = TVar::empty_named(literal!("_a"));
         a_var.cell().write().set_binding(Some(Type::Variant(
             literal!("A"),
-            Arc::from_iter([]),
+            GcSlice::from_iter([]),
             WrittenAt::default(),
         )));
         let chain_a = Type::err_chain(Type::TVar(a_var));
@@ -2529,7 +2525,7 @@ mod decode_tests {
                     &back_env,
                     &Type::Variant(
                         literal!("B"),
-                        Arc::from_iter([]),
+                        GcSlice::from_iter([]),
                         WrittenAt::default(),
                     ),
                     &Type::TVar(b_var),

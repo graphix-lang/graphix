@@ -1,10 +1,11 @@
 use crate::{
-    AddrMap, AddrSet, LambdaId, PRINT_FLAGS, PrintFlag,
+    AddrMap, AddrSet, Gc, GcSlice, LambdaId, PRINT_FLAGS, PrintFlag,
     env::Env,
     expr::{
         ModPath,
         print::{PrettyBuf, PrettyDisplay},
     },
+    gc::{Trace, TraceResult, Visitor},
     image,
     typ::{
         Mutability, TVar, TVarsSeen, Type, bounds, key_text,
@@ -47,6 +48,23 @@ pub enum FnArgKind {
     Labeled { name: ArcStr, default: Option<DefaultType> },
 }
 
+unsafe impl Trace for FnArgKind {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        match self {
+            FnArgKind::Positional { .. } => true,
+            FnArgKind::Labeled { default, .. } => default.is_acyclic(),
+        }
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        match self {
+            FnArgKind::Positional { .. } => Ok(()),
+            FnArgKind::Labeled { default, .. } => default.trace(visitor),
+        }
+    }
+}
+
 /// The type of what a call that leaves a label out passes.
 #[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[pack(unwrapped)]
@@ -59,6 +77,23 @@ pub enum DefaultType {
     /// A trait method's own label: a call that leaves it out passes the
     /// default of the implementation its receiver picks, whatever its type.
     Each,
+}
+
+unsafe impl Trace for DefaultType {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        match self {
+            DefaultType::Param | DefaultType::Each => true,
+            DefaultType::Of(t) => t.is_acyclic(),
+        }
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        match self {
+            DefaultType::Param | DefaultType::Each => Ok(()),
+            DefaultType::Of(t) => t.trace(visitor),
+        }
+    }
 }
 
 impl DefaultType {
@@ -192,6 +227,18 @@ pub struct FnArgType {
     pub typ: Type,
 }
 
+unsafe impl Trace for FnArgType {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        self.kind.is_acyclic() && self.typ.is_acyclic()
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.kind.trace(visitor)?;
+        self.typ.trace(visitor)
+    }
+}
+
 impl FnArgType {
     pub fn name(&self) -> Option<&ArcStr> {
         self.kind.name()
@@ -246,7 +293,7 @@ impl LambdaIds {
 /// [`FnType::constraint_view`] derives the listing from reachable cells.
 #[derive(Debug, Clone)]
 pub struct FnType {
-    pub args: Arc<[FnArgType]>,
+    pub args: GcSlice<FnArgType>,
     pub vargs: Option<Type>,
     pub rtype: Type,
     pub throws: Type,
@@ -258,6 +305,23 @@ pub struct FnType {
     pub quantifiers: Arc<[ArcStr]>,
     /// Every LambdaId this type might represent.
     pub lambda_ids: LambdaIds,
+}
+
+unsafe impl Trace for FnType {
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        GcSlice::is_acyclic(&self.args)
+            && self.vargs.is_acyclic()
+            && self.rtype.is_acyclic()
+            && self.throws.is_acyclic()
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.args.trace(visitor)?;
+        self.vargs.trace(visitor)?;
+        self.rtype.trace(visitor)?;
+        self.throws.trace(visitor)
+    }
 }
 
 /// Signature vars in their deterministic order, by (name, TVarId):
@@ -288,7 +352,7 @@ thread_local! {
     /// signature it pins, so a walk collects each signature's once rather
     /// than once per signature above it. A cell's handle follows its
     /// aliases, so an entry stands while the parse aliases.
-    static POSITIONS: RefCell<AddrMap<(Arc<FnType>, Vec<(ArcStr, TVar)>)>> =
+    static POSITIONS: RefCell<AddrMap<(Gc<FnType>, Vec<(ArcStr, TVar)>)>> =
         RefCell::new(AddrMap::default());
     /// For the outermost `for_each_part` call: what each nested quantified
     /// signature holds from outside itself, as `collect_held` finds it,
@@ -317,7 +381,7 @@ struct FreeCells {
 
 /// What `collect_held` found of a signature: the signature, the cells, and
 /// the guard keys the walk entered, sorted, which it found them under.
-type FreeEntry = (Arc<FnType>, Vec<(ArcStr, TVar)>, Vec<usize>);
+type FreeEntry = (Gc<FnType>, Vec<(ArcStr, TVar)>, Vec<usize>);
 
 impl FreeCells {
     /// The entries that still stand: none after a cell write.
@@ -524,8 +588,8 @@ fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, TVar>) {
 /// cut is the same under every set of guards that holds none of the
 /// signatures and cells it entered them for, and one that found nothing
 /// finds nothing under any.
-pub(super) fn free_cells(ft: &Arc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
-    let key = Arc::as_ptr(ft) as usize;
+pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
+    let key = Gc::as_ptr(ft) as usize;
     let hit = FREE.with_borrow_mut(|m| match m.current().get(&key) {
         Some((_, cells, entered)) if cells.is_empty() || !Walking::holds_any(entered) => {
             for (name, tv) in cells {
@@ -558,8 +622,8 @@ pub(super) fn free_cells(ft: &Arc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
 
 /// The cells `ft`'s positions name, its own quantifiers' included, into
 /// `out`: memoized while a `for_each_part` walk is in progress.
-pub(super) fn position_cells(ft: &Arc<FnType>, out: &mut AHashMap<ArcStr, TVar>) {
-    let key = Arc::as_ptr(ft) as usize;
+pub(super) fn position_cells(ft: &Gc<FnType>, out: &mut AHashMap<ArcStr, TVar>) {
+    let key = Gc::as_ptr(ft) as usize;
     let hit = POSITIONS.with_borrow(|m| {
         m.get(&key).map(|(_, cells)| {
             for (name, tv) in cells {
@@ -858,7 +922,7 @@ impl FnType {
     /// conjuncts' are the quantifiers' already: a parse names each written
     /// name once ([`written_name`]), a compile copies by name
     /// ([`Type::scope_refs_named`]).
-    pub fn declaring(mut self, constraints: &[(TVar, Type)]) -> Result<Arc<Self>> {
+    pub fn declaring(mut self, constraints: &[(TVar, Type)]) -> Result<Gc<Self>> {
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
         for (tv, _) in constraints.iter() {
@@ -868,7 +932,7 @@ impl FnType {
             }
         }
         self.quantifiers = Arc::from_iter(names.drain(..));
-        let ft = Arc::new(self);
+        let ft = Gc::new(self);
         seed_conjuncts(&known, constraints.iter().map(|(tv, tc)| (tv, tc.clone())))?;
         Ok(ft)
     }
@@ -1075,7 +1139,7 @@ impl Hash for FnType {
 impl Default for FnType {
     fn default() -> Self {
         Self {
-            args: Arc::from_iter([]),
+            args: GcSlice::from_iter([]),
             vargs: None,
             rtype: Default::default(),
             throws: Default::default(),
@@ -1352,7 +1416,7 @@ impl FnType {
         self.collect_tvars(&mut all);
         let mut standing: LPooled<AHashSet<usize>> = LPooled::take();
         standing.extend(held.iter().filter_map(TVar::open_cell).map(|c| c.cell_addr()));
-        standing_cells(&Type::Fn(Arc::new(self.clone())), &mut standing);
+        standing_cells(&Type::Fn(Gc::new(self.clone())), &mut standing);
         let mut autos: LPooled<Vec<(ArcStr, usize)>> = LPooled::take();
         for (name, tv) in all.iter() {
             if let Some(open) = tv.open_cell()
@@ -1492,7 +1556,7 @@ impl FnType {
         if !unowned {
             return self.clone();
         }
-        match &bounds::instantiate(&Type::Fn(Arc::new(self.clone())), at) {
+        match &bounds::instantiate(&Type::Fn(Gc::new(self.clone())), at) {
             Type::Fn(ft) => (**ft).clone(),
             t => unreachable!("a use of a signature is {t}"),
         }
@@ -1712,7 +1776,7 @@ impl Type {
     /// type holds.
     pub fn name_auto_variables(&self, held: &[TVar]) -> Self {
         crate::stack::ensure_sufficient(|| match self {
-            Type::Fn(ft) => Type::Fn(Arc::new(ft.name_auto_variables(held))),
+            Type::Fn(ft) => Type::Fn(Gc::new(ft.name_auto_variables(held))),
             t => t
                 .cow_children(&mut |c| Some(c.name_auto_variables(held)))
                 .unwrap_or_else(|| t.clone()),
@@ -2036,7 +2100,7 @@ impl FnType {
         buf: &mut impl Buf,
         own: Option<LambdaId>,
     ) -> Result<Self, PackError> {
-        let args = <Arc<[FnArgType]> as Pack>::decode(buf)?;
+        let args = <GcSlice<FnArgType> as Pack>::decode(buf)?;
         let vargs = <Option<Type> as Pack>::decode(buf)?;
         let rtype = <Type as Pack>::decode(buf)?;
         let throws = <Type as Pack>::decode(buf)?;
@@ -2097,10 +2161,10 @@ impl Pack for FnType {
 #[cfg(test)]
 mod tests {
     use crate::{
+        Gc, GcSlice,
         expr::parser::parse_fn_type,
         typ::{FnArgKind, FnArgType, FnType, TVar, Type},
     };
-    use triomphe::Arc;
 
     /// A walk that inlines a parameter's binding holding a cell named like
     /// the signature's quantifier keeps the quantifier the signature's:
@@ -2132,9 +2196,7 @@ mod tests {
                 Type::TVar(p) => p.clone(),
                 t => panic!("{t}"),
             };
-            p.bind(Type::Array(triomphe::Arc::new(Type::TVar(TVar::empty_named(
-                "a".into(),
-            )))));
+            p.bind(Type::Array(Gc::new(Type::TVar(TVar::empty_named("a".into())))));
             [
                 ("instantiate_owned", ft.instantiate_owned(&mut AHashMap::default())),
                 ("rename_with", ft.rename_with(&AHashMap::default())),
@@ -2287,7 +2349,7 @@ mod tests {
     }
 
     fn array(t: Type) -> Type {
-        Type::Array(Arc::new(t))
+        Type::Array(Gc::new(t))
     }
 
     fn written(src: &str) -> Type {
@@ -2303,7 +2365,7 @@ mod tests {
             typ: typ.clone(),
         });
         let ft = FnType {
-            args: Arc::from_iter(args),
+            args: GcSlice::from_iter(args),
             rtype,
             throws: Type::Bottom,
             ..FnType::default()
@@ -2549,7 +2611,7 @@ mod tests {
     // one cell, at every depth.
     #[test]
     fn a_nest_names_each_variable_once() {
-        let t = Type::Fn(Arc::new(parse_fn_type(&nested_naming_a_variable(6)).unwrap()));
+        let t = Type::Fn(Gc::new(parse_fn_type(&nested_naming_a_variable(6)).unwrap()));
         let mut cells =
             cells_by_depth(&t).into_iter().map(|(_, _, c)| c).collect::<Vec<_>>();
         cells.sort();
@@ -2779,7 +2841,7 @@ mod tests {
         let ft = parse_fn_type("fn(a: Array<'a>, @args: 'a) -> Array<'a>").unwrap();
         let folded = ft.name_auto_variables(&[]);
         let resolved = folded.resolve_tvars();
-        let s = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(resolved)));
+        let s = format!("{}", crate::typ::Type::Fn(Gc::new(resolved)));
         assert!(
             s.contains("'a"),
             "named tvar 'a should survive pretty-printing, got: {s}"
@@ -2796,7 +2858,7 @@ mod tests {
         let ft = parse_fn_type("fn(a: Array<'a>) -> i64").unwrap();
         let folded = ft.name_auto_variables(&[]);
         let resolved = folded.resolve_tvars();
-        let s = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(resolved)));
+        let s = format!("{}", crate::typ::Type::Fn(Gc::new(resolved)));
         assert!(!s.contains("throws"), "unbound auto throws should not appear, got: {s}");
     }
 
@@ -2805,7 +2867,7 @@ mod tests {
     #[test]
     fn explicit_throws_always_shown() {
         let ft = parse_fn_type("fn(x: 'a) -> 'a throws `Boom").unwrap();
-        let s = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(ft)));
+        let s = format!("{}", crate::typ::Type::Fn(Gc::new(ft)));
         assert!(s.contains("throws"), "explicit throws should be shown, got: {s}");
         assert!(s.contains("`Boom"), "throws variant should be printed, got: {s}");
     }
@@ -2819,13 +2881,10 @@ mod tests {
             "fn(x: 'a, f: fn('a) -> 'b) -> 'b",
         ] {
             let ft = parse_fn_type(src).unwrap();
-            let printed = format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(ft)));
+            let printed = format!("{}", crate::typ::Type::Fn(Gc::new(ft)));
             assert_eq!(printed, src);
             let reparsed = parse_fn_type(&printed).unwrap();
-            assert_eq!(
-                format!("{}", crate::typ::Type::Fn(triomphe::Arc::new(reparsed))),
-                printed
-            );
+            assert_eq!(format!("{}", crate::typ::Type::Fn(Gc::new(reparsed))), printed);
         }
     }
 }

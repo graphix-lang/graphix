@@ -1,5 +1,5 @@
 use crate::{
-    AbstractTypeRegistry, CAST_ERR_TAG, PrintFlag,
+    AbstractTypeRegistry, CAST_ERR_TAG, Gc, GcSlice, PrintFlag,
     abstract_value::{self, CastHook},
     env::Env,
     errf,
@@ -135,10 +135,10 @@ fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option
                 return match &heads[..] {
                     [one] => Some(one.clone()),
                     [_, ..] if heads.iter().all(|h| matches!(h, Type::Array(_))) => {
-                        Some(Type::Array(Arc::new(Type::Any)))
+                        Some(Type::Array(Gc::new(Type::Any)))
                     }
                     [_, ..] if heads.iter().all(|h| matches!(h, Type::List(_))) => {
-                        Some(Type::List(Arc::new(Type::Any)))
+                        Some(Type::List(Gc::new(Type::Any)))
                     }
                     _ => None,
                 };
@@ -201,7 +201,7 @@ struct CastCx {
     hist: LPooled<AHashSet<(RefKey, usize)>>,
     /// Each reference's expansion, by definition and params allocation,
     /// with the params held so the allocation stays theirs.
-    expanded: LPooled<AHashMap<(usize, usize), (Arc<[Type]>, Type)>>,
+    expanded: LPooled<AHashMap<(usize, usize), (GcSlice<Type>, Type)>>,
     /// Each union's reading of a value inside another union's, by the
     /// union's members, the value's address and `holds`, with the union
     /// held so the members stay its: a union tries several members over
@@ -443,7 +443,7 @@ impl CastCx {
 #[derive(Default)]
 struct IsAHist {
     met: AHashMap<((usize, usize), usize), Met>,
-    expanded: AHashMap<(usize, usize), (Arc<[Type]>, Option<Type>)>,
+    expanded: AHashMap<(usize, usize), (GcSlice<Type>, Option<Type>)>,
     cuts: usize,
 }
 
@@ -2342,7 +2342,7 @@ impl ShallowScrutinee {
         Some(if out.len() == 1 {
             out.pop().unwrap()
         } else {
-            Type::Set(Arc::from_iter(out.drain(..)))
+            Type::Set(GcSlice::from_iter(out.drain(..)))
         })
     }
 }
@@ -2649,7 +2649,7 @@ fn target_admits_abstract(
     seen: &mut Expanded<Type>,
     target: &Type,
     id: AbstractId,
-    params: &Arc<[Type]>,
+    params: &GcSlice<Type>,
 ) -> bool {
     ensure_sufficient(|| {
         walk(seen, ref_at(target), false, |seen| match rep_head(env, target).as_deref() {
@@ -3751,7 +3751,7 @@ impl Type {
 fn reference_rep(
     env: &Env,
     id: AbstractId,
-    params: &Arc<[Type]>,
+    params: &GcSlice<Type>,
     kind: CoreTrait,
 ) -> Option<Type> {
     if env.implements_type(kind, id, params) {
@@ -4477,6 +4477,7 @@ impl Type {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::{
+        GcSlice,
         env::Env,
         expr::{ModPath, parser::parse_type},
         typ::{CastInput, TVar, Type, Unnamed},
@@ -4644,10 +4645,10 @@ pub(crate) mod tests {
         let n = 20;
         let mut t = parse_type("i64").unwrap();
         for _ in 0..n {
-            t = Type::Tuple(Arc::from_iter([t.clone(), t]));
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
         }
         let scrutinee =
-            Type::Set(Arc::from_iter([parse_type("null").unwrap(), t.clone()]));
+            Type::Set(GcSlice::from_iter([parse_type("null").unwrap(), t.clone()]));
         super::SHAPE_STEPS.with(|s| s.set(0));
         assert!(t.shallow_discriminant(&Env::default(), &scrutinee).is_some());
         let steps = super::SHAPE_STEPS.with(|s| s.get());
@@ -4739,7 +4740,7 @@ pub(crate) mod tests {
         let (env, r) = typed(&[("R", "[(R, R), `Z]")], "R");
         let mut t = parsed(&env, "`Y");
         for _ in 0..64 {
-            t = Type::Tuple(Arc::from_iter([t.clone(), t]));
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
         }
         assert!(r.rep_collision(&env, &t).is_none());
         assert!(t.rep_collision(&env, &r).is_none());
@@ -4758,7 +4759,7 @@ pub(crate) mod tests {
         let cell = Type::TVar(cell);
         let (x, y) = (parsed(&env, "X"), parsed(&env, "Y"));
         let tuple =
-            |a: &Type, b: &Type| Type::Tuple(Arc::from_iter([a.clone(), b.clone()]));
+            |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
         assert!(cell.rep_collision_open(&env, &y).is_none());
         assert!(x.rep_collision_open(&env, &y).is_some());
         assert!(y.rep_collision_open(&env, &x).is_some());

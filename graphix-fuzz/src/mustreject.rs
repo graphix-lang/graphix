@@ -235,7 +235,7 @@ impl TypeMap {
     }
 
     /// The declared function type of the binding the callee `f` names.
-    fn declared(&self, f: &Expr) -> Option<Arc<FnType>> {
+    fn declared(&self, f: &Expr) -> Option<graphix_compiler::Gc<FnType>> {
         let t = self.entry(typemorph::unparen(f))?.declared.as_ref()?;
         t.with_deref(|d| match d {
             Some(Type::Fn(ft)) => Some(ft.clone()),
@@ -460,7 +460,7 @@ fn same_form(
         let test = Pattern {
             type_predicate: Some(Type::ByRef(
                 Mutability::Shared,
-                Arc::new(t.resolve_tvars()),
+                graphix_compiler::Gc::new(t.resolve_tvars()),
             )),
             structure_predicate: StructurePattern::Bind(Name::from(R)),
             guard: None,
@@ -556,7 +556,7 @@ fn references(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProb
         }
         // a referent whose uses decide its type: the annotation would decide it
         if pinned && computes && !open_init(types, stmts, si, x) && widens < cap {
-            let any = Type::ByRef(Mutability::Mut, Arc::new(Type::Any));
+            let any = Type::ByRef(Mutability::Mut, graphix_compiler::Gc::new(Type::Any));
             let cand = rebind(Some(any), b.value.clone());
             // the reference is a `&mut Any` to whatever takes it, too
             let bound = earlier_let(stmts, si, x).map_or(si, |(j, _)| j);
@@ -1131,7 +1131,7 @@ fn spread(n: usize) -> impl Iterator<Item = usize> {
 fn callee_type(
     types: &TypeMap,
     ap: &graphix_compiler::expr::ApplyExpr,
-) -> Option<Arc<FnType>> {
+) -> Option<graphix_compiler::Gc<FnType>> {
     types.of(&ap.function).first().and_then(|t| {
         t.with_deref(|d| match d {
             Some(Type::Fn(ft)) => Some(ft.clone()),

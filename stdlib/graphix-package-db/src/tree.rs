@@ -536,7 +536,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
     #[derive(Default)]
     struct Graph {
         nodes: Vec<RNode>,
-        refs: AHashMap<(usize, triomphe::Arc<[Type]>), usize>,
+        refs: AHashMap<(usize, graphix_compiler::GcSlice<Type>), usize>,
     }
 
     impl Graph {

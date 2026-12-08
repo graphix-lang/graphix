@@ -16,7 +16,6 @@ use netidx::publisher::Value;
 use netidx_core::atomic_id;
 use serde_derive::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use triomphe::Arc;
 use winit::{event_loop::EventLoopProxy, window::WindowId};
 
 mod clipboard;
@@ -203,7 +202,10 @@ graphix_derive::defpackage! {
     ],
     is_custom => |gx, env, e| {
         graphix_package::shows_as(env, e, &["gui", "Window"], |w| {
-            Type::Array(Arc::new(Type::ByRef(Mutability::Shared, Arc::new(w))))
+            Type::Array(graphix_compiler::Gc::new(Type::ByRef(
+                Mutability::Shared,
+                graphix_compiler::Gc::new(w),
+            )))
         })
     },
     init_custom => |gx, env, stop, e, run_on_main| {

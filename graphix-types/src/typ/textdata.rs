@@ -12,6 +12,7 @@
 //! value is written bare, so no abstract type carries a tag there.
 
 use crate::{
+    GcSlice,
     env::Env,
     typ::{AbstractId, Typ, Type},
 };
@@ -21,7 +22,6 @@ use compact_str::{CompactString, format_compact};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::fmt::Write;
-use triomphe::Arc;
 
 /// Why JSON or TOML may not read back what they write of a type
 /// ([`Type::text_refusal`]).
@@ -160,7 +160,7 @@ struct Walk<'a> {
     read_by: Option<ArcStr>,
     /// Each named type expanded, by what it names, whether it is in data
     /// a `from_value` reads, and its arguments.
-    seen: LPooled<AHashSet<(Named, bool, Arc<[Type]>)>>,
+    seen: LPooled<AHashSet<(Named, bool, GcSlice<Type>)>>,
     /// Structural nodes already walked cleanly under the current `read_by`
     /// mode, keyed by node address so shared DAGs are walked once.
     walked: LPooled<AHashSet<(usize, bool)>>,
@@ -187,7 +187,7 @@ impl<'a> Walk<'a> {
         &mut self,
         named: Named,
         read_by: Option<ArcStr>,
-        params: &Arc<[Type]>,
+        params: &GcSlice<Type>,
         body: Type,
     ) -> Result<(), TextRefusal> {
         if !self.seen.insert((named, read_by.is_some(), params.clone())) {
@@ -285,7 +285,7 @@ impl<'a> Walk<'a> {
         &mut self,
         t: &Type,
         id: AbstractId,
-        params: &Arc<[Type]>,
+        params: &GcSlice<Type>,
     ) -> Result<(), TextRefusal> {
         let Some(rep) = self.env.abstract_reps.get(&id) else { return Ok(()) };
         let body = rep.instantiate_with(params);
@@ -766,7 +766,7 @@ mod test {
     fn shared_dag_walks_linearly() {
         let mut t = Type::Primitive(Typ::I64.into());
         for _ in 0..30 {
-            t = Type::Tuple(Arc::from_iter([t.clone(), t]));
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
         }
         let env = Env::default();
         WALK_STEPS.with(|n| n.set(0));

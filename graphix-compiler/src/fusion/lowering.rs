@@ -4,8 +4,8 @@
 //! emitters consume.
 
 use crate::{
-    ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node, NodeView,
-    PrintFlag, Refs,
+    ApplyView, BindId, CompileCtx, Gc, LambdaDef, LambdaId, LambdaInstanceId, Node,
+    NodeView, PrintFlag, Refs,
     effects::NoLoop,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath},
@@ -121,7 +121,7 @@ pub enum SiteDispatch {
     /// A builtin's plain fast fn, by the builtin's name.
     Fast { name: ArcStr, f: crate::FastFn },
     /// A builtin's typed fast fn, directed by the site's resolved type.
-    Typed { name: ArcStr, f: crate::TypedFastFn, typ: Arc<FnType> },
+    Typed { name: ArcStr, f: crate::TypedFastFn, typ: Gc<FnType> },
     /// A cast from `source` to `target`, through [`cast_typed`].
     Cast { target: Type, source: Type, check_keys: bool },
     /// An `Effect::Io` builtin: `f` is its result, and each fire of
@@ -526,7 +526,7 @@ fn try_register_builtin_call_from_callsite(
         }
         (_, crate::FastCall::Plain(f)) => SiteDispatch::Fast { name, f },
         (_, crate::FastCall::Typed(f)) => {
-            SiteDispatch::Typed { name, f, typ: Arc::new(fn_type.clone()) }
+            SiteDispatch::Typed { name, f, typ: Gc::new(fn_type.clone()) }
         }
     };
     out.insert(
@@ -777,11 +777,9 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
                 return tv.binding().map_or(1, |b| size(&b, cap, memo));
             }
             let key = match t {
-                Type::Abstract { params, .. } => Some((
-                    std::mem::discriminant(t),
-                    Arc::as_ptr(params) as *const () as usize,
-                    0,
-                )),
+                Type::Abstract { params, .. } => {
+                    Some((std::mem::discriminant(t), params.as_ptr() as usize, 0))
+                }
                 _ => super::identity(t).map(|(key, _)| key),
             };
             if let Some(n) = key.as_ref().and_then(|k| memo.get(k)) {
@@ -868,7 +866,7 @@ struct FrameResult {
 }
 
 struct MemoEntry {
-    key: Arc<TypeRef>,
+    key: Gc<TypeRef>,
     deps: Vec<(u64, TypeRef)>,
     expanded: Vec<(u64, TypeRef)>,
     /// `None` when nothing beneath the ref resolved: the ref stays opaque.
@@ -1019,7 +1017,7 @@ impl ResolveCx {
     /// against the keys it consulted when `memoize`.
     fn expand(
         &self,
-        key: Arc<TypeRef>,
+        key: Gc<TypeRef>,
         memoize: bool,
         f: impl FnOnce() -> Option<Type>,
     ) -> Option<Type> {
@@ -2141,6 +2139,7 @@ pub(crate) fn is_map(t: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GcSlice;
     use netidx_value::Typ;
 
     #[test]
@@ -2149,7 +2148,7 @@ mod tests {
         for level in 1..=40 {
             typ = Type::Variant(
                 arcstr::literal!("A"),
-                Arc::from_iter([typ.clone(), typ]),
+                GcSlice::from_iter([typ.clone(), typ]),
                 Default::default(),
             );
             if level <= 10 {

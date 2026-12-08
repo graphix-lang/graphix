@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    Gc, GcSlice,
     expr::parser::parse_one,
     format_with_flags,
     typ::{
@@ -615,37 +616,38 @@ fn typexp() -> impl Strategy<Value = Type> {
     ];
     leaf.prop_recursive(5, 20, 10, |inner| {
         prop_oneof![
-            collection::vec(inner.clone(), (2, 20)).prop_map(|t| Type::Set(Arc::from(t))),
             collection::vec(inner.clone(), (2, 20))
-                .prop_map(|t| Type::Tuple(Arc::from(t))),
+                .prop_map(|t| Type::Set(GcSlice::from(t))),
+            collection::vec(inner.clone(), (2, 20))
+                .prop_map(|t| Type::Tuple(GcSlice::from(t))),
             (typart(), collection::vec(inner.clone(), (0, 20))).prop_map(
                 |(tag, typs)| Type::Variant(
                     tag,
-                    Arc::from_iter(typs),
+                    GcSlice::from_iter(typs),
                     WrittenAt::NOWHERE
                 )
             ),
             collection::vec((field_name(), inner.clone()), (1, 20)).prop_map(|mut t| {
                 t.sort_by_key(|(n, _)| n.clone());
                 t.dedup_by_key(|(n, _)| n.clone());
-                Type::Struct(Arc::from_iter(
+                Type::Struct(GcSlice::from_iter(
                     t.into_iter().map(|(n, t)| (n, t, WrittenAt::NOWHERE)),
                 ))
             }),
-            inner.clone().prop_map(|t| Type::Array(Arc::new(t))),
-            inner.clone().prop_map(|t| Type::Array(Arc::new(t))),
-            inner.clone().prop_map(|t| Type::List(Arc::new(t))),
-            inner.clone().prop_map(|t| Type::Error(Arc::new(t))),
+            inner.clone().prop_map(|t| Type::Array(Gc::new(t))),
+            inner.clone().prop_map(|t| Type::Array(Gc::new(t))),
+            inner.clone().prop_map(|t| Type::List(Gc::new(t))),
+            inner.clone().prop_map(|t| Type::Error(Gc::new(t))),
             (inner.clone(), inner.clone()).prop_map(|(k, v)| Type::map(k, v)),
             (tvar(), inner.clone())
-                .prop_map(|(c, t)| Type::App(Arc::new(Type::TVar(c)), Arc::new(t))),
-            (mutability(), inner.clone()).prop_map(|(m, t)| Type::ByRef(m, Arc::new(t))),
+                .prop_map(|(c, t)| Type::App(Gc::new(Type::TVar(c)), Gc::new(t))),
+            (mutability(), inner.clone()).prop_map(|(m, t)| Type::ByRef(m, Gc::new(t))),
             (typath(), collection::vec(inner.clone(), (0, 8))).prop_map(
                 |(name, params)| {
-                    Type::Ref(Arc::new(TypeRef::synthetic(
+                    Type::Ref(Gc::new(TypeRef::synthetic(
                         ModPath::root(),
                         name,
-                        Arc::from(params),
+                        GcSlice::from(params),
                     )))
                 }
             ),
@@ -689,7 +691,7 @@ fn typexp() -> impl Strategy<Value = Type> {
                     let explicit_throws = throws.is_some();
                     let throws = throws.unwrap_or(Type::Bottom);
                     let ft = FnType {
-                        args: Arc::from_iter(args),
+                        args: GcSlice::from_iter(args),
                         vargs,
                         rtype,
                         throws,
@@ -714,7 +716,7 @@ fn typexp() -> impl Strategy<Value = Type> {
                         }
                     }
                     // nor one that reaches its own cell once seeded
-                    let undeclared = Arc::new(ft.clone());
+                    let undeclared = Gc::new(ft.clone());
                     Type::Fn(ft.declaring(&declared).unwrap_or(undeclared))
                 })
         ]
@@ -943,24 +945,26 @@ fn noted_body() -> impl Strategy<Value = (Type, TypeNotes)> {
             fs.dedup_by(|(a, _), (b, _)| a == b);
             let fs =
                 fs.into_iter().enumerate().map(|(i, (n, t))| (n, t, WrittenAt(at(i))));
-            Type::Struct(Arc::from_iter(fs))
+            Type::Struct(GcSlice::from_iter(fs))
         });
     let variants = collection::vec((typart(), collection::vec(typexp(), 0..3)), 2..6)
         .prop_map(move |mut vs| {
             vs.sort_by(|(a, _), (b, _)| a.cmp(b));
             vs.dedup_by(|(a, _), (b, _)| a == b);
             let vs = vs.into_iter().map(|(tag, ts)| {
-                Type::Variant(tag, Arc::from_iter(ts), WrittenAt::NOWHERE)
+                Type::Variant(tag, GcSlice::from_iter(ts), WrittenAt::NOWHERE)
             });
             match &Type::flatten_written(vs) {
-                Type::Set(ms) => Type::Set(Arc::from_iter(ms.iter().enumerate().map(
-                    |(i, m)| match m {
-                        Type::Variant(tag, ts, _) => {
-                            Type::Variant(tag.clone(), ts.clone(), WrittenAt(at(i)))
+                Type::Set(ms) => {
+                    Type::Set(GcSlice::from_iter(ms.iter().enumerate().map(|(i, m)| {
+                        match m {
+                            Type::Variant(tag, ts, _) => {
+                                Type::Variant(tag.clone(), ts.clone(), WrittenAt(at(i)))
+                            }
+                            m => m.clone(),
                         }
-                        m => m.clone(),
-                    },
-                ))),
+                    })))
+                }
                 t => t.clone(),
             }
         });
@@ -1007,7 +1011,7 @@ fn typedef() -> impl Strategy<Value = Expr> {
 }
 
 /// A trait method signature: `fn(self, x: T, ..) -> R`.
-fn trait_method_sig() -> impl Strategy<Value = Arc<FnType>> {
+fn trait_method_sig() -> impl Strategy<Value = Gc<FnType>> {
     (collection::vec((random_fname(), typexp()), 0..3), typexp()).prop_map(
         |(mut args, rtype)| {
             args.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1020,7 +1024,7 @@ fn trait_method_sig() -> impl Strategy<Value = Arc<FnType>> {
                 FnArgType { kind: FnArgKind::Positional { name: Some(n) }, typ }
             }));
             let ft = FnType {
-                args: Arc::from_iter(args),
+                args: GcSlice::from_iter(args),
                 vargs: None,
                 rtype,
                 throws: Type::Bottom,
@@ -1029,7 +1033,7 @@ fn trait_method_sig() -> impl Strategy<Value = Arc<FnType>> {
             };
             // Same-named leaves of one signature share one cell, as in the
             // parser.
-            match &Type::Fn(Arc::new(ft)).named_in(&mut ahash::AHashMap::default()) {
+            match &Type::Fn(Gc::new(ft)).named_in(&mut ahash::AHashMap::default()) {
                 Type::Fn(ft) => ft.clone(),
                 _ => unreachable!(),
             }
@@ -1100,12 +1104,12 @@ macro_rules! impl_decl {
             typath(),
             prop_oneof![
                 3 => typexp(),
-                1 => Just(Type::Array(Arc::new(Type::Hole))),
+                1 => Just(Type::Array(Gc::new(Type::Hole))),
                 1 => typath().prop_map(|name| {
-                    Type::Ref(Arc::new(TypeRef::synthetic(
+                    Type::Ref(Gc::new(TypeRef::synthetic(
                         ModPath::root(),
                         name,
-                        Arc::from_iter([Type::Hole]),
+                        GcSlice::from_iter([Type::Hole]),
                     )))
                 }),
             ],

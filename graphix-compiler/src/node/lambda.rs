@@ -10,9 +10,9 @@ use super::{
     solving,
 };
 use crate::{
-    AddrSet, Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, InitFn,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, SourcePosition, TagValue,
-    Update, bailat, dbgenv,
+    AddrSet, Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, Gc, GcSlice,
+    InitFn, LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, SourcePosition,
+    TagValue, Update, bailat, dbgenv,
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     explain::{Because, Explain},
@@ -36,7 +36,7 @@ use crate::{
     typ::{
         DefaultType, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, TraitId, Type,
         TypeMismatch, bounds, check_bounds_acyclic,
-        tvar::{AtLevel, Declaring, Level, RigidGate, current_arena, current_level},
+        tvar::{AtLevel, Declaring, Level, RigidGate, current_level},
     },
     wrap,
 };
@@ -428,7 +428,7 @@ impl DefTable {
                 }
             };
             let spec_ft = |ft: &FnType, known: &mut AHashMap<usize, TVar>| {
-                let t = Type::Fn(Arc::new(ft.clone()));
+                let t = Type::Fn(Gc::new(ft.clone()));
                 match &spec_t(&t, known) {
                     Type::Fn(ft) => (**ft).clone(),
                     _ => unreachable!("specializing a function type"),
@@ -795,8 +795,8 @@ fn instance_cells(
     instance: &FnType,
     leaves: &[ArcStr],
 ) -> Option<AHashMap<usize, TVar>> {
-    let def = Type::Fn(Arc::new(def.clone()));
-    let at = Type::Fn(Arc::new(instance.clone()));
+    let def = Type::Fn(Gc::new(def.clone()));
+    let at = Type::Fn(Gc::new(instance.clone()));
     let fit = match bounds::scheme(&def) {
         true => bounds::instance(&ctx.env, &def, &at, leaves),
         false => bounds::instance_of_owned(&ctx.env, &def, &at, leaves),
@@ -831,11 +831,6 @@ impl InstanceTypes {
         root: ExprId,
         site: Option<&FnType>,
     ) -> Result<Self> {
-        if let (Some(cur), Some(dep)) = (current_arena(), &def.arena)
-            && !ctx.env.arenas.holds(dep)
-        {
-            cur.depend_on(dep);
-        }
         // a default the compile rewrites (a seq, a trait method named as a
         // value) has its rows at the rewrite's root
         let root = def.shared.get().lock().lowerings.get(&root).map_or(root, |e| e.id);
@@ -875,7 +870,7 @@ impl InstanceTypes {
     /// another).
     fn copied(
         table: &SArc<DefTables>,
-        def: &Arc<FnType>,
+        def: &Gc<FnType>,
         copies: &AHashMap<usize, TVar>,
     ) -> Option<Self> {
         let tables = table.get()?;
@@ -1024,7 +1019,7 @@ impl InstanceTypes {
     /// The signature the definition's check settled for the call at `id`.
     pub(crate) fn ftype(&mut self, id: ExprId) -> Option<FnType> {
         let ft = self.tables.table.ftypes.get(&id)?.clone();
-        let t = Type::Fn(Arc::new(ft));
+        let t = Type::Fn(Gc::new(ft));
         match &bounds::instantiate_through(&t, current_level(), &mut self.known.lock()) {
             Type::Fn(ft) => Some((**ft).clone()),
             t => unreachable!("a signature's instance is {t}"),
@@ -1191,7 +1186,7 @@ pub struct Around {
     pub declared: Arc<[TVar]>,
     /// The types of their instances, which a run-time bind's kernels are
     /// kept by ([`crate::fusion::BoundKey`]).
-    pub instances: Arc<[Arc<FnType>]>,
+    pub instances: Arc<[Gc<FnType>]>,
 }
 
 impl Around {
@@ -1248,13 +1243,10 @@ impl BodyShared {
 
 pub struct LambdaDef {
     pub id: LambdaId,
-    /// The arena of the epoch that made the definition: a function value
-    /// can outlive what else holds it (exported, stored in a variable).
-    pub arena: Option<crate::typ::tvar::ArenaRef>,
     pub env: Lexical,
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
-    pub typ: Arc<FnType>,
+    pub typ: Gc<FnType>,
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
@@ -1324,7 +1316,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         table: SArc<DefTables>,
         shared: BodyShare,
         facts: LambdaFacts,
@@ -1368,7 +1360,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
         facts: LambdaFacts,
@@ -1406,7 +1398,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         init: InitFn,
         source: ExprId,
         level: Level,
@@ -1433,7 +1425,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
         facts: LambdaFacts,
@@ -1445,7 +1437,6 @@ impl LambdaDef {
     ) -> Self {
         LambdaDef {
             id,
-            arena: current_arena(),
             env,
             scope,
             argspec,
@@ -1709,11 +1700,6 @@ impl LambdaDef {
         mode: BindMode<'_>,
         tid: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        if let (Some(cur), Some(dep)) = (current_arena(), &self.arena)
-            && !ctx.env.arenas.holds(dep)
-        {
-            cur.depend_on(dep);
-        }
         let DefOrigin::Source { flags, data, body_lexical, .. } = &self.origin else {
             let DefOrigin::Runtime(init) = &self.origin else { unreachable!() };
             return init(scope, ctx, args, mode, tid);
@@ -1936,7 +1922,7 @@ pub struct GXLambda {
     instance_id: LambdaInstanceId,
     args: Box<[StructPatternNode]>,
     body: Node,
-    typ: Arc<FnType>,
+    typ: Gc<FnType>,
     /// How the body calls itself ([`SelfCall`]), when it does.
     self_call: Mutex<Option<SelfCall>>,
     /// The dispatch's return slot, lent to the owning `CallSite`.
@@ -1983,12 +1969,12 @@ impl GXLambda {
 /// one the body writes holds what is written too.
 fn written_formals(
     ctx: &CompileCtx,
-    site: Arc<FnType>,
+    site: Gc<FnType>,
     def: &FnType,
     types: &InstanceTypes,
     argspec: &[Arg],
     body: &Expr,
-) -> Arc<FnType> {
+) -> Gc<FnType> {
     if site.args.len() != def.args.len() || site.args.len() != argspec.len() {
         return site;
     }
@@ -2005,9 +1991,10 @@ fn written_formals(
     }
     match args {
         None => site,
-        Some(mut args) => {
-            Arc::new(FnType { args: Arc::from_iter(args.drain(..)), ..(*site).clone() })
-        }
+        Some(mut args) => Gc::new(FnType {
+            args: GcSlice::from_iter(args.drain(..)),
+            ..(*site).clone()
+        }),
     }
 }
 
@@ -2018,10 +2005,10 @@ pub(crate) enum Typing {
     Definition,
     /// From the definition's check, substituted by the instance's
     /// signature: the definition's tables and signature.
-    Substituted(SArc<DefTables>, Arc<FnType>),
+    Substituted(SArc<DefTables>, Gc<FnType>),
     /// Like [`Self::Substituted`], carrying the construction's substitution
     /// map consumed by the first check.
-    Prepared(Box<(SArc<DefTables>, Arc<FnType>, InstanceTypes)>),
+    Prepared(Box<(SArc<DefTables>, Gc<FnType>, InstanceTypes)>),
     /// Restored from an image, written after its check.
     Restored,
 }
@@ -2072,7 +2059,7 @@ impl GXLambda {
     }
 
     /// This instance's resolved `FnType` (same as `Apply::typ()`).
-    pub fn typ(&self) -> &Arc<FnType> {
+    pub fn typ(&self) -> &Gc<FnType> {
         &self.typ
     }
 
@@ -2322,8 +2309,8 @@ impl Apply for GXLambda {
         fusion::fuse_instance_body(self, ctx)
     }
 
-    fn typ(&self) -> Arc<FnType> {
-        Arc::clone(&self.typ)
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
     }
 
     fn refs(&self, refs: &mut Refs) {
@@ -2361,7 +2348,7 @@ impl GXLambda {
         instance_id: LambdaInstanceId,
         args: Box<[StructPatternNode]>,
         body: Node,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         self_call: Option<SelfCall>,
         env: Lexical,
         typing: Typing,
@@ -2388,7 +2375,7 @@ impl GXLambda {
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         id: LambdaId,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         args: &[Node],
@@ -2498,7 +2485,7 @@ impl GXLambda {
     pub(super) fn new_collection(
         ctx: &mut CompileCtx,
         id: LambdaId,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         arg_count: usize,
@@ -2530,7 +2517,7 @@ impl GXLambda {
         ctx: &mut CompileCtx,
         id: LambdaId,
         instance_id: LambdaInstanceId,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         arg_count: usize,
@@ -2623,7 +2610,7 @@ impl GXLambda {
         let id = LambdaId::decode(buf)?;
         let instance_id = LambdaInstanceId::decode(buf)?;
         let args = Vec::<StructPatternNode>::decode(buf)?.into_boxed_slice();
-        let typ: Arc<FnType> = Pack::decode(buf)?;
+        let typ: Gc<FnType> = Pack::decode(buf)?;
         let body = decode_node(ctx, buf)?;
         let self_call = Option::<SelfCall>::decode(buf)?;
         let env = lexical_decode(buf)?;
@@ -2644,14 +2631,14 @@ impl GXLambda {
 
 #[derive(Debug)]
 pub(crate) struct BuiltInLambda {
-    typ: Arc<FnType>,
+    typ: Gc<FnType>,
     name: ArcStr,
     apply: Box<dyn Apply + Send + Sync + 'static>,
 }
 
 impl BuiltInLambda {
     fn with(
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         name: ArcStr,
         apply: Box<dyn Apply + Send + Sync + 'static>,
     ) -> Self {
@@ -2663,7 +2650,7 @@ impl BuiltInLambda {
         from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
-        let typ = Arc::new(FnType::decode(buf)?);
+        let typ = Gc::new(FnType::decode(buf)?);
         let name = ArcStr::decode(buf)?;
         let decode = ctx.builtin_decoder(&name).ok_or_else(|| {
             log::warn!("the image names an unregistered builtin {name}");
@@ -2771,8 +2758,8 @@ impl Apply for BuiltInLambda {
         self.apply.typecheck1(ctx, args, resolved)
     }
 
-    fn typ(&self) -> Arc<FnType> {
-        Arc::clone(&self.typ)
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
     }
 
     fn refs(&self, refs: &mut Refs) {
@@ -2838,9 +2825,9 @@ pub(crate) fn same_parameters(a: &FnType, b: &FnType) -> bool {
 fn instantiate(
     ctx: &mut CompileCtx,
     mode: BindMode<'_>,
-    def_typ: &Arc<FnType>,
+    def_typ: &Gc<FnType>,
     table: &SArc<DefTables>,
-    build: impl FnOnce(&mut CompileCtx, Arc<FnType>, Typing) -> Result<GXLambda>,
+    build: impl FnOnce(&mut CompileCtx, Gc<FnType>, Typing) -> Result<GXLambda>,
 ) -> Result<Box<dyn Apply>> {
     let typing = match mode {
         BindMode::Definition => Typing::Definition,
@@ -2864,12 +2851,12 @@ fn instantiate(
 fn instance_type(
     ctx: &mut CompileCtx,
     mode: BindMode<'_>,
-    def_typ: &Arc<FnType>,
-) -> Result<Arc<FnType>> {
+    def_typ: &Gc<FnType>,
+) -> Result<Gc<FnType>> {
     Ok(match mode {
-        BindMode::Static { instance, .. } => Arc::new(instance.clone()),
-        BindMode::Dynamic(r, _) if same_parameters(r, def_typ) => Arc::new(r.clone()),
-        BindMode::Dynamic(r, _) => Arc::new(fit_callee(ctx, r, def_typ)?),
+        BindMode::Static { instance, .. } => Gc::new(instance.clone()),
+        BindMode::Dynamic(r, _) if same_parameters(r, def_typ) => Gc::new(r.clone()),
+        BindMode::Dynamic(r, _) => Gc::new(fit_callee(ctx, r, def_typ)?),
         BindMode::Definition => def_typ.clone(),
     })
 }
@@ -2885,9 +2872,9 @@ pub(crate) fn fit_callee(
     // a definition the check made generic: the instance the site's view
     // decides, with its types; one it decided whole is held to the view by
     // the same relation
-    let scheme = Type::Fn(Arc::new(def_typ.clone()));
+    let scheme = Type::Fn(Gc::new(def_typ.clone()));
     if bounds::scheme(&scheme) || !scheme.has_unbound() {
-        let view = Type::Fn(Arc::new(site.clone()));
+        let view = Type::Fn(Gc::new(site.clone()));
         let mut known = bounds::instance(&ctx.env, &scheme, &view, &[])?;
         return match &bounds::specialize(&scheme, &mut known) {
             Type::Fn(ft) => Ok((**ft).clone()),
@@ -3000,14 +2987,14 @@ impl Lambda {
                 Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
                     record_trait_ref(env, &scoped);
                     let tv = TVar::empty_named(name);
-                    let bound = Type::Ref(Arc::new(tr.unapplied()));
+                    let bound = Type::Ref(Gc::new(tr.unapplied()));
                     trait_quantifiers.push((tv.clone(), bound));
                     match (&Type::trait_param(env, tv, tr)?, typ) {
                         // the element as written: the definition's own
                         // variables are its
                         (Type::App(c, _), Type::Ref(raw)) if !raw.params.is_empty() => {
                             let elem = written(env, &raw.params[0])?;
-                            Ok(Type::App(c.clone(), Arc::new(elem)))
+                            Ok(Type::App(c.clone(), Gc::new(elem)))
                         }
                         (t, _) => Ok(t.clone()),
                     }
@@ -3101,7 +3088,7 @@ impl Lambda {
             }
         }
         let typ = {
-            let args = Arc::from_iter(argspec.iter().map(|a| {
+            let args = GcSlice::from_iter(argspec.iter().map(|a| {
                 let typ = match a.constraint.as_ref() {
                     Some(t) => t.clone(),
                     None => Type::empty_tvar(),
@@ -3238,7 +3225,7 @@ struct DefGate {
     /// signature belongs.
     outer: Level,
     _at: AtLevel,
-    sig: Arc<FnType>,
+    sig: Gc<FnType>,
     faux: RaiseProbe,
     args: LPooled<Vec<Node>>,
     scope: Scope,
@@ -3920,7 +3907,7 @@ mod settle_tests {
     #[test]
     fn a_closed_born_type_beside_a_row_that_holds_it_or_is_held_by_it_stands() {
         let (env, id) = (Env::default(), ExprId::new());
-        let wide = Type::Set(Arc::from_iter([
+        let wide = Type::Set(GcSlice::from_iter([
             Type::Primitive(Typ::I64.into()),
             Type::Primitive(Typ::String.into()),
         ]));

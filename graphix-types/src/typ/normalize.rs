@@ -1,5 +1,5 @@
 use crate::{
-    AddrMap, AddrSet,
+    AddrMap, AddrSet, Gc, GcSlice,
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
@@ -21,7 +21,6 @@ use std::{
     iter,
     mem::{self, Discriminant},
 };
-use triomphe::Arc;
 
 /// Per-pass [`Type::normalize`] state.
 pub(super) struct NormCx {
@@ -79,7 +78,7 @@ impl NormCx {
 /// pinning its key: a union shared by many payloads is flattened once.
 #[derive(Default)]
 struct FlatCx {
-    flat: Option<LPooled<AHashMap<usize, (Arc<[Type]>, Type)>>>,
+    flat: Option<LPooled<AHashMap<usize, (GcSlice<Type>, Type)>>>,
     flattened: usize,
     members: Members,
     alts: Alternatives,
@@ -401,10 +400,10 @@ impl Type {
         collapsing: &mut Collapsing,
     ) -> (Self, bool) {
         let mut leaves: LPooled<Vec<Self>> = LPooled::take();
-        let mut nested: LPooled<Vec<(Arc<[Self]>, usize)>> = LPooled::take();
+        let mut nested: LPooled<Vec<(GcSlice<Self>, usize)>> = LPooled::take();
         let mut saw_bottom = false;
         let mut changed = false;
-        let mut absorb = |t: Self, nested: &mut Vec<(Arc<[Self]>, usize)>| {
+        let mut absorb = |t: Self, nested: &mut Vec<(GcSlice<Self>, usize)>| {
             match t {
                 Type::Set(ref s) => {
                     changed = true;
@@ -465,17 +464,17 @@ impl Type {
             [] if saw_bottom => (Type::Bottom, true),
             [] => (Type::Primitive(BitFlags::empty()), true),
             [t] => (t.clone(), true),
-            _ => (Type::Set(Arc::from_iter(acc.drain(..))), changed),
+            _ => (Type::Set(GcSlice::from_iter(acc.drain(..))), changed),
         }
     }
 
-    /// Map `f` over a shared slice, rebuilding only if some element
+    /// Map `f` over a slice, rebuilding into `C` only if some element
     /// changed (`None` from `f` means unchanged). `None` when nothing
     /// changed.
-    pub(crate) fn cow_slice<T: Clone>(
+    pub(crate) fn cow_slice<T: Clone, C: FromIterator<T>>(
         orig: &[T],
         mut f: impl FnMut(&T) -> Option<T>,
-    ) -> Option<Arc<[T]>> {
+    ) -> Option<C> {
         let mut rebuilt: Option<LPooled<Vec<T>>> = None;
         for (i, x) in orig.iter().enumerate() {
             match f(x) {
@@ -491,7 +490,7 @@ impl Type {
                 }
             }
         }
-        rebuilt.map(|mut v| Arc::from_iter(v.drain(..)))
+        rebuilt.map(|mut v| C::from_iter(v.drain(..)))
     }
 
     /// Snapshot the type with every bound TVar replaced by its binding,
@@ -503,11 +502,8 @@ impl Type {
             .unwrap_or_else(|| self.clone())
     }
 
-    /// [`Self::resolve_tvars`] for a holder that outlives the epoch the
-    /// type was made in (a kernel's constant, which later instances
-    /// share): the cells of the copy are no epoch's.
+    /// [`Self::resolve_tvars`].
     pub fn detached(&self) -> Self {
-        let _outside = super::tvar::InArena::outside();
         self.resolve_tvars()
     }
 
@@ -615,9 +611,7 @@ impl Type {
                 cx.in_progress.remove(&addr);
                 r
             }),
-            Type::Fn(ft) => {
-                ft.resolve_tvars_seen_int(cx).map(|ft| Type::Fn(Arc::new(ft)))
-            }
+            Type::Fn(ft) => ft.resolve_tvars_seen_int(cx).map(|ft| Type::Fn(Gc::new(ft))),
             t => t.cow_children(&mut |c| c.resolve_tvars_seen_int(cx)),
         };
         if let Some(k) = key {
@@ -668,9 +662,9 @@ impl Type {
                 let (flat, changed) = Self::normalize_members(s.iter(), cx);
                 changed.then_some(flat)
             }
-            Type::Fn(ft) => cx
-                .in_signature(|cx| ft.normalize_int(cx))
-                .map(|ft| Type::Fn(Arc::new(ft))),
+            Type::Fn(ft) => {
+                cx.in_signature(|cx| ft.normalize_int(cx)).map(|ft| Type::Fn(Gc::new(ft)))
+            }
             t => t.cow_children(&mut |c| c.normalize_int(cx)),
         };
         if let Some(k) = key {
@@ -851,7 +845,7 @@ impl Type {
                 Type::ByRef(Mutability::Shared, t1),
             ) => t0
                 .merge(t1, cx, collapsing)
-                .map(|t| Type::ByRef(Mutability::Shared, Arc::new(t))),
+                .map(|t| Type::ByRef(Mutability::Shared, Gc::new(t))),
             (Type::ByRef(m0, t0), Type::ByRef(m1, t1)) => {
                 if m0 == m1 && flat_eq(t0, t1, cx, collapsing) {
                     Some(Type::ByRef(*m0, t0.clone()))
@@ -880,7 +874,7 @@ impl Type {
                     None => Some(self.clone()),
                     Some((i, m)) => {
                         let mut m = Some(m);
-                        Some(Type::Tuple(Arc::from_iter(t0.iter().enumerate().map(
+                        Some(Type::Tuple(GcSlice::from_iter(t0.iter().enumerate().map(
                             |(j, t)| if j == i { m.take().unwrap() } else { t.clone() },
                         ))))
                     }
@@ -893,9 +887,10 @@ impl Type {
                     None => Some(self.clone()),
                     Some((i, m)) => {
                         let mut m = Some(m);
-                        let ts = Arc::from_iter(t0.iter().enumerate().map(|(j, t)| {
-                            if j == i { m.take().unwrap() } else { t.clone() }
-                        }));
+                        let ts =
+                            GcSlice::from_iter(t0.iter().enumerate().map(|(j, t)| {
+                                if j == i { m.take().unwrap() } else { t.clone() }
+                            }));
                         Some(Type::Variant(tag0.clone(), ts, *at))
                     }
                 }
@@ -917,7 +912,7 @@ impl Type {
                     None => Some(self.clone()),
                     Some((i, m)) => {
                         let mut m = Some(m);
-                        let fs: Arc<[(ArcStr, Type, WrittenAt)]> = Arc::from_iter(
+                        let fs: GcSlice<(ArcStr, Type, WrittenAt)> = GcSlice::from_iter(
                             t0.iter().enumerate().map(|(j, (n, t, at))| {
                                 let t =
                                     if j == i { m.take().unwrap() } else { t.clone() };
@@ -973,13 +968,17 @@ pub(super) mod tests {
         let mut s = Type::Primitive(Typ::I64.into());
         let mut t = Type::Primitive(Typ::String.into());
         for _ in 0..depth {
-            let (es, et) = (Type::Error(Arc::new(s)), Type::Error(Arc::new(t)));
-            s = Type::Set(Arc::from_iter([
+            let (es, et) = (Type::Error(Gc::new(s)), Type::Error(Gc::new(t)));
+            s = Type::Set(GcSlice::from_iter([
                 es.clone(),
                 et.clone(),
                 Type::Primitive(Typ::I64.into()),
             ]));
-            t = Type::Set(Arc::from_iter([es, et, Type::Primitive(Typ::String.into())]));
+            t = Type::Set(GcSlice::from_iter([
+                es,
+                et,
+                Type::Primitive(Typ::String.into()),
+            ]));
         }
         (s, t)
     }
@@ -992,7 +991,7 @@ pub(super) mod tests {
         let depth = 16;
         let (s, t) = error_ladder(depth);
         let mut cx = FlatCx::default();
-        let members = [Type::Error(Arc::new(s)), Type::Error(Arc::new(t))];
+        let members = [Type::Error(Gc::new(s)), Type::Error(Gc::new(t))];
         let flat = Type::flatten_set_with(members.iter().cloned(), &mut cx);
         assert!(matches!(&flat, Type::Set(m) if m.len() == 2), "{flat}");
         assert_eq!(cx.flattened, 2 * depth);
@@ -1045,9 +1044,9 @@ pub(super) mod tests {
     #[test]
     fn ordering_does_not_walk_a_shared_node() {
         let (s, t) = error_ladder(64);
-        let members = [Type::Error(Arc::new(s)), Type::Error(Arc::new(t))];
-        let a = Type::Set(Arc::from_iter(members.iter().cloned()));
-        let b = Type::Set(Arc::from_iter(members.iter().cloned()));
+        let members = [Type::Error(Gc::new(s)), Type::Error(Gc::new(t))];
+        let a = Type::Set(GcSlice::from_iter(members.iter().cloned()));
+        let b = Type::Set(GcSlice::from_iter(members.iter().cloned()));
         assert_eq!(a.cmp(&b), Ordering::Equal);
     }
 
@@ -1065,7 +1064,7 @@ pub(super) mod tests {
     /// of a slice pattern of `k` positions once they are one cell.
     fn slice_of(cell: &TVar, k: usize) -> Type {
         let elems = std::iter::repeat_n(Type::TVar(cell.clone()), k);
-        Type::Array(Arc::new(Type::Set(elems.collect())))
+        Type::Array(Gc::new(Type::Set(elems.collect())))
     }
 
     /// The one element cell slice arms leave an open scrutinee is alone
@@ -1078,10 +1077,10 @@ pub(super) mod tests {
         c.add_lower(Type::Primitive(Typ::I64.into()));
         e.bind(Type::TVar(c.clone()));
         let mut arms: Vec<Type> = (2..=13).rev().map(|k| slice_of(&c, k)).collect();
-        arms.push(Type::Array(Arc::new(Type::TVar(e))));
+        arms.push(Type::Array(Gc::new(Type::TVar(e))));
         let scrut = Type::TVar(TVar::empty_named("x".into()));
         let Type::TVar(x) = &scrut else { unreachable!() };
-        x.bind(Type::Set(Arc::from_iter(arms.iter().cloned())));
+        x.bind(Type::Set(GcSlice::from_iter(arms.iter().cloned())));
         for arm in arms.iter() {
             assert!(scrut.narrow_pattern(&env, arm).unwrap());
         }
@@ -1095,13 +1094,13 @@ pub(super) mod tests {
     fn named_and_abstract_members_are_keyed() {
         let abs = |name| Type::Abstract {
             id: AbstractId::of(&ModPath::root(), name),
-            params: Arc::from_iter([]),
+            params: GcSlice::from_iter([]),
         };
         let named = |name: &str| {
-            Type::Ref(Arc::new(TypeRef::synthetic(
+            Type::Ref(Gc::new(TypeRef::synthetic(
                 ModPath::root(),
                 ModPath::from([name]),
-                Arc::from_iter([]),
+                GcSlice::from_iter([]),
             )))
         };
         let key = |t: &Type| MergeKey::of(t, &Members::AsTheyStand).expect("keyed");
@@ -1121,11 +1120,11 @@ pub(super) mod tests {
     fn products_of_distinct_cells_are_not_walked_pairwise() {
         use crate::typ::setops::IDENTITY_STEPS;
         let i64t = Type::Primitive(Typ::I64.into());
-        let tuple = |a, b| Type::Tuple(Arc::from_iter([a, b]));
+        let tuple = |a, b| Type::Tuple(GcSlice::from_iter([a, b]));
         let variant = |a, b| {
             Type::Variant(
                 arcstr::literal!("A"),
-                Arc::from_iter([a, b]),
+                GcSlice::from_iter([a, b]),
                 WrittenAt::default(),
             )
         };
@@ -1147,7 +1146,7 @@ pub(super) mod tests {
         let (i, s) =
             (Type::Primitive(Typ::I64.into()), Type::Primitive(Typ::String.into()));
         let pair =
-            |a: &Type, b: &Type| Type::Tuple(Arc::from_iter([a.clone(), b.clone()]));
+            |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
         let apart = Type::flatten_set([pair(&i, &c0), pair(&i, &c1)]);
         assert!(matches!(&apart, Type::Set(ms) if ms.len() == 2), "{apart:?}");
         let joined = Type::flatten_set([pair(&i, &c0), pair(&s, &c0)]);

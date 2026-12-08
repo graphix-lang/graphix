@@ -8693,13 +8693,13 @@ run!(
 
 /// Where the node `t` lives, a var by its cell.
 fn type_node(t: &graphix_compiler::typ::Type) -> Option<usize> {
-    use graphix_compiler::typ::Type;
+    use graphix_compiler::{Gc, typ::Type};
     match t {
         Type::Tuple(a) | Type::Set(a) | Type::Variant(_, a, _) => Some(a.as_ptr().addr()),
         Type::Struct(a) => Some(a.as_ptr().addr()),
-        Type::Array(a) | Type::List(a) => Some(triomphe::Arc::as_ptr(a).addr()),
-        Type::Map(m) => Some(triomphe::Arc::as_ptr(m).addr()),
-        Type::Fn(f) => Some(triomphe::Arc::as_ptr(f).addr()),
+        Type::Array(a) | Type::List(a) => Some(Gc::as_ptr(a).addr()),
+        Type::Map(m) => Some(Gc::as_ptr(m).addr()),
+        Type::Fn(f) => Some(Gc::as_ptr(f).addr()),
         Type::TVar(tv) => Some(tv.cell_addr()),
         _ => None,
     }

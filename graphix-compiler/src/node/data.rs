@@ -6,8 +6,8 @@ use super::{
 };
 use crate::cost::ForkSite;
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, Update, abstract_value,
-    bailat, deref_typ,
+    CFlag, CompileCtx, ExecCtx, GcSlice, Node, NodeView, Scope, TagValue, Update,
+    abstract_value, bailat, deref_typ,
     expr::{At, Expr, ExprId, ExprKind, ModPath, WrittenAt},
     fusion::{
         self,
@@ -136,7 +136,7 @@ impl Struct {
             .iter()
             .zip(n.iter())
             .map(|(n, a)| (n.clone(), a.typ().clone(), WrittenAt::NOWHERE));
-        let typ = Type::Struct(Arc::from_iter(typs));
+        let typ = Type::Struct(GcSlice::from_iter(typs));
         Ok(Self::with(spec, typ, names, n, Default::default()))
     }
 }
@@ -554,7 +554,7 @@ impl Tuple {
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
-        let typ = Type::Tuple(Arc::from_iter(n.iter().map(|n| n.typ().clone())));
+        let typ = Type::Tuple(GcSlice::from_iter(n.iter().map(|n| n.typ().clone())));
         Ok(Self::with(spec, typ, n, Default::default()))
     }
 }
@@ -637,7 +637,7 @@ impl Variant {
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
-        let typs = Arc::from_iter(n.iter().map(|n| n.typ().clone()));
+        let typs = GcSlice::from_iter(n.iter().map(|n| n.typ().clone()));
         let typ = Type::Variant(tag.clone(), typs, WrittenAt::NOWHERE);
         let tag = ctx.tag(tag);
         Ok(Self::with(spec, typ, tag, n, Default::default()))
@@ -696,7 +696,7 @@ pub struct Construct {
     /// `typ`'s parameters as the checker left them, taken at the first
     /// construction along with the shared key cell every value minted here
     /// shares.
-    params: Option<Box<(Arc<[Type]>, abstract_value::ParamsKey)>>,
+    params: Option<Box<(GcSlice<Type>, abstract_value::ParamsKey)>>,
     resident: TagValue,
     slept: WakeBit,
 }
@@ -794,7 +794,7 @@ impl Update for Construct {
         let (params, params_key) = &**self.params.get_or_insert_with(|| {
             let params = match &self.typ.frozen(&ctx.env) {
                 Type::Abstract { params, .. } => params.clone(),
-                _ => Arc::from_iter([]),
+                _ => GcSlice::from_iter([]),
             };
             Box::new((params, Arc::new(OnceLock::new())))
         });

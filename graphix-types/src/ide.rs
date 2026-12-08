@@ -10,7 +10,7 @@
 
 use crate::{
     BindId, SourcePosition,
-    env::{Arenas, Bind, TypeDef},
+    env::{Bind, TypeDef},
     expr::{ModPath, Origin, WrittenPath},
     typ::{TVar, Type},
 };
@@ -270,9 +270,6 @@ impl IdeMode {
 /// into `Env.ide` only under an LSP-style check.
 #[derive(Debug)]
 pub struct Ide {
-    /// The arenas of the epochs whose types the records hold: a record
-    /// outlives a failed input, and its types' cells must too.
-    pub arenas: Arenas,
     /// Every binding the check created, in order, including the
     /// short-lived ones (lambda parameters, block lets, pattern binds)
     /// the env has dropped by the time tooling asks.
@@ -339,7 +336,6 @@ impl Ide {
         static HELD_SPAN_POOL: LazyLock<Pool<Vec<HeldSpan>>> =
             LazyLock::new(|| Pool::new(32, 4096));
         Self {
-            arenas: Arenas::default(),
             binds: BIND_POOL.take(),
             typedefs: TYPEDEF_POOL.take(),
             references: REFERENCE_SITE_POOL.take(),
@@ -360,7 +356,6 @@ impl Ide {
     /// Move every record of `other` after this one's.
     fn append(&mut self, other: &mut Ide) {
         let Self {
-            arenas,
             binds,
             typedefs,
             references,
@@ -376,7 +371,6 @@ impl Ide {
             lowered,
             held,
         } = other;
-        self.arenas.join(arenas);
         self.binds.append(binds);
         self.typedefs.append(typedefs);
         self.references.append(references);

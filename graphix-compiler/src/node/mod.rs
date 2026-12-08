@@ -1,6 +1,6 @@
 use crate::{
-    BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, Event, ExecCtx, Node, NodeView,
-    ParMode, PrintFlag, Refs, Restore, Scope, Tag, TagValue, Update, View,
+    BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, Event, ExecCtx, GcSlice, Node,
+    NodeView, ParMode, PrintFlag, Refs, Restore, Scope, Tag, TagValue, Update, View,
     branch::{Live, Stamp, as_part, fork_point, on_pool, timed},
     cost::{ForkSite, Meter},
     defer_unresolved_names, env, errf,
@@ -28,8 +28,8 @@ use crate::{
         AmbiguousMember, CastInput, TVal, TVar, Type, TypeMismatch, TypeRef, Unnamed,
         bounds::{self, Keeps, Solving},
         tvar::{
-            Arena, ArenaRef, AtLevel, AtStatement, BoundAt, InArena, InTask, Level,
-            TaskContext, TaskId, current_level, current_task, new_task,
+            AtLevel, AtStatement, BoundAt, InTask, Level, TaskContext, TaskId,
+            current_level, current_task, new_task,
         },
     },
 };
@@ -1838,25 +1838,21 @@ fn typecheck0_modules<'a>(
 /// Run a runtime bind `f` as a compile task of its own. Its cells are top
 /// level, as a static bind's are. Binds in parallel branches run
 /// concurrently: one that changes a cell the program's compile created is
-/// a race. It is a compile epoch of its own: the caller keeps the arena
-/// with what the bind built.
+/// a race.
 pub(crate) fn as_runtime_bind<T>(
     ctx: &mut CompileCtx,
     f: impl FnOnce(&mut CompileCtx) -> Result<T>,
-) -> Result<(T, ArenaRef)> {
+) -> Result<T> {
     let names = ctx.pending_names.len();
     let _task = InTask::enter(new_task());
     let _level = AtLevel::enter(Level::TOP);
-    let arena = Arena::new();
     let res = {
-        let _in_arena = InArena::enter(arena.clone());
         let _restore = Restore::replace(&RUNTIME_BIND, true);
         f(ctx)
     };
     // a runtime bind elaborates: what it defers is no check's
     ctx.pending_names.truncate(names);
-    arena.sweep();
-    res.map(|t| (t, arena))
+    res
 }
 
 /// A statement's `typecheck1`.
@@ -3079,7 +3075,9 @@ impl Banking {
     }
     fn result_type(&self, trigger: &Type, arg: &Type) -> Type {
         match self {
-            Self::Each(_) => Type::Tuple(Arc::from_iter([trigger.clone(), arg.clone()])),
+            Self::Each(_) => {
+                Type::Tuple(GcSlice::from_iter([trigger.clone(), arg.clone()]))
+            }
             Self::Strict | Self::One { .. } => arg.clone(),
         }
     }

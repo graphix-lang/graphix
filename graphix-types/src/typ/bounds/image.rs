@@ -3,10 +3,11 @@
 //! inside a cell's definition, so the cells these hold are references.
 
 use super::{
-    Known, Left, Use,
+    Asked, Known, Left, Use,
     select::{Arm, Pat, Template},
 };
 use crate::{
+    Gc, GcSlice,
     expr::ModPath,
     typ::{TVar, Type, tvar::Level},
 };
@@ -15,7 +16,6 @@ use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::Value;
 use smallvec::SmallVec;
-use triomphe::Arc;
 
 fn put_len(n: usize, buf: &mut impl BufMut) {
     encode_varint(n as u64, buf)
@@ -116,7 +116,7 @@ impl Pat {
             Pat::Abs(v, id, p) => {
                 buf.put_u8(8);
                 put_cell(v, buf)?;
-                Type::Abstract { id: *id, params: Arc::from_iter([]) }.encode(buf)?;
+                Type::Abstract { id: *id, params: GcSlice::from_iter([]) }.encode(buf)?;
                 p.image_encode(buf)
             }
             Pat::Whole(v, p) => {
@@ -214,7 +214,7 @@ impl Template {
         let_pattern.encode(buf)
     }
 
-    fn image_decode(buf: &mut impl Buf) -> Result<Arc<Self>, PackError> {
+    fn image_decode(buf: &mut impl Buf) -> Result<Gc<Self>, PackError> {
         let arms = (0..get_len(buf)?)
             .map(|_| {
                 Ok(Arm { pat: Pat::image_decode(buf)?, guarded: bool::decode(buf)? })
@@ -222,7 +222,7 @@ impl Template {
             .collect::<Result<Vec<_>, PackError>>()?;
         let at = ArcStr::decode(buf)?;
         let let_pattern = Option::<ArcStr>::decode(buf)?;
-        Ok(Arc::new(Self::of_parts(arms, at, let_pattern)))
+        Ok(Gc::new(Self::of_parts(arms, at, let_pattern)))
     }
 }
 
@@ -348,7 +348,7 @@ impl Use {
                 let typings: SmallVec<[Type; 4]> = get_all(buf)?;
                 Use::Method {
                     name,
-                    typings: Arc::from_iter(typings),
+                    typings: GcSlice::from_iter(typings),
                     receiver: get_len(buf)?,
                     at: get_len(buf)?,
                     args: get_args(buf)?,
@@ -405,15 +405,15 @@ impl Left {
 
     fn image_decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         Ok(match u8::decode(buf)? {
-            0 => Left::Held(Arc::new((Type::decode(buf)?, Type::decode(buf)?))),
+            0 => Left::Held(Gc::new((Type::decode(buf)?, Type::decode(buf)?))),
             1 => Left::Single(TVar::decode(buf)?),
             2 => Left::Waiting(Template::image_decode(buf)?, Type::decode(buf)?),
-            3 => Left::Compared(Arc::new((
+            3 => Left::Compared(Gc::new((
                 Type::decode(buf)?,
                 Type::decode(buf)?,
                 bool::decode(buf)?,
             ))),
-            4 => Left::Asked(Arc::new((
+            4 => Left::Asked(Gc::new(Asked(
                 Type::decode(buf)?,
                 get_all(buf)?,
                 ArcStr::decode(buf)?,

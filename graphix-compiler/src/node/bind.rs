@@ -7,8 +7,8 @@ use super::{
     read_var_by, solving,
 };
 use crate::{
-    BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
-    Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
+    BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, LambdaId, Node,
+    NodeView, Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
     compiler::compile,
     dbgenv,
     env::Env,
@@ -2135,5 +2135,5 @@ fn defaults_taken(annotation: &Type, value: &Type) -> Option<Type> {
         }
         _ => x.clone(),
     });
-    Some(Type::Fn(Arc::new(FnType { args: Arc::from_iter(args), ..(**a).clone() })))
+    Some(Type::Fn(Gc::new(FnType { args: GcSlice::from_iter(args), ..(**a).clone() })))
 }

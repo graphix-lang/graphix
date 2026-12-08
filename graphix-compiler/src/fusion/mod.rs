@@ -20,8 +20,8 @@ pub(crate) mod share;
 pub use kernel::FusedKernel;
 
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node,
-    NodeView, PrintFlag, Refs, Update,
+    AddrSet, ApplyView, BindId, CompileCtx, Gc, LambdaDef, LambdaId, LambdaInstanceId,
+    Node, NodeView, PrintFlag, Refs, Update,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath, Origin},
     format_with_flags,
@@ -233,20 +233,20 @@ type Identity = (std::mem::Discriminant<Type>, usize, usize);
 /// owns them. Within a pass no type cell is bound and the env is fixed,
 /// so one allocation expands and freezes the same way.
 fn identity(t: &Type) -> Option<(Identity, Type)> {
-    fn a<T: ?Sized>(p: &triomphe::Arc<T>) -> usize {
-        triomphe::Arc::as_ptr(p) as *const () as usize
+    fn a<T: graphix_types::gc::Trace + 'static>(p: &Gc<T>) -> usize {
+        Gc::as_ptr(p) as usize
     }
     let (x, y) = match t {
         Type::TVar(tv) => match tv.binding() {
             Some(b) => return identity(&b),
             None => (tv.cell_addr(), 0),
         },
-        Type::Ref(tr) => (tr.cell_addr(), a(&tr.params)),
+        Type::Ref(tr) => (tr.cell_addr(), tr.params.as_ptr() as usize),
         Type::Fn(f) => (a(f), 0),
-        Type::Set(ts) | Type::Tuple(ts) => (a(ts), 0),
-        Type::Struct(fs) => (a(fs), 0),
+        Type::Set(ts) | Type::Tuple(ts) => (ts.as_ptr() as usize, 0),
+        Type::Struct(fs) => (fs.as_ptr() as usize, 0),
         Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => (a(t), 0),
-        Type::Variant(tag, ts, _) => (tag.as_ptr() as usize, a(ts)),
+        Type::Variant(tag, ts, _) => (tag.as_ptr() as usize, ts.as_ptr() as usize),
         Type::Map(m) => (a(m), 0),
         Type::App(f, x) => (a(f), a(x)),
         Type::Bottom
@@ -505,7 +505,7 @@ fn collect_abstract_ids(
             }
         }
         Type::Fn(ft) => {
-            if seen_fns.insert(Arc::as_ptr(ft) as usize) {
+            if seen_fns.insert(Gc::as_ptr(ft) as usize) {
                 collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, out);
             }
         }

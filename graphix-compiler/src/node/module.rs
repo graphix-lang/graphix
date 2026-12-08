@@ -1,6 +1,7 @@
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, LambdaId, Node, Notify, PendingImport, PrintFlag,
-    Refs, Saved, Scope, SourcePosition, StaticCallees, Tag, TagValue, Update, View,
+    BindId, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, LambdaId, Node, Notify,
+    PendingImport, PrintFlag, Refs, Saved, Scope, SourcePosition, StaticCallees, Tag,
+    TagValue, Update, View,
     compiler::compile,
     env::{
         Env, Glob, ImplDef, ImportEntry, Lexical, LoadToken, Map, Redeclared, TraitDef,
@@ -532,7 +533,7 @@ fn bind_sig_item(
             let bscope = scope.append_block("impl", item as u64);
             let mut methods: Map<CompactString, BindId> = Map::new();
             for d in trait_def.methods.iter() {
-                let typ = Type::Fn(Arc::new(method_sig_at(&d.typ, &target)));
+                let typ = Type::Fn(Gc::new(method_sig_at(&d.typ, &target)));
                 let bind = env.bind_variable(
                     &bscope.lexical,
                     &d.name,
@@ -623,7 +624,7 @@ fn head_sig(im: &ImplDef) -> FnType {
 /// [`head_sig`] of a head `impl<params> .. for target`.
 fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
     FnType {
-        args: Arc::from_iter([FnArgType {
+        args: GcSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: None },
             typ: target.clone(),
         }]),
@@ -634,18 +635,18 @@ fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
 
 fn type_addr(t: &Type) -> Option<usize> {
     match t {
-        Type::Ref(a) => Some(Arc::as_ptr(a) as usize),
-        Type::Fn(a) => Some(Arc::as_ptr(a) as usize),
+        Type::Ref(a) => Some(Gc::as_ptr(a) as usize),
+        Type::Fn(a) => Some(Gc::as_ptr(a) as usize),
         Type::Set(a) | Type::Tuple(a) | Type::Variant(_, a, _) => {
-            Some(Arc::as_ptr(a) as *const () as usize)
+            Some(a.as_ptr() as usize)
         }
-        Type::Struct(a) => Some(Arc::as_ptr(a) as *const () as usize),
+        Type::Struct(a) => Some(a.as_ptr() as usize),
         Type::Array(a) | Type::List(a) | Type::Error(a) | Type::ByRef(_, a) => {
-            Some(Arc::as_ptr(a) as usize)
+            Some(Gc::as_ptr(a) as usize)
         }
-        Type::Map(a) => Some(Arc::as_ptr(a) as usize),
-        Type::App(a, _) => Some(Arc::as_ptr(a) as usize),
-        Type::Abstract { params, .. } => Some(Arc::as_ptr(params) as *const () as usize),
+        Type::Map(a) => Some(Gc::as_ptr(a) as usize),
+        Type::App(a, _) => Some(Gc::as_ptr(a) as usize),
+        Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
         Type::Bottom | Type::Any | Type::Primitive(_) | Type::Hole | Type::Bound(_) => {
             None
@@ -1178,7 +1179,7 @@ fn check_impl_head(
     implemented: &ImplDef,
 ) -> Result<()> {
     let (declared, implemented_sig) =
-        (Type::Fn(Arc::new(declared.clone())), Type::Fn(Arc::new(head_sig(implemented))));
+        (Type::Fn(Gc::new(declared.clone())), Type::Fn(Gc::new(head_sig(implemented))));
     if declared.same_up_to_renaming(env, &implemented_sig) {
         return Ok(());
     }
@@ -1824,10 +1825,9 @@ static ERR_TAG: ArcStr = literal!("DynamicLoadError");
 /// A dynamic module's value: `null` once its text loaded, else the
 /// load's error.
 static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
-    let t = Arc::from_iter([Type::Primitive(Typ::String.into())]);
-    let err =
-        Type::Error(Arc::new(Type::Variant(ERR_TAG.clone(), t, WrittenAt::NOWHERE)));
-    Type::Set(Arc::from_iter([err, Type::Primitive(Typ::Null.into())]))
+    let t = GcSlice::from_iter([Type::Primitive(Typ::String.into())]);
+    let err = Type::Error(Gc::new(Type::Variant(ERR_TAG.clone(), t, WrittenAt::NOWHERE)));
+    Type::Set(GcSlice::from_iter([err, Type::Primitive(Typ::Null.into())]))
 });
 
 /// Where a module's body comes from.
@@ -2264,15 +2264,12 @@ impl Module {
                 (Some(sig_env.clone()), *reload_var)
             }
         };
-        // the load is a compile epoch of its own: its token keeps the arena
-        let arena = crate::typ::tvar::Arena::new();
         let load = LoadToken::new(
             env.load.own.clone(),
             self.scope.lexical.clone(),
             key,
             interface,
             reload_var,
-            arena.clone(),
         );
         self.loaded.env.load = env.load.with_own(load.clone());
         let pending = mem::take(&mut ctx.pending_imports);
@@ -2281,7 +2278,7 @@ impl Module {
         let dispatched = mem::take(ctx.attr_dispatched.get_mut());
         let absorbed = mem::take(ctx.attr_absorbed.get_mut());
         // the body is an input of its own, after the program that loads it
-        let input = crate::Input::enter_in(arena);
+        let input = crate::Input::enter();
         let res = self
             .compile_inner(ctx, &exprs)
             .and_then(|()| {

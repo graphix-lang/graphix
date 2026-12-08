@@ -8,11 +8,11 @@
 #[cfg(target_endian = "big")]
 compile_error!("graphix supports little-endian targets only");
 pub use graphix_types::{
-    AbstractTypeRegistry, BindId, CFlag, LambdaId, LambdaInstanceId, LibState, MINT_BASE,
-    PrintFlag, SourcePosition, abstract_value, arg, block_component, dbg_flag, defetyp,
-    env, err, errf, expr, format_with_flags, ide, is_block_component, is_fn_block,
-    is_lowered, is_method_block, list, mod_root, place_component, reference, rep,
-    shared_map, tracked, typ, valarray_of,
+    AbstractTypeRegistry, BindId, CFlag, Gc, GcSlice, LambdaId, LambdaInstanceId,
+    LibState, MINT_BASE, PrintFlag, SourcePosition, abstract_value, arg, block_component,
+    dbg_flag, defetyp, env, err, errf, expr, format_with_flags, gc, ide,
+    is_block_component, is_fn_block, is_lowered, is_method_block, list, mod_root,
+    place_component, reference, rep, shared_map, tracked, typ, valarray_of,
 };
 pub(crate) use graphix_types::{
     AddrMap, AddrSet, CAST_ERR, CAST_ERR_TAG, Restore, profile, stack,
@@ -515,7 +515,7 @@ impl Refs {
 pub struct BuiltinBindInfo {
     pub name: ArcStr,
     pub argspec: triomphe::Arc<[expr::Arg]>,
-    pub typ: triomphe::Arc<typ::FnType>,
+    pub typ: Gc<typ::FnType>,
 }
 
 /// One source binding's entry: every instance of it describes it alike,
@@ -766,9 +766,9 @@ pub trait Apply: Debug + Send + Sync + Any {
     ) -> std::result::Result<(), netidx_core::pack::PackError>;
 
     /// The lambda's type; the BuiltIn wrapper implements it for builtins.
-    fn typ(&self) -> Arc<FnType> {
-        Arc::new(FnType {
-            args: Arc::from_iter([]),
+    fn typ(&self) -> Gc<FnType> {
+        Gc::new(FnType {
+            args: GcSlice::from_iter([]),
             rtype: Type::Bottom,
             throws: Type::Bottom,
             vargs: None,
@@ -4248,8 +4248,6 @@ fn compile_top(
     ctx.release_references();
     ctx.env.sweep_names();
     let saved = Saved::take(ctx);
-    ctx.env.arenas.hold(input.arena());
-    ctx.env.with_ide(|ide| ide.arenas.hold(input.arena()));
     let outer = ctx.env.enter_input();
     let st = Instant::now();
     let build_profile = profile::phase(Phase::BuildGraph);
@@ -4297,36 +4295,24 @@ fn compile_top(
 /// A top-level input while it compiles: a REPL input, a script or a
 /// dynamic module's load. It is a compile task of its own: what an
 /// earlier input made reads as decided, and a decision about it is not
-/// made. It is a compile epoch: the cells it makes are its arena's, which
-/// the env it compiles into keeps.
+/// made.
 pub(crate) struct Input {
     since: BindId,
     writes: typ::tvar::OwnWrites,
-    arena: typ::tvar::ArenaRef,
-    _in_arena: typ::tvar::InArena,
+    _abstracts: env::InAbstracts,
     _task: typ::tvar::InTask,
     _level: typ::tvar::AtLevel,
 }
 
 impl Input {
     pub(crate) fn enter() -> Self {
-        Self::enter_in(typ::tvar::Arena::new())
-    }
-
-    /// [`Self::enter`] into `arena`, which the caller has its holder keep.
-    pub(crate) fn enter_in(arena: typ::tvar::ArenaRef) -> Self {
         use typ::tvar::{AtLevel, InTask, Level, OwnWrites, new_task};
         let _level = AtLevel::enter(Level::TOP);
         let task = new_task();
         let _task = InTask::enter(task);
         let writes = OwnWrites::enter_input(task);
-        let _in_arena = typ::tvar::InArena::enter(arena.clone());
-        Self { since: BindId::new(), writes, arena, _in_arena, _task, _level }
-    }
-
-    /// The input's arena, for the env its types go into to keep.
-    pub(crate) fn arena(&self) -> &typ::tvar::ArenaRef {
-        &self.arena
+        let _abstracts = env::InAbstracts::enter(env::EphemeralKeep::new());
+        Self { since: BindId::new(), writes, _abstracts, _task, _level }
     }
 
     /// The end of the input, once its checks pass: what it leaves open
@@ -4365,12 +4351,6 @@ impl Input {
                 earlier_binds(ctx, self.since, &writes)
             )
         })
-    }
-}
-
-impl Drop for Input {
-    fn drop(&mut self) {
-        self.arena.sweep()
     }
 }
 

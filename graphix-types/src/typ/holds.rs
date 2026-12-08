@@ -15,7 +15,7 @@
 //! their bounds.
 
 use super::{Bound, DefaultType, FnType, Mutability, TVar, Type, node_addr};
-use crate::{AddrSet, env::Env, stack::ensure_sufficient};
+use crate::{AddrSet, Gc, GcSlice, env::Env, stack::ensure_sufficient};
 use ahash::AHashMap;
 use anyhow::Result;
 use netidx_value::Typ;
@@ -663,14 +663,14 @@ impl<'e> Holds<'e> {
             let chosen: SmallVec<[Type; 8]> =
                 pick.iter().zip(alts.iter()).map(|(i, a)| a[*i].clone()).collect();
             let one = match b {
-                Type::Tuple(_) => Type::Tuple(triomphe::Arc::from_iter(chosen)),
+                Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(chosen)),
                 Type::Variant(tag, _, at) => {
-                    Type::Variant(tag.clone(), triomphe::Arc::from_iter(chosen), *at)
+                    Type::Variant(tag.clone(), GcSlice::from_iter(chosen), *at)
                 }
                 Type::Error(_) => {
-                    Type::Error(triomphe::Arc::new(chosen.into_iter().next().unwrap()))
+                    Type::Error(Gc::new(chosen.into_iter().next().unwrap()))
                 }
-                Type::Struct(fs) => Type::Struct(triomphe::Arc::from_iter(
+                Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
                     fs.iter().zip(chosen).map(|((n, _, at), t)| (n.clone(), t, *at)),
                 )),
                 _ => unreachable!(),

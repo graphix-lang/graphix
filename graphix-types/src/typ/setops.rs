@@ -1,5 +1,5 @@
 use crate::{
-    AddrSet,
+    AddrSet, Gc, GcSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -16,7 +16,6 @@ use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{iter, mem, ops::ControlFlow, slice};
-use triomphe::Arc;
 
 /// diff's walk state: each pair in progress with what it subtracts when
 /// met again inside its own difference (nothing), and the difference of
@@ -1182,7 +1181,7 @@ fn same_ref(env: &Env, r0: &TypeRef, r1: &TypeRef) -> bool {
 }
 
 /// The members of the union `t` stands for through its bindings.
-fn members_of(t: &Type) -> Option<Arc<[Type]>> {
+fn members_of(t: &Type) -> Option<GcSlice<Type>> {
     t.with_deref(|t| match t {
         Some(Type::Set(ms)) => Some(ms.clone()),
         _ => None,
@@ -1283,14 +1282,14 @@ fn alternatives(ts: &[&Type], tags: &[u32]) -> SmallVec<[Type; 4]> {
         .drain(..)
         .map(|mut ms| match ms.len() {
             1 => ms.remove(0),
-            _ => Type::Set(Arc::from_iter(ms)),
+            _ => Type::Set(GcSlice::from_iter(ms)),
         })
         .collect()
 }
 
 /// The two-member union of `a` and `b`.
 fn pair(a: &Type, b: &Type) -> Type {
-    Type::Set(Arc::from_iter([a.clone(), b.clone()]))
+    Type::Set(GcSlice::from_iter([a.clone(), b.clone()]))
 }
 
 /// How a union treats two applications of one definition that differ
@@ -1341,7 +1340,7 @@ impl Type {
         let mut params: LPooled<Vec<Type>> = t0.params.iter().cloned().collect();
         params[i] = p0.union_int(env, hist, merge, collapsing, p1)?;
         let merged =
-            Type::Ref(Arc::new(t0.with_params(Arc::from_iter(params.drain(..)))));
+            Type::Ref(Gc::new(t0.with_params(GcSlice::from_iter(params.drain(..)))));
         if merged.decided_holds(env, self)? && merged.decided_holds(env, t)? {
             Ok(merged)
         } else {
@@ -1444,12 +1443,12 @@ impl Type {
                 Ok(Type::Primitive(*p))
             }
             (Type::Error(e0), Type::Error(e1)) => {
-                Ok(Type::Error(Arc::new(e0.union_int(env, hist, merge, collapsing, e1)?)))
+                Ok(Type::Error(Gc::new(e0.union_int(env, hist, merge, collapsing, e1)?)))
             }
-            (Type::Set(s0), Type::Set(s1)) => Ok(Type::Set(Arc::from_iter(
+            (Type::Set(s0), Type::Set(s1)) => Ok(Type::Set(GcSlice::from_iter(
                 s0.iter().cloned().chain(s1.iter().cloned()),
             ))),
-            (Type::Set(s), t) | (t, Type::Set(s)) => Ok(Type::Set(Arc::from_iter(
+            (Type::Set(s), t) | (t, Type::Set(s)) => Ok(Type::Set(GcSlice::from_iter(
                 s.iter().cloned().chain(iter::once(t.clone())),
             ))),
             (u @ Type::Variant(tg0, t0, at), t @ Type::Variant(tg1, t1, _)) => {
@@ -1476,7 +1475,11 @@ impl Type {
                         .zip(t1.iter())
                         .map(|(t0, t1)| t0.union_int(env, hist, merge, collapsing, t1))
                         .collect::<Result<LPooled<Vec<_>>>>()?;
-                    Ok(Type::Variant(tg0.clone(), Arc::from_iter(typs.drain(..)), *at))
+                    Ok(Type::Variant(
+                        tg0.clone(),
+                        GcSlice::from_iter(typs.drain(..)),
+                        *at,
+                    ))
                 } else {
                     Ok(pair(u, t))
                 }
@@ -1731,7 +1734,7 @@ impl Type {
                     Ok(match diffs.len() {
                         0 => Type::Primitive(BitFlags::empty()),
                         1 => diffs.pop().unwrap(),
-                        _ => Type::Set(Arc::from_iter(diffs.drain(..))),
+                        _ => Type::Set(GcSlice::from_iter(diffs.drain(..))),
                     })
                 }
             }
@@ -1884,7 +1887,7 @@ impl Type {
                         }
                         d => {
                             hist.over_cut = hist.over_cut.map(|n| n + 1);
-                            Ok(Type::Error(Arc::new(d)))
+                            Ok(Type::Error(Gc::new(d)))
                         }
                     }
                 }
@@ -2340,7 +2343,7 @@ pub(super) fn memo_on() -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::{
-        PrintFlag,
+        Gc, GcSlice, PrintFlag,
         env::Env,
         expr::{ModPath, parser::parse_type},
         format_with_flags,
@@ -2356,7 +2359,6 @@ pub(crate) mod tests {
     use ahash::AHashMap;
     use arcstr::literal;
     use netidx_value::Typ;
-    use triomphe::Arc;
 
     /// `t` at the root of `env`, its variable 'c bound to i64.
     fn bound(env: &Env, t: &str) -> Type {
@@ -2373,15 +2375,15 @@ pub(crate) mod tests {
     #[test]
     fn alternatives_read_their_nodes_once_while_no_cell_is_written() {
         let pair =
-            |a: &Type, b: &Type| Type::Tuple(Arc::from_iter([a.clone(), b.clone()]));
+            |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
         let (x, y, z) = (
-            Type::Array(Arc::new(Type::Primitive(Typ::I64.into()))),
-            Type::Array(Arc::new(Type::Primitive(Typ::I64.into()))),
-            Type::Array(Arc::new(Type::Primitive(Typ::String.into()))),
+            Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
+            Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
+            Type::Array(Gc::new(Type::Primitive(Typ::String.into()))),
         );
         let cell = TVar::empty_named(literal!("c"));
-        let held = Type::Array(Arc::new(Type::TVar(cell.clone())));
-        let beside = Type::Array(Arc::new(Type::Primitive(Typ::Bool.into())));
+        let held = Type::Array(Gc::new(Type::TVar(cell.clone())));
+        let beside = Type::Array(Gc::new(Type::Primitive(Typ::Bool.into())));
         cell.bind(pair(&x, &held));
         let mut alts = Alternatives::new(
             [pair(&x, &y), pair(&z, &Type::TVar(cell.clone()))].into_iter().collect(),
@@ -2458,7 +2460,7 @@ pub(crate) mod tests {
         let expanded = |t: Type| t.lookup_ref(&env).unwrap();
         let app = bound("'k<'c>");
         let Type::App(k, _) = &app else { unreachable!() };
-        let app_i64 = Type::App(k.clone(), Arc::new(Type::Primitive(Typ::I64.into())));
+        let app_i64 = Type::App(k.clone(), Gc::new(Type::Primitive(Typ::I64.into())));
         for (t0, t1) in [
             (bound("Map<'c, i64>"), parsed(&env, "Map<i64, i64>")),
             (parsed(&env, "Map<i64, i64>"), bound("Map<'c, i64>")),
@@ -2825,11 +2827,11 @@ pub(crate) mod tests {
             parsed(&env, "[Error<R<Any>>, Array<Any>, (Any, `X)]"),
             any("[Array<'c>, Array<Any>, ('d, `X), (Any, `X)]"),
             parsed(&env, "[Error<S>, Array<i64>]"),
-            Type::Set(Arc::from_iter([
+            Type::Set(GcSlice::from_iter([
                 parsed(&env, "Error<P>"),
                 parsed(&env, "Error<Error<P>>"),
             ])),
-            Type::Set(Arc::from_iter([
+            Type::Set(GcSlice::from_iter([
                 any("Error<('d, `X)>"),
                 parsed(&env, "Error<Error<(Any, `X)>>"),
             ])),
@@ -3456,7 +3458,7 @@ pub(crate) mod tests {
             w[0].bind(Type::TVar(w[1].clone()))
         }
         let union = |t: Typ| {
-            Type::Set(Arc::from_iter([
+            Type::Set(GcSlice::from_iter([
                 Type::TVar(cells[0].clone()),
                 Type::Primitive(t.into()),
             ]))
@@ -3492,7 +3494,7 @@ pub(crate) mod tests {
         assert!(union_identical(&f0, &renamed));
 
         // Also when the shared cell stands inside a shared composite Arc or a bound cell.
-        let arr_a = Type::Array(Arc::new(a.clone()));
+        let arr_a = Type::Array(Gc::new(a.clone()));
         let bound_c = cell("c");
         let Type::TVar(cv) = &bound_c else { unreachable!() };
         cv.bind(arr_a.clone());
@@ -3598,7 +3600,7 @@ pub(crate) mod tests {
         let dag = |leaf: &str, depth: usize| {
             let mut t = parsed(&env, leaf);
             for _ in 0..depth {
-                t = Type::Tuple(Arc::from_iter([t.clone(), t.clone()]));
+                t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
             }
             t
         };
@@ -3608,7 +3610,7 @@ pub(crate) mod tests {
                 let tv = TVar::empty_named(arcstr::format!("n{i}"));
                 tv.bind(t);
                 let v = Type::TVar(tv);
-                t = Type::Tuple(Arc::from_iter([v.clone(), v]));
+                t = Type::Tuple(GcSlice::from_iter([v.clone(), v]));
             }
             t
         };
@@ -3640,7 +3642,7 @@ pub(crate) mod tests {
         let env = Env::default();
         let structs: Vec<Type> = (0..2000)
             .map(|_| {
-                Type::Struct(Arc::from_iter([
+                Type::Struct(GcSlice::from_iter([
                     (literal!("x"), Type::Primitive(Typ::I64.into()), Default::default()),
                     (
                         literal!("y"),

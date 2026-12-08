@@ -10,7 +10,7 @@
 
 use super::genn::SynthCall;
 use crate::{
-    BindId, Event, ExecCtx, Notify, Scope, TagValue,
+    BindId, Event, ExecCtx, Gc, Notify, Scope, TagValue,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
@@ -76,7 +76,7 @@ impl Method {
 struct Hook {
     bind: BindId,
     typ: Type,
-    ftype: Arc<FnType>,
+    ftype: Gc<FnType>,
 }
 
 fn method_bind(env: &Env, m: Method, im: &ImplDef) -> Result<Option<BindId>> {
@@ -116,7 +116,7 @@ fn hook_of(
     Ok(Some(Hook {
         bind,
         typ: target.clone(),
-        ftype: Arc::new(ftype.replace_tvars(open)),
+        ftype: Gc::new(ftype.replace_tvars(open)),
     }))
 }
 
@@ -204,7 +204,7 @@ fn impls_on(
 
 /// The method signature behind a binding, for the `Impl` node's
 /// prototype call sites.
-pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Arc<FnType>> {
+pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Gc<FnType>> {
     match env.by_id.get(&bind).map(|b| &b.typ) {
         Some(Type::Fn(ft)) => Some(ft.clone()),
         _ => None,
@@ -216,9 +216,6 @@ pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Arc<FnType>> {
 /// before each call.
 struct HookSite {
     call: SynthCall,
-    /// The arena of the bind that built `call`: last, so the call goes
-    /// before its cells do.
-    _arena: crate::typ::tvar::ArenaRef,
 }
 
 /// The hook of one implementation and a pool of sites bound at one
@@ -340,9 +337,9 @@ fn build_site(ctx: &mut ExecCtx<'_>, m: Method, h: &Hook) -> Result<HookSite> {
         SynthCall::build(ctx, &Scope::root(), &prefix, h.bind, &h.ftype, types, top_id)
     });
     match call {
-        Ok((call, _arena)) => {
+        Ok(call) => {
             ctx.apply_deferred();
-            Ok(HookSite { call, _arena })
+            Ok(HookSite { call })
         }
         Err(e) => {
             ctx.drop_deferred();

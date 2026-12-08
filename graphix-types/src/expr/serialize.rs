@@ -409,7 +409,7 @@ mod test {
     #[test]
     fn a_cell_holding_itself_does_not_pack() {
         let tv = TVar::empty_named(arcstr::literal!("a"));
-        tv.add_cell_constraint(Type::Array(Arc::new(Type::TVar(tv.clone()))));
+        tv.add_cell_constraint(Type::Array(crate::Gc::new(Type::TVar(tv.clone()))));
         let t = Type::TVar(tv.clone());
         assert!(matches!(t.encode(&mut BytesMut::new()), Err(PackError::InvalidFormat)));
         tv.cell().write().above.set([], []);

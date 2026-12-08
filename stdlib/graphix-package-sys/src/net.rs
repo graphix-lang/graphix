@@ -30,7 +30,6 @@ use netidx_derive::FromValue;
 use netidx_protocols::rpc::server::{self, ArgSpec};
 use poolshark::local::LPooled;
 use std::{any::Any, collections::VecDeque, fmt};
-use triomphe::Arc as TArc;
 
 fn as_path(v: Value) -> Option<Path> {
     match v.cast_to::<ArcStr>() {
@@ -984,7 +983,7 @@ list!(List, sys_net_list, false);
 list!(ListTable, sys_net_list_table, true);
 
 /// The handler's type: the function member of `#on_write`'s type.
-fn on_write_ftype(typ: &FnType) -> Option<TArc<FnType>> {
+fn on_write_ftype(typ: &FnType) -> Option<graphix_compiler::Gc<FnType>> {
     let member = |t: &Type| {
         t.with_deref(|t| match t {
             Some(Type::Fn(ft)) => Some(ft.clone()),

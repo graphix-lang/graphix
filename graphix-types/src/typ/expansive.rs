@@ -15,6 +15,7 @@
 //! is applied stays as written and counts as a constructor.
 
 use crate::{
+    Gc,
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
@@ -417,8 +418,8 @@ impl<'a> Aliases<'a> {
             m => self.stored(name, m),
         };
         match arg {
-            Type::Set(ms) => Type::cow_slice(ms, member)
-                .map(|ms| Type::flatten_set(ms.iter().cloned())),
+            Type::Set(ms) => Type::cow_slice::<_, LPooled<Vec<_>>>(ms, member)
+                .map(|mut ms| Type::flatten_set(ms.drain(..))),
             arg => member(arg),
         }
     }
@@ -430,7 +431,7 @@ impl<'a> Aliases<'a> {
                     && self.may_return(name, tr) =>
             {
                 Type::cow_slice(&tr.params, |a| self.arg(name, a))
-                    .map(|params| Type::Ref(Arc::new(tr.with_params(params))))
+                    .map(|params| Type::Ref(Gc::new(tr.with_params(params))))
             }
             Type::Abstract { id, params }
                 if passes_formal(params, self.formals)

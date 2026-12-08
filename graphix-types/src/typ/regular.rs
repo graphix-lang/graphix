@@ -3,7 +3,10 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
-use crate::typ::{DefaultType, FnArgKind, FnArgType, Type};
+use crate::{
+    GcSlice,
+    typ::{DefaultType, FnArgKind, FnArgType, Type},
+};
 use ahash::AHashMap;
 use compact_str::format_compact;
 use netidx_core::pack::encode_varint;
@@ -25,7 +28,7 @@ enum Node {
 struct Graph {
     nodes: Vec<Node>,
     /// Each reference by its definition and its arguments.
-    refs: AHashMap<(usize, Arc<[Type]>), usize>,
+    refs: AHashMap<(usize, GcSlice<Type>), usize>,
 }
 
 fn label(tag: u8, rest: &[u8]) -> LPooled<Vec<u8>> {

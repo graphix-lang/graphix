@@ -2,8 +2,8 @@
 
 use crate::{
     SourcePosition,
+    env::{EphemeralKeep, current_abstracts},
     expr::{Expr, Origin, Source, parser, print::Bare},
-    typ::tvar::{ArenaRef, current_arena},
 };
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
@@ -15,15 +15,12 @@ use triomphe::Arc;
 pub struct ErrorContext {
     expr: Expr,
     frames: usize,
-    _arena: Option<ArenaRef>,
+    _abstracts: Option<EphemeralKeep>,
 }
 
 impl ErrorContext {
-    /// A frame for `spec`, which keeps the arena of the epoch it was made
-    /// in: an expression a compile rebuilt (a method's annotation written
-    /// back) holds that epoch's cells, and a refusal outlives a failed input.
     fn new(spec: &Expr, frames: usize) -> Self {
-        ErrorContext { expr: spec.clone(), frames, _arena: current_arena() }
+        ErrorContext { expr: spec.clone(), frames, _abstracts: current_abstracts() }
     }
 
     pub fn expr(&self) -> &Expr {

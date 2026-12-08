@@ -30,13 +30,13 @@ fn deep_ast_drops_without_overflow() {
 /// `let x1 = [x0]` or of typedefs), so its teardown is guarded too.
 #[test]
 fn deep_type_drops_without_overflow() {
-    use graphix_compiler::typ::Type;
+    use graphix_compiler::{Gc, typ::Type};
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
             let mut t = Type::Bottom;
             for _ in 0..DEPTH {
-                t = Type::Array(Arc::new(t));
+                t = Type::Array(Gc::new(t));
             }
             drop(t);
         })

@@ -2,7 +2,7 @@
 //! undecided cells in diagnostic hints.
 
 use crate::{
-    BindId, PrintFlag, env,
+    BindId, GcSlice, PrintFlag, env,
     expr::Origin,
     format_with_flags,
     typ::{Brief, NodeKey, TVar, Type, tvar::BoundAt},
@@ -25,7 +25,7 @@ fn lower_shown(t: &Type) -> Type {
         .filter_map(|(n, tv)| {
             let lower = tv.open_cell()?.cell_lower();
             (!lower.is_empty())
-                .then(|| (n.clone(), Type::Set(Arc::from_iter(lower)).normalize()))
+                .then(|| (n.clone(), Type::Set(GcSlice::from_iter(lower)).normalize()))
         })
         .collect();
     match known.is_empty() {
@@ -287,7 +287,7 @@ fn decided_decl(
     };
     built.push(part);
     let mut foreign = false;
-    let built = Type::Set(Arc::from_iter(built)).written_form(&mut |tv| {
+    let built = Type::Set(GcSlice::from_iter(built)).written_form(&mut |tv| {
         let lowered = tv.open_cell().is_some_and(|c| !c.cell_lower().is_empty());
         if !lowered && !Holders::waits(tv) {
             return None;
@@ -329,10 +329,10 @@ fn params_union(env: &env::Env, held: &Type, written: &Type) -> Option<Type> {
         ) if i0 == i1 && p0.len() == p1.len() && env.abstract_minted(*i0) => {
             Some(Type::Abstract {
                 id: *i0,
-                params: Arc::from_iter(
-                    p0.iter()
-                        .zip(p1.iter())
-                        .map(|(a, b)| Type::Set(Arc::from_iter([a.clone(), b.clone()]))),
+                params: GcSlice::from_iter(
+                    p0.iter().zip(p1.iter()).map(|(a, b)| {
+                        Type::Set(GcSlice::from_iter([a.clone(), b.clone()]))
+                    }),
                 ),
             })
         }
@@ -491,8 +491,10 @@ pub(super) fn write_mismatch(
                     }
                     _ => {
                         holders.named.clear();
-                        let both =
-                            Type::Set(Arc::from_iter([held.clone(), written.clone()]));
+                        let both = Type::Set(GcSlice::from_iter([
+                            held.clone(),
+                            written.clone(),
+                        ]));
                         write(&both, &mut holders)
                     }
                 },

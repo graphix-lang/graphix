@@ -5,7 +5,7 @@ use super::{
 };
 use crate::SourcePosition;
 use crate::{
-    BindId, CompileCtx, ExecCtx, Node, Notify, Refs, Scope, TagValue,
+    BindId, CompileCtx, ExecCtx, Gc, Node, Notify, Refs, Scope, TagValue,
     expr::{ApplyExpr, Expr, ExprId, ExprKind, ModPath, Origin},
     image::ImageBuf,
     typ::{FnType, Type, bounds, tvar::current_level},
@@ -82,7 +82,7 @@ pub fn apply_value(
     f: Value,
     scope: Scope,
     args: SmallVec<[Node; 2]>,
-    typ: &Arc<FnType>,
+    typ: &Gc<FnType>,
     top_id: ExprId,
 ) -> Result<Node> {
     let fnode = Constant::new(f, Type::Fn(typ.clone()), NOP.clone());
@@ -154,7 +154,7 @@ pub(crate) fn apply_slot(
     shared: &OnceLock<CallSpec>,
 ) -> Result<Node> {
     debug_assert!(
-        bounds::undecided_owned(&Type::Fn(Arc::new(typ.clone()))).is_empty(),
+        bounds::undecided_owned(&Type::Fn(Gc::new(typ.clone()))).is_empty(),
         "a slot would share what its callback's check left undecided: {typ}"
     );
     let ftype = typ.instantiate(current_level());
@@ -226,7 +226,7 @@ impl SynthCall {
         scope: &Scope,
         prefix: &str,
         bind: BindId,
-        ftype: &Arc<FnType>,
+        ftype: &Gc<FnType>,
         arg_types: impl IntoIterator<Item = Type>,
         top_id: ExprId,
     ) -> Result<Self> {
@@ -315,7 +315,7 @@ impl Callback {
     pub fn new(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         names: &[&str],
         top_id: ExprId,
     ) -> Result<Self> {
@@ -335,7 +335,7 @@ impl Callback {
     pub fn through(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         names: &[&str],
         fid: BindId,
         top_id: ExprId,
@@ -347,7 +347,7 @@ impl Callback {
     pub fn of_value(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         names: &[&str],
         f: Value,
         top_id: ExprId,
@@ -360,7 +360,7 @@ impl Callback {
     fn through_binding(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         names: &[&str],
         fid: BindId,
         holding: fn(BindId) -> Function,
@@ -375,7 +375,7 @@ impl Callback {
     fn bind_args(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         names: &[&str],
         top_id: ExprId,
     ) -> Result<(SmallVec<[BindId; 2]>, SmallVec<[Node; 2]>)> {

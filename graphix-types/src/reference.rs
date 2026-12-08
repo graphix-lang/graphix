@@ -130,6 +130,13 @@ impl Lives {
         self.0.lock().pins.contains_key(&id)
     }
 
+    /// Whether `id` was deleted while still pinned (either still orphaned or
+    /// awaiting its next-cycle release from `env.by_id`).
+    pub fn is_deleted(&self, id: BindId) -> bool {
+        let st = self.0.lock();
+        st.orphaned.contains(&id) || st.released.contains(&id)
+    }
+
     /// The binding `id` is deleted: true when a reference still names it,
     /// whose value then goes with the last such reference.
     pub fn orphan_if_pinned(&self, id: BindId) -> bool {

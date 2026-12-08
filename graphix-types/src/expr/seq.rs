@@ -3241,7 +3241,7 @@ mod test {
 
     #[test]
     fn dynamic_module_seq_without_core_is_refused() {
-        use crate::{env::LoadToken, typ::tvar::Arena};
+        use crate::env::LoadToken;
 
         let mut env = Env::default();
         let root = ModPath::root();
@@ -3251,7 +3251,6 @@ mod test {
             literal!("foo"),
             std::iter::empty(),
             BindId::new(),
-            Arena::new(),
         );
         env.lexical.load = env.lexical.load.with_own(token);
         for (src, kw) in [("seq x { x }", "seq"), ("seqq x { x }", "seqq")] {

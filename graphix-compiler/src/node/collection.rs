@@ -14,9 +14,9 @@ use super::{
 };
 use crate::cost::{self, Parts, ProbeSite, SlotPlan, SlotSite};
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, Effect, ExecCtx, LambdaInstanceId, Node,
-    NodeView, Notify, ParMode, PruneMode, Refs, Scope, SourcePosition, Tag, TagValue,
-    Update, View, analysis,
+    AddrSet, ApplyView, BindId, CompileCtx, Effect, ExecCtx, Gc, GcSlice,
+    LambdaInstanceId, Node, NodeView, Notify, ParMode, PruneMode, Refs, Scope,
+    SourcePosition, Tag, TagValue, Update, View, analysis,
     dbgenv::gxdbg_slot,
     env::Env,
     expr::{Expr, ExprId},
@@ -142,7 +142,7 @@ impl CollectionIntrinsic {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {
@@ -262,7 +262,7 @@ fn union_elems(mut elems: LPooled<Vec<Type>>) -> Type {
     match elems.len() {
         0 => Type::Bottom,
         1 => elems.pop().unwrap(),
-        _ => Type::Set(Arc::from_iter(elems.drain(..))).normalize(),
+        _ => Type::Set(GcSlice::from_iter(elems.drain(..))).normalize(),
     }
 }
 
@@ -577,7 +577,7 @@ impl SlotState {
 struct Callback {
     scope: Scope,
     id: BindId,
-    typ: Arc<FnType>,
+    typ: Gc<FnType>,
     top_id: ExprId,
     /// The kernels a slot takes from the fused prototype.
     share: Option<SlotShare>,
@@ -591,7 +591,7 @@ impl Callback {
     fn with(
         scope: Scope,
         id: BindId,
-        typ: Arc<FnType>,
+        typ: Gc<FnType>,
         top_id: ExprId,
         share: Option<SlotShare>,
         arg: Option<Arc<Expr>>,
@@ -620,7 +620,7 @@ impl Callback {
         let Some(cb_typ) = typ.args.last().map(|a| &a.typ) else {
             bail!("a collection intrinsic takes a callback")
         };
-        let mut fns: LPooled<Vec<Arc<FnType>>> = LPooled::take();
+        let mut fns: LPooled<Vec<Gc<FnType>>> = LPooled::take();
         collect_source_members(env, cb_typ, "function", |t| match t {
             Type::Fn(ft) => {
                 fns.push(ft.clone());
@@ -629,12 +629,12 @@ impl Callback {
             _ => false,
         })?;
         let arity = arg_types.len();
-        let strip = |ft: Arc<FnType>| -> Result<Arc<FnType>> {
+        let strip = |ft: Gc<FnType>| -> Result<Gc<FnType>> {
             let ft = match ft.args.iter().any(FnArgType::has_default) {
                 false => ft,
                 true => {
                     let passed = ft.args.iter().filter(|a| !a.has_default()).cloned();
-                    Arc::new(FnType { args: Arc::from_iter(passed), ..(*ft).clone() })
+                    Gc::new(FnType { args: GcSlice::from_iter(passed), ..(*ft).clone() })
                 }
             };
             if ft.args.len() != arity {
@@ -652,8 +652,8 @@ impl Callback {
                     kind: FnArgKind::Positional { name: None },
                     typ: t.clone(),
                 });
-                Arc::new(FnType {
-                    args: Arc::from_iter(args),
+                Gc::new(FnType {
+                    args: GcSlice::from_iter(args),
                     vargs: None,
                     rtype: Type::Bottom,
                     throws: Type::Bottom,
@@ -677,8 +677,8 @@ impl Callback {
                     kind: FnArgKind::Positional { name: None },
                     typ: t.clone(),
                 });
-                Arc::new(FnType {
-                    args: Arc::from_iter(args),
+                Gc::new(FnType {
+                    args: GcSlice::from_iter(args),
                     vargs: None,
                     rtype: union_elems(rtypes),
                     throws: union_elems(throws),
@@ -2183,7 +2183,7 @@ impl<C: MapCollection> MapQ<C> {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {
@@ -3261,7 +3261,7 @@ impl<C: MapCollection> FoldQ<C> {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Arc<FnType>,
+        typ: &Gc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {

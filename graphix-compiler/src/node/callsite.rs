@@ -13,9 +13,9 @@ use super::{
     wake::{FreshFrame, TrackedFires},
 };
 use crate::{
-    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity,
-    LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda, Scope,
-    StaticHold, TagValue, Update, View, analysis, bailat,
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity, Gc,
+    GcSlice, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda,
+    Scope, StaticHold, TagValue, Update, View, analysis, bailat,
     branch::timed,
     cost::{ForkSite, Meter},
     dbgenv,
@@ -47,8 +47,8 @@ use crate::{
         FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
         tvar::{
-            AtLevel, BoundAt, InArena, InTask, Judgment, Level, RigidGate, StandingEnds,
-            current_arena, current_level, new_task,
+            AtLevel, BoundAt, InTask, Judgment, Level, RigidGate, StandingEnds,
+            current_level, new_task,
         },
     },
     wrap,
@@ -269,11 +269,6 @@ fn checked_default(
     judge: Judge,
     join: Option<&mut Join<'_>>,
 ) -> Result<Node> {
-    if let (Some(cur), Some(dep)) = (current_arena(), &f.arena)
-        && !ctx.env.arenas.holds(dep)
-    {
-        cur.depend_on(dep);
-    }
     let restored = f.restore_captures(&mut ctx.env);
     let compiled = ctx.with_restored(f.env.clone(), |ctx| {
         let local_scope = Scope {
@@ -523,7 +518,7 @@ struct HiddenWalk {
     visited: LPooled<AHashMap<(usize, usize), (Type, Type)>>,
     /// The value-side typedef applications already expanded against a
     /// declared type, keyed by the value typedef's definition key.
-    visited_refs: LPooled<IntMap<usize, SmallVec<[(Type, TArc<[Type]>); 1]>>>,
+    visited_refs: LPooled<IntMap<usize, SmallVec<[(Type, GcSlice<Type>); 1]>>>,
     /// The copies [`Narrowing::Copy`] made of a declaration's cells, by
     /// the cell's address.
     copies: LPooled<AHashMap<usize, TVar>>,
@@ -612,7 +607,7 @@ fn holds_defaulted(ctx: &CompileCtx, t: &Type, seen: &mut AHashSet<usize>) -> bo
 
 /// The named types expanded on one unfolding chain, keyed by definition
 /// key with the parameter lists already seen.
-type Expanded = IntMap<usize, SmallVec<[TArc<[Type]>; 1]>>;
+type Expanded = IntMap<usize, SmallVec<[GcSlice<Type>; 1]>>;
 
 fn same_type_strict(a: &Type, b: &Type, ends: &mut StandingEnds) -> bool {
     a.walks_as_one_of(std::slice::from_ref(b), ends)
@@ -626,7 +621,7 @@ fn same_params_strict(a: &[Type], b: &[Type], ends: &mut StandingEnds) -> bool {
 fn first_expansion(
     seen: &mut Expanded,
     def: usize,
-    params: &TArc<[Type]>,
+    params: &GcSlice<Type>,
     ends: &mut StandingEnds,
 ) -> bool {
     let applied = seen.entry(def).or_default();
@@ -1453,7 +1448,7 @@ pub(crate) struct RefsSummary {
 pub(crate) struct StaticCallTarget {
     pub definition: LambdaId,
     pub instance: LambdaInstanceId,
-    pub ftype: TArc<FnType>,
+    pub ftype: Gc<FnType>,
 }
 
 impl Callee {
@@ -1509,7 +1504,7 @@ impl Callee {
 pub struct CallSite {
     pub(super) slept: WakeBit,
     pub(super) spec: TArc<Expr>,
-    pub(super) ftype: Option<TArc<FnType>>,
+    pub(super) ftype: Option<Gc<FnType>>,
     pub(super) rtype: Type,
     pub(crate) fnode: Node,
     pub(crate) args: ArgMap,
@@ -1553,9 +1548,6 @@ pub struct CallSite {
     /// callee, populated lazily during `wake` ref walks and cleared when
     /// the callee binds, sleeps in a deselected arm, or learns new refs.
     callee_refs: OnceLock<Box<[BindId]>>,
-    /// The arena of the run-time bind that built `callee`'s instance:
-    /// last, so the instance goes before its cells do.
-    bound_arena: Option<crate::typ::tvar::ArenaRef>,
 }
 
 /// What a call site is beside a call.
@@ -1628,7 +1620,7 @@ impl CallSite {
         Self {
             slept: WakeBit::default(),
             spec,
-            ftype: ftype.map(TArc::new),
+            ftype: ftype.map(Gc::new),
             rtype,
             fnode,
             args,
@@ -1651,7 +1643,6 @@ impl CallSite {
             fork: ForkSite::default(),
             static_holds: SmallVec::new(),
             callee_refs: OnceLock::new(),
-            bound_arena: None,
         }
     }
 
@@ -2058,11 +2049,6 @@ impl CallSite {
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
     ) -> Result<(Box<dyn Apply>, FnParams)> {
-        if let (Some(cur), Some(dep)) = (current_arena(), &f.arena)
-            && !ctx.env.arenas.holds(dep)
-        {
-            cur.depend_on(dep);
-        }
         self.prepare_bind(ctx, scope, flags, f)?;
         let context =
             |spec: &Expr| format_compact!("a run-time bind at {spec} did not type");
@@ -2126,7 +2112,7 @@ impl CallSite {
     fn refresh_static_ftype(&mut self) -> Option<FnType> {
         let ftype = self.instance_ftype()?;
         if let Some(target) = &mut self.static_target {
-            target.ftype = TArc::new(ftype.clone());
+            target.ftype = Gc::new(ftype.clone());
         }
         Some(ftype)
     }
@@ -2284,7 +2270,7 @@ impl CallSite {
             let (scope, flags) = (self.scope.clone(), self.flags);
             // The lazy-bound body's typecheck defers settles no statement
             // boundary will drain.
-            let (tail_loops, arena) = super::as_runtime_bind(ctx, |ctx| {
+            let tail_loops = super::as_runtime_bind(ctx, |ctx| {
                 let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
                 let (apply, params) = self.setup_dynamic_bind(ctx, &scope, flags, f)?;
                 drop(setup_span);
@@ -2292,7 +2278,6 @@ impl CallSite {
                 Self::unregister_fn_params(ctx, params);
                 res
             })?;
-            self.bound_arena = Some(arena);
             if !ctx.fusion.disabled() {
                 let recorded = ctx.fusion.stats.failed.len();
                 let fused = self.fuse_bound(ctx, f, tail_loops);
@@ -2500,7 +2485,7 @@ impl CallSite {
                 self.static_target = Some(StaticCallTarget {
                     definition: def.id,
                     instance: active.instance,
-                    ftype: TArc::new(active.ftype.resolve_tvars()),
+                    ftype: Gc::new(active.ftype.resolve_tvars()),
                 });
                 return Ok(());
             }
@@ -2555,7 +2540,7 @@ impl CallSite {
             self.static_target = Some(StaticCallTarget {
                 definition: def.id,
                 instance,
-                ftype: TArc::new(instance_ftype.clone()),
+                ftype: Gc::new(instance_ftype.clone()),
             });
         }
         self.set_callee(Callee::to_static(apply, true));
@@ -2751,8 +2736,7 @@ impl CallSite {
     }
 
     /// Statically resolve a deferred collection call so fusion can inspect
-    /// and inline its loop. Allocates cells outside any bind arena so a
-    /// discarded fusion attempt or reused slot frees them immediately.
+    /// and inline its loop.
     pub(crate) fn resolve_deferred_collection(
         &mut self,
         ctx: &mut CompileCtx,
@@ -2770,7 +2754,6 @@ impl CallSite {
         let names = ctx.pending_names.len();
         let _task = InTask::enter(new_task());
         let _level = AtLevel::enter(Level::TOP);
-        let _arena = InArena::outside();
         let res = self.resolve_static(ctx, def);
         ctx.pending_names.truncate(names);
         res
@@ -3946,7 +3929,7 @@ impl CallSite {
     fn constructor_method(
         &self,
         ctx: &CompileCtx,
-    ) -> Option<(ArcStr, TArc<[Type]>, usize)> {
+    ) -> Option<(ArcStr, GcSlice<Type>, usize)> {
         let NodeView::Ref(r) = self.fnode.view() else { return None };
         let method = ctx.env.trait_methods.get(&r.id)?;
         let def = ctx.env.trait_def(method.trait_id).filter(|d| d.hole)?;
@@ -4069,7 +4052,7 @@ impl CallSite {
         // written. Where the callee's own type is not decided here it is
         // the site's signature, which the bind fits the callee to.
         let used = |throws: Type| FnType {
-            args: TArc::from_iter(args.iter().map(|(label, typ)| FnArgType {
+            args: GcSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
                 kind: match label {
                     Some(name) => {
                         FnArgKind::Labeled { name: name.clone(), default: None }
@@ -4097,7 +4080,7 @@ impl CallSite {
                 bailat!(self.spec, "{name} is called without its receiver")
             };
             if self.ftype.is_none() {
-                self.ftype = Some(TArc::new(used(raised.clone())))
+                self.ftype = Some(Gc::new(used(raised.clone())))
             }
             let call = Use::Method {
                 name,
@@ -4157,7 +4140,7 @@ impl CallSite {
             None if args.iter().all(|(label, _)| label.is_none())
                 && !bounds::reached(&callee) =>
             {
-                let used = TArc::new(used(raised));
+                let used = Gc::new(used(raised));
                 if self.ftype.is_none() {
                     self.ftype = Some(used.clone())
                 }
@@ -4166,7 +4149,7 @@ impl CallSite {
             // every function that reaches the callee is called as written
             _ => {
                 if self.ftype.is_none() {
-                    self.ftype = Some(TArc::new(used(raised.clone())))
+                    self.ftype = Some(Gc::new(used(raised.clone())))
                 }
                 let call = Use::Call { args, out: self.rtype.clone(), throws: raised };
                 wrap!(self, solving(|s| s.watch(&ctx.env, &callee, call)))
@@ -4228,7 +4211,7 @@ impl CallSite {
         if !types.settle(ctx, &self.spec, &self.rtype)? {
             wrap!(self.fnode, self.rtype.check_contains(&ctx.env, &ftype.rtype))?;
         }
-        self.ftype = Some(TArc::new(ftype));
+        self.ftype = Some(Gc::new(ftype));
         Ok(())
     }
 
@@ -4740,12 +4723,12 @@ mod test {
     // `carried_out` over a 24-deep shared tuple holding a cell.
     #[test]
     fn carried_out_walks_a_shared_node_once() {
-        let mut t = Type::Tuple(TArc::from_iter([
+        let mut t = Type::Tuple(GcSlice::from_iter([
             Type::empty_tvar(),
             Type::Primitive(Typ::I64.into()),
         ]));
         for _ in 0..24 {
-            t = Type::Tuple(TArc::from_iter([t.clone(), t.clone()]));
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
         }
         WALK_STEPS.with(|n| n.set(0));
         assert!(carried_out(&[], &t).is_none());
@@ -4758,8 +4741,8 @@ mod test {
         let b = Type::TVar(TVar::empty_named(literal!("b")));
         let mut seen: Expanded = IntMap::default();
         let mut ends = StandingEnds::default();
-        let pa: TArc<[Type]> = TArc::from_iter([a.clone()]);
-        let pb: TArc<[Type]> = TArc::from_iter([b.clone()]);
+        let pa: GcSlice<Type> = GcSlice::from_iter([a.clone()]);
+        let pb: GcSlice<Type> = GcSlice::from_iter([b.clone()]);
         assert!(first_expansion(&mut seen, 1, &pa, &mut ends));
         assert!(first_expansion(&mut seen, 1, &pb, &mut ends));
         assert!(!first_expansion(&mut seen, 1, &pa, &mut ends));

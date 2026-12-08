@@ -1,5 +1,5 @@
 use crate::{
-    AddrSet, BindId, CFlag, SourcePosition,
+    AddrSet, BindId, CFlag, Gc, GcSlice, SourcePosition,
     expr::{At, Expr, ModPath, Origin, Source, TypeDefBody},
     ide::{
         FieldRefSite, Ide, IdeMode, Lowered, ModuleRefSite, ReferenceSite, ScopeMapEntry,
@@ -13,7 +13,6 @@ use crate::{
         AbstractId, CoreTrait, FnType, ResolvedRef, TVar, TraitId, Type, TypeRef,
         Unguarded,
         expansive::{Blind, Expansive, through_aliases},
-        tvar::ArenaRef,
         variance,
     },
 };
@@ -29,7 +28,7 @@ use netidx_core::{
 };
 use netidx_derive::Pack;
 use nohash::IntSet;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -113,19 +112,73 @@ pub(crate) struct EphemeralAbstract {
     owners: RwLock<SmallVec<[AbstractOwner; 1]>>,
 }
 
+/// Keeps block-scoped [`EphemeralAbstract`] registrations made during a
+/// top-level input alive across rollbacks so lazy diagnostics holding their
+/// `AbstractId` still format their names until those diagnostics drop.
+#[derive(Clone, Debug, Default)]
+pub struct EphemeralKeep(Arc<Mutex<Vec<Arc<EphemeralAbstract>>>>);
+
+impl EphemeralKeep {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&self, eph: Arc<EphemeralAbstract>) {
+        self.0.lock().push(eph);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+}
+
+thread_local! {
+    static ABSTRACTS: std::cell::RefCell<Option<EphemeralKeep>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While this lives, block-scoped [`EphemeralAbstract`]s registered on this
+/// thread are recorded in the guard's [`EphemeralKeep`].
+#[must_use]
+pub struct InAbstracts(Option<EphemeralKeep>);
+
+impl InAbstracts {
+    pub fn enter(keep: EphemeralKeep) -> Self {
+        Self(ABSTRACTS.replace(Some(keep)))
+    }
+
+    pub(crate) fn enter_opt(keep: Option<EphemeralKeep>) -> Self {
+        Self(ABSTRACTS.replace(keep))
+    }
+}
+
+impl Drop for InAbstracts {
+    fn drop(&mut self) {
+        ABSTRACTS.replace(self.0.take());
+    }
+}
+
+pub(crate) fn current_abstracts_slot() -> Option<EphemeralKeep> {
+    ABSTRACTS.with_borrow(|slot| slot.clone())
+}
+
+/// The active input's [`EphemeralKeep`], or `None` when none is entered or no
+/// ephemeral abstract has been registered in it.
+pub fn current_abstracts() -> Option<EphemeralKeep> {
+    ABSTRACTS.with_borrow(|slot| slot.as_ref().filter(|k| !k.is_empty()).cloned())
+}
+
 impl EphemeralAbstract {
     fn new(id: AbstractId, name: &str, owner: AbstractOwner) -> Arc<Self> {
         id.named_by_load(name, None);
         let eph =
             Arc::new(Self { id, owners: RwLock::new(SmallVec::from_iter([owner])) });
-        if let Some(arena) = crate::typ::tvar::current_arena() {
-            arena.keep_abstract(eph.clone());
-        }
+        ABSTRACTS.with_borrow(|slot| {
+            if let Some(keep) = slot {
+                keep.push(eph.clone());
+            }
+        });
         eph
-    }
-
-    pub(crate) fn id(&self) -> AbstractId {
-        self.id
     }
 
     fn add_owner(&self, owner: AbstractOwner) {
@@ -187,7 +240,7 @@ impl AbstractRep {
             }
         }
         let rep = self.rep.replace_tvars(&known);
-        (Type::Abstract { id, params: Arc::from_iter(fresh.iter().cloned()) }, rep)
+        (Type::Abstract { id, params: GcSlice::from_iter(fresh.iter().cloned()) }, rep)
     }
 
     /// The representation with the formals replaced by `params`.
@@ -666,7 +719,7 @@ pub struct TraitMethodDef {
     pub name: ArcStr,
     /// The declared signature with the receiver `self` constrained by
     /// the trait: `fn<self: Trait>(self, ..) -> T`.
-    pub typ: Arc<FnType>,
+    pub typ: Gc<FnType>,
     /// Index of the `self` parameter in `typ.args`; `None` when `self` is
     /// only the result.
     pub self_index: Option<usize>,
@@ -685,7 +738,7 @@ pub struct TraitMethodDef {
 pub struct TraitMethodSig {
     pub name: ArcStr,
     pub pos: SourcePosition,
-    pub typ: Arc<FnType>,
+    pub typ: Gc<FnType>,
     pub self_index: Option<usize>,
     pub requires: Arc<[ArcStr]>,
 }
@@ -1334,9 +1387,6 @@ pub struct LoadToken {
     /// own import tables (while live, so concurrent instances of a function
     /// declaring a dynamic module do not clobber each other's imports).
     state: RwLock<LoadState>,
-    /// The arena of this load's compile, kept alive while any lexical
-    /// view referencing this load survives.
-    _arena: ArenaRef,
 }
 
 impl LoadToken {
@@ -1346,7 +1396,6 @@ impl LoadToken {
         key: ArcStr,
         interface: impl Iterator<Item = ArcStr>,
         reload_var: BindId,
-        arena: ArenaRef,
     ) -> Arc<Self> {
         Arc::new(Self {
             outer,
@@ -1356,7 +1405,6 @@ impl LoadToken {
             reload_var,
             retired: AtomicBool::new(false),
             state: RwLock::default(),
-            _arena: arena,
         })
     }
 
@@ -1537,33 +1585,6 @@ fn name_kept<'a>(named: impl Iterator<Item = (&'a ModPath, BindId)>, view: &mut 
     }
 }
 
-/// The arenas of the compile epochs whose types an env holds: an env
-/// keeps them ([`Arena`](crate::typ::tvar::Arena)).
-#[derive(Clone, Debug, Default)]
-pub struct Arenas(Arc<Vec<ArenaRef>>);
-
-impl Arenas {
-    pub fn hold(&mut self, a: &ArenaRef) {
-        if !self.0.iter().any(|b| ArenaRef::ptr_eq(a, b)) {
-            Arc::make_mut(&mut self.0).push(a.clone())
-        }
-    }
-
-    pub fn holds(&self, a: &ArenaRef) -> bool {
-        self.0.iter().any(|b| ArenaRef::ptr_eq(a, b))
-    }
-
-    pub fn join(&mut self, other: &Arenas) {
-        other.0.iter().for_each(|a| self.hold(a))
-    }
-
-    pub(crate) fn sweep_abstracts(&self, keep: impl Fn(AbstractId) -> bool) {
-        for a in self.0.iter() {
-            a.sweep_abstracts(&keep);
-        }
-    }
-}
-
 /// Core's `ErrChain` definition and the typedefs its body names (`Ori`,
 /// `Source`, `Pos`), kept reachable for `catch`/`?` syntax even in
 /// sandboxed views (`Env::imported_view`) that do not import `core`.
@@ -1576,8 +1597,6 @@ pub struct CoreErrChain {
 
 #[derive(Clone, Debug, Default)]
 pub struct Env {
-    /// The arenas of the epochs whose types this env holds.
-    pub arenas: Arenas,
     pub by_id: TrackedMap<BindId, Arc<Bind>>,
     pub byref_chain: TrackedMap<BindId, BindId>,
     pub lexical: Lexical,
@@ -1672,7 +1691,6 @@ impl Env {
     #[doc(hidden)]
     pub fn fork(&self) -> Self {
         Self {
-            arenas: self.arenas.clone(),
             by_id: self.by_id.fork(),
             byref_chain: self.byref_chain.fork(),
             names: self.names.fork(),
@@ -1698,9 +1716,7 @@ impl Env {
     /// Write back what the task `fork` wrote to the global registries.
     #[doc(hidden)]
     pub fn join(&mut self, fork: Self) {
-        self.arenas.join(&fork.arenas);
         let Self {
-            arenas: _,
             by_id,
             byref_chain,
             lexical: _,
@@ -3162,7 +3178,7 @@ impl Env {
     /// overlaps it.
     pub fn implements_type(&self, t: CoreTrait, id: AbstractId, params: &[Type]) -> bool {
         let target =
-            Type::Abstract { id, params: Arc::from_iter(params.iter().cloned()) };
+            Type::Abstract { id, params: GcSlice::from_iter(params.iter().cloned()) };
         if !target.has_free() {
             return self.find_impl(t.id(), &target).ok().flatten().is_some();
         }
@@ -3176,7 +3192,7 @@ impl Env {
     /// Whether the abstract type `id` at `params` has a `Cast`
     /// implementation. While `params` holds an open cell, admits if any
     /// `Cast` impl on `id` overlaps it.
-    pub fn casts_type(&self, id: AbstractId, params: &Arc<[Type]>) -> bool {
+    pub fn casts_type(&self, id: AbstractId, params: &GcSlice<Type>) -> bool {
         self.implements_type(CoreTrait::Cast, id, params)
     }
 
@@ -3186,7 +3202,7 @@ impl Env {
     pub fn written_as_representation_type(
         &self,
         id: AbstractId,
-        params: &Arc<[Type]>,
+        params: &GcSlice<Type>,
     ) -> bool {
         self.cast_impl_for(id, params)
             .is_some_and(|im| !im.methods.contains_key("to_value"))
@@ -3198,7 +3214,7 @@ impl Env {
     pub fn read_as_representation_type(
         &self,
         id: AbstractId,
-        params: &Arc<[Type]>,
+        params: &GcSlice<Type>,
     ) -> bool {
         self.cast_impl_for(id, params)
             .is_some_and(|im| !im.methods.contains_key("from_value"))
@@ -3207,7 +3223,7 @@ impl Env {
     fn cast_impl_for(
         &self,
         id: AbstractId,
-        params: &Arc<[Type]>,
+        params: &GcSlice<Type>,
     ) -> Option<Arc<ImplDef>> {
         let t = Type::Abstract { id, params: params.clone() };
         self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
@@ -3820,14 +3836,10 @@ impl Env {
                     }
                 }
             }
-            let mut swept = false;
             for id in candidates.iter() {
-                if !pinned.contains(id) && self.abstract_reps.remove(id).is_some() {
-                    swept = true;
+                if !pinned.contains(id) {
+                    self.abstract_reps.remove(id);
                 }
-            }
-            if swept {
-                self.arenas.sweep_abstracts(|id| self.abstract_reps.contains_key(&id));
             }
         }
         self.block_types.sweep_module_loads();
@@ -3995,8 +4007,9 @@ impl Env {
                 false,
             ),
             TypeDefBody::Abstract(rep) => {
-                let formals =
-                    Arc::from_iter(params.iter().map(|(tv, _)| Type::TVar(tv.clone())));
+                let formals = GcSlice::from_iter(
+                    params.iter().map(|(tv, _)| Type::TVar(tv.clone())),
+                );
                 let site = self.module_site(scope);
                 let id = AbstractId::declared_unnamed(
                     scope,
@@ -4236,7 +4249,7 @@ impl Env {
         rep: &Type,
     ) -> bool {
         let shape = |params: &[(TVar, Option<Type>)], rep: &Type| {
-            Type::Tuple(Arc::from_iter(
+            Type::Tuple(GcSlice::from_iter(
                 params.iter().map(|(tv, _)| Type::TVar(tv.clone())).chain([rep.clone()]),
             ))
         };
@@ -4576,8 +4589,6 @@ impl Env {
         // every registry by name: one a new field adds is cleared here, or
         // named exempt
         let Env {
-            // what keeps the cells of the types, not a registry
-            arenas: _,
             by_id,
             byref_chain,
             // the lexical maps, which unbind_lexical_under cleared
@@ -5043,7 +5054,7 @@ mod test {
             .bind_variable(
                 &root,
                 "b",
-                Type::Abstract { id, params: Arc::from_iter([]) },
+                Type::Abstract { id, params: GcSlice::from_iter([]) },
                 pos,
                 ori,
             )
@@ -5059,11 +5070,11 @@ mod test {
         assert!(!env.abstract_minted(id));
         assert!(id.name().is_none());
 
-        // A rolled-back compile whose error retains the epoch's Arena keeps the
-        // ephemeral abstract name alive until the Arena drops, then releases it.
-        let arena = crate::typ::tvar::Arena::new();
+        // A rolled-back compile whose error retains the input's EphemeralKeep
+        // keeps the ephemeral abstract name alive until it drops, then releases it.
+        let keep = EphemeralKeep::new();
         let rolled_id = {
-            let _in_arena = crate::typ::tvar::InArena::enter(arena.clone());
+            let _in_abstracts = InAbstracts::enter(keep.clone());
             let mut rolled = Env::default();
             let outer = rolled.enter_input();
             let block = ModPath::from(["#do_rb_err"]);
@@ -5102,7 +5113,7 @@ mod test {
             id
         };
         assert_eq!(rolled_id.name().as_deref(), Some("ErrAbs"));
-        drop(arena);
+        drop(keep);
         assert!(rolled_id.name().is_none());
     }
 
@@ -5580,7 +5591,7 @@ mod test {
         let core = ModPath::from(["core"]);
         env.lexical.modules.insert_cow(core.clone());
         let param = TVar::empty_named(ArcStr::from("a"));
-        let body = Type::Struct(Arc::from_iter([(
+        let body = Type::Struct(GcSlice::from_iter([(
             ArcStr::from("error"),
             Type::TVar(param.clone()),
             crate::expr::WrittenAt::default(),

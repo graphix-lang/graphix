@@ -95,9 +95,9 @@ fn without_errors(t: &Type) -> Option<Type> {
             match (kept.next(), kept.next()) {
                 (None, _) => None,
                 (Some(one), None) => Some(one),
-                (Some(a), Some(b)) => Some(Type::Set(triomphe::Arc::from_iter(
-                    [a, b].into_iter().chain(kept),
-                ))),
+                (Some(a), Some(b)) => Some(Type::Set(
+                    graphix_compiler::GcSlice::from_iter([a, b].into_iter().chain(kept)),
+                )),
             }
         }
         _ => member(t),
@@ -716,7 +716,11 @@ fn data_of(env: &Env, v: &Value, depth: usize) -> Result<(Option<Type>, Value)> 
 /// The form the data of a text's abstract value of type `id` at `params` is
 /// written in: as its reader reads it, text where it reads the representation,
 /// else data, which `from_value` casts.
-fn form_inside(env: &Env, id: AbstractId, params: &triomphe::Arc<[Type]>) -> Form {
+fn form_inside(
+    env: &Env,
+    id: AbstractId,
+    params: &graphix_compiler::GcSlice<Type>,
+) -> Form {
     match env.read_as_representation_type(id, params) {
         true => Form::Text,
         false => Form::Data,
