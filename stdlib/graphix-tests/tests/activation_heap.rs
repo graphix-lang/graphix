@@ -17,6 +17,7 @@ use netidx_value::{ValArray, Value};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    sync::Mutex,
     thread,
 };
 use tokio::sync::mpsc;
@@ -95,10 +96,17 @@ const MAX_BYTES_PER_ACTIVATION: i64 = 5_290;
 const MAX_BYTES_PER_SLOT: i64 = 3_164;
 const MAX_BYTES_PER_FUSED_ACTIVATION: i64 = 192;
 
+/// `Counting` tracks per-thread `alloc - dealloc`, while `trashpit::collect()`
+/// drains every live thread's dirty buffer and runs `dealloc` on the calling
+/// thread. Serialize `peak_bytes` within this standalone binary so one test's
+/// `collect()` does not credit another test's dead `TVar`s to the wrong thread.
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
 /// The most heap bytes, over what was live before it compiled, that
 /// `program` held until its value arrived, in a runtime of its own on a
 /// thread of its own, so no thread-local pool outlives it; fused or not.
 fn peak_bytes(program: CompactString, expected: Value, fused: bool) -> i64 {
+    let _serial = MEASURE_LOCK.lock().unwrap();
     thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
