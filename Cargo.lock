@@ -8335,7 +8335,9 @@ dependencies = [
 
 [[package]]
 name = "trashpit"
-version = "0.1.0"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d6e6657c68ed3cf5d65275d3128b4c39ce7d51778959d44664ef76601bec05e"
 dependencies = [
  "ahash",
  "arcstr",
@@ -8350,6 +8352,8 @@ dependencies = [
 [[package]]
 name = "trashpit-derive"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65dae2239c9f16e48f61dd7f08faa9b33d65c1291fa54cd6fd08e4ccabd9761e"
 dependencies = [
  "proc-macro2",
  "quote",
