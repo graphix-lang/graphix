@@ -24,7 +24,7 @@
 use tui::{block::block, line, style, table::{cell, row, table}};
 
 use sys::io::{Close, Lines, Write};
-let hosts = ["washu-chan", "katana", "ryouko"];
+let hosts = ["washu-chan", "katana", "ryouko", "hz0"];
 
 // Runs on the remote box, fed through `bash -s` on stdin rather than as
 // an ssh command line: three of these boxes have fish login shells, and
