@@ -12,8 +12,8 @@ use crate::{
     fusion::{
         self, FusionBlocker,
         kernel_abi::{
-            self, AbiKind, FreezeError, KernelParam, KernelSig, ParamKind, Seen,
-            abi_kind, expand_key_fp, freeze_for_abi_normalized, key_closed, scalar_prim,
+            self, AbiKind, FreezeError, KernelParam, KernelSig, ParamKind, RefSet,
+            TypeFp, abi_kind, freeze_for_abi_normalized, scalar_prim,
             try_freeze_for_abi_normalized,
         },
     },
@@ -743,7 +743,7 @@ pub(crate) fn expand_refs(typ: &Type, env: &Env) -> Type {
             size_cap: FUSION_SIZE_CAP,
             ..ResolveCx::default()
         };
-        expand_ref_d(typ, env, None, &cx).unwrap_or_else(|| typ.clone())
+        expand_ref_d(typ, env, &cx).unwrap_or_else(|| typ.clone())
     })
 }
 
@@ -807,22 +807,24 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
     size(t, cap as u64, &mut memo) > cap as u64
 }
 
-/// State of one top-level resolve. Memo entries are keyed by the
-/// expansion plus the `Seen` keys it consulted and the refs it
-/// expanded, so an entry is valid on any path containing all its
-/// dependencies and none of its expansions, and a resolve costs the
-/// number of distinct types, not paths.
+/// State of one top-level resolve. Refs are interned once to dense indices
+/// so path membership, memo dependencies and frame merges are bitset ops.
 struct ResolveCx {
-    /// Ref expansions by [`expand_key_fp`] of their key.
-    memo: RefCell<LPooled<ahash::AHashMap<u64, SmallVec<[MemoEntry; 1]>>>>,
+    fp: RefCell<TypeFp>,
+    /// Index in `refs` of each ref, by [`TypeFp::fp_ref`].
+    index: RefCell<LPooled<ahash::AHashMap<u64, SmallVec<[usize; 1]>>>>,
+    /// Each ref the walk has met, with its memoized expansions.
+    refs: RefCell<LPooled<Vec<RefSlot>>>,
     /// Shared composite subtrees between expansions.
     nodes: RefCell<LPooled<ahash::AHashMap<crate::typ::NormKey, NodeEntry>>>,
-    /// `Seen` keys the current frame consulted; a frame's own key is
+    /// Refs currently being expanded on the active path from the root.
+    open: RefCell<RefSet>,
+    /// `open` refs the current frame consulted; a frame's own ref is
     /// not a dependency on its caller's path.
-    consulted: RefCell<LPooled<Vec<TypeRef>>>,
+    consulted: RefCell<RefSet>,
     /// Refs the current frame expanded: a ref on the path would have been
     /// left as it stands there.
-    expanded: RefCell<LPooled<Vec<TypeRef>>>,
+    expanded: RefCell<RefSet>,
     /// The current frame's result was truncated and must not be memoized.
     poisoned: Cell<bool>,
     expansions: Cell<u32>,
@@ -836,8 +838,11 @@ struct ResolveCx {
 impl Default for ResolveCx {
     fn default() -> Self {
         Self {
-            memo: Default::default(),
+            fp: Default::default(),
+            index: Default::default(),
+            refs: Default::default(),
             nodes: Default::default(),
+            open: Default::default(),
             consulted: Default::default(),
             expanded: Default::default(),
             poisoned: Default::default(),
@@ -849,26 +854,33 @@ impl Default for ResolveCx {
     }
 }
 
+struct RefSlot {
+    key: Gc<TypeRef>,
+    /// Whether `key`'s parameters are TVar-free (an unbound cell compares
+    /// equal to any other, so only closed keys can be memoized across sites).
+    closed: bool,
+    memo: SmallVec<[MemoEntry; 1]>,
+}
+
 struct NodeEntry {
     /// The key's owner: the key is its address.
     _key: Type,
-    deps: Vec<(u64, TypeRef)>,
-    expanded: Vec<(u64, TypeRef)>,
+    deps: RefSet,
+    expanded: RefSet,
     resolved: Option<Type>,
     size: u32,
 }
 
 struct FrameResult {
-    deps: Vec<(u64, TypeRef)>,
-    expanded: Vec<(u64, TypeRef)>,
+    deps: RefSet,
+    expanded: RefSet,
     poisoned: bool,
     size: u32,
 }
 
 struct MemoEntry {
-    key: Gc<TypeRef>,
-    deps: Vec<(u64, TypeRef)>,
-    expanded: Vec<(u64, TypeRef)>,
+    deps: RefSet,
+    expanded: RefSet,
     /// `None` when nothing beneath the ref resolved: the ref stays opaque.
     resolved: Option<Type>,
     /// Tree-wise node count of `resolved`, charged on every hit.
@@ -882,48 +894,45 @@ impl std::fmt::Debug for MemoEntry {
 }
 
 impl ResolveCx {
-    /// Record that the current frame's result depends on `key` being on
-    /// the path.
-    fn consult(&self, key: &TypeRef) {
-        let mut cur = self.consulted.borrow_mut();
-        if !cur.contains(key) {
-            cur.push(key.clone());
+    /// Intern `tr` to a dense index and return `(id, closed)`.
+    fn intern(&self, tr: &Gc<TypeRef>) -> (usize, bool) {
+        let (fp, closed) = self.fp.borrow_mut().fp_ref(tr);
+        let index = self.index.borrow();
+        if let Some(bucket) = index.get(&fp) {
+            let refs = self.refs.borrow();
+            if let Some(&r) = bucket.iter().find(|&&r| *refs[r].key == **tr) {
+                return (r, refs[r].closed);
+            }
         }
+        drop(index);
+        let mut refs = self.refs.borrow_mut();
+        let r = refs.len();
+        refs.push(RefSlot { key: tr.clone(), closed, memo: SmallVec::new() });
+        self.index.borrow_mut().entry(fp).or_default().push(r);
+        (r, closed)
     }
 
-    /// Record that the current frame's result expanded `key`.
-    fn expand_mark(&self, key: &TypeRef) {
-        let mut cur = self.expanded.borrow_mut();
-        if !cur.contains(key) {
-            cur.push(key.clone());
-        }
+    /// Record that the current frame's result depends on `r` being on
+    /// the path.
+    fn consult(&self, r: usize) {
+        self.consulted.borrow_mut().insert(r);
     }
 
     /// Whether an entry with these dependencies and expansions reads the
-    /// same on `seen`'s path: every dependency is on it and no expansion is.
-    fn holds(
-        deps: &[(u64, TypeRef)],
-        expanded: &[(u64, TypeRef)],
-        seen: Option<&Seen>,
-    ) -> bool {
-        deps.iter().all(|(fp, d)| Seen::find_fp(seen, *fp, d).is_some())
-            && expanded.iter().all(|(fp, x)| Seen::find_fp(seen, *fp, x).is_none())
+    /// same on `open`'s path: every dependency is on it and no expansion is.
+    fn holds(deps: &RefSet, expanded: &RefSet, open: &RefSet) -> bool {
+        deps.is_subset_of(open) && expanded.is_disjoint(open)
     }
 
-    fn lookup(&self, key: &TypeRef, seen: Option<&Seen>) -> Option<Option<Type>> {
-        let memo = self.memo.borrow();
-        let e = memo
-            .get(&expand_key_fp(key))?
-            .iter()
-            .find(|e| &*e.key == key && Self::holds(&e.deps, &e.expanded, seen))?;
+    fn lookup(&self, r: usize) -> Option<Option<Type>> {
+        let open = self.open.borrow();
+        let refs = self.refs.borrow();
+        let e = refs[r].memo.iter().find(|e| Self::holds(&e.deps, &e.expanded, &open))?;
         self.count_nodes(e.size);
-        for (_, d) in &e.deps {
-            self.consult(d);
-        }
-        for (_, x) in &e.expanded {
-            self.expand_mark(x);
-        }
-        self.expand_mark(key);
+        self.consulted.borrow_mut().union_with(&e.deps);
+        let mut exp = self.expanded.borrow_mut();
+        exp.union_with(&e.expanded);
+        exp.insert(r);
         Some(e.resolved.clone())
     }
 
@@ -940,23 +949,16 @@ impl ResolveCx {
 
     /// `Some(result)` when `key` has an entry whose dependencies are all
     /// on the current path; charges its size and re-registers them.
-    fn node_lookup(
-        &self,
-        key: &crate::typ::NormKey,
-        seen: Option<&Seen>,
-    ) -> Option<Option<Type>> {
+    fn node_lookup(&self, key: &crate::typ::NormKey) -> Option<Option<Type>> {
+        let open = self.open.borrow();
         let nodes = self.nodes.borrow();
         let e = nodes.get(key)?;
-        if !Self::holds(&e.deps, &e.expanded, seen) {
+        if !Self::holds(&e.deps, &e.expanded, &open) {
             return None;
         }
         self.count_nodes(e.size);
-        for (_, d) in &e.deps {
-            self.consult(d);
-        }
-        for (_, x) in &e.expanded {
-            self.expand_mark(x);
-        }
+        self.consulted.borrow_mut().union_with(&e.deps);
+        self.expanded.borrow_mut().union_with(&e.expanded);
         Some(e.resolved.clone())
     }
 
@@ -964,34 +966,20 @@ impl ResolveCx {
     /// it was truncated and its output size; merges both into the
     /// enclosing frame.
     fn node_frame<R>(&self, f: impl FnOnce(&Self) -> R) -> (R, FrameResult) {
-        let saved_consulted =
-            std::mem::replace(&mut *self.consulted.borrow_mut(), LPooled::take());
-        let saved_expanded =
-            std::mem::replace(&mut *self.expanded.borrow_mut(), LPooled::take());
+        let saved_consulted = std::mem::take(&mut *self.consulted.borrow_mut());
+        let saved_expanded = std::mem::take(&mut *self.expanded.borrow_mut());
         let saved_poisoned = self.poisoned.replace(false);
         let before = self.unfolded.get();
         let r = f(self);
-        let mut delta =
-            std::mem::replace(&mut *self.consulted.borrow_mut(), saved_consulted);
-        let mut expanded =
+        let delta = std::mem::replace(&mut *self.consulted.borrow_mut(), saved_consulted);
+        let expanded =
             std::mem::replace(&mut *self.expanded.borrow_mut(), saved_expanded);
         let poisoned = self.poisoned.get();
         let size = self.unfolded.get() - before;
-        let deps: Vec<(u64, TypeRef)> =
-            delta.iter().map(|k| (expand_key_fp(k), k.clone())).collect();
-        let exp: Vec<(u64, TypeRef)> =
-            expanded.iter().map(|k| (expand_key_fp(k), k.clone())).collect();
-        for k in delta.drain(..) {
-            let mut cur = self.consulted.borrow_mut();
-            if !cur.contains(&k) {
-                cur.push(k);
-            }
-        }
-        for k in expanded.drain(..) {
-            self.expand_mark(&k);
-        }
+        self.consulted.borrow_mut().union_with(&delta);
+        self.expanded.borrow_mut().union_with(&expanded);
         self.poisoned.set(saved_poisoned || poisoned);
-        (r, FrameResult { deps, expanded: exp, poisoned, size })
+        (r, FrameResult { deps: delta, expanded, poisoned, size })
     }
 
     /// Charge one expansion against the budget; `false` when exhausted.
@@ -1014,51 +1002,41 @@ impl ResolveCx {
     }
 
     /// Run `f` as one expansion frame; memoize an untruncated result
-    /// against the keys it consulted when `memoize`.
+    /// against the refs it consulted when `memoize`.
     fn expand(
         &self,
-        key: Gc<TypeRef>,
+        r: usize,
+        closed: bool,
         memoize: bool,
         f: impl FnOnce() -> Option<Type>,
     ) -> Option<Type> {
-        let saved_consulted =
-            std::mem::replace(&mut *self.consulted.borrow_mut(), LPooled::take());
-        let saved_expanded =
-            std::mem::replace(&mut *self.expanded.borrow_mut(), LPooled::take());
+        let saved_consulted = std::mem::take(&mut *self.consulted.borrow_mut());
+        let saved_expanded = std::mem::take(&mut *self.expanded.borrow_mut());
         let saved_poisoned = self.poisoned.replace(false);
         let unfolded_before = self.unfolded.get();
+        self.open.borrow_mut().insert(r);
         let resolved = f();
+        self.open.borrow_mut().remove(r);
         let mut deps =
             std::mem::replace(&mut *self.consulted.borrow_mut(), saved_consulted);
-        let mut expanded =
+        let expanded =
             std::mem::replace(&mut *self.expanded.borrow_mut(), saved_expanded);
         let poisoned = self.poisoned.get();
-        deps.retain(|k| *k != *key);
-        self.expand_mark(&key);
-        // An unbound tvar param compares equal to any other unbound
-        // cell, so an open key would hand one site's cells to another.
-        if memoize && !poisoned && key_closed(&key) {
-            let fp = expand_key_fp(&key);
+        deps.remove(r);
+        self.consulted.borrow_mut().union_with(&deps);
+        {
+            let mut cur_exp = self.expanded.borrow_mut();
+            cur_exp.insert(r);
+            cur_exp.union_with(&expanded);
+        }
+        if memoize && !poisoned && closed {
             let entry = MemoEntry {
-                key,
-                deps: deps.iter().map(|k| (expand_key_fp(k), k.clone())).collect(),
-                expanded: expanded
-                    .iter()
-                    .map(|k| (expand_key_fp(k), k.clone()))
-                    .collect(),
+                deps,
+                expanded,
                 resolved: resolved.clone(),
                 size: self.unfolded.get() - unfolded_before,
             };
-            self.memo.borrow_mut().entry(fp).or_default().push(entry);
-        }
-        for k in deps.drain(..) {
-            let mut cur = self.consulted.borrow_mut();
-            if !cur.contains(&k) {
-                cur.push(k);
-            }
-        }
-        for k in expanded.drain(..) {
-            self.expand_mark(&k);
+            self.refs.borrow_mut()[r].memo.push(entry);
         }
         self.poisoned.set(saved_poisoned || poisoned);
         resolved
@@ -1067,31 +1045,21 @@ impl ResolveCx {
 
 /// `None` when nothing beneath resolved (the caller keeps the original)
 /// or the resolve was truncated (`cx.poisoned` set).
-fn expand_ref_d<'a>(
-    typ: &Type,
-    env: &Env,
-    seen: Option<&'a Seen<'a>>,
-    cx: &ResolveCx,
-) -> Option<Type> {
-    crate::stack::ensure_sufficient(|| expand_ref_d_inner(typ, env, seen, cx))
+fn expand_ref_d(typ: &Type, env: &Env, cx: &ResolveCx) -> Option<Type> {
+    crate::stack::ensure_sufficient(|| expand_ref_d_inner(typ, env, cx))
 }
 
-fn expand_ref_d_inner<'a>(
-    typ: &Type,
-    env: &Env,
-    seen: Option<&'a Seen<'a>>,
-    cx: &ResolveCx,
-) -> Option<Type> {
+fn expand_ref_d_inner(typ: &Type, env: &Env, cx: &ResolveCx) -> Option<Type> {
     if !cx.count_nodes(1) {
         return None;
     }
     let nkey = crate::typ::norm_key(typ);
     if let Some(k) = &nkey
-        && let Some(hit) = cx.node_lookup(k, seen)
+        && let Some(hit) = cx.node_lookup(k)
     {
         return hit;
     }
-    let (r, frame) = cx.node_frame(|cx| expand_ref_node(typ, env, seen, cx));
+    let (r, frame) = cx.node_frame(|cx| expand_ref_node(typ, env, cx));
     if let Some(k) = nkey
         && !frame.poisoned
     {
@@ -1109,44 +1077,37 @@ fn expand_ref_d_inner<'a>(
     r
 }
 
-fn expand_ref_node<'a>(
-    typ: &Type,
-    env: &Env,
-    seen: Option<&'a Seen<'a>>,
-    cx: &ResolveCx,
-) -> Option<Type> {
+fn expand_ref_node(typ: &Type, env: &Env, cx: &ResolveCx) -> Option<Type> {
     match typ {
         // The inner type is cloned out so the tvar's read guard is not
         // held across `lookup_ref`'s lock acquisitions (a deadlock under
-        // concurrent compiles). A deref is not an expansion: `seen`
+        // concurrent compiles). A deref is not an expansion: `open`
         // passes through.
         Type::TVar(_) => match typ.deref_cloned() {
-            Some(t) => Some(expand_ref_d(&t, env, seen, cx).unwrap_or(t)),
+            Some(t) => Some(expand_ref_d(&t, env, cx).unwrap_or(t)),
             None => None,
         },
         Type::Ref(tr) => {
-            if Seen::find(seen, tr).is_some() {
-                cx.consult(tr);
+            let (r, closed) = cx.intern(tr);
+            if cx.open.borrow().contains(r) {
+                cx.consult(r);
                 return None;
             }
-            if let Some(t) = cx.lookup(tr, seen) {
+            if let Some(t) = cx.lookup(r) {
                 return t;
             }
             if !cx.charge() {
                 return None;
             }
             match typ.lookup_ref(env) {
-                Ok(resolved) => cx.expand(tr.clone(), true, || {
-                    let node = Seen::push(seen, tr.clone());
-                    Some(
-                        expand_ref_d(&resolved, env, Some(&node), cx).unwrap_or(resolved),
-                    )
+                Ok(resolved) => cx.expand(r, closed, true, || {
+                    Some(expand_ref_d(&resolved, env, cx).unwrap_or(resolved))
                 }),
                 _ => None,
             }
         }
         Type::Abstract { .. } => None,
-        t => t.cow_children(&mut |c| expand_ref_d(c, env, seen, cx)),
+        t => t.cow_children(&mut |c| expand_ref_d(c, env, cx)),
     }
 }
 

@@ -10,7 +10,7 @@ use crate::{
     BindId, Gc, GcSlice,
     expr::WrittenAt,
     profile::{self, Phase},
-    typ::{Type, TypeRef},
+    typ::{FnType, MapType, Type, TypeRef},
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -21,7 +21,10 @@ use netidx_derive::Pack;
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+};
 use triomphe::Arc;
 
 /// The primitive types a kernel holds in a register: the numerics and bool.
@@ -172,31 +175,41 @@ fn is_single_prim(t: &Type, which: Typ) -> bool {
 /// bound cell as its binding and takes two open cells as one: the walks
 /// keyed here read a type through its bindings and an open cell as no
 /// type, so applications `==` alike get one answer.
-struct Applied<V>(Option<LPooled<AHashMap<usize, SmallVec<[(GcSlice<Type>, V); 1]>>>>);
+struct Applied<V> {
+    fp: TypeFp,
+    map: Option<LPooled<AHashMap<(usize, u64), SmallVec<[(GcSlice<Type>, V); 1]>>>>,
+}
 
 impl<V> Default for Applied<V> {
     fn default() -> Self {
-        Self(None)
+        Self { fp: TypeFp::default(), map: None }
     }
 }
 
 impl<V: Copy> Applied<V> {
-    fn get(&self, def: usize, params: &[Type]) -> Option<V> {
-        let applied = self.0.as_ref()?.get(&def)?;
-        applied.iter().find(|(ps, _)| **ps == *params).map(|(_, v)| *v)
+    fn get(&mut self, def: usize, params: &GcSlice<Type>) -> Option<V> {
+        self.map.as_ref()?;
+        let key = (def, self.fp.fp_slice(params).0);
+        let applied = self.map.as_ref()?.get(&key)?;
+        applied.iter().find(|(ps, _)| **ps == **params).map(|(_, v)| *v)
     }
 
     fn set(&mut self, def: usize, params: &GcSlice<Type>, v: V) {
-        let applied = self.0.get_or_insert_with(LPooled::take).entry(def).or_default();
+        let key = (def, self.fp.fp_slice(params).0);
+        let applied = self.map.get_or_insert_with(LPooled::take).entry(key).or_default();
         match applied.iter_mut().find(|(ps, _)| **ps == **params) {
             Some((_, old)) => *old = v,
             None => applied.push((params.clone(), v)),
         }
     }
 
-    fn remove(&mut self, def: usize, params: &[Type]) {
-        if let Some(applied) = self.0.as_mut().and_then(|m| m.get_mut(&def)) {
-            applied.retain(|(ps, _)| **ps != *params)
+    fn remove(&mut self, def: usize, params: &GcSlice<Type>) {
+        if self.map.is_none() {
+            return;
+        }
+        let key = (def, self.fp.fp_slice(params).0);
+        if let Some(applied) = self.map.as_mut().and_then(|m| m.get_mut(&key)) {
+            applied.retain(|(ps, _)| **ps != **params)
         }
     }
 }
@@ -457,60 +470,278 @@ pub fn nullable_error_marked(t: &Type) -> Option<bool> {
     }
 }
 
-/// Stack-allocated cons-list of the named-type expansions on the
-/// current path from the root, for cycle detection while concretizing
-/// a type. Only following a `Ref` to its definition extends it, so a
-/// recurring key means true type recursion, not structural depth.
-pub(crate) struct Seen<'a> {
-    key: Gc<TypeRef>,
-    /// [`expand_key_fp`] of `key`; membership compares it before full equality.
-    fp: u64,
-    prev: Option<&'a Seen<'a>>,
+#[allow(dead_code)]
+enum FpPin {
+    Ref(Gc<TypeRef>),
+    Type(Gc<Type>),
+    Slice(GcSlice<Type>),
+    Fields(GcSlice<(ArcStr, Type, WrittenAt)>),
+    Map(Gc<MapType>),
+    Fn(Gc<FnType>),
 }
 
-/// Fingerprint of an expansion key; a collision only costs a
-/// full-equality check.
-pub(crate) fn expand_key_fp(key: &TypeRef) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = ahash::AHasher::default();
-    key.scope.hash(&mut h);
-    key.name.hash(&mut h);
-    key.params.len().hash(&mut h);
-    h.finish()
+/// Per-walk memoized structural fingerprint consistent with `Type::eq` and
+/// `TypeRef::eq`, paired with exact `Type::tvar_free` status. Pinning each
+/// memoized allocation keeps addresses disjoint for the walk so deep chains
+/// (`W<W<...>>`) and shared DAGs hash in linear time.
+#[derive(Default)]
+pub(crate) struct TypeFp {
+    memo: Option<LPooled<AHashMap<usize, (FpPin, u64, bool)>>>,
 }
 
-/// Whether no param of `key` holds a type variable: an unbound cell
-/// compares equal to any other, so only a closed key names one type.
-pub(crate) fn key_closed(key: &TypeRef) -> bool {
-    key.params.iter().all(|t| t.tvar_free())
-}
-
-impl<'a> Seen<'a> {
-    pub(crate) fn push(prev: Option<&'a Seen<'a>>, key: Gc<TypeRef>) -> Self {
-        let fp = expand_key_fp(&key);
-        Self { key, fp, prev }
-    }
-
-    /// The occurrence of `key` on the path. Keys compare cell-blind, so
-    /// the one found may have its resolution cell filled where `key`'s
-    /// is not; a key never repeats on one path.
-    pub(crate) fn find<'b>(cur: Option<&'b Self>, key: &TypeRef) -> Option<&'b TypeRef> {
-        Self::find_fp(cur, expand_key_fp(key), key)
-    }
-
-    /// [`Self::find`] with the key's fingerprint in hand.
-    pub(crate) fn find_fp<'b>(
-        mut cur: Option<&'b Self>,
-        fp: u64,
-        key: &TypeRef,
-    ) -> Option<&'b TypeRef> {
-        while let Some(s) = cur {
-            if s.fp == fp && &*s.key == key {
-                return Some(&s.key);
-            }
-            cur = s.prev;
+impl TypeFp {
+    /// Structural fingerprint of `tr` and whether its parameters are TVar-free.
+    pub(crate) fn fp_ref(&mut self, tr: &Gc<TypeRef>) -> (u64, bool) {
+        if tr.params.is_empty() {
+            let mut h = ahash::AHasher::default();
+            tr.scope.hash(&mut h);
+            tr.name.hash(&mut h);
+            0usize.hash(&mut h);
+            return (h.finish(), true);
         }
-        None
+        let ptr = Gc::as_ptr(tr) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let (params_fp, closed) = self.fp_slice(&tr.params);
+        let mut h = ahash::AHasher::default();
+        tr.scope.hash(&mut h);
+        tr.name.hash(&mut h);
+        tr.params.len().hash(&mut h);
+        params_fp.hash(&mut h);
+        let fp = h.finish();
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Ref(tr.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    pub(crate) fn fp_slice(&mut self, ts: &GcSlice<Type>) -> (u64, bool) {
+        if ts.is_empty() {
+            return (0, true);
+        }
+        let ptr = <[Type]>::as_ptr(ts) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let mut h = ahash::AHasher::default();
+        ts.len().hash(&mut h);
+        let mut closed = true;
+        for t in ts.iter() {
+            let (tfp, tc) = self.fp_type(t);
+            tfp.hash(&mut h);
+            closed &= tc;
+        }
+        let fp = h.finish();
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Slice(ts.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    fn fp_one(&mut self, t: &Gc<Type>) -> (u64, bool) {
+        let ptr = Gc::as_ptr(t) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let (fp, closed) = self.fp_type(t);
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Type(t.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    fn fp_fields(&mut self, fs: &GcSlice<(ArcStr, Type, WrittenAt)>) -> (u64, bool) {
+        if fs.is_empty() {
+            return (0, true);
+        }
+        let ptr = <[(ArcStr, Type, WrittenAt)]>::as_ptr(fs) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let mut h = ahash::AHasher::default();
+        fs.len().hash(&mut h);
+        let mut closed = true;
+        for (name, t, _) in fs.iter() {
+            name.hash(&mut h);
+            let (tfp, tc) = self.fp_type(t);
+            tfp.hash(&mut h);
+            closed &= tc;
+        }
+        let fp = h.finish();
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Fields(fs.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    fn fp_map(&mut self, m: &Gc<MapType>) -> (u64, bool) {
+        let ptr = Gc::as_ptr(m) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let (kfp, kc) = self.fp_type(&m.key);
+        let (vfp, vc) = self.fp_type(&m.value);
+        let mut h = ahash::AHasher::default();
+        kfp.hash(&mut h);
+        vfp.hash(&mut h);
+        let fp = h.finish();
+        let closed = kc && vc;
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Map(m.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    fn fp_fn(&mut self, ft: &Gc<FnType>) -> (u64, bool) {
+        let ptr = Gc::as_ptr(ft) as usize;
+        if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
+            return (fp, closed);
+        }
+        let mut h = ahash::AHasher::default();
+        ft.args.len().hash(&mut h);
+        ft.vargs.is_some().hash(&mut h);
+        let mut closed = true;
+        ft.for_each_type(&mut |t| {
+            let (tfp, tc) = self.fp_type(t);
+            tfp.hash(&mut h);
+            closed &= tc;
+        });
+        let fp = h.finish();
+        self.memo
+            .get_or_insert_with(LPooled::take)
+            .insert(ptr, (FpPin::Fn(ft.clone()), fp, closed));
+        (fp, closed)
+    }
+
+    fn fp_type(&mut self, t: &Type) -> (u64, bool) {
+        crate::stack::ensure_sufficient(|| {
+            let mut h = ahash::AHasher::default();
+            match t {
+                Type::Bottom => {
+                    0u8.hash(&mut h);
+                    (h.finish(), true)
+                }
+                Type::Any => {
+                    1u8.hash(&mut h);
+                    (h.finish(), true)
+                }
+                Type::Hole => {
+                    2u8.hash(&mut h);
+                    (h.finish(), true)
+                }
+                Type::Bound(b) => {
+                    3u8.hash(&mut h);
+                    b.hash(&mut h);
+                    (h.finish(), true)
+                }
+                Type::Primitive(p) => {
+                    4u8.hash(&mut h);
+                    p.bits().hash(&mut h);
+                    (h.finish(), true)
+                }
+                Type::Ref(tr) => {
+                    5u8.hash(&mut h);
+                    let (rfp, closed) = self.fp_ref(tr);
+                    rfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Fn(ft) => {
+                    6u8.hash(&mut h);
+                    let (ffp, closed) = self.fp_fn(ft);
+                    ffp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::TVar(tv) => {
+                    // Match `TVar::eq`, which follows `Type::TVar` alias chains
+                    // to the terminal cell.
+                    let mut cur = tv.binding();
+                    while let Some(Type::TVar(ref next)) = cur {
+                        cur = next.binding();
+                    }
+                    7u8.hash(&mut h);
+                    if let Some(b) = cur {
+                        1u8.hash(&mut h);
+                        let (bfp, _) = self.fp_type(&b);
+                        bfp.hash(&mut h);
+                    } else {
+                        0u8.hash(&mut h);
+                    }
+                    (h.finish(), false)
+                }
+                Type::Set(ts) => {
+                    8u8.hash(&mut h);
+                    let (sfp, closed) = self.fp_slice(ts);
+                    sfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Tuple(ts) => {
+                    9u8.hash(&mut h);
+                    let (sfp, closed) = self.fp_slice(ts);
+                    sfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Error(inner) => {
+                    10u8.hash(&mut h);
+                    let (ifp, closed) = self.fp_one(inner);
+                    ifp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Array(inner) => {
+                    11u8.hash(&mut h);
+                    let (ifp, closed) = self.fp_one(inner);
+                    ifp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::List(inner) => {
+                    12u8.hash(&mut h);
+                    let (ifp, closed) = self.fp_one(inner);
+                    ifp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::ByRef(m, inner) => {
+                    13u8.hash(&mut h);
+                    m.hash(&mut h);
+                    let (ifp, closed) = self.fp_one(inner);
+                    ifp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Struct(fs) => {
+                    14u8.hash(&mut h);
+                    let (ffp, closed) = self.fp_fields(fs);
+                    ffp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Variant(name, ts, _) => {
+                    15u8.hash(&mut h);
+                    name.hash(&mut h);
+                    let (sfp, closed) = self.fp_slice(ts);
+                    sfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Map(m) => {
+                    16u8.hash(&mut h);
+                    let (mfp, closed) = self.fp_map(m);
+                    mfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::Abstract { id, params } => {
+                    17u8.hash(&mut h);
+                    id.hash(&mut h);
+                    let (pfp, closed) = self.fp_slice(params);
+                    pfp.hash(&mut h);
+                    (h.finish(), closed)
+                }
+                Type::App(c, a) => {
+                    18u8.hash(&mut h);
+                    let (cfp, cc) = self.fp_one(c);
+                    let (afp, ac) = self.fp_one(a);
+                    cfp.hash(&mut h);
+                    afp.hash(&mut h);
+                    (h.finish(), cc && ac)
+                }
+            }
+        })
     }
 }
 
@@ -613,7 +844,9 @@ pub(crate) fn shallow_same(a: &Type, b: &Type) -> bool {
 /// an opaque Value.
 #[derive(Default)]
 struct Freeze {
-    /// The index in `refs` of each ref, by [`expand_key_fp`].
+    /// Structural fingerprint cache for ref keys.
+    fp: RefCell<TypeFp>,
+    /// The index in `refs` of each ref, by [`TypeFp::fp_ref`].
     index: RefCell<LPooled<AHashMap<u64, SmallVec<[usize; 1]>>>>,
     /// Each ref the walk expanded.
     refs: RefCell<LPooled<Vec<Expansions>>>,
@@ -634,9 +867,9 @@ struct Expansions {
     frozen: SmallVec<[(RefSet, LPooled<AHashMap<RefSet, Type>>); 1]>,
 }
 
-/// Some of the refs one freeze met, by their index in [`Freeze::refs`].
-#[derive(Default)]
-struct RefSet(SmallVec<[u64; 2]>);
+/// A dense bitset of interned ref indices.
+#[derive(Default, Clone)]
+pub(crate) struct RefSet(SmallVec<[u64; 2]>);
 
 impl RefSet {
     /// The words up to the last that holds a member.
@@ -645,32 +878,43 @@ impl RefSet {
         &self.0[..n]
     }
 
-    fn contains(&self, r: usize) -> bool {
+    pub(crate) fn contains(&self, r: usize) -> bool {
         self.0.get(r / 64).is_some_and(|w| w & (1 << (r % 64)) != 0)
     }
 
-    fn insert(&mut self, r: usize) {
+    pub(crate) fn insert(&mut self, r: usize) {
         if self.0.len() <= r / 64 {
             self.0.resize(r / 64 + 1, 0)
         }
         self.0[r / 64] |= 1 << (r % 64)
     }
 
-    fn remove(&mut self, r: usize) {
+    pub(crate) fn remove(&mut self, r: usize) {
         if let Some(w) = self.0.get_mut(r / 64) {
             *w &= !(1 << (r % 64))
         }
     }
 
-    fn union_with(&mut self, other: &RefSet) {
+    pub(crate) fn union_with(&mut self, other: &RefSet) {
         if self.0.len() < other.0.len() {
             self.0.resize(other.0.len(), 0)
         }
         self.0.iter_mut().zip(other.0.iter()).for_each(|(w, o)| *w |= o)
     }
 
-    fn intersection(&self, other: &RefSet) -> RefSet {
+    pub(crate) fn intersection(&self, other: &RefSet) -> RefSet {
         RefSet(self.0.iter().zip(other.0.iter()).map(|(w, o)| w & o).collect())
+    }
+
+    pub(crate) fn is_subset_of(&self, other: &RefSet) -> bool {
+        self.0
+            .iter()
+            .enumerate()
+            .all(|(i, &w)| (w & !other.0.get(i).copied().unwrap_or(0)) == 0)
+    }
+
+    pub(crate) fn is_disjoint(&self, other: &RefSet) -> bool {
+        self.0.iter().zip(other.0.iter()).all(|(&w, &o)| (w & o) == 0)
     }
 }
 
@@ -872,7 +1116,7 @@ impl Freeze {
                 // occurrence first expanded (its cell filled) with its params
                 // frozen so the leaf stays TVar-free.
                 Type::Ref(tr) => {
-                    let fp = expand_key_fp(tr);
+                    let (fp, _) = self.fp.borrow_mut().fp_ref(tr);
                     let r = self.find(fp, tr);
                     match r {
                         Some(r) if self.open.borrow().contains(r) => {
@@ -1599,6 +1843,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deeply nested applications of a single generic alias (`W<W<...<i64>...>>`)
+    /// all share one `(scope, name, arity)` and must classify, freeze, and
+    /// `expand_refs` without superlinear `TypeRef::eq` blowup.
+    #[test]
+    fn deeply_nested_generic_alias_expands_classifies_and_freezes_linearly() {
+        const N: usize = 400;
+        let defs = [("W<'a>".to_string(), "'a".to_string())];
+        let mut expr = String::with_capacity(N * 3 + 3);
+        for _ in 0..N {
+            expr.push_str("W<");
+        }
+        expr.push_str("i64");
+        for _ in 0..N {
+            expr.push('>');
+        }
+        let (env, typ) = typed(&defs, &expr);
+        EXPANSIONS.with(|c| c.set(0));
+        assert_eq!(abi_kind(&typ), Some(AbiKind::Scalar(PrimType::I64)));
+        let classified = EXPANSIONS.with(|c| c.replace(0));
+        assert_eq!(freeze_for_abi_normalized(&typ), Some(i64_t()));
+        let frozen = EXPANSIONS.with(|c| c.get());
+        assert_eq!(classified, N);
+        assert_eq!(frozen, N);
+        assert_eq!(crate::fusion::lowering::expand_refs(&typ, &env), i64_t());
+
+        // Equal TypeRefs at distinct allocations (and with TVar alias chains)
+        // must produce identical `TypeFp` fingerprints.
+        let (_, a) = typed(&defs, "W<W<i64>>");
+        let (_, b) = typed(&defs, "W<W<i64>>");
+        let (Type::Ref(ra), Type::Ref(rb)) = (&a, &b) else { unreachable!() };
+        assert!(!Gc::ptr_eq(ra, rb));
+        assert_eq!(ra, rb);
+        let mut fp = TypeFp::default();
+        assert_eq!(fp.fp_ref(ra), fp.fp_ref(rb));
+        assert!(fp.fp_ref(ra).1);
+
+        let open_leaf = TVar::empty_named(literal!("a"));
+        let alias_open = TVar::named(literal!("b"), Type::TVar(open_leaf.clone()));
+        let r_open1 = Gc::new(TypeRef::synthetic(
+            ModPath::root(),
+            ModPath::from(["W"]),
+            GcSlice::from_iter([Type::TVar(open_leaf)]),
+        ));
+        let r_open2 = Gc::new(TypeRef::synthetic(
+            ModPath::root(),
+            ModPath::from(["W"]),
+            GcSlice::from_iter([Type::TVar(alias_open)]),
+        ));
+        assert_eq!(r_open1, r_open2);
+        assert_eq!(fp.fp_ref(&r_open1), fp.fp_ref(&r_open2));
+        assert!(!fp.fp_ref(&r_open1).1);
     }
 
     /// A union naming union typedefs freezes as the flat union written out.

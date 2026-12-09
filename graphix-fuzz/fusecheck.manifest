@@ -90,6 +90,7 @@
 0	declared-rtype-open-callee-aug2026/04_called_by_name_always_caught.gx
 1	declared-rtype-open-callee-aug2026/05_expectation_drives_callee.gx
 1	declared-rtype-open-callee-aug2026/06_obligation_is_per_instance.gx
+0	deep-alias-expand-dec2026/01_deeply_nested_generic_alias.gx
 1	deep-tail-activation-budget-oct2026/01_tail_loop_past_the_activation_budget.gx
 1	default-arg-birth-sep2026/00_escape_default_in_arm.gx
 1	default-arg-birth-sep2026/01_escape_default_rewake.gx

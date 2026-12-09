@@ -1965,7 +1965,8 @@ impl PartialEq for TypeRef {
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
             && self.name == other.name
-            && self.params == other.params
+            && (GcSlice::ptr_eq(&self.params, &other.params)
+                || self.params == other.params)
     }
 }
 
@@ -2605,7 +2606,7 @@ impl Type {
             Type::Bound(Bound::JsonData) => matches!(other, Type::Bound(Bound::JsonData)),
             Type::Bound(Bound::TomlData) => matches!(other, Type::Bound(Bound::TomlData)),
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
-            Type::Ref(a) => matches!(other, Type::Ref(b) if a == b),
+            Type::Ref(a) => matches!(other, Type::Ref(b) if Gc::ptr_eq(a, b) || a == b),
             Type::Fn(a) => {
                 matches!(other, Type::Fn(b) if Gc::ptr_eq(a, b) || a == b)
             }
