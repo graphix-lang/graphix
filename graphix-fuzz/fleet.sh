@@ -40,7 +40,7 @@ HOSTS=(
     "katana:8:4:linux"
     "washu-chan:24:2:linux"
     "ryouko:32:1:linux"
-    "hz0:56:1:linux"
+    "hz0:56:2:linux"
 )
 
 MIX=${FLEET_MIX:-}                   # empty: the binary's DEFAULT_MIX
