@@ -1,8 +1,10 @@
 use crate::{
+    Gc,
     env::Env,
     stack::ensure_sufficient,
     typ::{
         AndAc, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, Type,
+        fntyp::Polarity,
         setops::{Pairs, Unfoldings, def_pair, memo_on},
     },
 };
@@ -377,7 +379,10 @@ impl Type {
             | (Type::Bound(_), _)
             | (_, Type::Bound(_)) => Ok(self == t),
             (Type::Primitive(p), Self::Primitive(s)) => Ok(p.intersects(*s)),
-            // CR gemini for gemini: [bug/critical] `Type::could_match_inner` tests
+            (Type::Primitive(p), _) | (_, Type::Primitive(p)) if p.is_empty() => {
+                Ok(false)
+            }
+            // XCR gemini for gemini: [bug/critical] `Type::could_match_inner` tests
             // `(t0, Self::Primitive(s))` with containment (`decided_holds`) before the
             // `Array`/`Map`/`Error`/`Set`/`TVar`/`Any` arms instead of testing overlap.
             // Because `Array<i64>` does not contain `array`, `Array<i64>.could_match(
@@ -389,16 +394,13 @@ impl Type {
             // `Type::holds_what_it_meets`. Move `(t0, Self::Primitive(s))` after
             // `Set`/`TVar`/`Any` and handle `(Array|Map|Error, Primitive(s))`
             // symmetrically by overlap. (ti-08)
-            (t0, Self::Primitive(s)) => {
-                for t1 in s.iter() {
-                    let t1 = Type::Primitive(t1.into());
-                    if t0.decided_holds(env, &t1)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            (Type::Primitive(p), Type::Error(_)) => Ok(p.contains(Typ::Error)),
+            // 2026-12-10 gemini: Removed early (t0, Primitive(s)) containment arm in
+            // Type::could_match_inner; guarded empty Primitive sets before Set/TVar/Any
+            // and handled (Array|Map|Error, Primitive) symmetrically by overlap. Tests:
+            // typ::matches::tests::could_match_primitive_uses_overlap_symmetrically,
+            // lang::types::select_array_arm_from_primitive_array_matches_in_interp_and_jit.
+            (Type::Primitive(p), Type::Error(_))
+            | (Type::Error(_), Type::Primitive(p)) => Ok(p.contains(Typ::Error)),
             (Type::Error(t0), Type::Error(t1)) => t0.could_match_int(env, hist, t1),
             (Type::Array(_), Type::Array(_))
             | (Type::List(_), Type::List(_))
@@ -422,8 +424,10 @@ impl Type {
                         .collect::<Result<AndAc>>()?
                         .0)
             }
-            (Type::Primitive(p), Type::Array(_)) => Ok(p.contains(Typ::Array)),
-            (Type::Primitive(p), Type::Map { .. }) => Ok(p.contains(Typ::Map)),
+            (Type::Primitive(p), Type::Array(_))
+            | (Type::Array(_), Type::Primitive(p)) => Ok(p.contains(Typ::Array)),
+            (Type::Primitive(p), Type::Map { .. })
+            | (Type::Map { .. }, Type::Primitive(p)) => Ok(p.contains(Typ::Map)),
             (Type::Tuple(ts0), Type::Tuple(ts1)) => Ok(ts0.len() == ts1.len()
                 && ts0
                     .iter()
@@ -490,7 +494,9 @@ impl Type {
             (_, Type::Bottom) => Ok(true),
             (Type::Bottom, _) => Ok(false),
             (Type::Any, _) | (_, Type::Any) => Ok(true),
-            (Type::Abstract { .. }, _)
+            (Type::Primitive(_), _)
+            | (_, Type::Primitive(_))
+            | (Type::Abstract { .. }, _)
             | (_, Type::Abstract { .. })
             | (Type::Fn(_), _)
             | (_, Type::Fn(_))
@@ -555,21 +561,32 @@ impl Type {
     /// predicate `self`, where a ⊥ part, a cell nothing decided, passes
     /// any value.
     pub fn could_pass(&self, env: &Env, t: &Self) -> Result<bool> {
-        type Done = AHashMap<NodeKey, (Type, Option<Type>)>;
-        fn bottom_as_any(t: &Type, done: &mut Done) -> Option<Type> {
+        type Done = AHashMap<(NodeKey, bool), (Type, Option<Type>)>;
+        fn bottom_as_any(t: &Type, positive: bool, done: &mut Done) -> Option<Type> {
             ensure_sufficient(|| match t {
-                Type::Bottom => Some(Type::Any),
+                Type::Bottom => positive.then_some(Type::Any),
                 Type::TVar(tv) => {
-                    tv.binding().map(|b| bottom_as_any(&b, done).unwrap_or(b))
+                    tv.binding().map(|b| bottom_as_any(&b, positive, done).unwrap_or(b))
                 }
                 t => {
                     #[cfg(test)]
                     BOTTOM_AS_ANY_STEPS.with(|n| n.set(n.get() + 1));
-                    let key = t.node_key();
+                    let key = t.node_key().map(|k| (k, positive));
                     if let Some((_, r)) = key.and_then(|k| done.get(&k)) {
                         return r.clone();
                     }
-                    let r = t.cow_children(&mut |c| bottom_as_any(c, done));
+                    let r = match t {
+                        Type::Fn(f) => f
+                            .cow_polarized(&mut |c, p| {
+                                let pos = match p {
+                                    Polarity::Covariant => positive,
+                                    Polarity::Contravariant => !positive,
+                                };
+                                bottom_as_any(c, pos, done)
+                            })
+                            .map(|f| Type::Fn(Gc::new(f))),
+                        t => t.cow_children(&mut |c| bottom_as_any(c, positive, done)),
+                    };
                     if let Some(k) = key {
                         done.insert(k, (t.clone(), r.clone()));
                     }
@@ -577,7 +594,7 @@ impl Type {
                 }
             })
         }
-        match bottom_as_any(self, &mut LPooled::<Done>::take()) {
+        match bottom_as_any(self, true, &mut LPooled::<Done>::take()) {
             Some(p) => p.could_match(env, t),
             None => self.could_match(env, t),
         }
@@ -972,5 +989,68 @@ mod tests {
         assert!(ty("Rec<i64>").could_match(&env, &ty("Rec<string>")).unwrap());
         assert!(!ty("Box<i64>").could_match(&env, &ty("Box<string>")).unwrap());
         assert!(!ty("Stream<i64>").could_match(&env, &ty("Stream<string>")).unwrap());
+    }
+
+    #[test]
+    fn could_match_primitive_uses_overlap_symmetrically() {
+        use crate::typ::{TVar, Type};
+        use enumflags2::BitFlags;
+        use netidx_value::Typ;
+
+        let (env, _) = typed(&[], "null");
+        let ty = |s: &str| parsed(&env, s);
+        let prim = |t: Typ| Type::Primitive(t.into());
+        let empty = Type::Primitive(BitFlags::empty());
+
+        assert!(ty("Array<i64>").could_match(&env, &prim(Typ::Array)).unwrap());
+        assert!(prim(Typ::Array).could_match(&env, &ty("Array<i64>")).unwrap());
+        assert!(!ty("Array<i64>").could_match(&env, &prim(Typ::I64)).unwrap());
+
+        assert!(ty("Map<string, i64>").could_match(&env, &prim(Typ::Map)).unwrap());
+        assert!(prim(Typ::Map).could_match(&env, &ty("Map<string, i64>")).unwrap());
+        assert!(!ty("Map<string, i64>").could_match(&env, &prim(Typ::I64)).unwrap());
+
+        assert!(ty("Error<string>").could_match(&env, &prim(Typ::Error)).unwrap());
+        assert!(prim(Typ::Error).could_match(&env, &ty("Error<string>")).unwrap());
+        assert!(!ty("Error<string>").could_match(&env, &prim(Typ::I64)).unwrap());
+
+        assert!(ty("[Array<i64>, string]").could_match(&env, &prim(Typ::Array)).unwrap());
+        assert!(!ty("[i64, string]").could_match(&env, &prim(Typ::Array)).unwrap());
+
+        let rigid = TVar::empty_generic(arcstr::literal!("a"));
+        let _gate = rigid.open_rigid();
+        let rigid_ty = Type::TVar(rigid);
+        assert!(rigid_ty.could_match(&env, &prim(Typ::I64)).unwrap());
+        assert!(prim(Typ::I64).could_match(&env, &rigid_ty).unwrap());
+
+        // Empty primitive set matches nothing, including `Any` and open TVars.
+        assert!(!Type::Any.could_match(&env, &empty).unwrap());
+        assert!(!empty.could_match(&env, &Type::Any).unwrap());
+        assert!(!rigid_ty.could_match(&env, &empty).unwrap());
+        assert!(!empty.could_match(&env, &rigid_ty).unwrap());
+
+        // `holds_what_it_meets` must see that `Array<i64>` meets `array` without
+        // holding all of `array`.
+        assert!(!ty("Array<i64>").holds_what_it_meets(
+            &env,
+            &[prim(Typ::Array)],
+            Type::could_match,
+        ));
+    }
+
+    #[test]
+    fn could_pass_preserves_contravariant_bottom_in_fn() {
+        let (env, _) = typed(&[], "null");
+        let ty = |s: &str| parsed(&env, s);
+        assert!(ty("fn(x: _) -> _").could_pass(&env, &ty("fn(x: _) -> _")).unwrap());
+        assert!(ty("fn(x: _) -> _").could_pass(&env, &ty("fn(x: i64) -> i64")).unwrap());
+        assert!(
+            ty("fn(cb: fn(x: _) -> i64) -> i64")
+                .could_pass(&env, &ty("fn(cb: fn(x: i64) -> i64) -> i64"))
+                .unwrap()
+        );
+        assert!(
+            ty("fn(?#x: _) -> _").could_pass(&env, &ty("fn(?#x: i64) -> i64")).unwrap()
+        );
     }
 }

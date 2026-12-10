@@ -48,6 +48,15 @@ pub enum FnArgKind {
     Labeled { name: ArcStr, default: Option<DefaultType> },
 }
 
+/// Polarity of a type position inside a [`FnType`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Polarity {
+    /// Output direction (rtype, throws, labeled default).
+    Covariant,
+    /// Input direction (argument parameter, variadic parameter).
+    Contravariant,
+}
+
 /// The type of what a call that leaves a label out passes.
 #[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
 #[pack(unwrapped)]
@@ -1431,6 +1440,9 @@ impl FnType {
         }
         let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         self.collect_tvars(&mut named);
+        if !self.quantifiers.iter().all(|q| named.contains_key(q)) {
+            close_through_bounds(self, &mut named, &mut TVarsSeen::take());
+        }
         for q in self.quantifiers.iter() {
             if let Some(tv) = named.get(q) {
                 f(q, tv)
@@ -1578,28 +1590,145 @@ impl FnType {
         self.args.iter().position(|a| a.is_positional()).unwrap_or(self.args.len())
     }
 
-    /// `self`'s arguments paired with `t`'s: labeled by name, positional
-    /// by index. The pairs cover what aligns; the flag says whether the
-    /// shapes align in full: no label of `self` absent from `t`, no
-    /// required label of `t` absent from `self`, as many positionals.
-    pub(super) fn align<'a>(
-        &'a self,
-        t: &'a Self,
-    ) -> (SmallVec<[(&'a FnArgType, &'a FnArgType); 8]>, bool) {
-        let (sul, tul) = (self.first_positional(), t.first_positional());
-        let mut pairs: SmallVec<[(&FnArgType, &FnArgType); 8]> = SmallVec::new();
-        let mut ok = self.args.len() - sul == t.args.len() - tul;
-        for a in &self.args[..sul] {
-            match t.args[..tul].iter().find(|b| b.label() == a.label()) {
-                Some(b) => pairs.push((a, b)),
-                None => ok = false,
+    /// Visit every type position of `self` with its [`Polarity`]: each
+    /// argument's parameter contravariantly, its default covariantly
+    /// (`DefaultType::Of(d)` as `d`, `DefaultType::Param` as `&arg.typ`,
+    /// `DefaultType::Each` skipped), `vargs` contravariantly, and `rtype`
+    /// and `throws` covariantly.
+    pub(crate) fn try_for_each_polarized<B>(
+        &self,
+        mut f: impl FnMut(&Type, Polarity) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for a in self.args.iter() {
+            f(&a.typ, Polarity::Contravariant)?;
+            match a.kind.default() {
+                Some(DefaultType::Of(d)) => f(d, Polarity::Covariant)?,
+                Some(DefaultType::Param) => f(&a.typ, Polarity::Covariant)?,
+                Some(DefaultType::Each) | None => (),
             }
         }
-        ok &= t.args[..tul].iter().all(|b| {
-            b.has_default() || self.args[..sul].iter().any(|a| a.label() == b.label())
-        });
+        if let Some(v) = &self.vargs {
+            f(v, Polarity::Contravariant)?;
+        }
+        f(&self.rtype, Polarity::Covariant)?;
+        f(&self.throws, Polarity::Covariant)
+    }
+
+    /// Rebuild this function type when `f` returns `Some` for any part,
+    /// passing each part's [`Polarity`]. A `DefaultType::Param` default
+    /// changed in covariant position becomes `DefaultType::Of(new)`.
+    pub(crate) fn cow_polarized(
+        &self,
+        f: &mut impl FnMut(&Type, Polarity) -> Option<Type>,
+    ) -> Option<Self> {
+        let mut args_changed = false;
+        let mut args: SmallVec<[FnArgType; 4]> = SmallVec::new();
+        for a in self.args.iter() {
+            let typ = f(&a.typ, Polarity::Contravariant);
+            let default = match a.kind.default() {
+                Some(DefaultType::Of(d)) => {
+                    f(d, Polarity::Covariant).map(DefaultType::Of)
+                }
+                Some(DefaultType::Param) => {
+                    f(&a.typ, Polarity::Covariant).map(DefaultType::Of)
+                }
+                Some(DefaultType::Each) | None => None,
+            };
+            args_changed |= typ.is_some() || default.is_some();
+            let kind = match (&a.kind, default) {
+                (FnArgKind::Labeled { name, .. }, Some(d)) => {
+                    FnArgKind::Labeled { name: name.clone(), default: Some(d) }
+                }
+                _ => a.kind.clone(),
+            };
+            args.push(FnArgType { kind, typ: typ.unwrap_or_else(|| a.typ.clone()) });
+        }
+        let vargs = self.vargs.as_ref().and_then(|v| f(v, Polarity::Contravariant));
+        let rtype = f(&self.rtype, Polarity::Covariant);
+        let throws = f(&self.throws, Polarity::Covariant);
+        (args_changed || vargs.is_some() || rtype.is_some() || throws.is_some()).then(
+            || FnType {
+                args: match args_changed {
+                    true => GcSlice::from_iter(args),
+                    false => self.args.clone(),
+                },
+                vargs: vargs.or_else(|| self.vargs.clone()),
+                rtype: rtype.unwrap_or_else(|| self.rtype.clone()),
+                throws: throws.unwrap_or_else(|| self.throws.clone()),
+                explicit_throws: self.explicit_throws,
+                quantifiers: self.quantifiers.clone(),
+                lambda_ids: self.lambda_ids.clone(),
+            },
+        )
+    }
+
+    /// Check shape alignment between `self` (wanted/supertype) and `t`
+    /// (given/subtype), then visit every directional type obligation
+    /// `(sup, sub)` needed for `self` to accept `t`:
+    /// - `vargs` contravariantly: `(v1, v0)`
+    /// - each aligned parameter `(s, b)` contravariantly: `(b.typ, s.typ)`,
+    ///   plus its default covariantly when both have defaults and `s` is not
+    ///   [`DefaultType::Each`]: `(ds.of(&s.typ), db.of(&b.typ))`
+    /// - each optional labeled argument `b` of `t` with an own default
+    ///   omitted by `self`: `(b.typ, def)`
+    /// - `rtype` and `throws` covariantly.
+    pub(super) fn try_relate(
+        &self,
+        t: &Self,
+        mut f: impl FnMut(&Type, &Type) -> Result<bool>,
+    ) -> Result<bool> {
+        let (sul, tul) = (self.first_positional(), t.first_positional());
+        if self.args.len() - sul != t.args.len() - tul {
+            return Ok(false);
+        }
+        match (&self.vargs, &t.vargs) {
+            (Some(_), Some(_)) | (None, None) => (),
+            _ => return Ok(false),
+        }
+        let mut pairs: SmallVec<[(&FnArgType, &FnArgType); 8]> = SmallVec::new();
+        for a in &self.args[..sul] {
+            let Some(b) = t.args[..tul].iter().find(|b| b.label() == a.label()) else {
+                return Ok(false);
+            };
+            if a.has_default() && !b.has_default() {
+                return Ok(false);
+            }
+            pairs.push((a, b));
+        }
+        let mut omitted: SmallVec<[&FnArgType; 4]> = SmallVec::new();
+        for b in &t.args[..tul] {
+            if !self.args[..sul].iter().any(|a| a.label() == b.label()) {
+                if !b.has_default() {
+                    return Ok(false);
+                }
+                omitted.push(b);
+            }
+        }
         pairs.extend(self.args[sul..].iter().zip(t.args[tul..].iter()));
-        (pairs, ok)
+        if let (Some(v0), Some(v1)) = (&self.vargs, &t.vargs)
+            && !f(v1, v0)?
+        {
+            return Ok(false);
+        }
+        for (s, b) in pairs {
+            if !f(&b.typ, &s.typ)? {
+                return Ok(false);
+            }
+            if let (Some(ds), Some(db)) = (s.kind.default(), b.kind.default())
+                && !matches!(ds, DefaultType::Each)
+                && !f(ds.of(&s.typ), db.of(&b.typ))?
+            {
+                return Ok(false);
+            }
+        }
+        for b in omitted {
+            if let Some(def) = b.kind.own_default()
+                && !f(&b.typ, def)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(f(&self.rtype, &t.rtype)? && f(&self.throws, &t.throws)?)
     }
 
     /// Whether a value of type `t` could match a pattern typed `self`:
@@ -1611,11 +1740,7 @@ impl FnType {
         hist: &mut MatchHist,
         t: &Self,
     ) -> Result<bool> {
-        let (pairs, ok) = self.align(t);
-        if !ok {
-            return Ok(false);
-        }
-        // CR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
+        // XCR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
         // and `vargs` types covariantly (`a.typ.could_match_int(..., &b.typ)`) instead
         // of contravariantly (as `Holds::function_body` does). Because `could_match_int`
         // is asymmetric on `Type::Bottom` (`(Bottom, _) => false`) and higher-order
@@ -1626,22 +1751,13 @@ impl FnType {
         // `arms_of`, and JIT `may_admit` to drop valid union members or select arms.
         // Swap argument order to `b.typ.could_match_int(env, hist, &a.typ)` and
         // `b.could_match_int(env, hist, a)`. (ti-31)
-        for (a, b) in pairs {
-            if !a.typ.could_match_int(env, hist, &b.typ)? {
-                return Ok(false);
-            }
-        }
-        match (&self.vargs, &t.vargs) {
-            (None, None) => (),
-            (Some(a), Some(b)) => {
-                if !a.could_match_int(env, hist, b)? {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(false),
-        }
-        Ok(self.rtype.could_match_int(env, hist, &t.rtype)?
-            && self.throws.could_match_int(env, hist, &t.throws)?)
+        // 2026-12-10 gemini: Routed FnType::could_match_int through FnType::try_relate
+        // (contravariant params/vargs, covariant defaults/rtype/throws, omitted optional
+        // labeled defaults) and made Type::could_pass::bottom_as_any polarity-aware via
+        // FnType::cow_polarized. Tests:
+        // typ::fntyp::tests::fn_could_match_is_contravariant_in_args_and_vargs_and_handles_defaults,
+        // typ::matches::tests::could_pass_preserves_contravariant_bottom_in_fn.
+        self.try_relate(t, |sup, sub| sup.could_match_int(env, hist, sub))
     }
 
     pub fn contains(&self, env: &Env, t: &Self) -> Result<bool> {
@@ -2836,5 +2952,47 @@ mod tests {
             let reparsed = parse_fn_type(&printed).unwrap();
             assert_eq!(format!("{}", crate::typ::Type::Fn(Gc::new(reparsed))), printed);
         }
+    }
+
+    #[test]
+    fn fn_could_match_is_contravariant_in_args_and_vargs_and_handles_defaults() {
+        use crate::typ::cast::tests::{parsed, typed};
+
+        let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+        let check = |s_src: &str, t_src: &str, want: bool| {
+            let (s, t) = (parsed(&env, s_src), parsed(&env, t_src));
+            assert_eq!(s.could_match(&env, &t).unwrap(), want, "{s}.could_match({t})");
+            if s.decided_holds(&env, &t).unwrap() {
+                assert!(want, "decided_holds({s}, {t}) implies could_match");
+            }
+        };
+        // Parameter contravariance: `Bottom` on the left is held by `i64` on the right.
+        check("fn(x: _) -> i64", "fn(x: i64) -> i64", true);
+        check("fn(x: i64) -> i64", "fn(x: _) -> i64", false);
+        // Nested callback with omitted optional label: `fn(x: i64) -> i64` holds
+        // `fn(?#opt: i64, x: i64) -> i64`, so contravariantly the outer fn matches.
+        check(
+            "fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64",
+            "fn(cb: fn(x: i64) -> i64) -> i64",
+            true,
+        );
+        // Omitted optional label whose default doesn't match the param type.
+        check("fn(x: i64) -> i64", "fn(?#opt: Number = string, x: i64) -> i64", false);
+        check("fn(x: i64) -> i64", "fn(?#opt: Number = i64, x: i64) -> i64", true);
+        // Variadic argument contravariance and shape.
+        check("fn(@args: _) -> i64", "fn(@args: i64) -> i64", true);
+        check("fn(@args: i64) -> i64", "fn(@args: _) -> i64", false);
+        check("fn(@args: i64) -> i64", "fn() -> i64", false);
+        // Explicit default types are covariant.
+        check(
+            "fn(?#x: [i64, string] = i64) -> i64",
+            "fn(?#x: [i64, string] = string) -> i64",
+            false,
+        );
+        check(
+            "fn(?#x: [i64, string] = Number) -> i64",
+            "fn(?#x: [i64, string] = i64) -> i64",
+            true,
+        );
     }
 }

@@ -14,7 +14,7 @@
 //! hold each other but where both are themselves alone: then only through
 //! their bounds.
 
-use super::{Bound, DefaultType, FnType, Mutability, TVar, Type, node_addr};
+use super::{Bound, FnType, Mutability, TVar, TextRefusal, Type, node_addr};
 use crate::{AddrSet, Gc, GcSlice, env::Env, stack::ensure_sufficient};
 use ahash::AHashMap;
 use anyhow::Result;
@@ -50,7 +50,7 @@ pub fn holds(env: &Env, a: &Type, b: &Type) -> Result<bool> {
 /// What a failed alternative takes back ([`Holds::attempt`]).
 enum Undo {
     Memo((usize, usize, bool, usize)),
-    Name((Side, Side)),
+    Name((Side, Side, bool, usize)),
     CellPair((usize, usize, bool, usize)),
     Inst(usize),
 }
@@ -69,7 +69,7 @@ struct Holds<'e> {
     /// Pairs of names taken to hold, whose expansions are new nodes each
     /// time: the pair under a walk, by its depth, and each one a walk
     /// found to hold, by the outermost assumption it relied on.
-    names: LPooled<AHashMap<(Side, Side), usize>>,
+    names: LPooled<AHashMap<(Side, Side, bool, usize), usize>>,
     /// Open/made cell pairs under or answered by this walk, breaking cycles
     /// in mutual TVar bounds with the same assumption tracking as [`Self::names`].
     cell_pairs: LPooled<AHashMap<(usize, usize, bool, usize), usize>>,
@@ -77,6 +77,9 @@ struct Holds<'e> {
     open_through: SmallVec<[(usize, Side, bool, usize, usize); 8]>,
     /// Active rigid cells being expanded in [`Self::by_bounds`].
     through: SmallVec<[usize; 8]>,
+    /// Open quantifiers of the holding side of [`Self::function`], treated
+    /// as rigid for the body walk.
+    skolems: SmallVec<[usize; 4]>,
     /// Each node's identity per substitution version, once.
     idents: LPooled<AHashMap<(usize, usize), Side>>,
     /// Answers by pair of nodes and substitution version, the nodes kept so
@@ -147,6 +150,7 @@ impl<'e> Holds<'e> {
             cell_pairs: LPooled::take(),
             open_through: SmallVec::new(),
             through: SmallVec::new(),
+            skolems: SmallVec::new(),
             memo: LPooled::take(),
             trail: LPooled::take(),
             inst: LPooled::take(),
@@ -164,12 +168,16 @@ impl<'e> Holds<'e> {
     }
 
     fn bump_inst(&mut self) {
-        if self.inst.is_empty() {
+        if self.inst.is_empty() && self.skolems.is_empty() {
             self.inst_ver = 0;
         } else {
             self.inst_epoch += 1;
             self.inst_ver = self.inst_epoch;
         }
+    }
+
+    fn is_rigid(&self, tv: &TVar) -> bool {
+        tv.is_rigid() || self.skolems.contains(&tv.cell_addr())
     }
 
     /// `t` with top cell bindings and local quantifier substitutions followed.
@@ -302,8 +310,14 @@ impl<'e> Holds<'e> {
     /// One alternative of several: where it does not hold, what it took
     /// as holding is taken back.
     fn attempt(&mut self, a: &Type, b: &Type) -> Result<bool> {
+        self.try_with(|h| h.go(a, b))
+    }
+
+    /// Run `f` speculatively, rolling back trail entries and quantifier
+    /// bindings if it returns `Ok(false)`.
+    fn try_with(&mut self, f: impl FnOnce(&mut Self) -> Result<bool>) -> Result<bool> {
         let mark = self.trail.len();
-        let r = self.go(a, b)?;
+        let r = f(self)?;
         if !r {
             let mut undone_inst = false;
             for undo in self.trail.drain(mark..).rev() {
@@ -365,7 +379,7 @@ impl<'e> Holds<'e> {
     }
 
     fn cell(&self, tv: &TVar) -> Cell {
-        if tv.is_rigid() {
+        if self.is_rigid(tv) {
             Cell::Rigid
         } else if super::bounds::made(&Type::TVar(tv.clone())) {
             match self.invariant {
@@ -706,7 +720,7 @@ impl<'e> Holds<'e> {
         let t = decided(t).into_owned();
         if by_bound
             && let Type::TVar(v) = &t
-            && v.is_rigid()
+            && self.is_rigid(v)
             && let [bound] = &v
                 .cell_above()
                 .into_iter()
@@ -798,7 +812,7 @@ impl<'e> Holds<'e> {
                         && r1.hold_bounds_of(self.env, &d1, false)?),
                 };
             }
-            // CR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
+            // XCR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
             // bugs: (1) the equal-params shortcut runs `self.equal(x, y)` without
             // saving/rolling back `self.trail`/`self.inst`, committing speculative
             // `own` quantifier bindings if a later param fails before falling back to
@@ -810,13 +824,18 @@ impl<'e> Holds<'e> {
             // undone by `trail`), poisoning later `invariant = false` branches. Wrap
             // the equal-params check in trail/inst rollback (as in `Holds::attempt`)
             // and include `self.invariant` in `self.names`'s key. (ti-23)
-            let mut same = true;
-            for (x, y) in r0.params.iter().zip(r1.params.iter()) {
-                if !self.equal(x, y)? {
-                    same = false;
-                    break;
+            // 2026-12-10 gemini: Factored Holds::try_with to roll back speculative
+            // inst/trail state on equal-params failure in Holds::expanded, and keyed
+            // Holds::names and Undo::Name by (Side, Side, invariant, inst_ver). Test:
+            // typ::holds::tests::holds_expanded_rolls_back_speculative_inst_and_keys_names_by_invariant.
+            let same = self.try_with(|h| {
+                for (x, y) in r0.params.iter().zip(r1.params.iter()) {
+                    if !h.equal(x, y)? {
+                        return Ok(false);
+                    }
                 }
-            }
+                Ok(true)
+            })?;
             if same {
                 return match same_def {
                     true => r0.hold_bounds_with(r1, self.env, false),
@@ -830,7 +849,8 @@ impl<'e> Holds<'e> {
         let (Some(ea), Some(eb)) = (self.expand(a)?, self.expand(b)?) else {
             return Ok(false);
         };
-        let key = (self.ident(a), self.ident(b));
+        let entry_ver = self.inst_ver;
+        let key = (self.ident(a), self.ident(b), self.invariant, entry_ver);
         match self.names.get(&key) {
             Some(&REFUSED) => return Ok(false),
             Some(d) => {
@@ -854,7 +874,6 @@ impl<'e> Holds<'e> {
         *self.steps.entry(def_pair).or_insert(0) += 1;
         // the name pair is assumed at this walk's depth
         let depth = self.depth;
-        let entry_ver = self.inst_ver;
         self.names.insert(key, depth);
         let before = std::mem::replace(&mut self.relied, NONE);
         let r = self.go(&ea, &eb)?;
@@ -987,14 +1006,22 @@ impl<'e> Holds<'e> {
         };
         let t = &*t;
         let env = self.env;
-        if self.sealed
-            && let Type::TVar(tv) = t
+        if let Type::TVar(tv) = t
             && tv.binding().is_none()
-            && tv.is_rigid()
+            && ((self.sealed && tv.is_rigid()) || self.skolems.contains(&tv.cell_addr()))
         {
             return tv.conjunct_implies(env, &Type::Bound(p));
         }
         let sealed = self.sealed;
+        let text_ok = || match t.text_refusal(env) {
+            None => true,
+            Some(TextRefusal::Untagged { member: Type::TVar(ref tv), .. })
+                if sealed && tv.binding().is_none() =>
+            {
+                true
+            }
+            Some(_) => false,
+        };
         Ok(match p {
             Bound::Concrete => t.concrete_holds(env),
             Bound::Data => t.data_holds(env),
@@ -1004,7 +1031,7 @@ impl<'e> Holds<'e> {
             Bound::NoError => !t.may_be_error(env, false, sealed)?,
             Bound::Discernible => t.discernible(env, false),
             Bound::Ordered => t.discernible(env, true),
-            // CR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
+            // XCR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
             // returns `true` for `Bound::JsonData | Bound::TomlData`, letting invalid
             // types bypass validation via `Type::implies` (`contains.rs`) and
             // `holds_sealed` (`bounds/mod.rs`). Repro: `let f = 'a: [i64, string]
@@ -1013,11 +1040,18 @@ impl<'e> Holds<'e> {
             // and `toml_write_refusal` (and rigid-var `JsonData`/`TomlData` bounds when
             // `self.sealed`), while preserving `json_declared_variable_beside_a_tag_
             // judged_at_the_call` via `of_declared` in `bounds/mod.rs`. (ti-20)
-            Bound::JsonData | Bound::TomlData => true,
+            // 2026-12-10 gemini: Validated Bound::JsonData (text_refusal) and
+            // Bound::TomlData (text_refusal + toml_write_refusal) in Holds::predicate
+            // while preserving sealed rigid-var deferral for untagged open TVars. Tests:
+            // typ::holds::tests::holds_checks_json_data_and_toml_data_predicates,
+            // lang::types::{declared_untagged_union_bound_refused_for_json_write,
+            // declared_scalar_bound_refused_for_toml_write}.
+            Bound::JsonData => text_ok(),
+            Bound::TomlData => text_ok() && t.toml_write_refusal(env).is_none(),
         })
     }
 
-    // CR gemini for gemini: [bug/high] `Holds::function` never skolemizes
+    // XCR gemini for gemini: [bug/high] `Holds::function` never skolemizes
     // `f0.quantifiers` (and skips collecting them altogether when `f1.quantifiers` is
     // empty), leaving `f0`'s quantifiers as `Cell::Open` in `Holds::cell` once
     // `bounds::end` clears `c.solving`. Thus `holds_fn(env, fn<'a: Any>(x: 'a) -> 'a,
@@ -1027,38 +1061,58 @@ impl<'e> Holds<'e> {
     // `arms_of`, `union_ref_params`, `heads_overlap`, and `Abstract` `is_a`. Track
     // `f0`'s open quantifiers in a `skolem` set on `Holds` for `function_body`
     // (bumping `inst_ver`) and return `Cell::Rigid` for them in `Holds::cell`. (ti-18)
+    // 2026-12-10 gemini: Added skolems tracking and Holds::is_rigid; Holds::function
+    // always skolemizes f0 open quantifiers (even when f1.quantifiers is empty,
+    // bumping inst_ver) and FnType::each_quantifier closes through bounds. Test:
+    // typ::holds::tests::holds_fn_skolemizes_outer_quantifiers_without_hold_rigid.
     /// A function of type `f1` serves where `f0` is wanted: every call of
     /// `f0`'s shape is one `f1` takes, a label `f0` lets a caller leave out
     /// one `f1` defaults; parameters the other way, defaults, result and
     /// throws this way; each side's declared bounds hold. Own quantifiers of
-    /// `f1` are instantiated locally to this walk.
+    /// `f0` are held rigid and own quantifiers of `f1` are instantiated
+    /// locally to this walk.
     fn function(&mut self, f0: &FnType, f1: &FnType) -> Result<bool> {
-        let mut own: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
-        if !f1.quantifiers.is_empty() {
-            let mut f0_quants: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut added_skolems: SmallVec<[usize; 4]> = SmallVec::new();
+        if !f0.quantifiers.is_empty() {
             f0.each_quantifier(|_, tv| {
                 if let Some(open) = tv.open_cell() {
-                    f0_quants.push(open.cell_addr());
+                    let addr = open.cell_addr();
+                    if !self.inst.contains_key(&addr)
+                        && !self.skolems.contains(&addr)
+                        && !added_skolems.contains(&addr)
+                    {
+                        added_skolems.push(addr);
+                    }
                 }
             });
+        }
+        let mut own: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+        if !f1.quantifiers.is_empty() {
             f1.each_quantifier(|_, tv| {
                 if let Some(open) = tv.open_cell() {
                     let addr = open.cell_addr();
-                    if !self.inst.contains_key(&addr) && !f0_quants.contains(&addr) {
+                    if !self.inst.contains_key(&addr)
+                        && !self.skolems.contains(&addr)
+                        && !added_skolems.contains(&addr)
+                        && !own.iter().any(|(_, a)| *a == addr)
+                    {
                         own.push((open, addr));
                     }
                 }
             });
         }
-        if own.is_empty() {
+        if added_skolems.is_empty() && own.is_empty() {
             return self.function_body(f0, f1, &[]);
         }
+        let skolem_base = self.skolems.len();
         let trail_base = self.trail.len();
+        self.skolems.extend(added_skolems);
         for (_, addr) in own.iter() {
             self.inst.insert(*addr, None);
         }
         self.bump_inst();
         let r = self.function_body(f0, f1, &own);
+        self.skolems.truncate(skolem_base);
         for (_, addr) in own.iter() {
             self.inst.remove(addr);
         }
@@ -1078,7 +1132,7 @@ impl<'e> Holds<'e> {
         r
     }
 
-    // CR gemini for gemini: [bug/critical] `Holds::function_body` only iterates
+    // XCR gemini for gemini: [bug/critical] `Holds::function_body` only iterates
     // aligned `pairs` from `f0.align(f1)` and never checks `self.go(&t.typ, def)` for
     // optional labeled arguments of `f1` that `f0` omits (or pairs with
     // `DefaultType::Each`), unlike `Solving::omitted` in `bounds/mod.rs`. Reachable
@@ -1090,39 +1144,18 @@ impl<'e> Holds<'e> {
     // bind (`string does not contain i64`). Check `self.go(&t.typ, def)?` for each
     // optional labeled arg `t` of `f1` with `t.kind.own_default()` omitted by `f0` or
     // matched against `DefaultType::Each`. (ti-09)
+    // 2026-12-10 gemini: Unified FnType alignment/relation in FnType::try_relate and
+    // routed Holds::function_body through it so omitted optional labeled args with
+    // own_default check self.go(&b.typ, def). Tests:
+    // typ::holds::tests::holds_fn_checks_omitted_optional_labeled_default,
+    // lang::types::omitted_optional_labeled_default_checked_in_union_return.
     fn function_body(
         &mut self,
         f0: &FnType,
         f1: &FnType,
         own: &[(TVar, usize)],
     ) -> Result<bool> {
-        let (pairs, ok) = f0.align(f1);
-        if !ok || pairs.iter().any(|(s, t)| s.has_default() && !t.has_default()) {
-            return Ok(false);
-        }
-        match (&f0.vargs, &f1.vargs) {
-            (Some(v0), Some(v1)) => {
-                if !self.go(v1, v0)? {
-                    return Ok(false);
-                }
-            }
-            (None, None) => (),
-            _ => return Ok(false),
-        }
-        for (s, t) in pairs.iter() {
-            if !self.go(&t.typ, &s.typ)? {
-                return Ok(false);
-            }
-            // a call that leaves the label out passes `f1`'s default where
-            // `f0` is typed with its own
-            if let (Some(ds), Some(dt)) = (s.kind.default(), t.kind.default())
-                && !matches!(ds, DefaultType::Each)
-                && !self.go(ds.of(&s.typ), dt.of(&t.typ))?
-            {
-                return Ok(false);
-            }
-        }
-        if !self.go(&f0.rtype, &f1.rtype)? || !self.go(&f0.throws, &f1.throws)? {
+        if !f0.try_relate(f1, |sup, sub| self.go(sup, sub))? {
             return Ok(false);
         }
         if !own.is_empty() {
@@ -1257,5 +1290,146 @@ mod tests {
             t.collect_tvars(&mut cells);
             assert!(cells.values().all(|tv| !tv.is_bound()), "mutated cell in {t}");
         }
+    }
+
+    #[test]
+    fn holds_fn_checks_omitted_optional_labeled_default() {
+        let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+        // Omitted optional label whose default `i64` is not held by `'c` (Any)
+        // must be refused.
+        let mut names = AHashMap::default();
+        let s = crate::expr::parser::parse_type("fn(x: 'c) -> 'c")
+            .unwrap()
+            .named_in(&mut names);
+        let t = crate::expr::parser::parse_type("fn(?#extra: 'c = i64, x: 'c) -> 'c")
+            .unwrap()
+            .named_in(&mut names);
+        let c_tv = names.get("c").unwrap().clone();
+        c_tv.add_cell_constraint(Type::Any);
+        let _gate = c_tv.open_rigid();
+        assert!(!holds(&env, &s, &t).unwrap());
+
+        // Concrete omitted optional label: default must be held by param type.
+        let s = parsed(&env, "fn(x: i64) -> i64");
+        let t_bad = parsed(&env, "fn(?#extra: Number = string, x: i64) -> i64");
+        let t_ok = parsed(&env, "fn(?#extra: Number = i64, x: i64) -> i64");
+        assert!(!holds(&env, &s, &t_bad).unwrap());
+        assert!(holds(&env, &s, &t_ok).unwrap());
+
+        // Present optional label: `DefaultType::Param` is invariant (default
+        // covariant while param is contravariant).
+        let s_narrow = parsed(&env, "fn(?#extra: i64, x: i64) -> i64");
+        let t_wide = parsed(&env, "fn(?#extra: Number, x: i64) -> i64");
+        assert!(!holds(&env, &s_narrow, &t_wide).unwrap());
+        assert!(!holds(&env, &t_wide, &s_narrow).unwrap());
+
+        // Explicit `DefaultType::Of` is covariant while param is contravariant.
+        let s_of_wide = parsed(&env, "fn(?#extra: i64 = Number, x: i64) -> i64");
+        let t_of_narrow = parsed(&env, "fn(?#extra: Number = i64, x: i64) -> i64");
+        assert!(holds(&env, &s_of_wide, &t_of_narrow).unwrap());
+        assert!(!holds(&env, &t_of_narrow, &s_of_wide).unwrap());
+    }
+
+    #[test]
+    fn holds_fn_skolemizes_outer_quantifiers_without_hold_rigid() {
+        let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+        // Direct calls to `holds` / `holds_sealed` without `hold_rigid` must
+        // treat `f0`'s quantifiers as rigid skolems, even when `f1` has none.
+        for (s_src, t_src, want) in [
+            ("fn<'a: Any>(x: 'a) -> 'a", "fn(x: i64) -> i64", false),
+            ("fn<'a: Any>(x: 'a) -> 'a", "fn<'c: NoError>(x: 'c) -> 'c", false),
+            ("fn<'a: Any>(x: 'a) -> 'a", "fn<'c: Number>(x: 'c) -> 'c", false),
+            ("fn<'a: i64>(x: 'a) -> 'a", "fn<'c: Number>(x: 'c) -> 'c", true),
+            ("fn<'a: Any>(x: 'a) -> 'a", "fn<'c: Any>(x: 'c) -> 'c", true),
+            ("fn<'a: 'b, 'b: Any>(x: 'a) -> 'a", "fn(x: i64) -> i64", false),
+        ] {
+            let (s, t) = (parsed(&env, s_src), parsed(&env, t_src));
+            assert_eq!(holds(&env, &s, &t).unwrap(), want, "holds({s}, {t})");
+            assert_eq!(
+                holds_sealed(&env, &s, &t).unwrap(),
+                want,
+                "holds_sealed({s}, {t})"
+            );
+            let mut cells = AHashMap::default();
+            s.collect_tvars(&mut cells);
+            t.collect_tvars(&mut cells);
+            assert!(cells.values().all(|tv| !tv.is_bound()));
+        }
+        let poly = parsed(&env, "fn<'a: Any>(x: 'a) -> 'a");
+        assert!(holds(&env, &poly, &poly).unwrap());
+        assert!(holds_sealed(&env, &poly, &poly).unwrap());
+    }
+
+    #[test]
+    fn holds_checks_json_data_and_toml_data_predicates() {
+        let (env, _) = typed(&[], "null");
+        let json = Type::Bound(Bound::JsonData);
+        let toml = Type::Bound(Bound::TomlData);
+
+        assert!(holds(&env, &json, &parsed(&env, "i64")).unwrap());
+        assert!(holds(&env, &json, &parsed(&env, "Array<i64>")).unwrap());
+        assert!(holds(&env, &json, &parsed(&env, "[`A(i64), `B(string)]")).unwrap());
+        assert!(!holds(&env, &json, &parsed(&env, "[i64, string]")).unwrap());
+        assert!(!holds(&env, &json, &parsed(&env, "[`A(i64), `A(string)]")).unwrap());
+
+        assert!(holds(&env, &toml, &parsed(&env, "{a: i64}")).unwrap());
+        assert!(!holds(&env, &toml, &parsed(&env, "i64")).unwrap());
+        assert!(!holds(&env, &toml, &parsed(&env, "{a: [i64, string]}")).unwrap());
+
+        let data_var = TVar::empty_generic(arcstr::literal!("a"));
+        data_var.add_cell_constraint(Type::Bound(Bound::Data));
+        let _g1 = data_var.open_rigid();
+        assert!(!holds_sealed(&env, &json, &Type::TVar(data_var.clone())).unwrap());
+        assert!(!holds_sealed(&env, &toml, &Type::TVar(data_var)).unwrap());
+
+        let json_var = TVar::empty_generic(arcstr::literal!("j"));
+        json_var.add_cell_constraint(Type::Bound(Bound::JsonData));
+        let _g2 = json_var.open_rigid();
+        assert!(holds_sealed(&env, &json, &Type::TVar(json_var.clone())).unwrap());
+        assert!(!holds_sealed(&env, &toml, &Type::TVar(json_var.clone())).unwrap());
+
+        // Rigid open variable beside a tag in an array stays deferred under
+        // `holds_sealed` (judged at the call), while unsealed `holds` refuses.
+        let arr_with_var = Type::Array(Gc::new(Type::Set(GcSlice::from_iter([
+            Type::TVar(json_var),
+            parsed(&env, "`A"),
+        ]))));
+        assert!(holds_sealed(&env, &json, &arr_with_var).unwrap());
+        assert!(!holds(&env, &json, &arr_with_var).unwrap());
+
+        let toml_var = TVar::empty_generic(arcstr::literal!("t"));
+        toml_var.add_cell_constraint(Type::Bound(Bound::TomlData));
+        let _g3 = toml_var.open_rigid();
+        assert!(holds_sealed(&env, &toml, &Type::TVar(toml_var.clone())).unwrap());
+        assert!(!holds_sealed(&env, &json, &Type::TVar(toml_var)).unwrap());
+    }
+
+    #[test]
+    fn holds_expanded_rolls_back_speculative_inst_and_keys_names_by_invariant() {
+        // Part 1: speculative `own` binding during equal-params check must roll
+        // back before expanding `T<'z, 'a> = [Array<'z>, Array<'a>]`.
+        let (env, _) = typed(&[("T<'z, 'a>", "[Array<'z>, Array<'a>]")], "null");
+        let s = parsed(&env, "fn(y: T<i64, string>) -> string");
+        let t = parsed(&env, "fn<'q: Any>(y: T<'q, i64>) -> 'q");
+        assert!(holds(&env, &s, &t).unwrap());
+        let s_bad = parsed(&env, "fn(y: T<i64, bool>) -> string");
+        assert!(!holds(&env, &s_bad, &t).unwrap());
+
+        // Part 2: `self.names` must not reuse a covariant coinductive memo entry
+        // inside an invariant (`&mut`) check.
+        let (env, _) = typed(
+            &[("A", "[`N, `C(i64, A)]"), ("B", "[`N, `C([i64, string], B)]")],
+            "null",
+        );
+        assert!(holds(&env, &parsed(&env, "B"), &parsed(&env, "A")).unwrap());
+        assert!(!holds(&env, &parsed(&env, "&mut B"), &parsed(&env, "&mut A")).unwrap());
+        assert!(
+            !holds(&env, &parsed(&env, "(B, &mut B)"), &parsed(&env, "(A, &mut A)"))
+                .unwrap()
+        );
+        assert!(
+            !holds(&env, &parsed(&env, "(&mut B, B)"), &parsed(&env, "(&mut A, A)"))
+                .unwrap()
+        );
     }
 }

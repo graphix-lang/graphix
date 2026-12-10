@@ -6,16 +6,18 @@ use crate::{
         Bound, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, TVar, Type, TypeRef,
         contains::AmbiguousMember,
         node_addr,
-        tvar::{StandingEnds, cell_writes},
+        tvar::{Level, StandingEnds, cell_writes},
     },
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
+use arcstr::ArcStr;
 use enumflags2::BitFlags;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{iter, mem, ops::ControlFlow, slice};
+use triomphe::Arc;
 
 /// diff's walk state: each pair in progress with what it subtracts when
 /// met again inside its own difference (nothing), and the difference of
@@ -479,9 +481,8 @@ impl Type {
     pub fn same_up_to_renaming(&self, env: &Env, other: &Type) -> bool {
         Identity {
             env: Some(env),
-            pairs: Some(SmallVec::new()),
             expanding: Some(SmallVec::new()),
-            ..Identity::new(Pairing::ByPosition, &mut NodePairs::default())
+            ..Identity::new(Pairing::Renaming, &mut NodePairs::default())
         }
         .same(self, other)
     }
@@ -671,9 +672,11 @@ enum Pairing<'a> {
     /// Open cells pair only with themselves, and unions are read as sets
     /// of leaves (open cells through `ends`, the rest in order or not).
     Sets { ends: &'a mut StandingEnds, in_order: bool },
-    /// Inside a function type (or from the start for
-    /// [`Type::same_up_to_renaming`]), open cells of matching genericity
-    /// pair consistently by position.
+    /// From the start ([`Type::same_up_to_renaming`]), open cells of
+    /// matching genericity pair consistently by position.
+    Renaming,
+    /// Inside a function type, generic open cells pair consistently by
+    /// position; live, written, and rigid cells pair only with themselves.
     ByPosition,
     /// Like [`Self::ByPosition`], pairing a scheme's cell with a live one
     /// too ([`renames`]).
@@ -681,9 +684,8 @@ enum Pairing<'a> {
     /// Open cells of one name pair, wherever they stand
     /// ([`written_identical`]).
     ByName,
-    /// Like [`Self::ByPosition`] for a union collapse: live cells pair only
-    /// with themselves, and any pairing ambiguity is recorded on the
-    /// collapse.
+    /// Like [`Self::ByPosition`] for a union collapse, recording any
+    /// pairing ambiguity on the collapse.
     Collapsing(&'a mut Collapsing),
 }
 
@@ -694,6 +696,7 @@ impl Pairing<'_> {
             Pairing::Sets { ends, in_order } => {
                 Pairing::Sets { ends, in_order: *in_order }
             }
+            Pairing::Renaming => Pairing::Renaming,
             Pairing::ByPosition => Pairing::ByPosition,
             Pairing::Across => Pairing::Across,
             Pairing::ByName => Pairing::ByName,
@@ -712,9 +715,11 @@ struct Identity<'a> {
     /// Names are compared by what they mean here, else by their cells.
     env: Option<&'a Env>,
     /// Inside a function type (or from the start for [`Pairing::ByName`]
-    /// and [`Type::same_up_to_renaming`]): the cells paired so far, by
-    /// address.
+    /// and [`Pairing::Renaming`]): the cells paired so far, by address.
     pairs: Option<SmallVec<[(usize, usize); 4]>>,
+    /// Declared quantifier lists of the outermost `(Type::Fn, Type::Fn)` pair
+    /// currently being walked, when non-empty.
+    fn_quants: Option<(Arc<[ArcStr]>, Arc<[ArcStr]>)>,
     /// The nodes found identical outside a function type.
     found: &'a mut NodePairs,
     /// Those found inside the function type being compared, which hold
@@ -749,11 +754,13 @@ struct Identity<'a> {
 
 impl<'a> Identity<'a> {
     fn new(pairing: Pairing<'a>, found: &'a mut NodePairs) -> Self {
-        let pairs = matches!(pairing, Pairing::ByName).then(SmallVec::new);
+        let pairs =
+            matches!(pairing, Pairing::ByName | Pairing::Renaming).then(SmallVec::new);
         Self {
             pairing,
             env: None,
             pairs,
+            fn_quants: None,
             found,
             found_in_fn: NodePairs::default(),
             renamed: false,
@@ -895,7 +902,7 @@ impl<'a> Identity<'a> {
         same
     }
 
-    // CR gemini for gemini: [perf/high] `Identity::another_pairing::search` performs
+    // XCR gemini for gemini: [perf/high] `Identity::another_pairing::search` performs
     // unpruned `O(n!)` backtracking with only `spent + c <= limit` and no suffix lower
     // bound. When two `n`-member unions inside `Type::Fn` (or `same_up_to_renaming`)
     // have `cost(i, i) = 1` (`limit = n`) and `cost(i, j) = 2` for `i != j`, no
@@ -904,6 +911,12 @@ impl<'a> Identity<'a> {
     // backtracking with `O(n^3)` non-positive directed cycle detection (Bellman-Ford or
     // Floyd-Warshall) on edge weights `w(i -> j) = cost(i, j) - cost(i, i)` (`i != j`),
     // which finds a cheaper/equal non-identity permutation iff one exists. (ti-24)
+    // 2026-12-10 gemini: Replaced O(n!) backtracking in Identity::another_pairing with
+    // O(n^3) Floyd-Warshall non-positive directed cycle detection (non_positive_cycle)
+    // using LPooled buffers and shortest-length simple negative-cycle extraction.
+    // Tests:
+    // typ::setops::tests::{non_positive_cycle_matches_brute_force_on_small_matrices,
+    // another_pairing_large_union_is_polynomial}.
     /// The first member `i` of `a` and the member `j` of `b` it pairs with,
     /// where the members pair some way other than by position at no more
     /// renamed cells than by position takes. `base` is how many cell pairs
@@ -918,7 +931,8 @@ impl<'a> Identity<'a> {
         if n < 2 || n != b.len() {
             return None;
         }
-        let mut costs: SmallVec<[Option<usize>; 16]> = SmallVec::new();
+        let mut costs: LPooled<Vec<Option<usize>>> = LPooled::take();
+        costs.reserve(n * n);
         for x in a {
             for y in b {
                 let mut found = NodePairs::default();
@@ -926,35 +940,14 @@ impl<'a> Identity<'a> {
                 let mut probe = Identity {
                     env: self.env,
                     pairs: self.pairs.as_ref().map(|p| SmallVec::from_slice(&p[..base])),
+                    fn_quants: self.fn_quants.clone(),
                     expanding: self.expanding.clone(),
                     ..Identity::new(self.pairing.for_probe(&mut scratch), &mut found)
                 };
                 costs.push(probe.same(x, y).then_some(probe.paired));
             }
         }
-        let cost = |i: usize, j: usize| costs[i * n + j];
-        let limit = (0..n).try_fold(0, |s, i| cost(i, i).map(|c| s + c))?;
-        fn search(
-            cost: &dyn Fn(usize, usize) -> Option<usize>,
-            i: usize,
-            spent: usize,
-            limit: usize,
-            taken: &mut SmallVec<[bool; 8]>,
-            moved: Option<(usize, usize)>,
-        ) -> Option<(usize, usize)> {
-            if i == taken.len() {
-                return moved;
-            }
-            (0..taken.len()).find_map(|j| {
-                let c = cost(i, j).filter(|c| !taken[j] && spent + c <= limit)?;
-                taken[j] = true;
-                let moved = moved.or((i != j).then_some((i, j)));
-                let found = search(cost, i + 1, spent + c, limit, taken, moved);
-                taken[j] = false;
-                found
-            })
-        }
-        search(&cost, 0, 0, limit, &mut smallvec![false; n], None)
+        non_positive_cycle(n, |i, j| costs[i * n + j])
     }
 
     /// Whether the unions `a` and `b` hold the same members ([`Leaves`]):
@@ -978,7 +971,7 @@ impl<'a> Identity<'a> {
         a.iter().all(|m| b.iter().any(|n| self.same(m, n)))
     }
 
-    // CR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
+    // XCR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
     // `Identity::same_inner` enables `self.pairs = Some(...)` without restricting
     // `Identity::cells` to `f0`/`f1`'s own bound quantifiers. Under
     // `Pairing::ByPosition` (`union_identical`, hit by `join_flows`, `TVar::add_lower`,
@@ -991,6 +984,13 @@ impl<'a> Identity<'a> {
     // string` vs `fn() -> i64`). Restrict `(Type::Fn, Type::Fn)` alpha-pairing to
     // cells quantified by `f0`/`f1` themselves; never pair distinct `is_rigid()`,
     // `Level::Def`, `Level::Top`, or `Level::Written` cells. (ti-07)
+    // 2026-12-10 gemini: Split Pairing::Renaming for same_up_to_renaming; in
+    // Identity::cells for ByPosition/Collapsing, never pair distinct rigid, Level::Top,
+    // Level::Def, or Level::Written cells, and check outer FnType quantifier membership
+    // parity. Tests:
+    // typ::setops::tests::fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells,
+    // lang::types::{enclosing_rigid_fn_vars_do_not_collapse_in_union,
+    // top_level_fn_vars_do_not_collapse_in_union}.
     fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
         let (x, y) = (a.cell_addr(), b.cell_addr());
         let Some(pairs) = &mut self.pairs else {
@@ -1012,7 +1012,10 @@ impl<'a> Identity<'a> {
                 }
                 true
             }
-            Pairing::ByPosition | Pairing::Across | Pairing::Collapsing(_) => {
+            Pairing::Renaming
+            | Pairing::ByPosition
+            | Pairing::Across
+            | Pairing::Collapsing(_) => {
                 let across = matches!(self.pairing, Pairing::Across);
                 if !across && a.level().is_generic() != b.level().is_generic() {
                     return false;
@@ -1034,11 +1037,22 @@ impl<'a> Identity<'a> {
                             }
                             return true;
                         }
-                        // two live cells are one only where they are; making them
-                        // one would decide what neither has decided
-                        if self.in_lower
-                            || (matches!(self.pairing, Pairing::Collapsing(_))
-                                && !a.level().is_generic())
+                        // two live, written, or rigid cells are one only where
+                        // they are; making them one would decide what neither
+                        // has decided
+                        if self.in_lower {
+                            return false;
+                        }
+                        if matches!(
+                            self.pairing,
+                            Pairing::ByPosition | Pairing::Collapsing(_)
+                        ) && (a.is_rigid()
+                            || b.is_rigid()
+                            || a.level() != Level::Generic
+                            || b.level() != Level::Generic
+                            || self.fn_quants.as_ref().is_some_and(|(q0, q1)| {
+                                q0.contains(&a.name) != q1.contains(&b.name)
+                            }))
                         {
                             return false;
                         }
@@ -1158,6 +1172,14 @@ impl<'a> Identity<'a> {
                 if outer {
                     self.pairs = Some(SmallVec::new());
                 }
+                let prev_quants = if outer && !f0.quantifiers.is_empty() {
+                    mem::replace(
+                        &mut self.fn_quants,
+                        Some((f0.quantifiers.clone(), f1.quantifiers.clone())),
+                    )
+                } else {
+                    None
+                };
                 let by_name = matches!(self.pairing, Pairing::ByName);
                 let r = f0.args.len() == f1.args.len()
                     && f0.quantifiers.len() == f1.quantifiers.len()
@@ -1185,6 +1207,7 @@ impl<'a> Identity<'a> {
                         ok
                     };
                 if outer {
+                    self.fn_quants = prev_quants;
                     self.pairs = None;
                     self.found_in_fn.clear();
                 }
@@ -1193,6 +1216,121 @@ impl<'a> Identity<'a> {
             _ => false,
         }
     }
+}
+
+/// Given an `n x n` cost matrix with finite diagonal `d[i] = cost(i, i)`,
+/// find an off-diagonal pair `(i, j)` (`i != j`) belonging to a non-identity
+/// permutation of total cost at most `sum_k d[k]`, iff one exists.
+///
+/// A non-identity permutation of cost `<= sum d[k]` decomposes into disjoint
+/// simple cycles of length >= 2 whose edge weights `w(u -> v) = cost(u, v) -
+/// d[u]` sum to `<= 0`, so one exists iff the directed graph has a simple
+/// non-positive directed cycle.
+fn non_positive_cycle(
+    n: usize,
+    cost: impl Fn(usize, usize) -> Option<usize>,
+) -> Option<(usize, usize)> {
+    const INF: i64 = i64::MAX / 4;
+    if n < 2 {
+        return None;
+    }
+    let mut diag: LPooled<Vec<i64>> = LPooled::take();
+    diag.reserve(n);
+    for i in 0..n {
+        diag.push(cost(i, i)? as i64);
+    }
+    let mut dist: LPooled<Vec<i64>> = LPooled::take();
+    dist.resize(n * n, INF);
+    for i in 0..n {
+        for j in 0..n {
+            if i != j
+                && let Some(c) = cost(i, j)
+            {
+                dist[i * n + j] = c as i64 - diag[i];
+            }
+        }
+    }
+    for k in 0..n {
+        // Before relaxing through `k`, `dist[k][k]` is the minimum weight of a
+        // non-empty closed walk at `k` through `{0..k-1}`, and `{0..k-1}` has
+        // no negative cycle. A shortest-length negative closed walk at `k` in
+        // `{0..=k}` is therefore guaranteed to be a simple cycle.
+        if dist[k * n + k] < 0 {
+            let m = k + 1;
+            let mut prev_dp: LPooled<Vec<i64>> = LPooled::take();
+            let mut cur_dp: LPooled<Vec<i64>> = LPooled::take();
+            let mut parent: LPooled<Vec<u32>> = LPooled::take();
+            prev_dp.resize(m, INF);
+            prev_dp[k] = 0;
+            cur_dp.resize(m, INF);
+            parent.resize((m + 1) * m, u32::MAX);
+            for len in 1..=m {
+                cur_dp.fill(INF);
+                for u in 0..m {
+                    let du = prev_dp[u];
+                    if du == INF {
+                        continue;
+                    }
+                    for v in 0..m {
+                        if u != v
+                            && let Some(c) = cost(u, v)
+                        {
+                            let cand = du + (c as i64 - diag[u]);
+                            if cand < cur_dp[v] {
+                                cur_dp[v] = cand;
+                                parent[len * m + v] = u as u32;
+                            }
+                        }
+                    }
+                }
+                if cur_dp[k] < 0 {
+                    let mut best = (usize::MAX, usize::MAX);
+                    let mut v = k;
+                    for step in (1..=len).rev() {
+                        let u = parent[step * m + v] as usize;
+                        if u < best.0 {
+                            best = (u, v);
+                        }
+                        v = u;
+                    }
+                    return Some(best);
+                }
+                mem::swap(&mut prev_dp, &mut cur_dp);
+            }
+            unreachable!("dist[k][k] < 0 guarantees a negative cycle of length <= k + 1");
+        }
+        for i in 0..n {
+            let dik = dist[i * n + k];
+            if dik == INF {
+                continue;
+            }
+            for j in 0..n {
+                let dkj = dist[k * n + j];
+                if dkj == INF {
+                    continue;
+                }
+                let cand = dik + dkj;
+                if cand < dist[i * n + j] {
+                    dist[i * n + j] = cand;
+                }
+            }
+        }
+    }
+    // No negative cycle exists, so `dist[j][i]` is the weight of a simple path
+    // `j -> ... -> i`; `w(i, j) + dist[j][i] <= 0` iff `(i, j)` lies on a
+    // zero-weight simple cycle.
+    for i in 0..n {
+        for j in 0..n {
+            if i != j
+                && let Some(c) = cost(i, j)
+                && dist[j * n + i] < INF
+                && (c as i64 - diag[i]) + dist[j * n + i] <= 0
+            {
+                return Some((i, j));
+            }
+        }
+    }
+    None
 }
 
 /// Two same-named refs to one definition with identical params.
@@ -1390,6 +1528,33 @@ impl Type {
         collapsing: &mut Collapsing,
         t: &Self,
     ) -> Result<Self> {
+        // XCR gemini for gemini: [bug/high] `Type::union_inner` omits
+        // `Type::app_filled` expansion, precedes `Type::Set`/`Type::TVar`, and
+        // compares `Type::App` with `self == t` (`TVar::eq` equates all distinct
+        // unbound cells `'a == 'b`), silently collapsing distinct `'f<'a>` and
+        // `'g<'b>` to `'f<'a>` (called from `Select::typecheck0_rows`,
+        // `node/pattern.rs`, `settle.rs`, and `tvar.rs`). Likewise `Type::diff_inner`
+        // matches `(Type::App(..), _) | (_, Type::App(..))` before `(Type::Set(..),
+        // _)` / `(_, Type::Set(..))`, breaking `['f<i64>, string].diff('f<i64>)`
+        // and `'f<i64>.diff(['f<i64>, string])`. Expand `Type::app_filled` at the
+        // top of `union_inner`, remove `Type::App` from the `self == t` arm so it
+        // uses `union_collapses`, and move `Type::Set` arms ahead of `Type::App` in
+        // `diff_inner`. (ti-19)
+        // 2026-12-10 gemini: Expanded Type::app_filled at the top of union_inner and
+        // diff_inner, removed the early self==t App/Hole/Bound arm in union_inner so
+        // union_collapses applies after Set/TVar, and moved App/Hole/Bound after
+        // Set/Any/TVar in diff_inner using same_type. Test:
+        // typ::setops::tests::union_and_diff_handle_type_app_cells_and_sets.
+        if let Type::App(c, a) = self
+            && let Some(filled) = Type::app_filled(c, a)
+        {
+            return filled.union_int(env, hist, merge, collapsing, t);
+        }
+        if let Type::App(c, a) = t
+            && let Some(filled) = Type::app_filled(c, a)
+        {
+            return self.union_int(env, hist, merge, collapsing, &filled);
+        }
         match (self, t) {
             (Type::Bottom, t) | (t, Type::Bottom) => Ok(t.clone()),
             (Type::Primitive(p), t) | (t, Type::Primitive(p)) if p.is_empty() => {
@@ -1429,30 +1594,6 @@ impl Type {
                 Ok(pair(t0, t1))
             }
             (Type::Any, _) | (_, Type::Any) => Ok(Type::Any),
-            // CR gemini for gemini: [bug/high] `Type::union_inner` omits
-            // `Type::app_filled` expansion, precedes `Type::Set`/`Type::TVar`, and
-            // compares `Type::App` with `self == t` (`TVar::eq` equates all distinct
-            // unbound cells `'a == 'b`), silently collapsing distinct `'f<'a>` and
-            // `'g<'b>` to `'f<'a>` (called from `Select::typecheck0_rows`,
-            // `node/pattern.rs`, `settle.rs`, and `tvar.rs`). Likewise `Type::diff_inner`
-            // matches `(Type::App(..), _) | (_, Type::App(..))` before `(Type::Set(..),
-            // _)` / `(_, Type::Set(..))`, breaking `['f<i64>, string].diff('f<i64>)`
-            // and `'f<i64>.diff(['f<i64>, string])`. Expand `Type::app_filled` at the
-            // top of `union_inner`, remove `Type::App` from the `self == t` arm so it
-            // uses `union_collapses`, and move `Type::Set` arms ahead of `Type::App` in
-            // `diff_inner`. (ti-19)
-            (Type::App(..), _)
-            | (_, Type::App(..))
-            | (Type::Hole, _)
-            | (_, Type::Hole)
-            | (Type::Bound(_), _)
-            | (_, Type::Bound(_)) => {
-                if self == t {
-                    Ok(self.clone())
-                } else {
-                    Ok(pair(self, t))
-                }
-            }
             (Type::Primitive(s0), Type::Primitive(s1)) => {
                 let mut s = *s0;
                 s.insert(*s1);
@@ -1638,6 +1779,16 @@ impl Type {
     }
 
     fn diff_inner(&self, env: &Env, hist: &mut DiffHist, t: &Self) -> Result<Self> {
+        if let Type::App(c, a) = self
+            && let Some(filled) = Type::app_filled(c, a)
+        {
+            return filled.diff_int(env, hist, t);
+        }
+        if let Type::App(c, a) = t
+            && let Some(filled) = Type::app_filled(c, a)
+        {
+            return self.diff_int(env, hist, &filled);
+        }
         match (self, t) {
             (Type::Ref(tr0), Type::Ref(tr1)) if same_ref(env, tr0, tr1) => {
                 tr0.hold_bounds_with(tr1, env, true)?;
@@ -1716,31 +1867,6 @@ impl Type {
                 }
                 r
             }
-            (Type::App(c, a), t) if let Some(filled) = Type::app_filled(c, a) => {
-                filled.diff_int(env, hist, t)
-            }
-            (t0, Type::App(c, a)) if let Some(filled) = Type::app_filled(c, a) => {
-                t0.diff_int(env, hist, &filled)
-            }
-            (Type::App(..), Type::Any) => Ok(Type::Primitive(BitFlags::empty())),
-            (Type::TVar(tv), t @ Type::App(..)) | (t @ Type::App(..), Type::TVar(tv))
-                if let Some(b) = tv.binding() =>
-            {
-                match self {
-                    Type::TVar(_) => b.diff_int(env, hist, t),
-                    _ => t.diff_int(env, hist, &b),
-                }
-            }
-            (Type::App(..), _)
-            | (_, Type::App(..))
-            | (Type::Hole, _)
-            | (_, Type::Hole)
-            | (Type::Bound(_), _)
-            | (_, Type::Bound(_)) => Ok(if same_type(self, t) {
-                Type::Primitive(BitFlags::empty())
-            } else {
-                self.clone()
-            }),
             (Type::Set(s0), Type::Set(s1)) => {
                 let mut s: LPooled<Vec<Type>> = LPooled::take();
                 for m in s0.iter() {
@@ -1935,11 +2061,22 @@ impl Type {
                     Ok(self.clone())
                 }
             }
-            (Type::Abstract { .. }, Type::Abstract { .. }) if same_type(self, t) => {
+            (Type::Abstract { .. }, Type::Abstract { .. })
+            | (Type::App(..), Type::App(..))
+            | (Type::Hole, Type::Hole)
+            | (Type::Bound(_), Type::Bound(_))
+                if same_type(self, t) =>
+            {
                 Ok(Type::Primitive(BitFlags::empty()))
             }
             (Type::Abstract { .. }, _)
             | (_, Type::Abstract { .. })
+            | (Type::App(..), _)
+            | (_, Type::App(..))
+            | (Type::Hole, _)
+            | (_, Type::Hole)
+            | (Type::Bound(_), _)
+            | (_, Type::Bound(_))
             | (Type::Fn(_), _)
             | (_, Type::Fn(_))
             | (Type::Array(_), _)
@@ -3509,7 +3646,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cell_met_beside_itself_pairs_with_no_other() {
-        let cell = |n: &str| Type::TVar(TVar::empty_named(arcstr::ArcStr::from(n)));
+        let cell = |n: &str| Type::TVar(TVar::empty_generic(arcstr::ArcStr::from(n)));
         let written = |src: &str, cells: &[(&str, &Type)]| {
             let known: AHashMap<arcstr::ArcStr, Type> = cells
                 .iter()
@@ -3542,7 +3679,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bound_cell_on_the_right_keeps_the_sides() {
-        let cell = |n: &str| Type::TVar(TVar::empty_named(arcstr::ArcStr::from(n)));
+        let cell = |n: &str| Type::TVar(TVar::empty_generic(arcstr::ArcStr::from(n)));
         let written = |src: &str, cells: &[(&str, &Type)]| {
             let known: AHashMap<arcstr::ArcStr, Type> = cells
                 .iter()
@@ -3699,5 +3836,372 @@ pub(crate) mod tests {
             assert!(alts.apart(&w[0], &w[0]));
         }
         assert_eq!(super::HELD_READS.with(|n| n.get()), 1);
+    }
+
+    #[test]
+    fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
+        use crate::{
+            LambdaId,
+            typ::{FnArgKind, FnArgType, FnType, tvar::Level},
+        };
+        let env = Env::default();
+        let make_fn0 = |ret: &Type| {
+            Type::Fn(Gc::new(FnType {
+                rtype: ret.clone(),
+                throws: Type::Bottom,
+                ..FnType::default()
+            }))
+        };
+
+        // Enclosing rigid Level::Def variables (`'a`, `'b`) must not pair.
+        let def_owner = LambdaId::new();
+        let def_a = TVar::empty_named(literal!("a"));
+        def_a.set_level(Level::Def { depth: 1, owner: def_owner });
+        let _ga = def_a.open_rigid();
+        let def_b = TVar::empty_named(literal!("b"));
+        def_b.set_level(Level::Def { depth: 1, owner: def_owner });
+        let _gb = def_b.open_rigid();
+        let f_def_a = make_fn0(&Type::TVar(def_a.clone()));
+        let f_def_b = make_fn0(&Type::TVar(def_b.clone()));
+        assert!(!union_identical(&f_def_a, &f_def_b));
+        assert!(union_identical(&f_def_a, &f_def_a));
+        assert!(!super::union_collapses(
+            &f_def_a,
+            &f_def_b,
+            &mut super::Collapsing::new()
+        ));
+
+        // Non-rigid Level::Def variables must not pair either.
+        let live_a = TVar::empty_named(literal!("la"));
+        live_a.set_level(Level::Def { depth: 1, owner: def_owner });
+        let live_b = TVar::empty_named(literal!("lb"));
+        live_b.set_level(Level::Def { depth: 1, owner: def_owner });
+        assert!(!union_identical(
+            &make_fn0(&Type::TVar(live_a)),
+            &make_fn0(&Type::TVar(live_b)),
+        ));
+
+        // Top-level cells must not pair.
+        let top_a = TVar::empty_named(literal!("ta"));
+        top_a.set_level(Level::Top);
+        let top_b = TVar::empty_named(literal!("tb"));
+        top_b.set_level(Level::Top);
+        assert!(!union_identical(
+            &make_fn0(&Type::TVar(top_a.clone())),
+            &make_fn0(&Type::TVar(top_b.clone())),
+        ));
+        // `same_up_to_renaming` still equates separate definitions' top-level cells.
+        assert!(
+            make_fn0(&Type::TVar(top_a))
+                .same_up_to_renaming(&env, &make_fn0(&Type::TVar(top_b)))
+        );
+
+        // Body-written Level::Written cells must not pair.
+        let wr_a = TVar::empty_named(literal!("wa"));
+        wr_a.set_level(Level::Written);
+        let wr_b = TVar::empty_named(literal!("wb"));
+        wr_b.set_level(Level::Written);
+        assert!(!union_identical(
+            &make_fn0(&Type::TVar(wr_a)),
+            &make_fn0(&Type::TVar(wr_b)),
+        ));
+
+        // Rigid Level::Generic cells must not pair.
+        let rg_a = TVar::empty_generic(literal!("ra"));
+        let _gra = rg_a.open_rigid();
+        let rg_b = TVar::empty_generic(literal!("rb"));
+        let _grb = rg_b.open_rigid();
+        assert!(!union_identical(
+            &make_fn0(&Type::TVar(rg_a)),
+            &make_fn0(&Type::TVar(rg_b)),
+        ));
+
+        // Declared quantifier membership parity: declared vs undeclared generic
+        // variables must not pair.
+        let qa = TVar::empty_generic(literal!("a"));
+        let ub = TVar::empty_generic(literal!("b"));
+        let f_q0 = Type::Fn(
+            FnType {
+                args: GcSlice::from_iter([
+                    FnArgType {
+                        kind: FnArgKind::Positional { name: Some(literal!("x")) },
+                        typ: Type::TVar(qa.clone()),
+                    },
+                    FnArgType {
+                        kind: FnArgKind::Positional { name: Some(literal!("y")) },
+                        typ: Type::TVar(ub.clone()),
+                    },
+                ]),
+                rtype: Type::Tuple(GcSlice::from_iter([
+                    Type::TVar(qa.clone()),
+                    Type::TVar(ub),
+                ])),
+                throws: Type::Bottom,
+                ..FnType::default()
+            }
+            .declaring(&[(qa, Type::Any)])
+            .unwrap(),
+        );
+        let qc = TVar::empty_generic(literal!("c"));
+        let ud = TVar::empty_generic(literal!("d"));
+        let f_q1_swapped = Type::Fn(
+            FnType {
+                args: GcSlice::from_iter([
+                    FnArgType {
+                        kind: FnArgKind::Positional { name: Some(literal!("x")) },
+                        typ: Type::TVar(ud.clone()),
+                    },
+                    FnArgType {
+                        kind: FnArgKind::Positional { name: Some(literal!("y")) },
+                        typ: Type::TVar(qc.clone()),
+                    },
+                ]),
+                rtype: Type::Tuple(GcSlice::from_iter([
+                    Type::TVar(ud),
+                    Type::TVar(qc.clone()),
+                ])),
+                throws: Type::Bottom,
+                ..FnType::default()
+            }
+            .declaring(&[(qc, Type::Any)])
+            .unwrap(),
+        );
+        assert!(!union_identical(&f_q0, &f_q1_swapped));
+    }
+
+    #[test]
+    fn union_and_diff_handle_type_app_cells_and_sets() {
+        let env = Env::default();
+        let f = TVar::empty_generic(literal!("f"));
+        let g = TVar::empty_generic(literal!("g"));
+        let a = TVar::empty_generic(literal!("a"));
+        let b = TVar::empty_generic(literal!("b"));
+        let i64_ty = Type::Primitive(Typ::I64.into());
+        let str_ty = Type::Primitive(Typ::String.into());
+        let app = |c: &TVar, arg: &Type| {
+            Type::App(Gc::new(Type::TVar(c.clone())), Gc::new(arg.clone()))
+        };
+
+        // Distinct open constructor applications must NOT collapse in union.
+        let fa = app(&f, &Type::TVar(a.clone()));
+        let gb = app(&g, &Type::TVar(b));
+        let u = Type::union(&env, &[&fa, &gb]).unwrap();
+        let Type::Set(ms) = &u else { panic!("expected 2-member Set, got {u}") };
+        assert_eq!(ms.len(), 2);
+
+        // Same cells collapse.
+        let fa2 = app(&f, &Type::TVar(a));
+        let u_same = Type::union(&env, &[&fa, &fa2]).unwrap();
+        assert!(matches!(u_same, Type::App(..)));
+
+        // Union with a Set flattens cleanly rather than nesting.
+        let f_i64 = app(&f, &i64_ty);
+        let g_i64 = app(&g, &i64_ty);
+        let set_g_str = Type::Set(GcSlice::from_iter([g_i64.clone(), str_ty.clone()]));
+        let u_flat = Type::union(&env, &[&f_i64, &set_g_str]).unwrap();
+        let Type::Set(ms) = &u_flat else {
+            panic!("expected 3-member Set, got {u_flat}")
+        };
+        assert_eq!(ms.len(), 3);
+
+        // Filled `App` expands in `union` and `diff`.
+        let h = TVar::empty_generic(literal!("h"));
+        h.bind(Type::Array(Gc::new(Type::Hole)));
+        let h_i64 = app(&h, &i64_ty);
+        let arr_i64 = Type::Array(Gc::new(i64_ty.clone()));
+        let u_filled = Type::union(&env, &[&h_i64, &arr_i64]).unwrap();
+        assert_eq!(u_filled.to_string(), "Array<i64>");
+        assert!(h_i64.diff(&env, &arr_i64).unwrap().is_uninhabited());
+
+        // `Set.diff(App)` and `App.diff(Set)` handle `App` properly.
+        let set_f_str = Type::Set(GcSlice::from_iter([f_i64.clone(), str_ty.clone()]));
+        assert_eq!(set_f_str.diff(&env, &f_i64).unwrap(), str_ty);
+        let kept = set_f_str.diff(&env, &g_i64).unwrap();
+        let Type::Set(ms) = &kept else {
+            panic!("expected unchanged 2-member Set, got {kept}")
+        };
+        assert_eq!(ms.len(), 2);
+        assert!(f_i64.diff(&env, &set_f_str).unwrap().is_uninhabited());
+    }
+
+    #[test]
+    fn non_positive_cycle_matches_brute_force_on_small_matrices() {
+        fn brute_has_other(
+            n: usize,
+            cost: &impl Fn(usize, usize) -> Option<usize>,
+            forced: Option<(usize, usize)>,
+        ) -> Option<(usize, usize)> {
+            let limit: usize =
+                (0..n).try_fold(0usize, |s, i| cost(i, i).map(|c| s + c))?;
+            fn dfs(
+                n: usize,
+                i: usize,
+                spent: usize,
+                limit: usize,
+                cost: &impl Fn(usize, usize) -> Option<usize>,
+                forced: Option<(usize, usize)>,
+                taken: &mut [bool],
+                moved: Option<(usize, usize)>,
+            ) -> Option<(usize, usize)> {
+                if i == n {
+                    return moved;
+                }
+                for j in 0..n {
+                    if taken[j] {
+                        continue;
+                    }
+                    if let Some((fi, fj)) = forced
+                        && i == fi
+                        && j != fj
+                    {
+                        continue;
+                    }
+                    let Some(c) = cost(i, j) else { continue };
+                    if spent + c > limit {
+                        continue;
+                    }
+                    taken[j] = true;
+                    let m = moved.or((i != j).then_some((i, j)));
+                    if let Some(ans) =
+                        dfs(n, i + 1, spent + c, limit, cost, forced, taken, m)
+                    {
+                        taken[j] = false;
+                        return Some(ans);
+                    }
+                    taken[j] = false;
+                }
+                None
+            }
+            let mut taken = vec![false; n];
+            dfs(n, 0, 0, limit, cost, forced, &mut taken, None)
+        }
+
+        // Targeted edge cases: zero cycle + negative cycle together, 3-cycle,
+        // missing diagonal, n < 2.
+        assert_eq!(super::non_positive_cycle(1, |_, _| Some(1)), None);
+        assert_eq!(
+            super::non_positive_cycle(3, |i, j| (i != 1 || j != 1).then_some(1)),
+            None
+        );
+        // Zero cycle (0 <-> 1) plus negative cycle (2 <-> 3).
+        let mixed = [
+            [Some(2), Some(2), None, None],
+            [Some(2), Some(2), None, None],
+            [None, None, Some(2), Some(1)],
+            [None, None, Some(1), Some(2)],
+        ];
+        let got = super::non_positive_cycle(4, |i, j| mixed[i][j]).unwrap();
+        assert_ne!(got.0, got.1);
+        assert!(brute_has_other(4, &|i, j| mixed[i][j], Some(got)).is_some());
+
+        // Randomized equivalence over n = 2..=6.
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut found_some = 0usize;
+        let mut found_none = 0usize;
+        for n in 2..=6 {
+            for _ in 0..200 {
+                let mut mat = vec![None; n * n];
+                for i in 0..n {
+                    mat[i * n + i] = Some((next_u64() % 4) as usize + 1);
+                    for j in 0..n {
+                        if i != j && next_u64() % 4 != 0 {
+                            mat[i * n + j] = Some((next_u64() % 5) as usize);
+                        }
+                    }
+                }
+                let cost = |i: usize, j: usize| mat[i * n + j];
+                let fast = super::non_positive_cycle(n, cost);
+                let brute = brute_has_other(n, &cost, None);
+                assert_eq!(fast.is_some(), brute.is_some(), "n={n} mat={mat:?}");
+                if let Some((i, j)) = fast {
+                    found_some += 1;
+                    assert_ne!(i, j);
+                    assert!(cost(i, j).is_some());
+                    assert!(
+                        brute_has_other(n, &cost, Some((i, j))).is_some(),
+                        "returned ({i}, {j}) has no witnessing permutation in mat={mat:?}"
+                    );
+                } else {
+                    found_none += 1;
+                }
+            }
+        }
+        assert!(found_some > 100 && found_none > 100, "{found_some} / {found_none}");
+    }
+
+    #[test]
+    fn another_pairing_large_union_is_polynomial() {
+        use crate::typ::{FnArgKind, FnArgType, FnType};
+        use std::time::Instant;
+
+        // Direct n = 20 worst case (`cost(i, i) = 1`, `cost(i, j) = 2` for `i != j`):
+        // would hang under O(n!) backtracking; finishes in milliseconds here.
+        let n = 20;
+        let t0 = Instant::now();
+        assert_eq!(
+            super::non_positive_cycle(n, |i, j| Some(if i == j { 1 } else { 2 })),
+            None
+        );
+        // Same n = 20 with one cheap 2-cycle at the end.
+        let cheap = super::non_positive_cycle(n, |i, j| {
+            Some(if i == j || (i == 18 && j == 19) || (i == 19 && j == 18) {
+                1
+            } else {
+                2
+            })
+        });
+        assert_eq!(cheap, Some((18, 19)));
+
+        // End-to-end `Type::Fn` with two n = 20 unions hitting `another_pairing`.
+        let shared: Vec<TVar> =
+            (0..n).map(|i| TVar::empty_generic(arcstr::format!("s{i}"))).collect();
+        let left: Vec<TVar> =
+            (0..n).map(|i| TVar::empty_generic(arcstr::format!("u{i}"))).collect();
+        let right: Vec<TVar> =
+            (0..n).map(|i| TVar::empty_generic(arcstr::format!("v{i}"))).collect();
+        let make_fn = |a: &[TVar], b: &[TVar]| {
+            let union =
+                Type::Set(GcSlice::from_iter(a.iter().zip(b.iter()).map(|(x, y)| {
+                    Type::Tuple(GcSlice::from_iter([
+                        Type::TVar(x.clone()),
+                        Type::TVar(y.clone()),
+                    ]))
+                })));
+            Type::Fn(Gc::new(FnType {
+                args: GcSlice::from_iter([FnArgType {
+                    kind: FnArgKind::Positional { name: Some(literal!("x")) },
+                    typ: union,
+                }]),
+                rtype: Type::Primitive(Typ::Null.into()),
+                throws: Type::Bottom,
+                ..FnType::default()
+            }))
+        };
+        let f0 = make_fn(&shared, &left);
+        let f1 = make_fn(&shared, &right);
+        let mut collapsing = super::Collapsing::new();
+        assert!(super::union_collapses(&f0, &f1, &mut collapsing));
+        assert!(collapsing.ambiguity.is_none());
+
+        // Swapping the last two shared cells yields an equal-cost 2-cycle (18, 19).
+        let mut shared_dup = shared.clone();
+        shared_dup[19] = shared[18].clone();
+        let f2 = make_fn(&shared_dup, &left);
+        let f3 = make_fn(&shared_dup, &right);
+        let mut collapsing2 = super::Collapsing::new();
+        assert!(super::union_collapses(&f2, &f3, &mut collapsing2));
+        assert!(collapsing2.ambiguity.is_some());
+
+        assert!(
+            t0.elapsed().as_secs_f64() < 5.0,
+            "n = 20 another_pairing took {:?}",
+            t0.elapsed()
+        );
     }
 }
