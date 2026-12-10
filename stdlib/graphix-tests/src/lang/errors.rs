@@ -1901,7 +1901,8 @@ run!(
     a_second_strip_over_an_operand_that_is_always_an_error_is_a_bottom_of_its_type,
     "{ let g = |c: bool| error(`Boom)$$ == 0.0; let n = g(true); \
        let h = |c: bool| str::len(error(`Boom)$$); let m = h(true); 7 }",
-    is(Value::I64(7))
+    is(Value::I64(7));
+    FuseExpect::None
 );
 
 // What a generic function raises of its own parameter is part of its

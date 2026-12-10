@@ -185,7 +185,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("no completion of {name} after {line}"))
         };
         assert_eq!(described("decided", "decided"), "fn(q: i64) -> i64 ");
-        assert_eq!(described("one", "one"), "fn(x: Number) -> Number ");
+        assert_eq!(described("one", "one"), "fn(x: _) -> _ ");
         assert_eq!(described("labeled", "labeled"), "fn(#w: i64, v: i64) -> i64 ");
         assert_eq!(described("labeled(#", "w"), "i64");
         Ok(())

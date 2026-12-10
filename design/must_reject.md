@@ -247,9 +247,9 @@ over ⊥ is skipped: its type is a cell the first use decides, so an
 inserted writer decides it (`ExprTypeSite::cell` marks it). So is a
 `let` over a call whose callee's declared type returns a cell that no
 parameter holds, nor the bound of one a parameter holds, nor a payload
-bounds from below (`list::nil`'s element, a type-directed read's `'b:
-Concrete` target, `sys::exit`'s result, `db::tree`'s key and value): no
-argument decides that part of the result, so its first use does
+bounds from below (a type-directed read's `'b: Concrete` target such as
+`str::parse` or `json::read`, `sys::exit`'s result, `db::tree`'s key and
+value): no argument decides that part of the result, so its first use does
 (`mustreject.rs::open_return`). The same judgment of an open value
 (`open_init`) skips family 3's argument, the hop's `let`, family 5's
 scrutinee, 9 (b)'s referent and family 11's value. Right site:

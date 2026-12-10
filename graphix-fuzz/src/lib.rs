@@ -8570,7 +8570,7 @@ mod tests {
         // what a connect decides: both are right sites
         for (prog, family) in [
             (
-                "{ let m = map::filter_map_kv({1 => 2}, |_, _| null); let v = m{1}$; v + 1 }",
+                "{ let m = map::filter_map_kv({1 => 2}, |k, v| select v > 0 { true => `Keep((k, v)), false => null }); let v = m{1}$; v + 1 }",
                 "retype#",
             ),
             (
@@ -8838,17 +8838,17 @@ mod tests {
                 "{ let z = never(); let mk = |u: i64| z; let v = mk(1); let w = v + 1; w }",
                 "retype#",
             ),
-            // a callee's declared return holds a variable no parameter
+            // a callee's declared return holds a type-directed variable no parameter
             // holds: the first use decides it, a writer's or the reader's
             (
-                "{ let s = list::head(list::nil(null)); \
-                 select s { error as e => 1, null as _ => 2 } }",
+                "{ let s = str::parse(\"1\"); \
+                 select s { error as e => 1, i64 as n => n } }",
                 "retype#",
             ),
             ("{ let v = str::parse(\"1\")$; let w = v + 1; w }", "retype#"),
             (
-                "{ let mk = |t| list::nil(t); let s = list::head(mk(null)); \
-                 select s { error as e => 1, null as _ => 2 } }",
+                "{ let mk = |t| str::parse(t); let s = mk(\"1\"); \
+                 select s { error as e => 1, i64 as n => n } }",
                 "retype#",
             ),
             // a seq gathers a call's arguments into one value, which a

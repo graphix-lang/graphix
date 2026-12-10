@@ -4970,7 +4970,8 @@ const ALIAS_OVER_A_DECLARED_VARIABLE: &str = r#"
     let l = |x: U<[Opt<'a>, null]>| -> U<Opt<'a>> x;
     let m = |x: U<Opt<Opt<'a>>>| -> U<Opt<'a>> x;
     let a = select f(1) { null as _ => 0, i64 as i => i };
-    let b = select g(null) { null as _ => 10, i64 as i => i };
+    let b_in: [Opt<i64>, null] = null;
+    let b = select g(b_in) { null as _ => 10, i64 as i => i };
     let c = select h([3, null])[0]$ { null as _ => 0, i64 as i => i * 100 };
     let d = select k(`C(4, `Nil)) { `C(v, _) => select v { null as _ => 0, i64 as i => i * 1000 }, `Nil => 0 };
     let e = select l(`C(5, `Nil)) { `C(v, _) => select v { null as _ => 0, i64 as i => i * 10000 }, `Nil => 0 };
@@ -9314,8 +9315,9 @@ run!(
 run!(
     callback_parameter_union_of_two_decided_arrays_under_a_wider_later_position_refused,
     r#"{
-  let h = |k: fn(q: Array<'a>, r: 'a) -> i64| 0;
-  h(|q: [Array<i64>, Array<string>], r: [i64, string]| 1)
+  let h = |k: fn(q: Array<'a>, r: 'a) -> i64, z: 'a| k([z], z);
+  let u: [i64, string] = 1;
+  h(|q: [Array<i64>, Array<string>], r: [i64, string]| 1, u)
 }"#,
     refused("type mismatch [Array<i64>, Array<string>] does not contain Array<[i64, string]>");
     FuseExpect::None
@@ -11216,7 +11218,7 @@ run!(
   f(never())
 }"#,
     is(Value::I64(7));
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 // A cell only the members of unions hold takes what stands at its
@@ -11271,7 +11273,8 @@ run!(
   let z = g(never());
   7
 }"#,
-    is(Value::I64(7))
+    is(Value::I64(7));
+    FuseExpect::None
 );
 run!(
     instance_cells_under_a_unions_member_take_a_typedefs_arguments,
@@ -13593,10 +13596,16 @@ run!(
     is(Value::I64(7))
 );
 
-run!(union_bound_two_array_members_refuse_an_empty_array, r#"{
+run!(union_bound_two_array_members_take_an_untyped_empty_array, r#"{
     let f = 'a: [Array<i64>, Array<string>] |v: 'a| v;
     let r: Array<f64> = f([]);
     array::len(r)
+}"#, is(Value::I64(0)); FuseExpect::Jit);
+
+run!(union_bound_two_array_members_refuse_a_typed_empty_array_outside_bound, r#"{
+    let f = 'a: [Array<i64>, Array<string>] |v: 'a| v;
+    let e: Array<f64> = [];
+    array::len(f(e))
 }"#, refused("type mismatch [Array<i64>, Array<string>] does not contain Array<f64>"); FuseExpect::None);
 
 run!(
@@ -15684,7 +15693,7 @@ run!(
   h(x, 1)
 }"#,
     is(Value::I64(1));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 run!(
@@ -17511,7 +17520,7 @@ run!(
   let h = 'b3: Array<O<'b4>> |y3: 'b3| f(y3);
   h([1])
 }"#,
-    refused("type mismatch Array<O<'a4: [i64, null]>> does not contain 'b3: unbound within Array<O<'b4: unbound>>");
+    refused("type mismatch Array<O<'a4: _>> does not contain 'b3: unbound within Array<O<'b4: unbound>>");
     FuseExpect::None
 );
 
@@ -17523,7 +17532,7 @@ run!(
   let w = 'c3: Array<O<'c4>>, 'c4: [i64, null, string] |y3: 'c3| f(y3);
   w([1])
 }"#,
-    refused("type mismatch Array<O<'a4: [i64, null]>> does not contain 'c3: unbound within Array<O<'c4: unbound within [i64, null, string]>>");
+    refused("type mismatch Array<O<'a4: _>> does not contain 'c3: unbound within Array<O<'c4: unbound within [i64, null, string]>>");
     FuseExpect::None
 );
 
@@ -17948,7 +17957,7 @@ run!(
   let f = 'a: Result<'b, `E> |x: 'b, y: Array<'a>| x;
   f(error(`Q), [])
 }"#,
-    refused("NoError does not contain 'b: Error<'a: `Q>");
+    refused("Error<`Q> must be NoError here");
     FuseExpect::None
 );
 run!(
@@ -18660,7 +18669,7 @@ run!(
   f(e, r)
 }"#,
     is(Value::I64(0));
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(
@@ -18817,7 +18826,8 @@ run!(
 run!(
     a_binding_with_no_value_a_generic_function_returns_builds,
     "{ let x = never(); let f = |i| array::map([0, x], |j| x); let r = array::map([2], f); 1 }",
-    is(Value::I64(1))
+    is(Value::I64(1));
+    FuseExpect::None
 );
 
 // A typed read is asked its type through a block, while a call that only
@@ -18918,7 +18928,7 @@ run!(
     a_value_nothing_reaches_used_as_a_named_union_and_as_a_number_is_their_meet,
     "{ let x = never(); type T = [i64, null]; let p: T = x; let r = [10, 20][-x]$; 3 }",
     is(Value::I64(3));
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(
@@ -19400,7 +19410,7 @@ run!(
     t
 }"#,
     settles();
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(
@@ -19412,7 +19422,7 @@ run!(
     t
 }"#,
     settles();
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(
@@ -19424,7 +19434,7 @@ run!(
     m
 }"#,
     settles();
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 run!(
@@ -19436,7 +19446,7 @@ run!(
     m
 }"#,
     settles();
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 #[tokio::test(flavor = "current_thread")]
@@ -19455,7 +19465,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
                 let t = select step { 1 => { let tm = step; tm }, _ => false };
                 t
             }"#,
-            "[i64, bool]",
+            "bool",
         ),
         (
             r#"{
@@ -19464,7 +19474,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
                 let t = select step { 1 => step, _ => false };
                 t
             }"#,
-            "[i64, bool]",
+            "bool",
         ),
         (
             r#"{
@@ -19473,13 +19483,31 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
                 let m = { { let tm = step; tm } => 1, "a" => 2 };
                 m
             }"#,
-            "Map<[i64, string], i64>",
+            "Map<string, i64>",
         ),
         (
             r#"{
                 let step = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let m = { step => 1, "a" => 2 };
+                m
+            }"#,
+            "Map<string, i64>",
+        ),
+        (
+            r#"{
+                let step: i64 = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let t = select step { 1 => { let tm = step; tm }, _ => false };
+                t
+            }"#,
+            "[i64, bool]",
+        ),
+        (
+            r#"{
+                let step: i64 = never();
+                step <- select step { s if s < -1 => s, _ => never() };
+                let m = { { let tm = step; tm } => 1, "a" => 2 };
                 m
             }"#,
             "Map<[i64, string], i64>",

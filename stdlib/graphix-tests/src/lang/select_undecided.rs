@@ -1029,10 +1029,20 @@ run!(payload_part_an_arm_decides_over_two_shapes_then_written_apart_refused, r#"
     v
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
-// When a call only supplies `M, a dead `J arm inside a guarded earlier arm is
-// refused at `J, while omitting the dead arm checks cleanly.
+// A polymorphic waiting select copies its pattern bindings per instance, so an
+// inner arm not reached by one call stays live for other calls; when the
+// parameter is fixed to `M, the unreachable `J arm is refused.
 run!(an_earlier_body_over_a_part_a_later_arm_decides_is_its_error, r#"{
     let f = |b: bool, x| select (x, 0) {
+        (a, _) if b => select a { `J => 1, `M => 2 },
+        (`M, _) => 3,
+        _ => 4
+    };
+    (f(true, `M), f(true, `J))
+}"#, prints("[i64:2, i64:1]"); FuseExpect::Jit);
+
+run!(an_earlier_body_over_a_monomorphic_part_refuses_dead_arm, r#"{
+    let f = |b: bool, x: `M| select (x, 0) {
         (a, _) if b => select a { `J => 1, `M => 2 },
         (`M, _) => 3,
         _ => 4

@@ -439,7 +439,7 @@
 1	select-slot-memory-jul2026/02_nested_loop_guard_only.gx
 1	select-slot-memory-jul2026/03_callee_guard_only.gx
 4	select-strict-rule-aug2026/00_refire_ride_witness.gx
-3	select-strict-rule-aug2026/01_starved_fold_arm.gx
+1	select-strict-rule-aug2026/01_starved_fold_arm.gx
 2	select-strict-rule-aug2026/02_live_fold_two_cycle.gx
 2	select-strict-rule-aug2026/03_filter_select_qop.gx
 4	select-wake-rematch-sep2026/00_arm_local_counter.gx
@@ -504,7 +504,7 @@
 1	soak-dec04a-dec2026/11_error_distribution_in_labeled_default.gx
 0	soak-dec04a-dec2026/12_orphaned_epoch_arena_in_sweep_names.gx
 3	soak-dec04a-dec2026/13_dynamic_array_map_union_callback_cleanup.gx
-3	soak-dec04a-dec2026/14_demanded_bottom_fallback_in_checked_default.gx
+1	soak-dec04a-dec2026/14_demanded_bottom_fallback_in_checked_default.gx
 0	soak-dec04a-dec2026/15_fresh_nested_with_error_tuple_fusion.gx
 1	soak-dec04a-dec2026/16_earlier_task_cells_in_fixes_no_hang.gx
 0	soak-dec04b-dec2026/01_writable_abstract_and_error_payload_refused.gx
@@ -531,7 +531,7 @@
 1	soak-dec04d-dec2026/15_outer_fed_cells_through_default_collection_map.gx
 1	soak-dec04d-dec2026/16_outer_fed_cells_through_qop_and_opt_ok_or.gx
 1	soak-dec04d-dec2026/17_open_below_recheck_in_fixed.gx
-3	soak-dec04d-dec2026/18_fixing_min_scopes_held_below.gx
+2	soak-dec04d-dec2026/18_fixing_min_scopes_held_below.gx
 0	soak-dec04d-dec2026/19_copied_formal_vs_copied_join_cell.gx
 0	soak-dec04d-dec2026/20_hkt_app_alike_and_trait_within.gx
 0	soak-dec04d-dec2026/21_trait_bounded_optional_through_nested_lambdas.gx
@@ -631,7 +631,7 @@
 0	soak-nov24f-nov2026/04_generic_impl_comparing_a_field_with_the_whole.gx
 4	soak-nov24f-nov2026/05_struct_field_moved_by_a_wake.gx
 1	soak-nov24f-nov2026/06_map_keyed_by_a_name_for_any.gx
-1	soak-nov24f-nov2026/07_binding_with_no_value_a_generic_function_returns.gx
+0	soak-nov24f-nov2026/07_binding_with_no_value_a_generic_function_returns.gx
 1	soak-nov24f-nov2026/08_binding_with_no_value_read_through_a_block.gx
 1	soak-nov24f-nov2026/09_typed_read_asked_through_a_block.gx
 1	soak-nov24f-nov2026/10_function_returning_a_typed_read.gx
@@ -651,12 +651,12 @@
 1	soak-nov25b-nov2026/02_bare_variable_of_a_lambda_called_in_place_printed.gx
 2	soak-nov25b-nov2026/03_dereference_of_what_a_late_strip_leaves.gx
 0	soak-nov25b-nov2026/04_dereference_of_what_a_late_strip_leaves_held_to_its_type.gx
-1	soak-nov25b-nov2026/05_second_strip_over_an_error.gx
+0	soak-nov25b-nov2026/05_second_strip_over_an_error.gx
 3	soak-nov25b-nov2026/06_seq_under_a_handler_nothing_raises_to.gx
 1	soak-nov25b-nov2026/07_constructor_trait_over_a_union_of_arrays.gx
 0	soak-nov25b-nov2026/08_impl_in_a_labeled_default.gx
 0	soak-nov25b-nov2026/09_select_over_a_bound_variant_nothing_reaches.gx
-1	soak-nov25b-nov2026/10_named_union_and_number_meet.gx
+0	soak-nov25b-nov2026/10_named_union_and_number_meet.gx
 1	soak-nov25b-nov2026/11_comparison_over_a_bound_operand.gx
 0	soak-nov26a-nov2026/01_argument_no_value_has_to_a_builtin.gx
 0	soak-nov26a-nov2026/02_read_of_a_function_over_a_binding_nothing_reaches.gx

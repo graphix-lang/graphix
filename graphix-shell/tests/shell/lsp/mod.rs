@@ -75,8 +75,8 @@ fn a_typedef_hover_shows_its_parameters() {
 }
 
 /// A header lists its quantifiers only while a call still picks them: one
-/// instance of a generic function is decided at its input's end (at its
-/// bound where nothing calls it) and prints with no header.
+/// instance of a generic function is decided at its input's end (at `_`
+/// where nothing calls it) and prints with no header.
 #[test]
 fn one_instance_hovers_with_no_header() {
     const SRC: &str = "\
@@ -92,15 +92,11 @@ let hs = array::map([1], |r| h);
     c.open("main.gx");
     assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
     hover_is(&mut c, "let |h", "h: fn<'a: Number>(x: 'a) -> 'a");
-    hover_is(&mut c, "let |fs", "fs: Array<fn(x: Number) -> Number>");
+    hover_is(&mut c, "let |fs", "fs: Array<fn(x: _) -> _>");
     hover_is(&mut c, "let |mk", "mk: fn(z: i64) -> fn<'a: Number>(x: 'a) -> 'a");
-    hover_is(&mut c, "let |k", "k: fn(x: Number) -> Number");
-    hover_is(
-        &mut c,
-        "let |pair",
-        "pair: (fn(x: Number) -> Number, fn(x: Number) -> Number)",
-    );
-    hover_is(&mut c, "let |hs", "hs: Array<fn(x: Number) -> Number>");
+    hover_is(&mut c, "let |k", "k: fn(x: _) -> _");
+    hover_is(&mut c, "let |pair", "pair: (fn(x: _) -> _, fn(x: _) -> _)");
+    hover_is(&mut c, "let |hs", "hs: Array<fn(x: _) -> _>");
 }
 
 /// An inferred function that calls its argument shows the result the

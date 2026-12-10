@@ -206,17 +206,17 @@ g(3)
 The shell shows which one you have. The `fn<>` header lists a variable
 only while the function is generic, each call still picking it. One
 instance prints without the header, at the type its uses gave its
-variable; one nothing has called stands at the variable's bound:
+variable; one nothing has called stands at `_`:
 
 ```graphix
 〉let mk = |z: i64| 'a: Number |x: 'a| -> 'a x
 〉let h = mk(0)
 〉h
--: fn(x: Number) -> Number
+-: fn(x: _) -> _
 'a: Number |x: 'a| -> 'a x
 〉let k = mk(1)
 〉(h, k)
--: (fn(x: Number) -> Number, fn(x: Number) -> Number)
+-: (fn(x: _) -> _, fn(x: _) -> _)
 ('a: Number |x: 'a| -> 'a x, 'a: Number |x: 'a| -> 'a x)
 ```
 

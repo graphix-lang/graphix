@@ -275,10 +275,7 @@ async fn transitive_bound_narrowing_in_unmade_cells() -> Result<()> {
         ),
         (
             r#"{
-                let f = |x| {
-                    let a: [fn(i64) -> i64, fn(string) -> string] = x;
-                    x == x
-                };
+                let f = |x: [fn(i64) -> i64, fn(string) -> string]| x == x;
                 f
             }"#,
             "must be Discernible here",

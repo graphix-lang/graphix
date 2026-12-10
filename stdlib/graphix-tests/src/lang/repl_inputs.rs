@@ -377,8 +377,8 @@ async fn earlier_value_is_decided_by_no_later_use() -> Result<()> {
 
 /// An array of generic names is read at any type. A binding something
 /// writes holds one instance of the generic function it reads, which its
-/// input's end leaves at the function's bound: a later input reads it at
-/// no narrower type, and the binding's annotation gives it one.
+/// input's end leaves at `_` when uncalled: a later input reads it at
+/// no concrete type unless the binding's annotation gives it one.
 #[tokio::test(flavor = "current_thread")]
 async fn written_instance_is_left_at_its_bound() -> Result<()> {
     session(&[
@@ -389,14 +389,14 @@ async fn written_instance_is_left_at_its_bound() -> Result<()> {
         Produce("array::map([1.5], j[0]$)", Value::Array([Value::F64(1.5)].into())),
         RefuseEnding(
             "let z: fn(x: i64) -> i64 = k[0]$",
-            "type mismatch fn(x: i64) -> i64 does not contain fn(x: 'q: Number) -> 'q: Number: \
+            "type mismatch fn(x: i64) -> i64 does not contain fn(x: 'q: _) -> 'q: _: \
              it holds the type of `a` (line 1, column 20 in \
              `let (k, w) = { let a = [g, g]; (a, |f| {..`), \
              settled when its input ended; declare a's type where it is bound",
         ),
         RefuseEnding(
             "let z: fn(x: string) -> string = k[0]$",
-            "type mismatch fn(x: string) -> string does not contain fn(x: 'q: Number) -> 'q: Number",
+            "type mismatch fn(x: string) -> string does not contain fn(x: 'q: _) -> 'q: _",
         ),
         Produce("array::len(j)", Value::I64(2)),
     ])

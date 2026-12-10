@@ -668,11 +668,11 @@ mod tests {
         inner.set_level(Level::Top);
         let leaf = TVar::empty_named(literal!("a2"));
         leaf.set_level(Level::Top);
-        inner.add_cell_constraint(Type::Array(Gc::new(Type::TVar(leaf.clone()))));
+        inner.cell().write().lower.push(Type::Array(Gc::new(Type::TVar(leaf.clone()))));
 
         let top = TVar::empty_named(literal!("w"));
         top.set_level(Level::Top);
-        top.add_cell_constraint(Type::Array(Gc::new(Type::TVar(inner.clone()))));
+        top.cell().write().lower.push(Type::Array(Gc::new(Type::TVar(inner.clone()))));
 
         let t = Type::TVar(top.clone());
         settle_input(&env, &[(&t, true)]).unwrap();

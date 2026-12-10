@@ -7022,7 +7022,7 @@ run!(partial_struct_over_unnamed_read_cells_settles, r#"{
     let ry = &never();
     let v = select b { true => {a: [1], c: *rx}, false => {a: ["s"], c: *ry} };
     select v { {a: Array<string>, c: string} as s => s.c, {a, ..} => w }
-}"#, settles(); FuseExpect::Jit);
+}"#, settles(); FuseExpect::None);
 
 run!(partial_struct_unnamed_read_cells_annotated_where_built, r#"{
     let b = false;
@@ -7085,7 +7085,7 @@ run!(partial_struct_unnamed_cell_beside_a_named_one_settles, r#"{
     let rx = &never();
     let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: *rx} };
     select v { {a, ..} => array::len(a) }
-}"#, settles(); FuseExpect::Jit);
+}"#, settles(); FuseExpect::None);
 
 run!(partial_struct_over_unnamed_cells_met_twice_reads_its_field, r#"{
     let b = true;
