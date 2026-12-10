@@ -527,6 +527,13 @@ fn lengths(t: &Type) -> Option<(u64, usize, Type)> {
 }
 
 fn left(array: &Type, taken: u64, from: usize) -> Type {
+    let empty = match array {
+        Type::Array(e) | Type::List(e) => nothing(&plain((**e).clone())),
+        _ => false,
+    };
+    if empty && (from == 0 || taken & 1 == 1) {
+        return Type::Bottom;
+    }
     match (taken, from) {
         (0, usize::MAX) => array.clone(),
         (taken, from) if from <= 64 && (0..from).all(|n| taken >> n & 1 == 1) => {
@@ -585,14 +592,6 @@ pub(super) struct Walks {
     /// bound cycle (`'a <= '_ (:= 'a)`) resolves to `Any` (identity of `both`).
     bounds_of: SmallVec<[usize; 4]>,
 }
-/// Whether `t` is a residual's marker around the type it is a part of.
-fn marked(t: &Type) -> bool {
-    lengths(t).is_some()
-        || payload_left(t).is_some()
-        || elems_left(t).is_some()
-        || within_left(t).is_some()
-}
-
 fn plain(t: Type) -> Type {
     lengths(&t)
         .map(|l| l.2)
@@ -1474,13 +1473,17 @@ fn same_params(env: &Env, id: &AbstractId, ps: &[Type], qs: &[Type]) -> Option<b
     known.then_some(true)
 }
 
-// CR gemini for gemini: [bug/medium] `undecided` omits `Type::App(c, x)`, so a select
+// XCR gemini for gemini: [bug/medium] `undecided` omits `Type::App(c, x)`, so a select
 // over an undecided constructor application `'c<'a>` routes immediately instead of
 // waiting and falsely fails with `missing match cases: nothing matches 'c<'a>`. Repro:
 // `let id_col = 'c: Collection |x: 'c<'a>| -> 'c<'a> x; let a = never();
 // let m = id_col(a); let r = select m { [h, ..] => h, [] => 0 }; a <- [1, 2]; r`.
 // Walk `c` and `x` in `Type::App(c, x) => { go(c, seen, out); go(x, seen, out); }`.
 // (ti-38)
+// 2026-12-10 gemini: Added Type::App(c, x) traversal to undecided in select.rs so
+// selects over undecided constructor applications wait until resolved; regression
+// tests lang::select::{select_over_undecided_collection_app_waits_for_type,
+// collection_parameter_select_infers_valid_element_type}.
 /// The open cells of `t` a pattern could look into: every one but those
 /// of a function's type, which no pattern looks into.
 fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
@@ -1511,6 +1514,10 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
             }
             Type::Abstract { params, .. } => params.iter().for_each(|t| go(t, seen, out)),
             Type::Ref(r) => r.params.iter().for_each(|t| go(t, seen, out)),
+            Type::App(c, x) => {
+                go(c, seen, out);
+                go(x, seen, out);
+            }
             Type::Struct(fs) => fs.iter().for_each(|(_, t, _)| go(t, seen, out)),
             _ => (),
         })
@@ -1741,12 +1748,226 @@ impl Solving {
     /// The values in both `a` and `b`; where `b` is a `test`, the values
     /// of `a` that pass it, which is more where the test cannot tell.
     pub(super) fn both(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
-        self.paired(Walk::Both(test), a, b, || {
+        self.paired(env, Walk::Both(test), a, b, || {
             ensure_sufficient(|| self.both_in(env, test, a, b))
         })
     }
 
-    // CR gemini for gemini: [bug/critical] Type soundness break in `Solving::paired`
+    /// Whether `t` reaches a type whose runtime test ignores its parameters or
+    /// mutability (`ByRef`, `Fn`, or a Rust-backed parameterized `Abstract`).
+    fn has_untestable_form(&self, env: &Env, t: &Type) -> bool {
+        fn go(
+            s: &Solving,
+            env: &Env,
+            t: &Type,
+            seen_refs: &mut Vec<Type>,
+            seen_nodes: &mut AHashMap<usize, Type>,
+            seen_tvars: &mut SmallVec<[usize; 4]>,
+        ) -> bool {
+            let t = plain(shallow(t));
+            if matches!(t, Type::Ref(_)) {
+                if seen_refs.iter().any(|x| strictly_identical(x, &t)) {
+                    return false;
+                }
+                seen_refs.push(t.clone());
+                let exp = s.expand(env, &t);
+                return go(s, env, &exp, seen_refs, seen_nodes, seen_tvars);
+            }
+            if let Some(addr) = node_addr(&t)
+                && seen_nodes.insert(addr, t.clone()).is_some()
+            {
+                return false;
+            }
+            ensure_sufficient(|| match &t {
+                Type::ByRef(..) | Type::Fn(_) => true,
+                Type::Abstract { id, params } => {
+                    !params.is_empty() && env.abstract_reps.get(id).is_none()
+                }
+                Type::TVar(v) => {
+                    if seen_tvars.contains(&v.cell_addr()) {
+                        return false;
+                    }
+                    seen_tvars.push(v.cell_addr());
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .cell_above()
+                        .into_iter()
+                        .filter(|b| !matches!(b, Type::Bound(_)))
+                        .collect();
+                    let leaked = bounds.is_empty()
+                        || bounds
+                            .iter()
+                            .any(|b| go(s, env, b, seen_refs, seen_nodes, seen_tvars));
+                    seen_tvars.pop();
+                    leaked
+                }
+                Type::Set(ms) | Type::Tuple(ms) | Type::Variant(_, ms, _) => {
+                    ms.iter().any(|m| go(s, env, m, seen_refs, seen_nodes, seen_tvars))
+                }
+                Type::Array(e) | Type::List(e) | Type::Error(e) => {
+                    go(s, env, e, seen_refs, seen_nodes, seen_tvars)
+                }
+                Type::Map(m) => {
+                    go(s, env, &m.key, seen_refs, seen_nodes, seen_tvars)
+                        || go(s, env, &m.value, seen_refs, seen_nodes, seen_tvars)
+                }
+                Type::Struct(fs) => fs
+                    .iter()
+                    .any(|(_, t, _)| go(s, env, t, seen_refs, seen_nodes, seen_tvars)),
+                Type::App(_, x) => go(s, env, x, seen_refs, seen_nodes, seen_tvars),
+                _ => false,
+            })
+        }
+        let mut seen_refs: LPooled<Vec<Type>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        let mut seen_tvars = SmallVec::new();
+        go(self, env, t, &mut seen_refs, &mut seen_nodes, &mut seen_tvars)
+    }
+
+    /// Whether a value of `a` can pass runtime test `b` without belonging to
+    /// `b`, through an untestable form (`ByRef`, `Fn`, or Rust-backed
+    /// `Abstract`) where `b` does not hold `a`.
+    fn leaks_form(&self, env: &Env, a: &Type, b: &Type) -> bool {
+        if !self.has_untestable_form(env, b) {
+            return false;
+        }
+        fn go(
+            s: &Solving,
+            env: &Env,
+            a: &Type,
+            b: &Type,
+            seen: &mut Vec<(Type, Type)>,
+            seen_nodes: &mut AHashMap<(usize, usize), (Type, Type)>,
+            seen_tvars: &mut SmallVec<[(usize, bool); 4]>,
+        ) -> bool {
+            let (sa, sb) = (plain(shallow(a)), plain(shallow(b)));
+            if strictly_identical(&sa, &sb) {
+                return false;
+            }
+            if matches!(sa, Type::Ref(_)) || matches!(sb, Type::Ref(_)) {
+                if seen.iter().any(|(x, y)| {
+                    strictly_identical(x, &sa) && strictly_identical(y, &sb)
+                }) {
+                    return false;
+                }
+                seen.push((sa.clone(), sb.clone()));
+            } else if let (Some(ka), Some(kb)) = (node_addr(&sa), node_addr(&sb))
+                && seen_nodes.insert((ka, kb), (sa.clone(), sb.clone())).is_some()
+            {
+                return false;
+            }
+            let (a, b) = (plain(s.expand(env, &sa)), plain(s.expand(env, &sb)));
+            ensure_sufficient(|| match (&a, &b) {
+                _ if strictly_identical(&a, &b) => false,
+                (Type::Bottom, _) | (_, Type::Any) => false,
+                (Type::Any, _) => s.has_untestable_form(env, &b),
+                (Type::TVar(v), _) => {
+                    let key = (v.cell_addr(), false);
+                    if seen_tvars.contains(&key) {
+                        return false;
+                    }
+                    seen_tvars.push(key);
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .cell_above()
+                        .into_iter()
+                        .filter(|t| !matches!(t, Type::Bound(_)))
+                        .collect();
+                    let leaked = match bounds.is_empty() {
+                        true => s.has_untestable_form(env, &b),
+                        false => bounds
+                            .iter()
+                            .any(|t| go(s, env, t, &b, seen, seen_nodes, seen_tvars)),
+                    };
+                    seen_tvars.pop();
+                    leaked
+                }
+                (_, Type::TVar(v)) => {
+                    let key = (v.cell_addr(), true);
+                    if seen_tvars.contains(&key) {
+                        return false;
+                    }
+                    seen_tvars.push(key);
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .cell_above()
+                        .into_iter()
+                        .filter(|t| !matches!(t, Type::Bound(_)))
+                        .collect();
+                    let leaked = !bounds.is_empty()
+                        && bounds
+                            .iter()
+                            .any(|t| go(s, env, &a, t, seen, seen_nodes, seen_tvars));
+                    seen_tvars.pop();
+                    leaked
+                }
+                (Type::Set(ms), _) => {
+                    ms.iter().any(|m| go(s, env, m, &b, seen, seen_nodes, seen_tvars))
+                }
+                (_, Type::Set(ms)) => {
+                    ms.iter().any(|m| go(s, env, &a, m, seen, seen_nodes, seen_tvars))
+                        && !super::super::holds::holds(env, &b, &a).unwrap_or(false)
+                }
+                (Type::ByRef(..), Type::ByRef(..)) | (Type::Fn(_), Type::Fn(_)) => {
+                    !super::super::holds::holds(env, &b, &a).unwrap_or(false)
+                }
+                (Type::Abstract { id: x, .. }, Type::Abstract { id: y, .. })
+                    if x == y && env.abstract_reps.get(x).is_none() =>
+                {
+                    !super::super::holds::holds(env, &b, &a).unwrap_or(false)
+                }
+                (p, Type::Error(e)) if has(p, Typ::Error) => {
+                    s.has_untestable_form(env, e)
+                }
+                (p, Type::Array(e)) if has(p, Typ::Array) => {
+                    s.has_untestable_form(env, e)
+                }
+                (p, Type::Map(m)) if has(p, Typ::Map) => {
+                    s.has_untestable_form(env, &m.key)
+                        || s.has_untestable_form(env, &m.value)
+                }
+                (Type::Array(x), Type::Array(y))
+                | (Type::List(x), Type::List(y))
+                | (Type::Error(x), Type::Error(y)) => {
+                    go(s, env, x, y, seen, seen_nodes, seen_tvars)
+                }
+                (Type::Map(x), Type::Map(y)) => {
+                    go(s, env, &x.key, &y.key, seen, seen_nodes, seen_tvars)
+                        || go(s, env, &x.value, &y.value, seen, seen_nodes, seen_tvars)
+                }
+                (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .any(|(x, y)| go(s, env, x, y, seen, seen_nodes, seen_tvars)),
+                (Type::Variant(_, xs, _), Type::Variant(_, ys, _)) if alike(&a, &b) => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .any(|(x, y)| go(s, env, x, y, seen, seen_nodes, seen_tvars)),
+                (Type::Struct(xs), Type::Struct(ys)) if alike(&a, &b) => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .any(|(x, y)| go(s, env, &x.1, &y.1, seen, seen_nodes, seen_tvars)),
+                (Type::App(_, x), Type::App(_, y)) => {
+                    go(s, env, x, y, seen, seen_nodes, seen_tvars)
+                }
+                (Type::App(_, x), t) => {
+                    Type::app_split(t, env).ok().flatten().is_some_and(|(_, elem)| {
+                        go(s, env, x, &elem, seen, seen_nodes, seen_tvars)
+                    })
+                }
+                (t, Type::App(_, y)) => {
+                    Type::app_split(t, env).ok().flatten().is_some_and(|(_, elem)| {
+                        go(s, env, &elem, y, seen, seen_nodes, seen_tvars)
+                    })
+                }
+                _ => false,
+            })
+        }
+        let mut seen: LPooled<Vec<(Type, Type)>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashMap<(usize, usize), (Type, Type)>> =
+            LPooled::take();
+        let mut seen_tvars = SmallVec::new();
+        go(self, env, a, b, &mut seen, &mut seen_nodes, &mut seen_tvars)
+    }
+
+    // XCR gemini for gemini: [bug/critical] Type soundness break in `Solving::paired`
     // under `Walk::Both(true)`: `all()` returns `b.clone()`, and when an inner
     // recursive pair `(A2, B2)` pops while outer `(A, B)` is still open (`rests &&
     // !nothing(&left)`), `paired` replaces `left` (which kept runtime-colliding
@@ -1761,9 +1982,24 @@ impl Solving {
     // has runtime-form collisions with `b`; check `rep_collision` across recursive
     // typedefs independently of `both` and keep `a` or refuse the indiscernible
     // collision. (ti-01)
+    // 2026-12-10 gemini: Added leaks_form / has_untestable_form check in
+    // Solving::paired so Walk::Both(true) keeps a instead of replacing with b when
+    // untestable ByRef/Fn/Rust-Abstract forms collide across recursive typedefs,
+    // while preserving clean recursive narrowing; regression tests
+    // typ::bounds::select::tests::paired_keeps_untestable_form_across_recursive_typedefs
+    // and
+    // lang::select::{recursive_typedef_test_keeps_readonly_ref_collision_refused,
+    // directly_recursive_typedef_test_keeps_fn_collision_refused}.
     /// The walk `f` of `a` and `b`, once for a pair holding a typedef's
     /// name ([`Walks`]).
-    fn paired(&self, walk: Walk, a: &Type, b: &Type, f: impl Fn() -> Type) -> Type {
+    fn paired(
+        &self,
+        env: &Env,
+        walk: Walk,
+        a: &Type,
+        b: &Type,
+        f: impl Fn() -> Type,
+    ) -> Type {
         // names recur out of step, so a pair with one name is a pair
         let (a, b) = match (shallow(a), shallow(b)) {
             (a, b)
@@ -1779,8 +2015,8 @@ impl Solving {
         };
         // every value the pair could give, by name
         let all = || match walk {
-            Walk::Both(true) => b.clone(),
-            Walk::Less(_) | Walk::Both(false) => a.clone(),
+            Walk::Both(true) if !self.leaks_form(env, &a, &b) => b.clone(),
+            Walk::Less(_) | Walk::Both(_) => a.clone(),
         };
         let before = {
             let mut walks = self.walks.borrow_mut();
@@ -1788,6 +2024,7 @@ impl Solving {
             if let Some(p) = walks.open.iter_mut().find(|p| same(p.0, &p.1, &p.2)) {
                 p.3 = true;
                 walks.rested += 1;
+                drop(walks);
                 return match whole {
                     false => Type::Bottom,
                     true => all(),
@@ -1809,11 +2046,18 @@ impl Solving {
             let kind = walk.kind();
             walks.wrong[kind] |= met && !walks.whole[kind] && !nothing(&left);
             if !walks.open.is_empty() {
+                drop(walks);
                 let left = match rests && !nothing(&left) {
                     true => all(),
                     false => left,
                 };
-                walks.done.push((walk, a.clone(), b.clone(), left.clone(), rests));
+                self.walks.borrow_mut().done.push((
+                    walk,
+                    a.clone(),
+                    b.clone(),
+                    left.clone(),
+                    rests,
+                ));
                 return left;
             }
             walks.done.clear();
@@ -1951,7 +2195,7 @@ impl Solving {
         }
     }
 
-    // CR gemini for gemini: [bug/high] Residual markers (`#lengths`, `#elems`,
+    // XCR gemini for gemini: [bug/high] Residual markers (`#lengths`, `#elems`,
     // `#payload`) are dropped or left unnarrowed in four places in `select.rs`,
     // causing false type errors and false non-exhaustiveness: (1) `by_test` returns
     // `marked(m)` unnarrowed whenever `!nothing(&some)` (`|x: Array<[i64, string]>|
@@ -1967,38 +2211,129 @@ impl Solving {
     // its marker in `by_test` (dropping `Array<Bottom>` when `taken & 1 == 1`), stop
     // stripping `#lengths` in `route_in`, preserve markers on non-matching members in
     // `Pat::Lit`/`LitVal`, and check `taken` over `n..from` in `gone`. (ti-17)
+    // 2026-12-10 gemini: Narrowed and re-wrapped #lengths/#elems/#payload/#within
+    // markers in by_test, dropped empty Array<Bottom>/List<Bottom> in left when length
+    // 0 is taken, removed the #lengths-stripping fallback arm in route_in, routed
+    // Pat::Lit/LitVal through by_test, and fixed gone for run.is_some() && from <= 64
+    // when all bits in n..from are taken; regression tests
+    // typ::bounds::select::tests::by_test_narrows_elems_marker_and_drops_empty_lengths
+    // and
+    // lang::select::{lengths_marker_narrows_and_preserves_across_non_slice_and_lit_arms,
+    // lengths_marker_empty_array_test_after_empty_arm_is_dead,
+    // lengths_marker_run_arm_covered_by_taken_and_from_is_dead}.
     /// What of `t` passes the type test `test` (`passes`), or fails it. A
     /// part of `t` the arms before left as a marker (arrays of some lengths,
-    /// what is left of a payload) is a part of the type it marks: it passes
-    /// whole where that type holds nothing outside the test, fails whole
-    /// where it holds nothing of it, and keeps its marker either way.
+    /// what is left of a payload) is narrowed inside its marker so subsequent
+    /// arms see both the narrowed type and the remaining length/payload/element
+    /// constraints.
     fn by_test(&self, env: &Env, t: &Type, test: &Type, passes: bool) -> Type {
+        let narrow = |inner: &Type| match passes {
+            true => self.both(env, true, inner, test),
+            false => self.less(env, true, inner, test),
+        };
         match t {
             Type::Set(ms) => {
                 union_of(ms.iter().map(|m| self.by_test(env, m, test, passes)))
             }
-            m if marked(m) => {
-                let whole = plain(m.clone());
-                let some = match passes {
-                    true => self.both(env, true, &whole, test),
-                    false => self.less(env, true, &whole, test),
+            m if let Some((taken, from, inner)) = lengths(m) => {
+                let wrap = |s: &Type| match s {
+                    Type::Array(_) | Type::List(_) => left(s, taken, from),
+                    _ => s.clone(),
                 };
-                match nothing(&some) {
-                    true => Type::Bottom,
-                    false => m.clone(),
+                match &narrow(&inner) {
+                    t if nothing(t) => Type::Bottom,
+                    Type::Set(ms) => union_of(ms.iter().map(wrap)),
+                    s => wrap(s),
                 }
             }
-            t => match passes {
-                true => self.both(env, true, t, test),
-                false => self.less(env, true, t, test),
-            },
+            m if let Some((array, n, tuples)) = elems_left(m) => {
+                let is_list = matches!(&array, Type::List(_));
+                fn elem_of(s: &Type, is_list: bool) -> Option<&Type> {
+                    match (s, is_list) {
+                        (Type::Array(e), false) | (Type::List(e), true) => Some(e),
+                        _ => None,
+                    }
+                }
+                let whole_kind =
+                    |s: &Type| matches!(s, Type::Any) || (!is_list && has(s, Typ::Array));
+                if passes {
+                    let hit = self.both(env, true, &array, test);
+                    let one = |s: &Type| {
+                        if let Some(e) = elem_of(s, is_list) {
+                            let each = Type::Tuple(GcSlice::from_iter(
+                                (0..n).map(|_| e.clone()),
+                            ));
+                            elems(s, n, self.both(env, true, &tuples, &each))
+                        } else if whole_kind(s) {
+                            elems(&array, n, tuples.clone())
+                        } else {
+                            Type::Bottom
+                        }
+                    };
+                    match &hit {
+                        t if nothing(t) => Type::Bottom,
+                        Type::Set(ms) => union_of(ms.iter().map(one)),
+                        s => one(s),
+                    }
+                } else {
+                    let missed = self.less(env, true, &array, test);
+                    if nothing(&missed) {
+                        return Type::Bottom;
+                    }
+                    let hit = self.both(env, true, &array, test);
+                    let mut rem = tuples;
+                    let mut sub = |s: &Type| {
+                        if let Some(e) = elem_of(s, is_list) {
+                            let each = Type::Tuple(GcSlice::from_iter(
+                                (0..n).map(|_| e.clone()),
+                            ));
+                            rem = self.less(env, true, &rem, &each);
+                        } else if whole_kind(s) {
+                            rem = Type::Bottom;
+                        }
+                    };
+                    match &hit {
+                        t if nothing(t) => (),
+                        Type::Set(ms) => ms.iter().for_each(&mut sub),
+                        s => sub(s),
+                    }
+                    elems(&array, n, rem)
+                }
+            }
+            m if let Some((whole, payload)) = payload_left(m) => {
+                let wrap = |s: &Type| match s {
+                    Type::Abstract { .. } => {
+                        tag(&ArcStr::from(PAYLOAD), [s.clone(), payload.clone()])
+                    }
+                    _ => s.clone(),
+                };
+                match &narrow(&whole) {
+                    t if nothing(t) => Type::Bottom,
+                    Type::Set(ms) => union_of(ms.iter().map(wrap)),
+                    s => wrap(s),
+                }
+            }
+            m if let Some((var, inner)) = within_left(m) => {
+                let r = self.by_test(env, &inner, test, passes);
+                match (passes, nothing(&r)) {
+                    (_, true) => Type::Bottom,
+                    (false, false) => tag(&ArcStr::from(WITHIN), [var, r]),
+                    (true, false) => {
+                        match nothing(&self.by_test(env, &inner, test, false)) {
+                            true => var,
+                            false => r,
+                        }
+                    }
+                }
+            }
+            t => narrow(t),
         }
     }
 
     /// The values of `a` not in `b`; where `b` is a `test`, those that do
     /// not pass it.
     pub(super) fn less(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
-        self.paired(Walk::Less(test), a, b, || {
+        self.paired(env, Walk::Less(test), a, b, || {
             ensure_sufficient(|| self.less_in(env, test, a, b))
         })
     }
@@ -2278,6 +2613,23 @@ impl Solving {
             binds
         };
         let none = || Routed { part: Type::Bottom, rest: t.clone(), binds: vec![] };
+        // the products that fail in a first component
+        let product_rests =
+            |rs: &[Routed], xs: &[Type], wrap: &dyn Fn(Vec<Type>) -> Type| {
+                let mut rests: LPooled<Vec<Type>> = LPooled::take();
+                for (i, r) in rs.iter().enumerate() {
+                    if !nothing(&r.rest) {
+                        let mut ts: Vec<Type> =
+                            rs[..i].iter().map(|r| r.part.clone()).collect();
+                        ts.push(r.rest.clone());
+                        ts.extend(xs[i + 1..].iter().cloned());
+                        if !ts.iter().any(nothing) {
+                            rests.push(wrap(ts))
+                        }
+                    }
+                }
+                union_of(rests.drain(..))
+            };
         // each sub-pattern over its component; the part is a product, the
         // rest the products that fail in a first component
         let product = |all: &Option<TVar>,
@@ -2290,28 +2642,13 @@ impl Solving {
                 .zip(xs)
                 .map(|(p, x)| self.route_memo(env, p, x, memo.as_deref_mut()))
                 .collect();
-            let mut rests: LPooled<Vec<Type>> = LPooled::take();
-            for (i, r) in rs.iter().enumerate() {
-                if !nothing(&r.rest) {
-                    let mut ts: Vec<Type> =
-                        rs[..i].iter().map(|r| r.part.clone()).collect();
-                    ts.push(r.rest.clone());
-                    ts.extend(xs[i + 1..].iter().cloned());
-                    if !ts.iter().any(nothing) {
-                        rests.push(wrap(ts))
-                    }
-                }
-            }
             match rs.iter().any(|r| nothing(&r.part)) {
                 true => none(),
                 false => {
+                    let rest = product_rests(&rs, xs, wrap);
                     let part = wrap(rs.iter().map(|r| r.part.clone()).collect());
                     let binds = rs.into_iter().flat_map(|r| r.binds).collect();
-                    Routed {
-                        binds: named(all, &part, binds),
-                        part,
-                        rest: union_of(rests.drain(..)),
-                    }
+                    Routed { binds: named(all, &part, binds), part, rest }
                 }
             }
         };
@@ -2333,17 +2670,17 @@ impl Solving {
             }
             (Pat::Lit(lit, whole), _) => {
                 let rest = match whole {
-                    true => self.less(env, true, &t, lit),
+                    true => self.by_test(env, &t, lit, false),
                     false => t.clone(),
                 };
-                Routed { part: self.both(env, true, &t, lit), rest, binds: vec![] }
+                Routed { part: self.by_test(env, &t, lit, true), rest, binds: vec![] }
             }
             (Pat::LitVal(lit, v), _) => {
                 let rest = match matches!(v, Value::Null) {
-                    true => self.less(env, true, &t, lit),
+                    true => self.by_test(env, &t, lit, false),
                     false => t.clone(),
                 };
-                Routed { part: self.both(env, true, &t, lit), rest, binds: vec![] }
+                Routed { part: self.by_test(env, &t, lit, true), rest, binds: vec![] }
             }
             // which instance it is is not known: the payload is read as
             // every instance's fits, and no name takes the whole of a type
@@ -2466,7 +2803,11 @@ impl Solving {
                     _ => return none(),
                 };
                 let n = elems.len();
-                let gone = n >= from || (run.is_none() && n < 64 && taken >> n & 1 == 1);
+                let gone = n >= from
+                    || match run {
+                        None => n < 64 && taken >> n & 1 == 1,
+                        Some(_) => from <= 64 && (n..from).all(|k| taken >> k & 1 == 1),
+                    };
                 let rs: SmallVec<[Routed; 4]> = elems
                     .iter()
                     .map(|p| self.route_memo(env, p, &e, memo.as_deref_mut()))
@@ -2475,11 +2816,6 @@ impl Solving {
                     return none();
                 }
                 let whole = rs.iter().all(|r| nothing(&r.rest));
-                let mut binds: Vec<(TVar, Type)> =
-                    rs.into_iter().flat_map(|r| r.binds).collect();
-                if let Some(Some(v)) = run {
-                    binds.push((v.clone(), array.clone()))
-                }
                 // an array of nothing is the empty array alone
                 let empty = nothing(&plain(Type::clone(&e)));
                 let rest = match (whole, run) {
@@ -2487,7 +2823,7 @@ impl Solving {
                     // the arrays of this length it does not take are
                     // kept as the tuples of their elements, for the arms
                     // after to take
-                    // CR gemini for claude: [bug/high] Exponential O(2^d) recursion in
+                    // XCR gemini for claude: [bug/high] Exponential O(2^d) recursion in
                     // `Solving::route_in` on nested slice patterns (`[[[...x...]]]`).
                     // `rs` above already routes each element pattern against `e`, then
                     // this branch allocates a fresh `Pat::Tuple(None, elems.to_vec())`
@@ -2501,11 +2837,18 @@ impl Solving {
                     // Compute the tuple remainder directly from the already-computed `rs`
                     // (`r.part` / `r.rest`) instead of re-routing `elems` through a
                     // synthetic `Pat::Tuple`. (select-slicepat-01)
+                    // 2026-12-10 gemini: Computed the length-n tuple remainder directly from
+                    // already-routed rs via shared product_rests in Solving::route_in instead of
+                    // constructing a synthetic Pat::Tuple and re-routing unmemoized, restoring
+                    // linear scaling on nested slice patterns (deep_nesting_does_not_overflow
+                    // slicepat@331 passes in 0.06s-4.94s across all modes); regression test
+                    // typ::bounds::select::tests::nested_slice_pattern_routing_is_linear.
                     (false, None) if n < 64 => {
-                        let each =
-                            Type::Tuple(GcSlice::from_iter((0..n).map(|_| (*e).clone())));
-                        let tuple = Pat::Tuple(None, elems.to_vec());
-                        let rest = self.route_memo(env, &tuple, &each, None).rest;
+                        let each: SmallVec<[Type; 4]> =
+                            (0..n).map(|_| (*e).clone()).collect();
+                        let rest = product_rests(&rs, &each, &|ts| {
+                            Type::Tuple(GcSlice::from(ts))
+                        });
                         union_of([
                             left(&array, taken | 1 << n, from),
                             self::elems(&array, n, rest),
@@ -2516,6 +2859,11 @@ impl Solving {
                     (true, None) if n < 64 => left(&array, taken | 1 << n, from),
                     (true, None) => t.clone(),
                 };
+                let mut binds: Vec<(TVar, Type)> =
+                    rs.into_iter().flat_map(|r| r.binds).collect();
+                if let Some(Some(v)) = run {
+                    binds.push((v.clone(), array.clone()))
+                }
                 Routed { binds: named(all, &array, binds), part: array, rest }
             }
             (
@@ -2532,9 +2880,6 @@ impl Solving {
                     memo,
                 );
                 Routed { rest: Type::Any, ..r }
-            }
-            (_, _) if lengths(&t).is_some() && !matches!(pat, Pat::Or(_)) => {
-                self.route_memo(env, pat, &plain(t.clone()), memo)
             }
             (Pat::Tuple(all, ps), Type::Tuple(xs)) if ps.len() == xs.len() => {
                 product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
@@ -4189,5 +4534,100 @@ mod tests {
             "1000 LitVal arms took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn nested_slice_pattern_routing_is_linear() {
+        use std::time::Instant;
+        let (env, _) = typed(&[("A", "[Array<A>, i64]")], "null");
+        let mut pat = Pat::LitVal(parsed(&env, "i64"), Value::I64(0));
+        for _ in 0..100 {
+            pat = Pat::Elems { all: None, list: false, elems: vec![pat], open: None };
+        }
+        let mut s = Solving::default();
+        let id = s.select(
+            vec![
+                Arm { pat, guarded: false },
+                Arm { pat: Pat::Any(None), guarded: false },
+            ],
+            ArcStr::from("here"),
+        );
+        let start = Instant::now();
+        assert!(s.watch(&env, &parsed(&env, "A"), Use::Select(id)).is_ok());
+        assert!(s.finish(&env).is_ok());
+        assert!(
+            start.elapsed().as_secs_f64() < 1.0,
+            "depth-100 slicepat routing took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn paired_keeps_untestable_form_across_recursive_typedefs() {
+        // Mutually recursive &string vs &mut i64 collision keeps A/A2, never B2.
+        let (env, _) = typed(
+            &[
+                ("A", "[`Node(A2), `Leaf]"),
+                ("A2", "[`Node(A), `Ref(&string)]"),
+                ("B", "[`Node(B2), `Leaf]"),
+                ("B2", "[`Node(B), `Ref(&mut i64)]"),
+            ],
+            "null",
+        );
+        let s = Solving::default();
+        let res = s.both(&env, true, &parsed(&env, "A"), &parsed(&env, "B"));
+        let shown = format!("{res}");
+        assert!(
+            !shown.contains("B2") && !shown.contains("&mut"),
+            "expected untestable &string collision to stay A/A2, got {shown}"
+        );
+
+        // Directly recursive Fn collision keeps A.
+        let (env, _) = typed(
+            &[
+                ("F", "[`Node(F), `Fn(fn(i64) -> string)]"),
+                ("G", "[`Node(G), `Fn(fn(string) -> i64)]"),
+            ],
+            "null",
+        );
+        let res = s.both(&env, true, &parsed(&env, "F"), &parsed(&env, "G"));
+        let shown = format!("{res}");
+        assert!(
+            shown.contains("fn(i64) -> string") && !shown.contains("G"),
+            "expected Fn collision to preserve F, got {shown}"
+        );
+
+        // Non-colliding recursive typedefs still narrow to the tested type.
+        let (env, _) = typed(
+            &[
+                ("Val", "[`Node(Val), `Int(i64), `Str(string)]"),
+                ("IntTree", "[`Node(IntTree), `Int(i64)]"),
+            ],
+            "null",
+        );
+        let res = s.both(&env, true, &parsed(&env, "Val"), &parsed(&env, "IntTree"));
+        assert!(
+            format!("{res}").contains("IntTree"),
+            "expected clean recursive narrowing to IntTree, got {res}"
+        );
+    }
+
+    #[test]
+    fn by_test_narrows_elems_marker_and_drops_empty_lengths() {
+        use super::{elems, elems_left, left, nothing};
+        let (env, _) = typed(&[], "null");
+        let s = Solving::default();
+        let arr = parsed(&env, "Array<[i64, string]>");
+        let rem = elems(&arr, 1, parsed(&env, "(string)"));
+        assert!(nothing(&s.by_test(&env, &rem, &parsed(&env, "Array<i64>"), true)));
+        let kept = s.by_test(&env, &rem, &parsed(&env, "Array<i64>"), false);
+        assert!(elems_left(&kept).is_some(), "expected #elems preserved, got {kept}");
+        let taken_zero = left(&parsed(&env, "Array<string>"), 1, usize::MAX);
+        assert!(nothing(&s.by_test(
+            &env,
+            &taken_zero,
+            &parsed(&env, "Array<i64>"),
+            true
+        )));
     }
 }

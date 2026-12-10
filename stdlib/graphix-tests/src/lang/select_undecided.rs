@@ -3867,3 +3867,183 @@ run!(
     refused("pattern 5 will never match: nothing reaches it");
     FuseExpect::None
 );
+
+run!(
+    module_select_after_sibling_interface_module_routes_own_arms_refused,
+    refused("does not contain string"),
+    "/test.gx" => "mod a; mod b; let result = b::y",
+    "/test/a.gxi" => "val v: i64",
+    "/test/a.gx" => "let v = select (1, 2) { (x, _) => x }",
+    "/test/b.gxi" => "val y: i64",
+    "/test/b.gx" => r#"
+        let a = never();
+        let b = select (a, 0) { (`Wrap(v), _) => v, _ => `Foo(1) };
+        let y = select b { `Foo(n) => n + 1 };
+        a <- `Wrap(`Foo("BOOM"))
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    extrude_mut_ref_out_of_polymorphic_lambda_refused,
+    r#"{
+    let outer = never();
+    let f = |z: 'a| { let x = z; outer <- &mut x; x };
+    let got = f(10);
+    *outer <- "WRONG";
+    got + 1
+}"#,
+    refused("does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    extrude_direct_rigid_mut_ref_out_of_lambda_refused,
+    r#"{
+    let outer = never();
+    let f = |z: 'a| { outer <- &mut z; z };
+    f(10)
+}"#,
+    refused("declared type variable meets a value from outside");
+    FuseExpect::None
+);
+
+run!(
+    extrude_contravariant_typedef_out_of_lambda_refused,
+    r#"{
+    type Consumer<'a> = fn('a) -> i64;
+    let outer = never();
+    let f = |z: 'a| {
+        let g: Consumer<'a> = |u| 0;
+        outer <- g;
+        z
+    };
+    f(10)
+}"#,
+    refused("declared type variable meets a value from outside");
+    FuseExpect::None
+);
+
+run!(
+    extrude_abstract_mut_ref_out_of_lambda_refused,
+    r#"{
+    type Box<'t> = Abstract<'t>;
+    let outer = never();
+    let f = |z: 'a| { let x = z; outer <- Box(&mut x); x };
+    let got = f(10);
+    let r = outer.0;
+    *r <- "WRONG";
+    got + 1
+}"#,
+    refused("does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    fix_in_quantified_strip_operand_refused_without_hanging,
+    r#"{
+    let w = never();
+    let f = 'a: Concrete |p: 'a| {
+        let x = str::parse("1")$;
+        let y: 'a = x;
+        let d = select true { true => x, false => w };
+        let r = x$;
+        (p, y)
+    };
+    0
+}"#,
+    refused("a declared type variable meets a value from outside");
+    FuseExpect::None
+);
+
+run!(
+    made_singleton_concrete_parse_fixes_to_demanded_type,
+    r#"{
+    let parse_num = 'a: Number + Singleton + Concrete + NoError |s: string| -> 'a str::parse(s)$;
+    let n: i64 = parse_num("42");
+    n
+}"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    made_singleton_concrete_parse_refuses_multi_type_demand,
+    r#"{
+    let parse_num = 'a: Number + Singleton + Concrete + NoError |s: string| -> 'a str::parse(s)$;
+    let n: Number = parse_num("42");
+    n
+}"#,
+    refused("the type 'a must be known here");
+    FuseExpect::None
+);
+
+run!(
+    set_below_set_and_below_union_match_error_array_map_primitives_and_rigid,
+    r#"{
+    let fe = |x: [error, 'b], y: 'b| -> 'b y;
+    let fa = |x: [array, 'b], y: 'b| -> 'b y;
+    let fr = 'e: error |e: 'e| fe(e, 10) + 1;
+    let ve: [Error<`E>, i64] = 1;
+    let va: [Array<string>, i64] = 1;
+    (fe(ve, 2) + 1, fa(va, 3) + 1, fr(error(`E)))
+}"#,
+    prints("[i64:3, i64:4, i64:11]");
+    FuseExpect::Jit
+);
+
+run!(
+    dec10b_hz0_unused_default_waiting_select_nested_array_len,
+    r#"{
+    let tm_f = |tm_x: i64| ({
+        let a = [1, 0, 3];
+        let r = {
+            let tm_f = |#tm_d = select a {
+                all@ [x, ..] => {
+                    let tm_f = |tm_a: i64| {
+                        let tm_g = |tm_b: i64| ({
+                            let tm_f = |tm_a: i64| {
+                                let tm_f = |tm_x: i64| ({
+                                    let tm_g = |tm_b: i64| x;
+                                    tm_g(0)
+                                });
+                                tm_f(0)
+                            };
+                            { let tm_f = |tm_x: i64| tm_f(0); tm_f(0) }
+                        } + array::len(all));
+                        tm_g(0)
+                    };
+                    tm_f(0)
+                },
+                [] => 0
+            }, tm_x: i64| tm_x;
+            tm_f(0)
+        };
+        let _ = r;
+        array::enumerate(a)
+    });
+    tm_f(0)
+}"#,
+    prints("[[i64:0, i64:1], [i64:1, i64:0], [i64:2, i64:3]]");
+    FuseExpect::Jit
+);
+
+run!(
+    dec10b_ryouko_default_param_extrudes_invariantly,
+    r#"{
+    let tm_f = |#tm_d = {
+        let mk = {
+            let tm_f = |tm_a: i64| {
+                let tm_g = |tm_b: i64| (|k: i64| |#d = 1, x: i64| cast<string>(d)$);
+                tm_g(0)
+            };
+            tm_f(0)
+        };
+        let f = |#w: fn(?#d: 'z, x: i64) -> string = mk(0), x: i64| w(x);
+        { let tm_f = |#tm_d = f(7), tm_x| tm_x; tm_f(0) }
+    }, tm_x: i64| 0;
+    tm_f(0)
+}"#,
+    is(Value::I64(0));
+    FuseExpect::None
+);

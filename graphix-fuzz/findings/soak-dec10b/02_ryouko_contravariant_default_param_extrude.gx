@@ -1,0 +1,4 @@
+// Extruding a function type with an optional labeled default parameter
+// (`?#d: 'z`) across a scope boundary must extrude DefaultType::Param
+// invariantly so the argument's concrete type flows back into `'z`.
+{ let tm_f = |#tm_d = { let mk = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (|k: i64| |#d = 1, x: i64| cast<string>(d)$); tm_g(0) }; tm_f(0) }; let f = |#w: fn(?#d: 'z, x: i64) -> string = mk(0), x: i64| w(x); { let tm_f = |#tm_d = (f(7)), tm_x| tm_x; tm_f(0) } }, tm_x: i64| 0; tm_f(0) }

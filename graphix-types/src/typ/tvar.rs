@@ -4552,6 +4552,11 @@ impl Type {
         self.open_beneath_in(true, &|tv| !tv.is_rigid())
     }
 
+    /// [`Self::has_unbound`] outside every function type.
+    pub(crate) fn has_unbound_in_data(&self) -> bool {
+        self.open_beneath_in(true, &|_| true)
+    }
+
     /// The first open cell `counts` beneath, through bindings.
     pub fn first_open(&self, counts: &dyn Fn(&TVar) -> bool) -> Option<TVar> {
         let found = std::cell::RefCell::new(None);

@@ -1,0 +1,4 @@
+// Unused default holding a waiting select over an array slice binding passed
+// to array::len inside nested lambdas must preserve shallow_flow on Neg
+// extrusion and keep generalized pattern bindings routed in left_selects.
+{ let tm_f = |tm_x: i64| ({ let rec g = |a: Array<i64>, acc: i64| -> i64 acc; let a = [1, 0, 3]; let q = 0; let r = { let tm_f = |#tm_d = select a { all@ [x, ..] => { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_f = |tm_x: i64| ({ let tm_g = |tm_b: i64| (x); tm_g(0) }); tm_f(0) }; { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } } + array::len(all)); tm_g(0) }; tm_f(0) }, [] => { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (0); tm_g(0) }; tm_f(0) } }, tm_x: i64| tm_x; tm_f(0) }; let s = [5]; array::enumerate(a) }); tm_f(0) }

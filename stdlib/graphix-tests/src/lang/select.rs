@@ -12224,7 +12224,7 @@ run!(
 
 run!(
     collection_parameter_element_pattern_refused,
-    refused("type mismatch [null, string] does not contain Any"),
+    refused("type mismatch [null, string] does not contain i64"),
     "/test.gx" => r#"
         let h = |c: Collection| -> [string, null] select c { [`A(z), ..] => z, _ => null };
         let o: [`A(i64), `B(i64)] = `A(3);
@@ -12235,7 +12235,7 @@ run!(
 
 run!(
     collection_parameter_element_pattern_arith_refused,
-    refused("type mismatch f64 does not contain Any"),
+    refused("type mismatch f64 does not contain i64"),
     "/test.gx" => r#"
         let h = |c: Collection| select c { [`A(z), ..] => z + 1.5, _ => 0.0 };
         let o: [`A(i64), `B(i64)] = `A(3);
@@ -14362,5 +14362,108 @@ run!(
     any(r, 9)
 }"#,
     is(Value::I64(9));
+    FuseExpect::Jit
+);
+
+run!(
+    recursive_typedef_test_keeps_readonly_ref_collision_refused,
+    r#"{
+    type A = [`Node(A2), `Leaf];
+    type A2 = [`Node(A), `Ref(&string)];
+    type B = [`Node(B2), `Leaf];
+    type B2 = [`Node(B), `Ref(&mut i64)];
+    let s = "hello";
+    let x: (A, i64) = (`Node(`Ref(&s)), 0);
+    let _ = select x {
+        (B, i64) as (v, _) => select v {
+            `Node(`Ref(r)) => { *r <- r ~ 42; *r + 1 },
+            _ => 0
+        },
+        _ => 0
+    };
+    str::len(s)
+}"#,
+    refused("this pattern can't tell &mut i64 from &string: both have the same runtime form");
+    FuseExpect::None
+);
+
+run!(
+    directly_recursive_typedef_test_keeps_fn_collision_refused,
+    r#"{
+    type A = [`Node(A), `F(fn(i64) -> string)];
+    type B = [`Node(B), `F(fn(string) -> i64)];
+    let x: (A, i64) = (`Node(`F(|n: i64| "[n]")), 0);
+    select x {
+        (B, i64) as (v, _) => select v {
+            `Node(`F(f)) => f("hi") + 1,
+            _ => 0
+        },
+        _ => 0
+    }
+}"#,
+    refused("can't match on a type holding a function");
+    FuseExpect::None
+);
+
+run!(
+    lengths_marker_narrows_and_preserves_across_non_slice_and_lit_arms,
+    r#"{
+    let f = |x: Array<[i64, string]>| select x {
+        [] => 0,
+        Array<i64> as a => a[0]$ + 1,
+        _ => 0
+    };
+    let g = |x: [Array<i64>, { a: i64 }]| select x {
+        [] => 0,
+        { a } => a,
+        [h, ..] => h
+    };
+    let h = |x: [Array<i64>, null]| select x {
+        [] => 0,
+        null => 1,
+        [h, ..] => h
+    };
+    (f([41]), g([7]), g({ a: 8 }), h(null), h([9]))
+}"#,
+    prints("[i64:42, i64:7, i64:8, i64:1, i64:9]");
+    FuseExpect::Jit
+);
+
+run!(
+    lengths_marker_empty_array_test_after_empty_arm_is_dead,
+    "|x: Array<string>| select x { [] => 0, Array<i64> as a => 1, _ => 2 }",
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    lengths_marker_run_arm_covered_by_taken_and_from_is_dead,
+    "|x: Array<i64>| select x { [] => 0, [a] => a, [a, b] => a + b, [a, b, c, ..] => a, [a, ..] => a }",
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    select_over_undecided_collection_app_waits_for_type,
+    r#"{
+    let id_col = 'c: Collection |x: 'c<'a>| -> 'c<'a> x;
+    let a = never();
+    let m = id_col(a);
+    let r = select m { [h, ..] => h, [] => 0 };
+    a <- [1, 2];
+    r
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    collection_parameter_select_infers_valid_element_type,
+    r#"{
+    let h = |c: Collection| -> [string, null] select c { [`A(z), ..] => z, _ => null };
+    let o: [`A(string), `B(i64)] = `A("ok");
+    h([o])
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "ok");
     FuseExpect::Jit
 );

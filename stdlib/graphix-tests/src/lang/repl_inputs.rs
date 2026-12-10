@@ -1247,3 +1247,43 @@ run!(
     is(Value::I64(42));
     FuseExpect::Jit
 );
+
+#[tokio::test(flavor = "current_thread")]
+async fn settled_fn_return_inhabited_param_refused() -> Result<()> {
+    session(&[
+        Accept(
+            r#"let mk = |u| 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$"#,
+        ),
+        Refuse("let f = mk(0)", "the type 'a must be known here"),
+    ])
+    .await?;
+    session(&[
+        Accept(
+            r#"let mk = |u| 'a: Concrete + NoError |x: Array<'a>| -> 'a str::parse("\"hello\"")$"#,
+        ),
+        Refuse("let f = mk(0)", "the type 'a must be known here"),
+    ])
+    .await?;
+    session(&[
+        Accept(
+            r#"let mk = |u| 'a: Concrete + NoError |x: fn('a) -> i64| -> 'a str::parse("\"hello\"")$"#,
+        ),
+        Refuse("let f = mk(0)", "the type 'a must be known here"),
+    ])
+    .await?;
+    session(&[
+        Accept(
+            r#"let mk = |u| 'a: Concrete + NoError |#x: 'a = never(), y: i64| -> 'a str::parse("\"hello\"")$"#,
+        ),
+        Refuse("let f = mk(0)", "the type 'a must be known here"),
+    ])
+    .await?;
+    session(&[
+        Accept(
+            r#"let mk = |u| 'a: Concrete + NoError |x: ('a, i64)| -> 'a str::parse("\"hello\"")$"#,
+        ),
+        Accept("let f = mk(0)"),
+        Refuse("f((1, 2))", "does not contain"),
+    ])
+    .await
+}

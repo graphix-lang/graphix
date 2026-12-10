@@ -9,7 +9,7 @@ use crate::{
     typ::{
         AbstractId, Bound, CoreTrait, MapType, RefHist, RefKey, TVar, Type, TypeRef,
         Unfolded,
-        setops::{union_identical, union_identical_in},
+        setops::{strictly_identical, union_identical_in},
         tval::{NakedPrefix, PlainScalar, has_form, member_of},
         tvar::Judgment,
     },
@@ -1026,19 +1026,6 @@ impl Type {
         r.map(|c| Some(c.unwrap_or(data)))
     }
 
-    fn union_has_abstract_id(&self, env: &Env, id: AbstractId) -> bool {
-        fn go(env: &Env, seen: &mut Expanded<Type>, t: &Type, id: AbstractId) -> bool {
-            ensure_sufficient(|| {
-                walk(seen, ref_at(t), false, |seen| match rep_head(env, t).as_deref() {
-                    Some(Type::Abstract { id: tid, .. }) => *tid == id,
-                    Some(Type::Set(ms)) => ms.iter().any(|m| go(env, seen, m, id)),
-                    _ => false,
-                })
-            })
-        }
-        go(env, &mut Expanded::default(), self, id)
-    }
-
     fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
         CastFail {
             why: why.into(),
@@ -1105,12 +1092,10 @@ impl Type {
             }
             Type::Set(_) => {
                 if let Some(g) = abstract_value::get(v) {
-                    if self.is_a(env, v) {
-                        return Ok(None);
-                    }
-                    if !self.union_has_abstract_id(env, g.id) {
-                        return self.cast_out_abstract(env, cx, g, v);
-                    }
+                    return match self.is_a(env, v) {
+                        true => Ok(None),
+                        false => self.cast_out_abstract(env, cx, g, v),
+                    };
                 }
             }
             _ => {
@@ -1622,7 +1607,7 @@ impl Type {
         }
     }
 
-    // CR gemini for gemini: [bug/critical] `Type::cast_abstract` (and `Type::cast_inner`
+    // XCR gemini for gemini: [bug/critical] `Type::cast_abstract` (and `Type::cast_inner`
     // for `Type::Set` via `union_has_abstract_id`) bypasses `Cast` impl checks and
     // skips `to_value` across distinct instantiations of one parametric abstract type.
     // Casting `Vault<i64>` via `Any` to `Vault<string>` (with `impl Cast for
@@ -1636,6 +1621,14 @@ impl Type {
     // `Ok(None)` when `self.is_a(env, v)`, otherwise route any `GxAbstract` with
     // `!wrapped` unconditionally through `cast_out_abstract` (and in `Type::Set`
     // whenever `!self.is_a(env, v)`), removing `held.map_or(v, |g| &g.payload)`. (ti-05)
+    // 2026-12-10 gemini: Return Ok(None) in Type::cast_abstract when self.is_a(env, v)
+    // and otherwise route any GxAbstract with !wrapped unconditionally through
+    // cast_out_abstract (removing held.map_or(v, |g| &g.payload)); in Type::cast_inner
+    // for Type::Set route any non-matching GxAbstract through cast_out_abstract
+    // (deleting union_has_abstract_id), and drop the stale env.casts_type shortcut in
+    // target_admits_abstract so static and runtime checks agree. Regression test:
+    // graphix-tests
+    // lang::cast_trait::parametric_abstract_cast_checks_source_impl_and_runs_to_value.
     /// The abstract type `self`'s reading of `v`. Text (`wrapped`) holds
     /// it as an object of one entry keyed by the type's name, the data
     /// inside; `Transparent<T>` holds what `T` holds there without the
@@ -1661,14 +1654,10 @@ impl Type {
                 },
             };
         };
-        let held = abstract_value::get(v).filter(|g| g.id == *id);
-        if held.is_some_and(|g| g.params == *params) {
+        if self.is_a(env, v) {
             return Ok(None);
         }
-        if !wrapped
-            && held.is_none()
-            && let Some(g) = abstract_value::get(v)
-        {
+        if !wrapped && let Some(g) = abstract_value::get(v) {
             return self.cast_out_abstract(env, cx, g, v);
         }
         let wrap = |payload: Option<Value>, data: &Value| {
@@ -1720,8 +1709,7 @@ impl Type {
             }
             Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
             Some(CastHook::Representation) => {
-                let data = held.map_or(v, |g| &g.payload);
-                wrap(inner().cast_int(env, cx, None, data)?, data)
+                wrap(inner().cast_int(env, cx, None, v)?, v)
             }
         }
     }
@@ -2270,16 +2258,14 @@ pub struct ShallowScrutinee {
     facts: OnceLock<Option<ScrutineeFacts>>,
 }
 
-/// The scrutinee's flattened members, and whether one holds `Any` below
-/// its top where a pattern reads ([`holds_any`]).
+/// The scrutinee's flattened members.
 #[derive(Debug)]
 struct ScrutineeFacts {
     members: Box<[(Type, MemberFacts)]>,
-    any: bool,
 }
 
 impl ScrutineeFacts {
-    // CR gemini for gemini: [bug/critical] `ScrutineeFacts::shallow` passes
+    // XCR gemini for gemini: [bug/critical] `ScrutineeFacts::shallow` passes
     // `self.any.then_some(m)` to `shallowify`, and `shallowify` preserves a payload
     // predicate `pp` only when `holds_any(mp)` is true, blanking narrowed composite
     // predicates to `` `Wrap(Any) `` in guarded `select` arm prologues (interpreter
@@ -2294,18 +2280,32 @@ impl ScrutineeFacts {
     // drop the `holds_any(mp)` gate so `pp` blanks to `Any` only when
     // `!mp.has_unbound() && pp.decided_holds(env, mp)`, use `resolve_in` in `any_part`,
     // and flatten `Ref`/`Set` and check `map`/`error` in `shapes_collide`. (ti-06)
+    // 2026-12-10 gemini: Pass m unconditionally to shallowify, drop the holds_any gate
+    // and ScrutineeFacts::any so payload positions blank to Any only when
+    // strictly_identical or (!has_unbound_in_data && decided_holds) or covered via
+    // generic_holder_lower with all-Any aligned child folding, memoize shallow_child
+    // over shared DAG nodes, resolve TypeRef via resolve_in(env) and deduplicate TVar
+    // cell addresses in any_part, and flatten Ref/Set and check map/error collisions
+    // via shared facts_overlap in shapes_collide. Regression tests: graphix-types
+    // typ::cast::tests::{shallow_discriminant_preserves_narrowed_composite_without_any,
+    // shapes_collide_resolves_refs_flattens_sets_and_checks_map_error} and
+    // graphix-tests
+    // lang::cast_trait::guarded_select_narrowed_composite_predicate_does_not_blank.
     /// `p`, of the facts `pf`, shallowed against the member it meets. The
     /// shape decides `p` only where one member has it and `p` can match
     /// that member (an instance's scrutinee may be another member of
     /// `p`'s shape): `None` elsewhere.
-    fn shallow(&self, env: &Env, p: &Type, pf: &MemberFacts) -> Option<Type> {
-        let mut shaped = self.members.iter().filter(|(_, mf)| match &pf.arr {
-            Some(pa) => mf.arr.as_ref().is_some_and(|ma| arr_overlap(pa, ma)),
-            None => (pf.map && mf.map) || (pf.error && mf.error),
-        });
+    fn shallow(
+        &self,
+        env: &Env,
+        p: &Type,
+        pf: &MemberFacts,
+        memo: &mut ShallowMemo,
+    ) -> Option<Type> {
+        let mut shaped = self.members.iter().filter(|(_, mf)| facts_overlap(pf, mf));
         match (shaped.next(), shaped.next()) {
             (Some((m, _)), None) if p.could_pass(env, m).unwrap_or(false) => {
-                Some(shallowify(env, p, self.any.then_some(m)))
+                Some(shallowify(env, p, m, true, memo).0)
             }
             _ => None,
         }
@@ -2332,22 +2332,23 @@ impl ShallowScrutinee {
             .get_or_init(|| {
                 let mut scrut: LPooled<Vec<Type>> = LPooled::take();
                 flatten_union_members(&self.typ, env, &mut scrut)?;
-                let below = |part: fn(&Type, &Env, &mut ShapeSeen) -> bool| {
-                    let mut walked = ShapeSeen::default();
-                    scrut.iter().any(|m| {
-                        m.try_for_each_child(&mut |c| match part(c, env, &mut walked) {
-                            true => ControlFlow::Break(()),
-                            false => ControlFlow::Continue(()),
-                        })
-                        .is_break()
+                let mut walked = ShapeSeen::default();
+                let collides = scrut.iter().any(|m| {
+                    m.try_for_each_child(&mut |c| match shapes_collide(
+                        c,
+                        env,
+                        &mut walked,
+                    ) {
+                        true => ControlFlow::Break(()),
+                        false => ControlFlow::Continue(()),
                     })
-                };
-                if below(shapes_collide) {
+                    .is_break()
+                });
+                if collides {
                     return None;
                 }
-                let any = below(holds_any);
                 let members = scrut.iter().map(|m| (m.clone(), member_facts(m)));
-                Some(ScrutineeFacts { members: members.collect(), any })
+                Some(ScrutineeFacts { members: members.collect() })
             })
             .as_ref()
     }
@@ -2359,6 +2360,7 @@ impl ShallowScrutinee {
             return None;
         }
         let sfacts = self.facts(env)?;
+        let mut memo = ShallowMemo::default();
         let mut out: LPooled<Vec<Type>> = LPooled::take();
         for p in preds.iter() {
             let pf = member_facts(p);
@@ -2366,7 +2368,7 @@ impl ShallowScrutinee {
                 out.push(p.clone());
                 continue;
             }
-            out.push(sfacts.shallow(env, p, &pf)?);
+            out.push(sfacts.shallow(env, p, &pf, &mut memo)?);
         }
         Some(if out.len() == 1 {
             out.pop().unwrap()
@@ -2391,11 +2393,11 @@ fn any_part(
     t: &Type,
     env: &Env,
     seen: &mut ShapeSeen,
-    found: fn(&Type) -> Option<bool>,
+    found: fn(&Type, &Env) -> Option<bool>,
 ) -> bool {
     #[cfg(test)]
     SHAPE_STEPS.with(|n| n.set(n.get() + 1));
-    if let Some(addr) = super::node_addr(t) {
+    if let Some(addr) = type_addr(t) {
         match seen.nodes.entry(addr) {
             Entry::Occupied(_) => return false,
             Entry::Vacant(e) => {
@@ -2405,15 +2407,33 @@ fn any_part(
     }
     ensure_sufficient(|| match t {
         Type::Ref(tr) => {
-            let Some(key) = ref_key(tr) else { return false };
+            let Some(resolved) = tr.resolve_in(env) else { return false };
+            let key = (resolved.def_key(), tr.params.clone());
             if !seen.walked.insert(key) {
                 return false;
             }
             let Ok(x) = t.lookup_ref(env) else { return false };
             any_part(&x, env, seen, found)
         }
-        Type::TVar(tv) => tv.binding().is_some_and(|b| any_part(&b, env, seen, found)),
-        t => found(t).unwrap_or_else(|| {
+        Type::TVar(tv) => match tv.binding() {
+            Some(b) => any_part(&b, env, seen, found),
+            None if !tv.is_rigid() && tv.level() == super::tvar::Level::Generic => {
+                let lowers = tv.cell_lower();
+                match lowers.as_slice() {
+                    [] => false,
+                    [one] => any_part(one, env, seen, found),
+                    many => {
+                        let u = Type::Set(GcSlice::from_iter(many.iter().cloned()));
+                        any_part(&u, env, seen, found)
+                    }
+                }
+            }
+            None => false,
+        },
+        Type::App(c, a) if let Some(f) = Type::app_filled(c, a) => {
+            any_part(&f, env, seen, found)
+        }
+        t => found(t, env).unwrap_or_else(|| {
             t.try_for_each_child(&mut |c| match any_part(c, env, seen, found) {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
@@ -2423,30 +2443,21 @@ fn any_part(
     })
 }
 
-/// Whether `t` or a part of it is a union two of whose members share a
-/// shape (`arr_overlap`).
+/// Whether `t` or a part of it is a union whose members cannot be cleanly
+/// told apart by shape (`facts_overlap`), or cannot be enumerated.
 fn shapes_collide(t: &Type, env: &Env, seen: &mut ShapeSeen) -> bool {
-    any_part(t, env, seen, |t| {
-        let Type::Set(ts) = t else { return None };
-        let shapes: LPooled<Vec<_>> = ts
-            .iter()
-            .filter_map(|m| m.with_deref(|m| m.and_then(|m| member_facts(m).arr)))
-            .collect();
-        shapes
+    any_part(t, env, seen, |t, env| {
+        let Type::Set(_) = t else { return None };
+        let mut flat: LPooled<Vec<Type>> = LPooled::take();
+        if flatten_union_members(t, env, &mut flat).is_none() {
+            return Some(true);
+        }
+        let facts: LPooled<Vec<MemberFacts>> = flat.iter().map(member_facts).collect();
+        facts
             .iter()
             .enumerate()
-            .any(|(i, a)| shapes[i + 1..].iter().any(|b| arr_overlap(a, b)))
+            .any(|(i, a)| facts[i + 1..].iter().any(|b| facts_overlap(a, b)))
             .then_some(true)
-    })
-}
-
-/// Whether `t` is `Any` or holds it where a pattern reads: outside every
-/// function type and reference.
-fn holds_any(t: &Type, env: &Env, seen: &mut ShapeSeen) -> bool {
-    any_part(t, env, seen, |t| match t {
-        Type::Any => Some(true),
-        Type::Fn(_) | Type::ByRef(..) => Some(false),
-        _ => None,
     })
 }
 
@@ -2527,56 +2538,163 @@ fn arr_overlap((pf, pcon): &(Form, ArrCon), (mf, mcon): &(Form, ArrCon)) -> bool
         }
 }
 
-/// `p` with each payload position as `Any`: its shape alone decides it.
-/// `m` is the member it meets in a scrutinee holding `Any`: a position
-/// keeps `p`'s part where `m`'s holds `Any` and `p`'s does not hold all of
-/// `m`'s, since there the part is the arm's own, a test nothing else makes.
-/// A part kept is shallowed against `m`'s in turn ([`shallow_part`]).
-fn shallowify(env: &Env, p: &Type, m: Option<&Type>) -> Type {
-    if !matches!(
-        p,
-        Type::Variant(..)
-            | Type::Tuple(_)
-            | Type::Struct(_)
-            | Type::Array(_)
-            | Type::List(_)
-            | Type::Map(_)
-            | Type::Error(_)
-    ) {
-        return p.clone();
+fn facts_overlap(a: &MemberFacts, b: &MemberFacts) -> bool {
+    (a.map && b.map)
+        || (a.error && b.error)
+        || matches!((&a.arr, &b.arr), (Some(pa), Some(pb)) if arr_overlap(pa, pb))
+}
+
+/// Memoized [`shallow_child`] verdicts over shared DAG nodes, keeping each
+/// pair alive so its addresses stay unique for the walk.
+#[derive(Default)]
+struct ShallowMemo {
+    parts: LPooled<AHashMap<(usize, usize, bool), (Type, Type, Option<Type>)>>,
+    active_cells: LPooled<AHashSet<usize>>,
+}
+
+fn type_addr(t: &Type) -> Option<usize> {
+    match t {
+        Type::TVar(tv) => Some(tv.cell_addr()),
+        t => super::node_addr(t),
     }
+}
+
+fn aligned_composite(p: &Type, m: &Type) -> bool {
+    match (p, m) {
+        (Type::Variant(pt, ps, _), Type::Variant(mt, ms, _)) => {
+            pt == mt && ps.len() == ms.len()
+        }
+        (Type::Tuple(ps), Type::Tuple(ms)) => ps.len() == ms.len(),
+        (Type::Struct(ps), Type::Struct(ms)) => {
+            ps.len() == ms.len() && ps.iter().zip(ms.iter()).all(|(p, m)| p.0 == m.0)
+        }
+        (Type::Array(_), Type::Array(_))
+        | (Type::List(_), Type::List(_))
+        | (Type::Map(_), Type::Map(_))
+        | (Type::Error(_), Type::Error(_)) => true,
+        _ => false,
+    }
+}
+
+/// The effective runtime type of a closed generalized value-holder cell:
+/// a non-rigid `Level::Generic` cell with non-empty lower bounds only ever
+/// holds values of its lower bounds.
+fn generic_holder_lower(tv: &TVar) -> Option<Type> {
+    if tv.is_rigid() || tv.level() != super::tvar::Level::Generic {
+        return None;
+    }
+    let lowers = tv.cell_lower();
+    match lowers.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(Type::Set(GcSlice::from_iter(many.iter().cloned()))),
+    }
+}
+
+fn shallow_child(
+    env: &Env,
+    pp: &Type,
+    mp: &Type,
+    parent_verified: bool,
+    memo: &mut ShallowMemo,
+) -> Option<Type> {
+    let key = type_addr(pp).zip(type_addr(mp)).map(|(a, b)| (a, b, parent_verified));
+    if let Some(k) = key
+        && let Some((_, _, res)) = memo.parts.get(&k)
+    {
+        return res.clone();
+    }
+    let res = if matches!(pp, Type::Any) {
+        None
+    } else if type_addr(pp).is_some() && type_addr(pp) == type_addr(mp) {
+        Some(Type::Any)
+    } else if let Type::TVar(tv) = pp
+        && let Some(b) = tv.binding()
+    {
+        if matches!(b, Type::Any) {
+            Some(Type::Any)
+        } else if memo.active_cells.insert(tv.cell_addr()) {
+            let r = shallow_child(env, &b, mp, parent_verified, memo);
+            memo.active_cells.remove(&tv.cell_addr());
+            r
+        } else {
+            None
+        }
+    } else if let Type::TVar(tv) = mp {
+        match tv.binding() {
+            Some(b) if memo.active_cells.insert(tv.cell_addr()) => {
+                let r = shallow_child(env, pp, &b, parent_verified, memo);
+                memo.active_cells.remove(&tv.cell_addr());
+                r
+            }
+            None => match generic_holder_lower(tv) {
+                Some(lower) if memo.active_cells.insert(tv.cell_addr()) => {
+                    let r = shallow_child(env, pp, &lower, parent_verified, memo);
+                    memo.active_cells.remove(&tv.cell_addr());
+                    r
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    } else if parent_verified && aligned_composite(pp, mp) {
+        let (shallowed, all_any) = shallowify(env, pp, mp, true, memo);
+        Some(if all_any { Type::Any } else { shallowed })
+    } else if strictly_identical(pp, mp)
+        || (!mp.has_unbound_in_data() && pp.decided_holds(env, mp).unwrap_or(false))
+    {
+        Some(Type::Any)
+    } else {
+        shallow_part(env, pp, mp, parent_verified, memo)
+    };
+    if let Some(k) = key {
+        memo.parts.insert(k, (pp.clone(), mp.clone(), res.clone()));
+    }
+    res
+}
+
+/// `p` with each payload position it covers whole replaced by `Any`: its
+/// shape alone decides that position. `m` is the scrutinee member `p`
+/// meets; a position keeps `p`'s part (shallowed in turn by
+/// [`shallow_part`]) whenever `m`'s part is open or `p`'s part does not
+/// hold all of `m`'s. The boolean is true iff `p` and `m` share the same
+/// outer constructor and every payload position became `Any`.
+fn shallowify(
+    env: &Env,
+    p: &Type,
+    m: &Type,
+    parent_verified: bool,
+    memo: &mut ShallowMemo,
+) -> (Type, bool) {
+    if !aligned_composite(p, m) {
+        return (p.clone(), false);
+    }
+    let child_verified = parent_verified
+        && matches!(
+            p,
+            Type::Variant(..) | Type::Tuple(_) | Type::Struct(_) | Type::Error(_)
+        );
     let mut parts: SmallVec<[Type; 8]> = SmallVec::new();
-    if let Some(m) = m {
-        let aligned = match (p, m) {
-            (Type::Variant(pt, ps, _), Type::Variant(mt, ms, _)) => {
-                pt == mt && ps.len() == ms.len()
-            }
-            (Type::Tuple(ps), Type::Tuple(ms)) => ps.len() == ms.len(),
-            (Type::Struct(ps), Type::Struct(ms)) => {
-                ps.len() == ms.len() && ps.iter().zip(ms.iter()).all(|(p, m)| p.0 == m.0)
-            }
-            (p, m) => std::mem::discriminant(p) == std::mem::discriminant(m),
-        };
-        if !aligned {
-            return p.clone();
-        }
-        let _ = m.try_for_each_child(&mut |c| {
-            parts.push(c.clone());
-            ControlFlow::<()>::Continue(())
-        });
-    }
-    let mut parts = parts.iter();
-    let blank = p.cow_children(&mut |pp| {
-        let own = |mp: &&Type| {
-            holds_any(mp, env, &mut ShapeSeen::default())
-                && !(!mp.has_unbound() && pp.decided_holds(env, mp).unwrap_or(false))
-        };
-        match parts.next().filter(own) {
-            Some(mp) => shallow_part(env, pp, mp),
-            None => Some(Type::Any),
-        }
+    let _ = m.try_for_each_child(&mut |c| {
+        parts.push(c.clone());
+        ControlFlow::<()>::Continue(())
     });
-    blank.unwrap_or_else(|| p.clone())
+    let mut parts = parts.iter();
+    let mut all_any = true;
+    let blank = p.cow_children(&mut |pp| {
+        let Some(mp) = parts.next() else {
+            all_any = false;
+            return None;
+        };
+        let next = shallow_child(env, pp, mp, child_verified, memo);
+        let is_any = matches!(next, Some(Type::Any))
+            || (next.is_none() && matches!(pp, Type::Any));
+        if !is_any {
+            all_any = false;
+        }
+        next
+    });
+    (blank.unwrap_or_else(|| p.clone()), all_any)
 }
 
 /// `pp`, a part of a predicate that does not hold `mp`, the part of its
@@ -2584,14 +2702,32 @@ fn shallowify(env: &Env, p: &Type, m: Option<&Type>) -> Type {
 /// `None` where its shape decides nothing there (`mp` is `Any` or open)
 /// and the part stays whole. Only cells are looked through: a named
 /// type is not expanded, so this ends with `pp`'s own structure.
-fn shallow_part(env: &Env, pp: &Type, mp: &Type) -> Option<Type> {
+fn shallow_part(
+    env: &Env,
+    pp: &Type,
+    mp: &Type,
+    parent_verified: bool,
+    memo: &mut ShallowMemo,
+) -> Option<Type> {
     ensure_sufficient(|| {
         let pp = pp.deref_cloned()?;
         let pf = member_facts(&pp);
         if pf.exact {
             return None;
         }
-        ShallowScrutinee::new(mp.clone()).facts(env)?.shallow(env, &pp, &pf)
+        let mut flat: LPooled<Vec<Type>> = LPooled::take();
+        flatten_union_members(mp, env, &mut flat)?;
+        let mut shaped = flat.iter().filter(|m| facts_overlap(&pf, &member_facts(m)));
+        match (shaped.next(), shaped.next()) {
+            (Some(m), None)
+                if (parent_verified && flat.len() == 1)
+                    || pp.could_pass(env, m).unwrap_or(false) =>
+            {
+                let (shallowed, all_any) = shallowify(env, &pp, m, true, memo);
+                Some(if flat.len() == 1 && all_any { Type::Any } else { shallowed })
+            }
+            _ => None,
+        }
     })
 }
 
@@ -2685,11 +2821,10 @@ fn target_admits_abstract(
             None | Some(Type::Any | Type::Bottom) => true,
             Some(Type::Abstract { id: tid, params: tparams }) if *tid == id => {
                 params.len() == tparams.len()
-                    && (params
+                    && params
                         .iter()
                         .zip(tparams.iter())
                         .all(|(a, b)| union_identical_in(env, a, b))
-                        || env.casts_type(id, params))
             }
             Some(Type::Set(ms)) => {
                 ms.iter().any(|m| target_admits_abstract(env, seen, m, id, params))
@@ -2903,15 +3038,13 @@ pub enum Open {
 
 /// Why one of `a` and `b`, an open cell [`Open::Unknown`] reads as any
 /// type it may yet bind, collides with the other: it may share the
-/// other's form, or, `ordered`, be another numeric type. A bound that is
-/// a type holds every value of the cell, so a cell with such bounds
-/// collides only where each of them does, each judged on a walk of its
-/// own: the pairs a bound that collides held clear are not clear for the
-/// rest of `seen`'s walk.
+/// other's form. A bound that is a type holds every value of the cell, so
+/// a cell with such bounds collides only where each of them does, each
+/// judged on a walk of its own: the pairs a bound that collides held clear
+/// are not clear for the rest of `seen`'s walk.
 fn open_collision(
     env: &Env,
     seen: &mut RepSeen,
-    ordered: bool,
     a: &Type,
     b: &Type,
 ) -> Option<Indiscernible> {
@@ -2928,38 +3061,21 @@ fn open_collision(
         }
         let typed = cell.typed_bounds(env);
         if typed.is_empty() {
-            return match shares_form(env, t) {
-                true => pair(),
-                false => (ordered && !NUMBERS_ORDERED.get() && holds_number(env, t))
-                    .then(|| Indiscernible::OpenNumber(t.clone())),
-            };
+            return shares_form(env, t).then(pair).flatten();
         }
-        let mut why = None;
         for b in typed.iter() {
             let walk = &mut RepSeen::default();
-            let found =
-                rep_collision(env, walk, Subject::Beside, Open::Unknown, ordered, t, b);
+            let found = rep_collision(env, walk, Subject::Beside, Open::Unknown, t, b);
             seen.env_read |= walk.env_read;
-            why = Some(found?);
+            found?;
         }
-        match why? {
-            Indiscernible::Numbers(_) => Some(Indiscernible::OpenNumber(t.clone())),
-            _ => pair(),
-        }
+        pair()
     };
     match (open(a), open(b)) {
         (Some(x), Some(y)) => (x.cell_addr() != y.cell_addr()).then(pair).flatten(),
         (Some(x), None) => beside(&x, b),
         (None, Some(y)) => beside(&y, a),
         (None, None) => None,
-    }
-}
-
-/// Whether a value of `t` may be a number.
-fn holds_number(env: &Env, t: &Type) -> bool {
-    match rep_head(env, t).as_deref() {
-        Some(Type::Primitive(p)) => p.intersects(Typ::number()),
-        _ => false,
     }
 }
 
@@ -3257,13 +3373,10 @@ fn parts_collision<'a>(
     seen: &mut RepSeen,
     subject: Subject,
     open: Open,
-    ordered: bool,
     parts: impl Iterator<Item = (&'a Type, &'a Type)> + Clone,
 ) -> Option<Indiscernible> {
     let first = |seen: &mut RepSeen| {
-        parts
-            .clone()
-            .find_map(|(x, y)| rep_collision(env, seen, subject, open, ordered, x, y))
+        parts.clone().find_map(|(x, y)| rep_collision(env, seen, subject, open, x, y))
     };
     if !seen.told {
         return first(seen);
@@ -3288,20 +3401,17 @@ fn test_collision(
 ) -> Option<Indiscernible> {
     let judge = |told: bool| {
         let seen = &mut RepSeen { told, ..RepSeen::default() };
-        rep_collision(env, seen, subject, open, false, a, b)
+        rep_collision(env, seen, subject, open, a, b)
     };
     judge(false).and_then(|_| judge(true))
 }
 
-/// Two parts of `a` and `b` a runtime test can't tell apart, or,
-/// `ordered`, two numeric types at one position, whose values have no
-/// order between them.
+/// Two parts of `a` and `b` a runtime test can't tell apart.
 fn rep_collision(
     env: &Env,
     seen: &mut RepSeen,
     subject: Subject,
     open: Open,
-    ordered: bool,
     a: &Type,
     b: &Type,
 ) -> Option<Indiscernible> {
@@ -3313,11 +3423,9 @@ fn rep_collision(
         walk(seen, at, None, |seen| {
             let pairs =
                 |seen: &mut RepSeen, xs: &mut dyn Iterator<Item = (&Type, &Type)>| {
-                    xs.map(|(x, y)| {
-                        rep_collision(env, seen, subject, open, ordered, x, y)
-                    })
-                    .find(Option::is_some)
-                    .flatten()
+                    xs.map(|(x, y)| rep_collision(env, seen, subject, open, x, y))
+                        .find(Option::is_some)
+                        .flatten()
                 };
             let (ha, hb) = (rep_head(env, a), rep_head(env, b));
             seen.env_read |= ha.is_none() || hb.is_none();
@@ -3336,7 +3444,7 @@ fn rep_collision(
                         (Open::Unknown, Some(Type::Set(ts)), _) => {
                             pairs(seen, &mut ts.iter().map(|t| (t, b)))
                         }
-                        (Open::Unknown, _, _) => open_collision(env, seen, ordered, a, b),
+                        (Open::Unknown, _, _) => open_collision(env, seen, a, b),
                     };
                 };
                 let (a, b) = (ha, hb);
@@ -3355,11 +3463,7 @@ fn rep_collision(
                     }
                     (Type::Set(ts), _) => pairs(&mut ts.iter().map(|t| (t, b))),
                     (_, Type::Set(ts)) => pairs(&mut ts.iter().map(|t| (a, t))),
-                    (Type::Primitive(p), Type::Primitive(q)) => {
-                        let numbers = (*p | *q) & Typ::number();
-                        (ordered && !NUMBERS_ORDERED.get() && numbers.len() > 1)
-                            .then(|| Indiscernible::Numbers(Type::Primitive(numbers)))
-                    }
+                    (Type::Primitive(_), Type::Primitive(_)) => None,
                     (Type::Array(x), Type::Array(y))
                     | (Type::List(x), Type::List(y))
                     | (Type::Error(x), Type::Error(y)) => {
@@ -3370,20 +3474,20 @@ fn rep_collision(
                     ),
                     (Type::Tuple(x), Type::Tuple(y)) if x.len() == y.len() => {
                         let parts = x.iter().zip(y.iter());
-                        parts_collision(env, seen, subject, open, ordered, parts)
+                        parts_collision(env, seen, subject, open, parts)
                     }
                     (Type::Struct(x), Type::Struct(y))
                         if x.len() == y.len()
                             && x.iter().zip(y.iter()).all(|(x, y)| x.0 == y.0) =>
                     {
                         let parts = x.iter().zip(y.iter()).map(|(x, y)| (&x.1, &y.1));
-                        parts_collision(env, seen, subject, open, ordered, parts)
+                        parts_collision(env, seen, subject, open, parts)
                     }
                     (Type::Variant(x, xa, _), Type::Variant(y, ya, _))
                         if x == y && xa.len() == ya.len() =>
                     {
                         let parts = xa.iter().zip(ya.iter());
-                        parts_collision(env, seen, subject, open, ordered, parts)
+                        parts_collision(env, seen, subject, open, parts)
                     }
                     // the tag tells them apart
                     (Type::Variant(x, _, _), Type::Variant(y, _, _)) if x != y => None,
@@ -3400,11 +3504,11 @@ fn rep_collision(
                             && px
                                 .iter()
                                 .zip(py.iter())
-                                .all(|(p, q)| union_identical(p, q));
+                                .all(|(p, q)| strictly_identical(p, q));
                         (rust_backed && !same)
                             .then(|| Indiscernible::Pair(a.clone(), b.clone()))
                     }
-                    // CR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
+                    // XCR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
                     // referents and `Type::Fn` with `==` (`TVar::eq`, which equates any
                     // two distinct unbound cells `'a == 'b`), and Rust-backed `Abstract`
                     // params with `union_identical` (also affected by `(ti-07)`),
@@ -3416,12 +3520,28 @@ fn rep_collision(
                     // `strictly_identical` (or fixed `union_identical` once `(ti-07)` is
                     // fixed) instead of `x == y` for `ByRef`/`Fn` and check `Abstract`
                     // params accordingly. (ti-22)
+                    // 2026-12-10 gemini: Replaced raw Type::eq (TVar::eq) in
+                    // rep_collision for ByRef/Fn and union_identical for Rust-backed
+                    // Abstract params with strictly_identical so distinct unbound/rigid
+                    // TVars report runtime-form collisions, and check individual union
+                    // members before pairwise rep_collision in rep_ambiguity so
+                    // unordered function/reference unions report Unordered rather than
+                    // Pair. Regression tests: graphix-types
+                    // typ::cast::tests::rep_collision_distinguishes_unbound_tvars_in_byref_fn_and_rust_abstract
+                    // and graphix-tests
+                    // lang::cast_trait::{discernible_refuses_distinct_tvar_byref_union,
+                    // discernible_refuses_distinct_tvar_fn_union,
+                    // discernible_refuses_distinct_tvar_rust_abstract_union}.
 
                     // a runtime test can't tell a reference's mutability
-                    (Type::ByRef(m0, x), Type::ByRef(m1, y)) if m0 == m1 && x == y => {
+                    (Type::ByRef(m0, x), Type::ByRef(m1, y))
+                        if m0 == m1 && strictly_identical(x, y) =>
+                    {
                         None
                     }
-                    (Type::Fn(x), Type::Fn(y)) if x == y => None,
+                    (a @ Type::Fn(_), b @ Type::Fn(_)) if strictly_identical(a, b) => {
+                        None
+                    }
                     (a, b) => rep_overlaps(a, b)
                         .then(|| Indiscernible::Pair(a.clone(), b.clone())),
                 }
@@ -3442,7 +3562,7 @@ impl Type {
     /// can't tell such a value's type.
     pub fn rep_collision(&self, env: &Env, t: &Type) -> Option<Indiscernible> {
         let seen = &mut RepSeen::default();
-        rep_collision(env, seen, Subject::Beside, Open::Benign, false, self, t)
+        rep_collision(env, seen, Subject::Beside, Open::Benign, self, t)
     }
 
     /// [`Self::rep_collision`] with an open cell read as any type it may
@@ -3460,12 +3580,6 @@ pub enum Indiscernible {
     Pair(Type, Type),
     /// A reference or a function, under `Ordered`: neither has an order.
     Unordered(Type),
-    /// A type holding two numeric types, under `Ordered`: their values
-    /// have no order between them.
-    Numbers(Type),
-    /// A numeric type beside an open cell, under `Ordered`: the cell may
-    /// yet be another numeric type.
-    OpenNumber(Type),
     /// An abstract type without the requested comparison implementation, whose values
     /// compare by a representation that fails one of the above; its
     /// representation is its module's, so only its name is told.
@@ -3489,16 +3603,6 @@ impl Indiscernible {
                 a.resolve_tvars(),
                 b.resolve_tvars()
             ),
-            Indiscernible::Numbers(n) => anyhow::anyhow!(
-                "a map key type can't hold {}, {}",
-                n.resolve_tvars(),
-                Indiscernible::NUMBERS
-            ),
-            Indiscernible::OpenNumber(n) => anyhow::anyhow!(
-                "a map key type can't hold {}, {}",
-                n.resolve_tvars(),
-                Indiscernible::OPEN_NUMBER
-            ),
             Indiscernible::Unordered(r) => {
                 let (kind, _) = Indiscernible::unordered_kind(r);
                 anyhow::anyhow!(
@@ -3519,9 +3623,7 @@ impl Indiscernible {
                 a.resolve_tvars(),
                 b.resolve_tvars()
             ),
-            Indiscernible::Unordered(_)
-            | Indiscernible::Numbers(_)
-            | Indiscernible::OpenNumber(_) => {
+            Indiscernible::Unordered(_) => {
                 unreachable!("a runtime test is no order")
             }
             Indiscernible::Abstract(..) => {
@@ -3541,15 +3643,6 @@ impl Indiscernible {
         )
     }
 
-    /// Why a type holding two numeric types has no order.
-    pub const NUMBERS: &str = "more than one numeric type: values of two numeric \
-                               types have no order between them; cast them to one";
-
-    /// Why a type holding a numeric type beside an open cell has no order.
-    pub const OPEN_NUMBER: &str = "beside a type variable that isn't known here and \
-                                   may be another numeric type, whose values have no \
-                                   order with these: annotate it";
-
     /// What an unordered type is, and how `==` and `!=` compare it.
     pub fn unordered_kind(t: &Type) -> (&'static str, &'static str) {
         match t {
@@ -3559,7 +3652,7 @@ impl Indiscernible {
     }
 }
 
-// CR gemini for gemini: [bug/high] `NUMBERS_ORDERED` defaults to `false` outside the
+// XCR gemini for gemini: [bug/high] `NUMBERS_ORDERED` defaults to `false` outside the
 // `numbers_ordered` wrappers in `bounds/mod.rs`, so `lookup_ref_with(env, false)` ->
 // `hold_bounds_of(..., false)` rejects `OrdBox<[i64, f64]>` in runtime `Type::is_a`,
 // `cast_inner`, and non-bounds `holds`/`dispatch_arms` even though `bounds` accepts
@@ -3569,22 +3662,18 @@ impl Indiscernible {
 // `NUMBERS_ORDERED` and the obsolete `Indiscernible::Numbers` refusal clauses in
 // `open_collision`, `rep_collision`, and `rep_ambiguity` so `Ordered` agrees with
 // `bounds` everywhere. (ti-21)
-thread_local! {
-    /// The judgment in progress orders numbers of different types, as the
-    /// run-time order does ([`numbers_ordered`]).
-    static NUMBERS_ORDERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `f`, with an ordering taking a type that holds two numeric types: the
-/// check by bounds judges `Ordered` so (D47 follow-up 5). The clause that
-/// refuses them goes with the check it belongs to.
-pub fn numbers_ordered<R>(f: impl FnOnce() -> R) -> R {
-    let was = NUMBERS_ORDERED.replace(true);
-    let r = f();
-    NUMBERS_ORDERED.set(was);
-    r
-}
-
+// 2026-12-10 gemini: Removed NUMBERS_ORDERED thread-local, holds_number, the obsolete
+// Indiscernible::{Numbers, OpenNumber} refusal clauses in
+// open_collision/rep_collision/rep_ambiguity, and unused ordered plumbing in
+// rep_collision/parts_collision/open_collision so Ordered admits numeric unions
+// everywhere and tv.ground_verdict(Judgment::Ordered) cannot be poisoned across modes;
+// left a no-op numbers_ordered shim for @w1-integ to strip alongside bounds/mod.rs and
+// typ/mod.rs at Wave 1 merge. Regression tests: graphix-types
+// typ::cast::tests::ordered_admits_numeric_unions_without_tls_and_does_not_poison_ground_verdict
+// and graphix-tests
+// lang::cast_trait::ordered_typedef_with_numeric_union_works_in_select_and_cast.
+// 2026-12-10 gemini: Removed the temporary numbers_ordered no-op shim from cast.rs, typ/mod.rs,
+// and all 9 bounds/mod.rs call sites at Wave 1 merge.
 fn rep_ambiguity(
     env: &Env,
     seen: &mut Expanded<Type>,
@@ -3624,13 +3713,6 @@ fn rep_ambiguity(
             };
             let ordered = refs && !keys_only;
             match &t {
-                Type::Primitive(p)
-                    if ordered
-                        && !NUMBERS_ORDERED.get()
-                        && (*p & Typ::number()).len() > 1 =>
-                {
-                    Some(Indiscernible::Numbers(t.clone()))
-                }
                 // a union with a member that is `Any`, by whatever name, is
                 // `Any`
                 Type::Set(ts)
@@ -3641,8 +3723,11 @@ fn rep_ambiguity(
                     None
                 }
                 Type::Set(ts) => {
-                    let mut pairs_read = false;
+                    if let Some(r) = parts(&mut ts.iter()) {
+                        return Some(r);
+                    }
                     if !keys_only {
+                        let mut pairs_read = false;
                         for (i, a) in ts.iter().enumerate() {
                             for b in &ts[i + 1..] {
                                 let mut pair_seen = RepSeen::default();
@@ -3651,7 +3736,6 @@ fn rep_ambiguity(
                                     &mut pair_seen,
                                     Subject::Beside,
                                     open,
-                                    ordered,
                                     a,
                                     b,
                                 );
@@ -3661,10 +3745,9 @@ fn rep_ambiguity(
                                 pairs_read |= pair_seen.env_read;
                             }
                         }
+                        seen.env_read |= pairs_read;
                     }
-                    let r = parts(&mut ts.iter());
-                    seen.env_read |= pairs_read;
-                    r
+                    None
                 }
                 Type::Map(m) => {
                     let keys = match keys_only {
@@ -3706,7 +3789,6 @@ fn rep_ambiguity(
                         Indiscernible::Pair(a, b) if open(&a) || open(&b) => {
                             Indiscernible::Pair(a, b)
                         }
-                        Indiscernible::OpenNumber(n) => Indiscernible::OpenNumber(n),
                         _ => Indiscernible::Abstract(t.clone(), kind),
                     })
                 }
@@ -3772,16 +3854,6 @@ impl Type {
                          compare them, {how}"
                     )
                 }
-                Indiscernible::Numbers(n) => anyhow::anyhow!(
-                    "{what} holds {}, {}",
-                    n.resolve_tvars(),
-                    Indiscernible::NUMBERS
-                ),
-                Indiscernible::OpenNumber(n) => anyhow::anyhow!(
-                    "{what} holds {}, {}",
-                    n.resolve_tvars(),
-                    Indiscernible::OPEN_NUMBER
-                ),
                 Indiscernible::Abstract(a, kind) => {
                     let a = a.resolve_tvars();
                     let reason = Indiscernible::by_representation(&a, *kind);
@@ -4529,14 +4601,14 @@ impl Type {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::{
-        GcSlice,
+        Gc, GcSlice,
         env::Env,
         expr::{ModPath, parser::parse_type},
-        typ::{CastInput, TVar, Type, Unnamed},
+        typ::{AbstractId, CastInput, FnType, Mutability, TVar, Type, Unnamed},
     };
     use ahash::AHashMap;
     use arcstr::literal;
-    use netidx_value::Value;
+    use netidx_value::{Typ, Value};
     use std::{borrow::Cow, time::Duration};
     use triomphe::Arc;
 
@@ -5112,5 +5184,158 @@ pub(crate) mod tests {
         let (env, u_only) = typed(&[], "[`A(i64), `B(bool)]");
         let err = read(&env, &u_only, arr, Unnamed::Refused).unwrap_err();
         assert!(err.contains(r#"can't cast "x" to i64"#), "{err}");
+    }
+
+    #[test]
+    fn ordered_admits_numeric_unions_without_tls_and_does_not_poison_ground_verdict() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let param = TVar::empty_named(literal!("a"));
+        let params = Arc::from_iter([(param, Some(Type::Bound(super::Bound::Ordered)))]);
+        env.deftype(
+            &root,
+            "OrdBox",
+            params,
+            &crate::expr::TypeDefBody::Alias(parse_type("{ v: 'a }").unwrap()),
+            true,
+            None,
+            Default::default(),
+            Default::default(),
+            Arc::new(Default::default()),
+        )
+        .unwrap();
+        env.seed_typedef_refs();
+        let ord_box = parsed(&env, "OrdBox<[i64, f64]>");
+        let num_union = parsed(&env, "[i64, f64]");
+        assert!(num_union.indiscernible(&env, super::Open::Benign, true).is_none());
+        assert!(num_union.indiscernible(&env, super::Open::Unknown, true).is_none());
+        let map_t = parsed(&env, "Map<[i64, f64], string>");
+        assert!(map_t.map_key_failure(&env, super::Open::Benign).is_none());
+        let v = crate::rep::structure([(literal!("v"), Value::I64(1))]);
+        assert!(ord_box.is_a(&env, &v));
+        assert_eq!(ord_box.try_cast_value(&env, v.clone()), Ok(v));
+        let tv = TVar::empty_named(literal!("a"));
+        tv.bind(num_union.clone());
+        let t_tv = Type::TVar(tv);
+        assert!(t_tv.indiscernible(&env, super::Open::Benign, true).is_none());
+        // References and functions remain unordered.
+        assert!(matches!(
+            parsed(&env, "[&i64, i64]").indiscernible(&env, super::Open::Benign, true),
+            Some(super::Indiscernible::Unordered(_))
+        ));
+        assert!(matches!(
+            parsed(&env, "fn(x: i64) -> i64").indiscernible(
+                &env,
+                super::Open::Benign,
+                true
+            ),
+            Some(super::Indiscernible::Unordered(_))
+        ));
+    }
+
+    #[test]
+    fn shallow_discriminant_preserves_narrowed_composite_without_any() {
+        let (env, _) = typed(&[], "null");
+        let shallow = |pred: &str, scrutinee: &str| {
+            parsed(&env, pred)
+                .shallow_discriminant(&env, &parsed(&env, scrutinee))
+                .map(|t| t.to_string())
+        };
+        assert_eq!(
+            shallow("`Wrap(i64)", "`Wrap([i64, string])"),
+            Some("`Wrap(i64)".to_string())
+        );
+        assert_eq!(
+            shallow("`Wrap((i64, i64))", "`Wrap([(i64, i64), string])"),
+            Some("`Wrap((Any, Any))".to_string())
+        );
+        assert_eq!(
+            shallow("Array<i64>", "[Array<[i64, string]>, null]"),
+            Some("Array<i64>".to_string())
+        );
+        assert_eq!(
+            shallow("(i64, string)", "([i64, bool], string)"),
+            Some("(i64, Any)".to_string())
+        );
+        // Narrowing a deep shared DAG walks each distinct (pred, scrutinee) pair once.
+        let mut p = parsed(&env, "i64");
+        let mut m = parsed(&env, "[i64, string]");
+        for _ in 0..40 {
+            p = Type::Tuple(GcSlice::from_iter([p.clone(), p]));
+            m = Type::Tuple(GcSlice::from_iter([m.clone(), m]));
+        }
+        assert!(p.shallow_discriminant(&env, &m).is_some());
+    }
+
+    #[test]
+    fn shapes_collide_resolves_refs_flattens_sets_and_checks_map_error() {
+        let defs = [
+            ("A", "(i64, i64)"),
+            ("B", "(string, string)"),
+            ("U", "[A, B]"),
+            ("W", "`W(U)"),
+            ("P", "[(i64, i64), null]"),
+            ("X", "(i64, i64)"),
+            ("Y", "(i64, i64, i64)"),
+        ];
+        let (env, _) = typed(&defs, "null");
+        // Unresolved Ref (deliberately no seed_refs) must still resolve in any_part.
+        let unseeded = parse_type("W").unwrap().scope_refs(&ModPath::root());
+        assert!(super::shapes_collide(&unseeded, &env, &mut super::ShapeSeen::default()));
+        // Nested Set and Ref expansion.
+        assert!(super::shapes_collide(
+            &parsed(&env, "[P, (string, string)]"),
+            &env,
+            &mut super::ShapeSeen::default(),
+        ));
+        // Map and Error collisions.
+        for ty in [
+            parsed(&env, "[Map<string, i64>, Map<string, string>]"),
+            Type::Set(GcSlice::from_iter([
+                parsed(&env, "Map<string, i64>"),
+                Type::Primitive(Typ::Map.into()),
+            ])),
+            parsed(&env, "[Error<`A>, Error<`B>]"),
+            parsed(&env, "[Error<`A>, error]"),
+        ] {
+            assert!(
+                super::shapes_collide(&ty, &env, &mut super::ShapeSeen::default()),
+                "{ty} must collide"
+            );
+        }
+        assert!(!super::shapes_collide(
+            &parsed(&env, "[X, Y]"),
+            &env,
+            &mut super::ShapeSeen::default(),
+        ));
+    }
+
+    #[test]
+    fn rep_collision_distinguishes_unbound_tvars_in_byref_fn_and_rust_abstract() {
+        let (env, _) = typed(&[], "null");
+        let a = Type::TVar(TVar::empty_named(literal!("a")));
+        let b = Type::TVar(TVar::empty_named(literal!("b")));
+        let ref_a = Type::ByRef(Mutability::Shared, Gc::new(a.clone()));
+        let ref_b = Type::ByRef(Mutability::Shared, Gc::new(b.clone()));
+        assert!(ref_a.rep_collision(&env, &ref_b).is_some());
+        assert!(ref_a.rep_collision(&env, &ref_a).is_none());
+
+        let mk_fn =
+            |ret: Type| Type::Fn(Gc::new(FnType { rtype: ret, ..FnType::default() }));
+        let fn_a = mk_fn(a.clone());
+        let fn_b = mk_fn(b.clone());
+        assert!(fn_a.rep_collision(&env, &fn_b).is_some());
+        assert!(fn_a.rep_collision(&env, &fn_a).is_none());
+
+        let rust_id = AbstractId::of(&ModPath::from(["test"]), "RustHandle");
+        let abs_a = Type::Abstract { id: rust_id, params: GcSlice::from_iter([a]) };
+        let abs_b = Type::Abstract { id: rust_id, params: GcSlice::from_iter([b]) };
+        assert!(abs_a.rep_collision(&env, &abs_b).is_some());
+        assert!(abs_a.rep_collision(&env, &abs_a).is_none());
+
+        let abs_fn_a = Type::Abstract { id: rust_id, params: GcSlice::from_iter([fn_a]) };
+        let abs_fn_b = Type::Abstract { id: rust_id, params: GcSlice::from_iter([fn_b]) };
+        assert!(abs_fn_a.rep_collision(&env, &abs_fn_b).is_some());
+        assert!(abs_fn_a.rep_collision(&env, &abs_fn_a).is_none());
     }
 }

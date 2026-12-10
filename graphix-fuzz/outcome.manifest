@@ -578,6 +578,8 @@ trace	soak-dec07a-dec2026/04_select_wrapped_scrutinee_empty_subcell.gx
 reject	N: cannot compute with [uN, iN]: both operands must be one numeric type	soak-dec07a-dec2026/05_uncalled_scheme_outer_singleton_witness.gx
 trace	soak-dec07a-dec2026/06_on_block_nested_typedef_not_hoisted.gx
 reject	N: no argument #tm__N: the function is fn(?#foo: '_N, x: '_N) -> '_N	soak-dec07a-dec2026/07_deferred_call_unknown_label_site.gx
+trace	soak-dec10b/01_hz0_unused_default_waiting_select_array_len.gx
+trace	soak-dec10b/02_ryouko_contravariant_default_param_extrude.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

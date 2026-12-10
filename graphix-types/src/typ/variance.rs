@@ -23,6 +23,7 @@ use crate::{
     typ::{
         DefaultType, FnArgType, FnType, Mutability, ResolvedRef, Type, TypeRef,
         expansive::{Named, definition, holds_formal},
+        fntyp::Polarity,
     },
 };
 use ahash::AHashMap;
@@ -30,6 +31,7 @@ use arcstr::ArcStr;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::ops::ControlFlow;
 use triomphe::Arc;
 
 type DefRef = std::sync::Arc<ResolvedRef>;
@@ -210,7 +212,7 @@ impl<'a> Scan<'a> {
                     self.walk(d, m, at)
                 }
             }
-            // CR gemini for gemini: [bug/critical] `Scan::walk` ignores labeled-argument
+            // XCR gemini for gemini: [bug/critical] `Scan::walk` ignores labeled-argument
             // defaults (`arg.kind.default()`) on `Type::Fn` (unlike `covariant_in`,
             // `held_at_every`, and `bodies_embed`), computing `CONTRAVARIANT` instead of
             // `INVARIANT` for `type F<'a> = fn(?#x: 'a) -> i64` (`DefaultType::Param`)
@@ -221,19 +223,25 @@ impl<'a> Scan<'a> {
             // `type G<'c, 'a> = fn(?#x: 'c = 'a) -> 'c` allows `G<i64, string> <=
             // G<i64, i64> <= fn() -> i64`. Also walk `DefaultType::Of(def)` at `at` and
             // `DefaultType::Param` (`&arg.typ`) at `at`. (ti-10)
+            // 2026-12-10 gemini: Added FnType::try_for_each_polarized and routed
+            // Scan::walk and Co::walk through it so DefaultType::Param is invariant
+            // (HOLDS|HELD_SWAPPED) and DefaultType::Of is covariant. Tests:
+            // typ::variance::test::fn_labeled_defaults_record_covariant_and_invariant_variance,
+            // lang::types::{typedef_optional_label_param_is_invariant,
+            // typedef_optional_label_explicit_default_is_covariant}.
             Type::Fn(f) => {
                 let at = match f.quantifiers.is_empty() {
                     true => at,
                     false => Meets::TO_WALK,
                 };
-                for arg in f.args.iter() {
-                    self.walk(d, &arg.typ, at.argument())
-                }
-                if let Some(t) = &f.vargs {
-                    self.walk(d, t, at.argument())
-                }
-                self.walk(d, &f.rtype, at);
-                self.walk(d, &f.throws, at)
+                let _ = f.try_for_each_polarized::<()>(|t, pol| {
+                    let pat = match pol {
+                        Polarity::Covariant => at,
+                        Polarity::Contravariant => at.argument(),
+                    };
+                    self.walk(d, t, pat);
+                    ControlFlow::Continue(())
+                });
             }
             Type::ByRef(Mutability::Mut, t) => self.walk(d, t, at.invariant()),
             Type::Abstract { id: _, params } => {
@@ -473,18 +481,18 @@ pub(crate) fn covariant_in(env: &Env, t: &Type, formals: &[ArcStr]) -> bool {
                     None => !self.formals.contains(&tv.name) || at.0 & !Meets::HOLDS == 0,
                 },
                 Type::Ref(tr) => self.apply(tr, at),
-                Type::Fn(f) => {
-                    f.args.iter().all(|a| {
-                        self.walk(&a.typ, at.argument())
-                            && match a.kind.default() {
-                                Some(DefaultType::Of(d)) => self.walk(d, at),
-                                Some(DefaultType::Param) => self.walk(&a.typ, at),
-                                Some(DefaultType::Each) | None => true,
-                            }
-                    }) && f.vargs.as_ref().is_none_or(|t| self.walk(t, at.argument()))
-                        && self.walk(&f.rtype, at)
-                        && self.walk(&f.throws, at)
-                }
+                Type::Fn(f) => f
+                    .try_for_each_polarized(|t, pol| {
+                        let pat = match pol {
+                            Polarity::Covariant => at,
+                            Polarity::Contravariant => at.argument(),
+                        };
+                        match self.walk(t, pat) {
+                            true => ControlFlow::Continue(()),
+                            false => ControlFlow::Break(()),
+                        }
+                    })
+                    .is_continue(),
                 Type::ByRef(Mutability::Mut, t) => self.walk(t, at.invariant()),
                 Type::Abstract { params, .. } => {
                     params.iter().all(|p| self.walk(p, at.invariant()))
@@ -1114,5 +1122,49 @@ mod test {
             ("D<'b>", "[`N, `Z, `C(fn(k: fn(x: D<'b>) -> i64) -> i64)]"),
         ];
         assert!(embeds(&double_neg_wider, "F<i64>", "D<i64>"));
+    }
+
+    #[test]
+    fn fn_labeled_defaults_record_covariant_and_invariant_variance() {
+        let co = |defs: &[(&str, &str)]| {
+            let (env, t) = Env::typed_at_root(defs, "T<i64>").expect("defined");
+            let Type::Ref(tr) = &t else { panic!("T is no name") };
+            let def = tr.resolve_peek(&env).expect("resolved");
+            let formals: Vec<arcstr::ArcStr> =
+                def.params().iter().map(|(tv, _)| tv.name.clone()).collect();
+            covariant_in(&env, def.typ(), &formals)
+        };
+        let inv = Meets(Meets::HOLDS | Meets::HELD_SWAPPED);
+        // Optional label with implicit `DefaultType::Param` is invariant.
+        assert_eq!(of(&[("F<'a>", "fn(?#x: 'a) -> i64")], "F<i64>"), [inv]);
+        assert!(!co(&[("T<'a>", "fn(?#x: 'a) -> i64")]));
+        // Optional label with explicit `DefaultType::Of` is covariant in the
+        // default and contravariant in the parameter.
+        assert_eq!(
+            of(&[("G<'a>", "fn(?#x: [i64, string] = 'a) -> i64")], "G<i64>"),
+            [CO]
+        );
+        assert!(co(&[("T<'a>", "fn(?#x: [i64, string] = 'a) -> i64")]));
+        assert_eq!(
+            of(
+                &[("H<'a>", "fn(?#x: [i64, string] = fn(y: 'a) -> i64) -> i64")],
+                "H<i64>"
+            ),
+            [CONTRA]
+        );
+        assert!(!co(&[("T<'a>", "fn(?#x: [i64, string] = fn(y: 'a) -> i64) -> i64")]));
+        assert_eq!(
+            of(&[("K<'a, 'b>", "fn(?#x: Array<'a> = 'b) -> i64")], "K<i64, i64>"),
+            [CONTRA, CO]
+        );
+        // Nested under a contravariant argument flips the default's variance.
+        assert_eq!(
+            of(
+                &[("N<'a>", "fn(cb: fn(?#x: [i64, string] = 'a) -> i64) -> i64")],
+                "N<i64>",
+            ),
+            [CONTRA]
+        );
+        assert!(!co(&[("T<'a>", "fn(cb: fn(?#x: [i64, string] = 'a) -> i64) -> i64",)]));
     }
 }

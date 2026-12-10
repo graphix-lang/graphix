@@ -12,9 +12,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability,
-        NodeKey, Open, PrintFlag, TVar, Type, TypeRef,
-        cast::numbers_ordered,
-        cell_hash, node_addr, node_hash,
+        NodeKey, Open, PrintFlag, TVar, Type, TypeRef, cell_hash, node_addr, node_hash,
         setops::{WALK_PAIRS, strictly_identical, union_identical},
         tvar::{AtLevel, Level, ShortName, TaskId, bind_epoch, current_task},
         variance,
@@ -888,8 +886,8 @@ pub struct Solving {
     /// The twin each cell copied out has at a level, per polarity
     /// ([`Self::extrude`]), with the cell, which it keeps alive; and the
     /// ones made since the outermost attempt began, in order.
-    twins: AHashMap<(usize, bool, u32), (TVar, Level, TVar)>,
-    twinned: Vec<(usize, bool, u32)>,
+    twins: AHashMap<(usize, Polarity, u32), (TVar, Level, TVar)>,
+    twinned: Vec<(usize, Polarity, u32)>,
     /// The declared variables being met are a signature others read
     /// ([`fits`]): nothing it does not say holds of them.
     sealed: bool,
@@ -1348,6 +1346,32 @@ fn known<R>(v: &TVar, f: impl FnOnce(&Known) -> R) -> R {
     }
 }
 
+/// Variance polarity when extruding a type across binding levels.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Polarity {
+    Pos,
+    Neg,
+    Inv,
+}
+
+impl Polarity {
+    fn flip(self) -> Self {
+        match self {
+            Self::Pos => Self::Neg,
+            Self::Neg => Self::Pos,
+            Self::Inv => Self::Inv,
+        }
+    }
+}
+
+fn shift_use(u: &mut Use, base: usize) {
+    if let Use::Select(id) | Use::Routed(id, _) = u
+        && *id != usize::MAX
+    {
+        *id += base;
+    }
+}
+
 /// `f` over what the solver keeps of the cell of `v`, a cell of the
 /// definition being checked.
 fn known_mut(v: &TVar, f: impl FnOnce(&mut Known)) {
@@ -1455,7 +1479,7 @@ impl Solving {
             pending_replay,
             draining_replay: _,
             strips,
-            chains,
+            mut chains,
             copied_parts: _,
             resolving: _,
             placing: _,
@@ -1480,15 +1504,9 @@ impl Solving {
             after,
             asked,
             keeps: _,
-            kept,
+            mut kept,
         } = task;
-        self.held.extend(held);
-        self.cells.extend(cells);
-        self.made_at.extend(made_at);
-        self.called.extend(called);
-        self.has_type_directed |= has_type_directed;
-        self.singles.extend(singles);
-        // CR gemini for gemini: [bug/critical] `Solving::absorb` appends `task.selects`
+        // XCR gemini for gemini: [bug/critical] `Solving::absorb` appends `task.selects`
         // at `select_base` and shifts `late_selects`, but never shifts `id` in
         // `Use::Select(id)` or `Use::Routed(id, _)` stored in absorbed `cells`
         // (`cell.solving.uses`), `chains` (`Chained::Read`), or `kept` (`Kept::Use`).
@@ -1501,8 +1519,43 @@ impl Solving {
         // non-`usize::MAX` `Use::Select(id)` and `Use::Routed(id, _)` by `select_base`
         // across absorbed `cells` (deduped by cell addr), `chains`, and `kept` before
         // replaying `kept`. (ti-02)
+        // 2026-12-10 gemini: Shifted non-usize::MAX Use::Select and Use::Routed IDs by
+        // select_base across absorbed cells (deduped by cell addr), chains, and kept in
+        // Solving::absorb before extending/replaying kept; regression tests
+        // typ::bounds::tests::absorb_shifts_select_and_routed_uses_across_cells_chains_and_kept
+        // and
+        // lang::select_undecided::module_select_after_sibling_interface_module_routes_own_arms_refused.
         let select_base = self.selects.len();
         self.selects.extend(selects);
+        if select_base > 0 {
+            let mut shifted: LPooled<AHashSet<usize>> = LPooled::take();
+            for v in &cells {
+                if shifted.insert(v.cell_addr()) {
+                    let cell = v.cell();
+                    if let Some(k) = cell.write().solving.as_mut() {
+                        for (u, _, _) in &mut k.uses {
+                            shift_use(u, select_base);
+                        }
+                    }
+                }
+            }
+            for (c, _) in &mut chains {
+                if let Chained::Read(u, _) = c {
+                    shift_use(u, select_base);
+                }
+            }
+            for (_, k) in &mut kept {
+                if let Kept::Use(u, _, _) = k {
+                    shift_use(u, select_base);
+                }
+            }
+        }
+        self.held.extend(held);
+        self.cells.extend(cells);
+        self.made_at.extend(made_at);
+        self.called.extend(called);
+        self.has_type_directed |= has_type_directed;
+        self.singles.extend(singles);
         self.late_selects.extend(late_selects.into_iter().map(|id| select_base + id));
         for (k, (from, vs)) in shallow_to_deep {
             let e =
@@ -1787,7 +1840,7 @@ impl Solving {
             // it does, and no other
             (Type::TVar(v), Type::Bound(_)) if v.is_rigid() => {
                 for own in v.cell_above().iter() {
-                    if numbers_ordered(|| own.implies(env, &b))? {
+                    if own.implies(env, &b)? {
                         return Ok(());
                     }
                 }
@@ -1817,7 +1870,7 @@ impl Solving {
                     let mut reached = SmallVec::new();
                     compared(env, &a, &mut reached, &mut SmallVec::new());
                     for v in reached.iter() {
-                        if !numbers_ordered(|| v.conjunct_implies(env, &b))? {
+                        if !v.conjunct_implies(env, &b)? {
                             let name =
                                 v.declared_name().unwrap_or_else(|| v.name.clone());
                             bail!(
@@ -1828,8 +1881,7 @@ impl Solving {
                         }
                     }
                 }
-                return match numbers_ordered(|| super::holds::holds_sealed(env, &b, &a))?
-                {
+                return match super::holds::holds_sealed(env, &b, &a)? {
                     true => Ok(()),
                     false => bail!(
                         "the implementation requires {a} to be {b}, which the \
@@ -1920,7 +1972,7 @@ impl Solving {
             }
         }
         match (&a, &b) {
-            // CR gemini for gemini: [bug/medium] In `Solving::relate_in` (`Set <= Set`),
+            // XCR gemini for gemini: [bug/medium] In `Solving::relate_in` (`Set <= Set`),
             // `decided(x)` checks only `alike(m, &stood(x))`, which misses `Error<E>`,
             // `Array<T>`, and `Map<K, V>` against `Primitive(Error | Array | Map)` and
             // rigid `TVar`s, pushing already-covered members into the single open cell
@@ -1929,6 +1981,13 @@ impl Solving {
             // let v: [Error<`E>, i64] = 1; f(v, 2) + 1` falsely fails typecheck. Match
             // `Error`/`Array`/`Map` against `Primitive` bits and probe decided members
             // in `Set <= Set`, and add `Typ::Map` to `below_union`. (ti-40)
+            // 2026-12-10 gemini: Flattened decided Ref/Set shapes and matched
+            // Error/Array/Map against Primitive bits plus holds against decided members
+            // for !has_free() types (including rigid TVars) in Solving::relate_in (Set
+            // <= Set), and added Typ::Map and decided-member holds check to
+            // Solving::below_union; regression tests
+            // typ::bounds::tests::below_union_and_set_below_set_match_primitive_map and
+            // lang::select_undecided::set_below_set_and_below_union_match_error_array_map_primitives_and_rigid.
 
             // what no decided member of `b` takes goes to its open member
             // as one type
@@ -1941,14 +2000,52 @@ impl Solving {
                     Type::Ref(_) => t.lookup_ref(env).unwrap_or_else(|_| t.clone()),
                     t => t.clone(),
                 };
-                let shapes: SmallVec<[Type; 4]> =
-                    ys.iter().filter(|m| open(m).is_none()).map(stood).collect();
-                let decided = |x: &Type| shapes.iter().any(|m| alike(m, &stood(x)));
+                let mut shapes: SmallVec<[Type; 4]> = SmallVec::new();
+                let mut stack: SmallVec<[Type; 4]> =
+                    ys.iter().filter(|m| open(m).is_none()).rev().cloned().collect();
+                let mut seen: Option<LPooled<AHashSet<Type>>> = None;
+                while let Some(m) = stack.pop() {
+                    match shallow(&m) {
+                        Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
+                        named @ Type::Ref(_) => {
+                            if seen
+                                .get_or_insert_with(LPooled::take)
+                                .insert(named.clone())
+                            {
+                                stack.push(stood(&named));
+                            }
+                        }
+                        t => {
+                            if !shapes.iter().any(|x| strictly_identical(x, &t)) {
+                                shapes.push(t);
+                            }
+                        }
+                    }
+                }
+                let primitive = |bit: Typ| {
+                    shapes
+                        .iter()
+                        .any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
+                };
+                let fixed: SmallVec<[Type; 4]> =
+                    shapes.iter().filter(|m| !m.has_free()).cloned().collect();
+                let fixed_union = (!fixed.is_empty()).then(|| union_of(fixed));
+                let decided = |x: &Type| {
+                    let sx = stood(x);
+                    shapes.iter().any(|m| alike(m, &sx))
+                        || (matches!(&sx, Type::Error(_)) && primitive(Typ::Error))
+                        || (matches!(&sx, Type::Array(_)) && primitive(Typ::Array))
+                        || (matches!(&sx, Type::Map(_)) && primitive(Typ::Map))
+                        || fixed_union.as_ref().is_some_and(|u| {
+                            !sx.has_free()
+                                && super::holds::holds(env, u, &sx).unwrap_or(false)
+                        })
+                };
                 let mut rest: SmallVec<[Type; 4]> = SmallVec::new();
                 for x in xs.iter().map(shallow) {
                     match &x {
                         Type::Primitive(p) => {
-                            let left = ys.iter().fold(*p, |left, m| match m {
+                            let left = shapes.iter().fold(*p, |left, m| match m {
                                 Type::Primitive(q) => left & !*q,
                                 _ => left,
                             });
@@ -2226,7 +2323,7 @@ impl Solving {
                     true => self.instantiate(b, Level::GENERIC.depth() - 1, at),
                     false => b.clone(),
                 };
-                let b = self.extrude(&b, false, at);
+                let b = self.extrude(env, &b, Polarity::Neg, at);
                 self.escapes(&b, at)?;
                 self.sinks_sealed(v)?;
                 self.constrain(env, a, &b)
@@ -2239,7 +2336,7 @@ impl Solving {
                     true => self.instantiate(a, Level::GENERIC.depth() - 1, at),
                     false => a.clone(),
                 };
-                let a = self.extrude(&a, true, at);
+                let a = self.extrude(env, &a, Polarity::Pos, at);
                 self.escapes(&a, at)?;
                 self.sinks_sealed(w)?;
                 self.constrain(env, &a, b)
@@ -2352,11 +2449,8 @@ impl Solving {
                         for (i, &c) in needs.iter().enumerate() {
                             let implied = needs.iter().enumerate().any(|(j, &o)| {
                                 j != i
-                                    && numbers_ordered(|| o.implies(env, c))
-                                        .unwrap_or(false)
-                                    && (j < i
-                                        || !numbers_ordered(|| c.implies(env, o))
-                                            .unwrap_or(false))
+                                    && o.implies(env, c).unwrap_or(false)
+                                    && (j < i || !c.implies(env, o).unwrap_or(false))
                             });
                             if !implied {
                                 minimal.push(c);
@@ -2470,7 +2564,7 @@ impl Solving {
         }
     }
 
-    // CR gemini for gemini: [bug/critical] `Solving::extrude` only flips polarity on
+    // XCR gemini for gemini: [bug/critical] `Solving::extrude` only flips polarity on
     // `Type::Fn` and falls through covariantly via `cow_children` on `ByRef(Mut, _)`,
     // `Abstract`, `App`, and contravariant/invariant `Type::Ref` parameters, linking
     // escaping `&mut` or rigid `'a` one-way without invariance or `escapes()`. Repro:
@@ -2482,11 +2576,24 @@ impl Solving {
     // and invariant `Ref` params invariantly (linking `v <= n` and `n <= v`, refusing
     // escaping rigid vars via `escapes()`), and flip polarity for contravariant `Ref`
     // params (mirroring `negative_cells`). (ti-03)
+    // 2026-12-10 gemini: Replaced pos: bool with Polarity::{Pos, Neg, Inv} in
+    // Solving::extrude (and twins/type_asked), extruding ByRef(Mut, _), Abstract, App,
+    // DefaultType::Param, and invariant/non-covariant-walked Ref params invariantly
+    // (linking v <= n and n <= v with record_shallow_flow and letting escapes() refuse
+    // escaping rigid vars), flipping polarity for contravariant Ref params via
+    // variance::meets/covariant_in, and recording record_shallow_flow on
+    // Polarity::Neg; regression tests
+    // typ::bounds::tests::extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance
+    // and lang::select_undecided::{extrude_mut_ref_out_of_polymorphic_lambda_refused,
+    // extrude_direct_rigid_mut_ref_out_of_lambda_refused,
+    // extrude_contravariant_typedef_out_of_lambda_refused,
+    // extrude_abstract_mut_ref_out_of_lambda_refused,
+    // dec10b_ryouko_default_param_extrudes_invariantly}.
     /// A copy of `t` no deeper than `at`: each deeper cell gets a twin at
     /// `at` per polarity, joined to it by a bound, and has that one twin
     /// there however often it is copied out. A declared variable has a
     /// twin only where its values flow out.
-    fn extrude(&mut self, t: &Type, pos: bool, at: Level) -> Type {
+    fn extrude(&mut self, env: &Env, t: &Type, pol: Polarity, at: Level) -> Type {
         if self.effective_depth(t) <= at.depth() {
             return t.clone();
         }
@@ -2497,7 +2604,7 @@ impl Solving {
         let t = shallow(t);
         match &t {
             Type::TVar(v) => {
-                let key = (v.cell_addr(), pos, at.depth());
+                let key = (v.cell_addr(), pol, at.depth());
                 if let Some((_, level, n)) = self.twins.get(&key)
                     && *level == at
                 {
@@ -2507,9 +2614,9 @@ impl Solving {
                     s.twins.insert(key, (v.clone(), at, n.clone()));
                     s.twinned.push(key)
                 };
-                match (v.is_rigid(), pos) {
-                    (true, false) => t.clone(),
-                    (true, true) => {
+                match (v.is_rigid(), pol) {
+                    (true, Polarity::Neg | Polarity::Inv) => t.clone(),
+                    (true, Polarity::Pos) => {
                         if self.sealed {
                             self.sunk.get_or_insert_with(|| v.clone());
                         }
@@ -2532,49 +2639,57 @@ impl Solving {
                         self.track(v);
                         let (lower, upper) = (v.cell_lower(), v.cell_above());
                         let cell = v.cell();
-                        match pos {
-                            true => {
-                                self.write(v, Kept::Upper(Type::TVar(n.clone())));
-                                self.sent(&n, v);
-                                let lower: SmallVec<[Type; 1]> = lower
-                                    .iter()
-                                    .map(|l| self.extrude(l, pos, at))
-                                    .collect();
-                                if !lower.is_empty() {
-                                    self.track(&n);
-                                }
-                                n.cell().write().lower = lower
+                        let link_upper = |s: &mut Self| {
+                            s.write(v, Kept::Upper(Type::TVar(n.clone())));
+                            s.sent(&n, v);
+                            let lower: SmallVec<[Type; 1]> = lower
+                                .iter()
+                                .map(|l| s.extrude(env, l, Polarity::Pos, at))
+                                .collect();
+                            if !lower.is_empty() {
+                                s.track(&n);
                             }
-                            false => {
-                                let made = {
-                                    let mut c = cell.write();
-                                    let made = super::tvar::decided(&c)
-                                        && !super::tvar::earlier_task(&c)
-                                        && !self.keeps(&c);
-                                    if made {
-                                        c.lower.push(Type::TVar(n.clone()))
-                                    }
-                                    made
-                                };
+                            n.cell().write().lower = lower;
+                        };
+                        let link_lower = |s: &mut Self| {
+                            let made = {
+                                let mut c = cell.write();
+                                let made = super::tvar::decided(&c)
+                                    && !super::tvar::earlier_task(&c)
+                                    && !s.keeps(&c);
                                 if made {
-                                    self.note(v, Added::Lower)
+                                    c.lower.push(Type::TVar(n.clone()))
                                 }
-                                self.sent(v, &n);
-                                let upper: SmallVec<[Type; 1]> = upper
-                                    .iter()
-                                    .map(|u| self.extrude(u, pos, at))
-                                    .collect();
-                                for u in upper.iter() {
-                                    if let Type::TVar(u) = u
-                                        && !u.is_bound()
-                                    {
-                                        self.sent(u, &n)
-                                    }
+                                made
+                            };
+                            if made {
+                                s.note(v, Added::Lower)
+                            }
+                            s.sent(v, &n);
+                            s.record_shallow_flow(&n, v);
+                            let upper: SmallVec<[Type; 1]> = upper
+                                .iter()
+                                .map(|u| s.extrude(env, u, Polarity::Neg, at))
+                                .collect();
+                            for u in upper.iter() {
+                                if let Type::TVar(u) = u
+                                    && !u.is_bound()
+                                {
+                                    s.sent(u, &n)
                                 }
-                                if !upper.is_empty() {
-                                    self.track(&n);
-                                }
-                                n.cell().write().above.set([], upper)
+                            }
+                            if !upper.is_empty() {
+                                s.track(&n);
+                            }
+                            n.cell().write().above.set([], upper);
+                        };
+                        match pol {
+                            Polarity::Pos => link_upper(self),
+                            Polarity::Neg => link_lower(self),
+                            Polarity::Inv => {
+                                self.track(&n);
+                                link_upper(self);
+                                link_lower(self);
                             }
                         }
                         Type::TVar(n)
@@ -2583,33 +2698,94 @@ impl Solving {
             }
             Type::Fn(ft) => {
                 // a default's type is passed out of the function, as its
-                // result is
-                let args = ft.args.iter().map(|a| FnArgType {
-                    kind: match &a.kind {
-                        FnArgKind::Labeled {
-                            name,
-                            default: Some(DefaultType::Of(d)),
-                        } => FnArgKind::Labeled {
-                            name: name.clone(),
-                            default: Some(DefaultType::Of(self.extrude(d, pos, at))),
+                // result is; a parameter whose own type is its default's
+                // goes both ways
+                let args = ft.args.iter().map(|a| {
+                    let arg_pol = match a.kind.default() {
+                        Some(DefaultType::Param) => Polarity::Inv,
+                        _ => pol.flip(),
+                    };
+                    FnArgType {
+                        kind: match &a.kind {
+                            FnArgKind::Labeled {
+                                name,
+                                default: Some(DefaultType::Of(d)),
+                            } => FnArgKind::Labeled {
+                                name: name.clone(),
+                                default: Some(DefaultType::Of(
+                                    self.extrude(env, d, pol, at),
+                                )),
+                            },
+                            kind => kind.clone(),
                         },
-                        kind => kind.clone(),
-                    },
-                    typ: self.extrude(&a.typ, !pos, at),
+                        typ: self.extrude(env, &a.typ, arg_pol, at),
+                    }
                 });
                 let args = GcSlice::from_iter(args);
                 Type::Fn(Gc::new(FnType {
                     args,
-                    vargs: ft.vargs.as_ref().map(|t| self.extrude(t, !pos, at)),
-                    rtype: self.extrude(&ft.rtype, pos, at),
-                    throws: self.extrude(&ft.throws, pos, at),
+                    vargs: ft
+                        .vargs
+                        .as_ref()
+                        .map(|t| self.extrude(env, t, pol.flip(), at)),
+                    rtype: self.extrude(env, &ft.rtype, pol, at),
+                    throws: self.extrude(env, &ft.throws, pol, at),
                     explicit_throws: ft.explicit_throws,
                     quantifiers: ft.quantifiers.clone(),
                     lambda_ids: ft.lambda_ids.clone(),
                 }))
             }
+            Type::ByRef(Mutability::Mut, x) => Type::ByRef(
+                Mutability::Mut,
+                Gc::new(self.extrude(env, x, Polarity::Inv, at)),
+            ),
+            Type::Abstract { id, params } => Type::Abstract {
+                id: *id,
+                params: GcSlice::from_iter(
+                    params.iter().map(|p| self.extrude(env, p, Polarity::Inv, at)),
+                ),
+            },
+            Type::App(c, x) => Type::App(
+                Gc::new(self.extrude(env, c, Polarity::Inv, at)),
+                Gc::new(self.extrude(env, x, Polarity::Inv, at)),
+            ),
+            Type::Ref(r) if !r.params.is_empty() => {
+                let def = r.resolve_peek(env);
+                let meets = def
+                    .as_ref()
+                    .and_then(|d| variance::meets(env, d))
+                    .filter(|ms| ms.len() == r.params.len());
+                let params =
+                    GcSlice::from_iter(r.params.iter().enumerate().map(|(i, p)| {
+                        let param_pol = match (def.as_ref(), meets.as_ref()) {
+                            (Some(d), Some(ms)) => {
+                                let m = ms[i];
+                                if !m.walk() {
+                                    let co = m.holds() || m.holds_swapped();
+                                    let contra = m.held() || m.held_swapped();
+                                    match (co, contra) {
+                                        (true, true) => Polarity::Inv,
+                                        (true, false) | (false, false) => pol,
+                                        (false, true) => pol.flip(),
+                                    }
+                                } else if variance::covariant_in(
+                                    env,
+                                    d.typ(),
+                                    std::slice::from_ref(&d.params()[i].0.name),
+                                ) {
+                                    pol
+                                } else {
+                                    Polarity::Inv
+                                }
+                            }
+                            _ => Polarity::Inv,
+                        };
+                        self.extrude(env, p, param_pol, at)
+                    }));
+                Type::Ref(Gc::new(r.with_params(params)))
+            }
             other => other
-                .cow_children(&mut |c| Some(self.extrude(c, pos, at)))
+                .cow_children(&mut |c| Some(self.extrude(env, c, pol, at)))
                 .unwrap_or_else(|| other.clone()),
         }
     }
@@ -2677,13 +2853,18 @@ impl Solving {
         if members.iter().any(|m| matches!(m, Type::Any) || strictly_identical(m, a))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))
+            || (matches!(a, Type::Map(_)) && primitive(Typ::Map))
         {
             return Ok(());
         }
         // two decided types: the relation over them says, a value's parts
         // spread over the members that take them
-        if !a.has_free() && !b.has_free() && super::holds::holds(env, b, a)? {
-            return Ok(());
+        if !a.has_free() {
+            let decided: SmallVec<[Type; 4]> =
+                members.iter().filter(|m| !m.has_free()).cloned().collect();
+            if !decided.is_empty() && super::holds::holds(env, &union_of(decided), a)? {
+                return Ok(());
+            }
         }
         let cells: SmallVec<[&Type; 2]> =
             members.iter().filter(|m| open(m).is_some()).collect();
@@ -6136,13 +6317,23 @@ impl Solving {
         // Pattern-binding cells of a waiting select left to instances must be
         // quantified and generalized so each instance copies its own bindings
         // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
+        let quantifiable = |u: &TVar| {
+            !u.is_rigid()
+                && u.peek(|c| {
+                    c.binding.is_none()
+                        && c.rigid_gates == 0
+                        && !super::tvar::earlier_task(c)
+                        && !c.solving.as_ref().is_some_and(|k| k.quantified)
+                        && (c.level.is_generic() || c.level.depth() > depth)
+                })
+        };
         for id in left_selects {
             for cell in self.select_cells(id) {
-                if open_own(&cell, depth) {
+                if quantifiable(&cell) {
                     let mut reached = Cells::new();
                     self.reach(&Type::TVar(cell.clone()), &mut reached);
                     for u in std::iter::once(&cell)
-                        .chain(reached.iter().filter(|u| open_own(u, depth)))
+                        .chain(reached.iter().filter(|u| quantifiable(u)))
                     {
                         known_mut(u, |k| k.quantified = true);
                         u.generalize();
@@ -6337,6 +6528,16 @@ impl Solving {
                 break;
             }
             self.fix_scope(env, 0, true, 0)?
+        }
+        for v in self.cells.iter() {
+            if !v.earlier_task()
+                && let Some(Type::Set(ref ms)) = v.binding()
+            {
+                let n = join_flows(env, ms)?;
+                if !matches!(&n, Type::Set(ns) if ns.len() == ms.len()) {
+                    v.cell().write().set_binding(Some(n));
+                }
+            }
         }
         self.judge(env)?;
         self.dead_arms(env)
@@ -7057,7 +7258,15 @@ impl Solving {
                     // parts are is decided only where the shape does not
                     ins.iter().try_for_each(|v| self.fix(env, v))?;
                     if !strippable(env, &deep(&operand))? {
-                        self.fix_in(env, &operand)?
+                        self.fix_in(env, &operand)?;
+                        if !strippable(env, &deep(&operand))?
+                            && open_cells(&operand).iter().any(quantified)
+                        {
+                            let unknown = anyhow!(
+                                "the type of the operand of ? or $ is not known here: annotate it"
+                            );
+                            return Err(placed(&made, unknown));
+                        }
                     }
                     self.stripped(env, &deep(&operand), &out, &raised, min)
                         .map_err(|e| placed(&made, e))?;
@@ -7249,9 +7458,25 @@ impl Solving {
         if !deferred_flowing.is_empty() {
             self.deferred.extend(deferred_flowing.iter().map(|v| v.cell_addr()));
         }
+        let (isolated_empty, other_empty): (Vec<TVar>, Vec<TVar>) =
+            empty.into_iter().partition(|v| {
+                !self.shallow_to_deep.contains_key(&v.cell_addr()) && {
+                    let cell = v.cell();
+                    let c = cell.read();
+                    c.lower.is_empty()
+                        && c.above.is_empty()
+                        && c.solving.as_ref().is_none_or(|k| {
+                            !k.made
+                                && k.feeders.is_empty()
+                                && k.sinks.is_empty()
+                                && k.uses.is_empty()
+                        })
+                }
+            });
         let res = (|| -> Result<()> {
+            fixed |= fix_pass(self, isolated_empty)?;
             fixed |= fix_pass(self, ready_flowing)?;
-            fixed |= fix_pass(self, empty)?;
+            fixed |= fix_pass(self, other_empty)?;
             Ok(())
         })();
         self.deferred.clear();
@@ -7270,13 +7495,18 @@ impl Solving {
         Ok(fixed)
     }
 
-    // CR gemini for gemini: [bug/high] `Solving::fix_in` loops until `open_cells(t)`
+    // XCR gemini for gemini: [bug/high] `Solving::fix_in` loops until `open_cells(t)`
     // is empty without checking progress, but `Solving::fix_cell` is a no-op when
     // `quantified(v)` is true, hanging `--check` forever at 100% CPU. Repro:
     // `let w = never(); let f = 'a: Concrete |p: 'a| { let x = str::parse("1")$;
     // let y: 'a = x; let d = select true { true => x, false => w }; let r = x$;
     // (p, y) }; 0`. Break (or return a "type not known" error) when an iteration
     // binds no cells (`!cells.iter().any(|v| v.is_bound())`). (ti-15)
+    // 2026-12-10 gemini: Added progress check (!cells.iter().any(|v| v.is_bound()))
+    // to break out of Solving::fix_in when only unfixable quantified cells remain,
+    // and refused remaining quantified non-strippable strip operands at the caller;
+    // regression tests typ::bounds::tests::fix_in_terminates_on_quantified_cells and
+    // lang::select_undecided::fix_in_quantified_strip_operand_refused_without_hanging.
     /// Fix every cell of `t`, those nothing has decided included.
     fn fix_in(&mut self, env: &Env, t: &Type) -> Result<()> {
         loop {
@@ -7284,7 +7514,10 @@ impl Solving {
             if cells.is_empty() {
                 return Ok(());
             }
-            cells.iter().try_for_each(|v| self.fix(env, v))?
+            cells.iter().try_for_each(|v| self.fix(env, v))?;
+            if !cells.iter().any(|v| v.is_bound()) {
+                return Ok(());
+            }
         }
     }
 
@@ -7562,8 +7795,12 @@ impl Solving {
         let mut work: SmallVec<[TVar; 2]> = SmallVec::from_iter([v.clone()]);
         while let Some(v) = work.pop() {
             let twin = |u: &TVar| {
-                let key = (v.cell_addr(), true, u.level().depth());
-                self.twins.get(&key).is_some_and(|(_, _, n)| n.same_cell(u))
+                let depth = u.level().depth();
+                [Polarity::Pos, Polarity::Inv].into_iter().any(|pol| {
+                    self.twins
+                        .get(&(v.cell_addr(), pol, depth))
+                        .is_some_and(|(_, _, n)| n.same_cell(u))
+                })
             };
             for c in v.cell_above().iter() {
                 match c {
@@ -7704,7 +7941,7 @@ impl Solving {
                 {
                     continue;
                 }
-                if !numbers_ordered(|| v.conjunct_implies(env, b))? {
+                if !v.conjunct_implies(env, b)? {
                     let name = v.declared_name().unwrap_or_else(|| v.name.clone());
                     let name = ShortName(&name);
                     bail!(
@@ -7717,7 +7954,7 @@ impl Solving {
         if t.has_free() {
             return Ok(());
         }
-        match numbers_ordered(|| super::holds::holds_sealed(env, b, t))? {
+        match super::holds::holds_sealed(env, b, t)? {
             true => Ok(()),
             false => bail!(
                 "the body needs {t} to be {b}, which the bounds of the signature's \
@@ -7754,9 +7991,7 @@ impl Solving {
                 }
                 Type::Bound(Bound::Ordered | Bound::Discernible) => {
                     let ordered = matches!(p, Type::Bound(Bound::Ordered));
-                    let why =
-                        numbers_ordered(|| t.indiscernible(env, Open::Benign, ordered));
-                    if let Some(why) = why {
+                    if let Some(why) = t.indiscernible(env, Open::Benign, ordered) {
                         return Err(t.not_discernible(p, name, &why));
                     }
                 }
@@ -7783,8 +8018,7 @@ impl Solving {
                     }
                 }
                 Type::Bound(Bound::Concrete) => {
-                    let why = numbers_ordered(|| t.map_key_failure(env, Open::Benign));
-                    if let Some(why) = why {
+                    if let Some(why) = t.map_key_failure(env, Open::Benign) {
                         return Err(why.as_map_key());
                     }
                     if !t.data_holds(env) {
@@ -7898,7 +8132,7 @@ impl Solving {
             }
         }
         let single = singleton(v);
-        // CR gemini for gemini: [bug/medium] `Solving::fixed` forces empty `Singleton`
+        // XCR gemini for gemini: [bug/medium] `Solving::fixed` forces empty `Singleton`
         // cells to `Type::Bottom` before demand-fixing even when `made_at(v)` is true,
         // falsely refusing explicitly annotated `Concrete + Singleton` calls. Repro:
         // `let parse_num = 'a: Number + Singleton + Concrete + NoError |s: string| -> 'a
@@ -7906,8 +8140,13 @@ impl Solving {
         // here`. Gate the early `Type::Bottom` arm on `[] if single && !made_at(v)`
         // (the later `singleton_above` check already rejects multi-type demands like
         // `Number`). (ti-39)
+        // 2026-12-10 gemini: Gated the empty Singleton shortcut in Solving::fixed on []
+        // if single && !made_at(v) so made Singleton+Concrete calls fix via demand while
+        // multi-type demands remain refused; regression tests
+        // lang::select_undecided::{made_singleton_concrete_parse_fixes_to_demanded_type,
+        // made_singleton_concrete_parse_refuses_multi_type_demand}.
         let t = match &flows[..] {
-            [] if single => Type::Bottom,
+            [] if single && !made_at(v) => Type::Bottom,
             [] if !made_at(v) => {
                 if around.is_none() {
                     self.check_unmade_empty(env, v)?;
@@ -8604,7 +8843,7 @@ impl Solving {
                                 }
                                 false => ft.clone(),
                             };
-                            *ft = self.extrude(&norm, true, at);
+                            *ft = self.extrude(env, &norm, Polarity::Pos, at);
                         }
                     }
                 }
@@ -9694,5 +9933,144 @@ mod tests {
         assert_eq!(fixed(&r0), "i64");
         assert_eq!(fixed(&r1), "string");
         assert!(!r.is_bound());
+    }
+
+    #[test]
+    fn absorb_shifts_select_and_routed_uses_across_cells_chains_and_kept() {
+        use super::{Chained, Kept, known_mut, uses};
+        use select::{Arm, Pat};
+        let (env, _) = typed(&[], "null");
+        let mut outer = Solving::default();
+        let outer_id = outer.select(
+            vec![Arm { pat: Pat::Any(None), guarded: false }],
+            ArcStr::from("outer"),
+        );
+        assert_eq!(outer_id, 0);
+
+        let (kept_cell, _) = var("kept_cell");
+        let mut task = Solving::default();
+        let task_id = task.select(
+            vec![Arm { pat: Pat::Any(None), guarded: false }],
+            ArcStr::from("task"),
+        );
+        assert_eq!(task_id, 0);
+        let tmpl = task.selects[task_id].template.clone();
+
+        let (own_cell, _) = var("own_cell");
+        task.track(&own_cell);
+        known_mut(&own_cell, |k| {
+            k.uses.push((Use::Routed(task_id, tmpl.clone()), false, None));
+            k.uses.push((Use::Routed(usize::MAX, tmpl.clone()), false, None));
+        });
+        task.chains
+            .push((Chained::Read(Use::Select(task_id), parsed(&env, "i64")), None));
+        task.kept.push((
+            kept_cell.clone(),
+            Kept::Use(Use::Routed(task_id, tmpl.clone()), false, None),
+        ));
+
+        outer.absorb(task);
+        let own_ids: Vec<usize> = uses(&own_cell)
+            .into_iter()
+            .filter_map(|(u, _, _)| match u {
+                Use::Routed(id, _) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(own_ids, vec![1, usize::MAX]);
+        let kept_ids: Vec<usize> = uses(&kept_cell)
+            .into_iter()
+            .filter_map(|(u, _, _)| match u {
+                Use::Routed(id, _) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept_ids, vec![1]);
+        assert!(matches!(&outer.chains[0].0, Chained::Read(Use::Select(1), _)));
+    }
+
+    #[test]
+    fn extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance() {
+        let (env, _) = typed(
+            &[
+                ("Consumer<'a>", "fn('a) -> i64"),
+                ("MutBox<'a>", "&mut 'a"),
+                ("Maybe<'a>", "['a, null]"),
+                ("Mixed<'a>", "['a, fn('a) -> i64]"),
+            ],
+            "null",
+        );
+        // Rigid 'a escaping through &mut 'a, Consumer<'a>, MutBox<'a>, Mixed<'a>, or App is refused.
+        for ty in ["&mut 'a", "Consumer<'a>", "MutBox<'a>", "Mixed<'a>"] {
+            let mut s = Solving::default();
+            let (outer, t_outer) = var("outer");
+            let (a, ta) = var_at("a", 1);
+            let _gate = a.open_rigid();
+            let t = over(&env, ty, &[("a", &ta)]);
+            let err = s.constrain(&env, &t, &t_outer);
+            assert!(err.is_err(), "{ty} with rigid 'a must not escape to depth 0");
+            let _ = outer;
+        }
+        // Abstract<&mut 'a> and App<'c, 'a> with rigid 'a must not escape.
+        {
+            let mut s = Solving::default();
+            let (_, t_outer) = var("outer");
+            let (a, ta) = var_at("a", 1);
+            let _gate = a.open_rigid();
+            let abs = Type::Abstract {
+                id: crate::typ::AbstractId::of(&crate::expr::ModPath::root(), "Box"),
+                params: crate::GcSlice::from_iter([ta.clone()]),
+            };
+            assert!(s.constrain(&env, &abs, &t_outer).is_err());
+            let (c, tc) = var_at("c", 1);
+            let _cgate = c.open_rigid();
+            let app = Type::App(crate::Gc::new(tc), crate::Gc::new(ta));
+            assert!(s.constrain(&env, &app, &t_outer).is_err());
+        }
+        // Covariant walked typedef Maybe<'a> still extrudes covariantly (no false refusal).
+        {
+            let mut s = Solving::default();
+            let (_, t_outer) = var("outer");
+            let (a, ta) = var_at("a", 1);
+            let _gate = a.open_rigid();
+            let t = over(&env, "Maybe<'a>", &[("a", &ta)]);
+            assert!(s.constrain(&env, &t, &t_outer).is_ok());
+        }
+    }
+
+    #[test]
+    fn fix_in_terminates_on_quantified_cells() {
+        use super::known_mut;
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (q, tq) = var("q");
+        known_mut(&q, |k| k.quantified = true);
+        q.generalize();
+        s.fix_in(&env, &tq).unwrap();
+        assert!(!q.is_bound());
+    }
+
+    #[test]
+    fn below_union_and_set_below_set_match_primitive_map() {
+        use netidx_value::Typ;
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let map_prim = Type::Primitive(Typ::Map.into());
+        let map_concrete = parsed(&env, "Map<string, bool>");
+        let i64_ty = parsed(&env, "i64");
+        let (b, tb) = var("b");
+        s.track(&b);
+        let lhs =
+            Type::Set(crate::GcSlice::from_iter([map_concrete.clone(), i64_ty.clone()]));
+        let rhs = Type::Set(crate::GcSlice::from_iter([map_prim.clone(), tb.clone()]));
+        s.constrain(&env, &lhs, &rhs).unwrap();
+        s.constrain(
+            &env,
+            &map_concrete,
+            &Type::Set(crate::GcSlice::from_iter([map_prim, i64_ty.clone()])),
+        )
+        .unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&b), "i64");
     }
 }

@@ -20202,3 +20202,95 @@ run!(
     refused("both operands must be one numeric type");
     FuseExpect::None
 );
+
+run!(
+    enclosing_rigid_fn_vars_do_not_collapse_in_union,
+    r#"{
+    let bad = 'a: Any, 'b: Any |f: fn() -> 'a, g: fn() -> 'b| {
+        let xs = [f, g];
+        select xs { [_, h] => h(), _ => f() }
+    };
+    let s: string = bad(|| "hi", || 42);
+    s
+}"#,
+    refused("type mismatch string does not contain");
+    FuseExpect::None
+);
+
+run!(
+    top_level_fn_vars_do_not_collapse_in_union,
+    r#"{
+    let h = never();
+    let g = select false { true => |x| x, false => |x| { h <- x; x } };
+    let s: string = h;
+    let _ = g(1);
+    s
+}"#,
+    refused("type mismatch string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    select_array_arm_from_primitive_array_matches_in_interp_and_jit,
+    r#"{
+    let f = |x: array| select x { Array<i64> as a => a[0]$, _ => 0 };
+    let a: array = [42];
+    f(a)
+}"#,
+    is(Value::I64(42))
+);
+
+run!(
+    omitted_optional_labeled_default_checked_in_union_return,
+    r#"{
+    let outer = 'c: Any |f: fn(?#extra: 'c = i64, x: 'c) -> 'c| -> [fn(x: 'c) -> 'c, null] f;
+    let f = 'c: Any |#extra: 'c = 42, x: 'c| -> 'c extra;
+    let g = select outer(f) { null => |x: string| x, g => g };
+    let s: string = g("ok");
+    s
+}"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    typedef_optional_label_param_is_invariant,
+    r#"{
+    type F<'a> = fn(?#x: 'a) -> i64;
+    let bad = |f: F<[i64, string]>| -> F<i64> f;
+    0
+}"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    typedef_optional_label_explicit_default_is_covariant,
+    r#"{
+    type G<'a> = fn(?#x: [i64, string] = 'a) -> i64;
+    let bad = |f: G<string>| -> G<i64> f;
+    0
+}"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    declared_untagged_union_bound_refused_for_json_write,
+    r#"{
+    let f = 'a: [i64, string] |x: 'a| json::write_str(x);
+    0
+}"#,
+    refused("JsonData");
+    FuseExpect::None
+);
+
+run!(
+    declared_scalar_bound_refused_for_toml_write,
+    r#"{
+    let f = 'a: i64 |x: 'a| toml::write_str(x);
+    0
+}"#,
+    refused("TomlData");
+    FuseExpect::None
+);
