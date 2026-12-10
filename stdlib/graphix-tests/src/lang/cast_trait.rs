@@ -6,7 +6,7 @@
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, refused},
+    testing::{FuseExpect, is, refused},
 };
 use netidx::publisher::Value;
 
@@ -289,3 +289,96 @@ run!(transparent_is_its_representation_elsewhere, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "true true true 80")
 }; FuseExpect::Jit);
+
+run!(parametric_abstract_cast_checks_source_impl_and_runs_to_value, r#"{
+    type Vault<'a> = Abstract<'a>;
+    impl Cast for Vault<string> {};
+    let secret = |x: i64| -> Vault<i64> Vault(x);
+    let a: Any = secret(12345);
+    let direct = select cast<Vault<string>>(a) { error as e => "[e]", _ => "leaked" };
+    let union = select cast<[Vault<string>, null]>(a) { error as e => "[e]", _ => "leaked" };
+
+    type Tag<'a> = Abstract<'a>;
+    impl Cast for Tag<i64> { let to_value = |t: Tag<i64>| t.0 + 100 };
+    impl Cast for Tag<string> {};
+    let mk_tag = |x: i64| -> Tag<i64> Tag(x);
+    let ta: Any = mk_tag(5);
+    let via_direct = cast<string>(cast<Tag<string>>(ta)$)$;
+    let via_union = select cast<[Tag<string>, null]>(ta)$ {
+        Tag<string> as t => cast<string>(t)$,
+        null as _ => "null"
+    };
+
+    type MyInt = i64;
+    type AliasBox<'a> = Abstract<'a>;
+    impl Cast for AliasBox<MyInt> {
+        let from_value = |v| error(`InvalidCast("should not run"))
+    };
+    let mk_alias = |x: i64| -> AliasBox<i64> AliasBox(x);
+    let ba: Any = mk_alias(42);
+    let alias_ok = cast<AliasBox<MyInt>>(ba)$ == mk_alias(42);
+    "[direct] | [union] | [via_direct] | [via_union] | [alias_ok]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if s.contains("it has no Cast implementation")
+            && !s.contains("leaked")
+            && s.ends_with("| 105 | 105 | true"))
+}; FuseExpect::Jit);
+
+run!(guarded_select_narrowed_composite_predicate_does_not_blank, r#"{
+    let step = 0;
+    step <- select step { n if n < 4 => n + 1, _ => never() };
+    let inp: `Wrap([i64, string]) = select step {
+        0 => `Wrap("hello"),
+        1 => `Wrap(1),
+        _ => never()
+    };
+    let log: Array<i64> = [];
+    let r = select inp {
+        `Wrap(string) as _ => 0,
+        `Wrap(n) if { log <- n ~ array::push(log, n); n + 1 > 0 } => n,
+        _ => 1
+    };
+    let out: Array<i64> = [];
+    out <- r ~ array::push(out, r);
+    select step { 4 => (out, log), _ => never() }
+}"#, is(Value::Array(
+    [
+        Value::Array([Value::I64(0), Value::I64(1)].into_iter().collect()),
+        Value::Array([Value::I64(1)].into_iter().collect()),
+    ]
+    .into_iter()
+    .collect()
+)); FuseExpect::Jit);
+
+run!(ordered_typedef_with_numeric_union_works_in_select_and_cast, r#"{
+    type OrdBox<'a: Ordered> = { v: 'a };
+    let x: [OrdBox<[i64, f64]>, null] = { v: 1 };
+    let s = select x {
+        OrdBox<[i64, f64]> as b => b.v,
+        null as _ => 0
+    };
+    let c = cast<OrdBox<[i64, f64]>>({ v: 2.5 })$;
+    (s, c.v)
+}"#, is(Value::Array(
+    [Value::I64(1), Value::F64(2.5)].into_iter().collect()
+)); FuseExpect::Jit);
+
+run!(discernible_refuses_distinct_tvar_byref_union, r#"{
+    let eq = |x: [&'a, &'b], y: [&'a, &'b]| x == y;
+    let a = 1;
+    let b = "hi";
+    let x: [&i64, &string] = &a;
+    let y: [&i64, &string] = &b;
+    eq(x, y)
+}"#, refused("Discernible"); FuseExpect::None);
+
+run!(discernible_refuses_distinct_tvar_fn_union, r#"{
+    let eq = |x: [fn() -> 'a, fn() -> 'b], y: [fn() -> 'a, fn() -> 'b]| x == y;
+    eq(|| 1, || "hi")
+}"#, refused("Discernible"); FuseExpect::None);
+
+run!(discernible_refuses_distinct_tvar_rust_abstract_union, r#"{
+    let eq = |x: [db::Tree<string, fn() -> 'a>, db::Tree<string, fn() -> 'b>], y: [db::Tree<string, fn() -> 'a>, db::Tree<string, fn() -> 'b>]| x == y;
+    eq
+}"#, refused("Discernible"); FuseExpect::None);
