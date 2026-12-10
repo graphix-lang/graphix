@@ -44,7 +44,7 @@ use crate::{
     seek::BoundBy,
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, TVar, Type,
+        DefaultType, FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
         tvar::{
             AtLevel, BoundAt, InTask, Judgment, Level, RigidGate, StandingEnds,
@@ -1533,6 +1533,9 @@ pub struct CallSite {
     /// The bindings this call bound statically, its function's and its
     /// fn-typed arguments', and, for an imaged callee, its whole tree's.
     static_holds: SmallVec<[StaticHold; 1]>,
+    /// Fn-typed argument bindings held by the current dynamic bind, released
+    /// when the bind is cleared or replaced.
+    bind_holds: SmallVec<[StaticHold; 1]>,
     /// The dynamic module loads the bound callee depends on and the
     /// readers registered on their retirement variables, if any.
     load_watch: Option<Box<SmallVec<[LoadWatch; 1]>>>,
@@ -1642,6 +1645,7 @@ impl CallSite {
             decoded: false,
             fork: ForkSite::default(),
             static_holds: SmallVec::new(),
+            bind_holds: SmallVec::new(),
             callee_refs: OnceLock::new(),
         }
     }
@@ -1673,9 +1677,16 @@ impl CallSite {
     }
 
     /// Hold `id`, a binding this call binds statically.
-    fn hold_static(&mut self, ctx: &CompileCtx, id: BindId) {
+    pub(super) fn hold_static(&mut self, ctx: &CompileCtx, id: BindId) {
         if !self.static_holds.iter().any(|h| h.id == id) {
             self.static_holds.push(ctx.hold_static(id, &self.spec))
+        }
+    }
+
+    /// Hold `id`, a fn-typed argument binding held by the active dynamic bind.
+    fn hold_bind(&mut self, ctx: &CompileCtx, id: BindId) {
+        if !self.bind_holds.iter().any(|h| h.id == id) {
+            self.bind_holds.push(ctx.hold_static(id, &self.spec))
         }
     }
 
@@ -1871,7 +1882,7 @@ impl CallSite {
         Ok(node)
     }
 
-    // CR gemini for gemini: [bug/medium] `CallSite::clear_prepared_bind` never releases
+    // XCR gemini for gemini: [bug/medium] `CallSite::clear_prepared_bind` never releases
     // `self.static_holds`, which `CallSite::setup_dynamic_bind` populates for fn-typed
     // arguments. When a dynamic call site rebinds to another function, fails in
     // `elaborate_bound`/`fuse_bound` (from `CallSite::bind` or `prebind_value`), or
@@ -1880,6 +1891,11 @@ impl CallSite {
     // or dynamic loads writing `h <- new_fn` to a previously passed fn-arg binding to
     // be wrongly refused by `CompileCtx::mark_connect_target`. Fix: separate static-
     // callee holds from per-bind fn-arg holds and clear dynamic-bind holds here. (nc-07)
+    // 2026-12-10 gemini: Separated per-bind fn-arg bind_holds (via hold_bind in
+    // setup_dynamic_bind) from callee static_holds in CallSite and cleared bind_holds in
+    // clear_prepared_bind; regression tests:
+    // node::callsite::test::clear_prepared_bind_releases_dynamic_bind_holds and
+    // lang::modules::dynamic_call_rebind_releases_fn_arg_static_hold
     fn clear_prepared_bind(&mut self, ctx: &mut CompileCtx) {
         if let Some(watches) = self.load_watch.take() {
             for watch in watches.into_iter() {
@@ -1887,6 +1903,7 @@ impl CallSite {
             }
         }
         self.callee_refs.take();
+        self.bind_holds.clear();
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
         }
@@ -2081,7 +2098,7 @@ impl CallSite {
             ctx.discard_apply(apply);
             return Err(e.context(context(&self.spec)));
         }
-        params.held.iter().for_each(|id| self.hold_static(ctx, *id));
+        params.held.iter().for_each(|id| self.hold_bind(ctx, *id));
         Ok((apply, params))
     }
 
@@ -3901,7 +3918,7 @@ impl CallSite {
         if super::in_deselected_arm() {
             self.callee_refs.take();
         }
-        // CR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
+        // XCR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
         // `CallSite::sleep` only calls `self.callee.take_apply()` and deletes the
         // `Apply`, leaving companion bound state behind on a `Callee::DynamicUnbound`
         // site: (1) `ArgStage::Running` compiled defaults in `self.args` and
@@ -3916,10 +3933,22 @@ impl CallSite {
         // true) and `self.static_holds` behind. Fix: tear down via
         // `self.clear_prepared_bind(ctx); ctx.apply_deferred(); self.absent = None;`
         // (plus clearing dynamic `static_holds`), matching `update_bottom_callee`. (nc-06)
-        if super::in_deselected_arm() && self.is_recursive_edge() {
-            if let Some(mut f) = self.callee.take_apply() {
-                f.delete(ctx)
-            }
+        // 2026-12-10 gemini: Tore down deselected recursive edges in CallSite::sleep
+        // (excluding Callee::Imaged) via clear_prepared_bind, apply_deferred, clearing
+        // absent/static_target/static_holds, and setting Callee::DynamicUnbound;
+        // regression tests:
+        // node::callsite::test::deselected_recursive_edge_sleep_clears_bound_state and
+        // lang::orphans::deselected_mutual_recursion_with_default_reenters_cleanly
+        if super::in_deselected_arm()
+            && self.is_recursive_edge()
+            && !matches!(self.callee, Callee::Imaged { .. })
+        {
+            self.clear_prepared_bind(ctx);
+            ctx.apply_deferred();
+            self.absent = None;
+            self.static_target = None;
+            self.static_holds.clear();
+            self.set_callee(Callee::DynamicUnbound);
         } else if !matches!(
             self.callee,
             Callee::Static { first_update: true, .. } | Callee::Prebound { .. }
@@ -3961,7 +3990,41 @@ impl CallSite {
         let sig = Type::Fn(m.typ.clone());
         let impls = ctx.env.impls_of(def.id);
         let typings = impls.iter().flat_map(|l| l.iter());
-        let typings = typings.map(|im| bounds::method_typing(&sig, &im.target));
+        let typings = typings.map(|im| {
+            let typed = bounds::method_typing(&sig, &im.target);
+            let body = im.methods.get(m.name.as_str()).copied().or(m.default);
+            let Some(Type::Fn(impl_ft)) =
+                body.and_then(|id| ctx.env.by_id.get(&id)).map(|b| &b.typ)
+            else {
+                return typed;
+            };
+            let Type::Fn(ft) = &typed else { return typed };
+            let args = ft.args.iter().map(|a| {
+                let FnArgKind::Labeled { name, default: Some(DefaultType::Each) } =
+                    &a.kind
+                else {
+                    return a.clone();
+                };
+                let Some(p) = impl_ft.args.iter().find(|p| p.label() == Some(name))
+                else {
+                    return a.clone();
+                };
+                let default = match &p.kind {
+                    FnArgKind::Labeled { default: Some(DefaultType::Of(d)), .. } => {
+                        Some(DefaultType::Of(d.clone()))
+                    }
+                    FnArgKind::Labeled { default: Some(DefaultType::Param), .. } => {
+                        Some(DefaultType::Of(p.typ.clone()))
+                    }
+                    _ => Some(DefaultType::Each),
+                };
+                FnArgType {
+                    kind: FnArgKind::Labeled { name: name.clone(), default },
+                    typ: a.typ.clone(),
+                }
+            });
+            Type::Fn(Gc::new(FnType { args: GcSlice::from_iter(args), ..(**ft).clone() }))
+        });
         // last, as the trait declares it: a receiver whose constructor is
         // a variable held to the trait is any implementor's
         let typings = typings.chain(std::iter::once(sig.clone()));
@@ -4096,7 +4159,7 @@ impl CallSite {
             Some(b) => b.typ.clone(),
             None => Type::empty_tvar(),
         };
-        // CR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
+        // XCR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
         // labels fail elaboration or dispatch to the wrong impl (`typecheck0` accepts,
         // `typecheck1` refuses/misdispatches). Because Graphix requires labeled params
         // before positional ones (`LABELED_FIRST`), any constructor trait method with an
@@ -4110,6 +4173,15 @@ impl CallSite {
         // (`WarnUnhandled`). Fix: in `CallSite::resolve_trait_call`, locate the receiver
         // in `ftype.args` by positional offset rather than formal `m.self_index`, and run
         // `method_defaults` and `Pending::Raise` in this constructor-method branch. (nc-02)
+        // 2026-12-10 gemini: Located constructor trait receivers by positional offset in
+        // CallSite::resolve_trait_call, ran method_defaults and Pending::Raise in
+        // CallSite::check_by_bounds's constructor-method branch, and populated/split
+        // constructor impl defaults in constructor_method and bounds::Use::Defaults;
+        // regression tests:
+        // lang::traits::{constructor_trait_omitted_optional_label_sole_positional_self,
+        // constructor_trait_omitted_optional_label_with_extra_positional,
+        // constructor_trait_omitted_optional_label_checks_impl_default,
+        // constructor_trait_unhandled_throws_warns}
         if let Some((name, typings, receiver)) = self.constructor_method(ctx) {
             // the receiver's type says which implementation types the call
             let positional = args.iter().enumerate().filter(|(_, a)| a.0.is_none());
@@ -4125,12 +4197,29 @@ impl CallSite {
                 typings,
                 receiver,
                 at,
-                args,
+                args: args.clone(),
                 out: self.rtype.clone(),
-                throws: raised,
+                throws: raised.clone(),
                 level: current_level(),
             };
-            return wrap!(self, solving(|s| s.watch(&ctx.env, &of, call)));
+            wrap!(self, solving(|s| s.watch(&ctx.env, &of, call)))?;
+            if let Some(Type::Fn(ref ft)) = callee.with_deref(|t| t.cloned())
+                && let Some((of, defaults)) = self.method_defaults(ctx, ft, &args)
+            {
+                wrap!(self, solving(|s| s.watch(&ctx.env, &of, defaults)))?;
+            }
+            if handler.is_none()
+                && in_program
+                && self.flags.contains(CFlag::WarnUnhandled)
+            {
+                ctx.pending_names.push(crate::Pending::Raise {
+                    raised,
+                    at: (*self.spec).clone(),
+                    callee: Some(self.fnode.spec().clone()),
+                    flags: self.flags,
+                })
+            }
+            return Ok(());
         }
         match &callee.with_deref(|t| t.cloned()) {
             Some(Type::Fn(ft)) => {
@@ -4308,6 +4397,7 @@ impl CallSite {
             }
         }
         refs.static_holds(&self.static_holds);
+        refs.static_holds(&self.bind_holds);
         self.fnode.refs(refs);
         for arg in self.args.values() {
             refs.bound.insert(arg.id);
@@ -4787,5 +4877,229 @@ mod test {
         assert!(!first_expansion(&mut seen, 1, &pb, &mut ends));
         assert!(!same_type_strict(&a, &b, &mut ends));
         assert!(same_type_strict(&a, &a, &mut ends));
+    }
+
+    #[test]
+    fn clear_prepared_bind_releases_dynamic_bind_holds() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let flag = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "flag",
+                Type::Primitive(Typ::Bool.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let compile_stmts =
+            |state: &mut crate::ExecState, src: ArcStr| -> Result<Vec<Node>> {
+                let ori =
+                    crate::expr::Origin::new(None, crate::expr::Source::Unspecified, src);
+                let exprs = crate::expr::parser::parse(ori)?;
+                let mut out = Vec::new();
+                for e in exprs.iter() {
+                    out.push(crate::compile(
+                        &mut state.view(),
+                        CFlag::FusionDisabled.into(),
+                        &Scope::root(),
+                        e.clone(),
+                    )?);
+                }
+                Ok(out)
+            };
+        let mut nodes = compile_stmts(
+            &mut state,
+            literal!(
+                "let h = |x: i64| x + 1; \
+                 let call_g = |g: fn(i64) -> i64| g(1); \
+                 let ignore_g = |_: fn(i64) -> i64| 0; \
+                 let d = select flag { true => call_g, false => ignore_g }; \
+                 d(h)"
+            ),
+        )?;
+        // Cycle 0: `flag = true`, `d(h)` binds `call_g`, placing a dynamic bind hold on `h`.
+        {
+            let mut ctx = state.view();
+            ctx.deliver(flag, TagValue::fired(Value::Bool(true)), Notify::Walk);
+            ctx.under(View::Birth, |ctx| {
+                let mut last = Value::Null;
+                for n in &mut nodes {
+                    last = n.update(ctx).value_cloned();
+                }
+                assert_eq!(last, Value::I64(2));
+            });
+        }
+        // Cycle 1: `flag = false`, `d(h)` rebinds to `ignore_g`, releasing `h`'s bind hold.
+        {
+            let mut ctx = state.view();
+            ctx.event.variables.clear();
+            ctx.deliver(flag, TagValue::fired(Value::Bool(false)), Notify::Walk);
+            let mut last = Value::Null;
+            for n in &mut nodes {
+                last = n.update(&mut ctx).value_cloned();
+            }
+            assert_eq!(last, Value::I64(0));
+        }
+        // A later input writing `h <- ...` must succeed now that `d(h)` no longer calls `h`.
+        let _rebind = compile_stmts(&mut state, literal!("h <- |x: i64| x + 2"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn deselected_recursive_edge_sleep_clears_bound_state() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let n_var = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "n_var",
+                Type::Primitive(Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let src = literal!(
+            "{ \
+                let rec f = |k: i64| -> i64 { \
+                    let g = |#d: i64 = 1, m: i64| -> i64 select m { 0 => d, _ => f(m - 1) }; \
+                    select k { 0 => 0, m => g(m - 1) } \
+                }; \
+                f(n_var) \
+            }"
+        );
+        let ori = crate::expr::Origin::new(None, crate::expr::Source::Unspecified, src);
+        let exprs = crate::expr::parser::parse(ori)?;
+        let mut root = crate::compile(
+            &mut state.view(),
+            CFlag::FusionDisabled.into(),
+            &scope,
+            exprs[0].clone(),
+        )?;
+        // Cycle 0: `n_var = 2` enters the `m => g(m - 1)` arm and runs `g`.
+        {
+            let mut ctx = state.view();
+            ctx.deliver(n_var, TagValue::fired(Value::I64(2)), Notify::Walk);
+            ctx.under(View::Birth, |ctx| {
+                let tv = root.update(ctx);
+                assert_eq!(tv.value_cloned(), Value::I64(0));
+            });
+        }
+        // Cycle 1: `n_var = 0` deselects `m => g(m - 1)` and tears down the recursive edge.
+        {
+            let mut ctx = state.view();
+            ctx.deliver(n_var, TagValue::fired(Value::I64(0)), Notify::Walk);
+            let tv = root.update(&mut ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(0));
+        }
+
+        fn check_recursive_sites(node: &Node) -> usize {
+            let mut found = 0;
+            if let NodeView::CallSite(site) = node.view() {
+                if site.is_recursive_edge() {
+                    assert!(
+                        matches!(site.callee, Callee::DynamicUnbound),
+                        "recursive edge should be DynamicUnbound after deselected sleep"
+                    );
+                    assert!(
+                        site.arg_refs.is_empty(),
+                        "arg_refs not cleared on deselected recursive sleep"
+                    );
+                    assert!(
+                        !site.args.values().any(|a| a.stage.is_default()),
+                        "default ArgStage::Running args not cleared on deselected recursive sleep"
+                    );
+                    assert!(
+                        site.absent.is_none(),
+                        "absent not cleared on deselected recursive sleep"
+                    );
+                    assert!(
+                        site.load_watch.is_none(),
+                        "load_watch not cleared on deselected recursive sleep"
+                    );
+                    assert!(
+                        !site.shares_instance(),
+                        "static_target left behind making shares_instance() true"
+                    );
+                    assert!(
+                        site.static_holds.is_empty(),
+                        "static_holds not cleared on deselected recursive sleep"
+                    );
+                    found += 1;
+                }
+                if let Some(ApplyView::Lambda(g)) = site.callee.apply().map(|a| a.view())
+                {
+                    found += check_recursive_sites(g.body());
+                }
+            }
+            node.for_each_child(&mut |c| {
+                found += check_recursive_sites(c);
+            });
+            found
+        }
+
+        let checked = check_recursive_sites(&root);
+        assert!(checked > 0, "expected at least one recursive CallSite");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_trait_call_records_static_hold_on_impl_method() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let src = literal!(
+            "trait T { val get: fn(self) -> i64 }; \
+             impl T for i64 { let get = |x| x + 1 }; \
+             T::get(1)"
+        );
+        let ori = crate::expr::Origin::new(None, crate::expr::Source::Unspecified, src);
+        let exprs = crate::expr::parser::parse(ori)?;
+        let mut nodes = Vec::new();
+        for e in exprs.iter() {
+            nodes.push(crate::compile(
+                &mut state.view(),
+                CFlag::FusionDisabled.into(),
+                &scope,
+                e.clone(),
+            )?);
+        }
+        let trait_id = state
+            .cx
+            .env
+            .lookup_trait(&scope.lexical, &crate::expr::ModPath::from(["T"]))?
+            .expect("trait T registered");
+        let im = state
+            .cx
+            .env
+            .find_impl(trait_id, &Type::Primitive(Typ::I64.into()))?
+            .expect("impl T for i64 registered");
+        let method_bind = *im.methods.get("get").expect("method get registered");
+        assert!(
+            state.cx.static_callees.held(method_bind).is_some(),
+            "expected resolve_trait_call to record a static hold on impl method bind"
+        );
+        assert!(
+            state.cx.mark_connect_target(method_bind).is_err(),
+            "expected static hold on impl method bind to refuse a later connect target"
+        );
+        fn has_hold(node: &Node) -> bool {
+            let mut found = matches!(
+                node.view(),
+                NodeView::CallSite(site) if !site.static_holds.is_empty()
+            );
+            node.for_each_child(&mut |c| {
+                found |= has_hold(c);
+            });
+            found
+        }
+        assert!(
+            nodes.iter().any(has_hold),
+            "expected trait CallSite to own its static hold"
+        );
+        Ok(())
     }
 }

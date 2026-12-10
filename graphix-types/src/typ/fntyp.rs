@@ -1927,8 +1927,142 @@ fn printed_quantifiers(ft: &FnType) -> LPooled<Vec<(TVar, Type)>> {
 
 /// The default's type an argument prints after its own: where it is not
 /// the argument's type, which a written `?#d: T` means.
+/// Structural equality of written types that distinguishes distinct named (or
+/// distinct generated) unbound type variables, unlike `Type::PartialEq`.
+pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
+    fn slice(
+        xs: &[Type],
+        ys: &[Type],
+        seen: &mut ahash::AHashSet<(usize, usize)>,
+    ) -> bool {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, y, seen))
+    }
+    fn go(a: &Type, b: &Type, seen: &mut ahash::AHashSet<(usize, usize)>) -> bool {
+        crate::stack::ensure_sufficient(|| match (a, b) {
+            (Type::TVar(x), Type::TVar(y)) => match (x.binding(), y.binding()) {
+                (Some(bx), Some(by)) => go(&bx, &by, seen),
+                (Some(bx), None) => go(&bx, b, seen),
+                (None, Some(by)) => go(a, &by, seen),
+                (None, None) => {
+                    x.same_cell(y)
+                        || (!x.generated() && !y.generated() && x.name == y.name)
+                }
+            },
+            (Type::TVar(x), _) => x.binding().is_some_and(|bx| go(&bx, b, seen)),
+            (_, Type::TVar(y)) => y.binding().is_some_and(|by| go(a, &by, seen)),
+            _ => {
+                if let (Some(na), Some(nb)) =
+                    (crate::typ::node_addr(a), crate::typ::node_addr(b))
+                    && !seen.insert((na, nb))
+                {
+                    return true;
+                }
+                match (a, b) {
+                    (Type::Bottom, Type::Bottom)
+                    | (Type::Any, Type::Any)
+                    | (Type::Hole, Type::Hole) => true,
+                    (Type::Primitive(x), Type::Primitive(y)) => x == y,
+                    (Type::Bound(x), Type::Bound(y)) => x == y,
+                    (Type::Ref(x), Type::Ref(y)) => {
+                        x.scope == y.scope
+                            && x.name == y.name
+                            && slice(&x.params, &y.params, seen)
+                    }
+                    (Type::Array(x), Type::Array(y))
+                    | (Type::List(x), Type::List(y))
+                    | (Type::Error(x), Type::Error(y)) => go(x, y, seen),
+                    (Type::ByRef(m0, x), Type::ByRef(m1, y)) => {
+                        m0 == m1 && go(x, y, seen)
+                    }
+                    (Type::Map(x), Type::Map(y)) => {
+                        go(&x.key, &y.key, seen) && go(&x.value, &y.value, seen)
+                    }
+                    (Type::App(h0, a0), Type::App(h1, a1)) => {
+                        go(h0, h1, seen) && go(a0, a1, seen)
+                    }
+                    (Type::Tuple(x), Type::Tuple(y)) | (Type::Set(x), Type::Set(y)) => {
+                        slice(x, y, seen)
+                    }
+                    (Type::Struct(x), Type::Struct(y)) => {
+                        x.len() == y.len()
+                            && x.iter().zip(y.iter()).all(|((n0, t0, _), (n1, t1, _))| {
+                                n0 == n1 && go(t0, t1, seen)
+                            })
+                    }
+                    (Type::Variant(t0, x, _), Type::Variant(t1, y, _)) => {
+                        t0 == t1 && slice(x, y, seen)
+                    }
+                    (
+                        Type::Abstract { id: i0, params: p0 },
+                        Type::Abstract { id: i1, params: p1 },
+                    ) => i0 == i1 && slice(p0, p1, seen),
+                    (Type::Fn(x), Type::Fn(y)) => {
+                        let xc = x.constraint_view();
+                        let yc = y.constraint_view();
+                        x.explicit_throws == y.explicit_throws
+                            && x.quantifiers == y.quantifiers
+                            && x.args.len() == y.args.len()
+                            && x.args.iter().zip(y.args.iter()).all(|(a0, a1)| {
+                                let kind_eq = match (&a0.kind, &a1.kind) {
+                                    (
+                                        FnArgKind::Positional { name: n0 },
+                                        FnArgKind::Positional { name: n1 },
+                                    ) => n0 == n1,
+                                    (
+                                        FnArgKind::Labeled { name: n0, default: d0 },
+                                        FnArgKind::Labeled { name: n1, default: d1 },
+                                    ) => {
+                                        n0 == n1
+                                            && match (d0, d1) {
+                                                (None, None)
+                                                | (
+                                                    Some(DefaultType::Param),
+                                                    Some(DefaultType::Param),
+                                                )
+                                                | (
+                                                    Some(DefaultType::Each),
+                                                    Some(DefaultType::Each),
+                                                ) => true,
+                                                (
+                                                    Some(DefaultType::Of(t0)),
+                                                    Some(DefaultType::Of(t1)),
+                                                ) => go(t0, t1, seen),
+                                                _ => false,
+                                            }
+                                    }
+                                    _ => false,
+                                };
+                                kind_eq && go(&a0.typ, &a1.typ, seen)
+                            })
+                            && match (&x.vargs, &y.vargs) {
+                                (None, None) => true,
+                                (Some(v0), Some(v1)) => go(v0, v1, seen),
+                                _ => false,
+                            }
+                            && go(&x.rtype, &y.rtype, seen)
+                            && go(&x.throws, &y.throws, seen)
+                            && xc.len() == yc.len()
+                            && xc.iter().zip(yc.iter()).all(|((tv0, c0), (tv1, c1))| {
+                                go(
+                                    &Type::TVar(tv0.clone()),
+                                    &Type::TVar(tv1.clone()),
+                                    seen,
+                                ) && go(c0, c1, seen)
+                            })
+                    }
+                    _ => false,
+                }
+            }
+        })
+    }
+    let mut seen: LPooled<ahash::AHashSet<(usize, usize)>> = LPooled::take();
+    go(a, b, &mut seen)
+}
+
 fn written_default(a: &FnArgType) -> Option<&Type> {
-    a.kind.own_default().filter(|d| d.resolve_tvars() != a.typ.resolve_tvars())
+    a.kind
+        .own_default()
+        .filter(|d| !same_written(&d.resolve_tvars(), &a.typ.resolve_tvars()))
 }
 
 /// How an argument's name is written before its type.

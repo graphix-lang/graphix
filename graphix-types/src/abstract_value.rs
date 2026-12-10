@@ -108,6 +108,14 @@ fn hooked<T>(f: impl FnOnce(&ValueHookDispatch) -> Option<T>) -> Option<T> {
 /// Shared regular-tree key cell for a parametric abstract type's type arguments.
 pub type ParamsKey = Arc<OnceLock<Arc<[u8]>>>;
 
+/// Pre-compute a shared regular-tree parameter key cell for `params` while
+/// referenced typedef resolutions are still live.
+pub fn params_key_for(params: &[Type]) -> ParamsKey {
+    let cell = OnceLock::new();
+    let _ = cell.set(crate::typ::regular::key(params));
+    Arc::new(cell)
+}
+
 #[derive(Clone)]
 pub struct GxAbstract {
     #[doc(hidden)]
@@ -169,7 +177,7 @@ impl GxAbstract {
         Type::Abstract { id: self.id, params: self.params.clone() }
     }
 
-    fn params_key(&self) -> &[u8] {
+    pub fn params_key(&self) -> &[u8] {
         self.params_key.get_or_init(|| crate::typ::regular::key(&self.params))
     }
 }

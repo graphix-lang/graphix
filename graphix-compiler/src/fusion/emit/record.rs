@@ -6,7 +6,7 @@
 
 use crate::{
     FastCall, FastFn, TypedFastFn,
-    abstract_value::ParamsKey,
+    abstract_value::{self, ParamsKey},
     cost::LoopSite,
     expr::{Expr, ExprId},
     fusion::{
@@ -109,7 +109,12 @@ pub(crate) struct ConstructSite {
 
 impl ConstructSite {
     pub(crate) fn new(typ: &Type, name: ArcStr) -> Self {
-        Self { typ: KernelType::new(typ), name, params_key: Arc::new(OnceLock::new()) }
+        let typ = KernelType::new(typ);
+        let params_key = match &typ.typ {
+            Type::Abstract { params, .. } => abstract_value::params_key_for(params),
+            _ => Arc::new(OnceLock::new()),
+        };
+        Self { typ, name, params_key }
     }
 }
 

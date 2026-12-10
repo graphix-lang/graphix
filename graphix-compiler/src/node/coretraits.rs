@@ -189,10 +189,7 @@ fn impls_on(
         .into_iter()
         .flat_map(|l| (0..l.len()).map(move |i| l[i].clone()))
         .filter_map(move |im| {
-            let canonical = match &im.target {
-                Type::Ref(_) => im.target.lookup_ref(env).ok()?,
-                t => t.clone(),
-            };
+            let canonical = super::traits::resolve_target(env, &im.target).ok()?.typ;
             match &canonical {
                 Type::Abstract { id: target, .. } if *target == id => {
                     Some((im, canonical))
