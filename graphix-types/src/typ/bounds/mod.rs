@@ -3769,26 +3769,31 @@ fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
     }
 }
 
-/// What is demanded of a cell nothing flows into, `t`, less error members
-/// when `bounds` carries `NoError` (and less members not implementing
-/// `bounds`'s traits when `copied_unmade` is set): a value of `Result<'a, 'e>`
-/// demanded as `[i64, Error<'e>]` is an `i64` there, since `'a` holds no
-/// error, and one demanded as `Error<'e>` alone is ⊥. Other predicates
-/// (`Concrete`, `Data`, `JsonData`, `TomlData`) are judged on the whole
-/// demanded type rather than silently dropping non-conforming union members.
-fn within(env: &Env, t: Type, bounds: &[Type], copied_unmade: bool) -> Result<Type> {
-    let has_no_error = bounds.contains(&Type::Bound(Bound::NoError));
-    let traits: SmallVec<[&Type; 2]> = match copied_unmade {
-        true => bounds.iter().filter(|b| b.is_trait_ref(env)).collect(),
-        false => SmallVec::new(),
-    };
-    if !has_no_error && traits.is_empty() {
-        return Ok(t);
-    }
+/// How a demanded union for a cell nothing flows into narrows under
+/// predicate bounds ([`within`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Narrow {
+    /// An operation makes values at the cell's type: only `NoError`
+    /// strips members (`Result`'s success half), and every other
+    /// predicate judges the whole demanded type.
+    Made,
+    /// An unmade cell during checking: `NoError` strips errors (and when
+    /// `copied`, trait bounds strip non-implementing members, falling back
+    /// to ⊥ when empty); other predicates strip non-conforming members
+    /// only when at least one fits, leaving an empty or colliding result
+    /// to fail at `hold`.
+    Unmade { copied: bool },
+    /// An unmade copy while deriving an already-checked instance's types:
+    /// predicates narrow a demanded union and fall back to ⊥ when no
+    /// member or whole-union combination fits.
+    DerivedUnmade,
+}
+
+fn flatten_members(env: &Env, t: &Type) -> Result<SmallVec<[Type; 4]>> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-    members_of(env, &t, &mut members)?;
+    members_of(env, t, &mut members)?;
     // a union of primitives is one member: each of them is judged
-    let members: SmallVec<[Type; 4]> = members
+    Ok(members
         .into_iter()
         .flat_map(|m| match &m {
             Type::Primitive(p) if p.len() > 1 => {
@@ -3796,32 +3801,27 @@ fn within(env: &Env, t: Type, bounds: &[Type], copied_unmade: bool) -> Result<Ty
             }
             _ => SmallVec::<[Type; 4]>::from_iter([m]),
         })
-        .collect();
-    if members.is_empty() {
+        .collect())
+}
+
+/// What is demanded of a cell nothing flows into, `t`, narrowed by the
+/// predicate bounds in `bounds`: a value of `Result<'a, 'e>` demanded as
+/// `[i64, Error<'e>]` is an `i64` there, since `'a` holds no error, and one
+/// demanded as `Error<'e>` alone is ⊥. For made cells, other predicates
+/// (`Concrete`, `Data`, `JsonData`, `TomlData`) are judged on the whole
+/// demanded type rather than silently dropping non-conforming members; for
+/// unmade cells, predicates narrow the demanded union to conforming members.
+fn within(env: &Env, mut t: Type, bounds: &[Type], mode: Narrow) -> Result<Type> {
+    if matches!(t, Type::Bottom) || bounds.is_empty() {
         return Ok(t);
     }
-    let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
-    for m in members.iter() {
-        let ok_err = !has_no_error
-            || m.has_unbound()
-            || Type::Bound(Bound::NoError).contains(env, m)?;
-        let mut ok_trait = true;
-        if ok_err && !traits.is_empty() && !m.has_unbound() {
-            for tr in &traits {
-                if !tr.contains(env, m)? {
-                    ok_trait = false;
-                    break;
-                }
-            }
-        }
-        if ok_err && ok_trait {
-            kept.push(m.clone())
-        }
-    }
     // ⊥ holds no value, so it meets every predicate but those that refuse
-    // it (a read target is `Concrete`)
-    let bottom_admitted =
-        bounds.iter().filter(|b| matches!(b, Type::Bound(_))).all(|b| {
+    // it (a read target is `Concrete`, a wrapped call is `Function`)
+    let bottom_admitted = |derived: bool| match derived {
+        true => !bounds
+            .iter()
+            .any(|b| matches!(b, Type::Bound(Bound::Concrete | Bound::Function))),
+        false => bounds.iter().filter(|b| matches!(b, Type::Bound(_))).all(|b| {
             matches!(
                 b,
                 Type::Bound(
@@ -3832,13 +3832,128 @@ fn within(env: &Env, t: Type, bounds: &[Type], copied_unmade: bool) -> Result<Ty
                         | Bound::Discernible
                 )
             )
-        });
-    Ok(match kept.len() {
-        0 if bottom_admitted => Type::Bottom,
-        0 => t,
+        }),
+    };
+    if bounds.contains(&Type::Bound(Bound::NoError)) {
+        let members = flatten_members(env, &t)?;
+        if !members.is_empty() {
+            let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
+            for m in members.iter() {
+                if m.has_unbound() || Type::Bound(Bound::NoError).contains(env, m)? {
+                    kept.push(m.clone())
+                }
+            }
+            t = match kept.len() {
+                0 if bottom_admitted(mode == Narrow::DerivedUnmade) => {
+                    return Ok(Type::Bottom);
+                }
+                0 => t,
+                n if n == members.len() => t,
+                _ => union_of(kept),
+            };
+        }
+    }
+    if mode == Narrow::Made {
+        return Ok(t);
+    }
+    let traits: SmallVec<[&Type; 2]> =
+        bounds.iter().filter(|b| b.is_trait_ref(env)).collect();
+    if !traits.is_empty() {
+        let members = flatten_members(env, &t)?;
+        if !members.is_empty() {
+            let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
+            for m in members.iter() {
+                let mut ok = true;
+                if !m.has_unbound() {
+                    for tr in &traits {
+                        if !tr.contains(env, m)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    kept.push(m.clone())
+                }
+            }
+            let copied =
+                matches!(mode, Narrow::Unmade { copied: true } | Narrow::DerivedUnmade);
+            t = match kept.len() {
+                0 if copied && bottom_admitted(mode == Narrow::DerivedUnmade) => {
+                    return Ok(Type::Bottom);
+                }
+                0 => return Ok(t),
+                n if n == members.len() => t,
+                _ => union_of(kept),
+            };
+        }
+    }
+    let has_ordered = bounds.contains(&Type::Bound(Bound::Ordered));
+    let has_discernible =
+        has_ordered || bounds.contains(&Type::Bound(Bound::Discernible));
+    let has_data = bounds.contains(&Type::Bound(Bound::Data));
+    let has_json = bounds.contains(&Type::Bound(Bound::JsonData));
+    let has_toml = bounds.contains(&Type::Bound(Bound::TomlData));
+    let has_function = bounds.contains(&Type::Bound(Bound::Function));
+    let has_singleton = bounds.contains(&Type::Bound(Bound::Singleton));
+    let has_one_number = bounds.contains(&Type::Bound(Bound::OneNumber));
+    if !has_discernible
+        && !has_data
+        && !has_json
+        && !has_toml
+        && !has_function
+        && !has_singleton
+        && !has_one_number
+    {
+        return Ok(t);
+    }
+    let members = flatten_members(env, &t)?;
+    if members.is_empty() {
+        return Ok(t);
+    }
+    let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
+    for m in members.iter() {
+        if has_discernible
+            && numbers_ordered(|| m.indiscernible(env, Open::Benign, has_ordered))
+                .is_some()
+        {
+            continue;
+        }
+        if has_data && !m.data_holds(env) {
+            continue;
+        }
+        if (has_json || has_toml) && m.text_refusal(env).is_some() {
+            continue;
+        }
+        if has_toml && has_data && m.toml_write_refusal(env).is_some() {
+            continue;
+        }
+        if has_function && !m.function_holds(env, false)? {
+            continue;
+        }
+        kept.push(m.clone())
+    }
+    let derived_bottom = mode == Narrow::DerivedUnmade && bottom_admitted(true);
+    let kept_len = kept.len();
+    let res = match kept_len {
+        0 if derived_bottom => return Ok(Type::Bottom),
+        0 => return Ok(t),
         n if n == members.len() => t,
         _ => union_of(kept),
-    })
+    };
+    if derived_bottom && kept_len > 1 {
+        let whole_fails = (has_discernible
+            && numbers_ordered(|| res.indiscernible(env, Open::Benign, has_ordered))
+                .is_some())
+            || ((has_json || has_toml) && res.text_refusal(env).is_some())
+            || (has_toml && has_data && res.toml_write_refusal(env).is_some())
+            || (has_singleton && !res.singleton_holds(env, false)?)
+            || (has_one_number && !res.one_number_holds(env, false, false)?);
+        if whole_fails {
+            return Ok(Type::Bottom);
+        }
+    }
+    Ok(res)
 }
 
 /// The union `t` with each member that names a union replaced by that
@@ -7887,6 +8002,9 @@ impl Solving {
                 let mut written: SmallVec<[Type; 4]> = SmallVec::new();
                 // the variables of a definition it is demanded as
                 let mut variables: SmallVec<[TVar; 2]> = SmallVec::new();
+                // predicates (`Bound` / trait) on `v` or any downstream cell walked
+                // through `above_work`
+                let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
                 // walk through downstream join cells rather than forcing them
                 // to fix at sibling lower bounds: only their own upper bounds
                 // (or constraining cells they flow into) demand a type of `v`
@@ -7984,7 +8102,13 @@ impl Solving {
                     // a cell fixed at bottom asks nothing of a value an
                     // operation makes: the value is not bottom, and the
                     // cell holds it ([`Self::held_below`])
-                    if says(env, &u) && !(made && held && matches!(u, Type::Bottom)) {
+                    if matches!(&u, Type::Bound(_)) || u.is_trait_ref(env) {
+                        if !predicates.iter().any(|p| strictly_identical(p, &u)) {
+                            predicates.push(u);
+                        }
+                    } else if says(env, &u)
+                        && !(made && held && matches!(u, Type::Bottom))
+                    {
                         if !held {
                             written.push(u.clone())
                         }
@@ -8065,7 +8189,12 @@ impl Solving {
                     true => Type::Bottom,
                     false => t,
                 };
-                let t = within(env, t, &v.cell_above(), copied(v) && !made)?;
+                let narrow = match (made, copied(v), self.deriving) {
+                    (true, _, _) => Narrow::Made,
+                    (false, true, true) => Narrow::DerivedUnmade,
+                    (false, copied, _) => Narrow::Unmade { copied },
+                };
+                let t = within(env, t, &predicates, narrow)?;
                 // a value a type-directed operation makes takes its type
                 // from what is asked of it, never from a sibling's: one
                 // nothing asks of is decided by nothing
@@ -9039,7 +9168,7 @@ mod tests {
         LambdaId,
         env::Env,
         typ::{
-            TVar, Type,
+            Bound, TVar, Type,
             cast::tests::{parsed, typed},
             tvar::{AtLevel, Level},
         },
@@ -9469,5 +9598,68 @@ mod tests {
         assert!(s.constrain(&env, &ts, &ta).is_ok());
         s.constrain(&env, &ts, &parsed(&env, "[i64, f64]")).unwrap();
         let _ = sum;
+    }
+
+    #[test]
+    fn unmade_cell_narrows_demanded_union_under_transitive_ordered_bound() {
+        let (env, _) = typed(&[], "null");
+        // x <= join <= Ordered, x <= ret <= [i64, fn(y: i64) -> i64] => x = i64
+        let mut s = Solving::default();
+        let ((x, tx), (join, tj), (ret, tr)) = (var("x"), var("join"), var("ret"));
+        s.track(&x);
+        s.track(&join);
+        s.track(&ret);
+        s.declare(&join, Type::Bound(Bound::Ordered));
+        s.constrain(&env, &tx, &tj).unwrap();
+        s.constrain(&env, &tx, &tr).unwrap();
+        s.constrain(&env, &tr, &parsed(&env, "[i64, fn(y: i64) -> i64]")).unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&x), "i64");
+
+        // When no member satisfies the transitive predicate on a non-copied
+        // unmade cell, fixing must still refuse the contradictory demand.
+        let mut s = Solving::default();
+        let ((x, tx), (join, tj), (ret, tr)) = (var("x"), var("join"), var("ret"));
+        s.track(&x);
+        s.track(&join);
+        s.track(&ret);
+        s.declare(&join, Type::Bound(Bound::Ordered));
+        s.constrain(&env, &tx, &tj).unwrap();
+        s.constrain(&env, &tx, &tr).unwrap();
+        s.constrain(&env, &tr, &parsed(&env, "fn(y: i64) -> i64")).unwrap();
+        assert!(s.finish(&env).is_err());
+    }
+
+    #[test]
+    fn copied_unmade_cell_falls_back_to_bottom_on_whole_union_discernible_collision() {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let mark = s.mark();
+        let ((x, tx), (join, tj), (ret, tr)) =
+            (var_at("x", 1), var_at("join", 1), var_at("ret", 1));
+        s.track(&x);
+        s.track(&join);
+        s.track(&ret);
+        s.declare(&join, Type::Bound(Bound::Discernible));
+        s.constrain(&env, &tx, &tj).unwrap();
+        s.constrain(&env, &tx, &tr).unwrap();
+        let f = over(&env, "fn(x: 'x) -> 'r", &[("x", &tx), ("r", &tr)]);
+        s.generalize(&env, &f, 0, mark).unwrap();
+        let at = parsed(&env, "fn(x: _) -> [fn(i64) -> i64, fn(string) -> string]");
+        let copies = super::instance(&env, &f, &at, &[]).unwrap();
+        let x_copy = copies.get(&x.cell_addr()).expect("copied x");
+        assert_eq!(fixed(x_copy), "_");
+    }
+
+    #[test]
+    fn made_cell_does_not_drop_non_data_union_members() {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (x, tx) = var("x");
+        s.track(&x);
+        s.declare(&x, Type::Bound(Bound::Concrete));
+        s.declare(&x, Type::Bound(Bound::Data));
+        s.constrain(&env, &tx, &parsed(&env, "[i64, fn(y: i64) -> i64]")).unwrap();
+        assert!(s.finish(&env).is_err());
     }
 }

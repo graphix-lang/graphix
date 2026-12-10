@@ -8,7 +8,7 @@ use crate::{
     },
     format_with_flags, fusion_on,
     ide::{Ide, IdeMode},
-    image::ProgramRoot,
+    image::{JIT_ARENA_OOM, ProgramRoot},
     node::{
         coretraits, genn,
         lambda::LambdaDef,
@@ -28,6 +28,7 @@ use compact_str::format_compact;
 use enumflags2::BitFlags;
 use futures::{FutureExt, Stream, StreamExt, stream::SelectAll};
 use log::{debug, error, info, warn};
+use netidx_core::pack::PackError;
 use netidx_value::{ValArray, Value};
 use nohash::IntMap;
 use poolshark::{
@@ -610,14 +611,26 @@ impl GX {
         let st = Instant::now();
         let probes = cfg.program_image.as_ref().map(|_| Probes::default());
         let RegistrationImage { restore, save } = cfg.registration.unwrap_or_default();
+        let mut jit_unavailable = None;
         for (what, bytes) in restore {
             match t.restore_registration(bytes) {
                 Ok(()) => {
                     t.restored = true;
                     break;
                 }
-                Err(e) => warn!("{what}: {e}"),
+                Err(e) => {
+                    warn!("{what}: {e}");
+                    if e.is::<JitUnavailable>() {
+                        jit_unavailable = Some(e);
+                    }
+                }
             }
+        }
+        if !t.restored
+            && cfg.program.is_none()
+            && let Some(e) = jit_unavailable
+        {
+            return Err(e);
         }
         let mut recording_warnings = false;
         if !t.restored {
@@ -701,11 +714,10 @@ impl GX {
 
     fn restore_registration(&mut self, bytes: Bytes) -> Result<()> {
         let overrides = self.ctx.env.package_overrides.clone();
-        let reg = self
-            .ctx
-            .view()
-            .read_registration(bytes)
-            .map_err(|e| anyhow!("reading the registration image: {e:?}"))?;
+        let reg = self.ctx.view().read_registration(bytes).map_err(|e| match e {
+            PackError::Application(JIT_ARENA_OOM) => anyhow::Error::new(JitUnavailable),
+            e => anyhow!("reading the registration image: {e:?}"),
+        })?;
         self.ctx.env.package_overrides = overrides;
         for (id, n) in reg.nodes {
             self.ctx.rt.updated.insert(id, true);

@@ -43,6 +43,10 @@ pub const REGISTRATION_FORMAT: u8 = 120;
 /// a kernel or call site that ran, a runtime-built definition).
 pub const NOT_QUIESCENT: u64 = 2;
 
+/// `PackError::Application` payload: reserving or committing the JIT
+/// arena to install the image's restored kernels ran out of memory.
+pub const JIT_ARENA_OOM: u64 = 3;
+
 /// The program a session compiled after its packages, when it did: the
 /// runtime hands its embedder the root's id, output flag and type, and
 /// prints at a restore the warnings its compile printed.
@@ -462,7 +466,14 @@ impl ExecCtx<'_> {
         }
         self.fusion.install_restored().map_err(|e| {
             log::warn!("installing the image's kernels: {e:#}");
-            PackError::InvalidFormat
+            let oom = e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::OutOfMemory)
+            });
+            match oom {
+                true => PackError::Application(JIT_ARENA_OOM),
+                false => PackError::InvalidFormat,
+            }
         })?;
         Ok((shared, scope, program))
     }

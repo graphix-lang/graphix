@@ -2687,6 +2687,7 @@ impl Update for TypeCast {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        crate::defer_written_names(ctx, &self.target, &self.spec)?;
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))?;
         if self.n.typ().holds_ref(&ctx.env) {
             bailat!(self.spec, "can't cast a reference")
@@ -2822,7 +2823,7 @@ impl Update for Never {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        defer_unresolved_names(ctx, &self.typ, &self.spec)?;
+        crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         // each application of a definition T names holds its parameter
         // bounds, as where a contains expands it
         fn applications(t: &Type, env: &env::Env, r: &mut Result<()>) {

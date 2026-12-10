@@ -584,6 +584,9 @@ fn session_config(
 /// (as opposed to an in-runtime failure such as warm image restore).
 fn is_os_start_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
+        if c.is::<graphix_compiler::rt::JitUnavailable>() {
+            return true;
+        }
         if let Some(io) = c.downcast_ref::<std::io::Error>() {
             return matches!(
                 io.kind(),
@@ -1612,26 +1615,39 @@ async fn cold_warm_sessions(
         o
     };
     let mut out = Vec::with_capacity(3);
-    if warm {
-        out.push((c, cold));
-    }
+    let needs_retry = |o: &Outcome| {
+        matches!(o, Outcome::HarnessErr(_))
+            || (matches!(o, Outcome::CompileErr(_) | Outcome::RuntimeErr(_))
+                && !cold.agrees_with(o))
+    };
     match restorable {
         Ok(bytes) => match (warm, par_warm) {
             (true, true) if serial_runs() => {
                 let wo = run_warm(w, SessionImage::Read(bytes.clone())).await;
                 let pwo = run_warm(pw, SessionImage::Read(bytes)).await;
+                out.push((c, cold));
                 out.push((w, wo));
                 out.push((pw, pwo));
             }
             (true, true) => {
                 let (wo, pwo) = tokio::join!(
                     run_warm(w, SessionImage::Read(bytes.clone())),
-                    run_warm(pw, SessionImage::Read(bytes)),
+                    run_warm(pw, SessionImage::Read(bytes.clone())),
                 );
+                let wo = match needs_retry(&wo) {
+                    true => run_warm(w, SessionImage::Read(bytes.clone())).await,
+                    false => wo,
+                };
+                let pwo = match needs_retry(&pwo) {
+                    true => run_warm(pw, SessionImage::Read(bytes)).await,
+                    false => pwo,
+                };
+                out.push((c, cold));
                 out.push((w, wo));
                 out.push((pw, pwo));
             }
             (true, false) => {
+                out.push((c, cold));
                 out.push((w, run_warm(w, SessionImage::Read(bytes)).await));
             }
             (false, true) => {
@@ -1641,6 +1657,7 @@ async fn cold_warm_sessions(
         },
         Err(fallback) => {
             if warm {
+                out.push((c, cold));
                 out.push((w, fallback.clone()));
             }
             if par_warm {
@@ -3470,20 +3487,51 @@ impl<'a> Oracle<'a> {
         jobs
     }
 
+    /// Retry runs that failed transiently while sharing one address-space cap
+    /// with concurrent siblings, now that every sibling in the batch has exited.
+    async fn retry_concurrent_failures(&mut self, from: usize) {
+        let candidates: Vec<Run> = self.runs[from..].iter().map(|(r, _)| *r).collect();
+        for r in candidates {
+            let o = self.get(r);
+            let retry = match o {
+                Outcome::HarnessErr(_) => true,
+                Outcome::CompileErr(_) | Outcome::RuntimeErr(_)
+                    if r.session == Session::Warm =>
+                {
+                    let cold_mode =
+                        if r.mode == Mode::JitPar { Mode::Jit } else { r.mode };
+                    let cold =
+                        Run { mode: cold_mode, route: r.route, session: Session::Cold };
+                    !self
+                        .runs
+                        .iter()
+                        .find(|(x, _)| *x == cold)
+                        .is_some_and(|(_, c)| c.agrees_with(o))
+                }
+                _ => false,
+            };
+            if retry {
+                self.remake(r, self.timeout).await;
+            }
+        }
+    }
+
     /// Make every run of `pairs` not made yet, concurrently.
     async fn make(&mut self, pairs: &[Pair]) {
         let jobs = self.plan_jobs(pairs);
         let (code, timeout, opts) = (self.code, self.timeout, self.opts());
-        if serial_runs() {
+        if serial_runs() || jobs.len() <= 1 {
             for j in jobs {
                 self.runs.extend(do_job(code, j, timeout, opts).await);
             }
         } else {
+            let from = self.runs.len();
             let done = futures::future::join_all(
                 jobs.into_iter().map(|j| do_job(code, j, timeout, opts)),
             )
             .await;
             self.runs.extend(done.into_iter().flatten());
+            self.retry_concurrent_failures(from).await;
         }
     }
 
@@ -3499,9 +3547,14 @@ impl<'a> Oracle<'a> {
         if jobs.is_empty() {
             return false;
         }
+        let concurrent = !serial_runs() && jobs.len() > 1;
+        let from = self.runs.len();
         let (done, leaked) =
             pool.run_jobs(self.code, subj, jobs, self.timeout, self.opts()).await;
         self.runs.extend(done);
+        if concurrent {
+            self.retry_concurrent_failures(from).await;
+        }
         leaked
     }
 
@@ -8815,6 +8868,9 @@ mod tests {
         let io_err: anyhow::Error =
             std::io::Error::from_raw_os_error(libc::ENOMEM).into();
         assert!(is_os_start_error(&io_err.context("starting the runtime's thread")));
+        assert!(is_os_start_error(&anyhow::Error::new(
+            graphix_compiler::rt::JitUnavailable
+        )));
         let restore_err = anyhow::anyhow!("program image version mismatch");
         assert!(!is_os_start_error(&restore_err));
     }

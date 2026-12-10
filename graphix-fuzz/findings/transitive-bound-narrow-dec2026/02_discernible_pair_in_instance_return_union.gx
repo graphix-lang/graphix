@@ -1,0 +1,16 @@
+// Unmade copied parameter flowing into both an equality join cell
+// (`Bound::Discernible`) and an outer return union of two individually
+// discernible functions (`[fn(i64) -> i64, fn(y: string) -> string]`):
+// per-member filtering keeps both functions, so whole-union checking in
+// `within` must fall back to bottom for copied unmade cells.
+{
+  let f = |a: i64| {
+    let g = |best, x| select best {
+      null => |y: string| y,
+      `Wrap(b) => { let _: fn(i64) -> i64 = b; select x == b { true => x, false => b } }
+    };
+    let w = |a: i64| |a: i64| g;
+    w(0)(0)
+  };
+  f(0)
+}

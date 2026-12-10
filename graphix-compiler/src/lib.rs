@@ -3375,6 +3375,10 @@ pub(crate) enum Pending {
     /// block: once the check ends, no name in it may mean a trait
     /// ([`Type::rewrite_trait_args`]).
     Body(Type, Expr),
+    /// A written type that held a name not defined at its check (e.g.
+    /// inside a lambda default compiled under `def.env`): once the check
+    /// ends, no name outside a quantifier's bounds may mean a trait.
+    Written(Type, Expr),
     /// A raise at `at` no catch covers, of what `raised` holds once the
     /// check ends: one that raises something is warned of. `callee` names
     /// the function a call raises from.
@@ -3437,6 +3441,15 @@ pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
             }
             Pending::Body(t, spec) => {
                 t.rewrite_trait_args(&ctx.env).at(&spec)?;
+            }
+            Pending::Written(t, spec) => {
+                if let Some(name) = t.trait_as_type(&ctx.env) {
+                    bailat!(
+                        spec,
+                        "trait {name} used as a type above its declaration: a trait is \
+                         a bound, of a parameter or of a quantifier written below it"
+                    )
+                }
             }
             Pending::Raise { raised, at, callee, flags } => {
                 if let Some(t) = raised.deref_cloned()
@@ -3534,6 +3547,7 @@ pub(crate) fn recheck_pending_typedefs(
         }
         Pending::Name(..)
         | Pending::Body(..)
+        | Pending::Written(..)
         | Pending::Raise { .. }
         | Pending::SilentCatch { .. } => true,
     });
@@ -3571,7 +3585,11 @@ pub(crate) fn defer_written_names(
              of a parameter or of a quantifier written below it"
         )
     }
+    let before = ctx.pending_names.len();
     defer_unresolved_names(ctx, t, spec)?;
+    if ctx.pending_names.len() > before {
+        ctx.pending_names.push(Pending::Written(t.clone(), spec.clone()));
+    }
     Ok(())
 }
 

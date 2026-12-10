@@ -621,8 +621,7 @@ impl Generation {
         let committed = SArc::new(AtomicUsize::new(0));
         let counted = Committed { generation: committed.clone(), jit: jit.clone() };
         builder.memory_provider(Box::new(
-            Arena::new(arena, counted)
-                .map_err(|e| anyhow!("jit arena reservation failed: {e}"))?,
+            Arena::new(arena, counted).context("jit arena reservation failed")?,
         ));
         // Helpers resolve by pointer under the registry's symbol name, never
         // through the process symbol table.

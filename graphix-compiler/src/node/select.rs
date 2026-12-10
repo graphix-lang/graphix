@@ -1438,6 +1438,7 @@ impl Select {
             let inner = wrap!(n, pat.structure_predicate.by_bounds(ctx))?;
             let arm = match pat.explicit_type_predicate {
                 true => {
+                    crate::defer_written_names(ctx, &pat.type_predicate, &self.spec)?;
                     let whole = TVar::default();
                     let test = &pat.type_predicate;
                     wrap!(n, solving(|s| s.tested(&ctx.env, test, inner, whole)))?

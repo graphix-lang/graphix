@@ -1,0 +1,16 @@
+// Unmade copied parameter flowing into both a comparison join cell
+// (`Bound::Ordered`) and an outer return union containing a function
+// (`[i64, fn(..) -> ..]`): `--check` fixed the parameter to bottom, while
+// `bounds::instance` pushed the return union back down as an upper bound and
+// ignored the transitive `Ordered` predicate, failing elaboration.
+{
+  let f = |a: i64| {
+    let g = |best, x| select best {
+      null => |y: i64| y,
+      i64 as b => select x > b { true => x, false => b }
+    };
+    let w = |a: i64| |a: i64| g;
+    w(0)(0)
+  };
+  f(0)
+}

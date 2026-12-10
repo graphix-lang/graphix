@@ -1,0 +1,21 @@
+// expect: reject
+// Default expression written inside an inner block above a later outer
+// `trait Sh` declaration compiles and checks under `def.env` (where `Sh` is
+// unresolved), deferring `Sh` into `pending_names`. `defer_written_names`
+// must also queue `Pending::Written` so `check_pending_names` refuses `Sh`
+// as a trait used as a type in both `--check` and full build.
+{
+  {
+    let f = |#d = |a: Array<Sh>| array::sort(a), x: i64| d;
+    let outer = {
+      let g = |b: i64| {
+        let w = |a: i64| f;
+        w(0)(0)
+      };
+      g(0)
+    };
+    outer(never())
+  };
+  trait Sh { val sh: fn(self) -> i64 };
+  0
+}

@@ -214,9 +214,16 @@ mod os {
     // SAFETY: the mapping belongs to no thread.
     unsafe impl Send for Reservation {}
 
+    fn region_io(e: region::Error) -> io::Error {
+        match e {
+            region::Error::SystemCall(io) => io,
+            other => io::Error::other(other),
+        }
+    }
+
     impl Reservation {
         pub(super) fn new(len: usize) -> io::Result<Self> {
-            region::alloc(len, Protection::NONE).map(Self).map_err(io::Error::other)
+            region::alloc(len, Protection::NONE).map(Self).map_err(region_io)
         }
 
         pub(super) fn base(&self) -> *mut u8 {
@@ -225,8 +232,7 @@ mod os {
 
         /// SAFETY: `[at, at + len)` lies inside the reservation.
         pub(super) unsafe fn commit(&self, at: *mut u8, len: usize) -> io::Result<()> {
-            unsafe { region::protect(at, len, Protection::READ_WRITE) }
-                .map_err(io::Error::other)
+            unsafe { region::protect(at, len, Protection::READ_WRITE) }.map_err(region_io)
         }
     }
 }

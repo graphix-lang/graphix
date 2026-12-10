@@ -217,3 +217,97 @@ async fn annotations_the_checker_asks_for() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn transitive_bound_narrowing_in_unmade_cells() -> Result<()> {
+    let accepted = [
+        r#"{
+            let f = |a: i64| {
+                let g = |best, x| select best {
+                    null => |y: i64| y,
+                    i64 as b => select x > b { true => x, false => b }
+                };
+                let w = |a: i64| |a: i64| g;
+                w(0)(0)
+            };
+            let _ = f(0);
+            42
+        }"#,
+        r#"{
+            let g: fn(_, _) -> [i64, fn(i64) -> i64] = |best, x| select best {
+                null => |y: i64| y,
+                i64 as b => select x > b { true => x, false => b }
+            };
+            let _ = g;
+            42
+        }"#,
+        r#"{
+            let f = |a: i64| {
+                let g = |best, x| select best {
+                    null => |y: string| y,
+                    `Wrap(b) => {
+                        let _: fn(i64) -> i64 = b;
+                        select x == b { true => x, false => b }
+                    }
+                };
+                let w = |a: i64| |a: i64| g;
+                w(0)(0)
+            };
+            let _ = f(0);
+            42
+        }"#,
+    ];
+    for src in accepted {
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(v, Value::I64(42), "{src}");
+    }
+    let refused = [
+        (
+            r#"{
+                let f = |x| {
+                    let a: fn(i64) -> i64 = x;
+                    x > x
+                };
+                f
+            }"#,
+            "must be Ordered here",
+        ),
+        (
+            r#"{
+                let f = |x| {
+                    let a: [fn(i64) -> i64, fn(string) -> string] = x;
+                    x == x
+                };
+                f
+            }"#,
+            "must be Discernible here",
+        ),
+        (
+            r#"{
+                {
+                    let f = |#d = |a: Array<Sh>| array::sort(a), x: i64| d;
+                    let outer = {
+                        let g = |b: i64| {
+                            let w = |a: i64| f;
+                            w(0)(0)
+                        };
+                        g(0)
+                    };
+                    outer(never())
+                };
+                trait Sh { val sh: fn(self) -> i64 };
+                0
+            }"#,
+            "trait Sh used as a type above its declaration",
+        ),
+    ];
+    for (src, needle) in refused {
+        let msg = match eval_modes(src, crate::TEST_REGISTER).await? {
+            Err(msg) => msg,
+            Ok(v) => panic!("must be refused: {src} => {v:?}"),
+        };
+        assert!(msg.contains(needle), "wrong refusal for {src}: {msg}");
+    }
+    Ok(())
+}

@@ -724,9 +724,13 @@
 2	tailloop-overfire-jul2026/02_leaf_variant_in_framed_pass.gx
 1	taint-cache-callee-jul2026/00_callee_interior_bottom.gx
 1	taint-cache-callee-jul2026/01_float_cache_block_param.gx
+0	trait-as-type-above-decl-dec2026/01_trait_in_default_above_decl.gx
 1	transient-prime-park-jul2026/01_refired_deep_rec_superlinear.gx
 1	transient-rebind-init-jul2026/00_capture_wake_const_body.gx
 18	transient-rebind-init-jul2026/01_dynmod_rec_soup.gx
+0	transitive-bound-narrow-dec2026/01_ordered_in_instance_return_union.gx
+0	transitive-bound-narrow-dec2026/02_discernible_pair_in_instance_return_union.gx
+1	transitive-bound-narrow-dec2026/03_ryouko_dec09b.gx
 1	trip-poison-extent-aug2026/01_ride_too_narrow_residue_trip.gx
 1	trip-poison-extent-aug2026/02_ride_too_wide_toplevel.gx
 0	trycatch-rtype-orphan-aug2026/01_struct_add_admission.gx

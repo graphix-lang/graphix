@@ -9,7 +9,9 @@ mod registration;
 
 pub use graphix_types::image::*;
 pub use nodes::{NOT_IMAGED, decode_node, decode_nodes, encode_nodes};
-pub use registration::{NOT_QUIESCENT, ProgramRoot, REGISTRATION_FORMAT, Registration};
+pub use registration::{
+    JIT_ARENA_OOM, NOT_QUIESCENT, ProgramRoot, REGISTRATION_FORMAT, Registration,
+};
 
 use crate::{
     BindId, DynScope, ErrorHandler, FastCall, HandlerKind, LambdaInstanceId, Scope,
