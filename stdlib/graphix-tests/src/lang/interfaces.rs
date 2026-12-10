@@ -3232,7 +3232,7 @@ run!(
 // the refusal.
 run!(
     val_struct_names_the_capture_whose_type_is_the_cell,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64 } but implemented { a: fn(x: '_0: unbound within '_1: unbound within '_2: unbound within 'a: unbound & '_3: unbound) -> '_3: unbound, b: fn(x: '_4: unbound) -> i64 }: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
+    refused_renumbered("val c is declared { a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64 } but implemented { a: fn(x: '_0: unbound within '_1: unbound within '_2: unbound within 'a: unbound within 'a1: unbound above 'a: … & '_3: unbound) -> '_3: unbound, b: fn(x: '_4: unbound) -> i64 }: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::c.a(1), m::c.a(\"s\"))",
     "/test/m.gxi" => "val c: {a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64}",
     "/test/m.gx" => "let p = never(); let q = [p]; let c = {b: |x| array::len(q), a: |x| { p <- x; x }}"
