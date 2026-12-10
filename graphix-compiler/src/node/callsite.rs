@@ -3493,6 +3493,7 @@ impl CallSite {
             unreachable!()
         };
         self.set_callee(Callee::to_static(apply, first_update));
+        ctx.control.rebuilt();
         Ok(())
     }
 

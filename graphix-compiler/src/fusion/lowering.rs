@@ -18,7 +18,10 @@ use crate::{
         },
     },
     node::{
-        bind::Bind, callsite::CallSite, lambda::GXLambda, pattern::StructPatternNode,
+        bind::Bind,
+        callsite::CallSite,
+        lambda::{DefOrigin, GXLambda},
+        pattern::StructPatternNode,
     },
     profile::{self, Phase},
     typ::{Brief, FnArgKind, FnArgType, FnType, Type, TypeRef},
@@ -619,7 +622,7 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     Some(Value::Map(map))
 }
 
-// CR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
+// XCR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
 // `map_key_holds_abstract(x.typ(), env)` for `NodeView::MapQ` (omitting input
 // `m.source.typ()`) and omits `NodeView::FoldQ` completely. For `map::find`,
 // `map::find_map`, key-remapped `map::map`/`map::flat_map`, and `map::fold` over
@@ -633,6 +636,11 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
 // `m.source.typ()` in `NodeView::MapQ`, handle `NodeView::FoldQ(f)` via
 // `f.source.typ()`, and track active typedef expansions (including params, or pop on
 // return) in `map_key_holds_abstract`. (fc-04)
+// 2026-12-10 gemini: Checked map_key_holds_abstract(m.source.typ(), env) in MapQ and
+// handled FoldQ in meets_abstract; keyed map_key_holds_abstract cycle set by (scope,
+// name, resolved params) with pop-on-unwind; regression tests:
+// lang::cr_compiler_fusion::fused_map_ops_with_abstract_keys_install_hooks,
+// fusion::lowering::tests::map_key_holds_abstract_checks_distinct_typedef_instantiations.
 
 /// Whether a kernel built from `n`, its callees included, has any node
 /// that can dispatch through a core-trait value hook (equality, ordering,
@@ -671,7 +679,11 @@ pub(crate) fn meets_abstract(n: &Node, env: &Env) -> bool {
                 m.key.typ().holds_abstract(env)
                     || map_key_holds_abstract(m.source.typ(), env)
             }
-            NodeView::MapQ(_) => map_key_holds_abstract(x.typ(), env),
+            NodeView::MapQ(m) => {
+                map_key_holds_abstract(x.typ(), env)
+                    || map_key_holds_abstract(m.source.typ(), env)
+            }
+            NodeView::FoldQ(f) => map_key_holds_abstract(f.source.typ(), env),
             NodeView::TypeCast(tc) => {
                 tc.n.typ().holds_abstract(env) || tc.target.holds_abstract(env)
             }
@@ -727,16 +739,26 @@ fn pattern_has_literal(pat: &StructPatternNode) -> bool {
 }
 
 fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
-    fn walk(t: &Type, env: &Env, seen: &mut ahash::AHashSet<(ModPath, ModPath)>) -> bool {
+    type RefKey = (ModPath, ModPath, SmallVec<[Type; 2]>);
+    fn walk(t: &Type, env: &Env, seen: &mut ahash::AHashSet<RefKey>) -> bool {
         crate::stack::ensure_sufficient(|| {
             t.with_deref(|r| match r {
                 Some(Type::Map(m)) => m.key.holds_abstract(env),
                 Some(Type::Any) => true,
                 Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
                 Some(Type::Ref(tr)) => {
-                    seen.insert((tr.scope.clone(), tr.name.clone()))
-                        && t.lookup_ref_peek(env)
-                            .is_ok_and(|inner| walk(&inner, env, seen))
+                    let key: RefKey = (
+                        tr.scope.clone(),
+                        tr.name.clone(),
+                        tr.params.iter().map(Type::resolve_tvars).collect(),
+                    );
+                    if !seen.insert(key.clone()) {
+                        return false;
+                    }
+                    let found =
+                        t.lookup_ref_peek(env).is_ok_and(|inner| walk(&inner, env, seen));
+                    seen.remove(&key);
+                    found
                 }
                 _ => false,
             })
@@ -1291,7 +1313,7 @@ pub(crate) fn body_own_fingerprint<'a>(
     (cov, res, callees)
 }
 
-// CR gemini for gemini: [bug/high] `body_fingerprint_bound` (used by `BoundKey::of` in
+// XCR gemini for gemini: [bug/high] `body_fingerprint_bound` (used by `BoundKey::of` in
 // `fusion/mod.rs`) identifies every reachable callee solely by `d.source`, and
 // `RegionPrint::of` (`fusion/share.rs`) records only `g.body().spec().id`, omitting
 // each callee's resolved `enclosing.instances` and resolved `FnType`. Two closures
@@ -1301,27 +1323,74 @@ pub(crate) fn body_own_fingerprint<'a>(
 // the first instantiation's kernel (interp-vs-JIT divergence). Include each reachable
 // callee's resolved `enclosing.instances` and resolved `FnType` in both `BoundKey`
 // (`body_fingerprint_bound`) and `RegionPrint`. (fc-02)
+// 2026-12-10 gemini: Included reachable callees' and forwarded fn args' resolved
+// enclosing.instances and resolved FnType/Type in BoundResolution
+// (body_fingerprint_bound / BoundKey + AbstractId liveness tracking) and CalleePrint
+// (RegionPrint + SlotShare image codec); regression test:
+// lang::cr_compiler_fusion::bound_kernels_distinguish_callee_enclosing_and_ftype.
+
+/// Resolved enclosing instance signatures of `def` (a type written in
+/// the body may name their type variables).
+pub(crate) fn def_enclosing(def: &LambdaDef) -> Box<[FnType]> {
+    match &def.origin {
+        DefOrigin::Source { data, .. } => data
+            .get()
+            .map(|d| d.enclosing.instances.iter().map(|t| t.resolve_tvars()).collect())
+            .unwrap_or_default(),
+        DefOrigin::Runtime(_) => Box::default(),
+    }
+}
+
+/// Resolved enclosing instance signatures of the lambda definition `id`.
+pub(crate) fn callee_enclosing(id: LambdaId, ec: &CompileCtx) -> Box<[FnType]> {
+    ec.lambda_defs
+        .get(&id)
+        .and_then(|v| v.downcast_ref::<LambdaDef>())
+        .map(def_enclosing)
+        .unwrap_or_default()
+}
+
+/// One statically-resolved callee or forwarded function-typed argument
+/// in a run-time bound instance's body fingerprint ([`BoundResolutions`]):
+/// its lambda source identity, its enclosing instance signatures, and
+/// its resolved type at the call site.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BoundResolution {
+    Callee { source: u64, enclosing: Box<[FnType]>, typ: FnType },
+    Arg { source: u64, enclosing: Box<[FnType]>, typ: Type },
+}
+
+impl BoundResolution {
+    pub(crate) fn enclosing(&self) -> &[FnType] {
+        match self {
+            Self::Callee { enclosing, .. } | Self::Arg { enclosing, .. } => enclosing,
+        }
+    }
+}
+
+pub(crate) type BoundResolutions = SmallVec<[BoundResolution; 4]>;
 
 /// Fingerprint `body` by source identity (a definition by its lambda
-/// expression, a handler by order of first appearance), also collecting
-/// every external statically resolved `LambdaId` (callees and forwarded
-/// fn args not defined within `body`) that lives in `ec.lambda_defs` so
+/// expression, its enclosing instance signatures and resolved type, and a
+/// handler by order of first appearance), also collecting every external
+/// statically resolved `LambdaId` (callees and forwarded fn args not
+/// defined within `body`) that lives in `ec.lambda_defs` so
 /// `BoundKernels` can evict entries whose callees have been deleted.
 pub(crate) fn body_fingerprint_bound(
     body: &Node,
     ec: &CompileCtx,
     exclude: LambdaId,
-) -> (QopCoverage, FnResolutions, SmallVec<[LambdaId; 2]>) {
+) -> (QopCoverage, BoundResolutions, SmallVec<[LambdaId; 2]>) {
     let mut cov = QopCoverage::new();
-    let mut res = FnResolutions::new();
+    let mut res = BoundResolutions::new();
     let mut callees: SmallVec<[LambdaId; 2]> = SmallVec::new();
     let mut own_lambdas: LPooled<IntSet<u64>> = LPooled::take();
     let mut handlers: LPooled<Vec<(BindId, ExprId)>> = LPooled::take();
-    let def = |id: LambdaId| {
+    let def_info = |id: LambdaId| {
         ec.lambda_defs
             .get(&id)
             .and_then(|v| v.downcast_ref::<LambdaDef>())
-            .map_or(u64::MAX, |d| d.source.inner())
+            .map_or((u64::MAX, Box::default()), |d| (d.source.inner(), def_enclosing(d)))
     };
     fusion::for_each_reachable_node(body, &mut |n| match n.view() {
         NodeView::Lambda(l) => {
@@ -1340,20 +1409,24 @@ pub(crate) fn body_fingerprint_bound(
             None => cov.push(u64::MAX),
         },
         NodeView::CallSite(cs) => {
-            let callee_id = match cs.resolved_apply() {
-                Some(ApplyView::Lambda(callee)) => callee.id(),
-                _ => match cs
-                    .deferred_collection(ec)
-                    .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
-                {
-                    Some(id) => id,
+            let (callee_id, callee_typ) = match cs.resolved_apply() {
+                Some(ApplyView::Lambda(callee)) => (
+                    callee.id(),
+                    cs.resolved_ftype().unwrap_or_else(|| callee.typ()).resolve_tvars(),
+                ),
+                _ => match cs.deferred_collection(ec).and_then(|v| {
+                    let d = v.downcast_ref::<LambdaDef>()?;
+                    Some((d.id, cs.ftype().unwrap_or(&d.typ).resolve_tvars()))
+                }) {
+                    Some(pair) => pair,
                     None => return,
                 },
             };
             if !callees.contains(&callee_id) {
                 callees.push(callee_id);
             }
-            res.push(def(callee_id));
+            let (source, enclosing) = def_info(callee_id);
+            res.push(BoundResolution::Callee { source, enclosing, typ: callee_typ });
             each_arg_node(cs, &mut |a: &Node| {
                 if !a.typ().is_function(&ec.env) {
                     return;
@@ -1364,7 +1437,12 @@ pub(crate) fn body_fingerprint_bound(
                 {
                     callees.push(id);
                 }
-                res.push(id.map_or(u64::MAX, def));
+                let (source, enclosing) = id.map_or((u64::MAX, Box::default()), def_info);
+                res.push(BoundResolution::Arg {
+                    source,
+                    enclosing,
+                    typ: a.typ().resolve_tvars(),
+                });
             });
         }
         _ => (),
@@ -2146,5 +2224,56 @@ mod tests {
         }
         assert!(unfolds_past(&typ, FUSION_SIZE_CAP));
         assert!(unfolds_past(&typ, u32::MAX));
+    }
+
+    #[test]
+    fn map_key_holds_abstract_checks_distinct_typedef_instantiations() {
+        use crate::{
+            SourcePosition,
+            expr::{Origin, TypeDefBody},
+            typ::{AbstractId, MapType, TVar},
+        };
+        let mut env = Env::default();
+        let scope = ModPath::root();
+        let name = ModPath::from(["MyMap"]);
+        let param = TVar::empty_named(arcstr::literal!("k"));
+        let map_body = Type::Map(Gc::new(MapType {
+            key: Type::TVar(param.clone()),
+            value: Type::Primitive(Typ::I64.into()),
+        }));
+        env.deftype(
+            &scope,
+            "MyMap",
+            Arc::from_iter([(param, None)]),
+            &TypeDefBody::Alias(map_body),
+            true,
+            None,
+            SourcePosition::default(),
+            SourcePosition::default(),
+            Arc::new(Origin::default()),
+        )
+        .unwrap();
+        let int_map = Type::Ref(Gc::new(TypeRef::new(
+            scope.clone(),
+            name.clone(),
+            GcSlice::from_iter([Type::Primitive(Typ::I64.into())]),
+            None,
+            None,
+        )));
+        let abs_key = Type::Abstract {
+            id: AbstractId::of(&scope, "AbsKey"),
+            params: GcSlice::from_iter([]),
+        };
+        let abs_map = Type::Ref(Gc::new(TypeRef::new(
+            scope,
+            name,
+            GcSlice::from_iter([abs_key]),
+            None,
+            None,
+        )));
+        assert!(!map_key_holds_abstract(&int_map, &env));
+        assert!(map_key_holds_abstract(&abs_map, &env));
+        let union = Type::Set(GcSlice::from_iter([int_map, abs_map]));
+        assert!(map_key_holds_abstract(&union, &env));
     }
 }

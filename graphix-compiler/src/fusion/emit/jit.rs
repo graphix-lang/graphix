@@ -578,7 +578,7 @@ fn code_len(rec: &BodyRecord) -> usize {
         + rec.chunks().iter().map(|c| c.bytes.len()).sum::<usize>()
 }
 
-// CR gemini for gemini: [bug/high] `JIT_ARENA_RESERVE` (256 MiB) and `JIT_ARENA_MAX`
+// XCR gemini for gemini: [bug/high] `JIT_ARENA_RESERVE` (256 MiB) and `JIT_ARENA_MAX`
 // (2 GiB - 1), plus `arena_sizes` doubling on exhaustion and `Arena::new`'s page-size
 // `align_up`, exceed AArch64's `Reloc::Arm64Call` (`BL imm26`) +/-128 MiB PC-relative
 // reach for `Linkage::Local` colocated calls (`Names::local`). On `aarch64`, once a
@@ -588,21 +588,43 @@ fn code_len(rec: &BodyRecord) -> usize {
 // `JIT_ARENA_MAX` and `JIT_ARENA_RESERVE` on `cfg!(target_arch = "aarch64")` to
 // `<= 128 * 1024 * 1024` (accounting for `Arena::new` page alignment so the reserved
 // span never exceeds 128 MiB). (fc-05)
+// 2026-12-10 gemini: Capped AArch64 JIT_ARENA_RESERVE to 64 MiB and JIT_ARENA_MAX to
+// 128 MiB via arena_limits so Arena::new page alignment never exceeds BL imm26 ±128
+// MiB reach and generations roll over cleanly; regression test:
+// fusion::emit::jit::tests::aarch64_arena_limits_stay_within_bl_reach.
+
+/// Initial arena reservation and colocated-call PC-relative limit for an
+/// architecture: AArch64 `BL imm26` reaches ±128 MiB (128 MiB is a power
+/// of two, so `Arena::new`'s page alignment never exceeds it); x86-64
+/// `CALL rel32` reaches ±2 GiB.
+const fn arena_limits(aarch64: bool) -> (usize, usize) {
+    if aarch64 {
+        (64 * 1024 * 1024, 128 * 1024 * 1024)
+    } else {
+        (256 * 1024 * 1024, 2 * 1024 * 1024 * 1024 - 1)
+    }
+}
 
 /// The arena a generation reserves unless `GRAPHIX_JIT_ARENA` (bytes) says
 /// otherwise.
-const JIT_ARENA_RESERVE: usize = 256 * 1024 * 1024;
+const JIT_ARENA_RESERVE: usize = arena_limits(cfg!(target_arch = "aarch64")).0;
 
 /// The largest arena a generation reserves: a colocated call's PC-relative
-/// relocation reaches ±2GiB.
-const JIT_ARENA_MAX: usize = 2 * 1024 * 1024 * 1024 - 1;
+/// relocation reach (±128 MiB on AArch64, ±2 GiB on x86-64).
+const JIT_ARENA_MAX: usize = arena_limits(cfg!(target_arch = "aarch64")).1;
+
+/// The arenas fresh generations reserve from `first`, each twice the last
+/// up to and including `max`.
+fn arena_sizes_up_to(first: usize, max: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(first), move |&a| {
+        (a < max).then(|| a.saturating_mul(2).min(max))
+    })
+}
 
 /// The arenas the fresh generations an install tries reserve, from
 /// `first`: each twice the last, up to and including [`JIT_ARENA_MAX`].
 fn arena_sizes(first: usize) -> impl Iterator<Item = usize> {
-    std::iter::successors(Some(first), |&a| {
-        (a < JIT_ARENA_MAX).then(|| a.saturating_mul(2).min(JIT_ARENA_MAX))
-    })
+    arena_sizes_up_to(first, JIT_ARENA_MAX)
 }
 
 /// The arena a generation reserves first: `GRAPHIX_JIT_ARENA` (bytes),
@@ -626,9 +648,10 @@ impl Generation {
     fn new(isa: &OwnedTargetIsa, arena: usize, jit: &SArc<AtomicUsize>) -> Result<Self> {
         let _profile = profile::phase(Phase::JitInit);
         let mut builder = JITBuilder::with_isa(isa.clone(), default_libcall_names());
-        // One contiguous reservation: colocated (Linkage::Local) calls use a
-        // ±2GiB PC-relative relocation and finalize panics if two functions
-        // land further apart. `GRAPHIX_JIT_ARENA` (bytes) overrides the size.
+        // One contiguous reservation: colocated (Linkage::Local) calls use
+        // PC-relative relocations (±128 MiB on AArch64, ±2 GiB on x86-64)
+        // and finalize fails if two functions land further apart.
+        // `GRAPHIX_JIT_ARENA` (bytes) overrides the size.
         let committed = SArc::new(AtomicUsize::new(0));
         let counted = Committed { generation: committed.clone(), jit: jit.clone() };
         builder.memory_provider(Box::new(
@@ -1176,6 +1199,14 @@ impl Emission {
 
     /// A region's attempt starts: what it caches stays only if it emits.
     pub(crate) fn attempt(&mut self) {
+        debug_assert!(
+            self.attempt_kernels.iter().all(|key| {
+                self.caches.kernel(key).is_none_or(|info| {
+                    self.caches.by_kernel(&kernel_abi::kernel_key(&info.kernel)).is_some()
+                })
+            }),
+            "a previous attempt stranded a bodyless kernel cache entry"
+        );
         self.attempt_kernels.clear()
     }
 
@@ -2475,8 +2506,39 @@ mod tests {
     #[test]
     fn exhaustion_tries_fresh_arenas_up_to_the_colocated_range() {
         assert_eq!(arena_sizes(JIT_ARENA_MAX).collect::<Vec<_>>(), [JIT_ARENA_MAX]);
-        let r = JIT_ARENA_RESERVE;
-        assert_eq!(arena_sizes(r).collect::<Vec<_>>(), [r, 2 * r, 4 * r, JIT_ARENA_MAX]);
+        let (r_x64, max_x64) = arena_limits(false);
+        assert_eq!(
+            arena_sizes_up_to(r_x64, max_x64).collect::<Vec<_>>(),
+            [r_x64, 2 * r_x64, 4 * r_x64, max_x64]
+        );
+        let (r_arm, max_arm) = arena_limits(true);
+        assert_eq!(
+            arena_sizes_up_to(r_arm, max_arm).collect::<Vec<_>>(),
+            [r_arm, max_arm]
+        );
+    }
+
+    #[test]
+    fn aarch64_arena_limits_stay_within_bl_reach() {
+        const BL_REACH: usize = 128 * 1024 * 1024;
+        let (reserve, max) = arena_limits(true);
+        assert!(reserve <= max);
+        assert!(max <= BL_REACH);
+        let align_up = |n: usize, page: usize| (n + page - 1) & !(page - 1);
+        for page in [4 * 1024, 16 * 1024, 64 * 1024] {
+            for sz in arena_sizes_up_to(reserve, max) {
+                assert!(
+                    align_up(sz, page) <= BL_REACH,
+                    "size {sz} aligned to page {page} exceeds ±128 MiB BL reach"
+                );
+            }
+            for n in [page, max - 1, max] {
+                assert!(
+                    align_up(n, page) <= BL_REACH,
+                    "override {n} aligned to page {page} exceeds ±128 MiB BL reach"
+                );
+            }
+        }
     }
 
     /// An allocation the arena refuses for a reason other than room

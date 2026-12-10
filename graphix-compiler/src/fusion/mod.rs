@@ -30,7 +30,7 @@ use crate::{
         self,
         callsite::CallNode,
         genn,
-        lambda::{DefOrigin, GXLambda, loop_callback},
+        lambda::{GXLambda, loop_callback},
     },
     profile::{self, Phase},
     typ::{AbstractId, Brief, FnType, Type},
@@ -396,7 +396,9 @@ pub(crate) struct BoundKey {
     enclosing: Box<[FnType]>,
     captures: Box<[Type]>,
     coverage: lowering::QopCoverage,
-    resolutions: lowering::FnResolutions,
+    resolutions: lowering::BoundResolutions,
+    ref_slots: Box<[u32]>,
+    all_mapped: bool,
 }
 
 impl BoundKey {
@@ -405,15 +407,7 @@ impl BoundKey {
         g: &GXLambda,
         ctx: &CompileCtx,
     ) -> (Self, SmallVec<[LambdaId; 2]>, SmallVec<[AbstractId; 2]>) {
-        let enclosing = match &def.origin {
-            DefOrigin::Source { data, .. } => data
-                .get()
-                .map(|d| {
-                    d.enclosing.instances.iter().map(|t| t.resolve_tvars()).collect()
-                })
-                .unwrap_or_default(),
-            DefOrigin::Runtime(_) => Box::default(),
-        };
+        let enclosing = lowering::def_enclosing(def);
         let mut captures: LPooled<Vec<Type>> = LPooled::take();
         def.captured_ids(&mut |id| {
             if let Some(b) = ctx.env.by_id.get(&id) {
@@ -422,12 +416,16 @@ impl BoundKey {
         });
         let (coverage, resolutions, callees) =
             lowering::body_fingerprint_bound(g.body(), ctx, def.id);
+        let RegionInputs { mut ref_slots, all_mapped, .. } =
+            collect_region_inputs(g.body(), ctx);
         let key = Self {
             typ: g.typ().resolve_tvars(),
             enclosing,
             captures: captures.drain(..).collect(),
             coverage,
             resolutions,
+            ref_slots: ref_slots.drain(..).collect(),
+            all_mapped,
         };
         let mut abstract_ids = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<(ModPath, ModPath)>> = LPooled::take();
@@ -456,6 +454,33 @@ impl BoundKey {
                 &mut seen_fns,
                 &mut abstract_ids,
             );
+        }
+        for r in key.resolutions.iter() {
+            for ft in r.enclosing() {
+                collect_fn_abstract_ids(
+                    ft,
+                    &ctx.env,
+                    &mut seen_refs,
+                    &mut seen_fns,
+                    &mut abstract_ids,
+                );
+            }
+            match r {
+                lowering::BoundResolution::Callee { typ, .. } => collect_fn_abstract_ids(
+                    typ,
+                    &ctx.env,
+                    &mut seen_refs,
+                    &mut seen_fns,
+                    &mut abstract_ids,
+                ),
+                lowering::BoundResolution::Arg { typ, .. } => collect_abstract_ids(
+                    typ,
+                    &ctx.env,
+                    &mut seen_refs,
+                    &mut seen_fns,
+                    &mut abstract_ids,
+                ),
+            }
         }
         (key, callees, abstract_ids)
     }
@@ -1022,6 +1047,11 @@ impl FusionCtx {
         matches!(self.share, Some(share::Share::Reuse { .. }))
     }
 
+    /// A prototype walk collecting attempts into a share table.
+    pub(crate) fn collecting(&self) -> bool {
+        matches!(self.share, Some(share::Share::Collect { .. }))
+    }
+
     pub fn new() -> Self {
         Self {
             jit: Arc::new(parking_lot::Mutex::new(JitSlot::Unbuilt)),
@@ -1049,33 +1079,69 @@ pub(crate) struct FreeVarInput {
     pub(crate) typ: Type,
 }
 
+/// External inputs of a region in structural first-appearance order,
+/// together with the slot index assigned to each external `Ref`
+/// occurrence visited in deterministic walk order.
+pub(crate) struct RegionInputs {
+    pub(crate) inputs: LPooled<Vec<FreeVarInput>>,
+    pub(crate) ref_slots: LPooled<Vec<u32>>,
+    pub(crate) all_mapped: bool,
+}
+
 /// Collect every external Ref of the subtree (referenced but not bound
-/// inside it) and resolve each to a [`FreeVarInput`]. A statically
-/// resolved lambda's captures surface here through `CallSite::refs`,
-/// which is what makes capture forwarding automatic. Slots with no
-/// kernel-input representation are skipped; emitting such a Ref later
-/// fails the build.
-pub(crate) fn collect_region_inputs(
-    subtree: &dyn Update,
-    ctx: &CompileCtx,
-) -> LPooled<Vec<FreeVarInput>> {
+/// inside it) and resolve each to a [`FreeVarInput`], ordered by first
+/// appearance in the region's deterministic structural walk rather than
+/// global `BindId` order. A statically resolved lambda's captures surface
+/// here through `CallSite::refs`, which is what makes capture forwarding
+/// automatic. Slots with no kernel-input representation are skipped;
+/// emitting such a Ref later fails the build.
+pub(crate) fn collect_region_inputs(subtree: &Node, ctx: &CompileCtx) -> RegionInputs {
     let mut refs = Refs::default();
     subtree.refs(&mut refs);
-    let mut out: LPooled<Vec<FreeVarInput>> = LPooled::take();
-    let mut seen: LPooled<nohash::IntSet<BindId>> = LPooled::take();
+    let mut ext: LPooled<nohash::IntMap<BindId, FreeVarInput>> = LPooled::take();
     refs.with_external_refs(|id| {
-        if !seen.insert(id) {
+        if ext.contains_key(&id) {
             return;
         }
         if let Some(fv) = free_var_input(id, ctx) {
-            out.push(fv);
+            ext.insert(id, fv);
         }
     });
-    // `Refs` iterates in set order, which varies with absolute BindId
-    // values across processes; BindIds allocate in compile order, so
-    // sorting makes the signature source-order-stable.
-    out.sort_by_key(|fv| fv.bind_id);
-    out
+    let mut inputs: LPooled<Vec<FreeVarInput>> = LPooled::take();
+    let mut ref_slots: LPooled<Vec<u32>> = LPooled::take();
+    if ext.is_empty() {
+        return RegionInputs { inputs, ref_slots, all_mapped: true };
+    }
+    let mut slot_of: LPooled<nohash::IntMap<BindId, u32>> = LPooled::take();
+    let mut visit_id = |id: BindId| {
+        if let Some(&slot) = slot_of.get(&id) {
+            ref_slots.push(slot);
+        } else if let Some(fv) = ext.remove(&id) {
+            let slot = inputs.len() as u32;
+            slot_of.insert(id, slot);
+            inputs.push(fv);
+            ref_slots.push(slot);
+        }
+    };
+    for_each_reachable_node(subtree, &mut |n| match n.view() {
+        NodeView::Ref(r) => visit_id(r.id),
+        NodeView::FusedKernel(k) => {
+            for feeder in k.feeders() {
+                if let NodeView::Ref(r) = feeder.view() {
+                    visit_id(r.id);
+                }
+            }
+        }
+        _ => (),
+    });
+    let all_mapped = ext.is_empty();
+    if !all_mapped {
+        let mut rest: LPooled<Vec<FreeVarInput>> =
+            ext.drain().map(|(_, fv)| fv).collect();
+        rest.sort_by_key(|fv| fv.bind_id);
+        inputs.extend(rest.drain(..));
+    }
+    RegionInputs { inputs, ref_slots, all_mapped }
 }
 
 /// Resolve binding `id` to its [`FreeVarInput`], or `None` if its type
@@ -1722,6 +1788,9 @@ fn take_attempt(
 ) -> anyhow::Result<()> {
     let blocker = match attempt {
         FusionAttempt::Fused(new) => {
+            if let NodeView::FusedKernel(k) = new.view() {
+                k.plan_fork(ctx);
+            }
             ctx.discard(std::mem::replace(child, new));
             check_node_attributes(child, ctx)?;
             return Ok(());
@@ -1729,6 +1798,9 @@ fn take_attempt(
         FusionAttempt::Refused(blocker) => blocker,
     };
     if let Some(new) = try_fuse_feeding_args(child, ctx, blocker)? {
+        if let NodeView::FusedKernel(k) = new.view() {
+            k.plan_fork(ctx);
+        }
         ctx.discard(std::mem::replace(child, new));
         check_node_attributes(child, ctx)?;
         return Ok(());
@@ -2186,10 +2258,10 @@ fn try_fuse(
     };
     drop(phase);
     if ctx.fusion.reusing() {
-        return Ok(share::reuse(ctx, node, &return_type));
+        return share::reuse(ctx, node, &return_type);
     }
-    let mut attempt = build_region(node, own, ctx, return_type)?;
-    share::record(ctx, node, &mut attempt);
+    let (mut attempt, print_refs) = build_region(node, own, ctx, return_type)?;
+    share::record(ctx, node, &mut attempt, print_refs);
     Ok(attempt)
 }
 
@@ -2238,7 +2310,7 @@ fn build_region(
     own: Option<&GXLambda>,
     ctx: &mut CompileCtx,
     return_type: Type,
-) -> anyhow::Result<FusionAttempt> {
+) -> anyhow::Result<(FusionAttempt, Option<(Box<[u32]>, bool)>)> {
     ctx.fusion.stats.attempted += 1;
     let phase = profile::phase(Phase::Builtins);
     // `apply_sites` lets `CallSite::emit_clif` lower a registered site
@@ -2247,11 +2319,12 @@ fn build_region(
     if let Err(blocker) = lowering::walk_node_for_builtin_calls(node, ctx, &mut discovery)
     {
         ctx.fusion.stats.rejected_before_emit += 1;
-        return refuse(ctx, &blocker.spec, &blocker.reason);
+        return Ok((refuse(ctx, &blocker.spec, &blocker.reason)?, None));
     }
     drop(phase);
     let phase = profile::phase(Phase::Inputs);
-    let inputs = collect_region_inputs(&**node, ctx);
+    let RegionInputs { inputs, mut ref_slots, all_mapped } =
+        collect_region_inputs(node, ctx);
     drop(phase);
     let phase = profile::phase(Phase::Callees);
     ctx.fusion.emission()?.attempt();
@@ -2265,11 +2338,14 @@ fn build_region(
             );
             ctx.fusion.record_failure(node.spec(), &reason);
         }
-        return refuse(
-            ctx,
-            spec,
-            "two instances in one region call this site's lambda apart",
-        );
+        return Ok((
+            refuse(
+                ctx,
+                spec,
+                "two instances in one region call this site's lambda apart",
+            )?,
+            None,
+        ));
     }
     let source_id = node.spec().id;
     let kernel = Arc::new(sig_from_params(
@@ -2336,9 +2412,15 @@ fn build_region(
                     for_each_node(node, &mut |n| inside |= n.spec().id == spec.id);
                     inside
                 });
-            return refuse(ctx, blocker.unwrap_or_else(|| node.spec()), &why);
+            return Ok((
+                refuse(ctx, blocker.unwrap_or_else(|| node.spec()), &why)?,
+                None,
+            ));
         }
     };
+    for n in lambdas.decorated.iter() {
+        check_attribute_targets(n, ctx)?;
+    }
     let facts = crate::analysis::region_facts(node, ctx);
     let n = kernel_node(ctx, node, facts, &inputs, kernel, wrapped);
     log::debug!(
@@ -2368,11 +2450,10 @@ fn build_region(
     if ctx.fusion.unlinked() >= LINK_BATCH {
         ctx.fusion.link_batch();
     }
-    for n in lambdas.decorated.iter() {
-        check_attribute_targets(n, ctx)?;
-    }
     ctx.attr_absorbed.lock().extend(lambdas.decorated.iter().map(|n| n.spec().id));
-    Ok(FusionAttempt::Fused(n))
+    let print_refs =
+        ctx.fusion.collecting().then(|| (ref_slots.drain(..).collect(), all_mapped));
+    Ok((FusionAttempt::Fused(n), print_refs))
 }
 
 /// The region inputs the parent body itself needs bound in its env: every
