@@ -121,6 +121,17 @@ pub(crate) fn emit_map_new_node(
     let check =
         entries.chunks_exact(2).any(|kv| kv[0].typ().orders_refs(cx.ctx.type_env));
     let check = cx.b.ins().iconst(types::I64, check as i64);
+    // CR gemini for gemini: [bug/medium] When `orders_refs` key checking fails on an
+    // `Abstract`/`Error` key containing refs or functions, `graphix_map_finalize` (here)
+    // and `graphix_map_ref` (in `emit_map_ref_node`) return `TagValue::phantom()`
+    // (`NULL | TAINT | STALE`). `producer_disc` and `propagate_flags` OR into
+    // `base`/`rdisc` without clearing `STALE`, so JIT emits `STALE_BOTTOM` even when an
+    // input fired, diverging from the interpreter (`node/map.rs` `Map::update` and
+    // `MapRef::update` emit `Tag::FRESH_BOTTOM`). Both helpers also run key-ordering
+    // checks and log failures even when another operand is already tainted. Strip `STALE`
+    // from `base`/`rdisc` (or have `graphix_map_finalize` and `graphix_map_ref` return
+    // `TagValue::fresh_bottom()`) and skip key checks when any operand is tainted.
+    // (fe-06)
     let call = cx.call_helper("graphix_map_finalize", &[buf, check])?;
     let (base, payload) = (call[0], call[1]);
     let disc = producer_disc(cx, base, &discs);
@@ -1472,6 +1483,11 @@ pub(super) fn emit_never(
     args: &[Node],
     kind: AbiKind,
 ) -> Result<CompiledExpr> {
+    // CR gemini for gemini: [bug/low] `emit_never` calls `emit_bottom_of_kind` (which
+    // clones `EMPTY_ARR` via `graphix_valarray_empty` for composite kinds) before
+    // emitting `args`, without registering `cv` with `cx.hold(...)`. If evaluating any
+    // argument triggers `emit_pending_abort`, `cv`'s `ValArray` refcount is leaked. Emit
+    // and discard `args` before calling `emit_bottom_of_kind(cx, kind)`. (fe-08)
     let cv = emit_bottom_of_kind(cx, kind)?;
     for arg in args.iter() {
         let av = arg.emit_clif(cx)?;

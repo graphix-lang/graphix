@@ -1622,6 +1622,20 @@ impl Type {
         }
     }
 
+    // CR gemini for gemini: [bug/critical] `Type::cast_abstract` (and `Type::cast_inner`
+    // for `Type::Set` via `union_has_abstract_id`) bypasses `Cast` impl checks and
+    // skips `to_value` across distinct instantiations of one parametric abstract type.
+    // Casting `Vault<i64>` via `Any` to `Vault<string>` (with `impl Cast for
+    // Vault<string> {}`) matches `held = Some(g)` (`g.id == *id`), fails structural
+    // `g.params == *params` (which also mismatches typedef aliases vs `is_a`), skips
+    // `cast_out_abstract` because `held.is_none()` is false, and under
+    // `CastHook::Representation` directly unwraps `g.payload` without checking `Cast`
+    // for `Vault<i64>`. Repro: `type Vault<'a> = Abstract<'a>; impl Cast for
+    // Vault<string> {}; let secret = |x: i64| -> Vault<i64> Vault(x); let a: Any =
+    // secret(12345); cast<string>(cast<Vault<string>>(a)$)$` leaks `"12345"`. Return
+    // `Ok(None)` when `self.is_a(env, v)`, otherwise route any `GxAbstract` with
+    // `!wrapped` unconditionally through `cast_out_abstract` (and in `Type::Set`
+    // whenever `!self.is_a(env, v)`), removing `held.map_or(v, |g| &g.payload)`. (ti-05)
     /// The abstract type `self`'s reading of `v`. Text (`wrapped`) holds
     /// it as an object of one entry keyed by the type's name, the data
     /// inside; `Transparent<T>` holds what `T` holds there without the
@@ -2265,6 +2279,21 @@ struct ScrutineeFacts {
 }
 
 impl ScrutineeFacts {
+    // CR gemini for gemini: [bug/critical] `ScrutineeFacts::shallow` passes
+    // `self.any.then_some(m)` to `shallowify`, and `shallowify` preserves a payload
+    // predicate `pp` only when `holds_any(mp)` is true, blanking narrowed composite
+    // predicates to `` `Wrap(Any) `` in guarded `select` arm prologues (interpreter
+    // `Select::update` / `PatternNode::shallow_discriminant` and JIT
+    // `emit_narrowed_test` -> `emit_inferred_guard_cond`). Repro: `let log = never();
+    // let f = |v: `Wrap([i64, string])| select v { `Wrap(string) as _ => 0, `Wrap(n)
+    // if { log <- n; n + 1 > 0 } => n, _ => 1 }; f(any(`Wrap("hello"), `Wrap(1)))`
+    // panics JIT in `FusedKernel` (`String("hello")` in `Scalar(I64)` slot) and fails
+    // with `arith error` in interp. Also `any_part` calls `ref_key` without
+    // `resolve_in(env)` and `shapes_collide` fails to expand `Ref`/nested `Set` or
+    // check `map`/`error` collisions. Pass `Some(m)` unconditionally to `shallowify`,
+    // drop the `holds_any(mp)` gate so `pp` blanks to `Any` only when
+    // `!mp.has_unbound() && pp.decided_holds(env, mp)`, use `resolve_in` in `any_part`,
+    // and flatten `Ref`/`Set` and check `map`/`error` in `shapes_collide`. (ti-06)
     /// `p`, of the facts `pf`, shallowed against the member it meets. The
     /// shape decides `p` only where one member has it and `p` can match
     /// that member (an instance's scrutinee may be another member of
@@ -3375,6 +3404,19 @@ fn rep_collision(
                         (rust_backed && !same)
                             .then(|| Indiscernible::Pair(a.clone(), b.clone()))
                     }
+                    // CR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
+                    // referents and `Type::Fn` with `==` (`TVar::eq`, which equates any
+                    // two distinct unbound cells `'a == 'b`), and Rust-backed `Abstract`
+                    // params with `union_identical` (also affected by `(ti-07)`),
+                    // missing runtime-form collisions on distinct unbound/rigid TVars.
+                    // Repro: `let eq = |x: [&'a, &'b], y: [&'a, &'b]| x == y; let a = 1;
+                    // let b = "hi"; let x: [&i64, &string] = &a; let y: [&i64, &string]
+                    // = &b; eq(x, y)` passes `Discernible` via `hold_declared_in` ->
+                    // `holds_sealed` and runs on indiscernible `[&i64, &string]`. Use
+                    // `strictly_identical` (or fixed `union_identical` once `(ti-07)` is
+                    // fixed) instead of `x == y` for `ByRef`/`Fn` and check `Abstract`
+                    // params accordingly. (ti-22)
+
                     // a runtime test can't tell a reference's mutability
                     (Type::ByRef(m0, x), Type::ByRef(m1, y)) if m0 == m1 && x == y => {
                         None
@@ -3517,6 +3559,16 @@ impl Indiscernible {
     }
 }
 
+// CR gemini for gemini: [bug/high] `NUMBERS_ORDERED` defaults to `false` outside the
+// `numbers_ordered` wrappers in `bounds/mod.rs`, so `lookup_ref_with(env, false)` ->
+// `hold_bounds_of(..., false)` rejects `OrdBox<[i64, f64]>` in runtime `Type::is_a`,
+// `cast_inner`, and non-bounds `holds`/`dispatch_arms` even though `bounds` accepts
+// `type OrdBox<'a: Ordered> = { v: 'a }; let x: [OrdBox<[i64, f64]>, null] = { v: 1 }`.
+// Furthermore `rep_ambiguity` caches `Judgment::Ordered` in `tv.ground_verdict`
+// without keying on `NUMBERS_ORDERED`, poisoning cached verdicts across modes. Remove
+// `NUMBERS_ORDERED` and the obsolete `Indiscernible::Numbers` refusal clauses in
+// `open_collision`, `rep_collision`, and `rep_ambiguity` so `Ordered` agrees with
+// `bounds` everywhere. (ti-21)
 thread_local! {
     /// The judgment in progress orders numbers of different types, as the
     /// run-time order does ([`numbers_ordered`]).

@@ -1553,6 +1553,23 @@ impl StructPatternNode {
         self.may_admit_memo(env, typ, &mut memo)
     }
 
+    // CR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
+    // and `StructPatternNode::part` (backing `matched_part`) ignore
+    // `StructWidth::Named`, causing JIT to silently delete matching `select`
+    // arms. When a partial struct pattern (`{ b, .. }`) is nested in a tuple,
+    // variant, or-pattern, struct, or array over a union of struct layouts
+    // (bypassing `Solving::one_layout`, which only checks top-level
+    // `Pat::Struct`), `StructPatternNode::realign_decided` sets
+    // `StructWidth::Named` and leaves `binds[k].1` at its initial index `0`.
+    // Repro: `let s: [{a: i64, b: i64}, {a: i64, b: i64, c: i64}] = {a: 1, b: 42};
+    // select (s, 0) { ({ b, .. }, _) => b, _ => 0 }`. The interpreter reads `"b"`
+    // by name and returns `42`, whereas `read_at` checks `binds[k].1 == at`
+    // (`0 == 1`, false for both members), so `may_admit` returns `false` and
+    // `emit_select_arms` drops arm 0 before `emit_composite_pattern_cond` can
+    // bail on `StructWidth::Named`, returning `0`. In `may_admit_memo`, return
+    // `true` from `read_at` when `matches!(width, StructWidth::Named(_))`; in
+    // `part`, check `fs.iter().any(|(f, _, _)| f == n)` for `StructWidth::Named`
+    // as `covers_inner` already does. (nd-01)
     fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
         ensure_sufficient(|| {
             if self.holds_abstract() {
@@ -3026,6 +3043,24 @@ impl PatternNode {
         self.guard.as_ref().and_then(|g| g.node.as_prune()).map(|p| p.boundary_ref())
     }
 
+    // CR gemini for gemini: [bug/high] `PatternNode::bind_tentative` and
+    // `PatternNode::retract` drop same-cycle `<-` writes to a guarded `select`
+    // arm's pattern bind and expose written values to the guard. Select pattern
+    // binds are legal `<-` targets (`Connect::compile`, `write_mismatch`). On a
+    // cycle where a queued `x <- ev` delivers into `ctx.event.variables` while
+    // the scrutinee is quiet (`Select::update` calls `bind_tentative` with
+    // `held = true`), `bind_tentative` saves only `ctx.rt.store_get(&id)` (not
+    // `ctx.event.variables`) and leaves `ctx.event.variables[id]` unmasked, then
+    // `retract` unconditionally calls `ctx.event.variables.remove(&id)`. With a
+    // guard not reading `x` (`x if flag => { x <- ev; x + 1 }`), the arm runs
+    // `ChainOut::Quiet` after `x` was removed from `event.variables`, so `Ref(x)`
+    // returns `Tag::STALE` and `dense_gate!` swallows the update. With
+    // `x if x > 0`, the guard reads the written value instead of the scrutinee:
+    // a failing write spuriously deselects the arm, and a passing write fires the
+    // guard so `Select::update` calls `bind_event` and overwrites `x` back to the
+    // scrutinee. Save and restore each bind's prior `ctx.event.variables` entry
+    // across `bind_tentative`/`retract` (masking it during guard evaluation even
+    // when `held` is true) instead of calling `remove`. (nd-06)
     /// [`Self::bind_event`] for a guard's tick, returning the store
     /// entries it replaced for [`Self::retract`]. `held`: the guard ran on
     /// these leaves at its last consult, which was the select's last run,

@@ -578,6 +578,17 @@ fn code_len(rec: &BodyRecord) -> usize {
         + rec.chunks().iter().map(|c| c.bytes.len()).sum::<usize>()
 }
 
+// CR gemini for gemini: [bug/high] `JIT_ARENA_RESERVE` (256 MiB) and `JIT_ARENA_MAX`
+// (2 GiB - 1), plus `arena_sizes` doubling on exhaustion and `Arena::new`'s page-size
+// `align_up`, exceed AArch64's `Reloc::Arm64Call` (`BL imm26`) +/-128 MiB PC-relative
+// reach for `Linkage::Local` colocated calls (`Names::local`). On `aarch64`, once a
+// generation commits past 128 MiB and links a caller to a callee >128 MiB away,
+// `JITModule::finalize_definitions` fails with a relocation-range error (not
+// `ArenaExhausted`), panicking the runtime in `Jit::install_or_panic`. Gate
+// `JIT_ARENA_MAX` and `JIT_ARENA_RESERVE` on `cfg!(target_arch = "aarch64")` to
+// `<= 128 * 1024 * 1024` (accounting for `Arena::new` page alignment so the reserved
+// span never exceeds 128 MiB). (fc-05)
+
 /// The arena a generation reserves unless `GRAPHIX_JIT_ARENA` (bytes) says
 /// otherwise.
 const JIT_ARENA_RESERVE: usize = 256 * 1024 * 1024;
@@ -921,6 +932,20 @@ impl WrappedKernel {
         self.meets_abstract.encode(buf)?;
         record_encode(self.wrapper(), buf)
     }
+
+    // CR gemini for gemini: [bug/high] `WrappedKernel::image_decode` and
+    // `Jit::load_wrapped` do not validate decoded layout metadata or record kind on a
+    // corrupt image: (1) uncapped `state_words` and `capture_slots` varints cause an
+    // immediate OOM abort in `FusedKernel::new` / `FusedKernel::update`; (2) unvalidated
+    // `SiteAnchor::rel` and `SelfBlock::rel` indices cause out-of-bounds panics in
+    // `FusedKernel::free_state` (including Drop during rollback -> double-panic abort);
+    // (3) unchecked `wrapper.kind` allows a `RecordKind::Kernel`/`Chunk`/`Thunk` to be
+    // installed under a non-wrapper signature (`Generation::declare_record`) and called
+    // via the `WrapperFn` `(args, out)` ABI -> calling-convention UB. Require
+    // `matches!(wrapper.kind, RecordKind::Wrapper)`, cap `state_words` and
+    // `capture_slots`, and verify every `SiteAnchor::rel` and `SelfBlock::rel` is
+    // `< state_words` (plus valid `SiteLeaf::stride > 0`), returning
+    // `PackError::InvalidFormat` on violation. (ti-13)
 
     /// A kernel an image carried, and its signature; it installs into
     /// `fusion`'s module when the decode session ends.

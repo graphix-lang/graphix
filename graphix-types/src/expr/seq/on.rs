@@ -41,6 +41,22 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
+    // CR gemini for gemini: [bug/high] `Clock::fired` (called from `root` and
+    // `clocked`/`clocked_stmts`) hoists side-effecting 0-arg calls, raising `?`
+    // over constants, failing ops, and `&mut <const>` cells out of untaken
+    // `select` arms and guards into top-level `let #onc_N = #onk ~! <expr>`
+    // bindings in `desugar`. Because `fires` skips `callee_ref` and only checks
+    // for `Ref`/`Seq`/`Live`, expressions such as `boom()`, `cast<i64>("bad")?`,
+    // `[1][5]?`, `1 / 0`, and `&mut 0` return `fires == false`. In `on tick {
+    // select flag { true => { out <- boom() }, false => { out <- 0 } } }` (or
+    // `out <- cast<i64>("bad")?`), `~!` evaluates its RHS unconditionally on
+    // every cycle including Cycle 1 `View::Birth`, running `boom()`'s side
+    // effects or raising `CastError` / div-by-zero even when `flag == false` and
+    // `tick` has never fired (also violating `design/on_blocks.md` on 0-arg
+    // calls). Restrict `#onc_N` hoisting in `Clock::fired` to pure, non-raising,
+    // non-stateful constant expressions (keeping `at(self.name, expr)` inline
+    // for `Apply`, `Qop`, `ByRef(Mut, _)`, `TypeCast`, indexing, or fallible
+    // ops, and leaving 0-arg `Apply` unclocked). (nd-04)
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it names what no cell ahead of the body reaches (a
     /// function or local declaration the block defines).

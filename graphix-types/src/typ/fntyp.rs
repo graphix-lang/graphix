@@ -1615,6 +1615,17 @@ impl FnType {
         if !ok {
             return Ok(false);
         }
+        // CR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
+        // and `vargs` types covariantly (`a.typ.could_match_int(..., &b.typ)`) instead
+        // of contravariantly (as `Holds::function_body` does). Because `could_match_int`
+        // is asymmetric on `Type::Bottom` (`(Bottom, _) => false`) and higher-order
+        // `FnType::align` (defaulted labels), `self.could_match(env, t)` returns `false`
+        // when `self.decided_holds(env, t)` is `true` (e.g. `fn(x: _) -> i64` vs
+        // `fn(x: i64) -> i64`, or `fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64` vs
+        // `fn(cb: fn(x: i64) -> i64) -> i64`), causing `narrow_pattern_inner`,
+        // `arms_of`, and JIT `may_admit` to drop valid union members or select arms.
+        // Swap argument order to `b.typ.could_match_int(env, hist, &a.typ)` and
+        // `b.could_match_int(env, hist, a)`. (ti-31)
         for (a, b) in pairs {
             if !a.typ.could_match_int(env, hist, &b.typ)? {
                 return Ok(false);

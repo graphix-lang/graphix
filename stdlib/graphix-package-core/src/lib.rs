@@ -1806,6 +1806,20 @@ impl CachedVals {
         Ok(())
     }
 
+    // CR gemini for gemini: [bug/high] `CachedVals::image_decode` passes an uncapped
+    // varint directly to `Vec::with_capacity(n)` (OOM abort on corrupt images), and
+    // builtin/collection/callback decoders omit arity validation causing OOB panics on
+    // cycle 0: `BuiltInLambda::image_decode` (`node/lambda.rs`) and
+    // `CallSite::image_decode` (`node/callsite.rs`) never check `from.len()` /
+    // `CachedVals::len()` against the builtin's required arity; `MapQ::image_decode`
+    // and `FoldQ::image_decode` (`node/collection.rs`) do not validate
+    // `element_types.len()` against `callback.typ.args.len()` (panicking in
+    // `Callback::call`); `Handler::image_decode` (`handler.rs`) omits
+    // `ftyp.args.len() == 1` (panicking in `Request::new`); and `Filter`, `Group`, and
+    // `Publish` (`sys/src/net.rs`) omit `Callback::args().len()` checks before
+    // `feed_arg`. Cap `CachedVals::image_decode` with `count_decode`/`prealloc` and
+    // require `n == from.len()`, and validate `from.len()` and callback/element arities
+    // across all builtin and collection/callback decoders. (ti-14)
     pub fn image_decode(buf: &mut &[u8]) -> Result<Self, PackError> {
         let n = decode_varint(buf)? as usize;
         let mut values = Vec::with_capacity(n);

@@ -271,6 +271,20 @@ impl Writes {
                 w.bound(&b.pattern);
                 w.expr(&b.value)
             }),
+            // CR gemini for gemini: [bug/medium] `Writes::expr` shadows lambda
+            // parameter names via `w.bound(&a.pattern)` before walking parameter
+            // default expressions via `e.for_each_child`, hiding writes to outer
+            // bindings inside defaults (which evaluate in the outer scope, as in
+            // `walk_lambda_writes`). Repro: `let f = |x| x; let a = f(1); let g =
+            // |#f = { f <- |y: i64| y + 1; 0 }, z: i64| f + z;` leaves `f`
+            // unwritten in `Bind::compile`, registers a held static callee at
+            // `f(1)`, and makes `Connect::compile` fail in `mark_connect_target`
+            // with a fixed-function refusal. Also, `ExprKind::Catch` below walks
+            // only `c.handler` and omits `c.role.manual()` and `c.role.action()`
+            // (relevant when `SeqMachine::compile` calls `ctx.written.enter`).
+            // Walk each arg's `kind.default()` before `w.bound(&a.pattern)` then
+            // `l.body`, and walk `c.role.manual()` outside / `c.role.action()`
+            // inside the catch bind scope. (nd-08)
             ExprKind::Lambda(l) => self.scoped(|w| {
                 w.lambdas += 1;
                 l.args.iter().for_each(|a| w.bound(&a.pattern));

@@ -110,6 +110,15 @@ pub fn start_calibration() {
     }
 }
 
+// CR gemini for gemini: [bug/low] Shift and arithmetic overflow on extreme
+// `GRAPHIX_PAR_T` values. `start_calibration` passes any `u64` from `GRAPHIX_PAR_T`
+// into `fix_calibration`, yielding `shift >= 49` for `t >= 1 << 61`; then
+// `Calibration::floor` computes `1u64 << (b as u32 + self.shift)` with shift `>= 64`
+// for `b == 15` (debug panic; wraps to `1` in release, inverting the cost model).
+// `RECHECK as u64 * cal.t` in `LoopSite::grain` overflows at `t >= 1 << 54`, and
+// `2 * cal.t` in `Meter::done` overflows at `t >= 1 << 63`. Clamp `t` in
+// `fix_calibration` (e.g. `t.clamp(1, 1 << 48)`) and use saturating shift/mul in
+// `Calibration::floor`, `Meter::done`, and `LoopSite::grain`. (rt-10)
 /// Fix the fork threshold at `t` ticks for the process, in place of the
 /// measurement, unless one landed already. A tiny `t` makes every
 /// `Auto` site probe and then fork (the fuzzer's `Auto` runs).

@@ -2331,6 +2331,25 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
     }
 }
 
+// CR gemini for gemini: [bug/high] `woken_slots` hardcodes `standing: View::Cycle`
+// when `!paused` and `ctx.under(View::Wake, ...)` when `paused`, clobbering the
+// enclosing `View::Step`, `View::Birth`, and `View::Wake` inside `SlotViews::run`
+// and `PureRunner::eval`. Because `MapQ::sleep` and `FoldQ::sleep` leave
+// `self.seen == SourceSeen::Present`, `read_source` returns `su.paused = false` on
+// `seq` step re-entry (`View::Step`), `fresh` rebirth (`View::Birth`), and `select`
+// arm wake (`View::Wake`), forcing standing slots to run under `View::Cycle`:
+// (1) `seq trigger { array::map(xs, |_| 42) }` hangs on Run 2+ because `Constant`
+// sees `!ctx.event.born()`, returns `Tag::STALE`, and `MapQ::update` emits
+// `Tag::STALE` instead of `Tag::FIRED` so `SeqGuard` never completes; (2) in
+// `PerElement` slots inside `seq`/`fresh`, `Bind::update` sees `!ctx.event.born()`
+// and retains Run 1's written value of `let s = never()` instead of resetting to
+// bottom; (3) on `select` arm wake, `wake::resumes` returns `false`, so `Ref` of
+// an outer var changed while asleep returns `Tag::STALE` instead of `Tag::MOVED`
+// and `update_slots_in_order`/`MapQ::update` drops `MOVED`; (4) when `paused` is
+// true inside `View::Step`/`View::Birth`, `ctx.under(View::Wake, ...)` downgrades
+// both standing and fresh slots to `View::Wake`. Derive `standing` from
+// `ctx.event.view` (preserving `View::Birth`/`View::Step`/`View::Wake` when
+// `!paused`, and using `ctx.event.view.join(View::Wake)` when `paused`). (nd-03)
 /// Run `update` over a collection's slots, `old_len` of them standing:
 /// when the source `paused` them, they resume.
 fn woken_slots<T>(

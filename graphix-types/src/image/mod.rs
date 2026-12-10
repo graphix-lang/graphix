@@ -1300,6 +1300,17 @@ pub(crate) fn object_decode<T: Object>(
     )
 }
 
+// CR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
+// in any stream without a `decode_at` framing or `stack::ensure_sufficient`. Recursive
+// shared decoders that recurse before calling `enter()` (`origin_decode`,
+// `Expr::decode` in `expr/serialize.rs`, `dynscope_decode` in
+// `graphix-compiler/src/image/mod.rs`, `DefTable::image_decode` in `node/lambda.rs`,
+// and `site_leaf_decode` in `fusion/kernel_abi.rs`) overflow the native stack on
+// malformed inline `DEF` chains, and a nested inline `DEF` inside an active `decode_at`
+// calls `enter()` against the enclosing object's `defining` slot, overwriting it with
+// the wrong `Obj` variant. Reject inline `DEF` tags inside `shared_decode` (allowing
+// `DEF` only at `decode_at`'s outer tag) and guard recursive shared decoders with
+// `stack::ensure_sufficient`. (ti-34)
 /// The frame every shared object decodes through: a REF is the object
 /// `built` finds, else its definition decoded again from its offset by
 /// `full`; a DEF is `def`'s, which enters the object; any other tag is

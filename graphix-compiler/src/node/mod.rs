@@ -1894,6 +1894,18 @@ impl Block {
         !self.catches.is_empty()
     }
 
+    // CR gemini for gemini: [bug/high] Unvalidated indices and empty `Or` patterns in
+    // node image decoders cause OOB panics and infinite loops on malformed images:
+    // (1) `Block::image_decode` and `Module::image_decode` do not validate
+    // `catches[k] < len` or `Runs::image_decode`'s `runs.planned` ranges
+    // (`a <= b <= len`), panicking OOB in `Runs::update`; (2) `SeqMachine::image_decode`
+    // (`node/seq_machine.rs`) does not validate `step.next < steps.len()` (OOB panic in
+    // `update_serial` and `plan`) or `same_cycle` transition acyclicity (infinite loop
+    // and OOM in `update_serial`); (3) `StructPatternNode::decode_inner`
+    // (`node/pattern.rs`) accepts `Or { alts: [] }`, panicking on `alts[0]` in
+    // `ids_inner` (including during rollback via `Bind::delete`). Validate `catches`
+    // and `runs.planned` bounds, `step.next` bounds and `same_cycle` DAG acyclicity,
+    // and `!alts.is_empty()` during decode. (ti-33)
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],

@@ -3861,6 +3861,21 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 s
             })
             .collect();
+        // CR gemini for gemini: [bug/high] `seqq` capture liveness in
+        // `plan_machines` ignores writes through references (`written.refs`),
+        // and `walk_lambda_writes` skips `*deref` writes without marking them
+        // unresolved. In `let x = 0; let r = &mut x; seqq trigger { *r <- 1; x }`,
+        // `desugar_queued` lowers `x` to a `SeqCapture` (`is_live = false`). Step
+        // 1's `ConnectDeref` sets `s.writes.refs = true` while `written.all` is
+        // false and `written.ids` is empty, so `effective_ids` is empty (or holds
+        // only unrelated direct writes) and `live` stays `false`; step 2 reads the
+        // stale queued snapshot (`0`) instead of `1` and `a.reads.ids` omits
+        // `c.live_id`. For dynamic callees (`written.dynamic`), `walk_lambda_writes`
+        // skips `Connect { deref: true, .. }` without setting `*unresolved = true`.
+        // Mark a capture live when `written.refs` is set and `cl.all || cl.refs ||
+        // cl.ids.iter().any(|&dep| ctx.var_written(dep))`, and set `*unresolved =
+        // true` (or propagate `writes_refs`) on `*deref` in `walk_lambda_writes`.
+        // (nd-02)
         if let Some(caps) = captures.get(&(m.id, *holder)) {
             let mut written = Vars::default();
             access.iter().for_each(|s| {

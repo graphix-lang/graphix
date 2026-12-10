@@ -377,6 +377,18 @@ impl Type {
             | (Type::Bound(_), _)
             | (_, Type::Bound(_)) => Ok(self == t),
             (Type::Primitive(p), Self::Primitive(s)) => Ok(p.intersects(*s)),
+            // CR gemini for gemini: [bug/critical] `Type::could_match_inner` tests
+            // `(t0, Self::Primitive(s))` with containment (`decided_holds`) before the
+            // `Array`/`Map`/`Error`/`Set`/`TVar`/`Any` arms instead of testing overlap.
+            // Because `Array<i64>` does not contain `array`, `Array<i64>.could_match(
+            // env, array)` returns `Ok(false)` (likewise `Map`, `Error`, `[Array<i64>,
+            // string]`, and rigid unbound `'a`). Repro: `let f = |x: array| select x
+            // { Array<i64> as a => a[0]$, _ => 0 }; let a: array = [42]; f(a)` returns
+            // `42` in interp, while JIT deletes arm 0 via `could_pass` in
+            // `fusion/emit/select.rs` and returns `0`; also misleads
+            // `Type::holds_what_it_meets`. Move `(t0, Self::Primitive(s))` after
+            // `Set`/`TVar`/`Any` and handle `(Array|Map|Error, Primitive(s))`
+            // symmetrically by overlap. (ti-08)
             (t0, Self::Primitive(s)) => {
                 for t1 in s.iter() {
                     let t1 = Type::Primitive(t1.into());

@@ -1874,6 +1874,24 @@ impl Qop {
                 }
             },
         };
+        // CR gemini for gemini: [bug/critical] Type soundness hole in `?`: two paths
+        // bypass `NoError` and error-payload joining on unions with open TVars,
+        // delivering unjoined `Error<ErrChain<`B>>` at runtime into an exhaustive
+        // `catch(e)` typed `Error<ErrChain<`A>>`. (A) Direct path: `bounds::strippable`
+        // returns `true` for unions holding both `Error<_>` and an open non-rigid TVar
+        // (e.g. `let x = never(); let v: ['_, Error<`A>] = x; v?; x <- error(`B)` or
+        // `mk(x)` returning `['x, Error<`A>]`), then `Qop::check_by_bounds` passes
+        // `declared_only = true` to `Strip::open_member_raising_nothing` (skipping the
+        // non-rigid cell in `Strip::open_member_raising_nothing_in`) and never calls
+        // `hold_strip` or adds `NoError`; neither `check.end` nor `Qop::typecheck1`
+        // rechecks handler containment. (B) Deferred path: when `v.typ()` is an open
+        // TVar (`let f = |x: 'a| { let v = never(); v <- error(`A); v <- x; v? }`),
+        // `hold_strip` runs `Solving::stripped` -> `bounds::strip`, which never checks
+        // `NoError` on rigid/open members, and `Qop::typecheck0_instance` skips recheck
+        // when `decided.is_some()`. Fix: require `!ms.iter().any(open)` in
+        // `bounds::strippable` (or defer `?` via `hold_strip` when any non-rigid open
+        // member lacks `NoError`), and enforce the `NoError` check on open members in
+        // `bounds::strip` whenever `raises && !null`. (nc-01)
         match self.n.typ().with_deref(|t| t.cloned()) {
             Some(t) if bounds::strippable(env, &t)? => {
                 self.strip_of(env, &t)?;

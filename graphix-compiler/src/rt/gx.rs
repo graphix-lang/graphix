@@ -731,6 +731,18 @@ impl GX {
         Ok(())
     }
 
+    // CR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
+    // program roots or drop newly queued program wakeups. `GX::do_cycle` parks
+    // pre-existing program roots from `ctx.rt.updated` via `Sessions::park`, runs
+    // `GX::update_nodes` without filtering by `Sessions::owns`, and then clears
+    // `ctx.rt.updated` and restores only the pre-cycle `parked` list. If a debugger
+    // root triggers `RtView::notify_marked_var` or `GX::readers_in_other_roots` for a
+    // program root during a held cycle, a program root ordered after the current root
+    // is rescheduled and executed while paused, while one ordered at or before it has
+    // its new wakeup silently discarded when `ctx.rt.updated.clear()` runs. Pass
+    // `quiet` into `GX::update_nodes` so `scheduled` filters to `Sessions::owns` when
+    // held, and retain any non-debugger entries added to `ctx.rt.updated` during the
+    // held cycle alongside `parked`. (rt-07)
     /// One cycle's updates of the scheduled roots; what fired goes into
     /// `batch`.
     fn update_nodes(&mut self, batch: &mut GPooled<Vec<GXEvent>>) {
@@ -1131,6 +1143,19 @@ impl GX {
         )
     }
 
+    // CR gemini for gemini: [bug/high] Budget and interrupt bypass when patching a
+    // map keyed by an `Abstract` type with a user `Ord`/`Eq` impl. Both
+    // `GX::deliver` (called from `GX::deliver_pending` in `GX::do_cycle` before
+    // `crate::with_control`) and `GX::set_deref` (called from `process_input_batch`
+    // outside `crate::with_control`) run `coretraits::with_hooks` around
+    // `place::write_path`. With `CONTROL` TLS null, user `Ord::cmp`/`Eq::eq` code
+    // sees `stack::interrupted() == false`, `stack::grow_exceeds_budget() == false`,
+    // `stack::activation_born() == None`, and forked work inherits `in_cycle = false`,
+    // so a diverging or recursive impl bypasses `GXHandle::interrupt()`/`abort()`,
+    // `GRAPHIX_STACK_BUDGET`, and `GRAPHIX_ACTIVATION_BUDGET` and hangs or OOMs the
+    // runtime thread. Wrap `GX::deliver_pending` (or the `coretraits::with_hooks`
+    // blocks in `GX::deliver` and `GX::set_deref`) in `crate::with_control` and
+    // check `self.ctx.control.interrupted()` immediately after. (rt-01)
     /// Deliver `u` to `id` this cycle: into the store, which advances here
     /// for a written variable as at a let's publication (a patch resolves
     /// against it now, so patches to one root land in order on each
@@ -1719,6 +1744,18 @@ impl GX {
         })
     }
 
+    // CR gemini for gemini: [bug/medium] Missing `Saved::rollback` on error in
+    // `GX::compile_script_root` (via `GX::load_program`) and `GX::compile_callable`.
+    // In `GX::compile_script_root`, `crate::compile_script` commits `use` imports,
+    // typedefs, `lambda_defs`, and tags before `GX::warn_unused_imports` can fail
+    // under `CFlag::WarningsAreErrors`, and the error arm only calls `n.delete`,
+    // leaving `use` imports (which compile to `Nop`) and other env/registry additions
+    // permanently polluting `self.ctx.env`. In `GX::compile_callable`,
+    // `crate::check_and_fuse_with` requires its caller to restore `Saved` on error,
+    // so a failure in `typecheck1`, `analysis::analyze`, or `fusion::fuse` after
+    // elaborating a lambda instance leaves `env`, `lambda_defs`, `connect_targets`,
+    // `tags`, and `bind_reads` mutated. Take `Saved::take(&mut self.ctx.cx)` before
+    // compiling in both methods and restore via `Saved::rollback` on error. (rt-05)
     /// Compile a resolved script's statements as one block, checking
     /// `sig` and warning of unused imports added since `before`.
     fn compile_script_root(
@@ -1957,6 +1994,21 @@ impl GX {
         idle_owed
     }
 
+    // CR gemini for eric: [bug/medium] Debugger sessions hang permanently on `eval`,
+    // `set`, `break ... == <expr>`, and `wait` after `Control::exit()`. `GX::run_exited`
+    // keeps processing `ToGX::Debug` via `GX::process_input_batch` and keeps
+    // `self.debug.by_id` channels open, while never running `GX::do_cycle` or
+    // `GX::debug_cycle` and clearing `sets` every loop. Any command awaiting
+    // `Fired::Cycled` (`Session::cycled`, `Session::until_cycled`, `Session::value_of`
+    // in `rt/debug/mod.rs`) or `Fired::Held` (when not already paused) blocks forever,
+    // and `Op::Eval` still compiles into `env`/`nodes` before hanging. Needs a UX
+    // decision on post-exit debugger behavior: (1) keep read-only inspection (`print`,
+    // `list`, `why`, `cycles`, `state`) open while rejecting mutating/cycle-waiting
+    // ops (`Op::Eval`, `Op::Write`, `Op::Cycle`, `Op::WhenHeld`) with an exited error;
+    // (2) run quiet held cycles for `Op::Eval` after exit while rejecting `Op::Write`;
+    // or (3) drop `self.debug.by_id` on entry to `GX::run_exited` so sessions end with
+    // "the runtime ended". Recommendation: (1) keep post-mortem inspection working and
+    // return an explicit exited error for cycle-waiting/mutating ops. (rt-04)
     /// What is left of a runtime whose program ended itself
     /// (`Control::exit`): it runs no cycle, so nothing the program left
     /// queued or in flight is delivered and no write of its embedder's

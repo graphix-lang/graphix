@@ -324,6 +324,14 @@ thread_local! {
     static ENCODE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
+// CR gemini for gemini: [risk/low] `ENCODE_DEPTH` and `DECODE_DEPTH` leak on panic
+// unwind. `nested` increments the thread-local depth cell and resets it manually after
+// `crate::stack::ensure_sufficient(f)` without a drop guard. If `f` panics and is
+// caught (e.g. via `catch_unwind` in a REPL, LSP, or embedder), the depth remains
+// incremented; after `MAX_DEPTH` caught panics on a thread, all subsequent `GxAbstract`
+// encodes/decodes fail permanently with `PackError::TooBig`. Replace the manual `set`
+// pair with `let _restore = crate::Restore::replace(depth, d + 1);`, matching
+// `with_value_hooks`. (rt-11)
 /// `f` one level deeper in the walk `depth` counts, refused past
 /// [`MAX_DEPTH`].
 fn nested<T>(

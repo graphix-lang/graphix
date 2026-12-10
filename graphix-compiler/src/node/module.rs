@@ -3047,6 +3047,15 @@ impl Update for Module {
         for id in traits.iter().flat_map(|def| def.dispatchers()) {
             ctx.delete_dispatcher(id)
         }
+        // CR gemini for gemini: [bug/medium] `Module::delete` calls
+        // `unbind_lexical_under` without scrubbing global `ctx.env.names`, unlike
+        // `Module::compile_source` which calls `Env::clear_names_under`. Deleting a
+        // module (e.g. a REPL `mod m { use a::x; ... }` or a module in a `fresh`/dynamic
+        // scope) leaks its `ScopeNames` entries in `ctx.env.names`, causing later
+        // modules compiled at the same `scope.lexical` to inherit stale imports or fail
+        // with spurious redeclaration conflicts. Fix: call
+        // `ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref())`
+        // alongside `unbind_lexical_under`. (nc-09)
         ctx.env.unbind_lexical_under(&self.scope.lexical);
     }
 

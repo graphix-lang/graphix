@@ -123,6 +123,17 @@ impl IdSpans {
     }
 }
 
+// CR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
+// decoding the image body, and `IdSpans::valid` admits extents right up to `MINT_LIMIT`
+// and `MINT_BASE`. Moreover `reserve_above` executes `minted.fetch_max(...)` before
+// `reserved.try_update(...)` (and earlier domains mutate before later domains validate).
+// A malformed image with `minted.extent = MINT_LIMIT` lifts global `NEXT` to
+// `MINT_LIMIT` even on failed decode (breaking all future image writes), and
+// `reserved.extent = MINT_BASE - 1` pins global `RESERVED = MINT_BASE`, causing every
+// subsequent non-empty `ImageDecoder::new` in the process to fail forever (permanent
+// process-wide DoS). Validate `reserved` capacity across all domains before mutating
+// `minted` or `reserved`, and bound span counts/extents against plausible sizes
+// relative to `image.len()`. (ti-35)
 /// Reserve below [`MINT_BASE`] a block for the ids of `spans`, above
 /// every reserved id they hold, and lift `minted` past every minted id
 /// they hold, so neither a relocated id nor a new one spells an id the

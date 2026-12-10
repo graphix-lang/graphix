@@ -536,6 +536,20 @@ async fn read_file_probed(
     read_file_probed_aliased(overrides, probes, path, &[]).await
 }
 
+// CR gemini for gemini: [bug/high] Cache invalidation holes serve stale session images:
+// (1) `load_interface_path` (symlinked `.gxi`) and `resolve_from_package_files`
+// (symlinked `--package` `mod.gx`) canonicalize the link and probe only the canonical
+// target, so deleting or retargeting the symlink still passes `sources_unchanged`;
+// (2) `resolve_from_files` probes `m.gx` as written but canonicalizes it to resolve
+// `m.gxi` and submodules, and `rt::search_dirs` keeps relative `GRAPHIX_MODPATH`
+// entries verbatim (`cache::cache_keys` hashes literal `"./mods"`, not CWD-resolved),
+// serving stale submodules/interfaces after retargeting or changing CWD when `m.gx`
+// text matches; (3) `cache::sources_record` writes probe paths via lossy `p.display()`,
+// turning non-UTF-8 negative probes into permanent `NotFound` cache hits even after the
+// shadowing file is created. Resolve relative `GRAPHIX_MODPATH` against CWD in
+// `rt::search_dirs`, record and verify both link and canonical paths in
+// `sources_unchanged`, and serialize probe paths losslessly as length-prefixed raw OS
+// bytes in `cache::sources_record`. (ti-36)
 /// Load an interface at `intf_beside`, following any symlink on it.
 /// `link_intf` is the link-side `.gxi` spelling (when the implementation was
 /// reached through a symlink); if it resolves to the same real file, an open

@@ -1045,6 +1045,19 @@ pub(crate) fn emit_fold_kind(
     };
     // A Bottom-typed body unifies with any acc type but emits a
     // shapeless placeholder that violates the owned-acc discipline.
+    // CR gemini for gemini: [bug/critical] `emit_fold_kind` gates `node_is_bottom(body)`
+    // but omits `node_is_bottom(init)` for `unpackable_acc` and `LocalKind::Scalar` /
+    // `LocalKind::String` accumulators (`FoldAcc::Value` and `LocalKind::Composite`
+    // already handle `AbiKind::Unit`). Passing `never()` as `init` emits
+    // `(NULL|TAINT|STALE, I64(0))` with `CompositeSource::Owned`: (1) scalar-tuple
+    // `unpackable_acc` passes `0` to `graphix_valarray_drop` in
+    // `scaffold::emit_fold_fields_loop` (NULL deref / UB); (2) `string` acc loads `0`
+    // into owned `acc_vv`, hitting `graphix_arcstr_drop(0)` in `scaffold::emit_fold_loop`
+    // (NULL deref / UB); (3) non-i64 scalar accs (`f64`, `f32`, `i8`/`i16`/`i32`, `bool`)
+    // pass `I64(0)` to `def_var` on `acc_vv.payload` (Cranelift IR verifier panic).
+    // Gate `emit::node_is_bottom(init)` alongside `emit::node_is_bottom(body)` (or route
+    // `init` through `emit_into_slot` in both `unpackable_acc` and `Scalar`/`String`
+    // arms). (fe-02)
     if emit::node_is_bottom(body) {
         return Ok(None);
     }

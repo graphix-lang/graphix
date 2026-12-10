@@ -798,6 +798,18 @@ impl<'e> Holds<'e> {
                         && r1.hold_bounds_of(self.env, &d1, false)?),
                 };
             }
+            // CR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
+            // bugs: (1) the equal-params shortcut runs `self.equal(x, y)` without
+            // saving/rolling back `self.trail`/`self.inst`, committing speculative
+            // `own` quantifier bindings if a later param fails before falling back to
+            // expansion (e.g. `type T<'a, 'b> = ['a, 'b]` comparing `T<i64, string>`
+            // against `T<'q, i64>`); (2) `self.names` is keyed only by `(Side, Side)`
+            // without `self.invariant`, so an `invariant = false` hit on `Cell::Made`
+            // makes a subsequent `invariant = true` `&mut A<'m> == &mut B` falsely
+            // return `true`, and an `invariant = true` failure caches `REFUSED` (never
+            // undone by `trail`), poisoning later `invariant = false` branches. Wrap
+            // the equal-params check in trail/inst rollback (as in `Holds::attempt`)
+            // and include `self.invariant` in `self.names`'s key. (ti-23)
             let mut same = true;
             for (x, y) in r0.params.iter().zip(r1.params.iter()) {
                 if !self.equal(x, y)? {
@@ -992,10 +1004,29 @@ impl<'e> Holds<'e> {
             Bound::NoError => !t.may_be_error(env, false, sealed)?,
             Bound::Discernible => t.discernible(env, false),
             Bound::Ordered => t.discernible(env, true),
+            // CR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
+            // returns `true` for `Bound::JsonData | Bound::TomlData`, letting invalid
+            // types bypass validation via `Type::implies` (`contains.rs`) and
+            // `holds_sealed` (`bounds/mod.rs`). Repro: `let f = 'a: [i64, string]
+            // |x: 'a| json::write_str(x); 0` and `let f = 'a: i64 |x: 'a|
+            // toml::write_str(x); 0` both pass `--check`. Validate `t.text_refusal(env)`
+            // and `toml_write_refusal` (and rigid-var `JsonData`/`TomlData` bounds when
+            // `self.sealed`), while preserving `json_declared_variable_beside_a_tag_
+            // judged_at_the_call` via `of_declared` in `bounds/mod.rs`. (ti-20)
             Bound::JsonData | Bound::TomlData => true,
         })
     }
 
+    // CR gemini for gemini: [bug/high] `Holds::function` never skolemizes
+    // `f0.quantifiers` (and skips collecting them altogether when `f1.quantifiers` is
+    // empty), leaving `f0`'s quantifiers as `Cell::Open` in `Holds::cell` once
+    // `bounds::end` clears `c.solving`. Thus `holds_fn(env, fn<'a: Any>(x: 'a) -> 'a,
+    // fn(x: i64) -> i64)` returns `Ok(true)` (the unit test
+    // `held_function_quantifiers_instantiate_locally` only passes because it manually
+    // calls `hold_rigid(&s)`), breaking `FnType::contains`, `Type::contains`,
+    // `arms_of`, `union_ref_params`, `heads_overlap`, and `Abstract` `is_a`. Track
+    // `f0`'s open quantifiers in a `skolem` set on `Holds` for `function_body`
+    // (bumping `inst_ver`) and return `Cell::Rigid` for them in `Holds::cell`. (ti-18)
     /// A function of type `f1` serves where `f0` is wanted: every call of
     /// `f0`'s shape is one `f1` takes, a label `f0` lets a caller leave out
     /// one `f1` defaults; parameters the other way, defaults, result and
@@ -1047,6 +1078,18 @@ impl<'e> Holds<'e> {
         r
     }
 
+    // CR gemini for gemini: [bug/critical] `Holds::function_body` only iterates
+    // aligned `pairs` from `f0.align(f1)` and never checks `self.go(&t.typ, def)` for
+    // optional labeled arguments of `f1` that `f0` omits (or pairs with
+    // `DefaultType::Each`), unlike `Solving::omitted` in `bounds/mod.rs`. Reachable
+    // directly via `Solving::below_union` whenever `!a.has_free() && !b.has_free()`
+    // (including rigid `'c`). Repro: `let outer = 'c: Any |f: fn(?#extra: 'c = i64,
+    // x: 'c) -> 'c| -> [fn(x: 'c) -> 'c, null] f; let f = 'c: Any |#extra: 'c = 42,
+    // x: 'c| -> 'c extra; let g = select outer(f) { null => |x: string| x, g => g };
+    // let s: string = g("ok")` passes `--check` and `--expand` then fails at runtime
+    // bind (`string does not contain i64`). Check `self.go(&t.typ, def)?` for each
+    // optional labeled arg `t` of `f1` with `t.kind.own_default()` omitted by `f0` or
+    // matched against `DefaultType::Each`. (ti-09)
     fn function_body(
         &mut self,
         f0: &FnType,

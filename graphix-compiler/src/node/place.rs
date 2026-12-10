@@ -873,6 +873,16 @@ impl ByRef {
             && !ctx.env.byref_chain.contains_key(&self.id)
     }
 
+    // CR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
+    // run's written value across `seq` / `fresh` rebirth for a chainless
+    // `&mut <expr>` whose initializer is bottom (e.g. `let r = &mut never()`).
+    // On Run 2 (`View::Step`) or `fresh` re-entry (`View::Birth`), `never()`
+    // returns `Tag::STALE_BOTTOM` (`!triggers()`, `ctx.event.init()` true), and
+    // `holds` sees `self.is_mut_cell(ctx)` with a non-bottom stored value from
+    // Run 1 and skips resetting the cell. Unlike `Bind::update`, `ByRef::publish`
+    // omits `!(ctx.event.born() && tv.tag().is_bottom())`. Add that guard to
+    // `holds` so chainless `&mut` cells with bottom initializers reset to bottom
+    // at birth. (nd-07)
     /// Write the cell, which `Deref` reads for a chainless reference and
     /// embedders read directly: a fire or moved production notifies readers;
     /// a quiet production under an init view stands in it, except a writable

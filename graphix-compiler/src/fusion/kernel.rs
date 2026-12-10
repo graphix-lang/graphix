@@ -203,6 +203,19 @@ impl FusedKernel {
         !self.state.is_empty()
     }
 
+    // CR gemini for gemini: [bug/medium] `FusedKernel::image_encode` omits `self.fork`
+    // and `FusedKernel::image_decode` initializes `ForkSite::default()` (`None`), so a
+    // warm `FusedKernel` loses forking on cycle 0 and permanently when materialized
+    // feeders record no deferred refs/discards (e.g. 0-arg/constant lambdas or nested
+    // `Callee::Imaged`, where `apply_deferred` skips `ctx.control.rebuilt()`), leaving
+    // `Siblings::decide` stuck on `open_at == Some(rebuilds)` even under `ParMode::Force`
+    // or `#[parallel]`. Note that `analysis::analyze`/`plan_forks` runs before
+    // `fusion::fuse` in `check_and_fuse_with` (`lib.rs`), so `FusedKernel::fork` is still
+    // `None` at image write time; merely encoding `self.fork` is insufficient. Populate
+    // `FusedKernel::fork` during or after fusion, encode/decode `self.fork` in
+    // `FusedKernel::image_encode`/`image_decode`, and call `ctx.control.rebuilt()`
+    // unconditionally in `CallSite::materialize`. (ti-41)
+
     /// Rebuild a region from an image: the wrapper record installs into
     /// the context's module and the node allocates fresh state.
     pub(crate) fn image_decode(

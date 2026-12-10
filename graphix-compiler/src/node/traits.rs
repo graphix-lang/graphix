@@ -1100,6 +1100,19 @@ pub(crate) fn check_target(
             ),
             _ => (),
         }
+        // CR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
+        // bypass via type aliases in `check_target`: for constructor traits
+        // (`trait_def.hole`), alias expansion resolves `canonical` but `type_scope` is
+        // read from the outermost alias `tr.resolve_in(env)`, so any package or dynamic
+        // module can write `type MyArr<'a> = Array<'a>; impl OtherPkg::Functor for
+        // MyArr<'_>` (or alias a foreign abstract) to satisfy `owns_type(type_scope)`
+        // and bypass orphan rules and `dyn_refused`. Likewise, for non-hole traits on
+        // Rust-backed abstracts (absent from `env.abstract_reps`), `check_target` falls
+        // back to the outermost alias `tr.resolve_in(env)` (`type LocalFile =
+        // sys::fs::File; impl OtherPkg::MyTrait for LocalFile`). Fix: track the final
+        // canonical `ResolvedRef` across alias expansion (treating built-in constructors
+        // like `Array`/`List`/`Map` as owned by `core`) and derive `type_scope` from
+        // that canonical definition. (nc-03)
         let resolved = tr.resolve_in(env);
         let type_scope = resolved.as_ref().map_or("", |r| r.canonical_scope());
         if !owns_trait && !owns_type(type_scope) && !sig_declared {
@@ -1116,6 +1129,20 @@ pub(crate) fn check_target(
         check_hole_overlap(env, scope, trait_def, target, declared)?;
         return Ok(());
     }
+    // CR gemini for gemini: [bug/high] Single-hop `Type::lookup_ref` breaks 2-hop type
+    // aliases across trait validation and core-trait dispatch. Unlike the
+    // `trait_def.hole` loop above, `check_target` expands `target` once, leaving
+    // `canonical = Type::Ref(A)` for `type A = ...; type B = A;`: for a local trait
+    // (`owns_trait`), unions (`[i64, string]`, `Number`), `Any`, `Bottom`, and traits
+    // fall into `_ =>` and are accepted, while 2-hop aliases to local abstracts are
+    // wrongly rejected by `impl Cast`/`impl Eq`. `Impl::compile`,
+    // `Impl::check_core_self_recursion`, and `coretraits::impls_on` likewise use a
+    // single-hop `lookup_ref`, missing `Type::Abstract` past one hop; `Impl::compile`
+    // also checks `rep.rep.holds_ref || rep.rep.holds_fn` without instantiating
+    // `rep.instantiate_with(params)`, accepting `impl Cast for Box<fn(i64) -> i64> {}`.
+    // Fix: loop `lookup_ref` through `Type::Ref` (checking `trait_of_ref` each hop) at
+    // all four sites, and instantiate `rep.instantiate_with(params)` in
+    // `Impl::compile`. (nc-04)
     let canonical = match target {
         Type::Ref(tr) => {
             if env.trait_of_ref(tr).is_some() {
@@ -2217,6 +2244,16 @@ impl CallSite {
         };
         let bind = method_bind(&def, m, &im, &self_t).at(&self.spec)?;
         self.retarget(ctx, bind);
+        // CR gemini for gemini: [bug/high] `CallSite::resolve_trait_call` statically
+        // freezes `<-`-rebound impl methods and omits `hold_static`. `Impl::compile`
+        // compiles all methods of an `impl` in one `Block`, so one method can rebind
+        // another via `<-` (`ctx.rebinds(bind) == true`), while `Bind::typecheck0`
+        // still records the initial `LambdaDef` in `ctx.bind_to_lambda`. Unlike
+        // `CallSite::try_static_resolve`, this path skips `!ctx.rebinds(bind)` and
+        // `self.hold_static(ctx, bind)`, freezing calls (e.g. `T::f(0)`) to the initial
+        // lambda and ignoring `f <- ...` at runtime. Fix: guard the `bind_to_lambda`
+        // lookup with `if !ctx.rebinds(bind)` and call `self.hold_static(ctx, bind)`
+        // before `self.resolve_static(ctx, ldef)?`. (nc-05)
         let fv = ctx.bind_to_lambda.get(&bind).cloned();
         if let Some(fv) = fv
             && let Some(ldef) = fv.downcast_ref::<LambdaDef>()

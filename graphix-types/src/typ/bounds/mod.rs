@@ -1488,6 +1488,19 @@ impl Solving {
         self.called.extend(called);
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
+        // CR gemini for gemini: [bug/critical] `Solving::absorb` appends `task.selects`
+        // at `select_base` and shifts `late_selects`, but never shifts `id` in
+        // `Use::Select(id)` or `Use::Routed(id, _)` stored in absorbed `cells`
+        // (`cell.solving.uses`), `chains` (`Chained::Read`), or `kept` (`Kept::Use`).
+        // When `mod a` (with `.gxi`) contains a `select` (`select_base = 1`) before
+        // `mod b` (with `.gxi`), `b`'s deferred select routes against `a`'s select
+        // arms: `let a = never(); let b = select (a, 0) { (`Wrap(v), _) => v, _ =>
+        // `Foo(1) }; let y = select b { `Foo(n) => n + 1 }; a <- `Wrap(`Foo("BOOM"))`
+        // passes `--check` and `--expand` then diverges between JIT (`1`) and
+        // `--no-fusion` (`arith error`). When `select_base > 0`, shift every
+        // non-`usize::MAX` `Use::Select(id)` and `Use::Routed(id, _)` by `select_base`
+        // across absorbed `cells` (deduped by cell addr), `chains`, and `kept` before
+        // replaying `kept`. (ti-02)
         let select_base = self.selects.len();
         self.selects.extend(selects);
         self.late_selects.extend(late_selects.into_iter().map(|id| select_base + id));
@@ -1907,6 +1920,16 @@ impl Solving {
             }
         }
         match (&a, &b) {
+            // CR gemini for gemini: [bug/medium] In `Solving::relate_in` (`Set <= Set`),
+            // `decided(x)` checks only `alike(m, &stood(x))`, which misses `Error<E>`,
+            // `Array<T>`, and `Map<K, V>` against `Primitive(Error | Array | Map)` and
+            // rigid `TVar`s, pushing already-covered members into the single open cell
+            // `'b`. Also `Solving::below_union` handles `Typ::Error` and `Typ::Array`
+            // but omits `Typ::Map`. Repro: `let f = |x: [error, 'b], y: 'b| -> 'b y;
+            // let v: [Error<`E>, i64] = 1; f(v, 2) + 1` falsely fails typecheck. Match
+            // `Error`/`Array`/`Map` against `Primitive` bits and probe decided members
+            // in `Set <= Set`, and add `Typ::Map` to `below_union`. (ti-40)
+
             // what no decided member of `b` takes goes to its open member
             // as one type
             (Type::Set(xs), Type::Set(ys))
@@ -2447,6 +2470,18 @@ impl Solving {
         }
     }
 
+    // CR gemini for gemini: [bug/critical] `Solving::extrude` only flips polarity on
+    // `Type::Fn` and falls through covariantly via `cow_children` on `ByRef(Mut, _)`,
+    // `Abstract`, `App`, and contravariant/invariant `Type::Ref` parameters, linking
+    // escaping `&mut` or rigid `'a` one-way without invariance or `escapes()`. Repro:
+    // `let outer = never(); let f = |z: 'a| { let x = z; outer <- &mut x; x };
+    // let got = f(10); *outer <- "WRONG"; got + 1` writes a `String` into an `i64`
+    // slot and panics JIT in `FusedKernel` (`kernel.rs`); the same holds for
+    // `Abstract<&mut 'a>`, plain `&mut x`, and contravariant
+    // `type Consumer<'a> = fn('a) -> i64`. Extrude `ByRef(Mut, _)`, `Abstract`, `App`,
+    // and invariant `Ref` params invariantly (linking `v <= n` and `n <= v`, refusing
+    // escaping rigid vars via `escapes()`), and flip polarity for contravariant `Ref`
+    // params (mirroring `negative_cells`). (ti-03)
     /// A copy of `t` no deeper than `at`: each deeper cell gets a twin at
     /// `at` per polarity, joined to it by a bound, and has that one twin
     /// there however often it is copied out. A declared variable has a
@@ -7235,6 +7270,13 @@ impl Solving {
         Ok(fixed)
     }
 
+    // CR gemini for gemini: [bug/high] `Solving::fix_in` loops until `open_cells(t)`
+    // is empty without checking progress, but `Solving::fix_cell` is a no-op when
+    // `quantified(v)` is true, hanging `--check` forever at 100% CPU. Repro:
+    // `let w = never(); let f = 'a: Concrete |p: 'a| { let x = str::parse("1")$;
+    // let y: 'a = x; let d = select true { true => x, false => w }; let r = x$;
+    // (p, y) }; 0`. Break (or return a "type not known" error) when an iteration
+    // binds no cells (`!cells.iter().any(|v| v.is_bound())`). (ti-15)
     /// Fix every cell of `t`, those nothing has decided included.
     fn fix_in(&mut self, env: &Env, t: &Type) -> Result<()> {
         loop {
@@ -7856,6 +7898,14 @@ impl Solving {
             }
         }
         let single = singleton(v);
+        // CR gemini for gemini: [bug/medium] `Solving::fixed` forces empty `Singleton`
+        // cells to `Type::Bottom` before demand-fixing even when `made_at(v)` is true,
+        // falsely refusing explicitly annotated `Concrete + Singleton` calls. Repro:
+        // `let parse_num = 'a: Number + Singleton + Concrete + NoError |s: string| -> 'a
+        // str::parse(s)$; let n: i64 = parse_num("1"); n` fails with `must be known
+        // here`. Gate the early `Type::Bottom` arm on `[] if single && !made_at(v)`
+        // (the later `singleton_above` check already rejects multi-type demands like
+        // `Number`). (ti-39)
         let t = match &flows[..] {
             [] if single => Type::Bottom,
             [] if !made_at(v) => {

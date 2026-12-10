@@ -204,6 +204,19 @@ unsafe fn mark_bti(_: *mut u8, _: usize, _: BranchProtection) -> io::Result<()> 
     Ok(())
 }
 
+// CR gemini for eric: [risk/medium] `os::Reservation` and `Arena::finalize` replace
+// `cranelift_jit`'s default memory provider with `region::alloc(len, Protection::NONE)`
+// -> `region::protect(READ_WRITE)` -> `region::protect(READ_EXECUTE)` on all
+// `#[cfg(not(windows))]` targets without `MAP_JIT` or `pthread_jit_write_protect_np`.
+// On `aarch64-apple-darwin` (Apple Silicon macOS) under Hardened Runtime (required for
+// signed/notarized macOS releases with `com.apple.security.cs.allow-jit`), transitioning
+// an anonymous non-`MAP_JIT` mapping to `PROT_READ | PROT_EXEC` fails with `EACCES`,
+// panicking in `Jit::install_or_panic` on the first fused kernel link. Needs a platform
+// policy decision: (1) add a `cfg(all(target_os = "macos", target_arch = "aarch64"))`
+// path using `MAP_JIT` + `pthread_jit_write_protect_np` (matching `cranelift_jit`'s
+// `SystemMemoryProvider`), or (2) disable / fall back from JIT fusion on Apple Silicon
+// macOS. Recommendation: (1). (fc-07)
+
 #[cfg(not(windows))]
 mod os {
     use region::Protection;

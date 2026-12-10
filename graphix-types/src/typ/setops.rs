@@ -895,6 +895,15 @@ impl<'a> Identity<'a> {
         same
     }
 
+    // CR gemini for gemini: [perf/high] `Identity::another_pairing::search` performs
+    // unpruned `O(n!)` backtracking with only `spent + c <= limit` and no suffix lower
+    // bound. When two `n`-member unions inside `Type::Fn` (or `same_up_to_renaming`)
+    // have `cost(i, i) = 1` (`limit = n`) and `cost(i, j) = 2` for `i != j`, no
+    // non-identity permutation of cost `<= n` exists yet `search` explores `P(n, n/2)`
+    // paths (>2.5e8 calls at `n = 16`, compiler hang at `n = 20`). Replace
+    // backtracking with `O(n^3)` non-positive directed cycle detection (Bellman-Ford or
+    // Floyd-Warshall) on edge weights `w(i -> j) = cost(i, j) - cost(i, i)` (`i != j`),
+    // which finds a cheaper/equal non-identity permutation iff one exists. (ti-24)
     /// The first member `i` of `a` and the member `j` of `b` it pairs with,
     /// where the members pair some way other than by position at no more
     /// renamed cells than by position takes. `base` is how many cell pairs
@@ -969,6 +978,19 @@ impl<'a> Identity<'a> {
         a.iter().all(|m| b.iter().any(|n| self.same(m, n)))
     }
 
+    // CR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
+    // `Identity::same_inner` enables `self.pairs = Some(...)` without restricting
+    // `Identity::cells` to `f0`/`f1`'s own bound quantifiers. Under
+    // `Pairing::ByPosition` (`union_identical`, hit by `join_flows`, `TVar::add_lower`,
+    // and `diff_inner`), distinct rigid enclosing `Level::Def` variables `'a`, `'b`
+    // both have `is_generic() == false` and alpha-pair, silently dropping `fn() -> 'b`
+    // (and `Pairing::Collapsing` still pairs distinct outer `Generic`/`Written` cells).
+    // Repro: `let bad = 'a: Any, 'b: Any |f: fn() -> 'a, g: fn() -> 'b| { let xs =
+    // [f, g]; select xs { [_, h] => h(), _ => f() } }; let s: string = bad(|| "hi",
+    // || 42)` passes `--check` and `--expand` then fails at runtime bind (`fn() ->
+    // string` vs `fn() -> i64`). Restrict `(Type::Fn, Type::Fn)` alpha-pairing to
+    // cells quantified by `f0`/`f1` themselves; never pair distinct `is_rigid()`,
+    // `Level::Def`, `Level::Top`, or `Level::Written` cells. (ti-07)
     fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
         let (x, y) = (a.cell_addr(), b.cell_addr());
         let Some(pairs) = &mut self.pairs else {
@@ -1407,6 +1429,18 @@ impl Type {
                 Ok(pair(t0, t1))
             }
             (Type::Any, _) | (_, Type::Any) => Ok(Type::Any),
+            // CR gemini for gemini: [bug/high] `Type::union_inner` omits
+            // `Type::app_filled` expansion, precedes `Type::Set`/`Type::TVar`, and
+            // compares `Type::App` with `self == t` (`TVar::eq` equates all distinct
+            // unbound cells `'a == 'b`), silently collapsing distinct `'f<'a>` and
+            // `'g<'b>` to `'f<'a>` (called from `Select::typecheck0_rows`,
+            // `node/pattern.rs`, `settle.rs`, and `tvar.rs`). Likewise `Type::diff_inner`
+            // matches `(Type::App(..), _) | (_, Type::App(..))` before `(Type::Set(..),
+            // _)` / `(_, Type::Set(..))`, breaking `['f<i64>, string].diff('f<i64>)`
+            // and `'f<i64>.diff(['f<i64>, string])`. Expand `Type::app_filled` at the
+            // top of `union_inner`, remove `Type::App` from the `self == t` arm so it
+            // uses `union_collapses`, and move `Type::Set` arms ahead of `Type::App` in
+            // `diff_inner`. (ti-19)
             (Type::App(..), _)
             | (_, Type::App(..))
             | (Type::Hole, _)

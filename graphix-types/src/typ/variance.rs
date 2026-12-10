@@ -210,6 +210,17 @@ impl<'a> Scan<'a> {
                     self.walk(d, m, at)
                 }
             }
+            // CR gemini for gemini: [bug/critical] `Scan::walk` ignores labeled-argument
+            // defaults (`arg.kind.default()`) on `Type::Fn` (unlike `covariant_in`,
+            // `held_at_every`, and `bodies_embed`), computing `CONTRAVARIANT` instead of
+            // `INVARIANT` for `type F<'a> = fn(?#x: 'a) -> i64` (`DefaultType::Param`)
+            // and `UNUSED` instead of `COVARIANT` for `type G<'a> = fn(?#x: [i64,
+            // string] = 'a) -> i64` (`DefaultType::Of`), used by `Solving::relate_in`
+            // and `Holds::expanded`. Repro: `type F<'a> = fn(?#x: 'a) -> i64; let c =
+            // |f: F<[i64, string]>| -> F<i64> f` runs `"oops"` default as `F<i64>`, and
+            // `type G<'c, 'a> = fn(?#x: 'c = 'a) -> 'c` allows `G<i64, string> <=
+            // G<i64, i64> <= fn() -> i64`. Also walk `DefaultType::Of(def)` at `at` and
+            // `DefaultType::Param` (`&arg.typ`) at `at`. (ti-10)
             Type::Fn(f) => {
                 let at = match f.quantifiers.is_empty() {
                     true => at,

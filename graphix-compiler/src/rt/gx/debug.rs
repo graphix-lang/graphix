@@ -221,6 +221,14 @@ pub(crate) enum Stop {
     Equals(Value),
 }
 
+// CR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
+// `impl Eq` on `Abstract` types. `Stop::met` evaluates `want == v` inside
+// `GX::debug_cycle` (called from `GX::do_cycle` outside `crate::with_control` and
+// without `node::coretraits::with_hooks`). Because `GxAbstract::eq` falls back to
+// structural payload equality whenever `VALUE_HOOKS` is null, `Stop::Equals` silently
+// misses breakpoints on semantically equal values or breaks falsely on unequal ones.
+// Evaluate `Stop::Equals` inside `crate::with_control` and `coretraits::with_hooks`
+// (cloning the `Stop` value before borrowing `self.ctx` mutably). (rt-08)
 impl Stop {
     fn met(&self, delivered: Option<&Value>) -> bool {
         match (self, delivered) {

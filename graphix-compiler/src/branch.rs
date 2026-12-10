@@ -210,6 +210,17 @@ impl VarAliases {
         Self::of(Aliases { filter, stale: 0, map, made_from }, lo, hi, read_at)
     }
 
+    // CR gemini for gemini: [risk/medium] Self-referential `&'static Filter` stored in
+    // by-value `VarAliases` causes UB when dropped inside a callee. `VarAliases::of`
+    // fabricates `filter: &'static Filter` pointing into its sibling
+    // `Option<Arc<Aliases>>` (`Aliases::filter`). Whenever `VarAliases` is passed by
+    // value (e.g. `GXRt::set_var_aliases`, `Layered::set_aliases`) and dropped before
+    // the callee returns (such as the early return in `GXRt::set_var_aliases`),
+    // dropping the last `Arc` frees `Filter` while the call's
+    // `dereferenceable`/`noalias` `&'static Filter` parameter is still live, violating
+    // Stacked/Tree Borrows and LLVM call protector semantics. Store
+    // `filter: *const Filter` (default `&NO_FILTER as *const Filter`) and dereference
+    // via `unsafe { &*self.filter }` in `VarAliases::var_of`. (rt-09)
     fn of(aliases: Aliases, lo: u64, hi: u64, read_at: u64) -> Self {
         let aliases = Arc::new(aliases);
         // SAFETY: the filter lives in an `Arc` that `aliases` holds for as

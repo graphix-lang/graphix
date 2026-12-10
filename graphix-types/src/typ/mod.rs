@@ -1664,6 +1664,22 @@ impl TypeRef {
         self.resolved().map(|r| r.def_key())
     }
 
+    // CR gemini for gemini: [bug/high] `TypeRef::resolved` and `TypeRef::held` collapse
+    // `Resolution::Trait(TraitId)` and dead `Resolution::Def(Weak)` into `None` /
+    // `Some(None)`, breaking `same_definition`, `same_filled_definition`,
+    // `same_settled_definition`, `TypeRef::means`, and `Env::{trait_of_ref,
+    // settled_trait_of_ref}`: (1) distinct traits at the same `(scope, name)` (e.g.
+    // REPL `use a::T` then `use b::T`) compare equal via `same_name()` in
+    // `same_*_definition` -> `union_identical`, silently dropping bounds in
+    // `TVar::add_cell_constraint` and `Above::add_declared`, while same `TraitId` from
+    // different scopes compares unequal and `(Def(dead), Trait)` returns `Some(true)`;
+    // (2) dead `Resolution::Def` falls through `Env::{trait_of_ref,
+    // settled_trait_of_ref}` to `resolve_type_name`, violating write-once by
+    // re-resolving as a trait; (3) `TypeRef::means` checks `resolve_pure(env)` before
+    // `trait_of_ref`, misreporting filled `Trait(id)` as `NameMeans::Type`. Match
+    // `Resolution` directly in `same_*_definition`/`means` (comparing `Trait` by
+    // `TraitId`) and only call `resolve_type_name` in `Env::{trait_of_ref,
+    // settled_trait_of_ref}` when `tr.is_open()`. (ti-25)
     /// Whether two references name one definition: an open cell names
     /// what its name means in `env`, so the answer does not depend on
     /// which cells a walk filled; two that name nothing, by the written
@@ -3756,6 +3772,14 @@ impl Type {
         go(self, env, seen, bodies, fills)
     }
 
+    // CR gemini for gemini: [perf/high] `Type::reaches_unguarded` eagerly calls
+    // `r.typ.replace_tvars(&known)` and tracks `seen: SmallVec<[(usize, GcSlice<Type>);
+    // 8]>` with a linear scan, causing `O(4^N)` blowup (hang/OOM at `N = 20`) on
+    // non-recursive parameterized union aliases such as `type A0<'a> = ['a, i64];
+    // type Ak<'a> = [A{k-1}<Array<'a>>, A{k-1}<List<'a>>]`, where `through_aliases`
+    // and `expansive` finish in O(1). Replace substitution-based expansion with a
+    // finite typedef-graph walk keyed by `def_key()` alone, memoizing which formal
+    // parameter indices of each definition occur unguarded in its body. (ti-32)
     /// Whether this type reaches the definition `def` (a
     /// [`ResolvedRef::def_key`]) again through unions, aliases (expanded
     /// with their params) and bound cells alone, with no constructor
@@ -3783,6 +3807,19 @@ impl Type {
                     Some(f) => go(&f, env, def, seen),
                     None => Unguarded::Guarded,
                 },
+                // CR gemini for gemini: [bug/critical] `Type::reaches_unguarded` (and
+                // `Type::chain_error_type`) calls `tr.resolve_pure(env)`, bypassing
+                // filled `TypeRef` resolution cells. Under a dynamic module's
+                // `Env::imported_view` importing `Alias<'a> = Hidden<'a>` while pruning
+                // `Hidden<'a> = 'a`, `reaches_unguarded` on `type Bad = Alias<Bad>`
+                // ignores `Alias`'s filled `Hidden` cell and returns
+                // `Unguarded::Unknown`, which `check_pending_names` accepts, admitting
+                // a non-contractive cycle that loops unguarded walks (`Type::head`,
+                // `union_parts`) or breaks `contains` soundness. In `chain_error_type`,
+                // user-written `ErrChain<'a>` in a sandboxed dynamic module without
+                // `use core` misses `resolve_pure`'s synthetic fallback and double-wraps
+                // on `?`. Replace `tr.resolve_pure(env)` with `tr.resolve_peek(env)` in
+                // both `Type::reaches_unguarded` and `Type::chain_error_type`. (ti-11)
                 Type::Ref(tr) => {
                     let Some(r) = tr.resolve_pure(env) else { return Unguarded::Unknown };
                     let key = r.def_key();
@@ -4204,6 +4241,16 @@ impl Type {
         }
     }
 
+    // CR gemini for gemini: [bug/high] `Type::check_bound` returns `Ok(())` for any
+    // trait `Type::Ref(tr)` without checking `tr.params.is_empty()` or recursing into
+    // `tr.params`, and `TypeRef::check_application` returns `Ok(())` whenever
+    // `resolve_peek(env)` is `None` (all traits). Because `holds::step`,
+    // `contains::trait_holds`, and `ctor_quantifiers` ignore `tr.params`,
+    // `let f = 'a: Collection<i64> |x: 'a| Collection::len(x); f(["not i64"])` silently
+    // compiles and runs with `<i64>` discarded, and `'a: Collection<'_>` /
+    // `'a: Collection<Show>` / `'a: Eq<i64>` bypass hole, arity, and trait-as-type
+    // checks. Refuse `!tr.params.is_empty()` on trait refs in `Type::check_bound` and
+    // `TypeRef::check_application`. (ti-29)
     /// A bound's conjunct: a trait or a predicate itself, or a type
     /// holding neither a hole nor a trait, which only a parameter's type
     /// may be.
@@ -4336,6 +4383,17 @@ impl Type {
                 };
                 let mut args: LPooled<Vec<FnArgType>> = LPooled::take();
                 let mut params_changed = false;
+                // CR gemini for gemini: [bug/medium] `Type::rewrite_trait_args_inner`
+                // (and `Lambda::compile` in `graphix-compiler/src/node/lambda.rs`)
+                // synthesizes `#arg{i}` / `#args` quantifier names without checking for
+                // collisions with named trait parameters (e.g. `fn(arg1: A, B) -> i64`,
+                // `|arg1: A, _: B|`, `|args: A, @rest: B|`), minting two distinct cells
+                // with the same name (and identical `#elem` name) while pushing the name
+                // to `quantifiers` once. `collect_tvars_seen` (`or_insert_with`) then
+                // drops the second cell from `each_quantifier`, `constraint_view`, and
+                // `Holds::function`'s `own`, and `scope_refs_named` merges both into one
+                // `#arg1: A + B`. Disambiguate synthesized trait-parameter quantifier
+                // names whenever `quantifiers.contains(&name)`. (ti-30)
                 for (i, a) in ft.args.iter().enumerate() {
                     let typ = match &a.typ {
                         Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {

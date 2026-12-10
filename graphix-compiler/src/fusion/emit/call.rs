@@ -1150,6 +1150,15 @@ pub(super) fn emit_pending_abort(
     env: &mut JitEnv,
     ctx: &LowerCtx,
 ) -> Result<()> {
+    // CR gemini for gemini: [bug/high] `emit_pending_abort` iterates `in_flight_bufs`
+    // forward (FIFO) instead of reverse (LIFO). Inline `list::*` and `map::*` loops push
+    // `BufKind::Walked` before `BufKind::Cursor` (`scaffold::open_buf`), and `Cursor`
+    // holds `'static` iterators borrowing from `Walked`'s held `Map`/`List`
+    // (`graphix_walk_drop` requires dropping only after no cursor reads it). Aborting
+    // inside an inline `map::*` or `list::*` loop frees `Box<Walked>` before
+    // `graphix_cursor_drop` drops the cursor (use-after-free / UB). Iterate both
+    // `ctx.in_flight_bufs.borrow().iter().rev()` and
+    // `ctx.owned_input_stack.borrow().iter().rev()` in LIFO order. (fe-05)
     for (kind, var) in ctx.in_flight_bufs.borrow().iter() {
         let helper = match kind {
             BufKind::Value => "graphix_value_buf_drop",

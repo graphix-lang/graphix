@@ -1871,6 +1871,15 @@ impl CallSite {
         Ok(node)
     }
 
+    // CR gemini for gemini: [bug/medium] `CallSite::clear_prepared_bind` never releases
+    // `self.static_holds`, which `CallSite::setup_dynamic_bind` populates for fn-typed
+    // arguments. When a dynamic call site rebinds to another function, fails in
+    // `elaborate_bound`/`fuse_bound` (from `CallSite::bind` or `prebind_value`), or
+    // tears down on dynamic module retirement (`CallSite::update_bottom_callee`),
+    // stale `StaticHold`s remain until the `CallSite` drops, causing later REPL inputs
+    // or dynamic loads writing `h <- new_fn` to a previously passed fn-arg binding to
+    // be wrongly refused by `CompileCtx::mark_connect_target`. Fix: separate static-
+    // callee holds from per-bind fn-arg holds and clear dynamic-bind holds here. (nc-07)
     fn clear_prepared_bind(&mut self, ctx: &mut CompileCtx) {
         if let Some(watches) = self.load_watch.take() {
             for watch in watches.into_iter() {
@@ -3892,6 +3901,21 @@ impl CallSite {
         if super::in_deselected_arm() {
             self.callee_refs.take();
         }
+        // CR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
+        // `CallSite::sleep` only calls `self.callee.take_apply()` and deletes the
+        // `Apply`, leaving companion bound state behind on a `Callee::DynamicUnbound`
+        // site: (1) `ArgStage::Running` compiled defaults in `self.args` and
+        // `self.arg_refs` survive and are updated by `update_args` on wake before
+        // `rebind` runs (firing stale effects or running while `fnode` is bottom);
+        // (2) stale `self.absent` survives sleep and sets `returned = true` after
+        // `rebind`, spuriously retagging the result `.fresh()` and clearing `step_due`;
+        // (3) stale `self.load_watch` keeps `reload_var` readers and `is_retired()`
+        // live on an unbound site; (4) `analysis::mark_recursion` marks mutual-recursion
+        // `Callee::Static` edges recursive too, so `take_apply()` flips them to
+        // `DynamicUnbound` while leaving `self.static_target` (making `shares_instance()`
+        // true) and `self.static_holds` behind. Fix: tear down via
+        // `self.clear_prepared_bind(ctx); ctx.apply_deferred(); self.absent = None;`
+        // (plus clearing dynamic `static_holds`), matching `update_bottom_callee`. (nc-06)
         if super::in_deselected_arm() && self.is_recursive_edge() {
             if let Some(mut f) = self.callee.take_apply() {
                 f.delete(ctx)
@@ -4072,6 +4096,20 @@ impl CallSite {
             Some(b) => b.typ.clone(),
             None => Type::empty_tvar(),
         };
+        // CR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
+        // labels fail elaboration or dispatch to the wrong impl (`typecheck0` accepts,
+        // `typecheck1` refuses/misdispatches). Because Graphix requires labeled params
+        // before positional ones (`LABELED_FIRST`), any constructor trait method with an
+        // optional label has `m.self_index >= 1` (e.g. `val m: fn(#k: i64 = 0, self<'a>)
+        // -> self<'a>`). `CallSite::check_by_bounds` sets `self.ftype` via `used()` in
+        // written arg order with omitted labels absent, but `CallSite::resolve_trait_call`
+        // indexes `ftype.args` (and rewrites the receiver slot) with formal `m.self_index`,
+        // failing with `called without its self argument` or picking the next positional
+        // argument as the receiver. Returning early here also skips
+        // `CallSite::method_defaults` (`Use::Defaults`) and `Pending::Raise`
+        // (`WarnUnhandled`). Fix: in `CallSite::resolve_trait_call`, locate the receiver
+        // in `ftype.args` by positional offset rather than formal `m.self_index`, and run
+        // `method_defaults` and `Pending::Raise` in this constructor-method branch. (nc-02)
         if let Some((name, typings, receiver)) = self.constructor_method(ctx) {
             // the receiver's type says which implementation types the call
             let positional = args.iter().enumerate().filter(|(_, a)| a.0.is_none());

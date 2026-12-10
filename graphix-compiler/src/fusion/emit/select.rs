@@ -432,6 +432,17 @@ fn classify_scrutinee(
             let s = emit_into_slot(cx, node, LocalKind::Scalar(p))?;
             SelectScrut::Scalar { disc: s.cv.disc, value: s.cv.payload, prim: p }
         }
+        // CR gemini for gemini: [bug/high] `classify_scrutinee` calls `node.emit_clif`
+        // directly instead of `emit_into_slot(cx, node, LocalKind::Value)` in this arm.
+        // When reached via `emit_let_binds` for an annotated non-single-bind `let` whose
+        // pattern type is a union/nullable while `node.typ()` is a narrower scalar (e.g.
+        // `let _: [f64, null] = g(x);` or `let _: [f64, null] = (1.0 /? x)$;`, kept live
+        // by `block_live`), `cv.payload` has CLIF type `F64` (or `F32`/`I8`/`I16`/`I32`)
+        // rather than `I64`, and `adopt` -> `bind_local` passes it to `def_var` on an
+        // `I64` `LocalKind::Value` variable (Cranelift IR verifier panic). Emit through
+        // `let s = emit_into_slot(cx, node, LocalKind::Value)?;`, adopt with
+        // `s.owns.is_some()`, and pass `s.cv.disc`/`s.cv.payload` into
+        // `SelectScrut::Value`. (fe-04)
         AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null => {
             let cv = node.emit_clif(cx)?;
             adopt(cx, LocalKind::Value, cv.disc, cv.payload, owned);

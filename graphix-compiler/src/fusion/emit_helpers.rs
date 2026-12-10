@@ -1543,6 +1543,20 @@ fn graphix_walk_len(walked: *mut Walked) -> usize {
     unsafe { &*walked }.len
 }
 
+// CR gemini for gemini: [bug/high] `graphix_walk_keyed` (`held == k`, `held.cmp(k)`)
+// and `graphix_walk_cursor` -> `Walked::cursor` (`held.range(...)` for chunks past
+// `SPLIT`) invoke `Value::eq` / `Value::cmp` on map keys across `extern "C"` without
+// `guard_panic` (unlike `graphix_value_cmp`, `graphix_value_eq`, `graphix_map_ref`,
+// `graphix_map_finalize`, and `graphix_valarray_into_cmap*`), so a panic inside a user
+// `Eq`/`Ord` hook aborts the process instead of resuming cleanly in
+// `FusedKernel::update`. In addition, `graphix_walk_keyed` overwrites `seen` and marks
+// departed rows `[KEY_SPENT, 0, 0]` via `spend_key` before updating `order`; catching a
+// mid-loop panic without reconciling `order` would leave `order` pointing at
+// `KEY_SPENT` rows, causing UB (`TagValue::from_raw(0, 0)` in `with_key`) on a later
+// call. Wrap map-key comparisons in `graphix_walk_keyed` and `held.range` in
+// `graphix_walk_cursor` with `guard_panic`, and keep `seen`/`keys`/`order` consistent
+// on panic so `order` never references `KEY_SPENT` rows. (fc-03)
+
 /// Give each slot of a walked map its row in a keyed loop's per-slot
 /// tables, the row its key held the run before or a free one, and answer
 /// how many rows the tables need. `s_word`, `k_word` and `o_word` are the

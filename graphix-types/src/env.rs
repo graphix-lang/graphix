@@ -3266,6 +3266,18 @@ impl Env {
         Some(Arc::new(list.iter().filter(|im| !self.impl_hidden(im)).cloned().collect()))
     }
 
+    // CR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
+    // impls into a deleted `KeptTrait` and duplicates non-abstract `kept_impls`.
+    // Because `TraitId::of(scope, name)` is deterministic, deleting `trait T` (`T1`)
+    // captured in `kept_traits` and redeclaring `trait T` (`T2`) with impls in
+    // `self.impls[id]` causes `impls_all` under `T1`'s view to return `registered` when
+    // `own.is_empty()` or merge all non-abstract/distinct-abstract `T2` impls via
+    // `stands_for` (which only suppresses matching `head_abstract`), pairing `T1` with
+    // `T2`'s incompatible `ImplDef`s in `find_impl`; on live traits with `kept_impls`,
+    // `stands_for` also leaves duplicate overlapping non-abstract impls. When
+    // `let Some(k) = kept`, return `Some(Arc::new(k.impls.to_vec()))` without merging
+    // `self.impls`; for `kept_impls` on a live trait, suppress any `registered` entry
+    // overlapping an entry in `own`, not only `head_abstract`. (ti-27)
     /// Every impl of `trait_id`, hidden ones included (see
     /// [`Self::impl_hidden`]). Kept impls of a deleted declaration the
     /// view names come before the registered ones of their heads.
@@ -3518,6 +3530,17 @@ impl Env {
         res
     }
 
+    // CR gemini for gemini: [bug/high] Under `CFlag::ReplaceImports` (REPL),
+    // `Env::import` panics in `TrackedMap::join` (`tracked.rs`) during parallel
+    // `typecheck1_statements`. Repro: `let f = |z| { use array::len; use list::len;
+    // (z, len([<1>])) }; { let a = f(1); let b = f("s"); (a, b) }` runs two parallel
+    // `ctx.fork()` tasks compiling `f` at deterministic block scope `B`; both miss
+    // `compiled_here` on alternating positions and unconditionally call
+    // `self.names_mut(scope).imports.insert_cow(...)`, producing distinct `Map`
+    // pointers that fail `SameValue for ScopeNames` (`ptr_eq`), tripping the release
+    // `assert!` in `TrackedMap::join`. Compare `imports` semantically in
+    // `ScopeNames::same_value` on `!ptr_eq` and/or skip writing in `Env::import` when
+    // an identical `ImportEntry` is already installed. (ti-28)
     /// Install one explicit import at `scope`. A name is declared once
     /// in a list: a second import of it, the same thing again included,
     /// a type the list declares, and a declaration the scope holds

@@ -264,6 +264,16 @@ pub(crate) fn reuse(
         );
         FusionAttempt::Refused(None)
     };
+    // CR gemini for gemini: [bug/critical] `collect_region_inputs` orders kernel inputs
+    // by global `BindId`, while `share::reuse` checks only `i.name == p.name && i.kind ==
+    // p.kind`. When two shadowed free variables share a name and `ParamKind` and flip
+    // their relative `BindId` allocation order across reused instances (e.g. statically
+    // bound closures `mk(1000)`/`mk(2000)` capturing `x` with `BindId`s straddling a
+    // dynamic HOF's captured `x`, hitting `BoundKernels` -> `share::reuse`), the two
+    // feeders wire into swapped kernel slots, causing silent interp-vs-JIT divergence.
+    // Refuse reuse when any two inputs share a name, or match inputs by structural
+    // reference provenance in the region instead of global `BindId` order and name alone.
+    // (fc-01)
     if inputs.len() != params.len()
         || !inputs
             .iter()
@@ -287,6 +297,18 @@ pub(crate) fn reuse(
         let k = fused.downcast_mut::<FusedKernel>().expect("a kernel");
         k.redirect(redirects);
     }
+    // CR gemini for gemini: [bug/high] Calling `discover_lambda_calls` here solely to
+    // gather `decorated` ids invokes `lowering::build_lambda_kernel` ->
+    // `FusionCtx::cache_kernel` -> `Emission::cache_kernel`, inserting bodyless
+    // `(key, info)` entries into `Emission::caches.kernels` (even lazily creating
+    // `Emission` on a warm start) without emitting into `Emission::caches.by_kernel`.
+    // The next `build_region` calls `Emission::attempt`, clearing `attempt_kernels` and
+    // stranding those entries permanently so a later region reaching the same
+    // `KernelCacheKey` from another lambda instance emits its body against the first
+    // instance's slots (`Emission::forget_attempt` documents this hazard). This block
+    // also skips `check_attribute_targets` (unlike `build_region`). Walk
+    // `for_each_reachable_node` directly to collect decorated nodes and run
+    // `check_attribute_targets` instead of calling `discover_lambda_calls`. (fc-06)
     if !ctx.attr_census.lock().is_empty() {
         let decorated = super::discover_lambda_calls(node, None, &inputs, ctx);
         ctx.attr_absorbed.lock().extend(decorated.decorated.iter().map(|n| n.spec().id));

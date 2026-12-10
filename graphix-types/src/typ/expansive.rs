@@ -225,6 +225,23 @@ impl<'a> Flow<'a> {
                     self.walk(d, formals, arg)
                 }
             }
+            // CR gemini for gemini: [bug/critical] Dynamic module `sig` (and static
+            // `.gxi`) bypasses expansiveness and contractiveness checks via two paths:
+            // (A) in `Flow::walk`, when `self.env.abstract_reps.get(id)` is `None` for
+            // an opaque abstract `type W<'a>` declared in a dynamic module's `sig`,
+            // `Flow::walk` does not set `self.unknown = true`, so `expansive`
+            // permanently caches `Helper.regular.set(())` on an outer
+            // `type Helper<'a> = [`N, `C(m::W<Array<'a>>)]`; when `m` loads
+            // `type W<'a> = Abstract<Helper<'a>>`, `Flow::walk` skips `Helper` via
+            // `c.regular.get().is_some()`, admitting an expansive cycle (`compared_rep`
+            // unfolds infinitely); (B) `node/module.rs::bind_sig_item` discards
+            // `Env::deftype`'s `Unguarded::Unknown` without queuing `Pending::Typedef`
+            // or calling `recheck_pending_typedefs`, admitting forward non-contractive
+            // and expansive typedefs in `sig`/`.gxi`. Set `self.unknown = true` on
+            // unrepresented `Type::Abstract` (or bypass cached `regular` for newly
+            // registered `AbstractRep`), mark `Env::deftype` `#[must_use]`, and
+            // queue/recheck `Unguarded::Unknown` in `node/module.rs::bind_sig_item`.
+            // (ti-12)
             Type::Abstract { id, params } => {
                 if passes_formal(params, formals)
                     && let Some(r) = self.env.abstract_reps.get(id)

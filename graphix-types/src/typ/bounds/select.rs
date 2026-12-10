@@ -1474,6 +1474,13 @@ fn same_params(env: &Env, id: &AbstractId, ps: &[Type], qs: &[Type]) -> Option<b
     known.then_some(true)
 }
 
+// CR gemini for gemini: [bug/medium] `undecided` omits `Type::App(c, x)`, so a select
+// over an undecided constructor application `'c<'a>` routes immediately instead of
+// waiting and falsely fails with `missing match cases: nothing matches 'c<'a>`. Repro:
+// `let id_col = 'c: Collection |x: 'c<'a>| -> 'c<'a> x; let a = never();
+// let m = id_col(a); let r = select m { [h, ..] => h, [] => 0 }; a <- [1, 2]; r`.
+// Walk `c` and `x` in `Type::App(c, x) => { go(c, seen, out); go(x, seen, out); }`.
+// (ti-38)
 /// The open cells of `t` a pattern could look into: every one but those
 /// of a function's type, which no pattern looks into.
 fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
@@ -1739,6 +1746,21 @@ impl Solving {
         })
     }
 
+    // CR gemini for gemini: [bug/critical] Type soundness break in `Solving::paired`
+    // under `Walk::Both(true)`: `all()` returns `b.clone()`, and when an inner
+    // recursive pair `(A2, B2)` pops while outer `(A, B)` is still open (`rests &&
+    // !nothing(&left)`), `paired` replaces `left` (which kept runtime-colliding
+    // `&string` via `both_in`) with `B2` (`&mut i64`), hiding `&string`. Repro:
+    // `type A = [`Node(A2), `Leaf]; type A2 = [`Node(A), `Ref(&string)];
+    // type B = [`Node(B2), `Leaf]; type B2 = [`Node(B), `Ref(&mut i64)];
+    // let s = "hello"; let x: (A, i64) = (`Node(`Ref(&s)), 0);
+    // select x { (B, i64) as (v, _) => select v { `Node(`Ref(r)) =>
+    // { *r <- r ~ 42; *r + 1 }, _ => 0 } }; str::len(s)` writes `I64(42)` into
+    // read-only `string` `s` and panics JIT in `FusedKernel` (`kernel.rs`). Never
+    // replace a `Walk::Both(true)` recursive pair's result with `b.clone()` when `a`
+    // has runtime-form collisions with `b`; check `rep_collision` across recursive
+    // typedefs independently of `both` and keep `a` or refuse the indiscernible
+    // collision. (ti-01)
     /// The walk `f` of `a` and `b`, once for a pair holding a typedef's
     /// name ([`Walks`]).
     fn paired(&self, walk: Walk, a: &Type, b: &Type, f: impl Fn() -> Type) -> Type {
@@ -1929,6 +1951,22 @@ impl Solving {
         }
     }
 
+    // CR gemini for gemini: [bug/high] Residual markers (`#lengths`, `#elems`,
+    // `#payload`) are dropped or left unnarrowed in four places in `select.rs`,
+    // causing false type errors and false non-exhaustiveness: (1) `by_test` returns
+    // `marked(m)` unnarrowed whenever `!nothing(&some)` (`|x: Array<[i64, string]>|
+    // select x { [] => 0, Array<i64> as a => a[0]$ + 1, _ => 0 }` fails with `i64 does
+    // not contain [i64, string]`, and `Array<Bottom>` is not treated as empty when
+    // length 0 is taken); (2) `Solving::route_in` strips `#lengths` on any non-slice
+    // arm (`|x: [Array<i64>, { a: i64 }]| select x { [] => 0, { a } => a,
+    // [h, ..] => h }` falsely reports missing match cases); (3) `Pat::Lit` and
+    // `Pat::LitVal` call `less_in` -> `plain()`, stripping `#lengths`/`#elems`/
+    // `#payload` (`|x: [Array<i64>, null]| select x { [] => 0, null => 1,
+    // [h, ..] => h }`); (4) `gone` in `route_in` misses `run.is_some() && from <= 64`
+    // when every bit in `n..from` is set in `taken`. Re-wrap narrowed `some` inside
+    // its marker in `by_test` (dropping `Array<Bottom>` when `taken & 1 == 1`), stop
+    // stripping `#lengths` in `route_in`, preserve markers on non-matching members in
+    // `Pat::Lit`/`LitVal`, and check `taken` over `n..from` in `gone`. (ti-17)
     /// What of `t` passes the type test `test` (`passes`), or fails it. A
     /// part of `t` the arms before left as a marker (arrays of some lengths,
     /// what is left of a payload) is a part of the type it marks: it passes

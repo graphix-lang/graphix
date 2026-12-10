@@ -619,6 +619,21 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     Some(Value::Map(map))
 }
 
+// CR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
+// `map_key_holds_abstract(x.typ(), env)` for `NodeView::MapQ` (omitting input
+// `m.source.typ()`) and omits `NodeView::FoldQ` completely. For `map::find`,
+// `map::find_map`, key-remapped `map::map`/`map::flat_map`, and `map::fold` over
+// `Map<AbstractKey, V>` with custom `Eq`/`Ord` (where the callback does not compare
+// keys directly), `FusedKernel::update` runs without `with_display_hooks`, causing
+// `graphix_walk_keyed` to corrupt merge-join key state and allowing `par_loop::run`
+// (`!value_hooks_loaned()`) to fork `Walked::cursor` (`held.range`) using structural
+// `Ord` on a custom-`Ord` B-tree. Also, `map_key_holds_abstract` inserts
+// `(tr.scope, tr.name)` into `seen` without `tr.params` or pop-on-unwind, so a union
+// `[MyMap<i64>, MyMap<AbstractKey>]` skips the second instantiation. Check
+// `m.source.typ()` in `NodeView::MapQ`, handle `NodeView::FoldQ(f)` via
+// `f.source.typ()`, and track active typedef expansions (including params, or pop on
+// return) in `map_key_holds_abstract`. (fc-04)
+
 /// Whether a kernel built from `n`, its callees included, has any node
 /// that can dispatch through a core-trait value hook (equality, ordering,
 /// map key hashing/ordering, print, cast, or a builtin call) over a type
@@ -1275,6 +1290,17 @@ pub(crate) fn body_own_fingerprint<'a>(
     });
     (cov, res, callees)
 }
+
+// CR gemini for gemini: [bug/high] `body_fingerprint_bound` (used by `BoundKey::of` in
+// `fusion/mod.rs`) identifies every reachable callee solely by `d.source`, and
+// `RegionPrint::of` (`fusion/share.rs`) records only `g.body().spec().id`, omitting
+// each callee's resolved `enclosing.instances` and resolved `FnType`. Two closures
+// produced from distinct instantiations of a polymorphic outer function that bake
+// different `KernelConst::Type` values (e.g. `cast<'a>(x)`) collide when passed
+// statically to a dynamic HOF via `BoundKernels` -> `share::reuse`, silently reusing
+// the first instantiation's kernel (interp-vs-JIT divergence). Include each reachable
+// callee's resolved `enclosing.instances` and resolved `FnType` in both `BoundKey`
+// (`body_fingerprint_bound`) and `RegionPrint`. (fc-02)
 
 /// Fingerprint `body` by source identity (a definition by its lambda
 /// expression, a handler by order of first appearance), also collecting

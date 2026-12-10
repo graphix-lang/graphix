@@ -304,6 +304,16 @@ impl ExecState {
 }
 
 impl ExecCtx<'_> {
+    // CR gemini for gemini: [bug/medium] Failed `ExecCtx::read_registration` rollback
+    // leaves leaked `DefAssertion`s and `StaticCallees` joins in `CompileCtx` when
+    // `GX::new` falls back to cold compile (`Saved` ignores both `def_assertions` and
+    // `static_callees`): `restore_tables` appends decoded assertions into
+    // `ctx.def_assertions` (re-serialized into later images by `Tables::collect`), and
+    // `Module::image_decode` eagerly calls `p.join(ctx)` (`static_callees.join`) before
+    // later sibling decoding finishes, dropping `Module` without `delete`/`unjoin` on
+    // error and leaking stale entries into `static_callees` / `VarAliases`. Snapshot
+    // and truncate `ctx.def_assertions` on rollback, and defer `p.join(ctx)` until
+    // `apply_deferred()` (or save/restore `static_callees` joins in `Saved`). (ti-37)
     /// Restore a registration image into this session, which must have
     /// its builtins registered and nothing compiled. The decoder stays
     /// with the session for anything decoded later. A bad image fails

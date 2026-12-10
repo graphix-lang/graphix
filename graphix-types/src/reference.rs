@@ -151,6 +151,18 @@ impl Lives {
         pinned
     }
 
+    // CR gemini for gemini: [bug/medium] Orphan cycle GC starvation leak under steady
+    // dirty-orphan activity. A dead orphan cycle whose last external `Arc<Keep>` or
+    // `Arc<Abstract>` dropped (strong count 2 -> 1 without running `Keep::drop` /
+    // `Lives::unpin`) is never added to `st.dirty` and relies on `st.countdown`
+    // reaching 0 to trigger a full sweep. Whenever any unrelated binding enters
+    // `st.dirty` before `st.countdown` hits 0, `!st.dirty.is_empty()` takes the
+    // dirty-sweep branch without decrementing `st.countdown`, and if any dirty orphan
+    // is still live (`kept == true`) it resets `st.wait = 1; st.countdown = 1`. Steady
+    // temporary closure/ref orphaning therefore starves full sweeps indefinitely,
+    // leaking dead orphan cycles and their `env.by_id`/`rt.store`/`byref_chain`
+    // entries. Decrement `st.countdown` on every `Lives::collect` call and run a full
+    // sweep (draining `st.dirty`) whenever `st.countdown == 0`. (rt-06)
     /// Release the orphans nothing outside the orphans keeps: every pin
     /// of each is held by a reference or a function value that only
     /// orphans' values, and the cells such references own, hold. Run at a

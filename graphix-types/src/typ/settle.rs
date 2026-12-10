@@ -273,6 +273,15 @@ pub fn settle_input(
     Ok(())
 }
 
+// CR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
+// exempts any `bottom_td` (`Concrete`/`Function`) cell occurring syntactically
+// anywhere in `ft.args` or `vargs`, even inside inhabited parameters such as
+// `[i64, 'a]`, `Array<'a>`, `fn('a) -> i64`, or optional labels. Repro (REPL):
+// `let mk = |u| 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$;
+// let f = mk(0); let n: i64 = f(1); n + 1` lets `f(1)` type as `Bottom`, assigns it
+// to `n: i64`, executes `str::parse` returning `"hello"`, and panics JIT in
+// `FusedKernel` (`kernel.rs`). Only exempt a `bottom_td` cell when substituting
+// `Type::Bottom` for it renders at least one required parameter uninhabited. (ti-04)
 /// Refuse any top-level `Concrete`/`Function` cell settled to ⊥ in the return
 /// type of a monomorphic function that survives this input (and absent from
 /// that function's own parameters): a later call through that binding would
