@@ -4238,3 +4238,148 @@ run!(
     }"#,
     is(Value::I64(0))
 );
+
+// Dynamic module importing `Alias<'a> = Hidden<'a>` (while `Hidden<'a> = 'a` is pruned
+// from its `imported_view`) must still reject `type Bad = Alias<Bad>`.
+run!(
+    dynamic_module_non_contractive_through_pruned_alias_refused,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+        type Hidden<'a> = 'a;
+        type Alias<'a> = Hidden<'a>;
+        let st = mod m dynamic {
+            sig { use core; use super::Alias; val x: i64 };
+            source "type Bad = Alias<Bad>; let x = 1"
+        };
+        let result = select st {
+            error as e => str::contains(#part: "refers back to itself", "[e]"),
+            null as _ => false
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+// User-written `ErrChain` inside a sandboxed dynamic module without `use core` must not
+// double-wrap on `?`.
+run!(
+    dynamic_module_user_errchain_does_not_double_wrap_on_qop,
+    is(Value::Bool(true)),
+    "/test.gx" => r##"
+        type MyChain<'a> = ErrChain<'a>;
+        let st = mod m dynamic {
+            sig {
+                use super::MyChain;
+                val f: fn(x: [i64, Error<MyChain<`E>>]) -> i64 throws Error<MyChain<`E>>
+            };
+            source r#"let f = |x: [i64, Error<MyChain<`E>>]| x?"#
+        };
+        let raised: [i64, Error<ErrChain<`E>>] = never();
+        let _ = {
+            catch(e: Error<ErrChain<`E>>) raised <- e;
+            let g = |v: [i64, Error<`E>]| v?;
+            g(select st { null as n => n ~ error(`E), error as _ => never() })
+        };
+        let ok: bool = never();
+        catch(e: Error<ErrChain<`E>>) ok <- e.0.error == `E;
+        let _ = m::f(raised);
+        let result = select st { error as _ => false, null as _ => ok }
+    "##;
+    FuseExpect::Jit
+);
+
+// An opaque abstract type in a dynamic module's `sig` cannot hide an expansive cycle
+// through a `Helper` typedef once the dynamic body supplies the representation.
+run!(
+    dynamic_sig_opaque_abstract_expansive_cycle_refused,
+    is(Value::Bool(true)),
+    "/test.gx" => r#"
+        let st = mod m dynamic {
+            sig {
+                use core;
+                type W<'a>;
+                type Helper<'a> = [`N, `C(W<Array<'a>>)];
+                val x: i64
+            };
+            source "type W<'a> = Abstract<Helper<'a>>; let x = 1"
+        };
+        let result = select st {
+            error as e => str::contains(#part: "grows its parameter", "[e]"),
+            null as _ => false
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    sig_forward_non_contractive_typedef_refused,
+    refused("refers back to itself"),
+    "/test.gx" => r#"
+        mod m;
+        let result = m::x
+    "#,
+    "/test/m.gxi" => r#"
+        type T = G<[i64, T]>;
+        type G<'a> = 'a;
+        val x: i64
+    "#,
+    "/test/m.gx" => r#"
+        type T = G<[i64, T]>;
+        type G<'a> = 'a;
+        let x = 1
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    sig_forward_expansive_typedef_refused,
+    refused("grows its parameter"),
+    "/test.gx" => r#"
+        mod m;
+        type B<'b> = m::A<'b>;
+        let result = m::x
+    "#,
+    "/test/m.gxi" => r#"
+        use super::B;
+        type A<'a> = [`N, `C(B<Array<'a>>)];
+        val x: i64
+    "#,
+    "/test/m.gx" => r#"
+        use super::B;
+        type A<'a> = [`N, `C(B<Array<'a>>)];
+        let x = 1
+    "#;
+    FuseExpect::None
+);
+
+async fn replace_imports_parallel_lambda_instances_do_not_panic(
+    mode: Mode,
+) -> Result<()> {
+    use arcstr::literal;
+    use graphix_compiler::CFlag;
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags() | CFlag::ReplaceImports),
+    )
+    .await?;
+    let r = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let f = |z| { use array::len; use list::len; (z, len([<1>])) };
+                let a = f(1);
+                let b = f("s");
+                (a, b)
+            }"#
+        ))
+        .await?;
+    let v = next_update(&ctx.rt, &mut rx, r.exprs[0].id).await?;
+    assert_eq!(format!("{v}"), r#"[[i64:1, i64:1], ["s", i64:1]]"#);
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(replace_imports_parallel_lambda_instances_do_not_panic);

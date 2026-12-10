@@ -22,7 +22,7 @@ use netidx_value::Typ;
 use nohash::IntMap;
 use parking_lot::Mutex;
 use poolshark::{IsoPoolable, local::LPooled};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::{
     any::TypeId,
     cell::{OnceCell, RefCell},
@@ -1436,6 +1436,22 @@ pub enum Resolution {
     Trait(TraitId),
 }
 
+/// What a [`TypeRef`]'s cell holds, without consulting an [`Env`].
+pub(crate) enum CellState {
+    Open,
+    Def(sync::Arc<ResolvedRef>),
+    Dead(Weak<ResolvedRef>),
+    Trait(TraitId),
+}
+
+/// What a [`TypeRef`] resolves to in an [`Env`] without writing its cell.
+pub(crate) enum Peeked {
+    Def(sync::Arc<ResolvedRef>),
+    Trait(TraitId),
+    Dead(Weak<ResolvedRef>),
+    Unresolved,
+}
+
 /// A reference to a named typedef, e.g. `Foo` or `Result<i64, string>`.
 /// `pos`/`ori` are IDE metadata and `resolved` is the write-once name
 /// resolution cell ([`ResolvedRef`]); neither is part of type identity
@@ -1603,38 +1619,58 @@ impl TypeRef {
         Some(r.typ.replace_tvars(&*r.bindings(&self.params)?))
     }
 
-    /// The definition the cell holds; `None` when it is empty, or when
-    /// the definition is gone (see [`Self::resolve_in`]).
-    pub(crate) fn resolved(&self) -> Option<sync::Arc<ResolvedRef>> {
+    /// Read the cell's state without consulting any [`Env`].
+    pub(crate) fn cell_state(&self) -> CellState {
         match &*self.resolved.lock() {
-            Resolution::Def(w) => w.upgrade(),
-            Resolution::Open | Resolution::Trait(_) => None,
+            Resolution::Open => CellState::Open,
+            Resolution::Def(w) => match w.upgrade() {
+                Some(d) => CellState::Def(d),
+                None => CellState::Dead(w.clone()),
+            },
+            Resolution::Trait(id) => CellState::Trait(*id),
         }
     }
 
-    /// [`Self::resolved`] of a cell that is not open; `None` while it is.
-    fn held(&self) -> Option<Option<sync::Arc<ResolvedRef>>> {
-        match &*self.resolved.lock() {
-            Resolution::Open => None,
-            Resolution::Def(w) => Some(w.upgrade()),
-            Resolution::Trait(_) => Some(None),
+    /// Resolve this ref without filling its cell, distinguishing live
+    /// typedefs, traits, expired typedef cells, and unresolved open names.
+    pub(crate) fn peek_target(&self, env: &Env) -> Peeked {
+        match self.cell_state() {
+            CellState::Def(d) => Peeked::Def(d),
+            CellState::Trait(id) => Peeked::Trait(id),
+            CellState::Dead(w) => Peeked::Dead(w),
+            CellState::Open => match self.resolve_open(env) {
+                Some(crate::env::TypeName::Def(d)) => Peeked::Def(d),
+                Some(crate::env::TypeName::Trait(id)) => Peeked::Trait(id),
+                None => Peeked::Unresolved,
+            },
+        }
+    }
+
+    /// The definition the cell holds; `None` when it is empty, names a
+    /// trait, or when the definition is gone (see [`Self::resolve_in`]).
+    pub(crate) fn resolved(&self) -> Option<sync::Arc<ResolvedRef>> {
+        match self.cell_state() {
+            CellState::Def(d) => Some(d),
+            CellState::Open | CellState::Dead(_) | CellState::Trait(_) => None,
         }
     }
 
     /// The trait the cell holds: a bound resolved once, where its name
     /// was visible.
     pub(crate) fn trait_id(&self) -> Option<TraitId> {
-        match &*self.resolved.lock() {
-            Resolution::Trait(id) => Some(*id),
-            Resolution::Open | Resolution::Def(_) => None,
+        match self.cell_state() {
+            CellState::Trait(id) => Some(id),
+            CellState::Open | CellState::Def(_) | CellState::Dead(_) => None,
         }
     }
 
     /// Fill an open cell with the trait the name means in `env`; the
     /// trait the cell holds, if any.
     pub(crate) fn resolve_trait_in(&self, env: &Env) -> Option<TraitId> {
-        if let Some(id) = self.trait_id() {
-            return Some(id);
+        match self.cell_state() {
+            CellState::Trait(id) => return Some(id),
+            CellState::Def(_) | CellState::Dead(_) => return None,
+            CellState::Open => (),
         }
         let Ok(Some(crate::env::TypeName::Trait(id))) =
             env.resolve_type_name(&self.scope, &self.name)
@@ -1664,7 +1700,7 @@ impl TypeRef {
         self.resolved().map(|r| r.def_key())
     }
 
-    // CR gemini for gemini: [bug/high] `TypeRef::resolved` and `TypeRef::held` collapse
+    // XCR gemini for gemini: [bug/high] `TypeRef::resolved` and `TypeRef::held` collapse
     // `Resolution::Trait(TraitId)` and dead `Resolution::Def(Weak)` into `None` /
     // `Some(None)`, breaking `same_definition`, `same_filled_definition`,
     // `same_settled_definition`, `TypeRef::means`, and `Env::{trait_of_ref,
@@ -1680,6 +1716,14 @@ impl TypeRef {
     // `Resolution` directly in `same_*_definition`/`means` (comparing `Trait` by
     // `TraitId`) and only call `resolve_type_name` in `Env::{trait_of_ref,
     // settled_trait_of_ref}` when `tr.is_open()`. (ti-25)
+    // 2026-12-10 gemini: Added canonical TypeRef::{cell_state, peek_target} matching
+    // Resolution directly (distinguishing live Def, dead Def via Weak::ptr_eq, Trait by
+    // TraitId, and Open), removed lossy TypeRef::held, updated
+    // same_definition/same_filled_definition/same_settled_definition/means,
+    // Env::{trait_of_ref, settled_trait_of_ref, later_block_type_note}, and
+    // expansive::definition so dead Defs never re-resolve and traits compare by
+    // TraitId; regression test: graphix-types
+    // env::test::typeref_resolution_distinguishes_traits_and_dead_defs.
     /// Whether two references name one definition: an open cell names
     /// what its name means in `env`, so the answer does not depend on
     /// which cells a walk filled; two that name nothing, by the written
@@ -1689,9 +1733,11 @@ impl TypeRef {
         if self.is_open() && other.is_open() && same_name() {
             return true;
         }
-        match (self.resolve_peek(env), other.resolve_peek(env)) {
-            (Some(a), Some(b)) => a.def_key() == b.def_key(),
-            (None, None) => same_name(),
+        match (self.peek_target(env), other.peek_target(env)) {
+            (Peeked::Def(a), Peeked::Def(b)) => a.def_key() == b.def_key(),
+            (Peeked::Trait(a), Peeked::Trait(b)) => a == b,
+            (Peeked::Dead(a), Peeked::Dead(b)) => Weak::ptr_eq(&a, &b),
+            (Peeked::Unresolved, Peeked::Unresolved) => same_name(),
             _ => false,
         }
     }
@@ -1699,25 +1745,26 @@ impl TypeRef {
     /// [`Self::same_definition`] by what the cells hold, for a walk with
     /// no env: a filled cell and an open one are two definitions.
     pub(crate) fn same_filled_definition(&self, other: &Self) -> bool {
-        self.same_held(self.resolved(), other, other.resolved())
+        match (self.cell_state(), other.cell_state()) {
+            (CellState::Def(a), CellState::Def(b)) => a.def_key() == b.def_key(),
+            (CellState::Trait(a), CellState::Trait(b)) => a == b,
+            (CellState::Dead(a), CellState::Dead(b)) => Weak::ptr_eq(&a, &b),
+            (CellState::Open, CellState::Open) => {
+                self.scope == other.scope && self.name == other.name
+            }
+            _ => false,
+        }
     }
 
     /// [`Self::same_filled_definition`] where neither cell is open; `None`
     /// where one is, whose fill may change the answer.
     pub(crate) fn same_settled_definition(&self, other: &Self) -> Option<bool> {
-        Some(self.same_held(self.held()?, other, other.held()?))
-    }
-
-    fn same_held(
-        &self,
-        def: Option<sync::Arc<ResolvedRef>>,
-        other: &Self,
-        other_def: Option<sync::Arc<ResolvedRef>>,
-    ) -> bool {
-        match (def, other_def) {
-            (Some(a), Some(b)) => a.def_key() == b.def_key(),
-            (None, None) => self.scope == other.scope && self.name == other.name,
-            _ => false,
+        match (self.cell_state(), other.cell_state()) {
+            (CellState::Open, _) | (_, CellState::Open) => None,
+            (CellState::Def(a), CellState::Def(b)) => Some(a.def_key() == b.def_key()),
+            (CellState::Trait(a), CellState::Trait(b)) => Some(a == b),
+            (CellState::Dead(a), CellState::Dead(b)) => Some(Weak::ptr_eq(&a, &b)),
+            _ => Some(false),
         }
     }
 
@@ -1817,7 +1864,7 @@ impl TypeRef {
         }
     }
 
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         matches!(&*self.resolved.lock(), Resolution::Open)
     }
 
@@ -1832,12 +1879,27 @@ impl TypeRef {
     /// What the name means in `env`, as [`Self::names_something`] reads it.
     #[doc(hidden)]
     pub fn means(&self, env: &Env) -> Option<NameMeans> {
-        if self.resolved().is_some() || self.resolve_pure(env).is_some() {
-            Some(NameMeans::Type)
-        } else if env.trait_of_ref(self).is_some() {
-            Some(NameMeans::Trait)
-        } else {
-            None
+        match self.peek_target(env) {
+            Peeked::Def(_) => Some(NameMeans::Type),
+            Peeked::Trait(_) => Some(NameMeans::Trait),
+            Peeked::Dead(_) | Peeked::Unresolved => None,
+        }
+    }
+
+    fn check_trait_bound_params(&self, env: &Env, tid: TraitId) -> Result<()> {
+        if self.params.is_empty() {
+            return Ok(());
+        }
+        let hole = env.trait_def(tid).is_some_and(|d| d.hole);
+        match hole {
+            true => bail!(
+                "trait {} takes no type arguments in a bound: bound the constructor \
+                 (`'c: {}`) and apply it (`'c<T>`), or write `x: {}<T>` on a parameter",
+                self.name,
+                self.name,
+                self.name
+            ),
+            false => bail!("trait {} takes no type arguments", self.name),
         }
     }
 
@@ -1848,7 +1910,11 @@ impl TypeRef {
     /// expansion gives it ([`Self::hold_bounds_of`]); no other cell is
     /// written.
     pub fn check_application(&self, env: &Env) -> Result<()> {
-        let Some(def) = self.resolve_peek(env) else { return Ok(()) };
+        let def = match self.peek_target(env) {
+            Peeked::Def(def) => def,
+            Peeked::Trait(tid) => return self.check_trait_bound_params(env, tid),
+            Peeked::Dead(_) | Peeked::Unresolved => return Ok(()),
+        };
         def.check_arity(&self.name, &self.params)?;
         let known = def.bindings(&self.params).expect("arity checked");
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
@@ -1873,31 +1939,22 @@ impl TypeRef {
     /// The filled cell's definition, else the name's in its scope now;
     /// fills nothing.
     pub(crate) fn resolve_peek(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
-        match &*self.resolved.lock() {
-            Resolution::Def(w) => w.upgrade(),
-            Resolution::Trait(_) => None,
-            Resolution::Open => self.resolve_pure(env),
+        match self.peek_target(env) {
+            Peeked::Def(d) => Some(d),
+            Peeked::Trait(_) | Peeked::Dead(_) | Peeked::Unresolved => None,
         }
     }
 
-    pub(crate) fn resolve_pure(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
-        let found = env
-            .resolve_type_name(&self.scope, &self.name)
-            .map(|hit| match hit {
-                Some(crate::env::TypeName::Def(def)) => Some(def),
-                Some(crate::env::TypeName::Trait(_)) | None => None,
-            })
-            .ok()
-            .flatten();
-        if found.is_some() {
-            return found;
+    fn resolve_open(&self, env: &Env) -> Option<crate::env::TypeName> {
+        if let Ok(Some(hit)) = env.resolve_type_name(&self.scope, &self.name) {
+            return Some(hit);
         }
         if self.pos.is_none()
             && self.ori.is_none()
             && self.scope == *CORE_SCOPE
             && self.name == *ERRCHAIN_NAME
         {
-            return env.core_errchain_def();
+            return env.core_errchain_def().map(crate::env::TypeName::Def);
         }
         None
     }
@@ -1929,12 +1986,15 @@ impl TypeRef {
             );
             None
         };
-        match &*self.resolved.lock() {
-            Resolution::Def(w) => return w.upgrade().or_else(dead),
-            Resolution::Trait(_) => return None,
-            Resolution::Open => (),
+        match self.cell_state() {
+            CellState::Def(d) => return Some(d),
+            CellState::Dead(_) => return dead(),
+            CellState::Trait(_) => return None,
+            CellState::Open => (),
         }
-        let r = self.resolve_pure(env)?;
+        let Some(crate::env::TypeName::Def(r)) = self.resolve_open(env) else {
+            return None;
+        };
         let mut cell = self.resolved.lock();
         match &*cell {
             Resolution::Def(w) => w.upgrade().or_else(dead),
@@ -3487,6 +3547,26 @@ impl Type {
         format_compact!("{q}#elem").as_str().into()
     }
 
+    /// A synthesized `#`-prefixed quantifier name starting from `base`
+    /// that does not collide with any name already `taken`.
+    #[doc(hidden)]
+    pub fn fresh_trait_quantifier(
+        base: ArcStr,
+        mut taken: impl FnMut(&str) -> bool,
+    ) -> ArcStr {
+        if !taken(&base) {
+            return base;
+        }
+        let mut n = 1usize;
+        loop {
+            let candidate = format_compact!("{base}#{n}");
+            if !taken(&candidate) {
+                return candidate.as_str().into();
+            }
+            n += 1;
+        }
+    }
+
     /// The type of a parameter whose written type is the trait `tr`:
     /// the fresh bounded quantifier `tv`, applied when the trait is a
     /// constructor trait, to the element written for it (`c:
@@ -3772,7 +3852,7 @@ impl Type {
         go(self, env, seen, bodies, fills)
     }
 
-    // CR gemini for gemini: [perf/high] `Type::reaches_unguarded` eagerly calls
+    // XCR gemini for gemini: [perf/high] `Type::reaches_unguarded` eagerly calls
     // `r.typ.replace_tvars(&known)` and tracks `seen: SmallVec<[(usize, GcSlice<Type>);
     // 8]>` with a linear scan, causing `O(4^N)` blowup (hang/OOM at `N = 20`) on
     // non-recursive parameterized union aliases such as `type A0<'a> = ['a, i64];
@@ -3780,6 +3860,13 @@ impl Type {
     // and `expansive` finish in O(1). Replace substitution-based expansion with a
     // finite typedef-graph walk keyed by `def_key()` alone, memoizing which formal
     // parameter indices of each definition occur unguarded in its body. (ti-32)
+    // 2026-12-10 gemini: Replaced eager substitution in Type::reaches_unguarded with a
+    // memoized typedef-graph summary walk keyed by def_key() (recording direct
+    // reachability and unguarded formal parameter indices, with a monotone fixpoint
+    // fallback only if an unrejected non-target cycle is encountered); regression test:
+    // graphix-types
+    // env::test::reaches_unguarded_parameterized_union_alias_dag_is_linear (N=25
+    // completes in <5ms).
     /// Whether this type reaches the definition `def` (a
     /// [`ResolvedRef::def_key`]) again through unions, aliases (expanded
     /// with their params) and bound cells alone, with no constructor
@@ -3788,60 +3875,215 @@ impl Type {
     /// [`Unguarded::Unknown`]. The walk ends: a cycle among other
     /// definitions was refused when its last member was defined.
     pub(crate) fn reaches_unguarded(&self, env: &Env, def: usize) -> Unguarded {
-        fn go(
-            t: &Type,
-            env: &Env,
-            def: usize,
-            seen: &mut SmallVec<[(usize, GcSlice<Type>); 8]>,
-        ) -> Unguarded {
-            let any = |ts: &mut dyn Iterator<Item = Unguarded>| {
-                ts.fold(Unguarded::Guarded, |acc, u| acc.or(u))
-            };
-            ensure_sufficient(|| match t {
-                Type::Set(ts) => any(&mut ts.iter().map(|t| go(t, env, def, seen))),
-                Type::TVar(tv) => match tv.binding() {
-                    Some(b) => go(&b, env, def, seen),
-                    None => Unguarded::Guarded,
-                },
-                Type::App(c, a) => match Type::app_filled(c, a) {
-                    Some(f) => go(&f, env, def, seen),
-                    None => Unguarded::Guarded,
-                },
-                // CR gemini for gemini: [bug/critical] `Type::reaches_unguarded` (and
-                // `Type::chain_error_type`) calls `tr.resolve_pure(env)`, bypassing
-                // filled `TypeRef` resolution cells. Under a dynamic module's
-                // `Env::imported_view` importing `Alias<'a> = Hidden<'a>` while pruning
-                // `Hidden<'a> = 'a`, `reaches_unguarded` on `type Bad = Alias<Bad>`
-                // ignores `Alias`'s filled `Hidden` cell and returns
-                // `Unguarded::Unknown`, which `check_pending_names` accepts, admitting
-                // a non-contractive cycle that loops unguarded walks (`Type::head`,
-                // `union_parts`) or breaks `contains` soundness. In `chain_error_type`,
-                // user-written `ErrChain<'a>` in a sandboxed dynamic module without
-                // `use core` misses `resolve_pure`'s synthetic fallback and double-wraps
-                // on `?`. Replace `tr.resolve_pure(env)` with `tr.resolve_peek(env)` in
-                // both `Type::reaches_unguarded` and `Type::chain_error_type`. (ti-11)
-                Type::Ref(tr) => {
-                    let Some(r) = tr.resolve_pure(env) else { return Unguarded::Unknown };
-                    let key = r.def_key();
-                    if key == def {
-                        return Unguarded::Reaches;
-                    }
-                    // a definition explored on this walk already folded its
-                    // verdict in, and a cycle not through `def` is refused at
-                    // its own check
-                    if seen.iter().any(|(k, ps)| *k == key && **ps == *tr.params) {
-                        return Unguarded::Guarded;
-                    }
-                    let Some(known) = r.bindings(&tr.params) else {
-                        return Unguarded::Guarded;
-                    };
-                    seen.push((key, tr.params.clone()));
-                    go(&r.typ.replace_tvars(&known), env, def, seen)
-                }
-                _ => Unguarded::Guarded,
-            })
+        #[derive(Clone)]
+        struct Summary {
+            direct: Unguarded,
+            params: SmallVec<[bool; 4]>,
         }
-        go(self, env, def, &mut SmallVec::new())
+
+        struct Walk<'a> {
+            env: &'a Env,
+            target: usize,
+            memo: LPooled<AHashMap<usize, Summary>>,
+            active: LPooled<Vec<usize>>,
+            cyclic: LPooled<AHashMap<usize, (sync::Arc<ResolvedRef>, Summary)>>,
+        }
+
+        impl Walk<'_> {
+            fn eval(
+                &mut self,
+                t: &Type,
+                formals: &[ArcStr],
+                out_params: &mut [bool],
+                hit_cycle: &mut bool,
+                fixpoint: bool,
+            ) -> Unguarded {
+                ensure_sufficient(|| match t {
+                    Type::Set(ts) => {
+                        let mut acc = Unguarded::Guarded;
+                        for m in ts.iter() {
+                            acc = acc
+                                .or(self
+                                    .eval(m, formals, out_params, hit_cycle, fixpoint));
+                            if acc == Unguarded::Reaches {
+                                return acc;
+                            }
+                        }
+                        acc
+                    }
+                    Type::TVar(tv) => match tv.binding() {
+                        Some(b) => {
+                            self.eval(&b, formals, out_params, hit_cycle, fixpoint)
+                        }
+                        None => {
+                            if let Some(i) = formals.iter().position(|f| *f == tv.name) {
+                                out_params[i] = true;
+                            }
+                            Unguarded::Guarded
+                        }
+                    },
+                    Type::App(c, a) => match Type::app_filled(c, a) {
+                        Some(f) => {
+                            self.eval(&f, formals, out_params, hit_cycle, fixpoint)
+                        }
+                        None => Unguarded::Guarded,
+                    },
+                    // XCR gemini for gemini: [bug/critical] `Type::reaches_unguarded` (and
+                    // `Type::chain_error_type`) calls `tr.resolve_pure(env)`, bypassing
+                    // filled `TypeRef` resolution cells. Under a dynamic module's
+                    // `Env::imported_view` importing `Alias<'a> = Hidden<'a>` while pruning
+                    // `Hidden<'a> = 'a`, `reaches_unguarded` on `type Bad = Alias<Bad>`
+                    // ignores `Alias`'s filled `Hidden` cell and returns
+                    // `Unguarded::Unknown`, which `check_pending_names` accepts, admitting
+                    // a non-contractive cycle that loops unguarded walks (`Type::head`,
+                    // `union_parts`) or breaks `contains` soundness. In `chain_error_type`,
+                    // user-written `ErrChain<'a>` in a sandboxed dynamic module without
+                    // `use core` misses `resolve_pure`'s synthetic fallback and double-wraps
+                    // on `?`. Replace `tr.resolve_pure(env)` with `tr.resolve_peek(env)` in
+                    // both `Type::reaches_unguarded` and `Type::chain_error_type`. (ti-11)
+                    // 2026-12-10 gemini: Replaced tr.resolve_pure(env) with
+                    // tr.resolve_peek(env) in Type::reaches_unguarded and
+                    // Type::chain_error_type, and restricted uncached open-cell lookup to
+                    // TypeRef's private resolve_open helper; regression tests: graphix-types
+                    // env::test::reaches_unguarded_follows_filled_cells_in_imported_view,
+                    // env::test::chain_error_type_recognizes_filled_user_errchain_without_core,
+                    // graphix-tests
+                    // lang::modules::dynamic_module_non_contractive_through_pruned_alias_refused,
+                    // and
+                    // lang::modules::dynamic_module_user_errchain_does_not_double_wrap_on_qop.
+                    Type::Ref(tr) => {
+                        let Some(r) = tr.resolve_peek(self.env) else {
+                            return Unguarded::Unknown;
+                        };
+                        let key = r.def_key();
+                        if key == self.target {
+                            return Unguarded::Reaches;
+                        }
+                        if r.params.len() != tr.params.len() {
+                            return Unguarded::Guarded;
+                        }
+                        let summary = if fixpoint {
+                            self.memo
+                                .get(&key)
+                                .or_else(|| self.cyclic.get(&key).map(|(_, s)| s))
+                                .cloned()
+                                .unwrap_or_else(|| Summary {
+                                    direct: Unguarded::Guarded,
+                                    params: smallvec![false; r.params.len()],
+                                })
+                        } else {
+                            self.summarize(&r, hit_cycle)
+                        };
+                        let mut acc = summary.direct;
+                        if acc == Unguarded::Reaches {
+                            return acc;
+                        }
+                        for (used, arg) in summary.params.iter().zip(tr.params.iter()) {
+                            if *used {
+                                acc = acc.or(self
+                                    .eval(arg, formals, out_params, hit_cycle, fixpoint));
+                                if acc == Unguarded::Reaches {
+                                    return acc;
+                                }
+                            }
+                        }
+                        acc
+                    }
+                    _ => Unguarded::Guarded,
+                })
+            }
+
+            fn summarize(
+                &mut self,
+                r: &sync::Arc<ResolvedRef>,
+                parent_hit_cycle: &mut bool,
+            ) -> Summary {
+                let key = r.def_key();
+                if let Some(s) = self.memo.get(&key) {
+                    return s.clone();
+                }
+                if self.active.contains(&key) {
+                    *parent_hit_cycle = true;
+                    return self.cyclic.get(&key).map(|(_, s)| s.clone()).unwrap_or_else(
+                        || Summary {
+                            direct: Unguarded::Guarded,
+                            params: smallvec![false; r.params.len()],
+                        },
+                    );
+                }
+                if let Some((_, s)) = self.cyclic.get(&key) {
+                    *parent_hit_cycle = true;
+                    return s.clone();
+                }
+                self.active.push(key);
+                let formals: SmallVec<[ArcStr; 4]> =
+                    r.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+                let mut params = smallvec![false; r.params.len()];
+                let mut child_hit_cycle = false;
+                let direct =
+                    self.eval(&r.typ, &formals, &mut params, &mut child_hit_cycle, false);
+                self.active.pop();
+                let summary = Summary { direct, params };
+                if !child_hit_cycle {
+                    self.memo.insert(key, summary.clone());
+                    return summary;
+                }
+                self.cyclic.insert(key, (r.clone(), summary.clone()));
+                if self.active.is_empty() {
+                    self.solve_cyclic();
+                    return self.memo.get(&key).cloned().unwrap_or(summary);
+                }
+                *parent_hit_cycle = true;
+                summary
+            }
+
+            fn solve_cyclic(&mut self) {
+                let keys: LPooled<Vec<usize>> = self.cyclic.keys().copied().collect();
+                loop {
+                    let mut changed = false;
+                    for &key in keys.iter() {
+                        let (r, prev) = {
+                            let (r, s) = &self.cyclic[&key];
+                            (r.clone(), s.clone())
+                        };
+                        let formals: SmallVec<[ArcStr; 4]> =
+                            r.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+                        let mut next_params = prev.params.clone();
+                        let mut dummy = false;
+                        let next_direct = prev.direct.or(self.eval(
+                            &r.typ,
+                            &formals,
+                            &mut next_params,
+                            &mut dummy,
+                            true,
+                        ));
+                        if next_direct != prev.direct || next_params != prev.params {
+                            if let Some((_, s)) = self.cyclic.get_mut(&key) {
+                                s.direct = next_direct;
+                                s.params = next_params;
+                            }
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                for (k, (_, s)) in self.cyclic.drain() {
+                    self.memo.insert(k, s);
+                }
+            }
+        }
+
+        let mut walk = Walk {
+            env,
+            target: def,
+            memo: LPooled::take(),
+            active: LPooled::take(),
+            cyclic: LPooled::take(),
+        };
+        let mut dummy = false;
+        walk.eval(self, &[], &mut [], &mut dummy, false)
     }
 
     /// The abstract type this names without a lookup: itself, or the
@@ -4012,7 +4254,7 @@ impl Type {
         JUDGING.with_borrow_mut(|j| j.push(self.clone()));
         let _judging = Judging;
         match self {
-            Type::Ref(tr) => match tr.resolve_pure(env) {
+            Type::Ref(tr) => match tr.resolve_peek(env) {
                 Some(r) if env.is_core_errchain(&r) => match &tr.params[..] {
                     [payload] => Ok(Some(
                         payload.chain_error_type(env)?.unwrap_or_else(|| payload.clone()),
@@ -4241,7 +4483,7 @@ impl Type {
         }
     }
 
-    // CR gemini for gemini: [bug/high] `Type::check_bound` returns `Ok(())` for any
+    // XCR gemini for gemini: [bug/high] `Type::check_bound` returns `Ok(())` for any
     // trait `Type::Ref(tr)` without checking `tr.params.is_empty()` or recursing into
     // `tr.params`, and `TypeRef::check_application` returns `Ok(())` whenever
     // `resolve_peek(env)` is `None` (all traits). Because `holds::step`,
@@ -4251,12 +4493,22 @@ impl Type {
     // `'a: Collection<Show>` / `'a: Eq<i64>` bypass hole, arity, and trait-as-type
     // checks. Refuse `!tr.params.is_empty()` on trait refs in `Type::check_bound` and
     // `TypeRef::check_application`. (ti-29)
+    // 2026-12-10 gemini: Rejected non-empty type arguments on trait refs via shared
+    // TypeRef::check_trait_bound_params in both Type::check_bound and
+    // TypeRef::check_application; regression tests: graphix-tests
+    // lang::traits::{trait_bound_with_ctor_type_args_refused,
+    // trait_bound_with_hole_type_arg_refused,
+    // trait_bound_with_non_ctor_type_args_refused,
+    // trait_bound_with_forward_trait_type_args_refused,
+    // typedef_trait_bound_with_type_args_refused}.
     /// A bound's conjunct: a trait or a predicate itself, or a type
     /// holding neither a hole nor a trait, which only a parameter's type
     /// may be.
     pub fn check_bound(&self, env: &Env) -> Result<()> {
         match self {
-            Type::Ref(tr) if env.trait_of_ref(tr).is_some() => Ok(()),
+            Type::Ref(tr) if let Some(tid) = env.trait_of_ref(tr) => {
+                tr.check_trait_bound_params(env, tid)
+            }
             t if t.is_predicate() => Ok(()),
             t => t.rewrite_trait_args(env).map(|_| ()),
         }
@@ -4383,7 +4635,7 @@ impl Type {
                 };
                 let mut args: LPooled<Vec<FnArgType>> = LPooled::take();
                 let mut params_changed = false;
-                // CR gemini for gemini: [bug/medium] `Type::rewrite_trait_args_inner`
+                // XCR gemini for gemini: [bug/medium] `Type::rewrite_trait_args_inner`
                 // (and `Lambda::compile` in `graphix-compiler/src/node/lambda.rs`)
                 // synthesizes `#arg{i}` / `#args` quantifier names without checking for
                 // collisions with named trait parameters (e.g. `fn(arg1: A, B) -> i64`,
@@ -4394,13 +4646,26 @@ impl Type {
                 // `Holds::function`'s `own`, and `scope_refs_named` merges both into one
                 // `#arg1: A + B`. Disambiguate synthesized trait-parameter quantifier
                 // names whenever `quantifiers.contains(&name)`. (ti-30)
+                // 2026-12-10 gemini: Added Type::fresh_trait_quantifier and
+                // disambiguated synthesized trait-parameter quantifier names in both
+                // Type::rewrite_trait_args_inner and Lambda::compile whenever the base
+                // name collides with an existing quantifier; regression tests:
+                // graphix-types
+                // env::test::rewrite_trait_args_disambiguates_colliding_synthesized_names
+                // and graphix-tests
+                // lang::traits::{trait_arg_synth_quantifier_collision_disambiguated,
+                // trait_arg_synth_quantifier_collision_enforces_second_bound_in_sig,
+                // trait_arg_synth_quantifier_collision_enforces_second_bound_in_lambda}.
                 for (i, a) in ft.args.iter().enumerate() {
                     let typ = match &a.typ {
                         Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
-                            let name: ArcStr = match a.name() {
+                            let base: ArcStr = match a.name() {
                                 Some(n) => format_compact!("#{n}").as_str().into(),
                                 None => format_compact!("#arg{i}").as_str().into(),
                             };
+                            let name = Type::fresh_trait_quantifier(base, |n| {
+                                quantifiers.iter().any(|q| &**q == n)
+                            });
                             let tv = TVar::empty_generic(name.clone());
                             tv.add_cell_constraint(Type::Ref(Gc::new(tr.unapplied())));
                             let t = match &Type::trait_param(env, tv, tr)? {
@@ -4416,9 +4681,7 @@ impl Type {
                                 }
                                 t => t.clone(),
                             };
-                            if !quantifiers.contains(&name) {
-                                quantifiers.push(name);
-                            }
+                            quantifiers.push(name);
                             params_changed = true;
                             t
                         }
@@ -4659,7 +4922,7 @@ fn ctor_quantifiers(ft: &FnType, env: &Env) -> LPooled<Vec<(ArcStr, Type)>> {
 
 /// What a written name means ([`TypeRef::means`]).
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameMeans {
     Type,
     Trait,

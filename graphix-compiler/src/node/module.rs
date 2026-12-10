@@ -394,31 +394,24 @@ impl SigDecls {
     }
 }
 
-fn bind_sig(
-    env: &mut Env,
-    pending: &mut Vec<PendingImport>,
-    scope: &Scope,
-    sig: &Sig,
-) -> Result<SigDecls> {
-    env.lexical.modules.insert_cow(scope.lexical.clone());
+fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> {
+    ctx.env.lexical.modules.insert_cow(scope.lexical.clone());
     // a sig `use self::sub::…` may precede `mod sub;`
     for si in sig.items.iter() {
         if let SigKind::Module(name) = &si.kind {
-            env.lexical.modules.insert_cow(scope.append(name).lexical);
+            ctx.env.lexical.modules.insert_cow(scope.append(name).lexical);
         }
     }
     let mut decls = SigDecls::default();
     for (i, si) in sig.items.iter().enumerate() {
-        bind_sig_item(env, pending, &mut decls, scope, i, si, &si.ori)
-            .placed(&si.ori, si.pos)?;
+        bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori).placed(&si.ori, si.pos)?;
     }
     Ok(decls)
 }
 
 /// Bind the interface's item `si`, the `item`th.
 fn bind_sig_item(
-    env: &mut Env,
-    pending: &mut Vec<PendingImport>,
+    ctx: &mut CompileCtx,
     decls: &mut SigDecls,
     scope: &Scope,
     item: usize,
@@ -428,9 +421,9 @@ fn bind_sig_item(
     match &si.kind {
         SigKind::Module(name) => {
             let scope = scope.append(name);
-            env.lexical.modules.insert_cow(scope.lexical.clone());
-            if env.ide.is_lsp() {
-                env.push_module_reference(ModuleRefSite {
+            ctx.env.lexical.modules.insert_cow(scope.lexical.clone());
+            if ctx.env.ide.is_lsp() {
+                ctx.env.push_module_reference(ModuleRefSite {
                     pos: name.pos_or(si.pos),
                     ori: si_ori.clone(),
                     name: ModPath::from_iter([name.name.clone()]),
@@ -446,12 +439,22 @@ fn bind_sig_item(
             }
             // `names` is a global registry keyed by scope path, so
             // registering in the outer env covers the impl compile too
-            compile_use_items(env, pending, si.pos, si_ori, scope, false, false, names)?;
+            compile_use_items(
+                &mut ctx.env,
+                &mut ctx.pending_imports,
+                si.pos,
+                si_ori,
+                scope,
+                false,
+                false,
+                names,
+            )?;
+            crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
         }
         SigKind::Bind(BindSig { name, typ }) => {
             let typ = typ
                 .scope_refs_named(&scope.lexical, &mut LPooled::take())
-                .rewrite_declared_args(env)?;
+                .rewrite_declared_args(&ctx.env)?;
             // a declared signature has no gate to close over its cells:
             // every one is a quantifier, a constructor trait's element
             // included, copied at each use, and its own are its scheme's,
@@ -459,15 +462,15 @@ fn bind_sig_item(
             if let Type::Fn(ft) = &typ {
                 ft.generalize(0)
             }
-            if env.ide.is_lsp() {
-                typ.record_ide_refs(env, &scope.lexical);
+            if ctx.env.ide.is_lsp() {
+                typ.record_ide_refs(&ctx.env, &scope.lexical);
             }
             let poly = matches!(typ, Type::Fn(_)) || {
                 let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
                 typ.reached_cells(&mut cells);
                 cells.values().any(|tv| !tv.is_bound())
             };
-            let bind = env.bind_variable(
+            let bind = ctx.env.bind_variable(
                 &scope.lexical,
                 name,
                 typ,
@@ -479,12 +482,13 @@ fn bind_sig_item(
             }
             if poly {
                 let id = bind.id;
-                env.poly_binds.insert(id);
+                ctx.env.poly_binds.insert(id);
             }
         }
         SigKind::TypeDef(td) => {
             let (params, body) = Type::reset_typedef_tvars(&td.params, &td.body);
-            env.deftype(
+            let parametric = !params.is_empty();
+            let verdict = ctx.env.deftype(
                 &scope.lexical,
                 &td.name,
                 params,
@@ -495,19 +499,39 @@ fn bind_sig_item(
                 si.pos,
                 si_ori.clone(),
             )?;
+            if parametric {
+                crate::recheck_pending_typedefs(ctx, crate::Completed::Typedef)?;
+            }
+            if verdict == crate::typ::Unguarded::Unknown {
+                let mut spec = Expr::new(ExprKind::TypeDef(Arc::new(td.clone())), si.pos);
+                spec.ori = si_ori.clone();
+                ctx.pending_names.push(crate::Pending::Typedef(
+                    scope.lexical.clone(),
+                    td.name.name.clone(),
+                    spec,
+                    crate::Undecided::Shape,
+                ));
+            }
         }
         SigKind::Trait(t) => {
-            traits::trait_outside_functions(env, &scope.lexical, &t.name)?;
+            traits::trait_outside_functions(&ctx.env, &scope.lexical, &t.name)?;
             let tref = traits::trait_ref(&scope.lexical, &t.name, si.pos, si_ori);
             let mut sigs = t
                 .methods
                 .iter()
                 .map(|m| {
-                    traits::method_decl(env, m, &tref, &scope.lexical, &t.name, si.pos)
+                    traits::method_decl(
+                        &ctx.env,
+                        m,
+                        &tref,
+                        &scope.lexical,
+                        &t.name,
+                        si.pos,
+                    )
                 })
                 .collect::<Result<LPooled<Vec<_>>>>()?;
-            let supers = traits::supertraits(env, &scope.lexical, t)?;
-            decls.traits.push(env.deftrait(
+            let supers = traits::supertraits(&ctx.env, &scope.lexical, t)?;
+            decls.traits.push(ctx.env.deftrait(
                 &scope.lexical,
                 &t.name,
                 &supers,
@@ -519,22 +543,23 @@ fn bind_sig_item(
             )?);
         }
         SigKind::Impl(im) => {
-            traits::impl_outside_functions(env, &scope.lexical, &im.trait_name)?;
+            traits::impl_outside_functions(&ctx.env, &scope.lexical, &im.trait_name)?;
             // the implementation's own registration of the same
             // (trait, target) replaces these bindings
-            let Some(trait_id) = env.lookup_trait(&scope.lexical, &im.trait_name)? else {
+            let Some(trait_id) = ctx.env.lookup_trait(&scope.lexical, &im.trait_name)?
+            else {
                 bail!("no trait `{}` in scope", im.trait_name)
             };
-            let trait_def = env.trait_def(trait_id).expect("trait def");
+            let trait_def = ctx.env.trait_def(trait_id).expect("trait def");
             let (target, params) =
-                traits::impl_head(env, &scope.lexical, &trait_def, im, true)?;
+                traits::impl_head(&ctx.env, &scope.lexical, &trait_def, im, true)?;
             // named by its place in the interface, which every load of
             // the module, an image's included, gives it alike
             let bscope = scope.append_block("impl", item as u64);
             let mut methods: Map<CompactString, BindId> = Map::new();
             for d in trait_def.methods.iter() {
                 let typ = Type::Fn(Gc::new(method_sig_at(&d.typ, &target)));
-                let bind = env.bind_variable(
+                let bind = ctx.env.bind_variable(
                     &bscope.lexical,
                     &d.name,
                     typ,
@@ -550,11 +575,11 @@ fn bind_sig_item(
                 scope: bscope.lexical,
                 methods,
                 declared: true,
-                load: env.lexical.load.own.clone(),
+                load: ctx.env.lexical.load.own.clone(),
                 pos: si.pos,
                 ori: si_ori.clone(),
             });
-            env.register_impl(def.clone())?;
+            ctx.env.register_impl(def.clone())?;
             decls.impls.push(def);
         }
     }
@@ -2088,8 +2113,8 @@ impl Module {
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
-        let sig_decls = bind_sig(&mut ctx.env, &mut ctx.pending_imports, &scope, &sig)
-            .context("binding module signature")?;
+        let sig_decls =
+            bind_sig(ctx, &scope, &sig).context("binding module signature")?;
         // the body sees what the sig imports and nothing else, so an import
         // is a grant: it must name something here, and is never unused
         if let Some(names) = ctx.env.names.get(&scope.lexical) {
@@ -2185,10 +2210,9 @@ impl Module {
         let mut env = ctx.env.lexical();
         // the module's own path must be visible from inside it
         env.modules.insert_cow(scope.lexical.clone());
-        let sig_decls = bind_sig(&mut ctx.env, &mut ctx.pending_imports, &scope, &sig)
-            .with_context(|| {
-                format_compact!("binding signature for module {}", scope.lexical)
-            })?;
+        let sig_decls = bind_sig(ctx, &scope, &sig).with_context(|| {
+            format_compact!("binding signature for module {}", scope.lexical)
+        })?;
         let mut t = Self::with(
             spec,
             flags,

@@ -19,7 +19,7 @@ use crate::{
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
-    typ::{AbstractId, AppKey, ResolvedRef, TVar, Type, TypeRef},
+    typ::{AbstractId, AppKey, Peeked, ResolvedRef, TVar, Type, TypeRef},
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -115,7 +115,14 @@ impl<'a> Flow<'a> {
             blind: LPooled::take(),
             unknown: false,
         };
-        flow.intern(Key::Def(def.def_key()), def.params(), def.typ(), Some(def));
+        if let Type::Abstract { id, .. } = def.typ()
+            && let Some(r) = env.abstract_reps.get(id)
+            && r.params.len() == def.params().len()
+        {
+            flow.intern(Key::Abstract(*id), &r.params, &r.rep, Some(def));
+        } else {
+            flow.intern(Key::Def(def.def_key()), def.params(), def.typ(), Some(def));
+        }
         let mut d = 0;
         while d < flow.defs.len() {
             flow.scan(d);
@@ -225,7 +232,7 @@ impl<'a> Flow<'a> {
                     self.walk(d, formals, arg)
                 }
             }
-            // CR gemini for gemini: [bug/critical] Dynamic module `sig` (and static
+            // XCR gemini for gemini: [bug/critical] Dynamic module `sig` (and static
             // `.gxi`) bypasses expansiveness and contractiveness checks via two paths:
             // (A) in `Flow::walk`, when `self.env.abstract_reps.get(id)` is `None` for
             // an opaque abstract `type W<'a>` declared in a dynamic module's `sig`,
@@ -242,13 +249,28 @@ impl<'a> Flow<'a> {
             // registered `AbstractRep`), mark `Env::deftype` `#[must_use]`, and
             // queue/recheck `Unguarded::Unknown` in `node/module.rs::bind_sig_item`.
             // (ti-12)
+            // 2026-12-10 gemini: Set self.unknown = true on unrepresented
+            // Type::Abstract in Flow::walk (and interned represented Type::Abstract
+            // definitions under Key::Abstract in Flow::from so sig/body cycles close
+            // through the abstract id), marked Env::deftype and Env::deftype_in_block
+            // #[must_use], and wired bind_sig_item to recheck_pending_typedefs and
+            // queue Pending::Typedef on Unguarded::Unknown; regression tests:
+            // graphix-types
+            // typ::expansive::test::opaque_abstract_does_not_cache_regular_before_rep_registered,
+            // graphix-tests
+            // lang::modules::dynamic_sig_opaque_abstract_expansive_cycle_refused,
+            // lang::modules::sig_forward_non_contractive_typedef_refused, and
+            // lang::modules::sig_forward_expansive_typedef_refused.
             Type::Abstract { id, params } => {
-                if passes_formal(params, formals)
-                    && let Some(r) = self.env.abstract_reps.get(id)
-                {
-                    let (rp, rep) = (r.params.clone(), r.rep.clone());
-                    let c = self.intern(Key::Abstract(*id), &rp, &rep, None);
-                    self.apply(d, formals, c, params)
+                if passes_formal(params, formals) {
+                    match self.env.abstract_reps.get(id) {
+                        Some(r) => {
+                            let (rp, rep) = (r.params.clone(), r.rep.clone());
+                            let c = self.intern(Key::Abstract(*id), &rp, &rep, None);
+                            self.apply(d, formals, c, params)
+                        }
+                        None => self.unknown = true,
+                    }
                 }
                 for p in params.iter() {
                     self.walk(d, formals, p)
@@ -489,16 +511,10 @@ pub(super) enum Named {
 }
 
 pub(super) fn definition(tr: &TypeRef, env: &Env) -> Named {
-    if let Some(d) = tr.resolve_peek(env) {
-        return Named::Def(d);
-    }
-    match tr.trait_id().is_some()
-        || matches!(
-            env.resolve_type_name(&tr.scope, &tr.name),
-            Ok(Some(crate::env::TypeName::Trait(_)))
-        ) {
-        true => Named::Trait,
-        false => Named::Unknown,
+    match tr.peek_target(env) {
+        Peeked::Def(d) => Named::Def(d),
+        Peeked::Trait(_) => Named::Trait,
+        Peeked::Dead(_) | Peeked::Unresolved => Named::Unknown,
     }
 }
 
@@ -771,5 +787,124 @@ mod test {
         ] {
             assert_eq!(refusal(defs), None, "{defs:?}");
         }
+    }
+
+    #[test]
+    fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
+        use crate::{
+            Gc, GcSlice, SourcePosition,
+            expr::{ModPath, Origin, TypeDefBody},
+            typ::{TVar, Type, TypeRef, Unguarded},
+        };
+        use arcstr::ArcStr;
+        use triomphe::Arc;
+
+        let mut env = Env::default();
+        let m = ModPath::from(["m"]);
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        env.lexical.modules.insert_cow(m.clone());
+
+        // 1. Opaque abstract `type W<'a>;` in `m`'s sig (no AbstractRep yet).
+        let a = TVar::empty_named(ArcStr::from("a"));
+        let u_w = env
+            .deftype(
+                &m,
+                "W",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Abstract(None),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(u_w, Unguarded::Unknown);
+
+        // 2. Outer `type Helper<'a> = [`N, `C(m::W<Array<'a>>)]` must NOT cache `regular`.
+        let w_app = Type::Ref(Gc::new(TypeRef::new(
+            root.clone(),
+            ModPath::from(["m", "W"]),
+            GcSlice::from_iter([Type::Array(Gc::new(Type::TVar(a.clone())))]),
+            Some(pos),
+            Some(ori.clone()),
+        )));
+        let helper_body = Type::flatten_set([
+            Type::Variant(
+                ArcStr::from("N"),
+                GcSlice::from_iter([]),
+                crate::expr::WrittenAt::default(),
+            ),
+            Type::Variant(
+                ArcStr::from("C"),
+                GcSlice::from_iter([w_app]),
+                crate::expr::WrittenAt::default(),
+            ),
+        ]);
+        let u_h = env
+            .deftype(
+                &root,
+                "Helper",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Alias(helper_body),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(u_h, Unguarded::Unknown);
+        let helper_def =
+            env.lexical.typedefs.get(&root).unwrap().get("Helper").unwrap().def.clone();
+        assert!(helper_def.regular.get().is_none(), "Helper must not cache regular");
+        env.seed_typedef_refs();
+
+        // 3. When `m` (importing `Helper`) later defines `type W<'a> = Abstract<Helper<'a>>`,
+        // the expansive cycle through `Helper` and `sig`'s `W` is caught.
+        let mut body_env = env.clone();
+        body_env.undeftype(&m, "W");
+        body_env
+            .import(
+                &m,
+                "Helper",
+                crate::env::ImportEntry {
+                    scope: root,
+                    name: "Helper".into(),
+                    keyword_anchored: false,
+                    pos,
+                    ori: ori.clone(),
+                    name_at: pos,
+                    used: Default::default(),
+                },
+                false,
+            )
+            .unwrap();
+        let helper_ref = Type::Ref(Gc::new(TypeRef::new(
+            m.clone(),
+            ModPath::from(["Helper"]),
+            GcSlice::from_iter([Type::TVar(a.clone())]),
+            Some(pos),
+            Some(ori.clone()),
+        )));
+        let err = body_env
+            .deftype(
+                &m,
+                "W",
+                Arc::from_iter([(a, None)]),
+                &TypeDefBody::Abstract(Some(helper_ref)),
+                false,
+                None,
+                pos,
+                pos,
+                ori,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("recursive type W grows its parameter 'a"),
+            "{err}"
+        );
     }
 }

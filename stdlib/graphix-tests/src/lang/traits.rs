@@ -7388,3 +7388,118 @@ run!(
     "#;
     FuseExpect::None
 );
+
+run!(
+    trait_bound_with_ctor_type_args_refused,
+    refused("takes no type arguments in a bound"),
+    "/test.gx" => r#"
+        use core::Collection;
+        let f = 'a: Collection<i64> |x: 'a| Collection::len(x);
+        let result = f(["not i64"])
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_bound_with_hole_type_arg_refused,
+    refused("takes no type arguments in a bound"),
+    "/test.gx" => r#"
+        use core::Collection;
+        let f = 'a: Collection<'_> |x: 'a| Collection::len(x);
+        let result = f([1])
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_bound_with_non_ctor_type_args_refused,
+    refused("takes no type arguments"),
+    "/test.gx" => r#"
+        let f = 'a: Eq<i64> |x: 'a| x;
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_bound_with_forward_trait_type_args_refused,
+    refused("takes no type arguments"),
+    "/test.gx" => r#"
+        let f = 'a: Late<i64> |x: 'a| x;
+        trait Late { val g: fn(self) -> i64 };
+        impl Late for i64 { let g = |x| x };
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    typedef_trait_bound_with_type_args_refused,
+    refused("takes no type arguments in a bound"),
+    "/test.gx" => r#"
+        use core::Collection;
+        type Bad<'a: Collection<i64>> = 'a;
+        let result = 1
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_arg_synth_quantifier_collision_disambiguated,
+    is(Value::I64(11)),
+    "/test.gx" => r#"
+        mod m;
+        let f = |arg1: m::A, _: m::B| m::A::a(arg1);
+        let g = |_: m::A, arg0: m::B| m::B::b(arg0);
+        let result = m::sig_fn(1, "x") + f(3, "y") + g(2, "z")
+    "#,
+    "/test/m.gxi" => r#"
+        trait A { val a: fn(self) -> i64 };
+        trait B { val b: fn(self) -> i64 };
+        impl A for i64;
+        impl B for string;
+        val sig_fn: fn(arg1: A, B) -> i64
+    "#,
+    "/test/m.gx" => r#"
+        impl A for i64 { let a = |x| x };
+        impl B for string { let b = |_| 7 };
+        let sig_fn = |arg1: A, x: B| A::a(arg1)
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    trait_arg_synth_quantifier_collision_enforces_second_bound_in_sig,
+    refused("does not contain i64"),
+    "/test.gx" => r#"
+        mod m;
+        let result = m::sig_fn(1, 2)
+    "#,
+    "/test/m.gxi" => r#"
+        trait A { val a: fn(self) -> i64 };
+        trait B { val b: fn(self) -> i64 };
+        impl A for i64;
+        impl B for string;
+        val sig_fn: fn(arg1: A, B) -> i64
+    "#,
+    "/test/m.gx" => r#"
+        impl A for i64 { let a = |x| x };
+        impl B for string { let b = |_| 7 };
+        let sig_fn = |arg1: A, x: B| A::a(arg1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_arg_synth_quantifier_collision_enforces_second_bound_in_lambda,
+    refused("B does not contain i64"),
+    "/test.gx" => r#"
+        trait A { val a: fn(self) -> i64 };
+        trait B { val b: fn(self) -> i64 };
+        impl A for i64 { let a = |x| x };
+        impl B for string { let b = |_| 7 };
+        let f = |arg1: A, _: B| A::a(arg1);
+        let result = f(1, 2)
+    "#;
+    FuseExpect::None
+);

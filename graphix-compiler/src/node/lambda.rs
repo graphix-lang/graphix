@@ -2981,11 +2981,15 @@ impl Lambda {
         // (`|s: Read|` ≡ `'s: Read |s: 's|`), joined to the declared ones
         // so the def gate holds it rigid
         let mut trait_quantifiers: LPooled<Vec<(TVar, Type)>> = LPooled::take();
-        let mut param = |env: &Env, name: ArcStr, typ: &Type| -> Result<Type> {
+        let mut param = |env: &Env, base: ArcStr, typ: &Type| -> Result<Type> {
             let scoped = typ.scope_refs(&scope.lexical);
             match &scoped {
                 Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {
                     record_trait_ref(env, &scoped);
+                    let name = Type::fresh_trait_quantifier(base, |n| {
+                        constraints.iter().any(|(tv, _)| &*tv.name == n)
+                            || trait_quantifiers.iter().any(|(tv, _)| &*tv.name == n)
+                    });
                     let tv = TVar::empty_named(name);
                     let bound = Type::Ref(Gc::new(tr.unapplied()));
                     trait_quantifiers.push((tv.clone(), bound));

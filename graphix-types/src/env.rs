@@ -10,8 +10,8 @@ use crate::{
     reference::Lives,
     tracked::{TrackedMap, TrackedSet},
     typ::{
-        AbstractId, CoreTrait, FnType, ResolvedRef, TVar, TraitId, Type, TypeRef,
-        Unguarded,
+        AbstractId, CellState, CoreTrait, FnType, Peeked, ResolvedRef, TVar, TraitId,
+        Type, TypeRef, Unguarded,
         expansive::{Blind, Expansive, through_aliases},
         variance,
     },
@@ -573,10 +573,30 @@ impl ScopeNames {
     }
 }
 
+impl ImportEntry {
+    fn same_entry(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.name == other.name
+            && self.keyword_anchored == other.keyword_anchored
+            && self.pos == other.pos
+            && self.name_at == other.name_at
+            && same_origin(&self.ori, &other.ori)
+    }
+}
+
+fn same_imports(
+    a: &Map<CompactString, ImportEntry>,
+    b: &Map<CompactString, ImportEntry>,
+) -> bool {
+    a.ptr_eq(b)
+        || (a.len() == b.len()
+            && a.iter().all(|(k, v)| b.get(k).is_some_and(|o| v.same_entry(o))))
+}
+
 impl crate::tracked::SameValue for ScopeNames {
     fn same_value(&self, other: &Self) -> bool {
-        self.imports.ptr_eq(&other.imports)
-            && Arc::ptr_eq(&self.globs, &other.globs)
+        same_imports(&self.imports, &other.imports)
+            && (Arc::ptr_eq(&self.globs, &other.globs) || *self.globs == *other.globs)
             && self.site == other.site
     }
 }
@@ -2573,17 +2593,11 @@ impl Env {
     }
 
     /// The trait a type reference names, if it names one rather than a
-    /// typedef (a filled resolution cell is always a typedef).
+    /// typedef (a filled resolution cell never re-resolves).
     pub fn trait_of_ref(&self, tr: &TypeRef) -> Option<TraitId> {
-        if let Some(id) = tr.trait_id() {
-            return Some(id);
-        }
-        if tr.resolved().is_some() {
-            return None;
-        }
-        match self.resolve_type_name(&tr.scope, &tr.name) {
-            Ok(Some(TypeName::Trait(id))) => Some(id),
-            _ => None,
+        match tr.peek_target(self) {
+            Peeked::Trait(id) => Some(id),
+            Peeked::Def(_) | Peeked::Dead(_) | Peeked::Unresolved => None,
         }
     }
 
@@ -2592,11 +2606,10 @@ impl Env {
     /// a trait as the scopes stand and that a statement not compiled yet
     /// may change is refused ([`Self::open_list`]).
     pub fn settled_trait_of_ref(&self, tr: &TypeRef) -> Result<Option<TraitId>> {
-        if let Some(id) = tr.trait_id() {
-            return Ok(Some(id));
-        }
-        if tr.resolved().is_some() {
-            return Ok(None);
+        match tr.cell_state() {
+            CellState::Trait(id) => return Ok(Some(id)),
+            CellState::Def(_) | CellState::Dead(_) => return Ok(None),
+            CellState::Open => (),
         }
         let e = match self.resolve_type_name(&tr.scope, &tr.name) {
             Ok(Some(TypeName::Trait(id))) => return Ok(Some(id)),
@@ -2674,7 +2687,7 @@ impl Env {
     /// another definition means that one: no note.
     pub fn later_block_type_note(&self, tr: &TypeRef) -> Option<CompactString> {
         let (Some(pos), Some(ori)) = (tr.pos, &tr.ori) else { return None };
-        if tr.trait_id().is_some() {
+        if !matches!(tr.cell_state(), CellState::Open | CellState::Def(_)) {
             return None;
         }
         let mut level = CompactString::default();
@@ -3266,7 +3279,7 @@ impl Env {
         Some(Arc::new(list.iter().filter(|im| !self.impl_hidden(im)).cloned().collect()))
     }
 
-    // CR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
+    // XCR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
     // impls into a deleted `KeptTrait` and duplicates non-abstract `kept_impls`.
     // Because `TraitId::of(scope, name)` is deterministic, deleting `trait T` (`T1`)
     // captured in `kept_traits` and redeclaring `trait T` (`T2`) with impls in
@@ -3278,32 +3291,44 @@ impl Env {
     // `let Some(k) = kept`, return `Some(Arc::new(k.impls.to_vec()))` without merging
     // `self.impls`; for `kept_impls` on a live trait, suppress any `registered` entry
     // overlapping an entry in `own`, not only `head_abstract`. (ti-27)
+    // 2026-12-10 gemini: Kept Env::impls_all isolated from self.impls when a view names
+    // a deleted KeptTrait, and suppressed any base impl overlapping an entry in
+    // kept_impls via Env::impl_overlaps (not only matching head_abstract); regression
+    // test: graphix-types
+    // env::test::impls_all_isolates_kept_trait_and_dedups_non_abstract_kept_impls.
     /// Every impl of `trait_id`, hidden ones included (see
     /// [`Self::impl_hidden`]). Kept impls of a deleted declaration the
     /// view names come before the registered ones of their heads.
     pub(crate) fn impls_all(&self, trait_id: TraitId) -> Option<Arc<Vec<Arc<ImplDef>>>> {
-        let registered = self.impls.get(&trait_id);
         let kept = self.kept_trait(trait_id);
-        if kept.is_none() && self.kept_impls.len() == 0 {
-            return registered.cloned();
+        let fallback = || match kept {
+            Some(k) => Some(Arc::new(k.impls.to_vec())),
+            None => self.impls.get(&trait_id).cloned(),
+        };
+        if self.kept_impls.len() == 0 {
+            return fallback();
         }
         let mut own: LPooled<Vec<Arc<ImplDef>>> = LPooled::take();
-        if let Some(k) = kept {
-            own.extend(k.impls.iter().cloned())
-        }
         self.kept_impls_named(trait_id, &mut own);
         if own.is_empty() {
-            return registered.cloned();
+            return fallback();
         }
+        let base: Option<&[Arc<ImplDef>]> = match kept {
+            Some(k) => Some(&k.impls),
+            None => self.impls.get(&trait_id).map(|l| l.as_slice()),
+        };
         let heads: LPooled<Vec<Option<AbstractId>>> =
             own.iter().map(|im| self.head_abstract(&im.target)).collect();
         let stands_for = |r: &Arc<ImplDef>| {
             let head = self.head_abstract(&r.target);
-            own.iter().any(|o| Arc::ptr_eq(o, r))
-                || (head.is_some() && heads.contains(&head))
+            own.iter().zip(heads.iter()).any(|(o, oh)| {
+                Arc::ptr_eq(o, r)
+                    || self
+                        .impl_overlaps(head, o, &r.target)
+                        .unwrap_or_else(|_| head.is_some() && *oh == head)
+            })
         };
-        let rest =
-            registered.into_iter().flat_map(|l| l.iter()).filter(|r| !stands_for(r));
+        let rest = base.into_iter().flatten().filter(|r| !stands_for(r));
         Some(Arc::new(own.iter().chain(rest).cloned().collect()))
     }
 
@@ -3530,7 +3555,7 @@ impl Env {
         res
     }
 
-    // CR gemini for gemini: [bug/high] Under `CFlag::ReplaceImports` (REPL),
+    // XCR gemini for gemini: [bug/high] Under `CFlag::ReplaceImports` (REPL),
     // `Env::import` panics in `TrackedMap::join` (`tracked.rs`) during parallel
     // `typecheck1_statements`. Repro: `let f = |z| { use array::len; use list::len;
     // (z, len([<1>])) }; { let a = f(1); let b = f("s"); (a, b) }` runs two parallel
@@ -3541,6 +3566,14 @@ impl Env {
     // `assert!` in `TrackedMap::join`. Compare `imports` semantically in
     // `ScopeNames::same_value` on `!ptr_eq` and/or skip writing in `Env::import` when
     // an identical `ImportEntry` is already installed. (ti-28)
+    // 2026-12-10 gemini: Compared ScopeNames::imports (and globs) semantically in
+    // SameValue on !ptr_eq via ImportEntry::same_entry and skipped redundant writes
+    // in Env::import when an identical ImportEntry is already installed; regression
+    // tests: graphix-types
+    // env::test::parallel_replace_imports_join_without_conflict_panic,
+    // env::test::parallel_conflicting_replace_imports_still_panic_on_join, and
+    // graphix-tests
+    // lang::modules::replace_imports_parallel_lambda_instances_do_not_panic.
     /// Install one explicit import at `scope`. A name is declared once
     /// in a list: a second import of it, the same thing again included,
     /// a type the list declares, and a declaration the scope holds
@@ -3597,6 +3630,14 @@ impl Env {
                     "`{key}` is already defined in this scope; use `as` to rename"
                 ))));
             }
+        }
+        if self
+            .names
+            .get(scope)
+            .and_then(|sn| sn.imports.get(key))
+            .is_some_and(|e| e.same_entry(&entry))
+        {
+            return Ok(());
         }
         self.names_mut(scope).imports.insert_cow(key.into(), entry);
         Ok(())
@@ -3962,6 +4003,7 @@ impl Env {
         names
     }
 
+    #[must_use]
     pub fn deftype(
         &mut self,
         scope: &ModPath,
@@ -3984,6 +4026,7 @@ impl Env {
     /// [`Self::check_abstract_rep`] over the registered one this returns.
     /// A comparison here would fill the cells of the names it writes
     /// while a later typedef of the block may yet shadow one.
+    #[must_use]
     pub fn deftype_in_block(
         &mut self,
         scope: &ModPath,
@@ -5638,5 +5681,545 @@ mod test {
         assert!(matches!(expanded, Type::Struct(_)), "expected struct, got {expanded}");
         let Type::Ref(tr) = &chain else { unreachable!() };
         assert!(view.is_core_errchain(&tr.resolve_peek(&view).unwrap()));
+    }
+
+    #[test]
+    fn reaches_unguarded_follows_filled_cells_in_imported_view() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        let a = TVar::empty_named(ArcStr::from("a"));
+        let _ = env
+            .deftype(
+                &root,
+                "Hidden",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Alias(Type::TVar(a.clone())),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let hidden_ref = Type::Ref(Gc::new(TypeRef::new(
+            root.clone(),
+            ModPath::from(["Hidden"]),
+            GcSlice::from_iter([Type::TVar(a.clone())]),
+            Some(pos),
+            Some(ori.clone()),
+        )));
+        let _ = env
+            .deftype(
+                &root,
+                "Alias",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Alias(hidden_ref),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        env.seed_typedef_refs();
+
+        let m = ModPath::from(["m"]);
+        env.lexical.modules.insert_cow(m.clone());
+        let imp = ImportEntry {
+            scope: root.clone(),
+            name: "Alias".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Default::default(),
+        };
+        env.import(&m, "Alias", imp, false).unwrap();
+        let mut view = env.imported_view(&m, env.names.get(&m), []);
+        view.lexical.modules.insert_cow(m.clone());
+        let bad_ref = Type::Ref(Gc::new(TypeRef::new(
+            m.clone(),
+            ModPath::from(["Alias"]),
+            GcSlice::from_iter([Type::Ref(Gc::new(TypeRef::new(
+                m.clone(),
+                ModPath::from(["Bad"]),
+                GcSlice::from_iter([]),
+                Some(pos),
+                Some(ori.clone()),
+            )))]),
+            Some(pos),
+            Some(ori.clone()),
+        )));
+        let err = view
+            .deftype(
+                &m,
+                "Bad",
+                Arc::from_iter([]),
+                &TypeDefBody::Alias(bad_ref),
+                false,
+                None,
+                pos,
+                pos,
+                ori,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("refers back to itself"), "{err}");
+    }
+
+    #[test]
+    fn chain_error_type_recognizes_filled_user_errchain_without_core() {
+        let mut env = Env::default();
+        let core = ModPath::from(["core"]);
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        env.lexical.modules.insert_cow(core.clone());
+        let param = TVar::empty_named(ArcStr::from("a"));
+        let body = Type::Struct(GcSlice::from_iter([(
+            ArcStr::from("error"),
+            Type::TVar(param.clone()),
+            crate::expr::WrittenAt::default(),
+        )]));
+        let _ = env
+            .deftype(
+                &core,
+                "ErrChain",
+                Arc::from_iter([(param, None)]),
+                &TypeDefBody::Alias(body),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let i64_ty = Type::Primitive(netidx_value::Typ::I64.into());
+        let user_tr = TypeRef::new(
+            core.clone(),
+            ModPath::from(["ErrChain"]),
+            GcSlice::from_iter([i64_ty.clone()]),
+            Some(pos),
+            Some(ori),
+        );
+        assert!(user_tr.resolve_in(&env).is_some());
+        let m = ModPath::from(["m"]);
+        let view = env.imported_view(&m, None, []);
+        let got = Type::Ref(Gc::new(user_tr)).chain_error_type(&view).unwrap();
+        assert_eq!(got, Some(i64_ty));
+    }
+
+    #[test]
+    fn typeref_resolution_distinguishes_traits_and_dead_defs() {
+        use crate::typ::NameMeans;
+
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let a = ModPath::from(["a"]);
+        let b = ModPath::from(["b"]);
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        env.lexical.modules.insert_cow(a.clone());
+        env.lexical.modules.insert_cow(b.clone());
+
+        let ta = env
+            .deftrait(
+                &a,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let tb = env
+            .deftrait(
+                &b,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_ne!(ta.id, tb.id);
+
+        // Two distinct traits resolved at the same (scope, name) via import shadowing.
+        let mk_imp = |scope: &ModPath| ImportEntry {
+            scope: scope.clone(),
+            name: "T".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Default::default(),
+        };
+        env.import(&root, "T", mk_imp(&a), true).unwrap();
+        let r1 = TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        );
+        assert_eq!(r1.resolve_trait_in(&env), Some(ta.id));
+
+        env.import(&root, "T", mk_imp(&b), true).unwrap();
+        let r2 = TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        );
+        assert_eq!(r2.resolve_trait_in(&env), Some(tb.id));
+
+        assert!(!r1.same_definition(&r2, &env));
+        assert!(!r1.same_filled_definition(&r2));
+        assert_eq!(r1.same_settled_definition(&r2), Some(false));
+
+        // Same TraitId resolved from different scopes compares equal.
+        let r1_direct =
+            TypeRef::synthetic(a.clone(), ModPath::from(["T"]), GcSlice::from_iter([]));
+        assert_eq!(r1_direct.resolve_trait_in(&env), Some(ta.id));
+        assert!(r1.same_definition(&r1_direct, &env));
+        assert!(r1.same_filled_definition(&r1_direct));
+        assert_eq!(r1.same_settled_definition(&r1_direct), Some(true));
+
+        // Filled Trait(id) reports NameMeans::Trait even after a typedef shadows the name.
+        let i64_ty = Type::Primitive(netidx_value::Typ::I64.into());
+        let _ = env
+            .deftype(
+                &root,
+                "T",
+                Arc::from_iter([]),
+                &TypeDefBody::Alias(i64_ty.clone()),
+                false,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(r1.means(&env), Some(NameMeans::Trait));
+
+        // Dead Resolution::Def must never compare equal to Trait or re-resolve as a trait.
+        let dead_ref = TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        );
+        assert!(dead_ref.resolve_in(&env).is_some());
+        env.undeftype(&root, "T");
+        assert!(dead_ref.resolved().is_none());
+        assert!(!dead_ref.is_open());
+        env.import(&root, "T", mk_imp(&b), true).unwrap();
+        assert_eq!(env.trait_of_ref(&dead_ref), None);
+        assert_eq!(env.settled_trait_of_ref(&dead_ref).unwrap(), None);
+        assert_eq!(dead_ref.means(&env), None);
+        assert!(!dead_ref.same_definition(&r2, &env));
+        assert!(!dead_ref.same_filled_definition(&r2));
+        assert_eq!(dead_ref.same_settled_definition(&r2), Some(false));
+    }
+
+    #[test]
+    fn impls_all_isolates_kept_trait_and_dedups_non_abstract_kept_impls() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        let lives = Lives::default();
+        let i64_ty = Type::Primitive(netidx_value::Typ::I64.into());
+        let str_ty = Type::Primitive(netidx_value::Typ::String.into());
+
+        // Part 1: Deleted KeptTrait T1 must never see redeclared T2's impls.
+        let t1 = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let view_t1_lexical = env.lexical();
+        let disp1: Vec<BindId> = t1.dispatchers().collect();
+        env.keep_trait(&lives, &t1, &disp1, &disp1);
+        env.undeftrait(&t1);
+
+        let t2 = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(t1.id, t2.id);
+        let mk_impl = |env: &mut Env, scope_name: &str, target: Type| {
+            let s = ModPath::from([scope_name]);
+            let b = env.bind_variable(&s, "m", i64_ty.clone(), pos, ori.clone()).id;
+            let mut methods = Map::new();
+            methods.insert_cow("m".into(), b);
+            (
+                Arc::new(ImplDef {
+                    trait_id: t2.id,
+                    target,
+                    params: Arc::from_iter([]),
+                    scope: s,
+                    methods,
+                    declared: false,
+                    load: None,
+                    pos,
+                    ori: ori.clone(),
+                }),
+                b,
+            )
+        };
+        let (im_i64_a, b_a) = mk_impl(&mut env, "#impl1", i64_ty.clone());
+        let (im_str, _) = mk_impl(&mut env, "#impl2", str_ty.clone());
+        env.register_impl(im_i64_a.clone()).unwrap();
+        env.register_impl(im_str.clone()).unwrap();
+
+        let mut view_t1 = env.clone();
+        view_t1.lexical = view_t1_lexical;
+        let t1_impls = view_t1.impls_all(t1.id).unwrap();
+        assert!(
+            t1_impls.is_empty(),
+            "KeptTrait T1 leaked redeclared T2 impls: {t1_impls:?}"
+        );
+
+        // Part 2: On live trait T2, kept non-abstract impl suppresses overlapping registered impl.
+        let view_old_lexical = env.lexical();
+        env.keep_impl(&im_i64_a, &[b_a]);
+        env.unregister_impl(&im_i64_a);
+        let (im_i64_b, _) = mk_impl(&mut env, "#impl3", i64_ty.clone());
+        env.register_impl(im_i64_b.clone()).unwrap();
+
+        let mut view_old = env.clone();
+        view_old.lexical = view_old_lexical;
+        let merged = view_old.impls_all(t2.id).unwrap();
+        assert_eq!(merged.len(), 2, "expected [im_i64_a, im_str], got {merged:?}");
+        assert!(Arc::ptr_eq(&merged[0], &im_i64_a));
+        assert!(Arc::ptr_eq(&merged[1], &im_str));
+    }
+
+    #[test]
+    fn parallel_replace_imports_join_without_conflict_panic() {
+        let mut env = Env::default();
+        let scope = ModPath::from(["#do1"]);
+        let ori = Arc::new(Origin::default());
+        let p1 = SourcePosition { line: 1, column: 1 };
+        let p2 = SourcePosition { line: 1, column: 20 };
+        let mk = |from: &str, pos: SourcePosition| ImportEntry {
+            scope: ModPath::from([from]),
+            name: "len".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Default::default(),
+        };
+        let mut f1 = env.fork();
+        let mut f2 = env.fork();
+        f1.import(&scope, "len", mk("array", p1), true).unwrap();
+        f1.import(&scope, "len", mk("list", p2), true).unwrap();
+        f2.import(&scope, "len", mk("array", p1), true).unwrap();
+        f2.import(&scope, "len", mk("list", p2), true).unwrap();
+        env.join(f1);
+        env.join(f2);
+        let got = env.names.get(&scope).unwrap().imports.get("len").unwrap();
+        assert_eq!(got.scope, ModPath::from(["list"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "would replace a write made since the fork")]
+    fn parallel_conflicting_replace_imports_still_panic_on_join() {
+        let mut env = Env::default();
+        let scope = ModPath::from(["#do1"]);
+        let ori = Arc::new(Origin::default());
+        let p1 = SourcePosition { line: 1, column: 1 };
+        let p2 = SourcePosition { line: 1, column: 20 };
+        let mk = |from: &str, pos: SourcePosition| ImportEntry {
+            scope: ModPath::from([from]),
+            name: "len".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Default::default(),
+        };
+        let mut f1 = env.fork();
+        let mut f2 = env.fork();
+        f1.import(&scope, "len", mk("array", p1), true).unwrap();
+        f2.import(&scope, "len", mk("list", p2), true).unwrap();
+        env.join(f1);
+        env.join(f2);
+    }
+
+    #[test]
+    fn reaches_unguarded_parameterized_union_alias_dag_is_linear() {
+        const N: usize = 25;
+        let mut defs: Vec<(String, String)> = vec![
+            ("A0<'a>".into(), "['a, i64]".into()),
+            ("B0<'a>".into(), "['a, i64]".into()),
+        ];
+        for k in 1..=N {
+            defs.push((
+                format!("A{k}<'a>"),
+                format!("[A{}<Array<'a>>, A{}<List<'a>>]", k - 1, k - 1),
+            ));
+            defs.push((
+                format!("B{k}<'a>"),
+                format!("[B{}<['a, i64]>, B{}<['a, string]>]", k - 1, k - 1),
+            ));
+        }
+        let pairs: Vec<(&str, &str)> =
+            defs.iter().map(|(n, b)| (n.as_str(), b.as_str())).collect();
+        let start = std::time::Instant::now();
+        let (env, _) = Env::typed_at_root(&pairs, "i64").expect("all regular");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "N={N} parameterized union alias DAG took {elapsed:?}"
+        );
+
+        let a_n = env
+            .lexical
+            .typedefs
+            .get(&ModPath::root())
+            .unwrap()
+            .get(format_compact!("A{N}").as_str())
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let verdict = a_n.def.typ().reaches_unguarded(&env, a_n.def.def_key());
+        let dt = t0.elapsed();
+        assert_eq!(verdict, Unguarded::Guarded);
+        assert!(
+            dt < std::time::Duration::from_millis(5),
+            "single reaches_unguarded(A{N}) took {dt:?}"
+        );
+
+        // An unguarded self-reference through B25<'a> is still rejected in sub-millisecond time.
+        let mut bad_defs = pairs.clone();
+        let bad_body = format!("B{N}<Bad>");
+        bad_defs.push(("Bad", &bad_body));
+        let t1 = std::time::Instant::now();
+        let err = Env::typed_at_root(&bad_defs, "i64").unwrap_err();
+        let dt_bad = t1.elapsed();
+        assert!(err.to_string().contains("refers back to itself"), "{err}");
+        assert!(
+            dt_bad < std::time::Duration::from_millis(500),
+            "non-contractive check through B{N} took {dt_bad:?}"
+        );
+    }
+
+    #[test]
+    fn rewrite_trait_args_disambiguates_colliding_synthesized_names() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        let pos = SourcePosition::default();
+        let ta = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("A"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let tb = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("B"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori,
+            )
+            .unwrap();
+        let a_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["A"]),
+            GcSlice::from_iter([]),
+        )));
+        let b_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["B"]),
+            GcSlice::from_iter([]),
+        )));
+        let i64_ty = Type::Primitive(netidx_value::Typ::I64.into());
+        // `fn(arg1: A, B) -> i64` and `fn(A, arg0: B) -> i64` both collide on `#arg1` / `#arg0`.
+        for args in [
+            vec![
+                crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional {
+                        name: Some(arcstr::literal!("arg1")),
+                    },
+                    typ: a_ref.clone(),
+                },
+                crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional { name: None },
+                    typ: b_ref.clone(),
+                },
+            ],
+            vec![
+                crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional { name: None },
+                    typ: a_ref.clone(),
+                },
+                crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional {
+                        name: Some(arcstr::literal!("arg0")),
+                    },
+                    typ: b_ref.clone(),
+                },
+            ],
+        ] {
+            let ft = Type::Fn(Gc::new(FnType {
+                args: GcSlice::from_iter(args),
+                vargs: None,
+                rtype: i64_ty.clone(),
+                throws: Type::Bottom,
+                explicit_throws: false,
+                quantifiers: Arc::from_iter([]),
+                lambda_ids: Default::default(),
+            }));
+            let rewritten_ty = ft.rewrite_declared_args(&env).unwrap();
+            let Type::Fn(ref rewritten) = rewritten_ty else {
+                panic!("expected fn type");
+            };
+            assert_eq!(rewritten.quantifiers.len(), 2, "{:?}", rewritten.quantifiers);
+            assert_ne!(rewritten.quantifiers[0], rewritten.quantifiers[1]);
+            let Type::TVar(tv0) = &rewritten.args[0].typ else {
+                panic!("expected tvar 0")
+            };
+            let Type::TVar(tv1) = &rewritten.args[1].typ else {
+                panic!("expected tvar 1")
+            };
+            assert_ne!(tv0.name, tv1.name);
+            assert!(!tv0.same_cell(tv1));
+            let c0 = tv0.cell_above();
+            let c1 = tv1.cell_above();
+            assert_eq!(c0.len(), 1);
+            assert_eq!(c1.len(), 1);
+            let Type::Ref(tr0) = &c0[0] else { panic!("expected trait ref 0") };
+            let Type::Ref(tr1) = &c1[0] else { panic!("expected trait ref 1") };
+            assert_eq!(env.trait_of_ref(tr0), Some(ta.id));
+            assert_eq!(env.trait_of_ref(tr1), Some(tb.id));
+        }
     }
 }
