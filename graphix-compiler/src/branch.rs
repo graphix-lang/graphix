@@ -104,9 +104,10 @@ pub struct VarAliases {
     /// compares; with no aliases `lo > hi`.
     lo: u64,
     hi: u64,
-    /// The filter of `aliases`, else [`NO_FILTER`], so an id between `lo`
-    /// and `hi` that is none is answered by one load.
-    filter: &'static Filter,
+    /// The filter of `aliases`, shared across tables that set no new bit, so
+    /// an id between `lo` and `hi` that is none is answered without probing
+    /// the map.
+    filter: Option<Arc<Filter>>,
     aliases: Option<Arc<Aliases>>,
     /// The count of the compile's joins and unjoins these hold
     /// ([`crate::StaticCallees::aliases_after`]): each view of the
@@ -118,18 +119,9 @@ pub struct VarAliases {
     took: Option<Map<BindId, BindId>>,
 }
 
-static NO_FILTER: Filter = [0; FILTER_WORDS];
-
 impl Default for VarAliases {
     fn default() -> Self {
-        Self {
-            lo: u64::MAX,
-            hi: 0,
-            filter: &NO_FILTER,
-            aliases: None,
-            read_at: 0,
-            took: None,
-        }
+        Self { lo: u64::MAX, hi: 0, filter: None, aliases: None, read_at: 0, took: None }
     }
 }
 
@@ -152,12 +144,8 @@ impl Var {
     }
 }
 
-/// The aliases, a filter of their ids that answers most ids that are
-/// none without a probe of the map, and the table they were made from.
+/// The aliases and the table they were made from.
 struct Aliases {
-    /// Shared with the table these were made from where they set no new
-    /// bit.
-    filter: Arc<Filter>,
     /// How many ids the filter has whose aliases went; past the map's
     /// size the filter is built again.
     stale: usize,
@@ -207,10 +195,10 @@ impl VarAliases {
             let (w, b) = filter_bit(*id);
             words[w] |= b
         }
-        Self::of(Aliases { filter, stale: 0, map, made_from }, lo, hi, read_at)
+        Self::of(filter, Aliases { stale: 0, map, made_from }, lo, hi, read_at)
     }
 
-    // CR gemini for gemini: [risk/medium] Self-referential `&'static Filter` stored in
+    // XCR gemini for gemini: [risk/medium] Self-referential `&'static Filter` stored in
     // by-value `VarAliases` causes UB when dropped inside a callee. `VarAliases::of`
     // fabricates `filter: &'static Filter` pointing into its sibling
     // `Option<Arc<Aliases>>` (`Aliases::filter`). Whenever `VarAliases` is passed by
@@ -221,12 +209,19 @@ impl VarAliases {
     // Stacked/Tree Borrows and LLVM call protector semantics. Store
     // `filter: *const Filter` (default `&NO_FILTER as *const Filter`) and dereference
     // via `unsafe { &*self.filter }` in `VarAliases::var_of`. (rt-09)
-    fn of(aliases: Aliases, lo: u64, hi: u64, read_at: u64) -> Self {
-        let aliases = Arc::new(aliases);
-        // SAFETY: the filter lives in an `Arc` that `aliases` holds for as
-        // long as `Self` does, and nothing writes a shared filter
-        let filter = unsafe { &*(&*aliases.filter as *const Filter) };
-        Self { lo, hi, filter, aliases: Some(aliases), read_at, took: None }
+    // 2026-12-10 gemini: Replaced the self-referential &'static Filter in VarAliases
+    // with an owned Option<Arc<Filter>> stored directly on VarAliases (removing filter
+    // from Aliases and eliminating all unsafe pointer fabrication). Regression test:
+    // graphix-compiler branch::tests::var_aliases_by_value_drop_and_filter_sharing.
+    fn of(filter: Arc<Filter>, aliases: Aliases, lo: u64, hi: u64, read_at: u64) -> Self {
+        Self {
+            lo,
+            hi,
+            filter: Some(filter),
+            aliases: Some(Arc::new(aliases)),
+            read_at,
+            took: None,
+        }
     }
 
     pub(crate) fn read_at(&self) -> u64 {
@@ -240,8 +235,11 @@ impl VarAliases {
         if n < self.lo || n > self.hi {
             return Var(id);
         }
+        let Some(filter) = &self.filter else {
+            return Var(id);
+        };
         let (w, b) = filter_bit(id);
-        if self.filter[w] & b == 0 { Var(id) } else { self.var_listed(id) }
+        if filter[w] & b == 0 { Var(id) } else { self.var_listed(id) }
     }
 
     /// The id of the variable `id` names.
@@ -288,11 +286,13 @@ impl VarAliases {
         }
         let stale = from.map_or(0, |a| a.stale) + left.len();
         let made_from = Some(MadeFrom { map: prev, lacked: Box::from(&left[..]) });
-        let Some(from) = from.filter(|_| stale <= map.len()) else {
+        let Some((_, prev_filter)) =
+            from.zip(self.filter.as_ref()).filter(|_| stale <= map.len())
+        else {
             return Self::built(map, made_from, read_at);
         };
         let (mut lo, mut hi) = (self.lo, self.hi);
-        let mut filter = from.filter.clone();
+        let mut filter = prev_filter.clone();
         for id in added.iter() {
             lo = lo.min(id.inner());
             hi = hi.max(id.inner());
@@ -301,7 +301,7 @@ impl VarAliases {
                 Arc::make_mut(&mut filter)[w] |= b
             }
         }
-        Self::of(Aliases { filter, stale, map, made_from }, lo, hi, read_at)
+        Self::of(filter, Aliases { stale, map, made_from }, lo, hi, read_at)
     }
 
     /// How `later` was made from these, where it was.
@@ -2547,5 +2547,35 @@ mod tests {
                 assert_eq!(seen_pool, (true, vec![true, true]));
             }
         });
+    }
+
+    #[test]
+    fn var_aliases_by_value_drop_and_filter_sharing() {
+        let [a, b, x, y] = [(); 4].map(|_| BindId::new());
+        let mut rt = crate::rt::GXRt::new();
+        rt.set_var_aliases(VarAliases::new([(a, x)].into_iter().collect(), 2));
+        // Uniquely-owned VarAliases passed by value and dropped on early return.
+        rt.set_var_aliases(VarAliases::new([(b, y)].into_iter().collect(), 1));
+        assert_eq!(rt.var_of(a).id(), x);
+        assert_eq!(rt.var_of(b).id(), b);
+
+        let mut layered = Layered::<i64>::default();
+        layered.set_aliases(VarAliases::new([(a, x)].into_iter().collect(), 1));
+        layered.set_aliases(VarAliases::new([(b, y)].into_iter().collect(), 2));
+        assert_eq!(layered.aliases().var(b), y);
+
+        let base = VarAliases::new([(a, x)].into_iter().collect(), 1);
+        let same_bit = base.updated([(a, Some(y))], 2);
+        assert!(Arc::ptr_eq(
+            base.filter.as_ref().unwrap(),
+            same_bit.filter.as_ref().unwrap()
+        ));
+        assert_eq!(base.var(a), x);
+        assert_eq!(same_bit.var(a), y);
+
+        let new_bit = same_bit.updated([(b, Some(x))], 3);
+        assert_eq!(new_bit.var(a), y);
+        assert_eq!(new_bit.var(b), x);
+        assert_eq!(same_bit.var(b), b);
     }
 }

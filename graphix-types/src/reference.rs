@@ -151,7 +151,7 @@ impl Lives {
         pinned
     }
 
-    // CR gemini for gemini: [bug/medium] Orphan cycle GC starvation leak under steady
+    // XCR gemini for gemini: [bug/medium] Orphan cycle GC starvation leak under steady
     // dirty-orphan activity. A dead orphan cycle whose last external `Arc<Keep>` or
     // `Arc<Abstract>` dropped (strong count 2 -> 1 without running `Keep::drop` /
     // `Lives::unpin`) is never added to `st.dirty` and relies on `st.countdown`
@@ -163,6 +163,12 @@ impl Lives {
     // leaking dead orphan cycles and their `env.by_id`/`rt.store`/`byref_chain`
     // entries. Decrement `st.countdown` on every `Lives::collect` call and run a full
     // sweep (draining `st.dirty`) whenever `st.countdown == 0`. (rt-06)
+    // 2026-12-10 gemini: Changed Lives::collect to run a full sweep (clearing
+    // st.dirty) whenever st.countdown == 0, decrement st.countdown on every collect
+    // call with orphans before taking a dirty sweep, and stop resetting
+    // st.wait/st.countdown on dirty sweeps so steady dirty-orphan activity cannot
+    // starve full sweeps. Regression test: graphix-types
+    // reference::test::steady_dirty_orphans_do_not_starve_full_sweep.
     /// Release the orphans nothing outside the orphans keeps: every pin
     /// of each is held by a reference or a function value that only
     /// orphans' values, and the cells such references own, hold. Run at a
@@ -183,22 +189,25 @@ impl Lives {
             if st.orphaned.is_empty() {
                 return;
             }
-            if !st.dirty.is_empty() {
-                let mut seeds: LPooled<Vec<BindId>> = LPooled::take();
-                for id in st.dirty.drain() {
-                    if st.orphaned.contains(&id) {
-                        seeds.push(id);
+            if st.countdown == 0 {
+                st.dirty.clear();
+                (false, st.orphaned.iter().copied().collect())
+            } else {
+                st.countdown -= 1;
+                if !st.dirty.is_empty() {
+                    let mut seeds: LPooled<Vec<BindId>> = LPooled::take();
+                    for id in st.dirty.drain() {
+                        if st.orphaned.contains(&id) {
+                            seeds.push(id);
+                        }
                     }
-                }
-                if seeds.is_empty() {
+                    if seeds.is_empty() {
+                        return;
+                    }
+                    (true, seeds)
+                } else {
                     return;
                 }
-                (true, seeds)
-            } else if st.countdown > 0 {
-                st.countdown -= 1;
-                return;
-            } else {
-                (false, st.orphaned.iter().copied().collect())
             }
         };
         let mut g = Graph::default();
@@ -227,11 +236,8 @@ impl Lives {
         }
         let live = g.live(&orphans);
         let mut st = self.0.lock();
-        let mut kept = false;
         for (id, _) in orphans.iter() {
-            if live.binds.contains(id) {
-                kept = true;
-            } else if st.orphaned.remove(id) {
+            if !live.binds.contains(id) && st.orphaned.remove(id) {
                 st.dirty.remove(id);
                 st.released.push(*id);
             }
@@ -246,12 +252,7 @@ impl Lives {
         if st.orphaned.is_empty() {
             st.wait = 0;
             st.countdown = 0;
-        } else if dirty_sweep {
-            if kept {
-                st.wait = 1;
-                st.countdown = 1;
-            }
-        } else {
+        } else if !dirty_sweep {
             st.wait = (st.wait * 2).clamp(1, 1024);
             st.countdown = st.wait;
         }
@@ -772,6 +773,60 @@ mod test {
         released.clear();
         lives.released(|id| released.push(id));
         assert!(released.contains(&b_bind) && released.contains(&c_bind));
+        drop(s_ext);
+    }
+
+    #[test]
+    fn steady_dirty_orphans_do_not_starve_full_sweep() {
+        let lives = Arc::new(Lives::default());
+        // Standing orphan so wait backs off above 1.
+        let (s_cell, s_bind) = (BindId::new(), BindId::new());
+        let s_ext = Lives::keep(&lives, s_cell, Some(s_bind));
+        assert!(lives.orphan_if_pinned(s_bind));
+        for _ in 0..8 {
+            lives.collect(|_, _| (), |_| None);
+        }
+        // Self-referencing orphan cycle whose external Arc<Keep> will drop
+        // (strong count 2 -> 1) without running Keep::drop / unpin.
+        let (c_cell, c_bind) = (BindId::new(), BindId::new());
+        let c_keep = Lives::keep(&lives, c_cell, Some(c_bind));
+        let c_ref = reference(c_cell, Some(c_keep.clone()));
+        assert!(lives.orphan_if_pinned(c_bind));
+        lives.collect(
+            |id, f| {
+                if id == c_bind {
+                    f(&c_ref);
+                }
+            },
+            |_| None,
+        );
+        // Drop external keep: c_bind is now dead but not marked dirty.
+        drop(c_keep);
+        let mut collected = false;
+        for _ in 0..2048 {
+            // Steady unrelated live dirty orphan every cycle.
+            let (t_cell, t_bind) = (BindId::new(), BindId::new());
+            let t_ext = Lives::keep(&lives, t_cell, Some(t_bind));
+            assert!(lives.orphan_if_pinned(t_bind));
+            lives.collect(
+                |id, f| {
+                    if id == c_bind {
+                        f(&c_ref);
+                    }
+                },
+                |_| None,
+            );
+            drop(t_ext);
+            lives.released(|id| {
+                if id == c_bind {
+                    collected = true;
+                }
+            });
+            if collected {
+                break;
+            }
+        }
+        assert!(collected, "dead orphan cycle was starved by steady dirty orphans");
         drop(s_ext);
     }
 }

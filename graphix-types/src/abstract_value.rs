@@ -324,7 +324,7 @@ thread_local! {
     static ENCODE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-// CR gemini for gemini: [risk/low] `ENCODE_DEPTH` and `DECODE_DEPTH` leak on panic
+// XCR gemini for gemini: [risk/low] `ENCODE_DEPTH` and `DECODE_DEPTH` leak on panic
 // unwind. `nested` increments the thread-local depth cell and resets it manually after
 // `crate::stack::ensure_sufficient(f)` without a drop guard. If `f` panics and is
 // caught (e.g. via `catch_unwind` in a REPL, LSP, or embedder), the depth remains
@@ -332,20 +332,22 @@ thread_local! {
 // encodes/decodes fail permanently with `PackError::TooBig`. Replace the manual `set`
 // pair with `let _restore = crate::Restore::replace(depth, d + 1);`, matching
 // `with_value_hooks`. (rt-11)
+// 2026-12-10 gemini: Replaced manual ENCODE_DEPTH/DECODE_DEPTH set pairs in nested with
+// crate::Restore::replace RAII guard so depths restore cleanly on caught panic unwinds.
+// Regression test: graphix-types
+// abstract_value::test::depth_guards_restore_on_caught_panic.
 /// `f` one level deeper in the walk `depth` counts, refused past
 /// [`MAX_DEPTH`].
 fn nested<T>(
     depth: &'static std::thread::LocalKey<Cell<usize>>,
     f: impl FnOnce() -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    let d = depth.with(|d| d.get());
+    let d = depth.with(Cell::get);
     if d >= MAX_DEPTH {
         return Err(PackError::TooBig);
     }
-    depth.with(|c| c.set(d + 1));
-    let r = crate::stack::ensure_sufficient(f);
-    depth.with(|c| c.set(d));
-    r
+    let _restore = crate::Restore::replace(depth, d + 1);
+    crate::stack::ensure_sufficient(f)
 }
 
 /// The fields in order, as the derived codec wrote them; every walk of
@@ -599,5 +601,41 @@ mod test {
             assert_ne!(a.id, b.id);
             assert_ne!(a.cmp(b), Ordering::Equal);
         }
+    }
+
+    #[test]
+    fn depth_guards_restore_on_caught_panic() {
+        struct PanicBufMut;
+        unsafe impl BufMut for PanicBufMut {
+            fn remaining_mut(&self) -> usize {
+                usize::MAX
+            }
+            unsafe fn advance_mut(&mut self, _: usize) {
+                panic!("encode panic");
+            }
+            fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+                panic!("encode panic");
+            }
+        }
+
+        let v = boxed(42);
+        for _ in 0..=MAX_DEPTH {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = v.encode(&mut PanicBufMut);
+            }));
+            assert!(res.is_err());
+        }
+        assert_eq!(ENCODE_DEPTH.with(Cell::get), 0);
+        let mut out = Vec::new();
+        v.encode(&mut out).expect("encode after caught panics");
+
+        for _ in 0..=MAX_DEPTH {
+            let res = std::panic::catch_unwind(|| {
+                let _ = nested::<()>(&DECODE_DEPTH, || panic!("decode panic"));
+            });
+            assert!(res.is_err());
+        }
+        assert_eq!(DECODE_DEPTH.with(Cell::get), 0);
+        nested(&DECODE_DEPTH, || Ok(())).expect("decode depth after caught panics");
     }
 }

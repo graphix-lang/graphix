@@ -221,7 +221,7 @@ pub(crate) enum Stop {
     Equals(Value),
 }
 
-// CR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
+// XCR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
 // `impl Eq` on `Abstract` types. `Stop::met` evaluates `want == v` inside
 // `GX::debug_cycle` (called from `GX::do_cycle` outside `crate::with_control` and
 // without `node::coretraits::with_hooks`). Because `GxAbstract::eq` falls back to
@@ -229,11 +229,23 @@ pub(crate) enum Stop {
 // misses breakpoints on semantically equal values or breaks falsely on unequal ones.
 // Evaluate `Stop::Equals` inside `crate::with_control` and `coretraits::with_hooks`
 // (cloning the `Stop` value before borrowing `self.ctx` mutably). (rt-08)
+// 2026-12-10 gemini: Evaluated Stop::Equals inside crate::with_control and
+// node::coretraits::with_value_hooks in Stop::met, short-circuiting GX::debug_cycle
+// and GX::do_cycle if a budget abort or interrupt fires during the comparison.
+// Regression test: graphix-tests
+// lang::cr_compiler_rt::debugger_break_equals_uses_custom_eq_and_respects_budget.
 impl Stop {
-    fn met(&self, delivered: Option<&Value>) -> bool {
+    fn met(&self, ctx: &mut ExecState, delivered: Option<&Value>) -> bool {
         match (self, delivered) {
             (Stop::Fires, Some(_)) | (Stop::NoValue, None) => true,
-            (Stop::Equals(want), Some(v)) => want == v,
+            (Stop::Equals(want), Some(v)) => {
+                let control = ctx.control.clone();
+                crate::with_control(&control, || {
+                    crate::node::coretraits::with_value_hooks(&mut ctx.view(), || {
+                        want == v
+                    })
+                })
+            }
             (Stop::Fires, None) | (Stop::NoValue, Some(_)) | (Stop::Equals(_), None) => {
                 false
             }
@@ -598,17 +610,26 @@ impl GX {
         }
         batch.retain(|e| !matches!(e, GXEvent::Updated(id, _) if self.debug.owns(id)));
         let mut stop = None;
-        for w in self.debug.watches.iter() {
-            let var = self.ctx.rt.var_of(w.bind.id());
-            let Some((tv, at)) = self.ctx.rt.store.get(&var.id()) else { continue };
-            if at.delivered_in(cycle) {
-                let value = (!tv.is_bottom()).then(|| tv.value_cloned());
-                if !quiet && w.stop.as_ref().is_some_and(|s| s.met(value.as_ref())) {
-                    stop = stop.or(Some(Paused::Break { watch: w.n }))
+        {
+            let Self { ctx, debug, .. } = self;
+            for w in debug.watches.iter() {
+                let var = ctx.rt.var_of(w.bind.id());
+                let Some((tv, at)) = ctx.rt.store.get(&var.id()) else { continue };
+                if at.delivered_in(cycle) {
+                    let value = (!tv.is_bottom()).then(|| tv.value_cloned());
+                    if !quiet
+                        && stop.is_none()
+                        && w.stop.as_ref().is_some_and(|s| s.met(ctx, value.as_ref()))
+                    {
+                        stop = Some(Paused::Break { watch: w.n });
+                    }
+                    if ctx.control.interrupted() {
+                        return;
+                    }
+                    let fired =
+                        Fired::Watch { watch: w.n, bind: w.bind.clone(), cycle, value };
+                    debug.tell(None, fired)
                 }
-                let fired =
-                    Fired::Watch { watch: w.n, bind: w.bind.clone(), cycle, value };
-                self.debug.tell(None, fired)
             }
         }
         for s in self.debug.by_id.values_mut() {

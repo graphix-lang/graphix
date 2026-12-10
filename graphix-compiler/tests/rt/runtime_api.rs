@@ -15,11 +15,13 @@ use graphix_compiler::rt::{
     props,
 };
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Scope, StopCause,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Gc, Node, Notify, Scope,
+    StopCause, TagValue,
     expr::{
         Load, ModPath, ModuleResolver, Origin, Probes, Resolution, ResolverRef, VfsEntry,
         VfsResolver,
     },
+    image::ImageBuf,
     rep,
     typ::FnType,
 };
@@ -707,5 +709,458 @@ async fn embedder_writes_to_deleted_bindings_do_not_leak_store() -> Result<()> {
         gx.wait_idle().await?;
         assert_eq!(gx.env_stats().await?, base, "post-delete write leaked");
     }
+    Ok(())
+}
+
+/// Re-arming or cancelling a timer on the same `BindId` after an earlier timer
+/// completed in Tokio's `JoinSet` ignores the stale completion and preserves
+/// the live timer's `AbortHandle` (and unrelated `spawn_var` replies on the
+/// same `BindId` do not evict an armed timer handle).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rearmed_or_cancelled_timer_ignores_stale_completion_and_keeps_handle()
+-> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let m = gx.compile(literal!("let x: Any = null; x")).await?;
+    let out = m.exprs.last().context("no output expr")?.id;
+    produced(&gx, &mut rx, out).await;
+    let env = gx.get_env().await?;
+    let x_bid = env
+        .lookup_bind(&Scope::root().lexical, &ModPath::from(["x"]))?
+        .context("missing x")?
+        .1
+        .id;
+
+    // Arm T1 (1ms), hold the runtime thread until T1 completes in Tokio's
+    // JoinSet, then re-arm T2 (3600s) on the same BindId.
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let gx_hold = gx.clone();
+    let hold = tokio::spawn(async move {
+        gx_hold
+            .with_ctx(move |ctx| {
+                ctx.rt.set_timer(x_bid, Duration::from_millis(1));
+                let _ = in_tx.send(());
+                let _ = go_rx.recv();
+                ctx.rt.set_timer(x_bid, Duration::from_secs(3600));
+            })
+            .await
+    });
+    in_rx.await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = go_tx.send(());
+    hold.await??;
+
+    gx.wait_idle().await?;
+    let mut got = Vec::new();
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e
+                && id == out
+            {
+                got.push(v);
+            }
+        }
+    }
+    assert!(got.is_empty(), "stale timer T1 delivered after re-arm: {got:?}");
+    assert!(
+        timeout(Duration::from_millis(100), gx.wait_settled()).await.is_err(),
+        "stale T1 evicted live T2's timer handle"
+    );
+
+    // An unrelated spawn_var reply on the same BindId must not evict T2.
+    gx.with_ctx(move |ctx| ctx.rt.spawn_var(async move { (x_bid, Value::I64(77)) }))
+        .await?;
+    timeout(Duration::from_secs(3), gx.wait_replies())
+        .await
+        .context("spawn_var reply did not settle")??;
+    gx.wait_idle().await?;
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e
+                && id == out
+            {
+                got.push(v);
+            }
+        }
+    }
+    assert_eq!(got, [Value::I64(77)]);
+    assert!(
+        timeout(Duration::from_millis(100), gx.wait_settled()).await.is_err(),
+        "spawn_var reply evicted live T2's timer handle"
+    );
+
+    gx.with_ctx(move |ctx| ctx.rt.cancel_timer(x_bid)).await?;
+    timeout(Duration::from_secs(3), gx.wait_settled())
+        .await
+        .context("T2 did not settle after cancel")??;
+
+    // Arm T3 (1ms), hold until T3 completes in JoinSet, then cancel_timer.
+    let (in_tx, in_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let gx_hold = gx.clone();
+    let hold = tokio::spawn(async move {
+        gx_hold
+            .with_ctx(move |ctx| {
+                ctx.rt.set_timer(x_bid, Duration::from_millis(1));
+                let _ = in_tx.send(());
+                let _ = go_rx.recv();
+                ctx.rt.cancel_timer(x_bid);
+            })
+            .await
+    });
+    in_rx.await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = go_tx.send(());
+    hold.await??;
+
+    timeout(Duration::from_secs(3), gx.wait_settled())
+        .await
+        .context("cancelled timer did not settle")??;
+    got.clear();
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e
+                && id == out
+            {
+                got.push(v);
+            }
+        }
+    }
+    assert!(got.is_empty(), "cancelled timer T3 delivered stale value: {got:?}");
+    Ok(())
+}
+
+/// Failing `compile_script_root` (on `CFlag::WarningsAreErrors`) and failing
+/// `compile_callable` (in `check_and_fuse_with` after elaborating an instance)
+/// both roll back `env`, `lambda_defs`, `connect_targets`, `tags`, and
+/// `bind_reads`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<()> {
+    // Part 1: compile_script_root failing on unused import under WarningsAreErrors.
+    let ctx = GXRt::new_state()?;
+    let (tx, mut rx) = mpsc::channel::<Batch>(100);
+    let vfs = [(Path::from("/m.gx"), VfsEntry::from(literal!("let leaked = 1")))];
+    let gx = GXConfig::builder(ctx, tx)
+        .flags(CFlag::WarningsAreErrors.into())
+        .resolvers(vec![VfsResolver::new(AHashMap::from_iter(vfs))])
+        .build()?
+        .start()
+        .await?;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let _m = gx.compile(literal!("mod m")).await?;
+    gx.wait_idle().await?;
+    let base = gx.env_stats().await?;
+    let err = gx
+        .load(Load::Text(literal!(
+            "use m;\ntype LeakedT = i64;\nlet f = |x: i64| x;\nlet t = `LeakedTag;\n0\n"
+        )))
+        .await
+        .err()
+        .context("unused import should fail under WarningsAreErrors")?;
+    assert!(format!("{err:#}").contains("unused import"), "{err:#}");
+    assert_eq!(gx.env_stats().await?, base, "failed load mutated env_stats");
+    assert!(
+        gx.compile(literal!("leaked")).await.is_err(),
+        "unused `use m` leaked into env"
+    );
+    assert!(
+        gx.compile(literal!("let v: LeakedT = 1; v")).await.is_err(),
+        "typedef LeakedT leaked into env"
+    );
+
+    // Part 2: compile_callable failing in check_and_fuse_with after elaborating body.
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let m = gx
+        .compile(literal!(
+            "#[tail_recursive]\n\
+             let rec bad = |x: i64| -> i64 {\n\
+               let inner = |y: i64| y + 1;\n\
+               let v = 0;\n\
+               v <- x;\n\
+               let tag = `CallableLeakedTag;\n\
+               select x { 0 => inner(0), n => bad(n - 1) + 1 }\n\
+             };\n\
+             bad"
+        ))
+        .await?;
+    let out = m.exprs.last().context("no bad expr")?.id;
+    let vals = produced(&gx, &mut rx, out).await;
+    let bad_val = vals.last().context("bad produced no value")?.clone();
+    let before_stats = gx.env_stats().await?;
+    let before = gx
+        .with_ctx(|ctx| {
+            (
+                ctx.env.by_id.len(),
+                ctx.cx.lambda_defs.len(),
+                ctx.cx.connect_targets.len(),
+                ctx.cx.bind_to_lambda.len(),
+            )
+        })
+        .await?;
+    let err = gx
+        .compile_callable(bad_val)
+        .await
+        .err()
+        .context("non-tail-recursive callable should fail")?;
+    assert!(format!("{err:#}").contains("tail_recursive"), "{err:#}");
+    assert_eq!(gx.env_stats().await?, before_stats, "failed callable leaked env_stats");
+    let after = gx
+        .with_ctx(|ctx| {
+            (
+                ctx.env.by_id.len(),
+                ctx.cx.lambda_defs.len(),
+                ctx.cx.connect_targets.len(),
+                ctx.cx.bind_to_lambda.len(),
+            )
+        })
+        .await?;
+    assert_eq!(after, before, "failed compile_callable leaked compiler state");
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct HeldWakeState(
+    triomphe::Arc<parking_lot::Mutex<(usize, usize, Vec<BindId>, Option<BindId>)>>,
+);
+
+#[derive(Debug)]
+struct HeldProbe {
+    typ: Gc<FnType>,
+    out: TagValue,
+}
+
+impl BuiltIn for HeldProbe {
+    const NAME: &str = "test_held_probe";
+    const EFFECT: Effect = Effect::Sync;
+
+    fn init<'a, 'b, 'c, 'd>(
+        _: &'a mut CompileCtx,
+        typ: &'a FnType,
+        _: Option<&'d FnType>,
+        _: &'b Scope,
+        _: &'c [Node],
+        _: graphix_compiler::expr::ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(HeldProbe { typ: Gc::new(typ.clone()), out: TagValue::phantom() }))
+    }
+
+    fn image_decode(
+        _: &mut ExecCtx<'_>,
+        _: &[Node],
+        _: &mut &[u8],
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
+        Err(PackError::InvalidFormat)
+    }
+}
+
+impl Apply for HeldProbe {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        let slot = from[0].update(ctx).clone();
+        let val = from[1].update(ctx).clone();
+        let st = ctx.libstate.get_or_default::<HeldWakeState>();
+        let mut guard = st.0.lock();
+        if !slot.is_bottom() && slot.value_cloned() == Value::I64(0) {
+            guard.0 += 1;
+        } else {
+            guard.1 += 1;
+        }
+        self.out = val;
+        &self.out
+    }
+
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
+    }
+
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
+
+    fn image_encode(&self, _: &mut ImageBuf) -> std::result::Result<(), PackError> {
+        Err(PackError::InvalidFormat)
+    }
+}
+
+#[derive(Debug)]
+struct HeldNotify {
+    typ: Gc<FnType>,
+    out: TagValue,
+}
+
+impl BuiltIn for HeldNotify {
+    const NAME: &str = "test_held_notify";
+    const EFFECT: Effect = Effect::Sync;
+
+    fn init<'a, 'b, 'c, 'd>(
+        _: &'a mut CompileCtx,
+        typ: &'a FnType,
+        _: Option<&'d FnType>,
+        _: &'b Scope,
+        _: &'c [Node],
+        _: graphix_compiler::expr::ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(HeldNotify { typ: Gc::new(typ.clone()), out: TagValue::phantom() }))
+    }
+
+    fn image_decode(
+        _: &mut ExecCtx<'_>,
+        _: &[Node],
+        _: &mut &[u8],
+    ) -> std::result::Result<Box<dyn Apply>, PackError> {
+        Err(PackError::InvalidFormat)
+    }
+}
+
+impl Apply for HeldNotify {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        let _ = from[0].update(ctx);
+        let st = ctx.libstate.get_or_default::<HeldWakeState>();
+        let (targets, pub_var) = {
+            let guard = st.0.lock();
+            (guard.2.clone(), guard.3)
+        };
+        for id in targets {
+            ctx.rt.notify_set(id);
+        }
+        if let Some(pub_id) = pub_var {
+            ctx.deliver(pub_id, TagValue::fired(Value::I64(99)), Notify::Walk);
+        }
+        self.out = TagValue::fired(Value::I64(1));
+        &self.out
+    }
+
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
+    }
+
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
+
+    fn image_encode(&self, _: &mut ImageBuf) -> std::result::Result<(), PackError> {
+        Err(PackError::InvalidFormat)
+    }
+}
+
+/// A held (`quiet`) debugger cycle neither runs program roots ordered after
+/// the debugger root nor drops newly queued program wakeups ordered at or
+/// before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_debugger_cycle_neither_runs_program_roots_nor_drops_wakeups() -> Result<()>
+{
+    let (gx, mut rx) = start(CFlag::BindBuiltins | CFlag::FusionDisabled).await?;
+    gx.with_ctx(|ctx| {
+        ctx.register_builtin::<HeldProbe>()?;
+        ctx.register_builtin::<HeldNotify>()
+    })
+    .await??;
+
+    // Program root ordered BEFORE the debugger root.
+    let _p_before = gx
+        .compile(literal!(
+            "let probe = |slot: i64, x: i64| -> i64 'test_held_probe;\n\
+             let notify = |x: i64| -> i64 'test_held_notify;\n\
+             let b_before = 0;\n\
+             let b_after = 0;\n\
+             probe(0, b_before)"
+        ))
+        .await?;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+
+    let debugger = Debugger::new(gx.clone());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(async move { debugger.serve(theirs).await });
+    let mut client = Client::connect(ours).await?;
+
+    // Debugger root ordered BETWEEN p_before and p_after.
+    let res = client
+        .ask(Command::Eval {
+            text: literal!(
+                "let d_trigger = 0; let d_pub = 1; let d_run = notify(d_trigger); d_run"
+            ),
+        })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Evaled { .. })), "{res:?}");
+
+    // Program root ordered AFTER the debugger root, reading b_after and d_pub.
+    let p_after = gx.compile(literal!("probe(1, b_after + d_pub)")).await?;
+    let after_id = p_after.exprs[0].id;
+    let init_vals = produced(&gx, &mut rx, after_id).await;
+    assert_eq!(init_vals, [Value::I64(1)]);
+
+    let env = gx.get_env().await?;
+    let lookup = |name: &'static str| -> Result<BindId> {
+        Ok(env
+            .lookup_bind(&Scope::root().lexical, &ModPath::from([name]))?
+            .with_context(|| format!("missing {name}"))?
+            .1
+            .id)
+    };
+    let b_before = lookup("b_before")?;
+    let b_after = lookup("b_after")?;
+    let d_trigger = lookup("d_trigger")?;
+    let d_pub = lookup("d_pub")?;
+
+    let state = gx
+        .with_ctx(move |ctx| {
+            let st = ctx.libstate.get_or_default::<HeldWakeState>();
+            let mut g = st.0.lock();
+            g.2 = vec![b_before, b_after];
+            g.3 = Some(d_pub);
+            st.clone()
+        })
+        .await?;
+    let (before_at_pause, after_at_pause) = {
+        let g = state.0.lock();
+        (g.0, g.1)
+    };
+    assert_eq!((before_at_pause, after_at_pause), (1, 1));
+
+    // Pause the program, then wake d_run during a held debugger cycle.
+    let res = client.ask(Command::Pause).await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Paused { .. })), "{res:?}");
+    gx.with_ctx(move |ctx| {
+        let var = ctx.rt.var_of(d_trigger);
+        ctx.rt.notify_set(var);
+    })
+    .await?;
+    let res = client.ask(Command::Eval { text: literal!("1") }).await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Evaled { .. })), "{res:?}");
+
+    // Neither program root may have executed while paused.
+    let (before_while_held, after_while_held) = {
+        let g = state.0.lock();
+        (g.0, g.1)
+    };
+    assert_eq!(
+        (before_while_held, after_while_held),
+        (1, 1),
+        "program root ran during held debugger cycle"
+    );
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e {
+                assert_ne!(id, after_id, "p_after emitted {v} while paused");
+            }
+        }
+    }
+
+    // Resume: both p_before's wakeup and p_after's wakeup + d_pub fire must land.
+    let res = client.ask(Command::Continue).await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Running)), "{res:?}");
+    let after_vals = produced(&gx, &mut rx, after_id).await;
+    let (before_after_resume, after_after_resume) = {
+        let g = state.0.lock();
+        (g.0, g.1)
+    };
+    assert_eq!(
+        before_after_resume, 2,
+        "p_before wakeup queued during held cycle was dropped"
+    );
+    assert_eq!(
+        after_after_resume, 2,
+        "p_after wakeup queued during held cycle did not run on resume"
+    );
+    assert_eq!(after_vals, [Value::I64(99)], "d_pub fire to p_after was lost");
+
+    drop(client);
+    let _ = timeout(Duration::from_secs(5), served).await;
     Ok(())
 }

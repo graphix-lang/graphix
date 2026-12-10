@@ -110,7 +110,7 @@ pub fn start_calibration() {
     }
 }
 
-// CR gemini for gemini: [bug/low] Shift and arithmetic overflow on extreme
+// XCR gemini for gemini: [bug/low] Shift and arithmetic overflow on extreme
 // `GRAPHIX_PAR_T` values. `start_calibration` passes any `u64` from `GRAPHIX_PAR_T`
 // into `fix_calibration`, yielding `shift >= 49` for `t >= 1 << 61`; then
 // `Calibration::floor` computes `1u64 << (b as u32 + self.shift)` with shift `>= 64`
@@ -119,13 +119,26 @@ pub fn start_calibration() {
 // `2 * cal.t` in `Meter::done` overflows at `t >= 1 << 63`. Clamp `t` in
 // `fix_calibration` (e.g. `t.clamp(1, 1 << 48)`) and use saturating shift/mul in
 // `Calibration::floor`, `Meter::done`, and `LoopSite::grain`. (rt-10)
+// 2026-12-10 gemini: Clamped calibration thresholds to [1, 1 << 48] via
+// calibration_of in fix_calibration and calibrate, and switched Calibration::floor,
+// Meter::done, Splits::split, SlotSite, ProbeSite, and LoopSite::grain to
+// checked/saturating shift and arithmetic. Regression test: graphix-compiler
+// cost::tests::extreme_calibration_does_not_overflow.
+/// Upper bound on a fork threshold: large enough that `RECHECK * t`
+/// and `floor(Hist::TOP)` stay well below `u64::MAX`.
+const MAX_T: u64 = 1 << 48;
+
+fn calibration_of(t: u64) -> Calibration {
+    let t = t.clamp(1, MAX_T);
+    let shift = (63 - t.leading_zeros()).saturating_sub(T_BUCKET);
+    Calibration { t, shift }
+}
+
 /// Fix the fork threshold at `t` ticks for the process, in place of the
 /// measurement, unless one landed already. A tiny `t` makes every
 /// `Auto` site probe and then fork (the fuzzer's `Auto` runs).
 pub fn fix_calibration(t: u64) {
-    let t = t.max(1);
-    let shift = (63 - t.leading_zeros()).saturating_sub(T_BUCKET);
-    let _ = CALIBRATION.set(Calibration { t, shift });
+    let _ = CALIBRATION.set(calibration_of(t));
 }
 
 /// The workers of the pool the calibration measures, at most.
@@ -169,14 +182,14 @@ fn calibrate() -> Option<Calibration> {
     if crate::dbgenv::graphix_dbg_par() {
         eprintln!("PAR calibrated: wakes {wakes:?} ticks, {per_ns:.3} ticks/ns, T = {t}");
     }
-    Some(Calibration { t, shift: (63 - t.leading_zeros()).saturating_sub(T_BUCKET) })
+    Some(calibration_of(t))
 }
 
 /// The fork threshold for a pool that wakes in `wake` ticks, on a counter
 /// running at `per_ns` ticks a nanosecond.
 fn threshold(wake: u64, per_ns: f64) -> u64 {
     let floor = (T_FLOOR.as_nanos() as f64 * per_ns) as u64;
-    (wake * T_PER_WAKE).max(floor).max(1)
+    wake.saturating_mul(T_PER_WAKE).max(floor).max(1)
 }
 
 impl Calibration {
@@ -187,7 +200,7 @@ impl Calibration {
 
     /// The least tick count bucket `b` holds.
     fn floor(&self, b: u8) -> u64 {
-        1u64 << (b as u32 + self.shift)
+        1u64.checked_shl((b as u32).saturating_add(self.shift)).unwrap_or(u64::MAX)
     }
 
     /// Whether a sample of `ticks` contradicts an estimate in bucket `b`.
@@ -502,7 +515,7 @@ impl<'a> Meter<'a> {
 
     /// Child `i`'s update took `dt` ticks.
     fn timed(&mut self, i: usize, dt: u64) {
-        self.total += dt;
+        self.total = self.total.saturating_add(dt);
         if let Site::Measured(m) = &mut self.site.0 {
             self.contradicted |= m.settled && self.cal.contradicts(dt, m.p75[i]);
             m.hist[i].add(self.cal, dt);
@@ -512,9 +525,10 @@ impl<'a> Meter<'a> {
     /// The update is over: revise the estimates and the schedule.
     pub fn done(self, n: usize) {
         let cal = self.cal;
+        let two_t = cal.t.saturating_mul(2);
         match &mut self.site.0 {
             Site::Probe { left } => {
-                if self.total >= 2 * cal.t {
+                if self.total >= two_t {
                     self.site.0 = Site::Measured(Box::new(Measured {
                         hist: vec![Hist::default(); n].into(),
                         p75: vec![0; n].into(),
@@ -534,14 +548,14 @@ impl<'a> Meter<'a> {
                     && Splits::Weighted { prefix: &m.prefix, t: cal.t }
                         .split(0, n)
                         .is_some();
-                let mut changed = self.contradicted || (paid && self.total < 2 * cal.t);
+                let mut changed = self.contradicted || (paid && self.total < two_t);
                 for (i, h) in m.hist.iter().enumerate() {
                     let b = h.p75();
                     changed |= m.p75[i] != b;
                     m.p75[i] = b;
                     // a child the meter never timed (an omitted default) costs nothing
                     let est = if h.n == 0 { 0 } else { cal.floor(b) };
-                    m.prefix[i + 1] = m.prefix[i] + est;
+                    m.prefix[i + 1] = m.prefix[i].saturating_add(est);
                 }
                 m.settled |= m.hist.iter().all(|h| h.n == 0 || h.n >= SETTLE);
                 m.sampler.sampled(m.settled, changed);
@@ -576,7 +590,7 @@ impl Splits<'_> {
             Splits::Halves => Some(lo + (hi - lo) / 2),
             Splits::Weighted { prefix, t } => {
                 let (base, total) = (prefix[lo], prefix[hi] - prefix[lo]);
-                if total < 2 * t {
+                if total < t.saturating_mul(2) {
                     return None;
                 }
                 let half = base + total / 2;
@@ -684,7 +698,9 @@ pub(crate) fn forced_grain(forced: Option<u32>, n: usize) -> usize {
 /// at most `per_worker` ranges per worker.
 fn grain(cal: &Calibration, est: u64, n: usize, per_worker: usize) -> usize {
     let workers = crate::branch::eval_workers();
-    (cal.t.div_ceil(est.max(1)) as usize).max(n.div_ceil(workers * per_worker))
+    usize::try_from(cal.t.div_ceil(est.max(1)))
+        .unwrap_or(usize::MAX)
+        .max(n.div_ceil(workers * per_worker))
 }
 
 /// What a collection's update does with its standing slots.
@@ -700,7 +716,7 @@ pub enum SlotPlan {
 
 /// The slot count at which slots of `est` ticks each reach `2 * least`.
 fn serial_below(least: u64, est: u64) -> usize {
-    usize::try_from((2 * least).div_ceil(est.max(1))).unwrap_or(usize::MAX)
+    usize::try_from(least.saturating_mul(2).div_ceil(est.max(1))).unwrap_or(usize::MAX)
 }
 
 impl SlotSite {
@@ -779,7 +795,7 @@ impl SlotSite {
                 let cost = slot_cost(hist, *est, *mean);
                 if sampler.due() || hist.n < SETTLE {
                     SlotPlan::Measure(ticks())
-                } else if cost.saturating_mul(n as u64) < 2 * least {
+                } else if cost.saturating_mul(n as u64) < least.saturating_mul(2) {
                     let below = serial_below(least, cost);
                     self.standing = Slots::Serial { countdown: RECHECK, below };
                     SlotPlan::Serial
@@ -802,10 +818,11 @@ impl SlotSite {
 
     fn measured_with(&mut self, cal: &Calibration, total: u64, n: usize) {
         let least = self.least(cal);
+        let two_least = least.saturating_mul(2);
         let each = total / n.max(1) as u64;
         match &mut self.standing {
             Slots::Probe { left } => {
-                if total >= 2 * least {
+                if total >= two_least {
                     self.standing = Slots::Measured {
                         hist: Hist::default(),
                         sampler: Sampler::default(),
@@ -825,16 +842,16 @@ impl SlotSite {
                 let contradicted = hist.n >= SETTLE
                     && (cal.contradicts(each, hist.p75())
                         || (slot_cost(hist, *est, *mean).saturating_mul(n as u64)
-                            >= 2 * least
-                            && total < 2 * least));
+                            >= two_least
+                            && total < two_least));
                 hist.add(cal, each);
-                *mean = (*mean * 3 + each) / 4;
+                *mean = mean.saturating_mul(3).saturating_add(each) / 4;
                 let e = cal.floor(hist.p75());
                 let settled = hist.n >= SETTLE;
                 sampler.sampled(settled, contradicted || e != *est);
                 *est = e;
                 let cost = slot_cost(hist, e, *mean);
-                if settled && cost.saturating_mul(n as u64) < 2 * least {
+                if settled && cost.saturating_mul(n as u64) < two_least {
                     let below = serial_below(least, cost);
                     self.standing = Slots::Serial { countdown: RECHECK, below };
                 }
@@ -870,9 +887,9 @@ impl SlotSite {
             return;
         }
         let critical = parts.longest.max(parts.sum / workers.max(1) as u64);
-        self.overhead = (self.overhead + total.saturating_sub(critical)) / 2;
+        self.overhead = self.overhead.saturating_add(total.saturating_sub(critical)) / 2;
         let in_order = parts.sum.min(mean.saturating_mul(n as u64));
-        if parts.sum >= 2 * least && total < in_order {
+        if parts.sum >= least.saturating_mul(2) && total < in_order {
             *losses = 0;
         } else if *losses + 1 < LOSSES {
             *losses += 1;
@@ -953,7 +970,7 @@ impl ProbeSite {
     /// `per_worker` ranges per worker, or `None` when they run in order.
     fn grain(&self, cal: &Calibration, n: usize, per_worker: usize) -> Option<usize> {
         let est = cal.floor(self.hist.p75());
-        (self.hist.n >= SETTLE && est.saturating_mul(n as u64) >= 2 * cal.t)
+        (self.hist.n >= SETTLE && est.saturating_mul(n as u64) >= cal.t.saturating_mul(2))
             .then(|| grain(cal, est, n, per_worker))
     }
 
@@ -1112,7 +1129,8 @@ impl LoopSite {
                 let est = cal.floor(p.hist.p75());
                 let below = serial_below(cal.t, est).min(u32::MAX as usize) as u32;
                 self.below.store(below, Ordering::Relaxed);
-                let until = ticks().saturating_add(RECHECK as u64 * cal.t);
+                let until =
+                    ticks().saturating_add((RECHECK as u64).saturating_mul(cal.t));
                 self.until.store(until, Ordering::Relaxed);
                 None
             }
@@ -1667,5 +1685,52 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn extreme_calibration_does_not_overflow() {
+        let clamped = calibration_of(u64::MAX);
+        assert_eq!(clamped.t, MAX_T);
+        assert_eq!(clamped.shift, 48 - T_BUCKET);
+        assert_eq!(clamped.floor(Hist::TOP), 1u64 << (48 - T_BUCKET + Hist::TOP as u32));
+        assert_eq!(calibration_of(0).t, 1);
+
+        // Even an unclamped extreme Calibration saturates rather than panicking.
+        static EXTREME: Calibration = Calibration { t: u64::MAX, shift: 51 };
+        assert_eq!(EXTREME.floor(Hist::TOP), u64::MAX);
+        assert_eq!(EXTREME.floor(13), u64::MAX);
+
+        let mut fork = ForkSite::default();
+        let Plan::Measure(mut m) = fork.plan_with(&EXTREME, 2) else { panic!() };
+        m.timed(0, u64::MAX);
+        m.timed(1, u64::MAX);
+        m.done(2);
+        assert!(matches!(fork.0, Site::Measured(_)));
+        let Plan::Measure(mut m) = fork.plan_with(&EXTREME, 2) else { panic!() };
+        m.timed(0, u64::MAX);
+        m.timed(1, u64::MAX);
+        m.done(2);
+
+        let prefix = [0, u64::MAX, u64::MAX];
+        assert_eq!(Splits::Weighted { prefix: &prefix, t: EXTREME.t }.split(0, 2), None);
+
+        let mut slots = SlotSite::default();
+        assert!(matches!(slots.plan_with(&EXTREME, 4), SlotPlan::Measure(_)));
+        slots.measured_with(&EXTREME, u64::MAX, 4);
+        assert!(matches!(slots.standing, Slots::Measured { .. }));
+        for _ in 0..SETTLE {
+            slots.measured_with(&EXTREME, u64::MAX, 4);
+        }
+        let _ = slots.plan_with(&EXTREME, 4);
+
+        let mut probe = ProbeSite::default();
+        for _ in 0..SETTLE {
+            probe.probed(&EXTREME, u64::MAX);
+        }
+        let _ = probe.grain(&EXTREME, 16, RANGES_PER_WORKER);
+
+        let loop_site = LoopSite::default();
+        assert_eq!(loop_site.grain(&EXTREME, (1, SETTLE as usize), 4), None);
+        assert_eq!(loop_site.grain(&clamped, (1, SETTLE as usize), 4), None);
     }
 }
