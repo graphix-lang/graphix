@@ -17,6 +17,21 @@ pub const MINT_BASE: u64 = 1 << 62;
 /// its offset from [`MINT_BASE`] shifted up a bit.
 const MINT_LIMIT: u64 = 1 << 63;
 
+/// Maximum offset within either region (`reserved` from `0`, `minted` from
+/// [`MINT_BASE`]) that an image may declare: keeps a single malformed image
+/// orders of magnitude below [`MINT_BASE`] and [`MINT_LIMIT`].
+pub(crate) const MAX_EXTENT_OFFSET: u64 = 1 << 40;
+
+const _: () = assert!(MINT_BASE + MAX_EXTENT_OFFSET < MINT_LIMIT);
+
+/// Slack above `image.len()` admitted in one domain's span for ids minted
+/// concurrently on other threads or discarded during compilation.
+const SPAN_SLACK: u64 = 1 << 24;
+
+pub(crate) fn max_span(image_len: usize) -> u64 {
+    (image_len as u64).saturating_mul(4).saturating_add(SPAN_SLACK).min(MAX_EXTENT_OFFSET)
+}
+
 /// The one write an identity key hashes to. Minted ids share their high
 /// bits and addresses their high and low bits, which a hash table's tag
 /// and bucket index read: the multiply spreads them upward and the xor
@@ -92,10 +107,23 @@ pub struct IdSpans {
 }
 
 impl IdSpans {
-    /// Each region's span lies in its region, as any image written holds:
-    /// a read refuses other counts before any counter moves.
+    /// Each region's span lies in its region within bounded offsets, as any
+    /// image written holds: a read refuses other counts before any counter
+    /// moves.
     pub(crate) fn valid(&self) -> bool {
-        self.reserved.within(0, MINT_BASE) && self.minted.within(MINT_BASE, MINT_LIMIT)
+        self.reserved.within(0, MAX_EXTENT_OFFSET)
+            && self.minted.within(MINT_BASE, MINT_BASE + MAX_EXTENT_OFFSET)
+    }
+
+    /// [`Self::valid`] plus an overflow-checked bound on the combined block
+    /// length relative to `image_len`.
+    pub(crate) fn valid_for_image(&self, image_len: usize) -> bool {
+        self.valid()
+            && self
+                .reserved
+                .len()
+                .checked_add(self.minted.len())
+                .is_some_and(|len| len <= max_span(image_len))
     }
 
     /// The size of the block a reader reserves.
@@ -123,7 +151,7 @@ impl IdSpans {
     }
 }
 
-// CR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
+// XCR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
 // decoding the image body, and `IdSpans::valid` admits extents right up to `MINT_LIMIT`
 // and `MINT_BASE`. Moreover `reserve_above` executes `minted.fetch_max(...)` before
 // `reserved.try_update(...)` (and earlier domains mutate before later domains validate).
@@ -134,28 +162,78 @@ impl IdSpans {
 // process-wide DoS). Validate `reserved` capacity across all domains before mutating
 // `minted` or `reserved`, and bound span counts/extents against plausible sizes
 // relative to `image.len()`. (ti-35)
-/// Reserve below [`MINT_BASE`] a block for the ids of `spans`, above
-/// every reserved id they hold, and lift `minted` past every minted id
-/// they hold, so neither a relocated id nor a new one spells an id the
-/// image's text holds. `None` when the reserved region is full.
-pub(crate) fn reserve_above(
-    reserved: &std::sync::atomic::AtomicU64,
-    minted: &std::sync::atomic::AtomicU64,
-    spans: IdSpans,
-) -> Option<IdRelocation> {
+// 2026-12-10 gemini: Replaced per-domain reserve_above with atomic-precheck reserve_all
+// across all 5 domains, bounding region extents (MAX_EXTENT_OFFSET) and image-relative
+// span lengths and checking RESERVED headroom before mutating any RESERVED or NEXT
+// counter; regression tests:
+// ids::tests::rejected_reserve_all_leaves_all_counters_unchanged and
+// image::decode_tests::corrupt_id_counts_do_not_poison_global_counters.
+/// Validate and reserve below [`MINT_BASE`] a block for every domain in
+/// `domains`, above every reserved id each holds, and lift each `minted`
+/// counter past every minted id it holds, so neither a relocated id nor a
+/// new one spells an id the image's text holds. Every domain's bounds and
+/// `reserved` headroom are verified before any global atomic is mutated;
+/// `None` when any domain is invalid or lacks headroom.
+pub(crate) fn reserve_all<const N: usize>(
+    domains: [(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64, IdSpans); N],
+    image_len: usize,
+) -> Option<[IdRelocation; N]> {
     use std::sync::atomic::Ordering::Relaxed;
-    minted.fetch_max(spans.minted.extent, Relaxed);
-    let len = spans.len();
-    if len == 0 {
-        return Some(IdRelocation::Decode { start: 0, spans });
+
+    for (_, _, spans) in &domains {
+        if !spans.valid_for_image(image_len) {
+            return None;
+        }
     }
-    let start = |c: u64| c.max(spans.reserved.extent);
-    let prev = reserved
-        .try_update(Relaxed, Relaxed, |c| {
+
+    for (reserved, _, spans) in &domains {
+        let len = spans.len();
+        if len > 0 {
+            let start = reserved.load(Relaxed).max(spans.reserved.extent);
+            if start.checked_add(len).is_none_or(|end| end > MINT_BASE) {
+                return None;
+            }
+        }
+    }
+
+    let mut claimed: [Option<(u64, u64)>; N] = [None; N];
+    let mut relocs = [IdRelocation::Decode { start: 0, spans: IdSpans::default() }; N];
+    for i in 0..N {
+        let (reserved, _, spans) = domains[i];
+        let len = spans.len();
+        if len == 0 {
+            relocs[i] = IdRelocation::Decode { start: 0, spans };
+            continue;
+        }
+        let start = |c: u64| c.max(spans.reserved.extent);
+        match reserved.try_update(Relaxed, Relaxed, |c| {
             start(c).checked_add(len).filter(|end| *end <= MINT_BASE)
-        })
-        .ok()?;
-    Some(IdRelocation::Decode { start: start(prev), spans })
+        }) {
+            Ok(prev) => {
+                let s = start(prev);
+                claimed[i] = Some((prev, s + len));
+                relocs[i] = IdRelocation::Decode { start: s, spans };
+            }
+            Err(_) => {
+                for j in (0..i).rev() {
+                    if let Some((prev, new_end)) = claimed[j] {
+                        let _ = domains[j]
+                            .0
+                            .compare_exchange(new_end, prev, Relaxed, Relaxed);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+
+    for (_, minted, spans) in &domains {
+        if spans.minted.extent > 0 {
+            minted.fetch_max(spans.minted.extent, Relaxed);
+        }
+    }
+
+    Some(relocs)
 }
 
 /// An id as written: its region in the low bit, then its offset in the
@@ -241,12 +319,13 @@ macro_rules! image_id {
                 $name(Self::counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed))
             }
 
-            /// Reserve a block for the ids of `spans`; see
-            /// [`crate::ids::reserve_above`].
-            pub(crate) fn reserve(
-                spans: $crate::ids::IdSpans,
-            ) -> Option<$crate::ids::IdRelocation> {
-                $crate::ids::reserve_above(Self::reserved(), Self::counter(), spans)
+            /// The `(reserved, minted)` global counters for batch reservation
+            /// in [`crate::ids::reserve_all`].
+            pub(crate) fn counters() -> (
+                &'static std::sync::atomic::AtomicU64,
+                &'static std::sync::atomic::AtomicU64,
+            ) {
+                (Self::reserved(), Self::counter())
             }
 
             pub fn inner(&self) -> u64 {
@@ -367,5 +446,110 @@ mod tests {
         let buckets: std::collections::HashSet<u64> =
             hashes.iter().map(|h| h & 1023).collect();
         assert!(buckets.len() > 500, "{} buckets", buckets.len());
+    }
+
+    #[test]
+    fn rejected_reserve_all_leaves_all_counters_unchanged() {
+        use super::{
+            IdSpan, IdSpans, MAX_EXTENT_OFFSET, MINT_BASE, MINT_LIMIT, reserve_all,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let good = IdSpans {
+            reserved: IdSpan { floor: 0, extent: 10 },
+            minted: IdSpan { floor: MINT_BASE, extent: MINT_BASE + 10 },
+        };
+        let cases: [(&str, IdSpans, u64, usize); 6] = [
+            (
+                "minted at MINT_LIMIT",
+                IdSpans {
+                    minted: IdSpan { floor: MINT_LIMIT - 1, extent: MINT_LIMIT },
+                    ..IdSpans::default()
+                },
+                0,
+                1024,
+            ),
+            (
+                "reserved at MINT_BASE - 1",
+                IdSpans {
+                    reserved: IdSpan { floor: MINT_BASE - 2, extent: MINT_BASE - 1 },
+                    ..IdSpans::default()
+                },
+                0,
+                1024,
+            ),
+            (
+                "reserved past MAX_EXTENT_OFFSET",
+                IdSpans {
+                    reserved: IdSpan {
+                        floor: MAX_EXTENT_OFFSET,
+                        extent: MAX_EXTENT_OFFSET + 1,
+                    },
+                    ..IdSpans::default()
+                },
+                0,
+                1024,
+            ),
+            (
+                "span too large for image.len()",
+                IdSpans {
+                    reserved: IdSpan { floor: 0, extent: 1 << 30 },
+                    ..IdSpans::default()
+                },
+                0,
+                64,
+            ),
+            (
+                "inverted span floor > extent",
+                IdSpans {
+                    reserved: IdSpan { floor: 50, extent: 10 },
+                    ..IdSpans::default()
+                },
+                0,
+                1024,
+            ),
+            ("later domain lacks reserved headroom", good, MINT_BASE - 5, 1024),
+        ];
+
+        for (label, bad_last, last_reserved_init, image_len) in cases {
+            let reserved = [
+                AtomicU64::new(3),
+                AtomicU64::new(7),
+                AtomicU64::new(11),
+                AtomicU64::new(13),
+                AtomicU64::new(last_reserved_init),
+            ];
+            let minted = [
+                AtomicU64::new(MINT_BASE + 1),
+                AtomicU64::new(MINT_BASE + 2),
+                AtomicU64::new(MINT_BASE + 3),
+                AtomicU64::new(MINT_BASE + 4),
+                AtomicU64::new(MINT_BASE + 5),
+            ];
+            let domains = [
+                (&reserved[0], &minted[0], good),
+                (&reserved[1], &minted[1], good),
+                (&reserved[2], &minted[2], good),
+                (&reserved[3], &minted[3], good),
+                (&reserved[4], &minted[4], bad_last),
+            ];
+            assert!(reserve_all(domains, image_len).is_none(), "{label}");
+            assert_eq!(reserved[0].load(Relaxed), 3, "{label}: domain 0 reserved");
+            assert_eq!(reserved[1].load(Relaxed), 7, "{label}: domain 1 reserved");
+            assert_eq!(reserved[2].load(Relaxed), 11, "{label}: domain 2 reserved");
+            assert_eq!(reserved[3].load(Relaxed), 13, "{label}: domain 3 reserved");
+            assert_eq!(
+                reserved[4].load(Relaxed),
+                last_reserved_init,
+                "{label}: domain 4 reserved"
+            );
+            for i in 0..5 {
+                assert_eq!(
+                    minted[i].load(Relaxed),
+                    MINT_BASE + 1 + i as u64,
+                    "{label}: domain {i} minted"
+                );
+            }
+        }
     }
 }

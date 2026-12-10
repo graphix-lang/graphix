@@ -40,11 +40,12 @@ pub async fn join_in_order<T>(
 pub type BufferOverrides = Arc<Mutex<AHashMap<PathBuf, ArcStr>>>;
 
 /// One place module resolution looked: a file with the text it read, or
-/// `None` where nothing was there, or a netidx path, which no file
-/// vouches for.
+/// `None` where nothing was there, a path whose canonical target decided
+/// interface or submodule lookup, or a netidx path, which no file vouches for.
 #[derive(Debug, Clone)]
 pub enum Probe {
     File(PathBuf, Option<ArcStr>),
+    Canonical(PathBuf, PathBuf),
     Netidx(Path),
 }
 
@@ -293,6 +294,32 @@ pub fn split_escaped(
     })
 }
 
+/// A scheme is a word of two ASCII letters or more (excluding `file`); `C:`
+/// is a drive letter, not a scheme.
+fn split_scheme(entry: &str) -> Option<(&str, &str)> {
+    entry.split_once(':').filter(|(s, _)| {
+        *s != "file" && s.len() > 1 && s.chars().all(|c| c.is_ascii_alphabetic())
+    })
+}
+
+fn resolve_modpath_dir(path: PathBuf, cwd: Option<&std::path::Path>) -> PathBuf {
+    let abs = match (path.is_relative(), cwd) {
+        (true, Some(cwd)) => cwd.join(path),
+        _ => path,
+    };
+    std::fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+fn resolve_modpath_entry(entry: String, cwd: Option<&std::path::Path>) -> PathBuf {
+    match split_scheme(&entry) {
+        Some(_) => PathBuf::from(entry),
+        None => {
+            let path = entry.strip_prefix("file:").unwrap_or(&entry);
+            resolve_modpath_dir(PathBuf::from(path), cwd)
+        }
+    }
+}
+
 /// Parse a GRAPHIX_MODPATH-style list (`scheme:payload,{...}`) into
 /// resolvers. `file:` is built in, other schemes look up `factories`, an
 /// entry with no scheme is a file path (read through `overrides`), an entry
@@ -305,13 +332,10 @@ pub fn parse_modpath(
     overrides: Option<&BufferOverrides>,
     s: &str,
 ) -> Result<Vec<ResolverRef>> {
+    let cwd = std::env::current_dir().ok();
     let mut res: Vec<ResolverRef> = vec![];
     for l in modpath_entries(s) {
-        // a scheme is a word of two letters or more; `C:` is a drive
-        let scheme = l.split_once(':').filter(|(s, _)| {
-            *s != "file" && s.len() > 1 && s.chars().all(|c| c.is_ascii_alphabetic())
-        });
-        match scheme {
+        match split_scheme(&l) {
             Some((scheme, rest)) => match factories.get(scheme) {
                 Some(f) => {
                     res.push(f(libstate, rest).with_context(|| format_compact!("{l}"))?)
@@ -322,7 +346,8 @@ pub fn parse_modpath(
             },
             None => {
                 let path = l.strip_prefix("file:").unwrap_or(&l);
-                res.push(FilesResolver::new(PathBuf::from_str(path)?, overrides.cloned()))
+                let dir = resolve_modpath_dir(PathBuf::from_str(path)?, cwd.as_deref());
+                res.push(FilesResolver::new(dir, overrides.cloned()))
             }
         }
     }
@@ -339,10 +364,22 @@ fn modpath_entries(s: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The directory each entry of a GRAPHIX_MODPATH-style list searches when
-/// it is a file path. An entry of another scheme yields a path no file is
-/// at.
+/// it is a file path, resolving relative entries against `cwd`. An entry of
+/// another scheme yields a path no file is at.
+#[cfg(test)]
+fn modpath_dirs_from<'a>(
+    s: &'a str,
+    cwd: Option<&'a std::path::Path>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    modpath_entries(s).map(move |l| resolve_modpath_entry(l, cwd))
+}
+
+/// The directory each entry of a GRAPHIX_MODPATH-style list searches when
+/// it is a file path, resolving relative entries against the current working
+/// directory. An entry of another scheme yields a path no file is at.
 pub fn modpath_dirs(s: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    modpath_entries(s).map(|l| PathBuf::from(l.strip_prefix("file:").unwrap_or(&l)))
+    let cwd = std::env::current_dir().ok();
+    modpath_entries(s).map(move |l| resolve_modpath_entry(l, cwd.as_deref()))
 }
 
 /// `GRAPHIX_DISABLE_PACKED_AST=1` forces module resolution to parse source
@@ -536,7 +573,7 @@ async fn read_file_probed(
     read_file_probed_aliased(overrides, probes, path, &[]).await
 }
 
-// CR gemini for gemini: [bug/high] Cache invalidation holes serve stale session images:
+// XCR gemini for gemini: [bug/high] Cache invalidation holes serve stale session images:
 // (1) `load_interface_path` (symlinked `.gxi`) and `resolve_from_package_files`
 // (symlinked `--package` `mod.gx`) canonicalize the link and probe only the canonical
 // target, so deleting or retargeting the symlink still passes `sources_unchanged`;
@@ -550,6 +587,14 @@ async fn read_file_probed(
 // `rt::search_dirs`, record and verify both link and canonical paths in
 // `sources_unchanged`, and serialize probe paths losslessly as length-prefixed raw OS
 // bytes in `cache::sources_record`. (ti-36)
+// 2026-12-10 gemini: Added Probe::Canonical across file/interface/package/root
+// resolution verified via fs::canonicalize in sources_unchanged, resolved relative
+// GRAPHIX_MODPATH entries against CWD in modpath_dirs/parse_modpath/rt::search_dirs,
+// and switched sources_record/cache_keys to lossless raw OS byte encoding (bumping
+// DEPS_MAGIC); regression tests:
+// expr::resolver::test::modpath_dirs_resolves_relative_entries_against_cwd,
+// cache::tests::symlink_retargeting_and_non_utf8_probes_invalidate_cache, and
+// block_type_image::relative_modpath_invalidates_cache_across_cwds.
 /// Load an interface at `intf_beside`, following any symlink on it.
 /// `link_intf` is the link-side `.gxi` spelling (when the implementation was
 /// reached through a symlink); if it resolves to the same real file, an open
@@ -570,9 +615,13 @@ async fn load_interface_path(
     {
         aliases.push(p);
     }
-    Ok(read_file_probed_aliased(overrides, probes, &real_intf, &aliases)
-        .await?
-        .map(|text| (real_intf, text)))
+    let text = read_file_probed_aliased(overrides, probes, &real_intf, &aliases).await?;
+    if text.is_some()
+        && let Some(probes) = probes
+    {
+        probes.push(Probe::Canonical(intf_beside.clone(), real_intf.clone()));
+    }
+    Ok(text.map(|text| (real_intf, text)))
 }
 
 async fn load_canonical_interface(
@@ -620,6 +669,9 @@ async fn resolve_from_package_files(
             }
             Err(e) => return Resolution::Broken(e),
         };
+    if let Some(probes) = probes {
+        probes.push(Probe::Canonical(imp_raw.clone(), imp.clone()));
+    }
     let link_intf = (&imp != &imp_raw).then(|| dir.join("mod.gxi"));
     let intf = match load_canonical_interface(&imp, link_intf.as_ref(), overrides, probes)
         .await
@@ -676,6 +728,9 @@ async fn resolve_from_files(
         Err(e) => return Resolution::Broken(e),
         Ok(Some(((Shown(imp), text), intf))) => {
             let canonical = canonicalize_or_keep(&imp).await;
+            if let Some(probes) = probes {
+                probes.push(Probe::Canonical(imp.clone(), canonical.clone()));
+            }
             let (imp, text, intf) = if canonical != imp {
                 let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
                 let link_intf = intf.as_ref().map(|(Shown(p), _)| p);
@@ -693,6 +748,10 @@ async fn resolve_from_files(
                     None => None,
                     Some((Shown(path), text)) => {
                         let real_intf = canonicalize_or_keep(&path).await;
+                        if let Some(probes) = probes {
+                            probes
+                                .push(Probe::Canonical(path.clone(), real_intf.clone()));
+                        }
                         let text = if real_intf != path {
                             override_for(overrides, &[&real_intf, &path]).unwrap_or(text)
                         } else {
@@ -1008,6 +1067,7 @@ impl RootFile {
                 };
                 if let Some(probes) = probes {
                     probes.push(Probe::File(canonical.clone(), Some(text.clone())));
+                    probes.push(Probe::Canonical(path.clone(), canonical.clone()));
                 }
                 Ok(Some((Source::File(canonical), text)))
             } else {
@@ -1917,6 +1977,28 @@ mod test {
             .err()
             .expect("empty resolvers must error");
         assert!(format!("{err:#}").contains("no module resolver can load"), "{err:#}");
+    }
+
+    #[test]
+    fn modpath_dirs_resolves_relative_entries_against_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(a.join("mods")).unwrap();
+        std::fs::create_dir_all(b.join("mods")).unwrap();
+
+        let from_a: Vec<PathBuf> =
+            modpath_dirs_from("./mods,netidx:/x,file:other", Some(&a)).collect();
+        let from_b: Vec<PathBuf> =
+            modpath_dirs_from("./mods,netidx:/x,file:other", Some(&b)).collect();
+        assert_eq!(from_a[0], a.join("mods"));
+        assert_eq!(from_b[0], b.join("mods"));
+        assert_ne!(from_a[0], from_b[0]);
+        assert_eq!(from_a[1], PathBuf::from("netidx:/x"));
+        assert_eq!(from_b[1], PathBuf::from("netidx:/x"));
+        assert_eq!(from_a[2], a.join("other"));
+        assert_eq!(from_b[2], b.join("other"));
     }
 }
 

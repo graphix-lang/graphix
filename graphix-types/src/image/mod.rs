@@ -426,6 +426,10 @@ pub struct ImageDecoder {
     /// weakly.
     resolving: AHashMap<u32, Weak<ResolvedRef>>,
     relocations: Relocations,
+    /// Whether the next [`shared_decode`] may accept a [`DEF`] tag: set
+    /// exclusively by [`decode_at`] for its outer frame and cleared as soon as
+    /// that frame consumes `DEF`.
+    allow_def: bool,
     /// What the session's user keeps beside the core's objects.
     ext: Option<Box<dyn Any + Send>>,
     /// The handle the session holds this decoder by, for a definition
@@ -467,14 +471,23 @@ impl ImageDecoder {
         image: Bytes,
         offsets: Vec<(u64, u64)>,
     ) -> Result<Self, PackError> {
-        let reserve =
-            |r: Option<IdRelocation>| r.ok_or(PackError::InvalidFormat).map(Some);
+        let domains = [
+            (BindId::counters(), counts.bind),
+            (LambdaId::counters(), counts.lambda),
+            (LambdaInstanceId::counters(), counts.instance),
+            (ExprId::counters(), counts.expr),
+            (TVarId::counters(), counts.tvar),
+        ]
+        .map(|((r, m), s)| (r, m, s));
+        let [bind, lambda, instance, expr, tvar] =
+            crate::ids::reserve_all(domains, image.len())
+                .ok_or(PackError::InvalidFormat)?;
         let relocations = PerDomain {
-            bind: reserve(BindId::reserve(counts.bind))?,
-            lambda: reserve(LambdaId::reserve(counts.lambda))?,
-            instance: reserve(LambdaInstanceId::reserve(counts.instance))?,
-            expr: reserve(ExprId::reserve(counts.expr))?,
-            tvar: reserve(TVarId::reserve(counts.tvar))?,
+            bind: Some(bind),
+            lambda: Some(lambda),
+            instance: Some(instance),
+            expr: Some(expr),
+            tvar: Some(tvar),
         };
         Ok(ImageDecoder {
             image,
@@ -486,6 +499,7 @@ impl ImageDecoder {
             entered: Vec::new(),
             resolving: AHashMap::new(),
             relocations,
+            allow_def: false,
             ext: None,
             shared: Weak::new(),
         })
@@ -854,6 +868,44 @@ pub fn flags_encode(
     Ok(())
 }
 
+/// Upper bound on initial container preallocation when decoding a table
+/// count from an image, preventing OOM aborts on bogus counts while keeping
+/// valid large tables fast.
+pub const PREALLOC_CAP: usize = 4096;
+
+/// Validate that `count` items of at least `min_elem_bytes` each can fit in
+/// `remaining` bytes (rejecting bogus counts with [`PackError::InvalidFormat`])
+/// and return a safe initial capacity capped at [`PREALLOC_CAP`].
+#[inline]
+pub fn capped_capacity(
+    count: usize,
+    remaining: usize,
+    min_elem_bytes: usize,
+) -> Result<usize, PackError> {
+    let step = min_elem_bytes.max(1);
+    if count > remaining / step {
+        return Err(PackError::InvalidFormat);
+    }
+    Ok(count.min(PREALLOC_CAP))
+}
+
+/// Decode a varint item count and validate that `count` items of at least
+/// `min_elem_bytes` each can fit in `buf.remaining()`, rejecting bogus length
+/// bombs immediately with [`PackError::InvalidFormat`].
+#[inline]
+pub fn decode_count(
+    buf: &mut impl Buf,
+    min_elem_bytes: usize,
+) -> Result<usize, PackError> {
+    let count =
+        usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+    let step = min_elem_bytes.max(1);
+    if count > buf.remaining() / step {
+        return Err(PackError::InvalidFormat);
+    }
+    Ok(count)
+}
+
 /// A count an image declares for what follows it: at most the bytes
 /// left in `buf` (each counted item taking at least one). Inside a
 /// definition `buf` is bounded to that definition's extent; in the image
@@ -861,7 +913,7 @@ pub fn flags_encode(
 /// from the count should cap it with [`prealloc`].
 #[doc(hidden)]
 pub fn count_decode(buf: &mut impl Buf) -> Result<usize, PackError> {
-    let n = decode_varint(buf)? as usize;
+    let n = usize::try_from(decode_varint(buf)?).map_err(|_| PackError::TooBig)?;
     if n > buf.remaining() {
         return Err(PackError::TooBig);
     }
@@ -960,8 +1012,8 @@ fn source_decode(buf: &mut impl Buf) -> Result<Source, PackError> {
     }
     match buf.get_u8() {
         0 => {
-            let n = decode_varint(buf)? as usize;
-            if buf.remaining() < n || buf.chunk().len() < n {
+            let n = decode_count(buf, 1).map_err(|_| PackError::BufferShort)?;
+            if buf.chunk().len() < n {
                 return Err(PackError::BufferShort);
             }
             let p = path_from_bytes(&buf.chunk()[..n])?;
@@ -1009,7 +1061,19 @@ pub(crate) fn origin_encode(
     )
 }
 
+const MAX_ORIGIN_DEPTH: usize = 1024;
+
 pub(crate) fn origin_decode(buf: &mut impl Buf) -> Result<Arc<Origin>, PackError> {
+    origin_decode_depth(buf, 0)
+}
+
+fn origin_decode_depth(
+    buf: &mut impl Buf,
+    depth: usize,
+) -> Result<Arc<Origin>, PackError> {
+    if depth > MAX_ORIGIN_DEPTH {
+        return Err(PackError::InvalidFormat);
+    }
     object_decode(
         buf,
         |sub| {
@@ -1018,7 +1082,15 @@ pub(crate) fn origin_decode(buf: &mut impl Buf) -> Result<Arc<Origin>, PackError
             }
             let parent = match sub.get_u8() {
                 0 => None,
-                1 => Some(origin_decode(sub)?),
+                1 => {
+                    let next = depth + 1;
+                    let p = if depth & 31 == 0 {
+                        crate::stack::ensure_sufficient(|| origin_decode_depth(sub, next))
+                    } else {
+                        origin_decode_depth(sub, next)
+                    }?;
+                    Some(p)
+                }
                 _ => return Err(PackError::UnknownTag),
             };
             let source = source_decode(sub)?;
@@ -1026,7 +1098,7 @@ pub(crate) fn origin_decode(buf: &mut impl Buf) -> Result<Arc<Origin>, PackError
             let load: u32 = Pack::decode(sub)?;
             Ok(Arc::new(Origin::new(parent, source, text).loaded(load)))
         },
-        |b| origin_decode(b),
+        |b| origin_decode_depth(b, depth),
     )
 }
 
@@ -1087,12 +1159,12 @@ pub fn decode_at<T>(
     ord: u32,
     full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    let (ptr, len, at, end, prev, mark) = decoding(|d| {
+    let (ptr, len, at, end, prev, prev_allow, mark) = decoding(|d| {
         let (at, span_len) = *d.offsets.get(ord as usize)?;
         let at = usize::try_from(at).ok()?;
         let span_len = usize::try_from(span_len).ok()?;
         let end = at.checked_add(span_len)?;
-        if at >= d.image.len() || end > d.image.len() {
+        if d.image.get(at..end).and_then(|s| s.first()) != Some(&DEF) {
             return None;
         }
         let built = d.built;
@@ -1100,8 +1172,17 @@ pub fn decode_at<T>(
             return None;
         }
         let prev = d.active.insert(ord, built);
+        let prev_allow = std::mem::replace(&mut d.allow_def, true);
         d.defining.push(ord);
-        Some((d.image.as_ptr(), d.image.len(), at, end, prev, d.entered.len()))
+        Some((
+            d.image.as_ptr(),
+            d.image.len(),
+            at,
+            end,
+            prev,
+            prev_allow,
+            d.entered.len(),
+        ))
     })
     .flatten()
     .ok_or(PackError::InvalidFormat)?;
@@ -1110,6 +1191,7 @@ pub fn decode_at<T>(
     let image = unsafe { std::slice::from_raw_parts(ptr, len) };
     let r = crate::stack::ensure_sufficient(|| full(&mut &image[at..end]));
     decoding(|d| {
+        d.allow_def = prev_allow;
         d.defining.pop();
         match prev {
             Some(p) => d.active.insert(ord, p),
@@ -1300,7 +1382,7 @@ pub(crate) fn object_decode<T: Object>(
     )
 }
 
-// CR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
+// XCR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
 // in any stream without a `decode_at` framing or `stack::ensure_sufficient`. Recursive
 // shared decoders that recurse before calling `enter()` (`origin_decode`,
 // `Expr::decode` in `expr/serialize.rs`, `dynscope_decode` in
@@ -1311,6 +1393,14 @@ pub(crate) fn object_decode<T: Object>(
 // the wrong `Obj` variant. Reject inline `DEF` tags inside `shared_decode` (allowing
 // `DEF` only at `decode_at`'s outer tag) and guard recursive shared decoders with
 // `stack::ensure_sufficient`. (ti-34)
+// 2026-12-10 gemini: Added ImageDecoder::allow_def framing in decode_at/shared_decode
+// to reject inline and nested DEF tags, added depth caps and periodic
+// stack::ensure_sufficient to origin_decode and Expr::syntax_decode, and exported
+// decode_count/capped_capacity/PREALLOC_CAP; regression tests:
+// image::decode_tests::{inline_def_chains_and_nested_defs_are_rejected,
+// deep_origin_ref_chain_is_rejected,
+// decode_count_and_capped_capacity_bound_preallocation} and
+// expr::serialize::test::expr_decode_bounds_nesting_depth_and_grows_stack.
 /// The frame every shared object decodes through: a REF is the object
 /// `built` finds, else its definition decoded again from its offset by
 /// `full`; a DEF is `def`'s, which enters the object; any other tag is
@@ -1335,7 +1425,14 @@ pub fn shared_decode<T>(
                     None => decode_at(ord, full),
                 }
             }
-            DEF => def(sub),
+            DEF => {
+                let allowed = decoding(|d| std::mem::replace(&mut d.allow_def, false))
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(PackError::InvalidFormat);
+                }
+                def(sub)
+            }
             tag => other(tag),
         }
     })
@@ -2547,5 +2644,176 @@ mod decode_tests {
         })();
         let err = res.unwrap_err().to_string();
         assert!(err.contains("`A does not contain `B"), "got: {err}");
+    }
+
+    #[test]
+    fn decode_count_and_capped_capacity_bound_preallocation() {
+        assert_eq!(capped_capacity(10, 100, 2).unwrap(), 10);
+        assert_eq!(capped_capacity(5000, 10_000, 2).unwrap(), PREALLOC_CAP);
+        assert!(matches!(
+            capped_capacity(5001, 10_000, 2),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            capped_capacity(usize::MAX, 1024, 1),
+            Err(PackError::InvalidFormat)
+        ));
+
+        let mut buf = BytesMut::new();
+        encode_varint(5, &mut buf);
+        buf.put_bytes(0, 10);
+        let mut slice = &buf[..];
+        assert_eq!(decode_count(&mut slice, 2).unwrap(), 5);
+
+        let mut bomb = BytesMut::new();
+        encode_varint(u64::MAX, &mut bomb);
+        bomb.put_bytes(0, 16);
+        let mut slice = &bomb[..];
+        assert!(matches!(decode_count(&mut slice, 1), Err(PackError::InvalidFormat)));
+
+        let mut tight = BytesMut::new();
+        encode_varint(6, &mut tight);
+        tight.put_bytes(0, 10);
+        let mut slice = &tight[..];
+        assert!(matches!(decode_count(&mut slice, 2), Err(PackError::InvalidFormat)));
+    }
+
+    #[test]
+    fn inline_def_chains_and_nested_defs_are_rejected() {
+        // Top-level inline DEF chain (outside any `decode_at`) must be
+        // rejected immediately without recursing.
+        let mut inline_chain = BytesMut::with_capacity(40_000);
+        for _ in 0..20_000 {
+            inline_chain.put_u8(DEF);
+            inline_chain.put_u8(1);
+        }
+        let inline_chain = inline_chain.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), inline_chain.clone(), Vec::new())
+                .unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &inline_chain[..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+            let mut b = &inline_chain[..];
+            assert!(matches!(Expr::decode(&mut b), Err(PackError::InvalidFormat)));
+            let mut b = &inline_chain[..];
+            assert!(matches!(path_decode(&mut b), Err(PackError::InvalidFormat)));
+        });
+
+        // Nested inline DEF inside a valid `decode_at` frame must be rejected
+        // rather than recursing or overwriting the enclosing `defining` slot.
+        let mut nested = BytesMut::new();
+        // ord 0: DEF, has_parent=1, inline DEF, has_parent=0, Source::Unspecified(3),
+        // empty text (varint 0), load 0
+        nested.put_u8(DEF);
+        nested.put_u8(1);
+        nested.put_u8(DEF);
+        nested.put_u8(0);
+        nested.put_u8(3);
+        encode_varint(0, &mut nested);
+        0u32.encode(&mut nested).unwrap();
+        let def_len = nested.len() as u64;
+        let body_at = nested.len();
+        nested.put_u8(REF);
+        encode_varint(0, &mut nested);
+        let nested = nested.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), nested.clone(), vec![(0, def_len)])
+                .unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &nested[body_at..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+        });
+        assert!(dec.objects[0].is_none(), "failed nested DEF must not populate slot 0");
+    }
+
+    #[test]
+    fn deep_origin_ref_chain_is_rejected() {
+        let depth = MAX_ORIGIN_DEPTH + 10;
+        let mut img = BytesMut::new();
+        let mut offsets = Vec::with_capacity(depth + 1);
+        for i in 0..depth {
+            let at = img.len() as u64;
+            img.put_u8(DEF);
+            img.put_u8(1);
+            img.put_u8(REF);
+            encode_varint((i + 1) as u64, &mut img);
+            img.put_u8(3); // Source::Unspecified
+            encode_varint(0, &mut img);
+            0u32.encode(&mut img).unwrap();
+            offsets.push((at, img.len() as u64 - at));
+        }
+        let at = img.len() as u64;
+        img.put_u8(DEF);
+        img.put_u8(0);
+        img.put_u8(3);
+        encode_varint(0, &mut img);
+        0u32.encode(&mut img).unwrap();
+        offsets.push((at, img.len() as u64 - at));
+
+        let body_at = img.len();
+        img.put_u8(REF);
+        encode_varint(0, &mut img);
+        let img = img.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), img.clone(), offsets).unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &img[body_at..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+        });
+    }
+
+    #[test]
+    fn corrupt_id_counts_do_not_poison_global_counters() {
+        use crate::ids::{IdSpan, IdSpans, MINT_BASE};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let good = IdSpans {
+            reserved: IdSpan { floor: 0, extent: 4 },
+            minted: IdSpan { floor: MINT_BASE, extent: MINT_BASE + 4 },
+        };
+        let bad_cases = [
+            IdSpans {
+                minted: IdSpan { floor: (1 << 63) - 1, extent: 1 << 63 },
+                ..IdSpans::default()
+            },
+            IdSpans {
+                reserved: IdSpan { floor: MINT_BASE - 2, extent: MINT_BASE - 1 },
+                ..IdSpans::default()
+            },
+            IdSpans {
+                reserved: IdSpan { floor: 0, extent: 1 << 30 },
+                ..IdSpans::default()
+            },
+        ];
+
+        for bad in bad_cases {
+            let counts = IdCounts {
+                bind: good,
+                lambda: good,
+                instance: good,
+                expr: good,
+                tvar: bad,
+            };
+            assert!(matches!(
+                ImageDecoder::new(counts, Bytes::from_static(&[0; 16]), Vec::new()),
+                Err(PackError::InvalidFormat)
+            ));
+        }
+
+        // Global counters across all 5 domains remain well below the ceiling
+        // and subsequent valid decoders / mints keep working.
+        for (reserved, minted) in [
+            BindId::counters(),
+            LambdaId::counters(),
+            LambdaInstanceId::counters(),
+            ExprId::counters(),
+            TVarId::counters(),
+        ] {
+            assert!(reserved.load(Relaxed) < (1 << 30));
+            assert!(minted.load(Relaxed) < MINT_BASE + (1 << 30));
+        }
+        let ok = IdCounts { bind: good, ..IdCounts::default() };
+        assert!(ImageDecoder::new(ok, Bytes::from_static(&[0; 16]), Vec::new()).is_ok());
     }
 }
