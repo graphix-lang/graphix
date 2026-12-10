@@ -304,8 +304,18 @@ macro_rules! compare_op {
                 let v = match &mut self.state {
                     Equality::Targets(w) => {
                         let mut cells: SmallVec<[BindId; 4]> = SmallVec::new();
-                        let lv = l.with_value(|v| ctx.ref_targets_collecting(&w.typ, v, &mut cells));
-                        let rv = r.with_value(|v| ctx.ref_targets_collecting(&w.typ, v, &mut cells));
+                        let lv = match &w.lhs_typ {
+                            Some(t) => {
+                                l.with_value(|v| ctx.ref_targets_collecting(t, v, &mut cells))
+                            }
+                            None => l.value_cloned(),
+                        };
+                        let rv = match &w.rhs_typ {
+                            Some(t) => {
+                                r.with_value(|v| ctx.ref_targets_collecting(t, v, &mut cells))
+                            }
+                            None => r.value_cloned(),
+                        };
                         w.sync(ctx, self.top_id, &cells);
                         coretraits::with_value_hooks(ctx, || (lv $op rv).into())
                     }
@@ -342,7 +352,7 @@ macro_rules! compare_op {
                     self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), true);
                 }
                 let (l, r, trig, tag) = gated_operands!(self, ctx);
-                if matches!(self.state, Equality::Targets(_)) {
+                if matches!(self.state, Equality::OrderRefs) {
                     let valid = coretraits::with_value_hooks(ctx, || {
                         l.with_value(crate::reference::orderable)
                             && r.with_value(crate::reference::orderable)
@@ -394,14 +404,15 @@ compare_op!(Gte, >=, true);
 /// comparisons over held copies wake and recompute when a cell's path moves.
 #[derive(Debug)]
 struct TargetWatch {
-    typ: Type,
+    lhs_typ: Option<Type>,
+    rhs_typ: Option<Type>,
     watched: SmallVec<[(BindId, RefPath); 2]>,
     read: ReadStamp,
 }
 
 impl TargetWatch {
-    fn new(typ: Type) -> Self {
-        Self { typ, watched: SmallVec::new(), read: ReadStamp::default() }
+    fn new(lhs_typ: Option<Type>, rhs_typ: Option<Type>) -> Self {
+        Self { lhs_typ, rhs_typ, watched: SmallVec::new(), read: ReadStamp::default() }
     }
 
     fn watch_tag(&self, ctx: &ExecCtx<'_>, top_id: ExprId) -> Tag {
@@ -490,10 +501,11 @@ enum Equality {
     Values {
         hooks: bool,
     },
+    OrderRefs,
     Targets(Box<TargetWatch>),
 }
 
-// CR gemini for gemini: [bug/high] `Equality::of` and `compared_refs` select a
+// XCR gemini for gemini: [bug/high] `Equality::of` and `compared_refs` select a
 // single operand type `w.typ`, and `Eq::update` / `Ne::update` pass that same
 // `w.typ` to `ExecCtx::ref_targets_collecting` for both `lv` and `rv`, breaking
 // `==`/`!=` soundness and symmetry. Because `compared_by_bounds` accepts `lhs ==
@@ -509,20 +521,29 @@ enum Equality {
 // `(lhs_typ, rhs_typ)` in `TargetWatch` (or pass `self.lhs.typ()` for `lv` and
 // `self.rhs.typ()` for `rv`) so each operand maps and collects refs under its own
 // type. (nd-05)
+// 2026-12-10 gemini: Stored per-operand (lhs_typ, rhs_typ) in TargetWatch, added
+// zero-alloc Equality::OrderRefs, made compared_refs return bool (either
+// operand), and mapped/collected moving place refs under each operand's own type
+// in Eq/Ne. Regression tests: graphix-tests
+// lang::byref::{ref_equality_is_symmetric_across_unions_and_any,
+// ref_equality_watches_moving_place_ref_on_both_sides}.
 impl Equality {
     fn of(env: &Env, lhs: &Type, rhs: &Type, ordered: bool) -> Self {
-        let refs = if ordered {
-            [lhs, rhs].into_iter().find(|t| t.orders_refs(env))
+        if ordered {
+            if lhs.orders_refs(env) || rhs.orders_refs(env) {
+                return Self::OrderRefs;
+            }
         } else {
-            compared_refs(env, lhs, rhs)
-        };
-        match refs {
-            Some(t) => Self::Targets(Box::new(TargetWatch::new(t.clone()))),
-            None => Self::Values {
-                hooks: [lhs, rhs]
-                    .into_iter()
-                    .any(|t| t.has_unbound() || t.holds_abstract(env)),
-            },
+            let lhs_typ = lhs.compares_refs(env).then(|| lhs.clone());
+            let rhs_typ = rhs.compares_refs(env).then(|| rhs.clone());
+            if lhs_typ.is_some() || rhs_typ.is_some() {
+                return Self::Targets(Box::new(TargetWatch::new(lhs_typ, rhs_typ)));
+            }
+        }
+        Self::Values {
+            hooks: [lhs, rhs]
+                .into_iter()
+                .any(|t| t.has_unbound() || t.holds_abstract(env)),
         }
     }
 
@@ -545,14 +566,10 @@ impl Equality {
     }
 }
 
-/// The operand type whose references an `==` or `!=` over `lhs` and
-/// `rhs` replaces by what they name, if either holds one.
-pub(crate) fn compared_refs<'a>(
-    env: &Env,
-    lhs: &'a Type,
-    rhs: &'a Type,
-) -> Option<&'a Type> {
-    [lhs, rhs].into_iter().find(|t| t.compares_refs(env))
+/// Whether an `==` or `!=` over `lhs` and `rhs` replaces references by
+/// what they name.
+pub(crate) fn compared_refs(env: &Env, lhs: &Type, rhs: &Type) -> bool {
+    lhs.compares_refs(env) || rhs.compares_refs(env)
 }
 
 macro_rules! bool_op {

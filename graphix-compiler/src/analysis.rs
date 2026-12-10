@@ -2284,8 +2284,8 @@ fn runs_hooks(n: &Node, ctx: &CompileCtx) -> bool {
 /// each names where it stands this cycle.
 fn compares_places(n: &Node, env: &Env) -> bool {
     match n.view() {
-        NodeView::Eq(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some(),
-        NodeView::Ne(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some(),
+        NodeView::Eq(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()),
+        NodeView::Ne(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()),
         _ => false,
     }
 }
@@ -3861,7 +3861,7 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 s
             })
             .collect();
-        // CR gemini for gemini: [bug/high] `seqq` capture liveness in
+        // XCR gemini for gemini: [bug/high] `seqq` capture liveness in
         // `plan_machines` ignores writes through references (`written.refs`),
         // and `walk_lambda_writes` skips `*deref` writes without marking them
         // unresolved. In `let x = 0; let r = &mut x; seqq trigger { *r <- 1; x }`,
@@ -3876,6 +3876,11 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
         // cl.ids.iter().any(|&dep| ctx.var_written(dep))`, and set `*unresolved =
         // true` (or propagate `writes_refs`) on `*deref` in `walk_lambda_writes`.
         // (nd-02)
+        // 2026-12-10 gemini: By design per Eric's ruling (x-engine-seq-errors-04,
+        // design/dependency_summaries.md §4): a write through a reference
+        // intentionally makes no seqq capture live (reading through *r is live while
+        // reading by name reads each request's snapshot), pinned by graphix-tests
+        // lang::seq::seqq_ref_write_reads_live_only_through_the_ref. No code change.
         if let Some(caps) = captures.get(&(m.id, *holder)) {
             let mut written = Vars::default();
             access.iter().for_each(|s| {

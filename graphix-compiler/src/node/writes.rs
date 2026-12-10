@@ -271,7 +271,7 @@ impl Writes {
                 w.bound(&b.pattern);
                 w.expr(&b.value)
             }),
-            // CR gemini for gemini: [bug/medium] `Writes::expr` shadows lambda
+            // XCR gemini for gemini: [bug/medium] `Writes::expr` shadows lambda
             // parameter names via `w.bound(&a.pattern)` before walking parameter
             // default expressions via `e.for_each_child`, hiding writes to outer
             // bindings inside defaults (which evaluate in the outer scope, as in
@@ -285,10 +285,24 @@ impl Writes {
             // Walk each arg's `kind.default()` before `w.bound(&a.pattern)` then
             // `l.body`, and walk `c.role.manual()` outside / `c.role.action()`
             // inside the catch bind scope. (nd-08)
+            // 2026-12-10 gemini: Walked lambda parameter defaults before binding
+            // parameter names in Writes::expr and walked CatchRole::manual
+            // outside / CatchRole::action inside the catch bind scope. Regression
+            // tests: graphix-compiler
+            // node::writes::test::lambda_default_before_param_shadowing_and_catch_roles_record_writes
+            // and graphix-tests
+            // lang::cr_compiler_node::lambda_default_writing_shadowed_outer_fn_compiles.
             ExprKind::Lambda(l) => self.scoped(|w| {
                 w.lambdas += 1;
+                for arg in l.args.iter() {
+                    if let Some(d) = arg.kind.default() {
+                        w.expr(d)
+                    }
+                }
                 l.args.iter().for_each(|a| w.bound(&a.pattern));
-                e.for_each_child(&mut |c| w.expr(c));
+                if let expr::LambdaBody::Expr(body) = &l.body {
+                    w.expr(body)
+                }
                 w.lambdas -= 1
             }),
             ExprKind::Block { exprs } => self.block(exprs),
@@ -304,10 +318,18 @@ impl Writes {
                     })
                 }
             }
-            ExprKind::Catch(c) => self.scoped(|w| {
-                w.nearer(c.bind.name.as_str().into());
-                w.expr(&c.handler)
-            }),
+            ExprKind::Catch(c) => {
+                if let Some(m) = c.role.manual() {
+                    self.expr(m)
+                }
+                self.scoped(|w| {
+                    w.nearer(c.bind.name.as_str().into());
+                    w.expr(&c.handler);
+                    if let Some(a) = c.role.action() {
+                        w.expr(a)
+                    }
+                })
+            }
             ExprKind::TryWith(t) => {
                 self.block(&t.body);
                 self.scoped(|w| {
@@ -432,5 +454,79 @@ mod test {
                 assert!(steps <= 4 * (d + 1), "{d} (nested={nested}): {steps}");
             }
         }
+    }
+
+    #[test]
+    fn lambda_default_before_param_shadowing_and_catch_roles_record_writes() {
+        let has_written = |w: &BlockWrites, name: &str| {
+            w.innermost().is_some_and(|set| set.iter().any(|(_, n)| n.as_str() == name))
+        };
+        let stmts = parse(
+            "let f = |x| x; \
+             let g = |#f = { f <- |y: i64| y + 1; 0 }, z: i64| f + z; \
+             g(1)",
+        );
+        let refs: Vec<&Expr> = stmts.iter().collect();
+        let mut written = BlockWrites::default();
+        written.enter(&refs, None);
+        assert!(
+            has_written(&written, "f"),
+            "write to outer `f` inside lambda default shadowed by `#f` must be recorded"
+        );
+        written.exit();
+
+        let decls = parse("let m = 0; let a = 0; let h = 0; let e = 0");
+        let man = parse("m <- 1");
+        let act = parse("a <- 1; e <- 2");
+        let handler = parse("h <- 1");
+        let mk_catch = |manual: Option<Expr>, action: Expr| {
+            ExprKind::Catch(Arc::new(crate::expr::CatchExpr {
+                bind: crate::expr::Name {
+                    name: arcstr::literal!("e"),
+                    at: Default::default(),
+                },
+                constraint: None,
+                handler: Arc::new(handler[0].clone()),
+                role: crate::expr::CatchRole::Machine {
+                    manual: manual.map(Arc::new),
+                    action: Arc::new(action),
+                    pc: arcstr::literal!("#pc"),
+                    clock: None,
+                },
+            }))
+            .to_expr(Default::default())
+        };
+        let catch_expr = mk_catch(Some(man[0].clone()), act[0].clone());
+        let mut block: Vec<&Expr> = decls.iter().collect();
+        block.push(&catch_expr);
+        let mut written = BlockWrites::default();
+        written.enter(&block, None);
+        assert!(has_written(&written, "m"), "CatchRole::manual write must be recorded");
+        assert!(has_written(&written, "a"), "CatchRole::action write must be recorded");
+        assert!(has_written(&written, "h"), "Catch handler write must be recorded");
+        written.exit();
+
+        // `e` in `manual` is outside catch bind `e`, whereas `e` in `action` is shadowed.
+        let manual_shadow = mk_catch(Some(act[1].clone()), act[0].clone());
+        let mut block: Vec<&Expr> = decls.iter().collect();
+        block.push(&manual_shadow);
+        let mut written = BlockWrites::default();
+        written.enter(&block, None);
+        assert!(
+            has_written(&written, "e"),
+            "CatchRole::manual sits outside catch bind scope"
+        );
+        written.exit();
+
+        let action_shadow = mk_catch(None, act[1].clone());
+        let mut block: Vec<&Expr> = decls.iter().collect();
+        block.push(&action_shadow);
+        let mut written = BlockWrites::default();
+        written.enter(&block, None);
+        assert!(
+            !has_written(&written, "e"),
+            "CatchRole::action sits inside catch bind scope"
+        );
+        written.exit();
     }
 }

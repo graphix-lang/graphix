@@ -1214,7 +1214,7 @@ fn inspect_pure_call(
             NodeView::Eq(o) => {
                 if holds_abs(&o.lhs)
                     || holds_abs(&o.rhs)
-                    || compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some()
+                    || compared_refs(env, o.lhs.typ(), o.rhs.typ())
                 {
                     st.opaque = true;
                 }
@@ -1223,7 +1223,7 @@ fn inspect_pure_call(
             NodeView::Ne(o) => {
                 if holds_abs(&o.lhs)
                     || holds_abs(&o.rhs)
-                    || compared_refs(env, o.lhs.typ(), o.rhs.typ()).is_some()
+                    || compared_refs(env, o.lhs.typ(), o.rhs.typ())
                 {
                     st.opaque = true;
                 }
@@ -2331,7 +2331,7 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
     }
 }
 
-// CR gemini for gemini: [bug/high] `woken_slots` hardcodes `standing: View::Cycle`
+// XCR gemini for gemini: [bug/high] `woken_slots` hardcodes `standing: View::Cycle`
 // when `!paused` and `ctx.under(View::Wake, ...)` when `paused`, clobbering the
 // enclosing `View::Step`, `View::Birth`, and `View::Wake` inside `SlotViews::run`
 // and `PureRunner::eval`. Because `MapQ::sleep` and `FoldQ::sleep` leave
@@ -2350,6 +2350,13 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
 // both standing and fresh slots to `View::Wake`. Derive `standing` from
 // `ctx.event.view` (preserving `View::Birth`/`View::Step`/`View::Wake` when
 // `!paused`, and using `ctx.event.view.join(View::Wake)` when `paused`). (nd-03)
+// 2026-12-10 gemini: Preserved enclosing ctx.event.view in woken_slots (keeping
+// Birth/Step/Wake when !paused and mapping Cycle -> Wake while keeping
+// Birth/Step/Wake when paused) and cleared stale slots on birth with a bottom
+// source in MapQ::update and FoldQ::update. Regression tests: graphix-tests
+// lang::collection::{seq_step_reentry_constant_map_and_fold_complete,
+// seq_per_element_slot_resets_written_bottom_bind,
+// select_arm_wake_map_updates_moved_outer_capture}.
 /// Run `update` over a collection's slots, `old_len` of them standing:
 /// when the source `paused` them, they resume.
 fn woken_slots<T>(
@@ -2359,25 +2366,25 @@ fn woken_slots<T>(
     paused: bool,
     update: impl FnOnce(&mut ExecCtx<'_>, SlotViews) -> T,
 ) -> T {
+    let outer = ctx.event.view;
     if !paused {
         let views = SlotViews {
             old_len,
             born,
-            standing: View::Cycle,
+            standing: outer,
             skip_idle: false,
             rebound: false,
         };
         return update(ctx, views);
     }
-    // a standing slot resumes; a fresh one is entered as any body is
-    let views = SlotViews {
-        old_len,
-        born,
-        standing: View::Wake,
-        skip_idle: false,
-        rebound: false,
+    // a standing slot resumes; a fresh one is entered as any body is, while
+    // an enclosing birth or step stays one
+    let standing = match outer {
+        View::Cycle => View::Wake,
+        v => v,
     };
-    ctx.under(View::Wake, |ctx| super::wake::in_body(ctx, |ctx| update(ctx, views)))
+    let views = SlotViews { old_len, born, standing, skip_idle: false, rebound: false };
+    ctx.under(standing, |ctx| super::wake::in_body(ctx, |ctx| update(ctx, views)))
 }
 
 /// The view each slot updates under: a fresh slot's entry, a standing
@@ -2605,7 +2612,15 @@ impl<C: MapCollection> Update for MapQ<C> {
             |ctx| self.slots.sleep(ctx),
         ) {
             Ok(su) => su,
-            Err(tag) => return self.resident.set_bottom_as(tag),
+            Err(tag) => {
+                if ctx.event.born() && !matches!(self.slots, MapSlots::Empty) {
+                    let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
+                    old.delete(ctx);
+                    self.seen = SourceSeen::Absent;
+                    self.fork.redecide();
+                }
+                return self.resident.set_bottom_as(tag);
+            }
         };
         let old_len = self.slots.len();
         let new_len = su.source.len();
@@ -3404,7 +3419,14 @@ impl<C: MapCollection> Update for FoldQ<C> {
         let init = self.base.init.update(ctx).clone();
         let su = match su {
             Ok(su) => su,
-            Err(tag) => return self.resident.set_bottom_as(tag),
+            Err(tag) => {
+                if ctx.event.born() && !matches!(self.slots, FoldSlots::Empty) {
+                    let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
+                    old.delete(ctx);
+                    self.seen = SourceSeen::Absent;
+                }
+                return self.resident.set_bottom_as(tag);
+            }
         };
         let old_len = self.slots.len();
         let new_len = su.source.len();

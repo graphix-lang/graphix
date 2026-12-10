@@ -283,3 +283,60 @@ run!(
 }"#,
     prints("[f32:3., f32:3.]")
 );
+
+run!(
+    untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 6 => n + 1, _ => never() };
+    let tick = select step { 2 => null, 4 => null, _ => never() };
+    let hits = 0;
+    let boom = || { hits <- 1; 99 };
+    let flag = false;
+    let out = -1;
+    let errs = 0;
+    catch(e) errs <- e ~ errs + 1;
+    on tick {
+        select flag {
+            true => {
+                let a = boom();
+                let b = cast<i64>("bad")?;
+                let c = [1][5]?;
+                let d = 1 / 0;
+                let r = &mut 0;
+                *r <- a + b + c + d;
+                out <- *r
+            },
+            false => out <- 42
+        }
+    };
+    select step { 5 => (out, hits, errs), _ => never() }
+}"#,
+    prints("[i64:42, i64:0, i64:0]")
+);
+
+run!(
+    unfired_on_block_does_not_run_arm_calls_or_raises,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 4 => n + 1, _ => never() };
+    let tick: null = never();
+    let hits = 0;
+    let boom = || { hits <- 1; 99 };
+    let flag = true;
+    let out = -1;
+    let errs = 0;
+    catch(e) errs <- e ~ errs + 1;
+    on tick {
+        select flag {
+            true => {
+                let a = boom();
+                out <- a + cast<i64>("bad")?
+            },
+            false => out <- 42
+        }
+    };
+    select step { 3 => (out, hits, errs), _ => never() }
+}"#,
+    prints("[i64:-1, i64:0, i64:0]")
+);
