@@ -1,0 +1,3 @@
+// A feeder already bound to bottom must not mark a bounded variable as decided
+// during instance derivation, so the join cell retains both `Number` and the fn.
+{ let d = never(); let f = 'a: Number |#x: 'a = d, y| [x, y]; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (f({ let tm_f = |r| r.n * 2; { let tm_f = |#tm_d = { let tm_f = f; tm_f({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = { let tm_f = |tm_x: i64| (|tm_x: i64| (0)); tm_f(0) }; f }); tm_g({ let tm_f = |tm_x: i64| ({ let tm_f = |tm_x: i64| (0); tm_f(0) }); { let tm_f = |tm_x| (tm_f(0)); tm_f(0) } }) }; tm_f(0) }) }, tm_x: i64| tm_d; tm_f(0) } }), { let tm_f = |#tm_d = (d), tm_x: i64| tm_d; tm_f(0) } + 1); tm_g(0) }; tm_f(0) } }

@@ -5201,17 +5201,29 @@ fn reaching_undecided(flowing: &[TVar], empty: &[TVar]) -> LPooled<AHashSet<usiz
 /// Whether anything says what `v` is: it is bound, or something that is
 /// no undecided cell flows into it.
 fn decided(v: &TVar) -> bool {
+    if v.is_bound() {
+        return true;
+    }
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
     let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
     seen.insert(v.cell_addr());
     while let Some(v) = work.pop() {
         if v.is_bound() {
-            return true;
-        }
-        for l in v.cell_lower().iter() {
-            match open(&shallow(l)) {
+            let s = shallow(&Type::TVar(v));
+            match open(&s) {
                 Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
                 Some(_) => (),
+                None if matches!(s, Type::Bottom) => (),
+                None => return true,
+            }
+            continue;
+        }
+        for l in v.cell_lower().iter() {
+            let s = shallow(l);
+            match open(&s) {
+                Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
+                Some(_) => (),
+                None if matches!(s, Type::Bottom) => (),
                 None => return true,
             }
         }
@@ -8009,6 +8021,7 @@ impl Solving {
                 // to fix at sibling lower bounds: only their own upper bounds
                 // (or constraining cells they flow into) demand a type of `v`
                 let mut unread_above = false;
+                let mut unread_cells: SmallVec<[TVar; 2]> = SmallVec::new();
                 let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
                 seen_above.insert(v.cell_addr());
                 let mut above_work: SmallVec<[Type; 4]> =
@@ -8051,13 +8064,16 @@ impl Solving {
                             || (self.fixing.contains(&c.cell_addr()) && !singleton(c)))
                     {
                         if seen_above.insert(c.cell_addr()) {
-                            if !unread_above && self.unread(c).is_err() && !decided(c) {
+                            let c_open = !decided(c);
+                            if !unread_above && c_open && self.unread(c).is_err() {
                                 unread_above = true;
                             }
-                            let c_unread = !decided(c)
+                            let c_unread = c_open
                                 && (copied(c) || !made_at(c))
                                 && uses(c).iter().any(|(_, met, _)| !met);
-                            if !c_unread {
+                            if c_unread {
+                                unread_cells.push(c.clone());
+                            } else {
                                 above_work.extend(c.cell_above());
                             }
                             push_neg_twin(
@@ -8113,6 +8129,28 @@ impl Solving {
                             written.push(u.clone())
                         }
                         demands.push(u)
+                    }
+                }
+                if !unread_cells.is_empty() && (copied(v) || !made) && !demands.is_empty()
+                {
+                    let mut unread_demands: SmallVec<[Type; 4]> = SmallVec::new();
+                    for c in unread_cells.iter() {
+                        for cb in c.cell_above().iter() {
+                            let s = shallow(cb);
+                            if says(env, &s) {
+                                unread_demands.push(deep(&s));
+                            }
+                        }
+                    }
+                    if !unread_demands.is_empty() {
+                        let from_unread = |d: &Type| {
+                            let dd = deep(d);
+                            unread_demands.iter().any(|u| {
+                                strictly_identical(&dd, u) || union_identical(&dd, u)
+                            })
+                        };
+                        demands.retain(|d| !from_unread(d));
+                        written.retain(|w| !from_unread(w));
                     }
                 }
                 self.write(v, Kept::Demanded);
@@ -8409,7 +8447,7 @@ impl Solving {
             Some(u) if !decided(u) => None,
             Some(u) => {
                 self.fix(env, u)?;
-                u.binding().filter(|_| !demanded(u))
+                u.binding()
             }
             None => {
                 for u in open_cells(&l) {
@@ -9163,7 +9201,7 @@ fn at_lower_bound(t: &Type) -> Type {
 
 #[cfg(test)]
 mod tests {
-    use super::Solving;
+    use super::{Solving, Use, decided, select};
     use crate::{
         LambdaId,
         env::Env,
@@ -9661,5 +9699,60 @@ mod tests {
         s.declare(&x, Type::Bound(Bound::Data));
         s.constrain(&env, &tx, &parsed(&env, "[i64, fn(y: i64) -> i64]")).unwrap();
         assert!(s.finish(&env).is_err());
+    }
+
+    #[test]
+    fn bottom_bound_feeder_stays_undecided_and_settled_keeps_demanded_binding() {
+        let (env, _) = typed(&[], "null");
+        let mut outer = Solving::default();
+        let (d, td) = var("d");
+        outer.track(&d);
+        outer.declare(&d, Type::Bound(Bound::Singleton));
+        let mark = outer.mark();
+        let ((join, tj), (a, ta)) = (var_at("join", 1), var_at("a", 1));
+        outer.track(&join);
+        outer.track(&a);
+        // `d <= a` is recorded while `d` is still open; `join` is reached first
+        // from `f`, so `instance` creates `join`'s copy before `a`'s copy.
+        outer.constrain(&env, &td, &ta).unwrap();
+        outer.constrain(&env, &ta, &parsed(&env, "[i64, f64]")).unwrap();
+        outer.constrain(&env, &ta, &tj).unwrap();
+        outer.constrain(&env, &parsed(&env, "string"), &tj).unwrap();
+        let f = over(&env, "fn() -> Array<'j>", &[("j", &tj)]);
+        outer.generalize(&env, &f, 0, mark).unwrap();
+        outer.finish(&env).unwrap();
+        assert_eq!(fixed(&d), "_");
+        assert!(!decided(&a));
+
+        let at = parsed(&env, "fn() -> Array<[i64, f64, string]>");
+        let copies = super::instance(&env, &f, &at, &[]).unwrap();
+        let a_copy = copies.get(&a.cell_addr()).expect("copied a");
+        let join_copy = copies.get(&join.cell_addr()).expect("copied join");
+        assert_eq!(fixed(a_copy), "[i64, f64]");
+        assert_eq!(fixed(join_copy), "[i64, f64, string]");
+    }
+
+    #[test]
+    fn unread_routed_downstream_keeps_upstream_cell_at_bottom() {
+        use select::{Arm, Pat};
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let ((tmp, ttmp), (x, tx)) = (var("tmp"), var("x"));
+        s.track(&tmp);
+        s.track(&x);
+        let arms = vec![
+            Arm {
+                pat: Pat::Test(parsed(&env, "i64"), Box::new(Pat::Any(None))),
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(None), guarded: false },
+        ];
+        let id = s.select(arms, ArcStr::from("here"));
+        s.watch(&env, &tx, Use::Select(id)).unwrap();
+        s.constrain(&env, &ttmp, &tx).unwrap();
+        s.constrain(&env, &tx, &parsed(&env, "fn(i64) -> _")).unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&tmp), "_");
+        assert_eq!(fixed(&x), "_");
     }
 }

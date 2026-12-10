@@ -1,0 +1,3 @@
+// Unread `select` on a callback parameter propagates unread status up to the
+// caller's element variable so `--check` and elaboration agree at bottom.
+{ let l = never(); list::to_array({ let tm_f = |tm_x: i64| list::flat_map(l, |x| select x { 2 => list::from_array([]), _ => list::from_array([x, { let tm_f = |tm_x: i64| (x); tm_f(0) } * 10]) }); tm_f(0) }) }

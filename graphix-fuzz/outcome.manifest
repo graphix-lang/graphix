@@ -26,6 +26,7 @@ trace	audit-jul2026/03_fold_callback_shared_adt_double_count.gx
 reject	N: recursive type B refers back to itself through unions and aliases alone, so it names no value; a recursive type must recurse through a structural body (variant, tuple, struct, array, ...)	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
 reject	N: type mismatch Number does not contain Array<'a: unbound within string above string>	bottom-connect-target-aug2026/00_typedef_let.gx
 reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	bottom-connect-target-aug2026/01_connect_let.gx
+trace	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
 trace	bottom-out-aug2026/00_class5_witness.gx
 trace	bottom-out-aug2026/01_probe_native_depth1.gx
 trace	bottom-out-aug2026/02_probe_tail_depth1.gx
@@ -765,6 +766,9 @@ trace	undecided-demand-nov2026/01_a_never_let_an_array_and_a_callbacks_option.gx
 trace	undecided-struct-read-nov2026/00_catch_binder_field_read.gx
 trace	undecided-struct-read-nov2026/01_let_nothing_decides.gx
 trace	union-struct-field-jul2026/01_dyncall_union_field_leak.gx
+trace	unread-select-above-dec2026/01_flat_map_unread_select_callback.gx
+trace	unread-select-above-dec2026/02_block_wrap_unread_select_error_strip.gx
+trace	unread-select-above-dec2026/03_block_wrap_unread_select_never_call.gx
 reject	N: a let binding is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	value-position-let-sep2026/00_tuple_let_shadows.gx
 trace	value-shape-seam-jul2026/00_fold_slice_init.gx
 trace	value-shape-seam-jul2026/01_fold_slice_init_literal_body.gx

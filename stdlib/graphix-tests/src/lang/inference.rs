@@ -311,3 +311,61 @@ async fn transitive_bound_narrowing_in_unmade_cells() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn unread_select_and_bottom_default_inference() -> Result<()> {
+    let accepted = [
+        // Block-wrapping an unread select scrutinee stays bottom rather than
+        // feeding a propagated arm demand back into the select.
+        r#"{
+            let n = 0;
+            let _ = {
+                catch(e) n <- e ~ 1;
+                let x = { let tmp = error(`Oops)?; tmp };
+                select x { 2 => 1, _ => { let _ = x(0); 0 } }
+            };
+            42
+        }"#,
+        // Same unread scrutinee without block-wrapping agrees.
+        r#"{
+            let n = 0;
+            let _ = {
+                catch(e) n <- e ~ 1;
+                let x = error(`Oops)?;
+                select x { 2 => 1, _ => { let _ = x(0); 0 } }
+            };
+            42
+        }"#,
+        // Unread select on a callback parameter keeps the caller's element
+        // variable aligned with the callback parameter at bottom.
+        r#"{
+            let l = never();
+            let _ = list::to_array({
+                let f = |_: i64| list::flat_map(l, |x| select x {
+                    2 => list::from_array([]),
+                    _ => list::from_array([x, (|_: i64| x)(0) * 10])
+                });
+                f(0)
+            });
+            42
+        }"#,
+        // A bottom-bound default flowing into a bounded type variable stays
+        // undecided until solved from its bound so instance derivation matches check.
+        r#"{
+            let d = never();
+            let f = 'a: Number |#x: 'a = d, y| [x, y];
+            let g = |_: i64| (
+                f((|#t = { let f1 = f; f1((|_: i64| f)(0)) }, _: i64| t)(0)),
+                (|#t = d, _: i64| t)(0) + 1
+            );
+            let _ = g(0);
+            42
+        }"#,
+    ];
+    for src in accepted {
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(v, Value::I64(42), "{src}");
+    }
+    Ok(())
+}

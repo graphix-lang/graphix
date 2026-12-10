@@ -40,7 +40,12 @@ use netidx_core::path::Path;
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use std::{collections::BTreeMap, fmt, future, str::FromStr, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt, future,
+    str::FromStr,
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Every stdlib package, so generated programs can use the whole
@@ -4397,6 +4402,7 @@ pub async fn run_work_order<W: std::io::Write>(
                     write_program(out, "P", idx, prog);
                 } else if breed
                     && v == BatchVerdict::Ran
+                    && prog.len() <= RING_PROG_BYTES_CAP
                     && let Some((sig, nodes, ok)) = mutate::shape_stats(prog)
                     && ok
                     && (8..=600).contains(&nodes)
@@ -4561,9 +4567,15 @@ async fn run_order_child(order: &WorkOrder, timeout: Duration) -> OrderResult {
         _ => 4,
     };
     let stall = timeout * per_subject + Duration::from_secs(90);
-    let c =
-        run_child("gen-batch", &[], &[], &order.encode(), false, Deadline::Stall(stall))
-            .await;
+    let c = run_child(
+        "gen-batch",
+        &[],
+        &[],
+        &order.encode(),
+        StderrCapture::None,
+        Deadline::Stall(stall),
+    )
+    .await;
     let exited_zero = c.status.is_some_and(|s| s.success());
     let mut res = order_result(order, c.verdict.as_deref().unwrap_or(""), exited_zero);
     res.cpu += c.cpu;
@@ -5600,9 +5612,15 @@ pub async fn typemorph_child(
     let deadline =
         per_check * tm_checks(TM_CAP) + slow_budget(per_check) + Duration::from_secs(60);
     let ms = per_check.as_millis().to_string();
-    let c =
-        run_child("typemorph-one", &[&ms], &[], prog, false, Deadline::Fixed(deadline))
-            .await;
+    let c = run_child(
+        "typemorph-one",
+        &[&ms],
+        &[],
+        prog,
+        StderrCapture::None,
+        Deadline::Fixed(deadline),
+    )
+    .await;
     let r = match (c.status, c.verdict) {
         (None, _) => Err("child deadline".to_string()),
         (_, Some(v)) => tm_report(v),
@@ -6574,6 +6592,143 @@ enum Deadline {
     Stall(Duration),
 }
 
+const LOG_MARKERS_CAP: usize = 64 * 1024;
+const LOG_HEAD_CAP: usize = 64 * 1024;
+const LOG_TAIL_CAP: usize = 64 * 1024;
+const LOG_MAX_LINE_BYTES: usize = 16 * 1024;
+const CLIF_STDERR_CAP: usize = 16 * 1024 * 1024;
+const RING_PROG_BYTES_CAP: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum StderrCapture {
+    None,
+    /// Keep `RUN ` / `DONE ` markers plus bounded head and tail of other lines,
+    /// draining the rest to EOF so a noisy child never blocks or bloats the parent.
+    Log,
+    /// Keep up to `CLIF_STDERR_CAP` bytes (CLIF dump for `detcheck-one`),
+    /// draining any overflow to EOF.
+    Clif,
+}
+
+#[derive(Default)]
+struct BoundedLogStderr {
+    markers: Vec<u8>,
+    head: Vec<u8>,
+    head_full: bool,
+    tail: VecDeque<Vec<u8>>,
+    tail_bytes: usize,
+    line: Vec<u8>,
+    mid_line: bool,
+}
+
+impl BoundedLogStderr {
+    fn push_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                self.append_part(&bytes[..nl]);
+                self.flush_line(true);
+                bytes = &bytes[nl + 1..];
+            } else {
+                self.append_part(bytes);
+                break;
+            }
+        }
+    }
+
+    fn append_part(&mut self, mut part: &[u8]) {
+        while !part.is_empty() {
+            let room = LOG_MAX_LINE_BYTES.saturating_sub(self.line.len());
+            if room == 0 {
+                self.flush_line(false);
+                continue;
+            }
+            let take = part.len().min(room);
+            self.line.extend_from_slice(&part[..take]);
+            part = &part[take..];
+        }
+    }
+
+    fn flush_line(&mut self, newline: bool) {
+        if newline && self.line.ends_with(b"\r") {
+            self.line.pop();
+        }
+        let is_marker = !self.mid_line
+            && (self.line.starts_with(b"RUN ") || self.line.starts_with(b"DONE "));
+        if is_marker {
+            if self.markers.len() + self.line.len() + 1 <= LOG_MARKERS_CAP {
+                self.markers.extend_from_slice(&self.line);
+                self.markers.push(b'\n');
+            }
+        } else if !self.head_full && self.head.len() + self.line.len() + 1 <= LOG_HEAD_CAP
+        {
+            self.head.extend_from_slice(&self.line);
+            self.head.push(b'\n');
+        } else {
+            self.head_full = true;
+            let need = self.line.len() + 1;
+            while self.tail_bytes + need > LOG_TAIL_CAP {
+                let Some(old) = self.tail.pop_front() else { break };
+                self.tail_bytes -= old.len() + 1;
+            }
+            if self.tail_bytes + need <= LOG_TAIL_CAP {
+                self.tail_bytes += need;
+                self.tail.push_back(std::mem::take(&mut self.line));
+            }
+        }
+        self.line.clear();
+        self.mid_line = !newline;
+    }
+
+    fn finish(mut self) -> String {
+        if !self.line.is_empty() {
+            self.flush_line(true);
+        }
+        let mut out =
+            Vec::with_capacity(self.markers.len() + self.head.len() + self.tail_bytes);
+        out.extend_from_slice(&self.markers);
+        out.extend_from_slice(&self.head);
+        for l in self.tail {
+            out.extend_from_slice(&l);
+            out.push(b'\n');
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+async fn read_bounded_stderr(
+    mut e: tokio::process::ChildStderr,
+    mode: StderrCapture,
+) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 8192];
+    match mode {
+        StderrCapture::None => String::new(),
+        StderrCapture::Log => {
+            let mut acc = BoundedLogStderr::default();
+            while let Ok(n) = e.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                acc.push_bytes(&chunk[..n]);
+            }
+            acc.finish()
+        }
+        StderrCapture::Clif => {
+            let mut out = Vec::new();
+            while let Ok(n) = e.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let room = CLIF_STDERR_CAP.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+    }
+}
+
 /// Run `graphix-fuzz <sub> <verdict file> <args>` in a sandbox of its own
 /// with `input` on its stdin. The verdict comes back in the file, never
 /// the exit status, which a subject can set (`sys::exit`).
@@ -6582,34 +6737,30 @@ async fn run_child(
     args: &[&str],
     env: &[(&str, &str)],
     input: &str,
-    stderr: bool,
+    stderr: StderrCapture,
     deadline: Deadline,
 ) -> ChildRun {
     use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let mut cmd = child_command();
     let sandbox = sandbox(&mut cmd);
     let verdict = sandbox.path().join("verdict");
+    let piped = !matches!(stderr, StderrCapture::None);
     cmd.arg(sub)
         .arg(&verdict)
         .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(if stderr { Stdio::piped() } else { Stdio::null() })
+        .stderr(if piped { Stdio::piped() } else { Stdio::null() })
         .kill_on_drop(true);
     let mut child = spawn_child(&mut cmd);
     if let Some(mut stdin) = child.stdin.take() {
         // a write error means the child died instantly; the wait sees it
         let _ = stdin.write_all(input.as_bytes()).await;
     }
-    let reader = child.stderr.take().map(|mut e| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = e.read_to_end(&mut buf).await;
-            buf
-        })
-    });
+    let reader =
+        child.stderr.take().map(|e| tokio::spawn(read_bounded_stderr(e, stderr)));
     let status = match deadline {
         Deadline::Fixed(d) => match tokio::time::timeout(d, child.wait()).await {
             Ok(r) => r.ok(),
@@ -6637,9 +6788,12 @@ async fn run_child(
     };
     // a grandchild may hold the pipe open past the child's exit
     let stderr = match reader {
-        Some(r) => match tokio::time::timeout(Duration::from_secs(2), r).await {
-            Ok(Ok(buf)) => String::from_utf8_lossy(&buf).into_owned(),
-            _ => String::new(),
+        Some(mut r) => match tokio::time::timeout(Duration::from_secs(2), &mut r).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                r.abort();
+                String::new()
+            }
         },
         None => String::new(),
     };
@@ -6799,6 +6953,11 @@ pub fn apply_mem_limit() {
         // any child's, so the child's ceiling would kill it outright.
         if std::env::var_os("GRAPHIX_FUZZ_SANDBOXED").is_none() {
             return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Prefer OOM-killing a runaway child over the parent soak driver.
+            let _ = std::fs::write("/proc/self/oom_score_adj", "500");
         }
         let limit = mem_limit();
         if limit > 0 {
@@ -6966,7 +7125,10 @@ async fn selfcheck_isolated(prog: &str, timeout: Duration) -> Vec<&'static str> 
     let combos = 2 * session_routes(prog).len() as u32;
     let deadline = Deadline::Fixed(timeout * 9 * combos + Duration::from_secs(30));
     // a dead or wedged child left no verdict: nondeterminism by definition
-    match run_child("selfcheck-one", &[], &[], prog, false, deadline).await.verdict {
+    match run_child("selfcheck-one", &[], &[], prog, StderrCapture::None, deadline)
+        .await
+        .verdict
+    {
         Some(v) => v.lines().map(|l| selfcheck_label(l).unwrap_or("crash")).collect(),
         None => vec!["crash"],
     }
@@ -7088,7 +7250,8 @@ pub async fn detcheck_one_pair(prog: &str, timeout: Duration) -> Option<String> 
     ) -> std::result::Result<(Option<String>, String), String> {
         let deadline = Deadline::Fixed(timeout * 2 + Duration::from_secs(30));
         let env = [("GRAPHIX_DUMP_CLIF", "1")];
-        let c = run_child("detcheck-one", &[], &env, prog, true, deadline).await;
+        let c = run_child("detcheck-one", &[], &env, prog, StderrCapture::Clif, deadline)
+            .await;
         match c.status {
             None => Err("HANG (compile)".to_string()),
             Some(_) => Ok((c.verdict, normalize_clif(&c.stderr))),
@@ -7157,7 +7320,8 @@ async fn check_child(
         }
     }
     let ms = timeout.as_millis().to_string();
-    let c = run_child("check-one", &[&ms], &env, prog, true, deadline).await;
+    let c =
+        run_child("check-one", &[&ms], &env, prog, StderrCapture::Log, deadline).await;
     let res = match (c.status, c.verdict) {
         (None, _) => PoolResult::Crash("HANG (outer deadline)".into()),
         (_, Some(v)) => match v.split_once('\n') {
@@ -7364,7 +7528,7 @@ async fn run_isolated(prog: &str, run: Run, timeout: Duration) -> IsolatedRun {
     let (ms, token) = (timeout.as_millis().to_string(), run.token());
     let args: Vec<&str> = [ms.as_str()].into_iter().chain(token.split(' ')).collect();
     let env = [("GRAPHIX_FUZZ_RUN_LOG", "1")];
-    let c = run_child("run-one", &args, &env, prog, true, deadline).await;
+    let c = run_child("run-one", &args, &env, prog, StderrCapture::Log, deadline).await;
     match c.verdict {
         Some(v) if v.trim() == "trace" => IsolatedRun::Trace,
         Some(v) if v.trim() == "contained" => IsolatedRun::Contained,
@@ -7408,7 +7572,8 @@ async fn minimize_isolated(
         (timeout * 2 * CAMPAIGN_MINIMIZE_BUDGET as u32 + Duration::from_secs(60))
             .max(check_deadline(prog, timeout) * 2),
     );
-    let c = run_child("minimize-one", &[key], &[], prog, false, deadline).await;
+    let c =
+        run_child("minimize-one", &[key], &[], prog, StderrCapture::None, deadline).await;
     let min = c.verdict.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     (min, c.cpu)
 }
@@ -7586,7 +7751,7 @@ pub async fn run_aggregator(
                 stats[si].run += judged;
                 stats[si].refused += r.refused;
                 for (sig, prog) in r.novel {
-                    if ring_sigs.insert(sig) {
+                    if prog.len() <= RING_PROG_BYTES_CAP && ring_sigs.insert(sig) {
                         ring.push_back(prog);
                         stats[si].novel += 1;
                         if ring.len() > RING_CAP {
@@ -11263,5 +11428,43 @@ unsure\tp_wild_unsure
                 "changed outcome: p_excluded: excluded -> unsure",
             ]
         );
+    }
+
+    #[test]
+    fn bounded_log_stderr_caps_noise_and_keeps_markers_head_and_tail() {
+        let mut acc = BoundedLogStderr::default();
+        acc.push_bytes(b"RUN interp in-lang\n");
+        acc.push_bytes(b"first diagnostic line\n");
+        let noise = "ERROR graphix::failure repeated noisy failure message\n";
+        for _ in 0..10_000 {
+            acc.push_bytes(noise.as_bytes());
+        }
+        acc.push_bytes(b"DONE interp in-lang\nRUN jit in-lang\n");
+        // Single giant line with no newlines must stay bounded too.
+        acc.push_bytes(&vec![b'x'; 50_000]);
+        acc.push_bytes(b"\nmemory allocation of 80 bytes failed\n");
+        acc.push_bytes(b"DONE jit in-lang\n");
+        let out = acc.finish();
+        assert!(
+            out.len() <= LOG_MARKERS_CAP + LOG_HEAD_CAP + LOG_TAIL_CAP,
+            "unexpected size {}",
+            out.len()
+        );
+        let markers: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("RUN ") || l.starts_with("DONE "))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "RUN interp in-lang",
+                "DONE interp in-lang",
+                "RUN jit in-lang",
+                "DONE jit in-lang",
+            ]
+        );
+        assert!(out.contains("first diagnostic line"));
+        assert!(out.contains("memory allocation of 80 bytes failed"));
+        assert_eq!(cap_death(&out, 1 << 30), Some(false));
     }
 }

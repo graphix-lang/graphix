@@ -26,6 +26,7 @@
 0	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
 0	bottom-connect-target-aug2026/00_typedef_let.gx
 0	bottom-connect-target-aug2026/01_connect_let.gx
+1	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
 2	bottom-out-aug2026/00_class5_witness.gx
 2	bottom-out-aug2026/01_probe_native_depth1.gx
 2	bottom-out-aug2026/02_probe_tail_depth1.gx
@@ -765,6 +766,9 @@
 0	undecided-struct-read-nov2026/00_catch_binder_field_read.gx
 1	undecided-struct-read-nov2026/01_let_nothing_decides.gx
 1	union-struct-field-jul2026/01_dyncall_union_field_leak.gx
+1	unread-select-above-dec2026/01_flat_map_unread_select_callback.gx
+1	unread-select-above-dec2026/02_block_wrap_unread_select_error_strip.gx
+1	unread-select-above-dec2026/03_block_wrap_unread_select_never_call.gx
 0	value-position-let-sep2026/00_tuple_let_shadows.gx
 1	value-shape-seam-jul2026/00_fold_slice_init.gx
 1	value-shape-seam-jul2026/01_fold_slice_init_literal_body.gx
