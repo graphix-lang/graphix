@@ -248,8 +248,12 @@ fn entry_binders(
     taken: &[String],
 ) -> String {
     let k = callback_binder(inner, rng, key, taken);
-    let mut taken = taken.to_vec();
-    taken.push(k.clone());
+    let mut taken: LPooled<Vec<String>> = taken.iter().cloned().collect();
+    for part in k.trim_matches(['(', ')']).split(", ") {
+        if !part.is_empty() {
+            taken.push(part.to_string());
+        }
+    }
     let v = callback_binder(inner, rng, val, &taken);
     format!("{k}, {v}")
 }
@@ -859,7 +863,12 @@ pub(super) fn gen_typed(
             if !tgt_vars.is_empty() && rng.below(2) == 0 {
                 return format!("{amp}{}", tgt_vars[rng.below(tgt_vars.len())]);
             }
-            format!("{amp}({})", gen_typed(ctx, rng, inner, d.min(1)))
+            let init = gen_typed(ctx, rng, inner, d.min(1));
+            if *mutable {
+                format!("{{ let r = {init}; &mut r }}")
+            } else {
+                format!("&({init})")
+            }
         }
         // an abstract T: a T-typed binding, or the constructor over an i64
         GenType::Abstract { module, boxed } => {

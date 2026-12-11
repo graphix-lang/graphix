@@ -617,7 +617,7 @@ fn on_block(
     };
     let count = format!("{n} <- {n} + i64:1");
     let mut untaken_catch = false;
-    let body = match rng.below(10) {
+    let body = match rng.below(11) {
         0 => format!("{count}; {acc} <- {acc} + ({val})"),
         1 => format!("{count}; {acc} <- i64:{}", rng.below(9)),
         2 => format!(
