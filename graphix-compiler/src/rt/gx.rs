@@ -1576,6 +1576,8 @@ impl GX {
         )
         .await?;
         self.prune_static_resolution();
+        self.ctx.view().release_references();
+        self.ctx.env.sweep_names();
         let scope = self.scope.clone();
         let saved = Saved::take(&mut self.ctx.cx);
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
@@ -1654,6 +1656,8 @@ impl GX {
         initial_scope: Option<ArcStr>,
         expr_types: bool,
     ) -> std::result::Result<crate::rt::CheckResult, crate::rt::CheckFailure> {
+        self.ctx.view().release_references();
+        self.ctx.env.sweep_names();
         let env = self.ctx.env.clone();
         let load = self.ctx.env.block_types.next_load();
         // a check runs nothing: everything it compiled is rolled back
@@ -1908,6 +1912,8 @@ impl GX {
         let output = exprs.last().map(|e| is_output_kind(&e.kind)).unwrap_or(false);
         let stmts = Arc::from_iter(exprs.into_iter());
         self.prune_static_resolution();
+        self.ctx.view().release_references();
+        self.ctx.env.sweep_names();
         let before = self.ctx.env.clone();
         let (id, n) =
             self.compile_script_root(self.flags, &ori, stmts, sig.as_ref(), &before)?;
@@ -2100,7 +2106,7 @@ impl GX {
         idle_owed
     }
 
-    // CR gemini for eric: [bug/medium] Debugger sessions hang permanently on `eval`,
+    // XCR gemini for gemini: [bug/medium] Debugger sessions hang permanently on `eval`,
     // `set`, `break ... == <expr>`, and `wait` after `Control::exit()`. `GX::run_exited`
     // keeps processing `ToGX::Debug` via `GX::process_input_batch` and keeps
     // `self.debug.by_id` channels open, while never running `GX::do_cycle` or
@@ -2115,6 +2121,16 @@ impl GX {
     // or (3) drop `self.debug.by_id` on entry to `GX::run_exited` so sessions end with
     // "the runtime ended". Recommendation: (1) keep post-mortem inspection working and
     // return an explicit exited error for cycle-waiting/mutating ops. (rt-04)
+    // 2026-12-10 gemini: Eric ruled (2026-12-10, D86): Option 1 — keep post-mortem
+    // read-only inspection working after Control::exit() and return an explicit exited
+    // error for mutating/cycle-waiting ops (Op::Eval, Op::Write, Op::Cycle,
+    // Op::WhenHeld, break ==).
+    // 2026-12-10 gemini: Implemented D86 Option 1: GX::run checks control.exited() after
+    // process_input_batch too, GX::run_exited flushes pending awaited/waiting debug
+    // tokens with Fired::Exited, and GX::debug_op rejects Op::Eval/Write/Cycle/WhenHeld
+    // with 'the program has exited' while keeping read-only inspection open; regression
+    // test: graphix-compiler --test rt
+    // runtime_api::debugger_post_exit_allows_inspection_and_rejects_mutating_or_waiting_ops.
     /// What is left of a runtime whose program ended itself
     /// (`Control::exit`): it runs no cycle, so nothing the program left
     /// queued or in flight is delivered and no write of its embedder's
@@ -2127,6 +2143,7 @@ impl GX {
         sets: &mut Vec<EmbedderWrite>,
         input: &mut Vec<ToGX>,
     ) {
+        self.debug.fail_pending_exited();
         while !self.ctx.control.interrupted() {
             sets.clear();
             self.calls.clear();
@@ -2316,6 +2333,13 @@ impl GX {
             let mut batch = self.batch_pool.take();
             self.process_input_batch(&mut sets, &mut input, &mut batch).await;
             if self.ctx.control.interrupted() {
+                return Ok(());
+            }
+            if self.ctx.control.exited() {
+                if !batch.is_empty() {
+                    self.send_batch(batch, &mut sets, to_rt, &mut input, aborted).await;
+                }
+                self.run_exited(to_rt, aborted, &mut sets, &mut input).await;
                 return Ok(());
             }
             self.prune_stale_timers(&mut timer_fires);

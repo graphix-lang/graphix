@@ -14,7 +14,7 @@ use crate::{
     seek::{BindSource, covering, in_file},
     typ::Type,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use compact_str::CompactString;
 use netidx_core::path::Path as NPath;
@@ -201,6 +201,11 @@ pub(crate) enum Fired {
     Held {
         token: u64,
         cycle: u64,
+    },
+    /// A pending [`Op::Cycle`], [`Op::Write`], or [`Op::WhenHeld`] failed
+    /// because the program exited (`Control::exit`).
+    Exited {
+        token: u64,
     },
     Running,
 }
@@ -395,6 +400,16 @@ impl Sessions {
         self.exprs.remove(id);
     }
 
+    /// Fail every pending cycle or hold wait once the program has exited so
+    /// attached debugger sessions do not block forever.
+    pub(super) fn fail_pending_exited(&mut self) {
+        for s in self.by_id.values_mut() {
+            for token in s.awaited.drain(..).chain(s.waiting.drain(..)) {
+                let _ = s.events.send(Fired::Exited { token });
+            }
+        }
+    }
+
     /// Take out of `updated` the roots no session compiled: a held
     /// cycle runs none of the program's.
     pub(super) fn park(
@@ -474,6 +489,7 @@ pub(crate) fn authored(env: &Env, b: &Bind) -> bool {
 
 impl GX {
     pub(super) async fn debug_op(&mut self, op: Op, sets: &mut Vec<EmbedderWrite>) {
+        let exited = self.ctx.control.exited();
         match op {
             Op::Attach { session, events } => {
                 let s = Session {
@@ -495,6 +511,12 @@ impl GX {
                 let _ = res.send(cycle);
             }
             Op::Write { session, id, v, token } => {
+                if exited {
+                    if let Some(s) = self.debug.by_id.get_mut(&session) {
+                        let _ = s.events.send(Fired::Exited { token });
+                    }
+                    return;
+                }
                 if self.admits(id, &v) {
                     let mut one = SETS.take();
                     one.push((id, v));
@@ -505,6 +527,12 @@ impl GX {
                 }
             }
             Op::WhenHeld { session, token } => {
+                if exited {
+                    if let Some(s) = self.debug.by_id.get_mut(&session) {
+                        let _ = s.events.send(Fired::Exited { token });
+                    }
+                    return;
+                }
                 let (held, cycle) = (self.debug.held(), self.ctx.rt.cycle);
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
                     match held {
@@ -532,6 +560,10 @@ impl GX {
                 let _ = res.send(self.debug.log.iter().skip(from).cloned().collect());
             }
             Op::Eval { session, text, rt, res } => {
+                if exited {
+                    let _ = res.send(Err(anyhow!("the program has exited")));
+                    return;
+                }
                 let r = self.compile(rt, text).await;
                 self.record_compiled(&r);
                 if let Ok(r) = &r {
@@ -541,7 +573,10 @@ impl GX {
             }
             Op::Cycle { session, token } => {
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
-                    s.awaited.push(token)
+                    match exited {
+                        true => drop(s.events.send(Fired::Exited { token })),
+                        false => s.awaited.push(token),
+                    }
                 }
             }
             Op::Watch { ids, stop, res } => {

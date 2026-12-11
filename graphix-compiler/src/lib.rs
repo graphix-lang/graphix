@@ -2603,8 +2603,18 @@ impl<'a> ExecCtx<'a> {
 
     /// Let go of what the references released since the last cycle kept:
     /// a cell's place, chain link and value, and a binding deleted while a
-    /// reference named it.
+    /// reference named it. Must never run while a [`Saved`] snapshot is live:
+    /// CoW mutations of `bind_to_lambda` would keep extra `Arc` clones of
+    /// orphaned function values inside the snapshot, and rolling the snapshot
+    /// back would restore env entries whose runtime state was already released.
     pub fn release_references(&mut self) {
+        debug_assert!(
+            !self.control.in_saved(),
+            "release_references called while a Saved snapshot is live"
+        );
+        if self.control.in_saved() {
+            return;
+        }
         let lives = self.control.lives().clone();
         let release_one = |this: &mut Self, id: BindId| {
             this.cx.env.byref_chain.remove(&id);
@@ -4161,6 +4171,21 @@ impl Drop for StaticHold {
     }
 }
 
+struct SavedGuard(Arc<Control>);
+
+impl SavedGuard {
+    fn enter(control: &Arc<Control>) -> Self {
+        control.enter_saved();
+        Self(control.clone())
+    }
+}
+
+impl Drop for SavedGuard {
+    fn drop(&mut self) {
+        self.0.leave_saved();
+    }
+}
+
 /// The registries a compile or a registration read writes, as they were
 /// before it, so a failure, or a check that runs nothing, puts them back.
 pub struct Saved {
@@ -4174,6 +4199,7 @@ pub struct Saved {
     bind_reads: Option<nohash::IntMap<BindId, analysis::BindReads>>,
     tags: TrackedSet<ArcStr>,
     def_assertions: usize,
+    _guard: SavedGuard,
 }
 
 impl Saved {
@@ -4195,7 +4221,7 @@ impl Saved {
         // state a failed compile rolls back, or scratch
         let CompileCtx {
             registry: _,
-            control: _,
+            control,
             tags,
             env,
             lambda_defs,
@@ -4244,6 +4270,7 @@ impl Saved {
             bind_reads: save_bind_reads.then(|| bind_reads.lock().clone()),
             tags: tags.clone(),
             def_assertions: def_assertions.lock().len(),
+            _guard: SavedGuard::enter(control),
         }
     }
 
@@ -4274,6 +4301,7 @@ impl Saved {
             bind_reads,
             tags,
             def_assertions,
+            _guard: _,
         } = self;
         ctx.env = env;
         ctx.lambda_defs = lambda_defs;
@@ -4305,8 +4333,10 @@ fn compile_top(
     let input = Input::enter();
     let top_id = spec.id;
     ctx.open_compile_frame(top_id);
-    ctx.release_references();
-    ctx.env.sweep_names();
+    if !ctx.control.in_saved() {
+        ctx.release_references();
+        ctx.env.sweep_names();
+    }
     let saved = Saved::take(ctx);
     let outer = ctx.env.enter_input();
     let st = Instant::now();

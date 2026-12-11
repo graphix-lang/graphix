@@ -153,15 +153,14 @@ each was obvious in hindsight and invisible in advance.
    `?` is the one effect that fuses, because its delivery is a pure
    function of the kernel's inputs (the raise queue,
    `strict_fusion.md`). Dead-statement elimination
-   (`stmt_subtree_effect_free`, `flow.rs`) is conservative by
-   construction — every CallSite, Qop and OrNever keeps its statement live — and
-   a statement binds whatever its subtree binds. Error diagnostics do
-   not change a node's effect classification, but a discarded `?` or `$`
-   must still report its error. `$` and
-   handler-less `?` log the swallowed error from both engines (the
-   kernel through `graphix_swallowed_error`, against an interned
-   site string); unchecked arith logs from the node-walk only
-   (`--no-fusion` shows it).
+   (`stmt_subtree_effect_free`, `flow.rs`) keeps every `CallSite`, `Qop`,
+   `OrNever`, and `effect_blocker` live — and a statement binds whatever its
+   subtree binds. `$` and handler-less `?` log swallowed errors from both
+   engines (the kernel through `graphix_swallowed_error`, against an interned
+   site string), and live failed integer divisions log from both engines;
+   unused unchecked `Div`/`Mod` and fallible decimal statements may be elided
+   by JIT, so `FAILURE_TARGET` diagnostics from unused statements are
+   unspecified across engines.
 
 3. **A call is an entry, never a birth.** A cross-kernel call site
    passes the callee its own context word

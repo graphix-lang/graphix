@@ -501,6 +501,14 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 let result = Outcome::Ok(Reply::Paused { cycle });
                 return self.send(&Response { id, result }).await;
             }
+            Fired::Exited { token } => {
+                let Some(i) = self.waits.iter().position(|(t, _)| *t == token) else {
+                    return Ok(());
+                };
+                let (_, id) = self.waits.swap_remove(i);
+                let result = Outcome::Err(literal!("the program has exited"));
+                return self.send(&Response { id, result }).await;
+            }
             Fired::Watch { watch, bind, cycle, value } => proto::Event::Fired {
                 watch,
                 binding: handle(bind.id()),
@@ -768,6 +776,9 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 None => bail!("the runtime ended"),
                 Some(Fired::Cycled { token: t, held }) if t == token => {
                     break Ok((captured, held));
+                }
+                Some(Fired::Exited { token: t }) if t == token => {
+                    bail!("the program has exited")
                 }
                 Some(Fired::Value { expr, value }) if Some(expr) == capture => {
                     captured = Some(value)

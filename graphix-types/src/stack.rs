@@ -444,6 +444,8 @@ pub struct Control {
     live_parts: AtomicUsize,
     /// The references alive in its cycles' values.
     lives: triomphe::Arc<crate::reference::Lives>,
+    /// Live `Saved` rollback snapshots holding cloned compiler registries.
+    saved_snapshots: AtomicUsize,
 }
 
 /// How a runtime forks the independent subtrees of a cycle
@@ -541,12 +543,32 @@ impl Control {
             pool: OnceLock::new(),
             live_parts: AtomicUsize::new(0),
             lives: triomphe::Arc::default(),
+            saved_snapshots: AtomicUsize::new(0),
         }
     }
 
     /// The references alive in this runtime's values.
     pub fn lives(&self) -> &triomphe::Arc<crate::reference::Lives> {
         &self.lives
+    }
+
+    /// Record a live rollback snapshot of the compiler's persistent registries.
+    #[doc(hidden)]
+    pub fn enter_saved(&self) {
+        self.saved_snapshots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// End a rollback snapshot recorded by [`Self::enter_saved`].
+    #[doc(hidden)]
+    pub fn leave_saved(&self) {
+        let prev = self.saved_snapshots.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0, "saved_snapshots underflow");
+    }
+
+    /// Whether any rollback snapshot currently holds cloned compiler registries.
+    #[doc(hidden)]
+    pub fn in_saved(&self) -> bool {
+        self.saved_snapshots.load(Ordering::Relaxed) > 0
     }
 
     /// This runtime's evaluation pool, built at the first call.

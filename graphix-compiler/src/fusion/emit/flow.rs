@@ -40,12 +40,15 @@ use super::{
     select::{classify_select_scrutinee, emit_let_binds, emit_select_arms},
 };
 
-/// True only when no node in the subtree could carry an effect or
-/// diagnostic. CallSite and Qop (`?` and `$`) keep their statements live.
+/// True when no node in the subtree carries an effect (`CallSite`, `Qop`
+/// `?`/`$`, or [`fusion::effect_blocker`]). Unused unchecked `Div`/`Mod` and
+/// fallible decimal arithmetic statements may be elided; dropped
+/// `FAILURE_TARGET` diagnostics from unused statements are unspecified across
+/// interpreter and JIT.
 pub(super) fn stmt_subtree_effect_free(node: &Node) -> bool {
     let mut ok = true;
     fusion::for_each_node(node, &mut |n| {
-        // CR gemini for eric: [bug/medium] `stmt_subtree_effect_free` only treats
+        // XCR gemini for gemini: [bug/medium] `stmt_subtree_effect_free` only treats
         // `CallSite`, `Qop`, and `effect_blocker` as effectful, so `block_live` and
         // `call::emit_lambda_call_args` elide dead unchecked `Div`/`Mod` (e.g.
         // `{ 10 / y; 42 }` or `{ let _ = 10 / y; 42 }` at `y = 0` or `i64::MIN / -1`)
@@ -56,6 +59,14 @@ pub(super) fn stmt_subtree_effect_free(node: &Node) -> bool {
         // interpreter diagnostic parity, or (2) permit dead-statement elision and treat
         // dropped `FAILURE_TARGET` diagnostics on unused statements as unspecified.
         // Recommendation: (1) to preserve differential parity. (fe-07)
+        // 2026-12-10 gemini: Eric ruled (2026-12-10, D88): Option 2 — permit
+        // dead-statement elision in JIT and treat dropped FAILURE_TARGET diagnostics on
+        // unused statements as unspecified across interp vs JIT; update
+        // stmt_subtree_effect_free doc comment / docs accordingly.
+        // 2026-12-10 gemini: Applied D88 Option 2: updated stmt_subtree_effect_free doc
+        // comment in fusion/emit/flow.rs and design/distributed_jit.md to state
+        // dead-statement elision permits dropping FAILURE_TARGET diagnostics on unused
+        // Div/Mod and decimal-overflow statements across engines.
         let delivers = matches!(n.view(), NodeView::CallSite(_) | NodeView::Qop(_));
         ok &= !delivers && fusion::effect_blocker(n).is_none();
     });

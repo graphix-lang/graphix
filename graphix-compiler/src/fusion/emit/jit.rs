@@ -61,7 +61,7 @@ use triomphe::Arc;
 
 use super::{
     abi::{LocalKind, local_payload_ty},
-    arena::{Arena, ArenaExhausted, Committed},
+    arena::{self, Arena, ArenaExhausted, Committed},
     body::{BodyRole, BodySource, BodySpec, ErasedLoops, NodeBodyEmitter},
     lower::{
         Callees, EmittedBody, HelperFuncIds, KernelFns, SiteLayout, compile_into_function,
@@ -765,6 +765,7 @@ impl Generation {
     /// Install each wrapper's record tree, finalize once, and return the
     /// wrappers' entries in order.
     fn install(&mut self, wrappers: &[Arc<BodyRecord>]) -> Result<Vec<*const u8>> {
+        let _write = arena::write_guard();
         let mut pending: LPooled<Vec<PendingRelocs>> = LPooled::take();
         let ids: LPooled<Vec<Installed>> =
             wrappers.iter().map(|w| self.load(w, &mut pending)).collect::<Result<_>>()?;

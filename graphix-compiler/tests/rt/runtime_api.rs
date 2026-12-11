@@ -10,7 +10,7 @@ use graphix_compiler::rt::{
     GXConfig, GXEvent, GXHandle, GXRt, TRef,
     debug::{
         Client, Debugger,
-        proto::{Command, Outcome, Reply},
+        proto::{Command, Outcome, Reply, When},
     },
     props,
 };
@@ -1162,5 +1162,216 @@ async fn held_debugger_cycle_neither_runs_program_roots_nor_drops_wakeups() -> R
 
     drop(client);
     let _ = timeout(Duration::from_secs(5), served).await;
+    Ok(())
+}
+
+/// After `Control::exit()`, post-mortem read-only debugger inspection keeps
+/// working while pending or new mutating/cycle-waiting commands return an
+/// explicit exited error instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debugger_post_exit_allows_inspection_and_rejects_mutating_or_waiting_ops()
+-> Result<()> {
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let _rx_drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+    let _m = gx.compile(literal!("let x: i64 = 42; x")).await?;
+    gx.wait_idle().await?;
+
+    let debugger = Debugger::new(gx.clone());
+
+    let (ours1, theirs1) = tokio::io::duplex(1 << 16);
+    let served1 = tokio::spawn({
+        let d = debugger.clone();
+        async move { d.serve(theirs1).await }
+    });
+    let mut client = Client::connect(ours1).await?;
+
+    let (ours_w, theirs_w) = tokio::io::duplex(1 << 16);
+    let served_w = tokio::spawn({
+        let d = debugger.clone();
+        async move { d.serve(theirs_w).await }
+    });
+    let mut waiter = Client::connect(ours_w).await?;
+    // Attach waiter before queuing an in-flight `wait`.
+    let res = waiter.ask(Command::Info).await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Info { .. })), "{res:?}");
+
+    let pending_wait = tokio::spawn(async move {
+        let r = waiter.ask(Command::Wait).await;
+        (waiter, r)
+    });
+    // Ensure the runtime processed `Op::WhenHeld` before exiting.
+    let res = client.ask(Command::Info).await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Info { .. })), "{res:?}");
+
+    // Transition the runtime into `GX::run_exited`.
+    gx.with_ctx(|ctx| ctx.control.exit()).await?;
+    // Wake the loop once so `GX::run` observes `control.exited()` and enters `run_exited`.
+    let _ = gx.get_env().await?;
+
+    // The in-flight `wait` must fail immediately instead of hanging.
+    let (waiter, wait_res) = timeout(Duration::from_secs(5), pending_wait)
+        .await
+        .context("in-flight wait hung after Control::exit()")??;
+    let wait_outcome = wait_res?;
+    assert!(
+        matches!(&wait_outcome, Outcome::Err(msg) if msg.contains("exited")),
+        "expected exited error for in-flight wait, got {wait_outcome:?}"
+    );
+    drop(waiter);
+
+    // Post-mortem read-only inspection keeps working.
+    let res = timeout(
+        Duration::from_secs(5),
+        client.ask(Command::Print { target: "x".into() }),
+    )
+    .await
+    .context("print hung after exit")??;
+    match res {
+        Outcome::Ok(Reply::Bindings { bindings, .. }) => {
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].value.as_deref(), Some("42"));
+        }
+        other => bail!("expected binding x = 42, got {other:?}"),
+    }
+    let res = timeout(Duration::from_secs(5), client.ask(Command::List { scope: None }))
+        .await
+        .context("list hung after exit")??;
+    assert!(matches!(res, Outcome::Ok(Reply::Bindings { .. })), "{res:?}");
+    let res =
+        timeout(Duration::from_secs(5), client.ask(Command::Why { target: "x".into() }))
+            .await
+            .context("why hung after exit")??;
+    assert!(matches!(res, Outcome::Ok(Reply::Why { .. })), "{res:?}");
+    let res =
+        timeout(Duration::from_secs(5), client.ask(Command::Cycles { last: Some(10) }))
+            .await
+            .context("cycles hung after exit")??;
+    assert!(matches!(res, Outcome::Ok(Reply::Cycles { .. })), "{res:?}");
+    let res = timeout(Duration::from_secs(5), client.ask(Command::Info))
+        .await
+        .context("info hung after exit")??;
+    assert!(matches!(res, Outcome::Ok(Reply::Info { .. })), "{res:?}");
+
+    // Mutating and cycle-waiting commands must return an explicit exited error.
+    for (label, cmd) in [
+        ("eval", Command::Eval { text: literal!("let leaked = 99; leaked") }),
+        ("set", Command::Set { target: "x".into(), value: literal!("7") }),
+        (
+            "break ==",
+            Command::Break {
+                target: "x".into(),
+                when: When::Equals { value: literal!("42") },
+            },
+        ),
+        ("wait", Command::Wait),
+    ] {
+        let res = timeout(Duration::from_secs(5), client.ask(cmd))
+            .await
+            .with_context(|| format!("{label} hung after Control::exit()"))??;
+        assert!(
+            matches!(&res, Outcome::Err(msg) if msg.contains("exited")),
+            "expected exited error for {label}, got {res:?}"
+        );
+    }
+
+    // Rejected `eval` must not have mutated `env` or `x`.
+    let env = gx.get_env().await?;
+    assert!(
+        env.lookup_bind(&Scope::root().lexical, &ModPath::from(["leaked"]))?.is_none(),
+        "rejected eval leaked binding into env"
+    );
+
+    // A fresh session attaching post-mortem can inspect and gets exited errors on eval/wait.
+    let (ours2, theirs2) = tokio::io::duplex(1 << 16);
+    let served2 = tokio::spawn(async move { debugger.serve(theirs2).await });
+    let mut post = Client::connect(ours2).await?;
+    let res =
+        timeout(Duration::from_secs(5), post.ask(Command::Print { target: "x".into() }))
+            .await
+            .context("fresh post-mortem print hung")??;
+    match res {
+        Outcome::Ok(Reply::Bindings { bindings, .. }) => {
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].value.as_deref(), Some("42"));
+        }
+        other => bail!("expected binding x = 42 in fresh session, got {other:?}"),
+    }
+    let res = timeout(Duration::from_secs(5), post.ask(Command::Wait))
+        .await
+        .context("fresh post-mortem wait hung")??;
+    assert!(matches!(&res, Outcome::Err(msg) if msg.contains("exited")), "{res:?}");
+
+    drop(client);
+    drop(post);
+    let _ = timeout(Duration::from_secs(5), served1).await;
+    let _ = timeout(Duration::from_secs(5), served_w).await;
+    let _ = timeout(Duration::from_secs(5), served2).await;
+    Ok(())
+}
+
+/// `GX::compile` and `GX::check` must release dead references before taking
+/// their `Saved` snapshot so CoW cloning of `bind_to_lambda` inside `Saved`
+/// cannot inflate orphan `Arc` counts during `Lives::collect` and rolling back
+/// `Saved` (in `check` or a failed `compile`) cannot resurrect released entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_references_runs_before_saved_snapshot_in_compile_and_check() -> Result<()>
+{
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let _rx_drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+    let _saved =
+        gx.compile(literal!("let saved: fn(x: i64) -> i64 = |x: i64| x")).await?;
+    gx.wait_idle().await?;
+
+    let trait_src = literal!(
+        "trait Sh { val sh: fn(self) -> i64; val twice: fn(self) -> i64 = |s| sh(s) * 2 }"
+    );
+    let impl_src =
+        literal!("type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 5 }");
+    let fn_src = literal!("{ saved <- |x: i64| Sh::sh(C(x)) + 1; 1 }");
+    let clear_src = literal!("{ saved <- |x: i64| x + 1; 1 }");
+
+    for round in 0..32 {
+        let declared = gx.compile(trait_src.clone()).await?;
+        let implemented = gx.compile(impl_src.clone()).await?;
+        let function = gx.compile(fn_src.clone()).await?;
+        gx.wait_idle().await?;
+        drop((function, implemented, declared));
+        gx.wait_idle().await?;
+
+        // Overwrite `saved` and wait for delivery without dropping `clear`, so
+        // `Sh:sh` is in `Lives.dirty` and `C::sh` is in `Lives.released` right
+        // as `check` or `compile` runs.
+        let clear = gx.compile(clear_src.clone()).await?;
+        gx.wait_idle().await?;
+
+        // Immediately run either `check` (which always rolls back `Saved`) or a
+        // fresh `compile` (which takes `Saved` before compiling statements).
+        let probe = if round % 2 == 0 {
+            gx.check(Load::Text(literal!("let y = 1; y + 1")), None).await?;
+            None
+        } else {
+            Some(gx.compile(literal!("{ let f = saved; f(3) }")).await?)
+        };
+
+        let (kept_traits, kept_impls, in_saved) = gx
+            .with_ctx(|ctx| {
+                (
+                    ctx.env.kept_traits.len(),
+                    ctx.env.kept_impls.len(),
+                    ctx.control.in_saved(),
+                )
+            })
+            .await?;
+        assert!(!in_saved, "round {round}: saved_snapshots leaked");
+        assert_eq!(
+            (kept_traits, kept_impls),
+            (0, 0),
+            "round {round}: dead trait/impl orphans survived compile/check"
+        );
+        drop((probe, clear));
+        gx.wait_idle().await?;
+    }
     Ok(())
 }

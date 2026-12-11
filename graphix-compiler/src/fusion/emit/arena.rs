@@ -14,6 +14,46 @@ use std::{
 };
 use wasmtime_internal_jit_icache_coherence::{clear_cache, pipeline_flush_mt};
 
+pub(super) use os::write_guard;
+
+/// Per-thread W^X nesting state for Apple Silicon `MAP_JIT` arenas.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[derive(Debug, Default)]
+struct ProtectState {
+    write_depth: usize,
+    exec_depth: usize,
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+impl ProtectState {
+    fn want_protect(&self) -> bool {
+        self.write_depth == 0 || self.exec_depth > 0
+    }
+
+    fn transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.want_protect();
+        update(self);
+        let after = self.want_protect();
+        (before != after).then_some(after)
+    }
+
+    fn enter_write(&mut self) -> Option<bool> {
+        self.transition(|s| s.write_depth += 1)
+    }
+
+    fn exit_write(&mut self) -> Option<bool> {
+        self.transition(|s| s.write_depth -= 1)
+    }
+
+    fn enter_exec(&mut self) -> Option<bool> {
+        self.transition(|s| s.exec_depth += 1)
+    }
+
+    fn exit_exec(&mut self) -> Option<bool> {
+        self.transition(|s| s.exec_depth -= 1)
+    }
+}
+
 fn icache(e: impl std::fmt::Display) -> ModuleError {
     ModuleError::Backend(anyhow!("jit icache: {e}"))
 }
@@ -175,6 +215,7 @@ impl JITMemoryProvider for Arena {
     fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
         let backend = |e: io::Error| ModuleError::Backend(e.into());
         if let Some(res) = &self.reservation {
+            let _exec = os::exec_guard();
             for s in self.open.drain(..) {
                 // SAFETY: the segment is committed and inside the reservation.
                 unsafe {
@@ -182,8 +223,7 @@ impl JITMemoryProvider for Arena {
                     if s.prot == Protection::READ_EXECUTE {
                         clear_cache(ptr.cast(), s.len).map_err(icache)?;
                     }
-                    region::protect(ptr, s.len, s.prot)
-                        .map_err(|e| backend(io::Error::other(e)))?;
+                    res.protect(ptr, s.len, s.prot).map_err(backend)?;
                     if s.prot == Protection::READ_EXECUTE {
                         mark_bti(ptr, s.len, branch_protection).map_err(backend)?;
                     }
@@ -212,7 +252,7 @@ unsafe fn mark_bti(_: *mut u8, _: usize, _: BranchProtection) -> io::Result<()> 
     Ok(())
 }
 
-// CR gemini for eric: [risk/medium] `os::Reservation` and `Arena::finalize` replace
+// XCR gemini for gemini: [risk/medium] `os::Reservation` and `Arena::finalize` replace
 // `cranelift_jit`'s default memory provider with `region::alloc(len, Protection::NONE)`
 // -> `region::protect(READ_WRITE)` -> `region::protect(READ_EXECUTE)` on all
 // `#[cfg(not(windows))]` targets without `MAP_JIT` or `pthread_jit_write_protect_np`.
@@ -224,11 +264,142 @@ unsafe fn mark_bti(_: *mut u8, _: usize, _: BranchProtection) -> io::Result<()> 
 // path using `MAP_JIT` + `pthread_jit_write_protect_np` (matching `cranelift_jit`'s
 // `SystemMemoryProvider`), or (2) disable / fall back from JIT fusion on Apple Silicon
 // macOS. Recommendation: (1). (fc-07)
+// 2026-12-10 gemini: Eric ruled (2026-12-10, D87): Option 1 — implement
+// cfg(all(target_os = "macos", target_arch = "aarch64")) MAP_JIT +
+// pthread_jit_write_protect_np path in os::Reservation / Arena::finalize; katana can
+// boot macOS to test before release.
+// 2026-12-10 gemini: Implemented D87 Option 1: added cfg(all(target_os = "macos",
+// target_arch = "aarch64")) MAP_JIT reservation + nested !Send WriteGuard/ExecGuard
+// toggling pthread_jit_write_protect_np in arena.rs (acquired around Generation::install
+// and switched to RX before clear_cache in Arena::finalize); unit pin:
+// fusion::emit::arena::tests::jit_write_protect_state_nesting_and_exec_transitions
+// (runtime verification on macOS Apple Silicon pending on katana before release).
 
-#[cfg(not(windows))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod os {
+    use super::ProtectState;
+    use region::Protection;
+    use std::{cell::RefCell, io, marker::PhantomData, ptr};
+
+    thread_local! {
+        static PROTECT: RefCell<ProtectState> = const { RefCell::new(ProtectState {
+            write_depth: 0,
+            exec_depth: 0,
+        }) };
+    }
+
+    fn apply_protect(enabled: Option<bool>) {
+        if let Some(protect) = enabled {
+            // SAFETY: caller verified `pthread_jit_write_protect_supported_np() != 0`.
+            unsafe { libc::pthread_jit_write_protect_np(libc::c_int::from(protect)) };
+        }
+    }
+
+    pub(in super::super) struct WriteGuard {
+        supported: bool,
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    pub(in super::super) fn write_guard() -> WriteGuard {
+        let supported = unsafe { libc::pthread_jit_write_protect_supported_np() != 0 };
+        if supported {
+            PROTECT.with(|p| apply_protect(p.borrow_mut().enter_write()));
+        }
+        WriteGuard { supported, _not_send: PhantomData }
+    }
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            if self.supported {
+                PROTECT.with(|p| apply_protect(p.borrow_mut().exit_write()));
+            }
+        }
+    }
+
+    pub(super) struct ExecGuard {
+        supported: bool,
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    pub(super) fn exec_guard() -> ExecGuard {
+        let supported = unsafe { libc::pthread_jit_write_protect_supported_np() != 0 };
+        if supported {
+            PROTECT.with(|p| apply_protect(p.borrow_mut().enter_exec()));
+        }
+        ExecGuard { supported, _not_send: PhantomData }
+    }
+
+    impl Drop for ExecGuard {
+        fn drop(&mut self) {
+            if self.supported {
+                PROTECT.with(|p| apply_protect(p.borrow_mut().exit_exec()));
+            }
+        }
+    }
+
+    pub(super) struct Reservation {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: the mapping belongs to no thread; per-thread W^X is enforced by
+    // hardware APRR via `pthread_jit_write_protect_np`.
+    unsafe impl Send for Reservation {}
+
+    impl Reservation {
+        pub(super) fn new(len: usize) -> io::Result<Self> {
+            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT;
+            let p = unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) };
+            match p == libc::MAP_FAILED {
+                true => Err(io::Error::last_os_error()),
+                false => Ok(Self { ptr: p.cast(), len }),
+            }
+        }
+
+        pub(super) fn base(&self) -> *mut u8 {
+            self.ptr
+        }
+
+        /// SAFETY: `[at, at + len)` lies inside the reservation.
+        pub(super) unsafe fn commit(&self, _at: *mut u8, _len: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        /// SAFETY: `[at, at + len)` lies inside the reservation.
+        pub(super) unsafe fn protect(
+            &self,
+            _at: *mut u8,
+            _len: usize,
+            _prot: Protection,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(all(target_os = "macos", target_arch = "aarch64"))))]
 mod os {
     use region::Protection;
     use std::io;
+
+    pub(in super::super) struct WriteGuard;
+
+    pub(in super::super) fn write_guard() -> WriteGuard {
+        WriteGuard
+    }
+
+    pub(super) struct ExecGuard;
+
+    pub(super) fn exec_guard() -> ExecGuard {
+        ExecGuard
+    }
 
     pub(super) struct Reservation(region::Allocation);
 
@@ -255,16 +426,46 @@ mod os {
         pub(super) unsafe fn commit(&self, at: *mut u8, len: usize) -> io::Result<()> {
             unsafe { region::protect(at, len, Protection::READ_WRITE) }.map_err(region_io)
         }
+
+        /// SAFETY: `[at, at + len)` lies inside the reservation.
+        pub(super) unsafe fn protect(
+            &self,
+            at: *mut u8,
+            len: usize,
+            prot: Protection,
+        ) -> io::Result<()> {
+            unsafe { region::protect(at, len, prot) }.map_err(region_io)
+        }
     }
 }
 
 #[cfg(windows)]
 mod os {
+    use region::Protection;
     use std::{io, ptr};
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
         VirtualAlloc, VirtualFree,
     };
+
+    pub(in super::super) struct WriteGuard;
+
+    pub(in super::super) fn write_guard() -> WriteGuard {
+        WriteGuard
+    }
+
+    pub(super) struct ExecGuard;
+
+    pub(super) fn exec_guard() -> ExecGuard {
+        ExecGuard
+    }
+
+    fn region_io(e: region::Error) -> io::Error {
+        match e {
+            region::Error::SystemCall(io) => io,
+            other => io::Error::other(other),
+        }
+    }
 
     pub(super) struct Reservation(*mut u8);
 
@@ -291,6 +492,16 @@ mod os {
                 true => Err(io::Error::last_os_error()),
                 false => Ok(()),
             }
+        }
+
+        /// SAFETY: `[at, at + len)` lies inside the reservation.
+        pub(super) unsafe fn protect(
+            &self,
+            at: *mut u8,
+            len: usize,
+            prot: Protection,
+        ) -> io::Result<()> {
+            unsafe { region::protect(at, len, prot) }.map_err(region_io)
         }
     }
 
@@ -324,6 +535,7 @@ mod tests {
     #[test]
     fn allocations_are_aligned_and_disjoint() {
         let mut arena = Arena::new(1 << 20, counted()).unwrap();
+        let _write = write_guard();
         let mut last: Option<(usize, usize)> = None;
         for read_only in [false, true, false] {
             for log2 in 0..8 {
@@ -346,8 +558,27 @@ mod tests {
     }
 
     #[test]
+    fn jit_write_protect_state_nesting_and_exec_transitions() {
+        let mut st = ProtectState::default();
+        assert!(st.want_protect());
+        // Exec guard outside any write guard is a no-op.
+        assert_eq!(st.enter_exec(), None);
+        assert_eq!(st.exit_exec(), None);
+        // Nested write guards toggle off once and restore only when the last exits.
+        assert_eq!(st.enter_write(), Some(false));
+        assert_eq!(st.enter_write(), None);
+        // Exec guard during finalize switches to RX before icache clear, then back to RW.
+        assert_eq!(st.enter_exec(), Some(true));
+        assert_eq!(st.exit_exec(), Some(false));
+        assert_eq!(st.exit_write(), None);
+        assert_eq!(st.exit_write(), Some(true));
+        assert!(st.want_protect());
+    }
+
+    #[test]
     fn a_finalized_segment_is_never_written_again() {
         let mut arena = Arena::new(1 << 20, counted()).unwrap();
+        let _write = write_guard();
         let a = arena.allocate(8, 8, JITMemoryKind::ReadOnly).unwrap();
         arena.finalize(BranchProtection::None).unwrap();
         let b = arena.allocate(8, 8, JITMemoryKind::ReadOnly).unwrap();
