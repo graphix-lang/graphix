@@ -1191,8 +1191,9 @@ impl Bind {
                             wrap!(node, generalize(ctx, &value))?;
                         } else {
                             // a pattern over a literal: generalize only the
-                            // unwritten definition parts; any other flows
-                            // into its own cell
+                            // unwritten scheme parts; every other part flows
+                            // through destructuring so an uninhabited sibling
+                            // leaves it empty as a variable's destructuring does
                             let mut parts: SmallVec<[(&ArcStr, Type); 4]> =
                                 SmallVec::new();
                             if !literal_part_types(
@@ -1205,6 +1206,7 @@ impl Bind {
                             }
                             let mut ids: SmallVec<[BindId; 4]> = SmallVec::new();
                             self.pattern.ids(&mut |id| ids.push(id));
+                            let mut any_non_poly = false;
                             for id in ids {
                                 let part = ctx.env.by_id.get(&id).and_then(|bind| {
                                     parts.iter().find(|(n, _)| n.as_str() == bind.name)
@@ -1212,19 +1214,45 @@ impl Bind {
                                 match part {
                                     Some((_, t)) if ctx.env.poly_binds.contains(&id) => {
                                         wrap!(node, generalize(ctx, t))?;
-                                        ctx.env.retype(id, t.clone())
+                                        if bounds::scheme(t) {
+                                            ctx.env.retype(id, t.clone())
+                                        } else {
+                                            ctx.env.poly_binds.remove(&id);
+                                            t.claim_free(around);
+                                            let cell = {
+                                                let _at = AtLevel::enter(around);
+                                                Type::empty_tvar()
+                                            };
+                                            ctx.env.retype(id, cell);
+                                            any_non_poly = true;
+                                        }
                                     }
                                     Some((_, t)) => {
                                         t.claim_free(around);
-                                        let held =
-                                            ctx.env.by_id.get(&id).map(|b| b.typ.clone());
-                                        if let Some(held) = held {
+                                        if let Some(held) =
+                                            ctx.env.by_id.get(&id).map(|b| b.typ.clone())
+                                        {
                                             held.claim_free(around);
-                                            wrap!(node, held.check_contains(&ctx.env, t))?
                                         }
+                                        any_non_poly = true;
                                     }
                                     None => (),
                                 }
+                            }
+                            if any_non_poly {
+                                let _at = AtLevel::enter(around);
+                                let pat = self
+                                    .pattern
+                                    .by_bounds_skip_poly(ctx)
+                                    .at(&self.spec)?;
+                                super::pattern::destructure_let(
+                                    ctx,
+                                    pat,
+                                    &b.pattern,
+                                    &value,
+                                    self.spec.pos,
+                                )
+                                .at(&self.spec)?;
                             }
                         }
                     }

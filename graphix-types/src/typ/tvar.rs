@@ -2248,13 +2248,19 @@ impl TVar {
         let cell = self.cell();
         {
             let c = cell.read();
-            if c.rigid_gates > 0 || c.level.depth() <= level.depth() {
+            if c.rigid_gates > 0
+                || c.level.depth() <= level.depth()
+                || (earlier_task(&c) && c.binding.is_some())
+            {
                 return;
             }
         }
         let lowered = {
             let mut c = cell.write();
-            (c.rigid_gates == 0 && c.level.depth() > level.depth()).then(|| {
+            (c.rigid_gates == 0
+                && c.level.depth() > level.depth()
+                && !(earlier_task(&c) && c.binding.is_some()))
+            .then(|| {
                 written(&c);
                 c.level = level;
                 (

@@ -5670,6 +5670,90 @@ async fn activation_budget_stops_closure_heavy_runaway_recursion() -> anyhow::Re
     .await
 }
 
+/// Outlined `#[parallel(64)]` chunks share one deferred-effect counter against
+/// the runtime's activation budget, so splitting a raising loop across small
+/// chunks still aborts at the budget instead of bypassing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_budget_stops_parallel_raising_loop() -> anyhow::Result<()> {
+    use graphix_package_core::testing::{HANG_GUARD, TestCtx, config};
+    for par in [graphix_compiler::ParMode::Off, graphix_compiler::ParMode::Force] {
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let ctx =
+            TestCtx::start(config(tx, &crate::TEST_REGISTER, vec![], |_| {})?).await?;
+        ctx.rt.control().set_par_mode(par);
+        ctx.rt.control().set_activation_budget(2000);
+        ctx.rt
+            .compile(arcstr::ArcStr::from(
+                r#"{
+                    let raised = 0;
+                    catch(e) raised <- e ~ (raised + 1);
+                    let _ = #[parallel(64)] array::map(array::init(5000, |i| i), |x| {
+                        let e: [i64, Error<i64>] = error(x);
+                        e? + x
+                    });
+                    raised
+                }"#,
+            ))
+            .await?;
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while !ctx.rt.budget_aborted() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ctx.rt.budget_aborted(), "par={par:?} did not stop at activation budget");
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Outlined `#[parallel(64)]` chunks do not double-count raises on merge, and
+/// sibling forked kernels each under budget do not falsely trip the budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_raising_loops_under_budget_complete() -> anyhow::Result<()> {
+    use graphix_package_core::testing::{HANG_GUARD, TestCtx, config};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+    let ctx = TestCtx::start(config(tx, &crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    ctx.rt.control().set_par_mode(graphix_compiler::ParMode::Force);
+    ctx.rt.control().set_activation_budget(2000);
+    let comp = ctx
+        .rt
+        .compile(arcstr::ArcStr::from(
+            r#"{
+                let mk = |n: i64| {
+                    let raised = 0;
+                    catch(e) raised <- e ~ (raised + 1);
+                    let _ = #[parallel(64)] array::map(array::init(n, |i| i), |x| {
+                        let e: [i64, Error<i64>] = error(x);
+                        e? + x
+                    });
+                    select raised { k if k == n => k, _ => never() }
+                };
+                mk(1200) + mk(1200)
+            }"#,
+        ))
+        .await?;
+    let id = comp.exprs.last().unwrap().id;
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
+    let mut got = None;
+    while tokio::time::Instant::now() < deadline && got.is_none() {
+        let Some(batch) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await?
+        else {
+            break;
+        };
+        for ev in batch.iter() {
+            if let graphix_compiler::rt::GXEvent::Updated(eid, v) = ev
+                && *eid == id
+            {
+                got = Some(v.clone());
+            }
+        }
+    }
+    assert!(!ctx.rt.budget_aborted(), "under-budget sibling kernels falsely aborted");
+    assert_eq!(got, Some(Value::I64(2400)));
+    ctx.shutdown().await;
+    Ok(())
+}
+
 // A sampled function value is written without parens: a lambda is the last
 // operand of its chain.
 run!(lambda_sampled_on_a_trigger, r#"{

@@ -3,8 +3,8 @@
 //! level runs as chunks of slots, here, in order or forked.
 
 use super::emit_helpers::{
-    self, Deferred, KERNEL_ABORT, KERNEL_ENV, SELF_BLOCK_GEN, SELF_BLOCK_MADE,
-    SELF_BLOCK_REACHED,
+    self, DEFERRED_TOTAL, Deferred, KERNEL_ABORT, KERNEL_ENV, SELF_BLOCK_GEN,
+    SELF_BLOCK_MADE, SELF_BLOCK_REACHED,
 };
 use crate::{
     branch::{self, Live},
@@ -116,7 +116,7 @@ unsafe impl Send for Run {}
 /// the invoking thread had them.
 unsafe fn run_here(chunk: Chunk, frame: u64, r: &mut Run) {
     let locals = emit_helpers::RunLocals::enter();
-    let ((), deferred) = emit_helpers::with_deferred(|| unsafe {
+    let ((), deferred) = emit_helpers::with_chunk_deferred(|| unsafe {
         chunk(frame, r.lo as u64, r.hi as u64, r.out.as_mut_ptr())
     });
     r.deferred = deferred;
@@ -167,7 +167,7 @@ pub(crate) unsafe fn run(
             let each = cost::ticks_since(t0) / k as u64;
             let aborted = r.aborted;
             runs.push(r);
-            if aborted {
+            if aborted || crate::stack::interrupted() {
                 return unsafe { finish(&mut runs, find, out) };
             }
             (k, site.grain(cal, (each, k), len - k))
@@ -207,12 +207,17 @@ pub(crate) unsafe fn run(
             control.forked();
             let env = KERNEL_ENV.with(|c| c.get()) as usize;
             let generation = SELF_BLOCK_GEN.with(|c| c.get());
+            let deferred_total = DEFERRED_TOTAL.with(|c| c.get()) as usize;
             let live = Live::start(control, forked.len());
             branch::on_pool(control, |pool| {
                 pool.for_each(forked, |r| {
                     branch::as_part(control, None, &live, || {
                         let _env = crate::Restore::replace(&KERNEL_ENV, env as *const _);
                         let _gen = crate::Restore::replace(&SELF_BLOCK_GEN, generation);
+                        let _total = crate::Restore::replace(
+                            &DEFERRED_TOTAL,
+                            deferred_total as *const _,
+                        );
                         with_par_loan(Some(loan), || unsafe {
                             run_here(chunk, frame, r)
                         });
@@ -239,6 +244,17 @@ unsafe fn in_order(
     if KERNEL_ABORT.with(|c| c.get()) {
         return 1;
     }
+    if crate::stack::interrupted() {
+        match find {
+            false => unsafe { emit_helpers::value_buf_discard(*out.add(2)) },
+            true if unsafe { *out.add(2) } != 0 => {
+                drop(unsafe { TagValue::from_raw(*out.add(3), *out.add(4)) })
+            }
+            true => (),
+        }
+        KERNEL_ABORT.with(|c| c.set(true));
+        return 1;
+    }
     if !find {
         unsafe { *out.add(2) = emit_helpers::value_buf_finalize(*out.add(2)) };
     }
@@ -263,7 +279,7 @@ unsafe fn finish(runs: &mut [Run], find: bool, out: *mut u64) -> i8 {
     if let Some(p) = runs.iter_mut().find_map(|r| r.panic.take()) {
         emit_helpers::set_kernel_panic(p);
     }
-    if aborted.is_some() {
+    if aborted.is_some() || crate::stack::interrupted() {
         for r in runs.iter() {
             r.discard(find);
         }

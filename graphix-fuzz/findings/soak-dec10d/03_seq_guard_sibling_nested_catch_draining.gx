@@ -1,0 +1,32 @@
+// A `SeqGuard` that already passed its value must not fall through to
+// `FRESH_BOTTOM` on later cycles while a sibling's nested `catch(e)` drains,
+// which overwrote its `Bind` to `BOTTOM` in unpruned mode and stalled the seq
+// step (`Trace([])`), while pruned mode skipped the passed sibling and masked
+// the bug (`Trace([10:0])`). Found by the dec10d soak
+// (`hz0/divergence_000001.gx`).
+{
+  let step = 0;
+  step <- select step { n if n < 12 => n + 1, _ => never() };
+  let t = select step { 1 => 1, _ => never() };
+  let x = 0;
+  x <- select step { 3 => 10, _ => never() };
+  let e = seqq t {
+    until live(step) > 5;
+    {
+      let f = |_: i64| {
+        let log: Array<i64> = [];
+        let out = {
+          catch(err) log <- err ~ array::push(log, select (err.0).error { `Bad(n) => n });
+          array::map([1, 2, 3, 4, 5, 6, 7, 8, 9], |v| {
+            let r: [i64, Error<`Bad(i64)>] = select v % 3 { 0 => error(`Bad(v)), _ => v };
+            r? * 10
+          })
+        };
+        select array::len(log) { 3 => log, _ => never() }
+      };
+      f(0)
+    };
+    x
+  };
+  e
+}

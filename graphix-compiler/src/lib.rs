@@ -80,7 +80,7 @@ use std::{
     mem, slice,
     sync::{
         self, LazyLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 use tokio::time::Instant;
@@ -3024,6 +3024,28 @@ pub enum HandlerKind {
     Machine,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollerState {
+    Idle = 0,
+    Running = 1,
+    Owed = 2,
+}
+
+#[derive(Clone)]
+struct Poller {
+    boundary: prune::BoundaryRef,
+    /// Shared activity state of a `SeqGuard` poller (`None` for a `Catch`).
+    state: Option<Arc<AtomicU8>>,
+}
+
+#[derive(Clone, Copy)]
+enum PollerWake {
+    Generation,
+    Drained,
+    None,
+}
+
 struct DynNode {
     catch: (BindId, ExprId),
     kind: HandlerKind,
@@ -3041,7 +3063,7 @@ struct DynNode {
     nested: AtomicU64,
     /// The boundaries of the nodes that poll this handler's state, which a
     /// raise, a handling or an abort marks (`design/walk_pruning.md`).
-    pollers: Mutex<SmallVec<[prune::BoundaryRef; 2]>>,
+    pollers: Mutex<SmallVec<[Poller; 2]>>,
     /// The handler that reads the error was checked: a raise compiled
     /// later must fit the type it was checked at.
     sealed: AtomicBool,
@@ -3060,38 +3082,40 @@ impl ErrorHandler {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub(crate) fn raise(&self, cycle: u64) {
+    pub(crate) fn raise(&self, ctx: &mut ExecCtx<'_>) {
         self.0.raised.fetch_add(1, Ordering::Relaxed);
-        self.mark_pollers(cycle);
+        self.mark_pollers(ctx, PollerWake::Generation);
         let mut counter = self.0.counter.as_ref();
         while let Some(handler) = counter {
             handler.0.nested.fetch_add(1, Ordering::Relaxed);
-            handler.mark_pollers(cycle);
+            handler.mark_pollers(ctx, PollerWake::None);
             counter = handler.0.counter.as_ref();
         }
     }
 
-    pub(crate) fn handled(&self, cycle: u64) {
+    pub(crate) fn handled(&self, ctx: &mut ExecCtx<'_>) {
         let mut counter = self.0.counter.as_ref();
         while let Some(handler) = counter {
             let pending = handler.0.nested.fetch_sub(1, Ordering::Relaxed);
             debug_assert!(pending > 0, "unraised nested error");
-            handler.mark_pollers(cycle);
+            let wake = if pending == 1 { PollerWake::Drained } else { PollerWake::None };
+            handler.mark_pollers(ctx, wake);
             counter = handler.0.counter.as_ref();
         }
     }
 
     /// A seq's `abort(..)` fired: the run fails with no error in flight.
-    pub(crate) fn abort(&self, cycle: u64) {
+    pub(crate) fn abort(&self, ctx: &mut ExecCtx<'_>) {
+        let cycle = ctx.rt.cycle();
         self.0.aborts.fetch_add(1, Ordering::Relaxed);
         self.0.aborted.store(cycle.wrapping_add(1), Ordering::Relaxed);
-        self.mark_pollers(cycle);
+        self.mark_pollers(ctx, PollerWake::Generation);
     }
 
     /// A node inside `boundary` polls this handler's state.
     pub(crate) fn poll_from(&self, boundary: &Option<prune::BoundaryRef>) {
         if let Some(b) = boundary {
-            self.0.pollers.lock().push(b.clone())
+            self.0.pollers.lock().push(Poller { boundary: b.clone(), state: None })
         }
     }
 
@@ -3099,7 +3123,9 @@ impl ErrorHandler {
     pub(crate) fn unpoll(&self, boundary: &Option<prune::BoundaryRef>) {
         if let Some(b) = boundary {
             let mut pollers = self.0.pollers.lock();
-            if let Some(i) = pollers.iter().position(|p| p == b) {
+            if let Some(i) =
+                pollers.iter().position(|p| p.state.is_none() && p.boundary == *b)
+            {
                 pollers.swap_remove(i);
             }
         }
@@ -3122,8 +3148,83 @@ impl ErrorHandler {
         }
     }
 
-    fn mark_pollers(&self, cycle: u64) {
-        self.0.pollers.lock().iter().for_each(|b| b.mark(cycle))
+    fn poll_guard_on(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        if let Some(b) = boundary {
+            self.0
+                .pollers
+                .lock()
+                .push(Poller { boundary: b.clone(), state: Some(state.clone()) })
+        }
+    }
+
+    fn unpoll_guard_on(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        if boundary.is_some() {
+            let mut pollers = self.0.pollers.lock();
+            if let Some(i) = pollers
+                .iter()
+                .position(|p| p.state.as_ref().is_some_and(|s| Arc::ptr_eq(s, state)))
+            {
+                pollers.swap_remove(i);
+            }
+        }
+    }
+
+    /// A `SeqGuard` inside `boundary` with live `state` polls this handler
+    /// and the machine covering it.
+    pub(crate) fn polled_by_guard(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        self.poll_guard_on(boundary, state);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.poll_guard_on(boundary, state)
+        }
+    }
+
+    /// Undo one [`Self::polled_by_guard`].
+    pub(crate) fn unpolled_by_guard(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        self.unpoll_guard_on(boundary, state);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.unpoll_guard_on(boundary, state)
+        }
+    }
+
+    fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
+        let cycle = ctx.rt.cycle();
+        let root = self.0.catch.1;
+        let pollers: SmallVec<[Poller; 2]> = self.0.pollers.lock().clone();
+        for p in pollers {
+            let passed = ctx.event.root != Some(root)
+                || p.boundary
+                    .innermost_visited(cycle)
+                    .is_some_and(|x| !x.holds(ctx.boundary.as_ref()));
+            if !passed {
+                p.boundary.mark(cycle);
+            } else if let Some(state) = &p.state {
+                let s = state.load(Ordering::Relaxed);
+                let needs_wake = match wake {
+                    PollerWake::Generation => s >= PollerState::Running as u8,
+                    PollerWake::Drained => s == PollerState::Owed as u8,
+                    PollerWake::None => false,
+                };
+                if needs_wake {
+                    ctx.rt.late_poller(root, p.boundary);
+                }
+            }
+        }
     }
 
     /// Whether an `abort(..)` fired in `cycle`: a step entered in that
@@ -4685,10 +4786,12 @@ mod handler_tests {
             [machine, outer, try_, inner].map(|s| s.handler().unwrap());
         assert!(inner.machine().unwrap().same(&machine));
         assert!(try_.machine().unwrap().same(&machine));
-        inner.raise(0);
+        let mut state = rt::GXRt::new_state().unwrap();
+        let mut ctx = state.view();
+        inner.raise(&mut ctx);
         assert!(try_.has_nested_errors() && machine.has_nested_errors());
         assert!(!outer.has_nested_errors());
-        inner.handled(0);
+        inner.handled(&mut ctx);
         assert!(!try_.has_nested_errors() && !machine.has_nested_errors());
     }
 

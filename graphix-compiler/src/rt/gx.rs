@@ -826,14 +826,18 @@ impl GX {
         }
     }
 
-    /// Deliver last cycle's late fires ([`GXRt::late`]) to their readers:
-    /// each reader's root runs and its boundary is marked, unless a write
-    /// delivered the variable already this cycle.
+    /// Deliver last cycle's late fires ([`GXRt::late`]) and late poller
+    /// wakeups ([`GXRt::late_pollers`]): each root runs and its boundary is
+    /// marked, unless a write delivered a late fire's variable already this cycle.
     fn deliver_late(&mut self) {
+        let cycle = self.ctx.rt.cycle;
+        for (root, b) in self.ctx.rt.late_pollers.drain(..) {
+            self.ctx.rt.updated.entry(root).or_insert(false);
+            b.mark(cycle);
+        }
         if self.ctx.rt.late.is_empty() {
             return;
         }
-        let cycle = self.ctx.rt.cycle;
         let mut late = Late::default();
         for (id, tv, r) in self.ctx.rt.late.drain(..) {
             if self.ctx.event.variables.contains_key(&id) {
@@ -1503,6 +1507,7 @@ impl GX {
             || !self.ctx.rt.var_updates.is_empty()
             || !self.ctx.rt.custom_updates.is_empty()
             || !self.ctx.rt.late.is_empty()
+            || !self.ctx.rt.late_pollers.is_empty()
             || self.calls.iter().any(|c| c.arg.is_none())
     }
 

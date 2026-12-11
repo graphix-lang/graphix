@@ -448,6 +448,7 @@ enum RtOp {
     PatchLevel(BindId, Path, Value),
     NotifySet(Var),
     Late(Var, TagValue, Reader),
+    LatePoller(ExprId, BoundaryRef),
     Produced(Var),
     ForgetWrites(BindId),
     SetTimer(BindId, Duration),
@@ -471,6 +472,7 @@ impl RtOp {
             RtOp::PatchLevel(..) => "patch_level",
             RtOp::NotifySet(..) => "notify_set",
             RtOp::Late(..) => "late",
+            RtOp::LatePoller(..) => "late_poller",
             RtOp::Produced(..) => "produced",
             RtOp::ForgetWrites(..) => "forget_writes",
             RtOp::SetTimer(..) => "set_timer",
@@ -752,6 +754,10 @@ impl<'a> RtView<'a> {
 
     pub fn late_var(&mut self, var: Var, tv: TagValue, by: Reader) {
         logged!(self, late(var, tv, by), RtOp::Late(var, tv, by))
+    }
+
+    pub fn late_poller(&mut self, root: ExprId, boundary: BoundaryRef) {
+        logged!(self, late_poller(root, boundary), RtOp::LatePoller(root, boundary))
     }
 
     pub fn produced_var(&mut self, var: Var) {
@@ -1050,6 +1056,7 @@ impl<'a> RtView<'a> {
                         RtOp::PatchLevel(id, p, v) => r.patch_level(id, p, v),
                         RtOp::NotifySet(id) => r.notify_set(id),
                         RtOp::Late(id, tv, by) => r.late(id, tv, by),
+                        RtOp::LatePoller(root, b) => r.late_poller(root, b),
                         RtOp::Produced(id) => r.produced(id),
                         RtOp::ForgetWrites(id) => r.forget_writes(id),
                         RtOp::SetTimer(id, d) => r.set_timer(id, d),
@@ -1692,6 +1699,10 @@ pub(crate) fn as_part<T>(
     maybe_with_control(live.in_cycle, control, || {
         let _env = crate::Restore::replace(
             &crate::fusion::emit_helpers::KERNEL_ENV,
+            std::ptr::null(),
+        );
+        let _total = crate::Restore::replace(
+            &crate::fusion::emit_helpers::DEFERRED_TOTAL,
             std::ptr::null(),
         );
         crate::fusion::par_loop::with_par_loan(None, || {
@@ -2450,13 +2461,27 @@ mod tests {
         let control = state.control.clone();
         let live = Live::start(&control, 1);
         let env_ptr = &state.env as *const crate::env::Env;
+        let total = std::sync::atomic::AtomicU64::new(0);
+        let total_ptr = &total as *const std::sync::atomic::AtomicU64;
         let _env =
             crate::Restore::replace(&crate::fusion::emit_helpers::KERNEL_ENV, env_ptr);
+        let _total = crate::Restore::replace(
+            &crate::fusion::emit_helpers::DEFERRED_TOTAL,
+            total_ptr,
+        );
         assert!(!crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()).is_null());
+        assert!(!crate::fusion::emit_helpers::DEFERRED_TOTAL.with(|c| c.get()).is_null());
         as_part(&control, None, &live, || {
             assert!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()).is_null());
+            assert!(
+                crate::fusion::emit_helpers::DEFERRED_TOTAL.with(|c| c.get()).is_null()
+            );
         });
         assert_eq!(crate::fusion::emit_helpers::KERNEL_ENV.with(|c| c.get()), env_ptr);
+        assert_eq!(
+            crate::fusion::emit_helpers::DEFERRED_TOTAL.with(|c| c.get()),
+            total_ptr
+        );
     }
 
     #[test]

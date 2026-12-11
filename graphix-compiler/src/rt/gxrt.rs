@@ -3,7 +3,7 @@ use crate::{
     branch::{Stamp, Var, VarAliases},
     expr::{Expr, ExprId},
     node::place::{Path, RefPath, VarUpdate},
-    prune::Reader,
+    prune::{BoundaryRef, Reader},
 };
 use ahash::AHashMap;
 use chrono::prelude::*;
@@ -392,6 +392,8 @@ pub struct GXRt {
     pub(super) produced: Vec<BindId>,
     /// The fires to deliver next cycle to readers that met them late.
     pub(super) late: Vec<(BindId, TagValue, Reader)>,
+    /// Error-handler pollers passed in this cycle that need a wakeup next cycle.
+    pub(super) late_pollers: Vec<(ExprId, BoundaryRef)>,
     /// The bindings that are another's variable ([`GXRt::var_aliases`]): the
     /// compile's joins.
     pub(super) aliases: VarAliases,
@@ -449,6 +451,7 @@ impl GXRt {
             running: false,
             produced: Vec::new(),
             late: Vec::new(),
+            late_pollers: Vec::new(),
             aliases: VarAliases::default(),
             alias_reads: IntMap::default(),
             tasks,
@@ -713,6 +716,10 @@ impl GXRt {
 
     pub fn late(&mut self, var: Var, tv: TagValue, reader: Reader) {
         self.late.push((var.id(), tv, reader))
+    }
+
+    pub fn late_poller(&mut self, root: ExprId, boundary: BoundaryRef) {
+        self.late_pollers.push((root, boundary))
     }
 
     pub fn produced(&mut self, var: Var) {

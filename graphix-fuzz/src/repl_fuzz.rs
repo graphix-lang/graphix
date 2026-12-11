@@ -246,6 +246,26 @@ pub fn curated_sessions() -> Vec<ReplSession> {
                 "Sh::sh(W(41))",
             ],
         ),
+        ReplSession::new(
+            "cross-input-uncalled-fn-inner-lambda-array-bottom",
+            &[
+                "let v0 = array::filter_map([1], |x| null); \
+                 let f = |x: i64| array::fold(v0, 42, |a, b| a); \
+                 let g = |x: i64| { let _ = |_| 1; x }; \
+                 let h = |x: i64| -> Array<i64> throws _ array::map([1, 2], |y| y + x)",
+                "(f(3), g(4), h(5))",
+            ],
+        ),
+        ReplSession::new(
+            "cross-input-capped-loop-stdout",
+            &[
+                "let e: Error<Any> = never(); catch(x) e <- x; \
+                 let n = 0; n <- e ~ (n + 1); \
+                 let _ = (n %? 0)?; \
+                 println(\"[n]\")",
+                "n + 1",
+            ],
+        ),
     ]
 }
 
@@ -711,6 +731,28 @@ async fn run_repl(
             return Ok(vec![StepRun::Timeout(Containment::Compile)]);
         }
     };
+    // Settle the restored stdlib registration nodes before step 0 compiles so
+    // their init cycle cannot race step 0's `compile` and consume 1 cycle of
+    // step 0's trace budget.
+    if !check_only {
+        match tokio::time::timeout(timeout, ctx.rt.trace_wait_idle()).await {
+            Ok(Ok(_)) => (),
+            Ok(Err(e)) => {
+                ctx.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+                drainer.abort();
+                return Err(format!("repl startup settle failed: {e:#}"));
+            }
+            Err(_) => {
+                ctx.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+                drainer.abort();
+                return Ok(vec![StepRun::Timeout(Containment::Compile)]);
+            }
+        }
+    }
     let mut held: Vec<CompRes> = Vec::with_capacity(sess.inputs.len());
     let mut live_roots: Vec<ExprId> = Vec::new();
     let mut run_ids = trace::RunIds::default();

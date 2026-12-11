@@ -244,7 +244,11 @@ out, and so is a same-runtime-form refusal (`Discernible`), where
 retyping a binding makes a reference union built from it collide at a
 comparison or match. A `let`
 over ⊥ is skipped: its type is a cell the first use decides, so an
-inserted writer decides it (`ExprTypeSite::cell` marks it). So is a
+inserted writer decides it (`ExprTypeSite::cell` marks it). The
+initializer-replacement mutation is also skipped when the replaced
+initializer leaks bindings or references an earlier open binding
+(`typemorph::open_lets`), since deleting the initializer can drop the
+sole constraint pinning that earlier binding. So is a
 `let` over a call whose callee's declared type returns a cell that no
 parameter holds, nor the bound of one a parameter holds, nor a payload
 bounds from below (a type-directed read's `'b: Concrete` target such as

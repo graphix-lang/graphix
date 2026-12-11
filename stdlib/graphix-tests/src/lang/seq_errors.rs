@@ -501,6 +501,68 @@ async fn slept_catch_in_flight(mode: Mode) -> Result<()> {
     Ok(())
 }
 
+// A sibling SeqGuard that already passed must stay resident (not emit
+// FRESH_BOTTOM) while a later sibling's nested catch drains across cycles.
+async fn passed_sibling_survives_nested_catch_drain(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let step = 0;
+        step <- select step { n if n < 12 => n + 1, _ => never() };
+        let t = select step { 1 => 1, _ => never() };
+        let x = 0;
+        x <- select step { 3 => 10, _ => never() };
+        seqq t {
+            until live(step) > 5;
+            {
+                let f = |_: i64| {
+                    let log: Array<i64> = [];
+                    let out = {
+                        catch(err) log <- err ~ array::push(log, select (err.0).error { `Bad(n) => n });
+                        array::map([1, 2, 3, 4, 5, 6, 7, 8, 9], |v| {
+                            let r: [i64, Error<`Bad(i64)>] = select v % 3 { 0 => error(`Bad(v)), _ => v };
+                            r? * 10
+                        })
+                    };
+                    select array::len(log) { 3 => log, _ => never() }
+                };
+                f(0)
+            };
+            x
+        }
+    }"#;
+    let (values, out) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [0], "{out}");
+    Ok(())
+}
+
+// An earlier sibling SeqGuard that owed a fire while a later sibling's nested
+// catch drained wakes via late_pollers once the last nested error is handled.
+async fn owed_earlier_sibling_wakes_when_nested_catch_drains(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let step = 0;
+        step <- select step { 0 => 1, _ => never() };
+        let go = select step { 0 => 1, _ => never() };
+        seq go {
+            {
+                let a = select step { 1 => 42, _ => never() };
+                let b = {
+                    let f = |_: i64| {
+                        catch(err) err ~ 0;
+                        let r: [i64, Error<i64>] = error(1);
+                        let s: [i64, Error<i64>] = error(2);
+                        let _ = r? + s?;
+                        10
+                    };
+                    f(0)
+                };
+                a + b
+            }
+        }
+    }"#;
+    let (values, out) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [52], "{out}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn seq_statement_refusals() -> Result<()> {
     for (src, needle) in [
@@ -533,7 +595,9 @@ modes!(
     nested_handler_choices,
     nested_catch_drains,
     slot_catches_complete_the_step,
-    slept_catch_in_flight
+    slept_catch_in_flight,
+    passed_sibling_survives_nested_catch_drain,
+    owed_earlier_sibling_wakes_when_nested_catch_drains
 );
 
 /// A type error in a seq step is told at the step as written, under no

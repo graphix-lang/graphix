@@ -1006,16 +1006,29 @@ impl StructPatternNode {
     /// The pattern as the solver routes values through it: each name the
     /// cell its binding is typed by.
     pub(crate) fn by_bounds(&self, ctx: &CompileCtx) -> Result<Pat> {
+        self.by_bounds_with(ctx, false)
+    }
+
+    /// [`Self::by_bounds`], leaving names held in `ctx.env.poly_binds` unbound
+    /// so destructuring a literal routes only its non-polymorphic parts.
+    pub(crate) fn by_bounds_skip_poly(&self, ctx: &CompileCtx) -> Result<Pat> {
+        self.by_bounds_with(ctx, true)
+    }
+
+    fn by_bounds_with(&self, ctx: &CompileCtx, skip_poly: bool) -> Result<Pat> {
         let cell = |id: &BindId| match ctx.env.by_id.get(id).map(|b| &b.typ) {
             Some(Type::TVar(tv)) => Ok(tv.clone()),
             _ => bail!("BUG: a pattern's name {id:?} has no cell"),
         };
         let named = |id: &Option<BindId>| id.as_ref().map(cell).transpose();
         let all = |ps: &[Self]| -> Result<Vec<Pat>> {
-            ps.iter().map(|p| p.by_bounds(ctx)).collect()
+            ps.iter().map(|p| p.by_bounds_with(ctx, skip_poly)).collect()
         };
         Ok(match self {
             Self::Ignore => Pat::Any(None),
+            Self::Bind(id) if skip_poly && ctx.env.poly_binds.contains(id) => {
+                Pat::Any(None)
+            }
             Self::Bind(id) => Pat::Any(Some(cell(id)?)),
             Self::Literal { all: whole, value: Value::Bool(b) } => {
                 Pat::Variant(named(whole)?, if *b { TRUE } else { FALSE }, vec![])
@@ -1051,16 +1064,18 @@ impl StructPatternNode {
             Self::Struct { all: whole, width, binds } => {
                 let fs: Result<Vec<(ArcStr, Pat)>> = binds
                     .iter()
-                    .map(|(n, _, p)| Ok((n.clone(), p.by_bounds(ctx)?)))
+                    .map(|(n, _, p)| Ok((n.clone(), p.by_bounds_with(ctx, skip_poly)?)))
                     .collect();
                 Pat::Struct(named(whole)?, fs?, matches!(width, StructWidth::Exact(_)))
             }
             Self::Variant { tag, all: whole, binds } => {
                 Pat::Variant(named(whole)?, tag.clone(), all(binds)?)
             }
-            Self::Abstract { id, all: whole, bind, .. } => {
-                Pat::Abs(named(whole)?, *id, Box::new(bind.by_bounds(ctx)?))
-            }
+            Self::Abstract { id, all: whole, bind, .. } => Pat::Abs(
+                named(whole)?,
+                *id,
+                Box::new(bind.by_bounds_with(ctx, skip_poly)?),
+            ),
             Self::Or { alts } => Pat::Or(all(alts)?),
         })
     }

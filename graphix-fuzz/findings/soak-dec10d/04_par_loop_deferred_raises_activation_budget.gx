@@ -1,0 +1,14 @@
+// Outlined `par_loop` chunks must charge deferred raises against a single
+// shared per-invocation counter (`DEFERRED_TOTAL`), so splitting a raising loop
+// across chunks cannot bypass `Control::activation_budget` in `jit/par` where
+// serial `jit` aborts with `Timeout(ActivationBudget)`. Found by the dec10d
+// soak (`hz0/divergence_000002.gx`).
+{
+  let raised = 0;
+  catch(e) raised <- e ~ (raised + 1);
+  let xs = #[parallel(64)] array::map(array::init(60000, |i| i), |x| {
+    let e: [i64, Error<i64>] = error(x);
+    e? + x
+  });
+  raised
+}

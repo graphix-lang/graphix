@@ -2145,3 +2145,42 @@ run!(
 }"#,
     is(Value::F64(0.0))
 );
+
+run!(
+    quantified_lower_bound_held_to_finish_elaborates_static,
+    r#"{
+    let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+    let f = 'a: Any |x: 'a| -> 'a {
+        let r = g(false, {
+            let outer = {
+                let inner = |n: i64| |m: i64| x;
+                inner(0)
+            };
+            outer(0)
+        });
+        x
+    };
+    f("s")
+}"#,
+    is(Value::String(arcstr::literal!("s")));
+    FuseExpect::None
+);
+
+run!(
+    quantified_lower_bound_held_to_finish_singleton_checks,
+    r#"{
+    let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+    let f = 'a: Number + Singleton |x: 'a| -> 'a {
+        let r = g(false, {
+            let inner = |n: i64| x;
+            let v = inner(0);
+            let _ = v + v;
+            v
+        });
+        x
+    };
+    f(21)
+}"#,
+    is(Value::I64(21));
+    FuseExpect::Jit
+);

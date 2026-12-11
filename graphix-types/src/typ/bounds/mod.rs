@@ -2295,9 +2295,12 @@ impl Solving {
                 self.meets_demands(env, v, b)?;
                 let Some(lower) = self.record(v, b, false) else { return Ok(()) };
                 self.track(v);
-                if matches!(b, Type::Bound(Bound::Singleton)) {
-                    self.propagate_singleton(v);
+                if let Some(w) = vb
+                    && !w.level().is_generic()
+                {
+                    self.track(w);
                 }
+                if matches!(b, Type::Bound(Bound::Singleton)) {}
                 if let Type::TVar(w) = b
                     && !w.is_bound()
                     && !w.is_rigid()
@@ -2382,6 +2385,9 @@ impl Solving {
             && !u.is_bound()
         {
             let u = u.clone();
+            if !u.is_rigid() && !u.level().is_generic() {
+                self.track(&u);
+            }
             self.sent(w, &u);
             self.record_shallow_flow(&u, w);
             // a shallower cell keeps the types `w` is held to and not `w`:
@@ -5169,8 +5175,10 @@ fn standing_head(v: &TVar, seen: &mut AHashSet<usize>) -> Type {
         let mut members: SmallVec<[Type; 4]> = SmallVec::new();
         for l in v.cell_lower().iter() {
             match open(&shallow(l)) {
-                Some(u) if decided(&u) && !seen.contains(&u.cell_addr()) => {
-                    members.push(standing_head(&u, seen))
+                Some(u)
+                    if !quantified(u) && decided(u) && !seen.contains(&u.cell_addr()) =>
+                {
+                    members.push(standing_head(u, seen))
                 }
                 _ => members.push(l.clone()),
             }
@@ -5343,6 +5351,7 @@ fn decided(v: &TVar) -> bool {
         if v.is_bound() {
             let s = shallow(&Type::TVar(v));
             match open(&s) {
+                Some(u) if quantified(u) => return true,
                 Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
                 Some(_) => (),
                 None if matches!(s, Type::Bottom) => (),
@@ -5353,6 +5362,7 @@ fn decided(v: &TVar) -> bool {
         for l in v.cell_lower().iter() {
             let s = shallow(l);
             match open(&s) {
+                Some(u) if quantified(u) => return true,
                 Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
                 Some(_) => (),
                 None if matches!(s, Type::Bottom) => (),
@@ -5360,7 +5370,7 @@ fn decided(v: &TVar) -> bool {
             }
         }
         for u in feeders(&v) {
-            if seen.insert(u.cell_addr()) {
+            if !quantified(&u) && seen.insert(u.cell_addr()) {
                 work.push(u)
             }
         }
@@ -8475,6 +8485,18 @@ impl Solving {
                 Type::TVar(r) if r.is_rigid() => {
                     self.constrain(env, &t, &Type::Bound(Bound::Singleton))?
                 }
+                Type::TVar(r) if quantified(r) => {
+                    let mut ok = false;
+                    for own in r.cell_above().iter() {
+                        if own.implies(env, &Type::Bound(Bound::Singleton))? {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        not_one(env, &t)?
+                    }
+                }
                 _ => not_one(env, &t)?,
             }
         }
@@ -8665,11 +8687,13 @@ impl Solving {
         if let Type::TVar(u) = l
             && demanded(u)
             && !u.is_bound()
+            && !quantified(u)
         {
             return Ok(None);
         }
         let l = shallow(l);
         Ok(match open(&l) {
+            Some(u) if quantified(u) => Some(l),
             Some(u) if !decided(u) => None,
             Some(u) => {
                 self.fix(env, u)?;

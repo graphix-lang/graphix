@@ -593,7 +593,7 @@ impl Update for FusedKernel {
                 .find(|((h, t), _)| h.same(&site.handler) && *t == site.own_top)
                 .map_or((&site.handler, site.own_top), |(_, (h, t))| (h, *t));
             if let Value::Error(e) = v {
-                handler.raise(ctx.rt.cycle());
+                handler.raise(ctx);
                 crate::node::error::deliver_error(
                     ctx,
                     handler,

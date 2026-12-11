@@ -1,0 +1,20 @@
+// A cell inside a generic definition fed by a declared variable `'a` and held
+// back until `Solving::finish` by an outer cell must keep `'a` as its lower
+// bound after `'a` closes and becomes quantified, not drop it to `Bottom`
+// (which corrupted the inner call's `DefTable` signature to `-> _` and caused
+// check-vs-build refusal on elaboration). Found by the dec10d soak
+// (`ryouko/divergence_000004.gx` and `000005.gx`).
+{
+  let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+  let f = 'a: Any |x: 'a| -> 'a {
+    let r = g(false, {
+      let outer = {
+        let inner = |n: i64| |m: i64| x;
+        inner(0)
+      };
+      outer(0)
+    });
+    x
+  };
+  (1, f("s"), 2)
+}

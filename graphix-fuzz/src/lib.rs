@@ -8789,6 +8789,10 @@ mod tests {
             "{ let f = |#a = i64:1, x: i64| a + x; let h = |g: fn(x: i64) -> i64| g(i64:2); let s = { g: f }; let p = s.g(i64:2); h(f) + p }",
             "{ let f = |x| x; let n = never(); let a = f(n); let b = f(\"s\"); let c = n + i64:1; (a, b, c) }",
             "{ let f = |x| x; let s = { g: f }; let a = f(i64:1); let b = s.g(\"s\"); (a, b) }",
+            // Retype must not delete an initializer that pins an earlier open binding
+            "{ let x = array::iter([1, 2, 3, sys::net::subscribe(\"/local/dimpl0\")?]); let m = { let h = |a: i64| x / 3; h(0) }; select 0 { 0 if m == 0 => 1, _ => 2 } }",
+            // Let-inline must not inline a literal holding a generic-named field into a destructuring let
+            "{ let x = { bar: { let h = |n: i64| never(); h(0) }, baz: args::parse, foo: \"bar\" }; let { bar, baz, foo: _ } = x; bar + baz }",
         ] {
             let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
             assert!(rep.base == TmVerdict::Accept, "{prog}");

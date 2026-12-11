@@ -131,7 +131,7 @@ impl BoundaryRef {
 
     /// The innermost of this boundary and its ancestors a walk reached in
     /// `cycle`.
-    fn innermost_visited(&self, cycle: u64) -> Option<&BoundaryRef> {
+    pub(crate) fn innermost_visited(&self, cycle: u64) -> Option<&BoundaryRef> {
         let mut b = self;
         loop {
             step();

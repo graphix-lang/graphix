@@ -1,0 +1,17 @@
+// Same `Solving::settled` bug as 01 on a dynamic call to `f("s")`: cold runs
+// masked the corrupted `DefTable.ftypes` row (`-> _`) via in-memory
+// `DefTable.copies`, while warm restore dropped `copies` and failed at cycle 0
+// when `bounds::instance` compared `-> _` against `-> 'a: string`. Found by the
+// dec10d soak (`ryouko/divergence_000003.gx` and `000006.gx`).
+{
+  let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+  let f = 'a: Any |x: 'a| -> 'a {
+    let r = g(false, {
+      let inner = |n: i64| x;
+      inner(0)
+    });
+    x
+  };
+  let f_dyn = ({ let h = |n: i64| f; h(0) });
+  (1, f_dyn("s"), 2)
+}

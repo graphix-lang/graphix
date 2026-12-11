@@ -3342,7 +3342,16 @@ impl DefGate {
         let mut stands = None;
         let mut closed = Ok(());
         match self.closing {
-            Closing::Inline => (),
+            Closing::Inline => {
+                let sig = Type::Fn(self.sig.clone());
+                solving(|s| {
+                    for v in bounds::cells_in(&sig) {
+                        if !v.is_rigid() && !v.level().is_generic() {
+                            s.track(&v);
+                        }
+                    }
+                });
+            }
             Closing::Scheme { mark, named } => {
                 if named {
                     ctx.env.with_ide(|ide| self.tell_held(ide, spec))

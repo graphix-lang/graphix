@@ -581,6 +581,10 @@ reject	N: no argument #tm__N: the function is fn(?#foo: '_N = '_N, x: '_N) -> '_
 trace	soak-dec10b/01_hz0_unused_default_waiting_select_array_len.gx
 trace	soak-dec10b/02_ryouko_contravariant_default_param_extrude.gx
 trace	soak-dec10c/01_infallible_div_mod_constant_hoists_in_on_block.gx
+trace	soak-dec10d/01_quantified_lower_bound_settled_in_outer_scope_static.gx
+trace	soak-dec10d/02_quantified_lower_bound_settled_in_outer_scope_warm.gx
+trace	soak-dec10d/03_seq_guard_sibling_nested_catch_draining.gx
+contained	ActivationBudget/ActivationBudget	soak-dec10d/04_par_loop_deferred_raises_activation_budget.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

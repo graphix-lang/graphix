@@ -1287,3 +1287,22 @@ async fn settled_fn_return_inhabited_param_refused() -> Result<()> {
     ])
     .await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn uncalled_fn_with_inner_lambda_elaborates_in_later_input() -> Result<()> {
+    session(&[
+        Accept(
+            "let v0 = array::filter_map([1], |x| null); \
+             let f = |x: i64| array::fold(v0, 42, |a, b| a); \
+             let g = |x: i64| { let _ = |_| 1; x }; \
+             let h = |x: i64| -> Array<i64> throws _ array::map([1, 2], |y| y + x)",
+        ),
+        Produce("f(3)", Value::I64(42)),
+        Produce("g(4)", Value::I64(4)),
+        Produce(
+            "h(5)",
+            Value::Array([Value::I64(6), Value::I64(7)].into_iter().collect()),
+        ),
+    ])
+    .await
+}

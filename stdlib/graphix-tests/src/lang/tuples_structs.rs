@@ -1118,3 +1118,20 @@ run!(
     prints(r#"["abc", i64:1, i64:1]"#);
     FuseExpect::None
 );
+
+// Non-polymorphic fields of a destructuring literal with a polymorphic sibling
+// route through destructuring so an uninhabited sibling leaves them bottom.
+run!(
+    struct_literal_destructure_uninhabited_sibling_leaves_non_poly_bottom,
+    r#"select true {
+        true => 42,
+        false => {
+            let { bar, baz, f } = { bar: never(), baz: "hi", f: |x| x };
+            let _ = bar + baz;
+            let _ = f("s");
+            f(1)
+        }
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);

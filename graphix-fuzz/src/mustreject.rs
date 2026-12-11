@@ -1796,6 +1796,7 @@ fn retype(
         if comparison(op) && writes(&block[si + 1..], v) {
             continue;
         }
+        let mut emitted = false;
         // a writer right after the let
         if !comparison(op) {
             let write = ExprKind::Connect {
@@ -1813,14 +1814,28 @@ fn retype(
             out.extend(finish(Family::Retype, at, &cand, |back, _| {
                 sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
             }));
+            emitted = true;
         }
-        taken += 1;
-        // the initializer retyped
-        let cand = mutate::replace(root, at + 1, &u);
-        let sites = affected_stmts(block, si, v);
-        out.extend(finish(Family::Retype, j, &cand, |back, _| {
-            sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
-        }));
+        // Replacing `b.value` drops any type-pinning use it made of an
+        // earlier open binding, letting that binding fail before `v`'s use.
+        let open_before = typemorph::open_lets(&block[..si], Some(types));
+        let drops_open = typemorph::leaks_binds(&b.value)
+            || typemorph::stmt_names(&b.value)
+                .refs
+                .iter()
+                .any(|r| open_before.contains_key(r));
+        if !drops_open {
+            // the initializer retyped
+            let cand = mutate::replace(root, at + 1, &u);
+            let sites = affected_stmts(block, si, v);
+            out.extend(finish(Family::Retype, j, &cand, |back, _| {
+                sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
+            }));
+            emitted = true;
+        }
+        if emitted {
+            taken += 1;
+        }
     }
 }
 

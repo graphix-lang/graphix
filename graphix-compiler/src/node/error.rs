@@ -1,8 +1,8 @@
 use super::{VarRead, read_var, wake::FreshFrame};
 use crate::{
     BindId, CFlag, CompileCtx, ErrorHandler, ExecCtx, Gc, GcSlice, HandlerKind, Node,
-    NodeView, Notify, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue, Update,
-    View, bailat,
+    NodeView, Notify, PollerState, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue,
+    Update, View, bailat,
     compiler::{compile, compile_sink},
     defetyp,
     env::{Bind, Env},
@@ -30,7 +30,13 @@ use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
-use std::{fmt, sync::OnceLock};
+use std::{
+    fmt,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 use triomphe::Arc;
 
 /// The `error` field of a raised chain link.
@@ -489,8 +495,8 @@ impl Catch {
         Ok((node, covered))
     }
 
-    fn give_up_in_flight(&mut self, cycle: u64) {
-        self.receipts.give_up(&self.own_handler, cycle)
+    fn give_up_in_flight(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.receipts.give_up(ctx, &self.own_handler)
     }
 }
 
@@ -598,7 +604,7 @@ impl Update for Catch {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.give_up_in_flight(ctx.rt.cycle());
+        self.give_up_in_flight(ctx);
         self.own_handler.unpolled_by(&self.polled);
         ctx.release_var(self.bind_id, self.top_id);
         ctx.env.unbind_variable(self.bind_id);
@@ -610,7 +616,7 @@ impl Update for Catch {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.give_up_in_flight(ctx.rt.cycle());
+        self.give_up_in_flight(ctx);
         self.handler.sleep(ctx);
         if let Some(abort) = &mut self.action {
             abort.node.sleep(ctx);
@@ -1278,7 +1284,7 @@ impl Update for Qop {
                 };
                 match handler {
                     Some(handler) => {
-                        handler.raise(ctx.rt.cycle());
+                        handler.raise(ctx);
                         deliver_error(ctx, handler, *top_id, spec, raised, values, e);
                     }
                     None => report_failure!(&unhandled_msg(&diagnostic_site(spec), &e)),
@@ -1439,9 +1445,15 @@ pub struct SeqGuard {
     resident: TagValue,
     /// The boundary this guard polls its handlers from.
     polled: Option<BoundaryRef>,
+    /// Shared poller activity state for passed-poller wakeups.
+    poller_state: Arc<AtomicU8>,
 }
 
 impl SeqGuard {
+    fn set_poller_state(&self, state: PollerState) {
+        self.poller_state.store(state as u8, Ordering::Relaxed);
+    }
+
     fn with(
         spec: Arc<Expr>,
         n: Node,
@@ -1449,7 +1461,8 @@ impl SeqGuard {
         machine: ErrorHandler,
         polled: Option<BoundaryRef>,
     ) -> Node {
-        handler.polled_by(&polled);
+        let poller_state = Arc::new(AtomicU8::new(PollerState::Idle as u8));
+        handler.polled_by_guard(&polled, &poller_state);
         let call = matches!(&spec.kind, ExprKind::SeqGuard(e)
             if matches!(e.kind, ExprKind::Apply(_)));
         Node::new(Self {
@@ -1461,6 +1474,7 @@ impl SeqGuard {
             call,
             resident: TagValue::phantom(),
             polled,
+            poller_state,
         })
     }
 
@@ -1503,7 +1517,8 @@ impl Update for SeqGuard {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.handler.unpolled_by(&self.polled);
+        self.set_poller_state(PollerState::Idle);
+        self.handler.unpolled_by_guard(&self.polled, &self.poller_state);
         self.n.delete(ctx)
     }
 
@@ -1520,6 +1535,7 @@ impl Update for SeqGuard {
         let (generation, passed, owed, issue) = match self.state {
             GuardState::Sleeping if self.machine.aborted_in(ctx.rt.cycle()) => {
                 self.state = GuardState::Failed;
+                self.set_poller_state(PollerState::Idle);
                 return self.resident.set_bottom(true);
             }
             GuardState::Sleeping => {
@@ -1528,6 +1544,7 @@ impl Update for SeqGuard {
                     passed: false,
                     owed: false,
                 };
+                self.set_poller_state(PollerState::Running);
                 (current, false, false, self.call)
             }
             GuardState::Running { generation, passed, owed } => {
@@ -1549,37 +1566,59 @@ impl Update for SeqGuard {
             }
             if generation == (self.handler.generation(), self.machine.generation()) {
                 if self.handler.has_nested_errors() {
-                    if value.is_fired() {
+                    if value.tag().is_bottom() {
+                        self.state =
+                            GuardState::Running { generation, passed, owed: false };
+                        self.poller_state
+                            .store(PollerState::Running as u8, Ordering::Relaxed);
+                        return if passed {
+                            self.resident.set(value.clone())
+                        } else {
+                            self.resident.ride()
+                        };
+                    } else if value.is_fired() {
                         self.state =
                             GuardState::Running { generation, passed, owed: true };
+                        self.poller_state
+                            .store(PollerState::Owed as u8, Ordering::Relaxed);
+                        return self.resident.ride();
+                    } else if passed && !owed {
+                        return self.resident.set(value.clone());
+                    } else {
+                        return self.resident.ride();
                     }
                 } else if value.tag().is_bottom() {
                     self.state = GuardState::Running { generation, passed, owed: false };
-                    return value;
+                    self.poller_state
+                        .store(PollerState::Running as u8, Ordering::Relaxed);
+                    return self.resident.set(value.clone());
                 } else if value.is_fired() || owed {
                     self.state =
                         GuardState::Running { generation, passed: true, owed: false };
-                    if value.is_fired() {
-                        return value;
-                    }
+                    self.poller_state
+                        .store(PollerState::Running as u8, Ordering::Relaxed);
+                    let tag = if value.is_fired() { value.tag() } else { Tag::FIRED };
                     return self
                         .resident
-                        .set(TagValue::tagged(value.value_cloned(), Tag::FIRED));
+                        .set(TagValue::tagged(value.value_cloned(), tag));
                 } else if passed {
-                    return value;
+                    return self.resident.set(value.clone());
                 } else {
-                    return TagValue::bottom_null(false);
+                    return self.resident.set_bottom(false);
                 }
             }
         }
         if generation != (self.handler.generation(), self.machine.generation()) {
             self.state = GuardState::Failed;
+            self.set_poller_state(PollerState::Idle);
         }
         self.resident.set_bottom(true)
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.state = GuardState::Sleeping;
+        self.resident = TagValue::phantom();
+        self.set_poller_state(PollerState::Idle);
         self.n.sleep(ctx);
     }
 
@@ -1665,7 +1704,7 @@ impl Update for SeqAbort {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.n.update(ctx).is_fired() {
-            self.machine.abort(ctx.rt.cycle());
+            self.machine.abort(ctx);
         }
         TagValue::phantom_ref()
     }
@@ -1953,7 +1992,7 @@ enum Receipt {
 
 impl Receipts {
     /// This cycle's delivery of `handler`'s raises.
-    fn take(&mut self, ctx: &ExecCtx<'_>, handler: &ErrorHandler) -> Receipt {
+    fn take(&mut self, ctx: &mut ExecCtx<'_>, handler: &ErrorHandler) -> Receipt {
         let (bind_id, _) = handler.id();
         let cycle = ctx.rt.cycle();
         if std::mem::take(&mut self.gave_up) {
@@ -1982,8 +2021,9 @@ impl Receipts {
             return passed();
         }
         self.acked += 1;
-        handler.handled(cycle);
-        Receipt::Taken(tv.value_cloned())
+        let v = tv.value_cloned();
+        handler.handled(ctx);
+        Receipt::Taken(v)
     }
 
     /// At the wake, count as arrived the given-up deliveries that landed
@@ -2000,11 +2040,11 @@ impl Receipts {
 
     /// Acknowledge every raise not taken yet, so no enclosing handler
     /// waits on them; their deliveries are passed over.
-    fn give_up(&mut self, handler: &ErrorHandler, cycle: u64) {
+    fn give_up(&mut self, ctx: &mut ExecCtx<'_>, handler: &ErrorHandler) {
         self.gave_up = true;
         while self.acked < handler.raised() {
             self.acked += 1;
-            handler.handled(cycle);
+            handler.handled(ctx);
         }
     }
 
@@ -2068,7 +2108,7 @@ impl ErrorRelay {
             return None;
         };
         if let Some(parent) = self.handler.parent().handler() {
-            parent.raise(ctx.rt.cycle());
+            parent.raise(ctx);
             let (id, _) = parent.id();
             ctx.rt.set_var(id, e.clone())
         }
@@ -2077,12 +2117,12 @@ impl ErrorRelay {
 
     /// Raises in flight when the function sleeps or is deleted are
     /// acknowledged, so no enclosing handler waits on them.
-    pub fn give_up_in_flight(&mut self, cycle: u64) {
-        self.receipts.give_up(&self.handler, cycle)
+    pub fn give_up_in_flight(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.receipts.give_up(ctx, &self.handler)
     }
 
     pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.give_up_in_flight(ctx.rt.cycle());
+        self.give_up_in_flight(ctx);
         let (bind_id, top_id) = self.handler.id();
         ctx.release_var(bind_id, top_id);
         ctx.env.unbind_variable(bind_id);

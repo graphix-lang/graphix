@@ -158,11 +158,11 @@ pub fn activation_born() -> Option<usize> {
 /// end grows its queue as a recursion without end grows activations, and
 /// stops at the same budget.
 #[doc(hidden)]
-pub fn effects_queued(queued: usize) {
+pub fn effects_queued(queued: u64) {
     if let Some(p) = current_control() {
         // SAFETY: see `current_control`.
         let c = unsafe { &*p };
-        c.holds(c.activations.load(Ordering::Relaxed).saturating_add(queued as u64))
+        c.holds(c.activations.load(Ordering::Relaxed).saturating_add(queued))
     }
 }
 

@@ -1463,7 +1463,7 @@ run!(
 run!(
     a_call_of_a_function_of_no_finite_parameter_is_refused,
     "{ (|x| { let t = x; x([t]) })(|y| 0); 1 }",
-    refused("infinite type: a variable holds itself in Array<");
+    refused("infinite type: a variable holds itself in fn(y: ");
     FuseExpect::None
 );
 

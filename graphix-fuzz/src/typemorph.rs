@@ -341,11 +341,10 @@ pub(crate) fn probes_with_types(
                 .rev()
                 .filter(|&j| gi < j + sizes[j])
                 .find(|&j| !matches!(pre[j].kind, ExprKind::ExplicitParens(_)))
-                .is_some_and(|j| {
-                    matches!(
-                        pre[j].kind,
-                        ExprKind::StructRef { .. } | ExprKind::TupleRef { .. }
-                    )
+                .is_some_and(|j| match &pre[j].kind {
+                    ExprKind::StructRef { .. } | ExprKind::TupleRef { .. } => true,
+                    ExprKind::Bind(b2) => b2.pattern.single_bind().is_none(),
+                    _ => false,
                 });
             if projected && may_be_generic(&b.value, &generic) {
                 continue;
@@ -789,15 +788,15 @@ fn reads_param_type(l: &LambdaExpr) -> bool {
     })
 }
 
-struct StmtNames {
+pub(crate) struct StmtNames {
     /// `None` = the statement binds through a pattern this analysis
     /// doesn't enumerate — treat as unknown and disqualify.
     bound: Option<Vec<ArcStr>>,
-    refs: HashSet<String>,
+    pub(crate) refs: HashSet<String>,
     connects: bool,
 }
 
-fn stmt_names(e: &Expr) -> StmtNames {
+pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
     let bound = match &e.kind {
         // a bind whose value leaks further names binds more than its
         // pattern says

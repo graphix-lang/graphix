@@ -2799,7 +2799,14 @@ impl Deferred {
     /// A queue grows with its run, so it counts against the runtime's
     /// activation budget.
     fn charge(&self) {
-        crate::stack::effects_queued(self.raises.len() + self.io.len())
+        let total = DEFERRED_TOTAL.with(|c| c.get());
+        let queued = match total.is_null() {
+            // SAFETY: installed by `with_deferred` (and loaned to scoped
+            // `par_loop` chunks) for the duration of the kernel invocation.
+            false => unsafe { (*total).fetch_add(1, Relaxed) + 1 },
+            true => (self.raises.len() + self.io.len()) as u64,
+        };
+        crate::stack::effects_queued(queued)
     }
 }
 
@@ -2821,6 +2828,12 @@ thread_local! {
     /// The invocation's deferred work, drained after the wrapper returns
     /// ([`with_deferred`]); a kernel never delivers or performs mid-run.
     static DEFERRED: RefCell<Deferred> = RefCell::new(Deferred::new());
+
+    /// Shared deferred-effect count for the running kernel invocation and all
+    /// its outlined `par_loop` chunks, so chunking cannot split a run below
+    /// `Control::activation_budget`; null outside [`with_deferred`].
+    pub(crate) static DEFERRED_TOTAL: Cell<*const AtomicU64> =
+        const { Cell::new(std::ptr::null()) };
 }
 
 /// What a kernel run reports through this thread (its abort, panic and
@@ -2894,10 +2907,15 @@ fn run_stops() -> bool {
 
 /// Append what a chunk run deferred to this thread's queue.
 pub(crate) fn queue_deferred(d: &mut Deferred) {
+    let added = d.raises.len() + d.io.len();
+    let shared = !DEFERRED_TOTAL.with(|c| c.get()).is_null();
     DEFERRED.with(|q| {
         let mut q = q.borrow_mut();
         q.raises.extend(d.raises.drain(..));
-        q.io.extend(d.io.drain(..))
+        q.io.extend(d.io.drain(..));
+        if added > 0 && !shared {
+            crate::stack::effects_queued((q.raises.len() + q.io.len()) as u64);
+        }
     })
 }
 
@@ -3259,9 +3277,7 @@ pub(crate) fn with_kernel_env<T>(env: &crate::env::Env, f: impl FnOnce() -> T) -
     f()
 }
 
-/// Run `f` against a fresh deferred queue and return what it deferred,
-/// in order; an enclosing invocation's queue is set aside and restored.
-pub(crate) fn with_deferred<T>(f: impl FnOnce() -> T) -> (T, Deferred) {
+fn swap_deferred<T>(f: impl FnOnce() -> T) -> (T, Deferred) {
     struct Outer(Option<Deferred>);
     impl Drop for Outer {
         fn drop(&mut self) {
@@ -3277,4 +3293,19 @@ pub(crate) fn with_deferred<T>(f: impl FnOnce() -> T) -> (T, Deferred) {
     let outer = outer.0.take().expect("set at the start");
     let mine = DEFERRED.with(|q| std::mem::replace(&mut *q.borrow_mut(), outer));
     (r, mine)
+}
+
+/// Run `f` against a fresh deferred queue and shared invocation counter,
+/// returning what it deferred in order; an enclosing invocation's queue and
+/// counter are set aside and restored.
+pub(crate) fn with_deferred<T>(f: impl FnOnce() -> T) -> (T, Deferred) {
+    let total = AtomicU64::new(0);
+    let _total = crate::Restore::replace(&DEFERRED_TOTAL, &total as *const AtomicU64);
+    swap_deferred(f)
+}
+
+/// Run an outlined `par_loop` chunk against a fresh deferred queue while
+/// keeping the enclosing invocation's [`DEFERRED_TOTAL`] counter.
+pub(crate) fn with_chunk_deferred<T>(f: impl FnOnce() -> T) -> (T, Deferred) {
+    swap_deferred(f)
 }
