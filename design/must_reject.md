@@ -371,6 +371,114 @@ shallow kind the principle above leaves to its pins (`lang::quantified`).
 The rule's deep half, that a function no binding names is one instance,
 is family 1's, whose call sites it made.
 
+**13. Escaping `&mut` and contravariant params.** Site: an unwritten,
+unannotated, non-recursive top-level `let f = |.., x: 'a, ..| body` with a
+positional parameter typed directly by a declared type variable `'a`.
+Mutation: bind an outer open cell `let tm__0 = never()` before `f`, and
+prepend inside `f`'s body either `tm__0 <- &mut x` (escaping an invariant
+writable reference) or `let tm__1: Tm__0<'a> = |tm__2| 0; tm__0 <- tm__1`
+over `type Tm__0<'p> = fn('p) -> i64` (escaping a contravariant typedef
+application). Rule: `Solving::extrude` (`typ/bounds/mod.rs`) extrudes
+`ByRef(Mut, _)` invariantly (`Polarity::Inv`) and contravariant `Type::Ref`
+parameters negatively (`Polarity::Neg`), refusing to twin a rigid declared
+variable so `escapes()` / `DefGate::check_declared_kept` rejects the escape
+("declared type variable meets a value from outside"). Right site: the
+inserted outer binding(s) and the mutated `let f`. Built (`escape-mut`).
+
+**14. Contravariant and invariant typedef subtyping.** Site: (a) an
+existing single-parameter unconstrained alias `type Foo<'a> = ...` whose
+body puts `'a` in an optional-label parameter (`DefaultType::Param`,
+invariant), an explicit labeled default (`DefaultType::Of`, covariant), a
+required/positional function parameter alone (contravariant), or `&mut 'a`
+(invariant); (b) a top-level `let` whose checked type `T` is concrete,
+non-opaque, and holds no `Bottom`/`Fn`/`Error`/`ByRef`, with disjoint
+primitive `U`. Mutation: insert a coercion lambda violating the typedef's
+variance — `Foo<[i64, string]> -> Foo<i64>` for invariant `DefaultType::Param`
+or `&mut 'a`, `Foo<string> -> Foo<i64>` for covariant `DefaultType::Of`, or
+`Foo<i64> -> Foo<[i64, string]>` for contravariant `fn('a) -> i64` (using
+synthetic `Tm__0<'a>` over `[T, U]` and `T` for (b)). Rule: `Scan::walk`
+(`typ/variance.rs`) walks `Type::Fn` via `FnType::try_for_each_polarized`
+so `DefaultType::Param` is invariant, `DefaultType::Of` is covariant, and
+arguments are contravariant; `Holds` (`typ/holds.rs`) refuses the coercion
+("does not contain"). Right site: the coercion lambda (and synthetic
+typedef). Built (`variance-coerce`).
+
+**15. `?` over unguarded rigid variables without `NoError`.** Site: an
+unwritten, unannotated, non-recursive top-level `let f = |.., x: 'a, ..|
+body` with a positional parameter `x: 'a` whose variable `'a` is unguarded
+(every constraint on `'a` is `Any` or absent, and no signature position
+applies a typedef to `'a` that could supply a bound). Mutation: prepend a
+block `{ catch(tm__e) 0; ... ? }` stripping an error union that holds `'a`
+via (0) a deferred open cell (`let tm__1 = never(); tm__1 <- error(`Tm__0);
+tm__1 <- x; tm__1?`), (1) a direct union (`let tm__1: ['a, Error<`Tm__0>] =
+x; tm__1?`), or (2) a deferred alias (`type Tm__0<'p> = 'p`). Rule:
+`bounds::strippable` and `bounds::strip` (`typ/bounds/mod.rs`,
+`node/error.rs::Qop::check_by_bounds`) require `NoError` on every open or
+rigid member when raising (`?`), refusing any unguarded rigid variable
+("declare 'a: NoError"). Right site: the mutated `let f`. Built
+(`qop-no-error`).
+
+**16. Trait bounds with unexpected type arguments.** Site: (a) any existing
+trait bound `Type::Ref(tr)` with empty `tr.params` on a lambda constraint,
+typedef parameter, or impl header (matching a local trait or an unshadowed
+builtin trait); (b) any local `trait T`; (c) any unannotated, non-recursive
+top-level `let f = |.., x: 'a, ..| body`. Mutation: append `<i64>` (or
+`<'_>`) to the trait bound, insert `'tm__a: T<i64> |tm__x: 'tm__a| -> i64 0`
+after `trait T`, or add `'a: core::Eq<i64>` / `'a: core::Collection<i64>`
+to `f`'s constraints. Rule: `TypeRef::check_trait_bound_params` via
+`Type::check_bound` and `TypeRef::check_application` (`typ/mod.rs`) refuses
+any non-empty type argument list on a trait reference in a bound ("takes no
+type arguments"). Right site: the mutated declaration or inserted lambda.
+Built (`trait-bound-args`).
+
+**17. Alias orphan and coherence bypass.** Site: (a) an existing top-level
+monomorphic `impl` for a local unsealed trait; (b) an existing top-level
+unsealed `trait T` with no supertraits; (c) a top-level `type` or `mod`
+(including a dynamic module binding). Mutation: rewrite the `impl` target
+(or insert an `impl`) through a 2-hop alias `type Tm__0 = ...; type Tm__1 =
+Tm__0` pointing to a forbidden target (a union `[i64, string]` / `[i64, 'a]`,
+`Any`, or the trait itself) for (a)/(b), or to a foreign type for a foreign
+trait (`Array<'a>` for `core::Collection`, or `sys::process::Proc` for
+`sys::io::Close`) for (c). Rule: `traits::resolve_target` and `check_target`
+(`node/traits.rs`) follow multi-hop aliases to the canonical target and
+defining scope (treating built-in constructors as `/core`), refusing unions,
+`Any`, traits, and orphan package/dynamic-module bypasses. Right site: the
+mutated or inserted `impl` (and alias statements for trait targets). Built
+(`alias-orphan`).
+
+**18. Non-contractive and expansive forward typedefs.** Site: (a) an
+existing top-level recursive parametric alias `type T<'a, ..> = body` with
+unconstrained parameters where a recursive `T<..>` passes a formal `'a`
+unchanged; (b) any dynamic module `mod m dynamic { sig { .. }; .. }`; (c)
+any top-level `type`. Mutation: wrap the recursive parameter argument in
+`Array<'a>` for (a), or inject a 2-hop forward non-contractive cycle
+(`type Tm__0 = Tm__1<[i64, Tm__0]>; type Tm__1<'a> = 'a`) or forward
+expansive cycle (`type Tm__0<'a> = [`Tm__N, `Tm__C(Tm__1<Array<'a>>)]; type
+Tm__1<'b> = Tm__0<'b>`) into `sig` for (b) or beside the `type` for (c).
+Rule: `Type::reaches_unguarded` (`typ/mod.rs`), `typ::expansive`
+(`typ/expansive.rs`), and `bind_sig_item` (`node/module.rs`) follow filled
+`TypeRef` cells and recheck pending forward typedefs in blocks and `sig`s,
+refusing unguarded self-recursion ("refers back to itself") and growing
+recursive parameters ("grows its parameter"). Right site: the mutated
+typedef, dynamic module, or inserted typedef pair. Built
+(`non-contractive`).
+
+**19. Abstract `Cast` violations.** Site: (a) an existing top-level
+single-parameter unconstrained `type Foo<'a> = Abstract<rep>` whose `rep`
+mentions `'a`; (b) in a subject with `cast<..>` or `Abstract<..>`, an
+unwritten, unannotated, non-recursive top-level `let v = e` of concrete
+single primitive type `T` with disjoint primitive `U`. Mutation: insert
+`impl Cast for Foo<fn(i64) -> i64> {}` for (a); for (b), declare `type
+Tm__0<'a> = Abstract<'a>` with `impl Cast for Tm__0<U> {}` ONLY, wrap `v`
+as `Tm__0<T>`, and cast it to `Tm__0<U>` or `[Tm__0<U>, null]` (or declare
+`impl Cast for Tm__0<fn(T) -> U> {}`). Rule: `target_admits_abstract` and
+`uncastable_source` (`typ/cast.rs`) require matching type parameters (no
+cross-instantiation `Cast` bypass: "has no Cast implementation"), and
+`Impl::compile` (`node/traits.rs`) instantiates parameterized abstract
+representations before rejecting functions/references ("its representation
+holds a function or a reference"). Right site: the inserted `cast` or
+`impl Cast`. Built (`abstract-cast`).
+
 **Choice points.** Not generated. A type two undecided members of a
 union could take goes to neither (`AmbiguousMember`,
 `design/tvar_constraints.md`; a call's argument is refused so unless the

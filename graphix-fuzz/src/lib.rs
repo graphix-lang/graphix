@@ -13,8 +13,10 @@ pub mod callable;
 pub mod corpus;
 pub mod files;
 pub mod generate;
+pub mod image_fuzz;
 pub mod mustreject;
 pub mod mutate;
+pub mod repl_fuzz;
 pub mod schedule;
 pub mod trace;
 pub mod typemorph;
@@ -219,6 +221,15 @@ pub enum Containment {
 impl Containment {
     fn agrees_with(self, other: Self) -> bool {
         matches!(self, Self::Compile) == matches!(other, Self::Compile)
+    }
+
+    pub(crate) fn from_control(control: &graphix_compiler::Control) -> Option<Self> {
+        control.budget_aborted().then(|| match control.stopped_by() {
+            Some(graphix_compiler::StopCause::Activations) => {
+                Containment::ActivationBudget
+            }
+            _ => Containment::StackBudget,
+        })
     }
 }
 
@@ -4201,10 +4212,15 @@ fn batch_size() -> usize {
 }
 
 /// The soak pool's sources, in mix order.
-pub const SOURCES: usize = 4;
+pub const SOURCES: usize = 5;
 
-pub const SOURCE_KINDS: [SourceKind; SOURCES] =
-    [SourceKind::Fuzz, SourceKind::Generate, SourceKind::Reactive, SourceKind::Typemorph];
+pub const SOURCE_KINDS: [SourceKind; SOURCES] = [
+    SourceKind::Fuzz,
+    SourceKind::Generate,
+    SourceKind::Reactive,
+    SourceKind::Typemorph,
+    SourceKind::Repl,
+];
 
 /// Which generator a work order asks the child to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4215,6 +4231,9 @@ pub enum SourceKind {
     /// Acceptance probes (`typemorph`): the corpus pins once, then
     /// generated programs and mutants; a flip is the finding.
     Typemorph,
+    /// Multi-input REPL sessions (`repl_fuzz`): 2–3 sequential top-level
+    /// inputs under `CFlag::ReplaceImports`.
+    Repl,
 }
 
 impl SourceKind {
@@ -4224,6 +4243,7 @@ impl SourceKind {
             SourceKind::Generate => "generate",
             SourceKind::Reactive => "reactive",
             SourceKind::Typemorph => "typemorph",
+            SourceKind::Repl => "repl",
         }
     }
 
@@ -4241,6 +4261,7 @@ impl SourceKind {
             "generate" => Some(SourceKind::Generate),
             "reactive" => Some(SourceKind::Reactive),
             "typemorph" => Some(SourceKind::Typemorph),
+            "repl" => Some(SourceKind::Repl),
             _ => None,
         }
     }
@@ -4335,6 +4356,9 @@ impl WorkOrder {
                     },
                 })
             }
+            SourceKind::Repl => {
+                Box::new(move || repl_fuzz::gen_repl_session(&mut rng).render())
+            }
         }
     }
 }
@@ -4382,6 +4406,10 @@ pub async fn run_work_order<W: std::io::Write>(
     if order.kind == SourceKind::Typemorph {
         let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
         return typemorph_work_order(&progs, timeout, out).await;
+    }
+    if order.kind == SourceKind::Repl {
+        let progs: Vec<String> = (0..order.count).map(|_| next()).collect();
+        return repl_fuzz::repl_work_order(&progs, timeout, out).await;
     }
     let mut pool = PersistentPool::new();
     let emit = |out: &mut W, idx: usize, prog: &str, res: BatchOutcome, breed: bool| {
@@ -4564,6 +4592,7 @@ async fn run_order_child(order: &WorkOrder, timeout: Duration) -> OrderResult {
     // subject, and a typemorph subject is its base and every probe
     let per_subject = match order.kind {
         SourceKind::Typemorph => tm_checks(TM_CAP),
+        SourceKind::Repl => 8,
         _ => 4,
     };
     let stall = timeout * per_subject + Duration::from_secs(90);
@@ -7878,6 +7907,9 @@ async fn derive_suspect(
     if kind == SourceKind::Typemorph {
         return confirm_typeflip(corpus, tally, suspect, timeout).await;
     }
+    if kind == SourceKind::Repl {
+        return confirm_repl(corpus, tally, suspect, timeout).await;
+    }
     let (res, cpu) = check_isolated(prog, timeout).await;
     let finding = match res {
         PoolResult::Agree => false,
@@ -7935,6 +7967,83 @@ async fn derive_suspect(
         }
     };
     (finding, cpu)
+}
+
+/// Confirm a suspect multi-input REPL session in a fresh `repl-one` child and
+/// record any confirmed divergence or crash in `corpus`.
+async fn confirm_repl(
+    corpus: &Corpus,
+    tally: &Tally,
+    suspect: &Suspect,
+    timeout: Duration,
+) -> (bool, Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let prog = suspect.prog();
+    let deadline = timeout * 12 + Duration::from_secs(60);
+    let ms = timeout.as_millis().to_string();
+    let c = run_child(
+        "repl-one",
+        &[&ms],
+        &[],
+        prog,
+        StderrCapture::None,
+        Deadline::Fixed(deadline),
+    )
+    .await;
+    let cpu = c.cpu;
+    let verdict = match (c.status, c.verdict) {
+        (None, _) => {
+            let status = "HANG (repl child deadline)".to_string();
+            tally.crashes.fetch_add(1, Relaxed);
+            let claim = crash_claim(&status, prog);
+            if corpus.claim(&claim) && corpus.record_crash(prog, &status, &claim, None) {
+                println!("CRASH — repl child {status}");
+            }
+            return (true, cpu);
+        }
+        (Some(s), None) => {
+            let status = format!("no verdict ({s})");
+            tally.crashes.fetch_add(1, Relaxed);
+            let claim = crash_claim(&status, prog);
+            if corpus.claim(&claim) && corpus.record_crash(prog, &status, &claim, None) {
+                println!("CRASH — repl child {status}");
+            }
+            return (true, cpu);
+        }
+        (_, Some(v)) => v,
+    };
+    let mut lines = verdict.lines();
+    match lines.next() {
+        Some("agree") => (false, cpu),
+        Some("harness") => {
+            eprintln!("HARNESS — repl: {}", lines.next().unwrap_or("unknown"));
+            (true, cpu)
+        }
+        Some("finding") => {
+            let key = lines.next().unwrap_or("Repl finding").to_string();
+            let detail = lines.next().unwrap_or("").to_string();
+            tally.divergences.fetch_add(1, Relaxed);
+            if !corpus.claim(&key) {
+                tally.known.fetch_add(1, Relaxed);
+                return (true, cpu);
+            }
+            let f = Finding {
+                key,
+                bisect: format!("multi-input REPL divergence: {detail}"),
+                labels: ("ref".into(), "tested".into()),
+                reference: "agree".into(),
+                tested: detail.clone(),
+            };
+            if corpus.record(&f, prog, prog) {
+                println!("DIVERGENCE — {}", f.bisect);
+            }
+            (true, cpu)
+        }
+        other => {
+            eprintln!("HARNESS — repl-one bad verdict: {other:?}");
+            (true, cpu)
+        }
+    }
 }
 
 /// Re-probe a subject a batch child flipped, or died before judging, in
@@ -8920,6 +9029,120 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_must_reject_families_are_refused_at_right_site() {
+        let per = Duration::from_secs(60);
+        for (prog, family) in [
+            // Family 13: escaping `&mut` and contravariant typedef
+            ("{ let f = |x: 'a| x; let g = |y: 'a| y; (f(1), g(\"s\")) }", "escape-mut#"),
+            (
+                "{ let f = 'a: Number |x: 'a| -> 'a x; let g = 'a: Number |y: 'a| -> 'a y; \
+                 (f(1), g(2.5)) }",
+                "escape-mut#",
+            ),
+            // Family 14: invariant/covariant/contravariant typedef coercion
+            ("{ type F<'a> = fn(?#x: 'a) -> i64; 0 }", "variance-coerce#"),
+            (
+                "{ type G<'a> = fn(?#x: [i64, string] = 'a) -> i64; 0 }",
+                "variance-coerce#",
+            ),
+            ("{ type C<'a> = fn('a) -> i64; 0 }", "variance-coerce#"),
+            ("{ type M<'a> = &mut 'a; 0 }", "variance-coerce#"),
+            (
+                "{ let a = 1; let b = \"s\"; let c = {x: 1}; (a, b, c) }",
+                "variance-coerce#",
+            ),
+            // Family 15: `?` over unguarded rigid type variable without `NoError`
+            (
+                "{ let f = |x: 'a| x; let g = |y: 'a| y; let h = 'a: Any |z: 'a| z; \
+                 (f(1), g(2), h(3)) }",
+                "qop-no-error#",
+            ),
+            // Family 16: trait bound with unexpected type arguments
+            (
+                "{ trait Sh { val sh: fn(self) -> i64 }; \
+                 let f = 'a: Sh |x: 'a| -> i64 Sh::sh(x); f }",
+                "trait-bound-args#",
+            ),
+            (
+                "{ type Bag<'a: Eq> = Array<'a>; let xs: Bag<i64> = [1]; xs }",
+                "trait-bound-args#",
+            ),
+            (
+                "{ trait Sh { val sh: fn(self) -> i64 }; \
+                 impl<'a: Eq> Sh for Array<'a> { let sh = |s| array::len(s) }; Sh::sh([1]) }",
+                "trait-bound-args#",
+            ),
+            (
+                "{ let f = |x: 'a| x; let g = |y: 'a| y; (f(1), g(2)) }",
+                "trait-bound-args#",
+            ),
+            // Family 17: alias orphan and coherence bypass
+            (
+                "{ trait T { val m: fn(self) -> i64 }; \
+                 impl T for i64 { let m = |s| s }; T::m(1) }",
+                "alias-orphan#",
+            ),
+            (
+                "{ trait Fun { val fm: fn(self<'a>, f: fn('a) -> 'b) -> self<'b> }; \
+                 impl Fun for Array<'_> { let fm = |xs, f| array::map(xs, f) }; \
+                 Fun::fm([1], |x| x + 1) }",
+                "alias-orphan#",
+            ),
+            ("{ type Local = i64; let x: Local = 1; x }", "alias-orphan#"),
+            // Family 18: non-contractive and expansive forward typedefs
+            (
+                "{ type L<'a> = [`Nil, `Cons('a, L<'a>)]; let x: L<i64> = `Nil; x }",
+                "non-contractive#",
+            ),
+            (
+                "{ let st = mod m dynamic { sig { use core; val x: i64 }; source \"let x = 1\" }; st }",
+                "non-contractive#",
+            ),
+            ("{ type Alias = i64; let x: Alias = 1; x }", "non-contractive#"),
+            // Family 19: abstract `Cast` violations
+            (
+                "{ type Vault<'a> = Abstract<'a>; let v = Vault(1); v.0 }",
+                "abstract-cast#",
+            ),
+            ("{ let a = 1; let b = 2; let c = 3; cast<string>(a)$ }", "abstract-cast#"),
+        ] {
+            let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
+            assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+            assert!(
+                rep.rejects
+                    .iter()
+                    .any(|p| p.id.starts_with(family) && p.verdict.is_none()),
+                "{prog}: expected passing {family} probe, got {:?}",
+                rep.rejects
+            );
+            assert!(
+                rep.rejects.iter().all(|p| p.verdict.is_none()),
+                "{prog}: unexpected finding in {:?}",
+                rep.rejects
+            );
+        }
+        // `qop-no-error` must skip lambdas whose variable gets `NoError` (directly or via `Result`)
+        for prog in [
+            "{ let f = 'a: NoError |x: 'a| x; f(1) }",
+            "{ let f = |x: 'a, r: Result<'a, `E>| x; f(1, 1) }",
+            "{ let f = 'a: Number |x: 'a| x; f(1) }",
+        ] {
+            let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
+            assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+            assert!(
+                !rep.rejects.iter().any(|p| p.id.starts_with("qop-no-error#")),
+                "{prog}: expected qop-no-error skip, got {:?}",
+                rep.rejects
+            );
+            assert!(
+                rep.rejects.iter().all(|p| p.verdict.is_none()),
+                "{prog}: {:?}",
+                rep.rejects
+            );
+        }
+    }
+
     #[test]
     fn work_order_round_trips_its_pins() {
         let order = WorkOrder {
@@ -8937,6 +9160,19 @@ mod tests {
         for i in 4..6 {
             assert_eq!(next(), corpus::REGRESSION_CORPUS[i].1, "pins come first");
         }
+        let repl = WorkOrder {
+            kind: SourceKind::Repl,
+            seed: 9,
+            count: 2,
+            ring: Vec::new(),
+            pins: 0..0,
+        };
+        let back = WorkOrder::decode(&repl.encode()).unwrap();
+        assert_eq!(back.kind, SourceKind::Repl);
+        let mut rgen = back.generator();
+        let sess =
+            repl_fuzz::ReplSession::parse(&rgen()).expect("repl order emits repl-v1");
+        assert!(sess.inputs.len() >= 2);
     }
 
     #[test]
