@@ -133,6 +133,50 @@ fn decided(t: &Type) -> Cow<'_, Type> {
     }
 }
 
+fn container_parts(t: &Type) -> Option<SmallVec<[Type; 8]>> {
+    match t {
+        Type::Tuple(ts) | Type::Variant(_, ts, _) => Some(ts.iter().cloned().collect()),
+        Type::Error(t) => Some(smallvec::smallvec![(**t).clone()]),
+        Type::Struct(fs) => Some(fs.iter().map(|(_, t, _)| t.clone()).collect()),
+        _ => None,
+    }
+}
+
+fn rebuild_container(template: &Type, mut fields: SmallVec<[Type; 8]>) -> Type {
+    match template {
+        Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(fields)),
+        Type::Variant(tag, _, at) => {
+            Type::Variant(tag.clone(), GcSlice::from_iter(fields), *at)
+        }
+        Type::Error(_) => Type::Error(Gc::new(fields.swap_remove(0))),
+        Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
+            fs.iter().zip(fields).map(|((n, _, at), t)| (n.clone(), t, *at)),
+        )),
+        _ => unreachable!(),
+    }
+}
+
+fn same_head_parts(template: &Type, candidate: &Type) -> Option<SmallVec<[Type; 8]>> {
+    match (template, candidate) {
+        (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+            Some(ys.iter().cloned().collect())
+        }
+        (Type::Variant(t0, xs, _), Type::Variant(t1, ys, _))
+            if t0 == t1 && xs.len() == ys.len() =>
+        {
+            Some(ys.iter().cloned().collect())
+        }
+        (Type::Error(_), Type::Error(y)) => Some(smallvec::smallvec![(**y).clone()]),
+        (Type::Struct(xs), Type::Struct(ys))
+            if xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|(f, g)| f.0 == g.0) =>
+        {
+            Some(ys.iter().map(|(_, t, _)| t.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
 enum Cell {
     /// Left open by the check by bounds.
     Made,
@@ -317,8 +361,10 @@ impl<'e> Holds<'e> {
     /// bindings if it returns `Ok(false)`.
     fn try_with(&mut self, f: impl FnOnce(&mut Self) -> Result<bool>) -> Result<bool> {
         let mark = self.trail.len();
+        let saved_relied = self.relied;
         let r = f(self)?;
         if !r {
+            self.relied = saved_relied;
             let mut undone_inst = false;
             for undo in self.trail.drain(mark..).rev() {
                 match undo {
@@ -638,89 +684,240 @@ impl<'e> Holds<'e> {
         self.distributed(ms, b)
     }
 
-    /// A union holds a tuple, struct or variant whose parts are unions
-    /// where it holds each one their members make: `[(`A, `C), (`B, `C)]`
-    /// holds `([`A, `B], `C)`. A combination no member holds as written is
-    /// split again by the bounds of the declared variables among its parts,
-    /// whose values are those of their bounds: `[(`A, `X), (`A, `Y), (`B,
-    /// 'b)]` holds `([`A, `B], 'b)` for `'b: [`X, `Y]`.
+    /// A union holds a tuple, struct, error or variant whose parts are
+    /// distributed across its members: `[(`A, `C), (`B, `C)]` holds
+    /// `([`A, `B], `C)`, and `` [`Node(`Val(Any)), `Node(`Node(Any))] ``
+    /// holds `` `Node(B) `` by projecting matching-head members onto the
+    /// differing coordinate. Remaining multi-coordinate splits decompose one
+    /// coordinate at a time (descending into nested containers and, last,
+    /// declared variable bounds) within a fixed leaf budget.
     fn distributed(&mut self, ms: &[Type], b: &Type) -> Result<bool> {
-        self.distributed_by(ms, b, 0)
+        const MOST: usize = 256;
+        self.try_with(|h| {
+            let mut budget = MOST - 1;
+            h.distributed_step(ms, b, &mut budget)
+        })
     }
 
-    /// [`Self::distributed`], `splits` times split by bounds already.
-    fn distributed_by(&mut self, ms: &[Type], b: &Type, splits: u8) -> Result<bool> {
-        const SPLITS: u8 = 4;
-        const MOST: usize = 256;
-        let parts: &[Type] = match b {
-            Type::Tuple(ts) | Type::Variant(_, ts, _) => ts,
-            Type::Error(t) => std::slice::from_ref(t),
-            Type::Struct(_) => &[],
-            _ => return Ok(false),
-        };
-        let fields: SmallVec<[Type; 8]> = match b {
-            Type::Struct(fs) => fs.iter().map(|(_, t, _)| t.clone()).collect(),
-            _ => parts.iter().cloned().collect(),
-        };
-        let mut alts: SmallVec<[SmallVec<[Type; 4]>; 8]> = SmallVec::new();
-        let mut count = 1usize;
-        for f in fields.iter() {
-            let a = self.alternatives(f, splits > 0)?;
-            count = count.saturating_mul(a.len());
-            alts.push(a);
-        }
-        if count <= 1 || count > MOST {
+    fn distributed_step(
+        &mut self,
+        ms: &[Type],
+        b: &Type,
+        budget: &mut usize,
+    ) -> Result<bool> {
+        let Some(fields) = container_parts(b) else { return Ok(false) };
+        let k = fields.len();
+        if k == 0 {
             return Ok(false);
         }
-        let mut pick: SmallVec<[usize; 8]> = smallvec::smallvec![0; alts.len()];
-        loop {
-            let chosen: SmallVec<[Type; 8]> =
-                pick.iter().zip(alts.iter()).map(|(i, a)| a[*i].clone()).collect();
-            let one = match b {
-                Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(chosen)),
-                Type::Variant(tag, _, at) => {
-                    Type::Variant(tag.clone(), GcSlice::from_iter(chosen), *at)
+        let (heads, has_other) = self.matching_heads(ms, b)?;
+        if heads.len() <= 1 && !has_other {
+            return Ok(false);
+        }
+        if k == 1 {
+            let mut projected: SmallVec<[(Side, Type); 8]> = SmallVec::new();
+            for m in heads.iter() {
+                let id = self.ident(&m[0]);
+                if !projected.iter().any(|(x, _)| *x == id) {
+                    projected.push((id, m[0].clone()));
                 }
-                Type::Error(_) => {
-                    Type::Error(Gc::new(chosen.into_iter().next().unwrap()))
-                }
-                Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
-                    fs.iter().zip(chosen).map(|((n, _, at), t)| (n.clone(), t, *at)),
-                )),
-                _ => unreachable!(),
-            };
-            let held = ms.iter().try_fold(false, |held, m| {
-                Ok::<_, anyhow::Error>(held || self.attempt(m, &one)?)
-            })?;
-            let held =
-                held || (splits < SPLITS && self.distributed_by(ms, &one, splits + 1)?);
-            self.keep.push(one);
-            if !held {
-                return Ok(false);
             }
-            let mut i = 0;
-            loop {
-                if i == pick.len() {
+            if projected.len() >= 2 {
+                projected.sort_unstable_by_key(|(id, _)| *id);
+                let proj =
+                    Type::Set(GcSlice::from_iter(projected.into_iter().map(|(_, t)| t)));
+                self.keep.push(proj.clone());
+                if self.attempt(&proj, &fields[0])? {
                     return Ok(true);
                 }
-                pick[i] += 1;
-                if pick[i] < alts[i].len() {
-                    break;
+            }
+            if !has_other {
+                return Ok(false);
+            }
+        } else if !heads.is_empty() {
+            let mut holds_part: SmallVec<[SmallVec<[bool; 8]>; 8]> = SmallVec::new();
+            if self.inst.is_empty() {
+                for m in heads.iter() {
+                    let mut row: SmallVec<[bool; 8]> = SmallVec::with_capacity(k);
+                    for p in 0..k {
+                        row.push(self.attempt(&m[p], &fields[p])?);
+                    }
+                    holds_part.push(row);
                 }
-                pick[i] = 0;
-                i += 1;
+            }
+            for i in 0..k {
+                let ok = self.try_with(|h| {
+                    let mut projected: SmallVec<[(Side, Type); 8]> = SmallVec::new();
+                    for (mi, m) in heads.iter().enumerate() {
+                        let others_hold = if !holds_part.is_empty() {
+                            (0..k).all(|p| p == i || holds_part[mi][p])
+                        } else {
+                            let mut all = true;
+                            for p in 0..k {
+                                if p != i && !h.attempt(&m[p], &fields[p])? {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            all
+                        };
+                        if others_hold {
+                            let id = h.ident(&m[i]);
+                            if !projected.iter().any(|(x, _)| *x == id) {
+                                projected.push((id, m[i].clone()));
+                            }
+                        }
+                    }
+                    if projected.len() < 2 {
+                        return Ok(false);
+                    }
+                    projected.sort_unstable_by_key(|(id, _)| *id);
+                    let proj = Type::Set(GcSlice::from_iter(
+                        projected.into_iter().map(|(_, t)| t),
+                    ));
+                    h.keep.push(proj.clone());
+                    h.go(&proj, &fields[i])
+                })?;
+                if ok {
+                    return Ok(true);
+                }
+            }
+            let skip = |i: usize| -> bool {
+                !has_other
+                    && !holds_part.is_empty()
+                    && holds_part.iter().all(|row| row[i])
+            };
+            let Some((coord, alts)) = self.pick_split(&fields, &skip)? else {
+                return Ok(false);
+            };
+            return self.split_coord(ms, b, &fields, coord, alts, budget);
+        }
+        let Some((coord, alts)) = self.pick_split(&fields, &|_| false)? else {
+            return Ok(false);
+        };
+        self.split_coord(ms, b, &fields, coord, alts, budget)
+    }
+
+    fn matching_heads(
+        &mut self,
+        ms: &[Type],
+        b: &Type,
+    ) -> Result<(SmallVec<[SmallVec<[Type; 8]>; 8]>, bool)> {
+        let mut heads: SmallVec<[SmallVec<[Type; 8]>; 8]> = SmallVec::new();
+        let mut has_other = false;
+        let mut seen_refs: SmallVec<[Side; 4]> = SmallVec::new();
+        let mut stack: SmallVec<[Type; 8]> = ms.iter().rev().cloned().collect();
+        while let Some(m) = stack.pop() {
+            let m = self.decided_inst(&m).into_owned();
+            match &m {
+                Type::Set(inner) => stack.extend(inner.iter().rev().cloned()),
+                Type::App(c, x) if Type::app_filled(c, x).is_some() => {
+                    stack.push(Type::app_filled(c, x).expect("filled"));
+                }
+                Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
+                    let id = self.ident(&m);
+                    if !seen_refs.contains(&id) {
+                        seen_refs.push(id);
+                        if let Some(exp) = self.expand(&m)? {
+                            stack.push(exp);
+                        }
+                    }
+                }
+                Type::Bound(_) | Type::Ref(_) => has_other = true,
+                Type::TVar(tv) if matches!(self.cell(tv), Cell::Open) => {
+                    has_other = true;
+                }
+                other => {
+                    if let Some(parts) = same_head_parts(b, other) {
+                        heads.push(parts);
+                    }
+                }
             }
         }
+        Ok((heads, has_other))
+    }
+
+    fn pick_split(
+        &mut self,
+        fields: &[Type],
+        skip: &dyn Fn(usize) -> bool,
+    ) -> Result<Option<(usize, SmallVec<[Type; 4]>)>> {
+        for (by_bound, deep) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut best: Option<(usize, SmallVec<[Type; 4]>)> = None;
+            for (i, f) in fields.iter().enumerate() {
+                if skip(i) {
+                    continue;
+                }
+                let a = self.alternatives_at(f, by_bound, deep, 0)?;
+                if a.len() > 1
+                    && best.as_ref().is_none_or(|(_, prev)| a.len() < prev.len())
+                {
+                    best = Some((i, a));
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+        }
+        Ok(None)
+    }
+
+    fn split_coord(
+        &mut self,
+        ms: &[Type],
+        b: &Type,
+        fields: &[Type],
+        coord: usize,
+        alts: SmallVec<[Type; 4]>,
+        budget: &mut usize,
+    ) -> Result<bool> {
+        if alts.len() - 1 > *budget {
+            return Ok(false);
+        }
+        *budget -= alts.len() - 1;
+        for alt in alts {
+            let mut chosen: SmallVec<[Type; 8]> = fields.iter().cloned().collect();
+            chosen[coord] = alt;
+            let one = rebuild_container(b, chosen);
+            self.keep.push(one.clone());
+            let mut held = false;
+            for m in ms.iter() {
+                if self.attempt(m, &one)? {
+                    held = true;
+                    break;
+                }
+            }
+            if !held && !self.distributed_step(ms, &one, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The types a part may be one of: a union's members, through a
     /// typedef; each primitive of several; `by_bound`, a declared variable's
-    /// one decided bound's.
-    fn alternatives(&mut self, t: &Type, by_bound: bool) -> Result<SmallVec<[Type; 4]>> {
-        let t = decided(t).into_owned();
+    /// one decided bound's; `deep`, descending into the first splittable
+    /// child of a nested container.
+    fn alternatives_at(
+        &mut self,
+        t: &Type,
+        by_bound: bool,
+        deep: bool,
+        depth: u8,
+    ) -> Result<SmallVec<[Type; 4]>> {
+        const MAX_ALT_DEPTH: u8 = 16;
+        let mut t = self.decided_inst(t).into_owned();
+        if let Type::App(c, x) = &t
+            && let Some(filled) = Type::app_filled(c, x)
+        {
+            t = filled;
+        }
         if by_bound
             && let Type::TVar(v) = &t
             && self.is_rigid(v)
+            && !self.through.contains(&v.cell_addr())
             && let [bound] = &v
                 .cell_above()
                 .into_iter()
@@ -728,29 +925,48 @@ impl<'e> Holds<'e> {
                 .collect::<SmallVec<[Type; 2]>>()[..]
             && !bound.has_free()
         {
-            return self.alternatives(bound, false);
+            let addr = v.cell_addr();
+            self.through.push(addr);
+            let res = self.alternatives_at(bound, false, deep, depth);
+            self.through.pop();
+            return res;
         }
         let t = match &t {
-            Type::Ref(_)
-                if self
-                    .env
-                    .trait_of_ref(match &t {
-                        Type::Ref(r) => r,
-                        _ => unreachable!(),
-                    })
-                    .is_none() =>
-            {
-                t.lookup_ref_with(self.env, false)?.unwrap_or(t.clone())
+            Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
+                self.expand(&t)?.unwrap_or(t)
             }
             _ => t,
         };
-        Ok(match &t {
-            Type::Set(ms) => ms.iter().map(|m| decided(m).into_owned()).collect(),
-            Type::Primitive(p) if p.len() > 1 => {
-                p.iter().map(|bit| Type::Primitive(bit.into())).collect()
+        match &t {
+            Type::Set(ms) if ms.len() > 1 => {
+                Ok(ms.iter().map(|m| self.decided_inst(m).into_owned()).collect())
             }
-            t => smallvec::smallvec![t.clone()],
-        })
+            Type::Set(ms) if ms.len() == 1 && depth < MAX_ALT_DEPTH => {
+                self.alternatives_at(&ms[0], by_bound, deep, depth + 1)
+            }
+            Type::Primitive(p) if p.len() > 1 => {
+                Ok(p.iter().map(|bit| Type::Primitive(bit.into())).collect())
+            }
+            _ if deep && depth < MAX_ALT_DEPTH => {
+                if let Some(parts) = container_parts(&t) {
+                    for (j, p) in parts.iter().enumerate() {
+                        let sub = self.alternatives_at(p, by_bound, true, depth + 1)?;
+                        if sub.len() > 1 {
+                            let mut out: SmallVec<[Type; 4]> =
+                                SmallVec::with_capacity(sub.len());
+                            for s in sub {
+                                let mut chosen = parts.clone();
+                                chosen[j] = s;
+                                out.push(rebuild_container(&t, chosen));
+                            }
+                            return Ok(out);
+                        }
+                    }
+                }
+                Ok(smallvec::smallvec![t])
+            }
+            _ => Ok(smallvec::smallvec![t]),
+        }
     }
 
     /// A declared variable is held by what holds one of its bounds.
@@ -1429,6 +1645,105 @@ mod tests {
         );
         assert!(
             !holds(&env, &parsed(&env, "(&mut B, B)"), &parsed(&env, "(&mut A, A)"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn holds_distributes_nested_containers_and_mutually_recursive_typedefs() {
+        let (env, _) = typed(
+            &[
+                ("A", "[`Node(B), `Leaf(i64)]"),
+                ("B", "[`Node(A), `Val(i64)]"),
+                ("C", "[`Node(`Node(C)), `Node(`Val(i64)), `Leaf(i64)]"),
+                ("C_bad", "[`Node(`Node(C_bad)), `Node(`Val(i64)), `Leaf(string)]"),
+                ("A2", "[`Node(B2, i64), `Leaf(i64)]"),
+                ("B2", "[`Node(A2, i64), `Val(i64)]"),
+                ("Tree", "[`Leaf(i64), `Node(Tree, Tree)]"),
+            ],
+            "null",
+        );
+
+        // 3-deep mutually recursive pattern coverage (positive and negative).
+        let cov3 = parsed(
+            &env,
+            "[`Leaf(Any), `Node(`Node(`Leaf(Any))), `Node(`Node(`Node(Any))), `Node(`Val(Any))]",
+        );
+        assert!(holds(&env, &cov3, &parsed(&env, "A")).unwrap());
+        let cov3_missing =
+            parsed(&env, "[`Leaf(Any), `Node(`Node(`Leaf(Any))), `Node(`Val(Any))]");
+        assert!(!holds(&env, &cov3_missing, &parsed(&env, "A")).unwrap());
+
+        // 5-deep mutually recursive coverage (positive and negative).
+        let cov5 = parsed(
+            &env,
+            "[`Leaf(Any), `Node(`Val(Any)), `Node(`Node(`Leaf(Any))), \
+              `Node(`Node(`Node(`Val(Any)))), `Node(`Node(`Node(`Node(`Leaf(Any))))), \
+              `Node(`Node(`Node(`Node(`Node(Any)))))]",
+        );
+        assert!(holds(&env, &cov5, &parsed(&env, "A")).unwrap());
+        let cov5_missing = parsed(
+            &env,
+            "[`Leaf(Any), `Node(`Val(Any)), `Node(`Node(`Leaf(Any))), \
+              `Node(`Node(`Node(`Val(Any)))), `Node(`Node(`Node(`Node(`Leaf(Any)))))]",
+        );
+        assert!(!holds(&env, &cov5_missing, &parsed(&env, "A")).unwrap());
+
+        // Coinductive equivalence across mutually recursive typedefs.
+        assert!(holds(&env, &parsed(&env, "C"), &parsed(&env, "A")).unwrap());
+        assert!(holds(&env, &parsed(&env, "A"), &parsed(&env, "C")).unwrap());
+        assert!(!holds(&env, &parsed(&env, "C_bad"), &parsed(&env, "A")).unwrap());
+
+        // Multi-arity variant and tuple of mutually recursive typedef + union.
+        let cov2 = parsed(
+            &env,
+            "[`Leaf(Any), `Node(`Val(Any), Any), `Node(`Node(`Leaf(Any), Any), Any), \
+              `Node(`Node(`Node(Any, Any), Any), Any)]",
+        );
+        assert!(holds(&env, &cov2, &parsed(&env, "A2")).unwrap());
+        let cov_tup = parsed(
+            &env,
+            "[(`Leaf(Any), [`X, `Y]), (`Node(`Val(Any)), `X), (`Node(`Val(Any)), `Y), \
+              (`Node(`Node(`Leaf(Any))), [`X, `Y]), (`Node(`Node(`Node(Any))), [`X, `Y])]",
+        );
+        assert!(holds(&env, &cov_tup, &parsed(&env, "(A, [`X, `Y])")).unwrap());
+
+        // Nested variants, tuples, structs, errors, and multi-coordinate nested products.
+        for (sup, sub, want) in [
+            ("[`A(`B(i64)), `A(`B(string))]", "`A(`B([i64, string]))", true),
+            ("[((`A, i64), bool), ((`B, i64), bool)]", "(([`A, `B], i64), bool)", true),
+            ("[{a: {b: i64}}, {a: {b: string}}]", "{a: {b: [i64, string]}}", true),
+            ("[Error<`A(i64)>, Error<`A(string)>]", "Error<`A([i64, string])>", true),
+            (
+                "[(`Wrap(`X), `Wrap(`P)), (`Wrap(`X), `Wrap(`Q)), \
+                  (`Wrap(`Y), `Wrap(`P)), (`Wrap(`Y), `Wrap(`Q))]",
+                "(`Wrap([`X, `Y]), `Wrap([`P, `Q]))",
+                true,
+            ),
+            (
+                "[(`Wrap(`X), `Wrap(`P)), (`Wrap(`X), `Wrap(`Q)), (`Wrap(`Y), `Wrap(`P))]",
+                "(`Wrap([`X, `Y]), `Wrap([`P, `Q]))",
+                false,
+            ),
+            ("[`Node(`Leaf(i64), `Leaf(i64)), `Leaf(i64)]", "Tree", false),
+        ] {
+            assert_eq!(
+                holds(&env, &parsed(&env, sup), &parsed(&env, sub)).unwrap(),
+                want,
+                "{sup} ⊇ {sub}"
+            );
+        }
+
+        // Rigid variable bound nested inside containers.
+        let mut names = AHashMap::default();
+        let sub = crate::expr::parser::parse_type("`Wrap(`Inner('b))")
+            .unwrap()
+            .named_in(&mut names);
+        let b_tv = names.get("b").unwrap().clone();
+        b_tv.add_cell_constraint(parsed(&env, "[`X, `Y]"));
+        let _gate = b_tv.open_rigid();
+        assert!(
+            holds(&env, &parsed(&env, "[`Wrap(`Inner(`X)), `Wrap(`Inner(`Y))]"), &sub)
                 .unwrap()
         );
     }
