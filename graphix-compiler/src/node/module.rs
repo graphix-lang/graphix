@@ -636,6 +636,14 @@ impl Proxy {
             ctx.join_interface_pair(self.inner, self.outer)
         }
     }
+
+    /// Deferred form of [`Self::join`] for image decoding so a rolled-back
+    /// restore never mutates [`crate::StaticCallees`].
+    fn record_join(&self, ctx: &mut CompileCtx) {
+        if self.private_inner {
+            ctx.record_interface_join(self.inner, self.outer)
+        }
+    }
 }
 
 /// An impl head as the type of a function over it, quantified by the
@@ -2075,14 +2083,14 @@ impl Module {
         let scope = image::scope_decode(buf)?;
         let proxy = Vec::<Proxy>::decode(buf)?;
         let nodes = decode_nodes(ctx, buf)?.into_boxed_slice();
-        let catches = Vec::<usize>::decode(buf)?.into_boxed_slice();
-        let runs = Runs::image_decode(buf)?;
+        let catches = super::decode_catches(buf, nodes.len())?;
+        let runs = Runs::image_decode(buf, nodes.len())?;
         let top_id = ExprId::decode(buf)?;
         // the registrations check_sig made
         for p in proxy.iter() {
             ctx.record_ref(p.inner, top_id);
             ctx.record_ref(p.outer, top_id);
-            p.join(ctx);
+            p.record_join(ctx);
         }
         let loaded = LoadedBody { env, nodes, lets: None, catches, proxy, runs };
         Ok(Node::new(Self::with(

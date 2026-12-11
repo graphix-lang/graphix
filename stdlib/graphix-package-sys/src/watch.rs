@@ -528,11 +528,11 @@ impl<K: WatchKind> BuiltIn for WatchStream<K> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let var = RtVar::image_decode(ctx, buf)?;
-        let cached = CachedVals::image_decode(buf)?;
+        let cached = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Self::with(var, cached)))
     }
 }

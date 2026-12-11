@@ -203,10 +203,13 @@ impl BuiltIn for DbSubscribe {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
-        let args = CachedVals::image_decode(buf)?;
+        if from.len() != crate::sig::db_subscription_new::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
+        let args = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Self::with(args)))
     }
 }
@@ -370,11 +373,14 @@ macro_rules! db_event_accessor {
 
             fn image_decode(
                 _ctx: &mut ExecCtx<'_>,
-                _from: &[Node],
+                from: &[Node],
                 buf: &mut &[u8],
             ) -> Result<Box<dyn Apply>, PackError> {
+                if from.len() != crate::sig::$sig::ARITY {
+                    return Err(PackError::InvalidFormat);
+                }
                 let top_id = ExprId::decode(buf)?;
-                let cached = CachedVals::image_decode(buf)?;
+                let cached = CachedVals::image_decode(from, buf)?;
                 let data = <Option<Type>>::decode(buf)?;
                 Ok(Box::new($name::with(top_id, cached, data)))
             }

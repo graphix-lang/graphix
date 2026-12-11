@@ -272,10 +272,22 @@ impl FusedKernel {
         if feeders.len() != kernel.params.len() {
             return Err(PackError::InvalidFormat);
         }
-        let held = Vec::<(BindId, Arc<Expr>)>::decode(buf)?;
-        let static_holds =
-            held.iter().map(|(id, call)| ctx.hold_static(*id, call)).collect();
-        Ok(Self::with_fork(spec, typ, facts, kernel, jit, feeders, fork, static_holds))
+        let n = image::decode_count(buf, 2)?;
+        let mut static_holds = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+        for _ in 0..n {
+            let (id, call) = <(BindId, Arc<Expr>) as Pack>::decode(buf)?;
+            static_holds.push(ctx.hold_static(id, &call));
+        }
+        Ok(Self::with_fork(
+            spec,
+            typ,
+            facts,
+            kernel,
+            jit,
+            feeders,
+            fork,
+            static_holds.into_boxed_slice(),
+        ))
     }
 
     /// Nothing ran yet: every word the image does not carry is initial.

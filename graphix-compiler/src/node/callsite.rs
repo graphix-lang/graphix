@@ -3474,8 +3474,16 @@ impl CallSite {
                     let Some(mut sub) = image.get(at as usize..) else {
                         bail!("instance {instance:?} at {at} is past the image")
                     };
-                    GXLambda::image_decode(ctx, &mut sub)
-                        .map_err(|e| anyhow!("instance {instance:?} at {at}: {e:?}"))
+                    let gxl = GXLambda::image_decode(ctx, &mut sub)
+                        .map_err(|e| anyhow!("instance {instance:?} at {at}: {e:?}"))?;
+                    if gxl.args().len() != self.arg_refs.len() {
+                        bail!(
+                            "instance {instance:?} arity {} != site args {}",
+                            gxl.args().len(),
+                            self.arg_refs.len()
+                        );
+                    }
+                    Ok(gxl)
                 });
                 dec.ext::<image::Restored>().materializing = outer;
                 decoded
@@ -3541,8 +3549,11 @@ impl CallSite {
                 let arg_refs = decode_nodes(ctx, buf)?;
                 let callee = match bool::decode(buf)? {
                     false => {
-                        let apply: Box<dyn Apply> =
-                            Box::new(GXLambda::image_decode(ctx, buf)?);
+                        let gxl = GXLambda::image_decode(ctx, buf)?;
+                        if arg_refs.len() != gxl.args().len() {
+                            return Err(PackError::InvalidFormat);
+                        }
+                        let apply: Box<dyn Apply> = Box::new(gxl);
                         Callee::to_static(apply, bool::decode(buf)?)
                     }
                     true => {

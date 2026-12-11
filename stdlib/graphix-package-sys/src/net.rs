@@ -107,10 +107,13 @@ impl BuiltIn for Write {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let _ = buf;
+        if from.len() != crate::sig::sys_net_write::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }
@@ -279,9 +282,12 @@ impl BuiltIn for Subscribe {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_subscribe::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         let target = CastTarget::decode(buf)?;
         Ok(Box::new(Self::with(var, target)))
@@ -429,9 +435,12 @@ impl BuiltIn for CallId {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_call_id::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }
@@ -487,9 +496,12 @@ impl BuiltIn for AbortCall {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_abort_call::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }
@@ -644,9 +656,12 @@ impl BuiltIn for RpcCall {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_call::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let site = RpcSite::image_decode(ctx, buf)?;
         Ok(Box::new(Self { site, out: TagValue::phantom() }))
     }
@@ -749,9 +764,12 @@ impl BuiltIn for RpcCallQ {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_callq::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new(RpcSite::image_decode(ctx, buf)?)))
     }
 }
@@ -897,9 +915,12 @@ macro_rules! list {
 
             fn image_decode(
                 ctx: &mut ExecCtx<'_>,
-                _from: &[Node],
+                from: &[Node],
                 buf: &mut &[u8],
             ) -> Result<Box<dyn Apply>, PackError> {
+                if from.len() != crate::sig::$sig::ARITY {
+                    return Err(PackError::InvalidFormat);
+                }
                 let var = RtVar::image_decode(ctx, buf)?;
                 Ok(Box::new(Self::with(var)))
             }
@@ -1079,12 +1100,18 @@ impl BuiltIn for Publish {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_publish::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let top_id = ExprId::decode(buf)?;
         let wid = BindId::decode(buf)?;
         let on_write = genn::Callback::image_decode(ctx, buf)?;
+        if on_write.args().len() != 1 {
+            return Err(PackError::InvalidFormat);
+        }
         let write_typ = Pack::decode(buf)?;
         ctx.record_ref(wid, top_id);
         Ok(Box::new(Self::with(top_id, wid, on_write, write_typ)))
@@ -1442,9 +1469,12 @@ impl BuiltIn for PublishRpc {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_net_publish_rpc::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         let handler = Handler::image_decode(ctx, buf)?;
         let cast_typ = Pack::decode(buf)?;
@@ -1695,4 +1725,68 @@ mod test {
         }"#,
         |v: Result<&Value>| matches!(v, Ok(Value::I64(77)))
     );
+
+    #[test]
+    fn net_builtins_image_decode_reject_bad_arity() -> Result<()> {
+        use graphix_compiler::{
+            Gc,
+            expr::parser::parse_fn_type,
+            image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+            rt::GXRt,
+        };
+
+        let mut src = GXRt::new_state()?;
+        let fn0 = Gc::new(parse_fn_type("fn() -> null")?);
+        let fn1 = Gc::new(parse_fn_type("fn(x: i64) -> null")?);
+        let cb0 =
+            genn::Callback::new(&mut src.cx, &Scope::root(), &fn0, &[], ExprId::new())?;
+        let cb1 = genn::Callback::new(
+            &mut src.cx,
+            &Scope::root(),
+            &fn1,
+            &["x"],
+            ExprId::new(),
+        )?;
+
+        let decode_publish =
+            |cb: &genn::Callback, from_len: usize| -> Result<_, PackError> {
+                let mut enc = ImageEncoder::new();
+                let mut buf = ImageBuf::default();
+                EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                    ExprId::new().encode(&mut buf)?;
+                    BindId::new().encode(&mut buf)?;
+                    cb.image_encode(&mut buf)?;
+                    Option::<Type>::None.encode(&mut buf)
+                })?;
+                let body_len = buf.len();
+                let counts = enc.counts();
+                let offsets = enc.finish(&mut buf);
+                let bytes = buf.freeze();
+                let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+                let mut dst = GXRt::new_state().expect("state");
+                let from: Vec<Node> = (0..from_len)
+                    .map(|_| genn::constant(Value::Null, Type::Bottom))
+                    .collect();
+                let mut dec = shared.lock();
+                DecodeImage::with(&mut dec, || {
+                    let mut slice = &bytes[..body_len];
+                    Publish::image_decode(&mut dst.view(), &from, &mut slice)
+                })
+            };
+
+        assert!(decode_publish(&cb1, crate::sig::sys_net_publish::ARITY).is_ok());
+        assert!(matches!(decode_publish(&cb1, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(
+            decode_publish(&cb0, crate::sig::sys_net_publish::ARITY),
+            Err(PackError::InvalidFormat)
+        ));
+
+        let mut dst = GXRt::new_state()?;
+        let mut empty: &[u8] = &[];
+        assert!(matches!(
+            Write::image_decode(&mut dst.view(), &[], &mut empty),
+            Err(PackError::InvalidFormat)
+        ));
+        Ok(())
+    }
 }
