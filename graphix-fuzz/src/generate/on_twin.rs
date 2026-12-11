@@ -35,6 +35,17 @@ pub(crate) enum Fault {
     /// A constant is fired where it is written, so it has no value in an
     /// arm that was not running at the last event.
     InPlace,
+    /// Non-hoistable expressions (0-arg call, `?`, `1/0`, `&mut <const>`) in an
+    /// untaken select arm are hoisted ahead of the block.
+    HoistUntaken,
+}
+
+#[derive(Clone, Copy)]
+enum UntakenKind {
+    ZeroCall,
+    QopCast,
+    DivZero,
+    MutConst,
 }
 
 #[derive(Clone)]
@@ -80,6 +91,8 @@ enum S {
     Sel(E, Vec<(Pat, Option<E>, Vec<S>)>),
     /// `on .. { .. }` in a block, bound to a name or not.
     On(Option<String>, Box<Block>),
+    /// An untaken `select flg { true => <non-hoistable>, false => state <- e }`.
+    Untaken(UntakenKind, usize, E),
 }
 
 enum Clock {
@@ -301,6 +314,16 @@ impl Gen<'_> {
         }
     }
 
+    fn untaken(&mut self, sc: &Scope) -> S {
+        let kind = match self.rng.below(4) {
+            0 => UntakenKind::ZeroCall,
+            1 => UntakenKind::QopCast,
+            2 => UntakenKind::DivZero,
+            _ => UntakenKind::MutConst,
+        };
+        S::Untaken(kind, self.rng.below(STATES), self.value(sc, 1))
+    }
+
     fn stmt(&mut self, sc: &mut Scope, depth: usize, out: &mut Vec<S>) {
         match self.rng.below(14) {
             3 | 4 => {
@@ -388,6 +411,9 @@ impl Gen<'_> {
         for _ in 0..2 + self.rng.below(4) {
             self.stmt(&mut sc, depth, &mut body)
         }
+        if parent.is_none() && chance(self.rng, 0.5) {
+            body.push(self.untaken(&sc));
+        }
         let tail = self.value(&sc, 2);
         Block { clock, body, tail }
     }
@@ -457,6 +483,19 @@ fn on_s(s: &S) -> String {
         }
         S::On(None, b) => on_block(b),
         S::On(Some(n), b) => format!("let {n} = {}", on_block(b)),
+        S::Untaken(kind, i, e) => {
+            let dead = match kind {
+                UntakenKind::ZeroCall => format!("{{ let u = booma(); a{i} <- u }}"),
+                UntakenKind::QopCast => {
+                    format!("{{ let u = cast<i64>(\"bad\")?; a{i} <- u }}")
+                }
+                UntakenKind::DivZero => format!("{{ let u = 1 / 0; a{i} <- u }}"),
+                UntakenKind::MutConst => {
+                    format!("{{ let mr = &mut 0; *mr <- 7; a{i} <- *mr }}")
+                }
+            };
+            format!("select flg {{ true => {dead}, false => a{i} <- {} }}", on_e(e))
+        }
     }
 }
 
@@ -595,6 +634,51 @@ impl Hand<'_> {
             S::On(Some(n), b) => {
                 format!("let {n} = {}", hand_block(b, self.fault, self.ids))
             }
+            S::Untaken(kind, i, e) => {
+                let flg = self.at("flg");
+                let clk = self.clock.clone();
+                let dead = if self.fault == Fault::HoistUntaken {
+                    let expr = match kind {
+                        UntakenKind::ZeroCall => "boomb()",
+                        UntakenKind::QopCast => "cast<i64>(\"bad\")?",
+                        UntakenKind::DivZero => "(1 / 0)",
+                        UntakenKind::MutConst => "(&mut 0)",
+                    };
+                    let u = self.sample(
+                        format!("uh{}_at{}", self.samples.len(), self.id),
+                        expr.to_string(),
+                    );
+                    match kind {
+                        UntakenKind::MutConst => {
+                            format!("{{ *{u} <- 7; b{i} <- *{u} }}")
+                        }
+                        _ => format!("b{i} <- {u}"),
+                    }
+                } else {
+                    match kind {
+                        UntakenKind::ZeroCall => {
+                            format!("{{ let u = {clk} ~! boomb(); b{i} <- u }}")
+                        }
+                        UntakenKind::QopCast => {
+                            format!(
+                                "{{ let u = {clk} ~! cast<i64>(\"bad\")?; b{i} <- u }}"
+                            )
+                        }
+                        UntakenKind::DivZero => {
+                            format!("{{ let u = {clk} ~! (1 / 0); b{i} <- u }}")
+                        }
+                        UntakenKind::MutConst => {
+                            format!(
+                                "{{ let mr = {clk} ~! (&mut 0); *mr <- 7; b{i} <- *mr }}"
+                            )
+                        }
+                    }
+                };
+                format!(
+                    "select {flg} {{ true => {dead}, false => b{i} <- {} }}",
+                    self.root(e)
+                )
+            }
         }
     }
 }
@@ -661,6 +745,13 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   let r = &x;
   let h = |q: i64| q * 2 + y;
   let h2 = |p: i64, q: i64| p + count(q);
+  let flg = false;
+  let ha = 0;
+  let hb = 0;
+  let ea = 0;
+  let eb = 0;
+  let booma = || {{ ha <- 1; 99 }};
+  let boomb = || {{ hb <- 1; 99 }};
 "
     );
     for side in ["a", "b"] {
@@ -668,8 +759,12 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
             let _ = writeln!(code, "  let {side}{i} = 0;");
         }
     }
-    let _ = writeln!(code, "  let va = {on};\n  let vb = {hand};");
-    let mut held = Vec::new();
+    let _ = writeln!(
+        code,
+        "  let va = {{ catch(e) ea <- e ~ (ea + 1); {on} }};\n  \
+           let vb = {{ catch(e) eb <- e ~ (eb + 1); {hand} }};"
+    );
+    let mut held = vec!["ha == hb".to_string(), "ea == eb".to_string()];
     for v in (0..STATES).map(|i| i.to_string()).chain(["v".to_string()]) {
         for side in ["a", "b"] {
             let (t, s) = (
@@ -745,5 +840,51 @@ mod test {
         for (i, n) in seen.iter().enumerate() {
             assert!(n * 100 / N >= 10, "shape {i} in only {n}/{N}")
         }
+    }
+
+    /// Untaken select arms holding 0-arg calls, `?`, `1/0`, and `&mut <const>`
+    /// appear in generated on twins, hold cleanly, and `Fault::HoistUntaken`
+    /// trips `Pair::Twin`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_twin_untaken_arms_hold_and_catch_hoist_fault() {
+        use crate::{Pair, check};
+        use std::time::Duration;
+
+        let mut rng = Rng::new(0x0a77);
+        let mut seen = [0usize; 4];
+        let mut hold_progs = Vec::new();
+        for _ in 0..200 {
+            let p = gen_on_twin(&mut rng);
+            let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
+            let marks = [
+                on.contains("booma()"),
+                on.contains("cast<i64>(\"bad\")?"),
+                on.contains("1 / 0"),
+                on.contains("&mut 0"),
+            ];
+            for (c, m) in seen.iter_mut().zip(marks) {
+                *c += m as usize;
+            }
+            if hold_progs.len() < 8 && marks.iter().any(|&m| m) {
+                hold_progs.push(p);
+            }
+        }
+        for (i, c) in seen.iter().enumerate() {
+            assert!(*c >= 8, "untaken kind {i} in only {c}/200");
+        }
+        let timeout = Duration::from_secs(60);
+        for p in &hold_progs {
+            let d = check(p, timeout).await;
+            assert!(d.is_none(), "untaken on twin diverged: {d:?}\n{p}");
+        }
+        let mut rng = Rng::new(0x0a78);
+        let mut caught = 0;
+        for _ in 0..32 {
+            let p = gen_on_twin_faulty(&mut rng, Fault::HoistUntaken);
+            if matches!(check(&p, timeout).await, Some(d) if d.pair == Pair::Twin) {
+                caught += 1;
+            }
+        }
+        assert!(caught >= 4, "Fault::HoistUntaken caught in only {caught}/32");
     }
 }

@@ -4,10 +4,11 @@
 //! the statements it produced; the caller owns the statement list.
 
 use super::{
-    GenCfg, GenCtx, GenStats, chance, exprs,
+    GenCfg, GenCtx, GenStats, chance, exprs, patterns,
     types::{self, GenType, I64, Label},
 };
 use crate::mutate::Rng;
+use compact_str::format_compact;
 
 /// Two distinct numeric types for a monomorphization pair, from the
 /// full 14-type family.
@@ -264,6 +265,141 @@ pub(super) fn gen_labeled_hof(
     stmts
 }
 
+/// Polymorphic higher-order functions with optional labeled defaults and
+/// `select` arms over `fn` types: callers omit vs supply optional labels, pass
+/// default-carrying functions through views, and dispatch over tagged, paired,
+/// or nullable function unions.
+pub(super) fn gen_poly_opt_hof(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+) -> Vec<String> {
+    stats.poly_opt_hof = true;
+    let n = exprs::gen_typed(ctx, rng, &I64, 1);
+    let s = exprs::gen_typed(ctx, rng, &GenType::Str, 1);
+    let flag = exprs::gen_typed(ctx, rng, &GenType::Bool, 1);
+    let d0 = 1 + rng.below(9);
+    let d1 = 2 + rng.below(9);
+    let r = ctx.fresh();
+    let stmts = match rng.below(4) {
+        0 => {
+            let (outer, cb, got) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+            let (r1, r2) = (ctx.fresh(), ctx.fresh());
+            if rng.below(2) == 0 {
+                vec![
+                    format!(
+                        "let {outer} = 'c: Any |f: fn(?#extra: 'c = i64, x: 'c) -> 'c| \
+                         -> [fn(?#extra: 'c = i64, x: 'c) -> 'c, null] \
+                         select ({flag}) {{ true => f, false => null }}"
+                    ),
+                    format!(
+                        "let {cb} = |#extra: i64 = i64:{d0}, x: i64| -> i64 (extra + x)"
+                    ),
+                    format!("let {got}: [fn(x: i64) -> i64, null] = {outer}({cb})"),
+                    format!(
+                        "let {r1} = select {got} {{ null as _ => i64:0, g => g({n}) }}"
+                    ),
+                    format!("let {r2} = {cb}({n}) + {cb}(#extra: i64:{d1}, {n})"),
+                    format!("let {r} = {r1} + {r2}"),
+                ]
+            } else {
+                vec![
+                    format!(
+                        "let {outer} = 'c: Any |f: fn(?#extra: 'c, x: 'c) -> 'c| \
+                         -> [fn(x: 'c) -> 'c, null] select ({flag}) {{ true => f, false => null }}"
+                    ),
+                    format!(
+                        "let {cb} = |#extra: [i64, string] = i64:{d0}, x: [i64, string]| \
+                         -> [i64, string] select x {{ i64 as _ => extra, string as t => t }}"
+                    ),
+                    format!("let {got} = {outer}({cb})"),
+                    format!(
+                        "let {r} = select {got} {{ \
+                         null as _ => i64:0, \
+                         g => select g({s}) {{ i64 as k => k, string as t => str::len(t) }} \
+                         }}"
+                    ),
+                ]
+            }
+        }
+        1 => {
+            let (mk, f, f2) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+            let (r1, r2, r3) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+            vec![
+                format!(
+                    "let {mk} = |k: i64| |#d = i64:{d0}, x: i64| -> string \"[d]:[x + k]\""
+                ),
+                format!(
+                    "let {f} = |#w: fn(?#d: 'z, x: i64) -> string = {mk}(i64:0), y: 'z, x: i64| \
+                     -> string select ({flag}) {{ true => w(x), false => w(#d: y, x) }}"
+                ),
+                format!(
+                    "let {f2} = |#w: fn(?#d: 'z, x: i64) -> string = {mk}(i64:1), x: i64| \
+                     -> string w(x)"
+                ),
+                format!("let {r1} = str::len({f}(i64:{d1}, {n}))"),
+                format!(
+                    "let {r2} = str::len({f}(#w: |#d = {s}, x: i64| -> string \"[d]:[x]\", {s}, {n}))"
+                ),
+                format!("let {r3} = str::len({f2}({n}))"),
+                format!("let {r} = {r1} + {r2} + {r3}"),
+            ]
+        }
+        2 => {
+            let (hof, fv) = (ctx.fresh(), ctx.fresh());
+            let (r1, r2) = (ctx.fresh(), ctx.fresh());
+            vec![
+                format!(
+                    "let {hof}: [fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64, null] = \
+                     select ({flag}) {{ true => |cb: fn(x: i64) -> i64| cb({n}), false => null }}"
+                ),
+                format!(
+                    "let {r1} = select {hof} {{ \
+                     null as _ => i64:0, \
+                     h => h(|#opt: i64 = i64:{d0}, x: i64| opt + x) \
+                     }}"
+                ),
+                format!(
+                    "let {fv}: [`WithOpt(fn(?#d: i64, x: i64) -> i64), `Plain(fn(x: i64) -> i64)] = \
+                     select ({flag}) {{ \
+                       true => `WithOpt(|#d: i64 = i64:{d0}, x: i64| d + x), \
+                       false => `Plain(|x: i64| x * i64:2) \
+                     }}"
+                ),
+                format!(
+                    "let {r2} = select {fv} {{ \
+                     `WithOpt(g) => g({n}) + g(#d: i64:{d1}, {n}), \
+                     `Plain(g) => g({n}) \
+                     }}"
+                ),
+                format!("let {r} = {r1} + {r2}"),
+            ]
+        }
+        _ => {
+            let (id, use_id, ft) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+            vec![
+                format!("let {id} = |x: 'a| -> 'a x"),
+                format!("let {use_id} = |g: fn(x: i64) -> i64, v: i64| -> i64 g(v)"),
+                format!(
+                    "let {ft}: [(i64, fn(?#d: i64, x: i64) -> i64), (string, fn(x: i64) -> i64)] = \
+                     select ({flag}) {{ \
+                       true => ({n}, |#d: i64 = i64:{d0}, x: i64| d + x), \
+                       false => ({s}, {id}) \
+                     }}"
+                ),
+                format!(
+                    "let {r} = {use_id}({id}, {n}) + select {ft} {{ \
+                     (i64, _) as (k, g) => g(k) + g(#d: i64:{d1}, k), \
+                     (string, _) as (t, g) => g(str::len(t)) \
+                     }}"
+                ),
+            ]
+        }
+    };
+    ctx.push(r, I64);
+    stmts
+}
+
 /// A polymorphic lambda binding in the explicit constraint form
 /// (`let g = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y`) plus, with
 /// `p_mono_pair`, two immediate call-site bindings at distinct numeric
@@ -354,14 +490,17 @@ fn poly_body(rng: &mut Rng, params: &[String]) -> String {
 }
 
 /// The shadowed-lambda template: bind a lambda `f`, bind a wrapper that
-/// calls `f`, rebind `f`, then call the wrapper. Resolution must use the
-/// wrapper's captured first `f`, not the name.
+/// calls `f`, rebind `f`, then call the wrapper; or (when `!ctx.codecs`)
+/// pass shadowed free-variable or polymorphic closures to a dynamic HOF.
 pub(super) fn gen_shadowed_lambda_template(
     ctx: &mut GenCtx,
     rng: &mut Rng,
     cfg: &GenCfg,
     stats: &mut GenStats,
 ) -> Vec<String> {
+    if !ctx.codecs && rng.below(2) == 0 {
+        return gen_shadowed_dyn_hof(ctx, rng, stats);
+    }
     stats.lambda_rebind = true;
     let ty = types::numeric_type(rng);
     let t = ty.render();
@@ -401,9 +540,68 @@ pub(super) fn gen_shadowed_lambda_template(
     stmts
 }
 
+/// Shadowed free-variable closures and polymorphic-enclosing closures passed
+/// statically to a dynamic HOF wired via `<-`, exercising kernel reuse across
+/// capture BindId order flips and distinct enclosing instantiations.
+fn gen_shadowed_dyn_hof(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+) -> Vec<String> {
+    stats.shadowed_dyn_hof = true;
+    stats.lambda_rebind = true;
+    let a = exprs::gen_typed(ctx, rng, &I64, 1);
+    let b = exprs::gen_typed(ctx, rng, &I64, 1);
+    let c = exprs::gen_typed(ctx, rng, &I64, 1);
+    let res = ctx.fresh();
+    let stmts = if rng.below(2) == 0 {
+        let (mk, hdyn, hof, r1, r2) =
+            (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
+        vec![
+            format!(
+                "let {mk} = |x: i64, h: fn(g: fn(y: i64) -> i64) -> i64| -> i64 \
+                 {{ let g = |y: i64| -> i64 x + y; h(g) }}"
+            ),
+            format!("let {hdyn}: fn(g: fn(y: i64) -> i64) -> i64 = never()"),
+            format!("let {r1} = {mk}({a}, {hdyn})"),
+            format!(
+                "let {hof} = {{ let x = {b}; |g: fn(y: i64) -> i64| -> i64 g(i64:1) * i64:10 + x }}"
+            ),
+            format!("let {r2} = {mk}({c}, {hdyn})"),
+            format!("{hdyn} <- {hof}"),
+            format!("let {res} = {r1} + {r2}"),
+        ]
+    } else {
+        let tag = format_compact!("Tg{}", ctx.fresh());
+        let (mk, hdyn, hof, r1, r2) =
+            (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
+        vec![
+            format!("type {tag}<'a> = Abstract<i64>"),
+            format!("impl Eq for {tag}<i64> {{ let eq = |a, b| a.0 == b.0 }}"),
+            format!("impl Eq for {tag}<string> {{ let eq = |a, b| false }}"),
+            format!(
+                "let {mk} = |w: 'a, h: fn(p: fn(x: i64) -> bool) -> bool| -> bool \
+                 {{ let chk = |t: {tag}<'a>| t == t; \
+                 let g = |x: i64| {{ let t: {tag}<'a> = {tag}(x); chk(t) }}; h(g) }}"
+            ),
+            format!("let {hdyn}: fn(p: fn(x: i64) -> bool) -> bool = never()"),
+            format!("let {hof} = |p: fn(x: i64) -> bool| -> bool p({a})"),
+            format!("let {r1} = {mk}(i64:0, {hdyn})"),
+            format!("let {r2} = {mk}(\"hi\", {hdyn})"),
+            format!("{hdyn} <- {hof}"),
+            format!(
+                "let {res} = select ({r1}, {r2}) {{ (true, false) => i64:1, _ => i64:0 }}"
+            ),
+        ]
+    };
+    ctx.push(res, I64);
+    stmts
+}
+
 /// A lambda whose select merges an ok arm with an `error(...)` arm, so
 /// its return type is the union `[T, Error<E>]`, plus a call-site
-/// binding consumed by one of the three legal error consumers.
+/// binding consumed by one of the legal error consumers; also emits
+/// `[bool, Error<`Bad>]` consumed by `?` and `$` and `NoError`-bounded `?`.
 pub(super) fn gen_error_arm_lambda(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -411,6 +609,9 @@ pub(super) fn gen_error_arm_lambda(
     stats: &mut GenStats,
 ) -> Vec<String> {
     stats.error_lambda = true;
+    if rng.below(5) < 2 {
+        return gen_bool_error_qop(ctx, rng, stats);
+    }
     let f = ctx.name_for_bind(rng, cfg);
     // mask any shadowed binding; the union return keeps f out of the
     // callable vocabulary
@@ -433,6 +634,62 @@ pub(super) fn gen_error_arm_lambda(
     let call = ctx.fresh();
     let stmts = vec![lam, format!("let {call} = {consume}")];
     ctx.push(call, ret);
+    stmts
+}
+
+/// `[bool, Error<`Bad(i64)>]` consumed by both `?` (under a `catch`) and `$`
+/// across error, `true`, and `false` paths, plus a `NoError`-bounded generic
+/// `?` wrapper.
+fn gen_bool_error_qop(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+) -> Vec<String> {
+    stats.bool_err_qop = true;
+    let f = ctx.fresh();
+    let n = ctx.fresh();
+    let u = ctx.fresh();
+    let (ok_arg, err_arg) = (if rng.below(2) == 0 { "i64:1" } else { "i64:2" }, "i64:0");
+    let mut stmts = vec![
+        format!(
+            "let {f} = |{n}: i64| -> [bool, Error<`Bad(i64)>] \
+             select ({n} % i64:3) {{ i64:0 => error(`Bad({n})), i64:1 => true, _ => false }}"
+        ),
+        format!("let {u} = 'a: NoError |v: ['a, Error<`Bad(i64)>]| -> 'a v?"),
+    ];
+    let (d_ok, d_err, q_ok, q_err) = (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
+    stmts.push(format!(
+        "let {d_ok} = select {f}({ok_arg})$ {{ true => i64:1, false => i64:0 }}"
+    ));
+    stmts.push(format!(
+        "let {d_err} = select {f}({err_arg})$ {{ true => i64:1, false => i64:0 }}"
+    ));
+    stmts.push(format!("println(\"[{d_err}]\")"));
+    if !ctx.codecs {
+        stmts.extend(catch_counter(ctx, rng));
+    }
+    let wrap_catch = |expr: &str| {
+        if !ctx.codecs {
+            expr.to_string()
+        } else {
+            format!("{{ catch(e) i64:-1; {expr} }}")
+        }
+    };
+    stmts.push(format!(
+        "let {q_ok} = {}",
+        wrap_catch(&format!(
+            "select {u}({f}({ok_arg})) {{ true => i64:10, false => i64:20 }}"
+        ))
+    ));
+    stmts.push(format!(
+        "let {q_err} = {}",
+        wrap_catch(&format!(
+            "select {f}({err_arg})? {{ true => i64:10, false => i64:20 }}"
+        ))
+    ));
+    stmts.push(format!("println(\"[{q_err}]\")"));
+    ctx.push(d_ok, I64);
+    ctx.push(q_ok, I64);
     stmts
 }
 
@@ -538,7 +795,7 @@ pub(super) fn gen_ref_stmts(
     let r = ctx.name_for_bind(rng, cfg);
     stmts.push(format!("let {r} = {val}"));
     ctx.push(r.clone(), rty.clone());
-    match rng.below(4) {
+    match rng.below(7) {
         0 => {
             let other = exprs::gen_typed(ctx, rng, &inner, 1);
             let t = ctx.fresh();
@@ -570,6 +827,66 @@ pub(super) fn gen_ref_stmts(
             let arr = ctx.fresh();
             stmts.push(format!("let {arr} = [{r}, {r}]"));
             ctx.push(arr, GenType::Array(Box::new(rty)));
+        }
+        // struct holding `&mut` with write-through
+        3 if var_target => {
+            stats.escaping_mut_ref = true;
+            let (st, tmp) = (ctx.fresh(), ctx.fresh());
+            let lit = types::literal(rng, &inner);
+            stmts.push(format!("let {st} = {{ cell: {r}, n: i64:1 }}"));
+            stmts.push(format!("let {tmp} = {st}.cell"));
+            stmts.push(format!("*{tmp} <- {lit}"));
+            ctx.push(st, GenType::Struct(vec![("cell".into(), rty), ("n".into(), I64)]));
+        }
+        // escaping `&mut` returned in struct/tuple or captured by a closure via `MutBox<'a>`
+        4 if var_target => {
+            stats.escaping_mut_ref = true;
+            let (t, lit) = (inner.render(), types::literal(rng, &inner));
+            let rd = ctx.fresh();
+            if rng.below(2) == 0 {
+                let (mk, p, loc, bx, tmp) =
+                    (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
+                let init = exprs::gen_typed(ctx, rng, &inner, 1);
+                stmts.push(format!(
+                    "let {mk} = |{p}: {t}| {{ let {loc} = {p}; ({{ box_r: &mut {loc} }}, {loc}) }}"
+                ));
+                stmts.push(format!("let {bx} = {mk}({init})"));
+                stmts.push(format!("let {tmp} = {bx}.0.box_r"));
+                stmts.push(format!("*{tmp} <- {lit}"));
+                stmts.push(format!("let {rd} = *{tmp}"));
+            } else {
+                let mb_ty = format_compact!("Mb{}", ctx.fresh());
+                let (id, p, mb, cl, u) =
+                    (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
+                stmts.push(format!("type {mb_ty}<'a> = &mut 'a"));
+                stmts.push(format!("let {id} = |{p}: {mb_ty}<'a>| -> {mb_ty}<'a> {p}"));
+                stmts.push(format!("let {mb}: {mb_ty}<{t}> = {id}({r})"));
+                stmts.push(format!(
+                    "let {cl} = |{u}: i64| -> {t} {{ *{mb} <- {u} ~ {lit}; *{mb} }}"
+                ));
+                stmts.push(format!("let {rd} = {cl}(i64:1)"));
+            }
+            ctx.push(rd, inner);
+        }
+        // symmetric ref-vs-array-union equality (`&v == [&v]` and `[&v] == &v`)
+        5 => {
+            stats.ref_union_eq = true;
+            let rt = if var_target && rng.below(2) == 0 {
+                format_compact!("&mut {}", inner.render())
+            } else {
+                format_compact!("&{}", inner.render())
+            };
+            let init = if rng.below(2) == 0 {
+                format_compact!("[{r}]")
+            } else {
+                r.clone().into()
+            };
+            let (ru, eq1, eq2) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+            stmts.push(format!("let {ru}: [{rt}, Array<{rt}>] = {init}"));
+            stmts.push(format!("let {eq1} = ({r} == {ru}) == ({ru} == {r})"));
+            stmts.push(format!("let {eq2} = ({r} != {ru}) == ({ru} != {r})"));
+            ctx.push(eq1, GenType::Bool);
+            ctx.push(eq2, GenType::Bool);
         }
         _ => {}
     }
@@ -624,7 +941,44 @@ pub(super) fn gen_rec_lambda(
     ctx.push_entry(f.clone(), super::Entry::Opaque);
     let n = ctx.fresh();
     let m = ctx.fresh();
-    let shape = rng.below(4);
+    let shape = rng.below(6);
+    if shape >= 4 {
+        stats.fold_self_call = true;
+        let ty = format_compact!("Ft{}", ctx.fresh());
+        let p = ctx.fresh();
+        let a = exprs::gen_typed(ctx, rng, &I64, 1);
+        let b = exprs::gen_typed(ctx, rng, &I64, 1);
+        let call = ctx.fresh();
+        let stmts = if shape == 4 {
+            vec![
+                format!("type {ty} = [`Leaf(i64), `Branch(List<{ty}>)]"),
+                format!(
+                    "let rec {f} = |{p}: {ty}| -> i64 select {p} {{ \
+                     `Leaf(x) => x, \
+                     `Branch(cs) => list::fold(cs, i64:0, |acc, c| acc + {f}(c)) \
+                     }}"
+                ),
+                format!(
+                    "let {call} = {f}(`Branch([<`Leaf({a}), `Branch([<`Leaf({b}), `Leaf(i64:3)>])>]))"
+                ),
+            ]
+        } else {
+            vec![
+                format!("type {ty} = [`Leaf(i64), `Node(Map<string, {ty}>)]"),
+                format!(
+                    "let rec {f} = |{p}: {ty}| -> i64 select {p} {{ \
+                     `Leaf(x) => x, \
+                     `Node(m) => map::fold(m, i64:0, |acc, c| acc + {f}(c)) \
+                     }}"
+                ),
+                format!(
+                    "let {call} = {f}(`Node({{\"a\" => `Leaf({a}), \"b\" => `Node({{\"c\" => `Leaf({b})}})}}))"
+                ),
+            ]
+        };
+        ctx.push(call, I64);
+        return stmts;
+    }
     // the tail loop's accumulator, which the base arm returns
     let acc = (shape == 1).then(|| ctx.fresh());
     let mark = ctx.mark();
@@ -763,12 +1117,321 @@ fn result_lets(ctx: &mut GenCtx, n: &str, s: &str) -> Vec<String> {
     stmts
 }
 
+/// Contravariant (`Consumer<'a>`, `OptConsumer<'a>`) and invariant
+/// (`MutBox<'a>`) parametric typedefs exercised across subtype coercions and
+/// generic wrappers.
+fn gen_variance_typedefs(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    n: &str,
+    s: &str,
+) -> Vec<String> {
+    stats.variance_typedef = true;
+    let cons = format_compact!("Cons{}", ctx.fresh());
+    let optc = format_compact!("OptC{}", ctx.fresh());
+    let mbox = format_compact!("MBox{}", ctx.fresh());
+    let (wide, narrow, use_c, optf, optg, cell, mb, pass, r) = (
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+    );
+    let invopt = format_compact!("InvOpt{}", ctx.fresh());
+    let (invf, inv_pass, invg) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+    let mut stmts = vec![
+        format!("type {cons}<'a> = fn(x: 'a) -> i64"),
+        format!(
+            "let {wide}: {cons}<[i64, string]> = |x: [i64, string]| \
+             select x {{ i64 as k => k, string as t => str::len(t) }}"
+        ),
+        format!("let {narrow}: {cons}<i64> = {wide}"),
+        format!("let {use_c} = |c: {cons}<'a>, v: 'a| -> i64 c(v)"),
+        format!("type {optc}<'a> = fn(?#d: 'a = i64, x: i64) -> i64"),
+        format!(
+            "let {optf}: {optc}<[i64, string]> = |#d = i64:1, x: i64| \
+             x + select d {{ i64 as k => k, string as t => str::len(t) }}"
+        ),
+        format!("let {optg}: {optc}<i64> = {optf}"),
+        format!("type {invopt}<'a> = fn(?#d: 'a, x: i64) -> i64"),
+        format!("let {invf}: {invopt}<i64> = |#d: i64 = i64:2, x: i64| d + x"),
+        format!("let {inv_pass} = |f: {invopt}<'a>| -> {invopt}<'a> f"),
+        format!("let {invg} = {inv_pass}({invf})"),
+        format!("type {mbox}<'a> = &mut 'a"),
+        format!("let {cell} = {n}"),
+        format!("let {mb}: {mbox}<i64> = &mut {cell}"),
+        format!("let {pass} = |b: {mbox}<'a>| -> {mbox}<'a> b"),
+    ];
+    let mb2 = ctx.fresh();
+    stmts.push(format!("let {mb2} = {pass}({mb})"));
+    if !ctx.codecs && rng.below(2) == 0 {
+        stmts.push(format!("*{mb2} <- i64:{}", 1 + rng.below(20)));
+    }
+    stmts.push(format!(
+        "let {r} = {narrow}({n}) + {use_c}({wide}, {s}) + {optg}({n}) + {optg}(#d: i64:3, {n}) + {invg}({n}) + {invg}(#d: i64:4, {n}) + *{mb2}"
+    ));
+    ctx.push(r, I64);
+    stmts
+}
+
+/// Mutually recursive typedef unions matched in `select`, including subtype
+/// narrowing across nested recursive typedefs.
+fn gen_nested_rec_typedef_select(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    n: &str,
+    s: &str,
+) -> Vec<String> {
+    stats.nested_rec_typedef = true;
+    let suf = ctx.fresh();
+    let (sup_a, sup_b, sub_a, sub_b) = (
+        format_compact!("SupA{suf}"),
+        format_compact!("SupB{suf}"),
+        format_compact!("SubA{suf}"),
+        format_compact!("SubB{suf}"),
+    );
+    let (x, y, r) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+    let init_x = match rng.below(3) {
+        0 => format!("`Node(`Val({n}))"),
+        1 => format!("`Node(`Str({s}))"),
+        _ => format!("`Node(`Node(`Leaf({n})))"),
+    };
+    let init_y = if rng.below(2) == 0 {
+        format!("`Node(`Val({n}))")
+    } else {
+        format!("({n}, {s})")
+    };
+    let stmts = vec![
+        format!("type {sup_a} = [`Node({sup_b}), `Leaf(i64)]"),
+        format!("type {sup_b} = [`Node({sup_a}), `Val(i64), `Str(string)]"),
+        format!("type {sub_a} = [`Node({sub_b}), `Leaf(i64)]"),
+        format!("type {sub_b} = [`Node({sub_a}), `Val(i64)]"),
+        format!("let {x}: ({sup_a}, i64) = ({init_x}, {n})"),
+        format!("let {y}: [{sup_a}, (i64, string)] = {init_y}"),
+        format!(
+            "let {r} = select {x} {{ \
+               ({sub_a}, i64) as (v, k) => select v {{ \
+                 `Node(`Val(m)) => m + k, \
+                 `Node(`Node(`Leaf(m))) => m + k, \
+                 `Node(`Node(`Node(_))) => k, \
+                 `Leaf(m) => m \
+               }}, \
+               (_, k) => k \
+             }} + select {y} {{ \
+               {sup_a} as v => select v {{ \
+                 `Node(`Val(m)) => m, \
+                 `Node(`Str(t)) => str::len(t), \
+                 `Node(`Node(_)) => i64:2, \
+                 `Leaf(m) => m \
+               }}, \
+               (i64, string) as (k, t) => k + str::len(t) \
+             }}"
+        ),
+    ];
+    ctx.push(r, I64);
+    stmts
+}
+
+/// Parameterized `Abstract<'a>` with `impl Cast`, `impl Eq`, and reverse
+/// `impl Ord`, used as `Map` keys in `map::map`/`map::fold`/`map::find` and
+/// cast through `Any` across matching and mismatched type parameters.
+fn gen_param_abstract_map_cast(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    n: &str,
+) -> Vec<String> {
+    stats.param_abstract_cast = true;
+    let suf = ctx.fresh();
+    let bx = format_compact!("Bx{suf}");
+    let vlt = format_compact!("Vl{suf}");
+    let (m, m2, fsum, fkv, found, a, same, cross, ucast, blocked, r) = (
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
+    );
+    let k1 = 1 + rng.below(5);
+    let k2 = k1 + 1 + rng.below(5);
+    let stmts = vec![
+        format!("type {bx}<'a> = Abstract<'a>"),
+        format!(
+            "impl Cast for {bx}<i64> {{ let to_value = |b: {bx}<i64>| b.0 + i64:10 }}"
+        ),
+        format!("impl Cast for {bx}<string> {{}}"),
+        format!("impl Eq for {bx}<i64> {{ let eq = |x, y| x.0 == y.0 }}"),
+        format!(
+            "impl Ord for {bx}<i64> {{ let cmp = |x, y| select x.0 > y.0 {{ \
+             true => `Less, \
+             false => select x.0 == y.0 {{ true => `Equal, false => `Greater }} }} }}"
+        ),
+        format!(
+            "let {m}: Map<{bx}<i64>, i64> = {{{bx}({n}) => i64:{k1}, {bx}({n} + i64:1) => i64:{k2}}}"
+        ),
+        format!("let {m2} = map::map({m}, |v| v + i64:1)"),
+        format!("let {fsum} = map::fold({m2}, i64:0, |acc, v| acc + v)"),
+        format!("let {fkv} = map::fold_kv({m2}, i64:0, |acc, k, v| acc + k.0 + v)"),
+        format!(
+            "let {found} = select map::find({m2}, |v| v > i64:0) {{ null as _ => i64:0, v => v }}"
+        ),
+        format!("let {a}: Any = {bx}({n})"),
+        format!("let {same} = cast<{bx}<i64>>({a})$.0"),
+        format!("let {cross} = str::len(cast<{bx}<string>>({a})$.0)"),
+        format!(
+            "let {ucast} = select cast<[{bx}<string>, null]>({a})$ {{ \
+             {bx}<string> as b => str::len(b.0), null as _ => i64:0 }}"
+        ),
+        format!("type {vlt}<'a> = Abstract<'a>"),
+        format!("impl Cast for {vlt}<string> {{}}"),
+        format!(
+            "let {blocked} = {{ let va: Any = {vlt}({n}); \
+             select cast<{vlt}<string>>(va) {{ error as _ => i64:1, _ => i64:0 }} }}"
+        ),
+        format!(
+            "let {r} = {fsum} + {fkv} + {found} + {same} + {cross} + {ucast} + {blocked}"
+        ),
+    ];
+    ctx.push(r, I64);
+    stmts
+}
+
+/// `array::fold`/`list::fold`/`map::fold` with `never()` as initializer across
+/// tuple, string, float, bool, and scalar accumulators (observed via `println`
+/// so bottom does not blank the enclosing tail).
+fn gen_fold_bottom_init(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    n: &str,
+) -> Vec<String> {
+    stats.fold_bottom_init = true;
+    let bot = format_compact!("Bot{}", ctx.fresh());
+    let (df, ok) = (ctx.fresh(), ctx.fresh());
+    let kind = rng.below(3);
+    let fold_expr = match rng.below(5) {
+        0 => match kind {
+            0 => format!(
+                "array::fold([{n}, i64:2], b, |a: (i64, i64), x| (a.0 + x, a.1 + i64:1))"
+            ),
+            1 => format!(
+                "list::fold([<{n}, i64:2>], b, |a: (i64, i64), x| (a.0 + x, a.1 + i64:1))"
+            ),
+            _ => format!(
+                "map::fold({{\"k\" => {n}}}, b, |a: (i64, i64), x| (a.0 + x, a.1 + i64:1))"
+            ),
+        },
+        1 => match kind {
+            0 => format!("array::fold([{n}, i64:2], b, |a: string, x| \"[a][x]\")"),
+            1 => format!("list::fold([<{n}, i64:2>], b, |a: string, x| \"[a][x]\")"),
+            _ => format!("map::fold({{\"k\" => {n}}}, b, |a: string, x| \"[a][x]\")"),
+        },
+        2 => match kind {
+            0 => format!("array::fold([{n}, i64:2], b, |a: f64, x| a + f64:1.0)"),
+            1 => format!("list::fold([<{n}, i64:2>], b, |a: f64, x| a + f64:1.0)"),
+            _ => format!("map::fold({{\"k\" => {n}}}, b, |a: f64, x| a + f64:1.0)"),
+        },
+        3 => match kind {
+            0 => format!("array::fold([{n}, i64:2], b, |a: bool, x| a && (x > i64:0))"),
+            1 => format!("list::fold([<{n}, i64:2>], b, |a: bool, x| a && (x > i64:0))"),
+            _ => format!("map::fold({{\"k\" => {n}}}, b, |a: bool, x| a && (x > i64:0))"),
+        },
+        _ => match kind {
+            0 => format!("array::fold([{n}, i64:2], b, |a: i32, x| a + i32:1)"),
+            1 => format!("list::fold([<{n}, i64:2>], b, |a: i32, x| a + i32:1)"),
+            _ => format!("map::fold({{\"k\" => {n}}}, b, |a: i32, x| a + i32:1)"),
+        },
+    };
+    let stmts = vec![
+        format!("type {bot} = _"),
+        format!("let {df} = {{ let b: {bot} = never(); {fold_expr} }}"),
+        format!("println(\"[{df}]\")"),
+        format!("let {ok} = {n} + i64:1"),
+    ];
+    ctx.push(ok, I64);
+    stmts
+}
+
+/// Constructor trait with optional labeled / reordered arguments and positional
+/// `self<'a>`, implemented for `Array<'_>`, `List<'_>`, and a 2-hop alias to a
+/// local abstract container.
+fn gen_ctor_labeled_trait(
+    ctx: &mut GenCtx,
+    rng: &mut Rng,
+    stats: &mut GenStats,
+    n: &str,
+) -> Vec<String> {
+    stats.ctor_labeled_trait = true;
+    stats.alias_trait_target = true;
+    let suf = ctx.fresh();
+    let tr = format_compact!("CTr{suf}");
+    let bag = format_compact!("Bag{suf}");
+    let bag1 = format_compact!("BagA{suf}");
+    let bag2 = format_compact!("BagB{suf}");
+    let r = ctx.fresh();
+    let by = 1 + rng.below(7);
+    let sc = 1 + rng.below(4);
+    let stmts = vec![
+        format!(
+            "trait {tr} {{ \
+               val step: fn(?#by: i64, ?#scale: i64, self<'a>, extra: i64) -> i64; \
+               val at_second: fn(?#off: i64, k: i64, self<'a>) -> i64 \
+             }}"
+        ),
+        format!(
+            "impl {tr} for Array<'_> {{ \
+               let step = |#by = i64:10, #scale = i64:2, xs, extra| array::len(xs) * scale + by + extra; \
+               let at_second = |#off = i64:1, k, xs| array::len(xs) + k + off \
+             }}"
+        ),
+        format!(
+            "impl {tr} for List<'_> {{ \
+               let step = |#by = i64:5, #scale = i64:3, xs, extra| list::len(xs) * scale + by + extra; \
+               let at_second = |#off = i64:2, k, xs| list::len(xs) + k + off \
+             }}"
+        ),
+        format!("type {bag}<'a> = Abstract<Array<'a>>"),
+        format!("type {bag1}<'a> = {bag}<'a>"),
+        format!("type {bag2}<'a> = {bag1}<'a>"),
+        format!(
+            "impl {tr} for {bag2}<'_> {{ \
+               let step = |#by = i64:7, #scale = i64:4, b, extra| array::len(b.0) * scale + by + extra; \
+               let at_second = |#off = i64:3, k, b| array::len(b.0) + k + off \
+             }}"
+        ),
+        format!(
+            "let {r} = {tr}::step([{n}, i64:1], i64:3) \
+             + {tr}::step(#by: i64:{by}, [{n}], i64:2) \
+             + {tr}::step(#scale: i64:{sc}, #by: i64:{by}, [<{n}, i64:4>], i64:1) \
+             + {tr}::step(#scale: i64:{sc}, {bag}([{n}, i64:2]), i64:5) \
+             + {tr}::at_second({n}, [{n}]) \
+             + {tr}::at_second(#off: i64:{by}, {n}, [<{n}>])"
+        ),
+    ];
+    ctx.push(r, I64);
+    stmts
+}
+
 /// A value of a shape `random_type` never draws, built and consumed in
 /// place, its consumer bound as an `i64`: a primitive union read by a
 /// type test, an option of a composite, a variant nested in a struct, a
 /// recursive typedef with a `let rec` builder and consumer, a union of
-/// runtime forms, or Results bound before they are consumed. Each crosses
-/// a kernel as an opaque value.
+/// runtime forms, Results bound before they are consumed, contravariant /
+/// invariant typedefs, nested recursive typedef unions, parameterized abstract
+/// `Cast`/`Eq`/`Ord` maps, nested partial struct patterns, bottom-init folds,
+/// or constructor traits with optional labeled arguments.
 pub(super) fn gen_shape_template(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -777,7 +1440,7 @@ pub(super) fn gen_shape_template(
     stats.shape = true;
     let n = exprs::gen_typed(ctx, rng, &I64, 1);
     let s = exprs::gen_typed(ctx, rng, &GenType::Str, 1);
-    match rng.below(6) {
+    match rng.below(12) {
         4 => {
             stats.kind_union = true;
             return kind_union(ctx, rng, &n, &s);
@@ -786,6 +1449,18 @@ pub(super) fn gen_shape_template(
             stats.result_let = true;
             return result_lets(ctx, &n, &s);
         }
+        6 => return gen_variance_typedefs(ctx, rng, stats, &n, &s),
+        7 => return gen_nested_rec_typedef_select(ctx, rng, stats, &n, &s),
+        8 => return gen_param_abstract_map_cast(ctx, rng, stats, &n),
+        9 => {
+            stats.nested_partial_struct = true;
+            let r = ctx.fresh();
+            let sel = patterns::nested_partial_struct_select(ctx, rng, 1);
+            ctx.push(r.clone(), I64);
+            return vec![format!("let {r} = {sel}")];
+        }
+        10 => return gen_fold_bottom_init(ctx, rng, stats, &n),
+        11 => return gen_ctor_labeled_trait(ctx, rng, stats, &n),
         _ => (),
     }
     let v = ctx.fresh();
@@ -954,5 +1629,125 @@ mod test {
                 assert!(!rec[0].starts_with("#[tail_recursive]"), "{}", rec[0]);
             }
         }
+    }
+
+    /// Every Wave 4 template in `funcs` and `patterns` parses, typechecks, and
+    /// agrees across differential execution modes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave4_func_and_shape_templates_check_and_run() {
+        let timeout = Duration::from_secs(60);
+        let cfg = GenCfg::default();
+        let mut rng = Rng::new(0x5a4e);
+        let mut progs: Vec<(&str, String)> = Vec::new();
+        let wrap = |stmts: Vec<String>, tail: &str| {
+            format!("{{ {}; {tail} }}", stmts.join("; "))
+        };
+        for _ in 0..8 {
+            let mut ctx = GenCtx::new();
+            let (vn, vs) = (ctx.fresh(), ctx.fresh());
+            ctx.push(vn.clone(), I64);
+            ctx.push(vs.clone(), GenType::Str);
+            let mut pre = vec![format!("let {vn} = i64:5"), format!("let {vs} = \"hi\"")];
+            let mut st = GenStats::default();
+            pre.extend(gen_poly_opt_hof(&mut ctx, &mut rng, &mut st));
+            progs.push(("poly_opt_hof", wrap(pre, &vn)));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts =
+                gen_variance_typedefs(&mut ctx, &mut rng, &mut st, "i64:3", "\"ab\"");
+            progs.push(("variance_typedefs", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_nested_rec_typedef_select(
+                &mut ctx, &mut rng, &mut st, "i64:3", "\"ab\"",
+            );
+            progs.push(("nested_rec_typedef", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_param_abstract_map_cast(&mut ctx, &mut rng, &mut st, "i64:4");
+            progs.push(("param_abstract_map_cast", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..6 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_fold_bottom_init(&mut ctx, &mut rng, &mut st, "i64:4");
+            progs.push(("fold_bottom_init", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_ctor_labeled_trait(&mut ctx, &mut rng, &mut st, "i64:4");
+            progs.push(("ctor_labeled_trait", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_bool_error_qop(&mut ctx, &mut rng, &mut st);
+            progs.push(("bool_error_qop", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..4 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_shadowed_dyn_hof(&mut ctx, &mut rng, &mut st);
+            progs.push(("shadowed_dyn_hof", wrap(stmts, "i64:0")));
+        }
+        for _ in 0..10 {
+            let mut ctx = GenCtx::new();
+            let sel = patterns::nested_partial_struct_select(&ctx, &mut rng, 1);
+            progs.push(("nested_partial_struct", sel));
+            let vn = ctx.fresh();
+            ctx.push(vn.clone(), I64);
+            let mut st = GenStats::default();
+            let mut stmts = vec![format!("let {vn} = i64:7")];
+            stmts.extend(gen_ref_stmts(&mut ctx, &mut rng, &cfg, &mut st));
+            progs.push(("ref_stmts", wrap(stmts, &vn)));
+        }
+        let mut saw_fold_rec = 0;
+        while saw_fold_rec < 6 {
+            let mut ctx = GenCtx::new();
+            let mut st = GenStats::default();
+            let stmts = gen_rec_lambda(&mut ctx, &mut rng, &cfg, &mut st);
+            if st.fold_self_call {
+                saw_fold_rec += 1;
+                progs.push(("fold_self_call", wrap(stmts, "i64:0")));
+            }
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for (label, prog) in progs {
+            if let Err(e) = check_only(&prog, timeout).await {
+                failures.push(format!("{label} check_only failed: {e}\n{prog}"));
+                continue;
+            }
+            if let Some(d) = crate::check(&prog, timeout).await {
+                failures.push(format!("{label} diverged: {d:?}\n{prog}"));
+                continue;
+            }
+            if label == "nested_partial_struct" {
+                match crate::run_program(
+                    &prog,
+                    graphix_package_core::testing::Mode::Interp,
+                    timeout,
+                )
+                .await
+                {
+                    crate::Outcome::Trace(t) if !t.epochs.is_empty() => {}
+                    other => failures.push(format!(
+                        "{label} produced no value (coverage hole?): {other:?}\n{prog}"
+                    )),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} template failure(s):\n\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
     }
 }

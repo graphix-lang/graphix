@@ -124,13 +124,13 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
     //   7. `sig_w = wrap(5)` (`wrap -> app -> inner -> Sh::sh`)
     //   8. `shared_check` at sample cycles
     let eval_load = |spec: LoadSpec, x: i64| -> i64 {
-        // Private abstract check + load-private impl `PrivH` + host closure `mkc`
-        // We keep the formula exact and deterministic:
+        // Private abstract check + load-private impl `PrivH` + load-local trait `LoadTr`
         //   PrivC contributes +10 (i64) or +20 (string)
         //   PrivH(P(x)) contributes x * 2 + 1
+        //   LoadTr::lv(0) contributes shared_tag
         //   base contributes x * k + add
         let priv_bonus = if spec.str_priv { 20 } else { 10 };
-        x * spec.k + spec.add + priv_bonus + (x * 2 + 1)
+        x * spec.k + spec.add + priv_bonus + (x * 2 + 1) + spec.shared_tag as i64
     };
 
     let mut live_load: Option<usize> = None;
@@ -232,9 +232,10 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
             let sig_val = 5 + loads[sig_idx].sh_add + 5;
             want_sig_check = want_sig_check.wrapping_mul(17).wrapping_add(sig_val);
             let spec = loads[lidx];
-            // `"vN:1"` has length 4 for single-digit N (1..=3)
+            // `"vN:1"` has length 4 for single-digit N (1..=3); `mk_pair(1).1 == 1 + shared_tag`
             let eq_bonus = if spec.shared_eq_12 { 100 } else { 0 };
-            let sh_val = eq_bonus + (spec.shared_tag as i64) * 10 + 4;
+            let pair_bonus = 1 + spec.shared_tag as i64;
+            let sh_val = eq_bonus + (spec.shared_tag as i64) * 10 + 4 + pair_bonus;
             want_shared_check = want_shared_check.wrapping_mul(17).wrapping_add(sh_val);
         }
 
@@ -264,17 +265,23 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
             "{priv_def}\
              type Shared = Abstract<i64>; \
              impl Eq for Shared {{ let eq = |a, b| {eq_body} }}; \
-             impl Display for Shared {{ let fmt = |s| \"v{}:[s.0]\" }}; \
+             impl Display for Shared {{ let fmt = |s| \"v{tag}:[s.0]\" }}; \
              let mk_s = |x: i64| Shared(x); \
-             impl Sh for i64 {{ let sh = |x: i64| x + i64:{} }}; \
+             let mk_pair = |x: i64| -> SharedPair (`Box(Shared(x)), x + i64:{tag}); \
+             trait LoadTr {{ val lv: fn(self) -> i64 }}; \
+             impl LoadTr for i64 {{ let lv = |z: i64| z + i64:{tag} }}; \
+             impl Sh for i64 {{ let sh = |x: i64| x + i64:{sh_add} }}; \
              type PrivP = Abstract<i64>; \
              impl PrivH for PrivP {{ let ph = |p: PrivP| p.0 * i64:2 + i64:1 }}; \
              impl Secret for i64 {{ let sec = |x: i64| x + i64:99 }}; \
              let f = |x: i64, r: &mut i64| -> i64 {{ \
                *r <- c ~ (*r + i64:1); \
-               x * i64:{} + i64:{} + priv_b() + call_ph(PrivP(x)) \
+               x * i64:{k} + i64:{add} + priv_b() + call_ph(PrivP(x)) + LoadTr::lv(i64:0) \
              }}",
-            spec.shared_tag, spec.sh_add, spec.k, spec.add
+            tag = spec.shared_tag,
+            sh_add = spec.sh_add,
+            k = spec.k,
+            add = spec.add,
         );
         raw_string(&body)
     };
@@ -341,11 +348,14 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
       use core;
       use super::{{c, Sh, PrivH, call_ph}};
       trait Secret {{ val sec: fn(self) -> i64 }};
+      type SharedPair = (SharedBox, i64);
+      type SharedBox = [`Box(Shared), `Empty];
       type Shared;
       impl Eq for Shared;
       impl Display for Shared;
       impl Sh for i64;
       val mk_s: fn(x: i64) -> Shared;
+      val mk_pair: fn(x: i64) -> SharedPair;
       val f: fn(x: i64, r: &mut i64) -> i64
     }};
     source src
@@ -371,9 +381,12 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
   let sig_chk = i64:0;
   sig_chk <- select c {{ {check_arms_sig}_ => never() }};
   let sh_eq = (c ~ held_s) == d::mk_s(c ~ i64:2);
+  let sh_pair = d::mk_pair(c ~ i64:1);
+  let sh_p = select sh_pair {{ (`Box(_), k) => k, (`Empty, _) => i64:0 }};
   let sh_str = \"[c ~ held_s]\";
   let sh_val = (select sh_eq {{ true => i64:100, false => i64:0 }})
-    + (select sh_str {{ \"v1:1\" => i64:14, \"v2:1\" => i64:24, \"v3:1\" => i64:34, _ => i64:0 }});
+    + (select sh_str {{ \"v1:1\" => i64:14, \"v2:1\" => i64:24, \"v3:1\" => i64:34, _ => i64:0 }})
+    + sh_p;
   let sh_chk = i64:0;
   sh_chk <- select c {{ {check_arms_sh}_ => never() }};
   let probe_st = mod probe dynamic {{

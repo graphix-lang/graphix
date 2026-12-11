@@ -61,6 +61,9 @@ pub struct GenCfg {
     /// A statement slot passes a visible labeled lambda to a wrapper
     /// that calls it through a view of its type.
     pub p_labeled_hof: f64,
+    /// A statement slot emits a polymorphic HOF with optional labeled defaults
+    /// or a `select` over `fn` types.
+    pub p_poly_hof: f64,
     /// A statement slot emits a terminating `let rec` + call.
     pub p_rec: f64,
     /// A statement slot emits the whole shadowed-lambda-name template.
@@ -125,24 +128,25 @@ impl Default for GenCfg {
             p_shadow: 0.25,
             p_collision: 0.15,
             p_annotate: 0.3,
-            p_lambda: 0.25,
+            p_lambda: 0.30,
             p_poly: 0.4,
             p_bare: 0.05,
             p_mono_pair: 0.5,
             p_body_block: 0.4,
             p_labeled: 0.7,
             p_labeled_hof: 0.3,
-            p_rec: 0.06,
+            p_poly_hof: 0.04,
+            p_rec: 0.07,
             p_lambda_shadow_template: 0.05,
             p_variant: 0.08,
             p_error_lambda: 0.06,
             p_catch: 0.07,
             p_module: 0.12,
-            p_abstract: 0.4,
+            p_abstract: 0.45,
             p_bare_module: 0.2,
             p_dynmod: 0.08,
-            p_ref: 0.1,
-            p_shape: 0.08,
+            p_ref: 0.10,
+            p_shape: 0.13,
             p_union: 0.03,
             p_queuefn: 0.03,
             p_serial: 0.1,
@@ -235,6 +239,37 @@ pub struct GenStats {
     /// A `use super::{…}` header, an inline `super::`/`package::`
     /// spelling, a main-scope item import, a rename, or a module glob.
     pub use_vocab: bool,
+    /// `&mut` stored in structs/tuples/closures or wrapped in `MutBox<'a>`.
+    pub escaping_mut_ref: bool,
+    /// Contravariant or invariant parametric typedefs (`Consumer<'a>`, `MutBox<'a>`).
+    pub variance_typedef: bool,
+    /// Nested mutually recursive typedef union matched in `select`.
+    pub nested_rec_typedef: bool,
+    /// Symmetric reference-vs-array-union equality (`&v == [&v]` / `[&v] == &v`).
+    pub ref_union_eq: bool,
+    /// Polymorphic HOF with optional labeled defaults or `select` over `fn` types.
+    pub poly_opt_hof: bool,
+    /// Parameterized `Abstract<'a>` with `impl Cast`, `impl Eq`/`Ord` map keys,
+    /// and `cast<Box<T>>(any)`.
+    pub param_abstract_cast: bool,
+    /// Sibling module with deferred or cross-module `select`.
+    pub cross_module_select: bool,
+    /// Two-hop typedef alias as a trait implementation target.
+    pub alias_trait_target: bool,
+    /// Constructor trait with optional labeled / reordered arguments and positional self.
+    pub ctor_labeled_trait: bool,
+    /// Dynamic module `sig` with opaque abstract type and forward-referenced typedefs.
+    pub dyn_sig_typedef: bool,
+    /// `list::fold` or `map::fold` containing a direct recursive self-call.
+    pub fold_self_call: bool,
+    /// Fold (`array::fold`/`list::fold`/`map::fold`) with `never()` initializer.
+    pub fold_bottom_init: bool,
+    /// `[bool, Error<`E>]` consumed by `?` and `$` (plus `NoError`-bounded `?`).
+    pub bool_err_qop: bool,
+    /// Nested partial struct pattern (`{ b, .. }`) over a multi-layout struct union.
+    pub nested_partial_struct: bool,
+    /// Shadowed free-variable or polymorphic closures passed to dynamic HOFs.
+    pub shadowed_dyn_hof: bool,
 }
 
 /// `src` as a raw string literal, verbatim: a generated body can hold
@@ -598,6 +633,8 @@ fn gen_slots(
             && !hof.is_empty()
         {
             stmts.extend(hof);
+        } else if chance(rng, cfg.p_poly_hof) {
+            stmts.extend(funcs::gen_poly_opt_hof(ctx, rng, stats));
         } else if chance(rng, cfg.p_lambda_shadow_template) {
             stmts.extend(funcs::gen_shadowed_lambda_template(ctx, rng, cfg, stats));
         } else if chance(rng, cfg.p_bare) {
@@ -986,5 +1023,57 @@ mod test {
         }
         assert!(codecs_seen > 0, "expected codec programs in 1000 samples");
         assert!(with_seen > 0, "expected struct functional updates in 1000 samples");
+    }
+
+    /// Every Wave 4 blind-spot shape is reachable at a healthy campaign rate.
+    #[test]
+    fn wave4_blind_spots_reachable() {
+        let cfg = GenCfg::default();
+        let mut rng = Rng::new(0x4a7e);
+        let mut counts = [0usize; 15];
+        const N: usize = 1200;
+        for _ in 0..N {
+            let (_, s) = gen_program_stats(&cfg, &mut rng);
+            let flags = [
+                s.escaping_mut_ref,
+                s.variance_typedef,
+                s.nested_rec_typedef,
+                s.ref_union_eq,
+                s.poly_opt_hof,
+                s.param_abstract_cast,
+                s.cross_module_select,
+                s.alias_trait_target,
+                s.ctor_labeled_trait,
+                s.dyn_sig_typedef,
+                s.fold_self_call,
+                s.fold_bottom_init,
+                s.bool_err_qop,
+                s.nested_partial_struct,
+                s.shadowed_dyn_hof,
+            ];
+            for (c, f) in counts.iter_mut().zip(flags) {
+                *c += f as usize;
+            }
+        }
+        let names = [
+            "escaping &mut",
+            "variance typedef",
+            "nested rec typedef",
+            "symmetric ref union eq",
+            "poly opt HOF / fn select",
+            "param abstract Cast/Eq/Ord",
+            "cross-module select",
+            "2-hop alias trait target",
+            "constructor labeled trait",
+            "dynamic sig opaque/forward typedef",
+            "fold direct self-call",
+            "fold bottom init",
+            "bool Error ?/$",
+            "nested partial struct",
+            "shadowed dynamic HOF",
+        ];
+        for (name, c) in names.iter().zip(counts) {
+            assert!(c * 100 >= N, "{name}: only {c}/{N} programs (<1%)");
+        }
     }
 }
