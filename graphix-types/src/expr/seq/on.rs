@@ -66,6 +66,11 @@ impl Clock<'_> {
     // graphix-tests
     // lang::on_blocks::{untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted,
     // unfired_on_block_does_not_run_arm_calls_or_raises}.
+    // 2026-12-10 gemini: Allowed infallible constant Div/Mod (non-zero constant divisor,
+    // and != -1 for integer Div, with no decimal/datetime/duration literals) to hoist in
+    // on.rs::hoistable so pure constant expressions like `select (5 % 3)` still stand in
+    // arms woken between clock events (D79); pin:
+    // graphix-fuzz/findings/soak-dec10c/01_infallible_div_mod_constant_hoists_in_on_block.gx.
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it is not hoistable or names what no cell ahead of the
     /// body reaches (a function or local declaration the block defines).
@@ -111,6 +116,37 @@ fn has_fallible_arith_literal(e: &Expr) -> bool {
     found
 }
 
+/// Whether `rhs` is a constant divisor that cannot fail `op` (never zero, and
+/// for integer division never `-1`, which would overflow `MIN / -1`).
+fn safe_divisor(op: BinOp, rhs: &Expr) -> bool {
+    match &rhs.unparen().kind {
+        ExprKind::Constant(v) => match v {
+            Value::U8(n) => *n != 0,
+            Value::U16(n) => *n != 0,
+            Value::U32(n) | Value::V32(n) => *n != 0,
+            Value::U64(n) | Value::V64(n) => *n != 0,
+            Value::I8(n) => *n != 0 && (op != BinOp::Div || *n != -1),
+            Value::I16(n) => *n != 0 && (op != BinOp::Div || *n != -1),
+            Value::I32(n) | Value::Z32(n) => *n != 0 && (op != BinOp::Div || *n != -1),
+            Value::I64(n) | Value::Z64(n) => *n != 0 && (op != BinOp::Div || *n != -1),
+            Value::F32(_) | Value::F64(_) => true,
+            _ => false,
+        },
+        ExprKind::Neg(inner) => match &inner.unparen().kind {
+            ExprKind::Constant(v) => match v {
+                Value::I8(n) => *n != 0 && (op != BinOp::Div || *n != 1),
+                Value::I16(n) => *n != 0 && (op != BinOp::Div || *n != 1),
+                Value::I32(n) | Value::Z32(n) => *n != 0 && (op != BinOp::Div || *n != 1),
+                Value::I64(n) | Value::Z64(n) => *n != 0 && (op != BinOp::Div || *n != 1),
+                Value::F32(_) | Value::F64(_) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether `e` is safe to hoist ahead of the block's body into a top-level
 /// `#onc` cell without running calls, raising errors, failing ops, or
 /// creating mutable cells for untaken arms and guards.
@@ -152,11 +188,12 @@ fn hoistable(e: &Expr) -> bool {
                 BinOp::Add | BinOp::Sub | BinOp::Mul => {
                     !has_fallible_arith_literal(lhs) && !has_fallible_arith_literal(rhs)
                 }
-                BinOp::Div
-                | BinOp::Mod
-                | BinOp::Sample
-                | BinOp::StrictSample
-                | BinOp::BankedSample => false,
+                BinOp::Div | BinOp::Mod => {
+                    !has_fallible_arith_literal(lhs)
+                        && !has_fallible_arith_literal(rhs)
+                        && safe_divisor(*op, rhs)
+                }
+                BinOp::Sample | BinOp::StrictSample | BinOp::BankedSample => false,
             };
             safe_op && hoistable(lhs) && hoistable(rhs)
         }
@@ -664,6 +701,16 @@ mod test {
         assert!(l.contains("let c = #onk ~! [1][5]?"), "{l}");
         assert!(l.contains("let d = #onk ~! 1 / 0"), "{l}");
         assert!(l.contains("let r = #onk ~! &mut 0"), "{l}");
+        let l = lowered(
+            "on k { select live(y) { 1 => a <- 5 % 3, 2 => a <- 10 / 2, \
+             3 => a <- 10 % -3, 4 => a <- 1 / -1, _ => a <- 1 % 0 } }",
+        );
+        assert!(l.contains("let #onc_0 = #onk ~! 5 % 3;"), "{l}");
+        assert!(l.contains("let #onc_1 = #onk ~! 10 / 2;"), "{l}");
+        assert!(l.contains("let #onc_2 = #onk ~! 10 % -3;"), "{l}");
+        assert!(!l.contains("#onc_3"), "fallible div/mod must stay inline: {l}");
+        assert!(l.contains("a <- #onk ~! 1 / -1"), "{l}");
+        assert!(l.contains("a <- #onk ~! 1 % 0"), "{l}");
     }
 
     /// A call none of whose arguments fires is issued by the event: each
