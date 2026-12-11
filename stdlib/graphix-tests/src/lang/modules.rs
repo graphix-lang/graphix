@@ -4383,3 +4383,42 @@ async fn replace_imports_parallel_lambda_instances_do_not_panic(
 }
 
 modes!(replace_imports_parallel_lambda_instances_do_not_panic);
+
+// nc-07: Rebinding a dynamic call site away from a callee that called a
+// fn-typed argument releases its StaticHold so later inputs can connect to
+// that fn binding.
+async fn dynamic_call_rebind_releases_fn_arg_static_hold(mode: Mode) -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags()),
+    )
+    .await?;
+    let r1 = ctx
+        .rt
+        .compile(literal!(
+            r#"let h = |x: i64| x + 1;
+               let call_g = |g: fn(i64) -> i64| g(1);
+               let ignore_g = |_: fn(i64) -> i64| 0;
+               let flag = true;
+               let d = select flag { true => call_g, false => ignore_g };
+               d(h)"#
+        ))
+        .await?;
+    let v1 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
+    assert_eq!(v1, Value::I64(2));
+    // Rebind `d` to `ignore_g`, which does not call `h`.
+    let _r2 = ctx.rt.compile(literal!("flag <- false")).await?;
+    let v2 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
+    assert_eq!(v2, Value::I64(0));
+    // Now `h` is no longer held by `d(h)`, so connecting to `h` must succeed.
+    let _r3 = ctx.rt.compile(literal!("h <- |x: i64| x + 10")).await?;
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(dynamic_call_rebind_releases_fn_arg_static_hold);

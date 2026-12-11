@@ -32,7 +32,7 @@ use netidx_core::pack::{Pack, PackError, encode_varint};
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{iter, sync::OnceLock};
+use std::iter;
 use triomphe::Arc;
 
 /// The `Update` methods Struct, Tuple and Variant share: children `n`
@@ -796,7 +796,8 @@ impl Update for Construct {
                 Type::Abstract { params, .. } => params.clone(),
                 _ => GcSlice::from_iter([]),
             };
-            Box::new((params, Arc::new(OnceLock::new())))
+            let params_key = abstract_value::params_key_for(&params);
+            Box::new((params, params_key))
         });
         let v = abstract_value::wrap_with_key(
             self.id,

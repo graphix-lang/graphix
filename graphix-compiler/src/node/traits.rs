@@ -37,7 +37,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, AmbiguousMember, CoreTrait, DefaultType, FnArgKind, FnArgType,
-        FnType, TVar, TraitId, Type, TypeRef, bounds, check_bounds_acyclic,
+        FnType, ResolvedRef, TVar, TraitId, Type, TypeRef, bounds, check_bounds_acyclic,
         seed_conjuncts,
         tvar::{RigidGate, current_level},
     },
@@ -1014,6 +1014,39 @@ fn check_hole_overlap(
     Ok(())
 }
 
+/// The canonical type behind an impl target after expanding all `Type::Ref`
+/// aliases, paired with the final defining `Type::Ref`'s resolution and name.
+pub(super) struct CanonicalTarget {
+    pub(super) typ: Type,
+    pub(super) resolved: Option<(std::sync::Arc<ResolvedRef>, ModPath)>,
+}
+
+/// Follow `Type::Ref` aliases to the canonical target type, refusing a trait
+/// at any hop and retaining the final typedef's `ResolvedRef` and written name.
+pub(super) fn resolve_target(env: &Env, target: &Type) -> Result<CanonicalTarget> {
+    let mut cur = target.clone();
+    let mut resolved = None;
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    while let Type::Ref(tr) = &cur {
+        if env.trait_of_ref(tr).is_some() {
+            bail!("a trait is not an implementation target")
+        }
+        if let Some(r) = tr.resolve_in(env) {
+            let ptr = std::sync::Arc::as_ptr(&r) as usize;
+            if !seen.insert(ptr) {
+                break;
+            }
+            resolved = Some((r, tr.name.clone()));
+        }
+        let next = cur.lookup_ref(env)?;
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    Ok(CanonicalTarget { typ: cur, resolved })
+}
+
 /// The orphan rule: an abstract type's impl belongs to the type's
 /// package or the trait's; any other target only to the trait's
 /// package. A dynamic module is its own coherence boundary: it may only
@@ -1065,20 +1098,9 @@ pub(crate) fn check_target(
             ),
         }
     }
-    if trait_def.hole
-        && let Type::Ref(tr) = target
-        && env.trait_of_ref(tr).is_none()
-    {
-        let mut canonical = target.lookup_ref(env)?;
-        while let Type::Ref(r) = &canonical
-            && env.trait_of_ref(r).is_none()
-        {
-            canonical = canonical.lookup_ref(env)?;
-        }
-        match &canonical {
-            Type::Ref(r) if env.trait_of_ref(r).is_some() => {
-                bail!("a trait is not an implementation target")
-            }
+    let canonical = resolve_target(env, target)?;
+    if trait_def.hole && matches!(target, Type::Ref(_)) {
+        match &canonical.typ {
             Type::Hole | Type::TVar(_) => bail!(
                 "impl {} for {target}: a bare type parameter is not an implementation \
                  target",
@@ -1100,7 +1122,7 @@ pub(crate) fn check_target(
             ),
             _ => (),
         }
-        // CR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
+        // XCR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
         // bypass via type aliases in `check_target`: for constructor traits
         // (`trait_def.hole`), alias expansion resolves `canonical` but `type_scope` is
         // read from the outermost alias `tr.resolve_in(env)`, so any package or dynamic
@@ -1113,8 +1135,28 @@ pub(crate) fn check_target(
         // canonical `ResolvedRef` across alias expansion (treating built-in constructors
         // like `Array`/`List`/`Map` as owned by `core`) and derive `type_scope` from
         // that canonical definition. (nc-03)
-        let resolved = tr.resolve_in(env);
-        let type_scope = resolved.as_ref().map_or("", |r| r.canonical_scope());
+        // 2026-12-10 gemini: Tracked the canonical defining ResolvedRef across alias
+        // expansion in traits::resolve_target and derived check_target's type_scope from
+        // it (treating built-in constructors as /core and Graphix abstracts by
+        // rep.scope); regression tests:
+        // lang::traits::{orphan_constructor_trait_alias_to_builtin_array_in_dyn_mod_refused,
+        // orphan_constructor_trait_alias_to_foreign_abstract_in_dyn_mod_refused,
+        // orphan_non_hole_trait_alias_to_rust_abstract_refused}
+        let type_scope = match &canonical.typ {
+            Type::Abstract { id, .. } => match env.abstract_reps.get(id) {
+                Some(rep) => &*rep.scope,
+                None => {
+                    canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
+                }
+            },
+            Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Error(_)
+            | Type::ByRef(..)
+            | Type::Primitive(_) => "/core",
+            _ => canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope()),
+        };
         if !owns_trait && !owns_type(type_scope) && !sig_declared {
             if load_scope.is_some() {
                 return Err(dyn_refused());
@@ -1129,7 +1171,7 @@ pub(crate) fn check_target(
         check_hole_overlap(env, scope, trait_def, target, declared)?;
         return Ok(());
     }
-    // CR gemini for gemini: [bug/high] Single-hop `Type::lookup_ref` breaks 2-hop type
+    // XCR gemini for gemini: [bug/high] Single-hop `Type::lookup_ref` breaks 2-hop type
     // aliases across trait validation and core-trait dispatch. Unlike the
     // `trait_def.hole` loop above, `check_target` expands `target` once, leaving
     // `canonical = Type::Ref(A)` for `type A = ...; type B = A;`: for a local trait
@@ -1143,23 +1185,23 @@ pub(crate) fn check_target(
     // Fix: loop `lookup_ref` through `Type::Ref` (checking `trait_of_ref` each hop) at
     // all four sites, and instantiate `rep.instantiate_with(params)` in
     // `Impl::compile`. (nc-04)
-    let canonical = match target {
-        Type::Ref(tr) => {
-            if env.trait_of_ref(tr).is_some() {
-                bail!("a trait is not an implementation target")
-            }
-            target.lookup_ref(env)?
-        }
-        t => t.clone(),
-    };
+    // 2026-12-10 gemini: Used multi-hop traits::resolve_target (checking trait_of_ref
+    // each hop) across check_target, Impl::compile, Impl::check_core_self_recursion,
+    // expr_holds_self, and coretraits::impls_on, and instantiated
+    // rep.instantiate_with(tparams) before holds_ref/holds_fn in Impl::compile;
+    // regression tests: lang::traits::{two_hop_alias_to_union_impl_target_refused,
+    // two_hop_alias_to_any_impl_target_refused,
+    // two_hop_alias_to_trait_impl_target_refused,
+    // two_hop_alias_to_local_abstract_cast_and_eq_work,
+    // two_hop_alias_core_trait_self_recursion_refused,
+    // cast_impl_for_parameterized_abstract_holding_fn_refused}
     if let Some(native) = crate::typ::native_trait(&trait_def.path) {
-        let registered = match (&canonical, target) {
-            (Type::Abstract { id, .. }, Type::Ref(tr)) if !env.abstract_minted(*id) => {
-                tr.resolve_in(env).is_some_and(|r| {
-                    let name =
-                        netidx_core::path::Path::basename(&*tr.name).unwrap_or(&*tr.name);
-                    crate::typ::registered_native(r.canonical_scope(), name, &native)
-                })
+        let registered = match (&canonical.typ, &canonical.resolved) {
+            (Type::Abstract { id, .. }, Some((r, tr_name)))
+                if !env.abstract_minted(*id) =>
+            {
+                let name = Path::basename(&**tr_name).unwrap_or(&**tr_name);
+                crate::typ::registered_native(r.canonical_scope(), name, &native)
             }
             _ => false,
         };
@@ -1172,7 +1214,7 @@ pub(crate) fn check_target(
     // never be called
     if !declared
         && CoreTrait::of_id(trait_def.id).is_some()
-        && let Type::Abstract { id, .. } = &canonical
+        && let Type::Abstract { id, .. } = &canonical.typ
         && !env.abstract_minted(*id)
     {
         bail!(
@@ -1184,7 +1226,7 @@ pub(crate) fn check_target(
         )
     }
     if !declared && CoreTrait::of_id(trait_def.id) == Some(CoreTrait::Cast) {
-        match &canonical {
+        match &canonical.typ {
             Type::Abstract { id, .. } if env.abstract_rep(*id, scope).is_some() => (),
             _ => bail!(
                 "impl Cast for {target}: only an abstract type implements Cast, \
@@ -1192,15 +1234,13 @@ pub(crate) fn check_target(
             ),
         }
     }
-    match &canonical {
+    match &canonical.typ {
         Type::Abstract { id, .. } => {
-            let resolved = match target {
-                Type::Ref(tr) => tr.resolve_in(env),
-                _ => None,
-            };
             let type_scope = match env.abstract_reps.get(id) {
                 Some(rep) => &*rep.scope,
-                None => resolved.as_ref().map_or("", |r| r.canonical_scope()),
+                None => {
+                    canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
+                }
             };
             if !owns_trait && !owns_type(type_scope) && !sig_declared {
                 if load_scope.is_some() {
@@ -1359,8 +1399,7 @@ fn expr_holds_self(
     self_names: &AHashSet<ArcStr>,
     in_arm: bool,
 ) -> bool {
-    ensure_sufficient(|| {
-        match &e.kind {
+    ensure_sufficient(|| match &e.kind {
         ExprKind::Ref { name } => {
             let mut parts = Path::parts(&*name.0);
             match (parts.next(), parts.next()) {
@@ -1371,13 +1410,15 @@ fn expr_holds_self(
         ExprKind::ExplicitParens(inner) => {
             expr_holds_self(env, scope, target_id, inner, self_names, in_arm)
         }
-        ExprKind::Construct { name, .. } if !in_arm => env
-            .lookup_typedef(scope, name)
-            .ok()
-            .flatten()
-            .is_some_and(|td| {
-                matches!(td.typ().lookup_ref(env), Ok(Type::Abstract { id, .. }) if id == target_id)
-            }),
+        ExprKind::Construct { name, .. } if !in_arm => {
+            env.lookup_typedef(scope, name).ok().flatten().is_some_and(|td| {
+                matches!(
+                    resolve_target(env, td.typ()),
+                    Ok(CanonicalTarget { typ: Type::Abstract { id, .. }, .. })
+                        if id == target_id
+                )
+            })
+        }
         ExprKind::Tuple { args }
         | ExprKind::Array { args }
         | ExprKind::List { args }
@@ -1399,7 +1440,6 @@ fn expr_holds_self(
                 || expr_holds_self(env, scope, target_id, v, self_names, in_arm)
         }),
         _ => false,
-    }
     })
 }
 
@@ -1695,16 +1735,20 @@ impl Impl {
         }
         if CoreTrait::representation_default(trait_id)
             && trait_def.methods.iter().any(|d| !provided.contains(&d.name))
-            && let Type::Abstract { id, .. } =
-                target.lookup_ref(&ctx.env).unwrap_or(target.clone())
+            && let Ok(CanonicalTarget {
+                typ: Type::Abstract { id, params: ref tparams },
+                ..
+            }) = resolve_target(&ctx.env, &target)
             && let Some(rep) = ctx.env.abstract_reps.get(&id)
-            && (rep.rep.holds_ref(&ctx.env) || rep.rep.holds_fn(&ctx.env))
         {
-            bailat!(
-                spec,
-                "impl Cast for {target}: its representation holds a function or a \
-                 reference, which no data carries; write to_value and from_value"
-            )
+            let inst = rep.instantiate_with(&tparams);
+            if inst.holds_ref(&ctx.env) || inst.holds_fn(&ctx.env) {
+                bailat!(
+                    spec,
+                    "impl Cast for {target}: its representation holds a function or a \
+                     reference, which no data carries; write to_value and from_value"
+                )
+            }
         }
         for d in trait_def.methods.iter() {
             if !provided.contains(&d.name)
@@ -1807,16 +1851,6 @@ fn narrow_to_implementation(
 }
 
 impl Impl {
-    /// Whether method `name` writes no annotation and its value reads a
-    /// binding, or not, as `reads` says ([`reads_binding`]).
-    fn unannotated_method(&self, name: &str, reads: bool) -> bool {
-        matches!(&self.spec.kind, ExprKind::Impl(im)
-            if im.methods.iter().any(|m| matches!(&m.kind, ExprKind::Bind(b)
-                if b.typ.is_none()
-                    && b.pattern.single_bind().is_some_and(|n| &**n == name)
-                    && reads_binding(&b.value) == reads)))
-    }
-
     /// An implementation of a trait stands on one of each supertrait for
     /// the same target: what holds the trait is used where a supertrait is
     /// asked for. Judged once every implementation of the block is
@@ -1877,7 +1911,12 @@ impl Impl {
     /// Whether method `name` took the declared signature as its
     /// annotation ([`signature_of`]).
     fn method_took_declared(&self, name: &str) -> bool {
-        self.unannotated_method(name, false)
+        matches!(&self.spec.kind, ExprKind::Impl(im)
+            if im.methods.iter().any(|m| matches!(&m.kind, ExprKind::Bind(b)
+                if b.typ.is_none()
+                    && b.pattern.single_bind().is_some_and(|n| &**n == name)
+                    && !matches!(&b.value.unparen().kind, ExprKind::Lambda(_))
+                    && !reads_binding(&b.value))))
     }
 
     /// Refuse a core-trait method (`Eq::eq`, `Ord::cmp`, `Display::fmt`) whose
@@ -1891,8 +1930,8 @@ impl Impl {
             CoreTrait::Display => ("fmt", &[0]),
             CoreTrait::Cast => return Ok(()),
         };
-        let target_id = match self.def.target.lookup_ref(env) {
-            Ok(Type::Abstract { id, .. }) => id,
+        let target_id = match resolve_target(env, &self.def.target) {
+            Ok(CanonicalTarget { typ: Type::Abstract { id, .. }, .. }) => id,
             _ => return Ok(()),
         };
         let ExprKind::Impl(im) = &self.spec.kind else { return Ok(()) };
@@ -2143,14 +2182,20 @@ impl CallSite {
         let Some(ftype) = self.ftype.as_ref() else { return Ok(None) };
         // Dispatch reasons per union member, so the self type must be in
         // union normal form with its cells settled first.
-        let mut self_t = match m.self_index.and_then(|i| ftype.args.get(i)) {
-            Some(a) => {
+        let receiver_pos = m
+            .self_index
+            .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
+        let self_slot = receiver_pos.and_then(|pos| {
+            ftype.args.iter().enumerate().filter(|(_, a)| a.is_positional()).nth(pos)
+        });
+        let (self_idx, mut self_t) = match self_slot {
+            Some((i, a)) => {
                 let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
                 a.typ.collect_tvars(&mut tvs);
                 for (_, tv) in tvs.drain() {
                     wrap!(self, bounds::settle_left(&ctx.env, &tv))?;
                 }
-                a.typ.resolve_tvars().normalize()
+                (i, a.typ.resolve_tvars().normalize())
             }
             None => {
                 bailat!(
@@ -2215,12 +2260,13 @@ impl CallSite {
                 Some((ctor, receiver)) => {
                     // the implementation is called with the receiver as
                     // the one application its signature writes
-                    if let Some(i) = m.self_index
-                        && receiver != self_t
-                    {
+                    if receiver != self_t {
                         let args = ftype.args.iter().enumerate().map(|(j, a)| {
-                            let typ =
-                                if j == i { receiver.clone() } else { a.typ.clone() };
+                            let typ = if j == self_idx {
+                                receiver.clone()
+                            } else {
+                                a.typ.clone()
+                            };
                             FnArgType { kind: a.kind.clone(), typ }
                         });
                         let args = GcSlice::from_iter(args);
@@ -2244,7 +2290,7 @@ impl CallSite {
         };
         let bind = method_bind(&def, m, &im, &self_t).at(&self.spec)?;
         self.retarget(ctx, bind);
-        // CR gemini for gemini: [bug/high] `CallSite::resolve_trait_call` statically
+        // XCR gemini for gemini: [bug/high] `CallSite::resolve_trait_call` statically
         // freezes `<-`-rebound impl methods and omits `hold_static`. `Impl::compile`
         // compiles all methods of an `impl` in one `Block`, so one method can rebind
         // another via `<-` (`ctx.rebinds(bind) == true`), while `Bind::typecheck0`
@@ -2254,10 +2300,17 @@ impl CallSite {
         // lambda and ignoring `f <- ...` at runtime. Fix: guard the `bind_to_lambda`
         // lookup with `if !ctx.rebinds(bind)` and call `self.hold_static(ctx, bind)`
         // before `self.resolve_static(ctx, ldef)?`. (nc-05)
-        let fv = ctx.bind_to_lambda.get(&bind).cloned();
-        if let Some(fv) = fv
+        // 2026-12-10 gemini: Guarded bind_to_lambda with !ctx.rebinds(bind) and
+        // recorded self.hold_static(ctx, bind) in CallSite::resolve_trait_call, and
+        // excluded lambda methods from Impl::method_took_declared so rebound impl
+        // methods typecheck cleanly; regression tests:
+        // lang::traits::trait_impl_rebound_method_follows_connect_at_runtime and
+        // node::callsite::test::resolve_trait_call_records_static_hold_on_impl_method
+        if !ctx.rebinds(bind)
+            && let Some(fv) = ctx.bind_to_lambda.get(&bind).cloned()
             && let Some(ldef) = fv.downcast_ref::<LambdaDef>()
         {
+            self.hold_static(ctx, bind);
             self.resolve_static(ctx, ldef)?;
         }
         Ok(None)

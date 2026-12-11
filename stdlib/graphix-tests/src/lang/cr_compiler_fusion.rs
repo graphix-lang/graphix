@@ -1,7 +1,11 @@
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
-use graphix_compiler::{ParMode, expr::Load, rt::RegistrationImage};
+use graphix_compiler::{
+    Attribute, CompileCtx, Node, ParMode,
+    expr::{Attr, Load},
+    rt::RegistrationImage,
+};
 use graphix_package_core::{
     run,
     testing::{
@@ -11,7 +15,10 @@ use graphix_package_core::{
 };
 use netidx_value::Value;
 use poolshark::local::LPooled;
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::{mpsc, oneshot};
 
 run!(
@@ -1001,5 +1008,351 @@ async fn warm_image_roundtrips_construct_site() -> Result<()> {
     assert_eq!(warm, cold);
     assert_eq!(format_compact!("{warm}"), "[true, false]");
     ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    reused_kernel_shadowed_captures_bind_id_flip,
+    r#"{
+        let mk = |x: i64, h: fn(fn(i64) -> i64) -> i64| {
+            let g = |y: i64| x + y;
+            h(g)
+        };
+        let h_dyn: fn(fn(i64) -> i64) -> i64 = never();
+        let r1 = mk(1000, h_dyn);
+        let hof = {
+            let x = 500;
+            |g: fn(i64) -> i64| #[native] (g(1) * 10 + x)
+        };
+        let r2 = mk(2000, h_dyn);
+        h_dyn <- hof;
+        (r1, r2)
+    }"#,
+    prints("[i64:10510, i64:20510]");
+    FuseExpect::Jit
+);
+
+run!(
+    reused_kernel_capture_aliasing_mismatch,
+    r#"{
+        let mk = |x: i64, k: fn(fn(i64) -> i64) -> i64| {
+            let f = |y: i64| x + y;
+            k(f)
+        };
+        let h_dyn: fn(fn(i64) -> i64, fn(i64) -> i64, fn(i64) -> i64) -> i64 = never();
+        let hof = |f: fn(i64) -> i64, g: fn(i64) -> i64, k: fn(i64) -> i64|
+            #[native] (f(1) * 100 + g(1) * 10 + k(1));
+        let r1 = mk(10, |a| { let a1 = a; mk(100, |b| { let b1 = b; h_dyn(a1, a1, b1) }) });
+        let r2 = mk(10, |a| { let a1 = a; mk(100, |b| { let b1 = b; h_dyn(a1, b1, b1) }) });
+        let r3 = mk(20, |a| { let a1 = a; mk(200, |b| { let b1 = b; h_dyn(a1, a1, b1) }) });
+        h_dyn <- hof;
+        (r1, r2, r3)
+    }"#,
+    prints("[i64:1311, i64:2211, i64:2511]");
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn reused_kernel_shadowed_captures_reuses_and_wires_correctly() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(16);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let _d0 = ctx
+        .rt
+        .compile(literal!(
+            "let mk = |x: i64, h: fn(fn(i64) -> i64) -> i64| { let g = |y: i64| x + y; h(g) }"
+        ))
+        .await?;
+    let _d1 = ctx
+        .rt
+        .compile(literal!("let h_dyn: fn(fn(i64) -> i64) -> i64 = never()"))
+        .await?;
+    let _r1 = ctx.rt.compile(literal!("let r1 = mk(1000, h_dyn)")).await?;
+    let _hof = ctx
+        .rt
+        .compile(literal!(
+            "let hof = { let x = 500; |g: fn(i64) -> i64| #[native] (g(1) * 10 + x) }"
+        ))
+        .await?;
+    let _r2 = ctx.rt.compile(literal!("let r2 = mk(2000, h_dyn)")).await?;
+    let res = ctx.rt.compile(literal!("(r1, r2)")).await?;
+    let before = ctx.rt.fusion_stats().await?;
+    let _bind = ctx.rt.compile(literal!("h_dyn <- hof")).await?;
+    let val = next_update(&ctx.rt, &mut rx, res.exprs[0].id).await?;
+    assert_eq!(format_compact!("{val}"), "[i64:10510, i64:20510]");
+    let after = ctx.rt.fusion_stats().await?;
+    assert_eq!(
+        after.fused - before.fused,
+        1,
+        "expected exactly 1 fused kernel for hof prototype, before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.reused - before.reused,
+        1,
+        "expected flipped-BindId shadowed captures to reuse kernel cleanly, before={before:?} after={after:?}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    bound_kernels_distinguish_callee_enclosing_and_ftype,
+    r#"{
+        type Tag<'a> = Abstract<i64>;
+        impl Eq for Tag<i64> { let eq = |a, b| a.0 == b.0 };
+        impl Eq for Tag<string> { let eq = |a, b| false };
+        let mk = |witness: 'a, h: fn(fn(i64) -> bool) -> bool| {
+            let check = |t: Tag<'a>| t == t;
+            let g = |x: i64| {
+                let t: Tag<'a> = Tag(x);
+                check(t)
+            };
+            h(g)
+        };
+        let h_dyn: fn(fn(i64) -> bool) -> bool = never();
+        let hof = |p: fn(i64) -> bool| #[native] p(42);
+        let r1 = mk(0, h_dyn);
+        let r2 = mk("hi", h_dyn);
+        h_dyn <- hof;
+        (r1, r2)
+    }"#,
+    prints("[true, false]");
+    FuseExpect::Jit
+);
+
+run!(
+    fused_map_ops_with_abstract_keys_install_hooks,
+    r#"{
+        type RevKey = Abstract<i64>;
+        impl Eq for RevKey { let eq = |a, b| a.0 == b.0 };
+        impl Ord for RevKey {
+            let cmp = |a, b| select a.0 > b.0 {
+                true => `Less,
+                false => select a.0 == b.0 { true => `Equal, false => `Greater }
+            }
+        };
+        let step = 0;
+        step <- select step { 0 => 1, _ => never() };
+        let xs = array::init(80, |i| (RevKey(i + step), i + step));
+        let m = array::fold(xs, {}, |acc, kv| map::insert(acc, kv.0, kv.1));
+        let found = #[native] select map::find(m, |v| v == 5) {
+            null => -1,
+            v => v
+        };
+        let found_map = #[native] select map::find_map(m, |v| select v == 6 {
+            true => v * 10,
+            false => null
+        }) {
+            null => -1,
+            v => v
+        };
+        let remapped = #[native] {
+            let m2 = map::map_kv(m, |k, v| (k.0, v + 1));
+            m2{5}$
+        };
+        let flat = #[native] {
+            let m3 = map::flat_map_kv(m, |k, v| select v == 5 {
+                true => { k.0 => v * 100 },
+                false => {}
+            });
+            m3{5}$
+        };
+        let folded = #[native] map::fold(m, 0, |acc, v| select v < 4 {
+            true => acc * 10 + v,
+            false => acc
+        });
+        select step {
+            1 => (found, found_map, remapped, flat, folded),
+            _ => never()
+        }
+    }"#,
+    prints("[i64:5, i64:60, i64:6, i64:500, i64:321]");
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn share_reuse_with_attr_census_does_not_strand_bodyless_kernels() -> Result<()> {
+    static TARGET_CHECKS: AtomicUsize = AtomicUsize::new(0);
+    struct TargetCheckAttr;
+    impl Attribute for TargetCheckAttr {
+        const NAME: &str = "test_share_target";
+        fn check(_ctx: &CompileCtx, _attr: &Attr, _node: &Node) -> Result<()> {
+            Ok(())
+        }
+        fn check_target(_attr: &Attr, _node: &Node) -> Result<()> {
+            TARGET_CHECKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let program = r#"
+        let mk = |k: i64, run: fn(fn(i64) -> i64) -> 'a| {
+            let h = |y: i64| k + y;
+            run(h)
+        };
+        let xs = [1];
+        let ys = mk(10, |h| {
+            let h1 = h;
+            array::map(xs, |x| {
+                let _ = count(x);
+                #[native] (#[test_share_target] h1(x) + 1)
+            })
+        });
+        ys
+    "#;
+    let (tx, mut rx) = mpsc::channel(16);
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let cold_cfg = config(tx, crate::TEST_REGISTER, vec![], |ctx| {
+        ctx.register_attribute::<TargetCheckAttr>().expect("register attr");
+    })?
+    .program(Load::Text(program.into()))
+    .registration(RegistrationImage::save(reg_tx))
+    .program_image(prog_tx);
+    let ctx = TestCtx::start(cold_cfg).await?;
+    let compiled = ctx.rt.program().await?.expect("program compiled");
+    let image = prog_rx.await??.image;
+    let cold = next_update(&ctx.rt, &mut rx, compiled.exprs.last().unwrap().id).await?;
+    assert_eq!(format_compact!("{cold}"), "[i64:12]");
+    ctx.shutdown().await;
+
+    // Warm start: `Emission` has not been created yet, and `SlotShare` for
+    // `array::map` is restored from the image. Growing `xs` exercises
+    // `share::reuse` with a non-empty `attr_census`. It must check attribute
+    // targets on absorbed nodes without stranding `h1`'s bodyless kernel key
+    // in `Emission::caches.kernels` for the subsequent fresh compile of `h2`.
+    TARGET_CHECKS.store(0, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::channel(16);
+    let warm_cfg = config(tx, crate::TEST_REGISTER, vec![], |ctx| {
+        ctx.register_attribute::<TargetCheckAttr>().expect("register attr");
+    })?
+    .registration(RegistrationImage::load(image));
+    let ctx = TestCtx::start(warm_cfg).await?;
+    assert!(ctx.rt.env_stats().await?.restored, "warm run must restore image");
+    let compiled = ctx.rt.program().await?.expect("program restored");
+    let ys_id = compiled.exprs.last().unwrap().id;
+    let warm0 = next_update(&ctx.rt, &mut rx, ys_id).await?;
+    assert_eq!(format_compact!("{warm0}"), "[i64:12]");
+
+    let before = ctx.rt.fusion_stats().await?;
+    let _grow = ctx.rt.compile(literal!("xs <- [1, 2]")).await?;
+    let warm1 = next_update(&ctx.rt, &mut rx, ys_id).await?;
+    assert_eq!(format_compact!("{warm1}"), "[i64:12, i64:13]");
+    let mid = ctx.rt.fusion_stats().await?;
+    assert_eq!(
+        mid.fused - before.fused,
+        0,
+        "expected slot reuse without new emit: {mid:?}"
+    );
+    assert_eq!(
+        mid.reused - before.reused,
+        1,
+        "expected slot 1 to reuse restored SlotShare: {mid:?}"
+    );
+    assert!(
+        TARGET_CHECKS.load(Ordering::Relaxed) >= 1,
+        "expected share::reuse to run check_attribute_targets on absorbed node"
+    );
+
+    let r2 = ctx.rt.compile(literal!("mk(20, |h2| #[native] (h2(5) + 1))")).await?;
+    let v2 = next_update(&ctx.rt, &mut rx, r2.exprs[0].id).await?;
+    assert_eq!(v2, Value::I64(26));
+    let after = ctx.rt.fusion_stats().await?;
+    assert_eq!(
+        after.fused - mid.fused,
+        1,
+        "expected fresh compile of h2 to fuse: {after:?}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_fused_kernel_forks_on_cycle_zero_and_materialize_bumps_rebuilds()
+-> Result<()> {
+    async fn run_par_image(
+        program: &str,
+        image: Option<bytes::Bytes>,
+    ) -> Result<(Vec<Value>, u64, bool, Option<bytes::Bytes>)> {
+        let (tx, mut rx) = mpsc::channel(32);
+        let (reg_tx, _reg_rx) = oneshot::channel();
+        let (prog_tx, prog_rx) = oneshot::channel();
+        let builder = config(tx, crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(ParMode::Force)
+        })?;
+        let is_cold = image.is_none();
+        let cfg = match image {
+            None => builder
+                .program(Load::Text(program.into()))
+                .registration(RegistrationImage::save(reg_tx))
+                .program_image(prog_tx),
+            Some(img) => builder.registration(RegistrationImage::load(img)),
+        };
+        let ctx = TestCtx::start(cfg).await?;
+        let restored = ctx.rt.env_stats().await?.restored;
+        let saved = match is_cold {
+            true => Some(prog_rx.await??.image),
+            false => None,
+        };
+        let compiled = ctx.rt.program().await?.expect("program compiled");
+        let id = compiled.exprs.last().unwrap().id;
+        let vals = updates_until(&ctx.rt, &mut rx, id, Collect::Settled).await?;
+        let forks = ctx.rt.control().forks();
+        ctx.shutdown().await;
+        Ok((vals, forks, restored, saved))
+    }
+
+    // 1. Warm `FusedKernel` with two unfused `Callee::Imaged` feeders carries its
+    //    planned `ForkSite` verdict through the image and forks on cycle 0.
+    let program = r#"
+        let g1 = |x: i64| { let c = count(x); x + c };
+        let g2 = |x: i64| { let c = count(x); x * 2 + c };
+        let add = |a: i64, b: i64| a + b;
+        let k = 0;
+        let r = add(g1(k), g2(k));
+        k <- r ~ select k { n if n < 4 => n + 1, _ => never() };
+        r
+    "#;
+    let (cold_vals, cold_forks, cold_restored, saved) =
+        run_par_image(program, None).await?;
+    assert!(!cold_restored);
+    assert_eq!(cold_vals.len(), 5);
+    assert!(
+        cold_forks >= 5,
+        "expected cold FusedKernel to fork every cycle: {cold_forks}"
+    );
+    let (warm_vals, warm_forks, warm_restored, _) = run_par_image(program, saved).await?;
+    assert!(warm_restored, "warm run must restore image");
+    assert_eq!(warm_vals, cold_vals);
+    assert_eq!(
+        warm_forks, cold_forks,
+        "warm FusedKernel lost forking (cold={cold_forks}, warm={warm_forks})"
+    );
+
+    // 2. Materializing a 0-arg constant lambda (`Callee::Imaged`) with no deferred
+    //    refs or discards still bumps `rebuilds` so an enclosing undecided fork site
+    //    re-decides and forks on subsequent cycles.
+    let program2 = r#"
+        let c1 = || { let _ = count(0); 10 };
+        let id = |x: i64| x;
+        let tick = 0;
+        let dyn_f = select tick { 0 => never(), _ => id };
+        let r = (
+            select tick { 0 => 0, 1 => 0, _ => c1() },
+            dyn_f(tick)
+        );
+        tick <- select tick { n if n < 5 => n + 1, _ => never() };
+        r
+    "#;
+    let (cold_vals, cold_forks, _, saved) = run_par_image(program2, None).await?;
+    assert_eq!(cold_vals.len(), 5);
+    assert!(cold_forks > 0, "expected cold tuple to fork after dynamic bind");
+    let (warm_vals, warm_forks, warm_restored, _) =
+        run_par_image(program2, saved).await?;
+    assert!(warm_restored);
+    assert_eq!(warm_vals, cold_vals);
+    assert!(
+        warm_forks > 0,
+        "warm fork site stayed stuck after materializing constant lambda"
+    );
     Ok(())
 }

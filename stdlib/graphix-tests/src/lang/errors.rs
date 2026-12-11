@@ -1949,3 +1949,109 @@ run!(
     prints("[i64:1, i64:1]");
     FuseExpect::Jit
 );
+
+run!(
+    qop_open_tvar_callback_in_error_union_joins_later_error_payload,
+    r#"{
+        let mk = |y: 'a, f: fn(v: ['a, Error<`A>]) -> i64 throws 'e| f(y);
+        let x = never();
+        let r = {
+            catch(e) select e.0.error { `A => 0 };
+            mk(x, |v| { v?; 1 })
+        };
+        x <- error(`B);
+        r
+    }"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    qop_open_tvar_in_error_union_joins_later_error_payload,
+    r#"{
+        let mk = |y: 'a| -> ['a, Error<`A>] y;
+        let x = never();
+        let v = mk(x);
+        let r = {
+            catch(e) select e.0.error { `A => 0 };
+            v?
+        };
+        x <- error(`B);
+        r
+    }"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    qop_deferred_strip_on_rigid_tvar_in_error_union_needs_no_error,
+    r#"{
+        let f = |x: 'a| {
+            let v = never();
+            v <- error(`A);
+            v <- x;
+            v?
+        };
+        let r = {
+            catch(e) select e.0.error { `A => 0 };
+            f(error(`B))
+        };
+        r
+    }"#,
+    refused("declare 'a: NoError");
+    FuseExpect::None
+);
+
+run!(
+    qop_deferred_alias_to_rigid_tvar_in_error_union_needs_no_error,
+    r#"{
+        type Id<'a> = 'a;
+        let f = |x: Id<'a>| {
+            let v = never();
+            v <- error(`A);
+            v <- x;
+            v?
+        };
+        let r = {
+            catch(e) select e.0.error { `A => 0 };
+            f(error(`B))
+        };
+        r
+    }"#,
+    refused("declare 'a: NoError");
+    FuseExpect::None
+);
+
+run!(
+    qop_open_tvar_in_error_union_catches_later_error_when_handled,
+    r#"{
+        let mk = |y: 'a| -> ['a, Error<`A>] y;
+        let x = never();
+        let v = mk(x);
+        let out = never();
+        let r = {
+            catch(e) out <- select e.0.error { `A => 1, `B => 2 };
+            v?
+        };
+        x <- error(`B);
+        out
+    }"#,
+    is(Value::I64(2))
+);
+
+run!(
+    qop_deferred_strip_on_no_error_rigid_tvar_passes,
+    r#"{
+        let f = 'a: NoError |x: 'a| {
+            let v = never();
+            v <- error(`A);
+            v <- x;
+            v?
+        };
+        let seen = 0;
+        catch(e) seen <- select e.0.error { `A => 1 };
+        let r = f(42);
+        select seen { 1 => r, _ => never() }
+    }"#,
+    is(Value::I64(42))
+);

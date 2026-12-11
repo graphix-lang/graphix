@@ -873,7 +873,7 @@ impl ByRef {
             && !ctx.env.byref_chain.contains_key(&self.id)
     }
 
-    // CR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
+    // XCR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
     // run's written value across `seq` / `fresh` rebirth for a chainless
     // `&mut <expr>` whose initializer is bottom (e.g. `let r = &mut never()`).
     // On Run 2 (`View::Step`) or `fresh` re-entry (`View::Birth`), `never()`
@@ -883,15 +883,24 @@ impl ByRef {
     // omits `!(ctx.event.born() && tv.tag().is_bottom())`. Add that guard to
     // `holds` so chainless `&mut` cells with bottom initializers reset to bottom
     // at birth. (nd-07)
+    // 2026-12-10 gemini: Added !(ctx.event.born() && tv.tag().is_bottom()) to
+    // holds in ByRef::publish so chainless &mut <bottom> cells reset to bottom on
+    // Birth and Step rebirth while retaining written values across Wake.
+    // Regression tests: graphix-compiler
+    // node::place::tests::chainless_mut_never_resets_cell_to_bottom_on_birth_and_step
+    // and graphix-tests
+    // lang::byref::chainless_mut_never_resets_across_fresh_and_seq_rebirth.
     /// Write the cell, which `Deref` reads for a chainless reference and
     /// embedders read directly: a fire or moved production notifies readers;
     /// a quiet production under an init view stands in it, except a writable
-    /// chainless cell keeps any non-bottom value already stored.
+    /// chainless cell keeps any non-bottom value already stored (resetting to
+    /// bottom when born with a bottom initializer).
     fn publish(&self, ctx: &mut ExecCtx<'_>, tv: TagValue) {
         if tv.tag().triggers() {
             ctx.deliver(self.id, tv, Notify::Roots)
         } else if ctx.event.init() || tv.tag().moved() {
             let holds = self.is_mut_cell(ctx)
+                && !(ctx.event.born() && tv.tag().is_bottom())
                 && ctx.rt.store_get(&self.id).is_some_and(|(v, _)| !v.tag().is_bottom());
             if !holds {
                 if tv.tag().moved() {
@@ -1652,5 +1661,63 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("the write panicked");
+    }
+
+    #[test]
+    fn chainless_mut_never_resets_cell_to_bottom_on_birth_and_step() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let e = crate::expr::parser::parse_one("&mut never()")?;
+        let mut node = crate::node::compiler::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            e,
+            &scope,
+            ExprId::new(),
+        )?;
+        let cell = match node.view() {
+            NodeView::ByRef(br) => br.id,
+            _ => panic!("expected ByRef"),
+        };
+        let mut ctx = state.view();
+        ctx.apply_deferred();
+
+        // Run 1: birth stands bottom, then a write through `*r <- 88` stores 88.
+        ctx.under(crate::View::Birth, |ctx| {
+            let _ = node.update(ctx);
+        });
+        ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+        assert_eq!(
+            ctx.rt
+                .store_get(&cell)
+                .map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+            Some((false, Value::I64(88)))
+        );
+
+        // Wake (non-birth) keeps the written value.
+        ctx.under(crate::View::Wake, |ctx| {
+            let _ = node.update(ctx);
+        });
+        assert_eq!(
+            ctx.rt
+                .store_get(&cell)
+                .map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+            Some((false, Value::I64(88)))
+        );
+
+        // Rebirth (`View::Birth` and `View::Step`) resets chainless `&mut never()` to bottom.
+        for view in [crate::View::Birth, crate::View::Step] {
+            ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+            ctx.under(view, |ctx| {
+                let _ = node.update(ctx);
+            });
+            let (tv, _) = ctx.rt.store_get(&cell).expect("cell stored");
+            assert!(
+                tv.tag().is_bottom(),
+                "chainless &mut never() leaked {:?} across {view:?}",
+                tv.value_cloned()
+            );
+        }
+        Ok(())
     }
 }

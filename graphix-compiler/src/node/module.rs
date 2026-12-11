@@ -3071,7 +3071,7 @@ impl Update for Module {
         for id in traits.iter().flat_map(|def| def.dispatchers()) {
             ctx.delete_dispatcher(id)
         }
-        // CR gemini for gemini: [bug/medium] `Module::delete` calls
+        // XCR gemini for gemini: [bug/medium] `Module::delete` calls
         // `unbind_lexical_under` without scrubbing global `ctx.env.names`, unlike
         // `Module::compile_source` which calls `Env::clear_names_under`. Deleting a
         // module (e.g. a REPL `mod m { use a::x; ... }` or a module in a `fresh`/dynamic
@@ -3080,6 +3080,18 @@ impl Update for Module {
         // with spurious redeclaration conflicts. Fix: call
         // `ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref())`
         // alongside `unbind_lexical_under`. (nc-09)
+        // 2026-12-10 gemini: Called ctx.env.clear_names_under(&self.scope.lexical,
+        // self.loaded.env.input.as_ref()) alongside unbind_lexical_under in
+        // Module::delete; regression test:
+        // node::module::tests::module_delete_clears_scope_names
+        // 2026-12-10 gemini: Body::Static passes a fresh InputHold to clear_names_under so
+        // live escaped closures retain their imports in InputTables::displaced while
+        // global ctx.env.names is scrubbed; Body::Dynamic passes self.loaded.env.input
+        let own = match &self.body {
+            Body::Static { .. } => Some(crate::env::InputHold::default()),
+            Body::Dynamic { .. } => self.loaded.env.input.clone(),
+        };
+        ctx.env.clear_names_under(&self.scope.lexical, own.as_ref());
         ctx.env.unbind_lexical_under(&self.scope.lexical);
     }
 
@@ -3325,6 +3337,57 @@ mod tests {
             "expected two TypeRefSites for T in script .gxi val signature, got {:?}",
             ide.type_refs
         );
+        Ok(())
+    }
+
+    #[test]
+    fn module_delete_clears_scope_names() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let src = literal!(
+            "let x = 1; \
+             mod m dynamic { \
+                 sig { use super::x; val y: i64 }; \
+                 source \"let y = x\" \
+             }"
+        );
+        let ori = Origin::new(None, Source::Unspecified, src);
+        let exprs = parser::parse(ori)?;
+        let mut nodes = Vec::new();
+        for e in exprs.iter() {
+            let n = crate::compile(
+                &mut state.view(),
+                BitFlags::empty(),
+                &Scope::root(),
+                e.clone(),
+            )?;
+            nodes.push(n);
+        }
+        let m_scope = ModPath::from(["m"]);
+        assert!(
+            state.cx.env.names.contains_key(&m_scope),
+            "expected ScopeNames entry for /m before delete"
+        );
+        nodes.pop().unwrap().delete(&mut state.view());
+        assert!(
+            !state.cx.env.names.contains_key(&m_scope),
+            "expected Module::delete to clear ScopeNames entry for /m"
+        );
+        // Compiling a fresh module at /m must not inherit stale `use super::x`
+        // from the deleted module.
+        let src2 = literal!(
+            "mod m dynamic { \
+                 sig { val x: i64; val y: i64 }; \
+                 source \"let x = 2; let y = x\" \
+             }"
+        );
+        let ori2 = Origin::new(None, Source::Unspecified, src2);
+        let exprs2 = parser::parse(ori2)?;
+        let _n2 = crate::compile(
+            &mut state.view(),
+            BitFlags::empty(),
+            &Scope::root(),
+            exprs2[0].clone(),
+        )?;
         Ok(())
     }
 }

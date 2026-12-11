@@ -164,3 +164,23 @@ async fn self_referencing_maps_in_deleted_slots_are_collected(mode: Mode) -> Res
 }
 
 modes!(self_referencing_maps_in_deleted_slots_are_collected);
+
+// nc-06: Deselecting and re-entering a mutual-recursion edge with an optional
+// default tears down and rebuilds cleanly across interp and JIT.
+run!(
+    deselected_mutual_recursion_with_default_reenters_cleanly,
+    r#"{
+        let n = 0;
+        n <- select n { k if k < 6 => k + 1, _ => never() };
+        let depth = select n { 0 => 3, 1 => 0, 2 => 3, 3 => 0, 4 => 3, _ => 0 };
+        let rec f = |k: i64| -> i64 {
+            let g = |#d: i64 = 10, m: i64| -> i64 select m { 0 => d, _ => f(m - 1) };
+            select k { 0 => 0, m => g(m - 1) }
+        };
+        let v = f(depth);
+        let acc = 0;
+        acc <- v ~ acc + v;
+        select n { 5 => acc, _ => never() }
+    }"#,
+    is(Value::I64(30))
+);

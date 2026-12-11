@@ -398,7 +398,7 @@ pub fn same(a: &Value, b: &Value) -> bool {
                     (abstract_value::get(a), abstract_value::get(b)) =>
             {
                 work.push((&x.payload, &y.payload));
-                x.id == y.id && x.params == y.params
+                x.id == y.id && x.params_key() == y.params_key()
             }
             (a, b) => a == b,
         };
@@ -843,5 +843,91 @@ mod tests {
         let other = printed(&[(0, 1, "hello\n"), (0, 1, "bye\n")]);
         assert!(!once.agrees_final(&other));
         assert_eq!(once.first_final_difference(&other), Some(TraceDiff::Stdout));
+    }
+
+    #[test]
+    fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
+        use graphix_compiler::{
+            GcSlice, SourcePosition, abstract_value,
+            env::Env,
+            expr::{ModPath, Origin, Source, TypeDefBody},
+            typ::{AbstractId, Type, TypeRef},
+        };
+        use netidx_value::Typ;
+        use triomphe::Arc;
+
+        let id = AbstractId::of(&ModPath::from(["test"]), "Box");
+        let make_val = |scope_str: &str, body: Type| {
+            let mut env = Env::default();
+            let scope = ModPath::from([scope_str]);
+            let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
+            let pos = SourcePosition { line: 1, column: 1 };
+            let _ = env
+                .deftype(
+                    &scope,
+                    "Q",
+                    Arc::from_iter([]),
+                    &TypeDefBody::Alias(body),
+                    true,
+                    None,
+                    pos,
+                    pos,
+                    ori,
+                )
+                .unwrap();
+            let tr = TypeRef::new(
+                scope.clone(),
+                ModPath::from(["Q"]),
+                GcSlice::from_iter([]),
+                None,
+                None,
+            );
+            assert!(tr.resolve_in(&env).is_some());
+            let params = GcSlice::from_iter([Type::Ref(tr.into())]);
+            let v = abstract_value::wrap(id, ArcStr::from("Box"), params, Value::I64(7));
+            // Force params_key computation while env / ResolvedRef is alive.
+            assert_eq!(v, v);
+            v
+        };
+        let a = make_val("#do1.1~aaaa", Type::Primitive(Typ::I64.into()));
+        let b = make_val("#do1.1~bbbb", Type::Primitive(Typ::I64.into()));
+        assert_eq!(a, b);
+        assert!(same(&a, &b));
+
+        // Different underlying parameter types must still compare unequal.
+        let c = make_val("#do1.1~cccc", Type::Primitive(Typ::String.into()));
+        assert!(!same(&a, &c));
+    }
+
+    #[tokio::test]
+    async fn persistent_rt_abstract_params_agree_across_load_generations() {
+        use crate::{Mode, Outcome, PersistentRt, Route, Strength, Subject};
+        use std::time::Duration;
+
+        let prior = Subject::parse("1", "prior").unwrap();
+        let subject = Subject::parse(
+            r#"{ type B<'p> = Abstract<'p>; type Q<'b> = Array<'b>; type P<'a> = [Q<i64>, Q<'a>]; let mk = |x: 'a| -> [null, P<'a>] [{ let tm_f = |#tm_d = (x), tm_x: i64| tm_d; tm_f(0) }]; let t = false; let b = B(1); b <- B({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (mk(math::e)); tm_g(0) }; tm_f(0) }); b }"#,
+            "subject",
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(10);
+        let mut interp =
+            PersistentRt::start(Mode::Interp, false, None, timeout).await.unwrap();
+        let mut jit = PersistentRt::start(Mode::Jit, false, None, timeout).await.unwrap();
+        // Advance JIT's load counter ahead of interp (as a round-2 stabilization retry does).
+        let (_, _, ok) = jit.run_subject(&prior, Route::InLanguage, timeout).await;
+        assert!(ok);
+        let ((oa, _, _), (ob, _, _)) = tokio::join!(
+            interp.run_subject(&subject, Route::InLanguage, timeout),
+            jit.run_subject(&subject, Route::InLanguage, timeout),
+        );
+        interp.shutdown().await;
+        jit.shutdown().await;
+        assert!(matches!(oa, Outcome::Trace(_)), "expected interp Trace, got {oa:?}");
+        assert!(matches!(ob, Outcome::Trace(_)), "expected jit Trace, got {ob:?}");
+        assert!(
+            oa.agrees_at(&ob, Strength::Exact),
+            "diverged: interp={oa:?} vs jit={ob:?}"
+        );
     }
 }

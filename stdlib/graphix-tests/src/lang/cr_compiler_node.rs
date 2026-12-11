@@ -3685,3 +3685,64 @@ run!(
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| { k(x); x }; let f = |x| { g(x); x }"
 );
+
+run!(
+    nested_partial_struct_named_width_matches_in_jit,
+    r#"{
+    let s1: [{a: i64, b: i64}, {a: i64, b: i64, c: i64}, null] = {a: 1, b: 42};
+    let r1 = select (s1, 0) { ({ b, .. }, _) => b, _ => 0 };
+    let s2: [{a: i64, b: i64}, {a: i64, b: i64, c: i64}, null] = {a: 1, b: 99, c: 3};
+    let r2 = select `Wrap(s2) { `Wrap({ b, .. }) => b, _ => 0 };
+    let s3: [{a: i64, b: i64}, {a: i64, c: i64, b: i64}] = {a: 1, c: 2, b: 77};
+    let r3 = select (s3, 1) { ({ b, .. }, 1) => b, _ => 0 };
+    (r1, r2, r3)
+}"#,
+    prints("[i64:42, i64:99, i64:77]")
+);
+
+run!(
+    guarded_select_bind_connect_flag_guard,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4]);
+    let flag = true;
+    let s = 10;
+    let out = select s {
+        x if flag => {
+            x <- select clk { 1 => 99, 3 => 50, _ => never() };
+            x + 1
+        },
+        _ => 0
+    };
+    array::group(out, |n, _| n == 3)
+}"#,
+    prints("[i64:11, i64:100, i64:51]")
+);
+
+run!(
+    guarded_select_bind_connect_reads_bind_in_guard,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4]);
+    let s = 10;
+    let out = select s {
+        x if x > 0 => {
+            x <- select clk { 1 => -5, 3 => 50, _ => never() };
+            x + 1
+        },
+        _ => -999
+    };
+    array::group(out, |n, _| n == 3)
+}"#,
+    prints("[i64:11, i64:-4, i64:51]")
+);
+
+run!(
+    lambda_default_writing_shadowed_outer_fn_compiles,
+    r#"{
+    let f = |x| x;
+    let a = f(1);
+    let g = |#f = { f <- |y: i64| y + 10; 0 }, z: i64| f + z;
+    let b = g(5);
+    (array::group(a, |n, _| n == 2), b)
+}"#,
+    prints("[[i64:1, i64:11], i64:5]")
+);

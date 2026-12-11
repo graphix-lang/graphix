@@ -10,33 +10,58 @@ use crate::{
     analysis::RegionFacts,
     expr::ExprId,
     fusion::{
-        FusedKernel, FusionAttempt, collect_region_inputs, emit::WrappedKernel,
-        for_each_reachable_node, kernel_abi::KernelSig,
+        FusedKernel, FusionAttempt, RegionInputs, collect_region_inputs,
+        emit::WrappedKernel, for_each_reachable_node, kernel_abi::KernelSig, lowering,
     },
     image::{self, ImageBuf},
-    typ::Type,
+    typ::{FnType, Type},
 };
 use anyhow::Result;
 use bytes::BufMut;
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
+use poolshark::local::LPooled;
 use std::sync::OnceLock;
 use triomphe::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CalleePrint {
+    body: ExprId,
+    enclosing: Box<[FnType]>,
+    typ: FnType,
+}
+
 /// What a region's code bakes beyond its inputs: the callee bodies it
-/// calls statically and, per `?` that raises to a handler, the handler,
-/// the raise's top and its expression, in walk order.
+/// calls statically (with each callee's enclosing instance signatures
+/// and resolved type), per `?` that raises to a handler the handler,
+/// the raise's top and its expression, and the canonical input slot of
+/// each external `Ref` occurrence, all in walk order.
 struct RegionPrint {
-    callees: Vec<ExprId>,
+    callees: Vec<CalleePrint>,
     raises: Vec<(ErrorHandler, ExprId, ExprId)>,
+    ref_slots: Box<[u32]>,
+    all_mapped: bool,
 }
 
 impl RegionPrint {
-    fn of(node: &Node) -> Self {
-        let mut print = Self { callees: Vec::new(), raises: Vec::new() };
+    fn of(
+        node: &Node,
+        ctx: &CompileCtx,
+        ref_slots: Box<[u32]>,
+        all_mapped: bool,
+    ) -> Self {
+        let mut print =
+            Self { callees: Vec::new(), raises: Vec::new(), ref_slots, all_mapped };
         for_each_reachable_node(node, &mut |n| match n.view() {
             NodeView::CallSite(cs) => {
                 if let Some(ApplyView::Lambda(g)) = cs.resolved_apply() {
-                    print.callees.push(g.body().spec().id)
+                    print.callees.push(CalleePrint {
+                        body: g.body().spec().id,
+                        enclosing: lowering::callee_enclosing(g.id(), ctx),
+                        typ: cs
+                            .resolved_ftype()
+                            .unwrap_or_else(|| g.typ())
+                            .resolve_tvars(),
+                    })
                 }
             }
             NodeView::Qop(q) => {
@@ -51,10 +76,16 @@ impl RegionPrint {
 
     /// Where a slot's region, printed `slot`, delivers the raises this
     /// print's code queues: the handlers that differ, or `None` when the
-    /// code is not the slot's (another callee, another raise, or one
-    /// prototype handler standing for two of the slot's).
+    /// code is not the slot's (another callee, another raise, another
+    /// capture wiring, or one prototype handler standing for two of the
+    /// slot's).
     fn redirects(&self, slot: &Self) -> Option<Redirects> {
-        if self.callees != slot.callees || self.raises.len() != slot.raises.len() {
+        if !self.all_mapped
+            || !slot.all_mapped
+            || self.ref_slots != slot.ref_slots
+            || self.callees != slot.callees
+            || self.raises.len() != slot.raises.len()
+        {
             return None;
         }
         let mut all: Vec<Redirect> = Vec::new();
@@ -198,38 +229,49 @@ impl std::fmt::Debug for SlotShare {
 }
 
 /// Record a prototype walk's outcome at `node`.
-pub(crate) fn record(ctx: &mut CompileCtx, node: &Node, attempt: &mut FusionAttempt) {
-    let Some(Share::Collect { attempts, .. }) = &mut ctx.fusion.share else { return };
+pub(crate) fn record(
+    ctx: &mut CompileCtx,
+    node: &Node,
+    attempt: &mut FusionAttempt,
+    print_refs: Option<(Box<[u32]>, bool)>,
+) {
+    if !ctx.fusion.collecting() {
+        return;
+    }
     let entry = match attempt {
         FusionAttempt::Fused(n) => {
             let k =
                 n.downcast_mut::<FusedKernel>().expect("a fused attempt builds a kernel");
+            let (ref_slots, all_mapped) =
+                print_refs.expect("collecting walk supplies ref slots");
             SharedAttempt::Fused(SharedRegion::with(
                 node.spec().id,
                 k.kernel().clone(),
                 k.jit().clone(),
                 k.facts(),
-                RegionPrint::of(node),
+                RegionPrint::of(node, ctx, ref_slots, all_mapped),
             ))
         }
         FusionAttempt::Refused(blocker) => {
             SharedAttempt::refused(node.spec().id, *blocker)
         }
     };
-    attempts.push(entry)
+    if let Some(Share::Collect { attempts, .. }) = &mut ctx.fusion.share {
+        attempts.push(entry)
+    }
 }
 
 /// A slot walk's attempt at `node`: the prototype's kernel for it over
 /// the slot's own inputs, when the region is the one the prototype
 /// fused: the same root, inputs of the same names and kinds in the same
-/// order, the same return and the same print.
+/// structural order, the same return and the same print.
 pub(crate) fn reuse(
     ctx: &mut CompileCtx,
     node: &Node,
     return_type: &Type,
-) -> FusionAttempt {
+) -> Result<FusionAttempt> {
     let Some(Share::Reuse { table, next, skipped }) = &mut ctx.fusion.share else {
-        return FusionAttempt::Refused(None);
+        return Ok(FusionAttempt::Refused(None));
     };
     let table = table.clone();
     let entries = table.get().expect("prototype walk fills its share table before reuse");
@@ -239,9 +281,9 @@ pub(crate) fn reuse(
     let entry = match entries.get(at) {
         Some(SharedAttempt::Fused(entry)) => entry,
         Some(SharedAttempt::Refused { root, blocker }) if *root == node.spec().id => {
-            return FusionAttempt::Refused(*blocker);
+            return Ok(FusionAttempt::Refused(*blocker));
         }
-        _ => return FusionAttempt::Refused(None),
+        _ => return Ok(FusionAttempt::Refused(None)),
     };
     if entry.root != node.spec().id {
         log::debug!(
@@ -249,22 +291,23 @@ pub(crate) fn reuse(
             entry.root,
             node.spec().id
         );
-        return FusionAttempt::Refused(None);
+        return Ok(FusionAttempt::Refused(None));
     }
     if entry.kernel.return_type != *return_type {
         log::debug!("fusion::share: slot region {:?} returns another type", entry.root);
-        return FusionAttempt::Refused(None);
+        return Ok(FusionAttempt::Refused(None));
     }
-    let inputs = collect_region_inputs(&**node, ctx);
+    let RegionInputs { inputs, mut ref_slots, all_mapped } =
+        collect_region_inputs(node, ctx);
     let params = &entry.kernel.params;
     let refused = |why: &str| {
         log::debug!(
             "fusion::share: slot region {:?} keeps its node-walk: {why}",
             entry.root
         );
-        FusionAttempt::Refused(None)
+        Ok(FusionAttempt::Refused(None))
     };
-    // CR gemini for gemini: [bug/critical] `collect_region_inputs` orders kernel inputs
+    // XCR gemini for gemini: [bug/critical] `collect_region_inputs` orders kernel inputs
     // by global `BindId`, while `share::reuse` checks only `i.name == p.name && i.kind ==
     // p.kind`. When two shadowed free variables share a name and `ParamKind` and flip
     // their relative `BindId` allocation order across reused instances (e.g. statically
@@ -274,7 +317,17 @@ pub(crate) fn reuse(
     // Refuse reuse when any two inputs share a name, or match inputs by structural
     // reference provenance in the region instead of global `BindId` order and name alone.
     // (fc-01)
-    if inputs.len() != params.len()
+    // 2026-12-10 gemini: Ordered collect_region_inputs by deterministic structural
+    // first-appearance walk (RegionInputs { inputs, ref_slots, all_mapped }) instead of
+    // global BindId order, recorded ref_slots and all_mapped in BoundKey and
+    // RegionPrint/SlotShare image codec, and refused reuse on unmapped or mismatched
+    // ref_slots; regression tests:
+    // lang::cr_compiler_fusion::{reused_kernel_shadowed_captures_bind_id_flip,
+    // reused_kernel_shadowed_captures_reuses_and_wires_correctly,
+    // reused_kernel_capture_aliasing_mismatch}.
+    if !all_mapped
+        || !entry.print.all_mapped
+        || inputs.len() != params.len()
         || !inputs
             .iter()
             .zip(params.iter())
@@ -282,9 +335,40 @@ pub(crate) fn reuse(
     {
         return refused("its inputs differ");
     }
-    let Some(redirects) = entry.print.redirects(&RegionPrint::of(node)) else {
-        return refused("its callees or raises differ");
+    let slot_print =
+        RegionPrint::of(node, ctx, ref_slots.drain(..).collect(), all_mapped);
+    let Some(redirects) = entry.print.redirects(&slot_print) else {
+        return refused("its callees, captures or raises differ");
     };
+    // XCR gemini for gemini: [bug/high] Calling `discover_lambda_calls` here solely to
+    // gather `decorated` ids invokes `lowering::build_lambda_kernel` ->
+    // `FusionCtx::cache_kernel` -> `Emission::cache_kernel`, inserting bodyless
+    // `(key, info)` entries into `Emission::caches.kernels` (even lazily creating
+    // `Emission` on a warm start) without emitting into `Emission::caches.by_kernel`.
+    // The next `build_region` calls `Emission::attempt`, clearing `attempt_kernels` and
+    // stranding those entries permanently so a later region reaching the same
+    // `KernelCacheKey` from another lambda instance emits its body against the first
+    // instance's slots (`Emission::forget_attempt` documents this hazard). This block
+    // also skips `check_attribute_targets` (unlike `build_region`). Walk
+    // `for_each_reachable_node` directly to collect decorated nodes and run
+    // `check_attribute_targets` instead of calling `discover_lambda_calls`. (fc-06)
+    // 2026-12-10 gemini: Replaced discover_lambda_calls in share::reuse with a direct
+    // for_each_reachable_node walk collecting decorated nodes and running
+    // check_attribute_targets before kernel_node, and added debug_assert in
+    // Emission::attempt against stranded bodyless kernel cache entries; regression
+    // test:
+    // lang::cr_compiler_fusion::share_reuse_with_attr_census_does_not_strand_bodyless_kernels.
+    let mut decorated: LPooled<Vec<&Node>> = LPooled::take();
+    if !ctx.attr_census.lock().is_empty() {
+        for_each_reachable_node(node, &mut |n| {
+            if n.spec().dec.as_ref().is_some_and(|dec| !dec.attrs.is_empty()) {
+                decorated.push(n);
+            }
+        });
+        for n in decorated.iter() {
+            super::check_attribute_targets(n, ctx)?;
+        }
+    }
     let mut fused = super::kernel_node(
         ctx,
         node,
@@ -297,24 +381,11 @@ pub(crate) fn reuse(
         let k = fused.downcast_mut::<FusedKernel>().expect("a kernel");
         k.redirect(redirects);
     }
-    // CR gemini for gemini: [bug/high] Calling `discover_lambda_calls` here solely to
-    // gather `decorated` ids invokes `lowering::build_lambda_kernel` ->
-    // `FusionCtx::cache_kernel` -> `Emission::cache_kernel`, inserting bodyless
-    // `(key, info)` entries into `Emission::caches.kernels` (even lazily creating
-    // `Emission` on a warm start) without emitting into `Emission::caches.by_kernel`.
-    // The next `build_region` calls `Emission::attempt`, clearing `attempt_kernels` and
-    // stranding those entries permanently so a later region reaching the same
-    // `KernelCacheKey` from another lambda instance emits its body against the first
-    // instance's slots (`Emission::forget_attempt` documents this hazard). This block
-    // also skips `check_attribute_targets` (unlike `build_region`). Walk
-    // `for_each_reachable_node` directly to collect decorated nodes and run
-    // `check_attribute_targets` instead of calling `discover_lambda_calls`. (fc-06)
-    if !ctx.attr_census.lock().is_empty() {
-        let decorated = super::discover_lambda_calls(node, None, &inputs, ctx);
-        ctx.attr_absorbed.lock().extend(decorated.decorated.iter().map(|n| n.spec().id));
+    if !decorated.is_empty() {
+        ctx.attr_absorbed.lock().extend(decorated.iter().map(|n| n.spec().id));
     }
     ctx.fusion.stats.reused += 1;
-    FusionAttempt::Fused(fused)
+    Ok(FusionAttempt::Fused(fused))
 }
 
 /// Fuse a collection's prototype through `f`: the table its slots
@@ -407,12 +478,25 @@ impl SlotShare {
             e.root.encode(buf)?;
             e.facts.encode(buf)?;
             e.jit.image_encode(buf)?;
-            e.print.callees.encode(buf)?;
+            encode_varint(e.print.callees.len() as u64, buf);
+            for c in e.print.callees.iter() {
+                c.body.encode(buf)?;
+                encode_varint(c.enclosing.len() as u64, buf);
+                for ft in c.enclosing.iter() {
+                    ft.encode(buf)?;
+                }
+                c.typ.encode(buf)?;
+            }
             encode_varint(e.print.raises.len() as u64, buf);
             for (h, t, s) in e.print.raises.iter() {
                 image::handler_encode(h, buf)?;
                 t.encode(buf)?;
                 s.encode(buf)?;
+            }
+            e.print.all_mapped.encode(buf)?;
+            encode_varint(e.print.ref_slots.len() as u64, buf);
+            for &slot in e.print.ref_slots.iter() {
+                encode_varint(slot as u64, buf);
             }
         }
         Ok(())
@@ -425,7 +509,7 @@ impl SlotShare {
     ) -> Result<Self, PackError> {
         let base = decode_varint(buf)? as usize;
         let n = decode_varint(buf)? as usize;
-        let mut table = Vec::with_capacity(n.min(1024));
+        let mut table = Vec::with_capacity(image::prealloc(n));
         for _ in 0..n {
             match u8::decode(buf)? {
                 0 => {
@@ -441,14 +525,41 @@ impl SlotShare {
             let root = ExprId::decode(buf)?;
             let facts = RegionFacts::decode(buf)?;
             let (jit, kernel) = WrappedKernel::image_decode(&ctx.fusion, buf)?;
-            let callees = Pack::decode(buf)?;
+            let ncallees = decode_varint(buf)? as usize;
+            let mut callees = Vec::with_capacity(image::prealloc(ncallees));
+            for _ in 0..ncallees {
+                let body = ExprId::decode(buf)?;
+                let nenclosing = decode_varint(buf)? as usize;
+                let mut enclosing = Vec::with_capacity(image::prealloc(nenclosing));
+                for _ in 0..nenclosing {
+                    enclosing.push(FnType::decode(buf)?);
+                }
+                let typ = FnType::decode(buf)?;
+                callees.push(CalleePrint {
+                    body,
+                    enclosing: enclosing.into_boxed_slice(),
+                    typ,
+                });
+            }
             let nraises = decode_varint(buf)? as usize;
-            let mut raises = Vec::with_capacity(nraises.min(1024));
+            let mut raises = Vec::with_capacity(image::prealloc(nraises));
             for _ in 0..nraises {
                 let h = image::handler_decode(buf)?;
                 raises.push((h, ExprId::decode(buf)?, ExprId::decode(buf)?));
             }
-            let print = RegionPrint { callees, raises };
+            let all_mapped = bool::decode(buf)?;
+            let nslots = decode_varint(buf)? as usize;
+            let mut ref_slots = Vec::with_capacity(image::prealloc(nslots));
+            for _ in 0..nslots {
+                let s = decode_varint(buf)?;
+                ref_slots.push(u32::try_from(s).map_err(|_| PackError::InvalidFormat)?);
+            }
+            let print = RegionPrint {
+                callees,
+                raises,
+                ref_slots: ref_slots.into_boxed_slice(),
+                all_mapped,
+            };
             table.push(SharedAttempt::Fused(SharedRegion::with(
                 root, kernel, jit, facts, print,
             )));

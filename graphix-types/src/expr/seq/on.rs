@@ -41,7 +41,7 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // CR gemini for gemini: [bug/high] `Clock::fired` (called from `root` and
+    // XCR gemini for gemini: [bug/high] `Clock::fired` (called from `root` and
     // `clocked`/`clocked_stmts`) hoists side-effecting 0-arg calls, raising `?`
     // over constants, failing ops, and `&mut <const>` cells out of untaken
     // `select` arms and guards into top-level `let #onc_N = #onk ~! <expr>`
@@ -57,10 +57,22 @@ impl Clock<'_> {
     // non-stateful constant expressions (keeping `at(self.name, expr)` inline
     // for `Apply`, `Qop`, `ByRef(Mut, _)`, `TypeCast`, indexing, or fallible
     // ops, and leaving 0-arg `Apply` unclocked). (nd-04)
+    // 2026-12-10 gemini: Guarded #onc_N hoisting in Clock::fired with an
+    // exhaustive hoistable() predicate so 0-arg calls, ?, $, casts, indexing,
+    // fallible arithmetic, and &mut cells stay inline as #onk ~! <expr> inside
+    // their arms/guards instead of hoisting. Regression tests: graphix-types
+    // expr::seq::on::test::{what_names_a_binding_of_the_block_is_fired_where_it_is_written,
+    // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms} and
+    // graphix-tests
+    // lang::on_blocks::{untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted,
+    // unfired_on_block_does_not_run_arm_calls_or_raises}.
     /// `constant` fired by the event: its cell, or a sample where it is
-    /// written when it names what no cell ahead of the body reaches (a
-    /// function or local declaration the block defines).
+    /// written when it is not hoistable or names what no cell ahead of the
+    /// body reaches (a function or local declaration the block defines).
     fn fired(&mut self, constant: Expr) -> Expr {
+        if !hoistable(&constant) {
+            return at(self.name, constant);
+        }
         let mut read: LPooled<AHashSet<ArcStr>> = LPooled::take();
         constant.fold((), &mut |(), x| {
             if let ExprKind::Ref { name } | ExprKind::Connect { name, .. } = &x.kind {
@@ -79,6 +91,110 @@ impl Clock<'_> {
         self.fired.push((cell.clone(), constant));
         r#ref(pos, &cell)
     }
+}
+
+/// Whether `e` contains a literal whose `+`/`-`/`*` arithmetic can overflow
+/// at runtime rather than wrap.
+fn has_fallible_arith_literal(e: &Expr) -> bool {
+    let mut found = false;
+    e.fold((), &mut |(), x| {
+        if found {
+            return;
+        }
+        if let ExprKind::Constant(
+            Value::Decimal(_) | Value::DateTime(_) | Value::Duration(_),
+        ) = &x.kind
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `e` is safe to hoist ahead of the block's body into a top-level
+/// `#onc` cell without running calls, raising errors, failing ops, or
+/// creating mutable cells for untaken arms and guards.
+fn hoistable(e: &Expr) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::NoOp | ExprKind::Constant(_) | ExprKind::Lambda(_) => true,
+        ExprKind::ExplicitParens(inner)
+        | ExprKind::Neg(inner)
+        | ExprKind::Not { expr: inner }
+        | ExprKind::StructRef { source: inner, .. }
+        | ExprKind::TupleRef { source: inner, .. } => hoistable(inner),
+        ExprKind::StringInterpolate { args }
+        | ExprKind::Never { args, .. }
+        | ExprKind::Any { args }
+        | ExprKind::Array { args }
+        | ExprKind::List { args }
+        | ExprKind::Tuple { args }
+        | ExprKind::Variant { args, .. } => args.iter().all(hoistable),
+        ExprKind::Map { args } => args.iter().all(|(k, v)| hoistable(k) && hoistable(v)),
+        ExprKind::Struct(s) => s.args.iter().all(|(_, v)| hoistable(v)),
+        ExprKind::StructWith(s) => {
+            hoistable(&s.source) && s.replace.iter().all(|(_, v)| hoistable(v))
+        }
+        ExprKind::BinOp { op, lhs, rhs } => {
+            let safe_op = match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Gt
+                | BinOp::Lte
+                | BinOp::Gte
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::CheckedAdd
+                | BinOp::CheckedSub
+                | BinOp::CheckedMul
+                | BinOp::CheckedDiv
+                | BinOp::CheckedMod => true,
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    !has_fallible_arith_literal(lhs) && !has_fallible_arith_literal(rhs)
+                }
+                BinOp::Div
+                | BinOp::Mod
+                | BinOp::Sample
+                | BinOp::StrictSample
+                | BinOp::BankedSample => false,
+            };
+            safe_op && hoistable(lhs) && hoistable(rhs)
+        }
+        ExprKind::Apply(_)
+        | ExprKind::Qop { .. }
+        | ExprKind::Rethrow(_)
+        | ExprKind::OrNever(_)
+        | ExprKind::TypeCast { .. }
+        | ExprKind::ArrayRef { .. }
+        | ExprKind::ArraySlice { .. }
+        | ExprKind::MapRef { .. }
+        | ExprKind::ByRef(..)
+        | ExprKind::Deref(_)
+        | ExprKind::Construct { .. }
+        | ExprKind::Connect { .. }
+        | ExprKind::Bind(_)
+        | ExprKind::Block { .. }
+        | ExprKind::Select(_)
+        | ExprKind::Seq(_)
+        | ExprKind::SeqMachine(_)
+        | ExprKind::SeqCapture(_)
+        | ExprKind::SeqGuard(_)
+        | ExprKind::SeqAbort(_)
+        | ExprKind::SeqAwait(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::Until(_)
+        | ExprKind::Live(_)
+        | ExprKind::Await(_)
+        | ExprKind::TryWith(_)
+        | ExprKind::Catch(_)
+        | ExprKind::Module { .. }
+        | ExprKind::Use { .. }
+        | ExprKind::Ref { .. }
+        | ExprKind::Builtin(_)
+        | ExprKind::TypeDef(_)
+        | ExprKind::Trait(_)
+        | ExprKind::Impl(_) => false,
+    })
 }
 
 /// Whether `t` names any type reference (`Type::Ref`), which a nested
@@ -502,20 +618,52 @@ mod test {
         );
     }
 
-    /// What names a function the block defines cannot stand ahead of the
-    /// definition: it is fired where it is written. A function defined
-    /// outside is reached from there.
+    /// Calls, local-binding references, and nested declarations stay in place
+    /// rather than hoisting ahead of the body; pure constants still hoist.
     #[test]
     fn what_names_a_binding_of_the_block_is_fired_where_it_is_written() {
-        let l = lowered("on k { let z = || 5; a <- f(z(), k); b <- z(); c <- g() }");
-        assert!(l.contains("let #onc_0 = #onk ~! g();"), "{l}");
+        let l =
+            lowered("on k { let z = || 5; a <- f(z(), k); b <- z(); c <- g(); d <- 7 }");
+        assert!(l.contains("let #onc_0 = #onk ~! 7;"), "{l}");
+        assert!(!l.contains("#onc_1"), "{l}");
         assert!(l.contains("a <- f(#onk ~! z(), k)"), "{l}");
         assert!(l.contains("b <- #onk ~! z()"), "{l}");
-        assert!(l.ends_with("c <- #onc_0 }"), "{l}");
-        // a declaration below the top level is in force for nothing ahead
-        let l = lowered("on k { select k { 1 => { use m; a <- g() }, _ => a <- 2 } }");
-        assert!(l.contains("a <- #onk ~! g()"), "{l}");
+        assert!(l.contains("c <- #onk ~! g()"), "{l}");
+        assert!(l.ends_with("d <- #onc_0 }"), "{l}");
+        // a declaration below the top level keeps references to it inline
+        let l = lowered(
+            "on k { select k { 1 => { use m; a <- (1, |y| h(y)) }, _ => a <- 2 } }",
+        );
+        assert!(l.contains("a <- #onk ~! (1, |y| h(y))"), "{l}");
         assert!(l.contains("a <- #onc_0"), "{l}");
+    }
+
+    /// Side-effecting calls, raising `?`, failing ops, casts, indexing, and
+    /// `&mut` cells inside arms stay inline instead of hoisting to `#onc_N`.
+    #[test]
+    fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
+        let l = lowered(
+            r#"on k {
+                select flag {
+                    true => {
+                        let a = boom();
+                        let b = cast<i64>("bad")?;
+                        let c = [1][5]?;
+                        let d = 1 / 0;
+                        let r = &mut 0;
+                        out <- a + b + c + d + *r
+                    },
+                    false => out <- 42
+                }
+            }"#,
+        );
+        assert!(l.contains("let #onc_0 = #onk ~! 42;"), "{l}");
+        assert!(!l.contains("#onc_1"), "only pure constant 42 may hoist: {l}");
+        assert!(l.contains("let a = #onk ~! boom()"), "{l}");
+        assert!(l.contains(r#"let b = #onk ~! cast<i64>("bad")?"#), "{l}");
+        assert!(l.contains("let c = #onk ~! [1][5]?"), "{l}");
+        assert!(l.contains("let d = #onk ~! 1 / 0"), "{l}");
+        assert!(l.contains("let r = #onk ~! &mut 0"), "{l}");
     }
 
     /// A call none of whose arguments fires is issued by the event: each

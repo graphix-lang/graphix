@@ -1527,3 +1527,72 @@ run!(
         let result = i
     "#
 );
+
+run!(
+    seq_step_reentry_constant_map_and_fold_complete,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let trig = select step { 1 => 1, 8 => 2, 16 => 3, _ => never() };
+    let xs = [10, 20];
+    let init0 = 0;
+    let m = seq trig {
+        let a = (array::map(live(xs), |_| 42), array::fold(live(xs), live(init0), |_, _| 99));
+        let b = (array::map(live(xs), |_| {
+            let s = 0;
+            s <- select live(step) { 999 => 1, _ => never() };
+            42
+        }), live(init0));
+        (trig, a.0, a.1, b.0)
+    };
+    let n = count(m);
+    select step { 23 => (n, m), _ => never() }
+}"#,
+    prints("[i64:3, [i64:3, [i64:42, i64:42], i64:99, [i64:42, i64:42]]]")
+);
+
+run!(
+    seq_per_element_slot_resets_written_bottom_bind,
+    r#"{
+    let clk = 0;
+    clk <- select clk { n if n < 20 => n + 1, _ => never() };
+    let trig = select clk { 0 => 1, 10 => 2, _ => never() };
+    let xs = [10, 20];
+    let out = seq trig {
+        any(
+            select live(clk) { 5 | 15 => 1, _ => never() } ~ array::map(live(xs), |x| {
+                let s = never();
+                s <- select live(clk) { 3 => x + 1, _ => never() };
+                s
+            }),
+            select live(clk) { 16 => [-1, -1], _ => never() }
+        )
+    };
+    array::group(out, |n, _| n == 2)
+}"#,
+    prints("[[i64:11, i64:21], [i64:-1, i64:-1]]")
+);
+
+run!(
+    select_arm_wake_map_updates_moved_outer_capture,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4, 5, 6]);
+    let k = 10;
+    k <- select clk { 2 => 100, _ => never() };
+    let on_arm = select clk { 0 | 1 | 4 | 5 | 6 => true, _ => false };
+    let r_pure = select on_arm {
+        true => array::map([1, 2], |x| x + k),
+        false => [0, 0]
+    };
+    let r_elem = select on_arm {
+        true => array::map([1, 2], |x| {
+            let s = 0;
+            s <- select clk { 1 => 0, _ => never() };
+            select k { n => x + n + s }
+        }),
+        false => [0, 0]
+    };
+    select clk { 5 => (r_pure, r_elem), _ => never() }
+}"#,
+    prints("[[i64:101, i64:102], [i64:101, i64:102]]")
+);

@@ -1128,3 +1128,156 @@ run!(
     i64s(&[-1, -2, -3, -4]);
     FuseExpect::Jit
 );
+
+run!(
+    list_fold_direct_self_call_in_recursive_fn,
+    r#"{
+  type Tree = [`Leaf(i64), `Node(List<Tree>)];
+  let rec sum = |t: Tree| -> i64 #[native] select t {
+    `Leaf(n) => n,
+    `Node(cs) => list::fold(cs, 0, |acc, c| acc + sum(c))
+  };
+  sum(`Node([<`Leaf(1), `Node([<`Leaf(2), `Leaf(3)>]), `Leaf(4)>]))
+}"#,
+    is(Value::I64(10));
+    FuseExpect::Jit
+);
+
+run!(
+    map_fold_direct_self_call_preserves_keyed_state,
+    r#"{
+  let empty: Map<string, Array<i64>> = {};
+  let rec eval = |d: i64, m: Map<string, Array<i64>>, xs: Array<i64>| -> i64
+    select d {
+      0 => array::fold(xs, 0, |a, _| a + 1),
+      _ => map::fold_kv(m, 0, |acc, _, v| acc + eval(0, empty, v))
+    };
+  let step = 0;
+  step <- select step < 1 { true => step + 1, false => never() };
+  let m: Map<string, Array<i64>> = select step {
+    0 => {"a" => [1, 2], "b" => [1, 2, 3]},
+    _ => {"b" => [1, 2], "c" => [1, 2, 3]}
+  };
+  let r = #[native] eval(1, m, []);
+  let n = count(r);
+  let t = sys::time::after_idle(duration:20.ms, null);
+  t ~ (r, n)
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == "[i64:5, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    fold_with_bottom_init_all_acc_shapes,
+    r#"{
+  type Bot = _;
+  let xs = [1, 2, 3];
+  let f_tup = { let b: Bot = never(); array::fold(xs, b, |a: (i64, i64), x| (a.0 + x, a.1 + 1)) };
+  let f_str = { let b: Bot = never(); array::fold(xs, b, |a: string, x| "[a][x]") };
+  let f_f64 = { let b: Bot = never(); array::fold(xs, b, |a: f64, x| a + 1.0) };
+  let f_bool = { let b: Bot = never(); array::fold(xs, b, |a: bool, x| a && (x > 0)) };
+  let f_i32 = { let b: Bot = never(); array::fold(xs, b, |a: i32, x| a + i32:1) };
+  let t = sys::time::after_idle(duration:10.ms, null);
+  [
+    any(f_tup.0, t ~ -1),
+    any(str::len(f_str), t ~ -2),
+    any(cast<i64>(f_f64)$, t ~ -3),
+    any(select f_bool { true => 1, false => 0 }, t ~ -4),
+    any(cast<i64>(f_i32)$, t ~ -5)
+  ]
+}"#,
+    i64s(&[-1, -2, -3, -4, -5]);
+    FuseExpect::Jit
+);
+
+run!(
+    qop_bool_result_error_path_parity,
+    r#"{
+  let check = |x: i64| -> [bool, Error<`Bad(i64)>] select x {
+    0 => error(`Bad(x)),
+    1 => true,
+    _ => false
+  };
+  let step = 0;
+  step <- select step < 2 { true => step + 1, false => never() };
+  let dropped = #[native] {
+    let b = check(step)$;
+    select b { true => 1, false => 0 }
+  };
+  let caught = 0;
+  let raised = {
+    catch(e) caught <- e ~ (caught + 1);
+    #[native] {
+      let b = check(step)?;
+      select b { true => 10, false => 20 }
+    }
+  };
+  let out_d: Array<i64> = [];
+  out_d <- dropped ~ array::push(out_d, dropped);
+  let out_r: Array<i64> = [];
+  out_r <- raised ~ array::push(out_r, raised);
+  select array::len(out_d) == 2 && array::len(out_r) == 2 && caught == 1 {
+    true => [out_d[0]$, out_d[1]$, out_r[0]$, out_r[1]$, caught],
+    false => never()
+  }
+}"#,
+    i64s(&[1, 0, 10, 20, 1]);
+    FuseExpect::Jit
+);
+
+run!(
+    annotated_wildcard_let_union_over_narrow_scalar,
+    r#"{
+  let g = |y: f64| -> f32 cast<f32>(y)$;
+  let h = |y: f64| -> string "[y]";
+  let f = |x: f64| -> f64 #[native] {
+    let _: [f64, null] = (1.0 /? x)$;
+    let _: [f32, null] = g(x);
+    let _: [string, null] = h(x);
+    x + 1.0
+  };
+  [cast<i64>(f(2.0))$, cast<i64>(f(0.0))$]
+}"#,
+    i64s(&[3, 1]);
+    FuseExpect::Jit
+);
+
+run!(
+    map_literal_and_ref_unorderable_key_clears_binding_to_bottom,
+    r#"{
+  let x = 1;
+  let step = 0;
+  step <- select step < 2 { true => step + 1, false => never() };
+  let k: Error<Any> = select step {
+    0 => error(1),
+    1 => error(&x),
+    _ => error(2)
+  };
+  let base: Map<Error<Any>, i64> = {error(1) => 42, error(2) => 99};
+  let m = #[native] {k => 10};
+  let r = #[native] base{k};
+  let obs_m = any(step ~! map::len(m), step ~ -1);
+  let obs_r = any(step ~! r$, step ~ -1);
+  let out: Array<i64> = [];
+  out <- step ~ array::push(out, obs_m * 1000 + obs_r);
+  select array::len(out) { 3 => out, _ => never() }
+}"#,
+    i64s(&[1042, -1001, 1099]);
+    FuseExpect::Jit
+);
+
+run!(
+    never_with_arg_in_composite_arm,
+    r#"{
+  let f = |x: i64| -> Array<i64> #[native] select x > 0 {
+    true => [x, x + 1],
+    false => never([x])
+  };
+  let r = f(3);
+  let b = f(0);
+  let t = sys::time::after_idle(duration:10.ms, null);
+  [r[0]$, r[1]$, any(array::len(b), t ~ -1)]
+}"#,
+    i64s(&[3, 4, -1]);
+    FuseExpect::Jit
+);

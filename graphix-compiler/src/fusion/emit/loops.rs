@@ -1045,7 +1045,7 @@ pub(crate) fn emit_fold_kind(
     };
     // A Bottom-typed body unifies with any acc type but emits a
     // shapeless placeholder that violates the owned-acc discipline.
-    // CR gemini for gemini: [bug/critical] `emit_fold_kind` gates `node_is_bottom(body)`
+    // XCR gemini for gemini: [bug/critical] `emit_fold_kind` gates `node_is_bottom(body)`
     // but omits `node_is_bottom(init)` for `unpackable_acc` and `LocalKind::Scalar` /
     // `LocalKind::String` accumulators (`FoldAcc::Value` and `LocalKind::Composite`
     // already handle `AbiKind::Unit`). Passing `never()` as `init` emits
@@ -1058,7 +1058,16 @@ pub(crate) fn emit_fold_kind(
     // Gate `emit::node_is_bottom(init)` alongside `emit::node_is_bottom(body)` (or route
     // `init` through `emit_into_slot` in both `unpackable_acc` and `Scalar`/`String`
     // arms). (fe-02)
-    if emit::node_is_bottom(body) {
+    // 2026-12-10 gemini: Gated emit::node_is_bottom(init) and AbiKind::Unit on init and
+    // body in emit_fold_kind so bottom-typed fold initializers de-fuse cleanly for all
+    // accumulator shapes. Regression tests: graphix-compiler
+    // fusion::emit::loops::tests::emit_fold_kind_rejects_bottom_init and graphix-tests
+    // lang::fusion_review::fold_with_bottom_init_all_acc_shapes.
+    if emit::node_is_bottom(body)
+        || emit::node_is_bottom(init)
+        || cx.node_kind(body.typ()) == Some(AbiKind::Unit)
+        || cx.node_kind(init.typ()) == Some(AbiKind::Unit)
+    {
         return Ok(None);
     }
     let sites = emit::loop_body(cx, body);
@@ -1148,4 +1157,67 @@ pub(crate) fn emit_fold_kind(
             |cx| operand(cx, body),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::call::test_rig::{EmitNode, emit_test_fn},
+        *,
+    };
+    use crate::node::Constant;
+    use graphix_types::{Gc, SourcePosition};
+    use netidx_value::{Typ, Value};
+    use triomphe::Arc;
+
+    #[test]
+    fn emit_fold_kind_rejects_bottom_init() -> Result<()> {
+        let elem_typ = Type::Primitive(Typ::I64.into());
+        let arr_typ = Type::Array(Gc::new(elem_typ.clone()));
+        let spec = Arc::new(Expr::new(
+            crate::expr::ExprKind::Constant(Value::Null),
+            SourcePosition::default(),
+        ));
+        let cases: &[(Type, Value)] = &[
+            (Type::Primitive(Typ::F64.into()), Value::F64(1.0)),
+            (Type::Primitive(Typ::Bool.into()), Value::Bool(true)),
+            (Type::Primitive(Typ::I32.into()), Value::I32(1)),
+            (Type::Primitive(Typ::String.into()), Value::String(literal!("x"))),
+        ];
+        for (acc_typ, body_val) in cases {
+            let source = EmitNode::new(arr_typ.clone(), |cx| {
+                let d =
+                    cx.b.ins().iconst(types::I64, super::super::abi::value_disc::ARRAY);
+                let p = cx.call_helper("graphix_valarray_empty", &[])?[0];
+                Ok(CompiledExpr::new(d, p))
+            });
+            let init = EmitNode::new(Type::Bottom, |cx| {
+                let d = cx.b.ins().iconst(
+                    types::I64,
+                    super::super::abi::value_disc::NULL | TAINT | STALE,
+                );
+                let p = cx.b.ins().iconst(types::I64, 0);
+                Ok(CompiledExpr::new(d, p))
+            });
+            let body = Constant::new(body_val.clone(), acc_typ.clone(), spec.clone());
+            let acc = CallbackParam::bound(literal!("acc"), BindId::new());
+            let elem = [CallbackParam::bound(literal!("x"), BindId::new())];
+            let elem_typs = [elem_typ.clone()];
+            emit_test_fn(&[], &[], |cx, _| {
+                let fold = FoldParts {
+                    init: &init,
+                    body: &body,
+                    acc: &acc,
+                    elements: Elements { params: &elem, types: &elem_typs },
+                };
+                let got = emit_fold_kind(cx, &source, fold, acc_typ, Flavor::Array)?;
+                assert!(
+                    got.is_none(),
+                    "emit_fold_kind must reject Bottom init for acc_typ {acc_typ}"
+                );
+                Ok(Some(Vec::new()))
+            })?;
+        }
+        Ok(())
+    }
 }

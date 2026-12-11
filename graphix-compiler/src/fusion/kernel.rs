@@ -132,6 +132,29 @@ impl FusedKernel {
         feeders: Box<[Node]>,
         static_holds: Box<[StaticHold]>,
     ) -> Node {
+        Self::with_fork(
+            spec,
+            typ,
+            facts,
+            kernel,
+            jit,
+            feeders,
+            ForkSite::default(),
+            static_holds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_fork(
+        spec: Expr,
+        typ: Type,
+        facts: RegionFacts,
+        kernel: Arc<KernelSig>,
+        jit: WrappedKernel,
+        feeders: Box<[Node]>,
+        fork: ForkSite,
+        static_holds: Box<[StaticHold]>,
+    ) -> Node {
         debug_assert_eq!(feeders.len(), kernel.params.len(), "one feeder per param");
         let state = vec![0u64; jit.state_words].into_boxed_slice();
         let bottom_mask = smallvec![0u64; feeders.len().div_ceil(64)];
@@ -140,7 +163,7 @@ impl FusedKernel {
             typ: KernelType::new(&typ),
             facts,
             feeders,
-            fork: ForkSite::default(),
+            fork,
             slept: WakeBit::default(),
             kernel,
             jit,
@@ -154,6 +177,19 @@ impl FusedKernel {
             redirects: Box::default(),
             static_holds,
         })
+    }
+
+    /// Decide whether this kernel's finalized feeders are independent
+    /// during fusion so images persist the verdict and warm cycle 0
+    /// forks immediately.
+    pub(crate) fn plan_fork(&self, ctx: &CompileCtx) {
+        if self.feeders.len() >= 2 && !self.fork.1.decided() {
+            self.fork.1.decided_by_analysis(crate::analysis::independent(
+                self.feeders.iter(),
+                ctx,
+                crate::analysis::Sites::Statements,
+            ));
+        }
     }
 
     /// What the region it replaced did.
@@ -203,7 +239,7 @@ impl FusedKernel {
         !self.state.is_empty()
     }
 
-    // CR gemini for gemini: [bug/medium] `FusedKernel::image_encode` omits `self.fork`
+    // XCR gemini for gemini: [bug/medium] `FusedKernel::image_encode` omits `self.fork`
     // and `FusedKernel::image_decode` initializes `ForkSite::default()` (`None`), so a
     // warm `FusedKernel` loses forking on cycle 0 and permanently when materialized
     // feeders record no deferred refs/discards (e.g. 0-arg/constant lambdas or nested
@@ -215,6 +251,11 @@ impl FusedKernel {
     // `FusedKernel::fork` during or after fusion, encode/decode `self.fork` in
     // `FusedKernel::image_encode`/`image_decode`, and call `ctx.control.rebuilt()`
     // unconditionally in `CallSite::materialize`. (ti-41)
+    // 2026-12-10 gemini: Planned FusedKernel::fork via FusedKernel::plan_fork in
+    // fusion::take_attempt, encoded/decoded fork in
+    // FusedKernel::image_encode/image_decode, and called ctx.control.rebuilt()
+    // unconditionally in CallSite::materialize; regression test:
+    // lang::cr_compiler_fusion::warm_fused_kernel_forks_on_cycle_zero_and_materialize_bumps_rebuilds.
 
     /// Rebuild a region from an image: the wrapper record installs into
     /// the context's module and the node allocates fresh state.
@@ -226,6 +267,7 @@ impl FusedKernel {
         let typ = Type::decode(buf)?;
         let facts = RegionFacts::decode(buf)?;
         let feeders = decode_nodes(ctx, buf)?.into_boxed_slice();
+        let fork = ForkSite::image_decode(buf)?;
         let (jit, kernel) = WrappedKernel::image_decode(&ctx.fusion, buf)?;
         if feeders.len() != kernel.params.len() {
             return Err(PackError::InvalidFormat);
@@ -233,7 +275,7 @@ impl FusedKernel {
         let held = Vec::<(BindId, Arc<Expr>)>::decode(buf)?;
         let static_holds =
             held.iter().map(|(id, call)| ctx.hold_static(*id, call)).collect();
-        Ok(Self::new(spec, typ, facts, kernel, jit, feeders, static_holds))
+        Ok(Self::with_fork(spec, typ, facts, kernel, jit, feeders, fork, static_holds))
     }
 
     /// Nothing ran yet: every word the image does not carry is initial.
@@ -370,6 +412,7 @@ impl Update for FusedKernel {
         self.typ.typ.encode(buf)?;
         self.facts.encode(buf)?;
         encode_nodes(&self.feeders, buf)?;
+        self.fork.image_encode(buf)?;
         w.image_encode(buf)?;
         let held: Vec<(BindId, Arc<Expr>)> =
             self.static_holds.iter().map(|h| (h.id, h.call.clone())).collect();

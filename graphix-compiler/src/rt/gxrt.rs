@@ -372,9 +372,11 @@ pub struct GXRt {
     pub(super) ref_paths: IntMap<BindId, RefPath>,
     pub(super) custom_updates: Waiting<Box<dyn CustomBuiltinType>>,
     pub(super) tasks: JoinSet<(BindId, Value)>,
-    pub(super) timer_tasks: JoinSet<(BindId, Value)>,
-    /// The timers not fired yet, so a released one can be stopped.
-    pub(super) timers: IntMap<BindId, AbortHandle>,
+    pub(super) timer_tasks: JoinSet<(BindId, (u64, Value))>,
+    /// The timers not fired yet, tagged by monotonic generation so a stale
+    /// completion cannot evict a re-armed handle or deliver after cancel.
+    pub(super) timers: IntMap<BindId, (u64, AbortHandle)>,
+    timer_seq: u64,
     pub(super) custom_tasks: JoinSet<(BindId, Box<dyn CustomBuiltinType>)>,
     pub(super) watches:
         SelectAll<mpsc::Receiver<GPooled<Vec<(BindId, Box<dyn CustomBuiltinType>)>>>>,
@@ -452,6 +454,7 @@ impl GXRt {
             tasks,
             timer_tasks,
             timers: IntMap::default(),
+            timer_seq: 0,
             custom_tasks,
             watches,
             var_watches,
@@ -543,7 +546,7 @@ impl GXRt {
         self.cycle
     }
 
-    // CR gemini for gemini: [bug/medium] Stale timer firing and live `AbortHandle`
+    // XCR gemini for gemini: [bug/medium] Stale timer firing and live `AbortHandle`
     // eviction when re-arming or cancelling a timer on the same `BindId`. In Tokio's
     // `JoinSet`, `AbortHandle::abort()` is a no-op if an earlier timer T1 already
     // completed before `GXRt::set_timer` (arming T2) or `GXRt::cancel_timer` runs.
@@ -557,19 +560,40 @@ impl GXRt {
     // with a monotonic `u64` generation in `timers: IntMap<BindId, (u64, AbortHandle)>`
     // returned by `timer_tasks`, drain `timer_tasks` separately from `tasks`, and
     // ignore completions whose generation does not match `timers.get(&id)`. (rt-02)
+    // 2026-12-10 gemini: Tagged armed timers with monotonic u64 sequence numbers in
+    // GXRt::timers and timer_tasks, drained timer_tasks separately from
+    // tasks/var_watches, and added GXRt::is_timer_live/take_timer so stale or cancelled
+    // timer completions are ignored and unrelated task replies never evict an armed
+    // AbortHandle. Regression test: graphix-compiler tests/rt
+    // runtime_api::rearmed_or_cancelled_timer_ignores_stale_completion_and_keeps_handle.
     pub fn set_timer(&mut self, id: BindId, timeout: Duration) {
+        self.timer_seq = self.timer_seq.wrapping_add(1);
+        let seq = self.timer_seq;
         let h = self.timer_tasks.spawn(
             time::sleep(timeout)
-                .map(move |()| (id, Value::DateTime(Arc::new(Utc::now())))),
+                .map(move |()| (id, (seq, Value::DateTime(Arc::new(Utc::now()))))),
         );
-        if let Some(old) = self.timers.insert(id, h) {
+        if let Some((_, old)) = self.timers.insert(id, (seq, h)) {
             old.abort();
         }
     }
 
     pub fn cancel_timer(&mut self, id: BindId) {
-        if let Some(h) = self.timers.remove(&id) {
+        if let Some((_, h)) = self.timers.remove(&id) {
             h.abort();
+        }
+    }
+
+    pub(super) fn is_timer_live(&self, id: &BindId, seq: u64) -> bool {
+        self.timers.get(id).is_some_and(|(armed, _)| *armed == seq)
+    }
+
+    pub(super) fn take_timer(&mut self, id: BindId, seq: u64) -> bool {
+        if self.is_timer_live(&id, seq) {
+            self.timers.remove(&id);
+            true
+        } else {
+            false
         }
     }
 

@@ -1170,7 +1170,7 @@ fn shallow(t: &Type) -> Type {
 
 /// The shape of a strip's operand `t` where it is an open cell whose
 /// lower bounds decide it: their union, if a strip can take it apart.
-fn shaped(env: &Env, t: &Type) -> Result<Option<Type>> {
+fn shaped(env: &Env, t: &Type, raises: bool) -> Result<Option<Type>> {
     let t = shallow(t);
     let Type::TVar(v) = &t else { return Ok(None) };
     let lower = v.cell_lower();
@@ -1178,7 +1178,7 @@ fn shaped(env: &Env, t: &Type) -> Result<Option<Type>> {
         return Ok(None);
     }
     let shape = union_of(lower.iter().cloned());
-    Ok(strippable(env, &shape)?.then_some(shape))
+    Ok(strippable(env, &shape, raises)?.then_some(shape))
 }
 
 /// Whether the parameter `x` at position `i` of the abstract type `id` is ⊥
@@ -3271,6 +3271,21 @@ pub fn strips_nothing(op: char, t: &Type) -> anyhow::Error {
 /// With it, the payloads of the errors taken off, which a `?` raises
 /// (`raises`) and so must know.
 pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type; 2]>)> {
+    strip_inner(env, t, raises, raises)
+}
+
+/// The error payloads currently known in `t` for diagnostics when a raise
+/// fails against a sealed catch before open members are fixed.
+pub fn strip_payloads(env: &Env, t: &Type) -> Result<SmallVec<[Type; 2]>> {
+    Ok(strip_inner(env, t, true, false)?.1)
+}
+
+fn strip_inner(
+    env: &Env,
+    t: &Type,
+    raises: bool,
+    check_open: bool,
+) -> Result<(Type, SmallVec<[Type; 2]>)> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
     members_of(env, t, &mut members)?;
     if raises && members.iter().any(|m| matches!(m, Type::Any)) {
@@ -3285,6 +3300,9 @@ pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type;
     let nullable = |m: &Type| matches!(m, Type::Bottom) || has_null(m);
     if null && !members.is_empty() && !members.iter().any(nullable) {
         return Err(strips_nothing(if raises { '?' } else { '$' }, t));
+    }
+    if check_open && !null {
+        check_open_members_no_error(env, t, &members)?;
     }
     let (left, mut payloads) = strip_members(members);
     // a `?` that takes a null off raises a `NullError` of the operand's
@@ -3313,6 +3331,40 @@ pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type;
     Ok((left, payloads))
 }
 
+/// `?` raises the errors its operand's decided members hold, and the handler
+/// it joins them into is fixed there: an open or declared member without
+/// `NoError` may hold an error that is raised past its handler, so it is
+/// refused.
+pub fn check_open_member_no_error(env: &Env, typ: &Type) -> Result<()> {
+    let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+    members_of(env, typ, &mut members)?;
+    check_open_members_no_error(env, typ, &members)
+}
+
+fn check_open_members_no_error(env: &Env, typ: &Type, members: &[Type]) -> Result<()> {
+    for m in members {
+        let Type::TVar(tv) = m else { continue };
+        if tv.binding().is_some() || !tv.may_hold_error(env)? {
+            continue;
+        }
+        let name = format_compact!("{tv}");
+        let declared = tv.is_rigid() || (!tv.generated() && tv.level().is_generic());
+        crate::format_with_flags(PrintFlag::DerefTVars, || match declared {
+            true => bail!(
+                "the operand of ? has type {typ}, where {name} is any type its \
+                 bounds admit, an error among them that ? would raise past \
+                 its handler: declare {name}: NoError"
+            ),
+            false => bail!(
+                "the operand of ? has type {typ}, where {name} is not decided \
+                 here and may hold an error that ? would raise past its \
+                 handler: annotate it with a type that holds no error"
+            ),
+        })?
+    }
+    Ok(())
+}
+
 /// The members of `t`, a name that stands for a union, an error, a
 /// primitive or `Any` read as what it stands for, each name once.
 fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> {
@@ -3326,10 +3378,13 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
             Type::Set(ms) => ms.iter().try_for_each(|m| go(env, m, out, seen)),
             named @ Type::Ref(_) if !seen.insert(named.clone()) => Ok(()),
             named @ Type::Ref(_) => match named.lookup_ref(env)? {
-                body @ (Type::Set(_) | Type::Ref(_)) => go(env, &body, out, seen),
-                body @ (Type::Error(_) | Type::Primitive(_) | Type::Any) => {
-                    Ok(out.push(body))
+                body @ (Type::Set(_) | Type::Ref(_) | Type::TVar(_)) => {
+                    go(env, &body, out, seen)
                 }
+                body @ (Type::Error(_)
+                | Type::Primitive(_)
+                | Type::Any
+                | Type::Bottom) => Ok(out.push(body)),
                 _ => Ok(out.push(named.clone())),
             },
             t => Ok(out.push(t.clone())),
@@ -4068,20 +4123,37 @@ fn flat(env: &Env, t: Type) -> Result<Type> {
     Ok(union_of(out))
 }
 
-/// Whether `?` or `$` can tell here what it takes off `t`: `t` holds an
-/// error, which is what goes, or nothing in it is undecided.
-pub fn strippable(env: &Env, t: &Type) -> Result<bool> {
+/// Whether `?` (`raises`) or `$` (`!raises`) can tell here what it takes
+/// off `t`: `t` holds an error, which is what goes (with no open member
+/// that could still hold an error when raising), or nothing in it is
+/// undecided.
+pub fn strippable(env: &Env, t: &Type, raises: bool) -> Result<bool> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
     members_of(env, t, &mut members)?;
     // what a member holds inside is nothing to the strip: only a member
     // nothing has decided could still be an error or null. A definition's
     // own variable is decided for it, whatever an instance gives it
-    let open =
-        |m: &Type| matches!(m, Type::TVar(v) if !v.is_rigid() && !v.level().is_generic());
+    let open = |m: &Type| matches!(m, Type::TVar(v) if !v.is_rigid() && v.level() != Level::Generic);
     Ok(match &members[..] {
         [Type::TVar(_)] => false,
         [_] => true,
-        ms => ms.iter().any(|m| matches!(m, Type::Error(_))) || !ms.iter().any(open),
+        ms if !ms.iter().any(open) => true,
+        ms if holds_errors(ms) => {
+            if !raises {
+                return Ok(true);
+            }
+            let mut safe = true;
+            for m in ms.iter().filter(|m| open(m)) {
+                if let Type::TVar(v) = m
+                    && v.may_hold_error(env)?
+                {
+                    safe = false;
+                    break;
+                }
+            }
+            safe
+        }
+        _ => false,
     })
 }
 
@@ -7257,9 +7329,10 @@ impl Solving {
                     // the operand's own shape says what goes: what its
                     // parts are is decided only where the shape does not
                     ins.iter().try_for_each(|v| self.fix(env, v))?;
-                    if !strippable(env, &deep(&operand))? {
+                    let raises = raised.is_some();
+                    if !strippable(env, &deep(&operand), raises)? {
                         self.fix_in(env, &operand)?;
-                        if !strippable(env, &deep(&operand))?
+                        if !strippable(env, &deep(&operand), raises)?
                             && open_cells(&operand).iter().any(quantified)
                         {
                             let unknown = anyhow!(
@@ -7278,7 +7351,7 @@ impl Solving {
                     return Err(placed(&made, unknown));
                 } else if unfed((Pending::Strip, i), &ins)
                     && self.reaches_scheme(&operand)
-                    && let Some(shape) = shaped(env, &operand)?
+                    && let Some(shape) = shaped(env, &operand, raised.is_some())?
                 {
                     // the operand of a closed definition reaching its
                     // scheme's variables: what goes is decided by its
@@ -9041,7 +9114,15 @@ impl Solving {
             }
             (_, Use::Write { .. }) => bail!("expected a reference not {a}"),
             (t, Use::Defaults { method, name, labels, level }) => {
-                let Some(im) = env.find_impl(method.trait_id, t)? else {
+                let hole = env.trait_def(method.trait_id).is_some_and(|d| d.hole);
+                let lookup = match hole {
+                    true => match Type::app_split(t, env)? {
+                        Some((ctor, _)) => ctor,
+                        None => return Ok(false),
+                    },
+                    false => t.clone(),
+                };
+                let Some(im) = env.find_impl(method.trait_id, &lookup)? else {
                     return Ok(false);
                 };
                 // an implementation that writes no body of the method runs
@@ -9062,7 +9143,11 @@ impl Solving {
                 for (label, slot) in labels.iter() {
                     if let Some(p) = ft.args.iter().find(|a| a.label() == Some(label)) {
                         self.omitted(env, label, p)?;
-                        self.constrain(env, &p.typ, slot).map_err(|e| {
+                        let slot = match hole {
+                            true => method_typing(slot, &im.target),
+                            false => slot.clone(),
+                        };
+                        self.constrain(env, &p.typ, &slot).map_err(|e| {
                             e.context(format!(
                                 "the default of #{label} is passed where the call leaves \
                                  #{label} out"

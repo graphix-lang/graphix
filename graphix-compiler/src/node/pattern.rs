@@ -74,6 +74,21 @@ impl StructWidth {
         }
     }
 
+    /// Whether a struct type with `fields` has `name` where this width reads it.
+    fn admits_field(
+        self,
+        fields: &[(ArcStr, Type, WrittenAt)],
+        name: &ArcStr,
+        i: usize,
+    ) -> bool {
+        match self {
+            Self::Named(_) => fields.iter().any(|(f, _, _)| f == name),
+            Self::Exact(_) | Self::AtLeast(_) => {
+                fields.get(i).is_some_and(|(f, _, _)| f == name)
+            }
+        }
+    }
+
     /// The field `name` of the struct `fields`, at `i` where every
     /// struct the pattern takes has it there.
     fn field<'a>(
@@ -1553,7 +1568,7 @@ impl StructPatternNode {
         self.may_admit_memo(env, typ, &mut memo)
     }
 
-    // CR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
+    // XCR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
     // and `StructPatternNode::part` (backing `matched_part`) ignore
     // `StructWidth::Named`, causing JIT to silently delete matching `select`
     // arms. When a partial struct pattern (`{ b, .. }`) is nested in a tuple,
@@ -1570,6 +1585,13 @@ impl StructPatternNode {
     // `true` from `read_at` when `matches!(width, StructWidth::Named(_))`; in
     // `part`, check `fs.iter().any(|(f, _, _)| f == n)` for `StructWidth::Named`
     // as `covers_inner` already does. (nd-01)
+    // 2026-12-10 gemini: Added StructWidth::admits_field and handled
+    // StructWidth::Named in StructPatternNode::may_admit_memo, part, and
+    // covers_inner so named-width struct patterns are not dropped by JIT.
+    // Regression tests: graphix-compiler
+    // node::pattern::tests::named_width_struct_pattern_admits_and_matches_parts
+    // and graphix-tests
+    // lang::cr_compiler_node::nested_partial_struct_named_width_matches_in_jit.
     fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
         ensure_sufficient(|| {
             if self.holds_abstract() {
@@ -1602,6 +1624,7 @@ impl StructPatternNode {
                     admitted
                 } else {
                     let read_at = |k: usize, at: usize| match self {
+                        Self::Struct { width: StructWidth::Named(_), .. } => true,
                         Self::Struct { binds, .. } => binds[k].1 == at,
                         _ => true,
                     };
@@ -2599,9 +2622,8 @@ impl StructPatternNode {
             },
             Self::Struct { binds, width, all: _ } => match &expand(env, typ)? {
                 Type::Struct(fs) => {
-                    let named = |(n, i, _): &(ArcStr, usize, Self)| {
-                        fs.get(*i).is_some_and(|(f, _, _)| f == n)
-                    };
+                    let named =
+                        |(n, i, _): &(ArcStr, usize, Self)| width.admits_field(fs, n, *i);
                     (width.admits(fs.len()) && binds.iter().all(named)).then_some(())?;
                     let fields = fs
                         .iter()
@@ -2745,12 +2767,7 @@ impl StructPatternNode {
             }
             (Self::Struct { width, binds, .. }, Some(Type::Struct(fs))) => {
                 width.admits(fs.len())
-                    && binds.iter().all(|(n, i, _)| match width {
-                        StructWidth::Named(_) => fs.iter().any(|(f, _, _)| f == n),
-                        StructWidth::Exact(_) | StructWidth::AtLeast(_) => {
-                            fs.get(*i).is_some_and(|(f, _, _)| f == n)
-                        }
-                    })
+                    && binds.iter().all(|(n, i, _)| width.admits_field(fs, n, *i))
             }
             _ => false,
         };
@@ -3043,7 +3060,7 @@ impl PatternNode {
         self.guard.as_ref().and_then(|g| g.node.as_prune()).map(|p| p.boundary_ref())
     }
 
-    // CR gemini for gemini: [bug/high] `PatternNode::bind_tentative` and
+    // XCR gemini for gemini: [bug/high] `PatternNode::bind_tentative` and
     // `PatternNode::retract` drop same-cycle `<-` writes to a guarded `select`
     // arm's pattern bind and expose written values to the guard. Select pattern
     // binds are legal `<-` targets (`Connect::compile`, `write_mismatch`). On a
@@ -3061,6 +3078,14 @@ impl PatternNode {
     // scrutinee. Save and restore each bind's prior `ctx.event.variables` entry
     // across `bind_tentative`/`retract` (masking it during guard evaluation even
     // when `held` is true) instead of calling `remove`. (nd-06)
+    // 2026-12-10 gemini: Saved each tentative bind's prior ctx.event.variables
+    // entry via Layered::put before masking in PatternNode::bind_tentative and
+    // restored it in reverse order via Layered::put_back in PatternNode::retract.
+    // Regression tests: graphix-compiler
+    // node::pattern::tests::tentative_bind_masks_and_restores_event_variables and
+    // graphix-tests
+    // lang::cr_compiler_node::{guarded_select_bind_connect_flag_guard,
+    // guarded_select_bind_connect_reads_bind_in_guard}.
     /// [`Self::bind_event`] for a guard's tick, returning the store
     /// entries it replaced for [`Self::retract`]. `held`: the guard ran on
     /// these leaves at its last consult, which was the select's last run,
@@ -3074,10 +3099,14 @@ impl PatternNode {
         v: &Value,
         tag: Tag,
         held: bool,
-    ) -> SmallVec<[(BindId, Option<(TagValue, Stamp)>); 4]> {
+    ) -> SmallVec<[(BindId, Option<(TagValue, Stamp)>, crate::branch::Prior<TagValue>); 4]>
+    {
         let mut saved = SmallVec::new();
-        self.structure_predicate
-            .ids(&mut |id| saved.push((id, ctx.rt.store_get(&id).cloned())));
+        self.structure_predicate.ids(&mut |id| {
+            let prev_store = ctx.rt.store_get(&id).cloned();
+            let prev_var = ctx.event.variables.put(id, TagValue::phantom());
+            saved.push((id, prev_store, prev_var));
+        });
         // retracted, so never a stand an outside reader takes as a fire
         let stood = if tag.triggers() { tag } else { tag.quiet() };
         if held {
@@ -3107,11 +3136,13 @@ impl PatternNode {
     pub(super) fn retract(
         &self,
         ctx: &mut ExecCtx<'_>,
-        saved: SmallVec<[(BindId, Option<(TagValue, Stamp)>); 4]>,
+        saved: SmallVec<
+            [(BindId, Option<(TagValue, Stamp)>, crate::branch::Prior<TagValue>); 4],
+        >,
     ) {
-        for (id, prev) in saved {
-            ctx.event.variables.remove(&id);
-            ctx.rt.store_put(id, prev);
+        for (id, prev_store, prev_var) in saved.into_iter().rev() {
+            ctx.event.variables.put_back(id, prev_var);
+            ctx.rt.store_put(id, prev_store);
         }
     }
 
@@ -3559,6 +3590,104 @@ mod tests {
             "missing 'b in {}",
             leaves[0].typ
         );
+        Ok(())
+    }
+
+    #[test]
+    fn named_width_struct_pattern_admits_and_matches_parts() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ctx = &mut state.cx;
+        let scope = Scope::root();
+        let ori = Arc::new(Origin::default());
+        let bind = parse_one(
+            "let x: ([{a: i64, b: i64}, {a: i64, b: i64, c: i64}, null], i64) = (null, 0)",
+        )?;
+        let crate::expr::ExprKind::Bind(b) = &bind.kind else { unreachable!() };
+        let scr = b.typ.clone().unwrap().scope_refs(&scope.lexical);
+        let pat_expr = parse_one("let ({ b, .. }, _) = 0")?;
+        let crate::expr::ExprKind::Bind(pb) = &pat_expr.kind else { unreachable!() };
+        let mut node = StructPatternNode::compile_shape(
+            ctx,
+            &pb.pattern,
+            Holder::Let,
+            &scope,
+            pat_expr.pos,
+            ori,
+        )?;
+        node.realign_decided(&ctx.env, &scr)?;
+        assert!(node.may_admit(&ctx.env, &scr));
+        let part = node.matched_part(&ctx.env, &scr);
+        assert!(part.is_some(), "expected matched_part for StructWidth::Named");
+        Ok(())
+    }
+
+    #[test]
+    fn tentative_bind_masks_and_restores_event_variables() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let e = parse_one("select 10 { x if x > 0 => x, _ => 0 }")?;
+        let crate::expr::ExprKind::Select(sel) = &e.kind else { unreachable!() };
+        let pat = PatternNode::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            &sel.arms[0].0,
+            &scope,
+            e.id,
+            e.pos,
+            e.ori.clone(),
+        )?;
+        let mut id = None;
+        pat.structure_predicate.ids(&mut |bid| id = Some(bid));
+        let x = id.expect("pattern bind");
+        let mut ctx = state.view();
+        ctx.apply_deferred();
+
+        // Root overlay: Own entry must be masked during guard and restored on retract.
+        for held in [true, false] {
+            let written = TagValue::fired(Value::I64(99));
+            ctx.deliver(x, written.clone(), crate::Notify::Walk);
+            let saved = pat.bind_tentative(&mut ctx, &Value::I64(10), Tag::STALE, held);
+            let during = ctx.event.variables.get(&x).expect("masked in overlay");
+            assert_eq!(during.value_cloned(), Value::I64(10));
+            assert!(!during.tag().triggers());
+            pat.retract(&mut ctx, saved);
+            let after = ctx
+                .event
+                .variables
+                .get(&x)
+                .expect("prior event.variables entry must be restored");
+            assert_eq!(after.value_cloned(), Value::I64(99));
+            assert!(after.tag().triggers());
+            assert_eq!(
+                ctx.rt.store_get(&x).map(|(tv, _)| tv.value_cloned()),
+                Some(Value::I64(99))
+            );
+            ctx.event.variables.remove(&x);
+            ctx.rt.store_remove(&x);
+        }
+
+        // Root overlay: Absent entry stays absent after retract.
+        let saved = pat.bind_tentative(&mut ctx, &Value::I64(10), Tag::STALE, true);
+        pat.retract(&mut ctx, saved);
+        assert!(ctx.event.variables.get(&x).is_none());
+
+        // Forked Layered overlay: Inherited entry from parent must be masked then restored.
+        ctx.deliver(x, TagValue::fired(Value::I64(77)), crate::Notify::Walk);
+        let (_, _) = crate::branch::alone_audited(&mut ctx, |fork_ctx| {
+            let saved = pat.bind_tentative(fork_ctx, &Value::I64(10), Tag::STALE, true);
+            assert_eq!(
+                fork_ctx.event.variables.get(&x).map(|tv| tv.value_cloned()),
+                Some(Value::I64(10))
+            );
+            pat.retract(fork_ctx, saved);
+            let after = fork_ctx
+                .event
+                .variables
+                .get(&x)
+                .expect("inherited event.variables entry must be restored");
+            assert_eq!(after.value_cloned(), Value::I64(77));
+            assert!(after.tag().triggers());
+        });
         Ok(())
     }
 }

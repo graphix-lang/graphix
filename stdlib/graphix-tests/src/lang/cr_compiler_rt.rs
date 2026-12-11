@@ -2,11 +2,18 @@
 
 use super::dense_deltas::{run_delta, run_delta_with};
 use crate::TEST_REGISTER;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use arcstr::literal;
 use graphix_compiler::{
-    CFlag, ParMode,
-    expr::Load,
-    rt::{GXEvent, RegistrationImage},
+    BindId, CFlag, ParMode, Scope, StopCause,
+    expr::{Load, ModPath},
+    rt::{
+        GXEvent, RegistrationImage,
+        debug::{
+            Client, Debugger,
+            proto::{Command, Outcome, Reply, When},
+        },
+    },
 };
 use graphix_package_core::{
     run,
@@ -14,7 +21,10 @@ use graphix_package_core::{
 };
 use netidx::publisher::Value;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 
 // A builtin handed a callback that calls a pure function or writes an
 // unrelated variable keeps `seqq` captures of other variables as snapshots.
@@ -582,5 +592,200 @@ async fn many_late_readers_deliver_in_all_modes() -> Result<()> {
             vec![Value::I64(116)]
         );
     }
+    Ok(())
+}
+
+// Patching a map keyed by an `Abstract` type with a user `Ord` impl must run
+// under `with_control` in both `GX::deliver` and `GX::set_deref` so activation
+// budgets and interrupts stop runaway comparisons.
+const MAP_PATCH_ORD_PROG: &str = r#"
+type K = Abstract<i64>;
+let arm = false;
+let rec deep = |n: i64| -> i64 select n { 0 => 0, k => deep(k - 1) + 1 };
+impl Eq for K { let eq = |a, b| a.0 == b.0 };
+impl Ord for K {
+  let cmp = |a, b| {
+    let w = deep(select (arm, a) { (true, _) => 200, (false, _) => 0 });
+    select (a.0 + (w - w) < b.0, a.0 > b.0) {
+      (true, _) => `Less,
+      (_, true) => `Greater,
+      _ => `Equal
+    }
+  }
+};
+let m = {K(1) => 10, K(2) => 20};
+let r = &mut m{K(1)};
+let go: [i64, null] = null;
+select go { i64 as v => *r <- v, null => never() };
+m{K(1)}$
+"#;
+
+async fn check_map_patch_budget(via_set_deref: bool, fusion_off: bool) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let mut cfg = config(tx, TEST_REGISTER, vec![], |_| {})?;
+    if fusion_off {
+        cfg = cfg.flags(CFlag::FusionDisabled.into());
+    }
+    let ctx = TestCtx::start(cfg).await?;
+    let _comp = ctx.rt.compile(MAP_PATCH_ORD_PROG.into()).await?;
+    ctx.rt.wait_idle().await?;
+    let env = ctx.rt.get_env().await?;
+    let arm_bid = env
+        .lookup_bind(&Scope::root().lexical, &ModPath::from(["arm"]))?
+        .context("missing arm")?
+        .1
+        .id;
+    let go_bid = env
+        .lookup_bind(&Scope::root().lexical, &ModPath::from(["go"]))?
+        .context("missing go")?
+        .1
+        .id;
+    let r_ref =
+        ctx.rt.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["r"])).await?;
+    let cell = r_ref.last.clone().context("r has no value")?.cast_to::<BindId>()?;
+    drop(r_ref);
+    ctx.rt.set(arm_bid, Value::Bool(true))?;
+    ctx.rt.wait_idle().await?;
+    let budget = ctx.rt.control().live_activations() + 64;
+    ctx.rt.control().set_activation_budget(budget);
+    if via_set_deref {
+        ctx.rt.set_deref(cell, Value::I64(99))?;
+    } else {
+        ctx.rt.set(go_bid, Value::I64(99))?;
+    }
+    timeout(Duration::from_secs(5), ctx.rt.ended())
+        .await
+        .context("runtime did not abort on map patch budget overflow")?;
+    assert_eq!(ctx.rt.control().stopped_by(), Some(StopCause::Activations));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn map_patch_abstract_ord_honors_budget() -> Result<()> {
+    for fusion_off in [true, false] {
+        check_map_patch_budget(false, fusion_off).await?;
+        check_map_patch_budget(true, fusion_off).await?;
+    }
+    Ok(())
+}
+
+// Debugger `break x == v` evaluates equality under `with_value_hooks` and
+// `with_control`, honoring custom `impl Eq` on `Abstract` types and runtime
+// budgets.
+const DEBUG_BREAK_EQ_PROG: &str = r#"
+type Mod10 = Abstract<i64>;
+impl Eq for Mod10 { let eq = |a, b| (a.0 % 10) == (b.0 % 10) };
+type NeverEq = Abstract<i64>;
+impl Eq for NeverEq { let eq = |_, _| false };
+let x = Mod10(1);
+let y = NeverEq(1);
+(x, y)
+"#;
+
+const DEBUG_BREAK_EQ_BUDGET_PROG: &str = r#"
+type DeepEq = Abstract<i64>;
+let arm = false;
+let rec deep = |n: i64| -> i64 select n { 0 => 0, k => deep(k - 1) + 1 };
+impl Eq for DeepEq {
+  let eq = |a, b| {
+    let w = deep(select (arm, a) { (true, _) => 200, (false, _) => 0 });
+    a.0 + (w - w) == b.0
+  }
+};
+let z = DeepEq(1);
+z
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugger_break_equals_uses_custom_eq_and_respects_budget() -> Result<()> {
+    // Part 1: custom Eq semantics (no false break on NeverEq, breaks on Mod10).
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let cfg = config(tx, TEST_REGISTER, vec![], |_| {})?;
+    let ctx = TestCtx::start(cfg).await?;
+    let _comp = ctx.rt.compile(DEBUG_BREAK_EQ_PROG.into()).await?;
+    ctx.rt.wait_idle().await?;
+
+    let debugger = Debugger::new(ctx.rt.clone());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(async move { debugger.serve(theirs).await });
+    let mut client = Client::connect(ours).await?;
+
+    let res = client
+        .ask(Command::Break {
+            target: "y".into(),
+            when: When::Equals { value: literal!("NeverEq(5)") },
+        })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Watching { .. })), "{res:?}");
+    let res = client
+        .ask(Command::Set { target: "y".into(), value: literal!("NeverEq(5)") })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Set { .. })), "{res:?}");
+    let Outcome::Ok(Reply::Info { info }) = client.ask(Command::Info).await? else {
+        panic!("expected Info reply");
+    };
+    assert!(!info.held, "NeverEq broke falsely on equal payload");
+
+    let res = client
+        .ask(Command::Break {
+            target: "x".into(),
+            when: When::Equals { value: literal!("Mod10(15)") },
+        })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Watching { .. })), "{res:?}");
+    let res = client
+        .ask(Command::Set { target: "x".into(), value: literal!("Mod10(25)") })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Set { .. })), "{res:?}");
+    let Outcome::Ok(Reply::Info { info }) = client.ask(Command::Info).await? else {
+        panic!("expected Info reply");
+    };
+    assert!(info.held, "Mod10 missed break on semantically equal value");
+
+    drop(client);
+    let _ = timeout(Duration::from_secs(5), served).await;
+    ctx.shutdown().await;
+
+    // Part 2: activation budget enforced inside `break z == v`.
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let cfg = config(tx, TEST_REGISTER, vec![], |_| {})?;
+    let ctx = TestCtx::start(cfg).await?;
+    let _comp = ctx.rt.compile(DEBUG_BREAK_EQ_BUDGET_PROG.into()).await?;
+    ctx.rt.wait_idle().await?;
+    let env = ctx.rt.get_env().await?;
+    let arm_bid = env
+        .lookup_bind(&Scope::root().lexical, &ModPath::from(["arm"]))?
+        .context("missing arm")?
+        .1
+        .id;
+
+    let debugger = Debugger::new(ctx.rt.clone());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(async move { debugger.serve(theirs).await });
+    let mut client = Client::connect(ours).await?;
+    let res = client
+        .ask(Command::Break {
+            target: "z".into(),
+            when: When::Equals { value: literal!("DeepEq(2)") },
+        })
+        .await?;
+    assert!(matches!(res, Outcome::Ok(Reply::Watching { .. })), "{res:?}");
+
+    ctx.rt.set(arm_bid, Value::Bool(true))?;
+    ctx.rt.wait_idle().await?;
+    let budget = ctx.rt.control().live_activations() + 64;
+    ctx.rt.control().set_activation_budget(budget);
+    let _ = client
+        .ask(Command::Set { target: "z".into(), value: literal!("DeepEq(2)") })
+        .await;
+    timeout(Duration::from_secs(5), ctx.rt.ended())
+        .await
+        .context("runtime did not abort on break == budget overflow")?;
+    assert_eq!(ctx.rt.control().stopped_by(), Some(StopCause::Activations));
+    drop(client);
+    let _ = timeout(Duration::from_secs(5), served).await;
     Ok(())
 }

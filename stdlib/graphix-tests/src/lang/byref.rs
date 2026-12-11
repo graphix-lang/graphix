@@ -1541,3 +1541,87 @@ run!(
     refused("i64 does not contain string");
     FuseExpect::None
 );
+
+run!(
+    ref_equality_is_symmetric_across_unions_and_any,
+    r#"{
+    let r = &1;
+    let rm = &mut 1;
+    let x: [&i64, Array<&i64>] = [r];
+    let y: Any = [r];
+    let xm: [&mut i64, Array<&mut i64>] = [rm];
+    let ym: Any = [rm];
+    (r == x, x == r, r != x, x != r, r == y, y == r, rm == xm, xm == rm, rm == ym, ym == rm)
+}"#,
+    prints("[false, false, true, true, false, false, false, false, false, false]");
+    FuseExpect::None
+);
+
+run!(
+    ref_equality_watches_moving_place_ref_on_both_sides,
+    r#"{
+    let clk = array::iter([0, 1, 2, 3, 4]);
+    let a = [10, 20];
+    let i = 0;
+    i <- select clk { 1 => 1, _ => never() };
+    let p0 = &a[0];
+    let pi = &a[i];
+    let held: [&i64, Array<&i64>] = once(pi);
+    let h_any: Any = held;
+    let h_any_arr: Any = once([pi]);
+    let eq_lr = p0 == held;
+    let eq_rl = held == p0;
+    let eq_any_lr = p0 == h_any;
+    let eq_any_rl = h_any == p0;
+    let eq_arr_lr = [p0] == h_any_arr;
+    let eq_arr_rl = h_any_arr == [p0];
+    let at0 = once(select clk {
+        0 => (eq_lr, eq_rl, eq_any_lr, eq_any_rl, eq_arr_lr, eq_arr_rl),
+        _ => never()
+    });
+    let at3 = select clk {
+        3 => (eq_lr, eq_rl, eq_any_lr, eq_any_rl, eq_arr_lr, eq_arr_rl),
+        _ => never()
+    };
+    (at0, at3)
+}"#,
+    prints(
+        "[[true, true, true, true, true, true], [false, false, false, false, false, false]]"
+    )
+);
+
+run!(
+    chainless_mut_never_resets_across_fresh_and_seq_rebirth,
+    r#"{
+    let clk = 0;
+    clk <- select clk { n if n < 20 => n + 1, _ => never() };
+    let trig = select clk { 0 => 1, 10 => 2, _ => never() };
+    let fresh_val = fresh trig {
+        let r: &mut i64 = &mut never();
+        *r <- select clk { 3 => 88, _ => never() };
+        select clk {
+            5 => *r,
+            15 => any(clk ~ *r, clk ~ -1),
+            _ => never()
+        }
+    };
+    let seq_val = seq trig {
+        let r: &mut i64 = &mut never();
+        let w = select live(clk) {
+            3 => { *r <- 88; 1 },
+            13 => 1,
+            _ => never()
+        };
+        select live(clk) {
+            5 => *r,
+            15 => any(live(clk) ~ *r, live(clk) ~ -1),
+            _ => never()
+        }
+    };
+    (
+        once(array::group(fresh_val, |n, _| n == 2)),
+        once(array::group(seq_val, |n, _| n == 2))
+    )
+}"#,
+    prints("[[i64:88, i64:-1], [i64:88, i64:-1]]")
+);

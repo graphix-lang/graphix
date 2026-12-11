@@ -731,7 +731,7 @@ impl GX {
         Ok(())
     }
 
-    // CR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
+    // XCR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
     // program roots or drop newly queued program wakeups. `GX::do_cycle` parks
     // pre-existing program roots from `ctx.rt.updated` via `Sessions::park`, runs
     // `GX::update_nodes` without filtering by `Sessions::owns`, and then clears
@@ -743,9 +743,15 @@ impl GX {
     // `quiet` into `GX::update_nodes` so `scheduled` filters to `Sessions::owns` when
     // held, and retain any non-debugger entries added to `ctx.rt.updated` during the
     // held cycle alongside `parked`. (rt-07)
+    // 2026-12-10 gemini: Threaded quiet into GX::update_nodes and
+    // GX::readers_in_other_roots so held cycles only schedule Sessions::owns roots,
+    // route held non-debugger readers' fires to rt.late, and retain non-debugger
+    // entries added to ctx.rt.updated alongside parked (merging init flags) at cycle
+    // end. Regression test: graphix-compiler tests/rt
+    // runtime_api::held_debugger_cycle_neither_runs_program_roots_nor_drops_wakeups.
     /// One cycle's updates of the scheduled roots; what fired goes into
     /// `batch`.
-    fn update_nodes(&mut self, batch: &mut GPooled<Vec<GXEvent>>) {
+    fn update_nodes(&mut self, quiet: bool, batch: &mut GPooled<Vec<GXEvent>>) {
         // the scheduled roots past `after`, the next last; a root's update
         // may schedule a later one this cycle (`GXRt::notify_set`)
         let scheduled = |gx: &Self, after: Option<u64>| {
@@ -754,6 +760,7 @@ impl GX {
                 .rt
                 .updated
                 .iter()
+                .filter(|(id, _)| !quiet || gx.debug.owns(id))
                 .filter_map(|(id, init)| Some((gx.nodes.seq(id)?, *init)))
                 .filter(|(i, _)| after.is_none_or(|a| *i > a))
                 .collect();
@@ -783,7 +790,7 @@ impl GX {
                 }
                 batch.push(GXEvent::Updated(id, v))
             }
-            self.readers_in_other_roots(i);
+            self.readers_in_other_roots(i, quiet);
             if self.ctx.rt.updated.len() != known {
                 known = self.ctx.rt.updated.len();
                 due = scheduled(self, Some(i));
@@ -795,8 +802,9 @@ impl GX {
 
     /// The readers in other roots of what root `i` fired: one in a root
     /// before it, which the cycle passed, reads the fire next cycle; one
-    /// in a root after it runs this cycle.
-    fn readers_in_other_roots(&mut self, i: u64) {
+    /// in a root after it runs this cycle (unless the program is held and
+    /// the reader belongs to a program root).
+    fn readers_in_other_roots(&mut self, i: u64, quiet: bool) {
         let rt = &mut self.ctx.rt;
         for id in rt.produced.drain(..) {
             let (Some(readers), Some((tv, _))) = (rt.by_ref.get(&id), rt.store.get(&id))
@@ -804,8 +812,9 @@ impl GX {
                 continue;
             };
             for (r, _) in readers.iter() {
+                let held_program = quiet && !self.debug.owns(&r.root);
                 match self.nodes.seq(&r.root) {
-                    Some(s) if s < i && r.late => {
+                    Some(s) if (s < i || (s > i && held_program)) && r.late => {
                         rt.late.push((id, tv.clone(), r.clone()))
                     }
                     Some(s) if s > i => {
@@ -847,6 +856,7 @@ impl GX {
     fn deliver_pending(
         &mut self,
         tasks: &mut Vec<(BindId, Value)>,
+        timer_fires: &mut Vec<(BindId, (u64, Value))>,
         sets: &mut Vec<EmbedderWrite>,
         custom_tasks: &mut Vec<(BindId, Box<dyn CustomBuiltinType>)>,
         answering: &mut LPooled<Vec<(ExprId, ExprId)>>,
@@ -854,9 +864,11 @@ impl GX {
         // A variable takes one delivery a cycle: what waited lands first,
         // each variable's oldest write, then this cycle's input, which waits
         // behind anything its variable has waiting or was given.
+        self.prune_stale_timers(timer_fires);
         let mut due: LPooled<Vec<(BindId, VarUpdate, Via)>> = LPooled::take();
         self.ctx.rt.var_updates.take(&mut due);
         let by_writes = tasks.is_empty()
+            && timer_fires.is_empty()
             && sets.is_empty()
             && custom_tasks.is_empty()
             && self.ctx.rt.custom_updates.is_empty()
@@ -865,10 +877,23 @@ impl GX {
         self.spinning(by_writes, &due);
         for (id, u, via) in due.drain(..) {
             self.deliver(id, u, via);
+            if self.ctx.control.interrupted() {
+                return;
+            }
         }
         for (id, v) in tasks.drain(..) {
-            self.ctx.rt.timers.remove(&id);
             self.write(id, VarUpdate::Set(v), Via::Reply);
+            if self.ctx.control.interrupted() {
+                return;
+            }
+        }
+        for (id, (seq, v)) in timer_fires.drain(..) {
+            if self.ctx.rt.take_timer(id, seq) {
+                self.write(id, VarUpdate::Set(v), Via::Reply);
+                if self.ctx.control.interrupted() {
+                    return;
+                }
+            }
         }
         for w in sets.drain(..) {
             match w {
@@ -876,6 +901,9 @@ impl GX {
                 EmbedderWrite::Patch(root, path, v) => {
                     self.write(root, VarUpdate::Patch(path, v, None), Via::Write)
                 }
+            }
+            if self.ctx.control.interrupted() {
+                return;
             }
         }
         self.calls_made(answering);
@@ -897,10 +925,12 @@ impl GX {
         self.deliver_late();
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_cycle(
         &mut self,
         quiet: bool,
         tasks: &mut Vec<(BindId, Value)>,
+        timer_fires: &mut Vec<(BindId, (u64, Value))>,
         sets: &mut Vec<EmbedderWrite>,
         custom_tasks: &mut Vec<(BindId, Box<dyn CustomBuiltinType>)>,
         to_rt: &mut UnboundedReceiver<ToGX>,
@@ -918,10 +948,19 @@ impl GX {
         self.ctx.view().apply_deferred();
         self.ctx.view().release_references();
         self.scrub_dead_writes(sets);
+        let control = self.ctx.control.clone();
         let mut answering: LPooled<Vec<(ExprId, ExprId)>> = LPooled::take();
         let parked = match quiet {
             false => {
-                self.deliver_pending(tasks, sets, custom_tasks, &mut answering);
+                crate::with_control(&control, || {
+                    self.deliver_pending(
+                        tasks,
+                        timer_fires,
+                        sets,
+                        custom_tasks,
+                        &mut answering,
+                    );
+                });
                 None
             }
             true => Some(self.debug.park(&mut self.ctx.rt.updated)),
@@ -933,46 +972,56 @@ impl GX {
         let worked = !self.ctx.rt.updated.is_empty()
             || !self.ctx.event.variables.is_empty()
             || !self.ctx.event.custom.lock().is_empty();
-        let control = self.ctx.control.clone();
-        crate::with_control(&control, || {
-            self.update_nodes(&mut batch);
-            if self.ctx.control.interrupted() {
-                return;
-            }
-            if !quiet {
-                let waiting = &self.ctx.rt.var_updates;
-                for (answer, v, _) in self
-                    .held_answers
-                    .extract_if(.., |(_, _, seq)| !waiting.has_at_or_before(*seq))
-                {
-                    batch.push(GXEvent::Updated(answer, v))
+        if !self.ctx.control.interrupted() {
+            crate::with_control(&control, || {
+                self.update_nodes(quiet, &mut batch);
+                if self.ctx.control.interrupted() {
+                    return;
                 }
-            }
-            let seq = self.ctx.rt.var_updates.seq();
-            let writes_queued = !self.ctx.rt.var_updates.is_empty();
-            for (expr, answer) in answering.drain(..) {
-                let v = batch
-                    .iter()
-                    .find_map(|e| match e {
-                        GXEvent::Updated(id, v) if *id == expr => Some(v.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or(Value::Null);
-                match writes_queued {
-                    true => self.held_answers.push((answer, v, seq)),
-                    false => batch.push(GXEvent::Updated(answer, v)),
+                if !quiet {
+                    let waiting = &self.ctx.rt.var_updates;
+                    for (answer, v, _) in self
+                        .held_answers
+                        .extract_if(.., |(_, _, seq)| !waiting.has_at_or_before(*seq))
+                    {
+                        batch.push(GXEvent::Updated(answer, v))
+                    }
                 }
-            }
-        });
-        let interrupted = self.ctx.control.interrupted();
-        if !interrupted && self.debug.used() {
+                let seq = self.ctx.rt.var_updates.seq();
+                let writes_queued = !self.ctx.rt.var_updates.is_empty();
+                for (expr, answer) in answering.drain(..) {
+                    let v = batch
+                        .iter()
+                        .find_map(|e| match e {
+                            GXEvent::Updated(id, v) if *id == expr => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(Value::Null);
+                    match writes_queued {
+                        true => self.held_answers.push((answer, v, seq)),
+                        false => batch.push(GXEvent::Updated(answer, v)),
+                    }
+                }
+            });
+        }
+        if !self.ctx.control.interrupted() && self.debug.used() {
             self.debug_cycle(&mut batch, quiet, stepped)
         }
+        let interrupted = self.ctx.control.interrupted();
         // before the send loop, which may compile roots for the next cycle
         self.ctx.event.clear();
-        self.ctx.rt.updated.clear();
         if let Some(mut parked) = parked {
-            self.ctx.rt.updated.extend(parked.drain(..))
+            self.ctx.rt.updated.retain(|id, _| !self.debug.owns(id));
+            for (id, init) in parked.drain(..) {
+                self.ctx
+                    .rt
+                    .updated
+                    .entry(id)
+                    .and_modify(|was| *was |= init)
+                    .or_insert(init);
+            }
+        } else {
+            self.ctx.rt.updated.clear();
         }
         if let Some(tr) = self.trace.as_mut() {
             tr.cycle_end(self.ctx.rt.cycle, worked);
@@ -1059,10 +1108,27 @@ impl GX {
         });
     }
 
+    fn patch_value(
+        &mut self,
+        cur: &Value,
+        path: &place::Path,
+        v: Value,
+    ) -> Result<Value> {
+        let control = self.ctx.control.clone();
+        crate::with_control(&control, || {
+            coretraits::with_hooks(&mut self.ctx.view(), || {
+                place::write_path(cur, path, v)
+            })
+        })
+    }
+
     /// A write through the reference `cell` (`ExecCtx::ref_target`): a
     /// place patches its root, else the referent or the cell is set. A
     /// patch is checked by the root it would make now.
     fn set_deref(&mut self, cell: BindId, v: Value, sets: &mut Vec<EmbedderWrite>) {
+        if self.ctx.control.interrupted() {
+            return;
+        }
         let (id, path) = match self.ctx.view().write_target(cell) {
             None => return,
             Some(WriteTarget::Bind(id)) => (id, None),
@@ -1075,13 +1141,14 @@ impl GX {
                 if !self.ctx.env.by_id.contains_key(&id) {
                     return;
                 }
-                let patched =
-                    self.ctx.rt.store_value(self.ctx.rt.var_of(id)).and_then(|cur| {
-                        coretraits::with_hooks(&mut self.ctx.view(), || {
-                            place::write_path(&cur, &path, v.clone())
-                        })
-                        .ok()
-                    });
+                let patched = self
+                    .ctx
+                    .rt
+                    .store_value(self.ctx.rt.var_of(id))
+                    .and_then(|cur| self.patch_value(&cur, &path, v.clone()).ok());
+                if self.ctx.control.interrupted() {
+                    return;
+                }
                 if patched.is_none_or(|root| self.admits(id, &root)) {
                     sets.push(EmbedderWrite::Patch(id, path, v))
                 }
@@ -1143,7 +1210,7 @@ impl GX {
         )
     }
 
-    // CR gemini for gemini: [bug/high] Budget and interrupt bypass when patching a
+    // XCR gemini for gemini: [bug/high] Budget and interrupt bypass when patching a
     // map keyed by an `Abstract` type with a user `Ord`/`Eq` impl. Both
     // `GX::deliver` (called from `GX::deliver_pending` in `GX::do_cycle` before
     // `crate::with_control`) and `GX::set_deref` (called from `process_input_batch`
@@ -1156,12 +1223,20 @@ impl GX {
     // runtime thread. Wrap `GX::deliver_pending` (or the `coretraits::with_hooks`
     // blocks in `GX::deliver` and `GX::set_deref`) in `crate::with_control` and
     // check `self.ctx.control.interrupted()` immediately after. (rt-01)
+    // 2026-12-10 gemini: Wrapped GX::deliver_pending and map-patch
+    // coretraits::with_hooks (via GX::patch_value in GX::deliver and GX::set_deref) in
+    // crate::with_control with immediate interrupted() bailouts across deliver,
+    // deliver_pending, set_deref, process_input_batch, and GX::run. Regression test:
+    // graphix-tests lang::cr_compiler_rt::map_patch_abstract_ord_honors_budget.
     /// Deliver `u` to `id` this cycle: into the store, which advances here
     /// for a written variable as at a let's publication (a patch resolves
     /// against it now, so patches to one root land in order on each
     /// other's result), and the event as FIRED. A reply
     /// nothing references any more goes nowhere.
     fn deliver(&mut self, id: BindId, u: VarUpdate, via: Via) {
+        if self.ctx.control.interrupted() {
+            return;
+        }
         if matches!(via, Via::Reply) && !self.ctx.rt.by_ref.contains_key(&id) {
             return;
         }
@@ -1182,9 +1257,10 @@ impl GX {
                 let Some(cur) = self.ctx.rt.store_value(self.ctx.rt.var_of(id)) else {
                     return dropped(&"its root has no value");
                 };
-                let written = coretraits::with_hooks(&mut self.ctx.view(), || {
-                    place::write_path(&cur, &path, v)
-                });
+                let written = self.patch_value(&cur, &path, v);
+                if self.ctx.control.interrupted() {
+                    return;
+                }
                 match written {
                     Ok(nv) => nv,
                     Err(err) => return dropped(&err),
@@ -1256,6 +1332,9 @@ impl GX {
     ) {
         let mut deleted = false;
         for m in input.drain(..) {
+            if self.ctx.control.interrupted() {
+                break;
+            }
             match m {
                 ToGX::WithCtx { f } => f(&mut self.ctx),
                 ToGX::GetEnv { res } => {
@@ -1427,14 +1506,20 @@ impl GX {
             || self.calls.iter().any(|c| c.arg.is_none())
     }
 
+    fn prune_stale_timers(&self, timer_fires: &mut Vec<(BindId, (u64, Value))>) {
+        timer_fires.retain(|(id, (seq, _))| self.ctx.rt.is_timer_live(id, *seq));
+    }
+
     fn work_ready(
         &self,
         tasks: &[(BindId, Value)],
+        timer_fires: &[(BindId, (u64, Value))],
         custom_tasks: &[(BindId, Box<dyn CustomBuiltinType>)],
         sets: &[EmbedderWrite],
     ) -> bool {
         self.cycle_ready()
             || !tasks.is_empty()
+            || !timer_fires.is_empty()
             || !custom_tasks.is_empty()
             || !sets.is_empty()
             || self.debug.awaited()
@@ -1744,7 +1829,7 @@ impl GX {
         })
     }
 
-    // CR gemini for gemini: [bug/medium] Missing `Saved::rollback` on error in
+    // XCR gemini for gemini: [bug/medium] Missing `Saved::rollback` on error in
     // `GX::compile_script_root` (via `GX::load_program`) and `GX::compile_callable`.
     // In `GX::compile_script_root`, `crate::compile_script` commits `use` imports,
     // typedefs, `lambda_defs`, and tags before `GX::warn_unused_imports` can fail
@@ -1756,6 +1841,12 @@ impl GX {
     // elaborating a lambda instance leaves `env`, `lambda_defs`, `connect_targets`,
     // `tags`, and `bind_reads` mutated. Take `Saved::take(&mut self.ctx.cx)` before
     // compiling in both methods and restore via `Saved::rollback` on error. (rt-05)
+    // 2026-12-10 gemini: Took Saved::take(&mut self.ctx.cx) before compiling in
+    // GX::compile_script_root and GX::compile_callable and restored via
+    // Saved::rollback on warn_unused_imports, genn::apply, and check_and_fuse_with
+    // errors (preserving LSP partial_env on script warning errors). Regression test:
+    // graphix-compiler tests/rt
+    // runtime_api::failed_script_warning_and_callable_compile_roll_back_state.
     /// Compile a resolved script's statements as one block, checking
     /// `sig` and warning of unused imports added since `before`.
     fn compile_script_root(
@@ -1766,6 +1857,7 @@ impl GX {
         sig: Option<&Sig>,
         before: &crate::env::Env,
     ) -> Result<(ExprId, Node)> {
+        let saved = Saved::take(&mut self.ctx.cx);
         let wrapped = wrap_file_in_block(exprs.clone(), Arc::new(ori.clone()));
         let id = wrapped.id;
         let mut n = crate::compile_script(
@@ -1778,7 +1870,13 @@ impl GX {
         )
         .with_context(|| ori.clone())?;
         if let Err(e) = self.warn_unused_imports(before, flags) {
-            n.delete(&mut self.ctx.view());
+            if self.ctx.env.ide.is_lsp() {
+                self.ctx.cx.partial_env = Some(self.ctx.env.clone());
+            }
+            saved.rollback(&mut self.ctx.view(), |ctx| {
+                n.delete(ctx);
+                ctx.drop_deferred();
+            });
             return Err(e.context(ori.clone()));
         }
         Ok((id, n))
@@ -1841,6 +1939,7 @@ impl GX {
                  (`|_: null| ..`)"
             )
         }
+        let saved = Saved::take(&mut self.ctx.cx);
         let args: Box<[BindId]> = ftype.args.iter().map(|_| BindId::new()).collect();
         let argn = ftype.args.iter().zip(args.iter());
         let argn = argn
@@ -1849,7 +1948,13 @@ impl GX {
             })
             .collect::<smallvec::SmallVec<[_; 2]>>();
         let fnode = genn::constant(v.clone(), Type::Fn(crate::Gc::new(callee)));
-        let mut n = genn::apply(fnode, Scope::root(), argn, &ftype, eid)?;
+        let mut n = match genn::apply(fnode, Scope::root(), argn, &ftype, eid) {
+            Ok(n) => n,
+            Err(e) => {
+                saved.rollback(&mut self.ctx.view(), |ctx| ctx.drop_deferred());
+                return Err(e);
+            }
+        };
         self.ctx.view().open_compile_frame(eid);
         if let Err(e) = crate::check_and_fuse_with(
             &mut self.ctx.view(),
@@ -1858,9 +1963,10 @@ impl GX {
             &|ctx| check_callable_args(&ctx.env, &ftype, true),
             &|ctx, _| check_callable_args(&ctx.env, &ftype, false),
         ) {
-            let mut ctx = self.ctx.view();
-            n.delete(&mut ctx);
-            ctx.drop_deferred();
+            saved.rollback(&mut self.ctx.view(), |ctx| {
+                n.delete(ctx);
+                ctx.drop_deferred();
+            });
             return Err(e);
         }
         // its init runs in the next cycle, as a compiled root's does
@@ -2057,6 +2163,7 @@ impl GX {
         aborted: &Notify,
     ) -> Result<()> {
         let mut tasks: Vec<(BindId, Value)> = vec![];
+        let mut timer_fires: Vec<(BindId, (u64, Value))> = vec![];
         let mut sets: Vec<EmbedderWrite> = vec![];
         let mut custom_tasks: Vec<(BindId, Box<dyn CustomBuiltinType>)> = vec![];
         let mut input = vec![];
@@ -2077,7 +2184,7 @@ impl GX {
                 };
                 (timer_tasks) => {
                     while let Some(r) = self.ctx.rt.timer_tasks.try_join_next() {
-                        tasks.extend(joined(r));
+                        timer_fires.extend(joined(r));
                     }
                 };
                 (custom_tasks) => {
@@ -2104,6 +2211,7 @@ impl GX {
             // undelivered update in a watch channel is pending work that
             // `cycle_ready` cannot see until it is drained.
             peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input);
+            self.prune_stale_timers(&mut timer_fires);
             // A held runtime starts no cycle of the program's: what waits
             // for one keeps waiting, and only what a debugger asks wakes it.
             let held = self.debug.held();
@@ -2111,7 +2219,8 @@ impl GX {
             let ready = match held {
                 true => !input.is_empty() || self.debug.awaited(),
                 false => {
-                    !input.is_empty() || self.work_ready(&tasks, &custom_tasks, &sets)
+                    !input.is_empty()
+                        || self.work_ready(&tasks, &timer_fires, &custom_tasks, &sets)
                 }
             };
             // An idle waiter resolves once the runtime is idle, confirmed on
@@ -2152,7 +2261,7 @@ impl GX {
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = join_or_wait(&mut self.ctx.rt.timer_tasks) => {
-                    tasks.extend(joined(up));
+                    timer_fires.extend(joined(up));
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 up = join_or_wait(&mut self.ctx.rt.custom_tasks) => {
@@ -2206,12 +2315,16 @@ impl GX {
             }
             let mut batch = self.batch_pool.take();
             self.process_input_batch(&mut sets, &mut input, &mut batch).await;
+            if self.ctx.control.interrupted() {
+                return Ok(());
+            }
+            self.prune_stale_timers(&mut timer_fires);
             // a held runtime runs a cycle only for what a session waits on,
             // and an idle wake with nothing ready skips the cycle altogether
             let quiet = self.debug.held();
             let run_cycle = match quiet {
                 true => self.debug.awaited(),
-                false => self.work_ready(&tasks, &custom_tasks, &sets),
+                false => self.work_ready(&tasks, &timer_fires, &custom_tasks, &sets),
             };
             if !run_cycle {
                 if !batch.is_empty() {
@@ -2223,6 +2336,7 @@ impl GX {
             self.do_cycle(
                 quiet,
                 &mut tasks,
+                &mut timer_fires,
                 &mut sets,
                 &mut custom_tasks,
                 to_rt,

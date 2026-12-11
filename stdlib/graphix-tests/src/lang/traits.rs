@@ -7503,3 +7503,243 @@ run!(
     "#;
     FuseExpect::None
 );
+
+// nc-02: Constructor trait calls with omitted optional labels locate self by
+// positional offset, check impl defaults, and push Pending::Raise.
+run!(
+    constructor_trait_omitted_optional_label_sole_positional_self,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "arr:2 x:3"),
+    "/test.gx" => r#"
+        trait Tag { val tag: fn(?#prefix: string, self<'a>) -> string };
+        impl Tag for Array<'_> { let tag = |#prefix = "arr", xs| "[prefix]:[array::len(xs)]" };
+        let result = "[Tag::tag([1, 2])] [Tag::tag(#prefix: "x", [1, 2, 3])]"
+    "#
+);
+
+run!(
+    constructor_trait_omitted_optional_label_with_extra_positional,
+    prints("[i64:18, i64:23]"),
+    "/test.gx" => r#"
+        trait Shift { val shift: fn(?#by: i64, self<'a>, extra: i64) -> i64 };
+        impl Shift for Array<'_> { let shift = |#by = 10, xs, extra| array::len(xs) + by + extra };
+        let result = (Shift::shift([1, 2, 3], 5), Shift::shift(#by: 20, [1, 2], 1))
+    "#
+);
+
+run!(
+    constructor_trait_omitted_optional_label_checks_impl_default,
+    refused("string does not contain"),
+    "/test.gx" => r#"
+        trait T { val m: fn(?#w: 'z, self<'a>, y: 'z) -> 'z };
+        impl T for Array<'_> {
+            let m = |#w: 'z = 1, xs, y: 'z| select true { true => w, false => y }
+        };
+        let result = str::len(T::m([1], "q"))
+    "#;
+    FuseExpect::None
+);
+
+async fn constructor_trait_unhandled_throws_warns(mode: Mode) -> Result<()> {
+    use arcstr::literal;
+    use graphix_compiler::CFlag;
+    use graphix_package_core::testing::{TestCtx, config};
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags() | CFlag::WarnUnhandled | CFlag::WarningsAreErrors),
+    )
+    .await?;
+    let res = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                trait Fallible { val run: fn(self<'a>) -> i64 throws Error<ErrChain<`Boom>> };
+                impl Fallible for Array<'_> { let run = |xs| error(`Boom)? };
+                Fallible::run([1])
+            }"#
+        ))
+        .await;
+    ctx.shutdown().await;
+    let err =
+        res.expect_err("expected unhandled throws warning on constructor trait call");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("will not be caught"), "unexpected error: {msg}");
+    Ok(())
+}
+
+modes!(constructor_trait_unhandled_throws_warns);
+
+// nc-03: Orphan-rule and dynamic-module coherence checks follow aliases to
+// canonical defining scope (with built-ins owned by /core).
+run!(
+    orphan_constructor_trait_alias_to_builtin_array_in_dyn_mod_refused,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("a dynamic module may only implement")),
+    "/test.gx" => r#"
+        trait Functor { val fmap: fn(self<'a>, f: fn('a) -> 'b) -> self<'b> };
+        let status = mod d dynamic {
+            sig { use core; use array; use super::Functor; val x: i64 };
+            source "type MyArr<'a> = Array<'a>; impl Functor for MyArr<'_> { let fmap = |xs, f| array::map(xs, f) }; let x = 1"
+        };
+        let result = select status {
+            error as e => "[e]",
+            null as _ => "loaded"
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    orphan_constructor_trait_alias_to_foreign_abstract_in_dyn_mod_refused,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("a dynamic module may only implement")),
+    "/test.gx" => r#"
+        type OuterBox<'a> = Abstract<Array<'a>>;
+        trait Functor { val fmap: fn(self<'a>, f: fn('a) -> 'b) -> self<'b> };
+        let status = mod d dynamic {
+            sig { use core; use super::OuterBox; use super::Functor; val x: i64 };
+            source "type LocalBox<'a> = OuterBox<'a>; impl Functor for LocalBox<'_> { let fmap = |b, f| never() }; let x = 1"
+        };
+        let result = select status {
+            error as e => "[e]",
+            null as _ => "loaded"
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    orphan_non_hole_trait_alias_to_rust_abstract_refused,
+    refused("an abstract type's implementation must live in the type's package"),
+    "/test.gx" => r#"
+        type LocalProc = sys::process::Proc;
+        impl sys::io::Close for LocalProc { let close = |p| Ok(null) };
+        let result = 0
+    "#;
+    FuseExpect::None
+);
+
+// nc-04: Multi-hop alias resolution across check_target, Impl::compile,
+// check_core_self_recursion, coretraits::impls_on, and parameterized Cast rep.
+run!(
+    two_hop_alias_to_union_impl_target_refused,
+    refused("a union is never an implementation target"),
+    "/test.gx" => r#"
+        trait T { val f: fn(self) -> i64 };
+        type A = [i64, string];
+        type B = A;
+        impl T for B { let f = |x| 1 };
+        let result = 0
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    two_hop_alias_to_any_impl_target_refused,
+    refused("not an implementation target"),
+    "/test.gx" => r#"
+        trait T { val f: fn(self) -> i64 };
+        type A = Any;
+        type B = A;
+        impl T for B { let f = |x| 1 };
+        let result = 0
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    two_hop_alias_to_trait_impl_target_refused,
+    refused("a trait is not an implementation target"),
+    "/test.gx" => r#"
+        trait U { val u: fn(self) -> i64 };
+        trait T { val f: fn(self) -> i64 };
+        type A = U;
+        type B = A;
+        impl T for B { let f = |x| 1 };
+        let result = 0
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    two_hop_alias_to_local_abstract_cast_and_eq_work,
+    prints("[i64:42, true, false]"),
+    "/test.gx" => r#"
+        type W = Abstract<i64>;
+        type A = W;
+        type B = A;
+        impl Cast for B {};
+        impl Eq for B { let eq = |x, y| x.0 % 10 == y.0 % 10 };
+        let result = (cast<i64>(W(42))$, W(12) == W(22), W(12) == W(23))
+    "#
+);
+
+run!(
+    two_hop_alias_core_trait_self_recursion_refused,
+    refused("recurses forever"),
+    "/test.gx" => r#"
+        type W = Abstract<i64>;
+        type A = W;
+        type B = A;
+        impl Eq for B { let eq = |x, y| x == y };
+        let result = W(1) == W(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    cast_impl_for_parameterized_abstract_holding_fn_refused,
+    refused("its representation holds a function or a reference"),
+    "/test.gx" => r#"
+        type Box<'a> = Abstract<'a>;
+        impl Cast for Box<fn(i64) -> i64> {};
+        let result = 0
+    "#;
+    FuseExpect::None
+);
+
+// nc-05: Trait impl methods rebound via `<-` are not statically frozen.
+run!(
+    trait_impl_rebound_method_follows_connect_at_runtime,
+    is(Value::I64(104)),
+    "/test.gx" => r#"
+        trait T {
+            val get: fn(self) -> i64;
+            val swap: fn(self, trig: i64) -> null
+        };
+        impl T for i64 {
+            let get = |x| x + 1;
+            let swap = |x, trig| { get <- trig ~ (|y| y + 100); null }
+        };
+        let n = 0;
+        n <- select n { k if k < 4 => k + 1, _ => never() };
+        let trig = select n { 2 => 1, _ => never() };
+        let _ = T::swap(0, trig);
+        let v = T::get(n);
+        let result = select n { 4 => v, _ => never() }
+    "#
+);
+
+// Bonus parser bug: `type K<'a, 'b> = fn(?#x: 'a = 'b) -> i64` preserves `'b`.
+run!(
+    typedef_fn_optional_label_distinct_tvar_default_accepted,
+    is(Value::I64(2)),
+    "/test.gx" => r#"
+        type K<'a, 'b> = fn(?#x: 'a = 'b) -> i64;
+        let g = |#x = 0| select x { i64 as n => n, string as s => str::len(s) };
+        let f: K<[i64, string], i64> = g;
+        let result = f() + f(#x: "hi")
+    "#
+);
+
+run!(
+    typedef_fn_optional_label_distinct_tvar_default_checked,
+    refused("does not contain"),
+    "/test.gx" => r#"
+        type K<'a, 'b> = fn(?#x: 'a = 'b) -> i64;
+        let g = |#x = 0| select x { i64 as n => n, string as s => str::len(s) };
+        let f: K<[i64, string], string> = g;
+        let result = f()
+    "#;
+    FuseExpect::None
+);

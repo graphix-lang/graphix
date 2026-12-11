@@ -1364,6 +1364,7 @@ unsafe fn owned_table<'a>(word: *mut u64) -> &'a mut Vec<u64> {
 ///
 /// SAFETY: `row` is a key row whose flag is [`KEY_LIVE`].
 unsafe fn with_key<T>(row: &[u64], f: impl FnOnce(&Value) -> T) -> T {
+    debug_assert_eq!(row[0], KEY_LIVE, "with_key on non-live row");
     ManuallyDrop::new(unsafe { TagValue::from_raw(row[1], row[2]) }).with_value(f)
 }
 
@@ -1482,16 +1483,26 @@ impl Walked {
                             let keys = held.into_iter().skip(SPLIT).step_by(SPLIT);
                             keys.map(|(k, _)| k as *const Value).collect()
                         });
-                        let mut entries: EntriesFrom = match splits.get(at - 1) {
-                            Some(key) => {
-                                let from = Bound::Included(unsafe { &**key });
-                                Box::new(held.range::<Value, _>((from, Bound::Unbounded)))
-                            }
-                            None => Box::new(std::iter::empty()),
-                        };
-                        let rest = at * SPLIT..lo;
-                        rest.take_while(|_| entries.next().is_some()).for_each(drop);
-                        Next::EntriesFrom(entries)
+                        guard_panic(
+                            Next::EntriesFrom(Box::new(std::iter::empty())),
+                            || {
+                                let mut entries: EntriesFrom =
+                                    match splits.get(at - 1) {
+                                        Some(key) => {
+                                            let from = Bound::Included(unsafe { &**key });
+                                            Box::new(held.range::<Value, _>((
+                                                from,
+                                                Bound::Unbounded,
+                                            )))
+                                        }
+                                        None => Box::new(std::iter::empty()),
+                                    };
+                                let rest = at * SPLIT..lo;
+                                rest.take_while(|_| entries.next().is_some())
+                                    .for_each(drop);
+                                Next::EntriesFrom(entries)
+                            },
+                        )
                     }
                 }
             }
@@ -1518,7 +1529,7 @@ impl Cursor {
                 None => NO_PARTS,
             },
             Next::Entries(entries) => entry(entries.next()),
-            Next::EntriesFrom(entries) => entry(entries.next()),
+            Next::EntriesFrom(entries) => guard_panic(NO_PARTS, || entry(entries.next())),
         }
     }
 }
@@ -1543,7 +1554,7 @@ fn graphix_walk_len(walked: *mut Walked) -> usize {
     unsafe { &*walked }.len
 }
 
-// CR gemini for gemini: [bug/high] `graphix_walk_keyed` (`held == k`, `held.cmp(k)`)
+// XCR gemini for gemini: [bug/high] `graphix_walk_keyed` (`held == k`, `held.cmp(k)`)
 // and `graphix_walk_cursor` -> `Walked::cursor` (`held.range(...)` for chunks past
 // `SPLIT`) invoke `Value::eq` / `Value::cmp` on map keys across `extern "C"` without
 // `guard_panic` (unlike `graphix_value_cmp`, `graphix_value_eq`, `graphix_map_ref`,
@@ -1556,6 +1567,12 @@ fn graphix_walk_len(walked: *mut Walked) -> usize {
 // call. Wrap map-key comparisons in `graphix_walk_keyed` and `held.range` in
 // `graphix_walk_cursor` with `guard_panic`, and keep `seen`/`keys`/`order` consistent
 // on panic so `order` never references `KEY_SPENT` rows. (fc-03)
+// 2026-12-10 gemini: Wrapped map-key Eq/Ord comparisons in graphix_walk_keyed in
+// guard_panic before mutating seen/keys/order (keeping order free of KEY_SPENT rows and
+// returning in-bounds walked.rows on panic), wrapped Walked::cursor range/advance and
+// Cursor::step EntriesFrom in guard_panic, and added debug_assert_eq!(row[0], KEY_LIVE)
+// in with_key; regression test:
+// fusion::emit_helpers::tests::walk_keyed_and_cursor_guard_panicking_hooks.
 
 /// Give each slot of a walked map its row in a keyed loop's per-slot
 /// tables, the row its key held the run before or a free one, and answer
@@ -1617,39 +1634,65 @@ fn graphix_walk_keyed(
             })
         }
     }
-    drop(unsafe { TagValue::from_raw(seen[1], seen[2]) }.value());
-    seen.copy_from_slice(&now);
-    // the same words are the same value; other words may be an equal one
-    let stands = |keys: &[u64], row: u64, k: &Value| {
-        let held = &keys[row as usize * stride..][..3];
-        let [disc, payload] = crate::tval::value_words(k);
-        (held[1] == disc && held[2] == payload)
-            || unsafe { with_key(held, |held| held == k) }
-    };
-    walked.reseated =
-        held.into_iter().zip(order.iter()).any(|((k, _), row)| !stands(keys, *row, k));
-    if !walked.reseated && order.len() == held.len() {
-        walked.rows.extend_from_slice(order);
-        return (keys.len() / stride) as u64;
-    }
-    let mut olds = order.iter().map(|row| *row as usize).peekable();
-    let mut free = 0;
-    for (k, _) in held.into_iter() {
-        let mut kept = None;
-        while let Some(row) = olds.peek().copied() {
-            match unsafe { with_key(&keys[row * stride..], |held| held.cmp(k)) } {
-                std::cmp::Ordering::Greater => break,
-                std::cmp::Ordering::Equal => {
-                    olds.next();
-                    kept = Some(row);
-                    break;
-                }
-                std::cmp::Ordering::Less => {
-                    olds.next();
-                    spend_key(keys, row)
+    // Run every map-key `Eq`/`Ord` comparison before mutating `seen`, `keys`,
+    // or `order`, so a panic in a user hook leaves them consistent and `order`
+    // never points at a `KEY_SPENT` row.
+    type MergePlan = (LPooled<Vec<Option<usize>>>, LPooled<Vec<usize>>);
+    let outcome: Option<(bool, Option<MergePlan>)> = guard_panic(None, || {
+        // the same words are the same value; other words may be an equal one
+        let stands = |row: u64, k: &Value| {
+            let held = &keys[row as usize * stride..][..3];
+            let [disc, payload] = crate::tval::value_words(k);
+            (held[1] == disc && held[2] == payload)
+                || unsafe { with_key(held, |held| held == k) }
+        };
+        let reseated =
+            held.into_iter().zip(order.iter()).any(|((k, _), row)| !stands(*row, k));
+        if !reseated && order.len() == held.len() {
+            return Some((false, None));
+        }
+        let mut olds = order.iter().map(|row| *row as usize).peekable();
+        let mut plan: LPooled<Vec<Option<usize>>> = LPooled::take();
+        let mut spent: LPooled<Vec<usize>> = LPooled::take();
+        plan.reserve(held.len());
+        for (k, _) in held.into_iter() {
+            let mut kept = None;
+            while let Some(row) = olds.peek().copied() {
+                match unsafe { with_key(&keys[row * stride..], |held| held.cmp(k)) } {
+                    std::cmp::Ordering::Greater => break,
+                    std::cmp::Ordering::Equal => {
+                        olds.next();
+                        kept = Some(row);
+                        break;
+                    }
+                    std::cmp::Ordering::Less => {
+                        olds.next();
+                        spent.push(row);
+                    }
                 }
             }
+            plan.push(kept);
         }
+        spent.extend(olds);
+        Some((reseated, Some((plan, spent))))
+    });
+    let Some((reseated, merge)) = outcome else {
+        drop(unsafe { TagValue::from_raw(now[1], now[2]) }.value());
+        walked.rows.resize(held.len(), 0);
+        return ((keys.len() / stride) as u64).max(1);
+    };
+    drop(unsafe { TagValue::from_raw(seen[1], seen[2]) }.value());
+    seen.copy_from_slice(&now);
+    walked.reseated = reseated;
+    let Some((mut plan, mut spent)) = merge else {
+        walked.rows.extend_from_slice(order);
+        return (keys.len() / stride) as u64;
+    };
+    for row in spent.drain(..) {
+        spend_key(keys, row);
+    }
+    let mut free = 0;
+    for ((k, _), kept) in held.into_iter().zip(plan.drain(..)) {
         let row = match kept {
             Some(row) => row as u64,
             None => {
@@ -1664,9 +1707,6 @@ fn graphix_walk_keyed(
             }
         };
         walked.rows.push(row)
-    }
-    for row in olds {
-        spend_key(keys, row)
     }
     while keys.len() >= stride && keys[keys.len() - stride] == KEY_FREE {
         keys.truncate(keys.len() - stride)
@@ -3019,6 +3059,181 @@ mod tests {
         let tv = fastcall(none as *const () as u64, 0, 0);
         assert_eq!(tv.tag(), Tag::FRESH_BOTTOM);
         assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn walk_keyed_and_cursor_guard_panicking_hooks() {
+        use graphix_types::{
+            GcSlice,
+            abstract_value::{self, GxAbstract, ValueHookDispatch, with_value_hooks},
+            typ::AbstractId,
+        };
+        use std::{
+            cmp::Ordering,
+            sync::atomic::{AtomicUsize, Ordering as AtomicOrd},
+        };
+
+        struct HookState {
+            eq_mode: AtomicUsize,      // 0 = normal, 1 = always false, 2 = panic
+            cmp_panic_at: AtomicUsize, // 0 = never, n = panic on nth cmp
+            cmp_calls: AtomicUsize,
+        }
+
+        fn hook_eq(s: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<bool> {
+            let st = unsafe { &*(s as *const HookState) };
+            match st.eq_mode.load(AtomicOrd::SeqCst) {
+                0 => Some(a.payload == b.payload),
+                1 => Some(false),
+                _ => panic!("test eq hook panic"),
+            }
+        }
+        fn hook_eq_applies(_: *mut u8, _: &GxAbstract) -> bool {
+            true
+        }
+        fn hook_hash(_: *mut u8, a: &GxAbstract) -> Option<Value> {
+            Some(a.payload.clone())
+        }
+        fn hook_cmp(s: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<Ordering> {
+            let st = unsafe { &*(s as *const HookState) };
+            let call = st.cmp_calls.fetch_add(1, AtomicOrd::SeqCst) + 1;
+            let panic_at = st.cmp_panic_at.load(AtomicOrd::SeqCst);
+            if panic_at > 0 && call >= panic_at {
+                panic!("test cmp hook panic");
+            }
+            Some(a.payload.cmp(&b.payload))
+        }
+        fn hook_cmp_applies(_: *mut u8, _: &GxAbstract) -> bool {
+            true
+        }
+        fn hook_fmt(_: *mut u8, _: &GxAbstract) -> Option<arcstr::ArcStr> {
+            None
+        }
+        fn hook_to_value(_: *mut u8, _: &GxAbstract) -> Option<abstract_value::CastHook> {
+            None
+        }
+        fn hook_from_value(
+            _: *mut u8,
+            _: &Type,
+            _: &Value,
+        ) -> Option<abstract_value::CastHook> {
+            None
+        }
+
+        let id = AbstractId::of(&crate::expr::ModPath::root(), "TestKey");
+        let mk_key = |n: i64| {
+            abstract_value::wrap(
+                id,
+                arcstr::literal!("TestKey"),
+                GcSlice::from_iter([]),
+                Value::I64(n),
+            )
+        };
+        let mut state = HookState {
+            eq_mode: AtomicUsize::new(0),
+            cmp_panic_at: AtomicUsize::new(0),
+            cmp_calls: AtomicUsize::new(0),
+        };
+        let hooks = ValueHookDispatch {
+            state: (&mut state as *mut HookState).cast(),
+            eq: hook_eq,
+            eq_applies: hook_eq_applies,
+            hash: hook_hash,
+            cmp: hook_cmp,
+            cmp_applies: hook_cmp_applies,
+            fmt: hook_fmt,
+            to_value: hook_to_value,
+            from_value: hook_from_value,
+        };
+
+        // 1. Mid-merge panic inside `graphix_walk_keyed` is caught via `guard_panic`,
+        //    leaves `seen`/`keys`/`order` consistent with no `KEY_SPENT` rows in
+        //    `order`, and allows subsequent calls to proceed without UB.
+        let mut m1 = netidx_value::Map::new();
+        m1.insert_cow(mk_key(1), Value::I64(10));
+        m1.insert_cow(mk_key(2), Value::I64(20));
+        let mut m2 = netidx_value::Map::new();
+        m2.insert_cow(mk_key(2), Value::I64(200));
+        m2.insert_cow(mk_key(3), Value::I64(300));
+
+        let mut s_word = 0u64;
+        let mut k_word = 0u64;
+        let mut o_word = 0u64;
+        let leaf = SiteLeaf::keys();
+
+        unsafe {
+            with_value_hooks(&hooks, || {
+                // Run 1: populate initial `seen` with m1.
+                let locals = RunLocals::enter();
+                let tv1 = TagValue::fired(Value::Map(m1.clone()));
+                let w1 = graphix_walk(std::ptr::from_ref(&tv1).cast());
+                std::mem::forget(tv1);
+                let cap1 =
+                    graphix_walk_keyed(w1, &mut s_word, &mut k_word, &mut o_word, 1);
+                assert_eq!(cap1, 2);
+                assert!(locals.report().panic.is_none());
+                graphix_walk_drop(w1);
+
+                // Run 2: force reseat, let 1st cmp (`K(1) < K(2)`) pass and panic on 2nd cmp (`K(2) == K(2)`).
+                state.eq_mode.store(1, AtomicOrd::SeqCst);
+                state.cmp_calls.store(0, AtomicOrd::SeqCst);
+                state.cmp_panic_at.store(2, AtomicOrd::SeqCst);
+                let locals = RunLocals::enter();
+                let tv2 = TagValue::fired(Value::Map(m2.clone()));
+                let w2 = graphix_walk(std::ptr::from_ref(&tv2).cast());
+                std::mem::forget(tv2);
+                let cap2 =
+                    graphix_walk_keyed(w2, &mut s_word, &mut k_word, &mut o_word, 1);
+                let report = locals.report();
+                assert!(report.panic.is_some(), "expected cmp panic to be recorded");
+                assert!(cap2 >= 1);
+                assert_eq!((&(*w2).rows).len(), 2);
+                assert!((&(*w2).rows).iter().all(|&r| (r & !ROW_NEW) < cap2));
+                // Verify every row referenced by `order` is still `KEY_LIVE`.
+                let keys = &*(k_word as *const Vec<u64>);
+                let order = &*(o_word as *const Vec<u64>);
+                assert_eq!(order.len(), 2);
+                for &row in order {
+                    assert_eq!(keys[row as usize * KEY_STRIDE as usize], KEY_LIVE);
+                }
+                graphix_walk_drop(w2);
+
+                // Run 3: disarm panic and run with m2; must merge cleanly with no UB.
+                state.eq_mode.store(0, AtomicOrd::SeqCst);
+                state.cmp_panic_at.store(0, AtomicOrd::SeqCst);
+                let locals = RunLocals::enter();
+                let tv3 = TagValue::fired(Value::Map(m2.clone()));
+                let w3 = graphix_walk(std::ptr::from_ref(&tv3).cast());
+                std::mem::forget(tv3);
+                let cap3 =
+                    graphix_walk_keyed(w3, &mut s_word, &mut k_word, &mut o_word, 1);
+                assert!(locals.report().panic.is_none());
+                assert_eq!(cap3, 3);
+                assert_eq!((&(*w3).rows).as_slice(), &[1, 2 | ROW_NEW]);
+                graphix_walk_drop(w3);
+
+                // 2. Panic inside `graphix_walk_cursor` (`held.range` past `SPLIT`)
+                //    is caught via `guard_panic` and returns a valid droppable cursor.
+                let mut big = netidx_value::Map::new();
+                for i in 0..(SPLIT + 8) as i64 {
+                    big.insert_cow(mk_key(i), Value::I64(i));
+                }
+                state.cmp_calls.store(0, AtomicOrd::SeqCst);
+                state.cmp_panic_at.store(1, AtomicOrd::SeqCst);
+                let locals = RunLocals::enter();
+                let tv_big = TagValue::fired(Value::Map(big));
+                let w_big = graphix_walk(std::ptr::from_ref(&tv_big).cast());
+                std::mem::forget(tv_big);
+                let cur = graphix_walk_cursor(w_big, SPLIT + 1);
+                assert!(!cur.is_null(), "panicked cursor must stay non-null for drop");
+                assert!(locals.report().panic.is_some(), "expected range panic recorded");
+                graphix_cursor_next(cur);
+                graphix_cursor_drop(cur);
+                graphix_walk_drop(w_big);
+            });
+            free_slot_chain(s_word, 0, Some(&leaf));
+            free_slot_chain(k_word, 0, Some(&leaf));
+            free_slot_chain(o_word, 0, None);
+        }
     }
 }
 

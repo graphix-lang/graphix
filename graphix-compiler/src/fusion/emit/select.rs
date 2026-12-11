@@ -412,7 +412,6 @@ fn classify_scrutinee(
 ) -> Result<(SelectScrut, Type, Option<ScrutDrop>)> {
     let scrut_kind = kernel_abi::abi_kind(&scrut_typ)
         .ok_or_else(|| anyhow!("emit_clif: select scrutinee shape not classifiable"))?;
-    let owned = node_composite_source(node) == CompositeSource::Owned;
     let mut drop_ob: Option<ScrutDrop> = None;
     let mut adopt = |cx: &mut BodyCx,
                      kind: LocalKind,
@@ -432,7 +431,7 @@ fn classify_scrutinee(
             let s = emit_into_slot(cx, node, LocalKind::Scalar(p))?;
             SelectScrut::Scalar { disc: s.cv.disc, value: s.cv.payload, prim: p }
         }
-        // CR gemini for gemini: [bug/high] `classify_scrutinee` calls `node.emit_clif`
+        // XCR gemini for gemini: [bug/high] `classify_scrutinee` calls `node.emit_clif`
         // directly instead of `emit_into_slot(cx, node, LocalKind::Value)` in this arm.
         // When reached via `emit_let_binds` for an annotated non-single-bind `let` whose
         // pattern type is a union/nullable while `node.typ()` is a narrower scalar (e.g.
@@ -443,15 +442,20 @@ fn classify_scrutinee(
         // `let s = emit_into_slot(cx, node, LocalKind::Value)?;`, adopt with
         // `s.owns.is_some()`, and pass `s.cv.disc`/`s.cv.payload` into
         // `SelectScrut::Value`. (fe-04)
+        // 2026-12-10 gemini: Routed classify_scrutinee's Variant|Nullable|Value|Null arm
+        // through emit_into_slot(cx, node, LocalKind::Value) and adopted with
+        // s.owns.is_some() so narrower scalar/string/composite productions widen cleanly
+        // into Value locals. Regression test: graphix-tests
+        // lang::fusion_review::annotated_wildcard_let_union_over_narrow_scalar.
         AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null => {
-            let cv = node.emit_clif(cx)?;
-            adopt(cx, LocalKind::Value, cv.disc, cv.payload, owned);
+            let s = emit_into_slot(cx, node, LocalKind::Value)?;
+            adopt(cx, LocalKind::Value, s.cv.disc, s.cv.payload, s.owns.is_some());
             let kind = match scrut_kind {
                 AbiKind::Variant => ValueKind::Variant,
                 AbiKind::Nullable => ValueKind::Nullable,
                 _ => ValueKind::Value,
             };
-            SelectScrut::Value { kind, disc: cv.disc, payload: cv.payload }
+            SelectScrut::Value { kind, disc: s.cv.disc, payload: s.cv.payload }
         }
         // a value-shaped production (a union of composites, a let's
         // value read at the let's type) reads as the composite

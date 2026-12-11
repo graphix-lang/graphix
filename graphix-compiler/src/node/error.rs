@@ -779,7 +779,7 @@ impl Strip {
             Ok(Self::Null)
         } else if holds(&err)? {
             if op == '?' {
-                Self::open_member_raising_nothing_in(&ctx.env, typ, &members, false)?;
+                bounds::check_open_member_no_error(&ctx.env, typ)?;
             }
             Ok(Self::Error)
         } else if holds(&null)? {
@@ -789,56 +789,10 @@ impl Strip {
         }
     }
 
-    /// `?` raises the errors its operand's decided members hold, and the
-    /// handler it joins them into is fixed there: an open member without
-    /// `NoError` may later hold an error that is raised and joined into
-    /// nothing, so it is refused, naming the bound to declare. With
-    /// `declared_only`, only a declared variable is: the check by bounds
-    /// decides an open cell after the operand's check.
-    fn open_member_raising_nothing(
-        env: &Env,
-        typ: &Type,
-        declared_only: bool,
-    ) -> Result<()> {
-        let members = Type::dispatch_members(env, typ)?;
-        Self::open_member_raising_nothing_in(env, typ, &members, declared_only)
-    }
-
-    fn open_member_raising_nothing_in(
-        env: &Env,
-        typ: &Type,
-        members: &[Type],
-        declared_only: bool,
-    ) -> Result<()> {
-        for m in members {
-            let Type::TVar(tv) = m else { continue };
-            if tv.binding().is_some()
-                || (declared_only && !tv.is_rigid())
-                || !tv.may_hold_error(env)?
-            {
-                continue;
-            }
-            let name = format_compact!("{tv}");
-            format_with_flags(PrintFlag::DerefTVars, || match tv.is_rigid() {
-                true => bail!(
-                    "the operand of ? has type {typ}, where {name} is any type its \
-                     bounds admit, an error among them that ? would raise past \
-                     its handler: declare {name}: NoError"
-                ),
-                false => bail!(
-                    "the operand of ? has type {typ}, where {name} is not decided \
-                     here and may hold an error that ? would raise past its \
-                     handler: annotate it with a type that holds no error"
-                ),
-            })?
-        }
-        Ok(())
-    }
-
     /// What a check by bounds says goes from an operand of the type `t`,
     /// where `t` is decided enough to say.
-    fn by_bounds(env: &Env, t: &Type) -> Result<Option<Self>> {
-        Ok(match (bounds::strippable(env, t)?, bounds::strips_errors(env, t)?) {
+    fn by_bounds(env: &Env, t: &Type, raises: bool) -> Result<Option<Self>> {
+        Ok(match (bounds::strippable(env, t, raises)?, bounds::strips_errors(env, t)?) {
             (false, _) => None,
             (true, true) => Some(Self::Error),
             (true, false) => Some(Self::Null),
@@ -907,7 +861,12 @@ fn strip_typ(
     decided: Option<Strip>,
 ) -> Result<(Strip, Type)> {
     let strip = match decided {
-        Some(strip) => strip,
+        Some(strip) => {
+            if op == '?' && matches!(strip, Strip::Error) {
+                bounds::check_open_member_no_error(&ctx.env, operand)?;
+            }
+            strip
+        }
         None => Strip::of(ctx, op, operand)?,
     };
     let rtyp = strip.left(&ctx.env, operand)?;
@@ -1229,7 +1188,7 @@ impl Qop {
     /// Take off what a check by bounds says goes from an operand of the
     /// type `t`, where `t` is decided enough to say.
     fn strip_of(&mut self, env: &Env, t: &Type) -> Result<()> {
-        if let Some(strip) = Strip::by_bounds(env, t)? {
+        if let Some(strip) = Strip::by_bounds(env, t, self.raises())? {
             self.strip = strip;
             self.raised = Self::raised_typ(self.strip, &self.n)
         }
@@ -1290,7 +1249,7 @@ impl Update for Qop {
         // an operand the check decided after this node was checked says
         // what goes only now
         if !self.of_definition && !matches!(self.spec.kind, ExprKind::Rethrow(_)) {
-            let t = self.n.typ().resolve_tvars();
+            let t = self.n.typ().clone();
             wrap!(self, self.strip_of(&ctx.env, &t))?
         }
         Ok(())
@@ -1381,9 +1340,9 @@ impl Update for Qop {
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         let row = types.settle(ctx, &self.spec, &self.typ)?;
-        let seen = types.definitions(self.n.spec().id).map(Type::resolve_tvars);
+        let seen = types.definitions(self.n.spec().id).cloned();
         let decided = match &seen {
-            Some(t) => Strip::by_bounds(&ctx.env, t)?,
+            Some(t) => Strip::by_bounds(&ctx.env, t, self.raises())?,
             None => None,
         };
         self.of_definition = decided.is_some();
@@ -1396,6 +1355,12 @@ impl Update for Qop {
             return Ok(());
         }
         let op = if self.raises() { '?' } else { '$' };
+        if op == '?'
+            && matches!(decided, Some(Strip::Error))
+            && let Some(t) = &seen
+        {
+            wrap!(self, bounds::check_open_member_no_error(&ctx.env, t))?;
+        }
         let (strip, left) = wrap!(self, strip_typ(ctx, op, self.n.typ(), decided))?;
         self.strip = strip;
         self.raised = Self::raised_typ(strip, &self.n);
@@ -1823,7 +1788,7 @@ impl Qop {
             if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
                 return Some(t);
             }
-            let (_, payloads) = bounds::strip(env, &t, true).ok()?;
+            let payloads = bounds::strip_payloads(env, &t).ok()?;
             let chain = Type::err_chain(bounds::union_of(payloads));
             Some(Type::Error(Gc::new(chain)))
         };
@@ -1874,7 +1839,7 @@ impl Qop {
                 }
             },
         };
-        // CR gemini for gemini: [bug/critical] Type soundness hole in `?`: two paths
+        // XCR gemini for gemini: [bug/critical] Type soundness hole in `?`: two paths
         // bypass `NoError` and error-payload joining on unions with open TVars,
         // delivering unjoined `Error<ErrChain<`B>>` at runtime into an exhaustive
         // `catch(e)` typed `Error<ErrChain<`A>>`. (A) Direct path: `bounds::strippable`
@@ -1892,12 +1857,24 @@ impl Qop {
         // `bounds::strippable` (or defer `?` via `hold_strip` when any non-rigid open
         // member lacks `NoError`), and enforce the `NoError` check on open members in
         // `bounds::strip` whenever `raises && !null`. (nc-01)
+        // 2026-12-10 gemini: Fixed both ? soundness paths: bounds::strippable defers
+        // unions with non-rigid open TVars lacking NoError, members_of expands
+        // Type::Ref to TVar/Bottom, bounds::strip enforces NoError on open members when
+        // raising, and Qop::typecheck0_instance checks NoError on the definition
+        // operand without stripping cell bounds via resolve_tvars; regression tests:
+        // node::error::tests::strippable_defers_open_non_rigid_tvar_in_error_union and
+        // lang::errors::{qop_open_tvar_in_error_union_joins_later_error_payload,
+        // qop_open_tvar_callback_in_error_union_joins_later_error_payload,
+        // qop_open_tvar_in_error_union_catches_later_error_when_handled,
+        // qop_deferred_strip_on_rigid_tvar_in_error_union_needs_no_error,
+        // qop_deferred_alias_to_rigid_tvar_in_error_union_needs_no_error,
+        // qop_deferred_strip_on_no_error_rigid_tvar_passes}
+        // 2026-12-10 gemini: strippable takes raises: bool so $ stays eager on ['a,
+        // Error<...>] while ? defers open non-rigid TVars lacking NoError; Qop::unfit
+        // uses bounds::strip_payloads for sealed-catch diagnostics
         match self.n.typ().with_deref(|t| t.cloned()) {
-            Some(t) if bounds::strippable(env, &t)? => {
+            Some(t) if bounds::strippable(env, &t, payload.is_some())? => {
                 self.strip_of(env, &t)?;
-                if payload.is_some() && matches!(self.strip, Strip::Error) {
-                    Strip::open_member_raising_nothing(env, &t, true)?
-                }
                 let (left, payloads) = bounds::strip(env, &t, payload.is_some())?;
                 for (p, to) in
                     payloads.iter().flat_map(|p| payload.iter().map(move |to| (p, to)))
@@ -2189,5 +2166,58 @@ mod tests {
             fallback.contains("in file outer.gx at line: 99, column: 1"),
             "malformed chain ori should fall back to outer site, got: {fallback}"
         );
+    }
+
+    #[test]
+    fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
+        let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
+        let env = Env::default();
+        let open = Type::empty_tvar();
+        let err_a = Type::Error(Gc::new(Type::Variant(
+            literal!("A"),
+            GcSlice::from_iter([]),
+            Default::default(),
+        )));
+        let union = Type::Set(GcSlice::from_iter([open, err_a.clone()]));
+        assert!(
+            !bounds::strippable(&env, &union, true)?,
+            "union with open non-rigid TVar lacking NoError must not be strippable eagerly for ?"
+        );
+        assert!(
+            bounds::strippable(&env, &union, false)?,
+            "union with open non-rigid TVar must remain strippable eagerly for $"
+        );
+        let written = {
+            let _w = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::Written);
+            crate::typ::TVar::empty_named(literal!("w"))
+        };
+        let written_union =
+            Type::Set(GcSlice::from_iter([Type::TVar(written), err_a.clone()]));
+        assert!(
+            !bounds::strippable(&env, &written_union, true)?,
+            "union with Level::Written TVar lacking NoError must not be strippable eagerly for ?"
+        );
+        // An open TVar carrying NoError (as in `Result<'r, 'e>`) stays strippable.
+        let safe = crate::typ::TVar::empty_named(literal!("r"));
+        safe.add_cell_constraint(Type::Bound(crate::typ::Bound::NoError));
+        let safe_union = Type::Set(GcSlice::from_iter([Type::TVar(safe), err_a.clone()]));
+        assert!(
+            bounds::strippable(&env, &safe_union, true)?,
+            "union with open TVar carrying NoError must remain strippable"
+        );
+        // Deferred `bounds::strip` with `raises = true` must refuse rigid/open members
+        // lacking `NoError`, while `$` (`raises = false`) accepts them.
+        let rigid = crate::typ::TVar::empty_named(literal!("a"));
+        let _gate = rigid.open_rigid();
+        let rigid_union = Type::Set(GcSlice::from_iter([Type::TVar(rigid), err_a]));
+        let err = bounds::strip(&env, &rigid_union, true).expect_err(
+            "bounds::strip must refuse rigid TVar without NoError when raising",
+        );
+        assert!(
+            format!("{err:#}").contains("declare 'a: NoError"),
+            "unexpected error: {err:#}"
+        );
+        assert!(bounds::strip(&env, &rigid_union, false).is_ok());
+        Ok(())
     }
 }
