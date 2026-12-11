@@ -95,3 +95,75 @@ fn an_abstract_type_tested() {
     type W = Abstract<i64>;";
     cold_and_warm(&outliving("", body, "2"), "(22, 22, true)");
 }
+
+#[test]
+fn a_block_abstract_type_keeps_its_name_on_warm_restore() {
+    let prog = r#"let f = {
+    type SecretBox = Abstract<i64>;
+    impl Cast for SecretBox {};
+    |s: string| select cast<[SecretBox, bool]>(s) { error as e => "[e]", _ => "ok" }
+};
+let go = sys::time::after_idle(duration:1.ms, "bad");
+println(f(go));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
+"#;
+    for args in [&[][..], &["--no-fusion"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = graphix(dir.path(), prog, args, &[CACHE_LOG]);
+        assert!(cold.status.success(), "{args:?} cold: {}", cold.stderr);
+        assert_eq!(program_image(&cold), (true, false), "{}", cold.log);
+        assert!(
+            cold.stdout.contains("SecretBox"),
+            "{args:?} cold stdout missing type name: {}",
+            cold.stdout
+        );
+        let warm = graphix(dir.path(), prog, args, &[CACHE_LOG]);
+        assert!(warm.status.success(), "{args:?} warm: {}", warm.stderr);
+        assert_eq!(program_image(&warm), (false, true), "{}", warm.log);
+        assert_eq!(warm.stdout, cold.stdout, "{args:?} warm differed from cold");
+    }
+}
+
+#[test]
+fn relative_modpath_invalidates_cache_across_cwds() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let cache = root.join("cache");
+    let data = root.join("data");
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    std::fs::create_dir_all(dir_a.join("mods")).unwrap();
+    std::fs::create_dir_all(dir_b.join("mods")).unwrap();
+    std::fs::write(dir_a.join("mods/m.gx"), "let x = 1\n").unwrap();
+    std::fs::write(dir_b.join("mods/m.gx"), "let x = 2\n").unwrap();
+    let main = root.join("main.gx");
+    std::fs::write(
+        &main,
+        "mod m;\nprintln(m::x);\nsys::exit(sys::time::after_idle(duration:100.ms, 0))\n",
+    )
+    .unwrap();
+
+    let run_in = |cwd: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_graphix"));
+        cmd.arg("--no-netidx")
+            .arg(&main)
+            .current_dir(cwd)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_DATA_HOME", &data)
+            .env("GRAPHIX_MODPATH", "./mods");
+        let out = common::output(cmd);
+        assert!(
+            out.status.success(),
+            "cwd={}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    assert_eq!(run_in(&dir_a), "1");
+    assert_eq!(run_in(&dir_b), "2");
+    assert_eq!(run_in(&dir_a), "1");
+}

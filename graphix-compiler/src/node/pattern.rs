@@ -3455,7 +3455,13 @@ impl StructPatternNode {
                 rep: Pack::decode(buf)?,
                 bind: Box::new(Pack::decode(buf)?),
             },
-            9 => Self::Or { alts: boxed_decode(buf)? },
+            9 => {
+                let alts = boxed_decode(buf)?;
+                if alts.is_empty() {
+                    return Err(PackError::InvalidFormat);
+                }
+                Self::Or { alts }
+            }
             _ => return Err(PackError::UnknownTag),
         })
     }
@@ -3689,5 +3695,15 @@ mod tests {
             assert!(after.tag().triggers());
         });
         Ok(())
+    }
+
+    #[test]
+    fn struct_pattern_decode_rejects_empty_or() {
+        let mut buf: &[u8] = &[9, 0];
+        let res = StructPatternNode::decode(&mut buf);
+        assert!(
+            matches!(res, Err(PackError::InvalidFormat)),
+            "empty Or pattern must fail decode, got {res:?}"
+        );
     }
 }

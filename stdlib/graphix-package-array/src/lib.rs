@@ -202,10 +202,16 @@ impl BuiltIn for Group {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::array_group::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let pred = genn::Callback::image_decode(ctx, buf)?;
+        if pred.args().len() != 2 {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::with(pred)))
     }
 }
@@ -476,6 +482,62 @@ mod test {
             _ => false,
         }
     );
+
+    #[test]
+    fn group_image_decode_rejects_bad_arity() -> Result<()> {
+        use super::Group;
+        use graphix_compiler::{
+            BuiltIn, Gc, Node, Scope,
+            expr::{ExprId, parser::parse_fn_type},
+            image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+            node::genn,
+            rt::GXRt,
+            typ::Type,
+        };
+        use netidx_core::pack::PackError;
+
+        let mut src = GXRt::new_state()?;
+        let fn1 = Gc::new(parse_fn_type("fn(n: i64) -> bool")?);
+        let fn2 = Gc::new(parse_fn_type("fn(n: i64, x: i64) -> bool")?);
+        let cb1 = genn::Callback::new(
+            &mut src.cx,
+            &Scope::root(),
+            &fn1,
+            &["n"],
+            ExprId::new(),
+        )?;
+        let cb2 = genn::Callback::new(
+            &mut src.cx,
+            &Scope::root(),
+            &fn2,
+            &["n", "x"],
+            ExprId::new(),
+        )?;
+        let decode_group =
+            |cb: &genn::Callback, from_len: usize| -> Result<_, PackError> {
+                let mut enc = ImageEncoder::new();
+                let mut buf = ImageBuf::default();
+                EncodeImage::with(&mut enc, || cb.image_encode(&mut buf))?;
+                let body_len = buf.len();
+                let counts = enc.counts();
+                let offsets = enc.finish(&mut buf);
+                let bytes = buf.freeze();
+                let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+                let mut dst = GXRt::new_state().expect("state");
+                let from: Vec<Node> = (0..from_len)
+                    .map(|_| genn::constant(Value::Null, Type::Bottom))
+                    .collect();
+                let mut dec = shared.lock();
+                DecodeImage::with(&mut dec, || {
+                    let mut slice = &bytes[..body_len];
+                    Group::image_decode(&mut dst.view(), &from, &mut slice)
+                })
+            };
+        assert!(decode_group(&cb2, 2).is_ok());
+        assert!(matches!(decode_group(&cb2, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_group(&cb1, 2), Err(PackError::InvalidFormat)));
+        Ok(())
+    }
 }
 
 graphix_derive::defpackage! {

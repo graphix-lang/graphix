@@ -1301,9 +1301,12 @@ impl<C: Elements> BuiltIn for Iter<C> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() <= C::ITER_SOURCE {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 }
@@ -1437,9 +1440,12 @@ impl<C: Elements> BuiltIn for IterQ<C> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() <= C::ITERQ_CLOCK.max(C::ITERQ_SOURCE) {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 }
@@ -1806,7 +1812,7 @@ impl CachedVals {
         Ok(())
     }
 
-    // CR gemini for gemini: [bug/high] `CachedVals::image_decode` passes an uncapped
+    // XCR gemini for gemini: [bug/high] `CachedVals::image_decode` passes an uncapped
     // varint directly to `Vec::with_capacity(n)` (OOM abort on corrupt images), and
     // builtin/collection/callback decoders omit arity validation causing OOB panics on
     // cycle 0: `BuiltInLambda::image_decode` (`node/lambda.rs`) and
@@ -1820,9 +1826,23 @@ impl CachedVals {
     // `feed_arg`. Cap `CachedVals::image_decode` with `count_decode`/`prealloc` and
     // require `n == from.len()`, and validate `from.len()` and callback/element arities
     // across all builtin and collection/callback decoders. (ti-14)
-    pub fn image_decode(buf: &mut &[u8]) -> Result<Self, PackError> {
-        let n = decode_varint(buf)? as usize;
-        let mut values = Vec::with_capacity(n);
+    // 2026-12-10 gemini: Capped CachedVals::image_decode with decode_count/PREALLOC_CAP
+    // and required n == from.len(), validated from.len() and typ/Built arities in
+    // BuiltInLambda/GXLambda/CallSite/CachedArgs/CachedArgsAsync and hand-written
+    // stdlib builtin decoders, enforced MapCollection::SLOT_ARITY and callback arg
+    // counts in MapQ/FoldQ, and validated Callback/FnType arities in Handler, Filter,
+    // Group, and Publish; regression tests:
+    // node::lambda::settle_tests::builtin_and_lambda_decode_reject_mismatched_arity,
+    // node::collection::decode_validation_tests::collection_decode_rejects_mismatched_element_and_callback_arities,
+    // order_check_test::filter_and_handler_decode_reject_mismatched_arities,
+    // test::group_image_decode_rejects_bad_arity, and
+    // net::test::net_builtins_image_decode_reject_bad_arity
+    pub fn image_decode(from: &[Node], buf: &mut &[u8]) -> Result<Self, PackError> {
+        let n = image::decode_count(buf, 2)?;
+        if n != from.len() {
+            return Err(PackError::InvalidFormat);
+        }
+        let mut values = Vec::with_capacity(n.min(image::PREALLOC_CAP));
         let mut present: LPooled<Vec<bool>> = LPooled::take();
         for _ in 0..n {
             match <Option<Value> as Pack>::decode(buf)? {
@@ -1836,7 +1856,7 @@ impl CachedVals {
                 }
             }
         }
-        let mut tags = Vec::with_capacity(n);
+        let mut tags = Vec::with_capacity(values.len());
         for p in present.drain(..) {
             tags.push((Tag::from_raw(u8::decode(buf)?), p));
         }
@@ -2244,11 +2264,17 @@ impl<T: EvalCached> BuiltIn for CachedArgs<T> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if let Some(built) = T::BUILT
+            && (from.len() < built.params.len()
+                || (from.len() > built.params.len() && built.vargs.is_none()))
+        {
+            return Err(PackError::InvalidFormat);
+        }
         let woke_pending = bool::decode(buf)?;
-        let cached = CachedVals::image_decode(buf)?;
+        let cached = CachedVals::image_decode(from, buf)?;
         let t = T::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(woke_pending, cached, t)))
     }
@@ -2759,10 +2785,16 @@ impl<T: EvalCachedAsync> BuiltIn for CachedArgsAsync<T> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
-        let cached = CachedVals::image_decode(buf)?;
+        if let Some(built) = T::BUILT
+            && (from.len() < built.params.len()
+                || (from.len() > built.params.len() && built.vargs.is_none()))
+        {
+            return Err(PackError::InvalidFormat);
+        }
+        let cached = CachedVals::image_decode(from, buf)?;
         let var = RtVar::image_decode(ctx, buf)?;
         let panic_tag = Pack::decode(buf)?;
         let data_result = Pack::decode(buf)?;
@@ -2996,9 +3028,12 @@ impl BuiltIn for FilterErr {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_filter_err::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }
@@ -3043,10 +3078,13 @@ impl Once {
 impl BuiltIn for Once {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
+        if from.len() != crate::sig::core_once::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Once::with(bool::decode(buf)?)))
     }
 
@@ -3142,10 +3180,20 @@ type Skip = Counted<false>;
 impl<const TAKE: bool> BuiltIn for Counted<TAKE> {
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
-        let n = Option::<u64>::decode(buf)?.map(|n| n as usize);
+        let arity = if TAKE {
+            crate::sig::core_take::ARITY
+        } else {
+            crate::sig::core_skip::ARITY
+        };
+        if from.len() != arity {
+            return Err(PackError::InvalidFormat);
+        }
+        let n = Option::<u64>::decode(buf)?
+            .map(|n| usize::try_from(n).map_err(|_| PackError::InvalidFormat))
+            .transpose()?;
         Ok(Box::new(Self::with(n)))
     }
 
@@ -3207,7 +3255,7 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
 }
 
 fn fc_all(args: &[Value]) -> Option<Value> {
-    let crate::sig::core_all::Args { a, args } = crate::sig::core_all::args(args);
+    let [a, args @ ..] = args else { return None };
     args.iter().all(|v| v == a).then(|| a.clone())
 }
 
@@ -3425,10 +3473,16 @@ impl BuiltIn for Filter {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_filter::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let pred = genn::Callback::image_decode(ctx, buf)?;
+        if pred.args().len() != 1 {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::with(pred)))
     }
 }
@@ -3524,9 +3578,12 @@ impl Queue {
 impl BuiltIn for Queue {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_queue::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
     }
 
@@ -3651,11 +3708,15 @@ impl Hold {
 impl BuiltIn for Hold {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
-        let triggered = decode_varint(buf)? as usize;
+        if from.len() != crate::sig::core_hold::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
+        let triggered =
+            usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
         let current = Pack::decode(buf)?;
         Ok(Box::new(Self::with(triggered, current)))
     }
@@ -3775,11 +3836,14 @@ impl Range {
 impl BuiltIn for Range {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_range::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
-        let args = CachedVals::image_decode(buf)?;
+        let args = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Self::with(var, args)))
     }
 
@@ -3891,10 +3955,13 @@ impl Throttle {
 impl BuiltIn for Throttle {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
+        if from.len() != crate::sig::core_throttle::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let wait = Duration::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
         let last_v = Pack::decode(buf)?;
@@ -4049,10 +4116,13 @@ impl Count {
 impl BuiltIn for Count {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         let _ = ctx;
+        if from.len() != crate::sig::core_count::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Count::with(i64::decode(buf)?)))
     }
 
@@ -4141,6 +4211,9 @@ impl BuiltIn for Uniq {
         from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_uniq::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Uniq::new(ctx, Pack::decode(buf)?, from)))
     }
 
@@ -4483,9 +4556,12 @@ macro_rules! printer {
 
             fn image_decode(
                 _ctx: &mut ExecCtx<'_>,
-                _from: &[Node],
+                from: &[Node],
                 buf: &mut &[u8],
             ) -> Result<Box<dyn Apply>, PackError> {
+                if from.len() != crate::sig::$sig::ARITY {
+                    return Err(PackError::InvalidFormat);
+                }
                 let dest = LogDest::decode(buf)?;
                 Ok(Box::new(PrintCall::<{ $type::DEST }, { $type::MSG }>::with(
                     $printer, dest,
@@ -5090,4 +5166,114 @@ mod order_check_test {
         prints(r#""0,1,2,3,4,""#);
         FuseExpect::None
     );
+
+    #[test]
+    fn filter_and_handler_decode_reject_mismatched_arities() -> Result<()> {
+        use crate::Handler;
+        use graphix_compiler::{
+            BuiltIn, Gc, Scope,
+            expr::ExprId,
+            image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+            node::{ErrorRelay, genn},
+            typ::FnType,
+        };
+        use netidx_core::pack::{Pack, PackError};
+
+        let mut src = GXRt::new_state()?;
+        let fn0 = Gc::new(parse_fn_type("fn() -> bool")?);
+        let fn1 = Gc::new(parse_fn_type("fn(x: i64) -> bool")?);
+        let fn2 = Gc::new(parse_fn_type("fn(x: i64, y: i64) -> bool")?);
+        let cb0 =
+            genn::Callback::new(&mut src.cx, &Scope::root(), &fn0, &[], ExprId::new())?;
+        let cb1 = genn::Callback::new(
+            &mut src.cx,
+            &Scope::root(),
+            &fn1,
+            &["x"],
+            ExprId::new(),
+        )?;
+        let (relay, _) = ErrorRelay::new(&mut src.cx, &Scope::root(), ExprId::new());
+        let dummy_from = |n: usize| -> Vec<Node> {
+            (0..n).map(|_| genn::constant(Value::Null, Type::Bottom)).collect()
+        };
+
+        // Filter::image_decode must reject wrong `from.len()` and `pred.args().len() != 1`.
+        let decode_filter =
+            |cb: &genn::Callback, from_len: usize| -> Result<_, PackError> {
+                let mut enc = ImageEncoder::new();
+                let mut buf = ImageBuf::default();
+                EncodeImage::with(&mut enc, || cb.image_encode(&mut buf))?;
+                let body_len = buf.len();
+                let counts = enc.counts();
+                let offsets = enc.finish(&mut buf);
+                let bytes = buf.freeze();
+                let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+                let mut dst = GXRt::new_state().expect("state");
+                let from = dummy_from(from_len);
+                let mut dec = shared.lock();
+                DecodeImage::with(&mut dec, || {
+                    let mut slice = &bytes[..body_len];
+                    Filter::image_decode(&mut dst.view(), &from, &mut slice)
+                })
+            };
+        assert!(decode_filter(&cb1, 2).is_ok());
+        assert!(matches!(decode_filter(&cb1, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_filter(&cb0, 2), Err(PackError::InvalidFormat)));
+
+        // Handler::image_decode must reject `call.args().len() != 1` and `ftyp.args.len() != 1`.
+        let decode_handler =
+            |cb: &genn::Callback, ftyp: &FnType| -> Result<_, PackError> {
+                let mut enc = ImageEncoder::new();
+                let mut buf = ImageBuf::default();
+                EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                    cb.image_encode(&mut buf)?;
+                    relay.image_encode(&mut buf)?;
+                    BindId::new().encode(&mut buf)?;
+                    ftyp.encode(&mut buf)?;
+                    graphix_compiler::image::scope_encode(&Scope::root(), &mut buf)?;
+                    ExprId::new().encode(&mut buf)
+                })?;
+                let body_len = buf.len();
+                let counts = enc.counts();
+                let offsets = enc.finish(&mut buf);
+                let bytes = buf.freeze();
+                let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+                let mut dst = GXRt::new_state().expect("state");
+                let mut dec = shared.lock();
+                DecodeImage::with(&mut dec, || {
+                    let mut slice = &bytes[..body_len];
+                    Handler::<tokio::sync::oneshot::Sender<Value>>::image_decode(
+                        &mut dst.view(),
+                        &mut slice,
+                    )
+                })
+            };
+        assert!(decode_handler(&cb1, &fn1).is_ok());
+        assert!(matches!(decode_handler(&cb0, &fn1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_handler(&cb1, &fn0), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_handler(&cb1, &fn2), Err(PackError::InvalidFormat)));
+
+        // CachedVals::image_decode must reject absurd varints without OOM and
+        // enforce `n == from.len()`.
+        let mut huge = ImageBuf::default();
+        encode_varint(1u64 << 50, &mut huge);
+        let huge_bytes = huge.freeze();
+        let mut slice = &huge_bytes[..];
+        assert!(matches!(
+            CachedVals::image_decode(&dummy_from(1), &mut slice),
+            Err(PackError::InvalidFormat)
+        ));
+        let cv = CachedVals::new(&dummy_from(2));
+        let mut buf = ImageBuf::default();
+        cv.image_encode(&mut buf)?;
+        let bytes = buf.freeze();
+        let mut slice = &bytes[..];
+        assert!(CachedVals::image_decode(&dummy_from(2), &mut slice).is_ok());
+        let mut slice = &bytes[..];
+        assert!(matches!(
+            CachedVals::image_decode(&dummy_from(1), &mut slice),
+            Err(PackError::InvalidFormat)
+        ));
+        Ok(())
+    }
 }

@@ -346,9 +346,12 @@ impl<S: Service> BuiltIn for Serve<S> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != S::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         let handler = Handler::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(var, handler)))

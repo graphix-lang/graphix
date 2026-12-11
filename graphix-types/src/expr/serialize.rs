@@ -27,10 +27,39 @@ use netidx_core::{
     path::Path,
 };
 use poolshark::local::LPooled;
+use std::cell::Cell;
 use triomphe::Arc;
 
 /// Magic header on every packed blob.
 const MAGIC: &[u8; 4] = b"GXAS";
+
+/// Maximum expression nesting depth accepted by [`Expr::decode`].
+const MAX_EXPR_DECODE_DEPTH: u32 = 16_384;
+
+thread_local! {
+    static EXPR_DECODE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct ExprDepthGuard(u32);
+
+impl ExprDepthGuard {
+    fn enter() -> Result<Self, PackError> {
+        EXPR_DECODE_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_EXPR_DECODE_DEPTH {
+                return Err(PackError::InvalidFormat);
+            }
+            d.set(cur + 1);
+            Ok(Self(cur))
+        })
+    }
+}
+
+impl Drop for ExprDepthGuard {
+    fn drop(&mut self) {
+        EXPR_DECODE_DEPTH.with(|d| d.set(self.0));
+    }
+}
 
 /// Under an image session the id and origin travel with the
 /// expression; the syntax codec mints a fresh id and takes the unit's
@@ -55,20 +84,24 @@ impl Expr {
         id: ExprId,
         ori: Arc<Origin>,
     ) -> Result<Self, PackError> {
-        let line = <i32 as Pack>::decode(buf)?;
-        let column = <i32 as Pack>::decode(buf)?;
-        let kind = <ExprKind as Pack>::decode(buf)?;
-        let dec = <Option<Arc<Decorations>> as Pack>::decode(buf)?;
-        Ok(Expr {
-            id,
-            ori,
-            pos: SourcePosition { line, column },
-            kind,
-            dec,
-            str_form: Default::default(),
-            radix: Default::default(),
-            end: Default::default(),
-        })
+        let guard = ExprDepthGuard::enter()?;
+        let decode = || {
+            let line = <i32 as Pack>::decode(buf)?;
+            let column = <i32 as Pack>::decode(buf)?;
+            let kind = <ExprKind as Pack>::decode(buf)?;
+            let dec = <Option<Arc<Decorations>> as Pack>::decode(buf)?;
+            Ok(Expr {
+                id,
+                ori,
+                pos: SourcePosition { line, column },
+                kind,
+                dec,
+                str_form: Default::default(),
+                radix: Default::default(),
+                end: Default::default(),
+            })
+        };
+        if guard.0 & 31 == 0 { crate::stack::ensure_sufficient(decode) } else { decode() }
     }
 }
 
@@ -508,5 +541,52 @@ mod test {
         rt("let t: (i64, string) = pair");
         rt("let f: fn(x: i64) -> string throws `E = g");
         rt("let n: decimal = z");
+    }
+
+    #[test]
+    fn expr_decode_bounds_nesting_depth_and_grows_stack() {
+        let inner = parser::parse_one("true").unwrap();
+        let outer = parser::parse_one("!true").unwrap();
+        let mut inner_bytes = BytesMut::new();
+        inner.encode(&mut inner_bytes).unwrap();
+        let mut outer_bytes = BytesMut::new();
+        outer.encode(&mut outer_bytes).unwrap();
+        // `syntax_encode` writes: pos, kind (ending in inner `Expr`), dec (`None` = 1 byte).
+        let suffix_len = 1;
+        let prefix_len = outer_bytes.len() - inner_bytes.len() - suffix_len;
+        let prefix = &outer_bytes[..prefix_len];
+        let suffix = &outer_bytes[outer_bytes.len() - suffix_len..];
+
+        let build = |depth: usize| {
+            let mut buf = BytesMut::with_capacity(
+                depth * (prefix.len() + suffix.len()) + inner_bytes.len(),
+            );
+            for _ in 0..depth {
+                buf.put_slice(prefix);
+            }
+            buf.put_slice(&inner_bytes);
+            for _ in 0..depth {
+                buf.put_slice(suffix);
+            }
+            buf.freeze()
+        };
+
+        // Deep valid syntax expression decodes on a small stack.
+        let deep_ok = build(900);
+        let ok = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut b = &deep_ok[..];
+                Expr::decode(&mut b).is_ok() && !b.has_remaining()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(ok);
+
+        // Excessively nested expression is rejected instead of exhausting the stack.
+        let too_deep = build(MAX_EXPR_DECODE_DEPTH as usize + 8);
+        let mut b = &too_deep[..];
+        assert!(matches!(Expr::decode(&mut b), Err(PackError::InvalidFormat)));
     }
 }

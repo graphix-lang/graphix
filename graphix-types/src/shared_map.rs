@@ -259,10 +259,14 @@ where
     if !bool::decode(buf)? {
         return Ok(None);
     }
-    node_decode(buf, pair_decode).map(Some)
+    node_decode(buf, 0, pair_decode).map(Some)
 }
 
-// CR gemini for gemini: [bug/high] Unbounded recursion stack overflow on crafted or
+/// Maximum node depth of a 64-bit 5-bits-per-level HAMT: inner nodes live at
+/// `0..MAX_TREE_DEPTH` and collision leaves at `0..=MAX_TREE_DEPTH`.
+const MAX_TREE_DEPTH: u8 = 13;
+
+// XCR gemini for gemini: [bug/high] Unbounded recursion stack overflow on crafted or
 // corrupt session images in `node_decode`. For `!leaf`, `node_decode` reads `depth`,
 // `leaf`, and `n` and immediately recurses into `node_decode` for child slots without
 // `crate::stack::ensure_sufficient` and before validating `depth` (`NodeHandle::inner`
@@ -271,16 +275,24 @@ where
 // the process with a stack overflow. Pass an `expected_depth: u8` capped at the 64-bit
 // HAMT max depth (13), reject `depth != expected_depth || depth >= 13` before
 // recursing, and guard recursion with `crate::stack::ensure_sufficient`. (rt-03)
+// 2026-12-10 gemini: Validated expected_depth and depth < MAX_TREE_DEPTH (13) before
+// recursing in shared_map::node_decode, bounded decoded counts, and guarded recursion
+// with stack::ensure_sufficient; regression test:
+// shared_map::tests::crafted_deep_or_mismatched_depth_map_nodes_are_rejected.
 /// A node the map could not have built (a corrupt image, or one hashed
 /// by another build) fails the read.
 fn node_decode<K, V>(
     buf: &mut &[u8],
+    expected_depth: u8,
     pair_decode: &mut impl FnMut(&mut &[u8]) -> Result<(K, V), PackError>,
 ) -> Result<NodeHandle<K, V>, PackError>
 where
     K: Item,
     V: Clone + Send + Sync + 'static,
 {
+    if expected_depth > MAX_TREE_DEPTH {
+        return Err(PackError::InvalidFormat);
+    }
     // one of the two closures runs, so the shared cell is never
     // borrowed twice
     let pd = std::cell::RefCell::new(pair_decode);
@@ -290,18 +302,26 @@ where
             let pair_decode = &mut **pd.borrow_mut();
             let depth = u8::decode(sub)?;
             let leaf = bool::decode(sub)?;
-            let n = decode_varint(sub)? as usize;
-            if !leaf && n > 32 {
+            if depth != expected_depth || (!leaf && depth >= MAX_TREE_DEPTH) {
                 return Err(PackError::InvalidFormat);
             }
             let hasher = Hasher::default();
             let node = if leaf {
-                let mut pairs = Vec::with_capacity(image::prealloc(n.min(sub.len())));
+                let n = usize::try_from(decode_varint(sub)?)
+                    .map_err(|_| PackError::InvalidFormat)?;
+                if n > 1 && n > sub.remaining() {
+                    return Err(PackError::InvalidFormat);
+                }
+                let mut pairs = Vec::with_capacity(n.min(image::PREALLOC_CAP));
                 for _ in 0..n {
                     pairs.push(pair_decode(sub)?);
                 }
                 NodeHandle::leaf(&hasher, depth, pairs)
             } else {
+                let n = image::decode_count(sub, 1)?;
+                if n > 32 {
+                    return Err(PackError::InvalidFormat);
+                }
                 let mut slots = Vec::with_capacity(n);
                 for _ in 0..n {
                     slots.push(match bool::decode(sub)? {
@@ -309,14 +329,24 @@ where
                             let (k, v) = pair_decode(sub)?;
                             NewSlot::Entry(k, v)
                         }
-                        true => NewSlot::Node(node_decode(sub, pair_decode)?),
+                        true => {
+                            let next = depth + 1;
+                            let child = if next & 3 == 0 {
+                                crate::stack::ensure_sufficient(|| {
+                                    node_decode(sub, next, pair_decode)
+                                })
+                            } else {
+                                node_decode(sub, next, pair_decode)
+                            }?;
+                            NewSlot::Node(child)
+                        }
                     });
                 }
                 NodeHandle::inner(&hasher, depth, slots)
             };
             node.map_err(|_| PackError::InvalidFormat)
         },
-        |sub| node_decode(sub, &mut **pd.borrow_mut()),
+        |sub| node_decode(sub, expected_depth, &mut **pd.borrow_mut()),
     )
 }
 
@@ -791,5 +821,69 @@ mod tests {
                 each_unshared(of, with, |k, _| panic!("{k:?} named"));
             }
         }
+    }
+
+    #[test]
+    fn crafted_deep_or_mismatched_depth_map_nodes_are_rejected() {
+        use crate::image::{DEF, IdCounts, REF};
+        use bytes::{BufMut, BytesMut};
+
+        // 1) Inline DEF chain: 20k repeated inner nodes at depth 0.
+        let mut inline = BytesMut::with_capacity(1 + 20_000 * 5);
+        true.encode(&mut inline).unwrap();
+        for _ in 0..20_000 {
+            inline.put_u8(DEF);
+            0u8.encode(&mut inline).unwrap();
+            false.encode(&mut inline).unwrap();
+            encode_varint(1, &mut inline);
+            true.encode(&mut inline).unwrap();
+        }
+        let inline = inline.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), inline.clone(), Vec::new()).unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &inline[..];
+            assert!(matches!(
+                SharedMap::<i64, i64>::decode(&mut b),
+                Err(PackError::InvalidFormat)
+            ));
+        });
+
+        // 2) Distinct-ordinal REF chain with mismatched depth (all depth=0):
+        //    must fail at child 1 (`depth 0 != expected_depth 1`) before walking further.
+        let run_ref_chain = |depths: &[u8]| {
+            let mut img = BytesMut::new();
+            let mut offsets = Vec::with_capacity(depths.len());
+            for (i, &d) in depths.iter().enumerate() {
+                let at = img.len() as u64;
+                img.put_u8(DEF);
+                d.encode(&mut img).unwrap();
+                false.encode(&mut img).unwrap();
+                encode_varint(1, &mut img);
+                true.encode(&mut img).unwrap();
+                img.put_u8(REF);
+                encode_varint((i + 1) as u64, &mut img);
+                offsets.push((at, img.len() as u64 - at));
+            }
+            let body_at = img.len();
+            true.encode(&mut img).unwrap();
+            img.put_u8(REF);
+            encode_varint(0, &mut img);
+            let img = img.freeze();
+            let mut dec =
+                ImageDecoder::new(IdCounts::default(), img.clone(), offsets).unwrap();
+            DecodeImage::with(&mut dec, || {
+                let mut b = &img[body_at..];
+                SharedMap::<i64, i64>::decode(&mut b)
+            })
+        };
+
+        assert!(matches!(run_ref_chain(&[0; 20]), Err(PackError::InvalidFormat)));
+        // 3) Distinct-ordinal REF chain incrementing 0..=14 with `!leaf`:
+        //    must fail at depth == MAX_TREE_DEPTH (13) before recursing to 14.
+        let inc: Vec<u8> = (0..=14).collect();
+        assert!(matches!(run_ref_chain(&inc), Err(PackError::InvalidFormat)));
+        // 4) Non-zero root depth rejected before recursing.
+        assert!(matches!(run_ref_chain(&[1, 2]), Err(PackError::InvalidFormat)));
     }
 }

@@ -1753,3 +1753,327 @@ async fn program_image_preserves_bind_name_position() -> Result<()> {
     assert!(last.contains("column 17"), "expected `y` column 17, got: {last}");
     Ok(())
 }
+
+/// Parse `(body_at, heap_at, table_at, counts_at)` from a valid registration
+/// image header so mutations can target every section deterministically.
+fn registration_sections(image: &[u8]) -> (usize, usize, usize, usize) {
+    use bytes::Buf;
+    let mut b = &image[9..];
+    let _isa = String::decode(&mut b).expect("isa");
+    let _fp = u64::decode(&mut b).expect("fingerprint");
+    let heap_at = b.get_u64() as usize;
+    let table_at = b.get_u64() as usize;
+    let counts_at = b.get_u64() as usize;
+    let body_at = image.len() - b.remaining();
+    (body_at, heap_at, table_at, counts_at)
+}
+
+/// Corrupt mutations of real registration and fused program images —
+/// truncations, unsealed and re-sealed byte flips across every section,
+/// header/offset corruptions, huge varint splices, and bad `IdCounts` —
+/// must never panic, OOM, poison global ID counters, or leave dirty state
+/// behind on rollback.
+#[tokio::test]
+async fn corrupt_registration_and_fused_program_images_never_panic_oom_or_poison_ids()
+-> Result<()> {
+    use graphix_compiler::{
+        BindId, LambdaId, LambdaInstanceId,
+        expr::ExprId,
+        image::{NOT_QUIESCENT, seal},
+        rt::GXRt,
+    };
+    use netidx_core::pack::{PackError, encode_varint};
+
+    const MINT_BASE: u64 = 1 << 62;
+
+    // 1. Capture a real registration image (stdlib packages only).
+    let (tx, _rx) = mpsc::channel(10);
+    let (image_tx, image_rx) = oneshot::channel();
+    let cold_reg = TestCtx::start(
+        config(tx, TEST_REGISTER, vec![], |_| {})?
+            .registration(RegistrationImage::save(image_tx)),
+    )
+    .await?;
+    let reg_image = image_rx.await??;
+    cold_reg.shutdown().await;
+
+    // 2. Capture a real fused program image covering fused kernels,
+    // collections, callbacks, select/or patterns, seq+catch, and a module
+    // with an interface pair.
+    const PROG: &str = r#"
+mod m;
+let base = 7;
+let rec fib = |n: i64| -> i64 select n {
+    0 | 1 => n,
+    k => fib(k - 1) + fib(k - 2)
+};
+let xs = [1, 2, 3, 4];
+let ys = array::map(xs, |x| x + base);
+let total = array::fold(ys, 0, |a, b| a + b);
+let evens = filter(array::iter(xs), |x| x % 2 == 0);
+let grouped = array::group(evens, |n, _| n == 2);
+let caught_v = 0;
+let caught = { catch(e) caught_v <- e ~ 0 - 1; m::bump(error(`Bad)?) };
+let stepped = seq total {
+    let a = total + m::bump(1);
+    a * 2
+};
+(#[native] fib(5), total, grouped, caught_v, stepped)
+"#;
+    let files = vec![VfsResolver::new(ahash::AHashMap::from_iter([
+        (
+            netidx_core::path::Path::from("/m.gxi"),
+            VfsEntry::from(literal!("val bump: fn(x: i64) -> i64")),
+        ),
+        (
+            netidx_core::path::Path::from("/m.gx"),
+            VfsEntry::from(literal!("let bump = |x: i64| x + 1")),
+        ),
+    ]))];
+    let (cold_prog, _rx, prog_image) =
+        start_cold(PROG, BitFlags::empty(), files, |_| {}).await?;
+    assert!(cold_prog.rt.fusion_stats().await?.fused > 0);
+    cold_prog.shutdown().await;
+
+    let fresh_state = || -> Result<graphix_compiler::ExecState> {
+        let mut st = GXRt::new_state()?;
+        let _ =
+            graphix_package::register_packages(&mut st, TEST_REGISTER.iter().copied())?;
+        Ok(st)
+    };
+    let mut state = fresh_state()?;
+
+    let ids_before = (
+        BindId::new().inner(),
+        LambdaId::new().inner(),
+        LambdaInstanceId::new().inner(),
+        ExprId::new().inner(),
+    );
+
+    let try_must_err =
+        |state: &mut graphix_compiler::ExecState, bytes: Vec<u8>, label: &str| {
+            let err = state
+                .view()
+                .read_registration(Bytes::from(bytes))
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected Err, got Ok"));
+            assert!(
+                !matches!(err, PackError::Application(NOT_QUIESCENT)),
+                "{label}: previous failed read left session non-quiescent"
+            );
+        };
+
+    let huge_varint: [u8; 9] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+    let mut benign_ok = 0usize;
+    let mut total_err = 0usize;
+
+    for (name, base) in [("registration", &reg_image), ("fused_program", &prog_image)] {
+        let (body_at, heap_at, table_at, counts_at) = registration_sections(base);
+        let offsets_at = body_at - 24;
+
+        // A. Truncations (unsealed and re-sealed).
+        let trunc_points = [
+            0,
+            1,
+            4,
+            5,
+            8,
+            9,
+            offsets_at,
+            body_at.saturating_sub(1),
+            body_at,
+            body_at + (heap_at - body_at) / 2,
+            heap_at,
+            table_at,
+            counts_at,
+            base.len() - 1,
+        ];
+        for len in trunc_points {
+            if len >= base.len() {
+                continue;
+            }
+            let raw = base[..len].to_vec();
+            try_must_err(
+                &mut state,
+                raw.clone(),
+                &format!("{name}: unsealed trunc {len}"),
+            );
+            total_err += 1;
+            if len >= 9 {
+                let mut sealed_raw = raw;
+                seal(&mut sealed_raw, 5);
+                try_must_err(
+                    &mut state,
+                    sealed_raw,
+                    &format!("{name}: sealed trunc {len}"),
+                );
+                total_err += 1;
+            }
+        }
+
+        // B. Bad magic, bad format version, and unsealed single-byte flips.
+        for (pos, tag) in [
+            (0, "magic"),
+            (4, "format"),
+            (5, "seal"),
+            (body_at, "unsealed_body"),
+            (table_at, "unsealed_table"),
+            (counts_at, "unsealed_counts"),
+        ] {
+            let mut raw = base.to_vec();
+            raw[pos] ^= 0x55;
+            try_must_err(&mut state, raw, &format!("{name}: {tag} flip"));
+            total_err += 1;
+        }
+
+        // C. Re-sealed header offset corruptions (`heap_at`, `table_at`, `counts_at`).
+        for (slot, bad_val) in [
+            (0usize, 0u64),
+            (0, (body_at - 1) as u64),
+            (0, (table_at + 1) as u64),
+            (0, u64::MAX),
+            (8, 0),
+            (8, (counts_at + 1) as u64),
+            (8, u64::MAX),
+            (16, 0),
+            (16, (base.len() + 1) as u64),
+            (16, u64::MAX),
+        ] {
+            let mut raw = base.to_vec();
+            raw[offsets_at + slot..offsets_at + slot + 8]
+                .copy_from_slice(&bad_val.to_be_bytes());
+            seal(&mut raw, 5);
+            try_must_err(
+                &mut state,
+                raw,
+                &format!("{name}: bad header offset +{slot}={bad_val}"),
+            );
+            total_err += 1;
+        }
+
+        // D. Re-sealed corrupt `IdCounts` (crafted massive spans near MINT_BASE / u64::MAX).
+        {
+            let mut raw = base[..counts_at].to_vec();
+            let mut tail = ImageBuf::default();
+            for _ in 0..5 {
+                encode_varint(0, &mut tail);
+                encode_varint(1 << 40, &mut tail);
+                encode_varint(MINT_BASE, &mut tail);
+                encode_varint(MINT_BASE + (1 << 40), &mut tail);
+            }
+            raw.extend_from_slice(&tail.freeze());
+            seal(&mut raw, 5);
+            try_must_err(&mut state, raw, &format!("{name}: absurd IdCounts"));
+            total_err += 1;
+        }
+
+        // E. Re-sealed huge varint splices at structural section boundaries and
+        // deterministic offsets across body/heap/trailer/counts.
+        let mut splice_positions = vec![body_at, table_at, counts_at];
+        if heap_at < table_at {
+            splice_positions.push(heap_at);
+        }
+        let body_span = heap_at - body_at;
+        for k in 1..=12 {
+            splice_positions.push(body_at + (body_span * k) / 13);
+        }
+        for pos in splice_positions {
+            if pos + huge_varint.len() <= base.len() {
+                let mut raw = base.to_vec();
+                raw[pos..pos + huge_varint.len()].copy_from_slice(&huge_varint);
+                seal(&mut raw, 5);
+                let res = state.view().read_registration(Bytes::from(raw));
+                match res {
+                    Err(e) => {
+                        assert!(
+                            !matches!(e, PackError::Application(NOT_QUIESCENT)),
+                            "{name}: huge varint @{pos} saw non-quiescent state"
+                        );
+                        total_err += 1;
+                    }
+                    Ok(reg) => {
+                        // A splice inside opaque string/doc bytes can remain valid;
+                        // exercise node teardown (`Drop`) cleanly and reset state.
+                        for (_, mut n) in reg.nodes {
+                            n.delete(&mut state.view());
+                        }
+                        state = fresh_state()?;
+                        benign_ok += 1;
+                    }
+                }
+            }
+        }
+
+        // F. Re-sealed deterministic single-byte flips sampled across every section
+        // (header, env, defs/tables, nodes, heap, instance table, offsets, id counts).
+        let samples = if name == "fused_program" { 160 } else { 80 };
+        let start = 9usize;
+        let span = base.len() - start;
+        for i in 0..samples {
+            let pos = start + (i * span) / samples;
+            for mask in [0xffu8, 0x01u8] {
+                let mut raw = base.to_vec();
+                raw[pos] ^= mask;
+                seal(&mut raw, 5);
+                let res = state.view().read_registration(Bytes::from(raw));
+                match res {
+                    Err(e) => {
+                        assert!(
+                            !matches!(e, PackError::Application(NOT_QUIESCENT)),
+                            "{name}: flip @{pos}^{mask:#x} saw non-quiescent state"
+                        );
+                        total_err += 1;
+                    }
+                    Ok(reg) => {
+                        for (_, mut n) in reg.nodes {
+                            n.delete(&mut state.view());
+                        }
+                        state = fresh_state()?;
+                        benign_ok += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        total_err >= 350,
+        "expected heavy error coverage, got {total_err} errs ({benign_ok} benign)"
+    );
+
+    // Global ID counters across domains must never have been poisoned by any
+    // corrupt image mutation (even under parallel test execution, genuine
+    // allocations stay orders of magnitude below the 1 << 40 splice).
+    let ids_after = (
+        BindId::new().inner(),
+        LambdaId::new().inner(),
+        LambdaInstanceId::new().inner(),
+        ExprId::new().inner(),
+    );
+    assert!(
+        ids_after.0 - ids_before.0 < (1 << 28),
+        "BindId counter jumped: {ids_before:?} -> {ids_after:?}"
+    );
+    assert!(
+        ids_after.1 - ids_before.1 < (1 << 28),
+        "LambdaId counter jumped: {ids_before:?} -> {ids_after:?}"
+    );
+    assert!(
+        ids_after.2 - ids_before.2 < (1 << 28),
+        "LambdaInstanceId counter jumped: {ids_before:?} -> {ids_after:?}"
+    );
+    assert!(
+        ids_after.3 - ids_before.3 < (1 << 28),
+        "ExprId counter jumped: {ids_before:?} -> {ids_after:?}"
+    );
+
+    // The exact ExecState that absorbed all failed corrupt reads must still
+    // restore the uncorrupted fused program image cleanly (which also proves
+    // reserved ID headroom below MINT_BASE was never poisoned).
+    let restored = state.view().read_registration(prog_image)?;
+    assert!(restored.program.is_some());
+    for (_, mut n) in restored.nodes {
+        n.delete(&mut state.view());
+    }
+    Ok(())
+}

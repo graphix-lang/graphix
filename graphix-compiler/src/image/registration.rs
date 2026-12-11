@@ -171,7 +171,7 @@ impl<'a> Tables<'a> {
 }
 
 fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackError> {
-    let n = decode_varint(buf)? as usize;
+    let n = image::decode_count(buf, 1)?;
     for _ in 0..n {
         defs::def_decode(ctx, buf)?;
     }
@@ -304,7 +304,7 @@ impl ExecState {
 }
 
 impl ExecCtx<'_> {
-    // CR gemini for gemini: [bug/medium] Failed `ExecCtx::read_registration` rollback
+    // XCR gemini for gemini: [bug/medium] Failed `ExecCtx::read_registration` rollback
     // leaves leaked `DefAssertion`s and `StaticCallees` joins in `CompileCtx` when
     // `GX::new` falls back to cold compile (`Saved` ignores both `def_assertions` and
     // `static_callees`): `restore_tables` appends decoded assertions into
@@ -314,6 +314,14 @@ impl ExecCtx<'_> {
     // error and leaking stale entries into `static_callees` / `VarAliases`. Snapshot
     // and truncate `ctx.def_assertions` on rollback, and defer `p.join(ctx)` until
     // `apply_deferred()` (or save/restore `static_callees` joins in `Saved`). (ti-37)
+    // 2026-12-10 gemini: Snapshotted and truncated CompileCtx::def_assertions in
+    // Saved::take_with/restore, deferred Module::image_decode interface joins via
+    // CompileCtx::pending_joins until ExecCtx::apply_deferred (cleared on
+    // drop_deferred), bounded registration body slice to body_at..heap_at, and used
+    // decode_count/PREALLOC_CAP in registration table/node decoding; regression tests:
+    // image::registration::tests::failed_read_registration_rolls_back_def_assertions_and_static_callees_joins
+    // and
+    // lang::image::corrupt_registration_and_fused_program_images_never_panic_oom_or_poison_ids
     /// Restore a registration image into this session, which must have
     /// its builtins registered and nothing compiled. The decoder stays
     /// with the session for anything decoded later. A bad image fails
@@ -376,12 +384,21 @@ impl ExecCtx<'_> {
         if bytes.remaining() < 24 {
             return Err(PackError::BufferShort);
         }
-        let heap_at = bytes.get_u64() as usize;
-        let table_at = bytes.get_u64() as usize;
-        let counts_at = bytes.get_u64() as usize;
-        if heap_at > table_at || table_at > counts_at || counts_at > image.len() {
+        let heap_at =
+            usize::try_from(bytes.get_u64()).map_err(|_| PackError::InvalidFormat)?;
+        let table_at =
+            usize::try_from(bytes.get_u64()).map_err(|_| PackError::InvalidFormat)?;
+        let counts_at =
+            usize::try_from(bytes.get_u64()).map_err(|_| PackError::InvalidFormat)?;
+        let body_at = image.len() - bytes.remaining();
+        if heap_at < body_at
+            || heap_at > table_at
+            || table_at > counts_at
+            || counts_at > image.len()
+        {
             return Err(PackError::InvalidFormat);
         }
+        let mut bytes = &image[body_at..heap_at];
         let mut counts_bytes = &image[counts_at..];
         let counts = IdCounts::decode(&mut counts_bytes)?;
         if counts_bytes.has_remaining() {
@@ -390,20 +407,20 @@ impl ExecCtx<'_> {
         // the instance table's ids relocate inside the session; its
         // offsets, after it, are plain varints the decoder is made with
         let mut table = &image[table_at..counts_at];
-        let n_instances = decode_varint(&mut table)? as usize;
+        let n_instances = image::decode_count(&mut table, 3)?;
         let instances_at = table;
         for _ in 0..n_instances {
             decode_varint(&mut table)?;
             decode_varint(&mut table)?;
-            let len = decode_varint(&mut table)? as usize;
+            let len = usize::try_from(decode_varint(&mut table)?)
+                .map_err(|_| PackError::BufferShort)?;
             if len > table.remaining() {
                 return Err(PackError::BufferShort);
             }
             table.advance(len);
         }
-        let n = decode_varint(&mut table)? as usize;
-        // every span is two varints at least
-        let mut offsets = Vec::with_capacity(n.min(table.len() / 2));
+        let n = image::decode_count(&mut table, 2)?;
+        let mut offsets = Vec::with_capacity(n.min(image::PREALLOC_CAP));
         for _ in 0..n {
             offsets.push((decode_varint(&mut table)?, decode_varint(&mut table)?));
         }
@@ -421,10 +438,9 @@ impl ExecCtx<'_> {
         let (scope, program) =
             DecodeImage::with(&mut dec, || -> Result<_, PackError> {
                 let mut table = instances_at;
-                // every entry is two varints at least
-                let mut instances =
-                    AHashMap::with_capacity(n_instances.min(table.len() / 2));
-                let mut refs = AHashMap::with_capacity(n_instances.min(table.len() / 2));
+                let cap = n_instances.min(image::PREALLOC_CAP);
+                let mut instances = AHashMap::with_capacity(cap);
+                let mut refs = AHashMap::with_capacity(cap);
                 for _ in 0..n_instances {
                     let id = LambdaInstanceId::decode(&mut table)?;
                     let at = decode_varint(&mut table)?;
@@ -455,9 +471,8 @@ impl ExecCtx<'_> {
                 restore_tables(self, &mut bytes)?;
                 drop(p);
                 let _p = profile::phase(Phase::ImageNodes);
-                // every node is one tag byte at least
-                let n = decode_varint(&mut bytes)? as usize;
-                nodes.reserve(n.min(bytes.len()));
+                let n = image::decode_count(&mut bytes, 2)?;
+                nodes.reserve(n.min(image::PREALLOC_CAP));
                 for _ in 0..n {
                     let id = ExprId::decode(&mut bytes)?;
                     let node = nodes::decode_node(self, &mut bytes)?;
@@ -471,7 +486,7 @@ impl ExecCtx<'_> {
                 Ok((scope, program))
             })?;
         drop(dec);
-        if image.len() - bytes.remaining() != heap_at {
+        if bytes.has_remaining() {
             return Err(PackError::InvalidFormat);
         }
         self.fusion.install_restored().map_err(|e| {
@@ -605,5 +620,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn failed_read_registration_rolls_back_def_assertions_and_static_callees_joins()
+    {
+        use crate::{
+            CFlag,
+            expr::{Origin, VfsEntry, VfsResolver, parser},
+        };
+        use arcstr::literal;
+        use enumflags2::BitFlags;
+
+        let files: crate::expr::Resolvers =
+            std::sync::Arc::from_iter([VfsResolver::new(ahash::AHashMap::from_iter([
+                (
+                    netidx_core::path::Path::from("/m.gxi"),
+                    VfsEntry::from(literal!("val x: i64")),
+                ),
+                (
+                    netidx_core::path::Path::from("/m.gx"),
+                    VfsEntry::from(literal!("let x = 1")),
+                ),
+            ]))]);
+        let src = "{ mod m; #[sync] let f = |n: i64| -> i64 n + m::x; f(1); \"SENTINEL_CORRUPT_ME\" }";
+        let raw_expr = parser::parse(Origin::unspecified(src)).expect("parse")[0].clone();
+        let expr = raw_expr.resolve_modules(&files, None).await.expect("resolve");
+        let mut state = GXRt::new_state().expect("new_state");
+        let scope = Scope::root();
+        let flags = BitFlags::from_flag(CFlag::FusionDisabled);
+        let mut node =
+            crate::compile(&mut state.view(), flags, &scope, expr).expect("compile");
+        crate::check_and_fuse(&mut state.view(), flags, &mut node)
+            .expect("check_and_fuse");
+        assert!(
+            !state.def_assertions.lock().is_empty(),
+            "#[sync] must record a DefAssertion"
+        );
+        assert!(
+            state.static_callees.joined_len() > 0,
+            "module interface must record a StaticCallees join"
+        );
+        let root_id = node.spec().id;
+        let image = state
+            .write_registration(&[(root_id, &node)], &scope, None)
+            .expect("write_registration");
+
+        // Corrupt the trailing sibling Constant node inside the Block so
+        // `restore_tables` and `Module::image_decode` both succeed before
+        // `Block::image_decode` errors and drops `Module` without `delete()`.
+        let mut raw = image.to_vec();
+        let sentinel = b"SENTINEL_CORRUPT_ME";
+        let at = raw
+            .windows(sentinel.len())
+            .position(|w| w == sentinel)
+            .expect("sentinel string in Constant body");
+        // The byte immediately before the UTF-8 payload is its length varint (19);
+        // overwriting it and the first sentinel bytes with invalid UTF-8 / huge len
+        // fails Constant::image_decode cleanly.
+        assert_eq!(raw[at - 1], sentinel.len() as u8);
+        raw[at] = 0xff;
+        raw[at + 1] = 0xfe;
+        image::seal(&mut raw, MAGIC.len() + 1);
+        let bad_image = Bytes::from(raw);
+
+        let mut target = GXRt::new_state().expect("target new_state");
+        let res = target.view().read_registration(bad_image);
+        assert!(res.is_err(), "corrupt body must fail read_registration");
+        assert!(
+            target.def_assertions.lock().is_empty(),
+            "failed read_registration leaked def_assertions: {:?}",
+            *target.def_assertions.lock()
+        );
+        assert_eq!(
+            target.static_callees.joined_len(),
+            0,
+            "failed read_registration leaked static_callees joins"
+        );
     }
 }

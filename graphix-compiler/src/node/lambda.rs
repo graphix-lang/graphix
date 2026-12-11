@@ -2611,6 +2611,9 @@ impl GXLambda {
         let instance_id = LambdaInstanceId::decode(buf)?;
         let args = Vec::<StructPatternNode>::decode(buf)?.into_boxed_slice();
         let typ: Gc<FnType> = Pack::decode(buf)?;
+        if args.len() != typ.args.len() {
+            return Err(PackError::InvalidFormat);
+        }
         let body = decode_node(ctx, buf)?;
         let self_call = Option::<SelfCall>::decode(buf)?;
         let env = lexical_decode(buf)?;
@@ -2652,10 +2655,26 @@ impl BuiltInLambda {
     ) -> Result<Self, PackError> {
         let typ = Gc::new(FnType::decode(buf)?);
         let name = ArcStr::decode(buf)?;
-        let decode = ctx.builtin_decoder(&name).ok_or_else(|| {
-            log::warn!("the image names an unregistered builtin {name}");
-            PackError::InvalidFormat
-        })?;
+        let (decode, built) = ctx
+            .registry
+            .builtins
+            .get(name.as_str())
+            .map(|b| (b.decode, b.built))
+            .ok_or_else(|| {
+                log::warn!("the image names an unregistered builtin {name}");
+                PackError::InvalidFormat
+            })?;
+        if from.len() < typ.args.len()
+            || (from.len() > typ.args.len() && typ.vargs.is_none())
+        {
+            return Err(PackError::InvalidFormat);
+        }
+        if let Some(built) = built
+            && (typ.args.len() != built.params.len()
+                || typ.vargs.is_some() != built.vargs.is_some())
+        {
+            return Err(PackError::InvalidFormat);
+        }
         let apply = decode(ctx, from, buf)?;
         Ok(Self::with(typ, name, apply))
     }
@@ -3953,5 +3972,132 @@ mod settle_tests {
         );
         assert_ne!(sites[0].pos, sites[1].pos);
         Ok(())
+    }
+
+    #[test]
+    fn builtin_and_lambda_decode_reject_mismatched_arity() {
+        use crate::{
+            BuiltIn,
+            arg::{Built, Kind},
+            image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+            node::Nop,
+            rt::GXRt,
+        };
+        use arcstr::literal;
+
+        #[derive(Debug)]
+        struct TwoArg;
+        impl BuiltIn for TwoArg {
+            const NAME: &str = "test::two_arg_arity_check";
+            const BUILT: Option<Built> = Some(Built {
+                params: &[Kind::ANY, Kind::ANY],
+                vargs: None,
+                ret: Kind::ANY,
+            });
+
+            fn init<'a, 'b, 'c, 'd>(
+                _: &'a mut CompileCtx,
+                _: &'a FnType,
+                _: Option<&'d FnType>,
+                _: &'b Scope,
+                _: &'c [Node],
+                _: ExprId,
+            ) -> Result<Box<dyn Apply>> {
+                Ok(Box::new(Self))
+            }
+
+            fn image_decode(
+                _: &mut ExecCtx<'_>,
+                _: &[Node],
+                _: &mut &[u8],
+            ) -> Result<Box<dyn Apply>, PackError> {
+                Ok(Box::new(Self))
+            }
+        }
+        impl Apply for TwoArg {
+            fn image_encode(&self, _: &mut ImageBuf) -> Result<(), PackError> {
+                Ok(())
+            }
+            fn update(&mut self, _: &mut ExecCtx<'_>, _: &mut [Node]) -> &TagValue {
+                TagValue::phantom_ref()
+            }
+            fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
+        }
+
+        let decode_builtin = |typ: &FnType,
+                              from_len: usize|
+         -> Result<BuiltInLambda, PackError> {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                typ.encode(&mut buf)?;
+                literal!("test::two_arg_arity_check").encode(&mut buf)
+            })
+            .expect("encode");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let shared = ImageDecoder::new(counts, bytes.clone(), offsets)
+                .expect("decoder")
+                .share();
+            let mut state = GXRt::new_state().expect("state");
+            state.register_builtin::<TwoArg>().expect("register");
+            let from: Vec<Node> = (0..from_len).map(|_| Nop::new(Type::Bottom)).collect();
+            let mut dec = shared.lock();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                BuiltInLambda::image_decode(&mut state.view(), &from, &mut slice)
+            })
+        };
+
+        let two_arg_fn = FnType {
+            args: GcSlice::from_iter([
+                FnArgType {
+                    kind: FnArgKind::Positional { name: None },
+                    typ: Type::Bottom,
+                },
+                FnArgType {
+                    kind: FnArgKind::Positional { name: None },
+                    typ: Type::Bottom,
+                },
+            ]),
+            ..FnType::default()
+        };
+        let zero_arg_fn = FnType::default();
+
+        assert!(decode_builtin(&two_arg_fn, 2).is_ok());
+        assert!(matches!(decode_builtin(&two_arg_fn, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_builtin(&two_arg_fn, 3), Err(PackError::InvalidFormat)));
+        // Corrupt FnType claiming 0 args while Built requires 2 args must also fail.
+        assert!(matches!(decode_builtin(&zero_arg_fn, 0), Err(PackError::InvalidFormat)));
+
+        // GXLambda with args.len() != typ.args.len() must fail.
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        let body = Nop::new(Type::Bottom);
+        EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+            LambdaId::new().encode(&mut buf)?;
+            LambdaInstanceId::new().encode(&mut buf)?;
+            image::slice_encode(&[StructPatternNode::Ignore], &mut buf)?;
+            Gc::new(two_arg_fn.clone()).encode(&mut buf)?;
+            body.image_encode(&mut buf)?;
+            Option::<SelfCall>::None.encode(&mut buf)?;
+            image::lexical_encode(&crate::env::Lexical::default(), &mut buf)
+        })
+        .expect("encode gxl");
+        let body_len = buf.len();
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let shared =
+            ImageDecoder::new(counts, bytes.clone(), offsets).expect("decoder").share();
+        let mut state = GXRt::new_state().expect("state");
+        let mut dec = shared.lock();
+        let gxl = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            GXLambda::image_decode(&mut state.view(), &mut slice)
+        });
+        assert!(matches!(gxl, Err(PackError::InvalidFormat)));
     }
 }

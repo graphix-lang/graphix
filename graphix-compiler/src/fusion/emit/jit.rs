@@ -66,8 +66,8 @@ use super::{
         Callees, EmittedBody, HelperFuncIds, KernelFns, SiteLayout, compile_into_function,
     },
     record::{
-        BodyRecord, EmitConst, RecordKind, RecordReloc, RelocTarget, SymbolTable,
-        record_decode, record_encode,
+        BodyRecord, EmitConst, KernelConst, RecordKind, RecordReloc, RelocTarget,
+        SymbolTable, record_decode, record_encode,
     },
 };
 
@@ -944,6 +944,195 @@ pub struct WrappedKernel {
     pub(crate) capture_slots: usize,
 }
 
+/// Upper bound on decoded kernel per-instance state words (8 MiB per instance).
+const MAX_STATE_WORDS: usize = 1 << 20;
+/// Upper bound on decoded region parent-let capture slots.
+const MAX_CAPTURE_SLOTS: usize = 1 << 16;
+/// Upper bound on slot-chain directory nesting depth.
+const MAX_OWN_LEVELS: u32 = 64;
+
+fn validate_site_leaf(
+    leaf: &kernel_abi::SiteLeaf,
+    seen_leaves: &mut IntSet<usize>,
+    seen_layouts: &mut IntSet<usize>,
+) -> Result<()> {
+    if !seen_leaves.insert(leaf as *const kernel_abi::SiteLeaf as usize) {
+        return Ok(());
+    }
+    if leaf.stride == 0 {
+        bail!("site leaf stride must be non-zero");
+    }
+    if let Some(at) = leaf.key
+        && (at as u64).checked_add(3).is_none_or(|end| end > leaf.stride as u64)
+    {
+        bail!("site leaf key offset {at} exceeds stride {}", leaf.stride);
+    }
+    crate::stack::ensure_sufficient(|| {
+        for a in leaf.anchors.iter() {
+            if a.rel >= leaf.stride {
+                bail!("site leaf anchor rel {} exceeds stride {}", a.rel, leaf.stride);
+            }
+            if a.own_levels > MAX_OWN_LEVELS {
+                bail!("site leaf anchor depth {} exceeds {MAX_OWN_LEVELS}", a.own_levels);
+            }
+            if let Some(sub) = &a.leaf {
+                validate_site_leaf(sub, seen_leaves, seen_layouts)?;
+            }
+        }
+        for b in leaf.self_blocks.iter() {
+            if b.rel >= leaf.stride {
+                bail!(
+                    "site leaf self-block rel {} exceeds stride {}",
+                    b.rel,
+                    leaf.stride
+                );
+            }
+            validate_activation_layout(&b.layout, seen_leaves, seen_layouts)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_activation_layout(
+    layout: &kernel_abi::ActivationLayout,
+    seen_leaves: &mut IntSet<usize>,
+    seen_layouts: &mut IntSet<usize>,
+) -> Result<()> {
+    if !seen_layouts.insert(layout as *const kernel_abi::ActivationLayout as usize) {
+        return Ok(());
+    }
+    if (layout.words as usize) > MAX_STATE_WORDS {
+        bail!("activation layout words {} exceeds {MAX_STATE_WORDS}", layout.words);
+    }
+    crate::stack::ensure_sufficient(|| {
+        for &slot in layout.slots.iter() {
+            if slot >= layout.words {
+                bail!("activation layout slot {slot} exceeds words {}", layout.words);
+            }
+        }
+        for r in layout.slot_roots.iter() {
+            if r.rel >= layout.words {
+                bail!(
+                    "activation layout slot_root rel {} exceeds words {}",
+                    r.rel,
+                    layout.words
+                );
+            }
+            if r.own_levels > MAX_OWN_LEVELS {
+                bail!(
+                    "activation layout slot_root depth {} exceeds {MAX_OWN_LEVELS}",
+                    r.own_levels
+                );
+            }
+        }
+        for a in layout.anchors.iter() {
+            if a.rel >= layout.words {
+                bail!(
+                    "activation layout anchor rel {} exceeds words {}",
+                    a.rel,
+                    layout.words
+                );
+            }
+            if a.own_levels > MAX_OWN_LEVELS {
+                bail!(
+                    "activation layout anchor depth {} exceeds {MAX_OWN_LEVELS}",
+                    a.own_levels
+                );
+            }
+            if let Some(leaf) = &a.leaf {
+                validate_site_leaf(leaf, seen_leaves, seen_layouts)?;
+            }
+        }
+        for n in layout.nested.iter() {
+            if n.rel >= layout.words {
+                bail!(
+                    "activation layout nested rel {} exceeds words {}",
+                    n.rel,
+                    layout.words
+                );
+            }
+            validate_activation_layout(&n.layout, seen_leaves, seen_layouts)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_record_leaves(
+    rec: &BodyRecord,
+    seen_records: &mut IntSet<usize>,
+    seen_leaves: &mut IntSet<usize>,
+    seen_layouts: &mut IntSet<usize>,
+) -> Result<()> {
+    if !seen_records.insert(rec as *const BodyRecord as usize) {
+        return Ok(());
+    }
+    crate::stack::ensure_sufficient(|| {
+        for c in rec.consts() {
+            if let KernelConst::SiteLeaf(leaf) = c {
+                validate_site_leaf(leaf, seen_leaves, seen_layouts)?;
+            }
+        }
+        for callee in &rec.callees {
+            validate_record_leaves(callee, seen_records, seen_leaves, seen_layouts)?;
+        }
+        for chunk in rec.chunks() {
+            validate_record_leaves(chunk, seen_records, seen_leaves, seen_layouts)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_wrapped_layout(
+    wrapper: &BodyRecord,
+    state_words: usize,
+    capture_slots: usize,
+    slot_table_words: &[kernel_abi::SiteAnchor],
+    state_self_blocks: &[kernel_abi::SelfBlock],
+) -> Result<()> {
+    if !matches!(wrapper.kind, RecordKind::Wrapper) {
+        bail!("wrapped kernel record `{}` is not a wrapper", wrapper.label);
+    }
+    if state_words > MAX_STATE_WORDS {
+        bail!("wrapped kernel state_words {state_words} exceeds {MAX_STATE_WORDS}");
+    }
+    if capture_slots > MAX_CAPTURE_SLOTS {
+        bail!("wrapped kernel capture_slots {capture_slots} exceeds {MAX_CAPTURE_SLOTS}");
+    }
+    if capture_slots
+        .checked_mul(2)
+        .and_then(|extra| wrapper.kernel.abi_wire_slots_total().checked_add(extra))
+        .is_none()
+    {
+        bail!("wrapped kernel wire slot count overflow");
+    }
+    let mut seen_leaves: LPooled<IntSet<usize>> = LPooled::take();
+    let mut seen_layouts: LPooled<IntSet<usize>> = LPooled::take();
+    let mut seen_records: LPooled<IntSet<usize>> = LPooled::take();
+    for a in slot_table_words {
+        if (a.rel as usize) >= state_words {
+            bail!("site anchor rel {} exceeds state_words {state_words}", a.rel);
+        }
+        if a.own_levels > MAX_OWN_LEVELS {
+            bail!("site anchor depth {} exceeds {MAX_OWN_LEVELS}", a.own_levels);
+        }
+        if let Some(leaf) = &a.leaf {
+            validate_site_leaf(leaf, &mut seen_leaves, &mut seen_layouts)?;
+        }
+    }
+    for b in state_self_blocks {
+        if (b.rel as usize) >= state_words {
+            bail!("self-block rel {} exceeds state_words {state_words}", b.rel);
+        }
+        validate_activation_layout(&b.layout, &mut seen_leaves, &mut seen_layouts)?;
+    }
+    validate_record_leaves(
+        wrapper,
+        &mut seen_records,
+        &mut seen_leaves,
+        &mut seen_layouts,
+    )
+}
+
 impl WrappedKernel {
     /// What an image carries for this kernel: its layout and its
     /// wrapper's record.
@@ -956,7 +1145,7 @@ impl WrappedKernel {
         record_encode(self.wrapper(), buf)
     }
 
-    // CR gemini for gemini: [bug/high] `WrappedKernel::image_decode` and
+    // XCR gemini for gemini: [bug/high] `WrappedKernel::image_decode` and
     // `Jit::load_wrapped` do not validate decoded layout metadata or record kind on a
     // corrupt image: (1) uncapped `state_words` and `capture_slots` varints cause an
     // immediate OOM abort in `FusedKernel::new` / `FusedKernel::update`; (2) unvalidated
@@ -969,6 +1158,15 @@ impl WrappedKernel {
     // `capture_slots`, and verify every `SiteAnchor::rel` and `SelfBlock::rel` is
     // `< state_words` (plus valid `SiteLeaf::stride > 0`), returning
     // `PackError::InvalidFormat` on violation. (ti-13)
+    // 2026-12-10 gemini: Validated wrapper RecordKind::Wrapper, capped
+    // state_words/capture_slots/own_levels and activation words, used
+    // decode_count/PREALLOC_CAP for slot_table_words/state_self_blocks/static_holds, and
+    // verified all SiteAnchor/SelfBlock/SiteLeaf/ActivationLayout offsets against
+    // state_words/stride at decode time in WrappedKernel::image_decode,
+    // Jit::load_wrapped, and FusedKernel::image_decode; regression tests:
+    // fusion::emit::jit::tests::wrapped_kernel_decode_rejects_corrupt_kind_caps_and_layout_bounds
+    // and
+    // lang::image::corrupt_registration_and_fused_program_images_never_panic_oom_or_poison_ids
 
     /// A kernel an image carried, and its signature; it installs into
     /// `fusion`'s module when the decode session ends.
@@ -976,12 +1174,30 @@ impl WrappedKernel {
         fusion: &FusionCtx,
         buf: &mut &[u8],
     ) -> Result<(Self, Arc<KernelSig>), PackError> {
-        let state_words = decode_varint(buf)? as usize;
-        let capture_slots = decode_varint(buf)? as usize;
-        let slot_table_words = Pack::decode(buf)?;
-        let state_self_blocks = Pack::decode(buf)?;
+        let state_words =
+            usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+        let capture_slots =
+            usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+        if state_words > MAX_STATE_WORDS || capture_slots > MAX_CAPTURE_SLOTS {
+            return Err(PackError::InvalidFormat);
+        }
+        let n_anchors = crate::image::decode_count(buf, 3)?;
+        let mut slot_table_words =
+            Vec::with_capacity(n_anchors.min(crate::image::PREALLOC_CAP));
+        for _ in 0..n_anchors {
+            slot_table_words.push(kernel_abi::SiteAnchor::decode(buf)?);
+        }
+        let n_blocks = crate::image::decode_count(buf, 2)?;
+        let mut state_self_blocks =
+            Vec::with_capacity(n_blocks.min(crate::image::PREALLOC_CAP));
+        for _ in 0..n_blocks {
+            state_self_blocks.push(kernel_abi::SelfBlock::decode(buf)?);
+        }
         let meets_abstract = bool::decode(buf)?;
         let wrapper = record_decode(buf)?;
+        if !matches!(wrapper.kind, RecordKind::Wrapper) {
+            return Err(PackError::InvalidFormat);
+        }
         fusion
             .jit()
             .and_then(|mut jit| {
@@ -1871,6 +2087,13 @@ impl Jit {
         state_self_blocks: Vec<kernel_abi::SelfBlock>,
         meets_abstract: bool,
     ) -> Result<WrappedKernel> {
+        validate_wrapped_layout(
+            wrapper,
+            state_words,
+            capture_slots,
+            &slot_table_words,
+            &state_self_blocks,
+        )?;
         let entry = KernelEntry::new();
         self.restored.push((wrapper.clone(), entry.clone()));
         Ok(WrappedKernel {
@@ -2577,5 +2800,194 @@ mod tests {
         jit.arena = reserve;
         let (ptrs, _) = jit.install(&[wrapper]).unwrap();
         assert!(!ptrs[0].is_null());
+    }
+
+    #[test]
+    fn wrapped_kernel_decode_rejects_corrupt_kind_caps_and_layout_bounds() {
+        use crate::{
+            fusion::kernel_abi::{
+                ActivationLayout, SelfBlock, SiteAnchor, SiteLeaf, SlotRoots,
+            },
+            image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+        };
+
+        let roundtrip = |state_words: u64,
+                         capture_slots: u64,
+                         anchors: &[SiteAnchor],
+                         blocks: &[SelfBlock],
+                         wrapper: &Arc<BodyRecord>|
+         -> Result<(WrappedKernel, Arc<KernelSig>), PackError> {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                encode_varint(state_words, &mut buf);
+                encode_varint(capture_slots, &mut buf);
+                crate::image::slice_encode(anchors, &mut buf)?;
+                crate::image::slice_encode(blocks, &mut buf)?;
+                false.encode(&mut buf)?;
+                record_encode(wrapper, &mut buf)
+            })
+            .expect("encode wrapped kernel");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let mut dec =
+                ImageDecoder::new(counts, bytes.clone(), offsets).expect("decoder");
+            let fusion = FusionCtx::new();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                WrappedKernel::image_decode(&fusion, &mut slice)
+            })
+        };
+
+        let valid_wrapper = record(RecordKind::Wrapper, None, vec![]);
+        let valid_layout = Arc::new(ActivationLayout {
+            words: 4,
+            slots: Box::from([0]),
+            slot_roots: Box::from([SlotRoots { rel: 1, own_levels: 1 }]),
+            anchors: Box::from([SiteAnchor {
+                rel: 2,
+                own_levels: 0,
+                leaf: Some(Arc::new(SiteLeaf::keys())),
+            }]),
+            nested: Box::from([]),
+        });
+        let valid_anchor = SiteAnchor {
+            rel: 0,
+            own_levels: 1,
+            leaf: Some(Arc::new(SiteLeaf {
+                stride: 4,
+                anchors: Arc::from_iter([]),
+                self_blocks: Arc::from_iter([SelfBlock {
+                    rel: 3,
+                    layout: valid_layout.clone(),
+                }]),
+                key: Some(0),
+            })),
+        };
+        let valid_block = SelfBlock { rel: 1, layout: valid_layout.clone() };
+
+        // Baseline valid wrapper and layout must decode cleanly.
+        assert!(
+            roundtrip(
+                2,
+                4,
+                &[valid_anchor.clone()],
+                &[valid_block.clone()],
+                &valid_wrapper
+            )
+            .is_ok()
+        );
+
+        // Non-wrapper record kinds must be refused before any WrapperFn cast.
+        for bad_kind in [
+            RecordKind::Thunk,
+            RecordKind::Chunk { consts: vec![] },
+            RecordKind::Kernel { consts: vec![], thunk: None, chunks: vec![] },
+        ] {
+            let bad = record(bad_kind, None, vec![]);
+            assert!(
+                matches!(roundtrip(0, 0, &[], &[], &bad), Err(PackError::InvalidFormat)),
+                "non-wrapper record kind must be rejected"
+            );
+        }
+
+        // Uncapped state_words and capture_slots must be rejected without OOM.
+        assert!(matches!(
+            roundtrip(1 << 40, 0, &[], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            roundtrip(0, 1 << 40, &[], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+
+        // OOB SiteAnchor::rel and SelfBlock::rel against state_words must fail at decode.
+        assert!(matches!(
+            roundtrip(
+                1,
+                0,
+                &[SiteAnchor { rel: 1, own_levels: 0, leaf: None }],
+                &[],
+                &valid_wrapper
+            ),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            roundtrip(
+                0,
+                0,
+                &[],
+                &[SelfBlock { rel: 0, layout: valid_layout.clone() }],
+                &valid_wrapper
+            ),
+            Err(PackError::InvalidFormat)
+        ));
+
+        // Zero stride, OOB key, and OOB nested rels inside SiteLeaf must fail.
+        let zero_stride = SiteAnchor {
+            rel: 0,
+            own_levels: 0,
+            leaf: Some(Arc::new(SiteLeaf {
+                stride: 0,
+                anchors: Arc::from_iter([]),
+                self_blocks: Arc::from_iter([]),
+                key: None,
+            })),
+        };
+        assert!(matches!(
+            roundtrip(1, 0, &[zero_stride], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+        let bad_key = SiteAnchor {
+            rel: 0,
+            own_levels: 0,
+            leaf: Some(Arc::new(SiteLeaf {
+                stride: 3,
+                anchors: Arc::from_iter([]),
+                self_blocks: Arc::from_iter([]),
+                key: Some(1),
+            })),
+        };
+        assert!(matches!(
+            roundtrip(1, 0, &[bad_key], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+        let bad_leaf_anchor = SiteAnchor {
+            rel: 0,
+            own_levels: 0,
+            leaf: Some(Arc::new(SiteLeaf {
+                stride: 2,
+                anchors: Arc::from_iter([SiteAnchor {
+                    rel: 2,
+                    own_levels: 0,
+                    leaf: None,
+                }]),
+                self_blocks: Arc::from_iter([]),
+                key: None,
+            })),
+        };
+        assert!(matches!(
+            roundtrip(1, 0, &[bad_leaf_anchor], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+        let bad_layout = Arc::new(ActivationLayout {
+            words: 1,
+            slots: Box::from([1]),
+            slot_roots: Box::from([]),
+            anchors: Box::from([]),
+            nested: Box::from([]),
+        });
+        assert!(matches!(
+            roundtrip(
+                1,
+                0,
+                &[],
+                &[SelfBlock { rel: 0, layout: bad_layout }],
+                &valid_wrapper
+            ),
+            Err(PackError::InvalidFormat)
+        ));
     }
 }

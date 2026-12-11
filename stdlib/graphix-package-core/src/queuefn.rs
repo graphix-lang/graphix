@@ -469,9 +469,12 @@ pub(crate) struct QueueFn {
 impl BuiltIn for QueueFn {
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::core_queuefn::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let pop_count = i64::decode(buf)?;
         let count_ref = Option::<BindId>::decode(buf)?.map(|c| (c, ctx.write_target(c)));
         let last_written_depth = i64::decode(buf)?;

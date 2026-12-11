@@ -102,10 +102,13 @@ impl BuiltIn for Rand {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
-        let args = CachedVals::image_decode(buf)?;
+        if from.len() != crate::sig::rand::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
+        let args = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Self::with(args)))
     }
 }
@@ -187,9 +190,12 @@ impl BuiltIn for Pick {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::rand_pick::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }
@@ -248,9 +254,12 @@ impl BuiltIn for Shuffle {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::rand_shuffle::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }

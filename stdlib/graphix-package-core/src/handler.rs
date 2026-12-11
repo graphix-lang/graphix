@@ -425,6 +425,9 @@ impl<Q: Reply> Handler<Q> {
         let ftyp = Gc::new(FnType::decode(buf)?);
         let scope = image::scope_decode(buf)?;
         let top_id = ExprId::decode(buf)?;
+        if call.args().len() != 1 || ftyp.args.len() != 1 {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Self::with(Request::with(call, relay), pid, ftyp, scope, top_id))
     }
 }

@@ -175,6 +175,9 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
         None
     }
     /// The types of [`Self::slot_args`], from the intrinsic's signature.
+    /// Number of arguments each slot passes to its callback (`1` for element,
+    /// `2` for map key+value).
+    const SLOT_ARITY: usize;
     fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes>;
     /// The collection a source value holds; `fired` = the value was
     /// just produced, so a refusal is news worth logging.
@@ -286,6 +289,7 @@ impl MapCollection for ValArray {
         }
     }
 
+    const SLOT_ARITY: usize = 1;
     fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
         let mut elems: LPooled<Vec<Type>> = LPooled::take();
         collect_source_members(env, &ft.args[0].typ, "Array", |t| match t {
@@ -380,6 +384,7 @@ impl MapCollection for ValueMap {
         self.into_iter().map(|(k, v)| smallvec![k.clone(), v.clone()])
     }
 
+    const SLOT_ARITY: usize = 2;
     fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
         let mut ks: LPooled<Vec<Type>> = LPooled::take();
         let mut vs: LPooled<Vec<Type>> = LPooled::take();
@@ -473,6 +478,7 @@ impl MapCollection for ListCollection {
         Some(Self { value, len })
     }
 
+    const SLOT_ARITY: usize = 1;
     fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
         let mut elems: LPooled<Vec<Type>> = LPooled::take();
         collect_source_members(env, &ft.args[0].typ, "List", |t| match t {
@@ -535,6 +541,7 @@ impl MapCollection for IndexRange {
         Some(Self(n.max(0) as usize))
     }
 
+    const SLOT_ARITY: usize = 1;
     fn slot_types(_: &Env, _: &FnType) -> Result<ArgTypes> {
         Ok(smallvec![Type::Primitive(Typ::I64.into())])
     }
@@ -715,7 +722,8 @@ impl Callback {
         let top_id = ExprId::decode(buf)?;
         let share = match u8::decode(buf)? {
             0 => None,
-            _ => Some(SlotShare::image_decode(ctx, buf)?),
+            1 => Some(SlotShare::image_decode(ctx, buf)?),
+            _ => return Err(PackError::UnknownTag),
         };
         let arg = Option::<Expr>::decode(buf)?.map(Arc::new);
         Ok(Self::with(scope, id, typ, top_id, share, arg))
@@ -1973,9 +1981,16 @@ fn encode_elements(
 }
 
 /// See [`encode_elements`].
-fn decode_elements(buf: &mut &[u8]) -> Result<(ArgTypes, ArgIds), PackError> {
+fn decode_elements(
+    expected: usize,
+    buf: &mut &[u8],
+) -> Result<(ArgTypes, ArgIds), PackError> {
+    let n = u8::decode(buf)? as usize;
+    if n != expected {
+        return Err(PackError::InvalidFormat);
+    }
     let (mut types, mut ids) = (ArgTypes::new(), ArgIds::new());
-    for _ in 0..u8::decode(buf)? {
+    for _ in 0..n {
         types.push(Type::decode(buf)?);
         ids.push(BindId::decode(buf)?);
     }
@@ -2222,7 +2237,7 @@ impl<C: MapCollection> MapQ<C> {
             return Err(PackError::InvalidFormat);
         };
         let (source, prototype) = (decode_node(ctx, buf)?, decode_node(ctx, buf)?);
-        let (element_types, prototype_ids) = decode_elements(buf)?;
+        let (element_types, prototype_ids) = decode_elements(C::SLOT_ARITY, buf)?;
         let base = MapQBase::with(
             source,
             prototype,
@@ -2234,7 +2249,11 @@ impl<C: MapCollection> MapQ<C> {
             Type::decode(buf)?,
             bool::decode(buf)?,
         );
-        Ok(Self::with(base, Callback::image_decode(ctx, buf)?))
+        let callback = Callback::image_decode(ctx, buf)?;
+        if callback.typ.args.len() != C::SLOT_ARITY {
+            return Err(PackError::InvalidFormat);
+        }
+        Ok(Self::with(base, callback))
     }
 
     fn finish_vals<'a>(
@@ -3348,7 +3367,7 @@ impl<C: MapCollection> FoldQ<C> {
         };
         let (source, init, prototype) =
             (decode_node(ctx, buf)?, decode_node(ctx, buf)?, decode_node(ctx, buf)?);
-        let (element_types, prototype_elements) = decode_elements(buf)?;
+        let (element_types, prototype_elements) = decode_elements(C::SLOT_ARITY, buf)?;
         let base = FoldQBase::with(
             source,
             init,
@@ -3361,6 +3380,9 @@ impl<C: MapCollection> FoldQ<C> {
             Type::decode(buf)?,
         );
         let callback = Callback::image_decode(ctx, buf)?;
+        if callback.typ.args.len() != 1 + C::SLOT_ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let acc_type = Type::decode(buf)?;
         Ok(Self::with(base, callback, acc_type))
     }
@@ -3808,5 +3830,128 @@ impl Flavor {
             (Self::List, v) => elems.extend(list::Iter::new(v.clone())),
             (Self::Array | Self::CMap, _) => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_validation_tests {
+    use super::*;
+    use crate::{
+        image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+        node::Nop,
+        rt::GXRt,
+        typ::{FnArgKind, FnArgType},
+    };
+
+    fn fn_of_arity(n: usize) -> Gc<FnType> {
+        Gc::new(FnType {
+            args: GcSlice::from_iter((0..n).map(|_| FnArgType {
+                kind: FnArgKind::Positional { name: None },
+                typ: Type::Bottom,
+            })),
+            ..FnType::default()
+        })
+    }
+
+    #[test]
+    fn collection_decode_rejects_mismatched_element_and_callback_arities() {
+        let decode_map = |elem_n: usize, cb_arity: usize| -> Result<Node, PackError> {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            let nop = Nop::new(Type::Bottom);
+            let types: ArgTypes = (0..elem_n).map(|_| Type::Bottom).collect();
+            let ids: ArgIds = (0..elem_n).map(|_| BindId::new()).collect();
+            let cb = Callback::with(
+                Scope::root(),
+                BindId::new(),
+                fn_of_arity(cb_arity),
+                ExprId::new(),
+                None,
+                None,
+            );
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                nop.image_encode(&mut buf)?;
+                nop.image_encode(&mut buf)?;
+                encode_elements(&types, &ids, &mut buf)?;
+                crate::node::NOP.encode(&mut buf)?;
+                Type::Bottom.encode(&mut buf)?;
+                true.encode(&mut buf)?;
+                cb.image_encode(&mut buf)
+            })
+            .expect("encode mapq");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let shared = ImageDecoder::new(counts, bytes.clone(), offsets)
+                .expect("decoder")
+                .share();
+            let mut state = GXRt::new_state().expect("state");
+            let mut dec = shared.lock();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                MapQ::<ValArray>::image_decode(
+                    CollectionIntrinsic::Map(MapOp::Map, Flavor::Array),
+                    &mut state.view(),
+                    &mut slice,
+                )
+            })
+        };
+
+        let decode_fold = |elem_n: usize, cb_arity: usize| -> Result<Node, PackError> {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            let nop = Nop::new(Type::Bottom);
+            let types: ArgTypes = (0..elem_n).map(|_| Type::Bottom).collect();
+            let ids: ArgIds = (0..elem_n).map(|_| BindId::new()).collect();
+            let cb = Callback::with(
+                Scope::root(),
+                BindId::new(),
+                fn_of_arity(cb_arity),
+                ExprId::new(),
+                None,
+                None,
+            );
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                nop.image_encode(&mut buf)?;
+                nop.image_encode(&mut buf)?;
+                nop.image_encode(&mut buf)?;
+                encode_elements(&types, &ids, &mut buf)?;
+                BindId::new().encode(&mut buf)?;
+                crate::node::NOP.encode(&mut buf)?;
+                Type::Bottom.encode(&mut buf)?;
+                cb.image_encode(&mut buf)?;
+                Type::Bottom.encode(&mut buf)
+            })
+            .expect("encode foldq");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let shared = ImageDecoder::new(counts, bytes.clone(), offsets)
+                .expect("decoder")
+                .share();
+            let mut state = GXRt::new_state().expect("state");
+            let mut dec = shared.lock();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                FoldQ::<ValArray>::image_decode(
+                    CollectionIntrinsic::Fold(Flavor::Array),
+                    &mut state.view(),
+                    &mut slice,
+                )
+            })
+        };
+
+        assert!(decode_map(1, 1).is_ok());
+        assert!(matches!(decode_map(0, 0), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_map(2, 2), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_map(1, 0), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_map(1, 2), Err(PackError::InvalidFormat)));
+
+        assert!(decode_fold(1, 2).is_ok());
+        assert!(matches!(decode_fold(0, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_fold(1, 1), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_fold(1, 3), Err(PackError::InvalidFormat)));
     }
 }

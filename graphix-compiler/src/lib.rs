@@ -1750,6 +1750,10 @@ pub struct CompileCtx {
     /// variable and top expression: compiling reaches no runtime, and
     /// [`ExecCtx::apply_deferred`] registers them.
     pub(crate) pending_refs: AHashMap<(BindId, prune::Reader), usize>,
+    /// Interface `(inner, outer)` pairs decoded from an image, joined in
+    /// [`ExecCtx::apply_deferred`] so a failed restore leaves [`StaticCallees`]
+    /// untouched.
+    pub(crate) pending_joins: Vec<(BindId, BindId)>,
     /// What compiling abandoned, for the runtime to delete, each with the
     /// boundary it was compiled in.
     pub(crate) discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
@@ -1918,6 +1922,7 @@ impl CompileCtx {
             attr_dispatched: Mutex::new(IntSet::default()),
             attr_absorbed: Mutex::new(IntSet::default()),
             pending_refs: AHashMap::default(),
+            pending_joins: Vec::new(),
             discarded: Vec::new(),
             boundary: self.boundary.clone(),
             profile: profile::Task::fork(),
@@ -1972,6 +1977,7 @@ impl CompileCtx {
             attr_dispatched,
             attr_absorbed,
             pending_refs,
+            pending_joins,
             discarded,
             boundary: _,
             profile,
@@ -2008,6 +2014,7 @@ impl CompileCtx {
             mem::swap(&mut discarded, &mut self.discarded);
         }
         self.discarded.extend(discarded);
+        self.pending_joins.extend(pending_joins);
         profile.join();
         self.fusion.join(fusion);
     }
@@ -2022,6 +2029,11 @@ impl CompileCtx {
     /// [`Self::record_ref`] for a reader taken earlier.
     pub(crate) fn record_reader(&mut self, id: BindId, reader: prune::Reader) {
         *self.pending_refs.entry((id, reader)).or_default() += 1;
+    }
+
+    /// [`Self::join_interface_pair`] deferred until [`ExecCtx::apply_deferred`].
+    pub(crate) fn record_interface_join(&mut self, inner: BindId, outer: BindId) {
+        self.pending_joins.push((inner, outer));
     }
 
     /// Abandon a node compiling built: it is deleted, with the runtime,
@@ -2285,6 +2297,7 @@ impl ExecState {
                 attr_dispatched: Mutex::new(IntSet::default()),
                 attr_absorbed: Mutex::new(IntSet::default()),
                 pending_refs: AHashMap::default(),
+                pending_joins: Vec::new(),
                 discarded: Vec::new(),
                 boundary: None,
                 profile: profile::Task::default(),
@@ -2807,6 +2820,12 @@ impl<'a> ExecCtx<'a> {
     /// reference it recorded, then delete what it discarded, so each
     /// discard's unrefs reach the runtime.
     pub fn apply_deferred(&mut self) {
+        if !self.cx.pending_joins.is_empty() {
+            let cx = &mut *self.cx;
+            for (inner, outer) in cx.pending_joins.drain(..) {
+                cx.static_callees.join(inner, outer);
+            }
+        }
         // the registrations below are of the variables the joins name
         self.sync_var_aliases();
         // through `Deref`: a branch view forks no compile for nothing
@@ -2841,6 +2860,7 @@ impl<'a> ExecCtx<'a> {
         if !self.deferred_pending() {
             return;
         }
+        self.cx.pending_joins.clear();
         self.delete_discarded();
         self.cx.pending_refs.clear();
         self.shrink_pending_refs();
@@ -2860,7 +2880,9 @@ impl<'a> ExecCtx<'a> {
     /// Whether a compile deferred something no
     /// [`Self::apply_deferred`] applied.
     pub fn deferred_pending(&self) -> bool {
-        !self.cx.pending_refs.is_empty() || !self.cx.discarded.is_empty()
+        !self.cx.pending_refs.is_empty()
+            || !self.cx.discarded.is_empty()
+            || !self.cx.pending_joins.is_empty()
     }
 
     /// True once the runtime is stopping (an interrupt, a budget or a
@@ -3905,8 +3927,9 @@ impl StaticCallees {
 
     /// `inner` and `outer` are no longer one variable.
     pub(crate) fn unjoin(&self, inner: BindId, outer: BindId) {
-        self.0.lock().unjoin(inner, outer);
-        self.1.fetch_add(1, Ordering::Relaxed);
+        if self.0.lock().unjoin(inner, outer) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// `inner` and `outer`, about to be deleted together, stay one
@@ -4039,6 +4062,11 @@ impl StaticCallees {
             held.remove(&id);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn joined_len(&self) -> usize {
+        self.0.lock().joined.len()
+    }
 }
 
 /// Holds [`StaticCallees::set_aside`] left out, back when it drops.
@@ -4091,17 +4119,26 @@ impl Holds {
         }
     }
 
-    fn unjoin(&mut self, inner: BindId, outer: BindId) {
-        self.touched.extend([inner, outer]);
+    fn unjoin(&mut self, inner: BindId, outer: BindId) -> bool {
+        let mut changed = false;
         if matches!(self.joined.get(&inner), Some(Side::Inner(o)) if *o == outer) {
             self.joined.remove(&inner);
+            changed = true;
         }
         if let Some(Side::Outer(inners)) = self.joined.get_mut(&outer) {
+            let before = inners.len();
             inners.retain(|id| *id != inner);
+            if inners.len() != before {
+                changed = true;
+            }
             if inners.is_empty() {
                 self.joined.remove(&outer);
             }
         }
+        if changed {
+            self.touched.extend([inner, outer]);
+        }
+        changed
     }
 
     /// Extend `ids` with every binding one of them is one variable with.
@@ -4136,6 +4173,7 @@ pub struct Saved {
     batch_connect_targets: TrackedSet<BindId>,
     bind_reads: Option<nohash::IntMap<BindId, analysis::BindReads>>,
     tags: TrackedSet<ArcStr>,
+    def_assertions: usize,
 }
 
 impl Saved {
@@ -4183,11 +4221,12 @@ impl Saved {
             body: _,
             pending_imports: _,
             pending_names: _,
-            def_assertions: _,
+            def_assertions,
             attr_census: _,
             attr_dispatched: _,
             attr_absorbed: _,
             pending_refs: _,
+            pending_joins: _,
             discarded: _,
             boundary: _,
             profile: _,
@@ -4204,6 +4243,7 @@ impl Saved {
             batch_connect_targets: batch_connect_targets.clone(),
             bind_reads: save_bind_reads.then(|| bind_reads.lock().clone()),
             tags: tags.clone(),
+            def_assertions: def_assertions.lock().len(),
         }
     }
 
@@ -4233,6 +4273,7 @@ impl Saved {
             batch_connect_targets,
             bind_reads,
             tags,
+            def_assertions,
         } = self;
         ctx.env = env;
         ctx.lambda_defs = lambda_defs;
@@ -4246,6 +4287,7 @@ impl Saved {
             None => ctx.bind_reads.lock().retain(|id, _| ctx.env.by_id.contains_key(id)),
         }
         ctx.tags = tags;
+        ctx.def_assertions.lock().truncate(def_assertions);
     }
 }
 

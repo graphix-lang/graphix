@@ -69,9 +69,12 @@ impl BuiltIn for AfterIdle {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_time_after_idle::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let timeout_v = Pack::decode(buf)?;
         let last_v = Pack::decode(buf)?;
         let eid = ExprId::decode(buf)?;
@@ -199,9 +202,12 @@ impl BuiltIn for Timer {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_time_timer::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new(ExprId::decode(buf)?)))
     }
 }
@@ -330,9 +336,12 @@ impl BuiltIn for Now {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         _buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_time_now::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::new()))
     }
 }

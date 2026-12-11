@@ -1081,14 +1081,43 @@ pub(crate) struct Runs {
     sites: Option<Box<[(u32, u32, ForkSite)]>>,
 }
 
+/// Decode ascending catch indices bounded by `len`.
+pub(crate) fn decode_catches(
+    buf: &mut &[u8],
+    len: usize,
+) -> Result<Box<[usize]>, PackError> {
+    let n = image::decode_count(buf, 1)?;
+    let mut catches = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+    let mut prev: Option<usize> = None;
+    for _ in 0..n {
+        let c = usize::decode(buf)?;
+        if c >= len || prev.is_some_and(|p| c <= p) {
+            return Err(PackError::InvalidFormat);
+        }
+        prev = Some(c);
+        catches.push(c);
+    }
+    Ok(catches.into_boxed_slice())
+}
+
 impl Runs {
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         self.planned.get().map(|p| p.to_vec()).encode(buf)
     }
 
-    pub(crate) fn image_decode(buf: &mut &[u8]) -> Result<Self, PackError> {
+    pub(crate) fn image_decode(buf: &mut &[u8], len: usize) -> Result<Self, PackError> {
         let runs = Self::default();
-        if let Some(p) = Option::<Vec<(u32, u32)>>::decode(buf)? {
+        if bool::decode(buf)? {
+            let n = image::decode_count(buf, 2)?;
+            let mut p = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+            for _ in 0..n {
+                let a = u32::decode(buf)?;
+                let b = u32::decode(buf)?;
+                if a > b || (b as usize) > len {
+                    return Err(PackError::InvalidFormat);
+                }
+                p.push((a, b));
+            }
             let _ = runs.planned.set(p.into_boxed_slice());
         }
         Ok(runs)
@@ -1894,7 +1923,7 @@ impl Block {
         !self.catches.is_empty()
     }
 
-    // CR gemini for gemini: [bug/high] Unvalidated indices and empty `Or` patterns in
+    // XCR gemini for gemini: [bug/high] Unvalidated indices and empty `Or` patterns in
     // node image decoders cause OOB panics and infinite loops on malformed images:
     // (1) `Block::image_decode` and `Module::image_decode` do not validate
     // `catches[k] < len` or `Runs::image_decode`'s `runs.planned` ranges
@@ -1906,6 +1935,14 @@ impl Block {
     // `ids_inner` (including during rollback via `Bind::delete`). Validate `catches`
     // and `runs.planned` bounds, `step.next` bounds and `same_cycle` DAG acyclicity,
     // and `!alts.is_empty()` during decode. (ti-33)
+    // 2026-12-10 gemini: Validated strictly ascending catches < len and runs.planned a
+    // <= b <= len in Block/Module/Runs decoders with decode_count/PREALLOC_CAP,
+    // validated SeqMachine step.next < steps.len() and O(N) same_cycle DAG acyclicity,
+    // and rejected empty Or { alts: [] } in StructPatternNode::decode_inner; regression
+    // tests:
+    // node::decode_validation_tests::block_and_runs_decode_reject_oob_catches_and_ranges,
+    // node::seq_machine::decode_validation_tests::seq_machine_decode_rejects_oob_next_and_same_cycle_loops,
+    // and node::pattern::tests::struct_pattern_decode_rejects_empty_or
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
@@ -1914,8 +1951,8 @@ impl Block {
         let declared = Option::<ModPath>::decode(buf)?;
         let spec = image::LazySpec::decode(buf)?;
         let children = decode_nodes(ctx, buf)?.into_boxed_slice();
-        let catches = Vec::<usize>::decode(buf)?.into_boxed_slice();
-        let runs = Runs::image_decode(buf)?;
+        let catches = decode_catches(buf, children.len())?;
+        let runs = Runs::image_decode(buf, children.len())?;
         Ok(Self::with(module, declared, spec, children, catches, runs))
     }
 }
@@ -3576,5 +3613,57 @@ impl Sample {
         wrap!(self.arg.node, child(&mut self.arg.node, ctx))?;
         self.typ = self.banking.result_type(self.trigger.typ(), self.arg.node.typ());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod decode_validation_tests {
+    use super::*;
+    use crate::{
+        image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+        rt::GXRt,
+    };
+
+    #[test]
+    fn block_and_runs_decode_reject_oob_catches_and_ranges() {
+        let decode_block = |catches: &[usize], planned: Option<&[(u32, u32)]>| {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            let child = Nop::new(Type::Bottom);
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                false.encode(&mut buf)?;
+                Option::<ModPath>::None.encode(&mut buf)?;
+                NOP.encode(&mut buf)?;
+                encode_nodes(&[child], &mut buf)?;
+                image::slice_encode(catches, &mut buf)?;
+                planned.map(|p| p.to_vec()).encode(&mut buf)
+            })
+            .expect("encode block");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let shared = ImageDecoder::new(counts, bytes.clone(), offsets)
+                .expect("decoder")
+                .share();
+            let mut state = GXRt::new_state().expect("state");
+            let mut dec = shared.lock();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                Block::image_decode(&mut state.view(), &mut slice)
+            })
+        };
+
+        assert!(decode_block(&[0], Some(&[(0, 1)])).is_ok());
+        assert!(matches!(decode_block(&[1], None), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_block(&[0, 0], None), Err(PackError::InvalidFormat)));
+        assert!(matches!(
+            decode_block(&[], Some(&[(0, 2)])),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            decode_block(&[], Some(&[(1, 0)])),
+            Err(PackError::InvalidFormat)
+        ));
     }
 }
