@@ -1190,6 +1190,7 @@ pub fn search_path(
         Err(_) => vec![],
     };
     if let Some(dd) = data_dir() {
+        let dd = std::fs::canonicalize(&dd).unwrap_or(dd);
         res.push(crate::expr::FilesResolver::new(dd, overrides.cloned()));
     }
     Ok(res)
@@ -1202,11 +1203,12 @@ pub fn data_dir() -> Option<PathBuf> {
 }
 
 /// The directories [`search_path`] searches, in order, for its file
-/// entries.
+/// entries, with relative entries resolved against the current working
+/// directory.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mp = std::env::var("GRAPHIX_MODPATH").unwrap_or_default();
     let mut res: Vec<PathBuf> = crate::expr::modpath_dirs(&mp).collect();
-    res.extend(data_dir());
+    res.extend(data_dir().map(|d| std::fs::canonicalize(&d).unwrap_or(d)));
     res
 }
 

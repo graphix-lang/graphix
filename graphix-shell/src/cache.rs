@@ -25,6 +25,7 @@ use log::{info, warn};
 use netidx_core::utils::make_sha3_token;
 use poolshark::local::LPooled;
 use std::{
+    borrow::Cow,
     fmt::Write,
     fs,
     io::ErrorKind,
@@ -157,8 +158,8 @@ const KEEP_UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A temporary file this old is a writer that died.
 const ABANDONED: Duration = Duration::from_secs(3600);
 /// A program entry opens with its sources: this magic, their length
-/// (u64 LE), the text, and zeros to a multiple of `IMAGE_ALIGN`.
-const DEPS_MAGIC: &[u8; 8] = b"GXDEPS\0\0";
+/// (u64 LE), the binary source record, and zeros to a multiple of `IMAGE_ALIGN`.
+const DEPS_MAGIC: &[u8; 8] = b"GXDEPS\0\x01";
 const IMAGE_ALIGN: usize = 64;
 
 pub(crate) struct RegistrationCache {
@@ -184,13 +185,21 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// The parts' hash, each framed by its length, so no two lists of parts
-/// read alike.
-fn digest(parts: &[&[u8]]) -> String {
+/// The parts' raw 16-byte SHA3 digest, each framed by its length, so no two
+/// lists of parts read alike.
+fn raw_digest(parts: &[&[u8]]) -> [u8; 16] {
     let lens: LPooled<Vec<[u8; 8]>> =
         parts.iter().map(|p| (p.len() as u64).to_le_bytes()).collect();
     let framed = lens.iter().zip(parts).flat_map(|(len, p)| [&len[..], *p]);
-    hex(&make_sha3_token(framed)[..16])
+    let token = make_sha3_token(framed);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&token[..16]);
+    out
+}
+
+/// The parts' hex digest, each framed by its length.
+fn digest(parts: &[&[u8]]) -> String {
+    hex(&raw_digest(parts))
 }
 
 /// The running executable's per-build id: the GNU build id note an ELF
@@ -308,26 +317,109 @@ fn elf_build_id(file: &[u8]) -> Option<String> {
     None
 }
 
-/// A program entry's record of its sources: `+<digest> <path>` for each
-/// file module resolution read, `-<path>` for each it looked for and did
-/// not find, once each. `None` when it read a module from netidx, which
-/// no file vouches for on the next start.
-fn sources_record(probes: &[Probe]) -> Option<String> {
-    let mut record = String::new();
-    let mut seen: LPooled<AHashSet<&FsPath>> = LPooled::take();
+#[cfg(unix)]
+fn encode_path(path: &FsPath, out: &mut Vec<u8>) -> Option<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let len = u32::try_from(bytes.len()).ok()?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+#[cfg(unix)]
+fn decode_path<'a>(buf: &mut &'a [u8]) -> Option<Cow<'a, FsPath>> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = u32_le(buf, 0)? as usize;
+    let end = 4usize.checked_add(len)?;
+    let bytes = buf.get(4..end)?;
+    *buf = &buf[end..];
+    Some(Cow::Borrowed(FsPath::new(std::ffi::OsStr::from_bytes(bytes))))
+}
+
+#[cfg(windows)]
+fn encode_path(path: &FsPath, out: &mut Vec<u8>) -> Option<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: LPooled<Vec<u16>> = path.as_os_str().encode_wide().collect();
+    let byte_len = wide.len().checked_mul(2)?;
+    let len = u32::try_from(byte_len).ok()?;
+    out.extend_from_slice(&len.to_le_bytes());
+    for u in wide.iter() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    Some(())
+}
+
+#[cfg(windows)]
+fn decode_path<'a>(buf: &mut &'a [u8]) -> Option<Cow<'a, FsPath>> {
+    use std::os::windows::ffi::OsStringExt;
+    let len = u32_le(buf, 0)? as usize;
+    if len % 2 != 0 {
+        return None;
+    }
+    let end = 4usize.checked_add(len)?;
+    let bytes = buf.get(4..end)?;
+    *buf = &buf[end..];
+    let wide: LPooled<Vec<u16>> =
+        bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(Cow::Owned(PathBuf::from(std::ffi::OsString::from_wide(&wide))))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn encode_path(path: &FsPath, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = path.to_str()?.as_bytes();
+    let len = u32::try_from(bytes.len()).ok()?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn decode_path<'a>(buf: &mut &'a [u8]) -> Option<Cow<'a, FsPath>> {
+    let len = u32_le(buf, 0)? as usize;
+    let end = 4usize.checked_add(len)?;
+    let bytes = buf.get(4..end)?;
+    *buf = &buf[end..];
+    Some(Cow::Borrowed(FsPath::new(std::str::from_utf8(bytes).ok()?)))
+}
+
+/// A program entry's binary record of its sources:
+/// - `b'+' <16-byte sha3> <len:u32 LE> <raw OS path bytes>` for each file read,
+/// - `b'-' <len:u32 LE> <raw OS path bytes>` for each absent path probed,
+/// - `b'=' <len:u32 LE> <raw link path> <len:u32 LE> <raw canonical path>` for
+///   each path whose canonical target decided interface/submodule lookup.
+/// `None` when the program read a module from netidx, which no file vouches for
+/// on the next start.
+fn sources_record(probes: &[Probe]) -> Option<Vec<u8>> {
+    let mut record = Vec::new();
+    let mut seen_files: LPooled<AHashSet<(&FsPath, Option<[u8; 16]>)>> = LPooled::take();
+    let mut seen_links: LPooled<AHashSet<(&FsPath, &FsPath)>> = LPooled::take();
     for probe in probes {
         match probe {
             Probe::Netidx(p) => {
                 info!("no program entry: the program reads {p} from netidx");
                 return None;
             }
-            Probe::File(p, _) if !seen.insert(p) => (),
             Probe::File(p, Some(text)) => {
-                let _ =
-                    writeln!(record, "+{} {}", digest(&[text.as_bytes()]), p.display());
+                let d = raw_digest(&[text.as_bytes()]);
+                if seen_files.insert((p.as_path(), Some(d))) {
+                    record.push(b'+');
+                    record.extend_from_slice(&d);
+                    encode_path(p, &mut record)?;
+                }
             }
             Probe::File(p, None) => {
-                let _ = writeln!(record, "-{}", p.display());
+                if seen_files.insert((p.as_path(), None)) {
+                    record.push(b'-');
+                    encode_path(p, &mut record)?;
+                }
+            }
+            Probe::Canonical(link, target) => {
+                if seen_links.insert((link.as_path(), target.as_path())) {
+                    record.push(b'=');
+                    encode_path(link, &mut record)?;
+                    encode_path(target, &mut record)?;
+                }
             }
         }
     }
@@ -335,17 +427,39 @@ fn sources_record(probes: &[Probe]) -> Option<String> {
 }
 
 /// Whether every source `record` lists is as the compile read it.
-fn sources_unchanged(record: &str) -> bool {
-    record.lines().all(|line| match line.split_at_checked(1) {
-        Some(("-", path)) => fs::File::open(path).is_err_and(|e| names_nothing(&e)),
-        Some(("+", rest)) => match rest.split_once(' ') {
-            Some((want, path)) => {
-                fs::read(path).is_ok_and(|text| digest(&[&text]) == want)
+fn sources_unchanged(mut record: &[u8]) -> bool {
+    while !record.is_empty() {
+        let tag = record[0];
+        record = &record[1..];
+        match tag {
+            b'-' => {
+                let Some(path) = decode_path(&mut record) else { return false };
+                if !fs::File::open(path.as_ref()).is_err_and(|e| names_nothing(&e)) {
+                    return false;
+                }
             }
-            None => false,
-        },
-        _ => false,
-    })
+            b'+' => {
+                let Some(want) = record.get(..16) else { return false };
+                record = &record[16..];
+                let Some(path) = decode_path(&mut record) else { return false };
+                if !fs::read(path.as_ref()).is_ok_and(|text| raw_digest(&[&text]) == want)
+                {
+                    return false;
+                }
+            }
+            b'=' => {
+                let Some(link) = decode_path(&mut record) else { return false };
+                let Some(target) = decode_path(&mut record) else { return false };
+                if !fs::canonicalize(link.as_ref())
+                    .is_ok_and(|actual| actual.as_path() == target.as_ref())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
@@ -364,7 +478,7 @@ fn cache_keys(
     let registration = digest(&[format, host.as_bytes(), root.as_bytes()]);
     let program = program.and_then(|p| {
         let id = match p {
-            Load::File(path) => path.to_string_lossy().into_owned().into_bytes(),
+            Load::File(path) => path.as_os_str().as_encoded_bytes().to_vec(),
             Load::Text(text) => text.as_bytes().to_vec(),
             Load::Netidx(_) => return None,
         };
@@ -513,10 +627,9 @@ impl RegistrationCache {
                         return None;
                     }
                     let len = u64_le(&bytes, 8)? as usize;
-                    let record =
-                        std::str::from_utf8(bytes.get(16..16usize.checked_add(len)?)?)
-                            .ok()?;
-                    let start = (16 + len).next_multiple_of(IMAGE_ALIGN);
+                    let end = 16usize.checked_add(len)?;
+                    let record = bytes.get(16..end)?;
+                    let start = end.next_multiple_of(IMAGE_ALIGN);
                     (sources_unchanged(record) && start <= bytes.len())
                         .then(|| bytes.slice(start..))
                 })();
@@ -550,7 +663,7 @@ impl RegistrationCache {
             Vec::with_capacity((16 + record.len()).next_multiple_of(IMAGE_ALIGN));
         head.extend_from_slice(DEPS_MAGIC);
         head.extend_from_slice(&(record.len() as u64).to_le_bytes());
-        head.extend_from_slice(record.as_bytes());
+        head.extend_from_slice(&record);
         head.resize(head.len().next_multiple_of(IMAGE_ALIGN), 0);
         self.store(Entry::Program, &[&head, &program.image])
     }
@@ -929,7 +1042,7 @@ mod tests {
     /// The record of `main`'s program as module resolution makes it,
     /// with `main`'s directory and then `search` on the module path, as
     /// the shell puts them.
-    fn record_of(main: &FsPath, search: &[PathBuf]) -> String {
+    fn record_of(main: &FsPath, search: &[PathBuf]) -> Vec<u8> {
         use graphix_compiler::expr::{FilesResolver, Probes, ResolverRef, RootFile};
         let rt =
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -950,6 +1063,10 @@ mod tests {
         })
     }
 
+    fn record_contains(record: &[u8], needle: &[u8]) -> bool {
+        record.windows(needle.len()).any(|w| w == needle)
+    }
+
     #[test]
     fn a_program_entry_misses_when_a_source_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -958,7 +1075,7 @@ mod tests {
         fs::write(&main, "mod m;\nm::x").unwrap();
         fs::write(&m, "let x = 1").unwrap();
         let record = record_of(&main, &[]);
-        assert!(sources_unchanged(&record), "{record}");
+        assert!(sources_unchanged(&record));
         fs::write(&m, "let x = 2").unwrap();
         assert!(!sources_unchanged(&record), "an edited module");
         fs::write(&m, "let x = 1").unwrap();
@@ -974,7 +1091,7 @@ mod tests {
             assert!(!sources_unchanged(&record), "{} added", added.display());
             fs::remove_file(&added).unwrap();
         }
-        assert!(sources_unchanged(&record), "{record}");
+        assert!(sources_unchanged(&record));
         fs::remove_file(&m).unwrap();
         assert!(!sources_unchanged(&record), "a deleted module");
     }
@@ -991,7 +1108,7 @@ mod tests {
         fs::write(&main, "mod m;\nm::x").unwrap();
         fs::write(late.join("m.gx"), "let x = 1").unwrap();
         let record = record_of(&main, &[early.clone(), late.clone()]);
-        assert!(sources_unchanged(&record), "{record}");
+        assert!(sources_unchanged(&record));
         for shadow in [proj.join("m.gx"), early.join("m.gx")] {
             fs::write(&shadow, "let x = 2").unwrap();
             assert!(!sources_unchanged(&record), "{} shadows m", shadow.display());
@@ -1015,9 +1132,124 @@ mod tests {
         std::os::unix::fs::symlink("/nonexistent/target", dir.path().join("m.gxi"))
             .unwrap();
         let record = record_of(&main, &[]);
-        assert!(record.contains("m/mod.gx"), "{record}");
-        assert!(record.contains("m.gxi"), "{record}");
-        assert!(sources_unchanged(&record), "{record}");
+        assert!(record_contains(&record, b"m/mod.gx"));
+        assert!(record_contains(&record, b"m.gxi"));
+        assert!(sources_unchanged(&record));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_retargeting_and_non_utf8_probes_invalidate_cache() {
+        use graphix_compiler::expr::{
+            Origin, PackageFilesResolver, Probes, ResolverRef, Source, parser,
+        };
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        // 1) Symlinked `m.gx` retargeted to a directory whose `m.gx` has
+        //    identical text but a different submodule `m/sub.gx` must miss.
+        let (proj, a, b) = (root.join("proj"), root.join("a"), root.join("b"));
+        for d in [&proj, &a.join("m"), &b.join("m")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(a.join("m.gx"), "mod sub;\nlet x = sub::v").unwrap();
+        fs::write(a.join("m/sub.gx"), "let v = 1").unwrap();
+        fs::write(b.join("m.gx"), "mod sub;\nlet x = sub::v").unwrap();
+        fs::write(b.join("m/sub.gx"), "let v = 2").unwrap();
+        let link_m = proj.join("m.gx");
+        symlink(a.join("m.gx"), &link_m).unwrap();
+        let main = proj.join("main.gx");
+        fs::write(&main, "mod m;\nm::x").unwrap();
+        let record = record_of(&main, &[]);
+        assert!(sources_unchanged(&record));
+        fs::remove_file(&link_m).unwrap();
+        symlink(b.join("m.gx"), &link_m).unwrap();
+        assert!(
+            !sources_unchanged(&record),
+            "retargeting symlinked m.gx with identical text must invalidate"
+        );
+        fs::remove_file(&link_m).unwrap();
+        symlink(a.join("m.gx"), &link_m).unwrap();
+        assert!(sources_unchanged(&record));
+
+        // 2) Symlinked `.gxi` deleted or retargeted must miss even while the
+        //    original target stays on disk unchanged.
+        let gxi_v1 = root.join("v1.gxi");
+        let gxi_v2 = root.join("v2.gxi");
+        fs::write(&gxi_v1, "val x: i64\n").unwrap();
+        fs::write(&gxi_v2, "val x: i64\n").unwrap();
+        let link_gxi = a.join("m.gxi");
+        symlink(&gxi_v1, &link_gxi).unwrap();
+        let record = record_of(&main, &[]);
+        assert!(sources_unchanged(&record));
+        fs::remove_file(&link_gxi).unwrap();
+        assert!(!sources_unchanged(&record), "deleting symlinked .gxi must invalidate");
+        symlink(&gxi_v2, &link_gxi).unwrap();
+        assert!(
+            !sources_unchanged(&record),
+            "retargeting symlinked .gxi with identical text must invalidate"
+        );
+        fs::remove_file(&link_gxi).unwrap();
+
+        // 3) Symlinked `--package` `mod.gx` retargeted or deleted must miss.
+        let (pkg_a, pkg_b) = (root.join("pkg_a"), root.join("pkg_b"));
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+        fs::write(pkg_a.join("mod.gx"), "mod sub;\nlet x = sub::v").unwrap();
+        fs::write(pkg_a.join("sub.gx"), "let v = 1").unwrap();
+        fs::write(pkg_b.join("mod.gx"), "mod sub;\nlet x = sub::v").unwrap();
+        fs::write(pkg_b.join("sub.gx"), "let v = 2").unwrap();
+        let link_pkg = root.join("link_pkg");
+        symlink(&pkg_a, &link_pkg).unwrap();
+        let rt =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pkg_record = rt.block_on(async {
+            let mut pkgs = ahash::AHashMap::default();
+            pkgs.insert(arcstr::literal!("mylib"), link_pkg.clone());
+            let pfr = PackageFilesResolver::new(pkgs, None);
+            let resolvers: std::sync::Arc<[ResolverRef]> = std::sync::Arc::from([pfr]);
+            let probes = Probes::default();
+            let expr = parser::parse(Origin::new(
+                None,
+                Source::Unspecified,
+                arcstr::literal!("mod mylib;"),
+            ))
+            .unwrap()[0]
+                .clone();
+            expr.resolve_modules(&resolvers, Some(&probes)).await.unwrap();
+            sources_record(&probes.take()).unwrap()
+        });
+        assert!(sources_unchanged(&pkg_record));
+        fs::remove_file(&link_pkg).unwrap();
+        symlink(&pkg_b, &link_pkg).unwrap();
+        assert!(
+            !sources_unchanged(&pkg_record),
+            "retargeting symlinked --package dir must invalidate"
+        );
+        fs::remove_file(&link_pkg).unwrap();
+        assert!(
+            !sources_unchanged(&pkg_record),
+            "deleting symlinked --package dir must invalidate"
+        );
+
+        // 4) Non-UTF-8 negative probe path must round-trip losslessly and miss
+        //    once a shadowing file is created at that exact raw OS path.
+        let non_utf8_dir = root.join(std::ffi::OsStr::from_bytes(b"dir_\xff_mod"));
+        fs::create_dir_all(&non_utf8_dir).unwrap();
+        let late = root.join("late");
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("k.gx"), "let x = 1").unwrap();
+        let main2 = root.join("main2.gx");
+        fs::write(&main2, "mod k;\nk::x").unwrap();
+        let record = record_of(&main2, &[non_utf8_dir.clone(), late]);
+        assert!(sources_unchanged(&record));
+        fs::write(non_utf8_dir.join("k.gx"), "let x = 2").unwrap();
+        assert!(
+            !sources_unchanged(&record),
+            "creating shadowing file inside non-UTF-8 directory must invalidate"
+        );
     }
 
     #[test]

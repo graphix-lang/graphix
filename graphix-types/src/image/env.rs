@@ -14,6 +14,7 @@ use crate::{
     },
     expr::ModPath,
     shared_map::{self, RelocatedMap, RelocatedSet, SharedMap, SharedSet},
+    typ::{AbstractId, Type},
 };
 use bytes::{Buf, BufMut};
 use compact_str::CompactString;
@@ -121,16 +122,19 @@ impl Pack for BlockTypes {
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let n = image::count_decode(buf)?;
-        let entries = (0..n)
-            .map(|_| {
-                let name = CompactString::decode(buf)?;
-                let scope = ModPath::decode(buf)?;
-                let def = std::sync::Arc::downgrade(&image::resolved_decode(buf)?);
-                let seeded = Arc::new(AtomicBool::new(bool::decode(buf)?));
-                Ok((name, BlockType { scope, def, seeded }))
-            })
-            .collect::<Result<Vec<_>, PackError>>()?;
+        let n = image::decode_count(buf, 6)?;
+        let mut entries = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+        for _ in 0..n {
+            let name = CompactString::decode(buf)?;
+            let scope = ModPath::decode(buf)?;
+            let resolved = image::resolved_decode(buf)?;
+            if let Type::Abstract { id, .. } = resolved.typ() {
+                id.named(&name);
+            }
+            let def = std::sync::Arc::downgrade(&resolved);
+            let seeded = Arc::new(AtomicBool::new(bool::decode(buf)?));
+            entries.push((name, BlockType { scope, def, seeded }));
+        }
         Ok(BlockTypes::from_entries(entries))
     }
 }
@@ -169,10 +173,12 @@ impl Pack for AbstractRep {
         let (scope, name) = (Pack::decode(buf)?, Pack::decode(buf)?);
         let (params, rep, public) =
             (Pack::decode(buf)?, Pack::decode(buf)?, Pack::decode(buf)?);
-        let n = image::count_decode(buf)?;
-        let named = (0..n)
-            .map(|_| image::resolved_decode(buf))
-            .collect::<Result<Box<[_]>, _>>()?;
+        let n = image::decode_count(buf, 2)?;
+        let mut named = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+        for _ in 0..n {
+            named.push(image::resolved_decode(buf)?);
+        }
+        let named = named.into_boxed_slice();
         let named = match named.is_empty() {
             true => OnceLock::new(),
             false => OnceLock::from(named),
@@ -552,7 +558,7 @@ impl Pack for Env {
         block_types.encode(buf)
     }
 
-    // CR gemini for gemini: [bug/medium] Only `lexical_decode` calls `id.named(name)`,
+    // XCR gemini for gemini: [bug/medium] Only `lexical_decode` calls `id.named(name)`,
     // leaving block-scoped abstract types (which leave `lexical.typedefs` at block exit
     // and survive only in `abstract_reps` and `block_types`) and module-private
     // abstract types inside lazily-imaged callees or standalone `Env::decode` unnamed
@@ -561,13 +567,24 @@ impl Pack for Env {
     // diagnostics in `node/module.rs`. Call `id.named(&rep.name)` for every decoded
     // `(id, rep)` in `abstract_reps` during `Env::decode`, and `id.named(&name)` for
     // `Type::Abstract` entries decoded in `BlockTypes::decode`. (ti-42)
+    // 2026-12-10 gemini: Restored ABSTRACT_NAMES during Env::decode (via map_decode
+    // over abstract_reps calling id.named(&rep.name)) and BlockTypes::decode (calling
+    // id.named(&name) for Type::Abstract entries); regression tests:
+    // image::env::tests::env_decode_restores_block_and_private_abstract_names and
+    // block_type_image::a_block_abstract_type_keeps_its_name_on_warm_restore.
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let lexical = lexical_decode(buf)?;
         let mut env = Env {
             by_id: RelocatedMap::<BindId, Arc<Bind>>::decode(buf)?.0.into(),
             byref_chain: RelocatedMap::decode(buf)?.0.into(),
             names: SharedMap::decode(buf)?.0.into(),
-            abstract_reps: SharedMap::decode(buf)?.0.into(),
+            abstract_reps: shared_map::map_decode(buf, &mut |buf| {
+                let id = AbstractId::decode(buf)?;
+                let rep = Arc::<AbstractRep>::decode(buf)?;
+                id.named(&rep.name);
+                Ok((id, rep))
+            })?
+            .into(),
             trait_defs: SharedMap::decode(buf)?.0.into(),
             trait_methods: RelocatedMap::decode(buf)?.0.into(),
             impls: SharedMap::decode(buf)?.0.into(),
@@ -579,5 +596,93 @@ impl Pack for Env {
         };
         env.core_errchain = env.capture_core_errchain();
         Ok(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        GcSlice, SourcePosition,
+        expr::Origin,
+        image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+        typ::ResolvedRef,
+    };
+    use arcstr::literal;
+    use netidx_value::Typ;
+
+    /// Decoding `Env` restores `ABSTRACT_NAMES` for abstract types that left
+    /// `lexical.typedefs` (block-scoped or module-private inside lazy callees)
+    /// and survive only in `abstract_reps` or `block_types`.
+    #[test]
+    fn env_decode_restores_block_and_private_abstract_names() {
+        let id_rep = AbstractId::from_inner(0x5a71_0000_0000_0001);
+        let id_bt = AbstractId::from_inner(0x5a71_0000_0000_0002);
+        assert!(id_rep.name().is_none());
+        assert!(id_bt.name().is_none());
+
+        let mut env = Env::default();
+        let rep = AbstractRep {
+            scope: ModPath::from(["m"]),
+            name: literal!("PrivateSecret"),
+            params: Arc::from_iter([]),
+            rep: Type::Primitive(Typ::I64.into()),
+            public: false,
+            named: Arc::new(OnceLock::new()),
+            ephemeral: None,
+        };
+        env.abstract_reps.insert(id_rep, Arc::new(rep));
+
+        let block_scope = ModPath::from(["#do0"]);
+        let bt_resolved = std::sync::Arc::new(ResolvedRef::new(
+            block_scope.clone(),
+            SourcePosition::default(),
+            Arc::new(Origin::default()),
+            Arc::from_iter([]),
+            Type::Abstract { id: id_bt, params: GcSlice::from_iter([]) },
+        ));
+        env.block_types = BlockTypes::from_entries([(
+            CompactString::from("BlockOpaque"),
+            BlockType {
+                scope: block_scope,
+                def: std::sync::Arc::downgrade(&bt_resolved),
+                seeded: Arc::new(AtomicBool::new(false)),
+            },
+        )]);
+
+        let mut enc = ImageEncoder::new();
+        let measured = EncodeImage::with(&mut enc, || env.encoded_len());
+        let mut buf = EncodeImage::with(&mut enc, || {
+            let mut buf = ImageBuf::with_capacity(measured);
+            env.encode(&mut buf).unwrap();
+            buf
+        });
+        assert_eq!(buf.len(), measured);
+        let offsets = enc.finish(&mut buf);
+        let image = buf.freeze();
+
+        // Still unnamed before decode (simulates a fresh process restoring the image).
+        assert!(id_rep.name().is_none());
+        assert!(id_bt.name().is_none());
+
+        let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+        let restored = DecodeImage::with(&mut dec, || {
+            let mut slice = &image[..measured];
+            let env = Env::decode(&mut slice).unwrap();
+            assert!(!slice.has_remaining());
+            env
+        });
+        assert!(restored.abstract_reps.contains_key(&id_rep));
+        assert_eq!(id_rep.name().as_deref(), Some("PrivateSecret"));
+        assert_eq!(id_bt.name().as_deref(), Some("BlockOpaque"));
+        assert_eq!(
+            format!("{}", Type::Abstract { id: id_rep, params: GcSlice::from_iter([]) }),
+            "PrivateSecret"
+        );
+        assert_eq!(
+            format!("{}", Type::Abstract { id: id_bt, params: GcSlice::from_iter([]) }),
+            "BlockOpaque"
+        );
+        drop(bt_resolved);
     }
 }
