@@ -24,10 +24,11 @@ use anyhow::{Context as AnyContext, Result, anyhow, bail};
 use compact_str::{CompactString, format_compact};
 use cranelift_codegen::{
     Context,
+    binemit::Reloc,
     control::ControlPlane,
     ir::{
         AbiParam, ExtFuncData, ExternalName, FuncRef, Function, GlobalValue,
-        GlobalValueData, InstBuilder, MemFlagsData, Signature, UserExternalName,
+        GlobalValueData, InstBuilder, LibCall, MemFlagsData, Signature, UserExternalName,
         UserExternalNameRef, UserFuncName, Value as ClifValue, immediates::Imm64, types,
     },
     isa::{CallConv, OwnedTargetIsa, TargetIsa},
@@ -67,7 +68,7 @@ use super::{
     },
     record::{
         BodyRecord, EmitConst, KernelConst, RecordKind, RecordReloc, RelocTarget,
-        SymbolTable, record_decode, record_encode,
+        SymbolTable, record_decode, record_encode, reloc_width,
     },
 };
 
@@ -644,6 +645,51 @@ static ARENA_SIZE: LazyLock<Result<usize, CompactString>> = LazyLock::new(|| {
     }
 });
 
+/// One function's relocations waiting for validation before `finalize_definitions`.
+type PendingRelocs = (FuncId, usize, Vec<ModuleReloc>);
+
+/// Veneer slot size reserved by `cranelift_jit::CompiledBlob`.
+const VENEER_SIZE: usize = 16;
+
+#[cfg(not(windows))]
+fn lookup_libcall_symbol(name: &str) -> Option<*const u8> {
+    let c_str = std::ffi::CString::new(name).ok()?;
+    let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_str.as_ptr()) };
+    (!sym.is_null()).then_some(sym as *const u8)
+}
+
+#[cfg(windows)]
+fn lookup_libcall_symbol(name: &str) -> Option<*const u8> {
+    use std::os::raw::c_void;
+    use windows_sys::Win32::System::LibraryLoader;
+    const UCRTBASE: &[u8] = b"ucrtbase.dll\0";
+    let c_str = std::ffi::CString::new(name).ok()?;
+    let handles =
+        [ptr::null_mut(), unsafe { LibraryLoader::GetModuleHandleA(UCRTBASE.as_ptr()) }];
+    for handle in handles {
+        if let Some(addr) =
+            unsafe { LibraryLoader::GetProcAddress(handle, c_str.as_ptr().cast()) }
+        {
+            return Some(addr as *const c_void as *const u8);
+        }
+    }
+    None
+}
+
+fn resolve_libcall(lc: LibCall) -> Option<usize> {
+    static ADDRS: LazyLock<AHashMap<LibCall, usize>> = LazyLock::new(|| {
+        let names = default_libcall_names();
+        LibCall::all_libcalls()
+            .iter()
+            .copied()
+            .filter_map(|lc| {
+                lookup_libcall_symbol(&names(lc)).map(|p| (lc, p.expose_provenance()))
+            })
+            .collect()
+    });
+    ADDRS.get(&lc).copied()
+}
+
 impl Generation {
     fn new(isa: &OwnedTargetIsa, arena: usize, jit: &SArc<AtomicUsize>) -> Result<Self> {
         let _profile = profile::phase(Phase::JitInit);
@@ -719,51 +765,198 @@ impl Generation {
     /// Install each wrapper's record tree, finalize once, and return the
     /// wrappers' entries in order.
     fn install(&mut self, wrappers: &[Arc<BodyRecord>]) -> Result<Vec<*const u8>> {
+        let mut pending: LPooled<Vec<PendingRelocs>> = LPooled::take();
         let ids: LPooled<Vec<Installed>> =
-            wrappers.iter().map(|w| self.load(w)).collect::<Result<_>>()?;
+            wrappers.iter().map(|w| self.load(w, &mut pending)).collect::<Result<_>>()?;
+        self.validate_relocs(&pending)?;
         let _finalize = profile::phase(Phase::Finalize);
         self.module.finalize_definitions().context("finalize_definitions")?;
         Ok(ids.iter().map(|i| self.module.get_finalized_function(i.id)).collect())
     }
 
-    /// Install a record's function, its thunk, its chunks and its
-    /// callees (once per record) and return their ids.
-    fn load(&mut self, rec: &Arc<BodyRecord>) -> Result<Installed> {
-        // a record's depth is the region's static call-chain length
-        crate::stack::ensure_sufficient(|| self.load_record(rec))
+    /// Verify every pending relocation's target symbol, addend arithmetic, and
+    /// displacement range before `cranelift_jit::JITModule::finalize_definitions`,
+    /// which panics on unresolved libcalls or out-of-range relocations.
+    fn validate_relocs(&self, pending: &[PendingRelocs]) -> Result<()> {
+        for (id, code_len, relocs) in pending {
+            let base = self
+                .module
+                .get_address(&ModuleRelocTarget::user(0, id.as_u32()))
+                .expose_provenance();
+            let mut next_veneer_idx = 0usize;
+            for r in relocs {
+                let width = reloc_width(r.kind)
+                    .ok_or_else(|| anyhow!("unsupported relocation kind {:?}", r.kind))?;
+                let offset = usize::try_from(r.offset)
+                    .map_err(|_| anyhow!("relocation offset overflow"))?;
+                let _ = isize::try_from(r.offset)
+                    .map_err(|_| anyhow!("relocation offset out of isize range"))?;
+                if offset.checked_add(width).is_none_or(|end| end > *code_len) {
+                    bail!(
+                        "relocation offset {offset} + {width} exceeds code size {code_len}"
+                    );
+                }
+                let at = base
+                    .checked_add(offset)
+                    .ok_or_else(|| anyhow!("relocation site address overflow"))?;
+                let target_addr = match &r.name {
+                    ModuleRelocTarget::LibCall(lc) => resolve_libcall(*lc)
+                        .ok_or_else(|| anyhow!("unresolved libcall {lc:?}"))?,
+                    other => self.module.get_address(other).expose_provenance(),
+                };
+                let addend = isize::try_from(r.addend).map_err(|_| {
+                    anyhow!("relocation addend {} out of range", r.addend)
+                })?;
+                let what = target_addr.checked_add_signed(addend).ok_or_else(|| {
+                    anyhow!(
+                        "relocation target {target_addr:#x} + {addend} overflows address"
+                    )
+                })?;
+                match r.kind {
+                    Reloc::Abs4 => {
+                        u32::try_from(what).map_err(|_| {
+                            anyhow!("Abs4 relocation target {what:#x} exceeds u32")
+                        })?;
+                    }
+                    Reloc::Abs8 => {
+                        u64::try_from(what).map_err(|_| {
+                            anyhow!("Abs8 relocation target {what:#x} exceeds u64")
+                        })?;
+                    }
+                    Reloc::X86PCRel4 => {
+                        let diff = (what as isize)
+                            .checked_sub(at as isize)
+                            .ok_or_else(|| anyhow!("X86PCRel4 displacement overflow"))?;
+                        i32::try_from(diff).map_err(|_| {
+                            anyhow!("X86PCRel4 displacement {diff} out of i32 range")
+                        })?;
+                    }
+                    Reloc::X86CallPCRel4 => {
+                        let diff = (what as isize).checked_sub(at as isize).ok_or_else(
+                            || anyhow!("X86CallPCRel4 displacement overflow"),
+                        )?;
+                        if i32::try_from(diff).is_err() {
+                            let target = what.checked_add(4).ok_or_else(|| {
+                                anyhow!("X86CallPCRel4 veneer target {what:#x} overflow")
+                            })?;
+                            u64::try_from(target).map_err(|_| {
+                                anyhow!("X86CallPCRel4 veneer target exceeds u64")
+                            })?;
+                            let veneer_off = next_veneer_idx
+                                .checked_mul(VENEER_SIZE)
+                                .ok_or_else(|| anyhow!("veneer offset overflow"))?;
+                            let veneer = base
+                                .checked_add(*code_len)
+                                .and_then(|p| p.checked_add(veneer_off))
+                                .ok_or_else(|| anyhow!("veneer address overflow"))?;
+                            next_veneer_idx += 1;
+                            let vdiff = (veneer as isize)
+                                .checked_sub(at as isize)
+                                .and_then(|d| d.checked_sub(4))
+                                .ok_or_else(|| {
+                                    anyhow!("X86CallPCRel4 veneer displacement overflow")
+                                })?;
+                            i32::try_from(vdiff).map_err(|_| {
+                                anyhow!(
+                                    "X86CallPCRel4 veneer displacement {vdiff} out of i32 range"
+                                )
+                            })?;
+                        }
+                    }
+                    Reloc::Arm64Call => {
+                        let diff = (what as isize)
+                            .checked_sub(at as isize)
+                            .ok_or_else(|| anyhow!("Arm64Call displacement overflow"))?
+                            >> 2;
+                        if diff >> 25 != -1 && diff >> 25 != 0 {
+                            let veneer_off = next_veneer_idx
+                                .checked_mul(VENEER_SIZE)
+                                .ok_or_else(|| anyhow!("veneer offset overflow"))?;
+                            let veneer = base
+                                .checked_add(*code_len)
+                                .and_then(|p| p.checked_add(veneer_off))
+                                .ok_or_else(|| anyhow!("veneer address overflow"))?;
+                            next_veneer_idx += 1;
+                            let vdiff =
+                                (veneer as isize).checked_sub(at as isize).ok_or_else(
+                                    || anyhow!("Arm64Call veneer displacement overflow"),
+                                )? >> 2;
+                            if vdiff >> 25 != -1 && vdiff >> 25 != 0 {
+                                bail!("Arm64Call veneer displacement out of imm26 range");
+                            }
+                        }
+                    }
+                    Reloc::Aarch64AdrPrelPgHi21 => {
+                        let get_page = |x: isize| x & (!0xfff);
+                        let diff = get_page(what as isize)
+                            .checked_sub(get_page(at as isize))
+                            .ok_or_else(|| {
+                                anyhow!("Aarch64AdrPrelPgHi21 page diff overflow")
+                            })?;
+                        i32::try_from(diff).map_err(|_| {
+                            anyhow!(
+                                "Aarch64AdrPrelPgHi21 displacement {diff} out of i32 range"
+                            )
+                        })?;
+                    }
+                    Reloc::Aarch64AddAbsLo12Nc => {}
+                    other => bail!("unsupported relocation kind {other:?}"),
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn load_record(&mut self, rec: &Arc<BodyRecord>) -> Result<Installed> {
+    /// Install a record's function, its thunk, its chunks and its
+    /// callees (once per record) and return their ids.
+    fn load(
+        &mut self,
+        rec: &Arc<BodyRecord>,
+        pending: &mut Vec<PendingRelocs>,
+    ) -> Result<Installed> {
+        // a record's depth is the region's static call-chain length
+        crate::stack::ensure_sufficient(|| self.load_record(rec, pending))
+    }
+
+    fn load_record(
+        &mut self,
+        rec: &Arc<BodyRecord>,
+        pending: &mut Vec<PendingRelocs>,
+    ) -> Result<Installed> {
         let key = Arc::as_ptr(rec) as usize;
         if let Some((installed, _)) = self.loaded.get(&key) {
             return Ok(*installed);
         }
-        let callees = self.load_all(&rec.callees)?;
+        let callees = self.load_all(&rec.callees, pending)?;
         let id = self.declare_record(rec)?;
         let thunk = match rec.thunk() {
             Some(t) => {
                 let tid = self.declare_record(t)?;
-                self.define_record(t, tid, None, &[], id, &[])?;
+                self.define_record(t, tid, None, &[], id, &[], pending)?;
                 Some(tid)
             }
             None => None,
         };
         let mut chunks: SmallVec<[FuncId; 2]> = SmallVec::new();
         for c in rec.chunks() {
-            let callees = self.load_all(&c.callees)?;
+            let callees = self.load_all(&c.callees, pending)?;
             let cid = self.declare_record(c)?;
-            self.define_record(c, cid, thunk, &[], id, &callees)?;
+            self.define_record(c, cid, thunk, &[], id, &callees, pending)?;
             chunks.push(cid);
         }
-        self.define_record(rec, id, thunk, &chunks, id, &callees)?;
+        self.define_record(rec, id, thunk, &chunks, id, &callees, pending)?;
         let installed = Installed { id, thunk };
         self.live += code_len(rec);
         self.loaded.insert(key, (installed, rec.clone()));
         Ok(installed)
     }
 
-    fn load_all(&mut self, recs: &[Arc<BodyRecord>]) -> Result<SmallVec<[Installed; 8]>> {
-        recs.iter().map(|c| self.load(c)).collect()
+    fn load_all(
+        &mut self,
+        recs: &[Arc<BodyRecord>],
+        pending: &mut Vec<PendingRelocs>,
+    ) -> Result<SmallVec<[Installed; 8]>> {
+        recs.iter().map(|c| self.load(c, pending)).collect()
     }
 
     fn declare_record(&mut self, rec: &BodyRecord) -> Result<FuncId> {
@@ -792,7 +985,11 @@ impl Generation {
         chunks: &[FuncId],
         owner: FuncId,
         callees: &[Installed],
+        pending: &mut Vec<PendingRelocs>,
     ) -> Result<()> {
+        if rec.bytes.is_empty() {
+            bail!("record `{}` has empty code bytes", rec.label);
+        }
         let symbol = self
             .module
             .declarations()
@@ -808,7 +1005,14 @@ impl Generation {
             consts.push(did);
         }
         let mut relocs = Vec::with_capacity(rec.relocs.len());
+        let mut veneers = 0usize;
         for r in &rec.relocs {
+            if matches!(
+                r.kind,
+                Reloc::Arm64Call | Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4
+            ) {
+                veneers += 1;
+            }
             let name = match &r.target {
                 RelocTarget::Helper(n) => {
                     let fid = self
@@ -841,7 +1045,12 @@ impl Generation {
                         .ok_or_else(|| anyhow!("a relocation to a missing chunk"))?;
                     ModuleRelocTarget::user(0, cid.as_u32())
                 }
-                RelocTarget::LibCall(lc) => ModuleRelocTarget::LibCall(*lc),
+                RelocTarget::LibCall(lc) => {
+                    if resolve_libcall(*lc).is_none() {
+                        bail!("unresolved libcall {lc:?}");
+                    }
+                    ModuleRelocTarget::LibCall(*lc)
+                }
                 RelocTarget::Const(i) => {
                     let did = consts
                         .get(*i as usize)
@@ -856,8 +1065,20 @@ impl Generation {
                 addend: r.addend,
             });
         }
+        if veneers
+            .checked_mul(VENEER_SIZE)
+            .and_then(|v| rec.bytes.len().checked_add(v))
+            .is_none()
+        {
+            bail!("record `{}` allocation size overflow", rec.label);
+        }
         match self.module.define_function_bytes(id, rec.align, &rec.bytes, &relocs) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if !relocs.is_empty() {
+                    pending.push((id, rec.bytes.len(), relocs));
+                }
+                Ok(())
+            }
             Err(ModuleError::Allocation { err })
                 if err.get_ref().is_some_and(|e| e.is::<ArenaExhausted>()) =>
             {
@@ -2989,5 +3210,90 @@ mod tests {
             ),
             Err(PackError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn relocation_validation_rejects_out_of_range_and_unresolved_relocs() {
+        let mut jit = Jit::new().unwrap();
+        let with_reloc = |r: RecordReloc| {
+            let mut w = record(RecordKind::Wrapper, None, vec![]);
+            Arc::get_mut(&mut w).unwrap().relocs = vec![r];
+            w
+        };
+        let mut cases: Vec<(&str, Arc<BodyRecord>)> = vec![
+            (
+                "Abs8 underflow",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::Abs8,
+                    target: RelocTarget::Owner,
+                    addend: i64::MIN,
+                }),
+            ),
+            (
+                "unresolved LibCall",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::Abs8,
+                    target: RelocTarget::LibCall(LibCall::Probestack),
+                    addend: 0,
+                }),
+            ),
+        ];
+        if cfg!(target_pointer_width = "64") {
+            cases.push((
+                "Abs4 on 64-bit",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::Abs4,
+                    target: RelocTarget::Owner,
+                    addend: 0,
+                }),
+            ));
+        }
+        if cfg!(target_arch = "x86_64") {
+            cases.push((
+                "X86PCRel4 out of i32 range",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::X86PCRel4,
+                    target: RelocTarget::Owner,
+                    addend: i64::from(i32::MAX) + 4096,
+                }),
+            ));
+            cases.push((
+                "X86CallPCRel4 isize diff overflow",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::X86CallPCRel4,
+                    target: RelocTarget::Owner,
+                    addend: i64::MAX,
+                }),
+            ));
+        }
+        if cfg!(target_arch = "aarch64") {
+            cases.push((
+                "Aarch64AdrPrelPgHi21 out of i32 range",
+                with_reloc(RecordReloc {
+                    offset: 0,
+                    kind: Reloc::Aarch64AdrPrelPgHi21,
+                    target: RelocTarget::Owner,
+                    addend: i64::from(i32::MAX) + 8192,
+                }),
+            ));
+        }
+        let mut empty = record(RecordKind::Wrapper, None, vec![]);
+        Arc::get_mut(&mut empty).unwrap().bytes = Box::from([]);
+        cases.push(("empty bytes", empty));
+
+        for (label, bad) in cases {
+            assert!(
+                jit.install(&[bad]).is_err(),
+                "{label}: invalid relocation or empty body must fail install cleanly"
+            );
+        }
+        let ok = record(RecordKind::Wrapper, None, vec![]);
+        let (ptrs, _) = jit.install(&[ok]).expect("valid install after rejections");
+        assert!(!ptrs[0].is_null());
     }
 }

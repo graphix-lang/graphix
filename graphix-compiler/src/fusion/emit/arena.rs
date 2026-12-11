@@ -18,8 +18,12 @@ fn icache(e: impl std::fmt::Display) -> ModuleError {
     ModuleError::Backend(anyhow!("jit icache: {e}"))
 }
 
+fn checked_align_up(n: usize, align: usize) -> Option<usize> {
+    n.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
 fn align_up(n: usize, align: usize) -> usize {
-    (n + align - 1) & !(align - 1)
+    checked_align_up(n, align).expect("align_up overflow")
 }
 
 /// Pages that take one protection at finalization, `start` and `len` as
@@ -33,7 +37,9 @@ struct Segment {
 
 impl Segment {
     fn fits(&self, size: usize, align: usize) -> bool {
-        align_up(self.start + self.used, align) + size <= self.start + self.len
+        checked_align_up(self.start + self.used, align)
+            .and_then(|at| at.checked_add(size))
+            .is_some_and(|end| end <= self.start + self.len)
     }
 
     fn bump(&mut self, size: usize, align: usize) -> usize {
@@ -135,7 +141,9 @@ impl JITMemoryProvider for Arena {
         {
             Some(i) => i,
             None => {
-                let grow = align_up(size, page);
+                let Some(grow) = checked_align_up(size, page) else {
+                    return Err(io::Error::other(ArenaExhausted));
+                };
                 if grow > self.size - self.committed {
                     return Err(io::Error::other(ArenaExhausted));
                 }

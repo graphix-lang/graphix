@@ -363,21 +363,40 @@ fn reloc_tag(r: Reloc) -> Result<u8, PackError> {
     }
 }
 
+/// The byte width a host-supported relocation writes at its offset.
+pub(super) fn reloc_width(r: Reloc) -> Option<usize> {
+    host_reloc(|e| e.0 == r).map(|(_, _, w)| w)
+}
+
 /// Whether a decoded relocation is one this host emits, writing inside
 /// the `len` bytes of its code.
 fn reloc_fits(r: &RecordReloc, len: usize) -> bool {
-    host_reloc(|e| e.0 == r.kind).is_some_and(|(_, _, width)| {
+    reloc_width(r.kind).is_some_and(|width| {
         (r.offset as usize).checked_add(width).is_some_and(|end| end <= len)
     })
 }
 
 /// A record's relocations, each one [`reloc_fits`] its `len` bytes of code.
 fn relocs_decode(buf: &mut impl Buf, len: usize) -> Result<Vec<RecordReloc>, PackError> {
-    let relocs: Vec<RecordReloc> = Pack::decode(buf)?;
-    match relocs.iter().all(|r| reloc_fits(r, len)) {
-        true => Ok(relocs),
-        false => Err(PackError::InvalidFormat),
+    let n = image::decode_count(buf, 4)?;
+    let mut relocs = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+    for _ in 0..n {
+        let r = RecordReloc::decode(buf)?;
+        if !reloc_fits(&r, len) {
+            return Err(PackError::InvalidFormat);
+        }
+        relocs.push(r);
     }
+    Ok(relocs)
+}
+
+fn consts_decode(buf: &mut impl Buf) -> Result<Vec<KernelConst>, PackError> {
+    let n = image::decode_count(buf, 1)?;
+    let mut consts = Vec::with_capacity(n.min(image::PREALLOC_CAP));
+    for _ in 0..n {
+        consts.push(KernelConst::decode(buf)?);
+    }
+    Ok(consts)
 }
 
 /// A record's code alignment: a power of two no larger than a page.
@@ -698,15 +717,15 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
         |buf| {
             let kind_tag = u8::decode(buf)?;
             let label = ArcStr::decode(buf)?;
-            let n = decode_varint(buf)? as usize;
-            if buf.remaining() < n {
-                return Err(PackError::BufferShort);
+            let n = image::decode_count(buf, 1)?;
+            if n == 0 {
+                return Err(PackError::InvalidFormat);
             }
             let mut bytes = vec![0u8; n];
             buf.copy_to_slice(&mut bytes);
             let align = align_decode(buf)?;
             let relocs = relocs_decode(buf, bytes.len())?;
-            let n = decode_varint(buf)? as usize;
+            let n = image::decode_count(buf, 1)?;
             let mut callees = Vec::with_capacity(n.min(64));
             for _ in 0..n {
                 callees.push(record_decode(buf)?);
@@ -714,7 +733,7 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
             let kernel = kernel_abi::kernel_sig_decode(buf)?;
             let kind = match kind_tag {
                 tag::KERNEL => {
-                    let consts: Vec<KernelConst> = Pack::decode(buf)?;
+                    let consts = consts_decode(buf)?;
                     let thunk = match u8::decode(buf)? {
                         0 => None,
                         1 => {
@@ -726,7 +745,7 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
                         }
                         _ => return Err(PackError::UnknownTag),
                     };
-                    let n = decode_varint(buf)? as usize;
+                    let n = image::decode_count(buf, 1)?;
                     let mut chunks = Vec::with_capacity(n.min(16));
                     for _ in 0..n {
                         let c = record_decode(buf)?;
@@ -737,7 +756,7 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
                     }
                     RecordKind::Kernel { consts, thunk, chunks }
                 }
-                tag::CHUNK_KIND => RecordKind::Chunk { consts: Pack::decode(buf)? },
+                tag::CHUNK_KIND => RecordKind::Chunk { consts: consts_decode(buf)? },
                 tag::THUNK_KIND => RecordKind::Thunk,
                 tag::WRAPPER => RecordKind::Wrapper,
                 _ => return Err(PackError::UnknownTag),
@@ -801,5 +820,11 @@ mod tests {
         for bad in [0, 3, 24, 8192, u64::MAX] {
             assert!(align(bad).is_err(), "{bad}");
         }
+        let mut bomb = BytesMut::new();
+        encode_varint(u64::MAX, &mut bomb);
+        assert!(matches!(
+            relocs_decode(&mut bomb.freeze(), 16),
+            Err(PackError::InvalidFormat)
+        ));
     }
 }

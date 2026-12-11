@@ -53,11 +53,11 @@ tokio = { workspace = true }
 triomphe = { workspace = true }
 wasmtime-internal-jit-icache-coherence = { workspace = true }
 
-[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_System_Memory"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
