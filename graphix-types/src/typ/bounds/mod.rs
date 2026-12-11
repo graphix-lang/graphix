@@ -7810,6 +7810,17 @@ impl Solving {
             format!("fix '{} := {r}{cells}", ShortName(&v.name))
         });
         v.cell().write().set_binding(Some(r.clone()));
+        if !matches!(r, Type::Bottom) {
+            for i in 0..uses(v).len() {
+                let (u, met, made) = uses(v)[i].clone();
+                if !met
+                    && matches!(u, Use::Call { .. })
+                    && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
+                {
+                    self.write(v, Kept::Met(i))
+                }
+            }
+        }
         let fixed_from_bound = demanded(v) && !matches!(r, Type::Bottom);
         if fixed_from_bound {
             v.mark_demanded();
@@ -8948,7 +8959,9 @@ impl Solving {
     /// `b` is an upper bound of `v`: a use that needs a shape, and that
     /// nothing reaching `v` has given one, takes it from a shape demanded
     /// of `v`. One that has its shape reads what flows in, which is no
-    /// wider than any demand.
+    /// wider than any demand. A function upper bound checks only positional
+    /// arity for an unmet call, since a subtype may add optional labels,
+    /// default required ones, or widen parameter types.
     fn demanded(&mut self, env: &Env, v: &TVar, b: &Type) -> Result<()> {
         let b = match shallow(b) {
             r @ Type::Ref(_) if !r.is_trait_ref(env) => r.lookup_ref(env)?,
@@ -8959,12 +8972,28 @@ impl Solving {
             if met {
                 continue;
             }
+            if let (Use::Call { args, .. }, Type::Fn(ft)) = (&u, &b) {
+                let given = args.iter().filter(|(l, _)| l.is_none()).count();
+                let expected = ft.args.iter().filter(|a| a.is_positional()).count();
+                if given > expected && ft.vargs.is_none() {
+                    return Err(placed(
+                        &made,
+                        anyhow!("too many arguments: the function is {ft}"),
+                    ));
+                }
+                if given < expected {
+                    return Err(placed(
+                        &made,
+                        anyhow!("missing argument: the function is {ft}"),
+                    ));
+                }
+                continue;
+            }
             let shaped = matches!(
                 (&u, &b),
                 (Use::Field { .. } | Use::With { .. }, Type::Struct(_))
                     | (Use::Index { .. }, Type::Tuple(_))
                     | (Use::Index { i: 0, .. }, Type::Error(_))
-                    | (Use::Call { .. }, Type::Fn(_))
                     | (Use::Write { .. }, Type::ByRef(Mutability::Mut, _))
             );
             if shaped && self.apply(env, &u, &b).map_err(|e| placed(&made, e))? {
@@ -10157,5 +10186,125 @@ mod tests {
         .unwrap();
         s.finish(&env).unwrap();
         assert_eq!(fixed(&b), "i64");
+    }
+
+    #[test]
+    fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
+        let (env, _) = typed(&[], "null");
+        let make_call = |d_ty: &str, pos_ty: &str| {
+            let (r, tr) = var("r");
+            let (_, te) = var("e");
+            let u = Use::Call {
+                args: smallvec::smallvec![
+                    (Some(ArcStr::from("d")), parsed(&env, d_ty)),
+                    (None, parsed(&env, pos_ty)),
+                ],
+                out: tr,
+                throws: te,
+            };
+            (r, u)
+        };
+
+        // Upper bound before labeled call, and labeled call before upper bound.
+        for upper_first in [true, false] {
+            let mut s = Solving::default();
+            let (_, tg) = var("g");
+            let (r1, tr1) = var("r1");
+            let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+            let (r2, call) = make_call("i64", "i64");
+            if upper_first {
+                s.constrain(&env, &tg, &upper).unwrap();
+                s.watch(&env, &tg, call).unwrap();
+            } else {
+                s.watch(&env, &tg, call).unwrap();
+                s.constrain(&env, &tg, &upper).unwrap();
+            }
+            s.constrain(&env, &parsed(&env, "fn(?#d: i64 = i64, x: i64) -> i64"), &tg)
+                .unwrap();
+            s.finish(&env).unwrap();
+            assert_eq!(fixed(&r1), "i64");
+            assert_eq!(fixed(&r2), "i64");
+        }
+
+        // Contravariant parameter widening is permitted on subtype arrival.
+        {
+            let mut s = Solving::default();
+            let (_, tg) = var("g");
+            let (r1, tr1) = var("r1");
+            let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+            let (r2, call) = make_call("i64", "string");
+            s.constrain(&env, &tg, &upper).unwrap();
+            s.watch(&env, &tg, call).unwrap();
+            s.constrain(
+                &env,
+                &parsed(&env, "fn(?#d: i64 = i64, x: [i64, string]) -> i64"),
+                &tg,
+            )
+            .unwrap();
+            s.finish(&env).unwrap();
+            assert_eq!(fixed(&r1), "i64");
+            assert_eq!(fixed(&r2), "i64");
+        }
+
+        // Plain fn, wrong label type, and required label must all be refused on arrival.
+        for bad in [
+            "fn(x: i64) -> i64",
+            "fn(?#d: string = string, x: i64) -> i64",
+            "fn(#d: i64, x: i64) -> i64",
+        ] {
+            let mut s = Solving::default();
+            let (_, tg) = var("g");
+            let (_, tr1) = var("r1");
+            let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+            let (_, call) = make_call("i64", "i64");
+            s.constrain(&env, &tg, &upper).unwrap();
+            s.watch(&env, &tg, call).unwrap();
+            assert!(
+                s.constrain(&env, &parsed(&env, bad), &tg).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Positional arity conflict against upper bound is refused immediately.
+        {
+            let mut s = Solving::default();
+            let (_, tg) = var("g");
+            let (_, tr1) = var("r1");
+            let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+            s.constrain(&env, &tg, &upper).unwrap();
+            let (_, tr2) = var("r2");
+            let (_, te2) = var("e2");
+            let too_many = Use::Call {
+                args: smallvec::smallvec![
+                    (Some(ArcStr::from("d")), parsed(&env, "i64")),
+                    (None, parsed(&env, "i64")),
+                    (None, parsed(&env, "i64")),
+                ],
+                out: tr2,
+                throws: te2,
+            };
+            assert!(s.watch(&env, &tg, too_many).is_err());
+        }
+
+        // Demand-fixed Function cell checks unmet Use::Call when fixed.
+        {
+            let mut s = Solving::default();
+            let (q, tq) = var("q");
+            s.declare(&q, Type::Bound(Bound::Function));
+            let (r, call) = make_call("i64", "i64");
+            s.constrain(&env, &tq, &parsed(&env, "fn(#d: i64, x: i64) -> i64")).unwrap();
+            s.watch(&env, &tq, call).unwrap();
+            s.finish(&env).unwrap();
+            assert_eq!(fixed(&r), "i64");
+        }
+        {
+            let mut s = Solving::default();
+            let (q, tq) = var("q");
+            s.declare(&q, Type::Bound(Bound::Function));
+            let (_, call) = make_call("i64", "i64");
+            s.constrain(&env, &tq, &parsed(&env, "fn(x: i64) -> i64")).unwrap();
+            s.watch(&env, &tq, call).unwrap();
+            assert!(s.finish(&env).is_err());
+        }
     }
 }

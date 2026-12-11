@@ -7,6 +7,8 @@ use super::{
     types::{self, GenType, I64, Label, NUM_TYS, NumTy},
 };
 use crate::mutate::Rng;
+use compact_str::format_compact;
+use poolshark::local::LPooled;
 
 /// A call to a visible lambda producing `ty`: a typed lambda returning
 /// `ty`, or, for numeric `ty`, a poly lambda with all args at `ty`.
@@ -91,6 +93,9 @@ fn try_accessor(
                 for (f, ft) in fields {
                     if ft == ty {
                         cands.push(format!("{name}.{f}"));
+                    }
+                    if refers_to(ft, ty) {
+                        cands.push(format!("*({name}.{f})"));
                     }
                 }
             }
@@ -243,8 +248,12 @@ fn entry_binders(
     taken: &[String],
 ) -> String {
     let k = callback_binder(inner, rng, key, taken);
-    let mut taken = taken.to_vec();
-    taken.push(k.clone());
+    let mut taken: LPooled<Vec<String>> = taken.iter().cloned().collect();
+    for part in k.trim_matches(['(', ')']).split(", ") {
+        if !part.is_empty() {
+            taken.push(part.to_string());
+        }
+    }
     let v = callback_binder(inner, rng, val, &taken);
     format!("{k}, {v}")
 }
@@ -854,7 +863,12 @@ pub(super) fn gen_typed(
             if !tgt_vars.is_empty() && rng.below(2) == 0 {
                 return format!("{amp}{}", tgt_vars[rng.below(tgt_vars.len())]);
             }
-            format!("{amp}({})", gen_typed(ctx, rng, inner, d.min(1)))
+            let init = gen_typed(ctx, rng, inner, d.min(1));
+            if *mutable {
+                format!("{{ let r = {init}; &mut r }}")
+            } else {
+                format!("&({init})")
+            }
         }
         // an abstract T: a T-typed binding, or the constructor over an i64
         GenType::Abstract { module, boxed } => {
@@ -889,27 +903,32 @@ fn try_map_builtin(
             let m = gen_typed(ctx, rng, &mty, d);
             Some(format!("map::len({m})"))
         }
-        // a fold over a map's keys and values, now and then: every scalar
-        // target reaches here
-        t if t.is_scalar() && rng.below(8) == 0 => {
+        // a fold over a map's values or keys-and-values: every scalar target reaches here
+        t if t.is_scalar() && rng.below(6) == 0 => {
             let elem = types::scalar_type(rng);
             let key = types::map_key(rng);
             let mty =
                 GenType::Map { key: Box::new(key.clone()), val: Box::new(elem.clone()) };
             let m = gen_typed(ctx, rng, &mty, d);
             let init = gen_typed(ctx, rng, t, d);
-            let mut inner = ctx.for_callback();
-            let acc = inner.name_avoiding(rng, |_, _| false);
-            inner.push(acc.clone(), t.clone());
-            let entry = entry_binders(&mut inner, rng, &key, &elem, &[acc.clone()]);
-            let body = gen_typed(&inner, rng, t, d);
-            Some(format!("map::fold_kv({m}, {init}, |{acc}, {entry}| {body})"))
+            if rng.below(2) == 0 {
+                let (inner, params) = fold_params(ctx, rng, t, &elem);
+                let body = gen_typed(&inner, rng, t, d);
+                Some(format!("map::fold({m}, {init}, |{params}| {body})"))
+            } else {
+                let mut inner = ctx.for_callback();
+                let acc = inner.name_avoiding(rng, |_, _| false);
+                inner.push(acc.clone(), t.clone());
+                let entry = entry_binders(&mut inner, rng, &key, &elem, &[acc.clone()]);
+                let body = gen_typed(&inner, rng, t, d);
+                Some(format!("map::fold_kv({m}, {init}, |{acc}, {entry}| {body})"))
+            }
         }
         GenType::Map { key, val: e } => {
             let m = gen_pinned(ctx, rng, ty, d);
             let k = types::key_literal(rng, key);
             let kv = GenType::Tuple(vec![(**key).clone(), (**e).clone()]);
-            match rng.below(6) {
+            match rng.below(7) {
                 0 => {
                     let v = gen_typed(ctx, rng, e, d);
                     Some(format!("map::insert({m}, {k}, {v})"))
@@ -930,6 +949,12 @@ fn try_map_builtin(
                     let binder = entry_binders(&mut inner, rng, key, e, &[]);
                     let body = keep_body(&inner, rng, &kv, false, d);
                     Some(format!("map::filter_map_kv({m}, |{binder}| {body})"))
+                }
+                5 => {
+                    let mut inner = ctx.for_callback();
+                    let binder = callback_binder(&mut inner, rng, e, &[]);
+                    let body = gen_typed(&inner, rng, e, d);
+                    Some(format!("map::map({m}, |{binder}| {body})"))
                 }
                 // both over the same small key pool, so their keys overlap
                 _ => {
@@ -980,23 +1005,52 @@ fn refers_to(r: &GenType, ty: &GenType) -> bool {
     matches!(r, GenType::Ref { inner, .. } if **inner == *ty)
 }
 
-/// `==`/`!=` over two visible references of one type, compared by what
-/// they name.
+/// `==`/`!=` over visible references, including symmetric ref-vs-array-union
+/// comparisons (`&v == [&v]` and `[&v] == &v`).
 fn ref_comparison(ctx: &GenCtx, rng: &mut Rng) -> Option<String> {
-    let refs: Vec<(&str, &GenType)> = ctx
+    let refs: LPooled<Vec<(&str, &GenType)>> = ctx
         .visible_values()
         .into_iter()
         .filter(|(_, t)| matches!(t, GenType::Ref { .. }))
         .collect();
-    if refs.is_empty() {
+    let op = *rng.pick(&["==", "!="]);
+    if !refs.is_empty() && rng.below(2) == 0 {
+        let (a, ta) = refs[rng.below(refs.len())];
+        let same: LPooled<Vec<&str>> =
+            refs.iter().filter(|(_, t)| *t == ta).map(|(n, _)| *n).collect();
+        let b = same[rng.below(same.len())];
+        return Some(format_compact!("({a} {op} {b})").into_string());
+    }
+    if !refs.is_empty() {
+        let (a, ta) = refs[rng.below(refs.len())];
+        let GenType::Ref { inner, mutable } = ta else { unreachable!() };
+        let rt = if *mutable && rng.below(2) == 0 {
+            format_compact!("&mut {}", inner.render())
+        } else {
+            format_compact!("&{}", inner.render())
+        };
+        let init = if rng.below(2) == 0 { format_compact!("[{a}]") } else { a.into() };
+        return Some(
+            format_compact!(
+                "{{ let ru: [{rt}, Array<{rt}>] = {init}; ({a} {op} ru) == (ru {op} {a}) }}"
+            )
+            .into_string(),
+        );
+    }
+    let scalars: LPooled<Vec<(&str, &GenType)>> =
+        ctx.visible_values().into_iter().filter(|(_, t)| t.is_scalar()).collect();
+    if scalars.is_empty() {
         return None;
     }
-    let (a, ta) = refs[rng.below(refs.len())];
-    let same: Vec<&str> =
-        refs.iter().filter(|(_, t)| *t == ta).map(|(n, _)| *n).collect();
-    let b = same[rng.below(same.len())];
-    let op = *rng.pick(&["==", "!="]);
-    Some(format!("({a} {op} {b})"))
+    let (v, tv) = scalars[rng.below(scalars.len())];
+    let rt = format_compact!("&{}", tv.render());
+    let init = if rng.below(2) == 0 { "[rr]" } else { "rr" };
+    Some(
+        format_compact!(
+            "{{ let rr = &{v}; let ru: [{rt}, Array<{rt}>] = {init}; (rr {op} ru) == (ru {op} rr) }}"
+        )
+        .into_string(),
+    )
 }
 
 /// A format a value round-trips through.

@@ -17,21 +17,22 @@ use std::{
     time::Duration,
 };
 
-/// Default soak mix, as CPU shares `fuzz:generate:reactive:typemorph`,
+/// Default soak mix, as CPU shares `fuzz:generate:reactive:typemorph[:repl]`,
 /// the first three weighted by measured findings per CPU-second.
-const DEFAULT_MIX: &str = "50:25:25:10";
+const DEFAULT_MIX: &str = "50:25:25:10:5";
 
 /// The compile rate, in percent, below which `gen-check` fails: the
 /// generator is type-correct by construction, so a template that turned
 /// ill-typed shows here before it wastes a soak's subjects.
 const GEN_CHECK_FLOOR: f64 = 95.0;
 
-/// Parse a `fuzz:generate:reactive:typemorph` CPU-share mix. Shares are
-/// relative; the pool normalizes them.
+/// Parse a `fuzz:generate:reactive:typemorph[:repl]` CPU-share mix. A 4-part
+/// spec leaves `repl` at 0 for compatibility with existing launch scripts.
+/// Shares are relative; the pool normalizes them.
 fn parse_mix(spec: &str) -> Result<[f64; graphix_fuzz::SOURCES]> {
     let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() != graphix_fuzz::SOURCES {
-        bail!("mix must be fuzz:generate:reactive:typemorph, got {spec:?}");
+    if parts.len() != graphix_fuzz::SOURCES && parts.len() != graphix_fuzz::SOURCES - 1 {
+        bail!("mix must be fuzz:generate:reactive:typemorph[:repl], got {spec:?}");
     }
     let mut out = [0.0; graphix_fuzz::SOURCES];
     for (i, p) in parts.iter().enumerate() {
@@ -293,6 +294,8 @@ fn runs_subjects_in_process(cmd: &str) -> bool {
             | "selfcheck-one"
             | "minimize-one"
             | "typemorph-one"
+            | "repl-one"
+            | "repl-check"
             | "gen-check"
             | "reactive-check"
             | "regress"
@@ -635,6 +638,99 @@ async fn cmd_selfcheck(args: &[String]) -> ExitCode {
         println!("selfcheck FAILED — {} flaky traces", flaky.len());
         ExitCode::FAILURE
     }
+}
+
+/// Parse `[n] [seed]` or `--iterations N` / `--seed S` starting at `args[2]`.
+fn parse_count_seed_flags(
+    args: &[String],
+    default_n: usize,
+    default_seed: u64,
+) -> (usize, u64) {
+    let mut n = default_n;
+    let mut seed = default_seed;
+    let mut pos = 0usize;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iterations" | "-n" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    n = v;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--seed" | "-s" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    seed = v;
+                    i += 2;
+                    continue;
+                }
+            }
+            s if s.starts_with("--iterations=") => {
+                if let Ok(v) = s["--iterations=".len()..].parse() {
+                    n = v;
+                }
+                i += 1;
+                continue;
+            }
+            s if s.starts_with("--seed=") => {
+                if let Ok(v) = s["--seed=".len()..].parse() {
+                    seed = v;
+                }
+                i += 1;
+                continue;
+            }
+            s => {
+                if pos == 0 {
+                    if let Ok(v) = s.parse() {
+                        n = v;
+                    }
+                    pos += 1;
+                } else if pos == 1 {
+                    if let Ok(v) = s.parse() {
+                        seed = v;
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    (n, seed)
+}
+
+async fn cmd_repl_check(args: &[String]) -> ExitCode {
+    let (n, seed) = parse_count_seed_flags(args, 100, 1);
+    let (total, findings) =
+        on_all_cores(graphix_fuzz::repl_fuzz::repl_check(n, seed, timeout())).await;
+    for (sess, f) in &findings {
+        println!("REPL FINDING {}: {}", sess.name, f.render());
+        for (i, inp) in sess.inputs.iter().enumerate() {
+            println!("    input {i}: {}", inp.replace('\n', "\\n"));
+        }
+    }
+    println!("repl-check: {total} sessions (seed={seed}), {} findings", findings.len());
+    if findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+async fn cmd_image_fuzz(args: &[String]) -> Result<ExitCode> {
+    let (iterations, seed) = parse_count_seed_flags(args, 500, 1);
+    let stats = graphix_fuzz::image_fuzz::run_image_fuzz(iterations, seed, timeout())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for f in &stats.findings {
+        println!("IMAGE FINDING {f}");
+    }
+    println!(
+        "image-fuzz: iterations={} seed={seed}, errors={}, accepted={}, \
+         rollback_checks={}, findings={}",
+        stats.iterations,
+        stats.errors,
+        stats.accepted,
+        stats.rollback_checks,
+        stats.findings.len()
+    );
+    Ok(if stats.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 async fn cmd_typemorph_scan(args: &[String], reactive: bool) -> ExitCode {
@@ -983,6 +1079,25 @@ async fn main() -> Result<ExitCode> {
             }
         }
         Some("typemorph-scan") => Ok(cmd_typemorph_scan(&args, reactive).await),
+        Some("repl-check") => Ok(cmd_repl_check(&args).await),
+        Some("repl-one") => {
+            let budget = parent_budget(&args, campaign_timeout);
+            let code = read_stdin()?;
+            let verdict = match graphix_fuzz::repl_fuzz::ReplSession::parse(code.trim()) {
+                Err(e) => format!("harness\n{e}\n"),
+                Ok(sess) => {
+                    match graphix_fuzz::repl_fuzz::check_repl_session(&sess, budget).await
+                    {
+                        Ok(None) => "agree\n".to_string(),
+                        Ok(Some(f)) => format!("finding\n{}\n{}\n", f.key(), f.render()),
+                        Err(e) => format!("harness\n{e}\n"),
+                    }
+                }
+            };
+            finish_child(&args, &verdict)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("image-fuzz") => cmd_image_fuzz(&args).await,
         Some("detcheck") => Ok(cmd_detcheck(&args, reactive).await),
         Some("gen-batch") => {
             let out_path = args
@@ -1090,11 +1205,13 @@ async fn main() -> Result<ExitCode> {
         Some(cmd @ ("check" | "run")) => cmd_run_or_check(cmd, &args).await,
         _ => bail!(
             "usage: graphix-fuzz <check|run|minimize|typemorph> <file>  |  \
-             graphix-fuzz soak [iters] [seed] [fuzz:generate:reactive:typemorph]  |  \
+             graphix-fuzz soak [iters] [seed] [fuzz:generate:reactive:typemorph[:repl]]  |  \
              graphix-fuzz <fuzz|generate> [iters] [seed] [--reactive]  |  \
              graphix-fuzz <gen|gen-check> [n] [seed] [--reactive]  |  \
              graphix-fuzz reactive-check [n] [seed]  |  \
              graphix-fuzz typemorph-scan [n] [seed]  |  \
+             graphix-fuzz repl-check [n] [seed]  |  \
+             graphix-fuzz image-fuzz [--iterations N] [--seed S]  |  \
              graphix-fuzz selfcheck [iters] [seed]  |  \
              graphix-fuzz <regress|fusecheck> [--bless]"
         ),
@@ -1455,5 +1572,15 @@ mod tests {
                 panic!("leak witness {name} refused: {err}");
             }
         }
+    }
+
+    #[test]
+    fn parse_mix_accepts_four_or_five_shares() {
+        let four = parse_mix("50:25:25:10").unwrap();
+        assert_eq!(four, [50.0, 25.0, 25.0, 10.0, 0.0]);
+        let five = parse_mix(DEFAULT_MIX).unwrap();
+        assert_eq!(five, [50.0, 25.0, 25.0, 10.0, 5.0]);
+        assert!(parse_mix("50:25:25").is_err());
+        assert!(parse_mix("50:25:25:10:5:1").is_err());
     }
 }

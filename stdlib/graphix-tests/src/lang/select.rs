@@ -14467,3 +14467,114 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "ok");
     FuseExpect::Jit
 );
+
+run!(
+    nested_3deep_pattern_on_mutually_recursive_typedef_select_bind,
+    r#"{
+    type A = [`Node(B), `Leaf(i64)];
+    type B = [`Node(A), `Val(i64)];
+    let run_one = |x: (A, i64)| select x {
+        (v, k) => select v {
+            `Node(`Val(m)) => m + k,
+            `Node(`Node(`Leaf(m))) => m + k,
+            `Node(`Node(`Node(_))) => k,
+            `Leaf(m) => m
+        }
+    };
+    [
+        run_one((`Node(`Val(1)), 1)),
+        run_one((`Node(`Node(`Leaf(10))), 5)),
+        run_one((`Node(`Node(`Node(`Val(9)))), 7)),
+        run_one((`Leaf(4), 9))
+    ]
+}"#,
+    i64s(&[2, 15, 7, 4]);
+    FuseExpect::Jit
+);
+
+run!(
+    nested_3deep_pattern_on_mutually_recursive_typedef_missing_case_refused,
+    r#"{
+    type A = [`Node(B), `Leaf(i64)];
+    type B = [`Node(A), `Val(i64)];
+    let x: (A, i64) = (`Node(`Val(1)), 1);
+    select x {
+        (v, k) => select v {
+            `Node(`Val(m)) => m + k,
+            `Node(`Node(`Leaf(m))) => m + k,
+            `Leaf(m) => m
+        }
+    }
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    nested_multi_field_patterns_on_mutually_recursive_typedef_select_bind,
+    r#"{
+    type A = [`Node({inner: B, tag: [`T, `F]}), `Leaf(i64)];
+    type B = [`Node({inner: A, tag: [`T, `F]}), `Val(i64)];
+    let eval = |x: (A, i64)| select x {
+        (v, k) => select v {
+            `Node({inner: `Val(m), tag: `T}) => m + k,
+            `Node({inner: `Val(m), tag: `F}) => m,
+            `Node({inner: `Node({inner: `Leaf(m), tag: _}), tag: _}) => m + k,
+            `Node({inner: `Node({inner: `Node(_), tag: _}), tag: _}) => k,
+            `Leaf(m) => m
+        }
+    };
+    [
+        eval((`Node({inner: `Val(1), tag: `T}), 2)),
+        eval((`Node({inner: `Val(1), tag: `F}), 2)),
+        eval((`Node({inner: `Node({inner: `Leaf(5), tag: `T}), tag: `F}), 3)),
+        eval((`Node({inner: `Node({inner: `Node({inner: `Val(0), tag: `T}), tag: `F}), tag: `T}), 9)),
+        eval((`Leaf(4), 1))
+    ]
+}"#,
+    i64s(&[3, 1, 8, 9, 4]);
+    FuseExpect::Jit
+);
+
+run!(
+    nested_partial_struct_inside_single_struct_matches,
+    r#"{
+    let ps: [{a: i64, b: i64}, {a: i64, b: i64, c: string}] = { a: 1, b: 5 };
+    let direct = select { inner: ps, k: 2 } {
+        { inner: { b, .. }, k } => b + k
+    };
+    let run_one = |s: [{a: i64, b: i64}, {a: i64, b: i64, c: string}]|
+        select { inner: s, k: 2 } {
+            { inner: { b, .. }, k } => b + k
+        };
+    [
+        direct,
+        run_one({ a: 1, b: 5 }),
+        run_one({ a: 1, b: 10, c: "hi" })
+    ]
+}"#,
+    i64s(&[7, 7, 12]);
+    FuseExpect::Jit
+);
+
+run!(
+    nested_partial_struct_inside_tuple_and_variant_in_single_struct_matches,
+    r#"{
+    let run_tup = |ps: [{a: i64, b: i64}, {a: i64, b: i64, c: string}]|
+        select { pair: (ps, 1), k: 2 } {
+            { pair: ({ b, .. }, n), k } => b + n + k
+        };
+    let run_var = |ps: [{a: i64, b: i64}, {a: i64, b: i64, c: string}]|
+        select { v: `Wrap(ps), k: 2 } {
+            { v: `Wrap({ b, .. }), k } => b + k
+        };
+    [
+        run_tup({ a: 1, b: 5 }),
+        run_tup({ a: 1, b: 10, c: "hi" }),
+        run_var({ a: 1, b: 5 }),
+        run_var({ a: 1, b: 10, c: "hi" })
+    ]
+}"#,
+    i64s(&[8, 13, 7, 12]);
+    FuseExpect::Jit
+);

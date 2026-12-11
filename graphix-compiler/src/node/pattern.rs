@@ -1650,21 +1650,30 @@ impl StructPatternNode {
         })
     }
 
-    /// [`Self::realign`] after a check by bounds, where `typ` may be a
-    /// union of struct types one struct pattern takes: where they put a
-    /// field it names at different places, the pattern reads its fields
-    /// by name ([`StructWidth::Named`]).
+    /// Realign struct field indices and widths against the decided `typ`.
+    /// Where `typ` is a union of struct types that put a field it names at
+    /// different places or have different field counts, the pattern reads its
+    /// fields by name ([`StructWidth::Named`]).
     pub(super) fn realign_decided(&mut self, env: &Env, typ: &Type) -> Result<()> {
         ensure_sufficient(|| {
             let Self::Struct { binds, width, all: _ } = self else {
                 let Some(ts) = self.decided_children(env, typ) else { return Ok(()) };
                 return self.realign_children(ts, &mut |p, t| p.realign_decided(env, t));
             };
+            if let Some(fields) = struct_fields(env, typ) {
+                *width = StructWidth::Exact(fields.len());
+                for (name, index, p) in binds.iter_mut() {
+                    let Some(i) = fields.iter().position(|(n, _, _)| n == name) else {
+                        bail!("no such struct field {name} in {typ}")
+                    };
+                    *index = i;
+                    p.realign_decided(env, &fields[i].1)?;
+                }
+                return Ok(());
+            }
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if struct_fields(env, typ).is_some()
-                || typ.union_members(env, &mut members).is_err()
-            {
-                return self.realign_with(env, typ, true);
+            if typ.union_members(env, &mut members).is_err() {
+                return Ok(());
             }
             let taken = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>| {
                 width.admits(fs.len())
@@ -1700,29 +1709,6 @@ impl StructPatternNode {
                 false => StructWidth::Named(named),
             };
             Ok(())
-        })
-    }
-
-    fn realign_with(&mut self, env: &Env, typ: &Type, inferred: bool) -> Result<()> {
-        ensure_sufficient(|| {
-            let Some(ts) = self.child_types(env, typ, inferred) else { return Ok(()) };
-            let sub = self.children_inferred(inferred);
-            match self {
-                Self::Struct { binds, width, all: _ } => {
-                    if let Some(fields) = struct_fields(env, typ) {
-                        *width = StructWidth::Exact(fields.len())
-                    }
-                    for ((name, index, p), t) in binds.iter_mut().zip(ts) {
-                        let Some((t, i)) = t else {
-                            bail!("no such struct field {name} in {typ}")
-                        };
-                        *index = i;
-                        p.realign_with(env, &t, sub)?
-                    }
-                    Ok(())
-                }
-                _ => self.realign_children(ts, &mut |p, t| p.realign_with(env, t, sub)),
-            }
         })
     }
 
@@ -3624,6 +3610,73 @@ mod tests {
         assert!(node.may_admit(&ctx.env, &scr));
         let part = node.matched_part(&ctx.env, &scr);
         assert!(part.is_some(), "expected matched_part for StructWidth::Named");
+        Ok(())
+    }
+
+    #[test]
+    fn realign_decided_descends_into_nested_partial_struct_inside_single_struct()
+    -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let ctx = &mut state.cx;
+        let ori = Arc::new(Origin::default());
+
+        let bind_direct = parse_one(
+            "let x: { inner: [{a: i64, b: i64}, {a: i64, b: i64, c: string}], k: i64 } = 0",
+        )?;
+        let crate::expr::ExprKind::Bind(bd) = &bind_direct.kind else { unreachable!() };
+        let scr_direct = bd.typ.clone().unwrap().scope_refs(&scope.lexical);
+        let pat_direct = parse_one("let { inner: { b, .. }, k } = 0")?;
+        let crate::expr::ExprKind::Bind(pbd) = &pat_direct.kind else { unreachable!() };
+        let mut node = StructPatternNode::compile_shape(
+            ctx,
+            &pbd.pattern,
+            Holder::Let,
+            &scope,
+            pat_direct.pos,
+            ori.clone(),
+        )?;
+        node.realign_decided(&ctx.env, &scr_direct)?;
+        let StructPatternNode::Struct { width, binds, .. } = &node else {
+            panic!("expected outer Struct")
+        };
+        assert_eq!(*width, StructWidth::Exact(2));
+        let StructPatternNode::Struct { width: inner_w, .. } = &binds[0].2 else {
+            panic!("expected inner Struct")
+        };
+        assert_eq!(*inner_w, StructWidth::Named(1));
+        assert!(node.may_admit(&ctx.env, &scr_direct));
+
+        // Also through a tuple inside a single concrete struct.
+        let bind_tup = parse_one(
+            "let x: { pair: ([{a: i64, b: i64}, {a: i64, b: i64, c: string}], i64), k: i64 } = 0",
+        )?;
+        let crate::expr::ExprKind::Bind(bt) = &bind_tup.kind else { unreachable!() };
+        let scr_tup = bt.typ.clone().unwrap().scope_refs(&scope.lexical);
+        let pat_tup = parse_one("let { pair: ({ b, .. }, n), k } = 0")?;
+        let crate::expr::ExprKind::Bind(pbt) = &pat_tup.kind else { unreachable!() };
+        let mut node_tup = StructPatternNode::compile_shape(
+            ctx,
+            &pbt.pattern,
+            Holder::Let,
+            &scope,
+            pat_tup.pos,
+            ori,
+        )?;
+        node_tup.realign_decided(&ctx.env, &scr_tup)?;
+        let StructPatternNode::Struct { binds: outer_b, .. } = &node_tup else {
+            panic!("expected outer Struct")
+        };
+        let (_, _, pair_pat) =
+            outer_b.iter().find(|(n, _, _)| n == "pair").expect("expected pair field");
+        let StructPatternNode::Slice { binds: tup_b, .. } = pair_pat else {
+            panic!("expected tuple Slice")
+        };
+        let StructPatternNode::Struct { width: inner_w, .. } = &tup_b[0] else {
+            panic!("expected inner Struct")
+        };
+        assert_eq!(*inner_w, StructWidth::Named(1));
+        assert!(node_tup.may_admit(&ctx.env, &scr_tup));
         Ok(())
     }
 

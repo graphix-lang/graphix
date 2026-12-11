@@ -9,6 +9,7 @@ use super::{
     types::{self, GenType, I64, NumTy},
 };
 use crate::mutate::Rng;
+use compact_str::format_compact;
 
 pub(super) struct GenModule {
     /// Wrapper file sections: `m{i}.gx` and, unless the bare-module
@@ -264,6 +265,59 @@ pub(super) fn gen_module(
         inner.push(fname.clone(), fty.clone());
         public.push((fname, fty));
     }
+    // Select inside the module (for `Solving::absorb` select-ID shifting
+    // across sibling interface modules) and, for later modules, a deferred
+    // select plus a cross-module select over an earlier sibling's public fn.
+    if idx == 0 && chance(rng, 0.7) {
+        let msel_body = "let msel = |x: i64| -> i64 select (x % i64:2) { i64:0 => x + i64:1, _ => x * i64:2 };\n";
+        gx.push_str(msel_body);
+        gxi.push_str("val msel: fn(x: i64) -> i64;\n");
+        let fty = GenType::func(vec![I64], I64);
+        inner.push("msel".into(), fty.clone());
+        public.push(("msel".into(), fty));
+    } else if idx > 0 && chance(rng, 0.85) {
+        stats.cross_module_select = true;
+        let deferred = if !ctx.codecs {
+            "let dsel = |k: i64| -> i64 { \
+               let a = never(); \
+               let b = select (a, i64:0) { (`Wrap(v), _) => v, _ => `Foo(i64:1) }; \
+               let y = select b { `Foo(n) => n + k }; \
+               a <- select (k % i64:2) { i64:0 => `Wrap(`Foo(i64:3)), _ => `Other }; \
+               y \
+             };\n"
+        } else {
+            "let dsel = |k: i64| -> i64 { \
+               let route = |x| select (x, i64:0) { (`Wrap(`Foo(n)), _) => n + k, _ => k }; \
+               route(select (k % i64:2) { i64:0 => `Wrap(`Foo(i64:3)), _ => `Other }) \
+             };\n"
+        };
+        gx.push_str(deferred);
+        gxi.push_str("val dsel: fn(k: i64) -> i64;\n");
+        let dty = GenType::func(vec![I64], I64);
+        inner.push("dsel".into(), dty.clone());
+        public.push(("dsel".into(), dty));
+        if let Some((callee, ptys, rty)) = &cross {
+            let args: Vec<String> =
+                ptys.iter().map(|t| exprs::gen_typed(&inner, rng, t, 1)).collect();
+            let call = format!("{callee}({})", args.join(", "));
+            let xbody = match rty {
+                GenType::Num(NumTy::I64) => {
+                    format!("select ({call}) {{ i64:0 => k + i64:1, v => v + k }}")
+                }
+                GenType::Bool => {
+                    format!("select ({call}) {{ true => k + i64:1, false => k }}")
+                }
+                _ => format!(
+                    "select ({call}, k) {{ (_, n) if n > i64:0 => n + i64:1, (_, n) => n }}"
+                ),
+            };
+            gx.push_str(&format!("let xsel = |k: i64| -> i64 {xbody};\n"));
+            gxi.push_str("val xsel: fn(k: i64) -> i64;\n");
+            let xty = GenType::func(vec![I64], I64);
+            inner.push("xsel".into(), xty.clone());
+            public.push(("xsel".into(), xty));
+        }
+    }
     // Optional abstract type: `type T;` in the interface, a hidden
     // concrete def in the impl, constructor + accessor registered as main
     // vocabulary over `GenType::Abstract`, so T values flow first-class.
@@ -273,6 +327,18 @@ pub(super) fn gen_module(
     } else {
         Vec::new()
     };
+    if idx > 0 && public.iter().any(|(n, _)| n == "dsel") {
+        let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+        let v = ctx.fresh();
+        stmts.push(format!("let {v} = {mname}::dsel({arg})"));
+        ctx.push(v, I64);
+    }
+    if idx > 0 && public.iter().any(|(n, _)| n == "xsel") {
+        let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+        let v = ctx.fresh();
+        stmts.push(format!("let {v} = {mname}::xsel({arg})"));
+        ctx.push(v, I64);
+    }
     // Register the public lambdas in main under their absolute paths,
     // road prefixes stripped.
     let plain = |fty: &GenType| {
@@ -398,12 +464,52 @@ pub(super) fn gen_dynamic_module(
     let single_name_grant = chance(rng, 0.25);
     let mut src = String::new();
     let use_private_abstract = !single_name_grant && chance(rng, 0.3);
+    let use_sig_typedef =
+        !single_name_grant && !use_private_abstract && chance(rng, 0.55);
+    let mut sig = String::new();
+    let sig_td_rec = use_sig_typedef && chance(rng, 0.5);
     if use_private_abstract {
         src.push_str(
             "type PrivC = Abstract<i64>;\n\
              impl Eq for PrivC { let eq = |a, b| a.0 == b.0 };\n\
              impl Display for PrivC { let fmt = |c| \"C<[c.0]>\" };\n",
         );
+    } else if use_sig_typedef {
+        stats.dyn_sig_typedef = true;
+        if sig_td_rec {
+            sig.push_str(
+                "type Tree = [`Leaf(i64), `Step(Wrap<Tree>)]; \
+                 type Wrap<'a>; \
+                 val wrap: fn(x: i64) -> Tree; \
+                 val depth: fn(t: Tree) -> i64; ",
+            );
+            src.push_str(
+                "type Wrap<'a> = Abstract<'a>;\n\
+                 let wrap = |x: i64| -> Tree `Step(Wrap(`Leaf(x)));\n\
+                 let depth = |t: Tree| -> i64 select t { \
+                   `Leaf(k) => k, \
+                   `Step(w) => select w.0 { `Leaf(k) => k + i64:1, _ => i64:0 } \
+                 };\n",
+            );
+        } else {
+            sig.push_str(
+                "type Pair = (Item, i64); \
+                 type Item = [`Tag(Opaq), `Num(i64)]; \
+                 type Opaq; \
+                 impl Eq for Opaq; \
+                 val mk_p: fn(x: i64) -> Pair; \
+                 val un_p: fn(p: Pair) -> i64; ",
+            );
+            src.push_str(
+                "type Opaq = Abstract<i64>;\n\
+                 impl Eq for Opaq { let eq = |a, b| a.0 == b.0 };\n\
+                 let mk_p = |x: i64| -> Pair (`Tag(Opaq(x)), x + i64:1);\n\
+                 let un_p = |p: Pair| -> i64 select p.0 { \
+                   `Tag(o) => select o == Opaq(p.1) { true => o.0, false => o.0 + p.1 }, \
+                   `Num(k) => k + p.1 \
+                 };\n",
+            );
+        }
     }
     // optional hidden binding, used through capture, never in the sig
     if chance(rng, 0.4) {
@@ -417,7 +523,6 @@ pub(super) fn gen_dynamic_module(
         inner.push(h, I64);
     }
     let nfns = 1 + rng.below(2);
-    let mut sig = String::new();
     let mut public: Vec<(String, GenType)> = Vec::new();
     for i in 0..nfns {
         let fname = format!("g{i}");
@@ -475,7 +580,10 @@ pub(super) fn gen_dynamic_module(
     if sig_mismatch {
         sig.push_str("val absent: fn(x: i64) -> i64; ");
     }
-    let core_only = !single_name_grant && !use_private_abstract && chance(rng, 0.2);
+    let core_only = !single_name_grant
+        && !use_private_abstract
+        && !use_sig_typedef
+        && chance(rng, 0.2);
     let base_imports = if single_name_grant {
         "use core; use array::len;"
     } else if core_only {
@@ -504,6 +612,17 @@ pub(super) fn gen_dynamic_module(
     let call = format!("{dname}::{fname}({})", args.join(", "));
     stmts.push(super::dynamic_module_use(&v, &status, &fallback, &call));
     ctx.push(v, (**ret).clone());
+    if use_sig_typedef {
+        let arg = exprs::gen_typed(ctx, rng, &I64, 1);
+        let vp = ctx.fresh();
+        let td_call = if sig_td_rec {
+            format!("{dname}::depth({dname}::wrap({arg}))")
+        } else {
+            format!("{dname}::un_p({dname}::mk_p({arg}))")
+        };
+        stmts.push(super::dynamic_module_use(&vp, &status, "i64:0", &td_call));
+        ctx.push(vp, I64);
+    }
     if !syntax_err && !sig_mismatch && !core_only {
         for (fname, fty) in public {
             let alias = ctx.fresh();
@@ -549,7 +668,8 @@ fn gen_abstract_section(
         concrete.render()
     ));
     let aty = GenType::Abstract { module: mname.to_string(), boxed: false };
-    if chance(rng, 0.6) {
+    let has_tr = chance(rng, 0.6);
+    if has_tr {
         let override_default = chance(rng, 0.5);
         let decl = "trait Tr { val tv: fn(self) -> i64; val tw: fn(self) -> i64 = |s| tv(s) + i64:1 };\n";
         let tw = if override_default {
@@ -659,7 +779,7 @@ fn gen_abstract_section(
     }
     reg(ctx, "mk", vec![I64], aty.clone());
     reg(ctx, "un", vec![aty.clone()], I64);
-    if chance(rng, 0.5) {
+    if chance(rng, 0.7) {
         if has_gxi {
             gxi.push_str(
                 "type B<'a>;\nval mkb: fn(x: 'a) -> B<'a>;\nval unb: fn(b: B<'a>) -> 'a;\n",
@@ -671,11 +791,124 @@ fn gen_abstract_section(
         let bty = GenType::Abstract { module: mname.to_string(), boxed: true };
         reg(ctx, "mkb", vec![I64], bty.clone());
         reg(ctx, "unb", vec![bty.clone()], I64);
+        if chance(rng, 0.75) {
+            stats.param_abstract_cast = true;
+            let generic_cast = chance(rng, 0.5);
+            if has_gxi {
+                if generic_cast {
+                    gxi.push_str("impl<'a> Cast for B<'a>;\n");
+                } else {
+                    gxi.push_str("impl Cast for B<i64>;\nimpl Cast for B<string>;\n");
+                }
+                gxi.push_str(
+                    "impl Eq for B<i64>;\nimpl Ord for B<i64>;\n\
+                     val bmap: fn(a: B<i64>, b: B<i64>) -> i64;\n\
+                     val bcast: fn(x: B<i64>) -> i64;\n",
+                );
+            }
+            if generic_cast {
+                gx.push_str("impl<'a> Cast for B<'a> {};\n");
+            } else {
+                gx.push_str(
+                    "impl Cast for B<i64> { let to_value = |b: B<i64>| b.0 + i64:10 };\n\
+                     impl Cast for B<string> {};\n",
+                );
+            }
+            gx.push_str(
+                "impl Eq for B<i64> { let eq = |a, b| a.0 == b.0 };\n\
+                 impl Ord for B<i64> { let cmp = |a, b| select a.0 > b.0 { \
+                   true => `Less, \
+                   false => select a.0 == b.0 { true => `Equal, false => `Greater } \
+                 } };\n\
+                 let bmap = |a: B<i64>, b: B<i64>| -> i64 { \
+                   let m: Map<B<i64>, i64> = {a => i64:1, b => i64:2}; \
+                   let m2 = map::map(m, |v| v + i64:1); \
+                   map::fold(m2, i64:0, |acc, v| acc + v) \
+                     + map::fold_kv(m2, i64:0, |acc, k, v| acc + unb(k) + v) \
+                 };\n\
+                 let bcast = |x: B<i64>| -> i64 { \
+                   let a: Any = x; \
+                   unb(cast<B<i64>>(a)$) + str::len(unb(cast<B<string>>(a)$)) \
+                 };\n",
+            );
+            reg(ctx, "bmap", vec![bty.clone(), bty.clone()], I64);
+            reg(ctx, "bcast", vec![bty.clone()], I64);
+            let a1 = exprs::gen_typed(ctx, rng, &I64, 1);
+            let a2 = exprs::gen_typed(ctx, rng, &I64, 1);
+            let (vm, vc) = (ctx.fresh(), ctx.fresh());
+            stmts.push(format!(
+                "let {vm} = {mname}::bmap({mname}::mkb({a1}), {mname}::mkb({a2}))"
+            ));
+            stmts.push(format!("let {vc} = {mname}::bcast({mname}::mkb({a1}))"));
+            ctx.push(vm, I64);
+            ctx.push(vc, I64);
+        }
         let arg = exprs::gen_typed(ctx, rng, &I64, 1);
         let v = ctx.fresh();
         stmts.push(format!("let {v} = {mname}::mkb({arg})"));
         ctx.push(v, bty);
         stats.abstract_param = true;
+    }
+    if chance(rng, 0.55) {
+        stats.alias_trait_target = true;
+        let tr_gxi = if has_tr { "impl Tr for H2;\n" } else { "" };
+        let tr_gx =
+            if has_tr { "impl Tr for H2 { let tv = |t| t.0 + i64:3 };\n" } else { "" };
+        let tr_call = if has_tr { " + Tr::tv(H0(x))" } else { "" };
+        if has_gxi {
+            gxi.push_str(&format!(
+                "type H0;\ntype H1 = H0;\ntype H2 = H1;\n\
+                 impl Cast for H2;\nimpl Eq for H2;\n{tr_gxi}\
+                 val htest: fn(x: i64, y: i64) -> i64;\n"
+            ));
+        }
+        let alias_defs = if has_gxi { "" } else { "type H1 = H0;\ntype H2 = H1;\n" };
+        gx.push_str(&format!(
+            "type H0 = Abstract<i64>;\n{alias_defs}\
+             impl Cast for H2 {{}};\n\
+             impl Eq for H2 {{ let eq = |a, b| a.0 % i64:10 == b.0 % i64:10 }};\n\
+             {tr_gx}\
+             let htest = |x: i64, y: i64| -> i64 \
+               cast<i64>(H0(x))$ + select H0(x) == H0(y) {{ true => i64:1, false => i64:0 }}{tr_call};\n"
+        ));
+        reg(ctx, "htest", vec![I64, I64], I64);
+        let (a1, a2) =
+            (exprs::gen_typed(ctx, rng, &I64, 1), exprs::gen_typed(ctx, rng, &I64, 1));
+        let vh = ctx.fresh();
+        stmts.push(format!("let {vh} = {mname}::htest({a1}, {a2})"));
+        ctx.push(vh, I64);
+    }
+    if chance(rng, 0.5) {
+        stats.ctor_labeled_trait = true;
+        let by = 1 + rng.below(7);
+        let sc = 1 + rng.below(4);
+        let ctr_decl = "trait CTr { val shift: fn(?#by: i64, ?#scale: i64, self<'a>, extra: i64) -> i64 };\n";
+        let ctr_impls = "impl CTr for Array<'_> { let shift = |#by = i64:10, #scale = i64:2, xs, extra| array::len(xs) * scale + by + extra };\n\
+                         impl CTr for List<'_> { let shift = |#by = i64:5, #scale = i64:3, xs, extra| list::len(xs) * scale + by + extra };\n";
+        let ctest_body = format_compact!(
+            "let ctest = |x: i64| -> i64 \
+               CTr::shift([x, i64:1], i64:3) \
+               + CTr::shift(#by: i64:{by}, [x], i64:2) \
+               + CTr::shift(#scale: i64:{sc}, #by: i64:{by}, [<x, i64:5>], i64:1);\n"
+        );
+        if has_gxi {
+            gxi.push_str(ctr_decl);
+            gxi.push_str(
+                "impl CTr for Array<'_>;\nimpl CTr for List<'_>;\n\
+                 val ctest: fn(x: i64) -> i64;\n",
+            );
+            gx.push_str(ctr_impls);
+            gx.push_str(&ctest_body);
+        } else {
+            gx.push_str(ctr_decl);
+            gx.push_str(ctr_impls);
+            gx.push_str(&ctest_body);
+        }
+        reg(ctx, "ctest", vec![I64], I64);
+        let a1 = exprs::gen_typed(ctx, rng, &I64, 1);
+        let vc = ctx.fresh();
+        stmts.push(format!("let {vc} = {mname}::ctest({a1})"));
+        ctx.push(vc, I64);
     }
     let arg = exprs::gen_typed(ctx, rng, &I64, 1);
     let v = ctx.fresh();
@@ -752,5 +985,54 @@ mod test {
             }
         }
         assert!(imports >= 20 && headers >= 20, "{imports} imports, {headers} headers");
+    }
+
+    /// Wave 4 module and dynamic-module extensions (cross-module select,
+    /// parameterized `B<'a>` `Cast`/`Eq`/`Ord`, 2-hop alias trait targets,
+    /// constructor labeled traits, dynamic `sig` opaque/forward typedefs)
+    /// typecheck and agree across modes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave4_module_and_dyn_templates_check_and_run() {
+        use super::*;
+        use crate::{check, check_only};
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(60);
+        let mut rng = Rng::new(0x40d5);
+        let mut cfg = GenCfg::default();
+        cfg.p_abstract = 1.0;
+        cfg.p_bare_module = 0.2;
+        let (mut saw_xsel, mut saw_bcast, mut saw_alias, mut saw_ctr, mut saw_dyntd) =
+            (0, 0, 0, 0, 0);
+        for _ in 0..16 {
+            let mut ctx = GenCtx::new();
+            let mut stats = GenStats::default();
+            let mut files = Vec::new();
+            let mut stmts = Vec::new();
+            for idx in 0..2 {
+                let m = gen_module(&mut ctx, &mut rng, &cfg, &mut stats, idx);
+                files.extend(m.files);
+                stmts.extend(m.stmts);
+            }
+            stmts.extend(gen_dynamic_module(&mut ctx, &mut rng, &cfg, &mut stats, 0));
+            saw_xsel += stats.cross_module_select as usize;
+            saw_bcast += stats.param_abstract_cast as usize;
+            saw_alias += stats.alias_trait_target as usize;
+            saw_ctr += stats.ctor_labeled_trait as usize;
+            saw_dyntd += stats.dyn_sig_typedef as usize;
+            let body = format!("{{ {}; i64:0 }}", stmts.join("; "));
+            let prog = files::render(&body, &files);
+            if let Err(e) = check_only(&prog, timeout).await {
+                panic!("module template check_only failed: {e}\n{prog}");
+            }
+            if let Some(d) = check(&prog, timeout).await {
+                panic!("module template diverged: {d:?}\n{prog}");
+            }
+        }
+        assert!(saw_xsel >= 4, "cross_module_select: {saw_xsel}");
+        assert!(saw_bcast >= 4, "param_abstract_cast: {saw_bcast}");
+        assert!(saw_alias >= 4, "alias_trait_target: {saw_alias}");
+        assert!(saw_ctr >= 4, "ctor_labeled_trait: {saw_ctr}");
+        assert!(saw_dyntd >= 2, "dyn_sig_typedef: {saw_dyntd}");
     }
 }

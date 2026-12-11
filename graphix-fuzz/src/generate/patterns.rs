@@ -22,6 +22,7 @@ use super::{
     types::{self, GenType, I64},
 };
 use crate::mutate::Rng;
+use compact_str::{CompactString, format_compact};
 
 /// A generated pattern over one type: its text and whether it can fail
 /// to match. The names it binds are pushed into the ctx.
@@ -277,6 +278,9 @@ pub(super) fn maybe_select(
     if rng.below(16) == 0 {
         return Some(or_pair_select(ctx, rng, ty, d));
     }
+    if *ty == I64 && rng.below(20) == 0 {
+        return Some(nested_partial_struct_select(ctx, rng, d));
+    }
     // nullable coverage mode: null arm + value type-match arm, no wildcard
     if let GenType::Nullable(t) = &scrut_ty {
         if t.is_scalar() && rng.below(2) == 0 {
@@ -521,6 +525,66 @@ pub(super) fn union_select(
         arms.push(format!("{pat} => {body}"));
     }
     format!("select {scrut} {{ {} }}", arms.join(", "))
+}
+
+/// A nested partial struct pattern (`{ b, .. }`) over a union of distinct
+/// struct layouts wrapped inside a tuple, variant, array, struct, or
+/// or-pattern, exercising named-field resolution across layouts.
+pub(super) fn nested_partial_struct_select(
+    ctx: &GenCtx,
+    rng: &mut Rng,
+    d: usize,
+) -> String {
+    let n = exprs::gen_typed(ctx, rng, &I64, d.min(1));
+    let s = exprs::gen_typed(ctx, rng, &GenType::Str, d.min(1));
+    let (uty, init) = match rng.below(3) {
+        0 => (
+            "[{a: i64, b: i64}, {a: i64, b: i64, c: string}]",
+            match rng.below(2) {
+                0 => format!("{{ a: i64:1, b: {n} }}"),
+                _ => format!("{{ a: i64:2, b: {n}, c: {s} }}"),
+            },
+        ),
+        1 => (
+            "[{a: string, b: i64}, {b: i64, c: f64}]",
+            match rng.below(2) {
+                0 => format!("{{ a: {s}, b: {n} }}"),
+                _ => format!("{{ b: {n}, c: f64:2.5 }}"),
+            },
+        ),
+        _ => (
+            "[{a: i64, b: i64, d: bool}, {b: i64, c: string}, {a: string, b: i64, c: i64}]",
+            match rng.below(3) {
+                0 => format!("{{ a: i64:3, b: {n}, d: true }}"),
+                1 => format!("{{ b: {n}, c: {s} }}"),
+                _ => format!("{{ a: {s}, b: {n}, c: i64:9 }}"),
+            },
+        ),
+    };
+    match rng.below(5) {
+        0 => format!(
+            "{{ let ps: {uty} = {init}; select (ps, {n}) {{ ({{ b: i64:42, .. }}, k) => k + i64:100, ({{ b, .. }}, k) => b + k }} }}"
+        ),
+        1 => {
+            let v_init = if rng.below(3) == 0 {
+                format_compact!("`Other({n})")
+            } else {
+                CompactString::const_new("`Wrap(ps)")
+            };
+            format!(
+                "{{ let ps: {uty} = {init}; let pv: [`Wrap({uty}), `Other(i64)] = {v_init}; select pv {{ `Wrap({{ b, .. }}) => b + i64:1, `Other(k) => k }} }}"
+            )
+        }
+        2 => format!(
+            "{{ let ps: {uty} = {init}; let pa: Array<{uty}> = [ps]; select pa {{ [{{ b, .. }}, ..] => b + i64:2, [] => i64:0 }} }}"
+        ),
+        3 => format!(
+            "{{ let ps: {uty} = {init}; select {{ inner: ps, k: {n} }} {{ {{ inner: {{ b, .. }}, k }} => b + k }} }}"
+        ),
+        _ => format!(
+            "{{ let ps: {uty} = {init}; select ({n} % i64:3, ps) {{ (i64:0, {{ b, .. }}) | (i64:1, {{ b, .. }}) => b + i64:5, (_, {{ b, .. }}) => b }} }}"
+        ),
+    }
 }
 
 fn general_select(
