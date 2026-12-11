@@ -20294,3 +20294,99 @@ run!(
     refused("TomlData");
     FuseExpect::None
 );
+
+run!(
+    optional_labeled_fn_bound_in_select_called_with_and_without_label,
+    r#"{
+    let a = select (1, |#d: i64 = 1, x: i64| d + x) {
+        (k, g) => g(k) + g(#d: 3, k)
+    };
+    let b = select (1, |#d: i64 = 1, x: i64| d + x) {
+        (k, g) => g(#d: 3, k) + g(k)
+    };
+    (a, b)
+}"#,
+    prints("[i64:6, i64:6]");
+    FuseExpect::Jit
+);
+
+run!(
+    annotated_variant_optional_labeled_fn_in_select_both_orders,
+    r#"{
+    let v: [`WithOpt(fn(?#d: i64, x: i64) -> i64), `Plain(fn(x: i64) -> i64)] =
+        `WithOpt(|#d: i64 = 1, x: i64| d + x);
+    let a = select v {
+        `WithOpt(g) => g(2) + g(#d: 3, 2),
+        `Plain(f) => f(2)
+    };
+    let b = select v {
+        `WithOpt(g) => g(#d: 3, 2) + g(2),
+        `Plain(f) => f(2)
+    };
+    (a, b)
+}"#,
+    prints("[i64:8, i64:8]");
+    FuseExpect::Jit
+);
+
+run!(
+    unannotated_param_optional_labeled_fn_and_contravariant_arg,
+    r#"{
+    let h1 = |g| g(2) + g(#d: 3, 2);
+    let h2 = |g| g(#d: 3, 2) + g(2);
+    let opt = |#d: i64 = 1, x: i64| d + x;
+    let wide = select (1, |#d: i64 = 1, x: [i64, string]| d) {
+        (k, g) => g(k) + g(#d: 3, "hi")
+    };
+    (h1(opt), h2(opt), wide)
+}"#,
+    prints("[i64:8, i64:8, i64:4]");
+    FuseExpect::Jit
+);
+
+run!(
+    plain_fn_in_select_called_with_label_refused,
+    r#"select (1, |x: i64| x) {
+        (k, g) => g(k) + g(#d: 3, k)
+    }"#,
+    refused("no argument #d");
+    FuseExpect::None
+);
+
+run!(
+    optional_labeled_fn_in_select_wrong_label_type_refused,
+    r#"select (1, |#d: string = "a", x: i64| x) {
+        (k, g) => g(k) + g(#d: 3, k)
+    }"#,
+    refused("type mismatch string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    required_labeled_fn_in_select_called_without_label_refused,
+    r#"select (1, |#d: i64, x: i64| d + x) {
+        (k, g) => g(k) + g(#d: 3, k)
+    }"#,
+    refused("#d is required");
+    FuseExpect::None
+);
+
+run!(
+    rigid_fn_bound_without_label_still_refuses_label,
+    r#"{
+    let h = 'a: fn(x: i64) -> i64 |g: 'a| g(2) + g(#d: 3, 2);
+    0
+}"#,
+    refused("no argument #d");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_fn_mismatched_positional_arity_refused,
+    r#"{
+    let h = |g| g(2) + g(#d: 3, 1, 2);
+    0
+}"#,
+    refused("too many arguments");
+    FuseExpect::None
+);
