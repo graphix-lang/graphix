@@ -854,6 +854,9 @@ pub struct Solving {
     /// already holds arrivals to replay into the copy on the next solve step.
     pending_replay: SmallVec<[(Type, TVar); 4]>,
     draining_replay: bool,
+    /// Copying without a following solve step (standalone `instantiate_through`)
+    /// keeps bound outer lowers in place instead of queuing `pending_replay`.
+    no_replay: bool,
     /// The operand and the result of each `?` or `$` whose operand is not
     /// decided yet; the third is where the payloads of the errors a `?`
     /// raises go, the last the expression checked when it was held.
@@ -1478,6 +1481,7 @@ impl Solving {
             shallow_flowed: _,
             pending_replay,
             draining_replay: _,
+            no_replay: _,
             strips,
             mut chains,
             copied_parts: _,
@@ -3778,6 +3782,12 @@ pub fn instantiate(t: &Type, at: Level) -> Type {
     instantiate_through(t, at, &mut LPooled::take())
 }
 
+/// Replay any queued outer-to-copy bounds on the running check before opening
+/// rigid gates over newly instantiated cells.
+pub fn drain_outer_replay(env: &Env) -> Result<()> {
+    with(|s| s.drain_outer_replay(env)).unwrap_or(Ok(()))
+}
+
 /// [`instantiate`] through `copies`, the cells copied already: a cell it
 /// maps is its copy, any other cell no definition owns is copied into it
 /// once, and every other cell is shared, a bound one as its binding.
@@ -3797,7 +3807,9 @@ pub fn instantiate_through(
     if let Some(t) = with(|s| s.instantiate_into(&t, above, at, copies)) {
         return t;
     }
-    isolated().instantiate_into(&t, above, at, copies)
+    let mut s = isolated();
+    s.no_replay = true;
+    s.instantiate_into(&t, above, at, copies)
 }
 
 /// A standalone solver that leaves cells from earlier tasks untouched so an
@@ -4921,6 +4933,50 @@ fn claim_level_for(p: &TVar, w: &TVar, depth: u32) -> Level {
         }
     }
     target
+}
+
+/// Whether `t` reaches a bound cell outside the scheme being copied (at or
+/// above `above`, not copied into `copies`): its binding may hold arrivals
+/// added after the definition check that the copy's uses have not seen.
+fn has_bound_outer_cell(t: &Type, above: u32, copies: &AHashMap<usize, TVar>) -> bool {
+    fn go(
+        t: &Type,
+        above: u32,
+        copies: &AHashMap<usize, TVar>,
+        seen: &mut AHashSet<usize>,
+    ) -> ControlFlow<()> {
+        ensure_sufficient(|| match t {
+            Type::TVar(u) => {
+                let addr = u.cell_addr();
+                if !seen.insert(addr) {
+                    return ControlFlow::Continue(());
+                }
+                let Some(b) = u.binding() else {
+                    return ControlFlow::Continue(());
+                };
+                let s = shallow(&b);
+                if u.level().depth() <= above
+                    && !u.level().is_generic()
+                    && !copies.contains_key(&addr)
+                    && open(&s).is_none()
+                    && !matches!(s, Type::Bottom)
+                {
+                    return ControlFlow::Break(());
+                }
+                go(&b, above, copies, seen)
+            }
+            t => {
+                if let Some(a) = node_addr(t)
+                    && !seen.insert(a)
+                {
+                    return ControlFlow::Continue(());
+                }
+                t.try_for_each_child(&mut |c| go(c, above, copies, seen))
+            }
+        })
+    }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    go(t, above, copies, &mut seen).is_break()
 }
 
 /// An open cell at `depth` or shallower that `v` is produced into by a use
@@ -6940,25 +6996,31 @@ impl Solving {
             let (told, upper): (SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) =
                 upper.into_iter().partition(settled);
             let orig_lower = lower;
-            let (mut lower, declared, mut upper): (
-                SmallVec<[Type; 1]>,
-                SmallVec<[Type; 1]>,
-                SmallVec<[Type; 1]>,
-            ) = (
-                all(self, &orig_lower, copies),
-                all(self, &declared, copies),
-                all(self, &upper, copies),
-            );
-            upper.extend(told);
-            if !self.scheming && !at.is_generic() {
-                for (orig, copied) in orig_lower.iter().zip(lower.iter()) {
+            let replay = !self.scheming && !at.is_generic() && !self.no_replay;
+            let needs_replay = !used.is_empty() || !upper.is_empty();
+            let mut lower: SmallVec<[Type; 1]> =
+                SmallVec::with_capacity(orig_lower.len());
+            for orig in &orig_lower {
+                let copied = self.copy(orig, above, at, copies);
+                if replay {
                     if let (Type::TVar(u), Type::TVar(w)) =
-                        (&shallow(orig), &shallow(copied))
+                        (&shallow(orig), &shallow(&copied))
                         && w.same_cell(u)
                     {
                         self.wire_outer_flow(w, &n, at);
+                    } else if needs_replay && has_bound_outer_cell(orig, above, copies) {
+                        if !matches!(&shallow(&copied), Type::Bottom) {
+                            self.pending_replay.push((copied, n.clone()));
+                        }
+                        continue;
                     }
                 }
+                lower.push(copied);
+            }
+            let declared: SmallVec<[Type; 1]> = all(self, &declared, copies);
+            let mut upper: SmallVec<[Type; 1]> = all(self, &upper, copies);
+            upper.extend(told);
+            if !self.scheming && !at.is_generic() {
                 for u in from.iter() {
                     if u.level().depth() <= above
                         && !copies.contains_key(&u.cell_addr())
@@ -6992,7 +7054,7 @@ impl Solving {
                     }
                     Type::Bottom => (),
                     t => {
-                        if !self.scheming && !at.is_generic() {
+                        if replay {
                             self.pending_replay.push((t.clone(), n.clone()));
                         } else if !lower.iter().any(|l| strictly_identical(l, t)) {
                             lower.push(t.clone())

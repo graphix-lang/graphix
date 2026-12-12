@@ -269,6 +269,12 @@ fn checked_default(
     judge: Judge,
     join: Option<&mut Join<'_>>,
 ) -> Result<Node> {
+    let mut default_flags = flags;
+    if let DefOrigin::Source { flags: def_flags, .. } = &f.origin {
+        let policy = CFlag::BindBuiltins | CFlag::NoBuiltins;
+        default_flags.remove(policy);
+        default_flags.insert(*def_flags & policy);
+    }
     let restored = f.restore_captures(&mut ctx.env);
     let compiled = ctx.with_restored(f.env.clone(), |ctx| {
         let local_scope = Scope {
@@ -286,7 +292,7 @@ fn checked_default(
         let _level = (matches!(judge, Judge::Check(_)) && !ctx.rec_defs.contains(&f.id))
             .then(|| AtLevel::enter(Level::GENERIC));
         let mut node = f.in_signature(ctx, types.clone(), |ctx| {
-            compile(ctx, flags, expr.clone(), &local_scope, top_id)
+            compile(ctx, default_flags, expr.clone(), &local_scope, top_id)
         })?;
         super::bind::name_value(&mut node, true);
         let res = match types {

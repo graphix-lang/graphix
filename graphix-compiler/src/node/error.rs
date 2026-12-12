@@ -188,7 +188,7 @@ pub struct Catch {
     own_handler: ErrorHandler,
     receipts: Receipts,
     unused_warning: Option<BitFlags<CFlag>>,
-    bind_id: BindId,
+    pub(crate) bind_id: BindId,
     top_id: ExprId,
     /// The boundary this catch polls its handler from.
     polled: Option<BoundaryRef>,

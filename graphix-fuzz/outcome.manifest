@@ -587,6 +587,9 @@ trace	soak-dec10d/03_seq_guard_sibling_nested_catch_draining.gx
 contained	ActivationBudget/ActivationBudget	soak-dec10d/04_par_loop_deferred_raises_activation_budget.gx
 trace	soak-dec11a/01_dead_select_blocks_strip_in_generalize.gx
 trace	soak-dec11a/02_fold_stale_bottom_source_with_firing_init.gx
+trace	soak-dec11b/01_copy_in_bound_outer_cell_default_select.gx
+trace	soak-dec11b/02_checked_default_inherits_bind_builtins.gx
+reject	N: method cmp of trait Ord requires #[pure]: this function is not a pure function of its arguments — its body holds state (a stateful builtin such as `count`, a `<-` to one of its own bindings), acts on the world (an Io builtin such as `println`; `dbg` is allowed), raises to a handler, writes a binding it does not own, reads a written binding (directly, through a derived binding, or through a reference), is async, or reaches such a callee	soak-dec11b/03_pure_refuses_derived_written_and_deref_in_ord_hook.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

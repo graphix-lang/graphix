@@ -2710,14 +2710,17 @@ run!(
 );
 
 // A comparison runs its core-trait impl, which reads what the summary
-// of the comparison cannot see: forked and serial evaluation agree.
+// of the comparison cannot see: forked and serial evaluation agree and
+// `plan_block` keeps the comparison in a separate run after the binding
+// its impl captures.
 run!(
     core_impl_reads_follow_the_plan,
     r#"{
     type Key = Abstract<i64>;
+    let base = 3;
     let n = array::iter([0, 1, 2, 3]);
-    let k = n * 10;
-    let same = Key(n) == Key(n + n * 10);
+    let k = base * 10;
+    let same = Key(n) == Key(n + 30);
     impl Eq for Key { let eq = |a, b| (a.0 + k) == b.0 };
     array::group(same, |i, _| i == 4)
 }"#,
@@ -2725,6 +2728,23 @@ run!(
         Ok(Value::Array(a)) => a.len() == 4 && a.iter().all(|v| *v == Value::Bool(true)),
         _ => false,
     }
+);
+
+run!(
+    core_impl_reads_break_parallel_block_run,
+    r#"{
+    type Key = Abstract<i64>;
+    let base = 3;
+    let k = base * 10;
+    impl Eq for Key { let eq = |a, b| (a.0 + k) == b.0 };
+    #[parallel] {
+        let m = base + 1;
+        Key(base) == Key(base + 30)
+    }
+}"#,
+    refused("reads through a reference or a call the compiler cannot resolve");
+    FuseExpect::None;
+    build_only
 );
 
 // A trait as a method parameter's type is written as in any signature.

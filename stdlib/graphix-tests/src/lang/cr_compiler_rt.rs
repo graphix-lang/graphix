@@ -323,87 +323,105 @@ run!(
 );
 
 // Builtins handed values holding an abstract type (`array::sort`) and map
-// literals/lookups keyed by one run core-trait impls and stay ordered
-// relative to siblings that publish what the impl reads.
-const FORK_SORT_HOOK_READS: &str = r#"{
+// literals keyed by one mark core-trait hook reads (`reads.all`) and do not
+// fork in parallel with siblings that publish a reference (`makes_refs`);
+// without a conflicting publication they run in parallel cleanly.
+const FORK_SORT_HOOK_WRITES_SERIAL: &str = r#"{
   type C = Abstract<i64>;
   let a = 0;
   let seed = 0;
   let r_slot: &i64 = &seed;
-  let r = r_slot;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
-      select (x.0 * *r, y.0 * *r) {
-        (p, q) if p < q => `Less,
-        (p, q) if p > q => `Greater,
+      select (x.0, y.0) {
+        (p, q) if p > q => `Less,
+        (p, q) if p < q => `Greater,
         _ => `Equal
       }
   };
-  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
-  let t = (mk(1), array::map(array::sort([C(a + 10), C(1), C(30)]), |c: C| c.0));
+  let mk = |v: i64| { let y = a + v; r_slot <- once(&y); y };
+  let xs = [C(a + 10), C(1), C(30)];
+  let t = #[parallel] (mk(1), array::sort(xs));
   select a { n if n < 4 => a <- a + 1, _ => never() };
   t
 }"#;
 
-const FORK_MAP_HOOK_READS: &str = r#"{
+const FORK_MAP_HOOK_WRITES_SERIAL: &str = r#"{
   type C = Abstract<i64>;
   let a = 0;
   let seed = 0;
   let r_slot: &i64 = &seed;
-  let r = r_slot;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
-      select (x.0 * *r, y.0 * *r) {
-        (p, q) if p < q => `Less,
-        (p, q) if p > q => `Greater,
+      select (x.0, y.0) {
+        (p, q) if p > q => `Less,
+        (p, q) if p < q => `Greater,
         _ => `Equal
       }
   };
-  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
-  let t = (
+  let mk = |v: i64| { let y = a + v; r_slot <- once(&y); y };
+  let k1 = C(a + 10);
+  let k2 = C(1);
+  let k3 = C(30);
+  let t = #[parallel] (mk(1), {k1 => 1, k2 => 2, k3 => 3});
+  select a { n if n < 4 => a <- a + 1, _ => never() };
+  t
+}"#;
+
+const FORK_SORT_AND_MAP_HOOK_PURE_OK: &str = r#"{
+  type C = Abstract<i64>;
+  let a = 0;
+  impl Eq for C { let eq = |x, y| x.0 == y.0 };
+  impl Ord for C {
+    let cmp = |x, y|
+      select (x.0, y.0) {
+        (p, q) if p > q => `Less,
+        (p, q) if p < q => `Greater,
+        _ => `Equal
+      }
+  };
+  let mk = |v: i64| a + v;
+  let s = #[parallel] (mk(1), array::map(array::sort([C(a + 10), C(1), C(30)]), |c: C| c.0));
+  let m = #[parallel] (
     mk(1),
     map::fold({C(a + 10) => 1, C(1) => 2, C(30) => 3}, 0, |acc: i64, v: i64| acc * 10 + v)
   );
   select a { n if n < 4 => a <- a + 1, _ => never() };
-  t
+  (s, m)
 }"#;
+
+run!(
+    fork_sort_hook_sibling_write_refuses_parallel,
+    FORK_SORT_HOOK_WRITES_SERIAL,
+    refused("#[parallel] has nothing to run in parallel");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    fork_map_hook_sibling_write_refuses_parallel,
+    FORK_MAP_HOOK_WRITES_SERIAL,
+    refused("#[parallel] has nothing to run in parallel");
+    FuseExpect::None;
+    build_only
+);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_builtin_and_map_hook_reads_stay_ordered() -> Result<()> {
-    let want_sort = vec![
-        Value::from([
-            Value::I64(2),
-            Value::from([Value::I64(10), Value::I64(1), Value::I64(30)]),
-        ]),
-        Value::from([
-            Value::I64(0),
-            Value::from([Value::I64(30), Value::I64(11), Value::I64(1)]),
-        ]),
-        Value::from([
-            Value::I64(2),
-            Value::from([Value::I64(1), Value::I64(12), Value::I64(30)]),
-        ]),
-        Value::from([
-            Value::I64(0),
-            Value::from([Value::I64(30), Value::I64(13), Value::I64(1)]),
-        ]),
-        Value::from([
-            Value::I64(2),
-            Value::from([Value::I64(1), Value::I64(14), Value::I64(30)]),
-        ]),
-    ];
-    let want_map = vec![
-        Value::from([Value::I64(2), Value::I64(3)]),
-        Value::from([Value::I64(0), Value::I64(312)]),
-        Value::from([Value::I64(2), Value::I64(213)]),
-        Value::from([Value::I64(0), Value::I64(312)]),
-        Value::from([Value::I64(2), Value::I64(213)]),
-    ];
+    let want: Vec<Value> = (0..=4)
+        .map(|a| {
+            let s = Value::from([
+                Value::I64(a + 1),
+                Value::from([Value::I64(30), Value::I64(a + 10), Value::I64(1)]),
+            ]);
+            let m = Value::from([Value::I64(a + 1), Value::I64(312)]);
+            Value::from([s, m])
+        })
+        .collect();
     for mode in Mode::ALL {
-        assert_eq!(run_delta(FORK_SORT_HOOK_READS, mode).await?.0, want_sort);
-        assert_eq!(run_delta(FORK_MAP_HOOK_READS, mode).await?.0, want_map);
+        assert_eq!(run_delta(FORK_SORT_AND_MAP_HOOK_PURE_OK, mode).await?.0, want);
     }
     Ok(())
 }

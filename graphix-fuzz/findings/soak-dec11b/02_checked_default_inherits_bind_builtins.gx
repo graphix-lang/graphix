@@ -1,0 +1,13 @@
+// `checked_default` must compile an omitted labeled default under the
+// definition's builtin-binding policy flags (`CFlag::BindBuiltins` and
+// `CFlag::NoBuiltins`) rather than the call site's, so a function defined
+// under `BindBuiltins` and passed to a package HOF (`array::map`) elaborates
+// consistently with `--check`. Found by the dec11b soak
+// (`hz0/divergence_000001.gx`).
+{
+  let tm_f = |#tm_d = {
+    let f = |#n = { let f = |@args: bool| -> bool 'core_and; let f = || 42; f() }, x: i64| (x, n);
+    array::map([0, 2, 3], f)
+  }, tm_x: i64| 0;
+  tm_f(0)
+}

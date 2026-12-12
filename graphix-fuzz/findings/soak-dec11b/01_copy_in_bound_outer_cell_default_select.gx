@@ -1,0 +1,15 @@
+// Instantiating a labeled default whose copied cell holds a lower bound on an
+// outer cell that was bound after the definition check (here `a`'s element
+// widened by `add_dur(...)$`) must replay that bound outer type through the
+// copy's `Use::Routed` instead of dumping it straight into `c.lower` (which
+// left Arm 1's `pat.type_predicate` missing `duration` and triggered a runtime
+// coverage hole). Found by the dec11b soak (`hz0/crash_000000.gx`).
+{
+  let a = [
+    0,
+    { let rec f = |n, acc| select n { 0 => acc, _ => { let g = |#d = f(n - 1, acc), x: i64| 4; g(0) } }; f(3, "hi") },
+    sys::time::add_dur(duration:0.s, duration:30.m)$
+  ];
+  let h = |#d = array::map(a, |x| select x { i64 as n => n > 3, _ => x }), x: i64| d;
+  h(0)
+}

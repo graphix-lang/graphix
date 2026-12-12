@@ -435,10 +435,11 @@ async fn never_dispatched_static_callee_is_not_slept() -> Result<()> {
     Ok(())
 }
 
-// Core-trait hook dispatch recomputes captures that changed between dispatches.
+// Core-trait impls require `#[pure]` and refuse capturing a stream derived
+// from an async or stateful source (`array::iter` / `uniq`).
 
 run!(
-    core_trait_hook_sees_capture_changed_between_dispatches,
+    core_trait_hook_capturing_stream_refused,
     r#"{
     type T = Abstract<i64>;
     let n = array::iter([0, 1, 2, 3, 4]);
@@ -449,7 +450,9 @@ run!(
     let h = x == y;
     select n { 4 => (h, x == y), _ => never() }
 }"#,
-    prints("[false, false]")
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
 );
 
 // Alias-spelled abstract instantiations share Eq/Ord dispatch with canonical ones.
@@ -3270,6 +3273,169 @@ run!(
     prints("[true, false]")
 );
 
+run!(
+    pure_core_eq_impl_reading_derived_written_binding_refused,
+    r#"{
+    type C = Abstract<i64>;
+    let a = 0;
+    let b = a % 2;
+    impl Eq for C { let eq = |x, y| (x.0 * b) == (y.0 * b) };
+    a <- 1;
+    C(1) == C(2)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_eq_impl_reading_deref_of_ref_refused,
+    r#"{
+    type C = Abstract<i64>;
+    let seed = 0;
+    let r = &mut seed;
+    impl Eq for C { let eq = |x, y| (x.0 * *r) == (y.0 * *r) };
+    *r <- 1;
+    C(1) == C(2)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_ord_impl_reading_aliased_ref_slot_refused,
+    r#"{
+    type C = Abstract<i64>;
+    let a = 0;
+    let seed = 0;
+    let r_slot: &i64 = &seed;
+    let r = r_slot;
+    impl Ord for C {
+        let cmp = |x, y| select (x.0 * *r, y.0 * *r) {
+            (p, q) if p < q => `Less,
+            (p, q) if p > q => `Greater,
+            _ => `Equal
+        }
+    };
+    let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
+    (mk(1), {0 => 1, C(1) => 2, C(30) => 3})
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_core_eq_impl_comparing_refs_refused,
+    r#"{
+    type C = Abstract<i64>;
+    let x = 0;
+    let y = 0;
+    let r1 = &x;
+    let r2 = &y;
+    impl Eq for C { let eq = |a, b| (r1 == r2) && a.0 == b.0 };
+    C(1) == C(1)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_stateful_init_binding_refused,
+    r#"{
+    let a = 0;
+    let c = count(a);
+    #[pure]
+    let f = |x: i64| x + c;
+    f(1)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_user_stateful_helper_init_refused,
+    r#"{
+    let h = |x: i64| count(x);
+    let c = h(0);
+    #[pure]
+    let f = |x: i64| x + c;
+    f(1)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_select_bind_of_written_refused,
+    r#"{
+    let a = 0;
+    let res = select a {
+        n => {
+            #[pure]
+            let f = |x: i64| x + n;
+            f(1)
+        }
+    };
+    a <- 1;
+    res
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_catch_binder_refused,
+    r#"{
+    let out: Any = null;
+    catch(e) {
+        #[pure]
+        let f = |x: i64| (x, e);
+        out <- f(1)
+    };
+    let _: i64 = error(`E)?;
+    out
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_fn_reading_pure_hook_result_over_constants_allowed,
+    r#"{
+    type K = Abstract<i64>;
+    impl Eq for K { let eq = |a, b| a.0 == b.0 };
+    let eq = K(1) == K(2);
+    #[pure]
+    let f = |x: i64| (x == 1) == eq;
+    f(2)
+}"#,
+    is(Value::Bool(true))
+);
+
+run!(
+    pure_fn_reading_pure_hook_result_over_written_refused,
+    r#"{
+    type K = Abstract<i64>;
+    impl Eq for K { let eq = |a, b| a.0 == b.0 };
+    let a = 0;
+    let eq = K(a) == K(2);
+    #[pure]
+    let f = |x: i64| (x == 1) == eq;
+    a <- 1;
+    f(2)
+}"#,
+    refused("reads a written binding");
+    FuseExpect::None;
+    build_only
+);
+
 // Core-trait impls refuse direct self-dispatch (`a == b`, `a < b`, `"[w]"`)
 // naming `{param}.0`, allow structural recursion in `select` arms, and hash
 // the payload when `Eq::hash` returns `self`.
@@ -3745,4 +3911,55 @@ run!(
     (array::group(a, |n, _| n == 2), b)
 }"#,
     prints("[[i64:1, i64:11], i64:5]")
+);
+
+run!(
+    default_replays_bound_outer_cell_into_select,
+    r#"{
+    let a = [
+        0,
+        {
+            let rec f = |n, acc| select n {
+                0 => acc,
+                _ => { let g = |#d = f(n - 1, acc), x: i64| 4; g(0) }
+            };
+            f(3, "hi")
+        },
+        sys::time::add_dur(duration:0.s, duration:30.m)$
+    ];
+    let h = |#d = array::map(a, |x| select x { i64 as n => n > 3, _ => x }), x: i64| d;
+    h(0)
+}"#,
+    prints("[false, true, duration:30.m]")
+);
+
+run!(
+    default_replays_bound_outer_cell_into_select_dynamic,
+    r#"{
+    let a = [
+        0,
+        {
+            let rec f = |n, acc| select n {
+                0 => acc,
+                _ => { let g = |#d = f(n - 1, acc), x: i64| 4; g(0) }
+            };
+            f(3, "hi")
+        },
+        sys::time::add_dur(duration:0.s, duration:30.m)$
+    ];
+    let h = |#d = array::map(a, |x| select x { i64 as n => n > 3, _ => x }), x: i64| d;
+    let hh = h;
+    hh <- h;
+    hh(0)
+}"#,
+    prints("[false, true, duration:30.m]")
+);
+
+run!(
+    checked_default_inherits_definition_bind_builtins,
+    r#"{
+    let f = |#n = { let f = |@args: bool| -> bool 'core_and; let f = || 42; f() }, x: i64| (x, n);
+    array::map([0, 2, 3], f)
+}"#,
+    prints("[[i64:0, i64:42], [i64:2, i64:42], [i64:3, i64:42]]")
 );

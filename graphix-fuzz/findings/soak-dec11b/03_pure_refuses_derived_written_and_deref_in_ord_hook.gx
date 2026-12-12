@@ -1,0 +1,24 @@
+// expect: reject
+// `#[pure]` (required on core traits such as `Ord`) must refuse bodies that
+// dereference a reference (`*r`) or capture a binding derived from a written
+// variable (`let r = r_slot; r_slot <- ...`), preventing stateful core-trait
+// hooks from diverging between node-walk caching and fused kernel recomputation.
+// Found by the dec11b soak (`ryouko/divergence_000000.gx`).
+{
+  type C = Abstract<i64>;
+  let a = 0;
+  let seed = 0;
+  let r_slot: &i64 = &seed;
+  let r = r_slot;
+  impl Ord for C {
+    let cmp = |x, y| select { let tm_f = |tm_x: i64| ((x.0 * *r, y.0 * *r)); tm_f(0) } {
+      (p, q) if p < q => `Less,
+      (p, q) if p > q => `Greater,
+      _ => `Equal
+    }
+  };
+  let mk = |v: i64| { let y = 1 - 2 * (a % 2); r_slot <- once(&y); y + v };
+  let t = (mk(1), {{ let tm_f = |#tm_d = (C(a + 10)), tm_x: i64| tm_x; tm_f(0) } => 1, C(1) => 2, C(30) => 3});
+  select a { n if n < 4 => a <- a + 1, _ => never() };
+  t
+}

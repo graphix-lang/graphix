@@ -30,6 +30,7 @@ use crate::{
         },
         module::Module,
         op::compared_refs,
+        select::Select,
         seq_machine::{SeqCapture, SeqMachine},
     },
     profile::{self, Phase},
@@ -49,13 +50,14 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{cell::OnceCell, collections::hash_map::Entry, ptr, sync::atomic::Ordering};
 
-/// Direct reads of an unwritten `let`'s initializer (including its static
-/// callees), kept on [`CompileCtx`] for transitive read closure in `seq`
-/// and `seqq` planning.
+/// Direct reads and initializer purity of an unwritten binding (including
+/// its static callees), kept on [`CompileCtx`] for transitive read closure
+/// in `seq`/`seqq` planning and `#[pure]` verification.
 #[derive(Clone, Default)]
 pub(crate) struct BindReads {
     all: bool,
     refs: bool,
+    impure: bool,
     ids: Box<[BindId]>,
 }
 
@@ -66,7 +68,7 @@ impl Pack for BindReads {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let bits = self.all as u8 | (self.refs as u8) << 1;
+        let bits = self.all as u8 | (self.refs as u8) << 1 | (self.impure as u8) << 2;
         buf.put_u8(bits);
         encode_varint(self.ids.len() as u64, buf);
         for id in self.ids.iter() {
@@ -77,7 +79,7 @@ impl Pack for BindReads {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
-        if bits > 3 {
+        if bits > 7 {
             return Err(PackError::InvalidFormat);
         }
         let n = decode_varint(buf)? as usize;
@@ -85,7 +87,12 @@ impl Pack for BindReads {
         for _ in 0..n {
             ids.push(BindId::decode(buf)?);
         }
-        Ok(Self { all: bits & 1 != 0, refs: bits & 2 != 0, ids: ids.into_boxed_slice() })
+        Ok(Self {
+            all: bits & 1 != 0,
+            refs: bits & 2 != 0,
+            impure: bits & 4 != 0,
+            ids: ids.into_boxed_slice(),
+        })
     }
 }
 
@@ -134,6 +141,10 @@ struct StaticCallGraph<'a> {
     /// `let` bindings met (excluding `SeqCapture` and bare `Lambda` literals),
     /// for recording unwritten bindings' initializer reads.
     binds: LPooled<Vec<&'a Bind>>,
+    /// `select` nodes whose arms bind pattern variables.
+    selects: LPooled<Vec<&'a Select>>,
+    /// `catch` error binders, which receive runtime error events.
+    catches: LPooled<Vec<BindId>>,
 }
 
 impl<'a> StaticCallGraph<'a> {
@@ -150,6 +161,8 @@ impl<'a> StaticCallGraph<'a> {
             forks: LPooled::take(),
             captures: LPooled::take(),
             binds: LPooled::take(),
+            selects: LPooled::take(),
+            catches: LPooled::take(),
         }
     }
 
@@ -244,6 +257,21 @@ fn walk_static_graph<'a>(
                         NodeView::Lambda(_) => (),
                         _ => graph.binds.push(b),
                     }
+                    return;
+                }
+                NodeView::Select(sel) => {
+                    let mut has_bind = false;
+                    for (p, _) in sel.arms.iter() {
+                        p.structure_predicate.ids(&mut |_| has_bind = true);
+                        if has_bind {
+                            graph.selects.push(sel);
+                            break;
+                        }
+                    }
+                    return;
+                }
+                NodeView::Catch(c) => {
+                    graph.catches.push(c.bind_id);
                     return;
                 }
                 _ => return,
@@ -507,9 +535,12 @@ impl NoLoopAt {
 pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     let _profile = profile::phase(Phase::Analysis);
     let graph = collect_static_graph(root, None);
-    let facts = infer_effects(&graph, ctx);
+    let bind_purity = record_bind_reads(&graph, ctx);
+    let mut facts = infer_effects(&graph, ctx);
+    while mark_impure_binds(&bind_purity, &facts, ctx) {
+        facts = infer_effects(&graph, ctx);
+    }
     mark_recursion(&graph, &facts, ctx);
-    record_bind_reads(&graph, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
     for f in graph.parallels.iter() {
@@ -631,9 +662,12 @@ pub(crate) fn analyze_bound_callee(
     {
         graph.add_self_bind(sb, g.instance_id());
     }
-    let facts = infer_effects(&graph, ctx);
+    let bind_purity = record_bind_reads(&graph, ctx);
+    let mut facts = infer_effects(&graph, ctx);
+    while mark_impure_binds(&bind_purity, &facts, ctx) {
+        facts = infer_effects(&graph, ctx);
+    }
     mark_recursion(&graph, &facts, ctx);
-    record_bind_reads(&graph, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
     let parallels =
@@ -669,7 +703,9 @@ fn check_def_assertions(
         graph.instances.values().map(|g| g.id()).collect();
     let mut i = 0;
     while i < pending.len() {
-        let Some(d) = lambda_def(ctx, pending[i].id).filter(|d| covered.contains(&d.id))
+        let is_covered = covered.contains(&pending[i].id);
+        let Some(d) = lambda_def(ctx, pending[i].id)
+            .filter(|_| is_covered || pending[i].kind == DefAssertionKind::Pure)
         else {
             i += 1;
             continue;
@@ -688,6 +724,10 @@ fn check_def_assertions(
                 pending[i].said = true;
             }
             return Err(anyhow!("{msg}").at(&pending[i].spec));
+        }
+        if !is_covered {
+            i += 1;
+            continue;
         }
         let a = &mut pending[i];
         if a.kind == DefAssertionKind::Pure && !a.said && d_facts.io {
@@ -737,10 +777,46 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
-fn captures_written(d: &LambdaDef, ctx: &CompileCtx) -> bool {
-    let mut written = false;
-    d.captured_ids(&mut |id| written |= ctx.var_written(id));
-    written
+fn var_varies(
+    id: BindId,
+    bind_reads: &IntMap<BindId, BindReads>,
+    ctx: &CompileCtx,
+) -> bool {
+    let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut stack: LPooled<Vec<BindId>> = LPooled::take();
+    stack.push(id);
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if ctx.var_written(cur) {
+            return true;
+        }
+        for alias in ctx.static_callees.variable(cur) {
+            if alias != cur && !seen.contains(&alias) {
+                stack.push(alias);
+            }
+        }
+        let Some(deps) = bind_reads.get(&cur) else {
+            continue;
+        };
+        if deps.refs || deps.impure {
+            return true;
+        }
+        for &dep in deps.ids.iter() {
+            if !seen.contains(&dep) {
+                stack.push(dep);
+            }
+        }
+    }
+    false
+}
+
+fn captures_varying(d: &LambdaDef, ctx: &CompileCtx) -> bool {
+    let bind_reads = ctx.bind_reads.lock();
+    let mut varying = false;
+    d.captured_ids(&mut |id| varying |= var_varies(id, &bind_reads, ctx));
+    varying
 }
 
 pub(crate) fn assertion_failure(
@@ -754,13 +830,14 @@ pub(crate) fn assertion_failure(
     let said = |s: &str| Some(CompactString::from(s));
     match kind {
         DefAssertionKind::Pure => {
-            (!d_facts.is_pure_function() || captures_written(d, ctx)).then(|| {
+            (!d_facts.is_pure_function() || captures_varying(d, ctx)).then(|| {
                 CompactString::from(
                     "#[pure]: this function is not a pure function of its arguments — \
                      its body holds state (a stateful builtin such as `count`, a `<-` to \
                      one of its own bindings), acts on the world (an Io builtin such as \
                      `println`; `dbg` is allowed), raises to a handler, writes a binding \
-                     it does not own, reads a written binding, is async, or reaches such \
+                     it does not own, reads a written binding (directly, through a \
+                     derived binding, or through a reference), is async, or reaches such \
                      a callee",
                 )
             })
@@ -844,12 +921,15 @@ fn infer_effects(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> InstanceFacts
     let mut bodies: LPooled<IntMap<LambdaInstanceId, BodyFacts>> = LPooled::take();
     let mut callers: LPooled<IntMap<LambdaInstanceId, SmallVec<[LambdaInstanceId; 4]>>> =
         LPooled::take();
-    for (iid, g) in graph.instances.iter() {
-        let b = body_facts(g, graph, ctx);
-        for callee in b.callees.iter() {
-            callers.entry(*callee).or_default().push(*iid);
+    {
+        let bind_reads = ctx.bind_reads.lock();
+        for (iid, g) in graph.instances.iter() {
+            let b = body_facts(g, graph, ctx, &bind_reads);
+            for callee in b.callees.iter() {
+                callers.entry(*callee).or_default().push(*iid);
+            }
+            bodies.insert(*iid, b);
         }
-        bodies.insert(*iid, b);
     }
     let mut eff: InstanceFacts =
         bodies.keys().map(|id| (*id, LambdaFacts::PURE)).collect();
@@ -883,9 +963,14 @@ fn def_facts(d: &LambdaDef) -> LambdaFacts {
 /// Reduce one instance body (nested lambda bodies excluded) to its
 /// [`BodyFacts`]. A `<-` counts as state only when its target is one
 /// of the body's own bindings.
-fn body_facts(g: &GXLambda, graph: &StaticCallGraph<'_>, ctx: &CompileCtx) -> BodyFacts {
+fn body_facts(
+    g: &GXLambda,
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
+    bind_reads: &IntMap<BindId, BindReads>,
+) -> BodyFacts {
     let mut callees = SmallVec::new();
-    let known = walk_body(g, ctx, &mut |cs| {
+    let known = walk_body(g, ctx, bind_reads, &mut |cs| {
         let unresolved = Unresolved::ASYNC;
         callee_facts(cs, Some(graph), ctx, &unresolved, &mut |iid| callees.push(iid))
     });
@@ -937,7 +1022,8 @@ pub(crate) fn def_body_facts(
             false
         }
     };
-    let facts = walk_body(g, ctx, &mut |cs| match cs.fnode().view() {
+    let bind_reads = ctx.bind_reads.lock();
+    let facts = walk_body(g, ctx, &bind_reads, &mut |cs| match cs.fnode().view() {
         NodeView::Ref(r) if param(r.id, &mut calls) => LambdaFacts::PURE,
         // a trait method resolves by its receiver at typecheck1
         NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
@@ -995,6 +1081,7 @@ pub(crate) fn for_each_call(g: &GXLambda, f: &mut dyn FnMut(&CallSite)) {
 fn walk_body(
     g: &GXLambda,
     ctx: &CompileCtx,
+    bind_reads: &IntMap<BindId, BindReads>,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     let body = g.body();
@@ -1020,7 +1107,7 @@ fn walk_body(
     };
     let mut known = LambdaFacts::PURE;
     fusion::for_each_node(body, &mut |n| {
-        let e = node_facts(n, ctx, OwnTargets::Bound(&is_local), call);
+        let e = node_facts(n, ctx, OwnTargets::Bound(&is_local), Some(bind_reads), call);
         if gxdbg_effect() {
             if e.effect.is_async() {
                 eprintln!("EFFECT-ASYNC-NODE node={}", n.spec());
@@ -1058,6 +1145,7 @@ fn node_facts(
     n: &Node,
     ctx: &CompileCtx,
     own: OwnTargets,
+    bind_reads: Option<&IntMap<BindId, BindReads>>,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     match n.view() {
@@ -1087,11 +1175,21 @@ fn node_facts(
         },
         NodeView::Module(m) if is_dynamic_module(m) => LambdaFacts::ASYNC,
         NodeView::Ref(r) => match own {
-            OwnTargets::Bound(local) if !local(r.id) && ctx.var_written(r.id) => {
+            OwnTargets::Bound(local)
+                if !local(r.id)
+                    && match bind_reads {
+                        Some(br) => var_varies(r.id, br, ctx),
+                        None => ctx.var_written(r.id),
+                    } =>
+            {
                 LambdaFacts::READS_WRITTEN
             }
             OwnTargets::Bound(_) | OwnTargets::All => LambdaFacts::PURE,
         },
+        NodeView::Deref(_) => LambdaFacts::READS_WRITTEN,
+        NodeView::Eq(_) | NodeView::Ne(_) if compares_places(n, &ctx.env) => {
+            LambdaFacts::READS_WRITTEN
+        }
         NodeView::Bind(_)
         | NodeView::Never(_)
         | NodeView::Module(_)
@@ -1119,7 +1217,6 @@ fn node_facts(
         | NodeView::ArraySlice(_)
         | NodeView::MapRef(_)
         | NodeView::ByRef(_)
-        | NodeView::Deref(_)
         | NodeView::Add(_)
         | NodeView::Sub(_)
         | NodeView::Mul(_)
@@ -2118,7 +2215,7 @@ fn arm_sleeps(ctx: &CompileCtx, node: &Node, sleeps: &mut bool) {
                 *sleeps = f.raises || f.recurses || f.io;
             }
             _ => {
-                let facts = node_facts(n, ctx, OwnTargets::All, &mut |cs| {
+                let facts = node_facts(n, ctx, OwnTargets::All, None, &mut |cs| {
                     callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
                 });
                 *sleeps = facts.sleeps() || calls_recursive(n, ctx);
@@ -2337,7 +2434,7 @@ pub(crate) fn region_facts(n: &Node, ctx: &CompileCtx) -> RegionFacts {
     fusion::for_each_node(n, &mut |x| {
         f.hooks |= runs_hooks(x, ctx);
         f.recurses |= calls_recursive(x, ctx);
-        let facts = node_facts(x, ctx, OwnTargets::All, &mut |cs| {
+        let facts = node_facts(x, ctx, OwnTargets::All, None, &mut |cs| {
             callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
         });
         f.raises |= facts.event;
@@ -3427,32 +3524,139 @@ fn plan_runs(
     runs.drain(..).collect()
 }
 
-/// Record the direct reads of every unwritten `let` initializer met in `graph`
-/// (static callees included, excluding `seq` step `Bind`s whose steps sleep
-/// once passed) on [`CompileCtx::bind_reads`] so `seq` and `seqq` planning
-/// closes reads transitively across batches and dynamic closures.
-fn record_bind_reads(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
-    if graph.binds.is_empty() {
-        return;
+struct BindPurity {
+    ids: SmallVec<[BindId; 2]>,
+    callees: SmallVec<[LambdaInstanceId; 2]>,
+    step_deps: SmallVec<[BindId; 2]>,
+}
+
+fn rhs_purity(
+    rhs: &Node,
+    graph: &StaticCallGraph<'_>,
+    ctx: &CompileCtx,
+) -> (bool, SmallVec<[LambdaInstanceId; 2]>) {
+    let mut impure = false;
+    let mut callees: SmallVec<[LambdaInstanceId; 2]> = SmallVec::new();
+    fusion::for_each_node(rhs, &mut |n| {
+        if impure {
+            return;
+        }
+        let f = node_facts(n, ctx, OwnTargets::All, None, &mut |cs| {
+            callee_facts(cs, Some(graph), ctx, &Unresolved::ASYNC, &mut |iid| {
+                callees.push(iid);
+            })
+        });
+        if !f.is_pure_function() {
+            impure = true;
+        }
+    });
+    if impure {
+        callees.clear();
     }
-    let mut step_binds: LPooled<AddrSet> = LPooled::take();
-    for (m, _) in graph.machines.iter() {
-        for s in m.steps.iter() {
-            for n in s.nodes.iter() {
-                if let NodeView::Bind(b) = n.view() {
-                    step_binds.insert(b as *const Bind as usize);
+    (impure, callees)
+}
+
+fn mark_impure_binds(
+    deferred: &[BindPurity],
+    facts: &InstanceFacts,
+    ctx: &CompileCtx,
+) -> bool {
+    if deferred.is_empty() {
+        return false;
+    }
+    let mut map = ctx.bind_reads.lock();
+    let mut changed = false;
+    for bp in deferred {
+        let already = bp.ids.iter().all(|id| map.get(id).is_some_and(|r| r.impure));
+        if already {
+            continue;
+        }
+        let impure = bp.callees.iter().any(|c| !facts[c].is_pure_function())
+            || bp.step_deps.iter().any(|dep| var_varies(*dep, &map, ctx));
+        if impure {
+            for &id in &bp.ids {
+                let entry = map.entry(id).or_default();
+                if !entry.impure {
+                    entry.impure = true;
+                    changed = true;
                 }
             }
         }
     }
-    let mut entries: LPooled<
-        Vec<(SmallVec<[BindId; 2]>, Summary, SmallVec<[LambdaInstanceId; 4]>)>,
-    > = LPooled::take();
-    let mut has_callees = false;
-    for b in graph.binds.iter() {
-        if step_binds.contains(&(*b as *const Bind as usize)) {
-            continue;
+    changed
+}
+
+/// Record the direct reads and initializer purity of every unwritten binding
+/// met in `graph` (`let`, `select` pattern binds, `catch` binders; static
+/// callees included, excluding `seq` step binds' reads whose steps sleep once
+/// passed) on [`CompileCtx::bind_reads`] so `seq`/`seqq` planning and `#[pure]`
+/// close reads transitively across batches and dynamic closures.
+fn record_bind_reads<'a>(
+    graph: &StaticCallGraph<'a>,
+    ctx: &CompileCtx,
+) -> LPooled<Vec<BindPurity>> {
+    let mut deferred: LPooled<Vec<BindPurity>> = LPooled::take();
+    if graph.binds.is_empty() && graph.selects.is_empty() && graph.catches.is_empty() {
+        return deferred;
+    }
+    let mut step_binds: LPooled<AddrSet> = LPooled::take();
+    let mut step_selects: LPooled<AddrSet> = LPooled::take();
+    for (m, _) in graph.machines.iter() {
+        for s in m.steps.iter() {
+            for n in s.nodes.iter() {
+                match n.view() {
+                    NodeView::Bind(b) => {
+                        step_binds.insert(b as *const Bind as usize);
+                    }
+                    NodeView::Select(sel) => {
+                        step_selects.insert(sel as *const Select as usize);
+                    }
+                    _ => (),
+                }
+            }
         }
+    }
+    struct Entry<'a> {
+        ids: SmallVec<[BindId; 2]>,
+        rhs: &'a Node,
+        s: Summary,
+        cs: SmallVec<[LambdaInstanceId; 4]>,
+        impure: bool,
+        is_step: bool,
+    }
+    let mut entries: LPooled<Vec<Entry<'a>>> = LPooled::take();
+    let mut has_callees = false;
+    let mut push_rhs = |ids: SmallVec<[BindId; 2]>, rhs: &'a Node, is_step: bool| {
+        let (impure, purity_callees) = rhs_purity(rhs, graph, ctx);
+        let mut s = Summary::default();
+        let mut cs = SmallVec::new();
+        if !is_step {
+            local_summary(rhs, None, graph, ctx, Detail::Ids, &mut s, &mut cs);
+            has_callees |= !cs.is_empty();
+        }
+        let mut step_deps: SmallVec<[BindId; 2]> = SmallVec::new();
+        if is_step && !impure {
+            let mut refs = Refs::without_callees();
+            rhs.refs(&mut refs);
+            refs.with_external_refs(|d| {
+                if !ids.contains(&d) && !step_deps.contains(&d) {
+                    step_deps.push(d);
+                }
+            });
+        }
+        if !impure && (!purity_callees.is_empty() || !step_deps.is_empty()) {
+            deferred.push(BindPurity {
+                ids: ids.clone(),
+                callees: purity_callees,
+                step_deps,
+            });
+        }
+        if !impure && (is_step || (s.reads.is_empty() && cs.is_empty())) {
+            return;
+        }
+        entries.push(Entry { ids, rhs, s, cs, impure, is_step });
+    };
+    for b in graph.binds.iter() {
         let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
         b.pattern.ids(&mut |id| {
             if !ctx.var_written(id) {
@@ -3462,28 +3666,47 @@ fn record_bind_reads(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
         if ids.is_empty() {
             continue;
         }
-        let mut s = Summary::default();
-        let mut cs = SmallVec::new();
-        local_summary(&b.node, None, graph, ctx, Detail::Ids, &mut s, &mut cs);
-        if s.reads.is_empty() && cs.is_empty() {
+        let is_step = step_binds.contains(&(*b as *const Bind as usize));
+        push_rhs(ids, &b.node, is_step);
+    }
+    for sel in graph.selects.iter() {
+        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+        for (p, _) in sel.arms.iter() {
+            p.structure_predicate.ids(&mut |id| {
+                if !ctx.var_written(id) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            });
+        }
+        if ids.is_empty() {
             continue;
         }
-        has_callees |= !cs.is_empty();
-        entries.push((ids, s, cs));
-    }
-    if entries.is_empty() {
-        return;
+        let is_step = step_selects.contains(&(*sel as *const Select as usize));
+        push_rhs(ids, &sel.arg.node, is_step);
     }
     let sums = has_callees.then(|| {
         instance_summaries(
             graph,
             ctx,
             Detail::Ids,
-            entries.iter().flat_map(|(_, _, cs)| cs.iter().copied()),
+            entries.iter().flat_map(|e| e.cs.iter().copied()),
         )
     });
     let mut map = ctx.bind_reads.lock();
-    for (ids, mut s, cs) in entries.drain(..) {
+    for &id in graph.catches.iter() {
+        if !ctx.var_written(id) {
+            map.entry(id).or_default().impure = true;
+        }
+    }
+    for Entry { ids, rhs, mut s, cs, impure, is_step } in entries.drain(..) {
+        if is_step {
+            if impure {
+                for id in ids {
+                    map.entry(id).or_default().impure = true;
+                }
+            }
+            continue;
+        }
         if let Some(sums) = &sums {
             for c in cs.iter() {
                 if let Some(csum) = sums.get(c) {
@@ -3491,16 +3714,28 @@ fn record_bind_reads(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 }
             }
         }
-        if s.reads.is_empty() {
+        if !impure && s.reads.is_empty() {
             continue;
+        }
+        let mut ext_refs: Option<LPooled<Vec<BindId>>> = None;
+        if s.reads.all && !impure {
+            let mut refs = Refs::without_callees();
+            rhs.refs(&mut refs);
+            let mut v: LPooled<Vec<BindId>> = LPooled::take();
+            refs.with_external_refs(|d| v.push(d));
+            v.sort_unstable();
+            v.dedup();
+            ext_refs = Some(v);
         }
         for id in ids {
             let mut dep_ids: LPooled<Vec<BindId>> = LPooled::take();
             if !s.reads.all {
                 dep_ids.extend(s.reads.ids.iter().copied().filter(|d| *d != id));
                 dep_ids.sort_unstable();
+            } else if let Some(ext) = &ext_refs {
+                dep_ids.extend(ext.iter().copied().filter(|d| *d != id));
             }
-            if !s.reads.all && !s.reads.refs && dep_ids.is_empty() {
+            if !impure && !s.reads.all && !s.reads.refs && dep_ids.is_empty() {
                 continue;
             }
             map.insert(
@@ -3508,11 +3743,13 @@ fn record_bind_reads(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 BindReads {
                     all: s.reads.all,
                     refs: s.reads.refs,
+                    impure,
                     ids: dep_ids.drain(..).collect(),
                 },
             );
         }
     }
+    deferred
 }
 
 /// Close `reads` transitively over the initializers of every unwritten binding
