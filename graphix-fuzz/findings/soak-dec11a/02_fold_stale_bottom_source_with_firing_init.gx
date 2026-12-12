@@ -1,0 +1,18 @@
+// A fused fold over a `STALE_BOTTOM` source must return the source's own
+// `STALE_BOTTOM` tag even when `init` fires, rather than mixing `init`'s
+// cleared `STALE` bit into `exact_stale` and emitting `FRESH_BOTTOM` (which
+// overwrote a `<-` write on the fold's binding in cycle 0+1). Found by the
+// dec11a soak (`hz0/divergence_000000.gx`).
+{
+  let v119: string = {
+    let x = "a";
+    let rx = &mut x;
+    *rx <- "b";
+    let xs: Array<i64> = never();
+    array::fold(xs, *rx, |acc, _| acc)
+  };
+  let r = &mut v119;
+  *r <- "graphix";
+  println("[v119]");
+  0
+}

@@ -2055,3 +2055,27 @@ run!(
     }"#,
     is(Value::I64(42))
 );
+
+// An uncalled inline lambda with a destructuring parameter whose scrutinee
+// fixes to bottom leaves no open scrutinee for its select, so a pending `?`
+// strip over it finishes before its enclosing definition generalizes.
+run!(
+    dead_select_in_raised_lambda_finishes_strip_before_generalize,
+    r#"{
+        let f_body = |x| {
+            ({ let g = |_: i64| error; g(0) })(|(k, v)| select true { true => `Keep(v), false => null })?;
+            x + 1
+        };
+        let f_def = |#d = ({ let g = |_: i64| error; g(0) })(|(k, v)| select true { true => `Keep(v), false => null })?, x| d + x;
+        let app = |g: fn(x: i64) -> i64 throws 'e, y: i64| g(y);
+        let hits = 0;
+        {
+            catch(e) hits <- e ~ (hits + 1);
+            let a = app(f_body, 3);
+            let b = app(f_def, 3);
+            a + b
+        };
+        select hits { 2 => hits, _ => never() }
+    }"#,
+    is(Value::I64(2))
+);

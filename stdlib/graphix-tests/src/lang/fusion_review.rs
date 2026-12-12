@@ -1281,3 +1281,36 @@ run!(
     i64s(&[3, 4, -1]);
     FuseExpect::Jit
 );
+
+// A fold over a standing-bottom source keeps the source's stale-bottom tag
+// even when `init` fires, so it does not overwrite a `<-` write on its
+// binding; a fresh-bottom source still fires bottom.
+run!(
+    fold_over_stale_bottom_source_with_firing_init_stays_stale_bottom,
+    r#"{
+  let x = "a";
+  x <- "b";
+  let xs: Array<i64> = never();
+  let ls: List<i64> = never();
+  let ms: Map<string, i64> = never();
+  let a: string = #[native] array::fold(xs, x, |acc, _| acc);
+  let l: string = #[native] list::fold(ls, x, |acc, _| acc);
+  let m: string = #[native] map::fold(ms, x, |acc, _| acc);
+  a <- "ok_a";
+  l <- "ok_l";
+  m <- "ok_m";
+  let step = 0;
+  step <- select step < 2 { true => step + 1, false => never() };
+  let dyn_xs: Array<i64> = select step { 0 => [1], 1 => never([step]), _ => [2] };
+  let f = #[native] array::fold(dyn_xs, 10, |acc, v| acc + v);
+  let obs = any(step ~! f, step ~ -1);
+  let log: Array<i64> = [];
+  log <- step ~ array::push(log, obs);
+  select array::len(log) { 3 => (a, l, m, log), _ => never() }
+}"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(v) if v.to_string() == r#"["ok_a", "ok_l", "ok_m", [i64:11, i64:-1, i64:12]]"#
+    );
+    FuseExpect::Jit
+);

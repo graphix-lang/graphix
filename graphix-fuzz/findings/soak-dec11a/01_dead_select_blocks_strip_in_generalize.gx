@@ -1,0 +1,12 @@
+// An uncalled inline lambda with a destructuring parameter whose scrutinee
+// fixes to bottom leaves no open scrutinee for its select, so `fix_round`
+// must not treat it as pending and block `?`'s strip from firing before the
+// enclosing definition generalizes (which mutated the quantified scheme cell
+// at `check.end()` and caused check-vs-build refusal on elaboration). Found
+// by the dec11a soak (`katana/divergence_000000.gx`).
+{
+  let f = |#d = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (error); tm_g(0) }; tm_f(0) })(|(k, v)| select true { true => `Keep(v), false => null })?, x| d + x;
+  let app = |g: fn(x: i64) -> i64 throws 'e, y: i64| g(y);
+  let r: [i64, null] = null;
+  app(f, 3)
+}

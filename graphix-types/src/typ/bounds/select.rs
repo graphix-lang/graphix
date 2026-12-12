@@ -1699,6 +1699,15 @@ impl Solving {
         ins
     }
 
+    /// Whether select `id` can still produce values into its pattern
+    /// binders: it has values waiting to route, or it has not routed yet
+    /// and still has an open scrutinee or residue cell.
+    pub(super) fn select_pending(&self, id: usize) -> bool {
+        let s = &self.selects[id];
+        !s.waiting.is_empty()
+            || (!(s.routed || s.instance) && !self.select_ins(id).is_empty())
+    }
+
     /// `t` with a typedef at its top unfolded; a type with no value is
     /// nothing.
     fn expand(&self, env: &Env, t: &Type) -> Type {

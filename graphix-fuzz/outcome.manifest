@@ -585,6 +585,8 @@ trace	soak-dec10d/01_quantified_lower_bound_settled_in_outer_scope_static.gx
 trace	soak-dec10d/02_quantified_lower_bound_settled_in_outer_scope_warm.gx
 trace	soak-dec10d/03_seq_guard_sibling_nested_catch_draining.gx
 contained	ActivationBudget/ActivationBudget	soak-dec10d/04_par_loop_deferred_raises_activation_budget.gx
+trace	soak-dec11a/01_dead_select_blocks_strip_in_generalize.gx
+trace	soak-dec11a/02_fold_stale_bottom_source_with_firing_init.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

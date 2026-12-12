@@ -7192,10 +7192,9 @@ impl Solving {
                     results.push(((Pending::Held, i), open_cells(b)))
                 }
                 // a select nothing has reached yet produces its names too
+                // while an open scrutinee or residue can still route to it
                 for id in 0..self.selects.len() {
-                    let pending = !self.selects[id].waiting.is_empty()
-                        || !(self.selects[id].routed || self.selects[id].instance);
-                    if pending {
+                    if self.select_pending(id) {
                         results.push(((Pending::Select, id), self.select_cells(id)))
                     }
                 }
@@ -7443,11 +7442,10 @@ impl Solving {
                     self.reach(&Type::TVar(v), &mut waiting)
                 }
             }
-            // a select nothing has reached yet names nothing so far
+            // a select nothing has reached yet names nothing so far while
+            // an open scrutinee or residue can still route to it
             for id in 0..self.selects.len() {
-                let pending = !self.selects[id].waiting.is_empty()
-                    || !(self.selects[id].routed || self.selects[id].instance);
-                if pending {
+                if self.select_pending(id) {
                     for v in self.select_cells(id) {
                         self.reach(&Type::TVar(v), &mut waiting)
                     }

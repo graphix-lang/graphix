@@ -585,6 +585,8 @@
 0	soak-dec10d/02_quantified_lower_bound_settled_in_outer_scope_warm.gx
 12	soak-dec10d/03_seq_guard_sibling_nested_catch_draining.gx
 1	soak-dec10d/04_par_loop_deferred_raises_activation_budget.gx
+1	soak-dec11a/01_dead_select_blocks_strip_in_generalize.gx
+2	soak-dec11a/02_fold_stale_bottom_source_with_firing_init.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

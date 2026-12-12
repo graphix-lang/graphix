@@ -19,7 +19,7 @@ use graphix_compiler::{
     expr::{
         ApplyExpr, Arg, ArgKind, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
         ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, SigKind, StructurePattern,
-        TypeDefBody, TypeDefExpr,
+        TypeDefBody, TypeDefExpr, UseItem,
     },
     typ::{TVar, Type, TypeRef},
 };
@@ -310,7 +310,11 @@ pub(crate) fn probes_with_types(
             }
             let StructurePattern::Bind(name) = &b.pattern else { continue };
             let nm = name.to_string();
-            let vrefs = stmt_names(&stmts[si]).refs;
+            let vnames = stmt_names(&stmts[si]);
+            if vnames.glob_use {
+                continue;
+            }
+            let vrefs = vnames.refs;
             let mut uses = 0usize;
             let mut ok = true;
             // a later binder of the name shadows the use; a later binder
@@ -321,6 +325,23 @@ pub(crate) fn probes_with_types(
                     ExprKind::Connect { name, .. } if name.to_string() == nm => {
                         ok = false
                     }
+                    ExprKind::Use { names, .. } if use_items_mention(names, &nm) => {
+                        ok = false
+                    }
+                    ExprKind::Module { value, .. } => match &**value {
+                        ModuleKind::Dynamic { sig, .. }
+                        | ModuleKind::Resolved { sig: Some(sig), .. }
+                            if sig.iter().any(|item| match &item.kind {
+                                SigKind::Use { names, .. } => {
+                                    use_items_mention(names, &nm)
+                                }
+                                _ => false,
+                            }) =>
+                        {
+                            ok = false
+                        }
+                        _ => (),
+                    },
                     _ if binds(n, &nm) || vrefs.iter().any(|r| binds(n, r)) => ok = false,
                     _ => (),
                 });
@@ -794,6 +815,34 @@ pub(crate) struct StmtNames {
     bound: Option<Vec<ArcStr>>,
     pub(crate) refs: HashSet<String>,
     connects: bool,
+    glob_use: bool,
+}
+
+fn collect_use_items(names: &[UseItem], refs: &mut HashSet<String>, glob_use: &mut bool) {
+    for item in names {
+        if item.is_glob() {
+            *glob_use = true;
+            continue;
+        }
+        let s = item.path.to_string();
+        for seg in s.split("::") {
+            let seg = seg.trim_start_matches('/');
+            if !seg.is_empty() && seg != "super" && seg != "package" {
+                refs.insert(seg.to_string());
+            }
+        }
+        refs.insert(s);
+    }
+}
+
+fn use_items_mention(names: &[UseItem], target: &str) -> bool {
+    names.iter().any(|item| {
+        item.is_glob()
+            || item.path.to_string().split("::").any(|seg| {
+                let seg = seg.trim_start_matches('/');
+                seg != "super" && seg != "package" && seg == target
+            })
+    })
 }
 
 pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
@@ -810,6 +859,7 @@ pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
     };
     let mut refs = HashSet::new();
     let mut connects = false;
+    let mut glob_use = false;
     e.fold((), &mut |(), n| match &n.kind {
         ExprKind::Ref { name } => {
             // the full spelling and the leading segment: `dr0::f` depends
@@ -826,9 +876,23 @@ pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
             refs.insert(s);
         }
         ExprKind::Connect { .. } => connects = true,
+        ExprKind::Use { names, .. } => {
+            collect_use_items(names, &mut refs, &mut glob_use);
+        }
+        ExprKind::Module { value, .. } => match &**value {
+            ModuleKind::Dynamic { sig, .. }
+            | ModuleKind::Resolved { sig: Some(sig), .. } => {
+                for item in sig.iter() {
+                    if let SigKind::Use { names, .. } = &item.kind {
+                        collect_use_items(names, &mut refs, &mut glob_use);
+                    }
+                }
+            }
+            _ => (),
+        },
         _ => (),
     });
-    StmtNames { bound, refs, connects }
+    StmtNames { bound, refs, connects, glob_use }
 }
 
 /// Each open name and the cells of open lets it reaches.
@@ -893,6 +957,8 @@ fn permutable(a: &Expr, b: &Expr, open: &Open) -> bool {
     };
     !na.connects
         && !nb.connects
+        && !na.glob_use
+        && !nb.glob_use
         && ba.iter().all(|n| {
             let n = n.to_string();
             !nb.refs.contains(&n) && !bb.iter().any(|m| m.as_str() == n)
@@ -1583,5 +1649,27 @@ mod test {
     fn default_materialize_skips_leaking_defaults() {
         let body = r#"{ let f = |#d = mod m dynamic { sig { val x: i64 }; source "let x = 1" }, y: i64| d; f(0) }"#;
         assert!(bodies(body, TmKind::DefaultMaterialize).is_empty());
+    }
+
+    #[test]
+    fn stmt_permute_and_let_inline_respect_use_and_dynamic_sig_use() {
+        let dyn_sig = r#"{ let g = |x: i64| x + 1; let h = |y: i64| { let _ = mod m dynamic { sig { use super::g; val v: i64 }; source "let v = g(2)" }; y }; (g(1), h(2)) }"#;
+        assert!(
+            bodies(dyn_sig, TmKind::StmtPermute).is_empty(),
+            "stmt-permute must not swap past dynamic module sig `use super::g`"
+        );
+        assert!(
+            bodies(dyn_sig, TmKind::LetInline).iter().all(|b| b.contains("let g =")),
+            "let-inline must not delete `g` when imported by dynamic module sig"
+        );
+        let dyn_glob = r#"{ let g = |x: i64| x + 1; let h = |y: i64| { let _ = mod m dynamic { sig { use super::*; val v: i64 }; source "let v = g(2)" }; y }; (g(1), h(2)) }"#;
+        assert!(
+            bodies(dyn_glob, TmKind::StmtPermute).is_empty(),
+            "stmt-permute must not swap past dynamic module sig glob `use super::*`"
+        );
+        assert!(
+            bodies(dyn_glob, TmKind::LetInline).iter().all(|b| b.contains("let g =")),
+            "let-inline must not delete `g` when dynamic module sig has glob `use`"
+        );
     }
 }

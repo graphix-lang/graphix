@@ -862,18 +862,12 @@ impl SlotFlags {
         let slots_acc = cx.b.use_var(self.accs.stale);
         let src_word = cx.b.ins().band_imm_u(src, FIRE_TEST);
         let src_taint = cx.b.ins().band_imm_u(src, TAINT);
-        r.disc = cx.b.ins().bor(r.disc, src_taint);
-        // a result moved with the source where it reads the source's
-        // elements, or where it is the source's bottom
-        let src_moved = cx.b.ins().band_imm_u(src, MOVED);
-        let src_moved = if self.kind == LoopKind::PassThrough {
-            src_moved
-        } else {
-            const _: () = assert!(MOVED == TAINT >> 2);
-            let bottom = cx.b.ins().ushr_imm_u(src_taint, 2);
-            cx.b.ins().band(src_moved, bottom)
-        };
-        r.disc = cx.b.ins().bor(r.disc, src_moved);
+        // a non-bottom result moved with the source where it reads the
+        // source's elements
+        if self.kind == LoopKind::PassThrough {
+            let src_moved = cx.b.ins().band_imm_u(src, MOVED);
+            r.disc = cx.b.ins().bor(r.disc, src_moved);
+        }
         let acc = if self.kind == LoopKind::Fold {
             let rs = cx.b.ins().band_imm_u(r.disc, STALE);
             cx.b.ins().band(rs, slots_acc)
@@ -881,16 +875,18 @@ impl SlotFlags {
             slots_acc
         };
         let fired_word = cx.b.ins().band_imm_u(acc, FIRE_TEST);
-        r.disc = cx.b.ins().band_imm_u(r.disc, !STALE);
         let stale = self.exact_stale(cx, fired_word, src_word, src_taint);
-        // A fresh-tainted source is an event none of the firing terms
-        // can see (no resize, quiet slots, not empty): fire it here.
+        let untainted = {
+            let d = cx.b.ins().band_imm_u(r.disc, !STALE);
+            cx.b.ins().bor(d, stale)
+        };
+        // A bottom source returns its own tag verbatim (ignoring a Fold's
+        // init tag) while keeping `r.disc`'s payload discriminant intact.
+        let src_tags = cx.b.ins().band_imm_u(src, TAGS);
+        let base_disc = cx.b.ins().band_imm_u(r.disc, !TAGS);
+        let tainted_disc = cx.b.ins().bor(base_disc, src_tags);
         let tainted = cx.b.ins().icmp_imm_s(IntCC::NotEqual, src_taint, 0);
-        let src_fired = cx.b.ins().icmp_imm_s(IntCC::Equal, src_word, 0);
-        let fresh_taint = cx.b.ins().band(tainted, src_fired);
-        let zero = cx.b.ins().iconst(types::I64, 0);
-        let stale = cx.b.ins().select(fresh_taint, zero, stale);
-        r.disc = cx.b.ins().bor(r.disc, stale);
+        r.disc = cx.b.ins().select(tainted, tainted_disc, untainted);
         r
     }
 
