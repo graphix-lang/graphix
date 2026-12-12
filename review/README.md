@@ -24,6 +24,11 @@ of `args.json`. The tool takes a script only from the session's own script
 directory, so copy it there or pass it inline. A run that dies part way is
 resumed with the same script and args: only the missing reviewers run again.
 
+A round narrower than the repository: `REVIEW_SCOPE=compiler` (set for
+`dims.py`) keeps the reviewers of graphix-types and graphix-compiler and
+has each report serious bugs only, and `REVIEW_MODELS=inherit` runs every
+reviewer on the session's model. Neither is set for a full round.
+
 A round includes the four design reviewers (`a-language`, `a-compiler`,
 `a-stdlib`, `a-packages` in `dims.py`), each writing a design assessment
 for `design/REVIEW-<date>.md`. After the round their numbered findings are
@@ -36,8 +41,9 @@ Before a round, edit:
   over about 6,000 lines (`ranged` for one large file, `parts` for a list).
   The run prints files no unit covers and globs that match nothing.
 - `dims.py`: the missions that name what is new, `PREV` (the last review:
-  its repros are re-run in `GROUPS` groups) and `FABLE` (the reviewers that
-  run on Fable; the rest run on Opus).
+  its repros are read from its commit and re-run in groups), `XCRS` (the
+  X'd CRs whose fixes the round verifies, a reviewer per group) and `FABLE`
+  (the reviewers that run on Fable; the rest run on Opus).
 
 When the run ends:
 

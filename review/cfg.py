@@ -6,6 +6,8 @@ import os, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATE = os.environ.get('REVIEW_DATE') or sys.exit('set REVIEW_DATE=YYYY-MM-DD')
+# 'compiler': graphix-types and graphix-compiler only, serious bugs only.
+SCOPE = os.environ.get('REVIEW_SCOPE', 'all')
 STATE = os.path.expanduser(f'~/ptmp/reviews/review-{DATE}')
 WORK = os.path.expanduser(f'~/tmp/review-{DATE}')
 BIN = WORK + '/bin'

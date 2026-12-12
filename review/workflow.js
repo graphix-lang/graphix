@@ -7,8 +7,10 @@ export const meta = {
 }
 
 // args is STATE/args.json, written by review/dims.py:
-// {date, head, state, work, repro, prev: {date, commit}, context, fable: [key], order: [key]}
-// A reviewer named in `fable` runs on Fable, the rest on Opus.
+// {date, head, state, work, repro, prev: {date, commit}, context, scope, fable: [key] | null, order: [key]}
+// A reviewer named in `fable` runs on Fable, the rest on Opus; with no `fable`
+// every reviewer runs on the session's model. scope 'compiler' is a round over
+// graphix-types and graphix-compiler that reports serious bugs only.
 const S = args.state
 const W = args.work
 const B = W + '/bin'
@@ -17,6 +19,28 @@ const REPRO = args.repro
 const REPRO_ABS = '/home/eric/proj/graphix/' + REPRO
 const TAGS = ['bug', 'risk', 'structure', 'style', 'readability', 'perf', 'dead', 'doc-drift', 'test-gap']
 const SEVS = ['critical', 'high', 'medium', 'low']
+const SERIOUS = args.scope === 'compiler'
+const ROUND = SERIOUS
+  ? 'the final review of the Graphix compiler before its release (graphix-types and graphix-compiler: the checker, the node-walk, fusion and the JIT, the runtime, session images), for SERIOUS BUGS ONLY'
+  : 'a full-repository code review of Graphix'
+const PRIORITIES = SERIOUS
+  ? `WHAT COUNTS, and nothing else is reported in this round: a serious correctness defect in the compiler. That is a wrong result; a crash, panic, abort or hang; memory unsafety / UB; type-checker unsoundness (the check accepts a program that then misbehaves); an ordinary valid program refused; the check and the build disagreeing; divergence between the node-walk interpreter and the JIT, between serial and parallel evaluation, between pruned and unpruned walks, between a cold run and a warm image start, or between a program run alone and one a debugger watches; memory or another resource that grows without bound under a steady workload; nondeterminism; exponential time or memory on a program someone would write; a security hole in code that handles external input. NOT reported: performance short of that, structure, style, readability, dead code, doc drift, test gaps, and any defect of medium or low severity.
+Your assignment may name code outside the two compiler crates (the stdlib, the shell, the language server): use it as the way in, and report a serious defect you meet there, but do not go looking there.
+This code has been through five full reviews, an outside review two days ago, and months of differential fuzzing (node-walk against JIT, cold against warm, forked against serial, pruned against unpruned). An engine divergence on a shape the fuzzer's generator makes is unlikely to be left; what the fuzzer cannot see is a bug both engines share (a wrong lowering, a wrong shared helper, a wrong rule), a type-system bug (both engines share the checker), a shape its generator does not make, and anything outside a program's trace (memory, time, the debugger, the cache). Look there. Expect few findings: a reviewer who reads everything and reports none has done the job, and a false alarm this close to release costs more than it is worth.`
+  : `PRIORITIES, in order:
+1. Correctness: wrong results; crashes, panics, aborts or hangs; memory unsafety / UB; type-checker unsoundness (accepts a program that then misbehaves) or incompleteness (refuses a valid one); the check and the build disagreeing; divergence between the node-walk interpreter and the JIT, between serial and parallel evaluation, between pruned and unpruned walks, or between a cold run and a warm image start; resource leaks; nondeterminism; security problems in code that handles external input.
+2. Performance: needless work or allocation on hot paths (per-cycle runtime paths, the typechecker), superlinear algorithms where input size is program- or data-controlled.
+3. Structure: duplicated logic (DRY), needless layers of abstraction, invalid states representable, wrong layering, functions doing too much.
+4. Readability: misleading names; comments that contradict the code or narrate history (Eric's rule: a comment is allowed only for an invariant the types cannot say); dead code; confusing control flow.`
+const TAGS_SEVS = SERIOUS
+  ? `- Tags: bug (wrong behaviour reachable today) or risk (UB or an unsound invariant whose code trace is certain but which you could not reach from a program). No other tag in this round.
+- Severity: critical (UB / memory unsafety; wrong answers or crashes on ordinary programs; unsound typing that crashes the runtime or computes with a value of the wrong type) or high (wrong answer / crash / engine divergence in a reachable less-common case; image corruption; deadlock or hang; unbounded growth; a blowup on an ordinary program). If you are unsure a defect reaches high, it does not: leave it out.`
+  : `- Tags: bug (wrong behaviour reachable today), risk (latent hazard: fragile invariant, unsound API, UB not yet shown reachable), perf, structure, style (repo conventions: grouped \`use\`, anyhow, poolshark pooling, CompactString / ArcStr / LPooled string hierarchy, triomphe::Arc, parking_lot, history comments), readability, dead, doc-drift, test-gap (an important rule with no pin, or a test that cannot fail: name the code change it would miss).
+- Severity: critical (UB / memory unsafety; wrong answers or crashes on ordinary programs; unsound typing that crashes the runtime), high (wrong answer / crash / engine divergence in a reachable less-common case; image corruption; deadlock or hang; a big perf cliff on ordinary programs), medium (edge-case misbehaviour, misleading diagnostics, leaks, fragile invariants likely to break), low (minor).`
+const HOW_MANY = SERIOUS
+  ? `- Every finding is one you would stake the release on: at most ~10, most important first, each shown by a program you ran or by a code trace you are certain of. If the code is sound, say so and return none.`
+  : `- Every structure/readability/perf finding needs a specific, actionable fix that adds no layer of abstraction.
+- Depth over breadth: at most ~20 findings, most important first. No trivia, no rustfmt-level nits, nothing a compiler warning already says. If the code is healthy, say so and return few findings — do not pad.`
 
 const FINDINGS = {
   type: 'object',
@@ -49,17 +73,13 @@ const FINDINGS = {
   required: ['summary', 'findings'],
 }
 
-const PRE = (key) => `You are one reviewer in a full-repository code review of Graphix (/home/eric/proj/graphix, branch main, HEAD ${HEAD}), commissioned by its author Eric. CLAUDE.md (already in your context) holds the project's rules and the intended language semantics: treat it as the spec. Design docs live in design/ (index: design/README.md) and hold the rules as built.
+const PRE = (key) => `You are one reviewer in ${ROUND} (/home/eric/proj/graphix, branch main, HEAD ${HEAD}), commissioned by its author Eric. CLAUDE.md (already in your context) holds the project's rules and the intended language semantics: treat it as the spec. Design docs live in design/ (index: design/README.md) and hold the rules as built.
 
 CONTEXT: ${args.context} Review the code as it stands; a fix that looks narrow (one site of a rule that applies at several, a symptom treated instead of the root cause) is worth a finding.
 
 THERE IS NO VERIFICATION PHASE after you: your report goes into the code as CRs as you write it. So be accurate. Confirm by running wherever you can, and drop a suspicion you could not substantiate rather than report it at low confidence. Precision matters more than count.
 
-PRIORITIES, in order:
-1. Correctness: wrong results; crashes, panics, aborts or hangs; memory unsafety / UB; type-checker unsoundness (accepts a program that then misbehaves) or incompleteness (refuses a valid one); the check and the build disagreeing; divergence between the node-walk interpreter and the JIT, between serial and parallel evaluation, between pruned and unpruned walks, or between a cold run and a warm image start; resource leaks; nondeterminism; security problems in code that handles external input.
-2. Performance: needless work or allocation on hot paths (per-cycle runtime paths, the typechecker), superlinear algorithms where input size is program- or data-controlled.
-3. Structure: duplicated logic (DRY), needless layers of abstraction, invalid states representable, wrong layering, functions doing too much.
-4. Readability: misleading names; comments that contradict the code or narrate history (Eric's rule: a comment is allowed only for an invariant the types cannot say); dead code; confusing control flow.
+${PRIORITIES}
 
 GROUND RULES
 - You are READ-ONLY with respect to the repository, except that you may create repro files under ${REPRO_ABS}/. Never commit, never run a \`cr\` command that writes, never run cargo fmt. Scratch files go under ${W}/work/${key}/ (create it).
@@ -77,11 +97,9 @@ GROUND RULES
 - Comments and docs in this tree go stale fast; trust the code. Where code and CLAUDE.md or a design doc disagree, that is a finding — say which side you believe is wrong. CLAUDE.md drift: put cr_file "CLAUDE.md" with the line; it goes in the summary doc, not a CR.
 
 WHAT TO REPORT
-- Tags: bug (wrong behaviour reachable today), risk (latent hazard: fragile invariant, unsound API, UB not yet shown reachable), perf, structure, style (repo conventions: grouped \`use\`, anyhow, poolshark pooling, CompactString / ArcStr / LPooled string hierarchy, triomphe::Arc, parking_lot, history comments), readability, dead, doc-drift, test-gap (an important rule with no pin, or a test that cannot fail: name the code change it would miss).
-- Severity: critical (UB / memory unsafety; wrong answers or crashes on ordinary programs; unsound typing that crashes the runtime), high (wrong answer / crash / engine divergence in a reachable less-common case; image corruption; deadlock or hang; a big perf cliff on ordinary programs), medium (edge-case misbehaviour, misleading diagnostics, leaks, fragile invariants likely to break), low (minor).
+${TAGS_SEVS}
 - A bug needs evidence "ran" wherever a program can reach the code: save the smallest program that shows it as ${REPRO_ABS}/${key}-<short-slug>.gx (or .sh / .py / .rs) with a header comment giving the title, the exact command, the expected and the observed output, and put that path in repro_path. A bug you could not trigger is a risk unless the code trace is certain. Agreement between engines on a WRONG answer is still a bug: decide the intended value from CLAUDE.md first. Before reporting that the check wrongly refuses or accepts a program, make sure the program is what you think it is: --check the smallest variant that differs only in the point at issue.
-- Every structure/readability/perf finding needs a specific, actionable fix that adds no layer of abstraction.
-- Depth over breadth: at most ~20 findings, most important first. No trivia, no rustfmt-level nits, nothing a compiler warning already says. If the code is healthy, say so and return few findings — do not pad.
+${HOW_MANY}
 
 THE CR (each finding becomes one comment in the code, inserted verbatim)
 - cr_line is the line the comment annotates (the CR is inserted ABOVE it, at that line's indentation); cr_anchor is that line's exact trimmed text. It must be code, never inside a string literal (for a Graphix fixture inside a Rust string, annotate the Rust line that opens the fixture) and never inside a multi-line comment or doc block (annotate the item below it). In .gx/.gxi files it must start an expression, a select arm, an impl/trait method, a struct-literal field or an interface item. In .md files it becomes an HTML comment above the line (never inside a code fence: annotate the line that opens the fence).
@@ -91,10 +109,12 @@ THE CR (each finding becomes one comment in the code, inserted verbatim)
 Your key is "${key}". Your specific assignment is in ${S}/prompts/${key}.md — Read it first, then do the work.`
 
 phase('Review')
-const FABLE = new Set(args.fable)
+const FABLE = new Set(args.fable || [])
 const results = await parallel(args.order.map((key) => () => {
-  const model = FABLE.has(key) ? 'fable' : 'opus'
-  return agent(PRE(key), { label: key, phase: 'Review', schema: FINDINGS, model })
+  const model = args.fable ? (FABLE.has(key) ? 'fable' : 'opus') : 'session'
+  const opts = { label: key, phase: 'Review', schema: FINDINGS }
+  if (args.fable) opts.model = model
+  return agent(PRE(key), opts)
     .then((r) => r ? { key, model, n: r.findings.length } : { key, model, missing: true })
 }))
 
