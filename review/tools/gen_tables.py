@@ -53,8 +53,9 @@ nd = sum(1 for k in res if k.startswith('a-')); nx = sum(1 for k in res if k.sta
 w('## Numbers\n')
 w(f'- Reviewers: {len(res)} ({len(res) - nd - nx} file units, {nx} cross-cutting, {nd} design). Findings: {len(fs)}; '
   f'{sum(f["evidence"] == "ran" for f in fs)} shown by running a program, {sum(f["evidence"] == "read" for f in fs)} by reading.')
-for m in ('fable', 'opus'):
+for m in ('fable', 'opus', 'session'):
     rs = [v for v in res.values() if v['model'] == m]; mf = [f for v in rs for f in v['findings']]
+    if not rs: continue
     hi = sum(f['severity'] in ('critical', 'high') for f in mf)
     w(f'- {m.capitalize()}: {len(rs)} reviewers, {len(mf)} findings ({hi} critical or high, '
       f'{sum(f["evidence"] == "ran" for f in mf)} shown by running).')
