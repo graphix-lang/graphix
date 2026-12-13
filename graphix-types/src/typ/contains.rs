@@ -2863,6 +2863,10 @@ pub(crate) fn find_impl(
     // (t-contains-06)
     // 2026-12-13 gemini: Returned Ok(None) from contains::find_impl whenever
     // t.has_free(); pinned in typ::tests::find_impl_defers_open_free_receiver
+    // 2026-12-13 gemini: Wave 1-B added pending_defaults deferral in
+    // Solving::apply/fix_round so t-contains-find-impl-early-freeze.gx passes
+    // end-to-end; pinned in
+    // lang::cr_types::bounds_use_defaults_defers_open_cell_receiver_until_widened_refused.
     if t.has_free() {
         return Ok(None);
     }

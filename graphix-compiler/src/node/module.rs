@@ -2596,7 +2596,9 @@ impl Module {
         self.loaded.runs = Runs::default();
         if let Some(check) = check {
             self.check_body(ctx)
-                .and_then(|()| check.end(&ctx.env))
+                .and_then(|()| {
+                    ctx.with_restored_mut(&mut self.loaded.env, |ctx| check.end(&ctx.env))
+                })
                 .and_then(|()| crate::check_pending_names(ctx))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
             self.proxy_lambda_defs(ctx);

@@ -1583,3 +1583,571 @@ async fn repl_app_filled_temp_not_aliased_and_seq_fn_first_call_succeeds() -> Re
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    bounds_unifies_enforces_ordered_impl_bound_refused,
+    r#"{
+        trait T { val m: fn(self) -> i64 };
+        impl<'a: Ordered> T for Array<'a> {
+            let m = |s| { let _ = array::sort(s); 0 }
+        };
+        let f = |x: i64| x;
+        T::m([f])
+    }"#,
+    refused("T does not contain Array<fn(x: i64) -> i64>");
+    FuseExpect::None
+);
+
+run!(
+    bounds_type_app_in_union_and_alias_accepted,
+    r#"{
+        let f1 = 'c: Collection |d: 'c<i64>, c: ['c<i64>, null]| opt::or_default(c, d);
+        let r1 = f1([2], [1]);
+        let f2 = 'c: Collection |r: Result<'c<i64>, `E>| r$;
+        let r2 = f2([1]);
+        type Maybe<'a> = ['a, null];
+        let f3 = 'c: Collection |c: 'c<i64>| -> Maybe<'c<i64>> c;
+        let r3 = f3([1]);
+        let f4 = 'c: Collection |x: ['c<i64>, 'b], y: 'b| -> 'b y;
+        let v: [Array<i64>, string] = "hi";
+        let r4 = str::len(f4(v, "ok"));
+        (r1, r2, r3, r4)
+    }"#,
+    prints("[[i64:1], [i64:1], [i64:1], i64:2]")
+);
+
+run!(
+    bounds_trying_rolls_back_met_field_use_refused,
+    r##"{
+        let w = json::read(r#"{"foo": "WRONG"}"#)$;
+        let r = w.foo;
+        let f = |y: &mut 'a, x: [('a, i64), ('b, string)]| 0;
+        let _ = f(&mut w, ({foo: 1}, "bad"));
+        let p: {foo: string} = w;
+        r + 1
+    }"##,
+    refused("string");
+    FuseExpect::None
+);
+
+run!(
+    bounds_set_below_set_unfolds_nested_union_alias,
+    r#"{
+        type Opt<'a> = ['a, null];
+        type Opt2<'a> = Opt<'a>;
+        let f = 'b: string |x: [Opt2<'a>, 'b], y: 'a, z: 'b| (y, z);
+        let v: [Array<i64>, string] = "hi";
+        f(v, [1], "s")
+    }"#,
+    prints(r#"[[i64:1], "s"]"#)
+);
+
+run!(
+    bounds_meets_demands_accepts_compatible_fn_and_shared_ref_upper_bounds,
+    r#"{
+        let f1 = |g: fn(x: i64) -> i64| g(1);
+        let f2 = |g: fn(x: string) -> i64| g("a");
+        let h = |g| (f1(g), f2(g));
+        let r1 = |x: &[i64, string]| *x;
+        let r2 = |x: &[i64, bool]| *x;
+        let hr = |p| { let _ = (r1(p), r2(p)); *p };
+        let v = 7;
+        (h(|x: [i64, string]| 42), hr(&v))
+    }"#,
+    prints("[[i64:42, i64:42], i64:7]")
+);
+
+run!(
+    bounds_extrude_twin_blocks_rigid_escape_refused,
+    r#"{
+        let outer = never();
+        let f = |z: 'a| {
+            let y: 'a = z;
+            let x = never();
+            x <- &mut y;
+            outer <- [x];
+            y
+        };
+        let got = f(10);
+        let r = outer[0]$;
+        *r <- "WRONG";
+        got + 1
+    }"#,
+    refused("outside the definition");
+    FuseExpect::None
+);
+
+run!(
+    bounds_below_union_resolving_filters_loose_by_probe,
+    r#"{
+        let f = |b: [Array<'a>, Array<'b>], a: fn(x: 'a) -> i64, c: fn(x: 'b) -> i64| -> (Array<'a>, Array<'b>) ([], []);
+        let r = f([1], |x: string| 0, |x: i64| 0);
+        select r.1 { [n, ..] => n + 1, [] => 0 }
+    }"#,
+    is(Value::I64(0))
+);
+
+run!(
+    bounds_strip_mixed_chain_and_non_chain_qop,
+    r#"{
+        let out = never();
+        {
+            catch(outer) {
+                let r = select true {
+                    true => outer,
+                    false => error(1)
+                };
+                {
+                    catch(inner) out <- select inner.0.error {
+                        { error: n, .. } => n,
+                        n => n
+                    };
+                    r?
+                }
+            };
+            error(42)?
+        };
+        out
+    }"#,
+    is(Value::I64(42))
+);
+
+run!(
+    bounds_qop_strips_filled_type_app_error_constructor,
+    r#"{
+        trait Id {
+            val id: fn(self<'a>) -> self<'a>;
+        };
+        type ErrBox<'e> = Error<'e>;
+        impl Id for ErrBox<'_> {
+            let id = |x: ErrBox<'a>| x;
+        };
+        let f = |n: i64| #[native] n + 1;
+        let run = 'c: Id |x: 'c<`A>| Id::id(x);
+        let out = never();
+        {
+            catch(e) out <- e.0.error;
+            let b: ErrBox<`A> = error(`A);
+            let r = run(b);
+            let x: i64 = r?;
+            f(x)
+        };
+        out
+    }"#,
+    prints(r#""A""#)
+);
+
+run!(
+    bounds_compared_checks_abstract_representation_refused,
+    r#"{
+        type Wrap<'a> = Abstract<'a>;
+        trait T { val m: fn(self, x: Wrap<'a>) -> bool };
+        impl T for i64 { let m = |s, x| x < x };
+        let g = |z: i64| z;
+        T::m(1, Wrap(g))
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    bounds_fits_enforces_predicates_while_declared_vars_rigid_refused,
+    r#"{
+        let helper = |s: i64| str::parse("42");
+        trait T { val f: fn(self) -> Result<'a, `ParseError(string)> };
+        impl T for i64 { let f = helper };
+        let res: Result<string, `ParseError(string)> = T::f(1);
+        str::len(res$)
+    }"#,
+    refused("Concrete");
+    FuseExpect::None
+);
+
+run!(
+    bounds_within_no_error_strips_unbound_error_payload,
+    r#"{
+        let f = |s: string, x: 'e| -> Result<i64, ['e, `ParseError(string)]>
+            select true { true => str::parse(s), false => error(x) };
+        f("42", `MyErr)$
+    }"#,
+    is(Value::I64(42))
+);
+
+run!(
+    bounds_strip_members_primitive_error_yields_any_payload_refused,
+    r#"{
+        let out = never();
+        let x: [i64, error] = error("boom");
+        let f = |n: i64| #[native] n + 1;
+        {
+            catch(e) out <- f(e.0.error);
+            x?
+        };
+        out
+    }"#,
+    refused("i64 does not contain Any");
+    FuseExpect::None
+);
+
+run!(
+    bounds_may_be_chain_detects_narrowed_chain_subtype_refused,
+    r#"{
+        type FakeChain = { cause: null, error: string, ori: Ori, pos: Pos };
+        let f = 'a: FakeChain |x: 'a| {
+            let out: 'a = never();
+            catch(e) out <- e.0.error;
+            let r = error(x)?;
+            out
+        };
+        let fc: FakeChain = {
+            cause: null,
+            error: "NOT_A_STRUCT",
+            ori: { parent: null, source: `Program, text: "hi" },
+            pos: { line: i32:1, column: i32:1 }
+        };
+        let got: FakeChain = f(fc);
+        (got, got.error)
+    }"#,
+    refused("the error of a chain raised over 'a is not known here");
+    FuseExpect::None
+);
+
+run!(
+    bounds_fixed_checks_undeclared_function_bound_via_within_no_error_refused,
+    r#"{
+        let make_q = 'b: Function + NoError |x: i64| -> Result<'b, `E> {
+            let v: 'b = never();
+            let _ = queuefn(#clock: x, v);
+            never()
+        };
+        let f = 'a: NoError |x: i64| -> Result<'a, `E> make_q(x);
+        let r: Result<fn(i64) -> i64, `E> = f(1);
+        r
+    }"#,
+    refused("Function");
+    FuseExpect::None
+);
+
+run!(
+    bounds_generalize_attaches_left_asked_for_declared_vars_refused,
+    r#"{
+        type Box<'t> = Abstract<'t>;
+        let r = (|x: 'a, y: 'a| { let m = { Box(x) => 1, Box(y) => 2 }; map::len(m) })(|z: i64| z, |z: i64| z + 1);
+        r
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    bounds_outlived_rejects_rigid_in_lower_via_outer_feeder_refused,
+    r#"{
+        let outer = never();
+        let f = |x: 'a| {
+            let y = outer.a;
+            let z = select false { true => y, false => x };
+            z$
+        };
+        outer <- { a: error(`E) };
+        let res: string = f(42);
+        str::len(res)
+    }"#,
+    refused("outside the definition");
+    FuseExpect::None
+);
+
+run!(
+    bounds_copy_frozen_handles_deep_struct_helper_chain,
+    r#"{
+        let g0 = |x: i64| {a: x};
+        let g1 = |x: i64| { let p = g0(x); let q = g0(x); {a: p.a + q.a} };
+        let g2 = |x: i64| { let p = g1(x); let q = g1(x); {a: p.a + q.a} };
+        let g3 = |x: i64| { let p = g2(x); let q = g2(x); {a: p.a + q.a} };
+        let g4 = |x: i64| { let p = g3(x); let q = g3(x); {a: p.a + q.a} };
+        let g5 = |x: i64| { let p = g4(x); let q = g4(x); {a: p.a + q.a} };
+        let g6 = |x: i64| { let p = g5(x); let q = g5(x); {a: p.a + q.a} };
+        let g7 = |x: i64| { let p = g6(x); let q = g6(x); {a: p.a + q.a} };
+        let g8 = |x: i64| { let p = g7(x); let q = g7(x); {a: p.a + q.a} };
+        let g9 = |x: i64| { let p = g8(x); let q = g8(x); {a: p.a + q.a} };
+        let g10 = |x: i64| { let p = g9(x); let q = g9(x); {a: p.a + q.a} };
+        let g11 = |x: i64| { let p = g10(x); let q = g10(x); {a: p.a + q.a} };
+        let g12 = |x: i64| { let p = g11(x); let q = g11(x); {a: p.a + q.a} };
+        let g13 = |x: i64| { let p = g12(x); let q = g12(x); {a: p.a + q.a} };
+        let g14 = |x: i64| { let p = g13(x); let q = g13(x); {a: p.a + q.a} };
+        let g15 = |x: i64| { let p = g14(x); let q = g14(x); {a: p.a + q.a} };
+        let g16 = |x: i64| { let p = g15(x); let q = g15(x); {a: p.a + q.a} };
+        g16(1).a
+    }"#,
+    is(Value::I64(65536))
+);
+
+run!(
+    bounds_specialize_preserves_outer_cell_replay_into_select,
+    r#"{
+        let x = never();
+        let a = [0, "hi", x];
+        let outer = |k| {
+            let h = |y| (k, y, array::map(a, |v| select v { i64 as n => n > 3, _ => v }));
+            h
+        };
+        x <- duration:30.m;
+        outer(1)(0)
+    }"#,
+    prints(r#"[i64:1, i64:0, [false, "hi", duration:30.m]]"#)
+);
+
+run!(
+    bounds_copy_in_updates_use_defaults_level,
+    r#"{
+        trait Tr { val m: fn(?#d: 'q, self) -> 'q };
+        impl Tr for i64 { let m = |#d = |u| u, s| d };
+        let f = |x| Tr::m(x);
+        let outer = |k: i64| {
+            let g = 'a: Any |y: 'a| -> 'a {
+                let r: fn('a) -> 'a = f(1);
+                r(y)
+            };
+            g("hi")
+        };
+        outer(1)
+    }"#,
+    prints(r#""hi""#);
+    FuseExpect::None
+);
+
+run!(
+    bounds_fix_cell_replays_unmet_element_use_refused,
+    r#"{
+        let x = str::parse("bytes:AQID")$;
+        let r: string = x[0]$;
+        let _: bytes = x;
+        str::len(r)
+    }"#,
+    refused("string does not contain u8");
+    FuseExpect::None
+);
+
+run!(
+    bounds_hold_checks_trait_bound_on_non_union_demand_fixed_cell_refused,
+    r#"{
+        let z = str::parse("1")$;
+        let s: string = z;
+        Collection::len(z)
+    }"#,
+    refused("used as string and as '_ctor<'_elem>");
+    FuseExpect::None
+);
+
+run!(
+    bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused,
+    r#"{
+        trait M { val f: fn(self) -> i64 };
+        impl M for i64 { let f = |s| s };
+        let z = str::parse("1")$;
+        let s: string = z;
+        M::f(z)
+    }"#,
+    refused("string does not implement M");
+    FuseExpect::None
+);
+
+run!(
+    bounds_fixed_propagates_conflicting_held_meet_error_refused,
+    r#"{
+        let first = |x: 'a, y: 'a| -> 'a x;
+        let v = never();
+        let a: i64 = v;
+        let p = str::parse("1")$;
+        v <- p;
+        let s = first(v, "s");
+        str::len(s)
+    }"#,
+    refused("used as i64 and as string, and no value is both");
+    FuseExpect::None
+);
+
+run!(
+    bounds_fixed_verifies_rigid_upper_bounds_refused,
+    r#"{
+        let f = |x: 'a| -> 'a {
+            let z = str::parse("1")$;
+            let _: i64 = z;
+            z
+        };
+        let r: string = f("hello");
+        str::len(r)
+    }"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+run!(
+    bounds_meet_skips_bottom_member_in_polymorphic_upper_bound,
+    r#"{
+        let p = str::parse("1")$;
+        let a: i64 = p;
+        (a, opt::is_some(p))
+    }"#,
+    prints("[i64:1, true]")
+);
+
+run!(
+    bounds_watch_rejects_rigid_escape_through_outer_ref_write_refused,
+    r#"{
+        let outer_ref = never();
+        let f = |x: 'a| *outer_ref <- x;
+        let _ = f("NOT_AN_I64");
+        let n = 1;
+        outer_ref <- &mut n;
+        n + 1
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    bounds_watch_rejects_contravariant_rigid_escape_through_outer_ref_refused,
+    r#"{
+        let outer_ref = never();
+        let f = |x: 'a| {
+            let h = |y: 'a| y;
+            *outer_ref <- h
+        };
+        0
+    }"#,
+    refused("outside the definition");
+    FuseExpect::None
+);
+
+run!(
+    bounds_demanded_rechecks_writable_place_at_final_meet_refused,
+    r#"{
+        let s = str::parse("(1, 2)")$;
+        let r = &mut s.0;
+        let sink: ([i64, string], i64) = s;
+        *r <- "oops";
+        let out: (i64, i64) = s;
+        out.0 + 1
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    bounds_ctor_trait_collapses_same_constructor_union_receiver,
+    r#"{
+        let b = true;
+        let u = select b { true => [1, 2], false => [null] };
+        Collection::filter(u, |x| x != null)
+    }"#,
+    prints("[i64:1, i64:2]")
+);
+
+run!(
+    bounds_ctor_trait_refuses_multi_constructor_union_receiver,
+    r#"{
+        let b = true;
+        let u = select b { true => [1, 2], false => [<1, 2>] };
+        Collection::filter(u, |x| x > 0)
+    }"#,
+    refused("Collection");
+    FuseExpect::None
+);
+
+run!(
+    bounds_ctor_trait_refuses_runtime_fn_over_multi_constructor_union,
+    r#"{
+        let fs = [|u| Collection::filter(u, |x| x > 0)];
+        let b = true;
+        let u = select b { true => [1, 2], false => [<1, 2>] };
+        fs[0]$(u)
+    }"#,
+    refused("Collection");
+    FuseExpect::None
+);
+
+run!(
+    bounds_apply_refuses_writable_place_on_rigid_tvar,
+    r#"{
+        let f = 'a: {x: [i64, string]} |s: 'a| -> 'a {
+            let r = &mut s.x;
+            *r <- "oops";
+            s
+        };
+        let rec2: {x: i64} = f({x: 1});
+        rec2.x + 1
+    }"#,
+    refused("cannot take a mutable reference");
+    FuseExpect::None
+);
+
+run!(
+    bounds_apply_attaches_use_defaults_on_rigid_trait_tvar,
+    r#"{
+        trait Tr {
+            val m: fn(?#d: i64, self, x: i64) -> i64
+        };
+        impl Tr for i64 {
+            let m = |#d = 1, s, x| d + x
+        };
+        let call = |v: Tr, x: i64| -> i64 Tr::m(v, x);
+        call(0, 5)
+    }"#,
+    is(Value::I64(6))
+);
+
+run!(
+    bounds_apply_watches_open_tvar_inside_set_refused,
+    r#"{
+        let mk: fn('a) -> ['a, &mut i64] = |x| x;
+        let s = "hello";
+        let r = mk(&mut s);
+        *r <- 42;
+        let f = |x: string| str::len(x);
+        f(s)
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    bounds_use_defaults_dispatches_folded_composite_union_by_member,
+    r#"{
+        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
+        impl T for `L(i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
+        impl T for `L(string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
+        let x: [`L(i64), `L(string)] = `L(1);
+        let r = T::m(x, 2, 7);
+        r
+    }"#,
+    is(Value::I64(1))
+);
+
+run!(
+    bounds_use_defaults_folded_union_widens_return_type_refused,
+    r#"{
+        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
+        impl T for `L(i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
+        impl T for `L(string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
+        let x: [`L(i64), `L(string)] = `L(1);
+        let r = T::m(x, 2, 7);
+        r + 1
+    }"#,
+    refused("string");
+    FuseExpect::None
+);
+
+run!(
+    bounds_use_defaults_defers_open_cell_receiver_until_widened_refused,
+    r#"{
+        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
+        impl T for (i64, i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
+        impl T for (i64, string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
+        let b = 1;
+        let r = T::m((0, b), 2, 7);
+        b <- "hi";
+        r + 1
+    }"#,
+    refused("string");
+    FuseExpect::None
+);

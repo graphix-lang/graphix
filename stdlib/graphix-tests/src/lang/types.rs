@@ -19227,7 +19227,7 @@ run!(
     };
     f(([], 2.5))
 }"#,
-    refused("type mismatch i64 does not contain [i64, f64]");
+    refused("type mismatch i64 does not contain f64");
     FuseExpect::None
 );
 
@@ -19648,9 +19648,25 @@ run!(
 );
 
 // A rigid quantifier cannot be unified with an outer cell through a
-// polymorphic helper (`g(y, x)` where `y` is outer and `x: 'a` is rigid).
+// polymorphic helper (`g(y, x)` where `y` is outer and returned as `'a`).
 run!(
     rigid_quantifier_escape_through_helper_refused,
+    r#"{
+    let y = never();
+    let g = (|#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d)(0);
+    let f = 'a: Any |x| -> 'a (|_: i64| g(y, x))(0);
+    let t = f("s");
+    y <- 5;
+    (f(1), t)
+}"#,
+    refused("a declared type variable meets a value from outside the definition that declares it ('a)");
+    FuseExpect::None
+);
+
+// Discarding a covariant outer call `g(y, x)` while returning `x` extrudes
+// `x` covariantly and keeps `f` polymorphic.
+run!(
+    covariant_outer_call_discard_keeps_polymorphic_return,
     r#"{
     let y = never();
     let g = (|#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d)(0);
@@ -19662,7 +19678,7 @@ run!(
     y <- 5;
     (f(1), t)
 }"#,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)");
+    prints(r#"[i64:1, "s"]"#);
     FuseExpect::None
 );
 
