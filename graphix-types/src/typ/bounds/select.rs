@@ -75,6 +75,36 @@ pub enum Pat {
     Whole(TVar, Box<Pat>),
 }
 
+impl Drop for Pat {
+    fn drop(&mut self) {
+        if matches!(self, Pat::Any(_) | Pat::Lit(_, _) | Pat::LitVal(_, _)) {
+            return;
+        }
+        let mut stack: LPooled<Vec<Pat>> = LPooled::take();
+        let push_children = |p: &mut Pat, stack: &mut Vec<Pat>| match p {
+            Pat::Any(_) | Pat::Lit(_, _) | Pat::LitVal(_, _) => {}
+            Pat::Test(_, sub) | Pat::Abs(_, _, sub) | Pat::Whole(_, sub) => {
+                stack.push(std::mem::replace(&mut **sub, Pat::Any(None)));
+            }
+            Pat::Tuple(_, ps)
+            | Pat::Variant(_, _, ps)
+            | Pat::Elems { elems: ps, .. }
+            | Pat::ElemsPrefix { elems: ps, .. }
+            | Pat::ElemsSuffix { elems: ps, .. }
+            | Pat::Or(ps) => {
+                stack.extend(ps.drain(..));
+            }
+            Pat::Struct(_, fields, _) => {
+                stack.extend(fields.drain(..).map(|(_, sub)| sub));
+            }
+        };
+        push_children(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            push_children(&mut cur, &mut stack);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SliceSide {
     Exact,

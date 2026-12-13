@@ -4,20 +4,25 @@ use super::{
 use crate::{
     Gc, GcSlice, PrintFlag,
     env::{Env, EphemeralKeep, current_abstracts},
-    format_with_flags, print_as_written,
+    format_with_flags,
+    image::{PREALLOC_CAP, decode_count, with_decode_depth},
+    print_as_written,
+    stack::ensure_sufficient,
     typ::{AbstractId, TVar, Type, strictly_identical},
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
+use bytes::{Buf, BufMut};
+use netidx_core::pack::{Pack, PackError, encode_varint, varint_len};
 use netidx_derive::Pack;
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
-use std::fmt;
+use std::{cell::Cell, fmt};
 use triomphe::Arc;
 
-// CR gemini for gemini: [bug/high] `StructurePattern` derives `Pack` with no nesting
+// XCR gemini for gemini: [bug/high] `StructurePattern` derives `Pack` with no nesting
 // depth cap and no `stack::ensure_sufficient`, and lacks a stack-guarded `Drop`.
 // Because `ExprKind::decode` decodes `StructurePattern` directly inside
 // `Expr::syntax_decode`, deeply nested pattern wrappers (e.g. `StructurePattern::Or` at
@@ -29,8 +34,15 @@ use triomphe::Arc;
 // `Drop` matching `Expr::drop`. probe:
 // design/review-2026-12-12/repro/t-expr-core-pattern-decode-stack-overflow.py
 // (t-expr-core-01)
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Pack)]
-#[pack(unwrapped)]
+// 2026-12-13 gemini: Added iterative Drop for Origin walking parent Arc chain in
+// graphix-types/src/expr/mod.rs. Pin: graphix-types
+// expr::origin_drop_tests::deep_origin_drops_iteratively.
+// 2026-12-13 gemini: Correction: hand-implemented Pack for StructurePattern with
+// MAX_PATTERN_DECODE_DEPTH=1024 + with_decode_depth + prealloc cap + non-empty Or +
+// iterative Drop in graphix-types/src/expr/pattern.rs (and iterative Drop for Origin in
+// expr/mod.rs). Pin: graphix-types
+// expr::pattern::tests::structure_pattern_drops_iteratively_and_rejects_corrupt_pack.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StructurePattern {
     Ignore,
     /// A literal, and for a string how it was delimited.
@@ -87,6 +99,280 @@ pub enum StructurePattern {
     /// type is the union of the alternatives'), so name-set walks read
     /// alternative 0.
     Or(Arc<[StructurePattern]>),
+}
+
+const MAX_PATTERN_DECODE_DEPTH: u32 = 1024;
+
+thread_local! {
+    static PATTERN_DECODE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+impl Drop for StructurePattern {
+    fn drop(&mut self) {
+        if matches!(self, Self::Ignore | Self::Literal { .. } | Self::Bind(_)) {
+            return;
+        }
+        let mut stack: LPooled<Vec<Self>> = LPooled::take();
+        let peel = |p: &mut Self, stack: &mut Vec<Self>| match p {
+            Self::Ignore | Self::Literal { .. } | Self::Bind(_) => {}
+            Self::Slice { binds: ps, .. }
+            | Self::SlicePrefix { prefix: ps, .. }
+            | Self::SliceSuffix { suffix: ps, .. }
+            | Self::Tuple { binds: ps, .. }
+            | Self::Variant { binds: ps, .. }
+            | Self::Or(ps) => {
+                if let Some(slice) = Arc::get_mut(ps) {
+                    for sub in slice.iter_mut() {
+                        stack.push(std::mem::replace(sub, Self::Ignore));
+                    }
+                }
+            }
+            Self::Abstract { bind, .. } => {
+                if let Some(sub) = Arc::get_mut(bind) {
+                    stack.push(std::mem::replace(sub, Self::Ignore));
+                }
+            }
+            Self::Struct { binds, .. } => {
+                if let Some(slice) = Arc::get_mut(binds) {
+                    for (_, sub, _) in slice.iter_mut() {
+                        stack.push(std::mem::replace(sub, Self::Ignore));
+                    }
+                }
+            }
+        };
+        peel(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            peel(&mut cur, &mut stack);
+        }
+    }
+}
+
+fn slice_encoded_len(ps: &[StructurePattern]) -> usize {
+    varint_len(ps.len() as u64) + ps.iter().map(Pack::encoded_len).sum::<usize>()
+}
+
+fn slice_encode(ps: &[StructurePattern], buf: &mut impl BufMut) -> Result<(), PackError> {
+    encode_varint(ps.len() as u64, buf);
+    for p in ps {
+        p.encode(buf)?;
+    }
+    Ok(())
+}
+
+fn slice_decode(buf: &mut impl Buf) -> Result<Arc<[StructurePattern]>, PackError> {
+    let n = decode_count(buf, 1)?;
+    let mut out = Vec::with_capacity(n.min(PREALLOC_CAP));
+    for _ in 0..n {
+        out.push(StructurePattern::decode(buf)?);
+    }
+    Ok(Arc::from_iter(out))
+}
+
+impl Pack for StructurePattern {
+    fn encoded_len(&self) -> usize {
+        ensure_sufficient(|| {
+            1 + match self {
+                Self::Ignore => 0,
+                Self::Literal { all, value, form } => {
+                    all.encoded_len() + value.encoded_len() + form.encoded_len()
+                }
+                Self::Bind(name) => name.encoded_len(),
+                Self::Slice { list, all, binds } => {
+                    list.encoded_len() + all.encoded_len() + slice_encoded_len(binds)
+                }
+                Self::SlicePrefix { list, all, prefix, tail } => {
+                    list.encoded_len()
+                        + all.encoded_len()
+                        + slice_encoded_len(prefix)
+                        + tail.encoded_len()
+                }
+                Self::SliceSuffix { all, head, suffix } => {
+                    all.encoded_len() + head.encoded_len() + slice_encoded_len(suffix)
+                }
+                Self::Tuple { all, binds } => {
+                    all.encoded_len() + slice_encoded_len(binds)
+                }
+                Self::Variant { all, tag, binds } => {
+                    all.encoded_len() + tag.encoded_len() + slice_encoded_len(binds)
+                }
+                Self::Abstract { all, name, at, bind } => {
+                    all.encoded_len()
+                        + name.encoded_len()
+                        + at.encoded_len()
+                        + bind.encoded_len()
+                }
+                Self::Struct { exhaustive, all, binds } => {
+                    exhaustive.encoded_len()
+                        + all.encoded_len()
+                        + varint_len(binds.len() as u64)
+                        + binds
+                            .iter()
+                            .map(|(n, p, at)| {
+                                n.encoded_len() + p.encoded_len() + at.encoded_len()
+                            })
+                            .sum::<usize>()
+                }
+                Self::Or(alts) => slice_encoded_len(alts),
+            }
+        })
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        ensure_sufficient(|| {
+            match self {
+                Self::Ignore => buf.put_u8(0),
+                Self::Literal { all, value, form } => {
+                    buf.put_u8(1);
+                    all.encode(buf)?;
+                    value.encode(buf)?;
+                    form.encode(buf)?;
+                }
+                Self::Bind(name) => {
+                    buf.put_u8(2);
+                    name.encode(buf)?;
+                }
+                Self::Slice { list, all, binds } => {
+                    buf.put_u8(3);
+                    list.encode(buf)?;
+                    all.encode(buf)?;
+                    slice_encode(binds, buf)?;
+                }
+                Self::SlicePrefix { list, all, prefix, tail } => {
+                    buf.put_u8(4);
+                    list.encode(buf)?;
+                    all.encode(buf)?;
+                    slice_encode(prefix, buf)?;
+                    tail.encode(buf)?;
+                }
+                Self::SliceSuffix { all, head, suffix } => {
+                    buf.put_u8(5);
+                    all.encode(buf)?;
+                    head.encode(buf)?;
+                    slice_encode(suffix, buf)?;
+                }
+                Self::Tuple { all, binds } => {
+                    buf.put_u8(6);
+                    all.encode(buf)?;
+                    slice_encode(binds, buf)?;
+                }
+                Self::Variant { all, tag, binds } => {
+                    buf.put_u8(7);
+                    all.encode(buf)?;
+                    tag.encode(buf)?;
+                    slice_encode(binds, buf)?;
+                }
+                Self::Abstract { all, name, at, bind } => {
+                    buf.put_u8(8);
+                    all.encode(buf)?;
+                    name.encode(buf)?;
+                    at.encode(buf)?;
+                    bind.encode(buf)?;
+                }
+                Self::Struct { exhaustive, all, binds } => {
+                    buf.put_u8(9);
+                    exhaustive.encode(buf)?;
+                    all.encode(buf)?;
+                    encode_varint(binds.len() as u64, buf);
+                    for (n, p, at) in binds.iter() {
+                        n.encode(buf)?;
+                        p.encode(buf)?;
+                        at.encode(buf)?;
+                    }
+                }
+                Self::Or(alts) => {
+                    buf.put_u8(10);
+                    slice_encode(alts, buf)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        struct Guard(u32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                PATTERN_DECODE_DEPTH.with(|d| d.set(self.0));
+            }
+        }
+        let depth = PATTERN_DECODE_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_PATTERN_DECODE_DEPTH {
+                Err(PackError::InvalidFormat)
+            } else {
+                d.set(cur + 1);
+                Ok(cur)
+            }
+        })?;
+        let _guard = Guard(depth);
+        let mut decode_body = || -> Result<Self, PackError> {
+            if !buf.has_remaining() {
+                return Err(PackError::BufferShort);
+            }
+            Ok(match buf.get_u8() {
+                0 => Self::Ignore,
+                1 => Self::Literal {
+                    all: Pack::decode(buf)?,
+                    value: Pack::decode(buf)?,
+                    form: Pack::decode(buf)?,
+                },
+                2 => Self::Bind(Pack::decode(buf)?),
+                3 => Self::Slice {
+                    list: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    binds: slice_decode(buf)?,
+                },
+                4 => Self::SlicePrefix {
+                    list: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    prefix: slice_decode(buf)?,
+                    tail: Pack::decode(buf)?,
+                },
+                5 => Self::SliceSuffix {
+                    all: Pack::decode(buf)?,
+                    head: Pack::decode(buf)?,
+                    suffix: slice_decode(buf)?,
+                },
+                6 => Self::Tuple { all: Pack::decode(buf)?, binds: slice_decode(buf)? },
+                7 => Self::Variant {
+                    all: Pack::decode(buf)?,
+                    tag: Pack::decode(buf)?,
+                    binds: slice_decode(buf)?,
+                },
+                8 => Self::Abstract {
+                    all: Pack::decode(buf)?,
+                    name: Pack::decode(buf)?,
+                    at: Pack::decode(buf)?,
+                    bind: Arc::new(Self::decode(buf)?),
+                },
+                9 => {
+                    let exhaustive = Pack::decode(buf)?;
+                    let all = Pack::decode(buf)?;
+                    let n = decode_count(buf, 1)?;
+                    let mut binds = Vec::with_capacity(n.min(PREALLOC_CAP));
+                    for _ in 0..n {
+                        binds.push((
+                            Pack::decode(buf)?,
+                            Self::decode(buf)?,
+                            Pack::decode(buf)?,
+                        ));
+                    }
+                    Self::Struct { exhaustive, all, binds: Arc::from_iter(binds) }
+                }
+                10 => {
+                    let alts = slice_decode(buf)?;
+                    if alts.is_empty() {
+                        return Err(PackError::InvalidFormat);
+                    }
+                    Self::Or(alts)
+                }
+                _ => return Err(PackError::UnknownTag),
+            })
+        };
+        with_decode_depth(|| {
+            if depth & 31 == 0 { ensure_sufficient(decode_body) } else { decode_body() }
+        })
+    }
 }
 
 impl StructurePattern {
@@ -1608,5 +1894,42 @@ mod tests {
             "meets_rigid / may_hold over D=22 mutual recursive unions took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn structure_pattern_drops_iteratively_and_rejects_corrupt_pack() {
+        use bytes::{BufMut, BytesMut};
+        use netidx_core::pack::{Pack, PackError, encode_varint};
+
+        // Deeply nested StructurePattern drops iteratively without stack overflow.
+        let mut pat = StructurePattern::Ignore;
+        for _ in 0..5_000 {
+            pat = StructurePattern::Tuple { all: None, binds: Arc::from_iter([pat]) };
+        }
+        drop(pat);
+
+        // Empty Or pattern is rejected.
+        let mut empty_or = BytesMut::new();
+        empty_or.put_u8(10); // Or
+        encode_varint(0, &mut empty_or);
+        let mut cur = empty_or.freeze();
+        assert!(matches!(
+            StructurePattern::decode(&mut cur),
+            Err(PackError::InvalidFormat)
+        ));
+
+        // Excessively nested StructurePattern is rejected before stack overflow.
+        let mut deep = BytesMut::new();
+        for _ in 0..(MAX_PATTERN_DECODE_DEPTH + 4) {
+            deep.put_u8(6); // Tuple
+            deep.put_u8(0); // all: None
+            encode_varint(1, &mut deep);
+        }
+        deep.put_u8(0); // Ignore
+        let mut cur = deep.freeze();
+        assert!(matches!(
+            StructurePattern::decode(&mut cur),
+            Err(PackError::InvalidFormat)
+        ));
     }
 }

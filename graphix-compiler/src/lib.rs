@@ -1115,6 +1115,8 @@ pub trait BuiltIn {
     /// binding of it under kinds they do not read is refused
     /// ([`arg::Built::admits`]).
     const BUILT: Option<arg::Built> = None;
+    /// Expected parameter arity for hand-written builtins without [`BUILT`].
+    const ARITY: Option<arg::Arity> = None;
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -1574,6 +1576,7 @@ struct BuiltinEntry {
     order_arg: Option<usize>,
     eq_arg: Option<usize>,
     built: Option<arg::Built>,
+    arity: Option<arg::Arity>,
 }
 
 macro_rules! env_restore_methods {
@@ -2159,9 +2162,36 @@ impl CompileCtx {
     }
 
     pub fn register_builtin<T: BuiltIn>(&mut self) -> Result<()> {
+        self.register_builtin_with_arity::<T>(None)
+    }
+
+    #[doc(hidden)]
+    pub fn register_package_builtin<T: BuiltIn>(
+        &mut self,
+        sig_arity: Option<arg::Arity>,
+    ) -> Result<()> {
+        self.register_builtin_with_arity::<T>(sig_arity)
+    }
+
+    fn register_builtin_with_arity<T: BuiltIn>(
+        &mut self,
+        sig_arity: Option<arg::Arity>,
+    ) -> Result<()> {
         if node::collection::CollectionIntrinsic::from_name(T::NAME).is_some() {
             bail!("{} is a collection intrinsic reserved by the compiler", T::NAME)
         }
+        let declared = T::BUILT.map(|b| b.arity()).or(T::ARITY);
+        if let (Some(a), Some(b)) = (declared, sig_arity)
+            && a != b
+        {
+            bail!(
+                "builtin {} declared arity {:?} disagrees with package signature {:?}",
+                T::NAME,
+                a,
+                b
+            );
+        }
+        let arity = declared.or(sig_arity);
         let registry =
             Arc::get_mut(&mut self.registry).expect("registration precedes every fork");
         match registry.builtins.entry(T::NAME) {
@@ -2176,6 +2206,7 @@ impl CompileCtx {
                     order_arg: T::ORDER_ARG,
                     eq_arg: T::EQ_ARG,
                     built: T::BUILT,
+                    arity,
                 });
             }
             Entry::Occupied(_) => bail!("builtin {} is already registered", T::NAME),
@@ -2228,7 +2259,7 @@ impl CompileCtx {
         self.registry
             .builtins
             .get(name)
-            .filter(|b| matches!(b.effect, Effect::Io(_)))
+            .filter(|b| matches!(b.effect, Effect::Io(Some(_))))
             .map(|b| b.perform)
     }
 

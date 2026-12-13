@@ -3646,22 +3646,18 @@ impl CallSite {
                     };
                     let gxl = GXLambda::image_decode(ctx, &mut sub)
                         .map_err(|e| anyhow!("instance {instance:?} at {at}: {e:?}"))?;
-                    if gxl.args().len() != self.arg_refs.len() {
-                        bail!(
-                            "instance {instance:?} arity {} != site args {}",
-                            gxl.args().len(),
-                            self.arg_refs.len()
-                        );
-                    }
                     Ok(gxl)
                 });
                 dec.ext::<image::Restored>().materializing = outer;
                 decoded
             }
         };
-        // an instance whose kernels do not install is deleted, not dropped
+        drop(dec);
+        // an instance whose arity mismatches or whose kernels do not install
+        // is deleted, not dropped (after releasing `dec` so lazy spec/shared
+        // decode inside `delete` cannot self-deadlock)
 
-        // CR gemini for gemini: [bug/high] `CallSite::materialize` holds `dec =
+        // XCR gemini for gemini: [bug/high] `CallSite::materialize` holds `dec =
         // shared.lock()` (a non-reentrant `parking_lot::Mutex<ImageDecoder>`) across
         // `ctx.fusion.install_restored()` and its error-path `Apply::delete(&mut g,
         // ctx)`, after `DecodeImage::with` has already cleared the thread-local
@@ -3676,17 +3672,31 @@ impl CallSite {
         // `Apply::delete`, and cleanly delete `gxl` on arity mismatch after dropping
         // `dec`. probe: design/review-2026-12-12/repro/c-image-materialize-deadlock.py
         // (c-image-01)
-        let decoded = decoded.and_then(|mut g| match ctx.fusion.install_restored() {
-            Ok(()) => Ok(g),
-            Err(e) => {
+        // 2026-12-13 gemini: Dropped ImageDecoder mutex guard before arity check,
+        // fusion.install_restored(), and Apply::delete in CallSite::materialize so
+        // lazy spec/body_shared decode during delete cannot self-deadlock. Pin:
+        // graphix-compiler
+        // node::callsite::tests::materialize_arity_mismatch_drops_decoder_lock_before_delete.
+        let decoded = decoded.and_then(|mut g| {
+            if g.args().len() != self.arg_refs.len() {
+                let got = g.args().len();
                 Apply::delete(&mut g, ctx);
-                Err(e)
+                bail!(
+                    "instance {instance:?} arity {got} != site args {}",
+                    self.arg_refs.len()
+                );
+            }
+            match ctx.fusion.install_restored() {
+                Ok(()) => Ok(g),
+                Err(e) => {
+                    Apply::delete(&mut g, ctx);
+                    Err(e)
+                }
             }
         });
         if decoded.is_err() {
             ctx.fusion.forget_restored_since(mark);
         }
-        drop(dec);
         let apply: Box<dyn Apply> = match decoded {
             Ok(g) => {
                 ctx.apply_deferred();
@@ -5358,6 +5368,84 @@ mod test {
             nodes.iter().any(has_hold),
             "expected trait CallSite to own its static hold"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_arity_mismatch_drops_decoder_lock_before_delete() -> Result<()> {
+        use crate::{
+            image::{EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+            node::{Nop, lambda::SelfCall},
+        };
+        use netidx_core::pack::Pack;
+
+        let mut state = crate::rt::GXRt::new_state()?;
+        let inst_id = LambdaInstanceId::new();
+        let one_arg_fn = FnType {
+            args: GcSlice::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: None },
+                typ: Type::Bottom,
+            }]),
+            ..FnType::default()
+        };
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        let inst_at = EncodeImage::with(&mut enc, || -> Result<u64, PackError> {
+            let at = buf.len() as u64;
+            LambdaId::new().encode(&mut buf)?;
+            inst_id.encode(&mut buf)?;
+            image::slice_encode(&[StructPatternNode::Ignore], &mut buf)?;
+            Gc::new(one_arg_fn.clone()).encode(&mut buf)?;
+            Nop::new(Type::Bottom).image_encode(&mut buf)?;
+            Option::<SelfCall>::None.encode(&mut buf)?;
+            image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;
+            Ok(at)
+        })
+        .expect("encode instance");
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let shared =
+            ImageDecoder::new(counts, bytes.clone(), offsets).expect("decoder").share();
+        {
+            let mut dec = shared.lock();
+            dec.ext::<image::Restored>().instances.insert(inst_id, inst_at);
+            dec.commit();
+        }
+        let _ = state.view().image_decoder.set(shared.clone());
+
+        let spec = TArc::new(Expr::new(
+            crate::expr::ExprKind::Constant(Value::Null),
+            Default::default(),
+        ));
+        let mut site = CallSite::unbound(
+            spec,
+            Some(FnType::default()),
+            Type::Bottom,
+            Nop::new(Type::Bottom),
+            ArgMap::default(),
+            Scope::root(),
+            BitFlags::empty(),
+            ExprId::new(),
+        );
+        let refs = ImagedRefs {
+            table: shared.lock().ext::<image::Restored>().instance_refs.clone(),
+            flat: OnceLock::new(),
+        };
+        let reader = state.view().reader(ExprId::new());
+        site.callee = Callee::Imaged {
+            instance: inst_id,
+            first_update: true,
+            refs,
+            reader,
+            held: false,
+        };
+        let err = site
+            .materialize(&mut state.view())
+            .expect_err("arity mismatch must fail materialize cleanly");
+        assert!(err.to_string().contains("arity"), "got: {err}");
+        // Shared decoder mutex must remain unlocked after failed materialize.
+        assert!(shared.try_lock().is_some(), "decoder lock leaked");
         Ok(())
     }
 }

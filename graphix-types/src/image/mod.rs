@@ -403,6 +403,11 @@ pub fn expr_at(ord: u32) -> Result<Expr, PackError> {
     object_at(ord, |b| Expr::decode(b))
 }
 
+/// Hard nesting depth limit shared across all recursive decoders in an
+/// image session (`decode_at`, `decode_node`, `Pat`, `StructurePattern`,
+/// `StructPatternNode`, etc.).
+pub const MAX_DECODE_DEPTH: u32 = 4096;
+
 /// The objects an image session has built, each in the slot of its
 /// ordinal, and the image itself, so a reference to an object not built
 /// yet decodes it from its definition.
@@ -426,6 +431,10 @@ pub struct ImageDecoder {
     /// weakly.
     resolving: AHashMap<u32, Weak<ResolvedRef>>,
     relocations: Relocations,
+    reservation: crate::ids::Reservation<5>,
+    /// Active recursive decode nesting depth across `decode_at` and
+    /// recursive codecs.
+    depth: u32,
     /// Whether the next [`shared_decode`] may accept a [`DEF`] tag: set
     /// exclusively by [`decode_at`] for its outer frame and cleared as soon as
     /// that frame consumes `DEF`.
@@ -461,6 +470,24 @@ impl ImageDecoder {
         self.objects.get(ord as usize)?.as_ref().and_then(T::of).cloned()
     }
 
+    fn domains()
+    -> [(&'static std::sync::atomic::AtomicU64, &'static std::sync::atomic::AtomicU64); 5]
+    {
+        [
+            BindId::counters(),
+            LambdaId::counters(),
+            LambdaInstanceId::counters(),
+            ExprId::counters(),
+            TVarId::counters(),
+        ]
+    }
+
+    /// Commit the id reservation once the full image has decoded and
+    /// installed cleanly, advancing each domain's minted counter.
+    pub fn commit(&mut self) {
+        self.reservation.commit(Self::domains());
+    }
+
     /// A decoder of `image`, whose definitions start at `offsets`, by
     /// ordinal: both are fixed for the session, which is what makes
     /// [`decode_at`]'s slice of the image sound. Reserves a block of
@@ -479,9 +506,9 @@ impl ImageDecoder {
             (TVarId::counters(), counts.tvar),
         ]
         .map(|((r, m), s)| (r, m, s));
-        let [bind, lambda, instance, expr, tvar] =
-            crate::ids::reserve_all(domains, image.len())
-                .ok_or(PackError::InvalidFormat)?;
+        let reservation = crate::ids::reserve_all(domains, image.len())
+            .ok_or(PackError::InvalidFormat)?;
+        let [bind, lambda, instance, expr, tvar] = reservation.relocs;
         let relocations = PerDomain {
             bind: Some(bind),
             lambda: Some(lambda),
@@ -499,6 +526,8 @@ impl ImageDecoder {
             entered: Vec::new(),
             resolving: AHashMap::new(),
             relocations,
+            reservation,
+            depth: 0,
             allow_def: false,
             ext: None,
             shared: Weak::new(),
@@ -534,6 +563,42 @@ impl ImageDecoder {
     pub fn ext_ref<T: Any>(&self) -> Option<&T> {
         self.ext.as_ref().and_then(|e| e.downcast_ref())
     }
+}
+
+impl Drop for ImageDecoder {
+    fn drop(&mut self) {
+        self.reservation.rollback(Self::domains());
+    }
+}
+
+/// Charge one nesting level against the active [`ImageDecoder`]'s
+/// [`MAX_DECODE_DEPTH`] cap while running `f`. No-op outside an image
+/// decode session.
+pub fn with_decode_depth<T>(
+    f: impl FnOnce() -> Result<T, PackError>,
+) -> Result<T, PackError> {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 {
+                decoding(|d| d.depth -= 1);
+            }
+        }
+    }
+    let entered = match decoding(|d| {
+        if d.depth >= MAX_DECODE_DEPTH {
+            Err(PackError::InvalidFormat)
+        } else {
+            d.depth += 1;
+            Ok(true)
+        }
+    }) {
+        Some(Ok(entered)) => entered,
+        Some(Err(e)) => return Err(e),
+        None => false,
+    };
+    let _guard = Guard(entered);
+    f()
 }
 
 thread_local! {
@@ -753,7 +818,9 @@ pub(crate) fn refcell_decode(buf: &mut impl Buf) -> Result<RefCell, PackError> {
             // cell again.
             use crate::typ::{Resolution, TraitId};
             let cell: RefCell = Arc::new(Mutex::new(Resolution::Open));
-            enter(Obj::RefCell(cell.clone()))?;
+            if !enter(Obj::RefCell(cell.clone()))? {
+                return Err(PackError::InvalidFormat);
+            }
             if !sub.has_remaining() {
                 return Err(PackError::BufferShort);
             }
@@ -832,7 +899,9 @@ fn resolved_read(buf: &mut impl Buf) -> Result<ResolvedRead, PackError> {
             if let Some(e) = failed {
                 return Err(e);
             }
-            enter(Obj::Resolved(r.clone()))?;
+            if !enter(Obj::Resolved(r.clone()))? {
+                return Err(PackError::InvalidFormat);
+            }
             Ok(ResolvedRead::Built(r))
         },
         |b| resolved_read(b),
@@ -1159,7 +1228,7 @@ pub fn decode_at<T>(
     ord: u32,
     full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    // CR gemini for gemini: [bug/high] `shared_decode` falls through to `decode_at`
+    // XCR gemini for gemini: [bug/high] `shared_decode` falls through to `decode_at`
     // whenever `built` returns `None`, conflating an unbuilt slot with an
     // `ImageDecoder::objects` slot already populated by a different `Obj` variant,
     // while `decode_at` neither rejects occupied `d.objects[ord]` or active
@@ -1175,8 +1244,19 @@ pub fn decode_at<T>(
     // `resolved_read`) when `enter` returns `Ok(false)` without a matching typed slot;
     // probe: design/review-2026-12-12/repro/t-image-decode-at-type-confusion-exp.py
     // (t-image-01)
+    // 2026-12-13 gemini: Hardened decode_at against cycles/re-entry/duplicate
+    // ordinals/trailing bytes/depth overflow and rejected enter()==Ok(false) in
+    // refcell_decode/resolved_read/tvar_decode/cell_decode/dynscope_decode. Pin:
+    // graphix-types
+    // image::test::decode_at_rejects_cycles_trailing_bytes_and_depth_overflow.
     let (ptr, len, at, end, prev, prev_allow, mark) = decoding(|d| {
+        if d.depth >= MAX_DECODE_DEPTH {
+            return None;
+        }
         let (at, span_len) = *d.offsets.get(ord as usize)?;
+        if d.objects.get(ord as usize)?.is_some() || d.resolving.contains_key(&ord) {
+            return None;
+        }
         let at = usize::try_from(at).ok()?;
         let span_len = usize::try_from(span_len).ok()?;
         let end = at.checked_add(span_len)?;
@@ -1190,6 +1270,7 @@ pub fn decode_at<T>(
         let prev = d.active.insert(ord, built);
         let prev_allow = std::mem::replace(&mut d.allow_def, true);
         d.defining.push(ord);
+        d.depth += 1;
         Some((
             d.image.as_ptr(),
             d.image.len(),
@@ -1205,8 +1286,16 @@ pub fn decode_at<T>(
     // SAFETY: `DecodeImage` holds `&mut ImageDecoder` across this scope and
     // `ImageDecoder::image` is immutable after construction.
     let image = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let r = crate::stack::ensure_sufficient(|| full(&mut &image[at..end]));
+    let r = crate::stack::ensure_sufficient(|| {
+        let mut slice = &image[at..end];
+        let v = full(&mut slice)?;
+        if slice.has_remaining() {
+            return Err(PackError::InvalidFormat);
+        }
+        Ok(v)
+    });
     decoding(|d| {
+        d.depth -= 1;
         d.allow_def = prev_allow;
         d.defining.pop();
         match prev {
@@ -1391,14 +1480,14 @@ pub(crate) fn object_decode<T: Object>(
             // a cycle through the object built it first: every occurrence
             // is that one
             let stored = decoding(|d| d.defining.last().and_then(|ord| d.get::<T>(*ord)));
-            Ok(stored.flatten().unwrap_or(v))
+            stored.flatten().ok_or(PackError::InvalidFormat)
         },
         full,
         unknown_tag,
     )
 }
 
-// CR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
+// XCR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
 // in any stream without a `decode_at` framing or `stack::ensure_sufficient`. Recursive
 // shared decoders that recurse before calling `enter()` (`origin_decode`,
 // `Expr::decode` in `expr/serialize.rs`, `dynscope_decode` in
@@ -1427,6 +1516,11 @@ pub(crate) fn object_decode<T: Object>(
 // a nesting depth cap on `d.defining.len()` in `decode_at` before pushing `ord`,
 // returning `PackError::InvalidFormat` above the limit; probe:
 // design/review-2026-12-12/repro/x-xcr-image-ti34-ref-chain-drop-overflow.py
+// 2026-12-13 gemini: Added MAX_DECODE_DEPTH=4096 with_decode_depth guard across
+// decode_at/decode_node/Pat/StructurePattern/StructPatternNode/BodyRecord/SiteLeaf/ActivationLayout/DefTable/BodyShared
+// and iterative Drop for Pat. Pin: graphix-types
+// typ::bounds::image::test::deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit
+// and image::test::decode_at_rejects_cycles_trailing_bytes_and_depth_overflow.
 /// The frame every shared object decodes through: a REF is the object
 /// `built` finds, else its definition decoded again from its offset by
 /// `full`; a DEF is `def`'s, which enters the object; any other tag is
@@ -1686,7 +1780,9 @@ pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
             // Entered over a placeholder before its cell: the cell's
             // bound type or a constraint can reach this wrapper.
             let tv = TVar::from_parts_placeholder(name, id);
-            enter(Obj::TVar(tv.clone()))?;
+            if !enter(Obj::TVar(tv.clone()))? {
+                return Err(PackError::InvalidFormat);
+            }
             let cell = cell_decode(sub)?;
             tv.write().cell = cell;
             Ok(tv)
@@ -1704,7 +1800,9 @@ fn cell_decode(buf: &mut impl Buf) -> Result<CellRef, PackError> {
             // Entered before its contents: a bound type can reach the
             // cell again.
             let cell = CellRef::new(CellLock::default());
-            enter(Obj::Cell(cell.clone()))?;
+            if !enter(Obj::Cell(cell.clone()))? {
+                return Err(PackError::InvalidFormat);
+            }
             let typ = Pack::decode(sub)?;
             let declared: Vec<Type> = Pack::decode(sub)?;
             let upper: Vec<Type> = Pack::decode(sub)?;
@@ -2841,5 +2939,80 @@ mod decode_tests {
         }
         let ok = IdCounts { bind: good, ..IdCounts::default() };
         assert!(ImageDecoder::new(ok, Bytes::from_static(&[0; 16]), Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn decode_at_rejects_cycles_trailing_bytes_and_depth_overflow() {
+        // Cyclic object table entry (ord 0 references ord 0 via REF).
+        let mut cyc = BytesMut::new();
+        cyc.put_u8(DEF);
+        cyc.put_u8(1); // has_parent
+        cyc.put_u8(REF);
+        encode_varint(0, &mut cyc);
+        cyc.put_u8(3); // Source::Unspecified
+        encode_varint(0, &mut cyc);
+        0u32.encode(&mut cyc).unwrap();
+        let def_len = cyc.len() as u64;
+        let body_at = cyc.len();
+        cyc.put_u8(REF);
+        encode_varint(0, &mut cyc);
+        let cyc = cyc.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), cyc.clone(), vec![(0, def_len)])
+                .unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &cyc[body_at..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+        });
+
+        // Object slice with trailing garbage bytes must be rejected.
+        let mut trailing = BytesMut::new();
+        trailing.put_u8(DEF);
+        trailing.put_u8(0);
+        trailing.put_u8(3);
+        encode_varint(0, &mut trailing);
+        0u32.encode(&mut trailing).unwrap();
+        trailing.put_u8(0xAA); // trailing byte
+        let def_len = trailing.len() as u64;
+        let body_at = trailing.len();
+        trailing.put_u8(REF);
+        encode_varint(0, &mut trailing);
+        let trailing = trailing.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), trailing.clone(), vec![(0, def_len)])
+                .unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &trailing[body_at..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+        });
+
+        // Depth limit rejects deeply nested `with_decode_depth` calls.
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), Bytes::new(), Vec::new()).unwrap();
+        fn recurse(left: u32) -> Result<(), PackError> {
+            with_decode_depth(|| if left == 0 { Ok(()) } else { recurse(left - 1) })
+        }
+        DecodeImage::with(&mut dec, || {
+            assert!(matches!(
+                recurse(MAX_DECODE_DEPTH + 1),
+                Err(PackError::InvalidFormat)
+            ));
+        });
+    }
+
+    #[test]
+    fn out_of_range_object_ordinal_is_rejected() {
+        let mut buf = BytesMut::new();
+        buf.put_u8(REF);
+        encode_varint(999, &mut buf);
+        let img = buf.freeze();
+        let mut dec =
+            ImageDecoder::new(IdCounts::default(), img.clone(), Vec::new()).unwrap();
+        DecodeImage::with(&mut dec, || {
+            let mut b = &img[..];
+            assert!(matches!(origin_decode(&mut b), Err(PackError::InvalidFormat)));
+            let mut b = &img[..];
+            assert!(matches!(Expr::decode(&mut b), Err(PackError::InvalidFormat)));
+        });
     }
 }

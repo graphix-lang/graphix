@@ -113,6 +113,21 @@ pub struct DefTable {
     ref_binds: AHashMap<ExprId, BindId>,
 }
 
+impl Drop for DefTable {
+    fn drop(&mut self) {
+        if self.lambdas.is_empty() {
+            return;
+        }
+        let mut work: LPooled<Vec<SArc<DefTable>>> = LPooled::take();
+        work.extend(self.lambdas.drain().map(|(_, t)| t));
+        while let Some(t) = work.pop() {
+            if let Ok(mut inner) = SArc::try_unwrap(t) {
+                work.extend(inner.lambdas.drain().map(|(_, child)| child));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, netidx_derive::Pack)]
 struct Captured {
     up: u32,
@@ -265,7 +280,10 @@ impl DefTable {
         captures: &mut AHashSet<(ModPath, CompactString)>,
         record_binds: bool,
     ) -> Self {
-        let mut table = Self { facts, calls_own, calls_captured, ..Self::default() };
+        let mut table = Self::default();
+        table.facts = facts;
+        table.calls_own = calls_own;
+        table.calls_captured = calls_captured;
         table.add_rows(body, checked, record_binds, &mut |n| {
             capture_names(n, def_env, checked, captures)
         });
@@ -607,75 +625,81 @@ impl DefTable {
     }
 
     fn image_decode(buf: &mut impl Buf) -> Result<SArc<DefTable>, PackError> {
-        image::foreign_decode(
-            buf,
-            |sub| {
-                let n = image::count_decode(sub)?;
-                let mut types = AHashMap::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    types.insert(ExprId::decode(sub)?, Type::decode(sub)?);
-                }
-                let n = image::count_decode(sub)?;
-                let mut ftypes = AHashMap::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    ftypes.insert(ExprId::decode(sub)?, FnType::decode(sub)?);
-                }
-                let n = image::count_decode(sub)?;
-                let mut aux = AHashMap::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    let id = ExprId::decode(sub)?;
-                    let m = image::count_decode(sub)?;
-                    let mut ts = Vec::with_capacity(image::prealloc(m));
-                    for _ in 0..m {
-                        ts.push(Type::decode(sub)?);
-                    }
-                    aux.insert(id, ts.into_boxed_slice());
-                }
-                let n = image::count_decode(sub)?;
-                let mut formals = Vec::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    formals.push(Type::decode(sub)?);
-                }
-                let formals = formals.into_boxed_slice();
-                let n = image::count_decode(sub)?;
-                let mut lambdas = AHashMap::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    lambdas.insert(ExprId::decode(sub)?, Self::image_decode(sub)?);
-                }
-                let n = image::count_decode(sub)?;
-                let mut typedefs = Vec::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    typedefs.push(image::resolved_decode(sub)?);
-                }
-                let n = image::count_decode(sub)?;
-                let mut captures = Vec::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    captures.push(Pack::decode(sub)?);
-                }
-                let captures = captures.into_boxed_slice();
-                let facts = LambdaFacts::decode(sub)?;
-                let calls_own = bool::decode(sub)?;
-                let n = image::count_decode(sub)?;
-                let mut calls_captured = Vec::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    calls_captured.push((LambdaId::decode(sub)?, u32::decode(sub)?));
-                }
-                let calls_captured = calls_captured.into_boxed_slice();
-                Ok(SArc::new(DefTable::with(
-                    types,
-                    ftypes,
-                    aux,
-                    formals,
-                    lambdas,
-                    typedefs,
-                    facts,
-                    calls_own,
-                    calls_captured,
-                    captures,
-                )))
-            },
-            |b| Self::image_decode(b),
-        )
+        graphix_types::image::with_decode_depth(|| {
+            ensure_sufficient(|| {
+                image::foreign_decode(
+                    buf,
+                    |sub| {
+                        let n = image::count_decode(sub)?;
+                        let mut types = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            types.insert(ExprId::decode(sub)?, Type::decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut ftypes = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            ftypes.insert(ExprId::decode(sub)?, FnType::decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut aux = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            let id = ExprId::decode(sub)?;
+                            let m = image::count_decode(sub)?;
+                            let mut ts = Vec::with_capacity(image::prealloc(m));
+                            for _ in 0..m {
+                                ts.push(Type::decode(sub)?);
+                            }
+                            aux.insert(id, ts.into_boxed_slice());
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut formals = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            formals.push(Type::decode(sub)?);
+                        }
+                        let formals = formals.into_boxed_slice();
+                        let n = image::count_decode(sub)?;
+                        let mut lambdas = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            lambdas
+                                .insert(ExprId::decode(sub)?, Self::image_decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut typedefs = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            typedefs.push(image::resolved_decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut captures = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            captures.push(Pack::decode(sub)?);
+                        }
+                        let captures = captures.into_boxed_slice();
+                        let facts = LambdaFacts::decode(sub)?;
+                        let calls_own = bool::decode(sub)?;
+                        let n = image::count_decode(sub)?;
+                        let mut calls_captured = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            calls_captured
+                                .push((LambdaId::decode(sub)?, u32::decode(sub)?));
+                        }
+                        let calls_captured = calls_captured.into_boxed_slice();
+                        Ok(SArc::new(DefTable::with(
+                            types,
+                            ftypes,
+                            aux,
+                            formals,
+                            lambdas,
+                            typedefs,
+                            facts,
+                            calls_own,
+                            calls_captured,
+                            captures,
+                        )))
+                    },
+                    |b| Self::image_decode(b),
+                )
+            })
+        })
     }
 }
 
@@ -1143,6 +1167,22 @@ pub struct BodyShared {
     /// The kernels the run-time binds of the definition's instances built
     /// (`fusion::fuse_instance`).
     pub(crate) bound: crate::fusion::BoundKernels,
+}
+
+impl Drop for BodyShared {
+    fn drop(&mut self) {
+        if self.literals.is_empty() {
+            return;
+        }
+        let mut work: LPooled<Vec<BodyShare>> = LPooled::take();
+        work.extend(self.literals.drain().map(|(_, s)| s));
+        while let Some(s) = work.pop() {
+            if let Ok(mutex) = SArc::try_unwrap(s) {
+                let mut inner = mutex.into_inner();
+                work.extend(inner.literals.drain().map(|(_, child)| child));
+            }
+        }
+    }
 }
 
 /// A type written in a body, scoped to `scope`: its same-named variables
@@ -2684,11 +2724,11 @@ impl BuiltInLambda {
     ) -> Result<Self, PackError> {
         let typ = Gc::new(FnType::decode(buf)?);
         let name = ArcStr::decode(buf)?;
-        let (decode, built) = ctx
+        let (decode, arity) = ctx
             .registry
             .builtins
             .get(name.as_str())
-            .map(|b| (b.decode, b.built))
+            .map(|b| (b.decode, b.arity))
             .ok_or_else(|| {
                 log::warn!("the image names an unregistered builtin {name}");
                 PackError::InvalidFormat
@@ -2698,7 +2738,7 @@ impl BuiltInLambda {
         {
             return Err(PackError::InvalidFormat);
         }
-        // CR gemini for gemini: [bug/high] `BuiltInLambda::image_decode` only validates
+        // XCR gemini for gemini: [bug/high] `BuiltInLambda::image_decode` only validates
         // the decoded `FnType` arity against the registered builtin when
         // `BuiltIn::BUILT` is `Some`, so hand-written `BuiltIn` impls rely on every
         // individual `image_decode` checking `from.len()`. The `ti-14` sweep missed six
@@ -2711,9 +2751,13 @@ impl BuiltInLambda {
         // skips checking K::ARITY.) probe:
         // design/review-2026-12-12/repro/x-xcr-image-ti14-sys-builtin-arity.py
         // (x-xcr-image-03)
-        if let Some(built) = built
-            && (typ.args.len() != built.params.len()
-                || typ.vargs.is_some() != built.vargs.is_some())
+        // 2026-12-13 gemini: Added Arity + Built::arity + sig::arity_of +
+        // BuiltIn::ARITY + register_package_builtin agreement check, enforced arity
+        // centrally in BuiltInLambda::image_decode, and added from.len() checks across
+        // sys/json/pack manual decoders. Pin: graphix-compiler
+        // node::lambda::tests::corrupt_arity_in_builtin_and_gxlambda_is_rejected.
+        if let Some(arity) = arity
+            && !arity.matches_fn(&typ)
         {
             return Err(PackError::InvalidFormat);
         }
@@ -3843,9 +3887,10 @@ impl Update for Lambda {
         if res.is_ok()
             && (table.is_some() || !captures.is_empty() || !defaults.is_empty())
         {
-            let mut table = table.unwrap_or_else(|| DefTable {
-                facts: *def.facts.lock(),
-                ..DefTable::default()
+            let mut table = table.unwrap_or_else(|| {
+                let mut t = DefTable::default();
+                t.facts = *def.facts.lock();
+                t
             });
             table.record_defaults(&defaults, &def.env, &ctx.env, record_binds);
             table.captures = captures
@@ -4171,6 +4216,77 @@ mod settle_tests {
         assert!(matches!(decode_builtin(&two_arg_fn, 3), Err(PackError::InvalidFormat)));
         // Corrupt FnType claiming 0 args while Built requires 2 args must also fail.
         assert!(matches!(decode_builtin(&zero_arg_fn, 0), Err(PackError::InvalidFormat)));
+
+        // Non-BUILT builtins with explicit ARITY and package signature arity also validate.
+        #[derive(Debug)]
+        struct ManualFixed;
+        impl BuiltIn for ManualFixed {
+            const NAME: &str = "test::manual_fixed_arity";
+            const ARITY: Option<crate::arg::Arity> = Some(crate::arg::Arity::fixed(2));
+            fn init<'a, 'b, 'c, 'd>(
+                _: &'a mut CompileCtx,
+                _: &'a FnType,
+                _: Option<&'d FnType>,
+                _: &'b Scope,
+                _: &'c [Node],
+                _: ExprId,
+            ) -> Result<Box<dyn Apply>> {
+                Ok(Box::new(Self))
+            }
+            fn image_decode(
+                _: &mut ExecCtx<'_>,
+                _: &[Node],
+                _: &mut &[u8],
+            ) -> Result<Box<dyn Apply>, PackError> {
+                Ok(Box::new(Self))
+            }
+        }
+        impl Apply for ManualFixed {
+            fn image_encode(&self, _: &mut ImageBuf) -> Result<(), PackError> {
+                Ok(())
+            }
+            fn update(&mut self, _: &mut ExecCtx<'_>, _: &mut [Node]) -> &TagValue {
+                TagValue::phantom_ref()
+            }
+            fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
+        }
+        let decode_manual = |typ: &FnType, from_len: usize| {
+            let mut enc = ImageEncoder::new();
+            let mut buf = ImageBuf::default();
+            EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+                typ.encode(&mut buf)?;
+                literal!("test::manual_fixed_arity").encode(&mut buf)
+            })
+            .expect("encode");
+            let body_len = buf.len();
+            let counts = enc.counts();
+            let offsets = enc.finish(&mut buf);
+            let bytes = buf.freeze();
+            let shared = ImageDecoder::new(counts, bytes.clone(), offsets)
+                .expect("decoder")
+                .share();
+            let mut state = GXRt::new_state().expect("state");
+            state.register_builtin::<ManualFixed>().expect("register");
+            let from: Vec<Node> = (0..from_len).map(|_| Nop::new(Type::Bottom)).collect();
+            let mut dec = shared.lock();
+            DecodeImage::with(&mut dec, || {
+                let mut slice = &bytes[..body_len];
+                BuiltInLambda::image_decode(&mut state.view(), &from, &mut slice)
+            })
+        };
+        assert!(decode_manual(&two_arg_fn, 2).is_ok());
+        assert!(matches!(decode_manual(&zero_arg_fn, 0), Err(PackError::InvalidFormat)));
+        assert!(matches!(decode_manual(&two_arg_fn, 1), Err(PackError::InvalidFormat)));
+        // register_package_builtin rejects mismatched ARITY vs signature arity.
+        let mut state = GXRt::new_state().expect("state");
+        assert!(
+            state
+                .view()
+                .register_package_builtin::<ManualFixed>(Some(crate::arg::Arity::fixed(
+                    1
+                )))
+                .is_err()
+        );
 
         // GXLambda with args.len() != typ.args.len() must fail.
         let mut enc = ImageEncoder::new();

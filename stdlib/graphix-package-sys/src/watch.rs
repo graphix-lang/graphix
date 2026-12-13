@@ -10,6 +10,7 @@ use futures::{SinkExt, TryFutureExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
     Scope, Tag, TagValue,
+    arg::Arity,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -239,6 +240,7 @@ impl CreateWatcher {
 impl BuiltIn for CreateWatcher {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_watch_create::NAME;
+    const ARITY: Option<Arity> = Some(Arity::fixed(crate::sig::sys_watch_create::ARITY));
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx,
@@ -253,9 +255,12 @@ impl BuiltIn for CreateWatcher {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_watch_create::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let poll_interval = Pack::decode(buf)?;
         let batch_size = Pack::decode(buf)?;
         Ok(Box::new(Self::with(poll_interval, batch_size)))
@@ -354,6 +359,7 @@ impl WatchApply {
 impl BuiltIn for WatchApply {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_watch_watch::NAME;
+    const ARITY: Option<Arity> = Some(Arity::fixed(crate::sig::sys_watch_watch::ARITY));
 
     fn init<'a, 'b, 'c, 'd>(
         _ctx: &'a mut CompileCtx,
@@ -368,9 +374,12 @@ impl BuiltIn for WatchApply {
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_watch_watch::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let interest = Pack::decode(buf)?;
         let path = Pack::decode(buf)?;
         Ok(Box::new(Self::with(interest, path)))
@@ -455,6 +464,7 @@ fn extract_bind_ids(v: &Value, seen: &mut AHashSet<BindId>, out: &mut Vec<BindId
 /// What a watch stream outputs per event.
 pub(crate) trait WatchKind: Debug + Send + Sync + 'static {
     const NAME: &str;
+    const ARITY: Arity;
     fn convert(w: &WEvent) -> Value;
 }
 
@@ -463,6 +473,7 @@ pub(crate) struct PathKind;
 
 impl WatchKind for PathKind {
     const NAME: &str = crate::sig::sys_watch_path::NAME;
+    const ARITY: Arity = Arity::variadic(crate::sig::sys_watch_path::ARITY);
 
     fn convert(w: &WEvent) -> Value {
         w.0.paths.iter().next().map(|p| utf8_path(p.clone())).unwrap_or(Value::Null)
@@ -474,6 +485,7 @@ pub(crate) struct EventsKind;
 
 impl WatchKind for EventsKind {
     const NAME: &str = crate::sig::sys_watch_events::NAME;
+    const ARITY: Arity = Arity::variadic(crate::sig::sys_watch_events::ARITY);
 
     fn convert(w: &WEvent) -> Value {
         let event: Value = match &w.0.event {
@@ -514,6 +526,7 @@ pub(crate) struct WatchStream<K: WatchKind> {
 impl<K: WatchKind> BuiltIn for WatchStream<K> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = K::NAME;
+    const ARITY: Option<Arity> = Some(K::ARITY);
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -531,6 +544,9 @@ impl<K: WatchKind> BuiltIn for WatchStream<K> {
         from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if !K::ARITY.matches(from.len()) {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         let cached = CachedVals::image_decode(from, buf)?;
         Ok(Box::new(Self::with(var, cached)))

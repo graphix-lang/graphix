@@ -1661,7 +1661,7 @@ mod test {
     #[tokio::test]
     async fn a_vfs_interface_pairs_beside_its_implementation() {
         let lib = vfs(&[("/m/mod.gx", "let x = 1"), ("/m.gxi", "val y: i64")]);
-        let main = Origin { text: literal!("mod m;"), ..Origin::default() };
+        let main = Origin::new(None, Source::Unspecified, literal!("mod m;"));
         let e = format!("{:#}", resolve_first(main, &[lib]).await.unwrap_err());
         assert!(e.contains("/m.gxi is no interface: the module is /m/mod.gx"), "{e}");
     }
@@ -1689,7 +1689,7 @@ mod test {
         std::fs::create_dir(dir.path().join("m.gx")).unwrap();
         let files = FilesResolver::new(dir.path().to_path_buf(), None);
         let lib = vfs(&[("/m.gx", "let x = 1")]);
-        let main = Origin { text: literal!("mod m;"), ..Origin::default() };
+        let main = Origin::new(None, Source::Unspecified, literal!("mod m;"));
         assert!(resolve_first(main, &[files, lib]).await.is_err());
     }
 
@@ -1697,7 +1697,7 @@ mod test {
     #[tokio::test]
     async fn a_bad_interface_names_its_file() {
         let lib = vfs(&[("/m.gx", "let x = 1"), ("/m.gxi", "val x i64")]);
-        let main = Origin { text: literal!("mod m;"), ..Origin::default() };
+        let main = Origin::new(None, Source::Unspecified, literal!("mod m;"));
         let e = resolve_first(main, &[lib]).await.unwrap_err();
         let msg = format!("{e:#}");
         assert!(!msg.contains("Origin {"), "{msg}");
@@ -1727,7 +1727,7 @@ mod test {
 
         // Root load from Source::Unspecified resolves pkg/mod.gx and pkg/sub.gx,
         // recording file probes for mod.gx, absent mod.gxi, and sub.gx.
-        let root = Origin { text: literal!("mod mylib;"), ..Origin::default() };
+        let root = Origin::new(None, Source::Unspecified, literal!("mod mylib;"));
         let expr = parser::parse(root).unwrap()[0].clone();
         let probes = Probes::default();
         let resolved = expr.resolve_modules(&resolvers, Some(&probes)).await.unwrap();
@@ -1875,7 +1875,7 @@ mod test {
         let mut map = AHashMap::default();
         map.insert(literal!("mylib"), link_pkg);
         let pfr = PackageFilesResolver::new(map, Some(overrides));
-        let main = Origin { text: literal!("mod mylib;"), ..Origin::default() };
+        let main = Origin::new(None, Source::Unspecified, literal!("mod mylib;"));
         let resolved = resolve_first(main, &[pfr]).await.unwrap();
         let (exprs, sig) = body(&resolved);
         assert_eq!(exprs[0].ori.source, Source::File(real_pkg.join("mod.gx")));

@@ -1955,7 +1955,7 @@ fn keyword_field_access() {
 #[test]
 fn keyword_field_in_struct_pattern() {
     let p = parse_structure_pattern("{ duration: d, .. }").unwrap();
-    match p {
+    match &p {
         StructurePattern::Struct { binds, exhaustive, .. } => {
             assert!(!exhaustive);
             assert_eq!(&*binds[0].0, "duration");
@@ -1992,7 +1992,7 @@ fn keyword_bindings_and_shorthand() {
     let e2 = parse_one(&e.to_string()).unwrap();
     assert_eq!(e.kind, e2.kind);
     assert!(parse_one("{ s with duration }").is_ok());
-    match parse_structure_pattern("{ duration, .. }").unwrap() {
+    match &parse_structure_pattern("{ duration, .. }").unwrap() {
         StructurePattern::Struct { binds, .. } => {
             assert!(
                 matches!(&binds[0].1, StructurePattern::Bind(n) if &**n == "duration")

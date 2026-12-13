@@ -101,6 +101,7 @@ impl StreamFormat for PackStream {
     type Front = PackedFront;
 
     const READ: &str = crate::sig::pack_read::NAME;
+    const READ_ARITY: usize = crate::sig::pack_read::ARITY;
     const READ_LABELS: Labels = Labels {
         strict: crate::sig::pack_read::index::strict,
         buf_size: crate::sig::pack_read::index::buf_size,
@@ -108,6 +109,7 @@ impl StreamFormat for PackStream {
     };
     const READ_INPUT: usize = crate::sig::pack_read::index::input;
     const READ_MANY: &str = crate::sig::pack_read_many::NAME;
+    const MANY_ARITY: usize = crate::sig::pack_read_many::ARITY;
     const MANY_LABELS: Labels = Labels {
         strict: crate::sig::pack_read_many::index::strict,
         buf_size: crate::sig::pack_read_many::index::buf_size,

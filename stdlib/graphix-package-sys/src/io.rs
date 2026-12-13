@@ -340,6 +340,11 @@ impl<const BATCHED: bool> IoLines<BATCHED> {
     } else {
         crate::sig::sys_io_lines::index::s
     };
+    const ARITY_VAL: usize = if BATCHED {
+        crate::sig::sys_io_lines_batched::ARITY
+    } else {
+        crate::sig::sys_io_lines::ARITY
+    };
 }
 
 impl<const BATCHED: bool> BuiltIn for IoLines<BATCHED> {
@@ -349,6 +354,8 @@ impl<const BATCHED: bool> BuiltIn for IoLines<BATCHED> {
     } else {
         crate::sig::sys_io_lines::NAME
     };
+    const ARITY: Option<graphix_compiler::arg::Arity> =
+        Some(graphix_compiler::arg::Arity::fixed(Self::ARITY_VAL));
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -364,9 +371,12 @@ impl<const BATCHED: bool> BuiltIn for IoLines<BATCHED> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != Self::ARITY_VAL {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         Ok(Box::new(Self::with(var)))
     }
@@ -645,6 +655,8 @@ pub(crate) struct IoStarved {
 impl BuiltIn for IoStarved {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = crate::sig::sys_io_starved::NAME;
+    const ARITY: Option<graphix_compiler::arg::Arity> =
+        Some(graphix_compiler::arg::Arity::fixed(crate::sig::sys_io_starved::ARITY));
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -659,9 +671,12 @@ impl BuiltIn for IoStarved {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::sys_io_starved::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         let var = RtVar::image_decode(ctx, buf)?;
         Ok(Box::new(Self { var, out: TagValue::phantom() }))
     }

@@ -3307,21 +3307,42 @@ fn boxed_encode(
     Ok(())
 }
 
-/// A decoded count, capped by the bytes left: every element takes at
-/// least one, so a corrupt count fails the decode instead of sizing an
-/// allocation.
-fn boxed_decode(
-    buf: &mut impl bytes::Buf,
-) -> Result<Box<[StructPatternNode]>, PackError> {
-    let n = count_decode(buf)?;
-    let mut out = Vec::with_capacity(crate::image::prealloc(n));
-    for _ in 0..n {
-        out.push(StructPatternNode::decode(buf)?);
+/// The compiled pattern is data: bind ids, literals and shapes.
+impl Drop for StructPatternNode {
+    fn drop(&mut self) {
+        if matches!(self, Self::Ignore | Self::Literal { .. } | Self::Bind(_)) {
+            return;
+        }
+        let mut stack: LPooled<Vec<Self>> = LPooled::take();
+        let peel = |p: &mut Self, stack: &mut Vec<Self>| match p {
+            Self::Ignore | Self::Literal { .. } | Self::Bind(_) => {}
+            Self::Slice { binds: ps, .. }
+            | Self::SlicePrefix { prefix: ps, .. }
+            | Self::SliceSuffix { suffix: ps, .. }
+            | Self::Variant { binds: ps, .. }
+            | Self::Or { alts: ps } => {
+                for sub in ps.iter_mut() {
+                    stack.push(std::mem::replace(sub, Self::Ignore));
+                }
+            }
+            Self::Struct { binds, .. } => {
+                for (_, _, sub) in binds.iter_mut() {
+                    stack.push(std::mem::replace(sub, Self::Ignore));
+                }
+            }
+            Self::Abstract { bind, .. } => {
+                stack.push(std::mem::replace(&mut **bind, Self::Ignore));
+            }
+        };
+        peel(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            peel(&mut cur, &mut stack);
+        }
     }
-    Ok(out.into_boxed_slice())
 }
 
-/// The compiled pattern is data: bind ids, literals and shapes.
+const MAX_STRUCT_PATTERN_DEPTH: u32 = 1024;
+
 impl Pack for StructPatternNode {
     fn encoded_len(&self) -> usize {
         ensure_sufficient(|| self.encoded_len_inner())
@@ -3331,7 +3352,7 @@ impl Pack for StructPatternNode {
         ensure_sufficient(|| self.encode_inner(buf))
     }
 
-    // CR gemini for gemini: [bug/high] `StructPatternNode::decode` runs under
+    // XCR gemini for gemini: [bug/high] `StructPatternNode::decode` runs under
     // `stack::ensure_sufficient` without any nesting depth cap, while
     // `StructPatternNode` relies on the compiler-generated recursive `Drop` (and
     // unguarded recursive walkers). Although `ti-33` rejected empty `Or` patterns, a
@@ -3343,8 +3364,15 @@ impl Pack for StructPatternNode {
     // `StructPatternNode`. probe:
     // design/review-2026-12-12/repro/x-xcr-image-ti33-pattern-drop-overflow.py
     // (x-xcr-image-05)
+    // 2026-12-13 gemini: Replaced unwrap_or(v) fallback in object_decode with
+    // ok_or(PackError::InvalidFormat) so out-of-range ordinals fail decode cleanly.
+    // Pin: graphix-types image::test::out_of_range_object_ordinal_is_rejected.
+    // 2026-12-13 gemini: Correction: added MAX_STRUCT_PATTERN_DEPTH=1024 decode cap
+    // and iterative Drop for StructPatternNode in
+    // graphix-compiler/src/node/pattern.rs. Pin: graphix-compiler
+    // node::pattern::tests::struct_pattern_node_drops_iteratively_and_rejects_deep_decode.
     fn decode(buf: &mut impl bytes::Buf) -> Result<Self, PackError> {
-        ensure_sufficient(|| Self::decode_inner(buf))
+        Self::decode_depth(buf, 0)
     }
 }
 
@@ -3455,65 +3483,83 @@ impl StructPatternNode {
         Ok(())
     }
 
-    fn decode_inner(buf: &mut impl bytes::Buf) -> Result<Self, PackError> {
-        if !buf.has_remaining() {
-            return Err(PackError::BufferShort);
+    fn decode_depth(buf: &mut impl bytes::Buf, depth: u32) -> Result<Self, PackError> {
+        if depth >= MAX_STRUCT_PATTERN_DEPTH {
+            return Err(PackError::InvalidFormat);
         }
-        Ok(match buf.get_u8() {
-            0 => Self::Ignore,
-            1 => Self::Literal { all: Pack::decode(buf)?, value: Pack::decode(buf)? },
-            2 => Self::Bind(Pack::decode(buf)?),
-            3 => Self::Slice {
-                kind: Pack::decode(buf)?,
-                all: Pack::decode(buf)?,
-                binds: boxed_decode(buf)?,
-            },
-            4 => Self::SlicePrefix {
-                list: Pack::decode(buf)?,
-                all: Pack::decode(buf)?,
-                prefix: boxed_decode(buf)?,
-                tail: Pack::decode(buf)?,
-            },
-            5 => Self::SliceSuffix {
-                all: Pack::decode(buf)?,
-                head: Pack::decode(buf)?,
-                suffix: boxed_decode(buf)?,
-            },
-            6 => {
-                let all = Pack::decode(buf)?;
-                let width = Pack::decode(buf)?;
-                let n = count_decode(buf)?;
-                let mut binds = Vec::with_capacity(crate::image::prealloc(n));
-                for _ in 0..n {
-                    binds.push((
-                        Pack::decode(buf)?,
-                        Pack::decode(buf)?,
-                        Pack::decode(buf)?,
-                    ));
-                }
-                let binds = binds.into_boxed_slice();
-                Self::Struct { all, width, binds }
+        let next = depth + 1;
+        let mut body = || -> Result<Self, PackError> {
+            let decode_slice =
+                |buf: &mut _| -> Result<Box<[StructPatternNode]>, PackError> {
+                    let n = count_decode(buf)?;
+                    let mut out = Vec::with_capacity(crate::image::prealloc(n));
+                    for _ in 0..n {
+                        out.push(Self::decode_depth(buf, next)?);
+                    }
+                    Ok(out.into_boxed_slice())
+                };
+            if !buf.has_remaining() {
+                return Err(PackError::BufferShort);
             }
-            7 => Self::Variant {
-                tag: Pack::decode(buf)?,
-                all: Pack::decode(buf)?,
-                binds: boxed_decode(buf)?,
-            },
-            8 => Self::Abstract {
-                id: Pack::decode(buf)?,
-                all: Pack::decode(buf)?,
-                own: Pack::decode(buf)?,
-                rep: Pack::decode(buf)?,
-                bind: Box::new(Pack::decode(buf)?),
-            },
-            9 => {
-                let alts = boxed_decode(buf)?;
-                if alts.is_empty() {
-                    return Err(PackError::InvalidFormat);
+            Ok(match buf.get_u8() {
+                0 => Self::Ignore,
+                1 => Self::Literal { all: Pack::decode(buf)?, value: Pack::decode(buf)? },
+                2 => Self::Bind(Pack::decode(buf)?),
+                3 => Self::Slice {
+                    kind: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    binds: decode_slice(buf)?,
+                },
+                4 => Self::SlicePrefix {
+                    list: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    prefix: decode_slice(buf)?,
+                    tail: Pack::decode(buf)?,
+                },
+                5 => Self::SliceSuffix {
+                    all: Pack::decode(buf)?,
+                    head: Pack::decode(buf)?,
+                    suffix: decode_slice(buf)?,
+                },
+                6 => {
+                    let all = Pack::decode(buf)?;
+                    let width = Pack::decode(buf)?;
+                    let n = count_decode(buf)?;
+                    let mut binds = Vec::with_capacity(crate::image::prealloc(n));
+                    for _ in 0..n {
+                        binds.push((
+                            Pack::decode(buf)?,
+                            Pack::decode(buf)?,
+                            Self::decode_depth(buf, next)?,
+                        ));
+                    }
+                    let binds = binds.into_boxed_slice();
+                    Self::Struct { all, width, binds }
                 }
-                Self::Or { alts }
-            }
-            _ => return Err(PackError::UnknownTag),
+                7 => Self::Variant {
+                    tag: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    binds: decode_slice(buf)?,
+                },
+                8 => Self::Abstract {
+                    id: Pack::decode(buf)?,
+                    all: Pack::decode(buf)?,
+                    own: Pack::decode(buf)?,
+                    rep: Pack::decode(buf)?,
+                    bind: Box::new(Self::decode_depth(buf, next)?),
+                },
+                9 => {
+                    let alts = decode_slice(buf)?;
+                    if alts.is_empty() {
+                        return Err(PackError::InvalidFormat);
+                    }
+                    Self::Or { alts }
+                }
+                _ => return Err(PackError::UnknownTag),
+            })
+        };
+        graphix_types::image::with_decode_depth(|| {
+            if depth & 31 == 0 { ensure_sufficient(body) } else { body() }
         })
     }
 }
@@ -3823,5 +3869,32 @@ mod tests {
             matches!(res, Err(PackError::InvalidFormat)),
             "empty Or pattern must fail decode, got {res:?}"
         );
+    }
+
+    #[test]
+    fn struct_pattern_node_drops_iteratively_and_rejects_deep_decode() {
+        let mut node = StructPatternNode::Ignore;
+        for _ in 0..5_000 {
+            node = StructPatternNode::Slice {
+                kind: SliceKind::Tuple,
+                all: None,
+                binds: Box::from([node]),
+            };
+        }
+        drop(node);
+
+        let mut deep = Vec::new();
+        for _ in 0..(MAX_STRUCT_PATTERN_DEPTH + 4) {
+            deep.push(3); // Slice
+            deep.push(0); // SliceKind::Tuple
+            deep.push(0); // all: None
+            deep.push(1); // 1 elem (varint 1)
+        }
+        deep.push(0); // Ignore
+        let mut slice = &deep[..];
+        assert!(matches!(
+            StructPatternNode::decode(&mut slice),
+            Err(PackError::InvalidFormat)
+        ));
     }
 }

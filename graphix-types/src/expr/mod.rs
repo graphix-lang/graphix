@@ -1220,6 +1220,18 @@ pub struct Origin {
     tag: SourceTag,
 }
 
+impl Drop for Origin {
+    fn drop(&mut self) {
+        let mut cur = self.parent.take();
+        while let Some(arc) = cur {
+            match Arc::try_unwrap(arc) {
+                Ok(mut inner) => cur = inner.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// The tag a scope a source's expression opens carries
 /// ([`crate::place_component`]), computed once: it decides nothing
 /// `Origin`'s comparisons see.
@@ -1305,8 +1317,10 @@ impl Origin {
     }
 
     /// This origin as the session's load number `load` of its source.
-    pub fn loaded(self, load: u32) -> Self {
-        Self { load, tag: SourceTag::default(), ..self }
+    pub fn loaded(mut self, load: u32) -> Self {
+        self.load = load;
+        self.tag = SourceTag::default();
+        self
     }
 
     /// The source's identity in a scope name: its kind and name, its
@@ -2404,5 +2418,21 @@ impl Sig {
             Some(SigItem { kind, ..si.clone() })
         })?;
         Some(Sig { items, toplevel: self.toplevel, below: self.below.clone() })
+    }
+}
+
+#[cfg(test)]
+mod origin_drop_tests {
+    use super::{Origin, Source};
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    #[test]
+    fn deep_origin_drops_iteratively() {
+        let mut ori = Arc::new(Origin::new(None, Source::Unspecified, literal!("")));
+        for _ in 0..50_000 {
+            ori = Arc::new(Origin::new(Some(ori), Source::Unspecified, literal!("")));
+        }
+        drop(ori);
     }
 }

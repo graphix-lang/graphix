@@ -176,34 +176,38 @@ fn body_share_encode(share: &BodyShare, buf: &mut impl BufMut) -> Result<(), Pac
 }
 
 pub(crate) fn body_share_decode(buf: &mut impl Buf) -> Result<BodyShare, PackError> {
-    image::foreign_decode(
-        buf,
-        |sub| {
-            let mut shared = BodyShared::default();
-            for _ in 0..image::count_decode(sub)? {
-                let id = ExprId::decode(sub)?;
-                shared.lowerings.insert(id, Expr::decode(sub)?);
-            }
-            for _ in 0..image::count_decode(sub)? {
-                let id = ExprId::decode(sub)?;
-                let share = crate::stack::ensure_sufficient(|| body_share_decode(sub))?;
-                shared.literals.insert(id, share);
-            }
-            shared.prototype = Pack::decode(sub)?;
-            if bool::decode(sub)? {
-                let id = LambdaId::decode(sub)?;
-                let n = image::count_decode(sub)?;
-                let mut binds = Vec::with_capacity(image::prealloc(n));
-                for _ in 0..n {
-                    binds.push(Arc::new(Bind::decode(sub)?));
-                }
-                shared.held = Some(Held { id, binds });
-            }
-            shared.nested = bool::decode(sub)?;
-            Ok(BodyShare::new(Mutex::new(shared)))
-        },
-        |b| body_share_decode(b),
-    )
+    graphix_types::image::with_decode_depth(|| {
+        crate::stack::ensure_sufficient(|| {
+            image::foreign_decode(
+                buf,
+                |sub| {
+                    let mut shared = BodyShared::default();
+                    for _ in 0..image::count_decode(sub)? {
+                        let id = ExprId::decode(sub)?;
+                        shared.lowerings.insert(id, Expr::decode(sub)?);
+                    }
+                    for _ in 0..image::count_decode(sub)? {
+                        let id = ExprId::decode(sub)?;
+                        let share = body_share_decode(sub)?;
+                        shared.literals.insert(id, share);
+                    }
+                    shared.prototype = Pack::decode(sub)?;
+                    if bool::decode(sub)? {
+                        let id = LambdaId::decode(sub)?;
+                        let n = image::count_decode(sub)?;
+                        let mut binds = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            binds.push(Arc::new(Bind::decode(sub)?));
+                        }
+                        shared.held = Some(Held { id, binds });
+                    }
+                    shared.nested = bool::decode(sub)?;
+                    Ok(BodyShare::new(Mutex::new(shared)))
+                },
+                |b| body_share_decode(b),
+            )
+        })
+    })
 }
 
 fn share_decode(buf: &mut impl Buf) -> Result<DefShare, PackError> {

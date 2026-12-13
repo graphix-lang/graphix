@@ -749,6 +749,32 @@ impl fmt::Display for Kind {
     }
 }
 
+/// The parameter count a builtin takes: `params` fixed parameters,
+/// and whether it accepts trailing variadic arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arity {
+    pub params: usize,
+    pub variadic: bool,
+}
+
+impl Arity {
+    pub const fn fixed(params: usize) -> Self {
+        Self { params, variadic: false }
+    }
+
+    pub const fn variadic(params: usize) -> Self {
+        Self { params, variadic: true }
+    }
+
+    pub const fn matches(self, given: usize) -> bool {
+        if self.variadic { given >= self.params } else { given == self.params }
+    }
+
+    pub fn matches_fn(self, typ: &crate::typ::FnType) -> bool {
+        typ.args.len() == self.params && typ.vargs.is_some() == self.variadic
+    }
+}
+
 /// The kinds a builtin's Rust side was built to read and to answer: its
 /// parameters' in order, its variadic arguments', its result's. A
 /// binding of the builtin under kinds these do not read is refused
@@ -762,6 +788,9 @@ pub struct Built {
 }
 
 impl Built {
+    pub const fn arity(&self) -> Arity {
+        Arity { params: self.params.len(), variadic: self.vargs.is_some() }
+    }
     /// Refuse the binding `l` of the builtin `name` where its Rust side
     /// would not read an argument the binding takes, or answers what the
     /// binding does not return.

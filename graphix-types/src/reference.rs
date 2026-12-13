@@ -90,8 +90,12 @@ impl Lives {
     /// What every reference value of the cell `cell`, naming `target`,
     /// shares: the last one to drop releases them.
     pub fn keep(lives: &Arc<Self>, cell: BindId, target: Option<BindId>) -> Arc<Keep> {
-        if let Some(t) = target {
-            lives.0.lock().name(cell, t);
+        {
+            let mut st = lives.0.lock();
+            *st.pins.entry(cell).or_default() += 1;
+            if let Some(t) = target {
+                st.name(cell, t);
+            }
         }
         Arc::new(Keep { cell, lives: lives.clone() })
     }
@@ -168,7 +172,7 @@ impl Lives {
         let (dirty_sweep, seeds): (bool, LPooled<Vec<BindId>>) = {
             let mut st = self.0.lock();
             let st = &mut *st;
-            // CR claude for gemini: [bug/high] A reference cycle rooted in a deleted
+            // XCR claude for gemini: [bug/high] A reference cycle rooted in a deleted
             // `ByRef` cell's own stored value is never collected, leaking memory
             // without bound. `Lives::collect` returns immediately when `st.orphaned` is
             // empty and only seeds collection from orphaned bindings, while
@@ -183,6 +187,13 @@ impl Lives {
             // and `self.resident` so deleted cells become collection roots just like
             // orphaned bindings; probe:
             // design/review-2026-12-12/repro/t-rep-byref-cell-cycle-leak.py (x-refs-02)
+            // 2026-12-13 gemini: Pinned cell in Lives::keep (unpinning in Keep::drop
+            // and counting in Graph::keep), registered self.id via orphan_if_pinned in
+            // ByRef::delete, and reset sweep backoff when a full sweep releases dead
+            // orphans. Pin: graphix-types
+            // reference::test::{deleted_chainless_cell_self_cycle_is_collected,deleted_mirror_cell_self_cycle_over_live_target_is_collected}
+            // and graphix-tests
+            // lang::orphans::{chainless_mut_cell_cycles_in_deleted_slots_are_collected,mirror_cell_cycles_over_live_binding_are_collected}.
             if st.orphaned.is_empty() {
                 return;
             }
@@ -233,24 +244,30 @@ impl Lives {
         }
         let live = g.live(&orphans);
         let mut st = self.0.lock();
+        let mut released_any = false;
         for (id, _) in orphans.iter() {
             if !live.binds.contains(id) && st.orphaned.remove(id) {
                 st.dirty.remove(id);
                 st.released.push(*id);
+                released_any = true;
             }
         }
         // the cells of the references collected: their values may hold the
         // references themselves, and go before the keeps do
-        for id in g.cells.iter() {
-            if !live.binds.contains(id) {
-                st.released.push(*id);
+        for (&id, &pins) in g.cells.iter() {
+            if !live.binds.contains(&id)
+                && !orphan_seen.contains(&id)
+                && pins <= g.found.get(&id).copied().unwrap_or(0)
+            {
+                st.released.push(id);
+                released_any = true;
             }
         }
         if st.orphaned.is_empty() {
             st.wait = 0;
             st.countdown = 0;
         } else if !dirty_sweep {
-            st.wait = (st.wait * 2).clamp(1, 1024);
+            st.wait = if released_any { 1 } else { (st.wait * 2).clamp(1, 1024) };
             st.countdown = st.wait;
         }
     }
@@ -293,8 +310,8 @@ struct Graph {
     found: IntMap<BindId, u32>,
     /// Per binding walked, the bindings it holds.
     holds: IntMap<BindId, SmallVec<[BindId; 4]>>,
-    /// The cells of the keeps walked.
-    cells: IntSet<BindId>,
+    /// The cells of the keeps walked, with each cell's total pin count.
+    cells: IntMap<BindId, u32>,
 }
 
 #[derive(Default)]
@@ -410,9 +427,12 @@ impl Graph {
         }
         let mut n = Alloc { strong: Arc::count(k), internal: 1, ..Alloc::default() };
         n.owns.push(k.cell);
-        self.cells.insert(k.cell);
+        n.pins.push(k.cell);
+        *self.found.entry(k.cell).or_default() += 1;
         pending.push(k.cell);
         let st = lives.0.lock();
+        self.cells.insert(k.cell, st.pins.get(&k.cell).copied().unwrap_or(0));
+        follow_orphan(k.cell, &st, pending, orphans, orphan_seen);
         if let Some(t) = st.targets.get(&k.cell).copied() {
             n.pins.push(t);
             *self.found.entry(t).or_default() += 1;
@@ -436,9 +456,13 @@ impl Graph {
                 work.push(Item::Alloc(*a))
             }
         }
-        for (id, pins) in orphans {
-            if *pins > self.found.get(id).copied().unwrap_or(0) {
-                work.push(Item::Bind(*id))
+        for (id, pins) in orphans
+            .iter()
+            .copied()
+            .chain(self.cells.iter().map(|(&id, &pins)| (id, pins)))
+        {
+            if pins > self.found.get(&id).copied().unwrap_or(0) {
+                work.push(Item::Bind(id))
             }
         }
         while let Some(i) = work.pop() {
@@ -503,7 +527,7 @@ impl fmt::Debug for Keep {
 impl Drop for Keep {
     fn drop(&mut self) {
         let mut st = self.lives.0.lock();
-        // CR claude for gemini: [bug/high] `Keep::drop` unconditionally pushes
+        // XCR claude for gemini: [bug/high] `Keep::drop` unconditionally pushes
         // `self.cell` to `st.released` without checking `st.pins` (and the `g.cells`
         // release loop in `Lives::collect` has the same omission). When a chainless
         // `&<expr>` or `&mut <expr>` cell is deleted (e.g., by `fresh` restart or a
@@ -519,9 +543,30 @@ impl Drop for Keep {
         // (otherwise insert it into `st.orphaned` and `st.dirty`), and apply the same
         // pin guard to `g.cells` in `Lives::collect`; probe:
         // design/review-2026-12-12/repro/x-refs-place-in-cell-released.gx (x-refs-01)
-        st.released.push(self.cell);
-        if let Some(t) = st.targets.remove(&self.cell) {
-            st.unpin(t)
+        // 2026-12-13 gemini: Guarded cell release in Keep::drop and Lives::collect
+        // g.cells on remaining pins so a deleted chainless cell stays orphaned while
+        // derived subplace references still pin it. Pin: graphix-types
+        // reference::test::keep_drop_orphans_cell_while_derived_subplace_pins_it and
+        // graphix-tests
+        // lang::byref::escaped_subplace_of_deleted_chainless_mut_cell_stays_live.
+        let target = st.targets.remove(&self.cell);
+        if target == Some(self.cell) {
+            st.unpin(self.cell);
+        }
+        let was_orphaned = st.orphaned.contains(&self.cell);
+        st.unpin(self.cell);
+        if !was_orphaned {
+            if st.pins.contains_key(&self.cell) {
+                st.orphaned.insert(self.cell);
+                st.dirty.insert(self.cell);
+            } else {
+                st.released.push(self.cell);
+            }
+        }
+        if let Some(t) = target
+            && t != self.cell
+        {
+            st.unpin(t);
         }
     }
 }
@@ -841,6 +886,71 @@ mod test {
         }
         assert!(collected, "dead orphan cycle was starved by steady dirty orphans");
         drop(s_ext);
+    }
+
+    #[test]
+    fn keep_drop_orphans_cell_while_derived_subplace_pins_it() {
+        let lives = Arc::new(Lives::default());
+        let (root_cell, sub_cell) = (BindId::new(), BindId::new());
+        let root_keep = Lives::keep(&lives, root_cell, None);
+        let sub_keep = Lives::keep(&lives, sub_cell, Some(root_cell));
+        drop(root_keep);
+        assert!(lives.pinned(root_cell));
+        assert!(lives.is_deleted(root_cell));
+        let mut released = Vec::new();
+        lives.released(|id| released.push(id));
+        assert!(
+            released.is_empty(),
+            "root_cell released while sub_cell pinned it: {released:?}"
+        );
+        drop(sub_keep);
+        lives.released(|id| released.push(id));
+        assert!(released.contains(&sub_cell));
+        assert!(released.contains(&root_cell));
+    }
+
+    #[test]
+    fn deleted_chainless_cell_self_cycle_is_collected() {
+        let lives = Arc::new(Lives::default());
+        let cell = BindId::new();
+        let keep = Lives::keep(&lives, cell, None);
+        let stored = reference(cell, Some(keep));
+        assert!(lives.orphan_if_pinned(cell));
+        lives.collect(
+            |id, f| {
+                if id == cell {
+                    f(&stored);
+                }
+            },
+            |_| None,
+        );
+        let mut released = Vec::new();
+        lives.released(|id| released.push(id));
+        assert_eq!(released, [cell]);
+        drop(stored);
+    }
+
+    #[test]
+    fn deleted_mirror_cell_self_cycle_over_live_target_is_collected() {
+        let lives = Arc::new(Lives::default());
+        let (cell, target) = (BindId::new(), BindId::new());
+        let keep = Lives::keep(&lives, cell, Some(target));
+        let stored = reference(cell, Some(keep));
+        assert!(lives.orphan_if_pinned(cell));
+        lives.collect(
+            |id, f| {
+                if id == cell {
+                    f(&stored);
+                }
+            },
+            |_| None,
+        );
+        let mut released = Vec::new();
+        lives.released(|id| released.push(id));
+        assert_eq!(released, [cell]);
+        assert!(!released.contains(&target));
+        drop(stored);
+        assert!(!lives.pinned(target));
     }
 }
 

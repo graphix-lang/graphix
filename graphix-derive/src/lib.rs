@@ -352,7 +352,7 @@ fn register_builtins(c: &Crate, builtins: &[BuiltinEntry]) -> Vec<TokenStream> {
                 if !name.strip_prefix(#package_name).is_some_and(|rest| rest.is_empty() || rest.starts_with('_')) {
                     #p::anyhow::bail!("invalid builtin {} name must be the package name {} or start with {}_", name, #package_name, #package_name)
                 }
-                ctx.register_builtin::<#reg_type>()?
+                ctx.register_package_builtin::<#reg_type>(sig::arity_of(name))?
             }
         }
     }).collect()

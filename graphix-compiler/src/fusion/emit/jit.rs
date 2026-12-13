@@ -1151,8 +1151,6 @@ pub struct WrappedKernel {
     pub(crate) capture_slots: usize,
 }
 
-/// Upper bound on decoded kernel per-instance state words (8 MiB per instance).
-const MAX_STATE_WORDS: usize = 1 << 20;
 /// Upper bound on decoded region parent-let capture slots.
 const MAX_CAPTURE_SLOTS: usize = 1 << 16;
 /// Upper bound on slot-chain directory nesting depth.
@@ -1166,8 +1164,12 @@ fn validate_site_leaf(
     if !seen_leaves.insert(leaf as *const kernel_abi::SiteLeaf as usize) {
         return Ok(());
     }
-    if leaf.stride == 0 {
-        bail!("site leaf stride must be non-zero");
+    if leaf.stride == 0 || (leaf.stride as usize) > kernel_abi::MAX_STATE_WORDS {
+        bail!(
+            "site leaf stride {} must be in 1..={}",
+            leaf.stride,
+            kernel_abi::MAX_STATE_WORDS
+        );
     }
     if let Some(at) = leaf.key
         && (at as u64).checked_add(3).is_none_or(|end| end > leaf.stride as u64)
@@ -1208,8 +1210,12 @@ fn validate_activation_layout(
     if !seen_layouts.insert(layout as *const kernel_abi::ActivationLayout as usize) {
         return Ok(());
     }
-    if (layout.words as usize) > MAX_STATE_WORDS {
-        bail!("activation layout words {} exceeds {MAX_STATE_WORDS}", layout.words);
+    if (layout.words as usize) > kernel_abi::MAX_STATE_WORDS {
+        bail!(
+            "activation layout words {} exceeds {}",
+            layout.words,
+            kernel_abi::MAX_STATE_WORDS
+        );
     }
     crate::stack::ensure_sufficient(|| {
         for &slot in layout.slots.iter() {
@@ -1273,6 +1279,17 @@ fn validate_record_leaves(
     if !seen_records.insert(rec as *const BodyRecord as usize) {
         return Ok(());
     }
+    let sbw = rec.kernel.site_block_words.load(Ordering::Relaxed);
+    if sbw > kernel_abi::MAX_STATE_WORDS as u64 {
+        bail!(
+            "record `{}` site_block_words {sbw} exceeds {}",
+            rec.label,
+            kernel_abi::MAX_STATE_WORDS
+        );
+    }
+    if matches!(rec.kind, RecordKind::Thunk) && !rec.callees.is_empty() {
+        bail!("thunk record `{}` may not carry callees", rec.label);
+    }
     crate::stack::ensure_sufficient(|| {
         for c in rec.consts() {
             if let KernelConst::SiteLeaf(leaf) = c {
@@ -1280,9 +1297,21 @@ fn validate_record_leaves(
             }
         }
         for callee in &rec.callees {
+            if !matches!(callee.kind, RecordKind::Kernel { .. }) {
+                bail!("callee record `{}` is not a kernel", callee.label);
+            }
             validate_record_leaves(callee, seen_records, seen_leaves, seen_layouts)?;
         }
+        if let Some(thunk) = rec.thunk() {
+            if !matches!(thunk.kind, RecordKind::Thunk) {
+                bail!("thunk record `{}` is not a thunk", thunk.label);
+            }
+            validate_record_leaves(thunk, seen_records, seen_leaves, seen_layouts)?;
+        }
         for chunk in rec.chunks() {
+            if !matches!(chunk.kind, RecordKind::Chunk { .. }) {
+                bail!("chunk record `{}` is not a chunk", chunk.label);
+            }
             validate_record_leaves(chunk, seen_records, seen_leaves, seen_layouts)?;
         }
         Ok(())
@@ -1299,8 +1328,11 @@ fn validate_wrapped_layout(
     if !matches!(wrapper.kind, RecordKind::Wrapper) {
         bail!("wrapped kernel record `{}` is not a wrapper", wrapper.label);
     }
-    if state_words > MAX_STATE_WORDS {
-        bail!("wrapped kernel state_words {state_words} exceeds {MAX_STATE_WORDS}");
+    if state_words > kernel_abi::MAX_STATE_WORDS {
+        bail!(
+            "wrapped kernel state_words {state_words} exceeds {}",
+            kernel_abi::MAX_STATE_WORDS
+        );
     }
     if capture_slots > MAX_CAPTURE_SLOTS {
         bail!("wrapped kernel capture_slots {capture_slots} exceeds {MAX_CAPTURE_SLOTS}");
@@ -1362,7 +1394,8 @@ impl WrappedKernel {
             usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
         let capture_slots =
             usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
-        if state_words > MAX_STATE_WORDS || capture_slots > MAX_CAPTURE_SLOTS {
+        if state_words > kernel_abi::MAX_STATE_WORDS || capture_slots > MAX_CAPTURE_SLOTS
+        {
             return Err(PackError::InvalidFormat);
         }
         let n_anchors = crate::image::decode_count(buf, 3)?;
@@ -3273,5 +3306,129 @@ mod tests {
         let ok = record(RecordKind::Wrapper, None, vec![]);
         let (ptrs, _) = jit.install(&[ok]).expect("valid install after rejections");
         assert!(!ptrs[0].is_null());
+    }
+
+    #[test]
+    fn corrupt_record_hierarchy_and_large_layouts_are_rejected() {
+        use crate::{
+            fusion::kernel_abi::{
+                ActivationLayout, MAX_STATE_WORDS, SelfBlock, SiteAnchor, SiteLeaf,
+            },
+            image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
+        };
+
+        let roundtrip_rec =
+            |rec: &Arc<BodyRecord>| -> Result<Arc<BodyRecord>, PackError> {
+                let mut enc = ImageEncoder::new();
+                let mut buf = ImageBuf::default();
+                EncodeImage::with(&mut enc, || record_encode(rec, &mut buf)).unwrap();
+                let body_len = buf.len();
+                let counts = enc.counts();
+                let offsets = enc.finish(&mut buf);
+                let bytes = buf.freeze();
+                let mut dec = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap();
+                DecodeImage::with(&mut dec, || {
+                    let mut slice = &bytes[..body_len];
+                    record_decode(&mut slice)
+                })
+            };
+
+        let kernel = record(
+            RecordKind::Kernel { consts: vec![], thunk: None, chunks: vec![] },
+            None,
+            vec![],
+        );
+        let thunk = record(RecordKind::Thunk, None, vec![]);
+        let chunk = record(RecordKind::Chunk { consts: vec![] }, None, vec![]);
+
+        // Thunk with callees must be rejected.
+        let bad_thunk = record(RecordKind::Thunk, None, vec![kernel.clone()]);
+        assert!(matches!(roundtrip_rec(&bad_thunk), Err(PackError::InvalidFormat)));
+        // Wrapper callee that is not a Kernel must be rejected.
+        let bad_callee = record(RecordKind::Wrapper, None, vec![thunk.clone()]);
+        assert!(matches!(roundtrip_rec(&bad_callee), Err(PackError::InvalidFormat)));
+        // Kernel whose thunk is not a Thunk must be rejected.
+        let bad_kernel_thunk = record(
+            RecordKind::Kernel {
+                consts: vec![],
+                thunk: Some(chunk.clone()),
+                chunks: vec![],
+            },
+            None,
+            vec![],
+        );
+        assert!(matches!(
+            roundtrip_rec(&bad_kernel_thunk),
+            Err(PackError::InvalidFormat)
+        ));
+        // Kernel whose chunk is not a Chunk must be rejected.
+        let bad_kernel_chunk = record(
+            RecordKind::Kernel { consts: vec![], thunk: None, chunks: vec![thunk] },
+            None,
+            vec![],
+        );
+        assert!(matches!(
+            roundtrip_rec(&bad_kernel_chunk),
+            Err(PackError::InvalidFormat)
+        ));
+
+        // Oversized stride / words / site_block_words must be rejected.
+        let mut leaf = Arc::new(SiteLeaf {
+            stride: (MAX_STATE_WORDS as u32) + 1,
+            anchors: Arc::from_iter([]),
+            self_blocks: Arc::from_iter([]),
+            key: None,
+        });
+        assert!(matches!(
+            crate::fusion::kernel_abi::site_leaf_decode(&mut &[][..]),
+            Err(_)
+        ));
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        EncodeImage::with(&mut enc, || {
+            crate::fusion::kernel_abi::site_leaf_encode(&leaf, &mut buf)
+        })
+        .unwrap();
+        let body_len = buf.len();
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let mut dec = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap();
+        assert!(matches!(
+            DecodeImage::with(&mut dec, || {
+                crate::fusion::kernel_abi::site_leaf_decode(&mut &bytes[..body_len])
+            }),
+            Err(PackError::InvalidFormat)
+        ));
+
+        // Deeply nested SiteLeaf / ActivationLayout drops iteratively and roots_trees does not overflow.
+        leaf = Arc::new(SiteLeaf {
+            stride: 1,
+            anchors: Arc::from_iter([]),
+            self_blocks: Arc::from_iter([]),
+            key: None,
+        });
+        for _ in 0..3_000 {
+            let layout = Arc::new(ActivationLayout {
+                words: 1,
+                slots: Box::from([]),
+                slot_roots: Box::from([]),
+                anchors: Box::from([SiteAnchor {
+                    rel: 0,
+                    own_levels: 0,
+                    leaf: Some(leaf),
+                }]),
+                nested: Box::from([]),
+            });
+            leaf = Arc::new(SiteLeaf {
+                stride: 1,
+                anchors: Arc::from_iter([]),
+                self_blocks: Arc::from_iter([SelfBlock { rel: 0, layout }]),
+                key: None,
+            });
+        }
+        let anchor = SiteAnchor { rel: 0, own_levels: 0, leaf: Some(leaf) };
+        let _ = anchor.roots_trees();
+        drop(anchor);
     }
 }

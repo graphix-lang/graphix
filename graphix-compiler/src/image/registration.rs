@@ -411,12 +411,24 @@ impl ExecCtx<'_> {
         }
         let shared = ImageDecoder::new(counts, image.clone(), offsets)?.share();
         let mut dec = shared.lock();
-        dec.ext::<Restored>().fastcalls = self
-            .registry
-            .builtins
-            .iter()
-            .filter_map(|(name, b)| b.effect.fastcall().map(|f| (*name, f)))
-            .collect();
+        {
+            let restored = dec.ext::<Restored>();
+            restored.fastcalls = self
+                .registry
+                .builtins
+                .iter()
+                .filter_map(|(name, b)| b.effect.fastcall().map(|f| (*name, f)))
+                .collect();
+            restored.io_builtins = self
+                .registry
+                .builtins
+                .iter()
+                .filter_map(|(name, b)| {
+                    matches!(b.effect, crate::effects::Effect::Io(Some(_)))
+                        .then_some(*name)
+                })
+                .collect();
+        }
         let (scope, program) =
             DecodeImage::with(&mut dec, || -> Result<_, PackError> {
                 let mut table = instances_at;
@@ -482,6 +494,7 @@ impl ExecCtx<'_> {
                 false => PackError::InvalidFormat,
             }
         })?;
+        shared.lock().commit();
         Ok((shared, scope, program))
     }
 }

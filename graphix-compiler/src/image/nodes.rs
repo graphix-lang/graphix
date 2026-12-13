@@ -97,7 +97,9 @@ pub fn decode_nodes(
 /// Decode one node: its tag, then its kind's codec. Recurses once per
 /// node level, under the stack guard like every other node walk.
 pub fn decode_node(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackError> {
-    crate::stack::ensure_sufficient(|| decode_tagged(ctx, buf))
+    graphix_types::image::with_decode_depth(|| {
+        crate::stack::ensure_sufficient(|| decode_tagged(ctx, buf))
+    })
 }
 
 fn decode_tagged(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackError> {

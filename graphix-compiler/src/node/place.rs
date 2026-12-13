@@ -1122,9 +1122,11 @@ impl Update for ByRef {
         match self.keep.take() {
             // the references it published keep the cell, its place and what
             // it names until the last one drops (ExecCtx::release_references)
-            Some(_) => {
+            Some(keep) => {
                 self.registered = None;
                 self.resident = TagValue::phantom();
+                drop(keep);
+                ctx.control.lives().orphan_if_pinned(self.id);
             }
             None => {
                 ctx.env.byref_chain.remove(&self.id);

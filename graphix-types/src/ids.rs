@@ -151,7 +151,7 @@ impl IdSpans {
     }
 }
 
-// CR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
+// XCR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
 // decoding the image body, and `IdSpans::valid` admits extents right up to `MINT_LIMIT`
 // and `MINT_BASE`. Moreover `reserve_above` executes `minted.fetch_max(...)` before
 // `reserved.try_update(...)` (and earlier domains mutate before later domains validate).
@@ -182,16 +182,59 @@ impl IdSpans {
 // succeeds, roll back or avoid untrusted `RESERVED` jumps before body decode, and keep
 // `reserve_all`'s ceiling strictly consistent with `IdSpans::valid`; probe:
 // design/review-2026-12-12/repro/c-image-id-counter-poison.py
-/// Validate and reserve below [`MINT_BASE`] a block for every domain in
-/// `domains`, above every reserved id each holds, and lift each `minted`
-/// counter past every minted id it holds, so neither a relocated id nor a
-/// new one spells an id the image's text holds. Every domain's bounds and
-/// `reserved` headroom are verified before any global atomic is mutated;
-/// `None` when any domain is invalid or lacks headroom.
+// 2026-12-13 gemini: Added Reservation<N> commit/rollback, MAX_EXTENT_OFFSET ceiling,
+// jump-free start_for, and deferred minted fetch_max in graphix-types/src/ids.rs +
+// ImageDecoder::commit/Drop in image/mod.rs and registration.rs. Pin: graphix-types
+// ids::tests::uncommitted_reservation_rolls_back_and_commit_advances_minted.
+/// A pending reservation of blocks below [`MINT_BASE`] across `N` id
+/// domains: [`Self::commit`] advances each domain's `minted` counter once
+/// decoding succeeds, and [`Self::rollback`] reverses unclaimed `reserved`
+/// bumps if decoding fails before commit.
+pub(crate) struct Reservation<const N: usize> {
+    pub(crate) relocs: [IdRelocation; N],
+    claimed: [Option<(u64, u64)>; N],
+    minted_extents: [u64; N],
+}
+
+impl<const N: usize> Reservation<N> {
+    pub(crate) fn commit(
+        &mut self,
+        domains: [(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64); N],
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.claimed = [None; N];
+        for i in 0..N {
+            let extent = std::mem::take(&mut self.minted_extents[i]);
+            if extent > 0 {
+                domains[i].1.fetch_max(extent, Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn rollback(
+        &mut self,
+        domains: [(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64); N],
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.minted_extents = [0; N];
+        for i in (0..N).rev() {
+            if let Some((prev, new_end)) = self.claimed[i].take() {
+                let _ = domains[i].0.compare_exchange(new_end, prev, Relaxed, Relaxed);
+            }
+        }
+    }
+}
+
+/// Validate and reserve below [`MAX_EXTENT_OFFSET`] a block for every domain in
+/// `domains`, disjoint from every reserved id each holds. Does not advance
+/// `minted` until [`Reservation::commit`] runs after the image body decodes
+/// cleanly; dropping without committing rolls back `reserved`. Every domain's
+/// bounds and `reserved` headroom are verified before any global atomic is
+/// mutated; `None` when any domain is invalid or lacks headroom.
 pub(crate) fn reserve_all<const N: usize>(
     domains: [(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64, IdSpans); N],
     image_len: usize,
-) -> Option<[IdRelocation; N]> {
+) -> Option<Reservation<N>> {
     use std::sync::atomic::Ordering::Relaxed;
 
     for (_, _, spans) in &domains {
@@ -200,11 +243,19 @@ pub(crate) fn reserve_all<const N: usize>(
         }
     }
 
+    let start_for = |c: u64, spans: IdSpans, len: u64| -> u64 {
+        if c.checked_add(len).is_some_and(|end| end <= spans.reserved.floor) {
+            c
+        } else {
+            c.max(spans.reserved.extent)
+        }
+    };
+
     for (reserved, _, spans) in &domains {
         let len = spans.len();
         if len > 0 {
-            let start = reserved.load(Relaxed).max(spans.reserved.extent);
-            if start.checked_add(len).is_none_or(|end| end > MINT_BASE) {
+            let start = start_for(reserved.load(Relaxed), *spans, len);
+            if start.checked_add(len).is_none_or(|end| end > MAX_EXTENT_OFFSET) {
                 return None;
             }
         }
@@ -212,19 +263,22 @@ pub(crate) fn reserve_all<const N: usize>(
 
     let mut claimed: [Option<(u64, u64)>; N] = [None; N];
     let mut relocs = [IdRelocation::Decode { start: 0, spans: IdSpans::default() }; N];
+    let mut minted_extents = [0u64; N];
     for i in 0..N {
         let (reserved, _, spans) = domains[i];
+        minted_extents[i] = spans.minted.extent;
         let len = spans.len();
         if len == 0 {
             relocs[i] = IdRelocation::Decode { start: 0, spans };
             continue;
         }
-        let start = |c: u64| c.max(spans.reserved.extent);
         match reserved.try_update(Relaxed, Relaxed, |c| {
-            start(c).checked_add(len).filter(|end| *end <= MINT_BASE)
+            start_for(c, spans, len)
+                .checked_add(len)
+                .filter(|end| *end <= MAX_EXTENT_OFFSET)
         }) {
             Ok(prev) => {
-                let s = start(prev);
+                let s = start_for(prev, spans, len);
                 claimed[i] = Some((prev, s + len));
                 relocs[i] = IdRelocation::Decode { start: s, spans };
             }
@@ -241,13 +295,7 @@ pub(crate) fn reserve_all<const N: usize>(
         }
     }
 
-    for (_, minted, spans) in &domains {
-        if spans.minted.extent > 0 {
-            minted.fetch_max(spans.minted.extent, Relaxed);
-        }
-    }
-
-    Some(relocs)
+    Some(Reservation { relocs, claimed, minted_extents })
 }
 
 /// An id as written: its region in the low bit, then its offset in the
@@ -565,5 +613,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn uncommitted_reservation_rolls_back_and_commit_advances_minted() {
+        use super::{IdSpan, IdSpans, MINT_BASE, reserve_all};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let reserved = AtomicU64::new(10);
+        let minted = AtomicU64::new(MINT_BASE + 5);
+        let spans = IdSpans {
+            reserved: IdSpan { floor: 0, extent: 4 },
+            minted: IdSpan { floor: MINT_BASE + 100, extent: MINT_BASE + 108 },
+        };
+
+        // Rolling back restores `reserved` and never advances `minted`.
+        {
+            let mut res = reserve_all([(&reserved, &minted, spans)], 1024).unwrap();
+            assert_eq!(reserved.load(Relaxed), 22);
+            assert_eq!(minted.load(Relaxed), MINT_BASE + 5);
+            res.rollback([(&reserved, &minted)]);
+        }
+        assert_eq!(reserved.load(Relaxed), 10);
+        assert_eq!(minted.load(Relaxed), MINT_BASE + 5);
+
+        // Committing keeps `reserved` and advances `minted` monotonically.
+        let mut res = reserve_all([(&reserved, &minted, spans)], 1024).unwrap();
+        res.commit([(&reserved, &minted)]);
+        assert_eq!(reserved.load(Relaxed), 22);
+        assert_eq!(minted.load(Relaxed), MINT_BASE + 108);
     }
 }

@@ -80,6 +80,8 @@ impl SessionExt for Compiled {
 pub(crate) struct Restored {
     /// The builtins' fast fns by name, for a kernel constant's recipe.
     pub(crate) fastcalls: AHashMap<&'static str, FastCall>,
+    /// The registered `Effect::Io(Some(_))` builtins supporting `BuiltIn::perform`.
+    pub(crate) io_builtins: ahash::AHashSet<&'static str>,
     /// Where each instance written to the heap starts in the image.
     pub(crate) instances: AHashMap<LambdaInstanceId, u64>,
     /// What each instance in the heap reads, its callees by instance.
@@ -174,7 +176,9 @@ fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
             if sealed {
                 h.seal()
             }
-            enter(Foreign(h).into_obj())?;
+            if !enter(Foreign(h).into_obj())? {
+                return Err(PackError::InvalidFormat);
+            }
             Ok(scope)
         },
         |b| dynscope_decode(b),

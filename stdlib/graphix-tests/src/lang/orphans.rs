@@ -56,6 +56,52 @@ async fn slot_bindings_settle(mode: Mode, decls: &str, body: &str) -> Result<()>
     Ok(())
 }
 
+async fn chainless_mut_cell_cycles_in_deleted_slots_are_collected(
+    mode: Mode,
+) -> Result<()> {
+    slot_bindings_settle(
+        mode,
+        "type SelfCell = [null, {me: &mut SelfCell, data: Array<i64>}];",
+        "let r: &mut SelfCell = &mut null;
+         *r <- {me: r, data: [k, k]};
+         k",
+    )
+    .await
+}
+
+async fn mirror_cell_cycles_over_live_binding_are_collected(mode: Mode) -> Result<()> {
+    let code = r#"{
+        type Node = {me: [&Node, null], data: Array<i64>};
+        let live_bindings = |n: i64| -> i64 'test_live_bindings;
+        let x: Node = {me: null, data: []};
+        let n = 0;
+        n <- select n { k if k < 1200 => k + 1, _ => never() };
+        let phase = uniq((n / 3) % 2);
+        let src = select phase { 0 => [1, 2], _ => [] };
+        let out = array::map(src, |k| {
+            let r = &x;
+            x <- k ~ {me: r, data: [k, k]};
+            k
+        });
+        x <- select phase { 1 => {me: null, data: []}, _ => never() };
+        select n % 6 { 5 => live_bindings(n ~ array::len(out)), _ => never() }
+    }"#;
+    let delta = run_delta_with(
+        code,
+        mode,
+        |ctx| {
+            ctx.register_builtin::<CachedArgs<LiveBindings>>().unwrap();
+        },
+        Collect::Settled,
+    )
+    .await?;
+    let counts = as_i64s(&delta.values);
+    assert_eq!(counts.len(), 200);
+    let early = counts[20];
+    assert!(counts[20..].iter().all(|n| *n <= early + 2), "{counts:?}");
+    Ok(())
+}
+
 async fn recursive_closures_in_deleted_slots_are_collected(mode: Mode) -> Result<()> {
     slot_bindings_settle(
         mode,
@@ -95,6 +141,8 @@ modes!(
     recursive_closures_in_deleted_slots_are_collected,
     mutually_reaching_closures_in_deleted_slots_are_collected,
     self_referencing_values_in_deleted_slots_are_collected,
+    chainless_mut_cell_cycles_in_deleted_slots_are_collected,
+    mirror_cell_cycles_over_live_binding_are_collected,
 );
 
 run!(

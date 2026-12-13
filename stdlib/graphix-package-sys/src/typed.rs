@@ -8,6 +8,7 @@ use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
     Scope, TagValue,
+    arg::Arity,
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
@@ -32,11 +33,15 @@ pub trait StreamFormat: Debug + Send + Sync + 'static {
 
     /// The builtin that reads one value of text or of a stream.
     const READ: &str;
+    /// Expected argument count of `READ`.
+    const READ_ARITY: usize;
     /// Where `READ` takes its labels and its input, among its arguments.
     const READ_LABELS: Labels;
     const READ_INPUT: usize;
     /// The builtin that reads a stream in batches.
     const READ_MANY: &str;
+    /// Expected argument count of `READ_MANY`.
+    const MANY_ARITY: usize;
     /// Where `READ_MANY` takes its labels, `#batch`, `#clock` and its
     /// stream, among its arguments.
     const MANY_LABELS: Labels;
@@ -310,6 +315,7 @@ impl<S> ReadOne<S> {
 impl<S: StreamFormat> BuiltIn for ReadOne<S> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = S::READ;
+    const ARITY: Option<Arity> = Some(Arity::fixed(S::READ_ARITY));
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -326,9 +332,12 @@ impl<S: StreamFormat> BuiltIn for ReadOne<S> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != S::READ_ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::with(Site::image_decode(ctx, buf)?)))
     }
 }
@@ -463,6 +472,7 @@ impl<S> ReadMany<S> {
 impl<S: StreamFormat> BuiltIn for ReadMany<S> {
     const EFFECT: Effect = Effect::Async;
     const NAME: &str = S::READ_MANY;
+    const ARITY: Option<Arity> = Some(Arity::fixed(S::MANY_ARITY));
 
     fn init<'a, 'b, 'c, 'd>(
         ctx: &'a mut CompileCtx,
@@ -479,9 +489,12 @@ impl<S: StreamFormat> BuiltIn for ReadMany<S> {
 
     fn image_decode(
         ctx: &mut ExecCtx<'_>,
-        _from: &[Node],
+        from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != S::MANY_ARITY {
+            return Err(PackError::InvalidFormat);
+        }
         Ok(Box::new(Self::with(Site::image_decode(ctx, buf)?)))
     }
 }

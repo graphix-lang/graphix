@@ -24,8 +24,14 @@ use smallvec::SmallVec;
 use std::{
     cell::RefCell,
     hash::{Hash, Hasher},
+    mem,
+    sync::LazyLock,
 };
 use triomphe::Arc;
+
+/// Upper bound on kernel per-instance state words, site-leaf strides,
+/// activation-layout words, and site-block word counts (8 MiB per instance).
+pub(crate) const MAX_STATE_WORDS: usize = 1 << 20;
 
 /// The primitive types a kernel holds in a register: the numerics and bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Pack)]
@@ -1442,9 +1448,111 @@ impl SiteAnchor {
     /// Whether the chain's call-site blocks root activation trees, its
     /// own or a nested chain's.
     pub fn roots_trees(&self) -> bool {
-        self.leaf.as_deref().is_some_and(|l| {
-            !l.self_blocks.is_empty() || l.anchors.iter().any(Self::roots_trees)
-        })
+        let Some(first) = self.leaf.as_deref() else { return false };
+        let mut seen: LPooled<crate::AddrSet> = LPooled::take();
+        let mut stack: LPooled<Vec<&SiteLeaf>> = LPooled::take();
+        stack.push(first);
+        while let Some(l) = stack.pop() {
+            if !seen.insert(l as *const SiteLeaf as usize) {
+                continue;
+            }
+            if !l.self_blocks.is_empty() {
+                return true;
+            }
+            for a in l.anchors.iter() {
+                if let Some(sub) = a.leaf.as_deref() {
+                    stack.push(sub);
+                }
+            }
+        }
+        false
+    }
+}
+
+static EMPTY_ANCHORS: LazyLock<Arc<[SiteAnchor]>> =
+    LazyLock::new(|| Arc::from_iter(std::iter::empty()));
+static EMPTY_SELF_BLOCKS: LazyLock<Arc<[SelfBlock]>> =
+    LazyLock::new(|| Arc::from_iter(std::iter::empty()));
+static EMPTY_LAYOUT: LazyLock<Arc<ActivationLayout>> = LazyLock::new(|| {
+    Arc::new(ActivationLayout {
+        words: 0,
+        slots: Box::from([]),
+        slot_roots: Box::from([]),
+        anchors: Box::from([]),
+        nested: Box::from([]),
+    })
+});
+
+enum DropLayout {
+    Leaf(Arc<SiteLeaf>),
+    Layout(Arc<ActivationLayout>),
+}
+
+fn drain_site_leaf(leaf: &mut SiteLeaf, work: &mut Vec<DropLayout>) {
+    let mut anchors = mem::replace(&mut leaf.anchors, EMPTY_ANCHORS.clone());
+    if let Some(slice) = Arc::get_mut(&mut anchors) {
+        for a in slice.iter_mut() {
+            if let Some(sub) = a.leaf.take() {
+                work.push(DropLayout::Leaf(sub));
+            }
+        }
+    }
+    let mut blocks = mem::replace(&mut leaf.self_blocks, EMPTY_SELF_BLOCKS.clone());
+    if let Some(slice) = Arc::get_mut(&mut blocks) {
+        for b in slice.iter_mut() {
+            let layout = mem::replace(&mut b.layout, EMPTY_LAYOUT.clone());
+            work.push(DropLayout::Layout(layout));
+        }
+    }
+}
+
+fn drain_activation_layout(layout: &mut ActivationLayout, work: &mut Vec<DropLayout>) {
+    for mut a in mem::take(&mut layout.anchors) {
+        if let Some(sub) = a.leaf.take() {
+            work.push(DropLayout::Leaf(sub));
+        }
+    }
+    for b in mem::take(&mut layout.nested) {
+        work.push(DropLayout::Layout(b.layout));
+    }
+}
+
+fn drop_layouts(mut work: LPooled<Vec<DropLayout>>) {
+    while let Some(item) = work.pop() {
+        match item {
+            DropLayout::Leaf(leaf) => {
+                if let Ok(mut leaf) = Arc::try_unwrap(leaf) {
+                    drain_site_leaf(&mut leaf, &mut work);
+                }
+            }
+            DropLayout::Layout(layout) => {
+                if let Ok(mut layout) = Arc::try_unwrap(layout) {
+                    drain_activation_layout(&mut layout, &mut work);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SiteLeaf {
+    fn drop(&mut self) {
+        if self.anchors.is_empty() && self.self_blocks.is_empty() {
+            return;
+        }
+        let mut work: LPooled<Vec<DropLayout>> = LPooled::take();
+        drain_site_leaf(self, &mut work);
+        drop_layouts(work);
+    }
+}
+
+impl Drop for ActivationLayout {
+    fn drop(&mut self) {
+        if self.anchors.is_empty() && self.nested.is_empty() {
+            return;
+        }
+        let mut work: LPooled<Vec<DropLayout>> = LPooled::take();
+        drain_activation_layout(self, &mut work);
+        drop_layouts(work);
     }
 }
 
@@ -2112,26 +2220,31 @@ impl PackTrait for SelfBlock {
 fn activation_layout_decode(
     buf: &mut impl Buf,
 ) -> Result<Arc<ActivationLayout>, PackError> {
-    crate::image::foreign_decode(
-        buf,
-        |buf| {
-            crate::stack::ensure_sufficient(|| {
-                let words = u32::decode(buf)?;
-                let slots: Vec<u32> = PackTrait::decode(buf)?;
-                let slot_roots: Vec<SlotRoots> = PackTrait::decode(buf)?;
-                let anchors: Vec<SiteAnchor> = PackTrait::decode(buf)?;
-                let nested: Vec<SelfBlock> = PackTrait::decode(buf)?;
-                Ok(Arc::new(ActivationLayout {
-                    words,
-                    slots: slots.into(),
-                    slot_roots: slot_roots.into(),
-                    anchors: anchors.into(),
-                    nested: nested.into(),
-                }))
-            })
-        },
-        |b| activation_layout_decode(b),
-    )
+    graphix_types::image::with_decode_depth(|| {
+        crate::image::foreign_decode(
+            buf,
+            |buf| {
+                crate::stack::ensure_sufficient(|| {
+                    let words = u32::decode(buf)?;
+                    if (words as usize) > MAX_STATE_WORDS {
+                        return Err(PackError::InvalidFormat);
+                    }
+                    let slots: Vec<u32> = PackTrait::decode(buf)?;
+                    let slot_roots: Vec<SlotRoots> = PackTrait::decode(buf)?;
+                    let anchors: Vec<SiteAnchor> = PackTrait::decode(buf)?;
+                    let nested: Vec<SelfBlock> = PackTrait::decode(buf)?;
+                    Ok(Arc::new(ActivationLayout {
+                        words,
+                        slots: slots.into(),
+                        slot_roots: slot_roots.into(),
+                        anchors: anchors.into(),
+                        nested: nested.into(),
+                    }))
+                })
+            },
+            |b| activation_layout_decode(b),
+        )
+    })
 }
 
 impl PackTrait for SiteAnchor {
@@ -2197,22 +2310,29 @@ pub(crate) fn site_leaf_encode(
 }
 
 pub(crate) fn site_leaf_decode(buf: &mut impl Buf) -> Result<Arc<SiteLeaf>, PackError> {
-    crate::image::foreign_decode(
-        buf,
-        |buf| {
-            let stride = u32::decode(buf)?;
-            let anchors: Vec<SiteAnchor> = PackTrait::decode(buf)?;
-            let self_blocks: Vec<SelfBlock> = PackTrait::decode(buf)?;
-            let key = Option::<u32>::decode(buf)?;
-            Ok(Arc::new(SiteLeaf {
-                stride,
-                anchors: anchors.into(),
-                self_blocks: self_blocks.into(),
-                key,
-            }))
-        },
-        |b| site_leaf_decode(b),
-    )
+    graphix_types::image::with_decode_depth(|| {
+        crate::image::foreign_decode(
+            buf,
+            |buf| {
+                crate::stack::ensure_sufficient(|| {
+                    let stride = u32::decode(buf)?;
+                    if stride == 0 || (stride as usize) > MAX_STATE_WORDS {
+                        return Err(PackError::InvalidFormat);
+                    }
+                    let anchors: Vec<SiteAnchor> = PackTrait::decode(buf)?;
+                    let self_blocks: Vec<SelfBlock> = PackTrait::decode(buf)?;
+                    let key = Option::<u32>::decode(buf)?;
+                    Ok(Arc::new(SiteLeaf {
+                        stride,
+                        anchors: anchors.into(),
+                        self_blocks: self_blocks.into(),
+                        key,
+                    }))
+                })
+            },
+            |b| site_leaf_decode(b),
+        )
+    })
 }
 
 /// A kernel signature is an image object shared by the node that
@@ -2251,6 +2371,9 @@ pub(crate) fn kernel_sig_decode(buf: &mut impl Buf) -> Result<Arc<KernelSig>, Pa
             let skipped_args = Vec::<u32>::decode(buf)?;
             let tail_invariant = Vec::<u32>::decode(buf)?;
             let site_block_words = netidx_core::pack::decode_varint(buf)?;
+            if site_block_words > MAX_STATE_WORDS as u64 {
+                return Err(PackError::InvalidFormat);
+            }
             Ok(Arc::new(KernelSig {
                 fn_name,
                 params,

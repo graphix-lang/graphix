@@ -291,7 +291,7 @@ impl std::error::Error for Told {}
 #[cfg(test)]
 mod test {
     use super::{At, Origin, Told, parser};
-    use crate::expr::{Expr, ExprKind};
+    use crate::expr::{Expr, ExprKind, Source};
 
     /// A note told again over itself, through a frame, is in the chain
     /// once; a different one between them keeps both.
@@ -326,7 +326,7 @@ mod test {
             "let a = \"é\";\r\n{\r\n0;\r\n// comment\r\na + \"s\"\r\n}",
         ] {
             let parsed =
-                parser::parse(Origin { text: source.into(), ..Origin::default() })
+                parser::parse(Origin::new(None, Source::Unspecified, source.into()))
                     .unwrap();
             let e = anyhow::anyhow!("boom").at(&lower(parsed.last().unwrap()));
             let message = compact_str::format_compact!("{e}");
@@ -356,7 +356,7 @@ mod test {
     fn an_annotated_lambda_frame_keeps_its_source_text() {
         let source = "let f = |x| x + 1";
         let parsed =
-            parser::parse(Origin { text: source.into(), ..Origin::default() }).unwrap();
+            parser::parse(Origin::new(None, Source::Unspecified, source.into())).unwrap();
         let ExprKind::Bind(b) = &parsed[0].kind else { panic!("not a bind") };
         let ExprKind::Lambda(l) = &b.value.kind else { panic!("not a lambda") };
         let mut rewritten = (**l).clone();

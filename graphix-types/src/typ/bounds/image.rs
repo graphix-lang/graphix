@@ -9,6 +9,7 @@ use super::{
 use crate::{
     Gc, GcSlice,
     expr::ModPath,
+    image::{PREALLOC_CAP, decode_count, with_decode_depth},
     typ::{TVar, Type, tvar::Level},
 };
 use arcstr::ArcStr;
@@ -17,12 +18,18 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::Value;
 use smallvec::SmallVec;
 
+const MAX_PAT_DECODE_DEPTH: u32 = 1024;
+
 fn put_len(n: usize, buf: &mut impl BufMut) {
     encode_varint(n as u64, buf)
 }
 
-fn get_len(buf: &mut impl Buf) -> Result<usize, PackError> {
-    Ok(decode_varint(buf)? as usize)
+fn get_usize(buf: &mut impl Buf) -> Result<usize, PackError> {
+    usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)
+}
+
+fn get_count(buf: &mut impl Buf) -> Result<usize, PackError> {
+    decode_count(buf, 1)
 }
 
 fn put_all<T: Pack>(xs: &[T], buf: &mut impl BufMut) -> Result<(), PackError> {
@@ -33,7 +40,12 @@ fn put_all<T: Pack>(xs: &[T], buf: &mut impl BufMut) -> Result<(), PackError> {
 fn get_all<T: Pack, A: smallvec::Array<Item = T>>(
     buf: &mut impl Buf,
 ) -> Result<SmallVec<A>, PackError> {
-    (0..get_len(buf)?).map(|_| T::decode(buf)).collect()
+    let n = get_count(buf)?;
+    let mut out = SmallVec::with_capacity(n.min(PREALLOC_CAP));
+    for _ in 0..n {
+        out.push(T::decode(buf)?);
+    }
+    Ok(out)
 }
 
 fn put_cell(v: &Option<TVar>, buf: &mut impl BufMut) -> Result<(), PackError> {
@@ -146,7 +158,7 @@ impl Pat {
         })
     }
 
-    // CR gemini for gemini: [bug/high] `Pat::image_decode` (called from `cell_decode`
+    // XCR gemini for gemini: [bug/high] `Pat::image_decode` (called from `cell_decode`
     // via `Known::image_decode`) recurses through `stack::ensure_sufficient` with no
     // nesting depth cap, and `Pat` has no stack-guarded `Drop`. A ~601 KB crafted
     // registration image encoding 300,000 nested `Pat::Or` frames inside a single
@@ -157,22 +169,54 @@ impl Pat {
     // `ImageDecoder::defining.len()` in `decode_at` so distinct-ordinal `REF` chains in
     // other unguarded recursive decoders cannot overflow the stack on drop either.
     // probe: design/review-2026-12-12/repro/t-image-pat-stack-overflow.py (t-image-03)
+    // 2026-12-13 gemini: Replaced derived Pack for StructurePattern with depth-capped,
+    // prealloc-capped, non-empty-Or validating Pack + iterative Drop, and added
+    // MAX_STRUCT_PATTERN_DEPTH + iterative Drop for StructPatternNode. Pin:
+    // graphix-types
+    // expr::pattern::tests::structure_pattern_drops_iteratively_and_rejects_corrupt_pack
+    // and graphix-compiler
+    // node::pattern::tests::struct_pattern_node_drops_iteratively_and_rejects_deep_decode.
+    // 2026-12-13 gemini: Correction: fixed Pat::image_decode with
+    // MAX_PAT_DECODE_DEPTH=1024 + with_decode_depth + get_count + iterative Drop for Pat
+    // in graphix-types/src/typ/bounds/{image.rs,select.rs}. Pin: graphix-types
+    // typ::bounds::image::test::deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit.
     fn image_decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let all = |buf: &mut _| -> Result<Vec<Pat>, PackError> {
-            (0..get_len(buf)?).map(|_| Pat::image_decode(buf)).collect()
-        };
-        crate::stack::ensure_sufficient(|| {
+        Self::image_decode_depth(buf, 0)
+    }
+
+    fn image_decode_depth(buf: &mut impl Buf, depth: u32) -> Result<Self, PackError> {
+        if depth >= MAX_PAT_DECODE_DEPTH {
+            return Err(PackError::InvalidFormat);
+        }
+        let next = depth + 1;
+        let mut decode_body = || -> Result<Self, PackError> {
+            let all = |buf: &mut _| -> Result<Vec<Pat>, PackError> {
+                let n = get_count(buf)?;
+                let mut out = Vec::with_capacity(n.min(PREALLOC_CAP));
+                for _ in 0..n {
+                    out.push(Pat::image_decode_depth(buf, next)?);
+                }
+                Ok(out)
+            };
             Ok(match u8::decode(buf)? {
                 0 => Pat::Any(get_cell(buf)?),
-                1 => Pat::Test(Type::decode(buf)?, Box::new(Pat::image_decode(buf)?)),
+                1 => Pat::Test(
+                    Type::decode(buf)?,
+                    Box::new(Pat::image_decode_depth(buf, next)?),
+                ),
                 2 => Pat::Lit(Type::decode(buf)?, bool::decode(buf)?),
                 3 => Pat::Tuple(get_cell(buf)?, all(buf)?),
                 4 => Pat::Variant(get_cell(buf)?, ArcStr::decode(buf)?, all(buf)?),
                 5 => {
                     let v = get_cell(buf)?;
-                    let fields = (0..get_len(buf)?)
-                        .map(|_| Ok((ArcStr::decode(buf)?, Pat::image_decode(buf)?)))
-                        .collect::<Result<Vec<_>, PackError>>()?;
+                    let n = get_count(buf)?;
+                    let mut fields = Vec::with_capacity(n.min(PREALLOC_CAP));
+                    for _ in 0..n {
+                        fields.push((
+                            ArcStr::decode(buf)?,
+                            Pat::image_decode_depth(buf, next)?,
+                        ));
+                    }
                     Pat::Struct(v, fields, bool::decode(buf)?)
                 }
                 6 => {
@@ -191,9 +235,12 @@ impl Pat {
                     let Type::Abstract { id, .. } = Type::decode(buf)? else {
                         return Err(PackError::InvalidFormat);
                     };
-                    Pat::Abs(v, id, Box::new(Pat::image_decode(buf)?))
+                    Pat::Abs(v, id, Box::new(Pat::image_decode_depth(buf, next)?))
                 }
-                9 => Pat::Whole(TVar::decode(buf)?, Box::new(Pat::image_decode(buf)?)),
+                9 => Pat::Whole(
+                    TVar::decode(buf)?,
+                    Box::new(Pat::image_decode_depth(buf, next)?),
+                ),
                 10 => Pat::LitVal(Type::decode(buf)?, Value::decode(buf)?),
                 11 => Pat::ElemsPrefix {
                     all: get_cell(buf)?,
@@ -209,6 +256,13 @@ impl Pat {
                 },
                 _ => return Err(PackError::InvalidFormat),
             })
+        };
+        with_decode_depth(|| {
+            if depth & 31 == 0 {
+                crate::stack::ensure_sufficient(decode_body)
+            } else {
+                decode_body()
+            }
         })
     }
 }
@@ -226,11 +280,11 @@ impl Template {
     }
 
     fn image_decode(buf: &mut impl Buf) -> Result<Gc<Self>, PackError> {
-        let arms = (0..get_len(buf)?)
-            .map(|_| {
-                Ok(Arm { pat: Pat::image_decode(buf)?, guarded: bool::decode(buf)? })
-            })
-            .collect::<Result<Vec<_>, PackError>>()?;
+        let n = get_count(buf)?;
+        let mut arms = Vec::with_capacity(n.min(PREALLOC_CAP));
+        for _ in 0..n {
+            arms.push(Arm { pat: Pat::image_decode(buf)?, guarded: bool::decode(buf)? });
+        }
         let at = ArcStr::decode(buf)?;
         let let_pattern = Option::<ArcStr>::decode(buf)?;
         Ok(Gc::new(Self::of_parts(arms, at, let_pattern)))
@@ -252,7 +306,12 @@ fn put_args(
 fn get_args(
     buf: &mut impl Buf,
 ) -> Result<SmallVec<[(Option<ArcStr>, Type); 4]>, PackError> {
-    (0..get_len(buf)?).map(|_| Ok((Pack::decode(buf)?, Type::decode(buf)?))).collect()
+    let n = get_count(buf)?;
+    let mut out = SmallVec::with_capacity(n.min(PREALLOC_CAP));
+    for _ in 0..n {
+        out.push((Pack::decode(buf)?, Type::decode(buf)?));
+    }
+    Ok(out)
 }
 
 impl Use {
@@ -334,7 +393,7 @@ impl Use {
                 write: bool::decode(buf)?,
             },
             1 => Use::Index {
-                i: get_len(buf)?,
+                i: get_usize(buf)?,
                 out: Type::decode(buf)?,
                 write: bool::decode(buf)?,
                 from: ModPath::decode(buf)?,
@@ -346,9 +405,11 @@ impl Use {
                 throws: Type::decode(buf)?,
             },
             4 => {
-                let fields = (0..get_len(buf)?)
-                    .map(|_| Ok((ArcStr::decode(buf)?, Type::decode(buf)?)))
-                    .collect::<Result<_, PackError>>()?;
+                let n = get_count(buf)?;
+                let mut fields = SmallVec::with_capacity(n.min(PREALLOC_CAP));
+                for _ in 0..n {
+                    fields.push((ArcStr::decode(buf)?, Type::decode(buf)?));
+                }
                 Use::With { fields, out: Type::decode(buf)? }
             }
             // the select a restored template names is made by the check
@@ -360,8 +421,8 @@ impl Use {
                 Use::Method {
                     name,
                     typings: GcSlice::from_iter(typings),
-                    receiver: get_len(buf)?,
-                    at: get_len(buf)?,
+                    receiver: get_usize(buf)?,
+                    at: get_usize(buf)?,
                     args: get_args(buf)?,
                     out: Type::decode(buf)?,
                     throws: Type::decode(buf)?,
@@ -372,9 +433,11 @@ impl Use {
             8 => {
                 let method = crate::env::TraitMethodRef::decode(buf)?;
                 let name = ArcStr::decode(buf)?;
-                let labels = (0..get_len(buf)?)
-                    .map(|_| Ok((ArcStr::decode(buf)?, Type::decode(buf)?)))
-                    .collect::<Result<_, PackError>>()?;
+                let n = get_count(buf)?;
+                let mut labels = SmallVec::with_capacity(n.min(PREALLOC_CAP));
+                for _ in 0..n {
+                    labels.push((ArcStr::decode(buf)?, Type::decode(buf)?));
+                }
                 Use::Defaults { method, name, labels, level: Level::decode(buf)? }
             }
             _ => return Err(PackError::InvalidFormat),
@@ -477,12 +540,16 @@ impl Known {
             bool::decode(buf)?,
             bool::decode(buf)?,
         );
-        let uses = (0..get_len(buf)?)
-            .map(|_| Ok((Use::image_decode(buf)?, bool::decode(buf)?, None)))
-            .collect::<Result<_, PackError>>()?;
-        let left = (0..get_len(buf)?)
-            .map(|_| Left::image_decode(buf))
-            .collect::<Result<_, PackError>>()?;
+        let n_uses = get_count(buf)?;
+        let mut uses = SmallVec::with_capacity(n_uses.min(PREALLOC_CAP));
+        for _ in 0..n_uses {
+            uses.push((Use::image_decode(buf)?, bool::decode(buf)?, None));
+        }
+        let n_left = get_count(buf)?;
+        let mut left = SmallVec::with_capacity(n_left.min(PREALLOC_CAP));
+        for _ in 0..n_left {
+            left.push(Left::image_decode(buf)?);
+        }
         Ok(Known {
             feeders,
             sinks,
@@ -535,14 +602,36 @@ mod test {
         ));
         assert!(matches!(
             Pat::image_decode(&mut cur).unwrap(),
-            Pat::ElemsPrefix { all: Some(_), list: true, elems, tail: Some(_) }
+            Pat::ElemsPrefix { all: Some(_), list: true, ref elems, tail: Some(_) }
                 if elems.len() == 1
         ));
         assert!(matches!(
             Pat::image_decode(&mut cur).unwrap(),
-            Pat::ElemsSuffix { all: None, list: false, head: Some(_), elems }
+            Pat::ElemsSuffix { all: None, list: false, head: Some(_), ref elems }
                 if elems.len() == 2
         ));
         assert!(!cur.has_remaining());
+    }
+
+    #[test]
+    fn deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit() {
+        // Iterative Drop handles deep nesting without stack overflow.
+        let mut pat = Pat::Any(None);
+        for _ in 0..5_000 {
+            pat = Pat::Struct(None, vec![(arcstr::literal!("f"), pat)], true);
+        }
+        drop(pat);
+
+        // Wire nesting past MAX_PAT_DECODE_DEPTH is rejected cleanly.
+        let mut buf = BytesMut::new();
+        for _ in 0..(MAX_PAT_DECODE_DEPTH + 4) {
+            buf.put_u8(3); // Pat::Tuple
+            buf.put_u8(0); // all: None
+            encode_varint(1, &mut buf); // 1 elem
+        }
+        buf.put_u8(0); // Pat::Any
+        buf.put_u8(0);
+        let mut cur = buf.freeze();
+        assert!(matches!(Pat::image_decode(&mut cur), Err(PackError::InvalidFormat)));
     }
 }

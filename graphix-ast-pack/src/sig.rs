@@ -358,6 +358,22 @@ impl Sigs {
                 "#[allow(dead_code, non_upper_case_globals, non_camel_case_types)]"
             )?;
             writeln!(out, "pub(crate) mod sig {{")?;
+            writeln!(
+                out,
+                "    pub(crate) fn arity_of(name: &str) -> Option<{ARG}::Arity> {{"
+            )?;
+            writeln!(out, "        match name {{")?;
+            for (name, b) in &self.0 {
+                writeln!(
+                    out,
+                    "            \"{name}\" => Some({ARG}::Arity {{ params: {}, variadic: {} }}),",
+                    b.params.len(),
+                    b.vargs.is_some()
+                )?;
+            }
+            writeln!(out, "            _ => None,")?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "    }}")?;
             self.0.iter().try_for_each(|(name, b)| b.write(out, name))?;
             writeln!(out, "}}")
         };

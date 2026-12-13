@@ -438,6 +438,7 @@ impl StreamFormat for JsonStream {
     type Front = JsonFront;
 
     const READ: &str = crate::sig::json_read::NAME;
+    const READ_ARITY: usize = crate::sig::json_read::ARITY;
     const READ_LABELS: Labels = Labels {
         strict: crate::sig::json_read::index::strict,
         buf_size: crate::sig::json_read::index::buf_size,
@@ -445,6 +446,7 @@ impl StreamFormat for JsonStream {
     };
     const READ_INPUT: usize = crate::sig::json_read::index::input;
     const READ_MANY: &str = crate::sig::json_read_many::NAME;
+    const MANY_ARITY: usize = crate::sig::json_read_many::ARITY;
     const MANY_LABELS: Labels = Labels {
         strict: crate::sig::json_read_many::index::strict,
         buf_size: crate::sig::json_read_many::index::buf_size,

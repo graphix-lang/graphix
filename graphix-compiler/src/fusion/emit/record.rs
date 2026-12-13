@@ -281,6 +281,30 @@ impl BodyRecord {
     }
 }
 
+impl Drop for BodyRecord {
+    fn drop(&mut self) {
+        let mut work: LPooled<Vec<Arc<BodyRecord>>> = LPooled::take();
+        work.extend(self.callees.drain(..));
+        if let RecordKind::Kernel { thunk, chunks, .. } = &mut self.kind {
+            if let Some(t) = thunk.take() {
+                work.push(t);
+            }
+            work.extend(chunks.drain(..));
+        }
+        while let Some(rec) = work.pop() {
+            if let Ok(mut inner) = Arc::try_unwrap(rec) {
+                work.extend(inner.callees.drain(..));
+                if let RecordKind::Kernel { thunk, chunks, .. } = &mut inner.kind {
+                    if let Some(t) = thunk.take() {
+                        work.push(t);
+                    }
+                    work.extend(chunks.drain(..));
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for BodyRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.kind {
@@ -504,6 +528,14 @@ fn fastcall_of(name: &ArcStr) -> Result<FastCall, PackError> {
     .ok_or(PackError::InvalidFormat)
 }
 
+fn is_io_builtin(name: &ArcStr) -> bool {
+    image::decoding(|d| {
+        d.ext_ref::<image::Restored>()
+            .is_some_and(|r| r.io_builtins.contains(name.as_str()))
+    })
+    .unwrap_or(false)
+}
+
 impl Pack for KernelConst {
     fn encoded_len(&self) -> usize {
         1 + match self {
@@ -607,7 +639,7 @@ impl Pack for KernelConst {
                     values: Default::default(),
                 }))
             }
-            // CR gemini for gemini: [bug/high] `KernelConst::decode` validates
+            // XCR gemini for gemini: [bug/high] `KernelConst::decode` validates
             // `FAST_FN` and `TYPED_FN` against the runtime registry, but four decoded
             // fused-kernel image fields remain unvalidated on corrupt session images:
             // `tag::IO_SITE` accepts any builtin name without verifying it is a
@@ -624,8 +656,19 @@ impl Pack for KernelConst {
             // `KernelSig::site_block_words` at `MAX_STATE_WORDS`. probe:
             // design/review-2026-12-12/repro/x-panics-jit-iosite-image-panic.py
             // (x-panics-08)
+            // 2026-12-13 gemini: Validated IO_SITE against Restored::io_builtins
+            // (Effect::Io(Some(_))), required Type::Abstract on CONSTRUCT_SITE,
+            // tightened ExecCtx::builtin_perform to Effect::Io(Some(_)), and capped
+            // SiteLeaf::stride, ActivationLayout::words, and
+            // KernelSig::site_block_words at MAX_STATE_WORDS. Pin: graphix-compiler
+            // fusion::emit::record::tests::corrupt_io_and_construct_sites_are_rejected_and_deep_records_drop_iteratively
+            // and
+            // fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
             tag::IO_SITE => {
                 let builtin = ArcStr::decode(buf)?;
+                if !is_io_builtin(&builtin) {
+                    return Err(PackError::InvalidFormat);
+                }
                 let arg = Expr::decode(buf)?;
                 let typ = Type::decode(buf)?;
                 KernelConst::IoSite(Box::new(crate::IoSite::new(builtin, arg, &typ)))
@@ -654,6 +697,9 @@ impl Pack for KernelConst {
             tag::CONSTRUCT_SITE => {
                 let typ = Type::decode(buf)?;
                 let name = ArcStr::decode(buf)?;
+                if !matches!(typ, Type::Abstract { .. }) {
+                    return Err(PackError::InvalidFormat);
+                }
                 KernelConst::ConstructSite(Box::new(ConstructSite::new(&typ, name)))
             }
             _ => return Err(PackError::UnknownTag),
@@ -724,7 +770,7 @@ fn record_encode_inner(
     )
 }
 
-// CR gemini for gemini: [bug/high] `record_decode` guards recursion with
+// XCR gemini for gemini: [bug/high] `record_decode` guards recursion with
 // `stack::ensure_sufficient` and enforces no nesting depth limit, so a corrupt
 // registration image with a 150,000-deep callees-first `BodyRecord` chain decodes
 // without overflowing, but `BodyRecord` has no iterative `Drop`. When a subsequent
@@ -737,8 +783,18 @@ fn record_encode_inner(
 // an iterative `Drop` using `Arc::try_unwrap` on a worklist (matching `DynNode::drop`)
 // and enforce a nesting depth bound during decode. probe:
 // design/review-2026-12-12/repro/c-image-bodyrecord-drop-overflow.py (c-image-03)
+// 2026-12-13 gemini: Added iterative Drop for BodyRecord, SiteLeaf, ActivationLayout,
+// DefTable, and BodyShared, iterative SiteAnchor::roots_trees, and with_decode_depth
+// nesting bounds across
+// record_decode/site_leaf_decode/activation_layout_decode/DefTable::image_decode/body_share_decode.
+// Pin: graphix-compiler
+// fusion::emit::record::tests::corrupt_io_and_construct_sites_are_rejected_and_deep_records_drop_iteratively
+// and
+// fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
 pub(crate) fn record_decode(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError> {
-    crate::stack::ensure_sufficient(|| record_decode_inner(buf))
+    graphix_types::image::with_decode_depth(|| {
+        crate::stack::ensure_sufficient(|| record_decode_inner(buf))
+    })
 }
 
 fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError> {
@@ -756,9 +812,12 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
             let align = align_decode(buf)?;
             let relocs = relocs_decode(buf, bytes.len())?;
             let n = image::decode_count(buf, 1)?;
+            if kind_tag == tag::THUNK_KIND && n != 0 {
+                return Err(PackError::InvalidFormat);
+            }
             let mut callees = Vec::with_capacity(n.min(64));
             for _ in 0..n {
-                // CR gemini for gemini: [bug/critical] `record_decode_inner` validates
+                // XCR gemini for gemini: [bug/critical] `record_decode_inner` validates
                 // `RecordKind` on `thunk` and `chunks`, and
                 // `WrappedKernel::image_decode` validates `RecordKind::Wrapper`, but
                 // decoded `callees` elements are never checked to be
@@ -773,7 +832,16 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
                 // `record_decode_inner` and `validate_wrapped_layout`. probe:
                 // design/review-2026-12-12/repro/x-xcr-image-ti13-callee-kind-ub.py
                 // (x-xcr-image-01)
-                callees.push(record_decode(buf)?);
+                // 2026-12-13 gemini: Rejected non-empty callees on RecordKind::Thunk
+                // and non-Kernel callees, non-Thunk thunks, and non-Chunk chunks in
+                // record_decode_inner and validate_record_leaves. Pin:
+                // graphix-compiler
+                // fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
+                let c = record_decode(buf)?;
+                if !matches!(c.kind, RecordKind::Kernel { .. }) {
+                    return Err(PackError::InvalidFormat);
+                }
+                callees.push(c);
             }
             let kernel = kernel_abi::kernel_sig_decode(buf)?;
             let kind = match kind_tag {
@@ -871,5 +939,87 @@ mod tests {
             relocs_decode(&mut bomb.freeze(), 16),
             Err(PackError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn corrupt_io_and_construct_sites_are_rejected_and_deep_records_drop_iteratively() {
+        use crate::{
+            expr::ModPath,
+            fusion::kernel_abi::KernelSig,
+            image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+            typ::Type,
+        };
+        use netidx_value::Typ;
+        use std::sync::atomic::AtomicU64;
+
+        // Forged IO_SITE naming a builtin not in Restored::io_builtins must fail decode.
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+            encode_varint(1, &mut buf); // 1 const
+            buf.put_u8(tag::IO_SITE);
+            arcstr::literal!("sync_only_builtin").encode(&mut buf)?;
+            Ok(())
+        })
+        .unwrap();
+        let body_len = buf.len();
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let mut dec = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap();
+        let res = DecodeImage::with(&mut dec, || consts_decode(&mut &bytes[..body_len]));
+        assert!(matches!(res, Err(PackError::InvalidFormat)));
+
+        // Forged CONSTRUCT_SITE with a non-Abstract type must fail decode.
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+            encode_varint(1, &mut buf);
+            buf.put_u8(tag::CONSTRUCT_SITE);
+            Type::Primitive(Typ::I64.into()).encode(&mut buf)?;
+            ModPath::root().encode(&mut buf)?;
+            arcstr::literal!("NotAbstract").encode(&mut buf)?;
+            Ok(())
+        })
+        .unwrap();
+        let body_len = buf.len();
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let mut dec = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap();
+        let res = DecodeImage::with(&mut dec, || consts_decode(&mut &bytes[..body_len]));
+        assert!(matches!(res, Err(PackError::InvalidFormat)));
+
+        // Deeply nested BodyRecord chain drops iteratively without stack overflow.
+        let sig = Arc::new(KernelSig {
+            fn_name: arcstr::literal!("test"),
+            params: Vec::new(),
+            return_type: Type::Bottom,
+            has_tail_loop: false,
+            skipped_args: Vec::new(),
+            tail_invariant: Vec::new(),
+            site_block_words: AtomicU64::new(0),
+        });
+        let mut rec = Arc::new(BodyRecord {
+            kind: RecordKind::Thunk,
+            label: arcstr::literal!("leaf"),
+            bytes: Box::from([0xC3]),
+            align: 1,
+            relocs: Vec::new(),
+            callees: Vec::new(),
+            kernel: sig.clone(),
+        });
+        for _ in 0..5_000 {
+            rec = Arc::new(BodyRecord {
+                kind: RecordKind::Wrapper,
+                label: arcstr::literal!("node"),
+                bytes: Box::from([0xC3]),
+                align: 1,
+                relocs: Vec::new(),
+                callees: vec![rec],
+                kernel: sig.clone(),
+            });
+        }
+        drop(rec);
     }
 }

@@ -1625,3 +1625,26 @@ run!(
 }"#,
     prints("[[i64:88, i64:-1], [i64:88, i64:-1]]")
 );
+
+run!(
+    escaped_subplace_of_deleted_chainless_mut_cell_stays_live,
+    r#"{
+    let trig = 0;
+    trig <- select trig { n if n < 4 => n + 1, _ => never() };
+    let escaped: [null, &mut i64] = null;
+    let _ = fresh trig {
+        let r = &mut { x: 1, y: 2 };
+        let p = &mut (*r).x;
+        escaped <- select trig { 0 => p, _ => never() };
+        0
+    };
+    select escaped {
+        null => never(),
+        p => {
+            *p <- select trig { 2 => 99, _ => never() };
+            select trig { 4 => *p, _ => never() }
+        }
+    }
+}"#,
+    is(Value::I64(99))
+);

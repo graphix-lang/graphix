@@ -256,14 +256,16 @@ pub(super) fn structure_pattern(i: &mut Input) -> R<StructurePattern> {
             |i| name(i).map(StructurePattern::Bind)
         )?;
         let end = i.pos();
-        match pat {
-            StructurePattern::Literal { all: _, value, form } => {
-                Ok(StructurePattern::Literal { all: all.clone(), value, form })
+        let mut pat = pat;
+        match &mut pat {
+            StructurePattern::Literal { all: dst, .. } => {
+                *dst = all.clone();
+                Ok(pat)
             }
             StructurePattern::Ignore | StructurePattern::Bind(_) if all.is_some() => Err(
                 i.refuse(end, "a capture `name@` takes a pattern that tests the value"),
             ),
-            pat => Ok(pat),
+            _ => Ok(pat),
         }
     })
 }
