@@ -217,3 +217,51 @@ async fn a_scripts_own_type_is_not_its_interfaces() -> Result<()> {
         .check()
         .await
 }
+
+// Local function aliases (unparameterized and parameterized), imported
+// function aliases, and trait-typed parameters in a script's `.gxi` all
+// annotate the script's matching `let` bindings cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_interface_fn_aliases_and_trait_params() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("defs.gxi"),
+        "type Inc = fn(x: i64) -> i64;\nval dummy: i64;\n",
+    )?;
+    fs::write(dir.path().join("defs.gx"), "let dummy = 0;\n")?;
+    let file = dir.path().join("prog.gx");
+    fs::write(
+        &file,
+        r#"
+mod defs;
+impl Sh for i64 { let sh = |self| "[self]" };
+let f = |x| x;
+let id = |x| x;
+let inc = |x| x + 1;
+let helper = |x: Sh| -> string Sh::sh(x);
+let show_one = helper;
+(f(null), id(7), inc(1), show_one(3))
+"#,
+    )?;
+    fs::write(
+        dir.path().join("prog.gxi"),
+        r#"
+mod defs;
+use defs::Inc;
+type NullFn = fn(x: null) -> null;
+type IdFn<'a> = fn(x: 'a) -> 'a;
+trait Sh { val sh: fn(self) -> string };
+impl Sh for i64;
+val f: NullFn;
+val id: IdFn<i64>;
+val inc: Inc;
+val show_one: fn(x: Sh) -> string;
+"#,
+    )?;
+    ShellBuilder::default()
+        .cache(CacheMode::Off)
+        .mode(Mode::Check(Load::File(file)))
+        .build()?
+        .check()
+        .await
+}

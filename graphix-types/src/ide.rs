@@ -227,7 +227,7 @@ impl IdeMode {
     /// appends to this one's in order, whatever order the tasks ran in.
     pub(crate) fn fork(&self) -> Self {
         match self {
-            // CR gemini for gemini: [bug/high] `IdeMode::fork` allocates a fresh
+            // XCR gemini for gemini: [bug/high] `IdeMode::fork` allocates a fresh
             // `Ide::new()` with an empty `lowered` map, hiding `Ide::lowered` entries
             // recorded serially during `Node::compile` via `Env::note_lowered` before
             // `typecheck0_modules` forks sibling static modules. Inside each forked
@@ -240,7 +240,27 @@ impl IdeMode {
             // snapshot consulted on lookup without re-merging it in `Ide::append` so
             // `sites` are not duplicated). probe:
             // design/review-2026-12-12/repro/t-misc-ide-fork-lowered.py (t-misc-01)
-            Self::Lsp(Some(_)) => Self::Lsp(Some(Arc::new(Mutex::new(Ide::new())))),
+            // 2026-12-13 gemini: Added parent_lowered snapshot chain, lowered_entry,
+            // and note_lowered to Ide and updated IdeMode::fork/Ide::append and env.rs
+            // call sites so parallel module checks read ancestor lowered entries
+            // without duplicating on join; pinned by
+            // ide::tests::forked_ide_sees_parent_lowered_without_duplicating_on_join
+            // and lsp::parallel_static_modules_keep_lowered_seq_queries.
+            Self::Lsp(Some(parent)) => {
+                let mut child = Ide::new();
+                {
+                    let p = &mut *parent.lock();
+                    child.parent_lowered = p.parent_lowered.clone();
+                    if !p.lowered.is_empty() {
+                        let snap = p
+                            .lowered_snap
+                            .get_or_insert_with(|| Arc::new(p.lowered.clone()))
+                            .clone();
+                        child.parent_lowered.push(snap);
+                    }
+                }
+                Self::Lsp(Some(Arc::new(Mutex::new(child))))
+            }
             Self::Off | Self::Warnings(_) => {
                 Self::Warnings(Arc::new(Mutex::new(Vec::new())))
             }
@@ -315,6 +335,11 @@ pub struct Ide {
     pub expr_types: GPooled<Vec<ExprTypeSite>>,
     /// Per cell a seq's lowering made, what it stands for.
     pub lowered: AHashMap<ArcStr, Lowered>,
+    /// Read-only snapshots of ancestor tasks' `lowered` maps (oldest to newest),
+    /// consulted on lookup without being re-merged on join.
+    parent_lowered: SmallVec<[Arc<AHashMap<ArcStr, Lowered>>; 1]>,
+    /// Cached snapshot of `lowered` shared across sibling forks.
+    lowered_snap: Option<Arc<AHashMap<ArcStr, Lowered>>>,
     /// The quantifiers each named definition's text holds.
     pub held: GPooled<Vec<HeldSpan>>,
 }
@@ -362,8 +387,21 @@ impl Ide {
             type_sig_links: TYPE_SIG_LINK_POOL.take(),
             expr_types: EXPR_TYPE_SITE_POOL.take(),
             lowered: AHashMap::default(),
+            parent_lowered: SmallVec::new(),
+            lowered_snap: None,
             held: HELD_SPAN_POOL.take(),
         }
+    }
+
+    pub(crate) fn lowered_entry(&self, cell: &str) -> Option<&Lowered> {
+        self.lowered
+            .get(cell)
+            .or_else(|| self.parent_lowered.iter().rev().find_map(|m| m.get(cell)))
+    }
+
+    pub(crate) fn note_lowered(&mut self, cell: ArcStr, l: Lowered) {
+        self.lowered_snap = None;
+        merge_lowered(&mut self.lowered, cell, l);
     }
 
     /// Move every record of `other` after this one's.
@@ -382,6 +420,8 @@ impl Ide {
             type_sig_links,
             expr_types,
             lowered,
+            parent_lowered: _,
+            lowered_snap: _,
             held,
         } = other;
         self.binds.append(binds);
@@ -397,8 +437,11 @@ impl Ide {
         self.sig_links.append(sig_links);
         self.type_sig_links.append(type_sig_links);
         self.expr_types.append(expr_types);
-        for (cell, l) in lowered.drain() {
-            merge_lowered(&mut self.lowered, cell, l)
+        if !lowered.is_empty() {
+            self.lowered_snap = None;
+            for (cell, l) in lowered.drain() {
+                merge_lowered(&mut self.lowered, cell, l)
+            }
         }
         self.held.append(held);
     }
@@ -427,5 +470,53 @@ impl Ide {
 impl Default for Ide {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Source;
+    use arcstr::literal;
+    use smallvec::smallvec;
+
+    #[test]
+    fn forked_ide_sees_parent_lowered_without_duplicating_on_join() {
+        // t-misc-01
+        let parent_ide = Arc::new(Mutex::new(Ide::new()));
+        let ori = Arc::new(Origin::new(None, Source::Unspecified, literal!("")));
+        let decl_pos = SourcePosition { line: 2, column: 17 };
+        let use_pos = SourcePosition { line: 3, column: 22 };
+        parent_ide.lock().note_lowered(
+            literal!("#seqt1_t"),
+            Lowered {
+                written: literal!("t"),
+                decl: Some((decl_pos, ori.clone())),
+                sites: smallvec![use_pos],
+            },
+        );
+        let mode = IdeMode::Lsp(Some(parent_ide.clone()));
+        let f1 = mode.fork();
+        let f2 = mode.fork();
+        let nested = f1.fork();
+        for m in [&f1, &f2, &nested] {
+            let guard = m.sink().unwrap().lock();
+            let entry = guard.lowered_entry("#seqt1_t").expect("must see parent lowered");
+            assert_eq!(entry.written.as_str(), "t");
+            assert_eq!(entry.sites.as_slice(), &[use_pos]);
+        }
+        // Child records a new lowered cell; joining back merges only child's own entries.
+        let child_pos = SourcePosition { line: 9, column: 5 };
+        f1.sink().unwrap().lock().note_lowered(
+            literal!("#seqt2_u"),
+            Lowered { written: literal!("u"), decl: None, sites: smallvec![child_pos] },
+        );
+        let record = WarningRecord::default();
+        f1.join(nested, &record);
+        mode.join(f1, &record);
+        mode.join(f2, &record);
+        let guard = parent_ide.lock();
+        assert_eq!(guard.lowered["#seqt1_t"].sites.as_slice(), &[use_pos]);
+        assert_eq!(guard.lowered["#seqt2_u"].sites.as_slice(), &[child_pos]);
     }
 }

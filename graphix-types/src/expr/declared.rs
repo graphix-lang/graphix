@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     Gc,
+    env::Env,
     stack::ensure_sufficient,
     typ::{FnArgKind, FnType, TVar, Type},
 };
@@ -17,16 +18,29 @@ use poolshark::local::LPooled;
 use std::ops::ControlFlow;
 use triomphe::Arc;
 
+/// Whether every free type variable of `t` is one of `head_vars`.
+fn only_head_tvars(t: &Type, head_vars: &[ArcStr]) -> bool {
+    if head_vars.is_empty() {
+        return t.tvar_free();
+    }
+    let mut tvars: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    t.collect_tvars(&mut tvars);
+    tvars.keys().all(|k| head_vars.iter().any(|h| h == k))
+}
+
 /// Fill a lambda's missing parameter, return, and throws annotations
 /// from `sig` (positional by position, labeled by name) where `fill`
 /// admits the declared type; replace `constraints` when
-/// `fill_constraints` is true. Returns `None` when nothing changed.
+/// `fill_constraints` is true, or carry over any declared constraints on
+/// `head_vars` not already written on `l`. Returns `None` when nothing
+/// changed.
 fn annotate_lambda_expr(
     value: &Expr,
     l: &LambdaExpr,
     sig: &FnType,
     fill: impl Fn(&Type) -> bool,
     fill_constraints: bool,
+    head_vars: &[ArcStr],
 ) -> Option<Expr> {
     let positional: LPooled<Vec<&Type>> = sig
         .args
@@ -87,6 +101,25 @@ fn annotate_lambda_expr(
                 l.constraints.clone()
             }
         }
+        false if !head_vars.is_empty() => {
+            let mut extra: LPooled<Vec<(TVar, Type)>> = sig
+                .constraint_view()
+                .drain(..)
+                .filter(|(tv, _)| {
+                    head_vars.iter().any(|h| h == &tv.name)
+                        && !l.constraints.iter().any(|(c, _)| c.name == tv.name)
+                })
+                .collect();
+            if !extra.is_empty() {
+                changed = true;
+                let mut out: LPooled<Vec<(TVar, Type)>> =
+                    l.constraints.iter().cloned().collect();
+                out.extend(extra.drain(..));
+                Arc::from_iter(out.drain(..))
+            } else {
+                l.constraints.clone()
+            }
+        }
         false => l.constraints.clone(),
     };
     if !changed {
@@ -106,7 +139,7 @@ fn annotate_lambda_expr(
     Some(e)
 }
 
-// CR gemini for gemini: [bug/high] `annotate_lambda` (used by
+// XCR gemini for gemini: [bug/high] `annotate_lambda` (used by
 // `Trait::compile_defaults_block` and `Impl::compile`) calls `annotate_lambda_expr`
 // with `fill = |_| true` and `fill_constraints = false` and descends only through
 // `ExplicitParens`, unlike `annotate_val_lambda` for interface `val`s. For Graphix
@@ -123,16 +156,53 @@ fn annotate_lambda_expr(
 // `Impl::compile` to use `has_lambda_tail`). probe:
 // design/review-2026-12-12/repro/t-expr-core-declared-annotate-lambda.gx
 // (t-expr-core-04)
-/// Fill a method lambda's missing parameter and return annotations
-/// from the declared signature (positional by position, labeled by
-/// name), through parentheses. Written annotations are kept.
-pub fn annotate_lambda(value: &Expr, sig: &FnType) -> Expr {
+// 2026-12-13 gemini: Updated annotate_lambda for LambdaBody::Expr to descend through
+// Block tails, preserve partial/head-var annotations, and fill declared constraints
+// when unannotated (and head-var constraints when partial), updating Impl::compile to
+// use has_lambda_tail; pinned by
+// lang::traits::trait_impl_and_default_lambda_shapes_check.
+/// Fill a method lambda's missing parameter, return, and throws annotations
+/// from the declared signature (positional by position, labeled by name),
+/// through parentheses and block tails. Builtin lambdas take the full
+/// declared signature; Graphix lambdas mirror [`annotate_val_lambda`]'s
+/// partial-annotation and constraint rules while still filling types
+/// whose only free variables are `head_vars` (`self` in a trait default,
+/// or the `impl`'s head parameters). Written annotations are kept.
+pub fn annotate_lambda(value: &Expr, sig: &FnType, head_vars: &[ArcStr]) -> Expr {
     ensure_sufficient(|| match &value.kind {
-        ExprKind::Lambda(l) => annotate_lambda_expr(value, l, sig, |_| true, false)
-            .unwrap_or_else(|| value.clone()),
+        ExprKind::Lambda(l) => match &l.body {
+            LambdaBody::Builtin(_) => {
+                annotate_lambda_expr(value, l, sig, |_| true, false, &[])
+                    .unwrap_or_else(|| value.clone())
+            }
+            LambdaBody::Expr(_) => {
+                if !shape_matches(l, sig) {
+                    return value.clone();
+                }
+                let partial = l.rtype.is_some()
+                    || l.throws.is_some()
+                    || !l.constraints.is_empty()
+                    || l.args.iter().any(|a| a.constraint.is_some());
+                let fill = |t: &Type| !partial || only_head_tvars(t, head_vars);
+                annotate_lambda_expr(value, l, sig, fill, !partial, head_vars)
+                    .unwrap_or_else(|| value.clone())
+            }
+        },
         ExprKind::ExplicitParens(inner) => {
             let mut e = value.clone();
-            e.kind = ExprKind::ExplicitParens(Arc::new(annotate_lambda(inner, sig)));
+            e.kind = ExprKind::ExplicitParens(Arc::new(annotate_lambda(
+                inner, sig, head_vars,
+            )));
+            e
+        }
+        ExprKind::Block { exprs } => {
+            let Some((last, before)) = exprs.split_last() else {
+                return value.clone();
+            };
+            let mut out: LPooled<Vec<Expr>> = before.iter().cloned().collect();
+            out.push(annotate_lambda(last, sig, head_vars));
+            let mut e = value.clone();
+            e.kind = ExprKind::Block { exprs: Arc::from_iter(out.drain(..)) };
             e
         }
         _ => value.clone(),
@@ -225,7 +295,7 @@ fn declared_builtin(value: &Expr, sig: &FnType) -> Result<Expr> {
         ExprKind::Builtin(name) => bare_lambda(value, name, sig)?,
         _ => value.clone(),
     };
-    let mut e = annotate_lambda(&written, sig);
+    let mut e = annotate_lambda(&written, sig, &[]);
     if let ExprKind::Lambda(l) = &e.kind {
         let mut l = (**l).clone();
         if matches!(l.vargs, Some(None)) {
@@ -266,7 +336,7 @@ fn is_open_builtin(value: &Expr) -> bool {
 
 /// Whether `value` evaluates to a Graphix lambda through grouping
 /// parentheses or the tail of a block.
-fn has_lambda_tail(mut value: &Expr) -> bool {
+pub fn has_lambda_tail(mut value: &Expr) -> bool {
     loop {
         match &value.kind {
             ExprKind::Lambda(l) => break matches!(l.body, LambdaBody::Expr(_)),
@@ -280,7 +350,7 @@ fn has_lambda_tail(mut value: &Expr) -> bool {
     }
 }
 
-// CR gemini for gemini: [bug/high] `declared::fn_sig` and
+// XCR gemini for gemini: [bug/high] `declared::fn_sig` and
 // `graphix_compiler::script_may_be_trait` compare a bare `Name` (`td.name.as_str()`)
 // against `&**tr.name`, which is a `ModPath` whose string always begins with `'/'`. All
 // three comparisons are unconditionally false: in standalone `.gx`+`.gxi` scripts
@@ -295,9 +365,16 @@ fn has_lambda_tail(mut value: &Expr) -> bool {
 // parameterized and imported aliases also work in scripts. probe:
 // design/review-2026-12-12/repro/t-expr-core-declared-modpath-compare.sh
 // (t-expr-core-05)
-/// Expand `t` through resolved type aliases (or unapplied aliases in
-/// `sig` itself) to its underlying function signature, if it is one.
-fn fn_sig(sig: &Sig, t: &Type) -> Option<Gc<FnType>> {
+// 2026-12-13 gemini: Fixed ModPath comparison in declared::fn_sig and
+// script_may_be_trait, added parameterized alias expansion and probe-only env lookup in
+// fn_sig, and pre-populated script_scratch_env before declare_vals in compile_script;
+// pinned by
+// declared::tests::fn_sig_expands_unparameterized_and_parameterized_sig_aliases and
+// script_interface::script_interface_fn_aliases_and_trait_params.
+/// Expand `t` through resolved type aliases, an optional lookup `env`
+/// (without committing resolution cells), or aliases in `sig` itself to
+/// its underlying function signature, if it is one.
+fn fn_sig(sig: &Sig, env: Option<&Env>, t: &Type) -> Option<Gc<FnType>> {
     let mut cur = t.clone();
     for _ in 0..32 {
         match &cur {
@@ -307,20 +384,36 @@ fn fn_sig(sig: &Sig, t: &Type) -> Option<Gc<FnType>> {
                     cur = next;
                     continue;
                 }
-                if tr.params.is_empty()
-                    && let Some(alias) = sig.items.iter().find_map(|si| match &si.kind {
-                        SigKind::TypeDef(td)
-                            if td.params.is_empty() && td.name.as_str() == &**tr.name =>
-                        {
-                            match &td.body {
-                                TypeDefBody::Alias(body) => Some(body),
-                                TypeDefBody::Abstract(_) => None,
-                            }
-                        }
-                        _ => None,
-                    })
+                if let Some(env) = env
+                    && let Some((_, next)) = cur.lookup_ref_probe(env)
                 {
-                    cur = alias.scope_refs(&tr.scope);
+                    cur = next;
+                    continue;
+                }
+                if let Some(next) = sig.items.iter().find_map(|si| match &si.kind {
+                    SigKind::TypeDef(td)
+                        if td.params.len() == tr.params.len()
+                            && (tr.name == [td.name.as_str()]
+                                || tr.name == ["self", td.name.as_str()]) =>
+                    {
+                        let TypeDefBody::Alias(body) = &td.body else {
+                            return None;
+                        };
+                        let body = body.scope_refs(&tr.scope);
+                        if td.params.is_empty() {
+                            Some(body)
+                        } else {
+                            let mut known: LPooled<AHashMap<ArcStr, Type>> =
+                                LPooled::take();
+                            for ((tv, _), arg) in td.params.iter().zip(tr.params.iter()) {
+                                known.insert(tv.name.clone(), arg.clone());
+                            }
+                            Some(body.replace_tvars(&known))
+                        }
+                    }
+                    _ => None,
+                }) {
+                    cur = next;
                     continue;
                 }
                 return None;
@@ -405,7 +498,7 @@ fn annotate_val_lambda(
                 || !l.constraints.is_empty()
                 || l.args.iter().any(|a| a.constraint.is_some());
             let fill = |t: &Type| !partial || (t.tvar_free() && !may_be_trait(t));
-            let expr = annotate_lambda_expr(value, l, sig, fill, !partial)?;
+            let expr = annotate_lambda_expr(value, l, sig, fill, !partial, &[])?;
             if l.rtype.is_none() && fill(&sig.rtype) {
                 on_filled_return(value.id);
             }
@@ -454,6 +547,7 @@ fn is_monomorphic_val(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
 pub fn declare_vals<'a>(
     sig: &'a Sig,
     exprs: &'a [Expr],
+    env: Option<&Env>,
     allow_builtins: bool,
     may_be_trait: impl Fn(&Type) -> bool,
     prepare: impl Fn(&str, &Type) -> Result<Type>,
@@ -510,7 +604,7 @@ pub fn declare_vals<'a>(
         let typ = prepare(name.as_str(), parsed)?;
         let mut filled_return = None;
         let rewritten = if allow_builtins && is_open_builtin(&b.value) {
-            match fn_sig(sig, &typ) {
+            match fn_sig(sig, env, &typ) {
                 Some(ft) => {
                     let value = declared_builtin(&b.value, &ft)?;
                     Some(BindExpr { value, ..b.clone() })
@@ -518,7 +612,7 @@ pub fn declare_vals<'a>(
                 None => None,
             }
         } else if has_lambda_tail(&b.value) {
-            match fn_sig(sig, &typ) {
+            match fn_sig(sig, env, &typ) {
                 Some(ft) => {
                     annotate_val_lambda(&b.value, &ft, &may_be_trait, &mut |id| {
                         filled_return = Some(id)
@@ -547,4 +641,51 @@ pub fn declare_vals<'a>(
         }
     }
     Ok(any.then_some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{Origin, Source, parser};
+
+    #[test]
+    fn fn_sig_expands_unparameterized_and_parameterized_sig_aliases() {
+        // t-expr-core-05
+        let sig_src = "\
+type NullFn = fn(x: [i64, null]) -> i64;
+type IdFn<'a> = fn(x: 'a) -> 'a;
+val f: NullFn;
+val g: IdFn<[i64, null]>;
+";
+        let sig = parser::parse_sig(Origin::new(
+            None,
+            Source::Unspecified,
+            ArcStr::from(sig_src),
+        ))
+        .unwrap();
+        let body = parser::parse(Origin::new(
+            None,
+            Source::Unspecified,
+            literal!("let f = |x| x$;\nlet g = |x| x$\n"),
+        ))
+        .unwrap();
+        let declared = declare_vals(
+            &sig,
+            &body,
+            None,
+            false,
+            |_| false,
+            |_, t| Ok(t.clone()),
+            |_, _, _, _| (),
+        )
+        .unwrap()
+        .expect("both f and g must be annotated from their alias vals");
+        let check_param = |e: &Expr| {
+            let ExprKind::Bind(b) = &e.kind else { panic!("expected bind") };
+            let ExprKind::Lambda(l) = &b.value.kind else { panic!("expected lambda") };
+            assert!(l.args[0].constraint.is_some(), "missing param constraint: {e}");
+        };
+        check_param(&declared[0]);
+        check_param(&declared[1]);
+    }
 }

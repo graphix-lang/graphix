@@ -128,6 +128,7 @@ pub fn emit() -> Result<()> {
             Some(sig) => declare_vals(
                 sig,
                 exprs,
+                None,
                 true,
                 |_| false,
                 |_, t| Ok(t.clone()),

@@ -3922,6 +3922,64 @@ pub fn compile_stmt(
     })
 }
 
+/// Scratch environment with `sig`'s already-resolvable `use` imports and
+/// type aliases installed (and IDE recording disabled), used while
+/// expanding declared types in `compile_script` before the script's body
+/// compiles.
+fn script_scratch_env(env: &Env, scope: &Scope, sig: &expr::Sig) -> Env {
+    let mut scratch = env.clone();
+    scratch.ide = ide::IdeMode::Off;
+    let mut pending = Default::default();
+    let mut waiting: SmallVec<[&expr::SigItem; 4]> = sig
+        .items
+        .iter()
+        .filter(|si| matches!(si.kind, expr::SigKind::Use { reexport: false, .. }))
+        .collect();
+    loop {
+        let before = waiting.len();
+        let mut i = 0;
+        while i < waiting.len() {
+            let si = waiting[i];
+            let expr::SigKind::Use { names, .. } = &si.kind else { unreachable!() };
+            match node::module::compile_use_items(
+                &mut scratch,
+                &mut pending,
+                si.pos,
+                &si.ori,
+                scope,
+                false,
+                false,
+                names,
+            ) {
+                Ok(()) => drop(waiting.remove(i)),
+                Err(_) => i += 1,
+            }
+        }
+        if waiting.is_empty() || waiting.len() == before {
+            break;
+        }
+    }
+    for si in sig.items.iter() {
+        if let expr::SigKind::TypeDef(td) = &si.kind
+            && matches!(td.body, expr::TypeDefBody::Alias(_))
+        {
+            let (params, body) = Type::reset_typedef_tvars(&td.params, &td.body);
+            let _ = scratch.deftype(
+                &scope.lexical,
+                &td.name,
+                params,
+                &body,
+                true,
+                None,
+                td.name.pos_or(si.pos),
+                si.pos,
+                si.ori.clone(),
+            );
+        }
+    }
+    scratch
+}
+
 /// Whether a type in a script's un-bound interface might name a trait
 /// (either already in `env`, declared in `sig`, or imported by `sig`'s
 /// `use`s which compile after `declare_vals`).
@@ -3931,14 +3989,28 @@ fn script_may_be_trait(env: &Env, sig: &expr::Sig, t: &Type) -> bool {
         return true;
     }
     let defined_type = sig.items.iter().any(|si| {
-        matches!(&si.kind, expr::SigKind::TypeDef(td) if td.name.as_str() == &**tr.name)
+        matches!(
+            &si.kind,
+            expr::SigKind::TypeDef(td)
+                if tr.name == [td.name.as_str()] || tr.name == ["self", td.name.as_str()]
+        )
     });
     if defined_type {
         return false;
     }
     sig.items.iter().any(|si| match &si.kind {
-        expr::SigKind::Trait(td) => td.name.as_str() == &**tr.name,
-        expr::SigKind::Use { .. } => true,
+        expr::SigKind::Trait(td) => {
+            tr.name == [td.name.as_str()] || tr.name == ["self", td.name.as_str()]
+        }
+        expr::SigKind::Module(m) => {
+            let mut parts = netidx_core::path::Path::parts(&tr.name.0);
+            let first = match parts.next() {
+                Some("self") => parts.next(),
+                other => other,
+            };
+            first == Some(m.name.as_str())
+        }
+        expr::SigKind::Use { .. } => t.lookup_ref_probe(env).is_none(),
         _ => false,
     })
 }
@@ -3966,13 +4038,15 @@ pub fn compile_script(
     compile_top(ctx, flags, spec, &verify, |ctx, spec, top_id| {
         let declared = match sig {
             Some(sig) => {
+                let scratch = script_scratch_env(&ctx.env, scope, sig);
                 let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
                 let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
                 let res = expr::declared::declare_vals(
                     sig,
                     exprs,
+                    Some(&scratch),
                     !flags.contains(CFlag::NoBuiltins),
-                    |t| script_may_be_trait(&ctx.env, sig, t),
+                    |t| script_may_be_trait(&scratch, sig, t),
                     |_, parsed| {
                         Ok(parsed.scope_refs_named(&scope.lexical, &mut LPooled::take()))
                     },

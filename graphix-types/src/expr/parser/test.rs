@@ -4251,3 +4251,82 @@ fn unnamed_positional_fn_param_types_round_trip() {
         "{msg}"
     );
 }
+
+#[test]
+fn throws_is_reserved_and_throws_prefix_ident_parses() {
+    // t-parser-a-03: `throws` is reserved in binding positions, valid in throws clauses.
+    for src in ["let throws = 1;\nthrows", "let f = |throws: i64| throws;\nf(1)"] {
+        let msg = parse_program(src);
+        assert!(
+            msg.contains("`throws` is a reserved word and cannot be used as a name"),
+            "{src}: {msg}"
+        );
+    }
+    assert!(parse_one("|x: i64| -> i64 throws `A x").is_ok());
+
+    // t-parser-a-02: identifier starting with `throws` after `-> fn(..) -> R` parses and formats.
+    let src = "let throws_x = || 1;\nlet f = |x: i64| -> fn() -> i64 throws_x;\nf(1)()";
+    assert!(parse(vfs(src)).is_ok(), "{src}");
+    let paren = "let f = |x: i64| -> (fn() -> i64) throws_x; f";
+    let formatted = crate::expr::format::format_source(
+        crate::expr::format::SourceKind::Program,
+        paren,
+        &crate::expr::format::FormatConfig::default(),
+    )
+    .expect("formats");
+    assert!(parse(vfs(&formatted)).is_ok(), "{formatted}");
+}
+
+#[test]
+fn connect_target_permits_bare_self_and_refuses_qualified_self() {
+    // t-parser-a-04
+    assert!(parse_one("*self <- *self + 1").is_ok());
+    assert!(parse_one("self <- 1").is_ok());
+    let msg = parse_program("self::self <- 1");
+    assert!(
+        msg.contains("`self` is a reserved word and cannot be used as a name"),
+        "{msg}"
+    );
+    let msg = parse_program("m::self <- 1");
+    assert!(
+        msg.contains("`self` is a reserved word and cannot be used as a name"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn printed_nonfinite_float_map_keys_parse() {
+    // t-parser-a-05
+    for s in [
+        "{f32:-inf => 1, f32:1.0 => 2}",
+        "{f32:inf => 1}",
+        "{f32:NaN => 1}",
+        "{f64:-inf => 1}",
+        "{f64:inf => 1}",
+        "{f64:NaN => 1}",
+    ] {
+        assert!(parse_literal_value(s).is_some(), "failed to parse {s}");
+    }
+}
+
+#[test]
+fn nested_typed_literal_braces_parse_in_linear_time() {
+    // t-parser-a-01: 30-deep nested blocks/maps must not backtrack exponentially.
+    let n = 30;
+    let block_src = format!("{}{}{}", "{ i64:1 + ".repeat(n), "i64:1", "; 0 }".repeat(n));
+    let t0 = std::time::Instant::now();
+    assert!(parse_one(&block_src).is_ok());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "block parse took {:?}",
+        t0.elapsed()
+    );
+    let map_src = format!("{}{}{}", "{ f32:1.0 => ".repeat(n), "1", " }".repeat(n));
+    let t1 = std::time::Instant::now();
+    assert!(parse_literal_value(&map_src).is_some());
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(2),
+        "map parse took {:?}",
+        t1.elapsed()
+    );
+}

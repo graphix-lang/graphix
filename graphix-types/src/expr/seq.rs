@@ -12,7 +12,7 @@ use super::{
     ApplyExpr, Arg, ArgKind, Attr, BinOp, BindExpr, CatchExpr, CatchRole, Decorations,
     Expr, ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern,
     SelectExpr, SeqCaptureExpr, SeqExpr, SeqKind, SeqMachineExpr, SeqStep, SeqTrigger,
-    StructurePattern, TryWithExpr, WrittenAt,
+    StructurePattern, TraitExpr, TraitMethod, TryWithExpr, WrittenAt,
 };
 use crate::{
     BindId, SourcePosition,
@@ -36,6 +36,11 @@ use triomphe::Arc;
 
 mod fresh;
 mod on;
+
+/// The synthetic root module prefix for lowered `core::*` helpers (`#core`),
+/// unparseable from user source so local `mod core;` or `use ... as core;`
+/// cannot shadow seq lowering helpers.
+pub(crate) const CORE_ROOT: &str = "#core";
 
 /// The label of a machine with no run in progress.
 pub const IDLE: i64 = -1;
@@ -117,18 +122,24 @@ impl Resolve<'_> {
     }
 }
 
-/// Block-local `mod` and `use` declarations tracked alongside `Resolve`
-/// so a glob `use` of a locally declared or aliased module shadows only
-/// the keys that module binds.
+/// Block-local `mod`, `trait`, and `use` declarations tracked alongside
+/// `Resolve` so a glob `use` of a locally declared or aliased module or trait
+/// shadows only the keys it binds.
 struct LocalScope<'a> {
     res: Resolve<'a>,
     mods: SmallVec<[(&'a str, &'a ModuleKind); 2]>,
+    traits: SmallVec<[(&'a str, &'a TraitExpr); 1]>,
     uses: SmallVec<[(&'a str, &'a ModPath); 2]>,
 }
 
 impl<'a> LocalScope<'a> {
     fn new(res: Resolve<'a>) -> Self {
-        Self { res, mods: SmallVec::new(), uses: SmallVec::new() }
+        Self {
+            res,
+            mods: SmallVec::new(),
+            traits: SmallVec::new(),
+            uses: SmallVec::new(),
+        }
     }
 
     fn key_matches(key: &str, name: &str) -> bool {
@@ -192,9 +203,21 @@ impl<'a> LocalScope<'a> {
         Some(cur)
     }
 
+    fn find_local_trait(&self, prefix: &[&str]) -> Option<&'a TraitExpr> {
+        let [name] = prefix else { return None };
+        self.traits.iter().rev().find(|(n, _)| n == name).map(|(_, t)| *t)
+    }
+
+    fn trait_binds(t: &TraitExpr, key: &str) -> bool {
+        !key.starts_with('/') && t.methods.iter().any(|m| m.name.as_str() == key)
+    }
+
     fn glob_binds(&self, prefix: &[&str], key: &str) -> bool {
         if let Some(m) = self.find_local_mod(prefix) {
             return self.module_binds(m, key);
+        }
+        if let Some(t) = self.find_local_trait(prefix) {
+            return Self::trait_binds(t, key);
         }
         let mut expanded: SmallVec<[&str; 6]> = prefix.iter().copied().collect();
         for _ in 0..8 {
@@ -212,11 +235,14 @@ impl<'a> LocalScope<'a> {
             if let Some(m) = self.find_local_mod(&expanded) {
                 return self.module_binds(m, key);
             }
+            if let Some(t) = self.find_local_trait(&expanded) {
+                return Self::trait_binds(t, key);
+            }
         }
         self.res.glob_binds(&expanded, key)
     }
 
-    // CR claude for gemini: [bug/high] `seq`, `seqq`, and `on` lowering does not model
+    // XCR claude for gemini: [bug/high] `seq`, `seqq`, and `on` lowering does not model
     // block-local `use` declarations (and `LocalScope::shadow` also omits
     // `ExprKind::Trait` methods). First, `Machine::snapshot`, `desugar_queued`, and
     // `on::desugar` resolve outer reads solely via `env.lookup_bind` in the enclosing
@@ -238,6 +264,11 @@ impl<'a> LocalScope<'a> {
     // declarations (use, mod, type, trait, impl) anywhere inside on blocks and seq/seqq
     // step sub-blocks outside lambda literals (extending seq's existing 'a declaration
     // is not a seq step' rule uniformly).
+    // 2026-12-13 gemini: Refused declarations outside lambdas in seq/seqq
+    // (refuse_in_seq) and updated rewrite_stmts/LocalScope to pre-scan mod/trait/use
+    // block-wide inside lambdas and shadow trait methods inside defaults; pinned by
+    // lang::seq_lowering::{lowering_refusals, declaration_in_lambda_in_seq,
+    // use_shadows} and lang::modules::seq_bare_module_outside_lambda_refused.
     /// Drop from `map` the names statement `e` binds for the statements
     /// after it: a `let`'s, a `mod`'s, and a `use`'s (a glob drops only
     /// what its module binds). A `let` of one name to a lambda literal
@@ -255,6 +286,10 @@ impl<'a> LocalScope<'a> {
             ExprKind::Module { name, value } => {
                 self.mods.push((name.as_str(), value));
                 map.retain(|k, _| !Self::key_matches(k, name));
+            }
+            ExprKind::Trait(t) => {
+                self.traits.push((t.name.as_str(), t));
+                map.retain(|k, _| !Self::key_matches(k, &t.name.name));
             }
             ExprKind::Use { names, .. } => {
                 for u in names.iter() {
@@ -457,7 +492,7 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
     }
 }
 
-// CR claude for gemini: [bug/high] `lower_awaits` lowers `await(e)` to
+// XCR claude for gemini: [bug/high] `lower_awaits` lowers `await(e)` to
 // `live(SeqAwait(core::once(e)))` evaluated inside its step under `View::Step` (a birth
 // where constants and lambda literals fire and static calls run born). Consequently,
 // whenever `e` is a compound expression containing a constant, lambda, call, or index —
@@ -479,31 +514,47 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
 // variable reference (refusing compound operands, derefs, calls, etc. at compile time
 // with a clear message directing users to bind the stream outside the seq and await that
 // variable).
+// 2026-12-13 gemini: Restricted await(v) in lower_awaits to bare variable references
+// (unparenthesized ExprKind::Ref), updated typemorph.rs guards, and blessed affected
+// finding; pinned by lang::seq_await::{await_compound_expr_is_refused,
+// await_call_is_refused, await_deref_is_refused, await_parenthesized_var_is_accepted,
+// await_over_nested_defaulted_lambda_compound_is_refused} and
+// typemorph::tests::await_and_seq_declarations_respected.
 /// `stmts` with each `await(e)` that is a statement of its own, or a
 /// `let`'s whole value, as `live(core::once(e))` marked
 /// [`ExprKind::SeqAwait`]: the step completes on the first fire of `e`
 /// its machine owes it. One anywhere else is left for the compile to
 /// refuse.
-fn lower_awaits(stmts: &[Expr]) -> Arc<[Expr]> {
-    let awaited = |a: &Expr, e: &Expr| {
-        let once = apply_core(e.pos, "once", [(None, e.clone())]);
-        let marked = ExprKind::SeqAwait(Arc::new(once)).to_expr(e.pos);
-        renewed(a, ExprKind::Live(Arc::new(marked)))
-    };
-    // a statement, or the value of a `let`
-    let step = |s: &Expr| match &s.kind {
-        ExprKind::Await(e) => Some(awaited(s, e)),
-        ExprKind::TryWith(t) => {
-            let lowered = TryWithExpr {
-                body: lower_awaits(&t.body),
-                handler: lower_awaits(&t.handler),
-                ..(**t).clone()
-            };
-            Some(renewed(s, ExprKind::TryWith(Arc::new(lowered))))
+fn lower_awaits(stmts: &[Expr]) -> Result<Arc<[Expr]>> {
+    let awaited = |a: &Expr, e: &Expr| -> Result<Expr> {
+        let inner = e.unparen();
+        if !matches!(inner.kind, ExprKind::Ref { .. }) {
+            return Err(anyhow!(
+                "`await(v)` takes only a variable name: bind the stream outside the seq \
+                 (`let s = ..`) and `await(s)`"
+            )
+            .at(a));
         }
-        _ => None,
+        let once = apply_core(inner.pos, "once", [(None, inner.clone())]);
+        let marked = ExprKind::SeqAwait(Arc::new(once)).to_expr(inner.pos);
+        Ok(renewed(a, ExprKind::Live(Arc::new(marked))))
     };
-    // CR gemini for gemini: [bug/high] Both `awaits` and `lower_awaits` unwrap
+    // a statement, or the value of a `let` or `<-`
+    let step = |s: &Expr| -> Result<Option<Expr>> {
+        match &s.kind {
+            ExprKind::Await(e) => Ok(Some(awaited(s, e)?)),
+            ExprKind::TryWith(t) => {
+                let lowered = TryWithExpr {
+                    body: lower_awaits(&t.body)?,
+                    handler: lower_awaits(&t.handler)?,
+                    ..(**t).clone()
+                };
+                Ok(Some(renewed(s, ExprKind::TryWith(Arc::new(lowered)))))
+            }
+            _ => Ok(None),
+        }
+    };
+    // XCR gemini for gemini: [bug/high] Both `awaits` and `lower_awaits` unwrap
     // `ExprKind::Bind` and bare statements but omit `ExprKind::Connect`, unlike
     // `try_of` which handles `Bind`, `Connect`, and bare statements. As a result, a
     // valid `await` step inside `out <- try { let a = await(ev); a } with(e) { 0 }` is
@@ -512,16 +563,37 @@ fn lower_awaits(stmts: &[Expr]) -> Arc<[Expr]> {
     // <- tmp` checks and runs. Handle `ExprKind::Connect` alongside `ExprKind::Bind` in
     // both `awaits` and `lower_awaits` (matching `try_of`'s statement shapes). probe:
     // design/review-2026-12-12/repro/t-seq-connect-try-await.gx (t-seq-11)
-    Arc::from_iter(stmts.iter().map(|s| match &s.kind {
-        ExprKind::Bind(b) => match step(&b.value) {
-            Some(value) => {
-                let bind = BindExpr { value, ..(**b).clone() };
-                renewed(s, ExprKind::Bind(Arc::new(bind)))
-            }
-            None => s.clone(),
-        },
-        _ => step(s).unwrap_or_else(|| s.clone()),
-    }))
+    // 2026-12-13 gemini: Handled ExprKind::Connect in lower_awaits, awaits, and
+    // idle_lives so out <- await(v) and out <- try { await(v) } lower cleanly; pinned
+    // by lang::seq_await::await_inside_connect_try_and_connect_await.
+    let mut out: LPooled<Vec<Expr>> = LPooled::take();
+    out.reserve(stmts.len());
+    for s in stmts {
+        let next = match &s.kind {
+            ExprKind::Bind(b) => match step(&b.value)? {
+                Some(value) => {
+                    let bind = BindExpr { value, ..(**b).clone() };
+                    renewed(s, ExprKind::Bind(Arc::new(bind)))
+                }
+                None => s.clone(),
+            },
+            ExprKind::Connect { name, at, value, deref } => match step(value)? {
+                Some(value) => renewed(
+                    s,
+                    ExprKind::Connect {
+                        name: name.clone(),
+                        at: *at,
+                        value: Arc::new(value),
+                        deref: *deref,
+                    },
+                ),
+                None => s.clone(),
+            },
+            _ => step(s)?.unwrap_or_else(|| s.clone()),
+        };
+        out.push(next);
+    }
+    Ok(Arc::from_iter(out.drain(..)))
 }
 
 /// In a dynamic module, `seq` and `seqq` lower to calls through `core::*`,
@@ -537,7 +609,7 @@ fn require_core(spec: &Expr, env: &Env, scope: &ModPath, kind: &SeqKind) -> Resu
     };
     for h in helpers {
         if env
-            .lookup_bind(scope, &ModPath::from(["core", *h]))
+            .lookup_bind(scope, &ModPath::from([CORE_ROOT, *h]))
             .map_err(|e| e.at(spec))?
             .is_none()
         {
@@ -564,6 +636,7 @@ fn lower(spec: &Expr, env: &Env, scope: &ModPath) -> Result<Expr> {
         stmts.iter().any(|s| {
             let step = match &s.kind {
                 ExprKind::Bind(b) => &b.value,
+                ExprKind::Connect { value, .. } => value,
                 _ => s,
             };
             match &step.kind {
@@ -575,7 +648,7 @@ fn lower(spec: &Expr, env: &Env, scope: &ModPath) -> Result<Expr> {
     }
     let awaits = match kind {
         SeqKind::Plain | SeqKind::Queued { .. } if awaits(body) => {
-            Some(lower_awaits(body))
+            Some(lower_awaits(body)?)
         }
         _ => None,
     };
@@ -637,7 +710,7 @@ fn desugar_let(seq: &Parts, b: &BindExpr) -> Result<Expr> {
     let mut bound: SmallVec<[ArcStr; 4]> = SmallVec::new();
     pattern.with_names(&mut |n| bound.push(n.clone()));
     let event = |e: &Expr| {
-        if bound.iter().any(|n| reads_name(std::slice::from_ref(e), n)) {
+        if bound.iter().any(|n| mentions_name(std::slice::from_ref(e), n)) {
             Arc::new(block(e.pos, [destructure.clone(), e.clone()]))
         } else {
             Arc::new(e.clone())
@@ -668,7 +741,8 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
     let stmts = seq.body.iter().chain(seq.abort).chain(seq.flush);
     for s in stmts {
         s.fold((), &mut |(), e| {
-            if let ExprKind::Ref { name: n } = &e.kind
+            if let ExprKind::Ref { name: n }
+            | ExprKind::Connect { name: n, deref: true, .. } = &e.kind
                 && ref_key(n) != key
                 && !out.iter().any(|o| o.as_str() == ref_key(n))
                 && let Ok(Some((_, other))) = env.lookup_bind(scope, n)
@@ -679,6 +753,73 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
         })
     }
     out
+}
+
+/// `p` with every bound name rewritten by `rename` (preserving positions and
+/// struct field names).
+fn rename_pattern(
+    p: &StructurePattern,
+    rename: &impl Fn(&str) -> ArcStr,
+) -> StructurePattern {
+    let rn = |n: &Name| Name { name: rename(n.as_str()), at: n.at };
+    ensure_sufficient(|| match p {
+        StructurePattern::Ignore => StructurePattern::Ignore,
+        StructurePattern::Literal { all, value, form } => StructurePattern::Literal {
+            all: all.as_ref().map(rn),
+            value: value.clone(),
+            form: *form,
+        },
+        StructurePattern::Bind(n) => StructurePattern::Bind(rn(n)),
+        StructurePattern::Slice { list, all, binds } => StructurePattern::Slice {
+            list: *list,
+            all: all.as_ref().map(rn),
+            binds: Arc::from_iter(binds.iter().map(|b| rename_pattern(b, rename))),
+        },
+        StructurePattern::SlicePrefix { list, all, prefix, tail } => {
+            StructurePattern::SlicePrefix {
+                list: *list,
+                all: all.as_ref().map(rn),
+                prefix: Arc::from_iter(prefix.iter().map(|b| rename_pattern(b, rename))),
+                tail: tail.as_ref().map(rn),
+            }
+        }
+        StructurePattern::SliceSuffix { all, head, suffix } => {
+            StructurePattern::SliceSuffix {
+                all: all.as_ref().map(rn),
+                head: head.as_ref().map(rn),
+                suffix: Arc::from_iter(suffix.iter().map(|b| rename_pattern(b, rename))),
+            }
+        }
+        StructurePattern::Tuple { all, binds } => StructurePattern::Tuple {
+            all: all.as_ref().map(rn),
+            binds: Arc::from_iter(binds.iter().map(|b| rename_pattern(b, rename))),
+        },
+        StructurePattern::Variant { all, tag, binds } => StructurePattern::Variant {
+            all: all.as_ref().map(rn),
+            tag: tag.clone(),
+            binds: Arc::from_iter(binds.iter().map(|b| rename_pattern(b, rename))),
+        },
+        StructurePattern::Abstract { all, name, at, bind } => {
+            StructurePattern::Abstract {
+                all: all.as_ref().map(rn),
+                name: name.clone(),
+                at: *at,
+                bind: Arc::new(rename_pattern(bind, rename)),
+            }
+        }
+        StructurePattern::Struct { exhaustive, all, binds } => StructurePattern::Struct {
+            exhaustive: *exhaustive,
+            all: all.as_ref().map(rn),
+            binds: Arc::from_iter(
+                binds
+                    .iter()
+                    .map(|(f, b, at)| (f.clone(), rename_pattern(b, rename), *at)),
+            ),
+        },
+        StructurePattern::Or(alts) => StructurePattern::Or(Arc::from_iter(
+            alts.iter().map(|a| rename_pattern(a, rename)),
+        )),
+    })
 }
 
 /// The trigger a machine filters, and the run's snapshot of it: the cell
@@ -727,10 +868,12 @@ fn trigger_snapshot(
             if !single {
                 body.push(let_pat(pos, b.pattern.clone(), b.typ.clone(), r#ref(pos, go)));
             }
+            let mut has_names = false;
             b.pattern.with_bound_names(&mut |n| {
+                has_names = true;
                 let c = cell(n.as_str());
                 note_lowered(&c, n, None, Some((n.pos_or(pos), &spec.ori)));
-                // CR gemini for gemini: [bug/high] `trigger_snapshot` declares each
+                // XCR gemini for gemini: [bug/high] `trigger_snapshot` declares each
                 // `#seqt` trigger-binding cell with `typ: None`, and
                 // `Machine::lower_try` similarly declares each `#seqe` error cell with
                 // `typ: None`. Although the written type annotation is checked on
@@ -745,11 +888,30 @@ fn trigger_snapshot(
                 // seal each component cell's type from the annotated pattern binding.
                 // probe: design/review-2026-12-12/repro/t-seq-let-annotation-widened.gx
                 // (t-seq-06)
-                decls.push(let_bind(n.pos_or(vpos), &c, None, never(vpos)));
+                // 2026-12-13 gemini: Propagated trigger_snapshot annotation onto #seqt
+                // (and typed destructuring via rename_pattern) and Machine::lower_try
+                // constraint onto #seqe, guarding
+                // Catch::typecheck0_with/typecheck0_instance against overwriting sealed
+                // annotated error cells; pinned by
+                // lang::seq_lowering::seq_let_annotation_seals_trigger_cell and
+                // lang::seq_try::{typed_with_binder_seals_error_cell,
+                // typed_with_binder_inside_generic_lambda_instantiates}.
+                if single || b.typ.is_none() {
+                    let typ = if single { b.typ.clone() } else { None };
+                    decls.push(let_bind(n.pos_or(vpos), &c, typ, never(vpos)));
+                }
                 let v = if single { r#ref(pos, go) } else { r#ref(pos, n) };
                 body.push(connect(pos, &c, v));
                 visible.insert(n.name.clone(), Redirect::Cell(c));
             });
+            if !single && b.typ.is_some() && has_names {
+                decls.push(let_pat(
+                    vpos,
+                    rename_pattern(&b.pattern, &cell),
+                    b.typ.clone(),
+                    never(vpos),
+                ));
+            }
             writes.push(block(pos, body.drain(..)));
             Ok(match &b.typ {
                 None => b.value.clone(),
@@ -806,7 +968,11 @@ fn desugar_plain(
         &mut visible,
         aliases,
     )?;
-    for n in fn_names(body, env, scope_path).drain() {
+    let mut seed: SmallVec<[ArcStr; 4]> = SmallVec::new();
+    if let Some(SeqTrigger::Bind(b)) = seq.trigger {
+        b.pattern.with_names(&mut |n| seed.push(n.clone()));
+    }
+    for n in fn_names(body, &seed, env, scope_path).drain() {
         visible.entry(n.clone()).or_insert(Redirect::Function(n));
     }
     let err_bind = literal!(HANDLED);
@@ -1052,7 +1218,7 @@ fn run_event(e: &Expr, edge: &str, armed: &str) -> Expr {
     apply_filter(pos, live, lambda_sampling(pos, armed))
 }
 
-// CR gemini for gemini: [bug/high] `fn_names` (called by `on::desugar` and
+// XCR gemini for gemini: [bug/high] `fn_names` (called by `on::desugar` and
 // `desugar_plain`) and `desugar_queued`'s `fn_args` fold perform a flat, scope-blind
 // `Expr::fold` over the entire body, collecting every `simple_ref_name` passed to a
 // function-typed formal regardless of shadowing by lambda parameters, local `let`s, or
@@ -1067,42 +1233,313 @@ fn run_event(e: &Expr, edge: &str, armed: &str) -> Expr {
 // stay bare at call sites). probe:
 // design/review-2026-12-12/repro/x-on-fresh-fn-names-ignores-shadowing.gx
 // (x-on-fresh-05)
+// 2026-12-13 gemini: Replaced flat folds in fn_names with scope-aware walk_scoped_stmts
+// keyed by ref_key (seeded with SeqTrigger::Bind), unparenthesizing args in issue_call,
+// and removed fn_names from on::desugar; pinned by
+// lang::seq_lowering::{shadowed_param_not_sampled_as_fn,
+// seq_let_trigger_shadows_outer_fn},
+// lang::modules::seq_qualified_module_callback_fuses_native, and
+// lang::on_blocks::on_shadowed_fn_name_still_samples_outer.
+/// Scope-aware AST walker tracking local value bindings, module/trait
+/// declarations, and `use` imports so callers inspecting free references or
+/// writes never mistake shadowed local names for outer bindings.
+struct ScopeWalk<'a, F> {
+    res: Resolve<'a>,
+    val_shadow: LPooled<AHashMap<CompactString, usize>>,
+    val_stack: LPooled<Vec<CompactString>>,
+    mod_shadow: LPooled<AHashMap<CompactString, usize>>,
+    mod_stack: LPooled<Vec<CompactString>>,
+    glob_stack: LPooled<Vec<SmallVec<[&'a str; 4]>>>,
+    visit: F,
+}
+
+impl<'a, F> ScopeWalk<'a, F>
+where
+    F: FnMut(&ScopeWalkView<'_, 'a>, &'a Expr),
+{
+    fn new(res: Resolve<'a>, seed: &[ArcStr], visit: F) -> Self {
+        let mut w = Self {
+            res,
+            val_shadow: LPooled::take(),
+            val_stack: LPooled::take(),
+            mod_shadow: LPooled::take(),
+            mod_stack: LPooled::take(),
+            glob_stack: LPooled::take(),
+            visit,
+        };
+        for n in seed {
+            w.bind_val(n.as_str());
+        }
+        w
+    }
+
+    fn bind_val(&mut self, n: &str) {
+        let k: CompactString = n.into();
+        *self.val_shadow.entry(k.clone()).or_insert(0) += 1;
+        self.val_stack.push(k);
+    }
+
+    fn bind_mod(&mut self, n: &str) {
+        let k: CompactString = n.into();
+        *self.mod_shadow.entry(k.clone()).or_insert(0) += 1;
+        self.mod_stack.push(k);
+    }
+
+    fn bind_pat(&mut self, p: &StructurePattern) {
+        p.with_names(&mut |n| self.bind_val(n.as_str()));
+    }
+
+    fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
+        let (vl, ml, gl) =
+            (self.val_stack.len(), self.mod_stack.len(), self.glob_stack.len());
+        f(self);
+        for k in self.val_stack.drain(vl..) {
+            if let Some(c) = self.val_shadow.get_mut(&k) {
+                *c -= 1;
+            }
+        }
+        for k in self.mod_stack.drain(ml..) {
+            if let Some(c) = self.mod_shadow.get_mut(&k) {
+                *c -= 1;
+            }
+        }
+        self.glob_stack.truncate(gl);
+    }
+
+    fn walk_stmts(&mut self, stmts: &'a [Expr]) {
+        self.scoped(|w| {
+            // `mod`, `trait`, and `use` apply block-wide.
+            for s in stmts {
+                match &s.kind {
+                    ExprKind::Module { name, .. } => w.bind_mod(name.as_str()),
+                    ExprKind::Trait(t) => w.bind_mod(t.name.as_str()),
+                    ExprKind::Use { names, .. } => {
+                        for u in names.iter() {
+                            if u.is_glob() {
+                                let parts: SmallVec<[&str; 4]> =
+                                    Path::parts(&u.path.0).collect();
+                                if let Some((_, prefix)) = parts.split_last() {
+                                    w.glob_stack.push(prefix.iter().copied().collect());
+                                }
+                            } else if let Some(n) = u.bound_name() {
+                                w.bind_val(n);
+                                w.bind_mod(n);
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            for s in stmts {
+                match &s.kind {
+                    ExprKind::Bind(b) if b.rec => {
+                        w.bind_pat(&b.pattern);
+                        w.walk_expr(&b.value);
+                    }
+                    ExprKind::Bind(b) => {
+                        w.walk_expr(&b.value);
+                        w.bind_pat(&b.pattern);
+                    }
+                    _ => w.walk_expr(s),
+                }
+            }
+        });
+    }
+
+    fn walk_expr(&mut self, e: &'a Expr) {
+        ensure_sufficient(|| {
+            {
+                let view = ScopeWalkView {
+                    res: self.res,
+                    val_shadow: &self.val_shadow,
+                    mod_shadow: &self.mod_shadow,
+                    glob_stack: &self.glob_stack,
+                };
+                (self.visit)(&view, e);
+            }
+            match &e.kind {
+                ExprKind::Block { exprs } => self.walk_stmts(exprs),
+                ExprKind::Bind(b) if b.rec => self.scoped(|w| {
+                    w.bind_pat(&b.pattern);
+                    w.walk_expr(&b.value);
+                }),
+                ExprKind::Bind(b) => self.walk_expr(&b.value),
+                ExprKind::Lambda(l) => {
+                    for a in l.args.iter() {
+                        if let Some(d) = a.kind.default() {
+                            self.walk_expr(d);
+                        }
+                    }
+                    self.scoped(|w| {
+                        for a in l.args.iter() {
+                            w.bind_pat(&a.pattern);
+                        }
+                        if let LambdaBody::Expr(b) = &l.body {
+                            w.walk_expr(b);
+                        }
+                    });
+                }
+                ExprKind::Select(s) => {
+                    self.walk_expr(&s.arg);
+                    for (p, body) in s.arms.iter() {
+                        self.scoped(|w| {
+                            w.bind_pat(&p.structure_predicate);
+                            if let Some(g) = &p.guard {
+                                w.walk_expr(g);
+                            }
+                            w.walk_expr(body);
+                        });
+                    }
+                }
+                ExprKind::TryWith(t) => {
+                    self.walk_stmts(&t.body);
+                    self.scoped(|w| {
+                        w.bind_val(t.bind.as_str());
+                        w.walk_stmts(&t.handler);
+                    });
+                }
+                ExprKind::Catch(c) => {
+                    if let Some(m) = c.role.manual() {
+                        self.walk_expr(m);
+                    }
+                    self.scoped(|w| {
+                        w.bind_val(c.bind.as_str());
+                        w.walk_expr(&c.handler);
+                        if let Some(a) = c.role.action() {
+                            w.walk_expr(a);
+                        }
+                    });
+                }
+                ExprKind::Seq(sq) => {
+                    match &sq.trigger {
+                        Some(SeqTrigger::Expr(t)) => self.walk_expr(t),
+                        Some(SeqTrigger::Bind(b)) => self.walk_expr(&b.value),
+                        None => (),
+                    }
+                    self.scoped(|w| {
+                        if let Some(SeqTrigger::Bind(b)) = &sq.trigger {
+                            w.bind_pat(&b.pattern);
+                        }
+                        if let Some(a) = &sq.abort {
+                            w.walk_expr(a);
+                        }
+                        if let SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                            w.walk_expr(f);
+                        }
+                        w.walk_stmts(&sq.body);
+                    });
+                }
+                ExprKind::Trait(t) => {
+                    self.scoped(|w| {
+                        w.bind_mod(t.name.as_str());
+                        for m in t.methods.iter() {
+                            w.bind_val(m.name.as_str());
+                        }
+                        for m in t.methods.iter() {
+                            if let Some(d) = &m.default {
+                                w.walk_expr(d);
+                            }
+                        }
+                    });
+                }
+                ExprKind::Module { value, .. } => {
+                    if let ModuleKind::Dynamic { source, .. } = &**value {
+                        self.walk_expr(source);
+                    }
+                }
+                _ => e.for_each_child(&mut |c| self.walk_expr(c)),
+            }
+        })
+    }
+}
+
+struct ScopeWalkView<'v, 'a> {
+    res: Resolve<'a>,
+    val_shadow: &'v AHashMap<CompactString, usize>,
+    mod_shadow: &'v AHashMap<CompactString, usize>,
+    glob_stack: &'v [SmallVec<[&'a str; 4]>],
+}
+
+impl ScopeWalkView<'_, '_> {
+    fn is_shadowed(&self, p: &ModPath) -> bool {
+        let mut parts = Path::parts(&p.0);
+        let Some(first) = parts.next() else { return false };
+        if parts.next().is_none() {
+            self.val_shadow.get(first).is_some_and(|c| *c > 0)
+                || self.glob_stack.iter().any(|prefix| self.res.glob_binds(prefix, first))
+        } else if matches!(first, "self" | "super" | "package") {
+            false
+        } else {
+            self.mod_shadow.get(first).is_some_and(|c| *c > 0)
+                || self
+                    .glob_stack
+                    .iter()
+                    .any(|prefix| self.res.glob_binds(prefix, p.0.as_ref()))
+        }
+    }
+}
+
+fn walk_scoped_stmts<'a>(
+    stmts: &'a [Expr],
+    seed: &[ArcStr],
+    res: Resolve<'a>,
+    visit: impl FnMut(&ScopeWalkView<'_, 'a>, &'a Expr),
+) {
+    let mut w = ScopeWalk::new(res, seed, visit);
+    w.walk_stmts(stmts);
+}
+
 /// The names a seq body passes to a call that are functions where the seq
 /// starts: an outer function binding, or a name passed where the callee,
 /// resolved now, declares a function. Each is a [`Redirect::Function`]
 /// until something in the body binds its name; a `let` of the body to a
 /// lambda literal makes one too ([`shadow_step`]).
-fn fn_names(body: &[Expr], env: &Env, scope: &ModPath) -> LPooled<AHashSet<ArcStr>> {
+fn fn_names(
+    body: &[Expr],
+    seed: &[ArcStr],
+    env: &Env,
+    scope: &ModPath,
+) -> LPooled<AHashSet<ArcStr>> {
     let mut fn_args: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    let mut args: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    for s in body {
-        s.fold((), &mut |(), e| {
-            if let ExprKind::Apply(a) = &e.kind {
-                args.extend(a.args.iter().filter_map(|(_, a)| simple_ref_name(a)));
-                fn_position_args(a, env, scope, &mut fn_args);
+    let mut args: LPooled<AHashMap<ArcStr, ModPath>> = LPooled::take();
+    walk_scoped_stmts(body, seed, Resolve { env, scope }, |w, e| {
+        if let ExprKind::Apply(a) = &e.kind {
+            for (_, arg) in a.args.iter() {
+                if let ExprKind::Ref { name } = &arg.unparen().kind
+                    && !w.is_shadowed(name)
+                {
+                    args.entry(ArcStr::from(ref_key(name)))
+                        .or_insert_with(|| name.clone());
+                }
             }
-        })
-    }
-    args.retain(|n| {
-        fn_args.contains(n)
-            || env
-                .lookup_bind(scope, &ModPath::from([n.as_str()]))
-                .ok()
-                .flatten()
-                .is_some_and(|(_, b)| is_function(env, b))
+            fn_position_args(a, w, env, scope, &mut fn_args);
+        }
     });
-    args
+    args.drain()
+        .filter_map(|(key, path)| {
+            let is_fn = fn_args.contains(&key)
+                || env
+                    .lookup_bind(scope, &path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(_, b)| is_function(env, b));
+            is_fn.then_some(key)
+        })
+        .collect()
 }
 
-/// The names `a` passes where its callee, resolved now, declares a
-/// function: each is one, whatever the check will make of its own binding.
+/// The unshadowed names `a` passes where its unshadowed callee, resolved now,
+/// declares a function: each is one, whatever the check will make of its own
+/// binding.
 fn fn_position_args(
     a: &ApplyExpr,
+    w: &ScopeWalkView<'_, '_>,
     env: &Env,
     scope: &ModPath,
     out: &mut AHashSet<ArcStr>,
 ) {
-    if let ExprKind::Ref { name } = &a.function.kind
+    if let ExprKind::Ref { name } = &a.function.unparen().kind
+        && !w.is_shadowed(name)
         && let Ok(Some((_, b))) = env.lookup_bind(scope, name)
         && let Some(Type::Fn(ref ft)) = b.typ.deref_cloned()
     {
@@ -1112,11 +1549,12 @@ fn fn_position_args(
                 Some(l) => ft.args.iter().find(|f| f.label() == Some(l)),
                 None => positional.next(),
             };
-            if let Some(n) = simple_ref_name(arg)
+            if let ExprKind::Ref { name } = &arg.unparen().kind
+                && !w.is_shadowed(name)
                 && formal
                     .is_some_and(|f| f.typ.with_deref(|t| matches!(t, Some(Type::Fn(_)))))
             {
-                out.insert(n);
+                out.insert(ArcStr::from(ref_key(name)));
             }
         }
     }
@@ -1128,7 +1566,7 @@ fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
         || bind.typ.with_deref(|t| matches!(t, Some(Type::Fn(_))))
 }
 
-// CR gemini for gemini: [bug/high] `reads_name` matches only `ExprKind::Ref` and
+// XCR gemini for gemini: [bug/high] `reads_name` matches only `ExprKind::Ref` and
 // ignores `ExprKind::Connect { deref: true, .. }` (as well as `deref: false` in
 // `desugar_let`'s `abort`/`flush` clauses). This breaks all three callers when a
 // trigger reference is only deref-written: `trigger_snapshot` omits `#seqt_r` in `seq r
@@ -1140,21 +1578,46 @@ fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
 // deref: true, .. }` in `reads_name` (and any `Connect` targeting a pattern-bound name
 // in `desugar_let`). probe: design/review-2026-12-12/repro/t-seq-reads-name-deref.sh
 // (t-seq-07)
-/// Whether any of `stmts` reads the simple name `n`.
+// 2026-12-13 gemini: Matched ExprKind::Connect { deref: true, .. } in reads_name and
+// trigger_aliases and switched desugar_let to mentions_name so deref-connects to
+// trigger references keep snapshots live; pinned by
+// lang::seq_lowering::{deref_connect_keeps_trigger_snapshot_live,
+// seq_qualified_self_deref_and_seqq_write_liveness}.
+/// Whether any of `stmts` reads the name `n` (including `*n <- ..`, which
+/// reads the reference `n`).
 fn reads_name(stmts: &[Expr], n: &str) -> bool {
     stmts.iter().any(|s| {
         s.fold(false, &mut |found, e| {
-            found || matches!(&e.kind, ExprKind::Ref { name } if ref_key(name) == n)
+            found
+                || matches!(
+                    &e.kind,
+                    ExprKind::Ref { name }
+                        | ExprKind::Connect { name, deref: true, .. }
+                        if ref_key(name) == n
+                )
+        })
+    })
+}
+
+/// Whether any of `stmts` reads or writes the name `n`.
+fn mentions_name(stmts: &[Expr], n: &str) -> bool {
+    stmts.iter().any(|s| {
+        s.fold(false, &mut |found, e| {
+            found
+                || matches!(
+                    &e.kind,
+                    ExprKind::Ref { name } | ExprKind::Connect { name, .. }
+                        if ref_key(name) == n
+                )
         })
     })
 }
 
 /// `catch` is refused anywhere in a seq body: an install cannot produce
 /// the value the next step waits for. So is `#[parallel]`: a seq runs
-/// serially inside, so nothing under it forks. So is a dynamic module: a
-/// step's value is scoped away from the steps after it, which could not
-/// name the module. A lambda literal is its own dynamic scope, so its
-/// body and defaults are exempt.
+/// serially inside, so nothing under it forks. So are dynamic modules and
+/// declarations (`use`, `mod`, `type`, `trait`, `impl`). A lambda literal
+/// is its own dynamic scope, so its body and defaults are exempt.
 fn refuse_in_seq(e: &Expr) -> Result<()> {
     let dynamic = |x: &Expr| {
         matches!(&x.kind, ExprKind::Module { value, .. }
@@ -1165,6 +1628,9 @@ fn refuse_in_seq(e: &Expr) -> Result<()> {
             "a dynamic module is not allowed inside a seq: load it outside the seq"
         )
         .at(&m));
+    }
+    if let Some(d) = find_outside_lambdas(e, is_declaration) {
+        return Err(declaration_refused(&d));
     }
     if let Some(c) = find_outside_lambdas(e, |x| matches!(x.kind, ExprKind::Catch(_))) {
         return Err(anyhow!(
@@ -1188,12 +1654,13 @@ fn refuse_in_seq(e: &Expr) -> Result<()> {
 }
 
 /// `Expr::fold` over every node that is not inside a lambda literal's
-/// body or defaults, or a module's body: the lambda or module itself is
-/// visited, its children are not.
+/// body or defaults, a module's body, or a nested seq/seqq/on/fresh's
+/// body/abort/flush clauses: the lambda, module, or nested seq itself
+/// (and a nested seq's trigger) is visited, its inner body is not.
 fn fold_outside_lambdas<T>(e: &Expr, init: T, f: &mut impl FnMut(T, &Expr) -> T) -> T {
     ensure_sufficient(|| {
         let mut acc = Some(f(init, e));
-        // CR gemini for gemini: [bug/high] `fold_outside_lambdas` stops only at
+        // XCR gemini for gemini: [bug/high] `fold_outside_lambdas` stops only at
         // `ExprKind::Lambda` and `ExprKind::Module`, recursing into nested
         // `ExprKind::Seq` bodies including `SeqKind::Fresh`. Because `refuse_in_seq`
         // and `on::refuse` rely on `fold_outside_lambdas`, valid `fresh` blocks
@@ -1206,11 +1673,22 @@ fn fold_outside_lambdas<T>(e: &Expr, init: T, f: &mut impl FnMut(T, &Expr) -> T)
         // trigger expression) so each nested `seq`/`seqq`/`on`/`fresh` enforces its own
         // rules during its own lowering. probe:
         // design/review-2026-12-12/repro/t-seq-fresh-catch-refused.gx (t-seq-09)
-        if !matches!(e.kind, ExprKind::Lambda(_) | ExprKind::Module { .. }) {
-            e.for_each_child(&mut |c| {
+        // 2026-12-13 gemini: Stopped fold_outside_lambdas at nested ExprKind::Seq after
+        // visiting s.trigger.expr() so nested fresh/on/seq bodies own their own scopes
+        // and catch/declaration checks; pinned by
+        // lang::on_blocks::fresh_with_catch_inside_on_and_seq.
+        match &e.kind {
+            ExprKind::Lambda(_) | ExprKind::Module { .. } => (),
+            ExprKind::Seq(s) => {
+                if let Some(t) = &s.trigger {
+                    let v = acc.take().unwrap();
+                    acc = Some(fold_outside_lambdas(t.expr(), v, f));
+                }
+            }
+            _ => e.for_each_child(&mut |c| {
                 let v = acc.take().unwrap();
                 acc = Some(fold_outside_lambdas(c, v, f));
-            });
+            }),
         }
         acc.unwrap()
     })
@@ -1686,7 +2164,12 @@ impl<'a> Machine<'a> {
         }
         let e_cell =
             written_cell(&format_compact!("{CAUGHT}{}", spec.id.inner()), &t.bind.name);
-        self.decls.push(let_bind(t.bind.pos_or(pos), &e_cell, None, never(pos)));
+        self.decls.push(let_bind(
+            t.bind.pos_or(pos),
+            &e_cell,
+            t.constraint.clone(),
+            never(pos),
+        ));
         // a try whose value only writes variables has each body write them,
         // typed as they are
         let direct = !sink.is_empty()
@@ -1918,8 +2401,7 @@ fn try_binds(t: &TryWithExpr, n: &str) -> bool {
 
 fn declaration_refused(e: &Expr) -> anyhow::Error {
     anyhow!(
-        "a declaration is not a seq step: write it in a `{{ .. }}` statement with the \
-         code that uses it, or outside the seq"
+        "a declaration is not a seq step: write it outside the seq or inside a lambda"
     )
     .at(e)
 }
@@ -1954,6 +2436,9 @@ fn writes(
 
 fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     let Parts { spec, trigger, abort, flush, body } = *seq;
+    for e in body.iter() {
+        refuse_in_seq(e)?;
+    }
     let pos = spec.pos;
     let id = spec.id.inner();
     let flushed = format_compact!("#seqqflush{id}");
@@ -1965,6 +2450,12 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     let input = format_compact!("#seqqinput{id}");
     let result = format_compact!("#seqqresult{id}");
     // every spelling of the trigger's variable is the run's request
+    let trigger_id = match trigger.map(|t| &t.expr().unparen().kind) {
+        Some(ExprKind::Ref { name }) => {
+            env.lookup_bind(scope, name).ok().flatten().map(|(_, b)| b.id)
+        }
+        _ => None,
+    };
     let trigger_names: SmallVec<[ArcStr; 2]> =
         match trigger.map(|t| &t.expr().unparen().kind) {
             Some(ExprKind::Ref { name }) => std::iter::once(ArcStr::from(ref_key(name)))
@@ -1973,16 +2464,33 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             _ => SmallVec::new(),
         };
     let is_trigger = |n: &str| trigger_names.iter().any(|t| t.as_str() == n);
-    let fn_args = body.iter().fold(LPooled::<AHashSet<ArcStr>>::take(), |args, stmt| {
-        stmt.fold(args, &mut |mut args, e| {
-            if let ExprKind::Apply(a) = &e.kind {
-                fn_position_args(a, env, scope, &mut args);
+    let res = Resolve { env, scope };
+    let mut fn_args: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    // a capture the body writes or takes a reference to stays live; a run reads
+    // its own request, so the trigger's variable is never live
+    let mut live_ids: LPooled<AHashSet<BindId>> = LPooled::take();
+    walk_scoped_stmts(body, &[], res, |w, e| match &e.kind {
+        ExprKind::Apply(a) => fn_position_args(a, w, env, scope, &mut fn_args),
+        ExprKind::Connect { name, deref: false, .. } if !w.is_shadowed(name) => {
+            if let Ok(Some((_, b))) = env.lookup_bind(scope, name)
+                && Some(b.id) != trigger_id
+            {
+                live_ids.insert(b.id);
             }
-            args
-        })
+        }
+        ExprKind::ByRef(_, place) => {
+            if let Some(name) = place_root(place)
+                && !w.is_shadowed(name)
+                && let Ok(Some((_, b))) = env.lookup_bind(scope, name)
+                && Some(b.id) != trigger_id
+            {
+                live_ids.insert(b.id);
+            }
+        }
+        _ => (),
     });
     let mut captures: LPooled<IndexMap<ArcStr, (Expr, ArcStr, BindId)>> = LPooled::take();
-    // CR gemini for gemini: [bug/high] `desugar_queued` populates `captures` (and
+    // XCR gemini for gemini: [bug/high] `desugar_queued` populates `captures` (and
     // therefore `cell_of`) only from `ExprKind::Ref` and `ExprKind::Connect { deref:
     // true }`, omitting direct writes (`ExprKind::Connect { deref: false }`) and
     // `ExprKind::ByRef` place roots. When a `seqq` body writes an outer variable via a
@@ -1994,6 +2502,10 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     // through `env.lookup_bind` directly into `live_ids` instead of depending on
     // read-path spelling equality in `cell_of`. probe:
     // design/review-2026-12-12/repro/t-seq-seqq-alias-write-deadlock.gx (t-seq-12)
+    // 2026-12-13 gemini: Replaced flat cell_of in desugar_queued with
+    // walk_scoped_stmts resolving Connect/ByRef roots via env.lookup_bind and
+    // preserved original paths for Function/Local/Live in rewrite_path/rewrite_target;
+    // pinned by lang::seq_lowering::seq_qualified_self_deref_and_seqq_write_liveness.
     for stmt in body.iter() {
         captured(stmt, true, &mut |e| {
             let (name, at_pos) = match &e.kind {
@@ -2005,56 +2517,25 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             };
             if let Ok(Some((_, bind))) = env.lookup_bind(scope, name)
                 && !is_function(env, bind)
-                && !simple_name(name).is_some_and(|n| fn_args.contains(n))
+                && !fn_args.contains(ref_key(name))
             {
                 let n = captures.len();
-                captures
-                    .entry(ArcStr::from(simple_name(name).unwrap_or(name.0.as_ref())))
-                    .or_insert_with(|| {
-                        let mut expr = e.clone();
-                        expr.pos = at_pos;
-                        expr.kind = ExprKind::Ref { name: name.clone() };
-                        (
-                            expr,
-                            written_cell(
-                                &format_compact!("{CAPTURE}{id}_{n}"),
-                                ref_key(name),
-                            ),
-                            bind.id,
-                        )
-                    });
+                captures.entry(ArcStr::from(ref_key(name))).or_insert_with(|| {
+                    let mut expr = e.clone();
+                    expr.pos = at_pos;
+                    expr.kind = ExprKind::Ref { name: name.clone() };
+                    (
+                        expr,
+                        written_cell(
+                            &format_compact!("{CAPTURE}{id}_{n}"),
+                            ref_key(name),
+                        ),
+                        bind.id,
+                    )
+                });
             }
         });
     }
-    let res = Resolve { env, scope };
-    // a capture the body writes or takes a reference to stays live: find
-    // them through a scoped rewrite that sends them to the capture's cell
-    let cell_of: LPooled<Names> = captures
-        .iter()
-        .map(|(n, (_, c, _))| (n.clone(), Redirect::Cell(c.clone())))
-        .collect();
-    let live_cells = rewrite_stmts(body, &cell_of, Rewrite::Bindings, res).iter().fold(
-        LPooled::<AHashSet<ArcStr>>::take(),
-        |w, stmt| {
-            stmt.fold(w, &mut |mut w, e| {
-                let target = match &e.kind {
-                    ExprKind::Connect { name, deref: false, .. } => Some(name),
-                    ExprKind::ByRef(_, place) => place_root(place),
-                    _ => None,
-                };
-                if let Some(n) = target.and_then(simple_name) {
-                    w.insert(ArcStr::from(n));
-                }
-                w
-            })
-        },
-    );
-    // a run reads its own request: the trigger's name is never live
-    let live_ids: LPooled<AHashSet<BindId>> = captures
-        .iter()
-        .filter(|(n, _)| !is_trigger(n))
-        .filter_map(|(_, (_, c, id))| live_cells.contains(c).then_some(*id))
-        .collect();
     let snapshots: LPooled<Names> = captures
         .iter()
         .filter(|(_, (_, _, id))| !live_ids.contains(id))
@@ -2230,7 +2711,7 @@ fn boolean(pos: SourcePosition, value: bool) -> Expr {
     ExprKind::Constant(Value::Bool(value)).to_expr(pos)
 }
 
-// CR claude for gemini: [bug/high] `apply_core` emits lowered seq helper calls
+// XCR claude for gemini: [bug/high] `apply_core` emits lowered seq helper calls
 // (`core::filter`, `core::once`, `core::uniq`, `core::queue`) using a relative
 // `ModPath::from(["core", name])`, which resolves from the seq's own scope like
 // user-written code. Any module declaring a submodule `mod core;` or block importing
@@ -2241,6 +2722,11 @@ fn boolean(pos: SourcePosition, value: bool) -> Expr {
 // bindings that user declarations cannot shadow. probe:
 // design/review-2026-12-12/repro/x-scoping-seq-lowering-captured-by-core.sh
 // (x-scoping-03)
+// 2026-12-13 gemini: Changed seq lowering internal core calls to synthetic #core::*
+// paths resolved directly to /core in Env::resolve_path (skipped by IDE references)
+// while keeping require_core checking genuine core visibility; pinned by
+// lang::modules::{seq_lowering_hygienic_against_shadowed_core,
+// dynamic_module_without_core_still_refuses_seq}.
 fn apply_core(
     pos: SourcePosition,
     name: &str,
@@ -2248,7 +2734,7 @@ fn apply_core(
 ) -> Expr {
     ExprKind::Apply(ApplyExpr {
         function: Arc::new(
-            ExprKind::Ref { name: ModPath::from(["core", name]) }.to_expr(pos),
+            ExprKind::Ref { name: ModPath::from([CORE_ROOT, name]) }.to_expr(pos),
         ),
         args: Arc::from_iter(args),
     })
@@ -2318,11 +2804,13 @@ fn redirect<'a>(p: &ModPath, map: &'a Names) -> Option<&'a Redirect> {
 /// A read of `p`.
 fn rewrite_path(p: &ModPath, at: SourcePosition, map: &Names) -> ModPath {
     match redirect(p, map) {
+        Some(Redirect::Function(_) | Redirect::Local(_) | Redirect::Live(_)) | None => {
+            p.clone()
+        }
         Some(r) => {
             note_lowered(r.name(), ref_key(p), Some(at), None);
             ModPath::from([r.name().as_str()])
         }
-        None => p.clone(),
     }
 }
 
@@ -2330,6 +2818,7 @@ fn rewrite_path(p: &ModPath, at: SourcePosition, map: &Names) -> ModPath {
 /// reference written through.
 fn rewrite_target(p: &ModPath, at: SourcePosition, deref: bool, map: &Names) -> ModPath {
     match redirect(p, map) {
+        Some(Redirect::Function(_) | Redirect::Local(_) | Redirect::Live(_)) => p.clone(),
         Some(r) if deref => {
             note_lowered(r.name(), ref_key(p), Some(at), None);
             ModPath::from([r.name().as_str()])
@@ -2468,9 +2957,10 @@ pub fn idle_lives(spec: &Expr) -> SmallVec<[Expr; 1]> {
     }
     fn walk(stmts: &[Expr], out: &mut SmallVec<[Expr; 1]>) {
         for s in stmts {
-            // the statement, or the value of a `let`
+            // the statement, or the value of a `let` or `<-`
             let step = match &s.kind {
                 ExprKind::Bind(b) => &b.value,
+                ExprKind::Connect { value, .. } => value,
                 _ => s,
             };
             match &step.kind {
@@ -2506,6 +2996,12 @@ fn captured(e: &Expr, nested: bool, f: &mut impl FnMut(&Expr)) {
             return;
         }
         f(e);
+        if let ExprKind::Module { value, .. } = &e.kind {
+            if let ModuleKind::Dynamic { source, .. } = &**value {
+                captured(source, nested, f);
+            }
+            return;
+        }
         let callee = callee_ref(e);
         e.for_each_child(&mut |c| {
             if !callee.is_some_and(|k| std::ptr::eq(k, c)) {
@@ -2602,7 +3098,7 @@ fn issue_call(spec: &Expr, mut call: ApplyExpr, map: &Names, issue: Issue) -> Ex
     call.args = Arc::from_iter(call.args.iter().map(|(label, arg)| {
         // a function stays at the call site, where the call resolves it: a
         // name bare, a lambda literal sampled at entry
-        let value = if let ExprKind::Ref { name } = &arg.kind
+        let value = if let ExprKind::Ref { name } = &arg.unparen().kind
             && let Some(Redirect::Function(_)) = redirect(name, map)
         {
             arg.clone()
@@ -2685,7 +3181,47 @@ fn rewrite_stmts(
 ) -> Arc<[Expr]> {
     let mut inner = scope(map);
     let mut local = LocalScope::new(res);
-    Arc::from_iter(stmts.iter().map(|x| rewrite_step(x, &mut inner, &mut local, mode)))
+    // `mod`, `trait`, and `use` apply block-wide (`mod`/`trait` first, then
+    // non-glob `use` aliases, then glob `use` so aliases expand cleanly).
+    for x in stmts {
+        if matches!(x.kind, ExprKind::Module { .. } | ExprKind::Trait(_)) {
+            local.shadow(x, &mut inner);
+        }
+    }
+    for x in stmts {
+        if let ExprKind::Use { names, .. } = &x.kind {
+            for u in names.iter() {
+                if !u.is_glob()
+                    && let Some(n) = u.bound_name()
+                {
+                    local.uses.push((n, &u.path));
+                    inner.retain(|k, _| !LocalScope::key_matches(k, n));
+                }
+            }
+        }
+    }
+    for x in stmts {
+        if let ExprKind::Use { names, .. } = &x.kind {
+            for u in names.iter() {
+                if u.is_glob() {
+                    let parts: SmallVec<[&str; 4]> = Path::parts(&u.path.0).collect();
+                    if let Some((_, prefix)) = parts.split_last() {
+                        inner.retain(|k, _| !local.glob_binds(prefix, k));
+                    }
+                }
+            }
+        }
+    }
+    Arc::from_iter(stmts.iter().map(|x| {
+        if matches!(
+            x.kind,
+            ExprKind::Module { .. } | ExprKind::Trait(_) | ExprKind::Use { .. }
+        ) {
+            rewrite_with(x, &inner, mode, local.res)
+        } else {
+            rewrite_step(x, &mut inner, &mut local, mode)
+        }
+    }))
 }
 
 fn rewrite_with(e: &Expr, map: &Names, mode: Rewrite<'_>, res: Resolve<'_>) -> Expr {
@@ -2722,6 +3258,22 @@ fn rewrite_with_inner(
             },
             _ => return e.clone(),
         },
+        // a trait's default bodies see the trait's own methods glob-imported
+        ExprKind::Trait(t) => {
+            let mut inner = scope(map);
+            inner.retain(|k, _| !LocalScope::key_matches(k, &t.name.name));
+            for m in t.methods.iter() {
+                inner.remove(&m.name.name);
+            }
+            let methods = Arc::from_iter(t.methods.iter().map(|m| {
+                let default = m
+                    .default
+                    .as_ref()
+                    .map(|d| rewrite_with(d, &inner, mode.deferred(), res));
+                TraitMethod { default, ..m.clone() }
+            }));
+            ExprKind::Trait(Arc::new(TraitExpr { methods, ..(**t).clone() }))
+        }
         ExprKind::Connect { name, at, value, deref } => ExprKind::Connect {
             name: rewrite_target(name, at.get().unwrap_or(e.pos), *deref, map),
             at: *at,

@@ -634,8 +634,8 @@ run!(
     FuseExpect::None
 );
 
-// A module declared in a seq body is a scope of its own: the seq's
-// rewrite and its catch refusal do not reach into its file.
+// A module declared inside a lambda in a seq body is a scope of its own:
+// the seq's rewrite and its catch refusal do not reach into its file.
 run!(
     seq_module_is_its_own_scope,
     is(Value::I64(29)),
@@ -643,7 +643,7 @@ run!(
 let x = 100;
 let t = 1;
 let a = seqq t { let f = |y| { mod m2; m2::z + y }; f(1) };
-let b = seq t { let v = select t { _ => { mod m3; m3::z } }; v };
+let b = seq t { let f = |_| { mod m3; m3::z }; f(t) };
 let result = a + b
 "#,
     "/test/m2.gx" => r#"
@@ -657,6 +657,18 @@ let z = {
 }
 "#
     ; FuseExpect::Jit);
+
+run!(
+    seq_bare_module_outside_lambda_refused,
+    refused("a declaration is not a seq step"),
+    "/test.gx" => r#"
+let t = 1;
+let result = seq t { select t { _ => { mod m3; m3::z } } }
+"#,
+    "/test/m3.gx" => r#"
+let z = 14
+"#
+    ; FuseExpect::None);
 
 // A module's abstract type is its path without the components a body
 // mints: the module loaded at the top level and in a function body
@@ -4563,3 +4575,86 @@ async fn deleted_dynamic_module_keeps_sig_trait_for_host_closure(
 }
 
 modes!(deleted_dynamic_module_keeps_sig_trait_for_host_closure);
+
+// A dynamic module signature's trait default expression has its child modules
+// resolved (`Expr::map_children` visits `SigKind::Trait` defaults).
+run!(
+    dynamic_module_sig_trait_default_resolves_submodule,
+    is(Value::I64(40)),
+    "/test.gx" => r#"
+        let status = mod m dynamic {
+            sig {
+                trait T {
+                    val f: fn(self) -> i64 = |self| { mod sub; sub::k }
+                };
+                impl T for i64
+            };
+            source "impl T for i64 {}"
+        };
+        let result = select status {
+            error as e => never(dbg(e)),
+            null as _ => m::T::f(2)
+        }
+    "#,
+    "/test/sub.gx" => r#"
+        let k = 40
+    "#;
+    FuseExpect::None
+);
+
+// Shadowing `core` (by an empty `mod core`, a fake `mod core`, or `use str as core`)
+// cannot break or hijack `seq`/`on` lowering's internal core calls, while a
+// dynamic module with no `use core;` is still refused.
+run!(
+    seq_lowering_hygienic_against_shadowed_core,
+    prints("[i64:3, i64:10, i64:7]"),
+    "/test.gx" => r#"
+        mod core;
+        let a = {
+            let t = 1;
+            on t { t + 2 }
+        };
+        let b = seq 5 { let x = 5; x + 5 };
+        let c = {
+            use str as core;
+            seq 3 { 4 + 3 }
+        };
+        let result = (a, b, c)
+    "#,
+    "/test/core.gx" => r#"
+        let filter = |a, b| 0;
+        let once = |a| 0;
+        let uniq = |a| 0
+    "#
+);
+
+run!(
+    dynamic_module_without_core_still_refuses_seq,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("seq in a dynamic module requires `use core;` in its sig")),
+    "/test.gx" => r#"
+        let status = mod m dynamic {
+            sig { val x: i64 };
+            source "let x = seq 1 { 1 }"
+        };
+        let result = select status {
+            error as e => "[e]",
+            null as _ => "ok"
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+// Qualified module function passed as callback inside `seq` stays static and
+// fuses under `#[native]`.
+run!(
+    seq_qualified_module_callback_fuses_native,
+    prints("[i64:2, i64:3]"),
+    "/test.gx" => r#"
+        mod m;
+        let result = seq 1 { #[native] array::map([1, 2], m::f) }
+    "#,
+    "/test/m.gx" => r#"
+        let f = |x: i64| x + 1
+    "#;
+    FuseExpect::Jit
+);

@@ -7763,3 +7763,99 @@ run!(
     "#;
     FuseExpect::None
 );
+
+// Impl and trait-default lambdas share `annotate_val_lambda` semantics:
+// partially annotated lambdas naming their own variable or widening a
+// reused variable, bound-only quantifiers, and block-tail lambdas all
+// check against the declared method signature.
+run!(
+    trait_impl_and_default_lambda_shapes_check,
+    prints(r#"["hi", i64:2, i64:0, i64:4, "ok", i64:3, i64:0, i64:15]"#),
+    "/test.gx" => r#"
+        trait Foo { val id: fn(self, x: 'a) -> 'a };
+        impl Foo for i64 { let id = |s, x: 'b| x };
+
+        trait Widen { val m: fn<'a: Number>(self, x: 'a) -> 'a };
+        impl Widen for i64 {
+            let m = 'a: [Number, string] |s, x: 'a| {
+                let _ = select x { string as _ => 0, Number as _ => 1 };
+                x
+            }
+        };
+
+        trait BoundOnly { val b: fn<'a: Number + Singleton, 'b: Array<'a>>(self, x: 'b) -> i64 };
+        impl BoundOnly for i64 {
+            let b = |s, x| { let g = |y: 'a| y + y; let _ = g(x[0]$); 0 }
+        };
+
+        trait BlockTail { val u: fn(self, x: [i64, null]) -> i64 };
+        impl BlockTail for i64 { let u = { let k = 1; |s, x| s + x$ + k } };
+
+        trait DefAll {
+            val id: fn(self, x: 'a) -> 'a = |s, x: 'b| x;
+            val w: fn<'a: Number>(self, x: 'a) -> 'a = 'a: [Number, string] |s, x: 'a| {
+                let _ = select x { string as _ => 0, Number as _ => 1 };
+                x
+            };
+            val b: fn<'a: Number + Singleton, 'b: Array<'a>>(self, x: 'b) -> i64 = |s, x| {
+                let g = |y: 'a| y + y;
+                let _ = g(x[0]$);
+                0
+            };
+            val bt: fn(self, x: [i64, null]) -> i64 = { let k = 10; |s, x| x$ + k }
+        };
+        impl DefAll for string {};
+
+        let result = (
+            Foo::id(1, "hi"),
+            Widen::m(1, 2),
+            BoundOnly::b(1, [2]),
+            BlockTail::u(1, 2),
+            DefAll::id("a", "ok"),
+            DefAll::w("a", 3),
+            DefAll::b("a", [4]),
+            DefAll::bt("a", 5)
+        )
+    "#
+);
+
+// `self` is allowed as a connect target (`self <- ...` and `*self <- ...`).
+run!(
+    trait_method_self_connect_target,
+    is(Value::I64(15)),
+    "/test.gx" => r#"
+        trait Inc { val inc: fn(self, n: i64) -> null };
+        impl Inc for &mut i64 {
+            let inc = |self, n| { *self <- n ~ (*self + n); null }
+        };
+        let x = 10;
+        let _ = Inc::inc(&mut x, 5);
+        let result = select x { 15 => x, _ => never() }
+    "#
+);
+
+// Interface declaration order: `val` before `trait`, subtrait before/after
+// supertrait, and `.gx` `impl` before `let`.
+run!(
+    interface_val_before_trait_and_impl_before_let,
+    is(Value::I64(42)),
+    "/test.gx" => r#"
+        mod m;
+        let result = m::f(20) + m::Sub::g(20) + (select m::SubEq::same(1, 1) { true => 2, false => 0 })
+    "#,
+    "/test/m.gxi" => r#"
+        val f: fn(x: i64) -> i64;
+        trait Base { val b: fn(self) -> i64 };
+        trait Sub: Base { val g: fn(self) -> i64 };
+        trait SubEq: Eq { val same: fn(self, other: self) -> bool };
+        impl Base for i64;
+        impl Sub for i64;
+        impl SubEq for i64;
+    "#,
+    "/test/m.gx" => r#"
+        impl Base for i64 { let b = |self| self };
+        impl Sub for i64 { let g = |self| Base::b(self) };
+        impl SubEq for i64 { let same = |self, other| self == other };
+        let f = |x: i64| Base::b(x)
+    "#
+);

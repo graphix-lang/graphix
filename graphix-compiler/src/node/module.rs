@@ -2530,6 +2530,7 @@ impl Module {
         let declared = declare_vals(
             &self.sig,
             exprs,
+            Some(&ctx.env),
             allow_builtins,
             |t| matches!(t, Type::Ref(tr) if ctx.env.trait_of_ref(tr).is_some()),
             |name, parsed| {

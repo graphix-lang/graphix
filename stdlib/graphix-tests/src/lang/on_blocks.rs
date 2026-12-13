@@ -267,7 +267,7 @@ run!(
 );
 
 run!(
-    on_block_nested_typedef_in_block_wrapped_cast,
+    on_block_nested_typedef_in_block_wrapped_cast_refused,
     r#"{
     let k = 1;
     let f = |n: i64| on n {
@@ -278,6 +278,22 @@ run!(
                 (cast<[i64, F]>(3.0)$, { let c = cast<[i64, F]>("3.0"); c }$)
             }
         }
+    };
+    f(k)
+}"#,
+    refused("a declaration is not allowed inside an on block")
+);
+
+run!(
+    on_block_typedef_inside_lambda_is_allowed,
+    r#"{
+    let k = 1;
+    let f = |n: i64| on n {
+        let g = |m: i64| {
+            type F = f32;
+            (cast<[i64, F]>(3.0)$, { let c = cast<[i64, F]>("3.0"); c }$)
+        };
+        g(n)
     };
     f(k)
 }"#,
@@ -339,4 +355,207 @@ run!(
     select step { 3 => (out, hits, errs), _ => never() }
 }"#,
     prints("[i64:-1, i64:0, i64:0]")
+);
+
+// t-seq-09: `fresh` inside `on` and `seq` allows `catch` and is its own scope.
+run!(
+    fresh_with_catch_inside_on_and_seq,
+    r#"{
+    let k = 1;
+    let a = on k { fresh k { catch(e) e ~ 0; k } };
+    let b = seq k { fresh k { catch(e) e ~ 0; k } };
+    (a, b)
+}"#,
+    prints("[i64:1, i64:1]")
+);
+
+// x-check-build-02: `&mut (*r)[0]`, `&mut (*r).f`, `&mut *r` inside `on` mutate the
+// real referent; wrong-typed writes and `&mut` through read-only `&` are refused.
+run!(
+    on_place_through_deref_mutates_real_referent,
+    r#"{
+    let a = [10, 20];
+    let s = { f: 1 };
+    let x = 7;
+    let k = 1;
+    let go = |ra: &mut Array<i64>, rs: &mut { f: i64 }, rx: &mut i64, k| on k {
+        let pa = &mut (*ra)[0];
+        let pf = &mut (*rs).f;
+        let px = &mut *rx;
+        *pa <- 5;
+        *pf <- 9;
+        *px <- 42;
+        0
+    };
+    let _ = go(&mut a, &mut s, &mut x, k);
+    let step = 0;
+    step <- select step { n if n < 4 => n + 1, _ => never() };
+    select step { 3 => (a, s.f, x), _ => never() }
+}"#,
+    prints("[[i64:5, i64:20], i64:9, i64:42]")
+);
+
+run!(
+    on_place_through_deref_refuses_ill_typed_write,
+    r#"{
+    let a = [10, 20];
+    let k = 1;
+    let go = |ra: &mut Array<i64>, k| on k { let p = &mut (*ra)[0]; *p <- "kiwi"; 0 };
+    go(&mut a, k)
+}"#,
+    refused("does not contain")
+);
+
+run!(
+    on_place_through_deref_refuses_mut_through_readonly,
+    r#"{
+    let a = [10, 20];
+    let k = 1;
+    let go = |ra: &Array<i64>, k| on k { let p = &mut (*ra)[0]; *p <- 5; 0 };
+    go(&a, k)
+}"#,
+    refused("read-only")
+);
+
+// x-on-fresh-04: constant arms of `any` inside `on` are clocked.
+run!(
+    on_any_constant_arms_are_clocked,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let k = never<i64>();
+    k <- select step { 2 | 6 => step, _ => never() };
+    let v = step * 10;
+    let late = never<i64>();
+    late <- select step { 5 => 555, _ => never() };
+    let out_any = -1;
+    on k { out_any <- any(late, 0) };
+    let val_any = on k { any(v, 999) };
+    let log = [];
+    log <- select step { 2 | 4 | 7 | 8 => array::push(log, (step, out_any, val_any)), _ => never() };
+    select step { 9 => log, _ => never() }
+}"#,
+    prints("[[i64:4, i64:0, i64:30], [i64:7, i64:0, i64:70], [i64:8, i64:555, i64:70]]")
+);
+
+// x-on-fresh-07: compound derefs and derefs in lambdas inside `on` stay clocked and
+// stand across woken arms.
+run!(
+    on_compound_and_lambda_derefs_are_clocked,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let k = never<i64>();
+    k <- select step { 2 | 6 => step, _ => never() };
+    let v = step * 10;
+    let r = &v;
+    let rr = &r;
+    let s = { r };
+    let lam_plain = on k { let f = |q: i64| q + *r; f(0) };
+    let lam_paren = on k { let f = |q: i64| q + *(r); f(0) };
+    let lam_dbl = on k { let f = |q: i64| q + **rr; f(0) };
+    let lam_field = on k { let f = |q: i64| q + *(s.r); f(0) };
+    let lam_local = on k { let loc = &v; let f = |q: i64| q + *loc; f(0) };
+    let wake_plain = on k { select live(step) { 4 => *r, _ => -1 } };
+    let wake_paren = on k { select live(step) { 4 => *(r), _ => -1 } };
+    let wake_dbl = on k { select live(step) { 4 => **rr, _ => -1 } };
+    let wake_field = on k { select live(step) { 4 => *(s.r), _ => -1 } };
+    let hoisted_lam_cap: fn(q: i64) -> i64 = |q: i64| q;
+    on k { hoisted_lam_cap <- |q: i64| q + v };
+    let snap4 = (step ~ lam_plain, step ~ lam_paren, step ~ lam_dbl, step ~ lam_field, step ~ lam_local, step ~ wake_plain, step ~ wake_paren, step ~ wake_dbl, step ~ wake_field, step ~ hoisted_lam_cap(1));
+    let snap8 = (step ~ lam_plain, step ~ lam_paren, step ~ lam_dbl, step ~ lam_field, step ~ lam_local, step ~ hoisted_lam_cap(1));
+    let at4 = never();
+    at4 <- select step { 4 => snap4, _ => never() };
+    let at8 = never();
+    at8 <- select step { 8 => snap8, _ => never() };
+    (at4, at8)
+}"#,
+    prints(
+        "[[i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:31], [i64:70, i64:70, i64:70, i64:70, i64:70, i64:71]]"
+    )
+);
+
+// x-on-fresh-03: outer functions in value position, written fn vars, local inline
+// lambdas, lambda literals, and `&place` values are all clocked in `on`.
+run!(
+    on_clocks_function_and_ref_values,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let key = never<i64>();
+    key <- select step { 2 | 5 | 8 => step, _ => never() };
+    let menu = |x: i64| "menu [x]";
+    let settings = |x: i64| "settings [x]";
+    let a = 10;
+    let b = 20;
+    let cb: fn(x: i64) -> string = menu;
+    let cur = &a;
+    let lit: fn(x: i64) -> i64 = |x: i64| x;
+    on key { cb <- settings; cur <- &b; lit <- |x: i64| x + 100 };
+    let apply = |f: fn(x: i64) -> string| f(1);
+    let answer = on key { apply(settings) };
+    let calls = 0;
+    calls <- answer ~ calls + 1;
+    let screen: fn(x: i64) -> string = menu;
+    let cur2 = &a;
+    let h = |e: i64| on e {
+        select e {
+            5 => { screen <- settings; cur2 <- &b; `Stop },
+            _ => `Continue
+        }
+    };
+    h(key);
+    let inc = |x: i64| x + 1;
+    let dbl = |x: i64| x * 2;
+    let strategy: fn(x: i64) -> i64 = inc;
+    strategy <- select step { 6 => dbl, _ => never() };
+    let saved: fn(x: i64) -> i64 = |x: i64| x;
+    on key { saved <- strategy };
+    let loc_calls = 0;
+    let bump = |f: fn(x: i64) -> i64| loc_calls <- f ~ loc_calls + f(1);
+    let loc_cb: fn(x: i64) -> i64 = |x: i64| x;
+    on key {
+        let local_inc = |x: i64| x + 10;
+        bump(local_inc);
+        loc_cb <- local_inc
+    };
+    let snap = (step ~ cb(1), step ~ *cur, step ~ lit(1), step ~ calls, step ~ screen(1), step ~ *cur2, step ~ saved(10), step ~ loc_calls, step ~ loc_cb(1));
+    let log = [];
+    log <- select step { 2 | 4 | 8 | 10 => array::push(log, snap), _ => never() };
+    select step { 11 => log, _ => never() }
+}"#,
+    prints(
+        r#"[["menu 1", i64:10, i64:1, i64:0, "menu 1", i64:10, i64:10, i64:0, i64:1], ["settings 1", i64:20, i64:101, i64:1, "menu 1", i64:10, i64:11, i64:11, i64:11], ["settings 1", i64:20, i64:101, i64:2, "settings 1", i64:20, i64:11, i64:22, i64:11], ["settings 1", i64:20, i64:101, i64:3, "settings 1", i64:20, i64:20, i64:33, i64:11]]"#
+    )
+);
+
+// x-on-fresh-05: shadowed function-typed param/let in `on` does not exclude outer `x`
+// from sampling.
+run!(
+    on_shadowed_fn_name_still_samples_outer,
+    r#"{
+    let step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let k = never<i64>();
+    k <- select step { 3 | 7 => step, _ => never() };
+    let x = step * 10;
+    let apply = |f: fn(i64) -> i64| f(1);
+    let out_a = -1;
+    on k {
+        out_a <- x;
+        let g = |x: fn(i64) -> i64| apply(x);
+        g(|a| a + 1)
+    };
+    let out_b = -1;
+    on k {
+        out_b <- x;
+        let x = |a: i64| a + 1;
+        apply(x)
+    };
+    let snap = (step ~ out_a, step ~ out_b);
+    let log = [];
+    log <- select step { 3 | 5 | 9 => array::push(log, snap), _ => never() };
+    select step { 10 => log, _ => never() }
+}"#,
+    prints("[[i64:-1, i64:-1], [i64:40, i64:40], [i64:80, i64:80]]")
 );

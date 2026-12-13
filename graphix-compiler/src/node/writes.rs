@@ -71,6 +71,22 @@ impl BlockWrites {
         self.blocks.push(written_lets(exprs, top))
     }
 
+    /// A seq machine's compile starts: walk its steps respecting
+    /// [`expr::SeqMachineExpr::scopes`] parent links so child `try`/`with`
+    /// scopes do not shadow sibling or outer steps.
+    pub(crate) fn enter_seq_machine(
+        &mut self,
+        m: &expr::SeqMachineExpr,
+        top: Option<CompactString>,
+    ) {
+        let mut w = Writes::new_scoped(top, &m.scopes);
+        for step in m.steps.iter() {
+            w.cur_scope = step.scope as usize;
+            w.statements(step.items.iter());
+        }
+        self.blocks.push(mem::take(&mut w.written))
+    }
+
     /// The innermost block's compile ended.
     pub(crate) fn exit(&mut self) {
         self.blocks.pop();
@@ -95,13 +111,19 @@ impl BlockWrites {
     }
 }
 
-struct Writes {
+struct Writes<'a> {
     /// The path below the package root of the module whose top block is
     /// walked, `None` for any nested block.
     top: Option<CompactString>,
-    /// The walked statements' binding of each name at the walk's position:
-    /// `Some(id)` for a `let`, `None` for a shadowing import.
-    declared: LPooled<AHashMap<CompactString, Option<ExprId>>>,
+    /// Per scope of the walked statements, the binding of each name at the
+    /// walk's position: `Some(id)` for a `let`, `None` for a shadowing import.
+    /// Single-element for ordinary blocks; indexed by `SeqStepExpr::scope` for
+    /// a `SeqMachine`.
+    declared: SmallVec<[LPooled<AHashMap<CompactString, Option<ExprId>>>; 1]>,
+    /// Parent scope index for each entry in `declared`.
+    scope_parents: &'a [u32],
+    /// Currently active scope index in `declared`.
+    cur_scope: usize,
     /// Number of active inner bindings shadowing each name.
     shadow: LPooled<AHashMap<CompactString, usize>>,
     /// The names bound into `shadow`, in order, so a scope's end takes
@@ -116,6 +138,8 @@ struct Writes {
     lambdas: usize,
 }
 
+static SINGLE_SCOPE: [u32; 1] = [0];
+
 #[cfg(test)]
 thread_local! {
     static WRITES_STEPS: Cell<usize> = const { Cell::new(0) };
@@ -128,11 +152,22 @@ fn writes_step() {
     WRITES_STEPS.with(|n| n.set(n.get() + 1));
 }
 
-impl Writes {
-    fn new(top: Option<CompactString>) -> Self {
+impl<'a> Writes<'a> {
+    fn new(top: Option<CompactString>) -> Writes<'static> {
+        Writes::new_scoped(top, &SINGLE_SCOPE)
+    }
+
+    fn new_scoped(top: Option<CompactString>, scope_parents: &'a [u32]) -> Self {
+        let len = scope_parents.len().max(1);
+        let mut declared = SmallVec::with_capacity(len);
+        for _ in 0..len {
+            declared.push(LPooled::take());
+        }
         Self {
             top,
-            declared: LPooled::take(),
+            declared,
+            scope_parents,
+            cur_scope: 0,
             shadow: LPooled::take(),
             shadowed: LPooled::take(),
             written: LPooled::take(),
@@ -156,7 +191,7 @@ impl Writes {
                 ExprKind::Use { names, .. } => {
                     for item in names.iter() {
                         if let Some(local) = item.bound_name() {
-                            self.declared.insert(local.into(), None);
+                            self.declared[self.cur_scope].insert(local.into(), None);
                         }
                     }
                 }
@@ -166,8 +201,9 @@ impl Writes {
     }
 
     fn declare(&mut self, id: ExprId, p: &expr::StructurePattern) {
+        let cur = &mut self.declared[self.cur_scope];
         p.with_names(&mut |n| {
-            self.declared.insert(n.as_str().into(), Some(id));
+            cur.insert(n.as_str().into(), Some(id));
         });
     }
 
@@ -217,8 +253,24 @@ impl Writes {
         if !top && self.nested_globs > 0 && self.lambdas == 0 {
             return;
         }
-        if let Some(Some(id)) = self.declared.get(n) {
-            self.written.insert((*id, n.into()));
+        if top {
+            if let Some(Some(id)) = self.declared[0].get(n) {
+                self.written.insert((*id, n.into()));
+            }
+            return;
+        }
+        let mut s = self.cur_scope;
+        loop {
+            if let Some(entry) = self.declared[s].get(n) {
+                if let Some(id) = entry {
+                    self.written.insert((*id, n.into()));
+                }
+                break;
+            }
+            if s == 0 {
+                break;
+            }
+            s = self.scope_parents[s] as usize;
         }
     }
 
@@ -350,6 +402,55 @@ impl Writes {
                     }
                     w.block(&sq.body)
                 })
+            }
+            ExprKind::SeqMachine(m) => {
+                self.expr(&m.pc);
+                let mut m_bounds: SmallVec<[LPooled<Vec<CompactString>>; 2]> =
+                    SmallVec::with_capacity(m.scopes.len().max(1));
+                for _ in 0..m.scopes.len().max(1) {
+                    m_bounds.push(LPooled::take());
+                }
+                for step in m.steps.iter() {
+                    self.scoped(|w| {
+                        let mut s = step.scope as usize;
+                        loop {
+                            for n in m_bounds[s].iter() {
+                                w.nearer(n.clone());
+                            }
+                            if s == 0 {
+                                break;
+                            }
+                            s = m.scopes[s] as usize;
+                        }
+                        let dst = &mut m_bounds[step.scope as usize];
+                        for e in step.items.iter() {
+                            writes_step();
+                            match &e.kind {
+                                ExprKind::Use { names, .. } => {
+                                    for item in names.iter() {
+                                        match item.bound_name() {
+                                            None => w.nested_globs += 1,
+                                            Some(local) => {
+                                                let local: CompactString = local.into();
+                                                dst.push(local.clone());
+                                                w.nearer(local);
+                                            }
+                                        }
+                                    }
+                                }
+                                ExprKind::Bind(b) => {
+                                    w.expr(e);
+                                    b.pattern.with_names(&mut |n| {
+                                        let n: CompactString = n.as_str().into();
+                                        dst.push(n.clone());
+                                        w.nearer(n);
+                                    });
+                                }
+                                _ => w.expr(e),
+                            }
+                        }
+                    });
+                }
             }
             ExprKind::Module { value, .. } => {
                 if let ModuleKind::Dynamic { source, .. } = &**value {

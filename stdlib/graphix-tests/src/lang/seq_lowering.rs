@@ -4,7 +4,10 @@
 
 use super::{dense_deltas::run_delta, refused_everywhere};
 use anyhow::Result;
-use graphix_package_core::testing::{Mode, as_i64s, eval};
+use graphix_package_core::{
+    run,
+    testing::{FuseExpect, Mode, as_i64s, eval, is, refused},
+};
 use netidx::publisher::Value;
 
 async fn last(code: &str, mode: Mode) -> Result<Value> {
@@ -50,9 +53,10 @@ async fn try_value_takes_the_annotation(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-// A declaration in a block statement is a statement there.
-async fn declaration_in_a_block(mode: Mode) -> Result<()> {
-    let code = r#"seq { let n = { use str::len; len("abc") }; n }"#;
+// A declaration inside a lambda in a seq body is scoped to that lambda
+// (including block-wide `use` hoisting and `trait` default shadowing).
+async fn declaration_in_lambda_in_seq(mode: Mode) -> Result<()> {
+    let code = r#"seq { let f = |_| { use str::len; len("abc") }; f(0) }"#;
     assert_eq!(last(code, mode).await?, Value::I64(3));
     Ok(())
 }
@@ -64,6 +68,16 @@ async fn lowering_refusals() -> Result<()> {
         .await?;
     refused_everywhere("seq { use str::len; 1 }", "a declaration is not a seq step")
         .await?;
+    refused_everywhere(
+        "seq { let n = { use str::len; len(\"abc\") }; n }",
+        "a declaration is not a seq step",
+    )
+    .await?;
+    refused_everywhere(
+        "seqq 1 { select 1 { _ => { type T = i64; 1 } } }",
+        "a declaration is not a seq step",
+    )
+    .await?;
     refused_everywhere(
         "{ let f = |x: i64| -> [i64, Error<`E>] x; \
          seq { #[sync] let v = try { f(1)? } with(_) { 0 }; v } }",
@@ -115,15 +129,17 @@ async fn lowering_build_refusals() -> Result<()> {
     Ok(())
 }
 
-// A `use` in a seq body shadows like a `let` (a module's body in a seq
-// is a scope of its own: lang::modules::seq_module_is_its_own_scope).
+// A `use` inside a lambda in a seq body shadows block-wide like a `let`,
+// even when written after an earlier reference in the same block.
 async fn use_shadows(mode: Mode) -> Result<()> {
     let code = r#"{
         let len = 100;
         let t = 1;
-        seqq t { select t { _ => { use str::len; len("abc") } } }
+        let a = seqq t { let f = |_| { use str::len; len("abc") }; f(t) };
+        let b = seq t { let f = |_| { let n = len("abcd"); use str::len; n }; f(t) };
+        a + b
     }"#;
-    assert_eq!(last(code, mode).await?, Value::I64(3));
+    assert_eq!(last(code, mode).await?, Value::I64(7));
     Ok(())
 }
 
@@ -192,14 +208,105 @@ async fn flush_keeps_a_request_with_it(mode: Mode) -> Result<()> {
     Ok(())
 }
 
+// Dereferencing a trigger reference (`*r <- ...`) inside `seq`, `flush`,
+// or `abort` keeps the trigger snapshot live.
+async fn deref_connect_keeps_trigger_snapshot_live(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let step = 0;
+        step <- select step { s if s < 15 => s + 1, _ => never() };
+        let ready = false;
+        ready <- select step { 6 => true, _ => never() };
+        let a = 0;
+        let b = 0;
+        let c = 0;
+        let r_a = &mut a;
+        let r_b = &mut b;
+        let r_c = &mut c;
+        let go = select step { 1 => r_a, _ => never() };
+        let fl = select step { 5 => true, _ => never() };
+        let ab = select step { 5 => true, _ => never() };
+        let _ = seq go { until live(ready); *go <- 42; 0 };
+        let _ = seqq r_b; flush({ *r_b <- fl ~ 7; fl }) { until live(ready); 0 };
+        let _ = seqq let r = r_c; abort({ *r <- ab ~ 9; ab }) { until live(ready); 0 };
+        select step { 14 => step ~ (a, b, c), _ => never() }
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(
+        values.last(),
+        Some(&Value::Array([Value::I64(42), Value::I64(7), Value::I64(9)].into()))
+    );
+    Ok(())
+}
+
+// Qualified `self::r` trigger deref-connect keeps the snapshot live, and
+// qualified `self::y` connect/ByRef targets under `seqq` stay live.
+run!(
+    seq_qualified_self_deref_and_seqq_write_liveness,
+    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a[..] == [Value::I64(11), Value::I64(2), Value::I64(20)]),
+    "/test.gx" => r#"
+        let step = 0;
+        step <- select step { s if s < 15 => s + 1, _ => never() };
+        let ready = false;
+        ready <- select step { 6 => true, _ => never() };
+        let d = 0;
+        let r_d = &mut d;
+        let _ = seq r_d { until live(ready); *self::r_d <- 11; 0 };
+        let go = select step { 1 | 2 => step, _ => never() };
+        let y = 0;
+        let z = 0;
+        let a = seqq go { self::y <- y + 1; y };
+        let b = seqq go { let r = &mut self::z; *r <- z + 10; z };
+        let result = select step { 14 => step ~ (d, a, b), _ => never() }
+    "#
+);
+
+// A lambda parameter shadowing an outer function name is NOT treated as a
+// static function binding in `seq` or `seqq`.
+async fn shadowed_param_not_sampled_as_fn(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let x = |n: i64| n + 1;
+        let apply = |f: fn(i64) -> i64| f(10);
+        let a = seq 1 { let g = |x: fn(i64) -> i64| apply(x); g(|n| n * 3) };
+        let b = seqq 1 { let g = |x: fn(i64) -> i64| apply(x); g(|n| n * 4) };
+        a + b
+    }"#;
+    assert_eq!(last(code, mode).await?, Value::I64(70));
+    Ok(())
+}
+
+// Annotated `seq let x: i64 = ...` seals `x` at its declared type.
+run!(
+    seq_let_annotation_seals_trigger_cell,
+    r#"{
+        let t = 1;
+        seq let x: i64 = t { x <- "bad"; x }
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+// `seq let` trigger binding shadows an outer function of the same name.
+run!(
+    seq_let_trigger_shadows_outer_fn,
+    r#"{
+        let f = |n: i64| n + 1;
+        let apply = |g: fn(i64) -> i64| g(5);
+        seq let f = (|n: i64| n * 2) { apply(f) }
+    }"#,
+    is(Value::I64(10));
+    FuseExpect::Jit
+);
+
 modes!(
     typed_destructuring_trigger,
     trigger_error_leaves_the_run,
     try_value_takes_the_annotation,
-    declaration_in_a_block,
+    declaration_in_lambda_in_seq,
     use_shadows,
     place_through_parens,
     destructured_trigger_reads_its_request,
     named_callback,
     flush_keeps_a_request_with_it,
+    deref_connect_keeps_trigger_snapshot_live,
+    shadowed_param_not_sampled_as_fn,
 );

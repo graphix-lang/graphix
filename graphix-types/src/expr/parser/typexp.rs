@@ -238,7 +238,7 @@ fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     let mut args = fnargs(i)?;
     i.spstring("->")?;
     let rtype = typ(i)?;
-    // CR gemini for gemini: [bug/high] `fnshared` places `i.word_end()` outside
+    // XCR gemini for gemini: [bug/high] `fnshared` places `i.word_end()` outside
     // `i.attempt` when probing for a trailing `throws` clause after a function return
     // type, so any body identifier beginning with `throws` (such as `throws_x` in `|x:
     // i64| -> fn() -> i64 throws_x`) has its `throws` prefix consumed and committed,
@@ -249,13 +249,16 @@ fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     // `i.word_space("throws")`, matching `lambda`), and if `throws` remains unreserved
     // ensure `fnshared` does not commit when no type follows. probe:
     // design/review-2026-12-12/repro/t-parser-a-fn-throws-prefix.sh (t-parser-a-02)
+    // 2026-12-13 gemini: Moved word boundary check inside i.attempt via
+    // i.word_space("throws") in fnshared so throws-prefixed identifiers parse without
+    // backtracking errors; pinned by
+    // parser::test::throws_is_reserved_and_throws_prefix_ident_parses.
     let throws = i.optional(|i| {
         i.attempt(|i| {
             i.spaces1()?;
-            i.string("throws")
+            i.word_space("throws")?;
+            Ok(i.spaces())
         })?;
-        i.word_end()?;
-        i.spaces();
         typ(i)
     })?;
     let end = i.pos();

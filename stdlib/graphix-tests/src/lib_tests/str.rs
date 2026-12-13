@@ -660,6 +660,25 @@ run!(parse_printed_primitive_composites, r#"{
 }"#, prints("[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]"); FuseExpect::Jit);
 
 run!(
+    str_parse_nonfinite_float_map_keys,
+    r#"{
+    type E = `ParseError(string);
+    let m: Map<f64, i64> = { -1.0 / 0.0 => 1, 1.0 / 0.0 => 2 };
+    let r: Result<Map<f64, i64>, E> = str::parse("[m]");
+    let m32: Map<f32, i64> = { f32:-1.0 / f32:0.0 => 3, f32:1.0 / f32:0.0 => 4 };
+    let r32: Result<Map<f32, i64>, E> = str::parse("[m32]");
+    let rnan: Result<Map<f64, i64>, E> = str::parse("{ NaN => 5 }");
+    [
+        select r { error as _ => false, got => got == m },
+        select r32 { error as _ => false, got => got == m32 },
+        !is_err(rnan)
+    ]
+}"#,
+    prints("[true, true, true]");
+    FuseExpect::Jit
+);
+
+run!(
     str_is_empty_repeat_and_pad,
     r#"(
   (str::is_empty(""), str::is_empty("a")),

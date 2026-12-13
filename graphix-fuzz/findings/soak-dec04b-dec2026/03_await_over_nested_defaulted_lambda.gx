@@ -1,3 +1,4 @@
+// expect: reject
 // A standing formal initialized quietly carries `Stamp::NEVER` instead of a
 // fabricated earlier cycle stamp, so `await` over a nested defaulted lambda
 // waits for the next delivery across interp and JIT.

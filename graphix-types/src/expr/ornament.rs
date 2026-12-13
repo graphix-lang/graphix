@@ -165,8 +165,10 @@ impl<'a, F: FnMut(usize, Ornament<'a>)> Ornaments<F> {
                 ExprKind::TypeDef(td) => self.typedef(td),
                 ExprKind::Use { names, .. } => self.uses(names),
                 ExprKind::Module { value, .. } => match &**value {
-                    ModuleKind::Dynamic { sig, .. }
-                    | ModuleKind::Resolved { sig: Some(sig), .. } => self.sig(sig),
+                    ModuleKind::Dynamic { sig, .. } => self.sig_inner(sig, false),
+                    ModuleKind::Resolved { sig: Some(sig), .. } => {
+                        self.sig_inner(sig, true)
+                    }
                     ModuleKind::Resolved { sig: None, .. }
                     | ModuleKind::Unresolved { .. } => (),
                 },
@@ -227,13 +229,21 @@ impl<'a, F: FnMut(usize, Ornament<'a>)> Ornaments<F> {
     }
 
     pub(crate) fn sig(&mut self, sig: &'a Sig) {
+        self.sig_inner(sig, true)
+    }
+
+    fn sig_inner(&mut self, sig: &'a Sig, walk_defaults: bool) {
         for si in sig.items.iter() {
             self.node += 1;
             self.push(Ornament::Comments(si.comments.lines()));
             self.push(Ornament::Doc(&si.doc));
             self.push(Ornament::Eol(si.eol.text()));
             match &si.kind {
-                SigKind::Trait(t) => self.methods(t, |w, d| w.expr(d)),
+                SigKind::Trait(t) => self.methods(t, |w, d| {
+                    if walk_defaults {
+                        w.expr(d)
+                    }
+                }),
                 SigKind::TypeDef(td) => self.typedef(td),
                 SigKind::Use { names, .. } => self.uses(names),
                 SigKind::Impl(_) | SigKind::Bind(_) | SigKind::Module(_) => (),

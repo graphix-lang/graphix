@@ -27,7 +27,7 @@ use crate::{
         ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Name, Origin,
         Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr, TraitMethod,
         WrittenAt,
-        declared::{annotate_lambda, method_sig_at},
+        declared::{annotate_lambda, has_lambda_tail, method_sig_at},
     },
     ide::ModuleRefSite,
     image::{
@@ -499,6 +499,16 @@ fn default_module_sigs(e: &Expr) -> Result<()> {
              trait's type variable; a signature names only variables of its own: give \
              it one"
         ),
+        ExprKind::Module { value, .. } => match &**value {
+            ModuleKind::Dynamic { source, .. } => default_module_sigs(source),
+            ModuleKind::Resolved { exprs, .. } => {
+                for c in exprs.iter() {
+                    default_module_sigs(c)?;
+                }
+                Ok(())
+            }
+            ModuleKind::Unresolved { .. } => Ok(()),
+        },
         _ => {
             let mut res = Ok(());
             e.for_each_child(&mut |c| {
@@ -523,9 +533,26 @@ fn self_as_target(e: &Expr, target: &Type, generic: bool, env: &Env) -> Result<E
     fn writes_self(e: &Expr) -> bool {
         ensure_sufficient(|| {
             let mut found = false;
-            if !matches!(e.kind, ExprKind::Trait(_) | ExprKind::Impl(_)) {
-                found = writes_self_itself(e);
-                e.for_each_child(&mut |c| found = found || writes_self(c));
+            match &e.kind {
+                ExprKind::Trait(_) | ExprKind::Impl(_) => (),
+                ExprKind::Module { value, .. } => {
+                    found = writes_self_itself(e);
+                    match &**value {
+                        ModuleKind::Dynamic { source, .. } => {
+                            found = found || writes_self(source);
+                        }
+                        ModuleKind::Resolved { exprs, .. } => {
+                            for c in exprs.iter() {
+                                found = found || writes_self(c);
+                            }
+                        }
+                        ModuleKind::Unresolved { .. } => (),
+                    }
+                }
+                _ => {
+                    found = writes_self_itself(e);
+                    e.for_each_child(&mut |c| found = found || writes_self(c));
+                }
             }
             found
         })
@@ -537,10 +564,33 @@ fn self_as_target(e: &Expr, target: &Type, generic: bool, env: &Env) -> Result<E
         res: &mut Result<()>,
     ) -> Expr {
         ensure_sufficient(|| {
-            let mut m = e.map_children(&mut |c| match writes_self(c) {
-                true => subst(c, known, generic, res),
-                false => c.clone(),
-            });
+            let mut m = match &e.kind {
+                ExprKind::Module { name, value } => match &**value {
+                    ModuleKind::Dynamic { sig, source } => {
+                        let source = match writes_self(source) {
+                            true => Arc::new(subst(source, known, generic, res)),
+                            false => source.clone(),
+                        };
+                        let mut m = e.clone();
+                        m.kind = ExprKind::Module {
+                            name: name.clone(),
+                            value: Arc::new(ModuleKind::Dynamic {
+                                sig: sig.clone(),
+                                source,
+                            }),
+                        };
+                        m
+                    }
+                    _ => e.map_children(&mut |c| match writes_self(c) {
+                        true => subst(c, known, generic, res),
+                        false => c.clone(),
+                    }),
+                },
+                _ => e.map_children(&mut |c| match writes_self(c) {
+                    true => subst(c, known, generic, res),
+                    false => c.clone(),
+                }),
+            };
             m.id = e.id;
             let mut sub = |t: &Type| mentions_self(t).then(|| t.replace_tvars(known));
             let Some(written) = m.map_written_types(&mut sub) else { return m };
@@ -700,7 +750,7 @@ impl Trait {
                     rec: false,
                     pattern: StructurePattern::Bind(name),
                     typ: signature_of(body, &sig),
-                    value: annotate_lambda(body, &sig),
+                    value: annotate_lambda(body, &sig, &[literal!("self")]),
                 };
                 let mut e = body.clone();
                 e.id = ExprId::new();
@@ -1722,6 +1772,8 @@ impl Impl {
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
         let bscope = scope.append_place("impl", &spec, None);
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
+        let head_vars: LPooled<Vec<ArcStr>> =
+            params.iter().map(|tv| tv.name.clone()).collect();
         let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
         let mut provided: LPooled<AHashSet<ArcStr>> = LPooled::take();
         for m in im.methods.iter() {
@@ -1746,15 +1798,18 @@ impl Impl {
             // check holds to the declaration with the declaration's
             // variables as constants; any other value takes it as its
             // let's annotation
-            let declared = match &b.value.unparen().kind {
-                ExprKind::Lambda(_) => None,
-                _ => signature_of(&b.value, &sig),
+            let declared = if has_lambda_tail(&b.value)
+                || matches!(&b.value.unparen().kind, ExprKind::Lambda(_))
+            {
+                None
+            } else {
+                signature_of(&b.value, &sig)
             };
             let b = BindExpr {
                 rec: b.rec,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone().or(declared),
-                value: annotate_lambda(&b.value, &sig),
+                value: annotate_lambda(&b.value, &sig, &head_vars),
             };
             let dec = match &m.dec {
                 _ if decl.requires.is_empty() => m.dec.clone(),
@@ -1957,6 +2012,7 @@ impl Impl {
             if im.methods.iter().any(|m| matches!(&m.kind, ExprKind::Bind(b)
                 if b.typ.is_none()
                     && b.pattern.single_bind().is_some_and(|n| &**n == name)
+                    && !has_lambda_tail(&b.value)
                     && !matches!(&b.value.unparen().kind, ExprKind::Lambda(_))
                     && !reads_binding(&b.value))))
     }

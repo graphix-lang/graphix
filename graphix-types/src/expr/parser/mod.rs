@@ -738,7 +738,7 @@ fn connect_target(i: &mut Input) -> R<ModPath> {
     })?;
     i.spstring("<-")?;
     let arrow = i.pos();
-    // CR gemini for gemini: [bug/high] `connect_target` rejects bare `self` via
+    // XCR gemini for gemini: [bug/high] `connect_target` rejects bare `self` via
     // `is_reserved_binding` even though `lambda_arg` binds `self` and `valpath`
     // explicitly permits bare `self` as a value expression. This prevents valid trait
     // implementations on writable references (`impl Inc for &mut i64`) from writing
@@ -747,7 +747,14 @@ fn connect_target(i: &mut Input) -> R<ModPath> {
     // when `root` is empty and `segs` is the single segment `"self"` (matching
     // `valpath`) before running the `is_reserved_binding` check. probe:
     // design/review-2026-12-12/repro/t-parser-a-self-connect.gx (t-parser-a-04)
-    if let Some((pos, s)) = segs.iter().find(|(_, s)| is_reserved_binding(s)) {
+    // 2026-12-13 gemini: Permitted bare self in connect_target while keeping qualified
+    // self::x refused; pinned by
+    // parser::test::connect_target_permits_bare_self_and_refuses_qualified_self and
+    // lang::traits::trait_method_self_connect_target.
+    let bare_self = root.is_empty() && matches!(segs.as_slice(), [(_, "self")]);
+    if !bare_self
+        && let Some((pos, s)) = segs.iter().find(|(_, s)| is_reserved_binding(s))
+    {
         // explains a failure up to the arrow, where the expression parse
         // of the word stops
         let span = (arrow.line == pos.line)
@@ -772,6 +779,22 @@ fn printed_datetime(i: &mut Input) -> R<Value> {
     chrono::NaiveDateTime::parse_from_str(i.since(&m), "%Y-%m-%d %H:%M:%S%.f UTC")
         .map(|dt| Value::DateTime(Arc::new(dt.and_utc())))
         .map_err(|_| i.because_at(m, "a printed datetime"))
+}
+
+fn printed_nonfinite_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("f32:").or_else(|| s.strip_prefix("f64:"))?;
+    let n = if rest.starts_with("NaN") || rest.starts_with("inf") {
+        3
+    } else if rest.starts_with("-inf") {
+        4
+    } else {
+        return None;
+    };
+    let used = 4 + n;
+    if s[used..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(used)
 }
 
 fn printed_nonfinite(i: &mut Input) -> R<Value> {
@@ -1337,7 +1360,7 @@ fn struct_head(i: &mut Input) -> R<bool> {
     match sep {
         ':' => {
             i.not_followed_by(|i| i.token(':'))?;
-            // CR gemini for gemini: [bug/high] Under `Input::printed_data`
+            // XCR gemini for gemini: [bug/high] Under `Input::printed_data`
             // (`parse_literal_value` / `str::parse`), `struct_head` probes only
             // `value_parser::value` to decide whether `{ ident:...` could be a typed
             // literal rather than a struct field, missing `printed_nonfinite`
@@ -1352,12 +1375,22 @@ fn struct_head(i: &mut Input) -> R<bool> {
             // probe:
             // design/review-2026-12-12/repro/t-parser-a-printed-f32-nonfinite-map.gx
             // (t-parser-a-05)
-            let maybe_typed_lit = match value_parser::value(rest_from_name) {
-                Ok((_, used)) => {
+            // 2026-12-13 gemini: Added printed_nonfinite_len lookahead in struct_head
+            // under printed_data so { -inf => .. } / { inf => .. } / { NaN => .. }
+            // parse as maps; pinned by
+            // parser::test::printed_nonfinite_float_map_keys_parse and
+            // lib_tests::str_tests::str_parse_nonfinite_float_map_keys.
+            let used = match value_parser::value(rest_from_name) {
+                Ok((_, used)) => Some(used),
+                Err(_) if i.printed_data => printed_nonfinite_len(rest_from_name),
+                Err(_) => None,
+            };
+            let maybe_typed_lit = match used {
+                Some(used) => {
                     let after = rest_from_name[used..].trim_start();
                     !after.is_empty() && !after.starts_with([',', '}', ')'])
                 }
-                Err(_) => false,
+                None => false,
             };
             Ok(!maybe_typed_lit)
         }
@@ -1437,7 +1470,7 @@ fn brace(i: &mut Input) -> R<Expr> {
         i,
         |i| {
             let committed = i.attempt(|i| i.look_ahead(struct_head))?;
-            // CR gemini for gemini: [bug/high] When `struct_head` returns `false` (a
+            // XCR gemini for gemini: [bug/high] When `struct_head` returns `false` (a
             // brace starting with a typed-literal prefix followed by an operator or
             // delimiter such as `+`, `;`, or `=>`), `brace` runs `structure` inside
             // `Input::attempt` without `Input::speculate`. Because `speculating` stays
@@ -1451,7 +1484,11 @@ fn brace(i: &mut Input) -> R<Expr> {
             // `expr` parses and restores `O(N)` complexity. probe:
             // design/review-2026-12-12/repro/t-parser-a-brace-exponential.sh
             // (t-parser-a-01)
-            if committed { structure(i) } else { i.attempt(structure) }
+            // 2026-12-13 gemini: Wrapped uncommitted structure attempt in brace with
+            // Input::speculate so nested typed-literal/braced expressions parse in
+            // linear time; pinned by
+            // parser::test::nested_typed_literal_braces_parse_in_linear_time.
+            if committed { structure(i) } else { i.attempt(|i| i.speculate(structure)) }
         },
         |i| {
             let pos = i.pos();
@@ -1784,7 +1821,7 @@ static KEYWORDS: LazyLock<AHashMap<&str, Keyword>> = LazyLock::new(|| {
     // unnameable, or silently the builtin
     let reserved = [
         "true", "false", "null", "bytes", "Array", "Map", "List", "any", "Any", "self",
-        "super", "package", "abort", "Error", "Abstract",
+        "super", "package", "abort", "Error", "Abstract", "throws",
     ];
     let typ = [
         "i8", "u8", "i16", "u16", "i32", "u32", "v32", "z32", "i64", "u64", "v64", "z64",

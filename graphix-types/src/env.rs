@@ -1988,8 +1988,11 @@ impl Env {
     /// that name resolves to, or the cell, when the seq declared the name.
     pub fn push_reference(&self, mut site: ReferenceSite) {
         let Some(sink) = self.ide.sink() else { return };
+        if Path::parts(&site.name.0).next() == Some(crate::expr::seq::CORE_ROOT) {
+            return;
+        }
         if let Some(base) = Path::basename(&site.name.0).filter(|n| is_lowered(n)) {
-            let Some(l) = sink.lock().lowered.get(base).cloned() else { return };
+            let Some(l) = sink.lock().lowered_entry(base).cloned() else { return };
             if !l.sites.contains(&site.pos) {
                 return;
             }
@@ -2006,7 +2009,7 @@ impl Env {
 
     /// The cell `cell` a seq's lowering made stands for `lowered`.
     pub fn note_lowered(&self, cell: ArcStr, lowered: Lowered) {
-        self.with_ide(|ide| crate::ide::merge_lowered(&mut ide.lowered, cell, lowered))
+        self.with_ide(|ide| ide.note_lowered(cell, lowered))
     }
 
     pub fn push_module_reference(&self, site: ModuleRefSite) {
@@ -2611,6 +2614,9 @@ impl Env {
                 .then(|| f(lvl, n))
                 .flatten()
         };
+        if parts.len() == 2 && parts[0] == crate::expr::seq::CORE_ROOT {
+            return Ok(f("/core", base, true));
+        }
         // A bare `self` in value position is the receiver binding;
         // only `self::x` is the path keyword.
         if parts.len() == 1 && base == "self" && ns == NameNs::Value {
@@ -5252,7 +5258,7 @@ impl Env {
                 return ide.binds.push(b.clone());
             }
             if let Some(Lowered { written, decl: Some((pos, ori)), .. }) =
-                ide.lowered.get(b.name.as_str())
+                ide.lowered_entry(b.name.as_str())
             {
                 let mut b = b.clone();
                 b.name = written.as_str().into();

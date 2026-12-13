@@ -3576,3 +3576,46 @@ fn decorated_labeled_apply_args_round_trip() {
     let e = parse_one("f(\n  // gone\n  #product\n)").unwrap();
     assert_eq!(e.to_string(), "f(#product)");
 }
+
+#[test]
+fn dynamic_module_sig_trait_defaults_are_children() {
+    // t-expr-core-06
+    let src = r#"mod m dynamic {
+        sig {
+            trait T {
+                val f: fn(self) -> i64 = |_| 41
+            };
+            val y: i64
+        };
+        source "let y = 1"
+    }"#;
+    let e = parse_one(src).unwrap();
+    let mut children = 0usize;
+    e.for_each_child(&mut |_| children += 1);
+    assert_eq!(children, 2, "expected trait default + source as direct children");
+    let mapped = e.map_children(&mut |c| match &c.kind {
+        ExprKind::Lambda(l) => {
+            let mut l = (**l).clone();
+            l.body = LambdaBody::Expr(ExprKind::Constant(Value::I64(42)).to_expr(c.pos));
+            let mut n = c.clone();
+            n.kind = ExprKind::Lambda(Arc::new(l));
+            n
+        }
+        _ => c.clone(),
+    });
+    assert!(
+        !e.same_tree(&mapped),
+        "same_tree must distinguish changed sig trait defaults"
+    );
+    assert!(mapped.same_tree(&mapped));
+    let mut saw_42 = false;
+    mapped.for_each_child(&mut |c| {
+        if let ExprKind::Lambda(l) = &c.kind
+            && let LambdaBody::Expr(b) = &l.body
+            && matches!(b.kind, ExprKind::Constant(Value::I64(42)))
+        {
+            saw_42 = true;
+        }
+    });
+    assert!(saw_42, "map_children must rewrite sig trait default");
+}

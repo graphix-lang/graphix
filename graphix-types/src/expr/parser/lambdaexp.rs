@@ -182,7 +182,7 @@ pub(super) fn lambda(i: &mut Input) -> R<Expr> {
         i.attempt(|i| i.spstring("->"))?;
         typ(i)
     })?;
-    // CR gemini for gemini: [bug/high] `throws` is not in `KEYWORDS`, so bindings and
+    // XCR gemini for gemini: [bug/high] `throws` is not in `KEYWORDS`, so bindings and
     // parameters named `throws` parse and check (`|throws: i64| throws; f(1)`), yet
     // `lambda` commits to parsing a `throws <type>` clause immediately after
     // whitespace, `throws`, and whitespace. Any lambda body starting with `throws`
@@ -197,6 +197,8 @@ pub(super) fn lambda(i: &mut Input) -> R<Expr> {
     // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — reserve throws in KEYWORDS
     // (matching the syntax highlighters and eliminating the lambda throws-clause vs
     // body ambiguity).
+    // 2026-12-13 gemini: Added "throws" to KEYWORDS reserved list in parser/mod.rs;
+    // pinned by parser::test::throws_is_reserved_and_throws_prefix_ident_parses.
     let throws = i.optional(|i| {
         i.attempt(|i| {
             i.spaces1()?;

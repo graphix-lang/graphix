@@ -35,15 +35,15 @@ struct Clock<'a> {
     /// What a cell ahead of the body cannot name: every name a `let` or a
     /// select arm of the block binds.
     bound: &'a AHashSet<ArcStr>,
-    /// A declaration (`use`, a type, a module) stands below the block's
-    /// top level, where it is in force for nothing ahead of the body.
-    declares_below: bool,
+    /// Local `let f = |...| ...` inline lambda bindings currently in scope
+    /// (standing values that do not fire on the clock).
+    standing_fns: LPooled<AHashSet<ArcStr>>,
 }
 
 impl Clock<'_> {
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it is not hoistable or names what no cell ahead of the
-    /// body reaches (a function or local declaration the block defines).
+    /// body reaches (a local binding the block defines).
     fn fired(&mut self, constant: Expr) -> Expr {
         if !hoistable(&constant) {
             return at(self.name, constant);
@@ -55,9 +55,7 @@ impl Clock<'_> {
             }
         });
         let reached = !read.iter().any(|n| self.bound.contains(n));
-        let needs_scope =
-            self.declares_below && (!read.is_empty() || names_declared(&constant));
-        if !reached || needs_scope {
+        if !reached {
             return at(self.name, constant);
         }
         let pos = constant.pos;
@@ -204,21 +202,7 @@ fn hoistable(e: &Expr) -> bool {
     })
 }
 
-/// Whether `t` names any type reference (`Type::Ref`), which a nested
-/// `type` or `use` declaration in the block could define.
-fn has_type_ref(t: &crate::typ::Type) -> bool {
-    ensure_sufficient(|| match t {
-        crate::typ::Type::Ref(_) => true,
-        _ => t
-            .try_for_each_child(&mut |c| match has_type_ref(c) {
-                true => std::ops::ControlFlow::Break(()),
-                false => std::ops::ControlFlow::Continue(()),
-            })
-            .is_break(),
-    })
-}
-
-// CR gemini for gemini: [bug/high] `names_declared` checks `ExprKind::Construct`,
+// XCR gemini for gemini: [bug/high] `names_declared` checks `ExprKind::Construct`,
 // `ExprKind::Trait`, `ExprKind::Impl`, and `Expr::map_written_types`, but omits
 // `StructurePattern::Abstract` in lambda parameters, `Bind`, `Select`, and
 // `SeqTrigger::Bind` patterns. When a nested block inside an `on` block declares a
@@ -233,31 +217,13 @@ fn has_type_ref(t: &crate::typ::Type) -> bool {
 // (t-expr-core-03)
 // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 — declarations
 // (use, mod, type, trait, impl) are forbidden inside on bodies (outside lambdas).
-/// Whether `e` mentions a type reference, constructor, trait, or impl
-/// that a nested declaration below the block's top level could resolve.
-fn names_declared(e: &Expr) -> bool {
-    let mut found = false;
-    e.fold((), &mut |(), x| {
-        if found {
-            return;
-        }
-        if matches!(
-            x.kind,
-            ExprKind::Construct { .. } | ExprKind::Trait(_) | ExprKind::Impl(_)
-        ) {
-            found = true;
-            return;
-        }
-        let _ = x.map_written_types(&mut |t| {
-            if has_type_ref(t) {
-                found = true;
-            }
-            None
-        });
-    });
-    found
-}
-
+// 2026-12-13 gemini: Forbidden declarations (use, mod, type, trait, impl) outside
+// lambdas in on::refuse per Simplification 2, deleting
+// Clock::declares_below/names_declared/has_type_ref and blessing finding
+// 06_on_block_nested_typedef_not_hoisted; pinned by
+// on::test::on_refuses_all_declarations_outside_lambdas and
+// lang::on_blocks::{on_block_nested_typedef_in_block_wrapped_cast_refused,
+// on_block_typedef_inside_lambda_is_allowed}.
 fn refuse(e: &Expr) -> Result<()> {
     let dynamic = |x: &Expr| {
         matches!(&x.kind, ExprKind::Module { value, .. }
@@ -269,6 +235,13 @@ fn refuse(e: &Expr) -> Result<()> {
              block"
         )
         .at(&m));
+    }
+    if let Some(d) = find_outside_lambdas(e, is_declaration) {
+        return Err(anyhow!(
+            "a declaration is not allowed inside an on block: write it outside the \
+             block or inside a lambda"
+        )
+        .at(&d));
     }
     match find_outside_lambdas(e, |x| matches!(x.kind, ExprKind::Catch(_))) {
         None => Ok(()),
@@ -292,7 +265,7 @@ fn at(clock: &str, v: Expr) -> Expr {
     .to_expr(pos)
 }
 
-// CR gemini for gemini: [bug/critical] `on` blocks leave named functions (both outer
+// XCR gemini for gemini: [bug/critical] `on` blocks leave named functions (both outer
 // bindings and local `let` inline lambdas), lambda literals in `root`, `&place`
 // references, and containers holding only those unclocked, and read written
 // function-typed variables live between events. `on::desugar` excludes every outer
@@ -307,38 +280,133 @@ fn at(clock: &str, v: Expr) -> Expr {
 // `fires`, and clock `Lambda` values in `root`. probe:
 // design/review-2026-12-12/repro/x-on-fresh-fn-and-ref-values-not-clocked.gx
 // (x-on-fresh-03)
-/// Whether anything in `e` fires by itself: a read of a variable, live or
-/// not, a nested seq or on block. A call's function is where the call
-/// resolves it, and a lambda literal is a value.
-fn fires(e: &Expr) -> bool {
+// 2026-12-13 gemini: Sampled outer function bindings in value position in on::desugar,
+// tracked standing_fns in Clock, added place_fires, and removed the inline_lambda
+// exemption in root so functions, lambdas, and &place values are clocked in on blocks;
+// pinned by on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
+// lang::on_blocks::on_clocks_function_and_ref_values.
+/// Whether anything in a place expression fires on the clock: a `Ref` place
+/// root is the variable's address (does not fire); an inner `Deref` pointer,
+/// array index, or map key fires when its expression does.
+fn place_fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
     ensure_sufficient(|| match &e.kind {
-        ExprKind::Ref { .. } | ExprKind::Seq(_) | ExprKind::Live(_) => true,
+        ExprKind::ExplicitParens(inner)
+        | ExprKind::TupleRef { source: inner, .. }
+        | ExprKind::StructRef { source: inner, .. } => place_fires(inner, standing_fns),
+        ExprKind::ArrayRef { source, i } => {
+            place_fires(source, standing_fns) || fires(i, standing_fns)
+        }
+        ExprKind::MapRef { source, key } => {
+            place_fires(source, standing_fns) || fires(key, standing_fns)
+        }
+        ExprKind::Ref { .. } => false,
+        ExprKind::Deref(inner) => fires(inner, standing_fns),
+        _ => fires(e, standing_fns),
+    })
+}
+
+/// Whether anything in `e` fires by itself: a read of a firing variable,
+/// live or not, a nested seq or on block. A call's function is where the call
+/// resolves it, a local inline lambda binding and a lambda literal are
+/// standing values, and a `&place` fires only if its pointer/index/key does.
+fn fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Ref { name } => {
+            !simple_name(name).is_some_and(|n| standing_fns.contains(n))
+        }
+        ExprKind::Seq(_) | ExprKind::Live(_) => true,
         ExprKind::Lambda(_) => false,
+        ExprKind::ByRef(_, x) if x.place().is_some() => place_fires(x, standing_fns),
         _ => {
             let callee = callee_ref(e);
             let mut found = false;
             e.for_each_child(&mut |c| {
-                found = found || (!callee.is_some_and(|k| std::ptr::eq(k, c)) && fires(c))
+                found = found
+                    || (!callee.is_some_and(|k| std::ptr::eq(k, c))
+                        && fires(c, standing_fns))
             });
             found
         }
     })
 }
 
-/// A value the event has nothing to fire: a function, or no value.
-fn standing(e: &Expr) -> bool {
-    inline_lambda(e) || matches!(e.kind, ExprKind::Never { .. })
+/// A call argument that stands beside a firing sibling (never, an inline
+/// lambda, or a local inline lambda binding), fired in place only when the
+/// call has no firing argument at all.
+fn is_standing_arg(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
+    let inner = e.unparen();
+    matches!(inner.kind, ExprKind::Never { .. })
+        || inline_lambda(inner)
+        || matches!(&inner.kind, ExprKind::Ref { name }
+            if simple_name(name).is_some_and(|n| standing_fns.contains(n)))
 }
 
 /// `e` fired by `clock` where nothing in it fires.
 fn root(e: Expr, clock: &mut Clock) -> Expr {
-    match fires(&e) || standing(&e) {
+    match fires(&e, &clock.standing_fns)
+        || matches!(e.unparen().kind, ExprKind::Never { .. })
+    {
         true => e,
         false => clock.fired(e),
     }
 }
 
-// CR claude for gemini: [bug/critical] `on::through` and `on::clocked` descend into
+/// Map subexpressions of a place without rewriting its `Ref` or outermost
+/// `Deref` place root: only inner pointer expressions (`Deref`), array
+/// indices (`ArrayRef::i`), and map keys (`MapRef::key`) are mapped.
+fn map_place(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
+    ensure_sufficient(|| {
+        let kind = match &e.kind {
+            ExprKind::ExplicitParens(inner) => {
+                ExprKind::ExplicitParens(Arc::new(map_place(inner, f)))
+            }
+            ExprKind::ArrayRef { source, i } => ExprKind::ArrayRef {
+                source: Arc::new(map_place(source, f)),
+                i: Arc::new(f(i)),
+            },
+            ExprKind::MapRef { source, key } => ExprKind::MapRef {
+                source: Arc::new(map_place(source, f)),
+                key: Arc::new(f(key)),
+            },
+            ExprKind::TupleRef { source, field } => ExprKind::TupleRef {
+                source: Arc::new(map_place(source, f)),
+                field: *field,
+            },
+            ExprKind::StructRef { source, field } => ExprKind::StructRef {
+                source: Arc::new(map_place(source, f)),
+                field: field.clone(),
+            },
+            ExprKind::Ref { .. } => return e.clone(),
+            ExprKind::Deref(inner) => ExprKind::Deref(Arc::new(f(inner))),
+            _ => return f(e),
+        };
+        renewed(e, kind)
+    })
+}
+
+struct Derefs<'a> {
+    id: u64,
+    direct: &'a AHashMap<ArcStr, ArcStr>,
+    sampled: LPooled<AHashSet<ArcStr>>,
+    hoisted: LPooled<Vec<(ArcStr, Expr)>>,
+    direct_emitted: LPooled<AHashSet<ArcStr>>,
+}
+
+/// Whether `e` is a pure, infallible reference expression built solely over
+/// sampled `#ons`/`#ond` cells (through parens and struct/tuple projections).
+fn hoistable_deref_operand(e: &Expr, sampled: &AHashSet<ArcStr>) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Ref { name } => simple_name(name).is_some_and(|n| sampled.contains(n)),
+        ExprKind::ExplicitParens(inner)
+        | ExprKind::StructRef { source: inner, .. }
+        | ExprKind::TupleRef { source: inner, .. } => {
+            hoistable_deref_operand(inner, sampled)
+        }
+        _ => false,
+    })
+}
+
+// XCR claude for gemini: [bug/critical] `on::through` and `on::clocked` descend into
 // `ExprKind::ByRef` place chains and rewrite `ExprKind::Deref` roots (`&mut (*r)[0]`,
 // `&mut (*r).f`, `&mut *r`) into synthetic value copies (`#ond_r` for sampled outer
 // refs, `#onk ~! *lr` for local refs). Writes through the resulting reference silently
@@ -350,20 +418,72 @@ fn root(e: Expr, clock: &mut Clock) -> Expr {
 // only inner pointer/index/key subexpressions. probe:
 // design/review-2026-12-12/repro/x-check-build-on-place-through-deref.gx
 // (x-check-build-02)
-/// `e` with each read through a reference the block samples as that
-/// read's own cell: the target's value at the event wherever the read
-/// stands, in an arm that wakes between two events and in a lambda the
-/// block writes, as a variable's is.
-fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
-    ensure_sufficient(|| {
-        let target = match &e.kind {
-            ExprKind::Deref(r) => simple_ref_name(r).and_then(|r| targets.get(&r)),
-            _ => None,
-        };
-        match target {
-            Some(cell) => renewed(e, ExprKind::Ref { name: ModPath::from([&**cell]) }),
-            None => e.map_children(&mut |c| through(c, targets)),
+// 2026-12-13 gemini: Added map_place in on.rs and routed ExprKind::ByRef places
+// through it in through, clocked, and clocked_derefs so &mut (*r)[0]/(*r).f/*r mutate
+// the real referent rather than a sampled value; pinned by
+// on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
+// lang::on_blocks::{on_place_through_deref_mutates_real_referent,
+// on_place_through_deref_refuses_ill_typed_write,
+// on_place_through_deref_refuses_mut_through_readonly}.
+/// `e` with each pure read through a sampled reference hoisted bottom-up to
+/// its own `#ond` cell ahead of the body (preserving `ByRef` place roots):
+/// the target's value at the event wherever the read stands, in an arm that
+/// wakes between two events and in a lambda the block writes.
+fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Live(_) | ExprKind::Seq(_) | ExprKind::Module { .. } => e.clone(),
+        ExprKind::ByRef(m, x) if x.place().is_some() => {
+            let inner = map_place(x, &mut |c| through(c, derefs));
+            renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
         }
+        ExprKind::Deref(x) => {
+            let inner = through(x, derefs);
+            if hoistable_deref_operand(&inner, &derefs.sampled) {
+                let cell = if let Some(n) = simple_ref_name(inner.unparen())
+                    && let Some(target) = derefs.direct.get(&n)
+                {
+                    if derefs.direct_emitted.insert(target.clone()) {
+                        let read = renewed(
+                            e,
+                            ExprKind::Deref(Arc::new(inner.unparen().clone())),
+                        );
+                        derefs.hoisted.push((target.clone(), read));
+                        derefs.sampled.insert(target.clone());
+                    }
+                    target.clone()
+                } else {
+                    let n = derefs.hoisted.len();
+                    let cell = ArcStr::from(
+                        format_compact!("{TARGET}{}_{n}", derefs.id).as_str(),
+                    );
+                    let read = renewed(e, ExprKind::Deref(Arc::new(inner)));
+                    derefs.hoisted.push((cell.clone(), read));
+                    derefs.sampled.insert(cell.clone());
+                    cell
+                };
+                renewed(e, ExprKind::Ref { name: ModPath::from([&*cell]) })
+            } else {
+                renewed(e, ExprKind::Deref(Arc::new(inner)))
+            }
+        }
+        _ => e.map_children(&mut |c| through(c, derefs)),
+    })
+}
+
+/// Clock every remaining non-live `Deref` inside a lambda written in an `on`
+/// block (leaving constants, calls, binds, and `ByRef` place roots alone).
+fn clocked_derefs(e: &Expr, clock: &str) -> Expr {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
+        ExprKind::ByRef(m, x) if x.place().is_some() => {
+            let inner = map_place(x, &mut |c| clocked_derefs(c, clock));
+            renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
+        }
+        ExprKind::Deref(x) => {
+            let read = renewed(e, ExprKind::Deref(Arc::new(clocked_derefs(x, clock))));
+            at(clock, read)
+        }
+        _ => e.map_children(&mut |c| clocked_derefs(c, clock)),
     })
 }
 
@@ -374,10 +494,11 @@ fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
 /// fires. A function an argument is stands, and is fired only where the
 /// call has nothing else to be issued by. A read through a reference the
 /// block made follows its target, so it is taken at the event. A lambda
-/// literal's body, a nested seq and what a `live` reads are their own.
+/// literal's body clocks only its non-live derefs; a nested seq and what
+/// a `live` reads are their own.
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
-        // CR gemini for gemini: [bug/high] `on::through` rewrites `ExprKind::Deref`
+        // XCR gemini for gemini: [bug/high] `on::through` rewrites `ExprKind::Deref`
         // only when its operand is an unparenthesized `simple_ref_name` in `targets`,
         // missing parenthesized `*(r)`, double derefs `**rr`, struct/tuple field derefs
         // `*(s.r)` / `*s.p`, and local refs `let loc = &v; *loc`; `on::clocked` then
@@ -392,10 +513,17 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         // `clocked`. probe:
         // design/review-2026-12-12/repro/x-on-fresh-on-deref-compound-and-lambda.gx
         // (x-on-fresh-07)
-        ExprKind::Lambda(_)
-        | ExprKind::Seq(_)
-        | ExprKind::Module { .. }
-        | ExprKind::Live(_) => e.clone(),
+        // 2026-12-13 gemini: Hoisted pure compound derefs over #ons/#ond cells
+        // bottom-up in through, added clocked_derefs for lambdas in clocked, and ran
+        // strip_live/names_read across both body and fired cells plus reverse
+        // transitive used walk over hoisted derefs; pinned by
+        // lang::on_blocks::on_compound_and_lambda_derefs_are_clocked.
+        ExprKind::Lambda(_) => clocked_derefs(e, clock.name),
+        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
+        ExprKind::ByRef(m, x) if x.place().is_some() => {
+            let inner = map_place(x, &mut |c| clocked(c, clock));
+            renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
+        }
         ExprKind::Deref(x) => {
             let read = renewed(e, ExprKind::Deref(Arc::new(clocked(x, clock))));
             at(clock.name, read)
@@ -412,14 +540,16 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                 .collect();
             let mut issued = false;
             for (_, arg) in args.iter_mut() {
-                if !fires(arg) && !standing(arg) {
+                if !fires(arg, &clock.standing_fns)
+                    && !is_standing_arg(arg, &clock.standing_fns)
+                {
                     *arg = clock.fired(arg.clone())
                 }
-                issued |= fires(arg)
+                issued |= fires(arg, &clock.standing_fns)
             }
             if !issued {
                 for (_, arg) in args.iter_mut() {
-                    if !matches!(arg.kind, ExprKind::Never { .. }) {
+                    if !matches!(arg.unparen().kind, ExprKind::Never { .. }) {
                         *arg = at(clock.name, arg.clone())
                     }
                 }
@@ -432,7 +562,20 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         }
         ExprKind::Bind(b) => {
             let value = clocked(&b.value, clock);
-            let bind = BindExpr { value: root(value, clock), ..(**b).clone() };
+            let value = match b.pattern.single_bind() {
+                Some(n) if inline_lambda(&b.value) => {
+                    clock.standing_fns.insert(n.clone());
+                    value
+                }
+                _ => {
+                    let value = root(value, clock);
+                    b.pattern.with_names(&mut |n| {
+                        clock.standing_fns.remove(n);
+                    });
+                    value
+                }
+            };
+            let bind = BindExpr { value, ..(**b).clone() };
             renewed(e, ExprKind::Bind(Arc::new(bind)))
         }
         ExprKind::Connect { name, at: written, value, deref } => {
@@ -450,9 +593,15 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let arg = clocked(&s.arg, clock);
             let arg = Arc::new(root(arg, clock));
             let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
+                let saved = clock.standing_fns.clone();
+                p.structure_predicate.with_names(&mut |n| {
+                    clock.standing_fns.remove(n);
+                });
                 let mut p = p.clone();
                 p.guard = p.guard.as_ref().map(|g| clocked(g, clock));
-                (p, clocked(body, clock))
+                let body = clocked(body, clock);
+                clock.standing_fns = saved;
+                (p, body)
             }));
             renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
         }
@@ -460,7 +609,7 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let exprs = clocked_stmts(exprs, clock);
             renewed(e, ExprKind::Block { exprs })
         }
-        // CR gemini for gemini: [bug/high] `on::clocked` has no arm for `ExprKind::Any`
+        // XCR gemini for gemini: [bug/high] `on::clocked` has no arm for `ExprKind::Any`
         // and falls through to `map_children` without clocking its constant arguments.
         // Because `any` is non-strict and `fires(any(#ons_late, 0))` returns `true`,
         // constant arms in `on k { out <- any(late, 0) }` or `on k { any(v, 999) }`
@@ -470,14 +619,26 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         // applying `root(clocked(arg, clock), clock)` to each arm. probe:
         // design/review-2026-12-12/repro/x-on-fresh-on-any-constant-not-clocked.gx
         // (x-on-fresh-04)
+        // 2026-12-13 gemini: Added explicit ExprKind::Any arm in on::clocked rooting
+        // each arm so constant arms in any(...) inside on blocks fire on the clock;
+        // pinned by on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
+        // lang::on_blocks::on_any_constant_arms_are_clocked.
+        ExprKind::Any { args } => {
+            let args = Arc::from_iter(args.iter().map(|a| {
+                let a = clocked(a, clock);
+                root(a, clock)
+            }));
+            renewed(e, ExprKind::Any { args })
+        }
         _ => e.map_children(&mut |c| clocked(c, clock)),
     })
 }
 
 /// The statements of one block, the last of which is its value.
 fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
+    let saved = clock.standing_fns.clone();
     let last = stmts.len().saturating_sub(1);
-    Arc::from_iter(stmts.iter().enumerate().map(|(i, x)| {
+    let out = Arc::from_iter(stmts.iter().enumerate().map(|(i, x)| {
         let x = clocked(x, clock);
         let value = !matches!(
             x.kind,
@@ -491,13 +652,14 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
             true => root(x, clock),
             false => x,
         }
-    }))
+    }));
+    clock.standing_fns = saved;
+    out
 }
 
-/// Every name a `let` or a select arm of `body` binds, and whether a
-/// declaration stands below its top level.
-fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
-    // CR gemini for gemini: [bug/high] `on::bound_in` omits `ExprKind::Trait` and
+/// Every name a `let` or a select arm of `body` binds outside lambdas.
+fn bound_in(body: &[Expr]) -> LPooled<AHashSet<ArcStr>> {
+    // XCR gemini for gemini: [bug/high] `on::bound_in` omits `ExprKind::Trait` and
     // `ExprKind::Impl` from `declares` and excludes top-level declarations via
     // `!std::ptr::eq(x, stmt)`, even though `on::desugar` emits all hoisted `#onc`
     // cells ahead of `body` (above top-level `mod` and `trait` declarations, which are
@@ -513,17 +675,14 @@ fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
     // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 —
     // declarations (use, mod, type, trait, impl) are forbidden inside on bodies
     // (outside lambdas), eliminating hoisting past local traits/impls.
-    let declares = |x: &Expr| {
-        matches!(
-            x.kind,
-            ExprKind::Use { .. } | ExprKind::TypeDef(_) | ExprKind::Module { .. }
-        )
-    };
+    // 2026-12-13 gemini: Forbidden declarations outside lambdas in on::refuse per
+    // Simplification 2 and simplified bound_in with fold_outside_lambdas so hoisted
+    // #onc cells can never cross local mod/trait/impl declarations; pinned by
+    // on::test::on_refuses_all_declarations_outside_lambdas and
+    // lang::on_blocks::on_block_nested_typedef_in_block_wrapped_cast_refused.
     let mut bound: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    let mut declares_below = false;
     for stmt in body {
-        stmt.fold((), &mut |(), x| {
-            declares_below |= declares(x) && !std::ptr::eq(x, stmt);
+        fold_outside_lambdas(stmt, (), &mut |(), x| {
             let mut bind = |n: &ArcStr| {
                 bound.insert(n.clone());
             };
@@ -538,7 +697,7 @@ fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
             }
         })
     }
-    (bound, declares_below)
+    bound
 }
 
 /// Every name `e` reads as a variable or writes through, by its key.
@@ -561,14 +720,18 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     seq.body.iter().try_for_each(refuse)?;
     let id = seq.spec.id.inner();
     let clock = ArcStr::from(format_compact!("{CLOCK}{id}").as_str());
-    // what the block makes itself, the event it is clocked by, and the
-    // functions it names are no samples
-    let mut own: LPooled<AHashSet<ArcStr>> = fn_names(seq.body, env, scope);
+    // the event the block is clocked by (and its aliases) is no sample
+    let mut own: LPooled<AHashSet<ArcStr>> = LPooled::take();
     match trigger {
         SeqTrigger::Bind(b) => b.pattern.with_names(&mut |n| {
             own.insert(n.clone());
         }),
-        SeqTrigger::Expr(e) => own.extend(simple_ref_name(e.unparen())),
+        SeqTrigger::Expr(e) => {
+            if let ExprKind::Ref { name } = &e.unparen().kind {
+                own.insert(ArcStr::from(ref_key(name)));
+                own.extend(trigger_aliases(seq, env, scope));
+            }
+        }
     }
     let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
     for stmt in seq.body.iter() {
@@ -583,8 +746,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             let key = ref_key(name);
             let outer = !own.contains(key)
                 && !vars.contains_key(key)
-                && matches!(env.lookup_bind(scope, name),
-                    Ok(Some((_, bind))) if !is_function(env, bind));
+                && matches!(env.lookup_bind(scope, name), Ok(Some(_)));
             if outer {
                 let mut read = r.clone();
                 read.pos = at_pos;
@@ -604,30 +766,51 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         samples.push((cell, read))
     }
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve { env, scope });
-    let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &targets)).collect();
-    let (bound, declares_below) = bound_in(seq.body);
-    let mut fired =
-        Clock { name: &clock, id, fired: Vec::new(), bound: &bound, declares_below };
+    let mut derefs = Derefs {
+        id,
+        direct: &targets,
+        sampled: samples.iter().map(|(c, _)| c.clone()).collect(),
+        hoisted: LPooled::take(),
+        direct_emitted: LPooled::take(),
+    };
+    let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &mut derefs)).collect();
+    let bound = bound_in(seq.body);
+    let mut fired = Clock {
+        name: &clock,
+        id,
+        fired: Vec::new(),
+        bound: &bound,
+        standing_fns: LPooled::take(),
+    };
     let body = clocked_stmts(&body, &mut fired);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
+    for (_, c) in fired.fired.iter_mut() {
+        *c = strip_live(c);
+    }
     // a name every read of which the block shadows takes no sample
     let mut used: LPooled<AHashSet<ArcStr>> = LPooled::take();
     body.iter().for_each(|x| names_read(x, &mut used));
+    fired.fired.iter().for_each(|(_, c)| names_read(c, &mut used));
+    for (cell, read) in derefs.hoisted.iter().rev() {
+        if used.contains(cell) {
+            names_read(read, &mut used);
+        }
+    }
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
     out.push(let_bind(pos, &clock, None, trigger.expr().clone()));
     if let SeqTrigger::Bind(b) = trigger {
         out.push(let_pat(pos, b.pattern.clone(), b.typ.clone(), r#ref(pos, &clock)))
     }
     for (cell, read) in samples.drain(..) {
-        let target = &targets[&cell];
-        let through = used.contains(target);
-        if used.contains(&cell) || through {
+        if used.contains(&cell) {
             let pos = read.pos;
             out.push(let_bind(pos, &cell, None, at(&clock, read)));
-            if through {
-                let read = ExprKind::Deref(Arc::new(r#ref(pos, &cell))).to_expr(pos);
-                out.push(let_bind(pos, target, None, at(&clock, read)))
-            }
+        }
+    }
+    for (cell, read) in derefs.hoisted.drain(..) {
+        if used.contains(&cell) {
+            let pos = read.pos;
+            out.push(let_bind(pos, &cell, None, at(&clock, read)));
         }
     }
     for (cell, constant) in fired.fired.drain(..) {
@@ -720,12 +903,11 @@ mod test {
         assert!(l.contains("b <- #onk ~! z()"), "{l}");
         assert!(l.contains("c <- #onk ~! g()"), "{l}");
         assert!(l.ends_with("d <- #onc_0 }"), "{l}");
-        // a declaration below the top level keeps references to it inline
-        let l = lowered(
+        // declarations inside an on block outside lambdas are refused; inside a lambda they are allowed
+        let e = refused(
             "on k { select k { 1 => { use m; a <- (1, |y| h(y)) }, _ => a <- 2 } }",
         );
-        assert!(l.contains("a <- #onk ~! (1, |y| h(y))"), "{l}");
-        assert!(l.contains("a <- #onc_0"), "{l}");
+        assert!(e.contains("a declaration is not allowed inside an on block"), "{e}");
     }
 
     /// Side-effecting calls, raising `?`, failing ops, casts, indexing, and
@@ -828,10 +1010,63 @@ mod test {
         let m = ModPath::from(["m"]);
         env.lexical.modules.insert_cow(m.clone());
         env.bind_variable(&m, "len", Type::Bottom, Default::default(), ori);
-        let e = parse_one("on k { let v = { use m::*; step }; out <- v }").unwrap();
+        // Bare declaration inside `on` outside a lambda is refused.
+        let bare = parse_one("on k { let v = { use m::*; step }; out <- v }").unwrap();
+        let err = crate::expr::seq::desugar(&bare, &env, &root).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("a declaration is not allowed inside an on block"),
+            "{err:#}"
+        );
+        // Inside a lambda, `use m::*;` keeps unrelated sampled reads intact.
+        let e = parse_one("on k { let f = || { use m::*; step }; out <- f() }").unwrap();
         let lowered = crate::expr::seq::desugar(&e, &env, &root).unwrap();
         let text = crate::format_with_flags(PrintFlag::Lowered, || lowered.to_string());
         let sample = format_compact!("{SAMPLE}{}_0_step", e.id.inner());
         assert!(text.contains(&format!("use m::*; {sample}")), "{text}");
+    }
+
+    #[test]
+    fn on_refuses_all_declarations_outside_lambdas() {
+        for src in [
+            "on k { use m::x; x }",
+            "on k { type T = i64; 1 }",
+            "on k { trait Foo { val g: fn(self) -> i64 }; 1 }",
+            "on k { impl Foo for i64 {}; 1 }",
+            "on k { select k { 1 => { type W = Abstract<i64>; 1 }, _ => 0 } }",
+        ] {
+            let err = refused(src);
+            assert!(
+                err.contains("a declaration is not allowed inside an on block"),
+                "{src}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn on_clocks_any_fn_ref_and_preserves_byref_places() {
+        // x-on-fresh-04: constant arms of `any` are clocked
+        let l = lowered("on k { out <- any(late, 0) }");
+        assert!(l.contains("let #onc_0 = #onk ~! 0;"), "{l}");
+        assert!(l.contains("out <- any(late, #onc_0)"), "{l}");
+        // x-on-fresh-03: lambda literals, local standing lambdas, and &place are clocked
+        let l = lowered("on k { lit <- |x: i64| x + 1; cur <- &b }");
+        assert!(l.contains("let #onc_0 = #onk ~! |x: i64| x + 1;"), "{l}");
+        assert!(l.contains("lit <- #onc_0"), "{l}");
+        assert!(l.contains("cur <- #onk ~! &b"), "{l}");
+        let l = lowered("on k { let f = |x: i64| x + 1; bump(f); cb <- f }");
+        assert!(l.contains("let f = |x: i64| x + 1;"), "{l}");
+        assert!(l.contains("bump(#onk ~! f)"), "{l}");
+        assert!(l.contains("cb <- #onk ~! f"), "{l}");
+        // x-check-build-02: ByRef place roots through deref are NOT rewritten to #ond value copies
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let ori = Arc::new(Origin::default());
+        env.bind_variable(&root, "r", Type::Bottom, Default::default(), ori);
+        let e = parse_one("on k { let s = &mut (*r)[0]; *s <- 5; 0 }").unwrap();
+        let l = crate::expr::seq::desugar(&e, &env, &root).unwrap();
+        let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
+        assert!(!text.contains("#ond"), "ByRef place must not hoist *r to #ond: {text}");
+        assert!(text.contains("&mut (*#ons"), "{text}");
     }
 }

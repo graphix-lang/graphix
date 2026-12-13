@@ -23,6 +23,7 @@ use crate::{
         self, ImageBuf,
         nodes::{NodeTag, decode_node, decode_nodes, encode_nodes, put_tag},
     },
+    prune::BoundaryRef,
     typ::Type,
 };
 use anyhow::{Result, bail};
@@ -134,7 +135,7 @@ struct Tracking {
     awaited: IntSet<BindId>,
 }
 
-// CR gemini for gemini: [bug/high] SeqMachine's `awaited` collection and
+// XCR gemini for gemini: [bug/high] SeqMachine's `awaited` collection and
 // `TrackedFires::forget_before` have three runtime tracking defects affecting `await`
 // and outer `live` catch-up: (1) `awaited` recurses through nested
 // `NodeView::SeqMachine` children, leaking an inner seq's `await(ev)` (even in an
@@ -153,6 +154,10 @@ struct Tracking {
 // cycles in `TrackedFires` instead of trusting `store_get`'s `Stamp`. probe:
 // design/review-2026-12-12/repro/c-select-seq-awaited-tracking-bugs.gx
 // (c-select-seq-06)
+// 2026-12-13 gemini: Stopped SeqMachine::awaited at nested SeqMachine/Lambda boundaries
+// and tracked observed fire cycles in TrackedFires::fired_at for forget_before
+// (compound await forms refused by x-engine-seq-errors-01); pinned by
+// lang::seq_await::await_nested_isolation_and_quiet_moved_wake.
 /// What the `await`s under `n` read.
 fn awaited(n: &Node, out: &mut IntSet<BindId>) {
     crate::stack::ensure_sufficient(|| match n.view() {
@@ -163,6 +168,7 @@ fn awaited(n: &Node, out: &mut IntSet<BindId>) {
                 out.insert(id);
             })
         }
+        NodeView::SeqMachine(_) | NodeView::Lambda(_) => (),
         _ => n.for_each_child(&mut |c| awaited(c, out)),
     })
 }
@@ -239,7 +245,7 @@ impl SeqMachine {
             Some(None) => *running = false,
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
-                tracked.forget_before(ctx, awaits, ctx.rt.cycle().saturating_sub(1))
+                tracked.forget_before(awaits, ctx.rt.cycle().saturating_sub(1))
             }
             _ => (),
         }
@@ -293,7 +299,7 @@ impl SeqMachine {
             let took = ctx.boundary.clone();
             ctx.deliver_took(*pc_id, TagValue::fired(at), Notify::Roots, took.as_ref());
         }
-        // CR gemini for gemini: [bug/high] `SeqMachine::update_serial` calls only
+        // XCR gemini for gemini: [bug/high] `SeqMachine::update_serial` calls only
         // `TrackedFires::observe_except` (which inspects `ctx.event.variables`) and
         // never calls `TrackedFires::observe_late`, unlike `Select::update` and
         // `Absent::observe`. When a variable produced later in the same root (reached
@@ -307,7 +313,17 @@ impl SeqMachine {
         // probe:
         // design/review-2026-12-12/repro/c-select-seq-seq-machine-drops-late-fires.gx
         // (c-select-seq-04)
+        // 2026-12-13 gemini: Added TrackedFires::observe_late in
+        // SeqMachine::update_serial for non-evaluated step boundaries via
+        // BoundaryRef::held_by; pinned by
+        // lang::seq_await::seq_machine_preserves_late_fires_across_steps.
         tracked.observe_except(ctx, &evaluated, Some(&*lets));
+        tracked.observe_late(ctx, |i, b| {
+            !evaluated.contains(&i)
+                && steps[i].nodes.iter().any(|n| {
+                    BoundaryRef::held_by(n.as_prune().map(|p| p.boundary_ref()), b)
+                })
+        });
         TagValue::phantom_ref()
     }
 
@@ -332,7 +348,7 @@ impl SeqMachine {
         // a step's lets are visible to the steps after it, whose writes
         // write them
 
-        // CR gemini for gemini: [bug/critical] `SeqMachine::compile` flattens every
+        // XCR gemini for gemini: [bug/critical] `SeqMachine::compile` flattens every
         // step's items across `m.steps` into a single slice for `ctx.written.enter`,
         // ignoring `SeqMachineExpr::scopes` (which isolates `try` and `with` child
         // scopes from outer steps). A shadowing `let f` inside a `try` body therefore
@@ -348,10 +364,13 @@ impl SeqMachine {
         // `try`/`with` scopes do not shadow sibling or outer steps. probe:
         // design/review-2026-12-12/repro/c-select-seq-seq-machine-written-scopes.gx
         // (c-select-seq-02)
-        let writers: SmallVec<[&Expr; 32]> =
-            m.steps.iter().flat_map(|s| s.items.iter()).collect();
+        // 2026-12-13 gemini: Added BlockWrites::enter_seq_machine and per-scope Writes
+        // tracking in writes.rs so SeqMachine::compile respects try/with scope
+        // boundaries; pinned by
+        // lang::seq_try::try_shadowing_let_does_not_mask_outer_mut_write and
+        // outer_write_does_not_taint_inner_try_polymorphic_let.
         let top = super::block_top(ctx, scope);
-        ctx.written.enter(&writers, top);
+        ctx.written.enter_seq_machine(m, top);
         let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes);
         ctx.written.exit();
         let steps = steps?;

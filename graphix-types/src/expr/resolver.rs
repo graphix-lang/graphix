@@ -573,13 +573,16 @@ async fn read_file_probed(
     read_file_probed_aliased(overrides, probes, path, &[]).await
 }
 
-/// Load an interface at `intf_beside`, following any symlink on it.
-/// `link_intf` is the link-side `.gxi` spelling (when the implementation was
-/// reached through a symlink); if it resolves to the same real file, an open
-/// buffer keyed by it is honored too.
+/// Load an interface at `intf_beside` (for `canonical_imp`), following any
+/// symlink on it. `link_intf` is the link-side `.gxi` spelling (when the
+/// implementation was reached through a symlink) paired with whether its
+/// existence was already probed; if it resolves to the same real file, an open
+/// buffer keyed by it is honored too; if it exists as a distinct file, it is
+/// refused with [`stray_interface`].
 async fn load_interface_path(
+    canonical_imp: &PathBuf,
     intf_beside: &PathBuf,
-    link_intf: Option<&PathBuf>,
+    link_intf: Option<(&PathBuf, Option<bool>)>,
     overrides: Option<&BufferOverrides>,
     probes: Option<&Probes>,
 ) -> Result<Option<(PathBuf, ArcStr)>> {
@@ -588,28 +591,44 @@ async fn load_interface_path(
     if &real_intf != intf_beside {
         aliases.push(intf_beside);
     }
-    if let Some(p) = link_intf
-        && canonicalize_or_keep(p).await == real_intf
-    {
-        aliases.push(p);
+    let mut same_link: Option<&PathBuf> = None;
+    if let Some((p, probed)) = link_intf {
+        let real_link = canonicalize_or_keep(p).await;
+        if real_link == real_intf {
+            if p != &real_intf {
+                aliases.push(p);
+            }
+            same_link = Some(p);
+        } else {
+            let link_exists = match probed {
+                Some(exists) => exists,
+                None => read_file_probed(overrides, probes, p).await?.is_some(),
+            };
+            if link_exists {
+                return Err(stray_interface(&p.display(), &canonical_imp.display()));
+            }
+        }
     }
     let text = read_file_probed_aliased(overrides, probes, &real_intf, &aliases).await?;
     if text.is_some()
         && let Some(probes) = probes
     {
         probes.push(Probe::Canonical(intf_beside.clone(), real_intf.clone()));
+        if let Some(p) = same_link {
+            probes.push(Probe::Canonical(p.clone(), real_intf.clone()));
+        }
     }
     Ok(text.map(|text| (real_intf, text)))
 }
 
 async fn load_canonical_interface(
     canonical_imp: &PathBuf,
-    link_intf: Option<&PathBuf>,
+    link_intf: Option<(&PathBuf, Option<bool>)>,
     overrides: Option<&BufferOverrides>,
     probes: Option<&Probes>,
 ) -> Result<Option<(PathBuf, ArcStr)>> {
     let intf_beside = canonical_imp.with_extension("gxi");
-    load_interface_path(&intf_beside, link_intf, overrides, probes).await
+    load_interface_path(canonical_imp, &intf_beside, link_intf, overrides, probes).await
 }
 
 async fn resolve_from_package_files(
@@ -651,8 +670,13 @@ async fn resolve_from_package_files(
         probes.push(Probe::Canonical(imp_raw.clone(), imp.clone()));
     }
     let link_intf = (&imp != &imp_raw).then(|| dir.join("mod.gxi"));
-    let intf = match load_canonical_interface(&imp, link_intf.as_ref(), overrides, probes)
-        .await
+    let intf = match load_canonical_interface(
+        &imp,
+        link_intf.as_ref().map(|p| (p, None)),
+        overrides,
+        probes,
+    )
+    .await
     {
         Ok(t) => t,
         Err(e) => return Resolution::Broken(e),
@@ -709,7 +733,7 @@ async fn resolve_from_files(
             if let Some(probes) = probes {
                 probes.push(Probe::Canonical(imp.clone(), canonical.clone()));
             }
-            // CR gemini for gemini: [bug/high] When a module implementation is reached
+            // XCR gemini for gemini: [bug/high] When a module implementation is reached
             // through a symlink (`canonical != imp`), `resolve_from_files` discards the
             // `.gxi` read beside the link and `load_canonical_interface` loads only the
             // `.gxi` beside `canonical`, silently dropping a distinct `.gxi` beside the
@@ -732,9 +756,14 @@ async fn resolve_from_files(
             // exists and either canonical has no .gxi or their canonical paths differ;
             // symlink farms pointing to the same canonical .gxi still work), and probe
             // dir/mod.gxi in resolve_from_package_files for image cache invalidation.
+            // 2026-12-13 gemini: Refused distinct link-side .gxi files across
+            // FilesResolver, PackageFilesResolver, and RootFile::load via
+            // load_interface_path/load_canonical_interface while keeping same-canonical
+            // symlink farms working and probing absent dir/mod.gxi; pinned by
+            // resolver::tests::symlink_refuses_distinct_link_side_gxi_and_probes_package_mod_gxi.
             let (imp, text, intf) = if canonical != imp {
                 let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
-                let link_intf = intf.as_ref().map(|(Shown(p), _)| p);
+                let link_intf = intf.as_ref().map(|(Shown(p), _)| (p, Some(true)));
                 let intf = match load_canonical_interface(
                     &canonical, link_intf, overrides, probes,
                 )
@@ -852,7 +881,7 @@ impl Anchor {
     }
 }
 
-// CR gemini for gemini: [bug/high] `needs_no_value` requires `t.supers.is_empty()`, so
+// XCR gemini for gemini: [bug/high] `needs_no_value` requires `t.supers.is_empty()`, so
 // `add_interface_modules` defers every `.gxi` trait with a supertrait — even
 // default-less subtraits over core/external supertraits (`trait Sub: Eq {}`) or over a
 // default-less `trait Base` already placed in `front` — into `placed` after the `.gx`'s
@@ -864,15 +893,43 @@ impl Anchor {
 // default-less trait ahead of the body (preserving interface order) unless one of its
 // supertraits depends on a deferred item. probe:
 // design/review-2026-12-12/repro/t-resolver-gxi-subtrait-splice.sh (t-resolver-02)
+// 2026-12-13 gemini: Replaced needs_no_value with goes_in_front in
+// add_interface_modules tracking deferred traits, local mods/traits/uses, and local
+// glob uses so defaultless subtraits precede impls while dependent traits stay
+// deferred; pinned by
+// resolver::tests::add_interface_modules_places_defaultless_subtraits_ahead_and_defers_dependent
+// and lang::traits::interface_val_before_trait_and_impl_before_let.
 /// A declaration that reads no value of its module: a type (its body
-/// resolves lazily) or a trait with no default body. It goes ahead of the
-/// body, where every statement can name it. A trait with a supertrait
-/// stays in interface order, after the trait it names.
-fn needs_no_value(kind: &SigKind) -> bool {
+/// resolves lazily) or a trait with no default body whose supertraits are
+/// already in scope ahead of the body. It goes ahead of the body, where
+/// every statement can name it.
+fn goes_in_front(
+    kind: &SigKind,
+    deferred_traits: &AHashSet<ArcStr>,
+    local_mods: &AHashSet<ArcStr>,
+    local_use_names: &AHashSet<ArcStr>,
+    has_local_glob_use: bool,
+) -> bool {
     match kind {
         SigKind::TypeDef(_) => true,
         SigKind::Trait(t) => {
-            t.supers.is_empty() && t.methods.iter().all(|m| m.default.is_none())
+            t.methods.iter().all(|m| m.default.is_none())
+                && !t.supers.iter().any(|(sup, _)| {
+                    let mut parts = Path::parts(&sup.0);
+                    let first = match parts.next() {
+                        Some("self") => parts.next(),
+                        other => other,
+                    };
+                    let Some(first) = first else { return false };
+                    let has_more = parts.next().is_some();
+                    if has_more {
+                        local_mods.contains(first) || local_use_names.contains(first)
+                    } else {
+                        deferred_traits.contains(first)
+                            || local_use_names.contains(first)
+                            || has_local_glob_use
+                    }
+                })
         }
         _ => false,
     }
@@ -911,12 +968,69 @@ pub fn add_interface_modules(exprs: Arc<[Expr]>, sig: &Sig) -> Arc<[Expr]> {
     };
     let mut declared: LPooled<AHashSet<SpliceKey>> =
         exprs.iter().filter_map(|e| SpliceKey::of_expr(&e.kind)).collect();
+    let mut local_mods: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    let mut local_traits: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    let mut deferred_traits: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    let mut all_uses: LPooled<Vec<&UseItem>> = LPooled::take();
     let mut last_decl: LPooled<AHashMap<Anchor, usize>> = LPooled::take();
     for (i, e) in exprs.iter().enumerate() {
         for a in Anchor::of_expr(&e.kind) {
             last_decl.insert(a, i);
         }
+        match &e.kind {
+            ExprKind::Module { name, .. } => {
+                local_mods.insert(name.name.clone());
+            }
+            ExprKind::Trait(t) => {
+                local_traits.insert(t.name.name.clone());
+                deferred_traits.insert(t.name.name.clone());
+            }
+            ExprKind::Use { names, .. } => all_uses.extend(names.iter()),
+            _ => (),
+        }
     }
+    for si in sig.items.iter() {
+        match &si.kind {
+            SigKind::Module(name) => {
+                local_mods.insert(name.name.clone());
+            }
+            SigKind::Trait(t) => {
+                local_traits.insert(t.name.name.clone());
+            }
+            SigKind::Use { names, .. } => all_uses.extend(names.iter()),
+            _ => (),
+        }
+    }
+    // `use` statements targeting `self::`, a local module, or a local trait
+    // cannot install before `front` compiles, so names they bring in are not
+    // in scope for `front` traits.
+    let mut local_use_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    let mut has_local_glob_use = false;
+    loop {
+        let before = (local_use_names.len(), has_local_glob_use);
+        for u in all_uses.iter() {
+            let mut parts = Path::parts(&u.path.0);
+            let Some(first) = parts.next() else { continue };
+            let depends_local = first == "self"
+                || local_mods.contains(first)
+                || local_traits.contains(first)
+                || local_use_names.contains(first);
+            if !depends_local {
+                continue;
+            }
+            if Path::basename(&u.path.0) == Some("*") {
+                has_local_glob_use = true;
+            } else if let Some(rename) = &u.rename {
+                local_use_names.insert(rename.name.clone());
+            } else if let Some(base) = Path::basename(&u.path.0) {
+                local_use_names.insert(ArcStr::from(base));
+            }
+        }
+        if (local_use_names.len(), has_local_glob_use) == before {
+            break;
+        }
+    }
+    drop(all_uses);
     let mut front: LPooled<Vec<&SigItem>> = LPooled::take();
     // each spliced item with the index of the body statement it goes
     // ahead of
@@ -925,9 +1039,18 @@ pub fn add_interface_modules(exprs: Arc<[Expr]>, sig: &Sig) -> Arc<[Expr]> {
     for si in sig.items.iter() {
         let spliced = SpliceKey::of_sig(&si.kind).is_some_and(|key| declared.insert(key));
         if spliced {
-            if needs_no_value(&si.kind) {
+            if goes_in_front(
+                &si.kind,
+                &deferred_traits,
+                &local_mods,
+                &local_use_names,
+                has_local_glob_use,
+            ) {
                 front.push(si);
             } else {
+                if let SigKind::Trait(t) = &si.kind {
+                    deferred_traits.insert(t.name.name.clone());
+                }
                 placed.push((at, si));
             }
         }
@@ -1082,12 +1205,34 @@ impl RootFile {
                     probes.push(Probe::File(canonical.clone(), Some(text.clone())));
                     probes.push(Probe::Canonical(path.clone(), canonical.clone()));
                 }
+                if canonical != path
+                    && file.extension().and_then(|s| s.to_str()) == Some("gx")
+                    && canonical.extension().and_then(|s| s.to_str()) != Some("gx")
+                {
+                    let link_intf = file.with_extension("gxi");
+                    if read_file_probed(overrides, probes, &link_intf).await?.is_some() {
+                        return Err(stray_interface(
+                            &link_intf.display(),
+                            &canonical.display(),
+                        ));
+                    }
+                }
                 Ok(Some((Source::File(canonical), text)))
             } else {
-                let link_intf_path = file.with_extension("gxi");
-                let link_intf = (&path != &link_intf_path).then_some(&link_intf_path);
-                let intf =
-                    load_interface_path(&path, link_intf, overrides, probes).await?;
+                let link_intf_path = (file.extension().and_then(|s| s.to_str())
+                    == Some("gx"))
+                .then(|| file.with_extension("gxi"));
+                let link_intf =
+                    link_intf_path.as_ref().filter(|p| *p != &path).map(|p| (p, None));
+                let canonical_imp = path.with_extension("gx");
+                let intf = load_interface_path(
+                    &canonical_imp,
+                    &path,
+                    link_intf,
+                    overrides,
+                    probes,
+                )
+                .await?;
                 Ok(intf.map(|(intf, text)| (Source::File(intf), text)))
             }
         })
@@ -2012,6 +2157,124 @@ mod test {
         assert_eq!(from_b[1], PathBuf::from("netidx:/x"));
         assert_eq!(from_a[2], a.join("other"));
         assert_eq!(from_b[2], b.join("other"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_refuses_distinct_link_side_gxi_and_probes_package_mod_gxi() {
+        // t-resolver-01
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // 1) FilesResolver: symlinked m.gx + distinct link-side m.gxi refused
+        let shared = root.join("shared");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(shared.join("m.gx"), "let x = 1;\nlet secret = 2\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("m.gx"), proj.join("m.gx")).unwrap();
+        std::fs::write(proj.join("m.gxi"), "val x: i64\n").unwrap();
+        let main = Origin::new(
+            None,
+            Source::File(proj.join("main.gx")),
+            literal!("mod m;\nm::x"),
+        );
+        let err = resolve_first(main, &[FilesResolver::new(proj.clone(), None)])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("is no interface"), "{err:#}");
+
+        // Symlink farm pointing to the same canonical .gxi still succeeds.
+        std::fs::write(shared.join("m.gxi"), "val x: i64\n").unwrap();
+        std::fs::remove_file(proj.join("m.gxi")).unwrap();
+        std::os::unix::fs::symlink(shared.join("m.gxi"), proj.join("m.gxi")).unwrap();
+        let main = Origin::new(
+            None,
+            Source::File(proj.join("main.gx")),
+            literal!("mod m;\nm::x"),
+        );
+        let ok =
+            resolve_first(main, &[FilesResolver::new(proj.clone(), None)]).await.unwrap();
+        assert!(body(&ok).1.is_some());
+
+        // 2) PackageFilesResolver: symlinked mod.gx + distinct link-side mod.gxi refused;
+        //    absent link-side mod.gxi is probed so adding it invalidates cached images.
+        let pkg_real = root.join("pkg_real");
+        let pkg_link = root.join("pkg_link");
+        std::fs::create_dir_all(&pkg_real).unwrap();
+        std::fs::create_dir_all(&pkg_link).unwrap();
+        std::fs::write(pkg_real.join("mod.gx"), "let x = 1;\nlet secret = 99\n").unwrap();
+        std::os::unix::fs::symlink(pkg_real.join("mod.gx"), pkg_link.join("mod.gx"))
+            .unwrap();
+        let mut map = AHashMap::default();
+        map.insert(literal!("mylib"), pkg_link.clone());
+        let pfr = PackageFilesResolver::new(map.clone(), None);
+        let probes = Probes::default();
+        let main = Origin::new(None, Source::Unspecified, literal!("mod mylib;"));
+        let expr = parser::parse(main).unwrap()[0].clone();
+        let resolvers: Resolvers = SArc::from([pfr.clone()]);
+        expr.resolve_modules(&resolvers, Some(&probes)).await.unwrap();
+        assert!(
+            probes
+                .take()
+                .iter()
+                .any(|p| matches!(p, Probe::File(path, None) if path == &pkg_link.join("mod.gxi"))),
+            "absent pkg_link/mod.gxi must be probed for cache invalidation"
+        );
+        std::fs::write(pkg_link.join("mod.gxi"), "val x: i64\n").unwrap();
+        let main = Origin::new(None, Source::Unspecified, literal!("mod mylib;"));
+        let err = resolve_first(main, &[pfr]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("is no interface"), "{err:#}");
+
+        // 3) RootFile::load: symlinked root .gx + distinct link-side .gxi refused
+        let root_real = root.join("root_real.gx");
+        let root_link = root.join("root_link.gx");
+        std::fs::write(&root_real, "let x = 1;\nx\n").unwrap();
+        std::os::unix::fs::symlink(&root_real, &root_link).unwrap();
+        std::fs::write(root.join("root_link.gxi"), "val x: i64\n").unwrap();
+        let err = RootFile::load(&root_link, None, None, 0).await.err().unwrap();
+        assert!(format!("{err:#}").contains("is no interface"), "{err:#}");
+    }
+
+    #[test]
+    fn add_interface_modules_places_defaultless_subtraits_ahead_and_defers_dependent() {
+        // t-resolver-02
+        let sig_src = "\
+val a: i64;
+trait Base { val f: fn(self) -> i64 };
+trait Sub1: Base {};
+trait SubEq: Eq {};
+trait DefBase { val g: fn(self) -> i64 = |s| a };
+trait SubDef: DefBase {};
+";
+        let body_src = "impl Base for i64 { let f = |s| s };\nlet a = 1\n";
+        let sig = parser::parse_sig(Origin::new(
+            None,
+            Source::Unspecified,
+            ArcStr::from(sig_src),
+        ))
+        .unwrap();
+        let body =
+            parser::parse(Origin::new(None, Source::Unspecified, ArcStr::from(body_src)))
+                .unwrap();
+        let merged = add_interface_modules(body, &sig);
+        let pos_of = |pred: &dyn Fn(&ExprKind) -> bool| {
+            merged.iter().position(|e| pred(&e.kind)).unwrap()
+        };
+        let impl_pos = pos_of(&|k| matches!(k, ExprKind::Impl(_)));
+        let let_a_pos = pos_of(&|k| matches!(k, ExprKind::Bind(_)));
+        let base_pos =
+            pos_of(&|k| matches!(k, ExprKind::Trait(t) if t.name.as_str() == "Base"));
+        let sub1_pos =
+            pos_of(&|k| matches!(k, ExprKind::Trait(t) if t.name.as_str() == "Sub1"));
+        let subeq_pos =
+            pos_of(&|k| matches!(k, ExprKind::Trait(t) if t.name.as_str() == "SubEq"));
+        let def_pos =
+            pos_of(&|k| matches!(k, ExprKind::Trait(t) if t.name.as_str() == "DefBase"));
+        let subdef_pos =
+            pos_of(&|k| matches!(k, ExprKind::Trait(t) if t.name.as_str() == "SubDef"));
+        assert!(base_pos < sub1_pos && sub1_pos < subeq_pos && subeq_pos < impl_pos);
+        assert!(let_a_pos < def_pos && def_pos < subdef_pos);
     }
 }
 

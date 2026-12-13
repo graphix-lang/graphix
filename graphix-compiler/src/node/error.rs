@@ -709,7 +709,10 @@ impl Update for Catch {
             }
             Some(rows) => {
                 for (id, row) in self.bind_ids().zip(rows.iter()) {
-                    if let Some(Type::TVar(tv)) = ctx.env.by_id.get(&id).map(|b| &b.typ) {
+                    if (id == self.bind_id || self.written().is_none())
+                        && let Some(Type::TVar(tv)) =
+                            ctx.env.by_id.get(&id).map(|b| &b.typ)
+                    {
                         tv.bind(row.clone());
                     }
                 }
@@ -1850,7 +1853,7 @@ impl Catch {
                 .by_id
                 .get(&cap)
                 .ok_or_else(|| anyhow!("BUG: seq capture cell vanished"))?;
-            if !matches!(&bind.typ, Type::TVar(_)) {
+            if self.written().is_none() && !matches!(&bind.typ, Type::TVar(_)) {
                 bail!("BUG: seq capture cell is not a cell")
             }
             return bind.typ.check_contains(&ctx.env, &etyp);

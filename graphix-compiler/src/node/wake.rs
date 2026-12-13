@@ -303,6 +303,9 @@ pub(crate) struct TrackedFires {
     all: Inputs,
     /// Sound fires no arm evaluation has consumed yet.
     pending: Arc<IntSet<BindId>>,
+    /// The cycle each `pending` entry last genuinely fired (excluding quiet
+    /// `Tag::MOVED` stands that advance `store_get`'s `Stamp` without firing).
+    fired_at: IntMap<BindId, u64>,
     /// A seq step's `let` fires, the entry of the first later step to
     /// read them: only an entered step takes them.
     carried: IntSet<BindId>,
@@ -503,6 +506,7 @@ impl TrackedFires {
             consumes: (0..n).map(|_| IntSet::default()).collect(),
             all: Inputs::default(),
             pending: Arc::default(),
+            fired_at: IntMap::default(),
             carried: IntSet::default(),
             ran: ArmMask::new(n),
             clock: vec![ArmClock::Asleep(cycle); n],
@@ -531,7 +535,17 @@ impl TrackedFires {
         slept: bool,
         fill: impl FnOnce(&mut Refs),
     ) {
-        let Self { per_arm, consumes, all, pending, carried, clock, learned, .. } = self;
+        let Self {
+            per_arm,
+            consumes,
+            all,
+            pending,
+            fired_at,
+            carried,
+            clock,
+            learned,
+            ..
+        } = self;
         let woke = match clock[i] {
             ArmClock::Awake { since, .. } => Some(since),
             ArmClock::Asleep(_) => None,
@@ -557,13 +571,14 @@ impl TrackedFires {
                         .is_some_and(|(_, stamp)| stamp.delivered_since(woke))
                 {
                     Arc::make_mut(pending).remove(id);
+                    fired_at.remove(id);
                 }
             }
         }
         learned[i].clear();
         for id in old.iter() {
             if !per_arm[i].contains(id) {
-                Self::unread(all, pending, carried, id)
+                Self::unread(all, pending, fired_at, carried, id)
             }
         }
     }
@@ -573,12 +588,14 @@ impl TrackedFires {
     fn unread(
         all: &mut Inputs,
         pending: &mut Arc<IntSet<BindId>>,
+        fired_at: &mut IntMap<BindId, u64>,
         carried: &mut IntSet<BindId>,
         id: &BindId,
     ) {
         if all.drop_one(id) {
             if pending.contains(id) {
                 Arc::make_mut(pending).remove(id);
+                fired_at.remove(id);
             }
             carried.remove(id);
         }
@@ -609,12 +626,13 @@ impl TrackedFires {
             let mut r = Refs::without_callees();
             fill(&mut r);
             Self::arm_refs(&ctx.env, &r, &mut inputs, &mut consumed);
-            let Self { per_arm, consumes, all, pending, .. } = self;
+            let Self { per_arm, consumes, all, pending, fired_at, .. } = self;
             for id in inputs.drain() {
                 if per_arm[i].insert(id) {
                     all.add(id);
                     if pending.contains(&id) {
                         Arc::make_mut(pending).remove(&id);
+                        fired_at.remove(&id);
                     }
                 }
             }
@@ -626,13 +644,13 @@ impl TrackedFires {
         let mut r = Refs::default();
         with_external_refs(|| fill(&mut r));
         Self::arm_refs(&ctx.env, &r, &mut inputs, &mut consumed);
-        let Self { per_arm, all, pending, carried, learned, .. } = self;
+        let Self { per_arm, all, pending, fired_at, carried, learned, .. } = self;
         let learned = &mut learned[i];
         learned.retain(|id| inputs.contains(id));
         per_arm[i].retain(|id| {
             let read = inputs.contains(id);
             if !read {
-                Self::unread(all, pending, carried, id)
+                Self::unread(all, pending, fired_at, carried, id)
             }
             read
         });
@@ -643,6 +661,7 @@ impl TrackedFires {
                 && fires(ctx, &id)
             {
                 Arc::make_mut(pending).remove(&id);
+                fired_at.remove(&id);
             }
         }
     }
@@ -665,7 +684,10 @@ impl TrackedFires {
         evaluated: &[usize],
         carried: Option<&IntSet<BindId>>,
     ) {
-        let Self { all, pending, carried: carried_bits, per_arm, learned, .. } = self;
+        let cycle = ctx.rt.cycle();
+        let Self {
+            all, pending, fired_at, carried: carried_bits, per_arm, learned, ..
+        } = self;
         let seen: Scratch = evaluated
             .iter()
             .flat_map(|i| per_arm[*i].iter().chain(learned[*i].iter()).copied())
@@ -675,8 +697,11 @@ impl TrackedFires {
             if (carry || !seen.contains(id)) && fires(ctx, id) {
                 if carry {
                     carried_bits.insert(*id);
-                } else if !pending.contains(id) {
-                    Arc::make_mut(pending).insert(*id);
+                } else {
+                    if !pending.contains(id) {
+                        Arc::make_mut(pending).insert(*id);
+                    }
+                    fired_at.insert(*id, cycle);
                 }
             }
         }
@@ -694,9 +719,10 @@ impl TrackedFires {
         let (Some(late), Some(root)) = (&ctx.event.late, ctx.event.root) else {
             return;
         };
-        let Self { all, pending, per_arm, .. } = self;
+        let cycle = ctx.rt.cycle();
+        let Self { all, pending, fired_at, per_arm, .. } = self;
         for id in all.keys.iter() {
-            if pending.contains(id) || ctx.event.variables.contains_key(id) {
+            if fired_at.get(id) == Some(&cycle) || ctx.event.variables.contains_key(id) {
                 continue;
             }
             let Some(fires) = late.get(&ctx.event.variables.var(*id)) else {
@@ -714,7 +740,10 @@ impl TrackedFires {
                 if let crate::branch::RtView::Fork(f) = &ctx.rt {
                     f.note_read(*id);
                 }
-                Arc::make_mut(pending).insert(*id);
+                if !pending.contains(id) {
+                    Arc::make_mut(pending).insert(*id);
+                }
+                fired_at.insert(*id, cycle);
             }
         }
     }
@@ -810,6 +839,7 @@ impl TrackedFires {
                 let pending = Arc::make_mut(&mut self.pending);
                 for id in taken.iter() {
                     pending.remove(id);
+                    self.fired_at.remove(id);
                 }
             }
         }
@@ -871,17 +901,19 @@ impl TrackedFires {
         if self.pending.is_empty() {
             return injected;
         }
-        let Self { per_arm, consumes, pending, learned, .. } = self;
+        let Self { per_arm, consumes, pending, fired_at, learned, .. } = self;
         let pending = Arc::make_mut(pending);
         if let Some(consumed) = consumes.get(i) {
             for id in consumed.iter() {
                 pending.remove(id);
+                fired_at.remove(id);
             }
         }
         if let Some(learned) = learned.get(i) {
             for id in learned.iter() {
                 if pending.contains(id) && fires(ctx, id) {
                     pending.remove(id);
+                    fired_at.remove(id);
                 }
             }
         }
@@ -893,6 +925,7 @@ impl TrackedFires {
         };
         for id in read {
             pending.remove(&id);
+            fired_at.remove(&id);
             inject(ctx, id, &mut injected);
         }
         injected
@@ -906,23 +939,21 @@ impl TrackedFires {
 
     /// Forget the fires of `inputs` made before the cycle `since`: a run
     /// that starts owes what it awaits nothing from before it.
-    pub(crate) fn forget_before(
-        &mut self,
-        ctx: &ExecCtx<'_>,
-        inputs: &IntSet<BindId>,
-        since: u64,
-    ) {
+    pub(crate) fn forget_before(&mut self, inputs: &IntSet<BindId>, since: u64) {
         if self.pending.is_empty() || inputs.is_empty() {
             return;
         }
-        let stale = |id: &BindId| {
-            ctx.rt
-                .store_get(id)
-                .is_none_or(|(_, written)| !written.delivered_since(since))
-        };
+        let stale = |id: &BindId| self.fired_at.get(id).is_none_or(|c| *c < since);
         if inputs.iter().any(|id| self.pending.contains(id) && stale(id)) {
-            Arc::make_mut(&mut self.pending)
-                .retain(|id| !(inputs.contains(id) && stale(id)))
+            let fired_at = &mut self.fired_at;
+            Arc::make_mut(&mut self.pending).retain(|id| {
+                let drop =
+                    inputs.contains(id) && fired_at.get(id).is_none_or(|c| *c < since);
+                if drop {
+                    fired_at.remove(id);
+                }
+                !drop
+            });
         }
     }
 }

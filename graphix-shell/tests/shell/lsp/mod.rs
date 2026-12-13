@@ -1974,3 +1974,38 @@ fn standing_error_on_open_retains_partial_ide_until_clean_check() {
     );
     assert_eq!(c2.definition("main.gx", "mod |util;"), Some(("util.gx".into(), 0, 0)));
 }
+
+/// Forked `Ide` sinks during parallel static-module `typecheck0` retain read-only
+/// visibility into parent `Ide::lowered` entries (t-misc-01).
+#[test]
+fn parallel_static_modules_keep_lowered_seq_queries() {
+    const A_SRC: &str = "\
+let x = 1;
+let y = seq let t = x {
+    let f = |z: i64| t + x + z;
+    f(2)
+}
+";
+    let mut c = Client::start(&[
+        ("main.gx", "mod a;\nmod b;\n(a::y, b::w)\n"),
+        ("a.gxi", "val y: i64\n"),
+        ("a.gx", A_SRC),
+        ("b.gxi", "val w: i64\n"),
+        ("b.gx", "let w = 2\n"),
+    ]);
+    c.open("main.gx");
+    c.open("a.gx");
+    assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
+    let hover = c.hover("a.gx", "|t + x + z");
+    assert_eq!(
+        hover.as_deref().and_then(|h| h.lines().nth(1)),
+        Some("t: i64"),
+        "hover on lowered seq trigger inside lambda: {hover:?}"
+    );
+    assert_eq!(
+        c.definition("a.gx", "|t + x + z"),
+        Some(c.site("a.gx", "seq let |t = x"))
+    );
+    let refs = c.references("a.gx", "seq let |t = x");
+    assert_eq!(refs.len(), 2, "expected decl + lambda use for t: {refs:?}");
+}

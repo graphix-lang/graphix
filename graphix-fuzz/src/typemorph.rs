@@ -196,7 +196,10 @@ pub(crate) fn probes_with_types(
     // function, which would dispatch dynamically where it was static
     {
         let under_ref = |i: usize| {
-            (0..i).any(|j| matches!(pre[j].kind, ExprKind::ByRef(..)) && i < j + sizes[j])
+            (0..i).any(|j| {
+                matches!(pre[j].kind, ExprKind::ByRef(..) | ExprKind::Await(_))
+                    && i < j + sizes[j]
+            })
         };
         let callee = |i: usize| i > 0 && matches!(pre[i - 1].kind, ExprKind::Apply(_));
         let sites: Vec<usize> = (0..pre.len())
@@ -398,19 +401,13 @@ pub(crate) fn probes_with_types(
             if raises && under(|k| matches!(k, ExprKind::Lambda(_))) {
                 continue;
             }
-            // a name under `&` may be a place root; a seq body refuses a
-            // `catch` and a dynamic module, a function body a trait or an
-            // impl
+            // a name under `&` may be a place root and `await(v)` takes a
+            // bare variable ref; a seq/on body refuses `catch` and declarations
+            // outside lambdas; a function body refuses a trait or an impl
             let holds = |k: fn(&ExprKind) -> bool| {
                 b.value.fold(false, &mut |a, n| a || k(&n.kind))
             };
-            let seq_refuses = holds(|k| match k {
-                ExprKind::Catch(_) => true,
-                ExprKind::Module { value, .. } => {
-                    matches!(**value, ModuleKind::Dynamic { .. })
-                }
-                _ => false,
-            });
+            let seq_refuses = seq_refuses_expr(&b.value);
             let declares = holds(|k| match k {
                 ExprKind::Trait(_) | ExprKind::Impl(_) => true,
                 ExprKind::Module { value, .. } => {
@@ -427,7 +424,7 @@ pub(crate) fn probes_with_types(
                 }
                 _ => false,
             });
-            if under(|k| matches!(k, ExprKind::ByRef(..)))
+            if under(|k| matches!(k, ExprKind::ByRef(..) | ExprKind::Await(_)))
                 || (seq_refuses && under(|k| matches!(k, ExprKind::Seq(_))))
                 || (declares && under(|k| matches!(k, ExprKind::Lambda(_))))
             {
@@ -509,6 +506,12 @@ pub(crate) fn probes_with_types(
                 let mut args: Vec<_> = ap.args.to_vec();
                 let list = match given {
                     None => {
+                        let in_seq = (0..i).any(|j| {
+                            matches!(pre[j].kind, ExprKind::Seq(_)) && i < j + sizes[j]
+                        });
+                        if in_seq && seq_refuses_expr(d) {
+                            continue;
+                        }
                         args.insert(0, (Some(label.clone()), d.clone()));
                         &mut materialize
                     }
@@ -571,6 +574,21 @@ pub(crate) fn probes_with_types(
         }
     }
     (out, noparse)
+}
+
+/// Whether `e` contains a form `seq`/`seqq`/`on` refuses outside lambdas.
+fn seq_refuses_expr(e: &Expr) -> bool {
+    e.fold(false, &mut |a, n| {
+        a || matches!(
+            n.kind,
+            ExprKind::Catch(_)
+                | ExprKind::Use { .. }
+                | ExprKind::TypeDef(_)
+                | ExprKind::Trait(_)
+                | ExprKind::Impl(_)
+                | ExprKind::Module { .. }
+        )
+    })
 }
 
 fn mp(s: &str) -> ModPath {
@@ -1670,6 +1688,34 @@ mod test {
         assert!(
             bodies(dyn_glob, TmKind::LetInline).iter().all(|b| b.contains("let g =")),
             "let-inline must not delete `g` when dynamic module sig has glob `use`"
+        );
+    }
+
+    #[test]
+    fn await_and_seq_declarations_respected() {
+        let aw = "{ let v = 1 + 2; seq { await(v) } }";
+        assert!(
+            bodies(aw, TmKind::BlockWrap)
+                .iter()
+                .all(|b| !b.contains("await({ let tm__0 =")),
+            "block-wrap must not wrap await's variable ref"
+        );
+        assert!(
+            bodies(aw, TmKind::LetInline).iter().all(|b| b.contains("let v =")),
+            "let-inline must not inline a non-ref into await(v)"
+        );
+        let decl = "{ let x = { type T = i64; 1 }; seq { x + 1 } }";
+        assert!(
+            bodies(decl, TmKind::LetInline).iter().all(|b| b.contains("let x =")),
+            "let-inline must not inline a declaration into seq"
+        );
+        let on_decl = "{ let t = 1; let x = { type T = i64; 1 }; on t { x + 1 } }";
+        let (on_probes, _) = probes(on_decl, 8);
+        assert!(
+            on_probes
+                .iter()
+                .all(|p| p.kind != TmKind::LetInline || p.body.contains("let x =")),
+            "let-inline must not inline a declaration into on"
         );
     }
 }

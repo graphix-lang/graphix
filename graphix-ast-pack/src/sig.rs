@@ -5,6 +5,7 @@
 //! is held to its Graphix signature by the Rust compiler.
 
 use anyhow::{Result, bail};
+use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use graphix_types::{
     arg::{Kind, ValKind},
@@ -267,6 +268,8 @@ impl<'a> Traits<'a> {
     fn declared(&self, im: &ImplExpr) -> Option<Vec<Expr>> {
         let name = Path::basename(&im.head.trait_name.0)?;
         let [t] = self.0.get(name)?.as_slice() else { return None };
+        let head_vars: Vec<ArcStr> =
+            im.head.params.iter().map(|tv| tv.name.clone()).collect();
         let methods = im.methods.iter().map(|m| {
             let ExprKind::Bind(b) = &m.kind else { return m.clone() };
             let decl = b
@@ -277,7 +280,7 @@ impl<'a> Traits<'a> {
             let sig = method_sig_at(&decl.typ, &im.head.target);
             let mut m = m.clone();
             m.kind = ExprKind::Bind(Arc::new(BindExpr {
-                value: annotate_lambda(&b.value, &sig),
+                value: annotate_lambda(&b.value, &sig, &head_vars),
                 ..(**b).clone()
             }));
             m
@@ -301,7 +304,11 @@ impl Sigs {
     ) -> Result<()> {
         sig.iter().try_for_each(|si| match &si.kind {
             SigKind::Trait(t) => t.methods.iter().try_for_each(|m| match &m.default {
-                Some(body) => self.add(file, &[annotate_lambda(body, &m.typ)], traits),
+                Some(body) => self.add(
+                    file,
+                    &[annotate_lambda(body, &m.typ, &[literal!("self")])],
+                    traits,
+                ),
                 None => Ok(()),
             }),
             _ => Ok(()),

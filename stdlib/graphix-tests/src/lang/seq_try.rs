@@ -5,7 +5,7 @@ use super::{dense_deltas::run_delta, refused_everywhere};
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{Mode, as_i64s, eval},
+    testing::{FuseExpect, Mode, as_i64s, eval, is, refused},
 };
 use netidx_value::Value;
 
@@ -445,4 +445,67 @@ run!(
   seq { try { bad(1)? } with(e: Error<ErrChain<`Oops>>) { select (e.0).error { `Oops => 7 } } }
 }"#,
     |v: Result<&Value>| matches!(v, Ok(Value::I64(7)))
+);
+
+// An annotated `with(e: T)` seals `e` at `T` (so writing another type is
+// refused), while an unannotated or generic-lambda-hosted `try ... with`
+// instantiates cleanly.
+run!(
+    typed_with_binder_seals_error_cell,
+    r#"seq {
+  try { error(`A)?; 1 }
+  with(e: Error<ErrChain<`A>>) { e <- "bad"; 2 }
+}"#,
+    refused("does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    typed_with_binder_inside_generic_lambda_instantiates,
+    r#"{
+  let f = |x| seq {
+    try { select x { 0 => error(`A)?, _ => x } }
+    with(e: Error<ErrChain<`A>>) { select (e.0).error { `A => 99 } }
+  };
+  (f(0), f(5))
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a[..] == [Value::I64(99), Value::I64(5)])
+);
+
+// A shadowing `let` inside `try` must not mask an outer `&mut` write on the
+// enclosing seq's binding (`c-select-seq-02`), and an outer write must not mark
+// an inner polymorphic `let` inside `try` as written.
+run!(
+    try_shadowing_let_does_not_mask_outer_mut_write,
+    r#"{
+  let ptr = never();
+  *ptr <- { g: |x: i64| x + 1 };
+  seq {
+    let f = { g: |x| x };
+    let a = str::len(f.g("hello"));
+    let _ = try { let f = 1; f } with(_) { 0 };
+    ptr <- &mut f;
+    a
+  }
+}"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    outer_write_does_not_taint_inner_try_polymorphic_let,
+    r#"{
+  let f = 1;
+  let res = seq {
+    try {
+      let f = |x| x;
+      let a = f(1);
+      let b = f("ok");
+      a + str::len(b)
+    } with(_) { 0 }
+  };
+  f <- 2;
+  res + f
+}"#,
+    is(Value::I64(5))
 );

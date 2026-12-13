@@ -588,7 +588,7 @@ impl<'a> Input<'a> {
     }
 
     /// `f`, a parse that what follows it may read again.
-    fn speculate<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    pub(super) fn speculate<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.speculating += 1;
         let r = f(self);
         self.speculating -= 1;

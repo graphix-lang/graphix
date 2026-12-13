@@ -509,7 +509,7 @@
 1	soak-dec04a-dec2026/16_earlier_task_cells_in_fixes_no_hang.gx
 0	soak-dec04b-dec2026/01_writable_abstract_and_error_payload_refused.gx
 3	soak-dec04b-dec2026/02_runtime_bind_dropping_arena_keeps_outer_scheme.gx
-7	soak-dec04b-dec2026/03_await_over_nested_defaulted_lambda.gx
+0	soak-dec04b-dec2026/03_await_over_nested_defaulted_lambda.gx
 41	soak-dec04b-dec2026/04_failed_dynamic_reload_preserves_live_core_hooks.gx
 1	soak-dec04b-dec2026/05_holder_literal_does_not_hoist_deeper_inner_scheme.gx
 1	soak-dec04b-dec2026/06_nested_union_with_open_fn_param_in_below_union.gx
@@ -576,7 +576,7 @@
 2	soak-dec07a-dec2026/03_fresh_standing_bottom_lambda_default_pacing.gx
 2	soak-dec07a-dec2026/04_select_wrapped_scrutinee_empty_subcell.gx
 0	soak-dec07a-dec2026/05_uncalled_scheme_outer_singleton_witness.gx
-1	soak-dec07a-dec2026/06_on_block_nested_typedef_not_hoisted.gx
+0	soak-dec07a-dec2026/06_on_block_nested_typedef_not_hoisted.gx
 0	soak-dec07a-dec2026/07_deferred_call_unknown_label_site.gx
 1	soak-dec10b/01_hz0_unused_default_waiting_select_array_len.gx
 0	soak-dec10b/02_ryouko_contravariant_default_param_extrude.gx
