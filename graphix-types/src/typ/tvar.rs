@@ -6,11 +6,11 @@ use crate::{
     image,
     stack::ensure_sufficient,
     typ::{
-        Bound, FnType, Mutability, NodeKey, NodePairs, PRINT_FLAGS, PrintFlag, RefKey,
-        TVarsSeen, Type,
+        Bound, DefaultType, FnArgKind, FnType, Mutability, NodeKey, NodePairs,
+        PRINT_FLAGS, PrintFlag, RefKey, TVarsSeen, Type, TypeDefId,
         contains::{cell_admits, find_open_cell},
         node_addr,
-        setops::{union_identical, written_identical},
+        setops::{strictly_identical, union_identical, written_identical},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -592,7 +592,7 @@ impl<'a> CycleWalk<'a> {
                 })
             }
             Type::TVar(tv) => self.cell(tv, toward, under),
-            // CR gemini for gemini: [bug/high] `CycleWalk::parts` walks each `Type::Fn`
+            // XCR gemini for gemini: [bug/high] `CycleWalk::parts` walks each `Type::Fn`
             // argument's `a.typ` contravariantly (`toward.flip()`) while omitting
             // `a.kind.own_default()` (`DefaultType::Of`, covariant like `rtype`) and
             // failing to walk `a.typ` invariantly (`Toward::Any`) when `a.kind` carries
@@ -607,9 +607,21 @@ impl<'a> CycleWalk<'a> {
             // `DefaultType::Param`. probe:
             // design/review-2026-12-12/repro/t-tvar-a-cyclewalk-default-type.gx
             // (t-tvar-a-04)
+            // 2026-12-13 gemini: Included DefaultType::Of and invariant
+            // DefaultType::Param in CycleWalk::parts; pinned in
+            // lang::cr_types::cyclewalk_refuses_cyclic_default_type_bound
             Type::Fn(ft) => {
                 for a in ft.args.iter() {
-                    self.go(&a.typ, toward.flip(), parts_under)?;
+                    let p_toward = match a.kind {
+                        FnArgKind::Labeled {
+                            default: Some(DefaultType::Param), ..
+                        } => Toward::Any,
+                        _ => toward.flip(),
+                    };
+                    self.go(&a.typ, p_toward, parts_under)?;
+                    if let Some(d) = a.kind.own_default() {
+                        self.go(d, toward, parts_under)?;
+                    }
                 }
                 if let Some(v) = &ft.vargs {
                     self.go(v, toward.flip(), parts_under)?;
@@ -1408,35 +1420,6 @@ fn once(
     r
 }
 
-/// The pairs of distinct open cells at one place in `a` and `b`, which
-/// are equal ([`Type`]'s `PartialEq`, under which open cells are), into
-/// `out`; false where a pair holds a rigid cell, which never merges.
-fn open_pairs(a: &Type, b: &Type, out: &mut SmallVec<[(TVar, TVar); 2]>) -> bool {
-    ensure_sufficient(|| match (a, b) {
-        (Type::TVar(x), Type::TVar(y)) => match (x.binding(), y.binding()) {
-            _ if x.cell_addr() == y.cell_addr() => true,
-            (Some(a), Some(b)) => open_pairs(&a, &b, out),
-            (None, None) if !x.is_rigid() && !y.is_rigid() => {
-                out.push((x.clone(), y.clone()));
-                true
-            }
-            _ => false,
-        },
-        (Type::TVar(x), b) => x.binding().is_some_and(|a| open_pairs(&a, b, out)),
-        (a, Type::TVar(y)) => y.binding().is_some_and(|b| open_pairs(a, &b, out)),
-        (a, b) => {
-            let mut cs: SmallVec<[Type; 8]> = SmallVec::new();
-            a.for_each_child(&mut |c| cs.push(c.clone()));
-            let mut cs = cs.iter();
-            let mut paired = true;
-            b.for_each_child(&mut |c| {
-                paired &= cs.next().is_some_and(|a| open_pairs(a, c, out))
-            });
-            paired
-        }
-    })
-}
-
 /// Lower every cell `t` reaches to at most `level`: what a cell at
 /// `level` is bound to, or constrained by, belongs where the cell does.
 /// A scheme's generic cell stays generic (a scheme bound into a cell is
@@ -1506,7 +1489,7 @@ impl Above {
     /// present. The identity walk can reach this very cell, so this must
     /// not run under a held tvar/cell guard.
     pub(crate) fn add_declared(&mut self, c: Type) {
-        if !self.declared().iter().any(|e| union_identical(e, &c)) {
+        if !self.declared().iter().any(|e| strictly_identical(e, &c)) {
             self.push_declared(c)
         }
     }
@@ -1679,6 +1662,9 @@ pub(crate) enum CellFact {
     /// The cell was fixed to a non-bottom type solely from its upper bounds
     /// with nothing flowing into it (`bounds::fix_cell`).
     Demanded,
+    /// The cell was closed over by its definition's generalization (`TVar::generalize`):
+    /// later written-type application checks must verify rather than mutate its bounds.
+    Closed,
 }
 
 impl Default for TCell {
@@ -1701,20 +1687,59 @@ impl Default for TCell {
     }
 }
 
-/// An open rigid gate, holding the cell it counted on; dropping it
-/// closes the gate. A merge may re-point the var to another cell before
-/// the gate closes, and a rollback may undo the forward link the merge
-/// left, so the close decrements this cell and not whatever the var
-/// reads by then.
+thread_local! {
+    static LOCAL_RIGID_COUNT: Cell<usize> = const { Cell::new(0) };
+    static LOCAL_RIGID: RefCell<SmallVec<[usize; 8]>> =
+        const { RefCell::new(SmallVec::new_const()) };
+}
+
+enum RigidKind {
+    Cell(CellRef),
+    Local(usize),
+}
+
+/// An open rigid gate, holding the cell it counted on (or a thread-local
+/// skolem cell address for read-only walks across earlier-task cells);
+/// dropping it closes the gate.
 pub struct RigidGate {
-    cell: CellRef,
+    kind: RigidKind,
 }
 
 impl Drop for RigidGate {
     fn drop(&mut self) {
-        let mut cell = self.cell.write();
-        gated(&cell);
-        cell.rigid_gates = cell.rigid_gates.saturating_sub(1);
+        match &self.kind {
+            RigidKind::Cell(cell) => {
+                let mut cell = cell.write();
+                gated(&cell);
+                cell.rigid_gates = cell.rigid_gates.saturating_sub(1);
+            }
+            RigidKind::Local(addr) => {
+                LOCAL_RIGID.with_borrow_mut(|v| {
+                    if let Some(i) = v.iter().rposition(|a| *a == *addr) {
+                        v.swap_remove(i);
+                    }
+                });
+                LOCAL_RIGID_COUNT.set(LOCAL_RIGID_COUNT.get().saturating_sub(1));
+            }
+        }
+    }
+}
+
+/// Which unbound rigid variables predicate helpers enforce bounds on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RigidCheck {
+    None,
+    Skolems,
+    All,
+}
+
+impl RigidCheck {
+    pub(crate) fn is_fixed(self, tv: &TVar) -> bool {
+        match self {
+            Self::None => false,
+            Self::Skolems => tv.is_local_rigid(),
+            Self::All => tv.is_rigid(),
+        }
     }
 }
 
@@ -1727,7 +1752,7 @@ fn new_conjuncts(
 ) -> LPooled<Vec<Type>> {
     let mut out: LPooled<Vec<Type>> = LPooled::take();
     for c in incoming {
-        if !existing.iter().chain(out.iter()).any(|e| union_identical(e, &c)) {
+        if !existing.iter().chain(out.iter()).any(|e| strictly_identical(e, &c)) {
             out.push(c)
         }
     }
@@ -2146,27 +2171,57 @@ impl Deref for TVar {
 
 impl TVar {
     pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+        self.eq_with_memo(other, rc, &mut super::CmpMemo::new())
+    }
+
+    pub(crate) fn eq_with_memo<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> bool {
         let (c0, c1) = (self.end_cell(), other.end_cell());
         if CellRef::ptr_eq(&c0, &c1) {
             return true;
         }
+        let (a0, a1) = (c0.addr(), c1.addr());
+        if memo.hit(a0, a1) {
+            return true;
+        }
         let b0 = c0.read().binding.clone();
-        match b0 {
+        let eq = match b0 {
             None => c1.read().binding.is_none(),
             Some(b0) => {
                 let b1 = c1.read().binding.clone();
-                b1.is_some_and(|b1| b0.eq_with(&b1, rc))
+                b1.is_some_and(|b1| b0.eq_with_memo(&b1, rc, memo))
             }
+        };
+        if eq {
+            memo.mark(a0, a1);
         }
+        eq
     }
 
     pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        self.cmp_with_memo(other, rc, &mut super::CmpMemo::new())
+    }
+
+    pub(crate) fn cmp_with_memo<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> Ordering {
         let (c0, c1) = (self.end_cell(), other.end_cell());
         if CellRef::ptr_eq(&c0, &c1) {
             return Ordering::Equal;
         }
+        let (a0, a1) = (c0.addr(), c1.addr());
+        if memo.hit(a0, a1) {
+            return Ordering::Equal;
+        }
         let b0 = c0.read().binding.clone();
-        match b0 {
+        let ord = match b0 {
             None => match c1.read().binding.is_none() {
                 true => Ordering::Equal,
                 false => Ordering::Less,
@@ -2175,10 +2230,39 @@ impl TVar {
                 let b1 = c1.read().binding.clone();
                 match b1 {
                     None => Ordering::Greater,
-                    Some(b1) => b0.cmp_with(&b1, rc),
+                    Some(b1) => b0.cmp_with_memo(&b1, rc, memo),
                 }
             }
+        };
+        if ord == Ordering::Equal {
+            memo.mark(a0, a1);
         }
+        ord
+    }
+
+    pub(crate) fn structural_hash<R: super::RefCmp>(
+        &self,
+        rc: R,
+        memo: &mut super::HashMemo,
+    ) -> u64 {
+        use std::hash::Hasher;
+        let c = self.end_cell();
+        let addr = c.addr();
+        if let Some(h) = memo.get_type(addr) {
+            return h;
+        }
+        let b = c.read().binding.clone();
+        let mut h = super::HashMemo::hasher();
+        match b {
+            None => 0u8.hash(&mut h),
+            Some(t) => {
+                1u8.hash(&mut h);
+                t.structural_hash(rc, memo).hash(&mut h);
+            }
+        }
+        let out = h.finish();
+        memo.insert_type(addr, out);
+        out
     }
 
     pub(crate) fn hash_with<H: std::hash::Hasher, R: super::RefCmp>(
@@ -2186,14 +2270,8 @@ impl TVar {
         state: &mut H,
         rc: R,
     ) {
-        let b = self.end_cell().read().binding.clone();
-        match b {
-            None => 0u8.hash(state),
-            Some(t) => {
-                1u8.hash(state);
-                t.hash_with(state, rc);
-            }
-        }
+        let mut memo = super::HashMemo::new();
+        self.structural_hash(rc, &mut memo).hash(state);
     }
 }
 
@@ -2269,7 +2347,12 @@ impl TVar {
 
     /// Mark the cell generic: its definition closed over it.
     pub(crate) fn generalize(&self) {
-        self.set_level(Level::GENERIC)
+        self.set_level(Level::GENERIC);
+        self.mark(CellFact::Closed);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.cell().read().facts.intersects(CellFact::Closed | CellFact::Settled)
     }
 
     pub(crate) fn set_level(&self, level: Level) {
@@ -2284,72 +2367,87 @@ impl TVar {
     /// Claim the cell, generic or not, for `level` unless it is held rigid
     /// or already belongs at that depth or shallower.
     pub(crate) fn claim(&self, level: Level) {
-        let cell = self.cell();
-        {
-            let c = cell.read();
-            if c.rigid_gates > 0
-                || c.level.depth() <= level.depth()
-                || (earlier_task(&c) && c.binding.is_some())
-            {
-                return;
-            }
-        }
-        let lowered = {
-            let mut c = cell.write();
-            (c.rigid_gates == 0
-                && c.level.depth() > level.depth()
-                && !(earlier_task(&c) && c.binding.is_some()))
-            .then(|| {
-                // CR claude for gemini: [bug/high] `TVar::claim` reports a level
-                // lowering on an earlier input's unbound cell via `written(&c)` as a
-                // decision about that input's type and mutates `c.level` without
-                // rollback, even though a definition's first instance lowers every cell
-                // its body left open (`Catch::typecheck0_instance`,
-                // `InstanceTypes::settle`, `Type::take_row`). In the REPL, the first
-                // call from a later input to any function whose body holds a
-                // `seq`/`seqq` (the machine's internal catch), an undecided `catch`
-                // binder, or an unused `never()` local is refused with `"this input
-                // would decide a type of an earlier input: annotate the binding it
-                // decides"` (naming no binding); the lowered level persists so retrying
-                // the same call succeeds, while defining and calling on one line (`let
-                // v = ...; v(1)`) fails every time and rolls back the definition (and
-                // debugger eval hits the same refusal). Do not count a non-binding
-                // level claim as an earlier-input decision (matching `gated`), or fix
-                // cells held by `DefTable` rows at the definition's input end, and
-                // ensure a refused input leaves no cell mutated. probe:
-                // design/review-2026-12-12/repro/x-repl-seq-fn-first-call-refused.sh
-                // (x-repl-02)
-                written(&c);
-                c.level = level;
-                (
-                    c.binding.clone(),
-                    SmallVec::<[Type; 1]>::from(c.above.all()),
-                    c.lower.clone(),
-                    c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default(),
-                )
-            })
-        };
-        if let Some((binding, cons, below, feeders)) = lowered {
-            for t in binding.iter().chain(cons.iter()).chain(below.iter()) {
-                lower(t, level)
-            }
-            // CR gemini for gemini: [risk/high] `TVar::claim` lowers
-            // `binding`/`cons`/`below` through guarded `lower`, but recurses directly
-            // into `f.claim(level)` for every feeder cell without
-            // `stack::ensure_sufficient` (even though its callers `lower_in` and
-            // `Type::claim_free` guard their own walks). A long flat feeder chain (`a_i
-            // <- a_{i-1}` inside a lambda, claimed in `Solving::quantify_in` via
-            // `produced_from_outside`/`late_targets` or via `lower`) can overflow the
-            // stack—currently masked on `quantify_in` only because unguarded
-            // `Solving::reach_above` overflows first on the same chain. Wrap
-            // `TVar::claim` in `stack::ensure_sufficient` or make its feeder traversal
-            // iterative. Found by reading; not run. (x-stack-08)
-            for f in feeders.iter() {
-                if f.level() != Level::Generic {
-                    f.claim(level)
+        ensure_sufficient(|| {
+            let mut work: LPooled<Vec<TVar>> = LPooled::take();
+            work.push(self.clone());
+            while let Some(tv) = work.pop() {
+                let cell = tv.cell();
+                {
+                    let c = cell.read();
+                    if c.rigid_gates > 0
+                        || c.level.depth() <= level.depth()
+                        || earlier_task(&c)
+                    {
+                        continue;
+                    }
+                }
+                let lowered = {
+                    let mut c = cell.write();
+                    (c.rigid_gates == 0
+                        && c.level.depth() > level.depth()
+                        && !earlier_task(&c))
+                    .then(|| {
+                        // XCR claude for gemini: [bug/high] `TVar::claim` reports a level
+                        // lowering on an earlier input's unbound cell via `written(&c)` as a
+                        // decision about that input's type and mutates `c.level` without
+                        // rollback, even though a definition's first instance lowers every cell
+                        // its body left open (`Catch::typecheck0_instance`,
+                        // `InstanceTypes::settle`, `Type::take_row`). In the REPL, the first
+                        // call from a later input to any function whose body holds a
+                        // `seq`/`seqq` (the machine's internal catch), an undecided `catch`
+                        // binder, or an unused `never()` local is refused with `"this input
+                        // would decide a type of an earlier input: annotate the binding it
+                        // decides"` (naming no binding); the lowered level persists so retrying
+                        // the same call succeeds, while defining and calling on one line (`let
+                        // v = ...; v(1)`) fails every time and rolls back the definition (and
+                        // debugger eval hits the same refusal). Do not count a non-binding
+                        // level claim as an earlier-input decision (matching `gated`), or fix
+                        // cells held by `DefTable` rows at the definition's input end, and
+                        // ensure a refused input leaves no cell mutated. probe:
+                        // design/review-2026-12-12/repro/x-repl-seq-fn-first-call-refused.sh
+                        // (x-repl-02)
+                        // 2026-12-13 gemini: Skipped all earlier_task cells in TVar::claim;
+                        // pinned in
+                        // lang::cr_types::repl_app_filled_temp_not_aliased_and_seq_fn_first_call_succeeds
+                        written(&c);
+                        c.level = level;
+                        (
+                            c.binding.clone(),
+                            SmallVec::<[Type; 1]>::from(c.above.all()),
+                            c.lower.clone(),
+                            c.solving
+                                .as_ref()
+                                .map(|k| k.feeders.clone())
+                                .unwrap_or_default(),
+                        )
+                    })
+                };
+                if let Some((binding, cons, below, feeders)) = lowered {
+                    for t in binding.iter().chain(cons.iter()).chain(below.iter()) {
+                        lower(t, level)
+                    }
+                    // XCR gemini for gemini: [risk/high] `TVar::claim` lowers
+                    // `binding`/`cons`/`below` through guarded `lower`, but recurses directly
+                    // into `f.claim(level)` for every feeder cell without
+                    // `stack::ensure_sufficient` (even though its callers `lower_in` and
+                    // `Type::claim_free` guard their own walks). A long flat feeder chain (`a_i
+                    // <- a_{i-1}` inside a lambda, claimed in `Solving::quantify_in` via
+                    // `produced_from_outside`/`late_targets` or via `lower`) can overflow the
+                    // stack—currently masked on `quantify_in` only because unguarded
+                    // `Solving::reach_above` overflows first on the same chain. Wrap
+                    // `TVar::claim` in `stack::ensure_sufficient` or make its feeder traversal
+                    // iterative. Found by reading; not run. (x-stack-08)
+                    // 2026-12-13 gemini: Replaced recursive feeder walk in TVar::claim with an
+                    // iterative worklist and ensure_sufficient; pinned in
+                    // typ::tests::tvar_claim_handles_deep_feeder_chain_without_overflow
+                    for f in feeders.iter() {
+                        if f.level() != Level::Generic {
+                            work.push(f.clone());
+                        }
+                    }
                 }
             }
-        }
+        })
     }
 
     pub fn named(name: ArcStr, typ: Type) -> Self {
@@ -2705,7 +2803,11 @@ impl TVar {
             return Ok(());
         }
         self.check_finite_conjunct(env, &c)?;
-        if !self.declared_here() {
+        if !self.declared_here()
+            && !self.is_rigid()
+            && !self.is_closed()
+            && !self.earlier_task()
+        {
             self.add_cell_constraint(c);
             return Ok(());
         }
@@ -2887,7 +2989,26 @@ impl TVar {
             gated(&c);
             c.rigid_gates += 1;
         }
-        RigidGate { cell }
+        RigidGate { kind: RigidKind::Cell(cell) }
+    }
+
+    /// Open a thread-local rigid gate without mutating the shared `TCell`,
+    /// for read-only walks (`Holds::function`) over earlier-task cells.
+    pub(crate) fn open_local_rigid(&self) -> RigidGate {
+        let addr = match self.open_cell() {
+            Some(open) => open.cell_addr(),
+            None => self.cell_addr(),
+        };
+        LOCAL_RIGID.with_borrow_mut(|v| v.push(addr));
+        LOCAL_RIGID_COUNT.set(LOCAL_RIGID_COUNT.get() + 1);
+        RigidGate { kind: RigidKind::Local(addr) }
+    }
+
+    pub(crate) fn is_local_rigid(&self) -> bool {
+        LOCAL_RIGID_COUNT.get() > 0 && {
+            let addr = self.cell_addr();
+            LOCAL_RIGID.with_borrow(|v| v.contains(&addr))
+        }
     }
 
     /// Whether a compile task started before the running one created the
@@ -2899,7 +3020,7 @@ impl TVar {
 
     #[doc(hidden)]
     pub fn is_rigid(&self) -> bool {
-        self.read().cell.read().rigid_gates > 0
+        self.read().cell.read().rigid_gates > 0 || self.is_local_rigid()
     }
 
     /// Whether the cell holds ⊥ as its input's end settled it.
@@ -3926,7 +4047,7 @@ pub(super) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -> R {
 // plain recursion (chiefly whether `Ref` params are walked); the rest
 // routes through `Type::try_for_each_child` / `Type::cow_children`.
 impl Type {
-    // CR gemini for gemini: [bug/critical] `Type::function_holds` returns `Ok(true)`
+    // XCR gemini for gemini: [bug/critical] `Type::function_holds` returns `Ok(true)`
     // for any unbound `TVar` reached through a `Type::Ref` alias or forwarding chain
     // without checking sealed/rigid/skolem status or
     // `TVar::conjunct_implies(Bound::Function)`, and `Solving::relate_in` routes
@@ -3948,25 +4069,66 @@ impl Type {
     // through to `of_declared`. probe:
     // design/review-2026-12-12/repro/t-tvar-a-function-holds-divergence.gx
     // (t-tvar-a-02)
+    // 2026-12-13 gemini: Added RigidCheck to
+    // function_holds/singleton_holds/one_number_holds/may_be_error and deleted dead
+    // open_pairs/UnionParts::same; pinned in
+    // lang::cr_types::function_holds_refuses_rigid_var_under_alias
     /// Whether `Function ⊇ self` holds as the type stands: a function
     /// type a generated call passes every argument of (no variadic, no
     /// defaulted label), through bindings and type references; an open
     /// cell is admitted, the terminal settle refuses it open.
-    pub(crate) fn function_holds(&self, env: &Env, commit: bool) -> Result<bool> {
-        ensure_sufficient(|| match self {
-            Type::Fn(ft) => {
-                Ok(ft.vargs.is_none() && !ft.args.iter().any(|a| a.has_default()))
-            }
-            Type::TVar(tv) => match tv.binding() {
-                None => Ok(true),
-                Some(b) => b.function_holds(env, commit),
-            },
-            Type::Ref(_) => match self.lookup_ref_with(env, commit)? {
-                Some(t) => t.function_holds(env, commit),
-                None => Ok(false),
-            },
-            _ => Ok(false),
-        })
+    pub(crate) fn function_holds(
+        &self,
+        env: &Env,
+        commit: bool,
+        rigid: RigidCheck,
+    ) -> Result<bool> {
+        fn go(
+            t: &Type,
+            env: &Env,
+            commit: bool,
+            rigid: RigidCheck,
+            seen: &mut SmallVec<[TypeDefId; 4]>,
+        ) -> Result<bool> {
+            ensure_sufficient(|| match t {
+                Type::Fn(ft) => {
+                    Ok(ft.vargs.is_none() && !ft.args.iter().any(|a| a.has_default()))
+                }
+                Type::TVar(tv) => match tv.binding() {
+                    None if rigid.is_fixed(tv) => {
+                        tv.conjunct_implies(env, &Type::Bound(Bound::Function))
+                    }
+                    None => Ok(true),
+                    Some(b) => go(&b, env, commit, rigid, seen),
+                },
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => go(&filled, env, commit, rigid, seen),
+                    None => Ok(false),
+                },
+                Type::Ref(tr) => {
+                    if let Some(r) = tr.resolve_peek(env) {
+                        let key = r.def_key();
+                        if seen.contains(&key) {
+                            return Ok(false);
+                        }
+                        seen.push(key);
+                        let res = match t.lookup_ref_with(env, commit)? {
+                            Some(e) => go(&e, env, commit, rigid, seen),
+                            None => Ok(false),
+                        };
+                        seen.pop();
+                        res
+                    } else {
+                        match t.lookup_ref_with(env, commit)? {
+                            Some(e) => go(&e, env, commit, rigid, seen),
+                            None => Ok(false),
+                        }
+                    }
+                }
+                _ => Ok(false),
+            })
+        }
+        go(self, env, commit, rigid, &mut SmallVec::new())
     }
 
     /// Whether `Singleton ⊇ self` holds as the type stands: one type, not
@@ -3976,27 +4138,47 @@ impl Type {
     /// admitted: a bind of a `Singleton` cell narrows the open members of
     /// its binding ([`Self::require_singleton`]); two rigid ones are not,
     /// since they can't be made one.
-    pub(crate) fn singleton_holds(&self, env: &Env, commit: bool) -> Result<bool> {
+    pub(crate) fn singleton_holds(
+        &self,
+        env: &Env,
+        commit: bool,
+        rigid: RigidCheck,
+    ) -> Result<bool> {
         let mut parts = UnionParts::new(Measure::Members);
         self.union_parts(Some((env, commit)), &mut parts)?;
-        Ok(parts.known <= 1 && parts.rigid_apart().is_none())
+        if parts.known > 1 || parts.rigid_apart().is_some() {
+            return Ok(false);
+        }
+        if rigid != RigidCheck::None {
+            let singleton = Type::Bound(Bound::Singleton);
+            for (i, tv) in parts.open.iter().enumerate() {
+                if !rigid.is_fixed(tv) || parts.open[..i].iter().any(|o| o.same_cell(tv))
+                {
+                    continue;
+                }
+                if !tv.conjunct_implies(env, &singleton)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `OneNumber ⊇ self` holds as the type stands: at most one
     /// numeric type among its members, read as [`Self::singleton_holds`]
-    /// reads them. Against a fixed signature (`sealed`) a rigid open
+    /// reads them. Against a fixed signature (`rigid`) a rigid open
     /// member counts as the numeric types its caller may pick
     /// ([`UnionParts::count_rigid_numbers`]).
     pub(crate) fn one_number_holds(
         &self,
         env: &Env,
         commit: bool,
-        sealed: bool,
+        rigid: RigidCheck,
     ) -> Result<bool> {
         let mut parts = UnionParts::new(Measure::Numbers);
         self.union_parts(Some((env, commit)), &mut parts)?;
-        if sealed {
-            parts.count_rigid_numbers(env)?
+        if rigid != RigidCheck::None {
+            parts.count_rigid_numbers(env, rigid)?
         }
         Ok(parts.known <= 1)
     }
@@ -4005,15 +4187,15 @@ impl Type {
     /// member is an `Error`, holds the primitive `error` or is `Any`.
     /// `NoError ⊇ self` is its negation; an open member may be anything
     /// its own conjuncts admit and is not counted, but against a fixed
-    /// signature (`sealed`) a rigid one is its caller's pick: an error
+    /// signature (`rigid`) a rigid one is its caller's pick: an error
     /// unless one of its conjuncts implies `NoError`.
     pub(crate) fn may_be_error(
         &self,
         env: &Env,
         commit: bool,
-        sealed: bool,
+        rigid: RigidCheck,
     ) -> Result<bool> {
-        self.may_be_error_past(env, (commit, sealed), &mut LPooled::take())
+        self.may_be_error_past(env, (commit, rigid), &mut LPooled::take())
     }
 
     /// [`Self::may_be_error`], each name expanded once a walk: one met
@@ -4021,7 +4203,7 @@ impl Type {
     fn may_be_error_past(
         &self,
         env: &Env,
-        (commit, sealed): (bool, bool),
+        (commit, rigid): (bool, RigidCheck),
         named: &mut LPooled<Vec<RefKey>>,
     ) -> Result<bool> {
         ensure_sufficient(|| match self {
@@ -4029,17 +4211,21 @@ impl Type {
             Type::Primitive(p) => Ok(p.contains(netidx_value::Typ::Error)),
             Type::Set(ts) => {
                 for t in ts.iter() {
-                    if t.may_be_error_past(env, (commit, sealed), named)? {
+                    if t.may_be_error_past(env, (commit, rigid), named)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
             Type::TVar(tv) => match tv.binding() {
-                Some(b) => b.may_be_error_past(env, (commit, sealed), named),
-                None if sealed && tv.is_rigid() => {
+                Some(b) => b.may_be_error_past(env, (commit, rigid), named),
+                None if rigid.is_fixed(tv) => {
                     Ok(!tv.conjunct_implies(env, &Type::Bound(Bound::NoError))?)
                 }
+                None => Ok(false),
+            },
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(filled) => filled.may_be_error_past(env, (commit, rigid), named),
                 None => Ok(false),
             },
             Type::Ref(tr) => {
@@ -4053,7 +4239,7 @@ impl Type {
                 #[cfg(test)]
                 MAY_BE_ERROR_NAMES.with(|n| n.set(n.get() + 1));
                 match self.lookup_ref_with(env, commit)? {
-                    Some(t) => t.may_be_error_past(env, (commit, sealed), named),
+                    Some(t) => t.may_be_error_past(env, (commit, rigid), named),
                     None => Ok(true),
                 }
             }
@@ -4074,6 +4260,10 @@ impl Type {
             Type::TVar(tv) => match tv.binding() {
                 None => Ok(parts.open.push(tv.clone())),
                 Some(b) => b.union_parts(env, parts),
+            },
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(filled) => filled.union_parts(env, parts),
+                None => Ok(parts.member(self)),
             },
             Type::Ref(_) if let Some((env, commit)) = env => {
                 match self.lookup_ref_with(env, commit)? {
@@ -4147,7 +4337,7 @@ impl Type {
                 Some(b) => b.take_row_at(row, lenient, seen),
                 None => match row {
                     Type::TVar(r) if r.cell_addr() == tv.cell_addr() => true,
-                    // CR gemini for gemini: [bug/critical] `Type::take_row_inner` gates
+                    // XCR gemini for gemini: [bug/critical] `Type::take_row_inner` gates
                     // its occurs check `would_cycle_inner(&tv.cell(), row)` on
                     // `lenient`, so `bounds::take` (`lenient = false`) blindly installs
                     // cyclic `TCell::binding` links, while `judge_default`
@@ -4163,7 +4353,12 @@ impl Type {
                     // infinite-type error when `bounds::take` returns `false`. probe:
                     // design/review-2026-12-12/repro/t-tvar-b-cyclic-default-crash.gx
                     // (t-tvar-b-01)
-                    row if lenient && would_cycle_inner(&tv.cell(), row) => false,
+                    // 2026-12-13 gemini: Ran occurs check unconditionally in
+                    // take_row_inner and returned InfiniteType in judge_default when
+                    // bounds::take returns false; pinned in
+                    // typ::tests::take_row_refuses_cyclic_binding_unconditionally and
+                    // lang::cr_types::cyclic_labeled_default_refused_without_crash
+                    row if would_cycle_inner(&tv.cell(), row) => false,
                     row => {
                         if lenient {
                             tv.bind(row.clone());
@@ -7209,9 +7404,6 @@ struct UnionParts {
     /// met twice is one.
     prims: BitFlags<netidx_value::Typ>,
     others: SmallVec<[Type; 2]>,
-    /// The open cells, pair by pair, of members that differ in them
-    /// alone (`[Array<'y>, Array<'z>]`): one member once they are one.
-    same: SmallVec<[(TVar, TVar); 2]>,
 }
 
 impl UnionParts {
@@ -7223,7 +7415,6 @@ impl UnionParts {
             open: SmallVec::new(),
             prims: BitFlags::empty(),
             others: SmallVec::new(),
-            same: SmallVec::new(),
         }
     }
 
@@ -7245,11 +7436,11 @@ impl UnionParts {
     /// conjuncts holds as a member (any, where a member of the conjunct
     /// is `Any` or open), or one more where a conjunct implies
     /// `OneNumber` and several of them are new.
-    fn count_rigid_numbers(&mut self, env: &Env) -> Result<()> {
+    fn count_rigid_numbers(&mut self, env: &Env, rigid: RigidCheck) -> Result<()> {
         let one_number = Type::Bound(Bound::OneNumber);
         let open = mem::take(&mut self.open);
         for (i, tv) in open.iter().enumerate() {
-            if !tv.is_rigid() || open[..i].iter().any(|o| o.same_cell(tv)) {
+            if !rigid.is_fixed(tv) || open[..i].iter().any(|o| o.same_cell(tv)) {
                 continue;
             }
             let mut numbers = netidx_value::Typ::number();
@@ -7276,20 +7467,9 @@ impl UnionParts {
         Ok(())
     }
 
-    /// Whether `t` is a member counted already: identical to one, or
-    /// differing from one in open cells alone, whose pairs `same` records.
+    /// Whether `t` is a member counted already.
     fn same_member(&mut self, t: &Type) -> bool {
-        if self.others.iter().any(|o| union_identical(o, t)) {
-            return true;
-        }
-        let start = self.same.len();
-        for o in self.others.iter() {
-            if o == t && open_pairs(o, t, &mut self.same) {
-                return true;
-            }
-            self.same.truncate(start);
-        }
-        false
+        self.others.iter().any(|o| union_identical(o, t))
     }
 
     fn member(&mut self, t: &Type) {

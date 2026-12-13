@@ -15,13 +15,16 @@
 //! is applied stays as written and counts as a constructor.
 
 use crate::{
-    Gc,
+    AddrSet, Gc,
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
-    typ::{AbstractId, AppKey, Peeked, ResolvedRef, TVar, Type, TypeRef},
+    typ::{
+        AbstractId, AppKey, Peeked, ResolvedRef, TVar, Type, TypeDefId, TypeRef,
+        node_addr,
+    },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use triomphe::Arc;
@@ -34,6 +37,8 @@ pub(crate) enum Expansive {
     /// The parameter whose flow returns to it through nothing but
     /// applications of the alias named, which no walk looks through.
     Through(TVar, ModPath, Blind),
+    /// The parameter whose declared bound reaches this typedef recursively.
+    CyclicBound(TVar),
     /// A name the body reaches is not defined yet.
     Unknown,
 }
@@ -153,7 +158,7 @@ impl<'a> Flow<'a> {
         i
     }
 
-    // CR gemini for gemini: [bug/critical] Neither `Flow::scan` nor
+    // XCR gemini for gemini: [bug/critical] Neither `Flow::scan` nor
     // `Type::reaches_unguarded` walks typedef parameter bounds (`params`), and
     // `TypeRef::hold_bounds_of` / `TypeRef::check_application` invoke `check_contains`
     // / `decided_holds` with a fresh `Holds` and no active-bound cycle guard. Cyclic or
@@ -165,6 +170,10 @@ impl<'a> Flow<'a> {
     // `TypeRef::check_application`. probe:
     // design/review-2026-12-12/repro/t-settle-recursive-typedef-bound-oom.gx
     // (t-settle-03)
+    // 2026-12-13 gemini: Walked typedef parameter bounds in Flow::scan with
+    // Expansive::CyclicBound and added ActiveBound cycle guard in
+    // hold_bounds_of/check_application; pinned in
+    // lang::cr_types::cyclic_typedef_parameter_bound_refused
     fn scan(&mut self, d: usize) {
         #[cfg(test)]
         SCANS.with(|n| n.set(n.get() + 1));
@@ -173,6 +182,11 @@ impl<'a> Flow<'a> {
         let formals: LPooled<Vec<ArcStr>> =
             params.iter().map(|(f, _)| f.name.clone()).collect();
         self.walk(d, &formals, &body);
+        for (_, bound) in params.iter() {
+            if let Some(bound) = bound {
+                self.walk(d, &formals, bound);
+            }
+        }
     }
 
     /// Record the flows of `d`'s formals into the parameters of `c`,
@@ -537,10 +551,123 @@ pub(super) fn holds_formal(t: &Type, f: &ArcStr) -> bool {
 /// the definitions it reaches. A walk that meets no undefined name
 /// settles every definition it reached whose parameters do not grow: each
 /// one's own walk is a part of this one.
+/// Whether any parameter bound of `def` reaches `def` itself (through typedef
+/// bodies, other typedef parameter bounds, or abstract representations).
+fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<TVar, ()>> {
+    struct Walk<'a> {
+        env: &'a Env,
+        target_def: TypeDefId,
+        target_abs: Option<AbstractId>,
+        seen_defs: LPooled<AHashSet<Key>>,
+        seen_nodes: LPooled<AddrSet>,
+        unknown: bool,
+    }
+    impl Walk<'_> {
+        fn reaches(&mut self, t: &Type) -> bool {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => self.reaches(&b),
+                    None => false,
+                },
+                Type::Ref(tr) => {
+                    if tr.params.iter().any(|p| self.reaches(p)) {
+                        return true;
+                    }
+                    match definition(tr, self.env) {
+                        Named::Def(d) => {
+                            let id = d.def_key();
+                            if id == self.target_def {
+                                return true;
+                            }
+                            if !self.seen_defs.insert(Key::Def(id)) {
+                                return false;
+                            }
+                            for (_, b) in d.params().iter() {
+                                if let Some(b) = b
+                                    && self.reaches(b)
+                                {
+                                    return true;
+                                }
+                            }
+                            self.reaches(d.typ())
+                        }
+                        Named::Trait => false,
+                        Named::Unknown => {
+                            self.unknown = true;
+                            false
+                        }
+                    }
+                }
+                Type::Abstract { id, params } => {
+                    if self.target_abs == Some(*id) {
+                        return true;
+                    }
+                    if params.iter().any(|p| self.reaches(p)) {
+                        return true;
+                    }
+                    if let Some(r) = self.env.abstract_reps.get(id)
+                        && self.seen_defs.insert(Key::Abstract(*id))
+                    {
+                        for (_, b) in r.params.iter() {
+                            if let Some(b) = b
+                                && self.reaches(b)
+                            {
+                                return true;
+                            }
+                        }
+                        return self.reaches(&r.rep);
+                    }
+                    false
+                }
+                t => {
+                    if let Some(n) = node_addr(t)
+                        && !self.seen_nodes.insert(n)
+                    {
+                        return false;
+                    }
+                    let mut found = false;
+                    t.for_each_child(&mut |c| {
+                        if !found {
+                            found = self.reaches(c);
+                        }
+                    });
+                    found
+                }
+            })
+        }
+    }
+    let target_abs = match def.typ() {
+        Type::Abstract { id, .. } => Some(*id),
+        _ => None,
+    };
+    let mut unknown = false;
+    for (tv, bound) in def.params().iter() {
+        let Some(bound) = bound else { continue };
+        let mut walk = Walk {
+            env,
+            target_def: def.def_key(),
+            target_abs,
+            seen_defs: LPooled::take(),
+            seen_nodes: LPooled::take(),
+            unknown: false,
+        };
+        if walk.reaches(bound) {
+            return Some(Ok(tv.clone()));
+        }
+        unknown |= walk.unknown;
+    }
+    unknown.then_some(Err(()))
+}
+
 pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
     if def.params().is_empty() || def.regular.get().is_some() {
         return Expansive::Regular;
     }
+    let bound_unknown = match cyclic_param_bound(env, def) {
+        Some(Ok(tv)) => return Expansive::CyclicBound(tv),
+        Some(Err(())) => true,
+        None => false,
+    };
     let flow = Flow::from(env, def);
     let growing = flow.growing();
     let grows = |d: &Def| {
@@ -556,10 +683,10 @@ pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
             return Expansive::Through(tv.clone(), alias.clone(), *why);
         }
     }
-    if flow.unknown {
+    if flow.unknown || bound_unknown {
         return Expansive::Unknown;
     }
-    // CR gemini for gemini: [bug/high] `expansive::expansive` permanently sets the
+    // XCR gemini for gemini: [bug/high] `expansive::expansive` permanently sets the
     // shared `OnceLock` `ResolvedRef::regular` on outer typedefs visited during a
     // speculative dynamic module load whose compilation later fails and whose
     // `AbstractRep`s are discarded. When a later load of that dynamic module defines an
@@ -571,9 +698,14 @@ pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
     // dynamic-module `AbstractRep` that may roll back or reload. probe:
     // design/review-2026-12-12/repro/x-xcr-cast-env-ti12-dynamic-reload-poisons-regular.gx
     // (x-xcr-cast-env-03)
-    for d in flow.defs.iter().filter(|d| !grows(d)) {
-        if let Some(named) = &d.named {
-            let _ = named.regular.set(());
+    // 2026-12-13 gemini: Skipped persisting ResolvedRef::regular when expansive flow
+    // visits Key::Abstract; pinned in
+    // typ::tests::regular_cache_not_persisted_when_expansive_touches_abstract
+    if !flow.index.keys().any(|k| matches!(k, Key::Abstract(_))) {
+        for d in flow.defs.iter().filter(|d| !grows(d)) {
+            if let Some(named) = &d.named {
+                let _ = named.regular.set(());
+            }
         }
     }
     Expansive::Regular

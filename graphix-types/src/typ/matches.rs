@@ -3,15 +3,16 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        AndAc, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, Type,
+        AndAc, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, Type, TypeDefId,
         fntyp::Polarity,
-        setops::{Pairs, Unfoldings, def_pair, memo_on},
+        setops::{Pairs, Unfoldings, memo_on},
     },
 };
 use ahash::AHashMap;
 use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -50,6 +51,9 @@ pub(super) struct MatchHist {
     /// made in Graphix share a value only at the same parameters, which
     /// a value carries.
     shared: bool,
+    /// Whether the walk models runtime `is_a` (`Type::could_pass`): untestable
+    /// interiors of `ByRef`, `Fn`, and Rust-backed `Abstract`s always match.
+    pass: bool,
     /// Under `shared`, the shallowest pair in progress that the walk since
     /// the last call began read as apart ([`NO_DEPTH`] when none): a pair
     /// found apart on it holds only while that pair does, so it is kept
@@ -75,6 +79,7 @@ impl MatchHist {
             unfoldings: Unfoldings::default(),
             pairs: Pairs::default(),
             shared: false,
+            pass: false,
             lowest: NO_DEPTH,
         }
     }
@@ -285,7 +290,7 @@ impl Type {
         {
             return self.could_match_int(env, hist, &filled);
         }
-        // CR gemini for gemini: [bug/high] `Type::could_match_inner`'s
+        // XCR gemini for gemini: [bug/high] `Type::could_match_inner`'s
         // `same_definition` fast path returns `Ok(true)` whenever parameter pairs
         // overlap via `could_match_int`, bypassing the `Type::Abstract`
         // invariant-parameter check under `hist.shared` (`Type::shares_value`). As a
@@ -300,20 +305,41 @@ impl Type {
         // false)` and `lookup_ref_with(env, false)`), and respect `variance::meets`.
         // probe: design/review-2026-12-12/repro/t-holds-shares-value-abstract-ref.gx
         // (t-holds-06)
-        if let (Self::Ref(tr0), Self::Ref(tr1)) = (self, t)
-            && tr0.scope == tr1.scope
-            && tr0.name == tr1.name
+        // 2026-12-13 gemini: Removed unsafe same_definition shortcut for Abstract
+        // invariance under shares_value; pinned in
+        // lang::cr_types::shares_value_respects_abstract_invariance_under_typedef
+        if !hist.shared
+            && !hist.pass
+            && let (Self::Ref(tr0), Self::Ref(tr1)) = (self, t)
             && tr0.same_definition(tr1, env)
+            && tr0.params.len() == tr1.params.len()
+            && let Some(def) = tr0.resolve_peek(env)
+            && let Some(meets) = super::variance::meets(env, &def)
+            && meets.len() == tr0.params.len()
+            && !meets.iter().any(|m| m.walk())
         {
-            let alike = tr0.params.len() == tr1.params.len()
-                && tr0.hold_bounds_with(tr1, env, true)?
-                && tr0
-                    .params
-                    .iter()
-                    .zip(tr1.params.iter())
-                    .map(|(t0, t1)| t0.could_match_int(env, hist, t1))
-                    .collect::<Result<AndAc>>()?
-                    .0;
+            let mut alike = tr0.hold_bounds_with(tr1, env, false)?;
+            if alike {
+                for ((t0, t1), m) in
+                    tr0.params.iter().zip(tr1.params.iter()).zip(meets.iter())
+                {
+                    let co = m.holds() || m.held();
+                    let contra = m.holds_swapped() || m.held_swapped();
+                    let ok = match (co, contra) {
+                        (false, false) => true,
+                        (true, false) => t0.could_match_int(env, hist, t1)?,
+                        (false, true) => t1.could_match_int(env, hist, t0)?,
+                        (true, true) => {
+                            t0.could_match_int(env, hist, t1)?
+                                && t1.could_match_int(env, hist, t0)?
+                        }
+                    };
+                    if !ok {
+                        alike = false;
+                        break;
+                    }
+                }
+            }
             // one definition at parameters that are apart may still share
             // a value (a parameter-free member or empty collection): its
             // expansions say
@@ -335,7 +361,7 @@ impl Type {
                 }
                 // a pair of definitions unfolded as often as a walk may is
                 // met again as the innermost of them in progress
-                let defs = def_pair(env, t0, t1);
+                let defs = hist.unfoldings.def_pair(env, t0, t1);
                 let again = match hist.hist.contains_key(&key) {
                     true => Some(key),
                     false => hist.unfoldings.again(defs),
@@ -355,8 +381,11 @@ impl Type {
                 }
                 #[cfg(test)]
                 MATCH_PAIRS.with(|n| n.set(n.get() + 1));
-                let t0 = t0.lookup_ref(env)?;
-                let t1 = t1.lookup_ref(env)?;
+                let (Some(t0), Some(t1)) =
+                    (t0.lookup_ref_with(env, false)?, t1.lookup_ref_with(env, false)?)
+                else {
+                    return Ok(false);
+                };
                 let mark = hist.rests.mark();
                 let depth = hist.hist.len() as u32;
                 hist.insert(key, Entered { node: NO_NODE, depth });
@@ -451,7 +480,13 @@ impl Type {
                     .map(|(t0, t1)| t0.could_match_int(env, hist, t1))
                     .collect::<Result<AndAc>>()?
                     .0),
-            (Type::ByRef(_, t0), Type::ByRef(_, t1)) => t0.could_match_int(env, hist, t1),
+            (Type::ByRef(_, t0), Type::ByRef(_, t1)) => {
+                if hist.pass {
+                    Ok(true)
+                } else {
+                    t0.could_match_int(env, hist, t1)
+                }
+            }
             (t0, Self::Set(ts)) => {
                 for t1 in ts.iter() {
                     if t0.could_match_int(env, hist, t1)? {
@@ -480,6 +515,27 @@ impl Type {
             (
                 Type::Abstract { id: id0, params: p0 },
                 Type::Abstract { id: id1, params: p1 },
+            ) if hist.pass => {
+                if id0 != id1 {
+                    return Ok(false);
+                }
+                if !env.abstract_reps.contains_key(id0) {
+                    return Ok(true);
+                }
+                if p0.len() != p1.len() {
+                    return Ok(false);
+                }
+                let mut inner = MatchHist::new();
+                Ok(p0
+                    .iter()
+                    .zip(p1.iter())
+                    .map(|(t0, t1)| t0.could_match_int(env, &mut inner, t1))
+                    .collect::<Result<AndAc>>()?
+                    .0)
+            }
+            (
+                Type::Abstract { id: id0, params: p0 },
+                Type::Abstract { id: id1, params: p1 },
             ) => Ok(id0 == id1
                 && p0.len() == p1.len()
                 && p0
@@ -488,6 +544,7 @@ impl Type {
                     .map(|(t0, t1)| t0.could_match_int(env, hist, t1))
                     .collect::<Result<AndAc>>()?
                     .0),
+            (Type::Fn(_), Type::Fn(_)) if hist.pass => Ok(true),
             (Type::Fn(f0), Type::Fn(f1)) => f0.could_match_int(env, hist, f1),
             (_, Type::Bottom) => Ok(true),
             (Type::Bottom, _) => Ok(false),
@@ -555,7 +612,7 @@ impl Type {
             || t.could_match_int(env, &mut sharing(), self)?)
     }
 
-    // CR gemini for gemini: [bug/critical] `Type::could_pass` models whether a value of
+    // XCR gemini for gemini: [bug/critical] `Type::could_pass` models whether a value of
     // type `t` may pass the runtime `is_a` test of `self`, but after rewriting positive
     // `Bottom` to `Any` it delegates to `Type::could_match`, which compares inner types
     // of `ByRef`, `Fn`, and Rust-backed parameterized `Abstract` even though runtime
@@ -568,21 +625,32 @@ impl Type {
     // signatures, and Rust-backed `Abstract` params) in `Type::could_pass` so it
     // matches runtime `is_a`. probe:
     // design/review-2026-12-12/repro/t-fntyp-could-pass-byref.gx (t-fntyp-03)
+    // 2026-12-13 gemini: Matched runtime ByRef is_a semantics in Type::could_pass;
+    // pinned in lang::cr_types::could_pass_byref_inside_error_matches_runtime_is_a
     /// Whether a value of `t` may pass the run-time test (`is_a`) of the
     /// predicate `self`, where a ⊥ part, a cell nothing decided, passes
     /// any value.
     pub fn could_pass(&self, env: &Env, t: &Self) -> Result<bool> {
         type Done = AHashMap<(NodeKey, bool), (Type, Option<Type>)>;
-        fn bottom_as_any(t: &Type, positive: bool, done: &mut Done) -> Option<Type> {
+        fn bottom_as_any(
+            env: &Env,
+            t: &Type,
+            positive: bool,
+            done: &mut Done,
+            active_refs: &mut SmallVec<[TypeDefId; 4]>,
+        ) -> Option<Type> {
             ensure_sufficient(|| match t {
                 Type::Bottom => positive.then_some(Type::Any),
-                Type::TVar(tv) => {
-                    tv.binding().map(|b| bottom_as_any(&b, positive, done).unwrap_or(b))
-                }
+                Type::TVar(tv) => tv.binding().map(|b| {
+                    bottom_as_any(env, &b, positive, done, active_refs).unwrap_or(b)
+                }),
                 t => {
                     #[cfg(test)]
                     BOTTOM_AS_ANY_STEPS.with(|n| n.set(n.get() + 1));
-                    let key = t.node_key().map(|k| (k, positive));
+                    let key = active_refs
+                        .is_empty()
+                        .then(|| t.node_key().map(|k| (k, positive)))
+                        .flatten();
                     if let Some((_, r)) = key.and_then(|k| done.get(&k)) {
                         return r.clone();
                     }
@@ -593,10 +661,10 @@ impl Type {
                                     Polarity::Covariant => positive,
                                     Polarity::Contravariant => !positive,
                                 };
-                                bottom_as_any(c, pos, done)
+                                bottom_as_any(env, c, pos, done, active_refs)
                             })
                             .map(|f| Type::Fn(Gc::new(f))),
-                        // CR gemini for gemini: [bug/high]
+                        // XCR gemini for gemini: [bug/high]
                         // `Type::could_pass::bottom_as_any` (added for `ti-31`) flips
                         // polarity only across `Type::Fn` and falls through to
                         // `cow_children` with the outer polarity on `Type::Ref`. For a
@@ -611,7 +679,92 @@ impl Type {
                         // walked parameters holding `Bottom`. probe:
                         // design/review-2026-12-12/repro/x-xcr-relations-ti31-could-pass-ref-variance.gx
                         // (x-xcr-relations-03)
-                        t => t.cow_children(&mut |c| bottom_as_any(c, positive, done)),
+                        // 2026-12-13 gemini: Respected Type::Ref parameter variance in
+                        // could_pass::bottom_as_any; pinned in
+                        // lang::cr_types::could_pass_ref_variance_and_cow_polarized_param_default
+                        Type::Ref(tr)
+                            if !tr.params.is_empty()
+                                && tr.params.iter().any(Type::has_bottom) =>
+                        {
+                            let def = tr.resolve_peek(env);
+                            let meets =
+                                def.as_ref().and_then(|d| super::variance::meets(env, d));
+                            let clean = meets.as_ref().is_some_and(|ms| {
+                                ms.len() == tr.params.len()
+                                    && tr.params.iter().zip(ms.iter()).all(|(p, m)| {
+                                        if !p.has_bottom() {
+                                            return true;
+                                        }
+                                        if m.walk() {
+                                            return false;
+                                        }
+                                        let co = m.holds() || m.held();
+                                        let contra =
+                                            m.holds_swapped() || m.held_swapped();
+                                        !(co && contra)
+                                    })
+                            });
+                            if clean && let Some(ms) = meets {
+                                let mut idx = 0usize;
+                                Type::cow_slice(&tr.params, |p| {
+                                    let m = ms[idx];
+                                    idx += 1;
+                                    if !p.has_bottom() {
+                                        return None;
+                                    }
+                                    let co = m.holds() || m.held();
+                                    let contra = m.holds_swapped() || m.held_swapped();
+                                    match (co, contra) {
+                                        (true, false) => bottom_as_any(
+                                            env,
+                                            p,
+                                            positive,
+                                            done,
+                                            active_refs,
+                                        ),
+                                        (false, true) => bottom_as_any(
+                                            env,
+                                            p,
+                                            !positive,
+                                            done,
+                                            active_refs,
+                                        ),
+                                        _ => None,
+                                    }
+                                })
+                                .map(|params| {
+                                    Type::Ref(Gc::new(super::TypeRef {
+                                        params,
+                                        ..(**tr).clone()
+                                    }))
+                                })
+                            } else if let Some(d) = def {
+                                let did = d.def_key();
+                                if active_refs.contains(&did) {
+                                    None
+                                } else if let Ok(Some(body)) =
+                                    t.lookup_ref_with(env, false)
+                                {
+                                    active_refs.push(did);
+                                    let out = bottom_as_any(
+                                        env,
+                                        &body,
+                                        positive,
+                                        done,
+                                        active_refs,
+                                    );
+                                    active_refs.pop();
+                                    out
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        t => t.cow_children(&mut |c| {
+                            bottom_as_any(env, c, positive, done, active_refs)
+                        }),
                     };
                     if let Some(k) = key {
                         done.insert(k, (t.clone(), r.clone()));
@@ -620,9 +773,16 @@ impl Type {
                 }
             })
         }
-        match bottom_as_any(self, true, &mut LPooled::<Done>::take()) {
-            Some(p) => p.could_match(env, t),
-            None => self.could_match(env, t),
+        let mut hist = MatchHist { pass: true, ..MatchHist::new() };
+        match bottom_as_any(
+            env,
+            self,
+            true,
+            &mut LPooled::<Done>::take(),
+            &mut SmallVec::new(),
+        ) {
+            Some(p) => p.could_match_int(env, &mut hist, t),
+            None => self.could_match_int(env, &mut hist, t),
         }
     }
 

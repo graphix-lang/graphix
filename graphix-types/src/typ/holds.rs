@@ -14,9 +14,13 @@
 //! hold each other but where both are themselves alone: then only through
 //! their bounds.
 
-use super::{Bound, FnType, Mutability, TVar, TextRefusal, Type, node_addr};
+use super::{
+    AbstractId, Bound, CoreTrait, DefSlice, DefaultType, FnType, Mutability, TVar, Type,
+    TypeDefId, node_addr,
+    tvar::{RigidCheck, RigidGate},
+};
 use crate::{AddrSet, Gc, GcSlice, env::Env, stack::ensure_sufficient};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
@@ -66,20 +70,24 @@ const REFUSED: usize = usize::MAX - 1;
 
 struct Holds<'e> {
     env: &'e Env,
-    /// Pairs of names taken to hold, whose expansions are new nodes each
-    /// time: the pair under a walk, by its depth, and each one a walk
-    /// found to hold, by the outermost assumption it relied on.
+    /// Completed pairs of names taken to hold, keyed with `inst_ver`.
     names: LPooled<AHashMap<(Side, Side, bool, usize), usize>>,
-    /// Open/made cell pairs under or answered by this walk, breaking cycles
-    /// in mutual TVar bounds with the same assumption tracking as [`Self::names`].
+    /// Active coinductive name-pair assumptions in progress (unkeyed by `inst_ver`
+    /// so speculative `try_with` rollback cannot hide enclosing active cycles).
+    active_names: LPooled<AHashMap<(Side, Side, bool), usize>>,
+    /// Completed open/made cell pairs, keyed with `inst_ver`.
     cell_pairs: LPooled<AHashMap<(usize, usize, bool, usize), usize>>,
-    /// Active `(open_cell, rhs_ident, invariant, inst_ver, depth)` walks.
-    open_through: SmallVec<[(usize, Side, bool, usize, usize); 8]>,
+    /// Active coinductive cell-pair assumptions in progress.
+    active_cell_pairs: LPooled<AHashMap<(usize, usize, bool), usize>>,
+    /// Active `(open_cell, rhs_ident, invariant, depth)` walks.
+    open_through: SmallVec<[(usize, Side, bool, usize); 8]>,
     /// Active rigid cells being expanded in [`Self::by_bounds`].
     through: SmallVec<[usize; 8]>,
-    /// Open quantifiers of the holding side of [`Self::function`], treated
-    /// as rigid for the body walk.
-    skolems: SmallVec<[usize; 4]>,
+    /// Open quantifiers of the holding side of [`Self::function`], with the
+    /// function nesting depth that introduced each skolem.
+    skolems: SmallVec<[(usize, u32); 4]>,
+    /// Current nesting depth of [`Self::function`] scopes.
+    fn_depth: u32,
     /// Each node's identity per substitution version, once.
     idents: LPooled<AHashMap<(usize, usize), Side>>,
     /// Answers by pair of nodes and substitution version, the nodes kept so
@@ -94,9 +102,9 @@ struct Holds<'e> {
     /// took.
     trail: LPooled<Vec<Undo>>,
     /// Local instantiation of own quantifiers on the held side of
-    /// [`Self::function`]: `None` while still unchosen, `Some(t)` once
-    /// met.
-    inst: LPooled<AHashMap<usize, Option<Type>>>,
+    /// [`Self::function`]: `(introducing_depth, None)` while unchosen,
+    /// `(introducing_depth, Some(t))` once met.
+    inst: LPooled<AHashMap<usize, (u32, Option<Type>)>>,
     /// Version of [`Self::inst`]: `0` when empty, strictly fresh on every
     /// non-empty change so memos and identities never cross substitutions.
     inst_ver: usize,
@@ -191,10 +199,13 @@ impl<'e> Holds<'e> {
         Holds {
             env,
             names: LPooled::take(),
+            active_names: LPooled::take(),
             cell_pairs: LPooled::take(),
+            active_cell_pairs: LPooled::take(),
             open_through: SmallVec::new(),
             through: SmallVec::new(),
             skolems: SmallVec::new(),
+            fn_depth: 0,
             memo: LPooled::take(),
             trail: LPooled::take(),
             inst: LPooled::take(),
@@ -211,6 +222,11 @@ impl<'e> Holds<'e> {
         }
     }
 
+    fn pin(&mut self, t: Type) -> Type {
+        self.keep.push(t.clone());
+        t
+    }
+
     fn bump_inst(&mut self) {
         if self.inst.is_empty() && self.skolems.is_empty() {
             self.inst_ver = 0;
@@ -218,10 +234,6 @@ impl<'e> Holds<'e> {
             self.inst_epoch += 1;
             self.inst_ver = self.inst_epoch;
         }
-    }
-
-    fn is_rigid(&self, tv: &TVar) -> bool {
-        tv.is_rigid() || self.skolems.contains(&tv.cell_addr())
     }
 
     /// `t` with top cell bindings and local quantifier substitutions followed.
@@ -232,7 +244,7 @@ impl<'e> Holds<'e> {
         }
         loop {
             let Type::TVar(tv) = &*cur else { return cur };
-            let Some(Some(next)) = self.inst.get(&tv.cell_addr()) else {
+            let Some((_, Some(next))) = self.inst.get(&tv.cell_addr()) else {
                 return cur;
             };
             cur = Cow::Owned(decided(next).into_owned());
@@ -240,13 +252,14 @@ impl<'e> Holds<'e> {
     }
 
     fn is_unbound_quant(&self, tv: &TVar) -> bool {
-        matches!(self.inst.get(&tv.cell_addr()), Some(None))
+        matches!(self.inst.get(&tv.cell_addr()), Some((_, None)))
     }
 
-    fn occurs(&self, addr: usize, t: &Type) -> bool {
+    fn occurs_or_escapes(&self, addr: usize, quant_depth: u32, t: &Type) -> bool {
         fn go(
             h: &Holds<'_>,
             addr: usize,
+            quant_depth: u32,
             t: &Type,
             seen: &mut AddrSet,
         ) -> ControlFlow<()> {
@@ -254,23 +267,40 @@ impl<'e> Holds<'e> {
                 let t = h.decided_inst(t);
                 let t = &*t;
                 match t {
-                    Type::TVar(tv) if tv.cell_addr() == addr => ControlFlow::Break(()),
-                    Type::TVar(_) => ControlFlow::Continue(()),
+                    Type::TVar(tv) => {
+                        let a = tv.cell_addr();
+                        if a == addr
+                            || h.skolems
+                                .iter()
+                                .any(|&(sa, sd)| sa == a && sd > quant_depth)
+                            || matches!(
+                                h.inst.get(&a),
+                                Some(&(qd, None)) if qd > quant_depth
+                            )
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    }
                     t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
                         ControlFlow::Continue(())
                     }
-                    t => t.try_for_each_child(&mut |c| go(h, addr, c, seen)),
+                    t => t.try_for_each_child(&mut |c| go(h, addr, quant_depth, c, seen)),
                 }
             })
         }
-        go(self, addr, t, &mut LPooled::take()).is_break()
+        go(self, addr, quant_depth, t, &mut LPooled::take()).is_break()
     }
 
     fn bind_quantifier(&mut self, addr: usize, target: &Type) -> bool {
-        if self.occurs(addr, target) {
+        let Some(&(quant_depth, None)) = self.inst.get(&addr) else {
+            return false;
+        };
+        if self.occurs_or_escapes(addr, quant_depth, target) {
             return false;
         }
-        self.inst.insert(addr, Some(target.clone()));
+        self.inst.insert(addr, (quant_depth, Some(target.clone())));
         self.trail.push(Undo::Inst(addr));
         self.bump_inst();
         true
@@ -380,7 +410,7 @@ impl<'e> Holds<'e> {
                         self.cell_pairs.remove(&k);
                     }
                     Undo::Inst(addr) => {
-                        if let Some(slot) = self.inst.get_mut(&addr) {
+                        if let Some((_, slot)) = self.inst.get_mut(&addr) {
                             *slot = None;
                             undone_inst = true;
                         }
@@ -425,7 +455,7 @@ impl<'e> Holds<'e> {
     }
 
     fn cell(&self, tv: &TVar) -> Cell {
-        if self.is_rigid(tv) {
+        if tv.is_rigid() {
             Cell::Rigid
         } else if super::bounds::made(&Type::TVar(tv.clone())) {
             match self.invariant {
@@ -469,6 +499,18 @@ impl<'e> Holds<'e> {
             (_, T::Bound(_)) => Ok(false),
             (T::Hole, T::Hole) => Ok(true),
             (T::Hole, _) | (_, T::Hole) => Ok(false),
+            (T::TVar(x), T::TVar(y))
+                if self.is_unbound_quant(x) && self.is_unbound_quant(y) =>
+            {
+                let (xa, ya) = (x.cell_addr(), y.cell_addr());
+                let dx = self.inst[&xa].0;
+                let dy = self.inst[&ya].0;
+                if dx >= dy {
+                    Ok(self.bind_quantifier(xa, b))
+                } else {
+                    Ok(self.bind_quantifier(ya, a))
+                }
+            }
             (T::TVar(x), _) if self.is_unbound_quant(x) => {
                 Ok(self.bind_quantifier(x.cell_addr(), b))
             }
@@ -484,8 +526,13 @@ impl<'e> Holds<'e> {
                 // at least (its lower bounds), and what it may be at most
                 // where it says (one of its own bounds)
                 _ => {
-                    let key =
-                        (x.cell_addr(), y.cell_addr(), self.invariant, self.inst_ver);
+                    let active_key = (x.cell_addr(), y.cell_addr(), self.invariant);
+                    if let Some(&d) = self.active_cell_pairs.get(&active_key) {
+                        self.relied = self.relied.min(d);
+                        return Ok(true);
+                    }
+                    let entry_ver = self.inst_ver;
+                    let key = (active_key.0, active_key.1, active_key.2, entry_ver);
                     match self.cell_pairs.get(&key) {
                         Some(&REFUSED) => return Ok(false),
                         Some(&d) => {
@@ -495,7 +542,7 @@ impl<'e> Holds<'e> {
                         None => (),
                     }
                     let depth = self.depth;
-                    self.cell_pairs.insert(key, depth);
+                    self.active_cell_pairs.insert(active_key, depth);
                     let before = std::mem::replace(&mut self.relied, NONE);
                     let res = (|| -> Result<bool> {
                         let (lower, upper) = (y.cell_lower(), y.cell_above());
@@ -520,14 +567,13 @@ impl<'e> Holds<'e> {
                         }
                         Ok(true)
                     })();
+                    self.active_cell_pairs.remove(&active_key);
                     let relied = match self.relied {
                         d if d >= depth => NONE,
                         d => d,
                     };
                     self.relied = before.min(relied);
-                    if self.inst_ver != key.3 {
-                        self.cell_pairs.remove(&key);
-                    } else {
+                    if self.inst_ver == entry_ver {
                         match &res {
                             Ok(true) => {
                                 self.cell_pairs.insert(key, relied);
@@ -538,9 +584,7 @@ impl<'e> Holds<'e> {
                             Ok(false) => {
                                 self.cell_pairs.insert(key, REFUSED);
                             }
-                            Err(_) => {
-                                self.cell_pairs.remove(&key);
-                            }
+                            Err(_) => (),
                         }
                     }
                     res
@@ -555,16 +599,16 @@ impl<'e> Holds<'e> {
                 },
                 Cell::Open => {
                     let b_id = self.ident(b);
-                    let key = (x.cell_addr(), b_id, self.invariant, self.inst_ver);
-                    if let Some(&(_, _, _, _, d)) = self
+                    let key = (x.cell_addr(), b_id, self.invariant);
+                    if let Some(&(_, _, _, d)) = self
                         .open_through
                         .iter()
-                        .find(|&&(a, bi, inv, ver, _)| (a, bi, inv, ver) == key)
+                        .find(|&&(a, bi, inv, _)| (a, bi, inv) == key)
                     {
                         self.relied = self.relied.min(d);
                         return Ok(true);
                     }
-                    self.open_through.push((key.0, key.1, key.2, key.3, self.depth));
+                    self.open_through.push((key.0, key.1, key.2, self.depth));
                     let res = (|| -> Result<bool> {
                         for c in x.cell_above().iter() {
                             if !self.go(c, b)? {
@@ -594,8 +638,8 @@ impl<'e> Holds<'e> {
                 },
             },
             (T::Ref(_), _) | (_, T::Ref(_)) => self.expanded(a, b),
-            (T::App(c, x), b) | (b, T::App(c, x)) if Type::app_filled(c, x).is_some() => {
-                // CR gemini for gemini: [bug/critical] `Holds::step` allocates a
+            (T::App(..), _) | (_, T::App(..)) => {
+                // XCR gemini for gemini: [bug/critical] `Holds::step` allocates a
                 // temporary `Type` via `Type::app_filled`, passes it into `Holds::go`
                 // (caching its raw `node_addr` in `Holds::idents` and `Holds::memo`),
                 // and drops it without retaining it in `Holds::keep`; `Holds::expand`
@@ -611,16 +655,29 @@ impl<'e> Holds<'e> {
                 // `Holds::go`, `Holds::ident`, or `Holds::attempt`. probe:
                 // design/review-2026-12-12/repro/t-holds-app-filled-addr-reuse.sh
                 // (t-holds-01)
-                let filled = Type::app_filled(c, x).expect("filled");
-                match matches!(a, T::App(..)) {
-                    true => self.go(&filled, b),
-                    false => self.go(b, &filled),
+                // 2026-12-13 gemini: Pinned temporary
+                // app_filled/expand/matching_heads/alternatives_at types into
+                // Holds::keep; pinned in
+                // lang::cr_types::repl_app_filled_temp_not_aliased_and_seq_fn_first_call_succeeds
+                if let T::App(c, x) = a
+                    && let Some(filled) = Type::app_filled(c, x)
+                {
+                    let filled = self.pin(filled);
+                    return self.go(&filled, b);
+                }
+                if let T::App(c, x) = b
+                    && let Some(filled) = Type::app_filled(c, x)
+                {
+                    let filled = self.pin(filled);
+                    return self.go(a, &filled);
+                }
+                match (a, b) {
+                    (T::App(c0, x0), T::App(c1, x1)) => {
+                        Ok(self.equal(c0, c1)? && self.equal(x0, x1)?)
+                    }
+                    _ => Ok(false),
                 }
             }
-            (T::App(c0, x0), T::App(c1, x1)) => {
-                Ok(self.equal(c0, c1)? && self.equal(x0, x1)?)
-            }
-            (T::App(..), _) | (_, T::App(..)) => Ok(false),
             (T::Bottom, T::Set(ms)) => self.all(a, ms),
             (T::Bottom, _) => Ok(false),
             (T::Any, _) => Ok(true),
@@ -827,8 +884,13 @@ impl<'e> Holds<'e> {
             let m = self.decided_inst(&m).into_owned();
             match &m {
                 Type::Set(inner) => stack.extend(inner.iter().rev().cloned()),
-                Type::App(c, x) if Type::app_filled(c, x).is_some() => {
-                    stack.push(Type::app_filled(c, x).expect("filled"));
+                Type::App(c, x) => {
+                    if let Some(filled) = Type::app_filled(c, x) {
+                        let filled = self.pin(filled);
+                        stack.push(filled);
+                    } else if let Some(parts) = same_head_parts(b, &m) {
+                        heads.push(parts);
+                    }
                 }
                 Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
                     let id = self.ident(&m);
@@ -928,11 +990,11 @@ impl<'e> Holds<'e> {
         if let Type::App(c, x) = &t
             && let Some(filled) = Type::app_filled(c, x)
         {
-            t = filled;
+            t = self.pin(filled);
         }
         if by_bound
             && let Type::TVar(v) = &t
-            && self.is_rigid(v)
+            && v.is_rigid()
             && !self.through.contains(&v.cell_addr())
             && let [bound] = &v
                 .cell_above()
@@ -1044,7 +1106,7 @@ impl<'e> Holds<'e> {
                         && r1.hold_bounds_of(self.env, &d1, false)?),
                 };
             }
-            // CR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
+            // XCR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
             // bugs: (1) the equal-params shortcut runs `self.equal(x, y)` without
             // saving/rolling back `self.trail`/`self.inst`, committing speculative
             // `own` quantifier bindings if a later param fails before falling back to
@@ -1070,6 +1132,8 @@ impl<'e> Holds<'e> {
             // assumptions into an active stack keyed by `(Side, Side, invariant)`—since `Holds::ident`
             // already follows `decided_inst`—distinct from `inst_ver`-keyed completed memo entries, and
             // do the same for `self.cell_pairs` and `self.open_through`. Found by reading; not run.
+            // 2026-12-13 gemini: Split Holds::active_names/active_cell_pairs from inst_ver-keyed memos
+            // and cleared inst_ver on open_through; verified across graphix-types and graphix-tests
             let same = self.try_with(|h| {
                 for (x, y) in r0.params.iter().zip(r1.params.iter()) {
                     if !h.equal(x, y)? {
@@ -1091,8 +1155,13 @@ impl<'e> Holds<'e> {
         let (Some(ea), Some(eb)) = (self.expand(a)?, self.expand(b)?) else {
             return Ok(false);
         };
+        let active_key = (self.ident(a), self.ident(b), self.invariant);
+        if let Some(&d) = self.active_names.get(&active_key) {
+            self.relied = self.relied.min(d);
+            return Ok(true);
+        }
         let entry_ver = self.inst_ver;
-        let key = (self.ident(a), self.ident(b), self.invariant, entry_ver);
+        let key = (active_key.0, active_key.1, active_key.2, entry_ver);
         match self.names.get(&key) {
             Some(&REFUSED) => return Ok(false),
             Some(d) => {
@@ -1116,30 +1185,30 @@ impl<'e> Holds<'e> {
         *self.steps.entry(def_pair).or_insert(0) += 1;
         // the name pair is assumed at this walk's depth
         let depth = self.depth;
-        self.names.insert(key, depth);
+        self.active_names.insert(active_key, depth);
         let before = std::mem::replace(&mut self.relied, NONE);
-        let r = self.go(&ea, &eb)?;
+        let r = self.go(&ea, &eb);
+        self.active_names.remove(&active_key);
         let relied = match self.relied {
             d if d >= depth => NONE,
             d => d,
         };
         self.relied = before.min(relied);
-        if self.inst_ver != entry_ver {
-            self.names.remove(&key);
-        } else {
-            match r {
-                true => {
+        if self.inst_ver == entry_ver {
+            match &r {
+                Ok(true) => {
                     self.names.insert(key, relied);
                     if relied != NONE {
                         self.trail.push(Undo::Name(key));
                     }
                 }
-                false => {
+                Ok(false) => {
                     self.names.insert(key, REFUSED);
                 }
+                Err(_) => (),
             }
         }
-        Ok(r)
+        r
     }
 
     /// `t`'s identity: its structure, each cell by itself, not by its
@@ -1224,7 +1293,7 @@ impl<'e> Holds<'e> {
                 Type::Variant(tag, _, _) => tag.hash(&mut h),
                 Type::ByRef(m, _) => matches!(m, Mutability::Mut).hash(&mut h),
                 Type::Fn(f) => {
-                    // CR gemini for gemini: [bug/critical] `Holds::ident` appends
+                    // XCR gemini for gemini: [bug/critical] `Holds::ident` appends
                     // `a.kind.own_default()` into a flat `parts` list for `Type::Fn`
                     // while hashing only `a.has_default()` (a bool) instead of the
                     // `DefaultType` variant (`None`, `Param`, `Each`, `Of`). Distinct
@@ -1240,15 +1309,24 @@ impl<'e> Holds<'e> {
                     // `!f.quantifiers.is_empty()`. probe:
                     // design/review-2026-12-12/repro/t-holds-fn-default-ident-collision.gx
                     // (t-holds-03)
+                    // 2026-12-13 gemini: Included DefaultType kind tags and quantifier
+                    // presence in Holds::ident; pinned in
+                    // lang::cr_types::holds_fn_default_ident_distinguishes_param_vs_of
                     for a in f.args.iter() {
                         a.kind.name().hash(&mut h);
-                        a.has_default().hash(&mut h);
+                        let def_tag: u8 = match a.kind.default() {
+                            None => 0,
+                            Some(DefaultType::Param) => 1,
+                            Some(DefaultType::Each) => 2,
+                            Some(DefaultType::Of(_)) => 3,
+                        };
+                        def_tag.hash(&mut h);
                         a.is_positional().hash(&mut h);
                     }
                     f.vargs.is_some().hash(&mut h);
                     // its quantifiers' bounds are its own: a function type
                     // with them is itself alone
-                    if !f.constraint_view().is_empty() {
+                    if !f.quantifiers.is_empty() || !f.constraint_view().is_empty() {
                         node_addr(t).hash(&mut h);
                     }
                 }
@@ -1270,7 +1348,8 @@ impl<'e> Holds<'e> {
             return Ok(Some(t.clone()));
         }
         if !self.inst.is_empty() {
-            return t.lookup_ref_with(self.env, false);
+            let e = t.lookup_ref_with(self.env, false)?;
+            return Ok(e.map(|e| self.pin(e)));
         }
         let key = self.ident(t);
         if let Some(e) = self.expansions.get(&key) {
@@ -1290,32 +1369,29 @@ impl<'e> Holds<'e> {
         };
         let t = &*t;
         let env = self.env;
-        if let Type::TVar(tv) = t
-            && tv.binding().is_none()
-            && ((self.sealed && tv.is_rigid()) || self.skolems.contains(&tv.cell_addr()))
-        {
-            return tv.conjunct_implies(env, &Type::Bound(p));
-        }
-        let sealed = self.sealed;
-        let text_ok = || match t.text_refusal(env) {
-            None => true,
-            Some(TextRefusal::Untagged { member: Type::TVar(ref tv), .. })
-                if sealed && tv.binding().is_none() =>
-            {
-                true
-            }
-            Some(_) => false,
+        let rigid = if self.sealed {
+            RigidCheck::All
+        } else if !self.skolems.is_empty() {
+            RigidCheck::Skolems
+        } else {
+            RigidCheck::None
         };
         Ok(match p {
-            Bound::Concrete => t.concrete_holds(env),
-            Bound::Data => t.data_holds(env),
-            Bound::Function => t.function_holds(env, false)?,
-            Bound::Singleton => t.singleton_holds(env, false)?,
-            Bound::OneNumber => t.one_number_holds(env, false, sealed)?,
-            Bound::NoError => !t.may_be_error(env, false, sealed)?,
-            Bound::Discernible => t.discernible(env, false),
-            Bound::Ordered => t.discernible(env, true),
-            // CR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
+            Bound::Concrete => {
+                t.concrete_holds(env) && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::Data => t.data_holds(env) && check_fixed_vars(env, p, t, rigid)?,
+            Bound::Function => t.function_holds(env, false, rigid)?,
+            Bound::Singleton => t.singleton_holds(env, false, rigid)?,
+            Bound::OneNumber => t.one_number_holds(env, false, rigid)?,
+            Bound::NoError => !t.may_be_error(env, false, rigid)?,
+            Bound::Discernible => {
+                t.discernible(env, false) && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::Ordered => {
+                t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
+            }
+            // XCR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
             // returns `true` for `Bound::JsonData | Bound::TomlData`, letting invalid
             // types bypass validation via `Type::implies` (`contains.rs`) and
             // `holds_sealed` (`bounds/mod.rs`). Repro: `let f = 'a: [i64, string]
@@ -1351,12 +1427,23 @@ impl<'e> Holds<'e> {
             // `Solving::relate_in`/`hold_declared_in`/`generalize`, and avoid
             // short-circuiting `text_ok` before later concrete refusals). probe:
             // design/review-2026-12-12/repro/t-tvar-a-predicate-container-divergence.gx
-            Bound::JsonData => text_ok(),
-            Bound::TomlData => text_ok() && t.toml_write_refusal(env).is_none(),
+            // 2026-12-13 gemini: Added RigidCheck/check_fixed_vars and
+            // text_refusal_sealed/has_unsupported_toml_leaf for rigid variables under
+            // containers; pinned in
+            // lang::cr_types::predicate_refuses_rigid_var_inside_container_without_bound
+            Bound::JsonData => {
+                t.text_refusal_sealed(env, self.sealed).is_none()
+                    && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::TomlData => {
+                t.text_refusal_sealed(env, self.sealed).is_none()
+                    && t.toml_write_refusal(env).is_none()
+                    && check_fixed_vars(env, p, t, rigid)?
+            }
         })
     }
 
-    // CR gemini for gemini: [bug/high] `Holds::function` never skolemizes
+    // XCR gemini for gemini: [bug/high] `Holds::function` never skolemizes
     // `f0.quantifiers` (and skips collecting them altogether when `f1.quantifiers` is
     // empty), leaving `f0`'s quantifiers as `Cell::Open` in `Holds::cell` once
     // `bounds::end` clears `c.solving`. Thus `holds_fn(env, fn<'a: Any>(x: 'a) -> 'a,
@@ -1386,6 +1473,9 @@ impl<'e> Holds<'e> {
     // under sealed semantics) and record quantifier scope depth on `inst` and
     // `skolems` so `Holds::bind_quantifier` rejects targets mentioning a deeper
     // skolem. Found by reading; not run.
+    // 2026-12-13 gemini: Tracked fn_depth and (addr, depth) skolems with thread-local
+    // open_local_rigid and occurs_or_escapes in Holds::function; pinned in
+    // typ::tests::holds_function_skolemizes_outer_quantifiers_and_checks_escape
     /// A function of type `f1` serves where `f0` is wanted: every call of
     /// `f0`'s shape is one `f1` takes, a label `f0` lets a caller leave out
     /// one `f1` defaults; parameters the other way, defaults, result and
@@ -1393,16 +1483,16 @@ impl<'e> Holds<'e> {
     /// `f0` are held rigid and own quantifiers of `f1` are instantiated
     /// locally to this walk.
     fn function(&mut self, f0: &FnType, f1: &FnType) -> Result<bool> {
-        let mut added_skolems: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut added_skolems: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
         if !f0.quantifiers.is_empty() {
             f0.each_quantifier(|_, tv| {
                 if let Some(open) = tv.open_cell() {
                     let addr = open.cell_addr();
                     if !self.inst.contains_key(&addr)
-                        && !self.skolems.contains(&addr)
-                        && !added_skolems.contains(&addr)
+                        && !self.skolems.iter().any(|&(a, _)| a == addr)
+                        && !added_skolems.iter().any(|(_, a)| *a == addr)
                     {
-                        added_skolems.push(addr);
+                        added_skolems.push((open, addr));
                     }
                 }
             });
@@ -1413,8 +1503,8 @@ impl<'e> Holds<'e> {
                 if let Some(open) = tv.open_cell() {
                     let addr = open.cell_addr();
                     if !self.inst.contains_key(&addr)
-                        && !self.skolems.contains(&addr)
-                        && !added_skolems.contains(&addr)
+                        && !self.skolems.iter().any(|&(a, _)| a == addr)
+                        && !added_skolems.iter().any(|(_, a)| *a == addr)
                         && !own.iter().any(|(_, a)| *a == addr)
                     {
                         own.push((open, addr));
@@ -1425,14 +1515,24 @@ impl<'e> Holds<'e> {
         if added_skolems.is_empty() && own.is_empty() {
             return self.function_body(f0, f1, &[]);
         }
+        self.fn_depth += 1;
+        let depth = self.fn_depth;
         let skolem_base = self.skolems.len();
         let trail_base = self.trail.len();
-        self.skolems.extend(added_skolems);
+        let gates: SmallVec<[RigidGate; 4]> = added_skolems
+            .iter()
+            .map(|(open, addr)| {
+                self.skolems.push((*addr, depth));
+                open.open_local_rigid()
+            })
+            .collect();
         for (_, addr) in own.iter() {
-            self.inst.insert(*addr, None);
+            self.inst.insert(*addr, (depth, None));
         }
         self.bump_inst();
         let r = self.function_body(f0, f1, &own);
+        drop(gates);
+        self.fn_depth -= 1;
         self.skolems.truncate(skolem_base);
         for (_, addr) in own.iter() {
             self.inst.remove(addr);
@@ -1470,7 +1570,7 @@ impl<'e> Holds<'e> {
                     if checked[idx] {
                         continue;
                     }
-                    let Some(Some(target)) = self.inst.get(addr).cloned() else {
+                    let Some((_, Some(target))) = self.inst.get(addr).cloned() else {
                         continue;
                     };
                     checked[idx] = true;
@@ -1488,6 +1588,176 @@ impl<'e> Holds<'e> {
         }
         Ok(true)
     }
+}
+
+/// Validate every rigid/skolem unbound variable reached by predicate `p`
+/// through transparent aliases, filled applications, containers, unions, and
+/// representation-inspected abstracts.
+fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<bool> {
+    if rigid == RigidCheck::None {
+        return Ok(true);
+    }
+    struct Walk<'e> {
+        env: &'e Env,
+        p: Bound,
+        bound: Type,
+        rigid: RigidCheck,
+        walked: LPooled<AHashSet<(usize, bool)>>,
+        keep: LPooled<Vec<Type>>,
+        seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice)>>,
+        seen_abs: LPooled<AHashSet<(AbstractId, DefSlice)>>,
+    }
+    impl Walk<'_> {
+        fn go(&mut self, t: &Type, nested: bool) -> Result<bool> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => self.go(&b, nested),
+                    None if self.rigid.is_fixed(tv) => {
+                        if self.p == Bound::TomlData && nested {
+                            if tv.conjunct_implies(self.env, &self.bound)? {
+                                return Ok(true);
+                            }
+                            let sealed = self.rigid == RigidCheck::All;
+                            return Ok(tv.cell_above().iter().any(|c| {
+                                !c.is_predicate()
+                                    && !c.is_trait_ref(self.env)
+                                    && !matches!(c, Type::Any)
+                                    && c.text_refusal_sealed(self.env, sealed).is_none()
+                                    && !c.has_unsupported_toml_leaf(self.env)
+                            }));
+                        }
+                        tv.conjunct_implies(self.env, &self.bound)
+                    }
+                    None => Ok(true),
+                },
+                Type::Ref(tr) => {
+                    if let Some(r) = tr.resolve_peek(self.env) {
+                        let key = (r.def_key(), DefSlice::from_filled(tr.params.clone()));
+                        if !self.seen_refs.insert(key) {
+                            return Ok(true);
+                        }
+                    }
+                    match t.lookup_ref_with(self.env, false)? {
+                        Some(body) => {
+                            self.keep.push(body.clone());
+                            self.go(&body, nested)
+                        }
+                        None => Ok(true),
+                    }
+                }
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => {
+                        self.keep.push(filled.clone());
+                        self.go(&filled, nested)
+                    }
+                    None => Ok(true),
+                },
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && !self.walked.insert((addr, nested))
+                    {
+                        return Ok(true);
+                    }
+                    match t {
+                        Type::Set(ms) => {
+                            for m in ms.iter() {
+                                if !self.go(m, nested)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Array(e) | Type::List(e) => self.go(e, true),
+                        Type::Error(e) => match self.p {
+                            Bound::JsonData | Bound::TomlData => Ok(true),
+                            _ => self.go(e, true),
+                        },
+                        Type::Tuple(ps) | Type::Variant(_, ps, _) => {
+                            for c in ps.iter() {
+                                if !self.go(c, true)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Struct(fs) => {
+                            for (_, c, _) in fs.iter() {
+                                if !self.go(c, true)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Map(m) => {
+                            Ok(self.go(&m.key, true)? && self.go(&m.value, true)?)
+                        }
+                        Type::Abstract { id, params } => match self.p {
+                            Bound::Data | Bound::Concrete => {
+                                for param in params.iter() {
+                                    if !self.go(param, true)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            }
+                            Bound::Discernible | Bound::Ordered => {
+                                let kind = match self.p {
+                                    Bound::Ordered => CoreTrait::Ord,
+                                    _ => CoreTrait::Eq,
+                                };
+                                if self.env.implements_type(kind, *id, params) {
+                                    return Ok(true);
+                                }
+                                let Some(made) = self.env.abstract_reps.get(id) else {
+                                    return Ok(true);
+                                };
+                                let key = (*id, DefSlice::from_filled(params.clone()));
+                                if !self.seen_abs.insert(key) {
+                                    return Ok(true);
+                                }
+                                let rep = made.instantiate_with(params);
+                                self.keep.push(rep.clone());
+                                self.go(&rep, true)
+                            }
+                            Bound::JsonData | Bound::TomlData => {
+                                let inspects_rep = *id == AbstractId::transparent()
+                                    || self
+                                        .env
+                                        .written_as_representation_type(*id, params)
+                                    || self.env.read_as_representation_type(*id, params);
+                                if !inspects_rep {
+                                    return Ok(true);
+                                }
+                                let Some(made) = self.env.abstract_reps.get(id) else {
+                                    return Ok(true);
+                                };
+                                let key = (*id, DefSlice::from_filled(params.clone()));
+                                if !self.seen_abs.insert(key) {
+                                    return Ok(true);
+                                }
+                                let rep = made.instantiate_with(params);
+                                self.keep.push(rep.clone());
+                                self.go(&rep, true)
+                            }
+                            _ => Ok(true),
+                        },
+                        _ => Ok(true),
+                    }
+                }
+            })
+        }
+    }
+    let mut walk = Walk {
+        env,
+        p,
+        bound: Type::Bound(p),
+        rigid,
+        walked: LPooled::take(),
+        keep: LPooled::take(),
+        seen_refs: LPooled::take(),
+        seen_abs: LPooled::take(),
+    };
+    walk.go(t, false)
 }
 
 impl Type {

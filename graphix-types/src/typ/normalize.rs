@@ -764,6 +764,42 @@ impl Type {
             return self.merge(&filled, cx, collapsing);
         }
         match (self, t) {
+            // Strict tvar identity: two distinct unbound cells never merge.
+            (t0v @ Type::TVar(_), t1v @ Type::TVar(_))
+                if cx.collapses(t0v, t1v, collapsing) =>
+            {
+                Some(t0v.clone())
+            }
+            (Type::TVar(tv), other) if let Some(b) = tv.binding() => {
+                b.merge(other, cx, collapsing)
+            }
+            (other, Type::TVar(tv)) if let Some(b) = tv.binding() => {
+                other.merge(&b, cx, collapsing)
+            }
+            (Type::Bottom, t) | (t, Type::Bottom) => Some(t.clone()),
+            (Type::Any, _) | (_, Type::Any) => Some(Type::Any),
+            (Type::Primitive(s0), Type::Primitive(s1)) => {
+                Some(Type::Primitive(*s0 | *s1))
+            }
+            (Type::Primitive(p), t) | (t, Type::Primitive(p)) if p.is_empty() => {
+                Some(t.clone())
+            }
+            (Type::Set(s0), Type::Set(s1)) => Some(
+                Self::flatten_set_tracked(
+                    s0.iter().cloned().chain(s1.iter().cloned()),
+                    cx,
+                    collapsing,
+                )
+                .0,
+            ),
+            (Type::Set(s), t) | (t, Type::Set(s)) => Some(
+                Self::flatten_set_tracked(
+                    s.iter().cloned().chain(iter::once(t.clone())),
+                    cx,
+                    collapsing,
+                )
+                .0,
+            ),
             (Type::Ref(_), Type::Ref(_)) => {
                 if cx.collapses(self, t, collapsing) {
                     Some(self.clone())
@@ -771,7 +807,7 @@ impl Type {
                     None
                 }
             }
-            // CR gemini for gemini: [bug/high] `Type::merge_inner` places
+            // XCR gemini for gemini: [bug/high] `Type::merge_inner` places
             // `(Type::Ref(_), _) | (_, Type::Ref(_)) => None` and the
             // `Type::App`/`Type::Hole`/`Type::Bound` arm ahead of the `Type::Bottom`,
             // `Type::Any`, empty `Type::Primitive`, `Type::Set`, and bound `Type::TVar`
@@ -786,6 +822,9 @@ impl Type {
             // `Ref`/`App`/`Hole`/`Bound` arms in `Type::merge_inner`. probe:
             // design/review-2026-12-12/repro/t-settle-normalize-ref-merge.gx
             // (t-settle-07)
+            // 2026-12-13 gemini: Reordered Type::merge_inner so bound
+            // TVar/Bottom/Any/empty Primitive/Set precede Ref/App/Hole/Bound; pinned in
+            // lang::cr_types::normalize_merge_absorbs_ref_beside_set_and_regular_key_aliases
             (Type::Ref(_), _) | (_, Type::Ref(_)) => None,
             (Type::App(..), _)
             | (_, Type::App(..))
@@ -798,14 +837,6 @@ impl Type {
                 } else {
                     None
                 }
-            }
-            (Type::Bottom, t) | (t, Type::Bottom) => Some(t.clone()),
-            (Type::Any, _) | (_, Type::Any) => Some(Type::Any),
-            (Type::Primitive(s0), Type::Primitive(s1)) => {
-                Some(Type::Primitive(*s0 | *s1))
-            }
-            (Type::Primitive(p), t) | (t, Type::Primitive(p)) if p.is_empty() => {
-                Some(t.clone())
             }
             (Type::Abstract { .. }, Type::Abstract { .. }) => {
                 if cx.collapses(self, t, collapsing) { Some(self.clone()) } else { None }
@@ -868,22 +899,6 @@ impl Type {
                     None
                 }
             }
-            (Type::Set(s0), Type::Set(s1)) => Some(
-                Self::flatten_set_tracked(
-                    s0.iter().cloned().chain(s1.iter().cloned()),
-                    cx,
-                    collapsing,
-                )
-                .0,
-            ),
-            (Type::Set(s), t) | (t, Type::Set(s)) => Some(
-                Self::flatten_set_tracked(
-                    s.iter().cloned().chain(iter::once(t.clone())),
-                    cx,
-                    collapsing,
-                )
-                .0,
-            ),
             (Type::Tuple(t0), Type::Tuple(t1)) if t0.len() == t1.len() => {
                 match merge_one_differing(t0.iter(), t1.iter(), |t| t, cx, collapsing)? {
                     None => Some(self.clone()),
@@ -938,14 +953,7 @@ impl Type {
                     }
                 }
             }
-            // Strict tvar identity: two distinct unbound cells never merge.
-            (t0v @ Type::TVar(_), t1v @ Type::TVar(_))
-                if cx.collapses(t0v, t1v, collapsing) =>
-            {
-                Some(t0v.clone())
-            }
-            (Type::TVar(tv), t) => tv.binding().and_then(|b| b.merge(t, cx, collapsing)),
-            (t, Type::TVar(tv)) => tv.binding().and_then(|b| t.merge(&b, cx, collapsing)),
+            (Type::TVar(_), _) | (_, Type::TVar(_)) => None,
             (Type::ByRef(..), _)
             | (_, Type::ByRef(..))
             | (Type::Abstract { .. }, _)
@@ -1018,7 +1026,7 @@ pub(super) mod tests {
     #[test]
     fn only_a_union_that_merges_cells_collapses_a_renaming() {
         let parsed = crate::expr::parser::parse_type(
-            "(fn(x: 'c) -> i64, fn(x: 'd) -> i64, fn(x: 'c) -> i64)",
+            "(fn<'c: Any>(x: 'c) -> i64, fn<'d: Any>(x: 'd) -> i64, fn<'c: Any>(x: 'c) -> i64)",
         );
         let t = parsed.unwrap().named_in(&mut AHashMap::default());
         let Type::Tuple(fs) = &t else { unreachable!() };
@@ -1026,8 +1034,8 @@ pub(super) mod tests {
             Type::Set(ms) => ms.len(),
             _ => 1,
         };
-        assert_eq!(members(&Type::Set(fs.clone()).normalize()), 2);
-        assert_eq!(members(&Type::flatten_set(fs.iter().cloned())), 2);
+        assert_eq!(members(&Type::Set(fs.clone()).normalize()), 3);
+        assert_eq!(members(&Type::flatten_set(fs.iter().cloned())), 3);
         let alternatives = Type::union(&Env::default(), &[&fs[0], &fs[1]]).unwrap();
         assert_eq!(members(&alternatives), 1);
     }

@@ -53,10 +53,11 @@ impl Meets {
     const HELD_SWAPPED: u8 = 8;
     const QUESTIONS: u8 = 15;
     const WALK: u8 = 16;
+    const OPAQUE: u8 = 32;
 
     const UNUSED: Self = Self(0);
     const COVARIANT: Self = Self(Self::HOLDS);
-    const TO_WALK: Self = Self(Self::WALK);
+    const TO_OPAQUE: Self = Self(Self::WALK | Self::OPAQUE);
 
     /// Only the expansions tell.
     pub(crate) fn walk(self) -> bool {
@@ -66,7 +67,7 @@ impl Meets {
     /// Whether a position is known: a walked one keeps what its places
     /// ask where the scan saw them all.
     pub(crate) fn asks(self) -> bool {
-        self.0 & Self::QUESTIONS != 0
+        self.0 & Self::OPAQUE == 0 && self.0 & Self::QUESTIONS != 0
     }
 
     pub(crate) fn holds(self) -> bool {
@@ -88,7 +89,7 @@ impl Meets {
     /// Each question `q` of `self` as question `f(q)`: a question is its
     /// bit's index, bit 0 the swap and bit 1 the direction.
     fn each(self, f: impl Fn(u8) -> u8) -> Self {
-        let mut out = self.0 & Self::WALK;
+        let mut out = self.0 & (Self::WALK | Self::OPAQUE);
         for q in (0..4).filter(|q| self.0 & (1 << q) != 0) {
             out |= 1 << f(q)
         }
@@ -107,7 +108,7 @@ impl Meets {
 
     /// At a parameter its definition meets as `inner`.
     fn through(self, inner: Self) -> Self {
-        let mut out = (self.0 | inner.0) & Self::WALK;
+        let mut out = (self.0 | inner.0) & (Self::WALK | Self::OPAQUE);
         for q in (0..4).filter(|q| inner.0 & (1 << q) != 0) {
             out |= self.each(|p| p ^ q).0 & Self::QUESTIONS
         }
@@ -215,7 +216,7 @@ impl<'a> Scan<'a> {
             Type::Fn(f) => {
                 let at = match f.quantifiers.is_empty() {
                     true => at,
-                    false => Meets::TO_WALK,
+                    false => Meets::TO_OPAQUE,
                 };
                 let _ = f.try_for_each_polarized::<()>(|t, pol| {
                     let pat = match pol {
@@ -232,7 +233,7 @@ impl<'a> Scan<'a> {
                     self.walk(d, p, at.invariant())
                 }
             }
-            Type::App(..) => t.for_each_child(&mut |c| self.walk(d, c, Meets::TO_WALK)),
+            Type::App(..) => t.for_each_child(&mut |c| self.walk(d, c, Meets::TO_OPAQUE)),
             Type::ByRef(Mutability::Shared, _)
             | Type::Error(_)
             | Type::Array(_)
@@ -253,28 +254,28 @@ impl<'a> Scan<'a> {
         if !tr.params.iter().any(|a| self.holds(d, a)) {
             return;
         }
-        let to_walk = |scan: &mut Self| {
-            tr.params.iter().for_each(|a| scan.walk(d, a, Meets::TO_WALK))
+        let to_opaque = |scan: &mut Self| {
+            tr.params.iter().for_each(|a| scan.walk(d, a, Meets::TO_OPAQUE))
         };
         let c = match definition(tr, self.env) {
             Named::Def(c) if c.params().len() == tr.params.len() => c,
-            Named::Def(_) | Named::Trait => return to_walk(self),
+            Named::Def(_) | Named::Trait => return to_opaque(self),
             Named::Unknown => {
                 self.unknown = true;
-                return to_walk(self);
+                return to_opaque(self);
             }
         };
         if self.env.is_core_errchain(&c) {
-            return to_walk(self);
+            return to_opaque(self);
         }
         let inner = self.meets_of(&c);
         let passed = |scan: &Self, j: usize| scan.holds(d, &tr.params[j]);
         let bounded =
             (0..inner.len()).any(|j| c.params()[j].1.is_some() && passed(self, j));
         if bounded {
-            return to_walk(self);
+            return to_opaque(self);
         }
-        // CR gemini for gemini: [bug/high] `Scan::apply` discards `inner`'s direction
+        // XCR gemini for gemini: [bug/high] `Scan::apply` discards `inner`'s direction
         // bits by passing `Meets::TO_WALK` on `at.walk()`, `bounded`,
         // `is_core_errchain`, and recursive `expansion == None` (and `Scan::walk` does
         // the same for quantified `Type::Fn` and `Type::App`). When another occurrence
@@ -289,14 +290,17 @@ impl<'a> Scan<'a> {
         // unfolds instead. probe:
         // design/review-2026-12-12/repro/t-settle-variance-walk-polarity.gx
         // (t-settle-04)
+        // 2026-12-13 gemini: Added Meets::OPAQUE bit and propagated at.through(*m)
+        // under at.walk() in variance::Scan; pinned in
+        // lang::cr_types::variance_walk_preserves_contravariant_polarity_in_union
         if at.walk() {
             let reached =
                 tr.params.iter().zip(inner.iter()).filter(|(_, m)| **m != Meets::UNUSED);
-            return reached.for_each(|(a, _)| self.walk(d, a, Meets::TO_WALK));
+            return reached.for_each(|(a, m)| self.walk(d, a, at.through(*m)));
         }
         if (0..inner.len()).any(|j| inner[j].walk() && passed(self, j)) {
             return match self.expansion(&c, &tr.params) {
-                None => to_walk(self),
+                None => to_opaque(self),
                 Some(body) => {
                     self.active.push(c.def_key());
                     self.walk(d, &body, at);
@@ -426,7 +430,7 @@ pub(crate) fn meets(env: &Env, def: &DefRef) -> Option<Arc<[Meets]>> {
         while d < scan.defs.len() {
             let Def { def, .. } = &scan.defs[d];
             let (body, at) = match env.is_core_errchain(def) {
-                true => (def.typ().clone(), Meets::TO_WALK),
+                true => (def.typ().clone(), Meets::TO_OPAQUE),
                 false => (def.typ().clone(), Meets::COVARIANT),
             };
             scan.walk(d, &body, at);
@@ -437,7 +441,7 @@ pub(crate) fn meets(env: &Env, def: &DefRef) -> Option<Arc<[Meets]>> {
         return None;
     }
     if scan.steps > BUDGET {
-        let all = Arc::from_iter(def.params().iter().map(|_| Meets::TO_WALK));
+        let all = Arc::from_iter(def.params().iter().map(|_| Meets::TO_OPAQUE));
         return Some(def.meets.get_or_init(|| all).clone());
     }
     for d in scan.defs.iter() {
@@ -759,7 +763,7 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
                                 Some(m) if !m.walk() && m != Meets::UNUSED => {
                                     at.through(m)
                                 }
-                                _ => Meets::TO_WALK,
+                                _ => Meets::TO_OPAQUE,
                             };
                             self.same(pa, pb, pat)
                         },
@@ -847,7 +851,8 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
                     })
                 }
                 (Type::App(ca, aa), Type::App(cb, ab)) => {
-                    self.same(ca, cb, Meets::TO_WALK) && self.same(aa, ab, Meets::TO_WALK)
+                    self.same(ca, cb, Meets::TO_OPAQUE)
+                        && self.same(aa, ab, Meets::TO_OPAQUE)
                 }
                 _ => false,
             })

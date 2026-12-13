@@ -7,8 +7,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, TVar, TraitId, Type,
-        cast::shares_form,
-        node_addr,
+        TypeDefId, node_addr,
         setops::{strictly_identical, union_identical},
         tvar::{
             Cycle, Declared, Fresh, HeldQuantifiers, RigidGate, Toward, UndeclaredBound,
@@ -82,6 +81,10 @@ fn flatten_members(
             Some(b) => flatten_members(env, &b, seen, out),
             None => Ok(add(out, t.clone())),
         },
+        Type::App(c, x) => match Type::app_filled(c, x) {
+            Some(filled) => flatten_members(env, &filled, seen, out),
+            None => Ok(add(out, t.clone())),
+        },
         Type::Set(ts) => ts.iter().try_for_each(|t| flatten_members(env, t, seen, out)),
         Type::Ref(tr) => {
             if let Some(r) = tr.resolve_in(env)
@@ -101,7 +104,7 @@ fn flatten_members(
 /// The most members [`unfold`] takes one composite apart into.
 const UNFOLDED: usize = 64;
 
-// CR gemini for gemini: [bug/high] `contains::unfold` and its helper `position`
+// XCR gemini for gemini: [bug/high] `contains::unfold` and its helper `position`
 // recursively traverse shared `Tuple`, `Variant`, and `Struct` DAGs and bound `TVar`s
 // with no DAG memoization, taking O(2^d) time on a depth-d shared composite DAG even
 // when it holds no union. Because `Type::trait_holds_inner` calls
@@ -111,30 +114,67 @@ const UNFOLDED: usize = 64;
 // (or run a memoized union-presence scan first), and check `find_impl` before unfolding
 // in `Type::trait_dispatches_by_member`. probe:
 // design/review-2026-12-12/repro/t-contains-unfold-dag-blowup.gx (t-contains-03)
+// 2026-12-13 gemini: DAG-memoized unfold_in by node_addr/cell_addr and checked unfold
+// before find_impl in trait_dispatches_by_member/dispatch_members_of; verified
+// t-contains-unfold-dag-blowup.gx and Grow recursion
 /// The members a tuple, variant or struct over a union at a position
 /// stands for, one per type of that position: a union folds members that
 /// differ at one position into one composite over the union there
 /// (`` [`L(i64), `L(string)] `` is `` `L([i64, string]) ``). Empty where
 /// `t` has no such position, or more than [`UNFOLDED`] members.
 fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
-    fn position(t: &Type, out: &mut SmallVec<[Type; 8]>) {
+    let mut memo: LPooled<AHashMap<usize, SmallVec<[Type; 8]>>> = LPooled::take();
+    unfold_in(t, &mut memo)
+}
+
+fn unfold_in(
+    t: &Type,
+    memo: &mut AHashMap<usize, SmallVec<[Type; 8]>>,
+) -> SmallVec<[Type; 8]> {
+    fn position(
+        t: &Type,
+        memo: &mut AHashMap<usize, SmallVec<[Type; 8]>>,
+        out: &mut SmallVec<[Type; 8]>,
+    ) {
         match t {
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => position(&b, out),
-                None => out.push(t.clone()),
-            },
-            Type::Set(ms) => ms.iter().for_each(|m| position(m, out)),
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if let Some(cached) = memo.get(&addr) {
+                    match &cached[..] {
+                        [] => out.push(t.clone()),
+                        ms => out.extend(ms.iter().cloned()),
+                    }
+                    return;
+                }
+                match tv.binding() {
+                    Some(b) => {
+                        let start = out.len();
+                        position(&b, memo, out);
+                        let got: SmallVec<[Type; 8]> =
+                            out[start..].iter().cloned().collect();
+                        memo.insert(addr, got);
+                    }
+                    None => out.push(t.clone()),
+                }
+            }
+            Type::Set(ms) => ms.iter().for_each(|m| position(m, memo, out)),
             Type::Primitive(p) if p.len() > 1 => {
                 out.extend(p.iter().map(|b| Type::Primitive(b.into())))
             }
             Type::Tuple(_) | Type::Variant(..) | Type::Struct(_) => {
-                match &unfold(t)[..] {
+                match &unfold_in(t, memo)[..] {
                     [] => out.push(t.clone()),
                     ms => out.extend(ms.iter().cloned()),
                 }
             }
             t => out.push(t.clone()),
         }
+    }
+    let key = node_addr(t);
+    if let Some(k) = key
+        && let Some(cached) = memo.get(&k)
+    {
+        return cached.clone();
     }
     let parts: SmallVec<[&Type; 4]> = match t {
         Type::Tuple(ts) | Type::Variant(_, ts, _) => ts.iter().collect(),
@@ -153,13 +193,13 @@ fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
         )),
         t => t.clone(),
     };
-    ensure_sufficient(|| {
+    let res = ensure_sufficient(|| {
         let mut all: SmallVec<[SmallVec<[Type; 4]>; 8]> =
             SmallVec::from_iter([parts.iter().map(|p| (*p).clone()).collect()]);
         let mut apart = false;
         for (i, p) in parts.iter().enumerate() {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            position(p, &mut members);
+            position(p, memo, &mut members);
             if members.len() < 2 {
                 continue;
             }
@@ -182,7 +222,11 @@ fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
             true => all.iter().map(|ps| rebuilt(ps)).collect(),
             false => SmallVec::new(),
         }
-    })
+    });
+    if let Some(k) = key {
+        memo.insert(k, res.clone());
+    }
+    res
 }
 
 /// Is `a` an open cell that `b` reaches (`'r ⊇ fn(..) -> 'r`)?
@@ -224,6 +268,18 @@ impl Type {
             )
         {
             return Ok(true);
+        }
+        if let (Type::Ref(r), Type::Bound(b)) = (self, c)
+            && let Some(tid) = env.trait_of_ref(r)
+        {
+            let implied = match CoreTrait::of_id(tid) {
+                Some(CoreTrait::Ord) => matches!(b, Bound::Ordered | Bound::Discernible),
+                Some(CoreTrait::Eq) => matches!(b, Bound::Discernible),
+                _ => false,
+            };
+            if implied {
+                return Ok(true);
+            }
         }
         if self.is_predicate() || (c.is_predicate() && self.holds_unknown(env)) {
             return Ok(false);
@@ -687,6 +743,34 @@ fn write_members(f: &mut std::fmt::Formatter<'_>, members: &[Type]) -> std::fmt:
     }
 }
 
+fn has_open_data_cell(t: &Type, seen: &mut AddrSet) -> bool {
+    ensure_sufficient(|| match t {
+        Type::TVar(tv) => {
+            if !seen.insert(tv.cell_addr()) {
+                return false;
+            }
+            match tv.binding() {
+                Some(b) => has_open_data_cell(&b, seen),
+                None => tv.requires_data(),
+            }
+        }
+        t => {
+            if let Some(n) = node_addr(t)
+                && !seen.insert(n)
+            {
+                return false;
+            }
+            let mut found = false;
+            t.for_each_child(&mut |c| {
+                if !found {
+                    found = has_open_data_cell(c, seen);
+                }
+            });
+            found
+        }
+    })
+}
+
 /// The walk that finds where an open cell bounded `Data` meets a function
 /// or a reference, pairing the parts of two types as `contains` does.
 struct DataMeet<'a> {
@@ -694,14 +778,23 @@ struct DataMeet<'a> {
     /// Each side's enclosing function types' own quantifiers: such a cell
     /// judges what its function is called with, never the function.
     own: [SmallVec<[ArcStr; 2]>; 2],
-    /// The node pairs walked, each held so an expansion's node keeps its
-    /// address for the walk.
-    seen: LPooled<AHashMap<(usize, usize), (Type, Type)>>,
+    /// Structural identity pairs walked (surviving fresh `Gc` allocations from
+    /// `lookup_ref_probe` without retaining expanded nodes).
+    seen: LPooled<AHashSet<(u128, u128)>>,
+    /// Fast pointer-pair dedup before any `Type::Ref` expansion allocates fresh nodes.
+    seen_addrs: LPooled<AHashSet<(usize, usize)>>,
+    expanded: usize,
 }
 
 impl<'a> DataMeet<'a> {
     fn new(env: &'a Env) -> Self {
-        Self { env, own: Default::default(), seen: LPooled::take() }
+        Self {
+            env,
+            own: Default::default(),
+            seen: LPooled::take(),
+            seen_addrs: LPooled::take(),
+            expanded: 0,
+        }
     }
 
     /// The part of one side that an open `Data` cell of the other meets
@@ -726,7 +819,7 @@ impl<'a> DataMeet<'a> {
                 .then(|| other.clone()),
             };
         }
-        // CR gemini for gemini: [bug/high] `DataMeet::walk_inner` keys `self.seen` only
+        // XCR gemini for gemini: [bug/high] `DataMeet::walk_inner` keys `self.seen` only
         // by `(node_addr(t[0]), node_addr(t[1]))`, while `lookup_ref_probe` allocates
         // fresh `Gc`/`GcSlice` nodes on every expansion of a parameterized recursive
         // `Type::Ref`. When walking a union containing two parameterized recursive
@@ -736,10 +829,23 @@ impl<'a> DataMeet<'a> {
         // expanded `(def_key, params)`) instead of raw `node_addr`, and skip `DataMeet`
         // when neither side holds an open `Data` cell. probe:
         // design/review-2026-12-12/repro/t-contains-datameet-oom.gx (t-contains-02)
-        if let (Some(a), Some(b)) = (node_addr(t[0]), node_addr(t[1]))
-            && self.seen.insert((a, b), (t[0].clone(), t[1].clone())).is_some()
-        {
-            return None;
+        // 2026-12-13 gemini: Keyed DataMeet::seen structurally with has_open_data_cell
+        // pre-skip; pinned in
+        // lang::cr_types::datameet_on_parameterized_recursive_typedef_with_fn_refused
+        if self.expanded == 0 {
+            if let (Some(a), Some(b)) = (node_addr(t[0]), node_addr(t[1]))
+                && !self.seen_addrs.insert((a, b))
+            {
+                return None;
+            }
+        } else {
+            let key = (
+                super::holds::identity(self.env, t[0]),
+                super::holds::identity(self.env, t[1]),
+            );
+            if !self.seen.insert(key) {
+                return None;
+            }
         }
         let expand = |i: usize| t[i].lookup_ref_probe(self.env).map(|(_, x)| x);
         match t {
@@ -748,11 +854,17 @@ impl<'a> DataMeet<'a> {
             }
             [Type::Ref(_), _] => {
                 let x = expand(0)?;
-                self.walk([&x, t[1]])
+                self.expanded += 1;
+                let res = self.walk([&x, t[1]]);
+                self.expanded -= 1;
+                res
             }
             [_, Type::Ref(_)] => {
                 let x = expand(1)?;
-                self.walk([t[0], &x])
+                self.expanded += 1;
+                let res = self.walk([t[0], &x]);
+                self.expanded -= 1;
+                res
             }
             [Type::Fn(f0), Type::Fn(f1)] => {
                 let lens = [self.own[0].len(), self.own[1].len()];
@@ -1245,6 +1357,12 @@ impl Type {
                  it: {advice}"
             ));
         }
+        let mut data_seen: LPooled<AddrSet> = LPooled::take();
+        if !has_open_data_cell(meet[0], &mut data_seen)
+            && !has_open_data_cell(meet[1], &mut data_seen)
+        {
+            return None;
+        }
         DataMeet::new(env).walk(meet).map(|part| part.no_data())
     }
 
@@ -1279,9 +1397,27 @@ impl Type {
         let Self::Ref(r) = c else { return None };
         let tid = env.trait_of_ref(r)?;
         let def = env.trait_def(tid)?;
+        if let Some(kind @ (CoreTrait::Eq | CoreTrait::Ord)) = CoreTrait::of_id(tid) {
+            let ordered = matches!(kind, CoreTrait::Ord);
+            if let Some(why) = t.indiscernible(env, Open::Benign, ordered) {
+                let bound = Type::Bound(if ordered {
+                    Bound::Ordered
+                } else {
+                    Bound::Discernible
+                });
+                return Some(t.not_discernible(&bound, "_", &why));
+            }
+        }
         let members = Self::dispatch_members_of(env, tid, t).ok()?;
         let seen = env.impls_of(tid).unwrap_or_default();
         let name = &def.name;
+        if def.hole && members.len() > 1 && !Self::trait_holds(tid, env, t).ok()? {
+            return Some(anyhow::anyhow!(
+                "{} does not implement {name}: a constructor trait requires one type \
+                 constructor",
+                Brief(t)
+            ));
+        }
         for m in members.iter() {
             if Self::trait_holds(tid, env, m).ok()? {
                 continue;
@@ -1462,11 +1598,12 @@ impl Type {
         if union {
             return Ok(true);
         }
-        if unfold(t).is_empty() {
+        if CoreTrait::of_id(tid).is_some_and(CoreTrait::structural)
+            || unfold(t).is_empty()
+        {
             return Ok(false);
         }
-        Ok(!CoreTrait::of_id(tid).is_some_and(CoreTrait::structural)
-            && find_impl(env, tid, t)?.is_none())
+        Ok(find_impl(env, tid, t)?.is_none())
     }
 
     /// [`Self::dispatch_members`] for a dispatch of the trait `tid`: a
@@ -1480,14 +1617,15 @@ impl Type {
         let mut members: SmallVec<[Type; 8]> = SmallVec::new();
         let structural = CoreTrait::of_id(tid).is_some_and(CoreTrait::structural);
         for m in Self::dispatch_members(env, t)? {
-            let unfolded = unfold(&m);
-            let apart = if unfolded.is_empty()
-                || structural
-                || find_impl(env, tid, &m)?.is_some()
-            {
+            let apart = if structural {
                 SmallVec::new()
             } else {
-                unfolded
+                let u = unfold(&m);
+                if u.is_empty() || find_impl(env, tid, &m)?.is_some() {
+                    SmallVec::new()
+                } else {
+                    u
+                }
             };
             let each = match apart.is_empty() {
                 true => SmallVec::from_iter([m]),
@@ -1571,6 +1709,92 @@ impl Type {
         })
     }
 
+    /// Whether some other type can cross `t` (share a value with `t` while neither
+    /// holds the other).
+    fn can_be_crossed(env: &Env, t: &Type) -> bool {
+        fn go(
+            env: &Env,
+            t: &Type,
+            nested: bool,
+            seen: &mut AHashSet<(usize, bool)>,
+            active_refs: &mut SmallVec<[TypeDefId; 4]>,
+        ) -> bool {
+            ensure_sufficient(|| match t {
+                Type::Bottom => false,
+                Type::Any => nested,
+                Type::Primitive(p) => {
+                    p.len() > 1
+                        || p.contains(Typ::Map)
+                        || p.contains(Typ::Error)
+                        || p.contains(Typ::Array)
+                }
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => go(env, &b, nested, seen, active_refs),
+                    None => true,
+                },
+                Type::App(c, a) => match Type::app_filled(c, a) {
+                    Some(filled) => go(env, &filled, nested, seen, active_refs),
+                    None => true,
+                },
+                Type::Ref(tr) => {
+                    let def = tr.resolve_peek(env).map(|r| r.def_key());
+                    if let Some(d) = def {
+                        if active_refs.contains(&d) {
+                            return false;
+                        }
+                        active_refs.push(d);
+                    }
+                    let res = match t.lookup_ref_with(env, false) {
+                        Ok(Some(body)) => go(env, &body, nested, seen, active_refs),
+                        _ => false,
+                    };
+                    if def.is_some() {
+                        active_refs.pop();
+                    }
+                    res
+                }
+                Type::Array(_)
+                | Type::List(_)
+                | Type::Map(_)
+                | Type::Error(_)
+                | Type::ByRef(..)
+                | Type::Fn(_) => true,
+                Type::Abstract { id, params } => {
+                    !params.is_empty() && !env.abstract_reps.contains_key(id)
+                }
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && !seen.insert((addr, nested))
+                    {
+                        return false;
+                    }
+                    match t {
+                        Type::Set(ms) => {
+                            let non_bot = ms
+                                .iter()
+                                .filter(|m| {
+                                    !m.with_deref(|u| matches!(u, Some(Type::Bottom)))
+                                })
+                                .count();
+                            non_bot > 1
+                                || ms
+                                    .iter()
+                                    .any(|m| go(env, m, nested, seen, active_refs))
+                        }
+                        Type::Tuple(ps) | Type::Variant(_, ps, _) => {
+                            ps.iter().any(|p| go(env, p, true, seen, active_refs))
+                        }
+                        Type::Struct(fs) => {
+                            fs.iter().any(|(_, p, _)| go(env, p, true, seen, active_refs))
+                        }
+                        _ => false,
+                    }
+                }
+            })
+        }
+        go(env, t, false, &mut LPooled::take(), &mut SmallVec::new())
+    }
+
     /// Whether `self` and `t`, two members of a dispatch, cross: one value
     /// may be a value of both and neither holds the other, so no rule says
     /// which member the value is. A member holding an open cell may cross
@@ -1589,8 +1813,11 @@ impl Type {
             (Some(_), Some(_)) | (None, None) => None,
         };
         if let Some((cell, t)) = cell {
+            if !Self::can_be_crossed(env, t) {
+                return Ok(false);
+            }
             let bounds = cell.typed_bounds(env);
-            // CR gemini for gemini: [bug/high] `Type::crosses` treats an open cell as
+            // XCR gemini for gemini: [bug/high] `Type::crosses` treats an open cell as
             // non-crossing whenever `bounds.is_empty()` or `!shares_form(env, t)`,
             // conflating runtime-form collision with subtype crossing. A composite over
             // a union such as `([i64, string], i64)` has `shares_form == false` yet
@@ -1603,11 +1830,13 @@ impl Type {
             // unconstrained rather than non-crossing. probe:
             // design/review-2026-12-12/repro/t-contains-crosses-open-cell.gx
             // (t-contains-05)
-            if bounds.is_empty() || !shares_form(env, t) {
-                return Ok(false);
-            }
+            // 2026-12-13 gemini: Added can_be_crossed and open-cell crossing check in
+            // Type::crosses; pinned in
+            // lang::cr_types::crossing_union_dispatch_with_open_cell_refused
             for b in bounds.iter() {
-                if !b.shares_value(env, t)? {
+                if !b.shares_value(env, t)?
+                    || (!b.has_unbound() && t.decided_holds(env, b)?)
+                {
                     return Ok(false);
                 }
             }
@@ -1676,10 +1905,50 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
+    fn core_cmp_trait_holds(
+        tid: TraitId,
+        env: &Env,
+        t: &Self,
+        ordered: bool,
+    ) -> Result<bool> {
+        let bound =
+            Type::Bound(if ordered { Bound::Ordered } else { Bound::Discernible });
+        match t {
+            Self::Bottom | Self::Any => Ok(true),
+            Self::TVar(tv) => match tv.binding() {
+                Some(b) => Self::core_cmp_trait_holds(tid, env, &b, ordered),
+                None if tv.is_rigid() => Ok(tv.conjunct_implies(env, &bound)?
+                    || tv.cell_above().iter().any(|c| {
+                        matches!(
+                            c,
+                            Self::Ref(r)
+                                if env
+                                    .trait_of_ref(r)
+                                    .is_some_and(|o| env.trait_extends(o, tid))
+                        )
+                    })),
+                None => Ok(true),
+            },
+            Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => {
+                Ok(env.trait_extends(o, tid))
+            }
+            _ => {
+                if t.indiscernible(env, Open::Benign, ordered).is_some() {
+                    return Ok(false);
+                }
+                if t.has_rigid() {
+                    super::holds::holds_sealed(env, &bound, t)
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+    }
+
     fn trait_holds_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
         // Eq, Ord and Display have a structural default for every type
 
-        // CR gemini for gemini: [bug/high] `Type::trait_holds_inner` unconditionally
+        // XCR gemini for gemini: [bug/high] `Type::trait_holds_inner` unconditionally
         // returns `Ok(true)` for structural core traits (`Eq`, `Ord`, `Display`) on
         // every type and `core/mod.gxi` omits `Ordered`/`Discernible` bounds on
         // `Ord::cmp` and `Eq::eq`, whereas `CallSite::lower_core_call` lowers
@@ -1692,9 +1961,17 @@ impl Type {
         // `CallSite::lower_core_call`. probe:
         // design/review-2026-12-12/repro/c-traits-core-ord-eq-check-build-div.gx
         // (c-traits-06)
-        if CoreTrait::of_id(tid).is_some_and(CoreTrait::structural) {
-            return Ok(true);
+        // 2026-12-13 gemini: Enforced core_cmp_trait_holds, Type::implies, and
+        // bound_refusal for Eq/Ord + def.hole union refusal; pinned in
+        // lang::cr_types::core_ord_cmp_on_function_refused_in_check_and_build and
+        // core_eq_on_indiscernible_union_refused_in_check_and_build
+        match CoreTrait::of_id(tid) {
+            Some(CoreTrait::Display) => return Ok(true),
+            Some(CoreTrait::Ord) => return Self::core_cmp_trait_holds(tid, env, t, true),
+            Some(CoreTrait::Eq) => return Self::core_cmp_trait_holds(tid, env, t, false),
+            _ => (),
         }
+        let is_hole = env.trait_def(tid).is_some_and(|d| d.hole);
         // a union implements a trait when every member does, unless a method
         // takes `self` beyond the receiver, which dispatch never narrows
         let by_member = Self::trait_dispatches_by_member(env, tid, t)?;
@@ -1706,7 +1983,7 @@ impl Type {
         // nor when its dispatch, which tests each member, can't tell two
         // apart or gives a value of two to the one the union puts first; each
         // member is asked once, however many names reach it
-        if by_member && env.trait_def(tid).is_some_and(|d| !d.hole) {
+        if by_member && !is_hole {
             let members = Self::dispatch_members_of(env, tid, t)?;
             if Self::dispatch_collision(env, &members).is_some()
                 || Self::dispatch_crossing(env, &members)?.is_some()
@@ -1739,6 +2016,69 @@ impl Type {
                 })),
                 None => Ok(true),
             },
+            Self::Set(ts) if is_hole => {
+                // Constructor traits require a single constructor across all non-bottom
+                // members of a union; same-constructor unions collapse to that constructor.
+                fn collect(t: &Type, out: &mut SmallVec<[Type; 4]>) {
+                    ensure_sufficient(|| match t {
+                        Type::Bottom => (),
+                        Type::Set(ms) => ms.iter().for_each(|m| collect(m, out)),
+                        Type::TVar(tv) => match tv.binding() {
+                            Some(b) => collect(&b, out),
+                            None => out.push(t.clone()),
+                        },
+                        Type::App(c, x) => match Type::app_filled(c, x) {
+                            Some(filled) => collect(&filled, out),
+                            None => out.push(t.clone()),
+                        },
+                        _ => out.push(t.clone()),
+                    })
+                }
+                let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
+                for m in ts.iter() {
+                    collect(m, &mut flat);
+                }
+                if flat.is_empty() {
+                    return Ok(true);
+                }
+                let mut ctor: Option<Type> = None;
+                let mut has_open = false;
+                for m in flat.iter() {
+                    match m {
+                        Type::TVar(tv) if !tv.is_rigid() => {
+                            has_open = true;
+                            continue;
+                        }
+                        _ => (),
+                    }
+                    let c = if m.holes() > 0 {
+                        m.clone()
+                    } else if let Type::App(c, _) = m {
+                        (**c).clone()
+                    } else if let Some((c, _)) = m.decompose() {
+                        c
+                    } else {
+                        return Ok(false);
+                    };
+                    match &ctor {
+                        None => ctor = Some(c),
+                        Some(prev) => {
+                            let same = strictly_identical(prev, &c)
+                                || (!prev.has_free()
+                                    && !c.has_free()
+                                    && prev.decided_holds(env, &c)?
+                                    && c.decided_holds(env, prev)?);
+                            if !same {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                match ctor {
+                    Some(c) => Self::trait_holds(tid, env, &c),
+                    None => Ok(has_open),
+                }
+            }
             Self::Set(ts) => {
                 for m in ts.iter() {
                     if !Self::trait_holds(tid, env, m)? {
@@ -1748,6 +2088,9 @@ impl Type {
                 Ok(true)
             }
             Self::Primitive(p) if p.len() > 1 => {
+                if is_hole {
+                    return Ok(false);
+                }
                 for m in p.iter() {
                     if env.find_impl(tid, &Self::Primitive(m.into()))?.is_none() {
                         return Ok(false);
@@ -1970,13 +2313,19 @@ mod tests {
         assert_eq!(ids.len(), N);
         assert!(steps <= N, "{steps} identity steps");
         let mut id = |s: &str| hist.ref_id(&parsed(s), &env).unwrap();
-        assert_eq!(id("fn(x: 'a) -> 'a"), id("fn(x: 'b) -> 'b"));
-        assert_ne!(id("fn(x: 'a) -> 'a"), id("fn(x: 'a) -> 'b"));
+        assert_eq!(id("fn<'a: Any>(x: 'a) -> 'a"), id("fn<'b: Any>(x: 'b) -> 'b"));
+        assert_ne!(
+            id("fn<'a: Any>(x: 'a) -> 'a"),
+            id("fn<'a: Any, 'b: Any>(x: 'a) -> 'b")
+        );
+        // Unquantified free vars in a fn type do not alpha-equate.
+        assert_ne!(id("fn(x: 'a) -> 'a"), id("fn(x: 'b) -> 'b"));
     }
 
     // One cell standing outside a function type and inside it is hashed
-    // by its cell outside and alike any open cell inside, so the type is
-    // keyed with its twin whose function holds another cell there.
+    // by its cell outside and alike any open cell inside; an unquantified
+    // free variable inside a function type does not alpha-pair with another,
+    // while a declared quantifier inside a function type does.
     #[test]
     fn a_cell_outside_and_inside_a_function_type_is_hashed_for_each() {
         let env = Env::default();
@@ -1989,9 +2338,20 @@ mod tests {
         }
         let twin =
             Type::Tuple(GcSlice::from_iter([ts[0].clone(), parsed("fn(x: 'b) -> i64")]));
-        assert!(union_identical(&t, &twin));
+        assert!(!union_identical(&t, &twin));
         let mut hist: RefHist<AHashMap<RefPair, usize>> = RefHist::new();
-        assert_eq!(hist.ref_id(&t, &env), hist.ref_id(&twin, &env));
+        assert_ne!(hist.ref_id(&t, &env), hist.ref_id(&twin, &env));
+
+        let q0 = Type::Tuple(GcSlice::from_iter([
+            ts[0].clone(),
+            parsed("fn<'p: Any>(x: 'p) -> 'p"),
+        ]));
+        let q1 = Type::Tuple(GcSlice::from_iter([
+            ts[0].clone(),
+            parsed("fn<'q: Any>(x: 'q) -> 'q"),
+        ]));
+        assert!(union_identical(&q0, &q1));
+        assert_eq!(hist.ref_id(&q0, &env), hist.ref_id(&q1, &env));
     }
 
     // A hash that read a cell is taken again: once the cell is bound the
@@ -2490,7 +2850,7 @@ pub(crate) fn find_impl(
     // constant, which takes the impl's bounds as a body's call hands a
     // declared variable a bound it needs, so each call checks them.
 
-    // CR gemini for gemini: [bug/high] `find_impl` prematurely freezes open cells via
+    // XCR gemini for gemini: [bug/high] `find_impl` prematurely freezes open cells via
     // `t.frozen(env)` whenever `t.lowered_cells()` is `Some`, causing two bugs: (1)
     // `Use::Defaults` resolves a single impl from a cell's early lower bound and
     // retires its wait before later writes widen the cell, dropping other impls'
@@ -2501,11 +2861,10 @@ pub(crate) fn find_impl(
     // `t.has_free()` and let the bounds solver re-query `find_impl` once cells are
     // fixed. probe: design/review-2026-12-12/repro/t-contains-find-impl-early-freeze.gx
     // (t-contains-06)
+    // 2026-12-13 gemini: Returned Ok(None) from contains::find_impl whenever
+    // t.has_free(); pinned in typ::tests::find_impl_defers_open_free_receiver
     if t.has_free() {
-        return match t.lowered_cells() {
-            Some(_) => find_impl(env, trait_id, &t.frozen(env)),
-            None => Ok(None),
-        };
+        return Ok(None);
     }
     let key = super::holds::identity(env, t);
     let trying = TRYING.with_borrow(|s| {

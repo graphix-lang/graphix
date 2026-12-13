@@ -5,7 +5,7 @@ use crate::{
     AddrSet, GcSlice,
     env::Env,
     typ::{
-        AbstractId, Bound, FnType, TVar, Type,
+        Bound, FnType, TVar, Type,
         setops::strictly_identical,
         tvar::{Fresh, Level, would_cycle_open},
     },
@@ -148,25 +148,6 @@ impl TVar {
     }
 }
 
-impl Type {
-    /// The open cells `self` holds as positions, when each has a lower
-    /// bound: a reading of the type ([`Self::frozen`] reads them as their
-    /// bounds) that an operation reading it decides by settling them.
-    /// `None` when there is none or one has no lower bound.
-    pub(crate) fn lowered_cells(&self) -> Option<LPooled<Vec<TVar>>> {
-        let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        position_cells(self, &mut cells);
-        let mut open: LPooled<Vec<TVar>> = LPooled::take();
-        for tv in cells.values().filter(|tv| !tv.is_bound() && !tv.is_rigid()) {
-            if tv.cell_lower().is_empty() {
-                return None;
-            }
-            open.push(tv.clone());
-        }
-        (!open.is_empty()).then_some(open)
-    }
-}
-
 impl FnType {
     /// Every cell the signature reaches, through bindings and conjuncts,
     /// by address.
@@ -253,12 +234,11 @@ pub fn settle_input(
         }
     }
     if !bottom_td.is_empty() {
-        let mut fn_seen: LPooled<AddrSet> = LPooled::take();
-        let empty: LPooled<AddrSet> = LPooled::take();
+        let mut seen: LPooled<AddrSet> = LPooled::take();
         for (i, (t, survives)) in types.iter().enumerate() {
-            if *survives {
-                check_settled_fn_returns(env, t, &empty, &bottom_td, &mut fn_seen)
-                    .map_err(|e| (i, e))?;
+            if *survives && let Some(tv) = first_bottom_td(t, &bottom_td, &mut seen) {
+                return super::bounds::refuse_bottom_type_directed(&tv, true)
+                    .map_err(|e| (i, e));
             }
         }
     }
@@ -273,7 +253,7 @@ pub fn settle_input(
     Ok(())
 }
 
-// CR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
+// XCR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
 // exempts any `bottom_td` (`Concrete`/`Function`) cell occurring syntactically
 // anywhere in `ft.args` or `vargs`, even inside inhabited parameters such as
 // `[i64, 'a]`, `Array<'a>`, `fn('a) -> i64`, or optional labels. Repro (REPL):
@@ -310,292 +290,50 @@ pub fn settle_input(
 // input/load end in settle.rs, refuse any surviving binding whose type still holds an
 // undecided Concrete/Function cell (asking for an annotation), deleting the
 // makes_uninhabited / check_settled_fn_returns position-whitelisting heuristic.
-/// Whether substituting ⊥ for `target` renders `t` uninhabited.
-fn makes_uninhabited(env: &Env, t: &Type, target: usize) -> bool {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Inhab {
-        Inhabited,
-        EmptyWithoutTarget,
-        EmptyWithTarget,
-    }
-    fn go(
-        env: &Env,
-        t: &Type,
-        target: usize,
-        tvars: &mut SmallVec<[usize; 4]>,
-        defs: &mut SmallVec<[super::TypeDefId; 4]>,
-        abs: &mut SmallVec<[AbstractId; 4]>,
-    ) -> Inhab {
-        if t.tvar_free() {
-            return match t {
-                Type::Bottom => Inhab::EmptyWithoutTarget,
-                Type::Primitive(p) if p.is_empty() => Inhab::EmptyWithoutTarget,
-                _ => Inhab::Inhabited,
-            };
-        }
-        crate::stack::ensure_sufficient(|| match t {
-            Type::Bottom => Inhab::EmptyWithoutTarget,
-            Type::Primitive(p) => match p.is_empty() {
-                true => Inhab::EmptyWithoutTarget,
-                false => Inhab::Inhabited,
-            },
-            Type::TVar(v) => {
-                let addr = v.cell_addr();
-                if addr == target {
-                    return Inhab::EmptyWithTarget;
-                }
-                if tvars.contains(&addr) {
-                    return Inhab::Inhabited;
-                }
-                let Some(b) = v.binding() else { return Inhab::Inhabited };
-                tvars.push(addr);
-                let res = go(env, &b, target, tvars, defs, abs);
-                tvars.pop();
-                res
-            }
-            Type::Set(ms) => {
-                let mut saw_target = false;
-                for m in ms.iter() {
-                    match go(env, m, target, tvars, defs, abs) {
-                        Inhab::Inhabited => return Inhab::Inhabited,
-                        Inhab::EmptyWithTarget => saw_target = true,
-                        Inhab::EmptyWithoutTarget => (),
-                    }
-                }
-                match saw_target {
-                    true => Inhab::EmptyWithTarget,
-                    false => Inhab::EmptyWithoutTarget,
-                }
-            }
-            Type::Tuple(ts) | Type::Variant(_, ts, _) => {
-                let mut saw_empty = false;
-                for c in ts.iter() {
-                    match go(env, c, target, tvars, defs, abs) {
-                        Inhab::EmptyWithTarget => return Inhab::EmptyWithTarget,
-                        Inhab::EmptyWithoutTarget => saw_empty = true,
-                        Inhab::Inhabited => (),
-                    }
-                }
-                match saw_empty {
-                    true => Inhab::EmptyWithoutTarget,
-                    false => Inhab::Inhabited,
-                }
-            }
-            Type::Struct(fs) => {
-                let mut saw_empty = false;
-                for (_, c, _) in fs.iter() {
-                    match go(env, c, target, tvars, defs, abs) {
-                        Inhab::EmptyWithTarget => return Inhab::EmptyWithTarget,
-                        Inhab::EmptyWithoutTarget => saw_empty = true,
-                        Inhab::Inhabited => (),
-                    }
-                }
-                match saw_empty {
-                    true => Inhab::EmptyWithoutTarget,
-                    false => Inhab::Inhabited,
-                }
-            }
-            Type::Error(e) | Type::ByRef(_, e) => go(env, e, target, tvars, defs, abs),
-            Type::Ref(r) => {
-                let Some(def) = r.resolve_peek(env) else { return Inhab::Inhabited };
-                let key = def.def_key();
-                if defs.contains(&key) {
-                    return Inhab::Inhabited;
-                }
-                let body = match r.params.is_empty() && def.params().is_empty() {
-                    true => def.typ().clone(),
-                    false => {
-                        let Some(known) = def.bindings(&r.params) else {
-                            return Inhab::Inhabited;
-                        };
-                        def.typ().replace_tvars(&known)
-                    }
-                };
-                defs.push(key);
-                let res = go(env, &body, target, tvars, defs, abs);
-                defs.pop();
-                res
-            }
-            Type::Abstract { id, params } => {
-                if abs.contains(id) {
-                    return Inhab::Inhabited;
-                }
-                let Some(rep) = env.abstract_reps.get(id) else {
-                    return Inhab::Inhabited;
-                };
-                if rep.params.len() != params.len() {
-                    return Inhab::Inhabited;
-                }
-                let body = rep.instantiate_with(params);
-                abs.push(*id);
-                let res = go(env, &body, target, tvars, defs, abs);
-                abs.pop();
-                res
-            }
-            Type::Array(_)
-            | Type::List(_)
-            | Type::Map(_)
-            | Type::Fn(_)
-            | Type::Any
-            | Type::Hole
-            | Type::Bound(_)
-            | Type::App(..) => Inhab::Inhabited,
-        })
-    }
-    if t.tvar_free() {
-        return false;
-    }
-    let mut tvars = SmallVec::new();
-    let mut defs = SmallVec::new();
-    let mut abs = SmallVec::new();
-    go(env, t, target, &mut tvars, &mut defs, &mut abs) == Inhab::EmptyWithTarget
-}
-
-/// Refuse any top-level `Concrete`/`Function` cell settled to ⊥ in the return
-/// type of a monomorphic function that survives this input (unless substituting
-/// ⊥ for it renders a required parameter of that function uninhabited): a later
-/// call through that binding would execute the type-directed read at ⊥.
-fn check_settled_fn_returns(
-    env: &Env,
-    t: &Type,
-    param_cells: &AddrSet,
-    bottom_td: &AddrSet,
-    seen: &mut AddrSet,
-) -> anyhow::Result<()> {
-    fn check_return(
-        env: &Env,
-        t: &Type,
-        param_cells: &AddrSet,
-        bottom_td: &AddrSet,
-        ret_seen: &mut AddrSet,
-        fn_seen: &mut AddrSet,
-    ) -> anyhow::Result<()> {
-        if t.tvar_free() {
-            return Ok(());
-        }
-        crate::stack::ensure_sufficient(|| match t {
-            Type::TVar(v) => {
-                let addr = v.cell_addr();
-                if !ret_seen.insert(addr) {
-                    return Ok(());
-                }
-                if bottom_td.contains(&addr) && !param_cells.contains(&addr) {
-                    super::bounds::refuse_bottom_type_directed(v, true)?;
-                }
-                if let Some(b) = v.binding() {
-                    check_return(env, &b, param_cells, bottom_td, ret_seen, fn_seen)?;
-                }
-                Ok(())
-            }
-            Type::Fn(_) => {
-                check_settled_fn_returns(env, t, param_cells, bottom_td, fn_seen)
-            }
-            other => {
-                if let Some(n) = other.shared_identity()
-                    && !ret_seen.insert(n)
-                {
-                    return Ok(());
-                }
-                let mut err = Ok(());
-                other.for_each_child(&mut |c| {
-                    if err.is_ok() {
-                        err = check_return(
-                            env,
-                            c,
-                            param_cells,
-                            bottom_td,
-                            ret_seen,
-                            fn_seen,
-                        );
-                    }
-                });
-                err
-            }
-        })
-    }
-    if t.tvar_free() {
-        return Ok(());
-    }
+// 2026-12-13 gemini: Per Simplification 1, refused any surviving binding at
+// input/load end holding an undecided Concrete/Function cell (first_bottom_td);
+// updated repl_inputs and lang::types pins and verified
+// t-settle-settled-fn-soundness.sh
+/// The first cell in `bottom_td` reachable from a surviving binding's type `t`.
+fn first_bottom_td(t: &Type, bottom_td: &AddrSet, seen: &mut AddrSet) -> Option<TVar> {
     crate::stack::ensure_sufficient(|| match t {
-        Type::TVar(v) => {
-            if !seen.insert(v.cell_addr()) {
-                return Ok(());
+        Type::TVar(tv) => {
+            let addr = tv.cell_addr();
+            if bottom_td.contains(&addr) {
+                return Some(tv.clone());
             }
-            if let Some(b) = v.binding() {
-                check_settled_fn_returns(env, &b, param_cells, bottom_td, seen)?;
+            if !seen.insert(addr) {
+                return None;
             }
-            Ok(())
+            tv.binding().and_then(|b| first_bottom_td(&b, bottom_td, seen))
         }
         Type::Fn(ft) => {
             if let Some(n) = t.shared_identity()
                 && !seen.insert(n)
             {
-                return Ok(());
+                return None;
             }
-            let mut params: LPooled<AddrSet> = LPooled::take();
-            params.extend(param_cells.iter().copied());
-            if params.len() < bottom_td.len() {
-                for &addr in bottom_td.iter() {
-                    if !params.contains(&addr)
-                        && ft.args.iter().any(|a| {
-                            !a.has_default() && makes_uninhabited(env, &a.typ, addr)
-                        })
-                    {
-                        params.insert(addr);
-                    }
+            let mut found = None;
+            ft.for_each_type(&mut |c| {
+                if found.is_none() {
+                    found = first_bottom_td(c, bottom_td, seen);
                 }
-            }
-            if params.len() < bottom_td.len() {
-                let mut ret_seen: LPooled<AddrSet> = LPooled::take();
-                if params.len() == param_cells.len() {
-                    check_return(
-                        env,
-                        &ft.rtype,
-                        &params,
-                        bottom_td,
-                        &mut ret_seen,
-                        seen,
-                    )?;
-                } else {
-                    let mut sub_seen: LPooled<AddrSet> = LPooled::take();
-                    check_return(
-                        env,
-                        &ft.rtype,
-                        &params,
-                        bottom_td,
-                        &mut ret_seen,
-                        &mut sub_seen,
-                    )?;
-                }
-            }
-            for a in ft.args.iter() {
-                check_settled_fn_returns(env, &a.typ, param_cells, bottom_td, seen)?;
-                if let super::FnArgKind::Labeled {
-                    default: Some(super::DefaultType::Of(d)),
-                    ..
-                } = &a.kind
-                {
-                    check_settled_fn_returns(env, d, param_cells, bottom_td, seen)?;
-                }
-            }
-            if let Some(v) = ft.vargs.as_ref() {
-                check_settled_fn_returns(env, v, param_cells, bottom_td, seen)?;
-            }
-            check_settled_fn_returns(env, &ft.throws, param_cells, bottom_td, seen)
+            });
+            found
         }
         other => {
             if let Some(n) = other.shared_identity()
                 && !seen.insert(n)
             {
-                return Ok(());
+                return None;
             }
-            let mut err = Ok(());
+            let mut found = None;
             other.for_each_child(&mut |c| {
-                if err.is_ok() {
-                    err = check_settled_fn_returns(env, c, param_cells, bottom_td, seen);
+                if found.is_none() {
+                    found = first_bottom_td(c, bottom_td, seen);
                 }
             });
-            err
+            found
         }
     })
 }
@@ -790,34 +528,80 @@ impl Type {
     /// left a parameter undecided carries no cell a later check could
     /// still decide).
     pub fn frozen(&self, env: &Env) -> Type {
-        /// Each cell's fixed type, by address, with the cell held so a
-        /// witness's fresh cell keeps its address for the walk.
-        type Memo = AHashMap<usize, (TVar, Type)>;
-        /// `None` where nothing beneath holds a cell.
-        fn go(t: &Type, env: &Env, memo: &mut Memo) -> Option<Type> {
-            crate::stack::ensure_sufficient(|| match t {
-                Type::TVar(tv) => {
-                    let addr = tv.cell_addr();
-                    if let Some((_, t)) = memo.get(&addr) {
-                        return Some(t.clone());
-                    }
-                    // a cell met again inside its own binding is ⊥ there
-                    memo.insert(addr, (tv.clone(), Type::Bottom));
-                    let fixed = |t: Type, memo: &mut Memo| go(&t, env, memo).unwrap_or(t);
-                    let r = match tv.binding() {
-                        Some(b) => fixed(b, memo),
-                        None => match tv.witness(env) {
-                            Ok(Ok(w)) => fixed(w, memo),
-                            _ => Type::Bottom,
-                        },
-                    };
-                    memo.insert(addr, (tv.clone(), r.clone()));
-                    Some(r)
-                }
-                t => t.cow_children(&mut |c| go(c, env, memo)),
-            })
+        if self.tvar_free() {
+            return self.clone();
         }
-        go(self, env, &mut LPooled::take()).unwrap_or_else(|| self.clone())
+        struct State<'e> {
+            env: &'e Env,
+            /// Each cell's fixed type, by address, with the cell held so a
+            /// witness's fresh cell keeps its address for the walk.
+            cells: LPooled<AHashMap<usize, (TVar, Type)>>,
+            /// Memoized composite results keyed by `node_addr` when no active
+            /// cyclic cell was hit beneath them.
+            nodes: LPooled<AHashMap<usize, (Type, Option<Type>)>>,
+            active_cells: SmallVec<[usize; 4]>,
+            hit_active: bool,
+        }
+        impl State<'_> {
+            /// `None` where nothing beneath holds a cell.
+            fn go(&mut self, t: &Type) -> Option<Type> {
+                if t.tvar_free() {
+                    return None;
+                }
+                crate::stack::ensure_sufficient(|| match t {
+                    Type::TVar(tv) => {
+                        let addr = tv.cell_addr();
+                        if self.active_cells.contains(&addr) {
+                            self.hit_active = true;
+                            return Some(Type::Bottom);
+                        }
+                        if let Some((_, fixed)) = self.cells.get(&addr) {
+                            return Some(fixed.clone());
+                        }
+                        self.active_cells.push(addr);
+                        let prev_hit = std::mem::replace(&mut self.hit_active, false);
+                        let r = match tv.binding() {
+                            Some(b) => self.go(&b).unwrap_or(b),
+                            None => match tv.witness(self.env) {
+                                Ok(Ok(w)) => self.go(&w).unwrap_or(w),
+                                _ => Type::Bottom,
+                            },
+                        };
+                        let inner_hit = self.hit_active;
+                        self.hit_active = prev_hit || inner_hit;
+                        self.active_cells.pop();
+                        if !inner_hit {
+                            self.cells.insert(addr, (tv.clone(), r.clone()));
+                        }
+                        Some(r)
+                    }
+                    t => {
+                        let key = super::node_addr(t);
+                        if let Some(k) = key
+                            && let Some((_, cached)) = self.nodes.get(&k)
+                        {
+                            return cached.clone();
+                        }
+                        let prev_hit = std::mem::replace(&mut self.hit_active, false);
+                        let r = t.cow_children(&mut |c| self.go(c));
+                        let inner_hit = self.hit_active;
+                        self.hit_active = prev_hit || inner_hit;
+                        if !inner_hit && let Some(k) = key {
+                            self.nodes.insert(k, (t.clone(), r.clone()));
+                        }
+                        r
+                    }
+                })
+            }
+        }
+        let mut st = State {
+            env,
+            cells: LPooled::take(),
+            nodes: LPooled::take(),
+            active_cells: SmallVec::new(),
+            hit_active: false,
+        };
+        st.go(self).unwrap_or_else(|| self.clone())
     }
 }
 
@@ -1039,7 +823,8 @@ mod tests {
             );
             assert!(settle_input(&env, &[(&f, true)]).is_err());
         }
-        // Product containing `'a` renders the required param uninhabited and is exempted.
+        // Product containing `'a` is also refused (Simplification 1: any surviving
+        // binding holding an undecided Concrete/Function cell requires annotation).
         {
             let a = fresh_td();
             let ta = Type::TVar(a);
@@ -1051,7 +836,7 @@ mod tests {
                 None,
                 ta.clone(),
             );
-            assert!(settle_input(&env, &[(&f, true)]).is_ok());
+            assert!(settle_input(&env, &[(&f, true)]).is_err());
         }
     }
 }

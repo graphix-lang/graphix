@@ -693,7 +693,7 @@ run!(
     composite_map_keys_use_pairs,
     r#"{
     type E = json::ReadError;
-    let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
+    let round_trip = 'k: Ordered + Concrete + JsonData |m: Map<'k, i64>| {
         let r: Result<Map<'k, i64>, E> = json::read(json::write_str(m)$);
         select r { error as _ => false, v => v == m }
     };
@@ -712,7 +712,7 @@ run!(
     mixed_class_map_keys_use_pairs,
     r#"{
     type E = json::ReadError;
-    let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
+    let round_trip = 'k: Ordered + Concrete + JsonData |m: Map<'k, i64>| {
         let r: Result<Map<'k, i64>, E> = json::read(json::write_str(m)$);
         select r { error as _ => false, v => v == m }
     };

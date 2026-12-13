@@ -88,33 +88,48 @@ impl DefaultType {
         }
     }
 
-    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+    pub(crate) fn eq_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> bool {
         match (self, other) {
             (DefaultType::Param, DefaultType::Param)
             | (DefaultType::Each, DefaultType::Each) => true,
-            (DefaultType::Of(a), DefaultType::Of(b)) => a.eq_with(b, rc),
+            (DefaultType::Of(a), DefaultType::Of(b)) => a.eq_with_memo(b, rc, memo),
             _ => false,
         }
     }
 
-    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+    pub(crate) fn cmp_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> Ordering {
         match (self, other) {
             (DefaultType::Param, DefaultType::Param)
             | (DefaultType::Each, DefaultType::Each) => Ordering::Equal,
             (DefaultType::Param, _) => Ordering::Less,
             (_, DefaultType::Param) => Ordering::Greater,
-            (DefaultType::Of(a), DefaultType::Of(b)) => a.cmp_with(b, rc),
+            (DefaultType::Of(a), DefaultType::Of(b)) => a.cmp_with_memo(b, rc, memo),
             (DefaultType::Of(_), DefaultType::Each) => Ordering::Less,
             (DefaultType::Each, DefaultType::Of(_)) => Ordering::Greater,
         }
     }
 
-    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+    pub(crate) fn hash_with_memo<H: Hasher, R: super::RefCmp>(
+        &self,
+        state: &mut H,
+        rc: R,
+        memo: &mut super::HashMemo,
+    ) {
         match self {
             DefaultType::Param => 0u8.hash(state),
             DefaultType::Of(t) => {
                 1u8.hash(state);
-                t.hash_with(state, rc);
+                t.structural_hash(rc, memo).hash(state);
             }
             DefaultType::Each => 2u8.hash(state),
         }
@@ -174,7 +189,12 @@ impl FnArgKind {
         self.default().and_then(DefaultType::own)
     }
 
-    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+    pub(crate) fn eq_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> bool {
         match (self, other) {
             (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => true,
             (
@@ -184,7 +204,7 @@ impl FnArgKind {
                 n0 == n1
                     && match (d0, d1) {
                         (None, None) => true,
-                        (Some(a), Some(b)) => a.eq_with(b, rc),
+                        (Some(a), Some(b)) => a.eq_with(b, rc, memo),
                         _ => false,
                     }
             }
@@ -192,7 +212,12 @@ impl FnArgKind {
         }
     }
 
-    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+    pub(crate) fn cmp_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> Ordering {
         match (self, other) {
             (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => {
                 Ordering::Equal
@@ -208,12 +233,17 @@ impl FnArgKind {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Less,
                 (Some(_), None) => Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp_with(b, rc),
+                (Some(a), Some(b)) => a.cmp_with(b, rc, memo),
             }),
         }
     }
 
-    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+    pub(crate) fn hash_with_memo<H: Hasher, R: super::RefCmp>(
+        &self,
+        state: &mut H,
+        rc: R,
+        memo: &mut super::HashMemo,
+    ) {
         match self {
             FnArgKind::Positional { .. } => 0u8.hash(state),
             FnArgKind::Labeled { name, default } => {
@@ -223,7 +253,7 @@ impl FnArgKind {
                     None => 0u8.hash(state),
                     Some(d) => {
                         1u8.hash(state);
-                        d.hash_with(state, rc);
+                        d.hash_with_memo(state, rc, memo);
                     }
                 }
             }
@@ -233,7 +263,7 @@ impl FnArgKind {
 
 impl PartialEq for FnArgKind {
     fn eq(&self, other: &Self) -> bool {
-        self.eq_with(other, super::LexicalRef)
+        self.eq_with(other, super::LexicalRef, &mut super::CmpMemo::new())
     }
 }
 
@@ -247,13 +277,13 @@ impl PartialOrd for FnArgKind {
 
 impl Ord for FnArgKind {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_with(other, super::LexicalRef)
+        self.cmp_with(other, super::LexicalRef, &mut super::CmpMemo::new())
     }
 }
 
 impl Hash for FnArgKind {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash_with(state, super::LexicalRef)
+        self.hash_with_memo(state, super::LexicalRef, &mut super::HashMemo::new())
     }
 }
 
@@ -285,19 +315,35 @@ impl FnArgType {
         self.kind.has_default()
     }
 
-    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
-        self.kind.eq_with(&other.kind, rc) && self.typ.eq_with(&other.typ, rc)
+    pub(crate) fn eq_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> bool {
+        self.kind.eq_with(&other.kind, rc, memo)
+            && self.typ.eq_with_memo(&other.typ, rc, memo)
     }
 
-    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+    pub(crate) fn cmp_with<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> Ordering {
         self.kind
-            .cmp_with(&other.kind, rc)
-            .then_with(|| self.typ.cmp_with(&other.typ, rc))
+            .cmp_with(&other.kind, rc, memo)
+            .then_with(|| self.typ.cmp_with_memo(&other.typ, rc, memo))
     }
 
-    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
-        self.kind.hash_with(state, rc);
-        self.typ.hash_with(state, rc);
+    pub(crate) fn hash_with_memo<H: Hasher, R: super::RefCmp>(
+        &self,
+        state: &mut H,
+        rc: R,
+        memo: &mut super::HashMemo,
+    ) {
+        self.kind.hash_with_memo(state, rc, memo);
+        self.typ.structural_hash(rc, memo).hash(state);
     }
 }
 
@@ -978,7 +1024,7 @@ impl FnType {
     pub fn written_tvars(&self) -> LPooled<Vec<(ArcStr, TVar)>> {
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         let mut seen = TVarsSeen::take();
-        // CR gemini for gemini: [bug/high] `FnType::written_tvars` runs
+        // XCR gemini for gemini: [bug/high] `FnType::written_tvars` runs
         // `collect_tvars_seen` outside `self.in_name_scope`, unlike
         // `close_through_bounds` and the other variable-collection walks. When a
         // quantified inner lambda's signature mentions an outer bounded quantifier
@@ -989,7 +1035,11 @@ impl FnType {
         // annotations. Wrap the `for_each_type` walk in `FnType::written_tvars` with
         // `self.in_name_scope(&mut seen, |seen| ...)`. probe:
         // design/review-2026-12-12/repro/t-fntyp-written-tvars-shadow.gx (t-fntyp-08)
-        self.for_each_type(&mut |t| t.collect_tvars_seen(&mut known, &mut seen));
+        // 2026-12-13 gemini: Scoped FnType::written_tvars with in_name_scope; pinned
+        // in lang::cr_types::inner_declared_quantifier_shadows_outer_bound_var
+        self.in_name_scope(&mut seen, |seen| {
+            self.for_each_type(&mut |t| t.collect_tvars_seen(&mut known, seen))
+        });
         if !self.quantifiers.is_empty() {
             close_through_bounds(self, &mut known, &mut seen);
         }
@@ -1130,30 +1180,52 @@ impl FnType {
 
 impl FnType {
     pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+        self.eq_with_memo(other, rc, &mut super::CmpMemo::new())
+    }
+
+    pub(crate) fn eq_with_memo<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> bool {
         let _scope = PartsDepth::enter();
         self.args.len() == other.args.len()
-            && self.args.iter().zip(other.args.iter()).all(|(a, b)| a.eq_with(b, rc))
+            && self
+                .args
+                .iter()
+                .zip(other.args.iter())
+                .all(|(a, b)| a.eq_with(b, rc, memo))
             && match (&self.vargs, &other.vargs) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.eq_with(b, rc),
+                (Some(a), Some(b)) => a.eq_with_memo(b, rc, memo),
                 _ => false,
             }
-            && self.rtype.eq_with(&other.rtype, rc)
-            && self.throws.eq_with(&other.throws, rc)
+            && self.rtype.eq_with_memo(&other.rtype, rc, memo)
+            && self.throws.eq_with_memo(&other.throws, rc, memo)
             && {
                 let c0 = self.constraint_view();
                 let c1 = other.constraint_view();
                 c0.len() == c1.len()
                     && c0.iter().zip(c1.iter()).all(|((tv0, t0), (tv1, t1))| {
-                        tv0.eq_with(tv1, rc) && t0.eq_with(t1, rc)
+                        tv0.eq_with_memo(tv1, rc, memo) && t0.eq_with_memo(t1, rc, memo)
                     })
             }
     }
 
     pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        self.cmp_with_memo(other, rc, &mut super::CmpMemo::new())
+    }
+
+    pub(crate) fn cmp_with_memo<R: super::RefCmp>(
+        &self,
+        other: &Self,
+        rc: R,
+        memo: &mut super::CmpMemo,
+    ) -> Ordering {
         let _scope = PartsDepth::enter();
         for (a, b) in self.args.iter().zip(other.args.iter()) {
-            let ord = a.cmp_with(b, rc);
+            let ord = a.cmp_with(b, rc, memo);
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -1165,37 +1237,50 @@ impl FnType {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Less,
                 (Some(_), None) => Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp_with(b, rc),
+                (Some(a), Some(b)) => a.cmp_with_memo(b, rc, memo),
             })
-            .then_with(|| self.rtype.cmp_with(&other.rtype, rc))
+            .then_with(|| self.rtype.cmp_with_memo(&other.rtype, rc, memo))
             .then_with(|| {
                 let c0 = self.constraint_view();
                 let c1 = other.constraint_view();
                 for ((tv0, t0), (tv1, t1)) in c0.iter().zip(c1.iter()) {
-                    let ord = tv0.cmp_with(tv1, rc).then_with(|| t0.cmp_with(t1, rc));
+                    let ord = tv0
+                        .cmp_with_memo(tv1, rc, memo)
+                        .then_with(|| t0.cmp_with_memo(t1, rc, memo));
                     if ord != Ordering::Equal {
                         return ord;
                     }
                 }
                 c0.len().cmp(&c1.len())
             })
-            .then_with(|| self.throws.cmp_with(&other.throws, rc))
+            .then_with(|| self.throws.cmp_with_memo(&other.throws, rc, memo))
+    }
+
+    pub(crate) fn structural_hash<R: super::RefCmp>(
+        &self,
+        rc: R,
+        memo: &mut super::HashMemo,
+    ) -> u64 {
+        let mut h = super::HashMemo::hasher();
+        self.args.len().hash(&mut h);
+        for a in self.args.iter() {
+            a.hash_with_memo(&mut h, rc, memo);
+        }
+        match &self.vargs {
+            None => 0u8.hash(&mut h),
+            Some(v) => {
+                1u8.hash(&mut h);
+                v.structural_hash(rc, memo).hash(&mut h);
+            }
+        }
+        self.rtype.structural_hash(rc, memo).hash(&mut h);
+        self.throws.structural_hash(rc, memo).hash(&mut h);
+        h.finish()
     }
 
     pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
-        self.args.len().hash(state);
-        for a in self.args.iter() {
-            a.hash_with(state, rc);
-        }
-        match &self.vargs {
-            None => 0u8.hash(state),
-            Some(v) => {
-                1u8.hash(state);
-                v.hash_with(state, rc);
-            }
-        }
-        self.rtype.hash_with(state, rc);
-        self.throws.hash_with(state, rc);
+        let mut memo = super::HashMemo::new();
+        self.structural_hash(rc, &mut memo).hash(state);
     }
 
     /// Definition-aware equality using filled `TypeRef` cells.
@@ -1529,11 +1614,19 @@ impl FnType {
     /// picks) and of an implicit `throws` slot keep their handles. Call on
     /// a resolved type ([`Type::resolve_tvars`]).
     pub fn name_auto_variables(&self, held: &[TVar]) -> Self {
+        self.name_auto_variables_cow(held).unwrap_or_else(|| self.clone())
+    }
+
+    fn name_auto_variables_cow(&self, held: &[TVar]) -> Option<Self> {
         let mut all: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         self.collect_tvars(&mut all);
         let mut standing: LPooled<AHashSet<usize>> = LPooled::take();
         standing.extend(held.iter().filter_map(TVar::open_cell).map(|c| c.cell_addr()));
-        standing_cells(&Type::Fn(Gc::new(self.clone())), &mut standing);
+        standing_cells(
+            &Type::Fn(Gc::new(self.clone())),
+            &mut standing,
+            &mut LPooled::take(),
+        );
         let mut autos: LPooled<Vec<(ArcStr, usize)>> = LPooled::take();
         for (name, tv) in all.iter() {
             if let Some(open) = tv.open_cell()
@@ -1544,10 +1637,11 @@ impl FnType {
             }
         }
         if autos.is_empty() {
-            return self.clone();
+            return None;
         }
         let mut order: LPooled<Vec<usize>> = LPooled::take();
-        self.for_each_type(&mut |t| occurrences(t, &mut order));
+        let mut seen: LPooled<crate::AddrSet> = LPooled::take();
+        self.for_each_type(&mut |t| occurrences(t, &mut order, &mut seen));
         autos.sort_unstable_by_key(|(name, addr)| {
             (order.iter().position(|o| o == addr), name.clone())
         });
@@ -1588,7 +1682,7 @@ impl FnType {
             quantifiers.push(name);
         }
         ft.quantifiers = Arc::from(quantifiers);
-        ft
+        Some(ft)
     }
 
     pub fn has_unbound(&self) -> bool {
@@ -1798,9 +1892,9 @@ impl FnType {
                 Some(DefaultType::Of(d)) => {
                     f(d, Polarity::Covariant).map(DefaultType::Of)
                 }
-                Some(DefaultType::Param) => {
-                    f(&a.typ, Polarity::Covariant).map(DefaultType::Of)
-                }
+                Some(DefaultType::Param) => f(&a.typ, Polarity::Covariant)
+                    .map(DefaultType::Of)
+                    .or_else(|| typ.is_some().then(|| DefaultType::Of(a.typ.clone()))),
                 Some(DefaultType::Each) | None => None,
             };
             args_changed |= typ.is_some() || default.is_some();
@@ -1909,7 +2003,7 @@ impl FnType {
         hist: &mut MatchHist,
         t: &Self,
     ) -> Result<bool> {
-        // CR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
+        // XCR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
         // and `vargs` types covariantly (`a.typ.could_match_int(..., &b.typ)`) instead
         // of contravariantly (as `Holds::function_body` does). Because `could_match_int`
         // is asymmetric on `Type::Bottom` (`(Bottom, _) => false`) and higher-order
@@ -1937,6 +2031,8 @@ impl FnType {
         // `default.is_none()` and `typ.is_some()`, emit `Some(DefaultType::Of(a.typ.clone()))` to
         // keep the original covariant default. probe:
         // design/review-2026-12-12/repro/x-xcr-relations-ti31-cow-polarized-param-default.gx
+        // 2026-12-13 gemini: Fixed cow_polarized DefaultType::Param invariance when only param
+        // changes; pinned in lang::cr_types::could_pass_ref_variance_and_cow_polarized_param_default
         self.try_relate(t, |sup, sub| sup.could_match_int(env, hist, sub))
     }
 
@@ -2021,28 +2117,82 @@ impl Type {
     /// [`FnType::name_auto_variables`] on each outermost function type this
     /// type holds.
     pub fn name_auto_variables(&self, held: &[TVar]) -> Self {
-        crate::stack::ensure_sufficient(|| match self {
-            Type::Fn(ft) => Type::Fn(Gc::new(ft.name_auto_variables(held))),
-            t => t
-                .cow_children(&mut |c| Some(c.name_auto_variables(held)))
-                .unwrap_or_else(|| t.clone()),
-        })
+        fn go(
+            t: &Type,
+            held: &[TVar],
+            memo: &mut AHashMap<usize, Option<Type>>,
+        ) -> Option<Type> {
+            crate::stack::ensure_sufficient(|| match t {
+                Type::Fn(ft) => {
+                    let key = super::node_addr(t);
+                    if let Some(k) = key
+                        && let Some(cached) = memo.get(&k)
+                    {
+                        return cached.clone();
+                    }
+                    let res =
+                        ft.name_auto_variables_cow(held).map(|ft| Type::Fn(Gc::new(ft)));
+                    if let Some(k) = key {
+                        memo.insert(k, res.clone());
+                    }
+                    res
+                }
+                t => {
+                    let key = super::node_addr(t);
+                    if let Some(k) = key
+                        && let Some(cached) = memo.get(&k)
+                    {
+                        return cached.clone();
+                    }
+                    let res = t.cow_children(&mut |c| go(c, held, memo));
+                    if let Some(k) = key {
+                        memo.insert(k, res.clone());
+                    }
+                    res
+                }
+            })
+        }
+        go(self, held, &mut LPooled::take()).unwrap_or_else(|| self.clone())
     }
 }
 
-/// The open cells `t` holds, in the order it prints them.
-fn occurrences(t: &Type, cells: &mut Vec<usize>) {
+/// The open cells `t` holds, in the order it prints them (first occurrence per cell/node).
+fn occurrences(t: &Type, cells: &mut Vec<usize>, seen: &mut crate::AddrSet) {
     crate::stack::ensure_sufficient(|| match t {
-        Type::TVar(tv) => cells.extend(tv.open_cell().map(|open| open.cell_addr())),
-        t => t.for_each_child(&mut |c| occurrences(c, cells)),
+        Type::TVar(tv) => {
+            if let Some(open) = tv.open_cell() {
+                let addr = open.cell_addr();
+                if seen.insert(addr) {
+                    cells.push(addr);
+                }
+            }
+        }
+        t => {
+            if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+                return;
+            }
+            t.for_each_child(&mut |c| occurrences(c, cells, seen))
+        }
     })
 }
 
 /// The cells of `t` that a name or a header already stands for: those of
 /// the implicit `throws` slots, which print as nothing, and of the
 /// quantifiers its function types declare.
-fn standing_cells(t: &Type, cells: &mut AHashSet<usize>) {
+fn standing_cells(t: &Type, cells: &mut AHashSet<usize>, seen: &mut crate::AddrSet) {
     crate::stack::ensure_sufficient(|| {
+        if let Type::TVar(tv) = t {
+            if !seen.insert(tv.cell_addr()) {
+                return;
+            }
+            if let Some(b) = tv.binding() {
+                standing_cells(&b, cells, seen);
+            }
+            return;
+        }
+        if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+            return;
+        }
         if let Type::Fn(ft) = t {
             if !ft.explicit_throws
                 && let Type::TVar(tv) = &ft.throws
@@ -2054,7 +2204,7 @@ fn standing_cells(t: &Type, cells: &mut AHashSet<usize>) {
                 cells.extend(tv.open_cell().map(|open| open.cell_addr()))
             });
         }
-        t.for_each_child(&mut |c| standing_cells(c, cells))
+        t.for_each_child(&mut |c| standing_cells(c, cells, seen))
     })
 }
 

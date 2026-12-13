@@ -167,6 +167,9 @@ struct Walk<'a> {
     /// Expanded bodies kept alive for the duration of the walk so addresses
     /// in `walked` are never reused.
     built: LPooled<Vec<Type>>,
+    /// Under sealed checks, defer an untagged rigid variable beside other
+    /// union members instead of short-circuiting before later refusals.
+    defer_rigid_untagged: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -177,6 +180,7 @@ impl<'a> Walk<'a> {
             seen: LPooled::take(),
             walked: LPooled::take(),
             built: LPooled::take(),
+            defer_rigid_untagged: false,
         }
     }
 
@@ -455,6 +459,11 @@ impl<'a> Walk<'a> {
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
         for (head, written) in members.iter() {
             let Some(tag) = self.tag(head) else {
+                if self.defer_rigid_untagged
+                    && matches!(head, Type::TVar(tv) if tv.binding().is_none() && tv.is_rigid())
+                {
+                    continue;
+                }
                 if members.iter().any(|(h, _)| !h.eq_with_defs_in(head, self.env)) {
                     let (member, read_by) = (head.clone(), self.read_by.clone());
                     return Err(TextRefusal::Untagged {
@@ -575,6 +584,20 @@ impl Type {
     /// read back every value of it.
     pub fn text_refusal(&self, env: &Env) -> Option<TextRefusal> {
         Walk::new(env).walk(self).err()
+    }
+
+    pub(crate) fn text_refusal_sealed(
+        &self,
+        env: &Env,
+        defer_rigid_untagged: bool,
+    ) -> Option<TextRefusal> {
+        let mut walk = Walk::new(env);
+        walk.defer_rigid_untagged = defer_rigid_untagged;
+        walk.walk(self).err()
+    }
+
+    pub(crate) fn has_unsupported_toml_leaf(&self, env: &Env) -> bool {
+        Walk::new(env).unsupported_toml_leaf(self).is_some()
     }
 
     /// Why a TOML writer refuses this type: a root member that cannot be a

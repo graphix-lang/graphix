@@ -21,11 +21,25 @@ enum Node {
     Forward(Option<usize>),
 }
 
-#[derive(Default)]
 struct Graph {
-    nodes: Vec<Node>,
+    nodes: LPooled<Vec<Node>>,
     /// Each reference by its definition and its arguments.
-    refs: AHashMap<(TypeDefId, DefSlice), usize>,
+    refs: LPooled<AHashMap<(TypeDefId, DefSlice), usize>>,
+    /// Memoized graph node ids for shared composite nodes and `TVar` cells.
+    nodes_memo: LPooled<AHashMap<usize, usize>>,
+    /// Expanded bodies kept alive for the walk so node addresses stay unique.
+    keep: LPooled<Vec<Type>>,
+}
+
+impl Graph {
+    fn new() -> Self {
+        Self {
+            nodes: LPooled::take(),
+            refs: LPooled::take(),
+            nodes_memo: LPooled::take(),
+            keep: LPooled::take(),
+        }
+    }
 }
 
 fn label(tag: u8, rest: &[u8]) -> LPooled<Vec<u8>> {
@@ -56,7 +70,7 @@ impl Graph {
         Some((tr.def_key()?, tr.expand_cell()?))
     }
 
-    // CR gemini for gemini: [bug/high] `regular::Graph::node` memoizes only expanded
+    // XCR gemini for gemini: [bug/high] `regular::Graph::node` memoizes only expanded
     // `Type::Ref` applications in `self.refs`, never shared composite nodes (`Tuple`,
     // `Struct`, `Variant`, `Array`, `List`, `Map`, `Fn`, `Set`, `Abstract`) or `TVar`
     // cells, so constructing a parametric `Abstract` value (`Construct::update` ->
@@ -68,16 +82,46 @@ impl Graph {
     // `TVar` cells by address in `regular::Graph::node`, and add `tvar_free`
     // short-circuiting plus composite memoization in `Type::frozen`. probe:
     // design/review-2026-12-12/repro/t-settle-regular-key-dag-oom.gx (t-settle-05)
+    // 2026-12-13 gemini: Added DAG memoization to regular::Graph and Type::frozen;
+    // pinned in
+    // typ::tests::readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags
     fn node(&mut self, t: &Type) -> usize {
         crate::stack::ensure_sufficient(|| match t {
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => self.node(&b),
-                None => self.leaf(b'v', &[]),
-            },
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if let Some(&id) = self.nodes_memo.get(&addr) {
+                    return id;
+                }
+                let id = self.push(Node::Forward(None));
+                self.nodes_memo.insert(addr, id);
+                let target = match tv.binding() {
+                    Some(b) => {
+                        self.keep.push(b.clone());
+                        self.node(&b)
+                    }
+                    None => self.leaf(b'v', &[]),
+                };
+                self.nodes[id] = Node::Forward(Some(target));
+                id
+            }
+            Type::App(c, a) if let Some(filled) = Type::app_filled(c, a) => {
+                self.keep.push(filled.clone());
+                self.node(&filled)
+            }
             Type::Ref(tr) => match Self::expand(t) {
                 None => {
+                    let key = super::node_addr(t);
+                    if let Some(k) = key
+                        && let Some(&id) = self.nodes_memo.get(&k)
+                    {
+                        return id;
+                    }
                     let name = format_compact!("{}", tr.name);
-                    self.ordered(b'r', name.as_bytes(), &tr.params)
+                    let id = self.ordered(b'r', name.as_bytes(), &tr.params);
+                    if let Some(k) = key {
+                        self.nodes_memo.insert(k, id);
+                    }
+                    id
                 }
                 Some((def, body)) => {
                     let key = (def, DefSlice::from_filled(tr.params.clone()));
@@ -86,97 +130,123 @@ impl Graph {
                     }
                     let id = self.push(Node::Forward(None));
                     self.refs.insert(key, id);
+                    self.keep.push(body.clone());
                     let body = self.node(&body);
                     self.nodes[id] = Node::Forward(Some(body));
                     id
                 }
             },
-            Type::Set(_) | Type::Primitive(_) | Type::Bottom => {
-                let mut prims = enumflags2::BitFlags::empty();
-                let mut members: SmallVec<[usize; 4]> = SmallVec::new();
-                self.members(t, &mut prims, &mut members);
-                if !prims.is_empty() {
-                    let p = self.leaf(b'p', &prims.bits().to_le_bytes());
-                    members.push(p);
+            t => {
+                let memo_key = match t {
+                    Type::Variant(_, ts, _) if ts.is_empty() => None,
+                    Type::Abstract { params, .. } if params.is_empty() => None,
+                    _ => super::node_addr(t),
+                };
+                if let Some(k) = memo_key
+                    && let Some(&id) = self.nodes_memo.get(&k)
+                {
+                    return id;
                 }
-                match &members[..] {
-                    [] => self.leaf(b'_', &[]),
-                    [m] => *m,
-                    _ => self.push(Node::Union(members)),
-                }
-            }
-            Type::Any => self.leaf(b'a', &[]),
-            Type::Hole => self.leaf(b'h', &[]),
-            Type::Error(t) => self.ordered(b'e', &[], std::slice::from_ref(&**t)),
-            Type::Array(t) => self.ordered(b'A', &[], std::slice::from_ref(&**t)),
-            Type::List(t) => self.ordered(b'L', &[], std::slice::from_ref(&**t)),
-            Type::ByRef(m, t) => {
-                let m = format_compact!("{m:?}");
-                self.ordered(b'&', m.as_bytes(), std::slice::from_ref(&**t))
-            }
-            Type::Tuple(ts) => self.ordered(b't', &[], ts),
-            Type::Struct(fs) => {
-                let mut names: LPooled<Vec<u8>> = LPooled::take();
-                for (n, _, _) in fs.iter() {
-                    encode_varint(n.len() as u64, &mut *names);
-                    names.extend_from_slice(n.as_bytes());
-                }
-                let kids: LPooled<Vec<Type>> =
-                    fs.iter().map(|(_, t, _)| t.clone()).collect();
-                self.ordered(b's', &names, &kids)
-            }
-            Type::Variant(tag, ts, _) => self.ordered(b'V', tag.as_bytes(), ts),
-            Type::Map(m) => self.ordered(b'm', &[], &[m.key.clone(), m.value.clone()]),
-            Type::Abstract { id, params } => {
-                let id = format_compact!("{id:?}");
-                self.ordered(b'b', id.as_bytes(), params)
-            }
-            Type::Fn(ft) => {
-                let mut meta: LPooled<Vec<u8>> = LPooled::take();
-                let mut kids: LPooled<Vec<Type>> = LPooled::take();
-                let split = ft.first_positional();
-                let mut labeled: SmallVec<[&FnArgType; 4]> =
-                    ft.args[..split].iter().collect();
-                labeled.sort_by(|a, b| a.label().cmp(&b.label()));
-                encode_varint(labeled.len() as u64, &mut *meta);
-                for a in labeled {
-                    let FnArgKind::Labeled { name, default } = &a.kind else {
-                        unreachable!()
-                    };
-                    encode_varint(name.len() as u64, &mut *meta);
-                    meta.extend_from_slice(name.as_bytes());
-                    kids.push(a.typ.clone());
-                    match default {
-                        None => meta.push(0),
-                        Some(DefaultType::Each) => meta.push(2),
-                        Some(d) => {
-                            meta.push(1);
-                            kids.push(d.of(&a.typ).clone());
+                let id = match t {
+                    Type::Set(_) | Type::Primitive(_) | Type::Bottom => {
+                        let mut prims = enumflags2::BitFlags::empty();
+                        let mut members: SmallVec<[usize; 4]> = SmallVec::new();
+                        if self.members(t, &mut prims, &mut members, &mut SmallVec::new())
+                        {
+                            self.leaf(b'a', &[])
+                        } else {
+                            if !prims.is_empty() {
+                                let p = self.leaf(b'p', &prims.bits().to_le_bytes());
+                                members.push(p);
+                            }
+                            match &members[..] {
+                                [] => self.leaf(b'_', &[]),
+                                [m] => *m,
+                                _ => self.push(Node::Union(members)),
+                            }
                         }
                     }
+                    Type::Any => self.leaf(b'a', &[]),
+                    Type::Hole => self.leaf(b'h', &[]),
+                    Type::Error(t) => self.ordered(b'e', &[], std::slice::from_ref(&**t)),
+                    Type::Array(t) => self.ordered(b'A', &[], std::slice::from_ref(&**t)),
+                    Type::List(t) => self.ordered(b'L', &[], std::slice::from_ref(&**t)),
+                    Type::ByRef(m, t) => {
+                        let m = format_compact!("{m:?}");
+                        self.ordered(b'&', m.as_bytes(), std::slice::from_ref(&**t))
+                    }
+                    Type::Tuple(ts) => self.ordered(b't', &[], ts),
+                    Type::Struct(fs) => {
+                        let mut names: LPooled<Vec<u8>> = LPooled::take();
+                        for (n, _, _) in fs.iter() {
+                            encode_varint(n.len() as u64, &mut *names);
+                            names.extend_from_slice(n.as_bytes());
+                        }
+                        let kids: LPooled<Vec<Type>> =
+                            fs.iter().map(|(_, t, _)| t.clone()).collect();
+                        self.ordered(b's', &names, &kids)
+                    }
+                    Type::Variant(tag, ts, _) => self.ordered(b'V', tag.as_bytes(), ts),
+                    Type::Map(m) => {
+                        self.ordered(b'm', &[], &[m.key.clone(), m.value.clone()])
+                    }
+                    Type::Abstract { id, params } => {
+                        let id = format_compact!("{id:?}");
+                        self.ordered(b'b', id.as_bytes(), params)
+                    }
+                    Type::Fn(ft) => {
+                        let mut meta: LPooled<Vec<u8>> = LPooled::take();
+                        let mut kids: LPooled<Vec<Type>> = LPooled::take();
+                        let split = ft.first_positional();
+                        let mut labeled: SmallVec<[&FnArgType; 4]> =
+                            ft.args[..split].iter().collect();
+                        labeled.sort_by(|a, b| a.label().cmp(&b.label()));
+                        encode_varint(labeled.len() as u64, &mut *meta);
+                        for a in labeled {
+                            let FnArgKind::Labeled { name, default } = &a.kind else {
+                                unreachable!()
+                            };
+                            encode_varint(name.len() as u64, &mut *meta);
+                            meta.extend_from_slice(name.as_bytes());
+                            kids.push(a.typ.clone());
+                            match default {
+                                None => meta.push(0),
+                                Some(DefaultType::Each) => meta.push(2),
+                                Some(d) => {
+                                    meta.push(1);
+                                    kids.push(d.of(&a.typ).clone());
+                                }
+                            }
+                        }
+                        let pos = &ft.args[split..];
+                        encode_varint(pos.len() as u64, &mut *meta);
+                        for a in pos {
+                            kids.push(a.typ.clone());
+                        }
+                        meta.push(ft.vargs.is_some() as u8);
+                        if let Some(v) = &ft.vargs {
+                            kids.push(v.clone());
+                        }
+                        kids.push(ft.rtype.clone());
+                        kids.push(ft.throws.clone());
+                        self.ordered(b'F', &meta, &kids)
+                    }
+                    // an application and a bound are compared as they print
+                    Type::App(..) | Type::Bound(_) => {
+                        let s = format_compact!("{t}");
+                        self.leaf(b'f', s.as_bytes())
+                    }
+                    Type::TVar(_) | Type::Ref(_) => unreachable!(),
+                };
+                if let Some(k) = memo_key {
+                    self.nodes_memo.insert(k, id);
                 }
-                let pos = &ft.args[split..];
-                encode_varint(pos.len() as u64, &mut *meta);
-                for a in pos {
-                    kids.push(a.typ.clone());
-                }
-                meta.push(ft.vargs.is_some() as u8);
-                if let Some(v) = &ft.vargs {
-                    kids.push(v.clone());
-                }
-                kids.push(ft.rtype.clone());
-                kids.push(ft.throws.clone());
-                self.ordered(b'F', &meta, &kids)
-            }
-            // an application and a bound are compared as they print
-            Type::App(..) | Type::Bound(_) => {
-                let s = format_compact!("{t}");
-                self.leaf(b'f', s.as_bytes())
+                id
             }
         })
     }
 
-    // CR gemini for gemini: [bug/high] `regular::Graph::members` expands a `Type::Ref`
+    // XCR gemini for gemini: [bug/high] `regular::Graph::members` expands a `Type::Ref`
     // inside a union only when its immediate body is `Type::Set` or `Type::Primitive`,
     // failing to flatten multi-hop aliases (`type P = [i64, string]; type Q = P; [Q,
     // f64]`), aliases to `Type::Bottom`, and aliases or bound cells resolving to
@@ -188,6 +258,9 @@ impl Graph {
     // active-def cycle guard) and collapse any union reaching `Type::Any` to the `Any`
     // leaf in `Graph::node`. probe:
     // design/review-2026-12-12/repro/t-settle-regular-key-unions.gx (t-settle-06)
+    // 2026-12-13 gemini: Resolved multi-hop Ref/Bottom/Any/TVar chains and Any union
+    // collapse in regular::Graph::members; pinned in
+    // lang::cr_types::normalize_merge_absorbs_ref_beside_set_and_regular_key_aliases
     /// A union's members, nested unions flattened through bindings and
     /// references (a typedef is contractive, so a union never reaches
     /// itself without a constructor between), its primitives merged.
@@ -196,22 +269,59 @@ impl Graph {
         t: &Type,
         prims: &mut enumflags2::BitFlags<crate::typ::Typ>,
         out: &mut SmallVec<[usize; 4]>,
-    ) {
+        active: &mut SmallVec<[TypeDefId; 4]>,
+    ) -> bool {
         crate::stack::ensure_sufficient(|| match t {
-            Type::Bottom => (),
-            Type::Primitive(p) => *prims |= *p,
-            Type::Set(ts) => ts.iter().for_each(|m| self.members(m, prims, out)),
+            Type::Any => true,
+            Type::Bottom => false,
+            Type::Primitive(p) => {
+                *prims |= *p;
+                false
+            }
+            Type::Set(ts) => ts.iter().any(|m| self.members(m, prims, out, active)),
             Type::TVar(tv) => match tv.binding() {
-                Some(b) => self.members(&b, prims, out),
-                None => out.push(self.node(t)),
-            },
-            Type::Ref(_) => match Self::expand(t) {
-                Some((_, body)) if matches!(body, Type::Set(_) | Type::Primitive(_)) => {
-                    self.members(&body, prims, out)
+                Some(b) => {
+                    self.keep.push(b.clone());
+                    self.members(&b, prims, out, active)
                 }
-                _ => out.push(self.node(t)),
+                None => {
+                    out.push(self.node(t));
+                    false
+                }
             },
-            t => out.push(self.node(t)),
+            Type::App(c, a) if let Some(filled) = Type::app_filled(c, a) => {
+                self.keep.push(filled.clone());
+                self.members(&filled, prims, out, active)
+            }
+            Type::Ref(_) => match Self::expand(t) {
+                Some((def, body))
+                    if !active.contains(&def)
+                        && matches!(
+                            body,
+                            Type::Ref(_)
+                                | Type::Set(_)
+                                | Type::Primitive(_)
+                                | Type::Bottom
+                                | Type::Any
+                                | Type::TVar(_)
+                                | Type::App(..)
+                        ) =>
+                {
+                    active.push(def);
+                    self.keep.push(body.clone());
+                    let is_any = self.members(&body, prims, out, active);
+                    active.pop();
+                    is_any
+                }
+                _ => {
+                    out.push(self.node(t));
+                    false
+                }
+            },
+            t => {
+                out.push(self.node(t));
+                false
+            }
         })
     }
 
@@ -247,7 +357,7 @@ struct Sig<'a> {
 /// The key of `roots` read as regular trees: equal exactly when each
 /// root is the same regular tree as its counterpart.
 pub(crate) fn key(roots: &[Type]) -> Arc<[u8]> {
-    let mut g = Graph::default();
+    let mut g = Graph::new();
     let roots: SmallVec<[usize; 4]> = roots.iter().map(|t| g.node(t)).collect();
     let n = g.nodes.len();
     // ranks by sorted signature, so they depend on the trees alone, never

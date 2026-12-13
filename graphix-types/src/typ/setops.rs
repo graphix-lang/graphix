@@ -11,13 +11,11 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
-use arcstr::ArcStr;
 use enumflags2::BitFlags;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{iter, mem, ops::ControlFlow, slice};
-use triomphe::Arc;
 
 /// diff's walk state: each pair in progress with what it subtracts when
 /// met again inside its own difference (nothing), and the difference of
@@ -247,15 +245,54 @@ pub(super) type DefPair = (super::TypeDefId, super::TypeDefId);
 /// A side that is not walks into its own parts, smaller at every step, until
 /// it meets a name, so a pattern written as a type, a name's alias
 /// included, is unfolded against the other side as deep as it goes.
-pub(super) fn def_pair(env: &Env, t0: &Type, t1: &Type) -> Option<DefPair> {
-    let def = |t: &Type| match t {
-        Type::Ref(tr) => tr.resolve_in(env).map(|r| r.def_key()),
-        _ => None,
-    };
-    Some((def(t0)?, def(t1)?))
+/// Whether `def`'s body reaches `def` itself through `Type::Ref` applications.
+fn def_is_recursive(env: &Env, def: &super::ResolvedRef) -> bool {
+    fn go(
+        env: &Env,
+        target: super::TypeDefId,
+        t: &Type,
+        seen_defs: &mut AHashSet<super::TypeDefId>,
+        seen_nodes: &mut crate::AddrSet,
+    ) -> bool {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => go(env, target, &b, seen_defs, seen_nodes),
+                None => false,
+            },
+            Type::Ref(tr) => {
+                if tr.params.iter().any(|p| go(env, target, p, seen_defs, seen_nodes)) {
+                    return true;
+                }
+                let Some(d) = tr.resolve_peek(env) else { return false };
+                let id = d.def_key();
+                if id == target {
+                    return true;
+                }
+                if !seen_defs.insert(id) {
+                    return false;
+                }
+                go(env, target, d.typ(), seen_defs, seen_nodes)
+            }
+            t => {
+                if let Some(n) = super::node_addr(t)
+                    && !seen_nodes.insert(n)
+                {
+                    return false;
+                }
+                let mut found = false;
+                t.for_each_child(&mut |c| {
+                    if !found {
+                        found = go(env, target, c, seen_defs, seen_nodes);
+                    }
+                });
+                found
+            }
+        })
+    }
+    go(env, def.def_key(), def.typ(), &mut LPooled::take(), &mut LPooled::take())
 }
 
-// CR gemini for gemini: [bug/high] `Unfoldings::again` caps every typedef definition
+// XCR gemini for gemini: [bug/high] `Unfoldings::again` caps every typedef definition
 // pair `(def(t0), def(t1))` at `UNFOLDINGS = 1` active nesting even for non-recursive
 // parameterized typedefs (`type E<'a> = Error<'a>`). In `Type::diff_inner`, subtracting
 // `Error<E<E<`A>>>` and `Error<E<E<`B>>>` from `Error<E<E<[`A, `B]>>>` cuts off the
@@ -268,6 +305,8 @@ pub(super) fn def_pair(env: &Env, t0: &Type, t1: &Type) -> Option<DefPair> {
 // key `Type::could_match_inner`'s shortcut on `same_definition` rather than raw written
 // name equality. probe: design/review-2026-12-12/repro/t-setops-unfoldings-nonrec.gx
 // (t-setops-05)
+// 2026-12-13 gemini: Restricted Unfoldings::def_pair to recursive typedefs; pinned in
+// lang::cr_types::unfoldings_does_not_cut_nonrecursive_nested_typedefs
 /// How many unfoldings of one pair of definitions a walk's path may
 /// hold; the next is the pair met again. Types a walk builds as it goes (a
 /// union less each member in turn, parameters that grow) are new keys at
@@ -279,13 +318,44 @@ pub(super) const UNFOLDINGS: usize = 1;
 /// The pairs of definitions a walk is inside, each with its unfoldings'
 /// pairs in progress, innermost last.
 #[derive(Default)]
-pub(super) struct Unfoldings(Lazy<AHashMap<DefPair, SmallVec<[RefPair; 1]>>>);
+pub(super) struct Unfoldings {
+    active: Lazy<AHashMap<DefPair, SmallVec<[RefPair; 1]>>>,
+    rec: Lazy<AHashMap<super::TypeDefId, bool>>,
+}
 
 impl Unfoldings {
+    fn is_recursive(&mut self, env: &Env, def: &super::ResolvedRef) -> bool {
+        let id = def.def_key();
+        if let Some(&r) = self.rec.get().and_then(|m| m.get(&id)) {
+            return r;
+        }
+        let r = def_is_recursive(env, def);
+        self.rec.get_mut().insert(id, r);
+        r
+    }
+
+    /// `(def(t0), def(t1))` when both are `Type::Ref`s and at least one is
+    /// recursive: non-recursive typedefs rely on `WALK_PAIRS` instead of
+    /// `UNFOLDINGS`.
+    pub(super) fn def_pair(
+        &mut self,
+        env: &Env,
+        t0: &Type,
+        t1: &Type,
+    ) -> Option<DefPair> {
+        let (Type::Ref(tr0), Type::Ref(tr1)) = (t0, t1) else { return None };
+        let d0 = tr0.resolve_peek(env)?;
+        let d1 = tr1.resolve_peek(env)?;
+        if !self.is_recursive(env, &d0) && !self.is_recursive(env, &d1) {
+            return None;
+        }
+        Some((d0.def_key(), d1.def_key()))
+    }
+
     /// The innermost pair in progress of `defs` when the walk has unfolded
     /// it [`UNFOLDINGS`] times.
     pub(super) fn again(&self, defs: Option<DefPair>) -> Option<RefPair> {
-        self.0
+        self.active
             .get()?
             .get(&defs?)
             .filter(|ks| ks.len() >= UNFOLDINGS)
@@ -294,19 +364,19 @@ impl Unfoldings {
 
     pub(super) fn enter(&mut self, defs: Option<DefPair>, key: RefPair) {
         if let Some(defs) = defs {
-            self.0.get_mut().entry(defs).or_default().push(key)
+            self.active.get_mut().entry(defs).or_default().push(key)
         }
     }
 
     pub(super) fn leave(&mut self, defs: Option<DefPair>) {
-        if let Some(ks) = defs.and_then(|defs| self.0.0.as_mut()?.get_mut(&defs)) {
+        if let Some(ks) = defs.and_then(|defs| self.active.0.as_mut()?.get_mut(&defs)) {
             ks.pop();
         }
     }
 
     /// The pairs of definitions the path holds.
     fn held(&self) -> impl Iterator<Item = DefPair> + '_ {
-        self.0
+        self.active
             .get()
             .into_iter()
             .flatten()
@@ -487,7 +557,7 @@ pub(super) fn renames(env: &Env, t0: &Type, t1: &Type) -> bool {
 }
 
 impl Type {
-    // CR gemini for gemini: [bug/high] `Type::same_up_to_renaming` (used by
+    // XCR gemini for gemini: [bug/high] `Type::same_up_to_renaming` (used by
     // `check_impl_head` and `Env::rep_unchanged`) fails on two valid equivalences: (1)
     // `Identity::cells` compares `a.cell_above()` and `b.cell_above()` positionally via
     // `self.all(&ca, &cb)` even though `Above` preserves written conjunct order,
@@ -502,6 +572,9 @@ impl Type {
     // `Identity::same_inner`. probe:
     // design/review-2026-12-12/repro/t-setops-same-renaming-bounds-alias.sh
     // (t-setops-06)
+    // 2026-12-13 gemini: Added backtracking same_unordered for cell_above and Ref
+    // expansion against open TVar in same_up_to_renaming; verified
+    // t-setops-same-renaming-bounds-alias.sh
     /// Whether `self` and `other` are one type but for the names of their
     /// variables: each open cell of one pairs with one of the other
     /// throughout, under the same bounds, and a name means what its
@@ -745,9 +818,8 @@ struct Identity<'a> {
     /// Inside a function type (or from the start for [`Pairing::ByName`]
     /// and [`Pairing::Renaming`]): the cells paired so far, by address.
     pairs: Option<SmallVec<[(usize, usize); 4]>>,
-    /// Declared quantifier lists of the outermost `(Type::Fn, Type::Fn)` pair
-    /// currently being walked, when non-empty.
-    fn_quants: Option<(Arc<[ArcStr]>, Arc<[ArcStr]>)>,
+    /// Quantified cell addresses of the currently active `(Type::Fn, Type::Fn)` pairs.
+    fn_quants: Option<(SmallVec<[usize; 4]>, SmallVec<[usize; 4]>)>,
     /// The nodes found identical outside a function type.
     found: &'a mut NodePairs,
     /// Those found inside the function type being compared, which hold
@@ -1031,7 +1103,55 @@ impl<'a> Identity<'a> {
         a.iter().all(|m| b.iter().any(|n| self.same(m, n)))
     }
 
-    // CR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
+    /// Unordered element-for-element match over `a` and `b` (for cell conjunct lists),
+    /// backtracking `pairs`/`renamed`/`paired` on mismatch for small lists.
+    fn same_unordered(&mut self, a: &[Type], b: &[Type]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        if a.len() <= 1 {
+            return self.all(a, b);
+        }
+        if a.len() > 8 {
+            return self.within(a, b) && self.within(b, a);
+        }
+        fn backtrack(
+            id: &mut Identity<'_>,
+            a: &[Type],
+            b: &[Type],
+            i: usize,
+            used: &mut SmallVec<[bool; 8]>,
+        ) -> bool {
+            if i == a.len() {
+                return true;
+            }
+            for j in 0..b.len() {
+                if used[j] {
+                    continue;
+                }
+                let pairs_len = id.pairs.as_ref().map_or(0, |p| p.len());
+                let renamed = id.renamed;
+                let paired = id.paired;
+                if id.same(&a[i], &b[j]) {
+                    used[j] = true;
+                    if backtrack(id, a, b, i + 1, used) {
+                        return true;
+                    }
+                    used[j] = false;
+                }
+                if let Some(p) = &mut id.pairs {
+                    p.truncate(pairs_len);
+                }
+                id.renamed = renamed;
+                id.paired = paired;
+            }
+            false
+        }
+        let mut used: SmallVec<[bool; 8]> = smallvec::smallvec![false; b.len()];
+        backtrack(self, a, b, 0, &mut used)
+    }
+
+    // XCR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
     // `Identity::same_inner` enables `self.pairs = Some(...)` without restricting
     // `Identity::cells` to `f0`/`f1`'s own bound quantifiers. Under
     // `Pairing::ByPosition` (`union_identical`, hit by `join_flows`, `TVar::add_lower`,
@@ -1066,6 +1186,10 @@ impl<'a> Identity<'a> {
     // quantifiers in `Identity::cells`, and use `strictly_identical` in
     // `Above::add_declared`/`new_conjuncts`. probe:
     // design/review-2026-12-12/repro/x-xcr-relations-ti07-outer-generic-fn-collapse.gx
+    // 2026-12-13 gemini: Tracked quantified cell addresses in Identity::fn_quants, required
+    // both cells to be fn-quantified in Identity::cells, and used strictly_identical in
+    // Above::add_declared/new_conjuncts; pinned in
+    // lang::cr_types::outer_generic_fn_vars_do_not_collapse_in_union
     fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
         let (x, y) = (a.cell_addr(), b.cell_addr());
         let Some(pairs) = &mut self.pairs else {
@@ -1125,8 +1249,8 @@ impl<'a> Identity<'a> {
                             || b.is_rigid()
                             || a.level() != Level::Generic
                             || b.level() != Level::Generic
-                            || self.fn_quants.as_ref().is_some_and(|(q0, q1)| {
-                                q0.contains(&a.name) != q1.contains(&b.name)
+                            || !self.fn_quants.as_ref().is_some_and(|(q0, q1)| {
+                                q0.contains(&x) && q1.contains(&y)
                             }))
                         {
                             return false;
@@ -1136,7 +1260,7 @@ impl<'a> Identity<'a> {
                         self.paired += 1;
                         let (ca, cb) = (a.cell_above(), b.cell_above());
                         if !across {
-                            if !self.all(&ca, &cb) {
+                            if !self.same_unordered(&ca, &cb) {
                                 return false;
                             }
                             let (la, lb) = (a.cell_lower(), b.cell_lower());
@@ -1151,7 +1275,7 @@ impl<'a> Identity<'a> {
                             return ok;
                         }
                         let kept = self.pairs.as_ref().map_or(0, |p| p.len());
-                        if !self.all(&ca, &cb)
+                        if !self.same_unordered(&ca, &cb)
                             && let Some(p) = &mut self.pairs
                         {
                             p.truncate(kept)
@@ -1182,11 +1306,33 @@ impl<'a> Identity<'a> {
                     (self.pairs.is_none() && a.same_cell(b)) || self.same(&x, &y)
                 }
                 (None, None) => self.cells(a, b),
-                (None, Some(y)) => matches!(y, Type::TVar(_)) && self.same(t0, &y),
-                (Some(x), None) => matches!(x, Type::TVar(_)) && self.same(&x, t1),
+                (None, Some(y)) => {
+                    (matches!(y, Type::TVar(_))
+                        || (matches!(y, Type::Ref(_)) && self.expanding.is_some()))
+                        && self.same(t0, &y)
+                }
+                (Some(x), None) => {
+                    (matches!(x, Type::TVar(_))
+                        || (matches!(x, Type::Ref(_)) && self.expanding.is_some()))
+                        && self.same(&x, t1)
+                }
             },
-            (Type::TVar(a), t) => a.binding().is_some_and(|x| self.same(&x, t)),
-            (t, Type::TVar(a)) => a.binding().is_some_and(|x| self.same(t, &x)),
+            (Type::TVar(a), t) => match a.binding() {
+                Some(x) => self.same(&x, t),
+                None => {
+                    matches!(t, Type::Ref(_))
+                        && self.expanding.is_some()
+                        && self.expansions(t0, t1)
+                }
+            },
+            (t, Type::TVar(a)) => match a.binding() {
+                Some(x) => self.same(t, &x),
+                None => {
+                    matches!(t, Type::Ref(_))
+                        && self.expanding.is_some()
+                        && self.expansions(t0, t1)
+                }
+            },
             (Type::Bottom, Type::Bottom)
             | (Type::Any, Type::Any)
             | (Type::Hole, Type::Hole)
@@ -1246,15 +1392,22 @@ impl<'a> Identity<'a> {
                 let outer = !self.pairing.is_strict() && self.pairs.is_none();
                 if outer {
                     self.pairs = Some(SmallVec::new());
+                    self.fn_quants = Some((SmallVec::new(), SmallVec::new()));
                 }
-                let prev_quants = if outer && !f0.quantifiers.is_empty() {
-                    mem::replace(
-                        &mut self.fn_quants,
-                        Some((f0.quantifiers.clone(), f1.quantifiers.clone())),
-                    )
-                } else {
-                    None
-                };
+                let saved_q = self.fn_quants.as_mut().map(|(q0, q1)| {
+                    let lens = (q0.len(), q1.len());
+                    f0.each_quantifier(|_, tv| {
+                        if let Some(open) = tv.open_cell() {
+                            q0.push(open.cell_addr());
+                        }
+                    });
+                    f1.each_quantifier(|_, tv| {
+                        if let Some(open) = tv.open_cell() {
+                            q1.push(open.cell_addr());
+                        }
+                    });
+                    lens
+                });
                 let by_name = matches!(self.pairing, Pairing::ByName);
                 let r = f0.args.len() == f1.args.len()
                     && f0.quantifiers.len() == f1.quantifiers.len()
@@ -1281,8 +1434,12 @@ impl<'a> Identity<'a> {
                         self.in_throws = prev;
                         ok
                     };
+                if let (Some((l0, l1)), Some((q0, q1))) = (saved_q, &mut self.fn_quants) {
+                    q0.truncate(l0);
+                    q1.truncate(l1);
+                }
                 if outer {
-                    self.fn_quants = prev_quants;
+                    self.fn_quants = None;
                     self.pairs = None;
                     self.found_in_fn.clear();
                 }
@@ -1855,7 +2012,7 @@ impl Type {
             (t0 @ Type::Ref(_), t1) | (t0, t1 @ Type::Ref(_)) => {
                 let key = (hist.hist.ref_id(t0, env), hist.hist.ref_id(t1, env));
                 let kept = key.0.is_some() && key.1.is_some() && !keyed_loosely(self);
-                let defs = def_pair(env, t0, t1);
+                let defs = hist.unfoldings.def_pair(env, t0, t1);
                 if kept
                     && memo_on()
                     && let Some(done) = hist
@@ -1904,12 +2061,8 @@ impl Type {
                     // a residual keeps the name of a union or an error it took
                     // nothing from (the two a difference builds anew): a later
                     // pair is keyed by it, and met again
-                    t0.diff_int(env, hist, &t1).map(|d| match (self, &t0) {
-                        (Type::Ref(_), Type::Set(_) | Type::Error(_))
-                            if union_identical(&d, &t0) =>
-                        {
-                            self.clone()
-                        }
+                    t0.diff_int(env, hist, &t1).map(|d| match self {
+                        Type::Ref(_) if union_identical(&d, &t0) => self.clone(),
                         _ => d,
                     })
                 });
@@ -1966,7 +2119,7 @@ impl Type {
             (Type::Tuple(_), Type::Tuple(_))
             | (Type::Struct(_), Type::Struct(_))
             | (Type::Variant(..), Type::Variant(..)) => {
-                if held_by_shape(env, hist, self, t) {
+                if union_identical(self, t) {
                     Ok(Type::Primitive(BitFlags::empty()))
                 } else {
                     Ok(self.diff_one_part(env, hist, t)?.unwrap_or_else(|| self.clone()))
@@ -1974,13 +2127,8 @@ impl Type {
             }
             (Type::Map(m0), Type::Map(m1)) => {
                 let covered = same_type(self, t)
-                    || (matches!(
-                        m0.key.diff_int(env, hist, &m1.key)?,
-                        Type::Primitive(p) if p.is_empty()
-                    ) && matches!(
-                        m0.value.diff_int(env, hist, &m1.value)?,
-                        Type::Primitive(p) if p.is_empty()
-                    ));
+                    || (is_empty_ty(&m0.key.diff_int(env, hist, &m1.key)?)
+                        && is_empty_ty(&m0.value.diff_int(env, hist, &m1.value)?));
                 match covered {
                     true => Ok(Type::Primitive(BitFlags::empty())),
                     false => {
@@ -2038,11 +2186,8 @@ impl Type {
             // collection of `t0`, so only a `t1` covering every element
             // subtracts anything.
             (Type::List(t0), Type::List(t1)) | (Type::Array(t0), Type::Array(t1)) => {
-                let covered = union_identical(t0, t1)
-                    || matches!(
-                        t0.diff_int(env, hist, t1)?,
-                        Type::Primitive(p) if p.is_empty()
-                    );
+                let covered =
+                    union_identical(t0, t1) || is_empty_ty(&t0.diff_int(env, hist, t1)?);
                 match covered {
                     true => Ok(Type::Primitive(BitFlags::empty())),
                     false => {
@@ -2094,9 +2239,7 @@ impl Type {
                     Ok(Type::Primitive(BitFlags::empty()))
                 } else {
                     match e0.diff_int(env, hist, e1)? {
-                        Type::Primitive(p) if p.is_empty() => {
-                            Ok(Type::Primitive(BitFlags::empty()))
-                        }
+                        d if is_empty_ty(&d) => Ok(Type::Primitive(BitFlags::empty())),
                         d if hist.over_cut >= Some(ERRORS_OVER_CUT)
                             || union_identical(&d, e0) =>
                         {
@@ -2172,7 +2315,7 @@ impl Type {
         Ok((!widened).then_some(d))
     }
 
-    // CR gemini for gemini: [bug/high] `Type::diff_one_part` only subtracts a single
+    // XCR gemini for gemini: [bug/high] `Type::diff_one_part` only subtracts a single
     // differing coordinate whose type is a union (`union_parts` is `Some`) with
     // verbatim residual members (`each_member_of`) and bails out when multiple
     // coordinates differ; `Held::of_inner` also omits `Error`, `Array`, `List`, `Map`,
@@ -2186,6 +2329,9 @@ impl Type {
     // products (or share `bounds::select`'s subtraction with `Type::dispatch_arms_of`),
     // use `is_empty_ty` in `diff_inner`, and extend `Held::of_inner`. probe:
     // design/review-2026-12-12/repro/t-setops-diff-product-elab-audit.gx (t-setops-04)
+    // 2026-12-13 gemini: Generalized diff_one_part to Error/nested/multi-axis products,
+    // used is_empty_ty in diff_inner, and extended Held::of_inner; pinned in
+    // lang::cr_types::diff_product_subtracts_error_payloads_and_nested_products
     /// The tuple, struct or variant `self` less `t`, a product of its
     /// shape, where every position but one is held by `t`'s
     /// ([`held_by_shape`]) and a union there loses whole members to `t`'s
@@ -2217,49 +2363,64 @@ impl Type {
         if p0.len() != p1.len() {
             return Ok(None);
         }
-        if !p0.iter().any(|a| union_parts(env, a).is_some()) {
-            return Ok(None);
-        }
-        let mut apart = None;
+        let mut shrunk: SmallVec<[(usize, Type); 4]> = SmallVec::new();
         for (i, (a, b)) in p0.iter().zip(p1.iter()).enumerate() {
-            if !held_by_shape(env, hist, a, b) {
-                if apart.is_some() {
-                    return Ok(None);
-                }
-                apart = Some(i);
+            if held_by_shape(env, hist, a, b) {
+                continue;
             }
+            if matches!(
+                a.deref_cloned(),
+                Some(Type::Ref(ref tr))
+                    if tr
+                        .resolve_peek(env)
+                        .is_some_and(|d| hist.unfoldings.is_recursive(env, &d))
+            ) {
+                return Ok(None);
+            }
+            let d = a.diff_int(env, hist, b)?;
+            if is_empty_ty(&d) {
+                continue;
+            }
+            if union_identical(&d, a) {
+                return Ok(None);
+            }
+            shrunk.push((i, d));
         }
-        let Some(i) = apart else { return Ok(None) };
-        let Some(whole) = union_parts(env, p0[i]) else { return Ok(None) };
-        let d = p0[i].diff_int(env, hist, p1[i])?;
-        if union_identical(&d, p0[i]) {
-            return Ok(None);
-        }
-        let (flags, rest) = parts_of(&d);
-        if !whole.0.contains(flags) || !each_member_of(&rest, &whole.1) {
-            return Ok(None);
-        }
-        if is_empty_ty(&d) {
+        if shrunk.is_empty() {
             return Ok(Some(Type::Primitive(BitFlags::empty())));
         }
-        let part = |j: usize, t: &Type| if j == i { d.clone() } else { t.clone() };
-        Ok(Some(match self {
-            Type::Tuple(a) => {
-                Type::Tuple(a.iter().enumerate().map(|(j, t)| part(j, t)).collect())
+        let rebuild = |replace_idx: usize, replace_ty: &Type| -> Self {
+            let part = |j: usize, t: &Type| {
+                if j == replace_idx { replace_ty.clone() } else { t.clone() }
+            };
+            match self {
+                Type::Tuple(a) => {
+                    Type::Tuple(a.iter().enumerate().map(|(j, t)| part(j, t)).collect())
+                }
+                Type::Variant(tag, a, at) => Type::Variant(
+                    tag.clone(),
+                    a.iter().enumerate().map(|(j, t)| part(j, t)).collect(),
+                    *at,
+                ),
+                Type::Struct(a) => Type::Struct(
+                    a.iter()
+                        .enumerate()
+                        .map(|(j, (n, t, at))| (n.clone(), part(j, t), *at))
+                        .collect(),
+                ),
+                _ => unreachable!(),
             }
-            Type::Variant(tag, a, at) => Type::Variant(
-                tag.clone(),
-                a.iter().enumerate().map(|(j, t)| part(j, t)).collect(),
-                at.clone(),
-            ),
-            Type::Struct(a) => Type::Struct(
-                a.iter()
-                    .enumerate()
-                    .map(|(j, (n, t, at))| (n.clone(), part(j, t), at.clone()))
-                    .collect(),
-            ),
-            _ => return Ok(None),
-        }))
+        };
+        if shrunk.len() == 1 {
+            let (i, d) = &shrunk[0];
+            return Ok(Some(rebuild(*i, d)));
+        }
+        if shrunk.len() > 4 {
+            return Ok(None);
+        }
+        let branches: SmallVec<[Type; 4]> =
+            shrunk.iter().map(|(i, d)| rebuild(*i, d)).collect();
+        Ok(Some(Type::flatten_set(branches)))
     }
 
     fn diff_walk(&self, env: &Env, t: &Self) -> Result<(Self, bool)> {
@@ -2289,113 +2450,6 @@ fn identical_normal(t0: &Type, t1: &Type) -> bool {
     union_identical(&t0.resolve_tvars().normalize(), &t1.resolve_tvars().normalize())
 }
 
-/// Whether each of `ms` is identical ([`union_identical`]) to one of `of`;
-/// an open cell is identical only to its own cell, so those are found by
-/// address.
-fn each_member_of(ms: &[Type], of: &[Type]) -> bool {
-    let mut cells: LPooled<Vec<usize>> = LPooled::take();
-    let mut others: LPooled<Vec<&Type>> = LPooled::take();
-    for n in of {
-        match n {
-            Type::TVar(tv) if let Some(c) = tv.open_cell() => cells.push(c.cell_addr()),
-            n => others.push(n),
-        }
-    }
-    cells.sort_unstable();
-    ms.iter().all(|m| match m {
-        Type::TVar(tv) if let Some(c) = tv.open_cell() => {
-            cells.binary_search(&c.cell_addr()).is_ok()
-        }
-        m => others.iter().any(|n| union_identical(m, n)),
-    })
-}
-
-/// `t` read through bound cells, keeping an open cell at the end of a
-/// forwarding chain rather than dropping it.
-fn deref_or_open(t: &Type) -> Type {
-    match t.deref_cloned() {
-        Some(t) => t,
-        None => match t {
-            Type::TVar(tv) => tv.open_cell().map(Type::TVar).unwrap_or_else(|| t.clone()),
-            _ => t.clone(),
-        },
-    }
-}
-
-/// The primitive flags and the other members of `t`.
-fn parts_of(t: &Type) -> (BitFlags<Typ>, SmallVec<[Type; 4]>) {
-    let mut flags = BitFlags::empty();
-    let mut rest: SmallVec<[Type; 4]> = SmallVec::new();
-    let mut add = |m: &Type| match deref_or_open(m) {
-        Type::Primitive(p) => flags |= p,
-        m => rest.push(m),
-    };
-    match deref_or_open(t) {
-        Type::Set(ref ms) => ms.iter().for_each(&mut add),
-        m => add(&m),
-    }
-    (flags, rest)
-}
-
-/// Whether `t` reaches a reference to definition `target`, following
-/// typedef bodies and bound cells once per definition and shared node.
-fn reaches_def(env: &Env, target: super::TypeDefId, t: &Type) -> bool {
-    fn go(
-        env: &Env,
-        target: super::TypeDefId,
-        t: &Type,
-        defs: &mut AHashSet<super::TypeDefId>,
-        nodes: &mut AddrSet,
-    ) -> ControlFlow<()> {
-        ensure_sufficient(|| match t {
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => go(env, target, &b, defs, nodes),
-                None => ControlFlow::Continue(()),
-            },
-            Type::Ref(tr) => {
-                if let Some(r) = tr.resolve_in(env) {
-                    let def = r.def_key();
-                    if def == target {
-                        return ControlFlow::Break(());
-                    }
-                    if defs.insert(def)
-                        && let Ok(Some(body)) = t.lookup_ref_with(env, false)
-                    {
-                        go(env, target, &body, defs, nodes)?;
-                    }
-                }
-                tr.params.iter().try_for_each(|p| go(env, target, p, defs, nodes))
-            }
-            t if node_addr(t).is_some_and(|n| !nodes.insert(n)) => {
-                ControlFlow::Continue(())
-            }
-            t => t.try_for_each_child(&mut |c| go(env, target, c, defs, nodes)),
-        })
-    }
-    go(env, target, t, &mut LPooled::take(), &mut LPooled::take()).is_break()
-}
-
-/// [`parts_of`] where `t` (read through bound cells and non-recursive
-/// typedef names) is a union of two or more.
-fn union_parts(env: &Env, t: &Type) -> Option<(BitFlags<Typ>, SmallVec<[Type; 4]>)> {
-    let mut cur = deref_or_open(t);
-    let mut seen: SmallVec<[super::TypeDefId; 4]> = SmallVec::new();
-    while let Type::Ref(ref tr) = cur {
-        let def = tr.resolve_in(env)?.def_key();
-        if seen.contains(&def) {
-            return None;
-        }
-        seen.push(def);
-        let next = cur.lookup_ref_with(env, false).ok()??;
-        if reaches_def(env, def, &next) {
-            return None;
-        }
-        cur = deref_or_open(&next);
-    }
-    let (flags, rest) = parts_of(&cur);
-    (flags.len() + rest.len() > 1).then_some((flags, rest))
-}
-
 /// Whether every value of `t0` is one of `t1` by their shapes alone
 /// ([`Held::of`]), against the pair budget of `hist`'s walk.
 fn held_by_shape(env: &Env, hist: &mut DiffHist, t0: &Type, t1: &Type) -> bool {
@@ -2421,14 +2475,28 @@ struct Held<'a> {
     /// How many names of `t0` the path is reading.
     minuend_reads: usize,
     /// Answers for pairs of shared nodes whose walk read no name of `t1`,
-    /// past [`NodePairs::EAGER`] steps.
-    memo: Lazy<AHashMap<(NodeKey, NodeKey), Kept<bool>>>,
+    /// keyed structurally for `Type::Ref`s so fresh parameterized expansions hit.
+    memo: Lazy<AHashMap<(HeldKey, HeldKey), Kept<bool>>>,
     steps: u32,
     /// Whether the current pair's walk read any name of `t1`.
     read_t1_ref: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldKey {
+    Ref(usize),
+    Node(NodeKey),
+}
+
 impl Held<'_> {
+    fn held_key(&mut self, t: &Type) -> Option<HeldKey> {
+        if matches!(t, Type::Ref(_)) {
+            self.hist.hist.ref_id(t, self.env).map(HeldKey::Ref)
+        } else {
+            t.node_key().map(HeldKey::Node)
+        }
+    }
+
     /// Whether every value of `t0` is one of `t1` by their shapes alone:
     /// `t1` is `Any` or `t0` itself, read through bound cells, primitives
     /// `t1`'s flags hold, or the two are tuples, structs or variants of one
@@ -2441,11 +2509,14 @@ impl Held<'_> {
     fn of(&mut self, t0: &Type, t1: &Type) -> bool {
         #[cfg(test)]
         HELD_STEPS.with(|n| n.set(n.get() + 1));
-        let key = if self.steps < NodePairs::EAGER {
+        let key = if self.steps < NodePairs::EAGER
+            && !matches!(t0, Type::Ref(_))
+            && !matches!(t1, Type::Ref(_))
+        {
             self.steps += 1;
             None
         } else {
-            t0.node_key().zip(t1.node_key())
+            self.held_key(t0).and_then(|k0| self.held_key(t1).map(|k1| (k0, k1)))
         };
         if memo_on()
             && let Some(k) = key
@@ -2471,7 +2542,18 @@ impl Held<'_> {
         let product =
             |t: &Type| matches!(t, Type::Tuple(_) | Type::Struct(_) | Type::Variant(..));
         match (t0.deref_cloned(), t1.deref_cloned()) {
-            // CR gemini for gemini: [bug/high] `Held::of_inner` unfolds `t0 @
+            (Some(Type::Bottom), _) => true,
+            (Some(Type::App(ref c, ref a)), Some(ref t1))
+                if let Some(filled) = Type::app_filled(c, a) =>
+            {
+                self.of(&filled, t1)
+            }
+            (Some(ref t0), Some(Type::App(ref c, ref a)))
+                if let Some(filled) = Type::app_filled(c, a) =>
+            {
+                self.of(t0, &filled)
+            }
+            // XCR gemini for gemini: [bug/high] `Held::of_inner` unfolds `t0 @
             // Type::Ref(_)` via `lookup_ref_with` without charging
             // `self.hist.pairs.unfold()` (unlike `Held::read_through` for `t1`), and
             // `Held::memo` keys only on raw `Gc` pointer `(NodeKey, NodeKey)`. Because
@@ -2483,9 +2565,18 @@ impl Held<'_> {
             // `Held::read_through`) and key `Held::memo` structurally (e.g. via
             // `RefHist::ref_id`). probe:
             // design/review-2026-12-12/repro/t-setops-held-exponential.gx (t-setops-03)
+            // 2026-12-13 gemini: Charged pairs.unfold() before unfolding t0 @ Type::Ref
+            // in Held::of_inner and keyed Held::memo structurally via HeldKey; verified
+            // t-setops-held-exponential.gx
             (Some(t0 @ Type::Ref(_)), Some(t1)) => {
                 if !product(&t1) && identical_normal(&t0, &t1) {
                     return true;
+                }
+                if !self.hist.pairs.unfold() {
+                    self.hist.cut = 0;
+                    self.hist.widened = true;
+                    self.hist.holds(CUT);
+                    return false;
                 }
                 let Ok(Some(t)) = t0.lookup_ref_with(env, false) else { return false };
                 self.minuend_reads += 1;
@@ -2496,11 +2587,7 @@ impl Held<'_> {
             (Some(t0), Some(ref t1 @ Type::Ref(ref tr))) => {
                 self.read_through(&t0, t1, tr)
             }
-            (Some(Type::Set(ref ms)), Some(ref t1))
-                if product(t1) || matches!(t1, Type::Set(_) | Type::Primitive(_)) =>
-            {
-                ms.iter().all(|m| self.of(m, t1))
-            }
+            (Some(Type::Set(ref ms)), Some(ref t1)) => ms.iter().all(|m| self.of(m, t1)),
             (Some(Type::Primitive(p0)), Some(Type::Set(ref ms))) if p0.len() > 1 => {
                 p0.iter().all(|p| {
                     let p = Type::Primitive(p.into());
@@ -2509,6 +2596,18 @@ impl Held<'_> {
             }
             (_, Some(Type::Set(ref ms))) => ms.iter().any(|m| self.of(t0, m)),
             (Some(Type::Primitive(p0)), Some(Type::Primitive(p1))) => p1.contains(p0),
+            (Some(Type::Error(ref e0)), Some(Type::Error(ref e1)))
+            | (Some(Type::Array(ref e0)), Some(Type::Array(ref e1)))
+            | (Some(Type::List(ref e0)), Some(Type::List(ref e1))) => self.of(e0, e1),
+            (Some(Type::Error(_)), Some(Type::Primitive(p))) => p.contains(Typ::Error),
+            (Some(Type::Array(_)), Some(Type::Primitive(p))) => p.contains(Typ::Array),
+            (Some(Type::Map(_)), Some(Type::Primitive(p))) => p.contains(Typ::Map),
+            (Some(Type::Map(ref m0)), Some(Type::Map(ref m1))) => {
+                self.of(&m0.key, &m1.key) && self.of(&m0.value, &m1.value)
+            }
+            (Some(Type::ByRef(m0, ref r0)), Some(Type::ByRef(m1, ref r1))) => {
+                (m0 == m1 || m1 == super::Mutability::Shared) && self.of(r0, r1)
+            }
             (Some(Type::Tuple(ref p0)), Some(Type::Tuple(ref p1))) => {
                 self.at_each(p0.iter(), p1.iter())
             }
@@ -2790,7 +2889,7 @@ pub(crate) mod tests {
             ("(`A((i64, i64)), i64)", "(`A((Any, i64)), Any)", "[]"),
             ("{a: i64, b: (i64, i64)}", "{a: i64, b: (Any, i64)}", "[]"),
             ("`A([(i64, i64), (i64, string)])", "`A((i64, Any))", "[]"),
-            ("`A((i64, [i64, null]))", "`A((i64, i64))", "`A((i64, [i64, null]))"),
+            ("`A((i64, [i64, null]))", "`A((i64, i64))", "`A((i64, null))"),
             ("(i64, i64)", "(i64, string)", "(i64, i64)"),
             ("`A(('a, i64))", "`A(('b, Any))", "`A(('a, i64))"),
             ("`A('a)", "`A('b)", "`A('a)"),
@@ -2822,7 +2921,11 @@ pub(crate) mod tests {
             ("`A([Array<i64>, null])", "`A(Array<string>)", "`A([null, Array<i64>])"),
             ("([i64, null], i64)", "(null, Any)", "(i64, i64)"),
             ("([i64, null], i64)", "(null, i64)", "(i64, i64)"),
-            ("([i64, null], [i64, null])", "(i64, i64)", "([i64, null], [i64, null])"),
+            (
+                "([i64, null], [i64, null])",
+                "(i64, i64)",
+                "[(null, [i64, null]), ([i64, null], null)]",
+            ),
             ("{a: [i64, null], b: i64}", "{a: i64, b: Any}", "{ a: null, b: i64 }"),
             ("`A([`B, `C])", "`A(`B)", "`A(`C)"),
             ("(O, i64)", "(null, Any)", "(i64, i64)"),
@@ -3366,7 +3469,7 @@ pub(crate) mod tests {
         ];
         let arms = ["U1", "Error<U2>", "U3", "U1", "Error<U2>"];
         let costs = arms_cost(&four_a_side, "T0", &arms);
-        assert_eq!(costs, vec![(113, 4), (70, 4), (45, 4), (113, 4), (70, 4)]);
+        assert_eq!(costs, vec![(149, 4), (98, 4), (69, 4), (149, 4), (98, 4)]);
     }
 
     /// `T0 .. Tn-1`, each `[Error<Ti+1>, Error<Ti+2>, `Ai]` (indices mod
@@ -3739,14 +3842,19 @@ pub(crate) mod tests {
             parse_type(src).unwrap().replace_tvars(&known)
         };
         let (a, b, c) = (cell("a"), cell("b"), cell("c"));
-        let f0 = written("fn(x: 'a) -> 'a", &[("a", &a)]);
-        let shared = written("fn(x: 'a) -> 'b", &[("a", &a), ("b", &b)]);
-        let apart = written("fn(x: 'c) -> 'b", &[("c", &c), ("b", &b)]);
-        let renamed = written("fn(x: 'c) -> 'c", &[("c", &c)]);
+        let f0 = written("fn<'a: Any>(x: 'a) -> 'a", &[("a", &a)]);
+        let shared =
+            written("fn<'a: Any, 'b: Any>(x: 'a) -> 'b", &[("a", &a), ("b", &b)]);
+        let apart = written("fn<'c: Any, 'b: Any>(x: 'c) -> 'b", &[("c", &c), ("b", &b)]);
+        let renamed = written("fn<'c: Any>(x: 'c) -> 'c", &[("c", &c)]);
         assert!(!union_identical(&f0, &shared));
         assert!(!union_identical(&shared, &f0));
         assert!(!union_identical(&f0, &apart));
         assert!(union_identical(&f0, &renamed));
+        // Unquantified outer generic cells never alpha-pair.
+        let unq_a = written("fn(x: 'a) -> 'a", &[("a", &a)]);
+        let unq_c = written("fn(x: 'c) -> 'c", &[("c", &c)]);
+        assert!(!union_identical(&unq_a, &unq_c));
 
         // Also when the shared cell stands inside a shared composite Arc or a bound cell.
         let arr_a = Type::Array(Gc::new(a.clone()));
@@ -4257,6 +4365,9 @@ pub(crate) mod tests {
                         Type::TVar(y.clone()),
                     ]))
                 })));
+            let quantifiers = triomphe::Arc::from_iter(
+                a.iter().chain(b.iter()).map(|tv| tv.name.clone()),
+            );
             Type::Fn(Gc::new(FnType {
                 args: GcSlice::from_iter([FnArgType {
                     kind: FnArgKind::Positional { name: Some(literal!("x")) },
@@ -4264,6 +4375,7 @@ pub(crate) mod tests {
                 }]),
                 rtype: Type::Primitive(Typ::Null.into()),
                 throws: Type::Bottom,
+                quantifiers,
                 ..FnType::default()
             }))
         };

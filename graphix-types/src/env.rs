@@ -4704,6 +4704,10 @@ impl Env {
         let guarded = self.typedef_guard(name, typ, def)?;
         match crate::typ::expansive::expansive(self, def) {
             Expansive::Grows(param) => bail!("{}", expansive(name, &param)),
+            Expansive::CyclicBound(param) => bail!(
+                "recursive type {name} names itself in the bound of '{}",
+                param.name
+            ),
             Expansive::Through(param, alias, why) => {
                 let told = expansive_through(name, &param, &alias, why);
                 match why {

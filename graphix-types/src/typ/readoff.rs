@@ -123,15 +123,21 @@ fn peel(t: &Type) -> Peeled {
 fn open_cells(t: &Type, f: &mut impl FnMut(&TVar)) {
     fn go(t: &Type, f: &mut impl FnMut(&TVar), seen: &mut AHashSet<usize>) {
         ensure_sufficient(|| match t {
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => go(&b, f, seen),
-                None => {
-                    if seen.insert(tv.cell_addr()) {
-                        f(tv)
-                    }
+            Type::TVar(tv) => {
+                if !seen.insert(tv.cell_addr()) {
+                    return;
                 }
-            },
-            t => t.for_each_child(&mut |c| go(c, f, seen)),
+                match tv.binding() {
+                    Some(b) => go(&b, f, seen),
+                    None => f(tv),
+                }
+            }
+            t => {
+                if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+                    return;
+                }
+                t.for_each_child(&mut |c| go(c, f, seen))
+            }
         })
     }
     go(t, f, &mut LPooled::take())
@@ -325,7 +331,7 @@ impl Graph {
     }
 }
 
-// CR gemini for gemini: [bug/high] `Type::read_off` walks shared type DAGs as trees:
+// XCR gemini for gemini: [bug/high] `Type::read_off` walks shared type DAGs as trees:
 // `stands` has no visited set at all (and omits labeled argument defaults),
 // `open_cells` deduplicates only unbound `TVar` cells rather than composite
 // `node_addr`s or bound cells, and `substitute` rebuilds shared nodes without a
@@ -339,6 +345,9 @@ impl Graph {
 // `part_key` when `active` is empty, and add DAG memoization to
 // `Type::name_auto_variables`, `occurrences`, and `standing_cells`. probe:
 // design/review-2026-12-12/repro/t-holds-readoff-dag-blowup.py (t-holds-07)
+// 2026-12-13 gemini: Added DAG memoization to readoff open_cells/stands/substitute and
+// fntyp name_auto_variables/occurrences/standing_cells; pinned in
+// typ::tests::readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags
 /// How the cells of `t` stand, and the cells that name a variable the
 /// program declared.
 fn stands(
@@ -346,72 +355,123 @@ fn stands(
     pol: Pol,
     out: &mut AHashMap<usize, (TVar, Stands)>,
     declared: &mut AHashSet<usize>,
+    seen: &mut AHashSet<(usize, u8)>,
 ) {
+    let tag = pol as u8;
     ensure_sufficient(|| match t {
-        Type::TVar(tv) => match tv.binding() {
-            Some(b) => stands(&b, pol, out, declared),
-            None => {
-                let e = out
-                    .entry(tv.cell_addr())
-                    .or_insert_with(|| (tv.clone(), Stands::default()));
-                e.1.produces |= pol != Pol::Consumes;
-                e.1.consumes |= pol != Pol::Produces;
+        Type::TVar(tv) => {
+            let addr = tv.cell_addr();
+            if !seen.insert((addr, tag)) {
+                return;
             }
-        },
-        Type::Fn(ft) => {
-            ft.each_quantifier(|_, tv| {
-                declared.extend(tv.open_cell().map(|c| c.cell_addr()))
-            });
-            for a in ft.args.iter() {
-                stands(&a.typ, pol.flip(), out, declared)
-            }
-            if let Some(v) = &ft.vargs {
-                stands(v, pol.flip(), out, declared)
-            }
-            stands(&ft.rtype, pol, out, declared);
-            stands(&ft.throws, pol, out, declared)
-        }
-        Type::ByRef(Mutability::Mut, t) => stands(t, Pol::Both, out, declared),
-        Type::Abstract { params, .. } => {
-            for p in params.iter() {
-                stands(p, Pol::Both, out, declared)
+            match tv.binding() {
+                Some(b) => stands(&b, pol, out, declared, seen),
+                None => {
+                    let e = out
+                        .entry(addr)
+                        .or_insert_with(|| (tv.clone(), Stands::default()));
+                    e.1.produces |= pol != Pol::Consumes;
+                    e.1.consumes |= pol != Pol::Produces;
+                }
             }
         }
-        t => t.for_each_child(&mut |c| stands(c, pol, out, declared)),
+        t => {
+            if let Some(n) = super::node_addr(t)
+                && !seen.insert((n, tag))
+            {
+                return;
+            }
+            match t {
+                Type::Fn(ft) => {
+                    ft.each_quantifier(|_, tv| {
+                        declared.extend(tv.open_cell().map(|c| c.cell_addr()))
+                    });
+                    let _ = ft.try_for_each_polarized::<()>(|c, p| {
+                        let p = match p {
+                            super::fntyp::Polarity::Covariant => pol,
+                            super::fntyp::Polarity::Contravariant => pol.flip(),
+                        };
+                        stands(c, p, out, declared, seen);
+                        std::ops::ControlFlow::Continue(())
+                    });
+                }
+                Type::ByRef(Mutability::Mut, t) => {
+                    stands(t, Pol::Both, out, declared, seen)
+                }
+                Type::Abstract { params, .. } => {
+                    for p in params.iter() {
+                        stands(p, Pol::Both, out, declared, seen)
+                    }
+                }
+                t => t.for_each_child(&mut |c| stands(c, pol, out, declared, seen)),
+            }
+        }
     })
 }
 
 /// `t` with each cell of `subst` replaced by its type, and what that holds
 /// replaced in turn.
 fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
+    if subst.is_empty() {
+        return t.clone();
+    }
     fn go(
         t: &Type,
         subst: &AHashMap<usize, Type>,
         active: &mut AHashSet<usize>,
+        memo: &mut AHashMap<usize, (Type, Option<Type>)>,
     ) -> Option<Type> {
         ensure_sufficient(|| match t {
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => go(&b, subst, active),
-                None => {
-                    let addr = tv.cell_addr();
-                    let r = subst.get(&addr)?;
-                    if !active.insert(addr) {
-                        return None;
-                    }
-                    let r = go(r, subst, active).unwrap_or_else(|| r.clone());
-                    active.remove(&addr);
-                    Some(r)
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if active.is_empty()
+                    && let Some((_, cached)) = memo.get(&addr)
+                {
+                    return cached.clone();
                 }
-            },
-            Type::Set(ms) => {
-                let mut ms: LPooled<Vec<_>> =
-                    Type::cow_slice(ms, |m| go(m, subst, active))?;
-                Some(Type::flatten_set(ms.drain(..)))
+                let res = match tv.binding() {
+                    Some(b) => go(&b, subst, active, memo),
+                    None => {
+                        let r = subst.get(&addr)?;
+                        if !active.insert(addr) {
+                            return None;
+                        }
+                        let r = go(r, subst, active, memo).unwrap_or_else(|| r.clone());
+                        active.remove(&addr);
+                        Some(r)
+                    }
+                };
+                if active.is_empty() {
+                    memo.insert(addr, (t.clone(), res.clone()));
+                }
+                res
             }
-            t => t.cow_children(&mut |c| go(c, subst, active)),
+            t => {
+                let key = super::node_addr(t);
+                if active.is_empty()
+                    && let Some(k) = key
+                    && let Some((_, cached)) = memo.get(&k)
+                {
+                    return cached.clone();
+                }
+                let res = match t {
+                    Type::Set(ms) => {
+                        let mut ms: LPooled<Vec<_>> =
+                            Type::cow_slice(ms, |m| go(m, subst, active, memo))?;
+                        Some(Type::flatten_set(ms.drain(..)))
+                    }
+                    t => t.cow_children(&mut |c| go(c, subst, active, memo)),
+                };
+                if active.is_empty()
+                    && let Some(k) = key
+                {
+                    memo.insert(k, (t.clone(), res.clone()));
+                }
+                res
+            }
         })
     }
-    go(t, subst, &mut LPooled::take()).unwrap_or_else(|| t.clone())
+    go(t, subst, &mut LPooled::take(), &mut LPooled::take()).unwrap_or_else(|| t.clone())
 }
 
 type Standing = AHashMap<usize, (TVar, Stands)>;
@@ -432,7 +492,13 @@ struct Reading {
 impl Reading {
     fn stands(&mut self, t: &Type) {
         self.standing.clear();
-        stands(t, Pol::Produces, &mut self.standing, &mut self.declared);
+        stands(
+            t,
+            Pol::Produces,
+            &mut self.standing,
+            &mut self.declared,
+            &mut LPooled::take(),
+        );
     }
 
     /// Whether the cell is a variable of the type: a cell that has its own

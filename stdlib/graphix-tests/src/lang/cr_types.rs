@@ -3,7 +3,7 @@ use arcstr::ArcStr;
 use graphix_compiler::expr::Load;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, TestCtx, config, is, prints, refused},
+    testing::{FuseExpect, TestCtx, config, is, next_update_raw, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -1264,3 +1264,322 @@ run!(
     refused("Same does not contain `L([i64, string])");
     FuseExpect::None
 );
+
+run!(
+    core_ord_cmp_on_function_refused_in_check_and_build,
+    r#"{
+        let f = |x: i64| x;
+        Ord::cmp(f, f)
+    }"#,
+    refused("Ord does not contain fn(x: i64) -> i64");
+    FuseExpect::None
+);
+
+run!(
+    core_eq_on_indiscernible_union_refused_in_check_and_build,
+    r#"{
+        let f = |x: i64| x;
+        let g = |x: string| x;
+        let x: [fn(i64) -> i64, fn(string) -> string] = f;
+        let y: [fn(i64) -> i64, fn(string) -> string] = g;
+        Eq::eq({ v: x }, { v: y })
+    }"#,
+    refused("Eq does not contain");
+    FuseExpect::None
+);
+
+run!(
+    datameet_on_parameterized_recursive_typedef_with_fn_refused,
+    r#"{
+        type R1<'a> = [`Nil, `Cons('a, R1<'a>)];
+        type R2<'a> = [`Nil, `Cons('a, R2<'a>)];
+        let x: [R1<i64>, R2<i64>, fn(i64) -> i64] = `Nil;
+        json::write_str(x)
+    }"#,
+    refused("is not data: data holds no function and no reference");
+    FuseExpect::None
+);
+
+run!(
+    crossing_union_dispatch_with_open_cell_refused,
+    r#"{
+        trait T { val m: fn(self) -> string };
+        impl T for (i64, [i64, string]) { let m = |_| "first" };
+        impl T for ([i64, string], i64) { let m = |_| "second" };
+        let f = 'a: T |x: ['a, ([i64, string], i64)]| T::m(x);
+        let x: [(i64, [i64, string]), ([i64, string], i64)] = (1, 2);
+        f(x)
+    }"#,
+    refused("neither of which holds the other");
+    FuseExpect::None
+);
+
+run!(
+    could_pass_byref_inside_error_matches_runtime_is_a,
+    r#"{
+        let x = 1;
+        let run = |b: bool| {
+            let v: [Error<&i64>, i64] = select b { true => error(&x), false => 0 };
+            select v {
+                Error<&string> as _ => 1,
+                i64 as _ => 2
+            }
+        };
+        run(true)
+    }"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    trait_as_type_in_optional_label_default_refused,
+    r#"{
+        let f: fn(?#d: 'a = Tr, x: i64) -> 'a = |#d = 1, x: i64| d;
+        trait Tr { val m: fn(self) -> i64 };
+        impl Tr for i64 { let m = |s| s };
+        f(0)
+    }"#,
+    refused("trait Tr");
+    FuseExpect::None
+);
+
+run!(
+    inner_declared_quantifier_shadows_outer_bound_var,
+    r#"{
+        let outer = 'w: Array<'d>, 'd: Number |a: 'w| {
+            let inner = 'd: string |y: fn(q: 'w) -> i64, z: 'd| -> 'd {
+                let v: 'd = z;
+                v
+            };
+            inner(|q| 0, "hello")
+        };
+        outer([1])
+    }"#,
+    prints(r#""hello""#)
+);
+
+run!(
+    holds_fn_default_ident_distinguishes_param_vs_of,
+    r#"{
+        let coerce = |f: fn(?#a: Any = [i64, string], ?#b: i64) -> i64| -> fn(?#a: Any, ?#b: [i64, string] = i64) -> i64 f;
+        let f0 = |#a = 1, #b: i64 = 0| -> i64 { let u: Any = a; b + 1 };
+        let g = coerce(f0);
+        g(#b: "boom")
+    }"#,
+    refused("type mismatch");
+    FuseExpect::None
+);
+
+run!(
+    shares_value_respects_abstract_invariance_under_typedef,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        trait Show { val show: fn(self) -> string };
+        impl Show for (Box<i64>, i64) { let show = |s| "i64" };
+        impl Show for (Box<[i64, string]>, i64) { let show = |s| "union" };
+        let x: [(Box<i64>, i64), (Box<[i64, string]>, i64)] = (Box(1), 0);
+        Show::show(x)
+    }"#,
+    prints(r#""i64""#)
+);
+
+run!(
+    diff_product_subtracts_error_payloads_and_nested_products,
+    r#"{
+        type U = [bool, (Error<`A>, i64), (Error<`B>, i64), (Error<[`A, `B]>, i64)];
+        trait T { val f: fn(self) -> i64 };
+        impl T for bool { let f = |self| 0 };
+        impl<'a, 'b> T for ('a, 'b) { let f = |self| 1 };
+        let x: U = true;
+        T::f(x)
+    }"#,
+    is(Value::I64(0))
+);
+
+run!(
+    unfoldings_does_not_cut_nonrecursive_nested_typedefs,
+    r#"{
+        type E<'a> = Error<'a>;
+        type U = [bool, Error<E<E<`A>>>, Error<E<E<`B>>>, Error<E<E<[`A, `B]>>>];
+        trait T { val f: fn(self) -> i64 };
+        impl T for bool { let f = |self| 0 };
+        impl<'a> T for Error<'a> { let f = |self| 1 };
+        let x: U = true;
+        T::f(x)
+    }"#,
+    is(Value::I64(0))
+);
+
+run!(
+    normalize_merge_absorbs_ref_beside_set_and_regular_key_aliases,
+    r#"{
+        type R = { a: i64 };
+        type P = [i64, string];
+        type Q = P;
+        type Bot = _;
+        type UBot = [Bot, i64];
+        type All = Any;
+        type UAll = [All, i64];
+        type Box<'a> = Abstract<i64>;
+        let a1: Box<[(R, i64), ([List<i64>, (i64, i64)], i64)]> = Box(1);
+        let b1: Box<([R, List<i64>, (i64, i64)], i64)> = Box(1);
+        let a2: Box<[Q, f64]> = Box(1);
+        let b2: Box<[i64, string, f64]> = Box(1);
+        let c2: Box<[i64, string, f64]> = a2;
+        let m = { b2 => "found" };
+        let a3: Box<UBot> = Box(1);
+        let b3: Box<i64> = Box(1);
+        let a4: Box<UAll> = Box(1);
+        let b4: Box<Any> = Box(1);
+        (a1 == b1, a2 == b2, c2 == b2, a3 == b3, a4 == b4, m{c2})
+    }"#,
+    prints(r#"[true, true, true, true, true, "found"]"#)
+);
+
+run!(
+    cyclic_typedef_parameter_bound_refused,
+    r#"{
+        type T<'a: T<i64>> = [`N, `C('a)];
+        0
+    }"#,
+    refused("names itself in the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    variance_walk_preserves_contravariant_polarity_in_union,
+    r#"{
+        type N<'t> = fn(x: 't) -> string;
+        type T<'a> = ['a, N<'a>];
+        let f = |u: i64| -> T<'x> |a: 'x| -> string "[a]";
+        let g: fn(u: i64) -> T<i64> = f;
+        let r = g(0);
+        select r {
+            i64 as n => "[n]",
+            cb => cb(41)
+        }
+    }"#,
+    prints(r#""41""#)
+);
+
+run!(
+    cyclewalk_refuses_cyclic_default_type_bound,
+    r#"{
+        type T<'a: fn(?#x: Any = 'b) -> i64, 'b> = ('a, 'b);
+        let f = |x: T<'c, 'c>| 0;
+        f
+    }"#,
+    refused("cannot infer a finite type here");
+    FuseExpect::None
+);
+
+run!(
+    cyclic_labeled_default_refused_without_crash,
+    r#"{
+        let rec f = |#d = f, x| x;
+        f(1)
+    }"#,
+    refused("cannot infer a finite type here");
+    FuseExpect::None
+);
+
+run!(
+    function_holds_refuses_rigid_var_under_alias,
+    r#"{
+        type Id<'x> = 'x;
+        trait T { val m: fn(self, x: Id<'a>) -> i64 };
+        impl T for i64 {
+            let m = 'q: Function |s, x: 'q| -> i64 { let _ = queuefn(#clock: never(), x); 0 }
+        };
+        T::m(1, "not a fn")
+    }"#,
+    refused("Function");
+    FuseExpect::None
+);
+
+run!(
+    predicate_refuses_rigid_var_inside_container_without_bound,
+    r#"{
+        trait T { val m: fn(self, x: Array<'a>) -> i64 };
+        impl T for i64 { let m = 'q: Data |s, x: 'q| -> i64 0 };
+        T::m(1, [|z: i64| z])
+    }"#,
+    refused("Data");
+    FuseExpect::None
+);
+
+run!(
+    check_application_refuses_mutating_closed_scheme_var,
+    r#"{
+        use m::I64Box;
+        trait T { val m: fn(self, x: 'a) -> i64 };
+        impl T for i64 {
+            let m = |self, x: 'a| -> i64 {
+                let n = never<Array<I64Box<'a>>>();
+                1
+            }
+        };
+        let r = T::m(0, "boom");
+        let st = mod m dynamic { sig { type I64Box<'n: i64> = ['n, null] }; source "0" };
+        r
+    }"#,
+    refused("within i64");
+    FuseExpect::None
+);
+
+run!(
+    outer_generic_fn_vars_do_not_collapse_in_union,
+    r#"{
+        let m = |k| k();
+        let ok = |c: bool, f: fn() -> 'a, g: fn() -> 'b| {
+            let h = select c { true => f, false => g };
+            m(h)
+        };
+        ok(false, || "hi", || 42)
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    could_pass_ref_variance_and_cow_polarized_param_default,
+    r#"{
+        type F<'a> = fn(x: 'a) -> i64;
+        type W<'a> = Abstract<'a>;
+        let h1: fn(x: _) -> i64 = |x: i64| x;
+        let run1 = 'a: [W<F<_>>, i64] |x: 'a| select x { W(g) => 42, _ => 0 };
+        let h2 = |cb: fn(?#opt: _) -> i64| 0;
+        let run2 = |x: [W<fn(cb: fn(?#opt: _) -> i64) -> i64>, i64]| select x { W(g) => 42, _ => 0 };
+        ((run1(W(h1)), run1(7)), (run2(W(h2)), run2(7)))
+    }"#,
+    prints("[[i64:42, i64:0], [i64:42, i64:0]]")
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn repl_app_filled_temp_not_aliased_and_seq_fn_first_call_succeeds() -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let h1 = ctx
+        .rt
+        .compile(ArcStr::from(
+            "trait C { val dummy: fn(self<i64>) -> i64 }; \
+             impl C for Array<'_> { let dummy = |a| 0 }; \
+             let make = 'c: C |a: 'c<i64>, b: 'c<string>| -> ('c<i64>, 'c<string>) (a, b); \
+             let p = make([1], [\"boom\"]); p",
+        ))
+        .await?;
+    let bad = "let bad: (Array<i64>, Array<i64>) = p; bad.1[0]$ + 1";
+    assert!(ctx.rt.check(Load::Text(ArcStr::from(bad)), None).await.is_err());
+    assert!(ctx.rt.compile(ArcStr::from(bad)).await.is_err());
+    let h2 = ctx
+        .rt
+        .compile(ArcStr::from("let w = |y: i64| -> i64 seq y { let a = y + 1; a * 2 }"))
+        .await?;
+    let h3 = ctx.rt.compile(ArcStr::from("w(1)")).await?;
+    let r = ctx.rt.compile(ArcStr::from("w(1)")).await?;
+    assert_eq!(next_update_raw(&ctx.rt, &mut rx, h3.exprs[0].id).await?, Value::I64(4));
+    assert_eq!(next_update_raw(&ctx.rt, &mut rx, r.exprs[0].id).await?, Value::I64(4));
+    drop((h1, h2, h3, r));
+    ctx.shutdown().await;
+    Ok(())
+}

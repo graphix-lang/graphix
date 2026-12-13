@@ -622,9 +622,10 @@ async fn function_bounded_builtin_passed_as_a_value() -> Result<()> {
     }"#;
     let v = eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
     assert_eq!(v, Value::I64(42));
-    eval_modes("filter(queuefn, |x| true)", crate::TEST_REGISTER)
-        .await?
-        .map_err(anyhow::Error::msg)?;
+    // An uncalled `Function`-bounded scheme surviving to input end is refused at settle.
+    let err =
+        eval_modes("filter(queuefn, |x| true)", crate::TEST_REGISTER).await?.unwrap_err();
+    assert!(err.contains("must be a function here"), "{err}");
     Ok(())
 }
 

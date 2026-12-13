@@ -3706,8 +3706,10 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         let typ = node.typ().clone();
         // the default's own type is what a call that leaves the label out
         // passes: the default's type itself
-        if let Some(default) = at.kind.own_default() {
-            bounds::take(default, &typ);
+        if let Some(default) = at.kind.own_default()
+            && !bounds::take(default, &typ)
+        {
+            return Err(crate::typ::InfiniteType.into());
         }
         // a parameter whose type a call decides takes the default at each
         // call that leaves the label out, and at no other; over a declared

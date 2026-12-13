@@ -374,13 +374,20 @@ run!(
     composite_map_keys_use_pairs,
     r#"{
     type E = [`TomlError(string), `InvalidCast(string)];
-    let round_trip = 'k: Ordered + Concrete |m: Map<'k, i64>| {
-        let r: Result<{m: Map<'k, i64>}, E> = toml::read(toml::write_str({m})$);
-        select r { error as _ => false, v => v.m == m }
-    };
-    [round_trip({(1, 2) => 3}), round_trip({{a: 1} => 2}),
-     round_trip({[1, 2] => 3}), round_trip({list::from_array([1, 2]) => 3}),
-     round_trip({`A(1) => 2}), round_trip({buffer::from_string("hi") => 1})]
+    let check = |m, r| select r { error as _ => false, v => v.m == m };
+    let m0 = {(1, 2) => 3};
+    let r0: Result<{m: Map<(i64, i64), i64>}, E> = toml::read(toml::write_str({m: m0})$);
+    let m1 = {{a: 1} => 2};
+    let r1: Result<{m: Map<{a: i64}, i64>}, E> = toml::read(toml::write_str({m: m1})$);
+    let m2 = {[1, 2] => 3};
+    let r2: Result<{m: Map<Array<i64>, i64>}, E> = toml::read(toml::write_str({m: m2})$);
+    let m3 = {list::from_array([1, 2]) => 3};
+    let r3: Result<{m: Map<List<i64>, i64>}, E> = toml::read(toml::write_str({m: m3})$);
+    let m4 = {`A(1) => 2};
+    let r4: Result<{m: Map<`A(i64), i64>}, E> = toml::read(toml::write_str({m: m4})$);
+    let m5 = {buffer::from_string("hi") => 1};
+    let r5: Result<{m: Map<bytes, i64>}, E> = toml::read(toml::write_str({m: m5})$);
+    [check(m0, r0), check(m1, r1), check(m2, r2), check(m3, r3), check(m4, r4), check(m5, r5)]
 }
 "#,
     prints("[true, true, true, true, true, true]")

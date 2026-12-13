@@ -1282,8 +1282,7 @@ async fn settled_fn_return_inhabited_param_refused() -> Result<()> {
         Accept(
             r#"let mk = |u| 'a: Concrete + NoError |x: ('a, i64)| -> 'a str::parse("\"hello\"")$"#,
         ),
-        Accept("let f = mk(0)"),
-        Refuse("f((1, 2))", "does not contain"),
+        Refuse("let f = mk(0)", "the type 'a must be known here"),
     ])
     .await
 }
