@@ -1190,7 +1190,7 @@ impl Bind {
                 };
                 let _at = AtLevel::enter(level);
                 let saved_reads = ctx.holder_reads.take();
-                // CR gemini for eric: [bug/high] `HolderReads` installed by
+                // CR gemini for gemini: [bug/high] `HolderReads` installed by
                 // `Bind::check_value` for an unannotated data literal (`let h = { ...
                 // }`) remains active while checking lambda bodies nested inside that
                 // literal because `Lambda::typecheck0` never suspends
@@ -1206,6 +1206,12 @@ impl Bind {
                 // linear-DAG sharing in `HOLDER_LINKS` (`let x = { a: x, g: || x }`).
                 // probe: design/review-2026-12-12/repro/c-bind-holder-reads-lambda.gx
                 // (c-bind-10)
+                // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — never share
+                // mutable inference cells across lambda boundaries or for bare Type::Fn
+                // value reads (suspend ctx.holder_reads in Lambda::typecheck0 and skip
+                // bare Type::Fn), and keep HOLDER_LINKS linear by sharing/deduplicating
+                // immutable generalized subtrees during generalize (trashpit GC handles
+                // cycles safely).
                 let opens = single && b.typ.is_none() && holds_literally(&b.value);
                 if opens {
                     ctx.holder_reads = Some(HolderReads {

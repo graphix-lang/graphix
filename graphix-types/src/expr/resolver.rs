@@ -709,7 +709,7 @@ async fn resolve_from_files(
             if let Some(probes) = probes {
                 probes.push(Probe::Canonical(imp.clone(), canonical.clone()));
             }
-            // CR gemini for eric: [bug/high] When a module implementation is reached
+            // CR gemini for gemini: [bug/high] When a module implementation is reached
             // through a symlink (`canonical != imp`), `resolve_from_files` discards the
             // `.gxi` read beside the link and `load_canonical_interface` loads only the
             // `.gxi` beside `canonical`, silently dropping a distinct `.gxi` beside the
@@ -726,6 +726,12 @@ async fn resolve_from_files(
             // images. probe:
             // design/review-2026-12-12/repro/t-resolver-symlink-drops-link-gxi.sh
             // (t-resolver-01)
+            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — refuse any
+            // distinct link-side .gxi with stray_interface across resolve_from_files,
+            // resolve_from_package_files, and RootFile::load (when a link-side .gxi
+            // exists and either canonical has no .gxi or their canonical paths differ;
+            // symlink farms pointing to the same canonical .gxi still work), and probe
+            // dir/mod.gxi in resolve_from_package_files for image cache invalidation.
             let (imp, text, intf) = if canonical != imp {
                 let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
                 let link_intf = intf.as_ref().map(|(Shown(p), _)| p);

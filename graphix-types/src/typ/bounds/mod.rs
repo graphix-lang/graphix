@@ -9529,7 +9529,7 @@ impl Solving {
             return self.select_route(env, *id, a).map(|()| true);
         }
         let a = shallow(a);
-        // CR claude for eric: [bug/high] `Solving::watch` and `Solving::apply` type a
+        // CR claude for gemini: [bug/high] `Solving::watch` and `Solving::apply` type a
         // constructor-trait `Use::Method` call independently for each lower bound
         // reaching its receiver (and per union member when no typing takes a union
         // whole), while elaboration in `CallSite::resolve_trait_call` resolves one impl
@@ -9550,6 +9550,11 @@ impl Solving {
         // lower_trait_union or refuse them in check.) probe:
         // design/review-2026-12-12/repro/x-traits-abstract-ctor-trait-union-receiver.gx
         // (x-traits-abstract-01)
+        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — constructor traits
+        // require a single constructor in both check and build: collapse
+        // same-constructor unions (e.g. [Array<i64>, Array<null>] -> Array<[i64,
+        // null]>) in the checker to match receiver_constructor, and refuse
+        // multi-constructor unions in both Use::Method and Type::trait_holds_inner.
         if let Use::Method { typings, receiver, at, args, out, throws, level, .. } = u {
             if matches!(a, Type::Bottom) {
                 return Ok(false);

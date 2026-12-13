@@ -2949,7 +2949,7 @@ impl CallSite {
         params
     }
 
-    // CR gemini for eric: [bug/high] Removing non-rebound fn-typed formals from
+    // CR gemini for gemini: [bug/high] Removing non-rebound fn-typed formals from
     // `ctx.bind_to_lambda` in `CallSite::unregister_fn_params` breaks parity between a
     // collection's compile-time prototype and its run-time slots. During an enclosing
     // HOF's elaboration, `MapQ`/`FoldQ` builds and fuses its prototype while the fn
@@ -2963,6 +2963,11 @@ impl CallSite {
     // `--expand` and run-time slots agree. probe:
     // design/review-2026-12-12/repro/x-xcr-fusion-core-slot-fn-param-native-divergence.gx
     // (x-xcr-fusion-core-02)
+    // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — retain non-rebound fn-param
+    // entries in ctx.bind_to_lambda for the lifetime of the GXLambda instance (matching
+    // fn_forward_resolutions and let g1 = g, cleaned up on GXLambda::delete so nothing
+    // leaks, with the same bottom/rebound safety guards as let aliases) so collection
+    // prototypes and runtime slots agree and fuse.
     /// Undo [`Self::register_fn_params`]; the `fn_forward_resolutions`
     /// snapshot stays for the kernel cache fingerprint.
     fn unregister_fn_params(ctx: &mut CompileCtx, mut params: FnParams) {
@@ -3113,7 +3118,7 @@ impl CallSite {
         }
         // the event with a value: one that goes bottom starts nothing over
 
-        // CR gemini for eric: [bug/high] `fresh let x = e { .. }` lowers to `(|#frv| {
+        // CR gemini for gemini: [bug/high] `fresh let x = e { .. }` lowers to `(|#frv| {
         // let x = #frv; .. })(e)`, and `CallSite::update_call` runs `update_args`
         // unconditionally on every cycle even when `!renew`, overwriting `#frv` after
         // the start fire. When `e` is bottom between fires (`select .. { _ => never()
@@ -3128,6 +3133,10 @@ impl CallSite {
         // matching `seq let`). probe:
         // design/review-2026-12-12/repro/x-on-fresh-fresh-let-bottom-and-wake.gx
         // (x-on-fresh-09)
+        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — latch #frv in
+        // SiteKind::Fresh so CallSite only writes the argument into #frv when renew is
+        // true (ignoring bottom transitions and quiet View::Wake updates between
+        // restarts), matching seq let.
         let fresh = self.is_fresh();
         let renew = fresh
             && self

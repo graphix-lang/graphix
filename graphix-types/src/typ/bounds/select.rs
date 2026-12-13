@@ -2677,7 +2677,7 @@ impl Solving {
         // a pattern that looks into it sees each, and takes nothing from
         // what is left, since another implementor may come
 
-        // CR gemini for eric: [bug/critical] `Solving::route_in` types structural
+        // CR gemini for gemini: [bug/critical] `Solving::route_in` types structural
         // patterns over a rigid constructor-trait application (`'c<arg>`) by unioning
         // only the current snapshot of `env.impls_of(id)`, freezing arm predicates and
         // bind types to implementors defined before the function is checked. Because
@@ -2694,6 +2694,11 @@ impl Solving {
         // probe:
         // design/review-2026-12-12/repro/x-typecheck-patterns-ctor-trait-closed-world-select.gx
         // (x-typecheck-patterns-02)
+        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — restrict env.impls_of
+        // enumeration in Solving::route_in to #[sealed] constructor traits (intersecting
+        // multiple constructor bounds rather than unioning), and treat unsealed
+        // constructor-trait applications 'c<'a> as Type::Any (matching ordinary trait-bounded
+        // TVars).
         if let Type::App(head, arg) = &t
             && let Type::TVar(c) = &**head
             && c.is_rigid()
@@ -2867,7 +2872,7 @@ impl Solving {
                 // (t-parser-b-03)
                 Some(_) if blind(env, id, self.captures.get() > 0).is_some() => none(),
                 Some(made) => {
-                    // CR gemini for eric: [bug/critical] In `Solving::route_in`,
+                    // CR gemini for gemini: [bug/critical] In `Solving::route_in`,
                     // matching `Pat::Abs` against `Type::Any` synthesizes `whole =
                     // Type::Abstract { id, params: made.widest() }` (e.g. `W<Any>`)
                     // whenever `blind` allows it (`AbstractRep::widest_holds_each`),
@@ -2887,6 +2892,11 @@ impl Solving {
                     // binding `'q` to an unmatchable fabricated `W<Any>`. probe:
                     // design/review-2026-12-12/repro/t-bounds-select-b-abstract-widest-hole.gx
                     // (t-bounds-select-b-04)
+                    // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — keep
+                    // parameterized abstracts invariant; forbid whole-captures (w@ W(_)) over
+                    // Any for all parameterized abstracts (!made.params.is_empty() in blind,
+                    // while allowing W(x)/W(_)/W<T> as w), and stop Solving::tested from
+                    // binding 'q to a fabricated W<widest>.
                     let params: GcSlice<Type> = GcSlice::from_iter(made.widest());
                     let whole = Type::Abstract { id: *id, params };
                     let r =
@@ -3181,7 +3191,7 @@ impl Solving {
             // a pattern naming every field takes the structs of those
             // fields, whatever their types
 
-            // CR gemini for eric: [bug/critical] `Solving::route_in` routes
+            // CR gemini for gemini: [bug/critical] `Solving::route_in` routes
             // `(Pat::Struct(all, fs, true), Type::Any)` but falls through to `none()`
             // for partial struct patterns (`exhaustive == false`, `{a, ..}`) over
             // `Type::Any` and unbounded rigid type variables `'t`, silently discarding
@@ -3202,6 +3212,12 @@ impl Solving {
             // `pat.type_predicate` does not hold `scrut_typ`. probe:
             // design/review-2026-12-12/repro/c-pattern-partial-struct-tvar-jit-confusion.gx
             // (c-pattern-01)
+            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — explicitly refuse any
+            // arm where Type::Any or an unbounded rigid 't reaches a partial struct pattern
+            // {a, ..} (propagating a real refusal error from Solving::route_in instead of
+            // returning none() which gets swallowed inside unions), and also fix
+            // fusion::emit::select to check inferred predicates on SelectScrut::Composite
+            // whenever pat.type_predicate does not hold scrut_typ.
             (Pat::Struct(all, fs, true), Type::Any) => {
                 let ps: SmallVec<[&Pat; 4]> = fs.iter().map(|(_, p)| p).collect();
                 let r = product(all, &ps, &any(fs.len()), memo, &|ts| {

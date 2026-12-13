@@ -453,7 +453,7 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
     }
 }
 
-// CR claude for eric: [bug/high] `lower_awaits` lowers `await(e)` to
+// CR claude for gemini: [bug/high] `lower_awaits` lowers `await(e)` to
 // `live(SeqAwait(core::once(e)))` evaluated inside its step under `View::Step` (a birth
 // where constants and lambda literals fire and static calls run born). Consequently,
 // whenever `e` is a compound expression containing a constant, lambda, call, or index —
@@ -471,6 +471,10 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
 // SeqAwait.) probe:
 // design/review-2026-12-12/repro/x-engine-seq-errors-await-compound-takes-stale-event.gx
 // (x-engine-seq-errors-01)
+// 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — restrict await(v) to a bare
+// variable reference (refusing compound operands, derefs, calls, etc. at compile time
+// with a clear message directing users to bind the stream outside the seq and await that
+// variable).
 /// `stmts` with each `await(e)` that is a statement of its own, or a
 /// `let`'s whole value, as `live(core::once(e))` marked
 /// [`ExprKind::SeqAwait`]: the step completes on the first fire of `e`

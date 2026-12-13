@@ -1127,7 +1127,7 @@ impl Type {
             }
             Type::Hole => return Err(self.cast_fail("a type constructor", v)),
             Type::Bound(_) => return Err(self.cast_fail("a constraint", v)),
-            // CR gemini for eric: [bug/high] Under `CastInput::Marked` (`pack::read`
+            // CR gemini for gemini: [bug/high] Under `CastInput::Marked` (`pack::read`
             // and `db`), `Type::cast_inner` returns decoded values verbatim for
             // `Type::Any` (and `Type::Bottom` / unbound `Type::TVar`) without stripping
             // or rejecting `rep::Kind::Abstract` wire tags (`[AMARK, name, data]`).
@@ -1146,6 +1146,12 @@ impl Type {
             // inside custom `from_value` data in `pack`/`db` should match `Form::Data`.
             // probe: design/review-2026-12-12/repro/t-rep-kind-abstract-leak-any.gx
             // (t-rep-04)
+            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — recursively strip
+            // rep::Kind::Abstract wire markers to their inner data when casting into
+            // Type::Any (and Bottom/unbound TVar) under CastInput::Marked, and align
+            // abstract_value::to_marked_data with Form::Data for custom
+            // Cast::from_value so nested abstracts are written bare (matching
+            // json/toml/sys::net).
             Type::Bottom | Type::Any => return Ok(cx.float_of(v)),
             Type::ByRef(..) => {
                 return Err(self.cast_fail("a reference can't be read from data", v));
