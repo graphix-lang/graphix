@@ -329,20 +329,15 @@ async fn late_held(
     Ok(())
 }
 
-// A guard the chain does not reach: it logs only when `h(1)` fires. Its
-// pattern admits every `n`, so it runs below the arm that takes
-// `n == ASLEEP` too, and the late fire reaches it in the cycle it arrives.
+// A guard the chain does not reach sleeps while an earlier arm claims
+// `n == ASLEEP`, so a late fire arriving during those cycles is not delivered.
 async fn a_late_fire_reaches_a_guard_below_the_claim(mode: Mode) -> Result<()> {
     let guard = "select n {
       ASLEEP => -1,
       k if { let g = h(1); log <- g ~ array::push(log, (n, g)); g > 0 } => k,
       _ => -2
     }";
-    let cases = [
-        ("100", "1", "[[2, 111]]"),
-        ("2", "1", "[[2, 111]]"),
-        ("2 | 3", "2", "[[3, 111]]"),
-    ];
+    let cases = [("100", "1", "[[2, 111]]"), ("2", "1", "[]"), ("2 | 3", "2", "[]")];
     late_held(guard, cases, mode).await
 }
 

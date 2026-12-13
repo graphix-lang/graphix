@@ -193,13 +193,11 @@ might_fail(1, 2, 3)$
 A warning from `$` names the site and the error, and the shell prints it
 on stderr, once for each (see [What a program reports](../shell.md#what-a-program-reports)).
 `$` and a `?` without a covering catch report when their error operand
-fires. A guard runs
-wherever its arm's pattern matches the value, so it reports even when an
-earlier arm is selected, and a constant error in an arm entered after
-the program's first cycle never fires, so it is never reported. In fused
-code a guard can also report where its pattern does not match or the
-select's argument has no value, and several depths of a native tail loop
-can share one report. Run with `--no-fusion` to inspect the
+fires. A guard runs only when the chain reaches its arm and its pattern
+matches the value, so it does not report when an earlier arm is selected;
+a constant error in an arm entered after the program's first cycle never
+fires, so it is never reported. In fused code several depths of a native
+tail loop can share one report. Run with `--no-fusion` to inspect the
 interpreter's diagnostics.
 The error still produces no value, and a `?` covered by a catch follows the
 normal error propagation rules.

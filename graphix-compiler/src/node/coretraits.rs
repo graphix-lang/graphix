@@ -785,6 +785,12 @@ fn dispatch_from_value(state: *mut u8, target: &Type, v: &Value) -> Option<CastH
     call_hook(ctx, Method::FromValue, target, std::slice::from_ref(v)).cast()
 }
 
+fn dispatch_read_as_rep(state: *mut u8, a: &GxAbstract) -> bool {
+    // SAFETY: with_hooks lent its context for this dispatch.
+    let ctx = unsafe { lent(state) };
+    ctx.env.read_as_representation_type(a.id, &a.params)
+}
+
 fn trait_hooks_live(env: &Env, t: CoreTrait) -> bool {
     let Some(list) = env.impls.get(&t.id()) else { return false };
     if list.is_empty() {
@@ -846,6 +852,7 @@ fn with_hooks_inner<T>(ctx: &mut ExecCtx<'_>, f: impl FnOnce() -> T) -> T {
         fmt: dispatch_fmt,
         to_value: dispatch_to_value,
         from_value: dispatch_from_value,
+        read_as_rep: dispatch_read_as_rep,
     };
     abstract_value::with_value_hooks(&handle, f)
 }

@@ -3167,12 +3167,12 @@ run!(
     ; FuseExpect::None
 );
 
-// No head of Collection is null.
+// No head of sealed CoreCollection is null.
 run!(
     select_over_ctor_application_null_arm_dead,
     refused("pattern null will never match"),
     "/test.gx" => r#"
-        let f = 'c: Collection |xs: 'c<i64>| select xs { null as _ => 0, _ => 2 };
+        let f = 'c: CoreCollection |xs: 'c<i64>| select xs { null as _ => 0, _ => 2 };
         let result = f([1])
     "#
     ; FuseExpect::None

@@ -43,9 +43,9 @@ run!(
 // an applied constructor's element type.
 const PARTIAL_STRUCT_IN_CTOR_SLICE: &str = r#"
 {
-    let fa = 'c: Collection |c: 'c<{a: i64, b: i64}>| select c { [{a, ..}, ..] => a, _ => 0 };
-    let fl = 'c: Collection |c: 'c<{a: i64, b: i64}>| select c { [<{a, ..}, ..>] => a, _ => 0 };
-    let ft = 'c: Collection |p: ('c<{a: i64, b: i64}>, i64)| select p {
+    let fa = 'c: CoreCollection |c: 'c<{a: i64, b: i64}>| select c { [{a, ..}, ..] => a, _ => 0 };
+    let fl = 'c: CoreCollection |c: 'c<{a: i64, b: i64}>| select c { [<{a, ..}, ..>] => a, _ => 0 };
+    let ft = 'c: CoreCollection |p: ('c<{a: i64, b: i64}>, i64)| select p {
         ([{a, ..}, ..], n) => a + n,
         ([<{a, ..}, ..>], n) => a * n,
         _ => 0
@@ -1327,7 +1327,7 @@ run!(
         };
         run(true)
     }"#,
-    is(Value::I64(1));
+    refused("this pattern can't tell &string from &i64");
     FuseExpect::None
 );
 

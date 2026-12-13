@@ -554,7 +554,7 @@ run!(
 );
 
 run!(
-    let_partial_struct_over_an_annotated_value_of_undecided_members_refused,
+    let_partial_struct_over_an_annotated_value_of_undecided_members_holds,
     r#"{
     let t = true;
     let x = never();
@@ -566,12 +566,12 @@ run!(
     y <- 2;
     a
 }"#,
-    refused("type mismatch { a: Array<i64>, c: _ } does not contain { a: Array<i64>, c: i64 }");
-    FuseExpect::None
+    prints("[i64:1]");
+    FuseExpect::Jit
 );
 
 run!(
-    let_partial_struct_under_an_annotation_of_undecided_members_refused,
+    let_partial_struct_under_an_annotation_of_undecided_members_holds,
     r#"{
     let t = true;
     let x = never();
@@ -582,8 +582,8 @@ run!(
     y <- 2;
     a
 }"#,
-    refused("type mismatch { a: Array<i64>, c: _ } does not contain { a: Array<i64>, c: i64 }");
-    FuseExpect::None
+    prints("[i64:1]");
+    FuseExpect::Jit
 );
 
 run!(

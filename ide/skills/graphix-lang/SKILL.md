@@ -635,13 +635,14 @@ across a bottom cycle).
   delivered at the wake: to see an event with the state it should see,
   join them in the scrutinee, `select (ev, ev ~ state) { (e, s) => .. }`
   (a plain `(ev, state)` fires its binds when `state` moves too).
-- A guard runs on every run of the select where its arm's pattern admits
-  the value, whichever arm takes the value: `-1 => 0, n if check(n)? => n`
-  calls `check(-1)`. Where the pattern does not admit the value the guard
-  sleeps as an arm does. Keep raises, effects and stateful builtins out
-  of guards: `uniq(enabled)` in a guard is bottom until `enabled` fires,
-  and a bottom guard makes the selection undecidable, so every value is
-  dropped. Hoist it: `let en = uniq(enabled); select key { k if en => .. }`.
+- Guards run top-down, only while the chain reaches their arm and their
+  pattern matches the value: in `-1 => 0, n if check(n)? => n`, `-1` stops
+  at arm 0 so `check(-1)` does not run. When an earlier arm claims the
+  value or the pattern does not match, the guard sleeps as an arm does.
+  Keep raises, effects and stateful builtins out of guards: `uniq(enabled)`
+  in a guard is bottom until `enabled` fires, and a bottom guard makes the
+  selection undecidable, so every value is dropped. Hoist it:
+  `let en = uniq(enabled); select key { k if en => .. }`.
 - A stateful builtin (`count`, `uniq`, `once`, `filter`, `hold`, `take`,
   a timer, a read) in an arm entered after the program starts gives
   nothing until an input of it fires; feed it the bind: `count(k ~ 7)`,

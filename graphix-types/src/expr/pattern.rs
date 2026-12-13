@@ -16,7 +16,7 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError, encode_varint, varint_len};
 use netidx_derive::Pack;
-use netidx_value::Value;
+use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use std::{cell::Cell, fmt};
@@ -973,6 +973,9 @@ impl StructurePattern {
         fn slice_elem(env: &Env, list: bool, t: &Type) -> Option<Gc<Type>> {
             crate::stack::ensure_sufficient(|| match (list, t) {
                 (true, Type::List(t)) | (false, Type::Array(t)) => Some(t.clone()),
+                (false, Type::Primitive(p)) if p.contains(Typ::Array) => {
+                    Some(Gc::new(Type::Any))
+                }
                 (_, Type::App(c, a)) => match Type::app_filled(c, a) {
                     Some(f) => slice_elem(env, list, &f),
                     None => Some(a.clone()),
@@ -1475,6 +1478,7 @@ impl StructurePattern {
                 (false, Type::Array(et))
                 | (true, Type::List(et))
                 | (_, Type::App(_, et)) => (**et).clone(),
+                (false, Type::Primitive(p)) if p.contains(Typ::Array) => Type::Any,
                 _ => return None,
             };
             Some(ps.iter().map(|p| (p, et.clone())).collect())

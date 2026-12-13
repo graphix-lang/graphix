@@ -97,7 +97,7 @@ any function a function test, a Rust-backed abstract type any of its instances.
 
 ```graphix,cases
 no "can't tell &i64 from &string" let b = "s"; let t = &b; select t { &i64 as r => 0 }
-no "the test of an arm above can't tell &i64 from &string" let a = 1; let b = "s"; let v = 0; let t = select v { 0 => (&a, 1), _ => (&b, 2) }; select t { (&i64, i64) as (r, n) => n, _ => 0 }
+no "this pattern can't tell &i64 from &string" let a = 1; let b = "s"; let v = 0; let t = select v { 0 => (&a, 1), _ => (&b, 2) }; select t { (&i64, i64) as (r, n) => n, _ => 0 }
 no "a test cannot name a declared type variable ('b)" let f = |x: [`A(('a, i64)), `B], y: 'b| select x { `A(('b, Any)) as `A((p, _)) => 1, `B => 100, _ => 7 }; 0
 no "Number does not contain Any" |x: Any| select x { (a, b) => a + b + 1, _ => 0 }
 ```

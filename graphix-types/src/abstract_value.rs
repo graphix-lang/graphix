@@ -61,6 +61,10 @@ pub struct ValueHookDispatch {
     /// `None` means no `Cast` implementation.
     #[doc(hidden)]
     pub from_value: fn(*mut u8, &Type, &Value) -> Option<CastHook>,
+    /// Whether the abstract type's `Cast` implementation reads by its
+    /// representation (no custom `from_value`).
+    #[doc(hidden)]
+    pub read_as_rep: fn(*mut u8, &GxAbstract) -> bool,
 }
 
 /// What a `Cast` implementation made of a value.
@@ -237,6 +241,11 @@ impl GxAbstract {
     pub fn to_value(&self) -> Option<CastHook> {
         hooked(|h| (h.to_value)(h.state, self))
     }
+
+    /// Whether this value's `Cast` implementation reads by its representation.
+    pub(crate) fn read_as_rep(&self) -> bool {
+        hooked(|h| Some((h.read_as_rep)(h.state, self))).unwrap_or(true)
+    }
 }
 
 /// `v` as a writer writes it: every abstract value in it replaced by the
@@ -261,6 +270,7 @@ pub fn to_marked_data(v: &Value) -> Result<Value> {
 enum Forms {
     Strip,
     Keep,
+    KeepBareAbstract,
 }
 
 /// [`to_data`] or [`to_marked_data`] of `v`, `None` when nothing in it
@@ -270,7 +280,8 @@ enum Forms {
 fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
     crate::stack::ensure_sufficient(|| match v {
         Value::Abstract(_)
-            if forms == Forms::Keep && crate::rep::marker_kind(v).is_some() =>
+            if matches!(forms, Forms::Keep | Forms::KeepBareAbstract)
+                && crate::rep::marker_kind(v).is_some() =>
         {
             Ok(None)
         }
@@ -279,21 +290,26 @@ fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
                 Written::Representation(g) => g.payload.clone(),
                 Written::Ran(d) => d,
             };
-            let inner = rewrite(&data, depth + 1, forms)?.unwrap_or(data);
+            let g = get(v).expect("written_as checked GxAbstract");
+            let child_forms = match forms {
+                Forms::Strip => Forms::Strip,
+                Forms::Keep if !g.read_as_rep() => Forms::KeepBareAbstract,
+                Forms::Keep => Forms::Keep,
+                Forms::KeepBareAbstract => Forms::KeepBareAbstract,
+            };
+            let inner = rewrite(&data, depth + 1, child_forms)?.unwrap_or(data);
             Ok(Some(match forms {
-                Forms::Strip => inner,
-                Forms::Keep => {
-                    let name =
-                        get(v).expect("written_as checked GxAbstract").name.clone();
-                    crate::rep::make_abstract(name, inner)
-                }
+                Forms::Strip | Forms::KeepBareAbstract => inner,
+                Forms::Keep => crate::rep::make_abstract(g.name.clone(), inner),
             }))
         }
         v => {
             let mut part = |c: &Value| rewrite(c, depth, forms);
             let data = match forms {
                 Forms::Strip => crate::rep::strip_with(v, &mut part)?,
-                Forms::Keep => crate::rep::map_parts(v, &mut part)?,
+                Forms::Keep | Forms::KeepBareAbstract => {
+                    crate::rep::map_parts(v, &mut part)?
+                }
             };
             // keys that differ as values may write as the same data
             if let (Value::Map(m), Some(Value::Map(d))) = (v, &data)
@@ -589,6 +605,7 @@ mod test {
                 fmt: |_, _| None,
                 to_value: |_, _| None,
                 from_value: |_, _, _| None,
+                read_as_rep: |_, _| true,
             }
         }
         let part = dispatch(|_, a| Some(a.payload.clone()));

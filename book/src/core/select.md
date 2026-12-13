@@ -115,14 +115,15 @@ up to the one it takes; a new value read by a guard below the taken arm
 changes nothing. If you want updates only when the
 value actually changes, wrap the argument (or the whole select) in `uniq`.
 
-A guard runs on every run of the select where its arm's pattern matches
-the argument, whichever arm is taken: in `-1 => 0, n if check(n)? => n`,
-`check(-1)` is called. Where the pattern does not match, the guard
-sleeps as an arm does, and like an arm it is entered with no event. So
-keep raises, effects and stateful builtins out of guards: a `uniq(enabled)`
-in a guard has no value until `enabled` fires, and a guard with no value
-leaves the select with none. Bind it outside instead: `let en =
-uniq(enabled); select key { k if en => .. }`.
+Guards run top-down, only when the chain reaches their arm and the arm's
+pattern matches the argument: in `-1 => 0, n if check(n)? => n`, `-1`
+matches arm 0 and `check(-1)` is not called. When an earlier arm takes
+the value or the pattern does not match, the guard sleeps as an arm does,
+and like an arm it is entered with no event. So keep raises, effects and
+stateful builtins out of guards: a `uniq(enabled)` in a guard has no
+value until `enabled` fires, and a guard with no value leaves the select
+with none. Bind it outside instead: `let en = uniq(enabled); select key
+{ k if en => .. }`.
 
 ## Matching Types
 

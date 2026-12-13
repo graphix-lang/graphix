@@ -7,8 +7,7 @@ use graphix_compiler::CFlag;
 use graphix_package_core::{
     run,
     testing::{
-        FuseExpect, Mode, TestCtx, as_i64s, config, eval, is, prints, refused,
-        refused_renumbered, settles,
+        FuseExpect, Mode, TestCtx, as_i64s, config, eval, is, prints, refused, settles,
     },
 };
 use netidx::publisher::Value;
@@ -2340,7 +2339,7 @@ run!(
     type W<'a: Number> = Abstract<('a, 'a)>;
     let f = |x: Any| select x { W((a, b)) => "[a] [b]", _ => "o" };
     let g = |x: Any| select x { W(_) => 1, _ => 0 };
-    let h = |x: Any| select x { v@ W(_) => "[v.0.0]", _ => "o" };
+    let h = |x: Any| select x { W((a, _)) => "[a]", _ => "o" };
     ([f(W((1.5, 2.5))), f(W((1, 2))), f(3)], [g(W((1, 2))), g(3)], h(W((u8:7, u8:8))))
 }"#,
     prints(r#"[["1.5 2.5", "1 2", "o"], [i64:1, i64:0], "7"]"#)
@@ -2357,9 +2356,8 @@ run!(
     FuseExpect::None
 );
 
-// An inferred abstract test reads the tag alone, so over a value that is
-// `Any` a whole capture is the widest instance, whatever its arm does
-// with it.
+// Over `Any`, a whole capture (`v@ V(_)`) of any parameterized abstract is
+// refused: write the instance in a type test or destructure its payload.
 run!(
     abstract_capture_over_any_is_the_widest_instance,
     r#"{
@@ -2367,7 +2365,7 @@ run!(
     let f = |x: Any| select x { v@ V(_) => v.0 + 1, _ => 0 };
     f(V("s"))
 }"#,
-    refused("type mismatch i64 does not contain Any");
+    refused("a name over the whole of a V needs its instance");
     FuseExpect::None
 );
 
@@ -2378,7 +2376,7 @@ run!(
     let f = |x: Any| select x { `K(v@ V(_)) | `J(v@ V(_)) => v.0 + 1, {a: v@ V(_)} => v.0 + 2, _ => 0 };
     f(`K(V("s")))
 }"#,
-    refused("type mismatch i64 does not contain Any");
+    refused("a name over the whole of a V needs its instance");
     FuseExpect::None
 );
 
@@ -2390,7 +2388,7 @@ run!(
     let f = |x: Any| select x { (v@ V(_), n) => g(v), _ => 0 };
     f((V("s"), 1))
 }"#,
-    refused("V<i64> does not contain V<Any>");
+    refused("a name over the whole of a V needs its instance");
     FuseExpect::None
 );
 
@@ -2398,7 +2396,7 @@ run!(
     abstract_capture_over_any_is_tested_by_a_select,
     r#"{
     type V<'a> = Abstract<'a>;
-    let f = |x: Any| select x { v@ V(_) => select v.0 { i64 as i => i + 1, _ => 0 - 1 }, _ => 0 };
+    let f = |x: Any| select x { V(inner) => select inner { i64 as i => i + 1, _ => 0 - 1 }, _ => 0 };
     let g = |x: [V<i64>, string]| select x { v@ V(_) => v.0 + 1, _ => 0 };
     let h = |x| select x { v@ V(_) => v.0 + 1 };
     ([f(V("s")), f(V(1)), f(2)], g(V(1)), h(V(1)))
@@ -2470,7 +2468,7 @@ run!(
     f((W(&mut i), 1));
     i + 1
 }"#,
-        refused("pattern t@ (W(_), _) takes nothing: a name over the whole of a W needs its instance");
+        refused("a name over the whole of a W needs its instance");
     FuseExpect::None
 );
 
@@ -5172,7 +5170,7 @@ run!(
         };
         k(1)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> '_0, fn(x: i64) -> '_1) | (fn(y: string) -> '_2, fn(y: string) -> '_3))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> i64, fn(x: i64) -> i64) | (fn(y: string) -> string, fn(y: string) -> string))");
     FuseExpect::None
 );
 
@@ -5279,7 +5277,7 @@ run!(
         };
         k(1)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> '_0, i64) | (fn(y: string) -> '_1, i64))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> i64, i64) | (fn(y: string) -> string, i64))");
     FuseExpect::None
 );
 
@@ -5292,7 +5290,7 @@ run!(
         };
         k(0)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is (i64, i64) | (fn(x: i64) -> '_0, i64))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is (i64, i64) | (fn(x: i64) -> i64, i64))");
     FuseExpect::None
 );
 
@@ -5318,7 +5316,7 @@ run!(
         };
         k(1)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> '_0, i64) | (fn(y: string) -> '_1, i64))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is (fn(x: i64) -> i64, i64) | (fn(y: string) -> string, i64))");
     FuseExpect::None
 );
 
@@ -5331,7 +5329,7 @@ run!(
         };
         k(1)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is { f: fn(x: i64) -> '_0, n: i64 } | { f: fn(y: string) -> '_1, n: i64 })");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is { f: fn(x: i64) -> i64, n: i64 } | { f: fn(y: string) -> string, n: i64 })");
     FuseExpect::None
 );
 
@@ -5344,7 +5342,7 @@ run!(
         };
         k(1)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is `K(fn(x: i64) -> '_0, i64) | `K(fn(y: string) -> '_1, i64))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is `K(fn(x: i64) -> i64, i64) | `K(fn(y: string) -> string, i64))");
     FuseExpect::None
 );
 
@@ -5357,7 +5355,7 @@ run!(
         };
         k(0)
     }"#,
-    refused_renumbered("pattern _ will never match: nothing reaches it (4:20; the value is (i64, fn(y: string) -> '_0, i64) | (i64, i64, fn(x: i64) -> '_1))");
+    refused("pattern _ will never match: nothing reaches it (4:20; the value is (i64, fn(y: string) -> string, i64) | (i64, i64, fn(x: i64) -> i64))");
     FuseExpect::None
 );
 
@@ -5584,7 +5582,7 @@ run!(
         };
         k(0)
     }"#,
-    refused("pattern _ will never match: the test of an arm above can't tell &mut i64 from &mut f64: both have the same runtime form; wrap them in distinct variants (7:20)");
+    refused("this pattern can't tell &mut i64 from &mut f64: both have the same runtime form; wrap them in distinct variants (7:20)");
     FuseExpect::None
 );
 
@@ -5752,7 +5750,7 @@ run!(open_member_in_a_dispatch_refused, r#"{
 run!(open_member_beside_a_rust_abstract_refused, r#"{
   let f = |x: ['a, db::Tree<string, i64>]| select x { db::Tree<string, i64> as t => "i64 tree", v => "other" };
   f(1)
-}"#, refused("this pattern can't tell Tree<string, i64> from 'a"); FuseExpect::None);
+}"#, refused("this pattern can't tell db::Tree<string, i64> from 'a"); FuseExpect::None);
 
 run!(open_member_beside_a_rust_abstract_in_a_dispatch_refused, r#"{
   trait Show { val show: fn(self) -> string };
@@ -7085,7 +7083,7 @@ run!(partial_struct_unnamed_cell_beside_a_named_one_settles, r#"{
     let rx = &never();
     let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: *rx} };
     select v { {a, ..} => array::len(a) }
-}"#, settles(); FuseExpect::None);
+}"#, settles(); FuseExpect::Jit);
 
 run!(partial_struct_over_unnamed_cells_met_twice_reads_its_field, r#"{
     let b = true;
@@ -9795,12 +9793,8 @@ run!(
     "#
 ; FuseExpect::None);
 
-// A guard runs wherever its arm's pattern admits the value, whichever arm
-// takes it: an earlier arm that claims -1 does not keep the guard below
-// from running, so `check(-1)?` runs and raises at each -1, whether the
-// guard reads the arm's bind or the scrutinee's variable. Two raises land
-// before the result is read, and the bottom guard below the claim does not
-// block the claim.
+// Guards run sequentially: an earlier arm that claims -1 stops the chain,
+// so a guard below it does not run and `check(-1)?` never raises.
 run!(guard_below_the_claim_sees_the_value, r#"{
   let step = 0;
   step <- select step { n if n < 6 => n + 1, _ => never() };
@@ -9813,10 +9807,10 @@ run!(guard_below_the_claim_sees_the_value, r#"{
   };
   select step { 6 => (r, caught), _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(v) if v.to_string() == r#"["neg", i64:2]"#)
+    matches!(v, Ok(v) if v.to_string() == r#"["neg", i64:0]"#)
 }; FuseExpect::Jit);
 
-// The same for a guard whose arithmetic fails on the claimed value.
+// The same for a guard whose arithmetic would fail on the claimed value.
 run!(guard_below_the_claim_divides_by_it, r#"{
   let step = 0;
   step <- select step { n if n < 4 => n + 1, _ => never() };
@@ -9828,7 +9822,7 @@ run!(guard_below_the_claim_divides_by_it, r#"{
   };
   select step { 4 => (r, caught), _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(v) if v.to_string() == r#"["zero", i64:2]"#)
+    matches!(v, Ok(v) if v.to_string() == r#"["zero", i64:0]"#)
 }; FuseExpect::Jit);
 
 run!(guard_below_the_claim_reads_the_variable, r#"{
@@ -9843,12 +9837,11 @@ run!(guard_below_the_claim_reads_the_variable, r#"{
   };
   select step { 6 => (r, caught), _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(v) if v.to_string() == r#"["neg", i64:2]"#)
+    matches!(v, Ok(v) if v.to_string() == r#"["neg", i64:0]"#)
 }; FuseExpect::Jit);
 
-// A guard whose pattern admits the value runs below the claim: `count`
-// sees every fire of `t`, five by the time its arm is reached, so the
-// guard fails.
+// A guard below a claiming arm sleeps while that arm matches: `count` sees
+// only the fire when its arm is finally reached at t = 4, so the guard passes.
 run!(guard_below_the_claim_runs, r#"{
   let t = 0;
   t <- select t { n if n < 4 => n + 1, _ => never() };
@@ -9856,7 +9849,7 @@ run!(guard_below_the_claim_runs, r#"{
   let r = select x { 1 => "one", n if count(t) == 1 => "counted once [n]", _ => "other" };
   select t { 4 => r, _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "other")
+    matches!(v, Ok(Value::String(s)) if &**s == "counted once 2")
 }; FuseExpect::Jit);
 
 // A guard sleeps where its arm's pattern refuses the value, as an
@@ -9872,9 +9865,8 @@ run!(guard_sleeps_where_its_pattern_refuses_the_value, r#"{
     matches!(v, Ok(Value::String(s)) if &**s == "counted once")
 }; FuseExpect::Jit);
 
-// A guard whose pattern admits the value runs while an arm above takes
-// it: `b` fires at t=3 with the scrutinee at 1, and the guard's `count`
-// sees it.
+// A guard sleeps while an arm above takes the value: `b` fires at t = 3
+// with the scrutinee at 1, so the guard's `count` misses it.
 run!(guard_below_the_claim_counts_a_direct_input, r#"{
   let b = 0;
   let t = 0;
@@ -9884,7 +9876,7 @@ run!(guard_below_the_claim_counts_a_direct_input, r#"{
   let g = select x { 1 => "one", n if count(b) > 1 => "guard [n]", _ => "other" };
   select t { 5 => g, _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "guard 2")
+    matches!(v, Ok(Value::String(s)) if &**s == "other")
 }; FuseExpect::Jit);
 
 // The same with the guard reading its input through a reference.
@@ -9898,7 +9890,7 @@ run!(guard_below_the_claim_counts_through_a_reference, r#"{
   let g = select x { 1 => "one", n if count(*r) > 1 => "guard [n]", _ => "other" };
   select t { 5 => g, _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "guard 2")
+    matches!(v, Ok(Value::String(s)) if &**s == "other")
 }; FuseExpect::Jit);
 
 // The same through a callee a function value binds.
@@ -9913,7 +9905,7 @@ run!(guard_below_the_claim_counts_through_a_dynamic_callee, r#"{
   let g = select x { 1 => "one", n if gd(n) => "guard [n]", _ => "other" };
   select t { 5 => g, _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "guard 2")
+    matches!(v, Ok(Value::String(s)) if &**s == "other")
 }; FuseExpect::Jit);
 
 // The same with the reference's target firing in the first cycle the arm
@@ -9928,7 +9920,7 @@ run!(guard_below_the_claim_counts_a_fire_in_the_claims_first_cycle, r#"{
   let g = select x { 1 => "one", n if count(*r) > 1 => "guard [n]", _ => "other" };
   select t { 5 => g, _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "guard 2")
+    matches!(v, Ok(Value::String(s)) if &**s == "other")
 }; FuseExpect::Jit);
 
 // A callee bound fresh in a guard is entered, not born, and is owed none
@@ -9955,19 +9947,24 @@ async fn guard_callee_bound_later_is_owed_nothing(mode: Mode) -> Result<()> {
 
 modes!(guard_callee_bound_later_is_owed_nothing);
 
-// A guard whose pattern admits the value runs in its root's first cycle,
-// below the claim, and is born there: its constant fires then, `count(5)`
-// stands at 1, and the guard passes when its arm is first reached, at
-// t = 3.
-run!(guard_below_the_claim_is_born_with_its_root, r#"{
+// A guard below a claiming arm is not born at t = 0: when first reached at
+// t = 3 it is entered, so `count(5)` stands bottom and the select stays
+// undecidable.
+async fn guard_below_the_claim_is_born_with_its_root(mode: Mode) -> Result<()> {
+    silent(
+        r#"{
   let t = 0;
   t <- select t { n if n < 5 => n + 1, _ => never() };
   let x = select t { 3 => 2, _ => 1 };
   let g = select x { 1 => "one", n if count(5) == 1 => "guard [n]", _ => "other" };
   select t { 3 => g, _ => never() }
-}"#, |v: Result<&Value>| {
-    matches!(v, Ok(Value::String(s)) if &**s == "guard 2")
-}; FuseExpect::Jit);
+}"#,
+        mode,
+    )
+    .await
+}
+
+modes!(guard_below_the_claim_is_born_with_its_root);
 
 // A guard first reached after its root's first cycle, the scrutinee
 // bottom until then, is entered, not born: its constant does not fire,
@@ -10005,8 +10002,8 @@ run!(native_guard_prologue_follows_the_chain, r#"{
 }; FuseExpect::Jit);
 
 // A guard below an unguarded arm, whose pattern narrows a union inside a
-// tuple, fuses. It runs wherever its pattern admits the value: `(`A(3), 0)`
-// and `(`B(6), 0)`, which the first arm takes, raise; `(`C, 0)` does not.
+// tuple, fuses. Guards run sequentially, so `(_, 0) => 0` stops the chain
+// and the guard below never runs or raises on `0`.
 run!(native_guard_below_a_claim_narrows_inside_a_tuple, r#"{
   let step = 0;
   step <- select step { n if n < 3 => n + 1, _ => never() };
@@ -10021,7 +10018,7 @@ run!(native_guard_below_a_claim_narrows_inside_a_tuple, r#"{
   let r = { catch(e) caught <- e ~ caught + 1; array::map(vs, f) };
   select step { 3 => (r, caught), _ => never() }
 }"#, |v: Result<&Value>| {
-    matches!(v, Ok(v) if v.to_string() == "[[i64:0, i64:0, i64:20, i64:5, i64:7, i64:0], i64:2]")
+    matches!(v, Ok(v) if v.to_string() == "[[i64:0, i64:0, i64:20, i64:5, i64:7, i64:0], i64:0]")
 }; FuseExpect::Jit);
 
 // The same over the other places a pattern narrows a union: a literal in a
@@ -10082,7 +10079,7 @@ run!(native_guard_below_a_claim_narrows_inside_a_composite, r#"{
 }"#, prints(
     "[[[i64:0, i64:0, i64:0, i64:2], [i64:0, i64:0, i64:0], \
       [i64:0, i64:0], [i64:0, i64:0, i64:0], \
-      [i64:0, i64:0, i64:0, i64:1], [i64:0, i64:0, i64:1]], i64:8]"
+      [i64:0, i64:0, i64:0, i64:1], [i64:0, i64:0, i64:1]], i64:0]"
 ); FuseExpect::Jit);
 
 // A guarded arm whose pattern covers every member of a union of
@@ -10620,7 +10617,7 @@ run!(
 // so the `..` could mean nothing: it is refused.
 run!(
     partial_struct_over_any_refused,
-    refused("pattern { a, .. } will never match: nothing reaches it (2:33; the value is Any)"),
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable"),
     "/test.gx" => r#"
         let f = |x: Any| select x { {a, ..} => "st [a]", _ => "o" };
         let result = f({a: 1, b: 2})
@@ -10630,7 +10627,7 @@ run!(
 // The same for a partial struct nested in a tuple, a variant or a slice.
 run!(
     nested_partial_struct_over_any_refused,
-    refused("pattern (_, { a, .. }) will never match: nothing reaches it (2:33; the value is Any)"),
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable"),
     "/test.gx" => r#"
         let f = |x: Any| select x { (_, {a, ..}) => "st [a]", _ => "o" };
         let result = f((1, {a: 1, b: 2}))
@@ -10639,7 +10636,7 @@ run!(
 
 run!(
     partial_struct_in_a_variant_over_any_refused,
-    refused("pattern `V({ a, .. }) will never match: nothing reaches it (2:33; the value is Any)"),
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable"),
     "/test.gx" => r#"
         let f = |x: Any| select x { `V({a, ..}) => "st [a]", _ => "o" };
         let result = f(`V({a: 1, b: 2}))
@@ -10648,7 +10645,7 @@ run!(
 
 run!(
     partial_struct_in_a_slice_over_any_refused,
-    refused("pattern [{ a, .. }] will never match: nothing reaches it (2:33; the value is Any)"),
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable"),
     "/test.gx" => r#"
         let f = |x: Any| select x { [{a, ..}] => "st [a]", _ => "o" };
         let result = f([{a: 1, b: 2}])
@@ -10664,7 +10661,7 @@ run!(
   select x { (_, {a, ..}) => "hit", _ => "miss" }
 }"#,
     refused(
-        "pattern (_, { a, .. }) will never match: nothing reaches it (3:10; the value is (i64, Any))"
+        "a partial struct pattern (`..`) cannot match Any or an unbounded type variable"
     )
 );
 
@@ -10675,7 +10672,7 @@ run!(
   f([{a: 1, b: 2}])
 }"#,
     refused(
-        "pattern [{ a, .. }, ..] will never match: nothing reaches it (2:34; the value is Array<Any>)"
+        "a partial struct pattern (`..`) cannot match Any or an unbounded type variable"
     )
 );
 
@@ -10715,7 +10712,8 @@ run!(
   };
   f((`K, {a: 5, b: 2}))
 }"#,
-    prints("i64:6")
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable");
+    FuseExpect::None
 );
 
 run!(
@@ -10727,7 +10725,8 @@ run!(
   };
   f((`K, (1, {a: 5, b: 2})))
 }"#,
-    prints("i64:6")
+    refused("a partial struct pattern (`..`) cannot match Any or an unbounded type variable");
+    FuseExpect::None
 );
 
 run!(
@@ -11049,9 +11048,8 @@ run!(sample_bottom_trigger_retains_value, r#"{
     }
 }"#, prints("[i64:5, i64:6, i64:1, i64:1]"); FuseExpect::Jit);
 
-// A guard runs while another arm takes the value, so its `count` sees the
-// fire of `input` at step 3 and the guard passes at step 5; an arm body
-// asleep at that fire is owed nothing and resumes with its count at 1.
+// A guard sleeps while an earlier arm takes the value, just like an arm body,
+// so both miss `input`'s fire at step 3 and resume with count 1 at step 5.
 run!(guard_below_the_claim_counts_what_a_sleeping_arm_misses, r#"{
     let input = 0;
     let step = 0;
@@ -11073,7 +11071,7 @@ run!(guard_below_the_claim_counts_what_a_sleeping_arm_misses, r#"{
         _ => never()
     };
     select step { 7 => seen, _ => never() }
-}"#, prints(r#"[["one 1", "one 1"], ["guard 2", "arm 1"]]"#); FuseExpect::Jit);
+}"#, prints(r#"[["one 1", "one 1"], ["other", "arm 1"]]"#); FuseExpect::Jit);
 
 // An instance bound after its root's first cycle is entered, not born:
 // `input` stands in its body and in the arm it enters, and neither write
@@ -12042,7 +12040,7 @@ run!(
         };
         g(("str", `A))
     }"#,
-    refused("missing match cases: nothing matches (string, [`A, `B]) (2:77)");
+    refused("missing match cases: nothing matches ('a, [`A, `B]) (2:77)");
     FuseExpect::None
 );
 
@@ -12151,7 +12149,7 @@ run!(
 
 run!(
     written_test_typedef_holding_bottom_returning_the_variable_refused,
-    refused("type mismatch 'b: unbound within [`A(i64), `B(i64)] does not contain `A(i64): a call picks 'b, and the body's value need not be of the type it picks; drop `-> 'b`, or write the body's type, `-> [`A(i64), `B(i64)]`"),
+    refused("pattern (BotA, i64) will never match: nothing reaches it (3:68; the value is ('b, i64))"),
     "/test.gx" => r#"
         type BotA = `A(_);
         let g = 'b: [`A(i64), `B(i64)] |x: ('b, i64)| -> 'b select x {
@@ -12185,7 +12183,7 @@ run!(
     collection_variable_element_pattern_refused,
     refused("type mismatch f64 does not contain i64"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: [`A(i64), `B(i64)] |x: 'c<'b>| select x {
+        let g = 'c: CoreCollection, 'b: [`A(i64), `B(i64)] |x: 'c<'b>| select x {
             [`A(z), ..] => z + 1.5,
             _ => 0.0
         };
@@ -12199,7 +12197,7 @@ run!(
     collection_variable_list_element_pattern_refused,
     refused("type mismatch f64 does not contain i64"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: [`A(i64), `B(i64)] |x: 'c<'b>| -> f64 select x {
+        let g = 'c: CoreCollection, 'b: [`A(i64), `B(i64)] |x: 'c<'b>| -> f64 select x {
             [<`A(z), ..>] => z + 1.5,
             _ => 0.0
         };
@@ -12213,7 +12211,7 @@ run!(
     collection_variable_tuple_element_pattern_refused,
     refused("type mismatch f64 does not contain i64"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> f64 select x {
+        let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> f64 select x {
             [(a, b), ..] => a + 1.5,
             _ => 0.0
         };
@@ -12285,7 +12283,7 @@ run!(
     collection_variable_element_bind_keeps_the_variable,
     refused("type mismatch string does not contain '"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> [string, null] select x {
+        let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> [string, null] select x {
             [h, ..] => { let q: string = h; q },
             _ => null
         };
@@ -12298,7 +12296,7 @@ run!(
     collection_variable_list_element_bind_keeps_the_variable,
     refused("type mismatch string does not contain '"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> [string, null] select x {
+        let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> [string, null] select x {
             [<h, ..>] => { let q: string = h; q },
             _ => null
         };
@@ -12311,25 +12309,25 @@ run!(
     collection_variable_element_bind_typed,
     i64s(&[4, 4, 1, 0, 0]),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x {
+        let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x {
             [h, ..] => h.0 + 1,
             [<h, ..>] => h.1,
             _ => 0
         };
-        let f = 'c: Collection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null };
+        let f = 'c: CoreCollection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null };
         let n = |v: [i64, null]| select v { null as _ => 0, i => i };
         let result = [g([(3, 4)]), g([<(3, 4)>]), n(f([1, 2])), n(f({1 => 1})), n(f([<1>]))]
     "#;
     FuseExpect::Jit
 );
 
-// The element of a `c: Collection` parameter is a cell a name over it
+// The element of a `c: CoreCollection` parameter is a cell a name over it
 // shares, so the arm's body decides it.
 run!(
     collection_parameter_element_bind_decides_the_element,
     refused("type mismatch string does not contain i64"),
     "/test.gx" => r#"
-        let h = |c: Collection| -> [string, null] select c {
+        let h = |c: CoreCollection| -> [string, null] select c {
             [x, ..] => { let q: string = x; q },
             _ => null
         };
@@ -12371,7 +12369,7 @@ run!(
     nested_slice_collection_element_bind_keeps_the_variable,
     refused("type mismatch string does not contain '"),
     "/test.gx" => r#"
-        let g = 'c: Collection, 'b: (i64, i64) |x: ('c<'b>, i64)| -> [string, null] select x {
+        let g = 'c: CoreCollection, 'b: (i64, i64) |x: ('c<'b>, i64)| -> [string, null] select x {
             ([<h, ..>], n) => { let q: string = h; q },
             _ => null
         };
@@ -12405,7 +12403,7 @@ run!(
             {a: [h, ..], n} => h.0 + n,
             _ => 0
         };
-        let c = 'c: Collection, 'b: (i64, i64) |x: ('c<'b>, i64)| -> i64 select x {
+        let c = 'c: CoreCollection, 'b: (i64, i64) |x: ('c<'b>, i64)| -> i64 select x {
             ([h, ..], n) => h.0 + n,
             ([<h, ..>], n) => h.0 + n,
             _ => 0
@@ -14460,7 +14458,7 @@ run!(
 run!(
     collection_parameter_select_infers_valid_element_type,
     r#"{
-    let h = |c: Collection| -> [string, null] select c { [`A(z), ..] => z, _ => null };
+    let h = |c: CoreCollection| -> [string, null] select c { [`A(z), ..] => z, _ => null };
     let o: [`A(string), `B(i64)] = `A("ok");
     h([o])
 }"#,

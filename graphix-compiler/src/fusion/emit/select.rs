@@ -2,7 +2,7 @@
 //! conditions, arm dispatch, and the merge-shape protocol.
 
 use crate::{
-    BindId, Gc, GcSlice, Node, NodeView, Refs, Update,
+    BindId, Gc, GcSlice, Node, Refs, Update,
     env::Env,
     expr::{ExprId, union_members},
     fusion::{
@@ -1113,34 +1113,11 @@ fn emit_value_leaf_cond(
     Ok(cond.unwrap_or_else(|| cx.b.ins().iconst(types::I8, 0)))
 }
 
-/// One prologue-evaluated guard.
-#[derive(Clone, Copy)]
-struct GuardPlanes {
-    /// The sound-true verdict.
-    eff: ClifValue,
-    /// The channel is bottom.
-    gbot: ClifValue,
-    /// The guard's disc.
-    disc: ClifValue,
-}
-
-/// What the guard prologue emitted of an arm, for the chain to reuse.
-enum Tested {
-    /// A guarded arm: its condition; the binds it reads are installed.
-    Guarded(Option<ClifValue>),
-    /// An unguarded non-or arm: its condition and its bind specs.
-    Unguarded(Option<ClifValue>, SmallVec<[SelectArmBind; 8]>),
-    /// An unguarded or-arm: each alternative's condition and bind specs,
-    /// `None` for one no value of the scrutinee passes.
-    Or(SmallVec<[Option<AltMatch>; 4]>),
-}
-
 /// Arm `pat`'s pattern condition against `scrut`, pushing its binds
 /// onto `binds`; `None` when the arm matches unconditionally. An
 /// or-pattern installs its shared binds itself, in the chain's done
 /// block ([`emit_or_chain`]): a miss goes to `nomatch`, else binds
-/// standing placeholders; `pre` holds every alternative's test when a
-/// block dominating this one emitted them ([`emit_alt_matches`]).
+/// standing placeholders.
 fn emit_arm_condition(
     cx: &mut BodyCx,
     pat: &PatternNode,
@@ -1148,27 +1125,17 @@ fn emit_arm_condition(
     scrut_typ: &Type,
     nomatch: Option<Block>,
     mask: Option<ClifValue>,
-    pre: Option<SmallVec<[Option<AltMatch>; 4]>>,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<ClifValue>> {
     if let StructPatternNode::Or { alts } = &pat.structure_predicate {
-        if pre.as_ref().is_some_and(|m| m.len() != alts.len()) {
-            bail!("emit_clif: an or-chain's tests are not its alternatives'")
-        }
-        let mut source = match pre {
-            Some(m) => AltSource::Emitted(m),
-            None => AltSource::Arm(or_arm(cx, pat, alts, scrut, scrut_typ)?),
-        };
+        let arm = or_arm(cx, pat, alts, scrut, scrut_typ)?;
         let pred = &pat.type_predicate;
         let nomatch = match nomatch {
             Some(b) => NoMatch::Fail(b),
             None => NoMatch::Placeholders(cx.b.ins().iconst(types::I64, STALE)),
         };
-        let mut alt = |cx: &mut BodyCx, k: usize| match &mut source {
-            AltSource::Emitted(m) => Ok(std::mem::take(&mut m[k])),
-            AltSource::Arm(arm) => {
-                emit_alt_match(cx, alts, k, arm, pred, scrut, scrut_typ)
-            }
+        let mut alt = |cx: &mut BodyCx, k: usize| {
+            emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ)
         };
         let m = emit_or_chain(cx, alts.len(), &mut alt, scrut, nomatch, mask)?;
         return Ok(Some(m));
@@ -1185,13 +1152,12 @@ fn emit_arm_condition(
 /// fail-block plumbing, identical between value and tail position.
 /// `emit_arm` runs in the matched block with the arm's binds installed
 /// and must leave it terminated; it gets the env mark to truncate to,
-/// the mark every local above which it drops (the guard prologue's binds
-/// live until the select ends, so every exit drops them), and the fold
-/// of the consulted guards ([`CONSUMED_NONE`]) at its point
-/// (structure-failed arms and arms below the taken one contribute
-/// nothing). `emit_miss` handles a tainted scrutinee, which makes no
-/// selection and consults no guard; `emit_undet` the undecidable
-/// outcome (a bottom consulted guard), given its STALE and MOVED bits (0 = fresh).
+/// the mark every local above which it drops, and the fold of the
+/// consulted guards ([`CONSUMED_NONE`]) at its point (structure-failed
+/// arms and arms below the taken one contribute nothing). `emit_miss`
+/// handles a tainted scrutinee, which makes no selection and consults
+/// no guard; `emit_undet` the undecidable outcome (a bottom consulted
+/// guard), given its STALE and MOVED bits (0 = fresh).
 pub(super) fn emit_select_arms(
     cx: &mut BodyCx,
     sel: &Select,
@@ -1220,107 +1186,6 @@ pub(super) fn emit_select_arms(
     let Some(last) = live.iter().rposition(|l| *l) else {
         bail!("emit_clif: no select arm can match {scrut_typ}")
     };
-    // Prologue guard values dominate the arm chain. Bind masks carry the
-    // pattern condition and, below an unguarded arm, the narrowed test;
-    // only consulted guards contribute to `acc`.
-    let mut guard_vals: SmallVec<[Option<GuardPlanes>; 8]> = smallvec::smallvec![None; n];
-    // the prologue's binds stay installed, masked by their arm's pattern
-    // condition and narrowed test, for the arm's body to read; every exit
-    // drops them
-    let smark = cx.env.mark();
-    // what the prologue, which dominates the chain, emitted of each arm
-    let mut tested: SmallVec<[Option<Tested>; 8]> = (0..n).map(|_| None).collect();
-    let impure = sel.arms.iter().rposition(|(pat, _)| {
-        pat.guard.as_ref().is_some_and(|g| !guard_is_pure_of_binds(pat, &g.node))
-    });
-    // an unguarded arm above narrows what the arms below it see
-    let mut narrowed_above = false;
-    for (i, (pat, body)) in sel.arms.iter().enumerate().take(impure.map_or(0, |l| l + 1))
-    {
-        if !live[i] {
-            continue;
-        }
-        let Some(g) = &pat.guard else {
-            // an unguarded arm claims by its condition; its binds are the
-            // chain's
-            let t = match &pat.structure_predicate {
-                StructPatternNode::Or { alts } => {
-                    Tested::Or(emit_alt_matches(cx, pat, alts, scrut, scrut_typ)?)
-                }
-                _ => {
-                    let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-                    let cond = emit_arm_condition(
-                        cx, pat, scrut, scrut_typ, None, None, None, &mut binds,
-                    )?;
-                    Tested::Unguarded(cond, binds)
-                }
-            };
-            tested[i] = Some(t);
-            narrowed_above = true;
-            continue;
-        };
-        let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-        // a guard runs wherever its arm's pattern admits the value,
-        // whichever arm takes it: its binds are masked by the pattern, and
-        // for an inferred predicate by the type the arms above leave it
-        let admits = match pat.explicit_type_predicate || !narrowed_above {
-            true => None,
-            false => emit_narrowed_test(cx, pat, scrut, scrut_typ)?,
-        };
-        let bind_reach = match admits {
-            Some(a) => a,
-            None => cx.b.ins().iconst(types::I8, 1),
-        };
-        let pcond = emit_arm_condition(
-            cx,
-            pat,
-            scrut,
-            scrut_typ,
-            None,
-            Some(bind_reach),
-            None,
-            &mut binds,
-        )?;
-        let bind_mask = match pcond {
-            Some(c) => cx.b.ins().band(c, bind_reach),
-            None => bind_reach,
-        };
-        let mut reads = Refs::default();
-        body.refs(&mut reads);
-        g.node.refs(&mut reads);
-        retain_read(&mut binds, &reads);
-        install_arm_binds(cx, &binds, scrut, Some(bind_mask))?;
-        // the guard sleeps where its arm's pattern does not admit the value:
-        // it stands a stale bottom nothing consults
-        let clean = is_untainted(cx.b, sdisc);
-        let admitted = cx.b.ins().band(bind_mask, clean);
-        let (run, ran) = (cx.b.create_block(), cx.b.create_block());
-        let eff = cx.b.append_block_param(ran, types::I8);
-        let gbot = cx.b.append_block_param(ran, types::I8);
-        let disc = cx.b.append_block_param(ran, types::I64);
-        let asleep = [
-            BlockArg::Value(cx.b.ins().iconst(types::I8, 0)),
-            BlockArg::Value(cx.b.ins().iconst(types::I8, 1)),
-            BlockArg::Value(cx.b.ins().iconst(types::I64, TAINT | STALE)),
-        ];
-        cx.b.ins().brif(admitted, run, &[], ran, &asleep);
-        cx.b.switch_to_block(run);
-        cx.b.seal_block(run);
-        let gmark = cx.env.mark();
-        let gcv = g.node.emit_clif(cx)?;
-        let awake = {
-            let gbot = is_tainted(cx.b, gcv.disc);
-            let eff = emit_guard_eff(cx, &g.node, gcv)?;
-            [BlockArg::Value(eff), BlockArg::Value(gbot), BlockArg::Value(gcv.disc)]
-        };
-        emit_scope_drops(cx, gmark)?;
-        cx.env.truncate(gmark);
-        cx.b.ins().jump(ran, &awake);
-        cx.b.switch_to_block(ran);
-        cx.b.seal_block(ran);
-        guard_vals[i] = Some(GuardPlanes { eff, gbot, disc });
-        tested[i] = Some(Tested::Guarded(pcond));
-    }
     // At any read this holds the fold over exactly the consultation
     // points control flow executed.
     let acc = cx.b.declare_var(types::I64);
@@ -1353,26 +1218,8 @@ pub(super) fn emit_select_arms(
         let or_fail = matches!(&pat.structure_predicate, StructPatternNode::Or { .. })
             .then(|| cx.b.create_block());
         let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-        let pcond = match tested[i].take() {
-            Some(Tested::Guarded(pcond)) => pcond,
-            Some(Tested::Unguarded(pcond, b)) => {
-                binds = b;
-                pcond
-            }
-            Some(Tested::Or(m)) => emit_arm_condition(
-                cx,
-                pat,
-                scrut,
-                scrut_typ,
-                or_fail,
-                None,
-                Some(m),
-                &mut binds,
-            )?,
-            None => emit_arm_condition(
-                cx, pat, scrut, scrut_typ, or_fail, None, None, &mut binds,
-            )?,
-        };
+        let pcond =
+            emit_arm_condition(cx, pat, scrut, scrut_typ, or_fail, None, &mut binds)?;
         let matched = cx.b.create_block();
         let fail: Option<Block> = match or_fail {
             Some(f) => Some(f),
@@ -1391,46 +1238,32 @@ pub(super) fn emit_select_arms(
         cx.b.seal_block(matched);
         let mut reads = Refs::default();
         body.refs(&mut reads);
-        if let Some(g) = &pat.guard
-            && guard_vals[i].is_none()
-        {
+        if let Some(g) = &pat.guard {
             g.node.refs(&mut reads);
         }
         retain_read(&mut binds, &reads);
         install_arm_binds(cx, &binds, scrut, None)?;
         if let (Some(g), Some(fail)) = (&pat.guard, fail) {
-            let eff = match guard_vals[i] {
-                // The consultation point: fold the guard's STALE and
-                // MOVED into the accumulator; a bottom channel makes the
-                // selection undecidable and the chain stops here.
-                Some(GuardPlanes { eff, gbot, disc }) => {
-                    let cur = cx.b.use_var(acc);
-                    let n = fold_consumed(cx.b, cur, disc);
-                    cx.b.def_var(acc, n);
-                    let ub = *undet_bl.get_or_insert_with(|| cx.b.create_block());
-                    let cont = cx.b.create_block();
-                    // Drop this arm's owned binds before the shared undet block.
-                    let ubdrop = cx.b.create_block();
-                    cx.b.ins().brif(gbot, ubdrop, &[], cont, &[]);
-                    cx.b.switch_to_block(ubdrop);
-                    cx.b.seal_block(ubdrop);
-                    emit_scope_drops(cx, mark)?;
-                    cx.b.ins().jump(ub, &[]);
-                    cx.b.switch_to_block(cont);
-                    cx.b.seal_block(cont);
-                    eff
-                }
-                // Schedule-free: pure and never bottom, so no undetermined
-                // case; a consulted guard's fire still folds into the
-                // accumulator (a constant in it fires only where it is born)
-                None => {
-                    let gcv = g.node.emit_clif(cx)?;
-                    let cur = cx.b.use_var(acc);
-                    let n = fold_consumed(cx.b, cur, gcv.disc);
-                    cx.b.def_var(acc, n);
-                    emit_guard_eff(cx, &g.node, gcv)?
-                }
-            };
+            let gmark = cx.env.mark();
+            let gcv = g.node.emit_clif(cx)?;
+            let gbot = is_tainted(cx.b, gcv.disc);
+            let eff = emit_guard_eff(cx, &g.node, gcv)?;
+            emit_scope_drops(cx, gmark)?;
+            cx.env.truncate(gmark);
+            let cur = cx.b.use_var(acc);
+            let n = fold_consumed(cx.b, cur, gcv.disc);
+            cx.b.def_var(acc, n);
+            let ub = *undet_bl.get_or_insert_with(|| cx.b.create_block());
+            let cont = cx.b.create_block();
+            // Drop this arm's owned binds before the shared undet block.
+            let ubdrop = cx.b.create_block();
+            cx.b.ins().brif(gbot, ubdrop, &[], cont, &[]);
+            cx.b.switch_to_block(ubdrop);
+            cx.b.seal_block(ubdrop);
+            emit_scope_drops(cx, mark)?;
+            cx.b.ins().jump(ub, &[]);
+            cx.b.switch_to_block(cont);
+            cx.b.seal_block(cont);
             let body_blk = cx.b.create_block();
             // Guard-false falls through to the next arm; the matched
             // region's owned binds drop on the way out.
@@ -1444,7 +1277,7 @@ pub(super) fn emit_select_arms(
             cx.b.seal_block(body_blk);
         }
         let guards_stale = cx.b.use_var(acc);
-        emit_arm(cx, body, mark, smark, guards_stale)?;
+        emit_arm(cx, body, mark, mark, guards_stale)?;
         match fail {
             Some(f) => {
                 cx.b.switch_to_block(f);
@@ -1463,25 +1296,12 @@ pub(super) fn emit_select_arms(
             None => break,
         }
     }
-    // past the chain the prologue's binds are out of scope, dropped here
-    // on the two exits no arm took
-    let prologue: SmallVec<[(LocalKind, ValueVar); 8]> =
-        cx.env.locals_above(smark).collect();
-    cx.env.truncate(smark);
-    let drop_prologue = |cx: &mut BodyCx| -> Result<()> {
-        for (kind, vv) in prologue.iter() {
-            emit_drop_local(cx.b, cx.ctx, *kind, *vv)?;
-        }
-        Ok(())
-    };
     cx.b.switch_to_block(miss_bl);
     cx.b.seal_block(miss_bl);
-    drop_prologue(cx)?;
     emit_miss(cx)?;
     if let Some(ub) = undet_bl {
         cx.b.switch_to_block(ub);
         cx.b.seal_block(ub);
-        drop_prologue(cx)?;
         // The undecidable outcome is fresh iff a consumed input fired,
         // the scrutinee or a consulted guard, and moved iff one did.
         let af = cx.b.use_var(acc);
@@ -1504,38 +1324,6 @@ fn emit_guard_eff(cx: &mut BodyCx, guard: &Node, gcv: CompiledExpr) -> Result<Cl
             format_compact!("emit_clif: select guard of non-bool type {}", guard.typ()),
         )),
     }
-}
-
-/// True when a guard is a pure, never-bottom function of its arm's
-/// binds and constants (comparisons, logicals, not, scalar +/-/*/neg;
-/// no div, indexing, calls or state). Such a guard is evaluated lazily
-/// in the chain instead of in the prologue.
-fn guard_is_pure_of_binds(pat: &PatternNode, guard: &Node) -> bool {
-    let mut bind_ids: SmallVec<[BindId; 8]> = SmallVec::new();
-    pat.structure_predicate.ids(&mut |id| bind_ids.push(id));
-    let mut ok = true;
-    fusion::for_each_node(guard, &mut |n| match n.view() {
-        NodeView::Constant(_) | NodeView::ExplicitParens(_) => {}
-        NodeView::Ref(r) => {
-            if !bind_ids.contains(&r.id) {
-                ok = false;
-            }
-        }
-        NodeView::Eq(_)
-        | NodeView::Ne(_)
-        | NodeView::Lt(_)
-        | NodeView::Gt(_)
-        | NodeView::Lte(_)
-        | NodeView::Gte(_)
-        | NodeView::And(_)
-        | NodeView::Or(_)
-        | NodeView::Not(_) => {}
-        NodeView::Neg(_) | NodeView::Add(_) | NodeView::Sub(_) | NodeView::Mul(_) => {
-            ok &= kernel_abi::scalar_prim(n.typ()).is_some();
-        }
-        _ => ok = false,
-    });
-    ok
 }
 
 /// The test of the inferred predicate `pred` over `scrut`, as the
@@ -1614,15 +1402,14 @@ fn emit_arm_cond(
 ) -> Result<(Option<ClifValue>, Option<ClifValue>)> {
     let member_test = match scrut {
         SelectScrut::Composite { .. } => !type_test_is_trivial(cx, pat, scrut_typ),
-        _ => true,
+        _ => pat.explicit_type_predicate,
     };
-    if pat.explicit_type_predicate
-        && member_test
+    if member_test
         && let Some(m) = emit_member_cond(
             cx,
             &pat.structure_predicate,
             &pat.type_predicate,
-            true,
+            pat.explicit_type_predicate,
             scrut,
             scrut_typ,
             binds,
@@ -1655,38 +1442,6 @@ fn emit_type_test(
         true => emit_predicate_test(cx, pat, scrut, scrut_typ),
         false => Ok(None),
     }
-}
-
-/// The test of `scrut` against an arm's inferred predicate, the type the
-/// arms above it leave: `None` where every value of the scrutinee's type
-/// passes, or every one the arm's structure admits. Over an option or a
-/// result the success type is "not null" or "not an error", whatever it
-/// is; over anything else it is the node-walk's shape test.
-fn emit_narrowed_test(
-    cx: &mut BodyCx,
-    pat: &PatternNode,
-    scrut: SelectScrut,
-    scrut_typ: &Type,
-) -> Result<Option<ClifValue>> {
-    let env = cx.ctx.type_env;
-    let pred = resolve_node_typ(cx.ctx, &pat.type_predicate);
-    let holds = |t: &Type| pred.decided_holds(env, t).unwrap_or(false);
-    let by_structure = || {
-        pat.structure_predicate.matched_part(env, scrut_typ).is_some_and(|t| holds(&t))
-    };
-    if holds(scrut_typ) || by_structure() {
-        return Ok(None);
-    }
-    if let SelectScrut::Value { kind: ValueKind::Nullable, disc, .. } = scrut
-        && let Some(marked) = kernel_abi::nullable_error_marked(scrut_typ)
-        && let Some(success) = kernel_abi::nullable_inner(scrut_typ)
-        && holds(&success)
-    {
-        let other = if marked { value_disc::ERROR } else { value_disc::NULL };
-        let disc = clean_disc(cx.b, disc);
-        return Ok(Some(cx.b.ins().icmp_imm_s(IntCC::NotEqual, disc, other)));
-    }
-    Ok(emit_inferred_guard_cond(cx, &pat.type_predicate, scrut, scrut_typ)?.0)
 }
 
 /// The test of `scrut` against an arm's type predicate: `None` where
@@ -1819,15 +1574,20 @@ fn emit_predicate_test(
     })
 }
 
-/// Whether every value of the scrutinee's type passes an arm's written
-/// type test: the test holds the type, which holds no abstract type
-/// (whose test is nominal).
-fn type_test_is_trivial(cx: &BodyCx, pat: &PatternNode, scrut_typ: &Type) -> bool {
+/// Whether every value of the scrutinee's type passes `pred_typ`: the
+/// predicate holds the type, which holds no abstract type (whose test
+/// is nominal).
+fn pred_test_is_trivial(cx: &BodyCx, pred_typ: &Type, scrut_typ: &Type) -> bool {
     let env = cx.ctx.type_env;
     !scrut_typ.holds_abstract(env)
-        && resolve_node_typ(cx.ctx, &pat.type_predicate)
+        && resolve_node_typ(cx.ctx, pred_typ)
             .decided_holds(env, scrut_typ)
             .unwrap_or(false)
+}
+
+/// Whether every value of the scrutinee's type passes an arm's type test.
+fn type_test_is_trivial(cx: &BodyCx, pat: &PatternNode, scrut_typ: &Type) -> bool {
+    pred_test_is_trivial(cx, &pat.type_predicate, scrut_typ)
 }
 
 fn emit_null_cond(cx: &mut BodyCx, scrut: SelectScrut, typ: &Type) -> Result<ClifValue> {
@@ -2518,7 +2278,7 @@ fn emit_member_cond(
             disc,
             payload,
         } => (disc, payload),
-        SelectScrut::Composite { disc, ptr, .. } if written => (disc, ptr),
+        SelectScrut::Composite { disc, ptr, .. } => (disc, ptr),
         _ => return Ok(None),
     };
     let pred = freeze_node_typ(cx.ctx, pred_typ).filter(is_composite);
@@ -2554,7 +2314,7 @@ fn emit_member_cond(
                     Some(test) => test,
                     // a test every value passes tells this member's values
                     // from no other's
-                    None if unique => {
+                    None if unique && !matches!(scrut, SelectScrut::Composite { .. }) => {
                         let t = cx.interned_type(&pred)?;
                         let args = [disc, payload, t];
                         let call =
@@ -2722,13 +2482,6 @@ struct OrArm {
     test: Option<ClifValue>,
 }
 
-/// Where an or-chain takes its alternatives' matches from: emitted by a
-/// block dominating it, or emitted as the chain reaches each.
-enum AltSource {
-    Emitted(SmallVec<[Option<AltMatch>; 4]>),
-    Arm(OrArm),
-}
-
 /// The [`OrArm`] of the or-pattern arm `pat`, whose alternatives are
 /// `alts`: each tests against the members of the arm's predicate its
 /// structure may admit. Its written test, if any, is emitted here.
@@ -2784,28 +2537,24 @@ fn emit_alt_match(
     }
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
     let typed = arm.test.is_some();
+    if !typed
+        && matches!(scrut, SelectScrut::Composite { .. })
+        && !pred_test_is_trivial(cx, at, scrut_typ)
+        && let Some((test, c)) =
+            emit_member_cond(cx, &alts[k], at, false, scrut, scrut_typ, &mut binds)?
+    {
+        let c = match c {
+            Some(c) => Some(cx.b.ins().band(test, c)),
+            None => Some(test),
+        };
+        return Ok(Some((c, binds)));
+    }
     let c = emit_structure_cond(cx, &alts[k], at, typed, scrut, scrut_typ, &mut binds)?;
     let c = match (arm.test, c) {
         (Some(t), Some(c)) => Some(cx.b.ins().band(t, c)),
         (t, c) => t.or(c),
     };
     Ok(Some((c, binds)))
-}
-
-/// Every alternative's [`AltMatch`] of the or-pattern arm `pat`, all
-/// emitted in the current block: a structure test's reads are total.
-fn emit_alt_matches(
-    cx: &mut BodyCx,
-    pat: &PatternNode,
-    alts: &[StructPatternNode],
-    scrut: SelectScrut,
-    scrut_typ: &Type,
-) -> Result<SmallVec<[Option<AltMatch>; 4]>> {
-    let arm = or_arm(cx, pat, alts, scrut, scrut_typ)?;
-    let pred = &pat.type_predicate;
-    (0..alts.len())
-        .map(|k| emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ))
-        .collect()
 }
 
 /// Whether any alternative matched; `None` when one takes every value.

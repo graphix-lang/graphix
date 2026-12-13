@@ -7,8 +7,8 @@ use crate::{
     format_with_flags, list, rep,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, CoreTrait, MapType, RefHist, RefKey, TVar, Type, TypeRef,
-        Unfolded,
+        AbstractId, Bound, CoreTrait, MapType, Mutability, RefHist, RefKey, TVar, Type,
+        TypeRef, Unfolded,
         setops::{strictly_identical, union_identical_in},
         tval::{NakedPrefix, PlainScalar, has_form, member_of},
         tvar::Judgment,
@@ -23,7 +23,7 @@ use netidx_value::{Map, Typ, ValArray, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    borrow::Cow, collections::hash_map::Entry, convert::Infallible, fmt, mem,
+    borrow::Cow, cell::Cell, collections::hash_map::Entry, convert::Infallible, fmt, mem,
     ops::ControlFlow, sync::OnceLock,
 };
 use triomphe::Arc;
@@ -32,16 +32,14 @@ use triomphe::Arc;
 #[bitflags]
 #[repr(u8)]
 pub enum IsAFlags {
-    /// A `Type::Abstract` test also accepts a Rust-backed abstract
-    /// value whose wrapper UUID is not the type's path-derived one
-    /// (packages registering ad-hoc UUIDs), and a Graphix-minted box
-    /// answers by its tag alone, its payload pattern testing the rest.
-    /// An explicit `T as t` is strict.
-    MatchAbstract,
     /// The type-blind leaves (`Any`, `⊥`, an unbound tvar) match
     /// nothing instead of everything: "does this type describe v"
     /// rather than "could v inhabit it".
     Strict,
+}
+
+thread_local! {
+    static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A step from a value to one it holds, as a refusal's path names it.
@@ -207,7 +205,9 @@ struct CastCx {
     /// held so the members stay its: a union tries several members over
     /// one value, so without it a failing read is exponential in the
     /// data's depth.
-    read: LPooled<AHashMap<(usize, usize, Holds), (Type, Cast, NumReads)>>,
+    read: LPooled<AHashMap<(usize, usize, Holds, u8), (Type, Cast, NumReads)>>,
+    own_class: LPooled<AHashMap<(usize, usize), (Type, bool)>>,
+    own_class_active: LPooled<AHashSet<(RefKey, usize)>>,
     /// Whether the walk is inside a union's reading.
     in_union: bool,
     /// How many values on the path are built by the walk, not held by
@@ -218,9 +218,9 @@ struct CastCx {
     /// consuming the value, which depends on the path: no reading that
     /// met one is remembered.
     cuts: usize,
-    /// How many abstract values have been unwrapped through `Cast::to_value`
-    /// on the current path (guarded by `abstract_value::MAX_DEPTH`).
-    abstract_depth: usize,
+    /// Whether the immediate inner abstract under `CastInput::Text` is
+    /// unwrapped by an enclosing `Transparent`.
+    transparent: bool,
     /// How much of a value a conversion may lose: a union tries its
     /// members at each in turn, the least first.
     holds: Holds,
@@ -354,10 +354,12 @@ impl CastCx {
             hist: LPooled::take(),
             expanded: LPooled::take(),
             read: LPooled::take(),
+            own_class: LPooled::take(),
+            own_class_active: LPooled::take(),
             in_union: false,
             built: 0,
             cuts: 0,
-            abstract_depth: 0,
+            transparent: false,
             holds: Holds::Overflowed,
             overflow_refused: false,
             nums: NumReads::default(),
@@ -713,11 +715,26 @@ impl Type {
         })
     }
 
-    /// Whether a reference this type test holds sits where `reaching`
-    /// admits `Any`: there the test would take a reference to anything
-    /// for one to its type.
+    /// Whether this type holds an untestable form whose type parameters,
+    /// signature, or referent cannot be verified by a runtime test over `Any`.
+    fn holds_untestable_test_form(&self, env: &Env) -> bool {
+        self.holds(env, &mut Verdicts::new(), &|t| match t {
+            Type::ByRef(Mutability::Mut, _) | Type::Fn(_) => Some(true),
+            Type::ByRef(Mutability::Shared, inner) => {
+                Some(!inner.contains(env, &Type::Any).unwrap_or(false))
+            }
+            Type::Abstract { id, params } => {
+                Some(!params.is_empty() && !env.abstract_reps.contains_key(id))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether a reference or untestable form this type test holds sits
+    /// where `reaching` admits `Any`: there the test would take a value of
+    /// another type with the same runtime form for its own.
     pub fn ref_over_any(&self, env: &Env, reaching: &Type) -> bool {
-        // CR gemini for gemini: [bug/critical] `Type::ref_over_any` has five soundness
+        // XCR gemini for gemini: [bug/critical] `Type::ref_over_any` has five soundness
         // gaps that let `select` type tests match untagged references or parameterized
         // Rust-backed abstracts through `Any`, bypassing static typing and panicking
         // the JIT runtime or corrupting typed containers. Its `expand` helper performs
@@ -734,51 +751,217 @@ impl Type {
         // containers (`Array`/`Error`/`Map`), memoize visited pairs, and reject
         // parameterized Rust-backed abstracts wherever `reaching` admits `Any`. probe:
         // design/review-2026-12-12/repro/t-cast-ref-over-any-unsound.sh (t-cast-02)
-        fn go(env: &Env, seen: &mut RepSeen, p: &Type, r: &Type) -> bool {
+        // 2026-12-13 gemini: Closed all five Type::ref_over_any gaps (aliases,
+        // primitive containers, rigid/bound TVars, Fn, Rust-backed parameterized
+        // abstracts) and added test_rep_collision/rep_collision_open_only. Pins:
+        // typ::cast::tests::ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts,
+        // lang::cr_select_cast::error_prim_holding_mut_ref_test_refused.
+        fn widen_tvars(t: &Type) -> Option<Type> {
+            ensure_sufficient(|| match t {
+                Type::TVar(_) => Some(Type::Any),
+                t => t.cow_children(&mut widen_tvars),
+            })
+        }
+        fn step_reaching<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => step_reaching(env, &b).map(|h| Cow::Owned(h.into_owned())),
+                    None => Some(Cow::Borrowed(t)),
+                },
+                Type::App(c, a) => match Type::app_filled(c, a) {
+                    Some(f) => step_reaching(env, &f).map(|h| Cow::Owned(h.into_owned())),
+                    None => Some(Cow::Borrowed(t)),
+                },
+                Type::Ref(_) => t.lookup_ref(env).ok().and_then(|u| {
+                    step_reaching(env, &u).map(|h| Cow::Owned(h.into_owned()))
+                }),
+                Type::Hole | Type::Bound(_) => None,
+                t => Some(Cow::Borrowed(t)),
+            })
+        }
+        fn go(
+            env: &Env,
+            seen: &mut RepSeen,
+            seen_tvars: &mut AHashSet<(Option<usize>, usize)>,
+            p: &Type,
+            r: &Type,
+        ) -> bool {
             ensure_sufficient(|| {
-                let (Some(p), Some(r)) = (p.deref_cloned(), r.deref_cloned()) else {
-                    return false;
-                };
-                let at = seen.pair_at(env, &p, &r);
+                let at = seen.pair_at(env, p, r);
                 walk(seen, at, false, |seen| {
-                    let expand = |t: &Type| match t {
-                        Type::Ref(_) => t.lookup_ref(env).ok(),
-                        t => Some(t.clone()),
-                    };
-                    let (Some(p), Some(r)) = (expand(&p), expand(&r)) else {
+                    let (Some(p_head), Some(r_head)) =
+                        (resolved_head(env, p), step_reaching(env, r))
+                    else {
                         return false;
                     };
-                    match (&p, &r) {
-                        (_, Type::Any) => p.holds_ref(env),
-                        (Type::Set(ps), _) => ps.iter().any(|p| go(env, seen, p, &r)),
-                        (_, Type::Set(rs)) => rs.iter().any(|r| go(env, seen, &p, r)),
-                        (Type::Tuple(ps), Type::Tuple(rs)) if ps.len() == rs.len() => {
-                            ps.iter().zip(rs.iter()).any(|(p, r)| go(env, seen, p, r))
+                    let p_ref = &*p_head;
+                    let r_ref = &*r_head;
+                    if let Type::TVar(tv) = r_ref {
+                        let key = (super::node_addr(p_ref), tv.cell_addr());
+                        if !seen_tvars.insert(key) {
+                            return false;
                         }
-                        (Type::Array(p), Type::Array(r))
-                        | (Type::List(p), Type::List(r))
-                        | (Type::Error(p), Type::Error(r))
-                        | (Type::ByRef(_, p), Type::ByRef(_, r)) => go(env, seen, p, r),
-                        (Type::Struct(ps), Type::Struct(rs)) => {
-                            ps.iter().any(|(n, p, _)| {
-                                rs.iter().any(|(m, r, _)| n == m && go(env, seen, p, r))
-                            })
-                        }
-                        (Type::Variant(pt, ps, _), Type::Variant(rt, rs, _))
-                            if pt == rt && ps.len() == rs.len() =>
-                        {
-                            ps.iter().zip(rs.iter()).any(|(p, r)| go(env, seen, p, r))
-                        }
-                        (Type::Map(p), Type::Map(r)) => {
-                            go(env, seen, &p.key, &r.key)
-                                || go(env, seen, &p.value, &r.value)
-                        }
-                        _ => false,
+                        let bounds = tv.typed_bounds(env);
+                        let res = if bounds.is_empty() {
+                            tv.is_rigid()
+                                && !(tv
+                                    .cell_above()
+                                    .contains(&Type::Bound(Bound::NoError))
+                                    && error_only(env, p_ref))
+                                && go(env, seen, seen_tvars, p_ref, &Type::Any)
+                        } else {
+                            bounds.iter().all(|b| go(env, seen, seen_tvars, p_ref, b))
+                        };
+                        seen_tvars.remove(&key);
+                        seen.keep(Some(p_head));
+                        seen.keep(Some(r_head));
+                        return res;
                     }
+                    if let Type::App(c, arg) = r_ref {
+                        let res = if let Type::TVar(cv) = &**c
+                            && cv.is_rigid()
+                        {
+                            let sealed: SmallVec<[super::TraitId; 2]> = cv
+                                .cell_above()
+                                .into_iter()
+                                .filter_map(|b| match &b {
+                                    Type::Ref(tr) => env.trait_of_ref(tr).filter(|id| {
+                                        env.trait_def(*id).is_some_and(|td| td.sealed)
+                                    }),
+                                    _ => None,
+                                })
+                                .collect();
+                            if sealed.is_empty() {
+                                go(env, seen, seen_tvars, p_ref, &Type::Any)
+                            } else {
+                                sealed.iter().all(|id| {
+                                    env.impls_of(*id).is_some_and(|list| {
+                                        list.iter().any(|im| {
+                                            let target = widen_tvars(&im.target)
+                                                .unwrap_or_else(|| im.target.clone());
+                                            target.fill_hole(arg).is_some_and(|filled| {
+                                                go(env, seen, seen_tvars, p_ref, &filled)
+                                            })
+                                        })
+                                    })
+                                })
+                            }
+                        } else {
+                            match p_ref {
+                                Type::Map(pm) => {
+                                    go(env, seen, seen_tvars, &pm.key, &Type::Any)
+                                        || go(env, seen, seen_tvars, &pm.value, arg)
+                                }
+                                _ => Type::app_split(p_ref, env)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|(_, pe)| {
+                                        go(env, seen, seen_tvars, &pe, arg)
+                                    }),
+                            }
+                        };
+                        seen.keep(Some(p_head));
+                        seen.keep(Some(r_head));
+                        return res;
+                    }
+                    let node = super::node_addr(p_ref).zip(super::node_addr(r_ref));
+                    let found = seen
+                        .once(node, |seen| {
+                            let hit = match (p_ref, r_ref) {
+                                (_, Type::Any) => p_ref.holds_untestable_test_form(env),
+                                (Type::Set(ps), _) => {
+                                    ps.iter().any(|p| go(env, seen, seen_tvars, p, r_ref))
+                                }
+                                (_, Type::Set(rs)) => {
+                                    rs.iter().any(|r| go(env, seen, seen_tvars, p_ref, r))
+                                }
+                                (Type::Tuple(ps), Type::Tuple(rs))
+                                    if ps.len() == rs.len() =>
+                                {
+                                    ps.iter()
+                                        .zip(rs.iter())
+                                        .all(|(p, r)| p.may_pass_test(env, r))
+                                        && ps
+                                            .iter()
+                                            .zip(rs.iter())
+                                            .any(|(p, r)| go(env, seen, seen_tvars, p, r))
+                                }
+                                (Type::Array(p), Type::Array(r))
+                                | (Type::List(p), Type::List(r))
+                                | (Type::Error(p), Type::Error(r))
+                                | (Type::ByRef(_, p), Type::ByRef(_, r)) => {
+                                    go(env, seen, seen_tvars, p, r)
+                                }
+                                (Type::Array(pe), Type::Primitive(q))
+                                    if q.contains(Typ::Array) =>
+                                {
+                                    go(env, seen, seen_tvars, pe, &Type::Any)
+                                }
+                                (Type::Error(pe), Type::Primitive(q))
+                                    if q.contains(Typ::Error) =>
+                                {
+                                    go(env, seen, seen_tvars, pe, &Type::Any)
+                                }
+                                (Type::Map(pm), Type::Primitive(q))
+                                    if q.contains(Typ::Map) =>
+                                {
+                                    go(env, seen, seen_tvars, &pm.key, &Type::Any)
+                                        || go(
+                                            env,
+                                            seen,
+                                            seen_tvars,
+                                            &pm.value,
+                                            &Type::Any,
+                                        )
+                                }
+                                (
+                                    Type::ByRef(..) | Type::Fn(_) | Type::Abstract { .. },
+                                    Type::Primitive(q),
+                                ) if q.contains(Typ::Abstract) => {
+                                    p_ref.holds_untestable_test_form(env)
+                                }
+                                (Type::Struct(ps), Type::Struct(rs))
+                                    if ps.len() == rs.len()
+                                        && ps.iter().zip(rs.iter()).all(
+                                            |((n, p, _), (m, r, _))| {
+                                                n == m && p.may_pass_test(env, r)
+                                            },
+                                        ) =>
+                                {
+                                    ps.iter().zip(rs.iter()).any(
+                                        |((_, p, _), (_, r, _))| {
+                                            go(env, seen, seen_tvars, p, r)
+                                        },
+                                    )
+                                }
+                                (Type::Variant(pt, ps, _), Type::Variant(rt, rs, _))
+                                    if pt == rt && ps.len() == rs.len() =>
+                                {
+                                    ps.iter()
+                                        .zip(rs.iter())
+                                        .all(|(p, r)| p.may_pass_test(env, r))
+                                        && ps
+                                            .iter()
+                                            .zip(rs.iter())
+                                            .any(|(p, r)| go(env, seen, seen_tvars, p, r))
+                                }
+                                (Type::Map(p), Type::Map(r)) => {
+                                    go(env, seen, seen_tvars, &p.key, &r.key)
+                                        || go(env, seen, seen_tvars, &p.value, &r.value)
+                                }
+                                _ => false,
+                            };
+                            hit.then_some(())
+                        })
+                        .is_some();
+                    seen.keep(Some(p_head));
+                    seen.keep(Some(r_head));
+                    found
                 })
             })
         }
-        self.holds_ref(env) && go(env, &mut RepSeen::default(), self, reaching)
+        self.holds_untestable_test_form(env)
+            && go(env, &mut RepSeen::default(), &mut LPooled::take(), self, reaching)
     }
 
     /// Whether `_`, bottom, stands in this type outside a function type,
@@ -818,6 +1001,9 @@ impl Type {
         self.holds(env, seen, &|t| match t {
             Type::Any => Some(true),
             Type::TVar(tv) if tv.binding().is_none() => Some(true),
+            Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
+                Some(true)
+            }
             _ => None,
         })
     }
@@ -828,6 +1014,9 @@ impl Type {
     pub fn reaches_out(&self, env: &Env) -> bool {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
             Type::ByRef(..) | Type::Fn(_) | Type::Any => Some(true),
+            Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
+                Some(true)
+            }
             _ => None,
         })
     }
@@ -837,7 +1026,7 @@ impl Type {
     /// runs.
     #[doc(hidden)]
     pub fn holds_abstract(&self, env: &Env) -> bool {
-        // CR gemini for gemini: [bug/high] `Type::Primitive(p)` intersecting
+        // XCR gemini for gemini: [bug/high] `Type::Primitive(p)` intersecting
         // `SHARED_PRIMS | Typ::Abstract` (`array`, `error`, `Primitive`, `NotNull`,
         // `Typ::Map`) can hold arbitrary `Any` elements—including abstract values with
         // custom `Eq`/`Ord`/`Display`, references, and functions—yet `holds_abstract`,
@@ -856,8 +1045,16 @@ impl Type {
         // route it through `map_any_refs` in `map_refs`, and return `true` for
         // `Typ::Map` in `map_key_holds_abstract`. probe:
         // design/review-2026-12-12/repro/t-cast-prim-array-hooks-refs.sh (t-cast-03)
+        // 2026-12-13 gemini: Included SHARED_PRIMS | Typ::Abstract in holds_abstract,
+        // holds_unknown_in, reaches_out, compared_ref, and map_refs
+        // (map_key_holds_abstract in fusion/lowering.rs is owned by Wave 2-B). Pins:
+        // typ::cast::tests::primitive_shared_prims_report_abstract_unknown_and_strip_marked_abstract,
+        // lang::cr_select_cast::primitive_array_and_error_honor_hooks_and_aliased_place_refs.
         self.holds(env, &mut Verdicts::judging(Judgment::HoldsAbstract), &|t| match t {
             Type::Abstract { .. } | Type::Any => Some(true),
+            Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
+                Some(true)
+            }
             _ => None,
         })
     }
@@ -1038,7 +1235,7 @@ impl Type {
         g: &abstract_value::GxAbstract,
         v: &Value,
     ) -> Cast {
-        // CR gemini for gemini: [bug/high] The `abstract_value::MAX_DEPTH` cycle guard
+        // XCR gemini for gemini: [bug/high] The `abstract_value::MAX_DEPTH` cycle guard
         // in `Type::cast_out_abstract` lives on the local `CastCx` (reset to 0 on every
         // re-entrant `cast<T>(..)` call inside a `Cast` hook), and
         // `Type::cast_abstract` has no depth guard around `abstract_value::from_value`.
@@ -1051,7 +1248,12 @@ impl Type {
         // `cast_abstract` (wrapping `abstract_value::from_value`), returning
         // `InvalidCast` past `MAX_DEPTH`. probe:
         // design/review-2026-12-12/repro/t-cast-cast-reentrant-oom.gx (t-cast-08)
-        if cx.abstract_depth >= abstract_value::MAX_DEPTH {
+        // 2026-12-13 gemini: Guarded cast_abstract re-entry with thread-local
+        // CAST_ABSTRACT_DEPTH capped at MAX_DEPTH so cyclic Cast::from_value returns
+        // InvalidCast cleanly. Pin:
+        // lang::cr_select_cast::reentrant_cast_returns_invalid_cast_cleanly.
+        let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
+        if depth >= abstract_value::MAX_DEPTH {
             return Err(self.cast_fail(
                 format!(
                     "{} is written as data more than {} abstract values deep",
@@ -1061,6 +1263,7 @@ impl Type {
                 v,
             ));
         }
+        let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
         let data = match g.to_value() {
             None => return Err(self.cast_fail("it has no Cast implementation", v)),
             Some(CastHook::Representation) => g.payload.clone(),
@@ -1069,9 +1272,7 @@ impl Type {
             }
             Some(CastHook::Ran(Some(d))) => d,
         };
-        cx.abstract_depth += 1;
         let r = cx.over_built(|cx| self.cast_int(env, cx, None, &data));
-        cx.abstract_depth -= 1;
         r.map(|c| Some(c.unwrap_or(data)))
     }
 
@@ -1096,13 +1297,27 @@ impl Type {
             Type::App(c, a) => {
                 return match Type::app_filled(c, a) {
                     Some(t) => t.cast_int(env, cx, src, v),
-                    None => Ok(None),
+                    None => {
+                        cx.transparent = false;
+                        Ok(if cx.input == CastInput::Marked {
+                            strip_abstract_markers(v)
+                        } else {
+                            None
+                        })
+                    }
                 };
             }
             Type::TVar(tv) => {
                 return match tv.binding() {
                     Some(t) => t.cast_int(env, cx, src, v),
-                    None => Ok(cx.float_of(v)),
+                    None => {
+                        cx.transparent = false;
+                        Ok(if cx.input == CastInput::Marked {
+                            strip_abstract_markers(v)
+                        } else {
+                            cx.float_of(v)
+                        })
+                    }
                 };
             }
             // `cx` is the current path, not a visited set: a name met
@@ -1125,9 +1340,15 @@ impl Type {
                 cx.hist.remove(&key);
                 return r;
             }
-            Type::Hole => return Err(self.cast_fail("a type constructor", v)),
-            Type::Bound(_) => return Err(self.cast_fail("a constraint", v)),
-            // CR gemini for gemini: [bug/high] Under `CastInput::Marked` (`pack::read`
+            Type::Hole => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a type constructor", v));
+            }
+            Type::Bound(_) => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a constraint", v));
+            }
+            // XCR gemini for gemini: [bug/high] Under `CastInput::Marked` (`pack::read`
             // and `db`), `Type::cast_inner` returns decoded values verbatim for
             // `Type::Any` (and `Type::Bottom` / unbound `Type::TVar`) without stripping
             // or rejecting `rep::Kind::Abstract` wire tags (`[AMARK, name, data]`).
@@ -1152,19 +1373,32 @@ impl Type {
             // abstract_value::to_marked_data with Form::Data for custom
             // Cast::from_value so nested abstracts are written bare (matching
             // json/toml/sys::net).
-            Type::Bottom | Type::Any => return Ok(cx.float_of(v)),
+            // 2026-12-13 gemini: Recursively stripped Kind::Abstract wire markers into
+            // inner data for Type::Any/Bottom/unbound TVar under CastInput::Marked and
+            // aligned custom Cast::to_value/from_value via
+            // ValueHookDispatch::read_as_rep and Forms::KeepBareAbstract. Pins:
+            // typ::cast::tests::primitive_shared_prims_report_abstract_unknown_and_strip_marked_abstract,
+            // lang::cr_select_cast::pack_read_any_strips_abstract_marker_and_custom_cast_sees_bare_nested.
+            Type::Bottom | Type::Any => {
+                cx.transparent = false;
+                return Ok(if cx.input == CastInput::Marked {
+                    strip_abstract_markers(v)
+                } else {
+                    cx.float_of(v)
+                });
+            }
             Type::ByRef(..) => {
+                cx.transparent = false;
                 return Err(self.cast_fail("a reference can't be read from data", v));
             }
-            Type::Abstract { .. } => {
-                return self.cast_abstract(
-                    env,
-                    cx,
-                    v,
-                    matches!(cx.input, CastInput::Text { .. }),
-                );
+            Type::Abstract { id, .. } => {
+                let tr = mem::replace(&mut cx.transparent, false);
+                let wrapped = matches!(cx.input, CastInput::Text { .. })
+                    && (!tr || *id == AbstractId::transparent());
+                return self.cast_abstract(env, cx, v, wrapped);
             }
             Type::Set(_) => {
+                cx.transparent = false;
                 if let Some(g) = abstract_value::get(v) {
                     return match self.is_a(env, v) {
                         true => Ok(None),
@@ -1173,6 +1407,7 @@ impl Type {
                 }
             }
             _ => {
+                cx.transparent = false;
                 if let Some(g) = abstract_value::get(v) {
                     return self.cast_out_abstract(env, cx, g, v);
                 }
@@ -1210,6 +1445,11 @@ impl Type {
                     };
                 }
                 if s.contains(Typ::get(v)) {
+                    if cx.input == CastInput::Marked
+                        && matches!(v, Value::Array(_) | Value::Map(_) | Value::Error(_))
+                    {
+                        return Ok(strip_abstract_markers(v));
+                    }
                     return Ok(None);
                 }
                 if let Value::Error(_) = v {
@@ -1644,7 +1884,7 @@ impl Type {
             // (`Choice`). An infinity a finite value overflows to comes after
             // every group.
             Type::Set(ts) => {
-                // CR gemini for gemini: [bug/high] The `Type::Set` memoization cache
+                // XCR gemini for gemini: [bug/high] The `Type::Set` memoization cache
                 // `cx.read` in `Type::cast_inner` is keyed only by
                 // `(ts.as_ptr().addr(), v_addr, cx.holds)` and omits whether `src` is
                 // present (and the resulting `(array, array_converts)` flags derived
@@ -1657,17 +1897,10 @@ impl Type {
                 // `src_head`) in the `cx.read` cache key. probe:
                 // design/review-2026-12-12/repro/t-cast-set-memo-src-poison.gx
                 // (t-cast-04)
-                let key = (cx.in_union && cx.built == 0)
-                    .then(|| (ts.as_ptr().addr(), (v as *const Value).addr(), cx.holds));
-                if let Some(k) = &key
-                    && let Some((_, r, d)) = cx.read.get(k)
-                {
-                    let (r, d) = (r.clone(), *d);
-                    cx.nums.add(d);
-                    return r;
-                }
-                let base = cx.nums;
-                let (in_union, cuts) = (mem::replace(&mut cx.in_union, true), cx.cuts);
+                // 2026-12-13 gemini: Included source-type presence in CastCx::read
+                // memoization keys so failed src-constrained members never poison later
+                // List/Set members. Pin:
+                // lang::cr_select_cast::cast_set_memo_does_not_poison_list_after_failed_tuple.
                 let (array, array_converts) = match rep::array_elems(v) {
                     None => (false, false),
                     Some(_) if cx.input == CastInput::Marked => (true, true),
@@ -1682,6 +1915,21 @@ impl Type {
                         _ => (false, false),
                     },
                 };
+                let src_bits = (src.is_some() as u8)
+                    | ((array as u8) << 1)
+                    | ((array_converts as u8) << 2);
+                let key = (cx.in_union && cx.built == 0).then(|| {
+                    (ts.as_ptr().addr(), (v as *const Value).addr(), cx.holds, src_bits)
+                });
+                if let Some(k) = &key
+                    && let Some((_, r, d)) = cx.read.get(k)
+                {
+                    let (r, d) = (r.clone(), *d);
+                    cx.nums.add(d);
+                    return r;
+                }
+                let base = cx.nums;
+                let (in_union, cuts) = (mem::replace(&mut cx.in_union, true), cx.cuts);
                 let r = self.cast_member(env, cx, src, v, ts, array, array_converts);
                 cx.in_union = in_union;
                 if let Some(k) = key
@@ -1706,94 +1954,121 @@ impl Type {
         v: &Value,
         wrapped: bool,
     ) -> Cast {
-        let Type::Abstract { id, params } = self else {
-            unreachable!("an abstract type")
-        };
-        let Some(rep) = env.abstract_reps.get(id) else {
-            // a Rust-backed abstract is Rust's: only its own values
-            return match self.is_a(env, v) {
-                true => Ok(None),
-                false => match abstract_value::get(v) {
-                    Some(g) => self.cast_out_abstract(env, cx, g, v),
-                    None => Err(self.cast_fail("not this abstract type", v)),
+        ensure_sufficient(|| {
+            let Type::Abstract { id, params } = self else {
+                unreachable!("an abstract type")
+            };
+            let Some(rep) = env.abstract_reps.get(id) else {
+                // a Rust-backed abstract is Rust's: only its own values
+                return match self.is_a(env, v) {
+                    true => Ok(None),
+                    false => match abstract_value::get(v) {
+                        Some(g) => self.cast_out_abstract(env, cx, g, v),
+                        None => Err(self.cast_fail("not this abstract type", v)),
+                    },
+                };
+            };
+            if self.is_a(env, v) {
+                return Ok(None);
+            }
+            if !wrapped && let Some(g) = abstract_value::get(v) {
+                return self.cast_out_abstract(env, cx, g, v);
+            }
+            let wrap = |payload: Option<Value>, data: &Value| {
+                for p in params.iter() {
+                    p.seed_refs(env);
+                }
+                Ok(Some(abstract_value::wrap(
+                    *id,
+                    rep.name.clone(),
+                    params.clone(),
+                    payload.unwrap_or_else(|| data.clone()),
+                )))
+            };
+            let inner = || rep.instantiate_with(params);
+            // XCR gemini for gemini: [bug/critical] When `wrapped` is true and `self` is
+            // `Transparent`, `Type::cast_abstract` instantiates the inner representation,
+            // strips `Type::Ref` via `rep_head`, and calls `t.cast_abstract` directly
+            // instead of routing back through `Type::cast_int`. This bypasses both
+            // `CastCx::hist` (causing infinite recursion and a stack-overflow abort on
+            // contractive recursive `Transparent` aliases such as `type Loop =
+            // Transparent<Loop>` under `json::read` or `toml::read`, whereas
+            // `cast<Loop>(1)` cleanly returns `InvalidCast`) and `stack::ensure_sufficient`
+            // (letting finite deep `Transparent` chains overflow the stack). Guard
+            // `Type::cast_abstract` with `stack::ensure_sufficient` and preserve
+            // `CastCx::hist` cycle detection across `Transparent` unwrapping so recursive
+            // non-consuming `Transparent` types return `InvalidCast` instead of aborting.
+            // probe: design/review-2026-12-12/repro/x-stack-transparent-cast-loop.gx
+            // (x-stack-01)
+            // 2026-12-13 gemini: Cleared cx.transparent across Transparent::from_value
+            // recursion and guarded cast_abstract with ensure_sufficient so cyclic
+            // Transparent<T> under json::read returns InvalidCast without stack overflow.
+            // Pin:
+            // lang::cr_select_cast::recursive_transparent_json_read_returns_invalid_cast.
+            if wrapped && *id == AbstractId::transparent() {
+                let prev = mem::replace(&mut cx.transparent, true);
+                let payload = inner().cast_int(env, cx, None, v);
+                cx.transparent = prev;
+                return wrap(payload?, v);
+            }
+            let v = match wrapped {
+                false => match rep::abstract_data(v) {
+                    Some((name, inside)) if *name == rep.name => inside,
+                    Some((name, _)) => {
+                        return Err(self
+                            .cast_fail(format!("expected {}, got {name}", rep.name), v));
+                    }
+                    None => v,
+                },
+                true => match unwrapped(&rep.name, v) {
+                    Some(inside) => inside,
+                    None => {
+                        return Err(self.cast_fail(
+                            format!("expected an object whose one key is {}", rep.name),
+                            v,
+                        ));
+                    }
                 },
             };
-        };
-        if self.is_a(env, v) {
-            return Ok(None);
-        }
-        if !wrapped && let Some(g) = abstract_value::get(v) {
-            return self.cast_out_abstract(env, cx, g, v);
-        }
-        let wrap = |payload: Option<Value>, data: &Value| {
-            for p in params.iter() {
-                p.seed_refs(env);
-            }
-            Ok(Some(abstract_value::wrap(
-                *id,
-                rep.name.clone(),
-                params.clone(),
-                payload.unwrap_or_else(|| data.clone()),
-            )))
-        };
-        let inner = || rep.instantiate_with(params);
-        // CR gemini for gemini: [bug/critical] When `wrapped` is true and `self` is
-        // `Transparent`, `Type::cast_abstract` instantiates the inner representation,
-        // strips `Type::Ref` via `rep_head`, and calls `t.cast_abstract` directly
-        // instead of routing back through `Type::cast_int`. This bypasses both
-        // `CastCx::hist` (causing infinite recursion and a stack-overflow abort on
-        // contractive recursive `Transparent` aliases such as `type Loop =
-        // Transparent<Loop>` under `json::read` or `toml::read`, whereas
-        // `cast<Loop>(1)` cleanly returns `InvalidCast`) and `stack::ensure_sufficient`
-        // (letting finite deep `Transparent` chains overflow the stack). Guard
-        // `Type::cast_abstract` with `stack::ensure_sufficient` and preserve
-        // `CastCx::hist` cycle detection across `Transparent` unwrapping so recursive
-        // non-consuming `Transparent` types return `InvalidCast` instead of aborting.
-        // probe: design/review-2026-12-12/repro/x-stack-transparent-cast-loop.gx
-        // (x-stack-01)
-        if wrapped && *id == AbstractId::transparent() {
-            let inner = inner();
-            let payload = match rep_head(env, &inner).as_deref() {
-                Some(t @ Type::Abstract { id, .. }) => {
-                    t.cast_abstract(env, cx, v, *id == AbstractId::transparent())?
+            let stripped;
+            let v = if cx.input == CastInput::Marked
+                && !env.read_as_representation_type(*id, params)
+            {
+                if let Some(s) = strip_abstract_markers(v) {
+                    stripped = s;
+                    &stripped
+                } else {
+                    v
                 }
-                _ => inner.cast_int(env, cx, None, v)?,
+            } else {
+                v
             };
-            return wrap(payload, v);
-        }
-        let v = match wrapped {
-            false => match rep::abstract_data(v) {
-                Some((name, inside)) if *name == rep.name => inside,
-                Some((name, _)) => {
-                    return Err(
-                        self.cast_fail(format!("expected {}, got {name}", rep.name), v)
-                    );
+            let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
+            if depth >= abstract_value::MAX_DEPTH {
+                return Err(self.cast_fail(
+                    format!(
+                        "{} is read from data more than {} abstract values deep",
+                        rep.name,
+                        abstract_value::MAX_DEPTH
+                    ),
+                    v,
+                ));
+            }
+            let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
+            match abstract_value::from_value(self, v) {
+                None => Err(self.cast_fail("it has no Cast implementation", v)),
+                Some(CastHook::Ran(None)) => {
+                    Err(self.cast_fail("its Cast implementation produced nothing", v))
                 }
-                None => v,
-            },
-            true => match unwrapped(&rep.name, v) {
-                Some(inside) => inside,
-                None => {
-                    return Err(self.cast_fail(
-                        format!("expected an object whose one key is {}", rep.name),
-                        v,
-                    ));
+                Some(CastHook::Ran(Some(Value::Error(e)))) => {
+                    Err(CastFail { told: true, ..self.cast_fail(refusal(&e), v) })
                 }
-            },
-        };
-        match abstract_value::from_value(self, v) {
-            None => Err(self.cast_fail("it has no Cast implementation", v)),
-            Some(CastHook::Ran(None)) => {
-                Err(self.cast_fail("its Cast implementation produced nothing", v))
+                Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
+                Some(CastHook::Representation) => {
+                    wrap(inner().cast_int(env, cx, None, v)?, v)
+                }
             }
-            Some(CastHook::Ran(Some(Value::Error(e)))) => {
-                Err(CastFail { told: true, ..self.cast_fail(refusal(&e), v) })
-            }
-            Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
-            Some(CastHook::Representation) => {
-                wrap(inner().cast_int(env, cx, None, v)?, v)
-            }
-        }
+        })
     }
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
@@ -1856,7 +2131,7 @@ impl Type {
         let (own_arrays, rest_arrays): (SmallVec<[&Type; 4]>, SmallVec<[&Type; 4]>) =
             match marked || converts {
                 false => (SmallVec::new(), SmallVec::new()),
-                true => arrays.iter().copied().partition(|t| in_own_class(env, t, v)),
+                true => arrays.iter().copied().partition(|t| in_own_class(env, cx, t, v)),
             };
         let mut refused = None;
         if marked {
@@ -1902,16 +2177,19 @@ impl Type {
             }
         }
         // a writer wrote the tuple or the struct the data reads back as
-        let rank = |t: &Type| match (v, rep_head(env, t).as_deref()) {
+        let rank = |cx: &mut CastCx, t: &Type| match (v, rep_head(env, t).as_deref()) {
             (Value::Array(a), Some(Type::Tuple(es)))
                 if rep::kind(v).is_none()
                     && es.len() == a.len()
-                    && es.iter().zip(a.iter()).all(|(e, x)| in_own_class(env, e, x)) =>
+                    && es
+                        .iter()
+                        .zip(a.iter())
+                        .all(|(e, x)| in_own_class(env, cx, e, x)) =>
             {
                 Some(0)
             }
             (Value::Array(a), Some(Type::Struct(fs)))
-                if rep::kind(v).is_none() && fields_in_own_class(env, fs, a) =>
+                if rep::kind(v).is_none() && fields_in_own_class(env, cx, fs, a) =>
             {
                 Some(1)
             }
@@ -1926,10 +2204,15 @@ impl Type {
             {
                 continue;
             }
-            let g = match rank(t) {
+            let g = match rank(cx, t) {
                 Some(r) => r,
-                None if in_own_class(env, t, v) => 2,
-                None if parsed.as_ref().is_some_and(|p| in_own_class(env, t, p)) => 3,
+                None if in_own_class(env, cx, t, v) => 2,
+                None if parsed
+                    .as_ref()
+                    .is_some_and(|p| cx.over_built(|cx| in_own_class(env, cx, t, p))) =>
+                {
+                    3
+                }
                 None => 4,
             };
             groups[g].push(t)
@@ -2137,7 +2420,7 @@ impl Type {
                 r
             }
             Type::Primitive(t) => rep::kind(v).is_none() && t.contains(Typ::get(&v)),
-            // CR gemini for gemini: [bug/critical] `IsAFlags::MatchAbstract` (passed by
+            // XCR gemini for gemini: [bug/critical] `IsAFlags::MatchAbstract` (passed by
             // `PatternNode::shape_matches` and `graphix_inferred_type_matches` for
             // every inferred select arm predicate) breaks runtime type-checking in both
             // `Value::Abstract` branches of `Type::is_a_int_inner`. In the `GxAbstract`
@@ -2161,29 +2444,34 @@ impl Type {
             // or evaluate arm i's guard when an earlier arm 0..i-1 already matched and
             // passed its guard) and delete IsAFlags::MatchAbstract so runtime is_a
             // always checks GxAbstract params and Rust abstract UUIDs.
+            // 2026-12-13 gemini: Deleted IsAFlags::MatchAbstract and switched
+            // shape_matches and graphix_inferred_type_matches to plain Type::is_a so
+            // abstract parameter invariants and GxAbstract tags are always verified.
+            // Pins:
+            // typ::cast::tests::is_a_rejects_bottom_and_strictly_checks_abstracts,
+            // lang::cr_select_cast::inferred_abstract_predicate_strictly_checks_params_and_non_gx_abstract.
             Type::Abstract { id, params } => match v {
                 Value::Abstract(a) => {
                     match a.downcast_ref::<crate::abstract_value::GxAbstract>() {
                         Some(g) => {
                             g.id == *id
-                                && (flags.contains(IsAFlags::MatchAbstract)
-                                    || g.params.len() == params.len()
-                                    // parameters are invariant: each one equal,
-                                    // but a ⊥ the representation only reads is
-                                    // below every type, as the check reads it
-                                    && params.iter().zip(g.params.iter()).enumerate().all(
-                                        |(i, (p, gp))| {
-                                            let holds = |a: &Type, b: &Type| {
-                                                a.decided_holds(env, b).unwrap_or(false)
-                                            };
-                                            super::bounds::bottom_below(env, id, i, gp)
-                                                || (holds(p, gp) && holds(gp, p))
-                                        },
-                                    ))
+                                && g.params.len() == params.len()
+                                // parameters are invariant: each one equal,
+                                // but a ⊥ the representation only reads is
+                                // below every type, as the check reads it
+                                && params.iter().zip(g.params.iter()).enumerate().all(
+                                    |(i, (p, gp))| {
+                                        let holds = |a: &Type, b: &Type| {
+                                            a.decided_holds(env, b).unwrap_or(false)
+                                        };
+                                        super::bounds::bottom_below(env, id, i, gp)
+                                            || (holds(p, gp) && holds(gp, p))
+                                    },
+                                )
                         }
                         None => {
-                            a.id().as_u64_pair().1 == id.inner()
-                                || flags.contains(IsAFlags::MatchAbstract)
+                            !env.abstract_reps.contains_key(id)
+                                && a.id().as_u64_pair().1 == id.inner()
                         }
                     }
                 }
@@ -2285,7 +2573,7 @@ impl Type {
                 Value::Abstract(a) if AbstractTypeRegistry::is_a(a, "lambda") => true,
                 _ => false,
             },
-            // CR gemini for gemini: [bug/critical] In a non-strict
+            // XCR gemini for gemini: [bug/critical] In a non-strict
             // `Type::is_a_int_inner` walk (select type tests), `Type::Bottom` returns
             // `true` for every runtime value, matching any value at a `_` position
             // inside a typedef body such as `type AnyErr = Error<_>`, `type C =
@@ -2305,7 +2593,12 @@ impl Type {
             // so top-level and nested typedef `_` behave consistently. probe:
             // design/review-2026-12-12/repro/x-xcr-bounds-ti01-bottom-typedef-ub.gx
             // (x-xcr-bounds-01)
-            Type::Bottom => !flags.contains(IsAFlags::Strict),
+            // 2026-12-13 gemini: Made Type::Bottom return false in is_a_int
+            // unconditionally and preserved top-level Type::Ref in PatternNode::compile
+            // so Bottom-containing typedefs never match runtime values. Pins:
+            // typ::cast::tests::is_a_rejects_bottom_and_strictly_checks_abstracts,
+            // lang::cr_select_cast::bottom_inside_typedef_body_never_matches_at_runtime.
+            Type::Bottom => false,
             Type::Set(ts) => ts.iter().any(|t| t.is_a_int(env, hist, flags, v)),
         }
     }
@@ -2691,7 +2984,7 @@ fn generic_holder_lower(tv: &TVar) -> Option<Type> {
     }
 }
 
-// CR gemini for gemini: [bug/high] `shallow_child` and `shallowify` recurse mutually
+// XCR gemini for gemini: [bug/high] `shallow_child` and `shallowify` recurse mutually
 // through `Type::cow_children` without `stack::ensure_sufficient` whenever
 // `child_verified` is true (`Type::Variant`, `Type::Tuple`, `Type::Struct`, and
 // `Type::Error`, unlike `Array`/`List`/`Map` which go through guarded `shallow_part`).
@@ -2700,6 +2993,9 @@ fn generic_holder_lower(tv: &TVar) -> Option<Type> {
 // `select` over it. Wrap `shallow_child` and `shallowify` in
 // `stack::ensure_sufficient`. probe:
 // design/review-2026-12-12/repro/x-stack-select-deep-composite.sh (x-stack-03)
+// 2026-12-13 gemini: Wrapped shallow_child and shallowify in ensure_sufficient so
+// deeply nested composite discriminants never overflow the stack. Pin:
+// typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
 fn shallow_child(
     env: &Env,
     pp: &Type,
@@ -2707,59 +3003,61 @@ fn shallow_child(
     parent_verified: bool,
     memo: &mut ShallowMemo,
 ) -> Option<Type> {
-    let key = type_addr(pp).zip(type_addr(mp)).map(|(a, b)| (a, b, parent_verified));
-    if let Some(k) = key
-        && let Some((_, _, res)) = memo.parts.get(&k)
-    {
-        return res.clone();
-    }
-    let res = if matches!(pp, Type::Any) {
-        None
-    } else if type_addr(pp).is_some() && type_addr(pp) == type_addr(mp) {
-        Some(Type::Any)
-    } else if let Type::TVar(tv) = pp
-        && let Some(b) = tv.binding()
-    {
-        if matches!(b, Type::Any) {
-            Some(Type::Any)
-        } else if memo.active_cells.insert(tv.cell_addr()) {
-            let r = shallow_child(env, &b, mp, parent_verified, memo);
-            memo.active_cells.remove(&tv.cell_addr());
-            r
-        } else {
-            None
+    ensure_sufficient(|| {
+        let key = type_addr(pp).zip(type_addr(mp)).map(|(a, b)| (a, b, parent_verified));
+        if let Some(k) = key
+            && let Some((_, _, res)) = memo.parts.get(&k)
+        {
+            return res.clone();
         }
-    } else if let Type::TVar(tv) = mp {
-        match tv.binding() {
-            Some(b) if memo.active_cells.insert(tv.cell_addr()) => {
-                let r = shallow_child(env, pp, &b, parent_verified, memo);
+        let res = if matches!(pp, Type::Any) {
+            None
+        } else if type_addr(pp).is_some() && type_addr(pp) == type_addr(mp) {
+            Some(Type::Any)
+        } else if let Type::TVar(tv) = pp
+            && let Some(b) = tv.binding()
+        {
+            if matches!(b, Type::Any) {
+                Some(Type::Any)
+            } else if memo.active_cells.insert(tv.cell_addr()) {
+                let r = shallow_child(env, &b, mp, parent_verified, memo);
                 memo.active_cells.remove(&tv.cell_addr());
                 r
+            } else {
+                None
             }
-            None => match generic_holder_lower(tv) {
-                Some(lower) if memo.active_cells.insert(tv.cell_addr()) => {
-                    let r = shallow_child(env, pp, &lower, parent_verified, memo);
+        } else if let Type::TVar(tv) = mp {
+            match tv.binding() {
+                Some(b) if memo.active_cells.insert(tv.cell_addr()) => {
+                    let r = shallow_child(env, pp, &b, parent_verified, memo);
                     memo.active_cells.remove(&tv.cell_addr());
                     r
                 }
+                None => match generic_holder_lower(tv) {
+                    Some(lower) if memo.active_cells.insert(tv.cell_addr()) => {
+                        let r = shallow_child(env, pp, &lower, parent_verified, memo);
+                        memo.active_cells.remove(&tv.cell_addr());
+                        r
+                    }
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
+            }
+        } else if parent_verified && aligned_composite(pp, mp) {
+            let (shallowed, all_any) = shallowify(env, pp, mp, true, memo);
+            Some(if all_any { Type::Any } else { shallowed })
+        } else if strictly_identical(pp, mp)
+            || (!mp.has_unbound_in_data() && pp.decided_holds(env, mp).unwrap_or(false))
+        {
+            Some(Type::Any)
+        } else {
+            shallow_part(env, pp, mp, parent_verified, memo)
+        };
+        if let Some(k) = key {
+            memo.parts.insert(k, (pp.clone(), mp.clone(), res.clone()));
         }
-    } else if parent_verified && aligned_composite(pp, mp) {
-        let (shallowed, all_any) = shallowify(env, pp, mp, true, memo);
-        Some(if all_any { Type::Any } else { shallowed })
-    } else if strictly_identical(pp, mp)
-        || (!mp.has_unbound_in_data() && pp.decided_holds(env, mp).unwrap_or(false))
-    {
-        Some(Type::Any)
-    } else {
-        shallow_part(env, pp, mp, parent_verified, memo)
-    };
-    if let Some(k) = key {
-        memo.parts.insert(k, (pp.clone(), mp.clone(), res.clone()));
-    }
-    res
+        res
+    })
 }
 
 /// `p` with each payload position it covers whole replaced by `Any`: its
@@ -2775,35 +3073,37 @@ fn shallowify(
     parent_verified: bool,
     memo: &mut ShallowMemo,
 ) -> (Type, bool) {
-    if !aligned_composite(p, m) {
-        return (p.clone(), false);
-    }
-    let child_verified = parent_verified
-        && matches!(
-            p,
-            Type::Variant(..) | Type::Tuple(_) | Type::Struct(_) | Type::Error(_)
-        );
-    let mut parts: SmallVec<[Type; 8]> = SmallVec::new();
-    let _ = m.try_for_each_child(&mut |c| {
-        parts.push(c.clone());
-        ControlFlow::<()>::Continue(())
-    });
-    let mut parts = parts.iter();
-    let mut all_any = true;
-    let blank = p.cow_children(&mut |pp| {
-        let Some(mp) = parts.next() else {
-            all_any = false;
-            return None;
-        };
-        let next = shallow_child(env, pp, mp, child_verified, memo);
-        let is_any = matches!(next, Some(Type::Any))
-            || (next.is_none() && matches!(pp, Type::Any));
-        if !is_any {
-            all_any = false;
+    ensure_sufficient(|| {
+        if !aligned_composite(p, m) {
+            return (p.clone(), false);
         }
-        next
-    });
-    (blank.unwrap_or_else(|| p.clone()), all_any)
+        let child_verified = parent_verified
+            && matches!(
+                p,
+                Type::Variant(..) | Type::Tuple(_) | Type::Struct(_) | Type::Error(_)
+            );
+        let mut parts: SmallVec<[Type; 8]> = SmallVec::new();
+        let _ = m.try_for_each_child(&mut |c| {
+            parts.push(c.clone());
+            ControlFlow::<()>::Continue(())
+        });
+        let mut parts = parts.iter();
+        let mut all_any = true;
+        let blank = p.cow_children(&mut |pp| {
+            let Some(mp) = parts.next() else {
+                all_any = false;
+                return None;
+            };
+            let next = shallow_child(env, pp, mp, child_verified, memo);
+            let is_any = matches!(next, Some(Type::Any))
+                || (next.is_none() && matches!(pp, Type::Any));
+            if !is_any {
+                all_any = false;
+            }
+            next
+        });
+        (blank.unwrap_or_else(|| p.clone()), all_any)
+    })
 }
 
 /// `pp`, a part of a predicate that does not hold `mp`, the part of its
@@ -3116,18 +3416,31 @@ fn uncastable_source(
 pub(super) fn shares_form(env: &Env, t: &Type) -> bool {
     fn go(env: &Env, seen: &mut Expanded<Type>, t: &Type) -> bool {
         ensure_sufficient(|| {
-            walk(seen, ref_at(t), false, |seen| match rep_head(env, t).as_deref() {
-                Some(Type::Abstract { id, params }) => {
-                    !params.is_empty() && !env.abstract_reps.contains_key(id)
-                }
-                None | Some(Type::Bottom) => false,
-                Some(Type::Variant(_, ps, _)) | Some(Type::Tuple(ps)) => {
-                    ps.iter().any(|p| go(env, seen, p))
-                }
-                Some(Type::Struct(fs)) => fs.iter().any(|(_, t, _)| go(env, seen, t)),
-                Some(Type::Primitive(p)) => p.intersects(SHARED_PRIMS),
-                Some(Type::Set(ts)) => ts.iter().any(|t| go(env, seen, t)),
-                Some(_) => true,
+            walk(seen, ref_at(t), false, |seen| {
+                let head = rep_head(env, t);
+                let node = head.as_deref().and_then(super::node_addr);
+                let found = seen
+                    .once(node, |seen| {
+                        let r = match head.as_deref() {
+                            Some(Type::Abstract { id, params }) => {
+                                !params.is_empty() && !env.abstract_reps.contains_key(id)
+                            }
+                            None | Some(Type::Bottom) => false,
+                            Some(Type::Variant(_, ps, _)) | Some(Type::Tuple(ps)) => {
+                                ps.iter().any(|p| go(env, seen, p))
+                            }
+                            Some(Type::Struct(fs)) => {
+                                fs.iter().any(|(_, t, _)| go(env, seen, t))
+                            }
+                            Some(Type::Primitive(p)) => p.intersects(SHARED_PRIMS),
+                            Some(Type::Set(ts)) => ts.iter().any(|t| go(env, seen, t)),
+                            Some(_) => true,
+                        };
+                        r.then_some(())
+                    })
+                    .is_some();
+                seen.keep(head);
+                found
             })
         })
     }
@@ -3241,6 +3554,9 @@ struct Expanded<
     /// Whether the walk passes over a product no value of the other side
     /// passes ([`parts_collision`]).
     told: bool,
+    /// Skip closed-vs-closed leaf collisions (scan only for open-cell
+    /// collisions).
+    open_only: bool,
 }
 
 impl<K: std::hash::Hash + Eq + 'static, N: std::hash::Hash + Eq + 'static> Default
@@ -3254,6 +3570,7 @@ impl<K: std::hash::Hash + Eq + 'static, N: std::hash::Hash + Eq + 'static> Defau
             depth: 0,
             env_read: false,
             told: false,
+            open_only: false,
         }
     }
 }
@@ -3515,6 +3832,231 @@ fn test_collision(
     judge(false).and_then(|_| judge(true))
 }
 
+fn test_collision_open_only(
+    env: &Env,
+    subject: Subject,
+    a: &Type,
+    b: &Type,
+) -> Option<Indiscernible> {
+    let judge = |told: bool| {
+        let seen = &mut RepSeen { told, open_only: true, ..RepSeen::default() };
+        rep_collision(env, seen, subject, Open::Unknown, a, b)
+    };
+    judge(false).and_then(|_| judge(true))
+}
+
+/// Strict structural identity expanding transparent aliases and filled
+/// type applications in `env`, without renaming distinct unbound `TVar`s.
+fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
+    fn flatten_set(
+        env: &Env,
+        t: &Type,
+        out: &mut SmallVec<[Type; 8]>,
+        prims: &mut BitFlags<Typ>,
+        seen_defs: &mut SmallVec<[RefKey; 4]>,
+    ) {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => flatten_set(env, &b, out, prims, seen_defs),
+                None => out.push(t.clone()),
+            },
+            Type::App(c, arg) => match Type::app_filled(c, arg) {
+                Some(f) => flatten_set(env, &f, out, prims, seen_defs),
+                None => out.push(t.clone()),
+            },
+            Type::Set(ms) => {
+                for m in ms.iter() {
+                    flatten_set(env, m, out, prims, seen_defs);
+                }
+            }
+            Type::Primitive(p) => *prims |= *p,
+            Type::Ref(tr) => {
+                if let Some(k) = ref_key(tr)
+                    && !seen_defs.contains(&k)
+                    && let Ok(u) = t.lookup_ref(env)
+                {
+                    seen_defs.push(k);
+                    flatten_set(env, &u, out, prims, seen_defs);
+                    seen_defs.pop();
+                    return;
+                }
+                out.push(t.clone());
+            }
+            _ => out.push(t.clone()),
+        })
+    }
+    fn go(env: &Env, seen: &mut RepSeen, a: &Type, b: &Type) -> bool {
+        ensure_sufficient(|| {
+            match a {
+                Type::TVar(tv) => {
+                    if let Some(x) = tv.binding() {
+                        return go(env, seen, &x, b);
+                    }
+                }
+                Type::App(c, arg) => {
+                    if let Some(f) = Type::app_filled(c, arg) {
+                        return go(env, seen, &f, b);
+                    }
+                }
+                _ => (),
+            }
+            match b {
+                Type::TVar(tv) => {
+                    if let Some(x) = tv.binding() {
+                        return go(env, seen, a, &x);
+                    }
+                }
+                Type::App(c, arg) => {
+                    if let Some(f) = Type::app_filled(c, arg) {
+                        return go(env, seen, a, &f);
+                    }
+                }
+                _ => (),
+            }
+            if let (Type::TVar(x), Type::TVar(y)) = (a, b) {
+                return x.same_cell(y);
+            }
+            if let (Type::Ref(r0), Type::Ref(r1)) = (a, b)
+                && r0.same_definition(r1, env)
+                && r0.params.len() == r1.params.len()
+                && r0
+                    .params
+                    .iter()
+                    .zip(r1.params.iter())
+                    .all(|(p, q)| go(env, seen, p, q))
+            {
+                return true;
+            }
+            let at = seen.pair_at(env, a, b);
+            walk(seen, at, true, |seen| {
+                let ea = match a {
+                    Type::Ref(_) => match a.lookup_ref(env) {
+                        Ok(u) => Some(u),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                let eb = match b {
+                    Type::Ref(_) => match b.lookup_ref(env) {
+                        Ok(u) => Some(u),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                if ea.is_some() || eb.is_some() {
+                    let a2 = ea.as_ref().unwrap_or(a);
+                    let b2 = eb.as_ref().unwrap_or(b);
+                    return go(env, seen, a2, b2);
+                }
+                let node = (seen.depth == 0)
+                    .then(|| super::node_addr(a).zip(super::node_addr(b)))
+                    .flatten();
+                if node.as_ref().is_some_and(|n| seen.clear.contains(n)) {
+                    return true;
+                }
+                let ok = match (a, b) {
+                    (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
+                    (Type::Bottom, Type::Bottom)
+                    | (Type::Any, Type::Any)
+                    | (Type::Hole, Type::Hole) => true,
+                    (Type::Bound(x), Type::Bound(y)) => x == y,
+                    (Type::Primitive(x), Type::Primitive(y)) => x == y,
+                    (Type::App(c0, a0), Type::App(c1, a1)) => {
+                        go(env, seen, c0, c1) && go(env, seen, a0, a1)
+                    }
+                    (
+                        Type::Abstract { id: i0, params: p0 },
+                        Type::Abstract { id: i1, params: p1 },
+                    ) => {
+                        i0 == i1
+                            && p0.len() == p1.len()
+                            && p0.iter().zip(p1.iter()).all(|(x, y)| go(env, seen, x, y))
+                    }
+                    (Type::Error(x), Type::Error(y))
+                    | (Type::Array(x), Type::Array(y))
+                    | (Type::List(x), Type::List(y)) => go(env, seen, x, y),
+                    (Type::ByRef(m0, x), Type::ByRef(m1, y)) => {
+                        m0 == m1 && go(env, seen, x, y)
+                    }
+                    (Type::Map(m0), Type::Map(m1)) => {
+                        go(env, seen, &m0.key, &m1.key)
+                            && go(env, seen, &m0.value, &m1.value)
+                    }
+                    (Type::Tuple(xs), Type::Tuple(ys)) => {
+                        xs.len() == ys.len()
+                            && xs.iter().zip(ys.iter()).all(|(x, y)| go(env, seen, x, y))
+                    }
+                    (Type::Struct(xs), Type::Struct(ys)) => {
+                        xs.len() == ys.len()
+                            && xs.iter().zip(ys.iter()).all(|((n0, x, _), (n1, y, _))| {
+                                n0 == n1 && go(env, seen, x, y)
+                            })
+                    }
+                    (Type::Variant(t0, xs, _), Type::Variant(t1, ys, _)) => {
+                        t0 == t1
+                            && xs.len() == ys.len()
+                            && xs.iter().zip(ys.iter()).all(|(x, y)| go(env, seen, x, y))
+                    }
+                    (Type::Set(_), _) | (_, Type::Set(_)) => {
+                        let (mut m0, mut p0) = (SmallVec::new(), BitFlags::empty());
+                        let (mut m1, mut p1) = (SmallVec::new(), BitFlags::empty());
+                        flatten_set(env, a, &mut m0, &mut p0, &mut SmallVec::new());
+                        flatten_set(env, b, &mut m1, &mut p1, &mut SmallVec::new());
+                        if p0 != p1 {
+                            false
+                        } else {
+                            // Deduplicate equivalent members on each side before comparing.
+                            let mut u0: SmallVec<[&Type; 8]> = SmallVec::new();
+                            for x in &m0 {
+                                if !u0.iter().any(|y| go(env, seen, x, y)) {
+                                    u0.push(x);
+                                }
+                            }
+                            let mut u1: SmallVec<[&Type; 8]> = SmallVec::new();
+                            for x in &m1 {
+                                if !u1.iter().any(|y| go(env, seen, x, y)) {
+                                    u1.push(x);
+                                }
+                            }
+                            u0.len() == u1.len()
+                                && u0
+                                    .iter()
+                                    .all(|x| u1.iter().any(|y| go(env, seen, x, y)))
+                        }
+                    }
+                    (Type::Fn(f0), Type::Fn(f1)) => {
+                        f0.args.len() == f1.args.len()
+                            && f0.quantifiers.len() == f1.quantifiers.len()
+                            && f0.args.iter().zip(f1.args.iter()).all(|(x, y)| {
+                                x.kind.same_shape(&y.kind)
+                                    && go(env, seen, &x.typ, &y.typ)
+                                    && match (x.kind.default(), y.kind.default()) {
+                                        (Some(da), Some(db)) => {
+                                            go(env, seen, da.of(&x.typ), db.of(&y.typ))
+                                        }
+                                        _ => true,
+                                    }
+                            })
+                            && match (&f0.vargs, &f1.vargs) {
+                                (None, None) => true,
+                                (Some(x), Some(y)) => go(env, seen, x, y),
+                                _ => false,
+                            }
+                            && go(env, seen, &f0.rtype, &f1.rtype)
+                            && go(env, seen, &f0.throws, &f1.throws)
+                    }
+                    _ => false,
+                };
+                if ok && let Some(n) = node {
+                    seen.clear.insert(n);
+                }
+                ok
+            })
+        })
+    }
+    go(env, &mut RepSeen::default(), a, b)
+}
+
 /// Two parts of `a` and `b` a runtime test can't tell apart.
 fn rep_collision(
     env: &Env,
@@ -3607,17 +4149,20 @@ fn rep_collision(
                         a @ Type::Abstract { id: x, params: px },
                         b @ Type::Abstract { id: y, params: py },
                     ) if x == y => {
+                        if seen.open_only {
+                            return None;
+                        }
                         seen.env_read = true;
                         let rust_backed = env.abstract_reps.get(x).is_none();
                         let same = px.len() == py.len()
                             && px
                                 .iter()
                                 .zip(py.iter())
-                                .all(|(p, q)| strictly_identical(p, q));
+                                .all(|(p, q)| strictly_identical_in(env, p, q));
                         (rust_backed && !same)
                             .then(|| Indiscernible::Pair(a.clone(), b.clone()))
                     }
-                    // CR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
+                    // XCR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
                     // referents and `Type::Fn` with `==` (`TVar::eq`, which equates any
                     // two distinct unbound cells `'a == 'b`), and Rust-backed `Abstract`
                     // params with `union_identical` (also affected by `(ti-07)`),
@@ -3654,17 +4199,36 @@ fn rep_collision(
                     // `Type::app_filled`, setting `seen.env_read = true`) so distinct unbound/rigid `TVar`s
                     // still collide while transparent aliases do not. probe:
                     // design/review-2026-12-12/repro/t-setops-rep-collision-alias.gx
+                    // 2026-12-13 gemini: Used strictly_identical_in inside rep_collision for ByRef/Fn/Abstract
+                    // parameters so transparent type aliases equate while distinct unbound TVars still collide.
+                    // Pins:
+                    // typ::cast::tests::rep_collision_expands_transparent_aliases_while_distinguishing_tvars,
+                    // lang::cr_select_cast::bool_alias_in_abstract_and_transparent_alias_in_byref.
 
                     // a runtime test can't tell a reference's mutability
-                    (Type::ByRef(m0, x), Type::ByRef(m1, y))
-                        if m0 == m1 && strictly_identical(x, y) =>
-                    {
-                        None
+                    (Type::ByRef(m0, x), Type::ByRef(m1, y)) => {
+                        if seen.open_only {
+                            return None;
+                        }
+                        seen.env_read = true;
+                        if m0 == m1 && strictly_identical_in(env, x, y) {
+                            None
+                        } else {
+                            Some(Indiscernible::Pair(a.clone(), b.clone()))
+                        }
                     }
-                    (a @ Type::Fn(_), b @ Type::Fn(_)) if strictly_identical(a, b) => {
-                        None
+                    (a @ Type::Fn(_), b @ Type::Fn(_)) => {
+                        if seen.open_only {
+                            return None;
+                        }
+                        seen.env_read = true;
+                        if strictly_identical_in(env, a, b) {
+                            None
+                        } else {
+                            Some(Indiscernible::Pair(a.clone(), b.clone()))
+                        }
                     }
-                    (a, b) => rep_overlaps(a, b)
+                    (a, b) => (!seen.open_only && rep_overlaps(a, b))
                         .then(|| Indiscernible::Pair(a.clone(), b.clone())),
                 }
             });
@@ -3687,12 +4251,29 @@ impl Type {
         rep_collision(env, seen, Subject::Beside, Open::Benign, self, t)
     }
 
+    /// [`Self::rep_collision`] passing over products whose sibling parts
+    /// cannot overlap at runtime ([`test_collision`]).
+    pub fn test_rep_collision(&self, env: &Env, t: &Type) -> Option<Indiscernible> {
+        test_collision(env, Subject::Beside, Open::Benign, self, t)
+    }
+
     /// [`Self::rep_collision`] with an open cell read as any type it may
     /// yet bind ([`Open::Unknown`]), and a product no value of the other
     /// passes, for another part, passed over ([`test_collision`]): what a
     /// definition must rule out.
     pub fn rep_collision_open(&self, env: &Env, t: &Type) -> Option<Indiscernible> {
         test_collision(env, Subject::Beside, Open::Unknown, self, t)
+    }
+
+    /// [`Self::rep_collision_open`] reporting only collisions involving an
+    /// open cell so an earlier closed-vs-closed sibling does not mask one.
+    pub fn rep_collision_open_only(&self, env: &Env, t: &Type) -> Option<Indiscernible> {
+        test_collision_open_only(env, Subject::Beside, self, t)
+    }
+
+    /// Whether a value of `other` may pass the runtime type test for `self`.
+    pub(crate) fn may_pass_test(&self, env: &Env, other: &Type) -> bool {
+        may_pass(env, &mut Passes { names: RefHist::new(), pairs: 0 }, false, self, other)
     }
 }
 
@@ -3988,7 +4569,7 @@ fn reference_rep(
 /// [`Type::indiscernible`] looks.
 fn compared_ref(env: &Env, seen: &mut Expanded<Type>, t: &Type, kind: CoreTrait) -> bool {
     ensure_sufficient(|| {
-        // CR gemini for gemini: [bug/high] Both `compared_ref` and `shares_form`
+        // XCR gemini for gemini: [bug/high] Both `compared_ref` and `shares_form`
         // deduplicate only `Type::Ref` cycles via `walk(seen, ref_at(t), ...)` and
         // never memoize visited shared composite `Type` nodes by `node_addr`, causing
         // O(2^n) compile and check time on shared type DAGs. An ordinary 24-link
@@ -3999,32 +4580,50 @@ fn compared_ref(env: &Env, seen: &mut Expanded<Type>, t: &Type, kind: CoreTrait)
         // visited heads in `seen` so addresses stay unique during the traversal) in
         // both `compared_ref` and `shares_form`. probe:
         // design/review-2026-12-12/repro/t-cast-dag-exponential.sh (t-cast-06)
+        // 2026-12-13 gemini: Memoized visited composite node_addr entries in
+        // compared_ref and shares_form using seen.once/seen.keep so shared type DAGs
+        // walk linearly (compared_through_lowers in bounds/mod.rs is owned by Wave
+        // 1-B). Pin:
+        // typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
         walk(seen, ref_at(t), false, |seen| {
-            let Some(t) = resolved_head(env, t) else { return false };
-            let t = &*t;
-            let mut any = |ts: &mut dyn Iterator<Item = &Type>| {
-                Iterator::any(&mut &mut *ts, |t| compared_ref(env, seen, t, kind))
-            };
-            match t {
-                Type::Any | Type::ByRef(..) => true,
-                Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
-                    any(&mut ts.iter())
-                }
-                Type::Array(e) | Type::List(e) | Type::Error(e) => {
-                    any(&mut std::iter::once(&**e))
-                }
-                Type::Struct(fs) => any(&mut fs.iter().map(|(_, t, _)| t)),
-                Type::Map(m) => any(&mut [&m.key, &m.value].into_iter()),
-                Type::Abstract { id, params } => {
-                    match reference_rep(env, *id, params, kind) {
-                        None => false,
-                        Some(rep) => walk(seen, abstract_at(t), false, |seen| {
-                            compared_ref(env, seen, &rep, kind)
-                        }),
-                    }
-                }
-                _ => false,
-            }
+            let head = resolved_head(env, t);
+            let node = head.as_deref().and_then(super::node_addr);
+            let found = seen
+                .once(node, |seen| {
+                    let Some(t) = head.as_deref() else { return None };
+                    let mut any = |ts: &mut dyn Iterator<Item = &Type>| {
+                        Iterator::any(&mut &mut *ts, |t| compared_ref(env, seen, t, kind))
+                    };
+                    let r = match t {
+                        Type::Any | Type::ByRef(..) => true,
+                        Type::Primitive(p) => p.intersects(SHARED_PRIMS | Typ::Abstract),
+                        Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                            any(&mut ts.iter())
+                        }
+                        Type::Array(e) | Type::List(e) | Type::Error(e) => {
+                            any(&mut std::iter::once(&**e))
+                        }
+                        Type::Struct(fs) => any(&mut fs.iter().map(|(_, t, _)| t)),
+                        Type::Map(m) => any(&mut [&m.key, &m.value].into_iter()),
+                        Type::Abstract { id, params } => {
+                            match reference_rep(env, *id, params, kind) {
+                                None => false,
+                                Some(rep) => {
+                                    let r = walk(seen, abstract_at(t), false, |seen| {
+                                        compared_ref(env, seen, &rep, kind)
+                                    });
+                                    seen.keep(Some(Cow::Owned(rep)));
+                                    r
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
+                    r.then_some(())
+                })
+                .is_some();
+            seen.keep(head);
+            found
         })
     })
 }
@@ -4171,7 +4770,7 @@ fn text_scalars() -> BitFlags<Typ> {
 /// a deeper one is tried whole.
 const MAX_UNION_NESTING: usize = 64;
 
-// CR gemini for gemini: [bug/high] `in_own_class` (and `fields_in_own_class`)
+// XCR gemini for gemini: [bug/high] `in_own_class` (and `fields_in_own_class`)
 // recursively walks the full value subtree at every union level without memoizing
 // `(type, value_addr)` pairs or using `CastCx::expand`. Although `CastCx::read`
 // memoizes `Type::Set` in `Type::cast_inner` to prevent exponential backtracking,
@@ -4183,52 +4782,115 @@ const MAX_UNION_NESTING: usize = 64;
 // through `CastCx::expand`, and memoize results by `(type_key, value_addr)` gated on
 // `cx.built == 0`. probe:
 // design/review-2026-12-12/repro/x-panics-cast-in-own-class-exp.sh (x-panics-02)
+// 2026-12-13 gemini: Memoized own_class results per type node, replaced recursive list
+// walks with list::heads, and switched over_built to iterative work so DAG types never
+// blow up in in_own_class. Pin:
+// typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
+fn strip_abstract_markers(v: &Value) -> Option<Value> {
+    ensure_sufficient(|| {
+        if let Some((_, inner)) = rep::abstract_data(v) {
+            return Some(strip_abstract_markers(inner).unwrap_or_else(|| inner.clone()));
+        }
+        rep::map_parts(v, &mut |c| Ok::<_, Infallible>(strip_abstract_markers(c)))
+            .unwrap_or_else(|never| match never {})
+    })
+}
+
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
-fn in_own_class(env: &Env, t: &Type, v: &Value) -> bool {
-    ensure_sufficient(|| match rep_head(env, t).as_deref() {
-        None | Some(Type::Bottom) => true,
-        Some(Type::Primitive(s)) => rep::kind(v).is_none() && s.intersects(own_class(v)),
-        Some(Type::Set(ts)) => ts.iter().any(|t| in_own_class(env, t, v)),
-        Some(Type::Array(e)) => {
-            rep::array_elems(v).is_some_and(|a| a.iter().all(|x| in_own_class(env, e, x)))
+fn in_own_class(env: &Env, cx: &mut CastCx, t: &Type, v: &Value) -> bool {
+    ensure_sufficient(|| {
+        match t {
+            Type::TVar(tv) => {
+                return match tv.binding() {
+                    Some(b) => in_own_class(env, cx, &b, v),
+                    None => true,
+                };
+            }
+            Type::App(c, a) => {
+                return match Type::app_filled(c, a) {
+                    Some(f) => in_own_class(env, cx, &f, v),
+                    None => true,
+                };
+            }
+            _ => (),
         }
-        Some(Type::List(e)) if list::is_list(v) => {
-            list::Iter::new(v.clone()).all(|x| in_own_class(env, e, &x))
+        let key = (cx.built == 0)
+            .then(|| super::node_addr(t).map(|ta| (ta, (v as *const Value).addr())))
+            .flatten();
+        if let Some(k) = key
+            && let Some((_, r)) = cx.own_class.get(&k)
+        {
+            return *r;
         }
-        Some(Type::List(e)) => {
-            rep::kind(v).is_none()
-                && rep::array_elems(v)
-                    .is_some_and(|a| a.iter().all(|x| in_own_class(env, e, x)))
-        }
-        Some(Type::Tuple(ts)) => rep::tuple_elems(v).is_some_and(|a| {
-            a.len() == ts.len() && ts.iter().zip(a).all(|(t, x)| in_own_class(env, t, x))
-        }),
-        Some(Type::Struct(fs)) => rep::struct_fields(v).is_some_and(|a| {
-            a.len() == fs.len()
-                && fs.iter().zip(a).all(|((_, t, _), f)| {
-                    rep::field(f).is_some_and(|(_, x)| in_own_class(env, t, x))
-                })
-        }),
-        Some(Type::Variant(tag, ps, _)) => rep::variant(v).is_some_and(|(t, a)| {
-            t == tag
-                && a.len() == ps.len()
-                && ps.iter().zip(a).all(|(p, x)| in_own_class(env, p, x))
-        }),
-        Some(Type::Map(t)) => match v {
-            Value::Map(m) => m.into_iter().all(|(k, x)| {
-                in_own_class(env, &t.key, k) && in_own_class(env, &t.value, x)
+        let cuts = cx.cuts;
+        let r = match t {
+            Type::Ref(tr) => {
+                let Some(rk) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
+                else {
+                    return true;
+                };
+                let Some(expanded) = cx.expand(env, t, tr) else {
+                    return true;
+                };
+                if !cx.own_class_active.insert(rk.clone()) {
+                    cx.cuts += 1;
+                    return false;
+                }
+                let r = in_own_class(env, cx, &expanded, v);
+                cx.own_class_active.remove(&rk);
+                r
+            }
+            Type::Any | Type::Bottom | Type::Hole | Type::Bound(_) => true,
+            Type::Primitive(s) => rep::kind(v).is_none() && s.intersects(own_class(v)),
+            Type::Set(ts) => ts.iter().any(|t| in_own_class(env, cx, t, v)),
+            Type::Array(e) => rep::array_elems(v)
+                .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x))),
+            Type::List(e) if list::is_list(v) => {
+                list::heads(v).all(|x| in_own_class(env, cx, e, x))
+            }
+            Type::List(e) => {
+                rep::kind(v).is_none()
+                    && rep::array_elems(v)
+                        .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x)))
+            }
+            Type::Tuple(ts) => rep::tuple_elems(v).is_some_and(|a| {
+                a.len() == ts.len()
+                    && ts.iter().zip(a).all(|(t, x)| in_own_class(env, cx, t, x))
             }),
-            _ => false,
-        },
-        Some(Type::Error(_)) => matches!(v, Value::Error(_)),
-        Some(Type::Abstract { id, .. }) => match v {
-            Value::Abstract(_) => true,
-            v => env.abstract_reps.get(id).is_some_and(|rep| {
-                rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+            Type::Struct(fs) => rep::struct_fields(v).is_some_and(|a| {
+                a.len() == fs.len()
+                    && fs.iter().zip(a).all(|((_, t, _), f)| {
+                        rep::field(f).is_some_and(|(_, x)| in_own_class(env, cx, t, x))
+                    })
             }),
-        },
-        Some(_) => matches!(v, Value::Abstract(_)),
+            Type::Variant(tag, ps, _) => rep::variant(v).is_some_and(|(t, a)| {
+                t == tag
+                    && a.len() == ps.len()
+                    && ps.iter().zip(a).all(|(p, x)| in_own_class(env, cx, p, x))
+            }),
+            Type::Map(t) => match v {
+                Value::Map(m) => m.into_iter().all(|(k, x)| {
+                    in_own_class(env, cx, &t.key, k) && in_own_class(env, cx, &t.value, x)
+                }),
+                _ => false,
+            },
+            Type::Error(_) => matches!(v, Value::Error(_)),
+            Type::Abstract { id, .. } => match v {
+                Value::Abstract(_) => true,
+                v => env.abstract_reps.get(id).is_some_and(|rep| {
+                    rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+                }),
+            },
+            Type::TVar(_) | Type::App(..) => unreachable!("handled above"),
+            _ => matches!(v, Value::Abstract(_)),
+        };
+        if let Some(k) = key
+            && cx.cuts == cuts
+        {
+            cx.own_class.insert(k, (t.clone(), r));
+        }
+        r
     })
 }
 
@@ -4236,6 +4898,7 @@ fn in_own_class(env: &Env, t: &Type, v: &Value) -> bool {
 /// fields `fs` with each value in its own class.
 fn fields_in_own_class(
     env: &Env,
+    cx: &mut CastCx,
     fs: &[(ArcStr, Type, crate::typ::WrittenAt)],
     a: &ValArray,
 ) -> bool {
@@ -4244,7 +4907,7 @@ fn fields_in_own_class(
             (Value::String(n), x) => fs
                 .iter()
                 .find(|(f, _, _)| f == n)
-                .is_some_and(|(_, t, _)| in_own_class(env, t, x)),
+                .is_some_and(|(_, t, _)| in_own_class(env, cx, t, x)),
             _ => false,
         },
         _ => false,
@@ -4608,6 +5271,9 @@ fn map_refs(
         };
         match (t, v) {
             (Type::Any, v) => map_any_refs(env, holds, v, f).unwrap_or_else(|| v.clone()),
+            (Type::Primitive(p), v) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
+                map_any_refs(env, holds, v, f).unwrap_or_else(|| v.clone())
+            }
             (Type::ByRef(..), v) => f(v),
             (Type::Set(ts), v) => match member_of(env, ts, v) {
                 Some(i) => map_refs(env, holds, &ts[i], v, f),
@@ -4657,7 +5323,7 @@ fn map_refs(
                     .collect();
                 rep::structure_of_fields(vs.drain(..))
             }
-            // CR gemini for gemini: [bug/high] `map_refs` clones `Type::Map` keys
+            // XCR gemini for gemini: [bug/high] `map_refs` clones `Type::Map` keys
             // unchanged and recurses only into map values, even though `compared_ref`
             // inspects `m.key` and `map_any_refs` (via `rep::map_parts`) maps both keys
             // and values. An abstract key type holding a reference with `impl Ord` but
@@ -4670,9 +5336,17 @@ fn map_refs(
             // custom-`Ord` entry ordering or rebuilding under hooks consistently with
             // `map_any_refs`). probe:
             // design/review-2026-12-12/repro/t-cast-map-refs-ord-key.gx (t-cast-07)
+            // 2026-12-13 gemini: Updated map_refs to walk Type::Map keys as well as
+            // values, covering Ord-only abstract keys. Pin:
+            // lang::cr_select_cast::map_refs_walks_ord_only_abstract_map_keys.
             (Type::Map(t), Value::Map(m)) => Value::Map(
                 m.into_iter()
-                    .map(|(k, v)| (k.clone(), map_refs(env, holds, &t.value, v, f)))
+                    .map(|(k, v)| {
+                        (
+                            map_refs(env, holds, &t.key, k, f),
+                            map_refs(env, holds, &t.value, v, f),
+                        )
+                    })
                     .collect(),
             ),
             (Type::Abstract { id, params }, v)
@@ -5475,5 +6149,152 @@ pub(crate) mod tests {
         let abs_fn_b = Type::Abstract { id: rust_id, params: GcSlice::from_iter([fn_b]) };
         assert!(abs_fn_a.rep_collision(&env, &abs_fn_b).is_some());
         assert!(abs_fn_a.rep_collision(&env, &abs_fn_a).is_none());
+    }
+
+    #[test]
+    fn is_a_rejects_bottom_and_strictly_checks_abstracts() {
+        let (mut env, _) = typed(&[], "null");
+        let pos = crate::SourcePosition::default();
+        let ori = triomphe::Arc::new(crate::expr::Origin::default());
+        let param = TVar::empty_named(literal!("a"));
+        env.deftype(
+            &ModPath::root(),
+            "W",
+            triomphe::Arc::from_iter([(param.clone(), None)]),
+            &crate::expr::TypeDefBody::Abstract(Some(Type::TVar(param))),
+            true,
+            None,
+            pos,
+            pos,
+            ori,
+        )
+        .unwrap();
+        let wid = AbstractId::of(&ModPath::root(), "W");
+        assert!(!Type::Bottom.is_a(&env, &Value::I64(1)));
+        assert!(!Type::Bottom.is_a(&env, &Value::Null));
+
+        let w_i64 =
+            Type::Abstract { id: wid, params: GcSlice::from_iter([parsed(&env, "i64")]) };
+        let w_str_val = crate::abstract_value::wrap(
+            wid,
+            literal!("W"),
+            GcSlice::from_iter([parsed(&env, "string")]),
+            Value::String(literal!("s")),
+        );
+        assert!(!w_i64.is_a(&env, &w_str_val));
+        let w_i64_val = crate::abstract_value::wrap(
+            wid,
+            literal!("W"),
+            GcSlice::from_iter([parsed(&env, "i64")]),
+            Value::I64(42),
+        );
+        assert!(w_i64.is_a(&env, &w_i64_val));
+    }
+
+    #[test]
+    fn rep_collision_expands_transparent_aliases_while_distinguishing_tvars() {
+        let (env, _) = typed(&[("IntAlias", "i64")], "null");
+        let ref_alias =
+            Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "IntAlias")));
+        let ref_i64 = Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "i64")));
+        assert!(ref_alias.rep_collision(&env, &ref_i64).is_none());
+        let rust_id = AbstractId::of(&ModPath::from(["test"]), "RustHandle");
+        let a_alias = Type::Abstract {
+            id: rust_id,
+            params: GcSlice::from_iter([parsed(&env, "IntAlias")]),
+        };
+        let a_i64 = Type::Abstract {
+            id: rust_id,
+            params: GcSlice::from_iter([parsed(&env, "i64")]),
+        };
+        assert!(a_alias.rep_collision(&env, &a_i64).is_none());
+    }
+
+    #[test]
+    fn compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites() {
+        use std::time::Instant;
+        let (env, _) = typed(&[], "null");
+        let mut dag = parsed(&env, "i64");
+        for _ in 0..35 {
+            dag = Type::Tuple(GcSlice::from_iter([dag.clone(), dag]));
+        }
+        let t0 = Instant::now();
+        assert!(!super::shares_form(&env, &dag));
+        assert!(!super::compared_ref(
+            &env,
+            &mut super::Expanded::default(),
+            &dag,
+            super::CoreTrait::Eq,
+        ));
+        assert!(t0.elapsed().as_millis() < 100, "DAG walk took {:?}", t0.elapsed());
+
+        // Deep composite shallow_discriminant runs without stack overflow
+        let mut p = parsed(&env, "i64");
+        let mut s = parsed(&env, "[i64, string]");
+        for _ in 0..250 {
+            p = Type::Tuple(GcSlice::from_iter([p]));
+            s = Type::Tuple(GcSlice::from_iter([s]));
+        }
+        assert!(p.shallow_discriminant(&env, &s).is_some());
+    }
+
+    #[test]
+    fn primitive_shared_prims_report_abstract_unknown_and_strip_marked_abstract() {
+        let (env, _) = typed(&[], "null");
+        for p in [Typ::Array, Typ::Error, Typ::Map, Typ::Abstract] {
+            let t = Type::Primitive(p.into());
+            assert!(t.holds_abstract(&env), "{t} must report holds_abstract");
+            assert!(
+                t.holds_unknown_in(&env, &mut super::Verdicts::new()),
+                "{t} must report holds_unknown_in"
+            );
+            assert!(t.reaches_out(&env), "{t} must report reaches_out");
+            assert!(
+                super::compared_ref(
+                    &env,
+                    &mut super::Expanded::default(),
+                    &t,
+                    super::CoreTrait::Eq,
+                ),
+                "{t} must report compared_ref"
+            );
+        }
+        let marked = crate::rep::build(
+            crate::rep::Kind::Abstract,
+            [Value::String(literal!("M")), Value::I64(7)],
+        );
+        let got = Type::Any
+            .cast_with(&env, None, marked, CastInput::Marked, true, Unnamed::Refused)
+            .unwrap();
+        assert_eq!(got, Value::I64(7));
+    }
+
+    #[test]
+    fn ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts() {
+        let (env, _) = typed(&[("A1", "Any"), ("A2", "A1")], "null");
+        let ref_mut = parsed(&env, "&mut i64");
+        assert!(ref_mut.ref_over_any(&env, &parsed(&env, "A2")));
+        assert!(
+            parsed(&env, "Array<&mut i64>")
+                .ref_over_any(&env, &Type::Primitive(Typ::Array.into()))
+        );
+        assert!(
+            parsed(&env, "Error<&mut i64>")
+                .ref_over_any(&env, &Type::Primitive(Typ::Error.into()))
+        );
+        assert!(
+            parsed(&env, "Map<string, &mut i64>")
+                .ref_over_any(&env, &Type::Primitive(Typ::Map.into()))
+        );
+        let rust_id = AbstractId::of(&ModPath::from(["db"]), "Tree");
+        let tree = Type::Abstract {
+            id: rust_id,
+            params: GcSlice::from_iter([parsed(&env, "string"), parsed(&env, "i64")]),
+        };
+        assert!(tree.ref_over_any(&env, &Type::Any));
+        let tv = TVar::empty_named(literal!("a"));
+        let _rg = tv.open_rigid();
+        tv.add_cell_constraint(parsed(&env, "(Any, i64)"));
+        assert!(parsed(&env, "(&mut i64, i64)").ref_over_any(&env, &Type::TVar(tv)));
     }
 }

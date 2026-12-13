@@ -212,7 +212,7 @@ run!(written_test_closed, r#"{
 }"#, i64s(&[0, 7]); FuseExpect::Jit);
 
 run!(written_collection_test_with_an_open_variable, r#"{
-    let f = 'c: Collection |xs: 'c<[i64, `Keep(i64)]>| -> i64 select xs {
+    let f = 'c: CoreCollection |xs: 'c<[i64, `Keep(i64)]>| -> i64 select xs {
         Array<['q, `Keep(i64)]> as [`Keep(r)] => r,
         _ => 0
     };
@@ -3216,7 +3216,7 @@ run!(a_reference_test_with_no_catch_all_names_what_it_cant_tell,
 
 run!(a_catch_all_below_a_reference_test_names_what_it_cant_tell,
     &format!("{{ {TWO_REFERENTS} select t {{ (&i64, i64) as (r, n) => n, _ => 0 }} }}"),
-    refused("pattern _ will never match: the test of an arm above can't tell &i64 from &string: both have the same runtime form; wrap them in distinct variants");
+    refused("this pattern can't tell &i64 from &string: both have the same runtime form; wrap them in distinct variants");
     FuseExpect::None);
 
 run!(a_bind_of_a_reference_test_names_what_it_cant_tell,

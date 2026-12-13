@@ -64,9 +64,11 @@ the check refuses and what to write.
   only a name or `_` covers it. Beside other members (`(bool, ['b,
   null])`, `'b: [i64, string]`) a name or `_` at its position covers
   its values, and so do tests that split its bound (`(bool, i64) as
-  (false, n)`, `(bool, string) as (false, s)`). A slice over a
-  constructor variable's application (`'c<'b>`, `'c: Collection`) gives
-  its element (`[h, ..]` gives `h: 'b`) and needs a catch-all. A
+  (false, n)`, `(bool, string) as (false, s)`). A slice over a sealed
+  constructor trait's application (`'c<'b>`, `'c: CoreCollection`) gives
+  its element (`[h, ..]` gives `h: 'b`) and needs a catch-all; an unsealed
+  constructor trait (`'c: Collection`) admits future impls, so patterns
+  route through it as `Any`. A
   destructuring `let` reads its parts from the bound alike; a
   destructuring parameter is refused ("the parameter (a, b) binds
   inside a value of 'a"): annotate it with the type it binds, or bind
@@ -104,26 +106,27 @@ the check refuses and what to write.
   or select on the name (`select a { i64 as n => .. }`). A test may not
   hold a function type ("can't match on a type holding a function"): it
   tells a function from a value, not one signature from another. A
-  partial struct pattern takes the struct members that have its fields,
-  and `Any` is none, so `{a, ..}` there is dead ("will never match"),
-  under a tuple, variant or slice too: write the test, `(i64, {a: i64,
-  b: i64}) as (_, {a, ..})`. Beside a member that has the struct the
-  pattern is that member's: `(_, {a, ..})` over `` [(`K, {a: i64, b:
-  i64}), (`J, Any)] `` gives `a: i64`.
+  partial struct pattern (`..`) cannot match `Any` or an unbounded type
+  variable — including inside a tuple, variant, slice, or alongside a
+  typed member that the pattern's non-struct parts do not rule out: write
+  a type test for the struct shape (`(i64, {a: i64, b: i64}) as (_,
+  {a, ..})`), or match every field. Where a tag, literal, or arity rules
+  out the `Any` member (`(`K, {a, ..})` over `` [(`K, {a: i64, b: i64}),
+  (`J, Any)] ``), only the struct member reaches `{a, ..}`, giving
+  `a: i64`.
 - An abstract's constructor pattern tests the tag and the payload's
   shape, never the type of a part: over `W<Any>` or `Any`, each name
   `W((a, b))` takes out is `Any`, and `a + 1` is refused. Select on the
-  name (`select a { i64 as i => .. }`). A whole capture over `Any` (`w@
-  W(_)`) is `W<Any>` the same way; a parameter with a declared bound is
-  its bound there. Where the representation holds a parameter under a
-  `&mut`, a function's argument or another abstract type
-  (`Abstract<&mut 'a>`), `W<Any>` does not hold a `W<i64>`: `W(r)` over
+  name (`select a { i64 as i => .. }`). A whole capture (`w@ W(_)`) over
+  `Any` for any parameterized abstract type is refused: write the instance
+  in a type test (`W<T> as w@ W(_)`) or name the payload's parts alone.
+  Where the representation holds a parameter under a `&mut`, a function's
+  argument or another abstract type (`Abstract<&mut 'a>`), `W(r)` over
   `Any` still takes every instance, and `r` is what every instance's
   payload fits, a read-only `&Any` (a function there takes no argument,
   a part inside another abstract type is `Any`). To write or call, test
   the instances first, `W<i64> as W(r)`, with `W(r)` after them for the
-  rest. A whole capture there (`w@ W(_)`) is refused: name the
-  scrutinee.
+  rest.
 - A partial struct pattern in a select takes every struct member that
   has its fields, whatever else each holds, and a name is its field's
   type in each: `{a, ..}` over `[{a: i64, b: string}, {a: string, c:
@@ -211,10 +214,10 @@ ok |x: 'a| select x { (a, b) => 0, i64 as n => n, _ => 1 }
 ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3, (false, v) => 1 }
 ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => 1, (bool, string) as (false, s) => 2, (false, null) => 3 }
 no "missing match cases: nothing matches (bool, 'b)" 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3 }
-ok let g = 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> [i64, null] select x { [h, ..] => h.0, _ => null }; g([(3, 4)])
-ok 'c: Collection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x { [(a, b), ..] => a, _ => 0 }
-ok 'c: Collection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null }
-no "missing match cases: nothing matches 'c<'b>" 'c: Collection |x: 'c<'b>| -> i64 select x { [h, ..] => 1, [] => 0 }
+ok let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> [i64, null] select x { [h, ..] => h.0, _ => null }; g([(3, 4)])
+ok 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x { [(a, b), ..] => a, _ => 0 }
+ok 'c: CoreCollection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null }
+no "missing match cases: nothing matches 'c<'b>" 'c: CoreCollection |x: 'c<'b>| -> i64 select x { [h, ..] => 1, [] => 0 }
 ok let g = 'b: (i64, i64) |x: {a: Array<'b>, n: i64}| -> i64 select x { {a: [h, ..], n} => h.0 + n, _ => 0 }; g({a: [(3, 4)], n: 1})
 ok 'a: (i64, i64) |x: 'a| { let (a, b) = x; a + b }
 ok 'a: (i64, i64) |x: 'a| { let r = &mut (x, 0); let ((a, b), c) = *r; a + b }
@@ -263,19 +266,20 @@ no "Number does not contain Any" |x: Any| select x { ('q, i64) as (r, n) => r + 
 no "can't match on a type holding a function" |x: Any| select x { (fn(x: i64) -> i64, i64) as (g, b) => g(b), _ => 0 }
 ok |x: Any| select x { (g, b) => 1, _ => 0 }
 ok |x: (bool, Any)| select x { (_, `Z) => 3, (true, _) => 1, (false, _) => 2 }
-no "pattern { a, .. } will never match" |x: Any| select x { {a, ..} => 1, _ => 0 }
-no "pattern (_, { a, .. }) will never match" |x: (i64, Any)| select x { (_, {a, ..}) => 1, _ => 0 }
-no "pattern `A({ a, .. }) will never match" |x: `A(Any)| select x { `A({a, ..}) => 1, _ => 0 }
-no "pattern [{ a, .. }, ..] will never match" |x: Array<Any>| select x { [{a, ..}, ..] => 1, _ => 0 }
+no "a partial struct pattern (`..`) cannot match Any or an unbounded type variable" |x: Any| select x { {a, ..} => 1, _ => 0 }
+no "a partial struct pattern (`..`) cannot match Any or an unbounded type variable" |x: (i64, Any)| select x { (_, {a, ..}) => 1, _ => 0 }
+no "a partial struct pattern (`..`) cannot match Any or an unbounded type variable" |x: `A(Any)| select x { `A({a, ..}) => 1, _ => 0 }
+no "a partial struct pattern (`..`) cannot match Any or an unbounded type variable" |x: Array<Any>| select x { [{a, ..}, ..] => 1, _ => 0 }
 ok |x: (i64, Any)| select x { (i64, {a: i64, b: i64}) as (_, {a, ..}) => a, _ => 0 }
-ok |x: [(`K, {a: i64, b: i64}), (`J, Any)]| select x { (_, {a, ..}) => a + 1, _ => 0 }
+no "a partial struct pattern (`..`) cannot match Any or an unbounded type variable" |x: [(`K, {a: i64, b: i64}), (`J, Any)]| select x { (_, {a, ..}) => a + 1, _ => 0 }
+ok |x: [(`K, {a: i64, b: i64}), (`J, Any)]| select x { (`K, {a, ..}) => a + 1, _ => 0 }
 no "i64 does not contain Any" type W<'a> = Abstract<'a>; |x: W<Any>| select x { W((a, b)) => a + 1, _ => 0 }
 no "i64 does not contain Any" type W<'a> = Abstract<'a>; |x: Any| select x { (W((a, b)), n) => a + 1, _ => 0 }
 ok type W<'a> = Abstract<'a>; |x: W<Any>| select x { W((a, b)) => select a { i64 as i => i + 1, _ => 0 }, _ => 0 }
 ok type W<'a> = Abstract<'a>; |x: W<(i64, i64)>| select x { W((a, b)) => a + 1 }
 no "i64 does not contain Any" type W<'a> = Abstract<Map<string, 'a>>; |x: W<Any>| select x { W(m) => m{"k"}$ + 1 }
-no "i64 does not contain Any" type W<'a> = Abstract<'a>; |x: Any| select x { w@ W(_) => w.0 + 1, _ => 0 }
-ok type W<'a> = Abstract<'a>; |x: Any| select x { w@ W(_) => select w.0 { i64 as i => i + 1, _ => 0 }, _ => 0 }
+no "a name over the whole of a W needs its instance" type W<'a> = Abstract<'a>; |x: Any| select x { w@ W(_) => w.0 + 1, _ => 0 }
+ok type W<'a> = Abstract<'a>; |x: Any| select x { W(inner) => select inner { i64 as i => i + 1, _ => 0 }, _ => 0 }
 ok type W<'a: Number> = Abstract<'a>; |x: Any| select x { W(p) => "[p]", _ => "o" }
 no "can't write through a read-only reference (&Any)" type W<'a> = Abstract<&mut 'a>; |x: Any| select x { W(r) => *r <- "s", _ => never() }
 ok type W<'a> = Abstract<&mut 'a>; |x: Any| select x { W<i64> as W(r) => { *r <- 5; "wrote" }, W(r) => "[*r]", _ => "o" }

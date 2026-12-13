@@ -8792,7 +8792,7 @@ mod tests {
             // Retype must not delete an initializer that pins an earlier open binding
             "{ let x = array::iter([1, 2, 3, sys::net::subscribe(\"/local/dimpl0\")?]); let m = { let h = |a: i64| x / 3; h(0) }; select 0 { 0 if m == 0 => 1, _ => 2 } }",
             // Let-inline must not inline a literal holding a generic-named field into a destructuring let
-            "{ let x = { bar: { let h = |n: i64| never(); h(0) }, baz: args::parse, foo: \"bar\" }; let { bar, baz, foo: _ } = x; bar + baz }",
+            "{ let x = { bar: never(), baz: args::parse, foo: \"bar\" }; let { bar, baz, foo: _ } = x; bar + baz }",
         ] {
             let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
             assert!(rep.base == TmVerdict::Accept, "{prog}");

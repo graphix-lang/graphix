@@ -33,7 +33,7 @@ use crate::{
         op::{ArithOp, arith, neg},
     },
     rep,
-    typ::{IsAFlags, PlainScalar, Type},
+    typ::{PlainScalar, Type},
 };
 use compact_str::format_compact;
 use netidx_value::{ValArray, Value};
@@ -962,9 +962,7 @@ fn graphix_value_neg(v: ManuallyDrop<TagValue>) -> TagValue {
 /// `typ` must point to a type that outlives the kernel invocation.
 fn graphix_inferred_type_matches(v: ManuallyDrop<TagValue>, typ: *const Type) -> u8 {
     let typ = unsafe { &*typ };
-    guard_panic(0, || v.with_value(|v| {
-        typ.is_a_with(unsafe { kernel_env() }, IsAFlags::MatchAbstract.into(), v) as u8
-    }))
+    guard_panic(0, || v.with_value(|v| typ.is_a(unsafe { kernel_env() }, v) as u8))
 }
 
 fn graphix_value_add(
@@ -3167,6 +3165,7 @@ mod tests {
             fmt: hook_fmt,
             to_value: hook_to_value,
             from_value: hook_from_value,
+            read_as_rep: |_, _| true,
         };
 
         // 1. Mid-merge panic inside `graphix_walk_keyed` is caught via `guard_panic`,

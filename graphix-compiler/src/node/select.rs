@@ -36,7 +36,7 @@ use netidx_core::pack::{Pack, PackError, encode_varint};
 use netidx_value::{Typ, Value};
 use nohash::IntSet;
 use poolshark::local::LPooled;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::{cell::Cell, mem, sync::OnceLock};
 use triomphe::Arc;
 
@@ -1009,67 +1009,21 @@ impl Update for Select {
                     && BoundaryRef::held_by(arm_boundary(&arms[i]), b)
             });
         }
-        // Every guard whose arm's shape admits the value runs, on every
-        // run of the select, wherever the chain stops: a guard keeps no
-        // memory and is given nothing but its binds. One whose shape does
-        // not admit the value has no binds to run on: it is paused, and
-        // recomputes from what stands when it next runs.
-        // An arm's shape test, which the chain below reuses.
-        let guards_end = guarded.last().map_or(0, |l| l + 1);
-        let mut shaped: SmallVec<[Option<bool>; 16]> = smallvec![None; guards_end];
-        let live = arg.value.as_ref().filter(|_| !arg.tag.is_bottom());
-        let steady = *guard_shaped && !woke && !arg_prod.triggers() && !arg_prod.moved();
-        for i in 0..guards_end {
-            let consumer = arms.len() + i;
-            let pat = &mut arms[i].0;
-            if pat.guard.is_none() {
-                continue;
-            }
-            let ran = guard_ran.get(i);
-            let reach = live.filter(|v| {
-                let s = if steady {
-                    ran
-                } else {
-                    let shallow = shallow[i]
-                        .get_or_init(|| pat.shallow_discriminant(&ctx.env, scrutinee));
-                    pat.shape_matches(&ctx.env, shallow.as_ref(), v)
-                };
-                shaped[i] = Some(s);
-                s
-            });
-            let Some(v) = reach else {
-                if ran {
-                    guard_ran.unset(i);
-                    pat.sleep_guard(ctx);
-                    if let Some(tracked) = tracked {
-                        tracked.fell_asleep(consumer, ctx.rt.cycle())
-                    }
-                }
-                continue;
-            };
-            guard_ran.set(i);
-            let held = ran && !woke && !arg_prod.triggers() && !arg_prod.moved();
-            let saved = pat.bind_tentative(ctx, v, arg_prod, held);
-            let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
-                None => wake::in_body(ctx, |ctx| pat.update(ctx)),
-                Some(tracked) => tracked.in_scope(ctx, consumer, |ctx| pat.update(ctx)),
-            };
-            let t = if ran { run(ctx) } else { ctx.enter_body(run) };
-            if let Some(t) = t {
-                guard_tags.push((i, t));
-            }
-            pat.retract(ctx, saved);
-        }
-        *guard_shaped = live.is_some();
-        // Any guard fire, and any guard a wake recomputed, drives a
-        // re-match; whether it affects the emission is decided by the
-        // consulted set below.
-        let pat_up = guard_tags.iter().any(|(_, t)| t.triggers() || t.moved());
         // A bottom scrutinee bottoms the select; it consults no guards.
         // A window with no arm (a bottom scrutinee, an undecidable guard)
         // pauses the selected arm as a deselect does; a wake that lands in
         // it waits for the next arm.
         if arg.tag.is_bottom() {
+            for &j in guarded.iter() {
+                if guard_ran.get(j) {
+                    guard_ran.unset(j);
+                    arms[j].0.sleep_guard(ctx);
+                    if let Some(tracked) = tracked {
+                        tracked.fell_asleep(arms.len() + j, ctx.rt.cycle())
+                    }
+                }
+            }
+            *guard_shaped = false;
             if woke {
                 slept.set();
             }
@@ -1081,7 +1035,7 @@ impl Update for Select {
         let v = arg.value.as_ref().expect("Held keeps every non-bottom production");
         if dbgenv::graphix_dbg_select() {
             eprintln!(
-                "SELECT[{}] upd init={} pat_up={pat_up} sel={selected:?} argc={v:?} vars={}",
+                "SELECT[{}] upd init={} sel={selected:?} argc={v:?} vars={}",
                 spec.pos,
                 ctx.event.init(),
                 ctx.event.variables.len()
@@ -1092,39 +1046,87 @@ impl Update for Select {
             Taken(Option<usize>),
             Undet,
         }
+        let steady = *guard_shaped && !woke && !arg_prod.triggers() && !arg_prod.moved();
         let chain = match *selected {
-            Some(i) if !(arg_prod.triggers() || arg_prod.moved() || pat_up || woke) => {
+            Some(i)
+                if !(arg_prod.triggers() || arg_prod.moved() || woke)
+                    && !guarded.iter().any(|&g| g <= i) =>
+            {
                 ChainOut::Quiet(i)
             }
             _ => {
                 consulted_guard_mask.clear(arms.len());
                 let mut out = ChainOut::Taken(None);
+                let mut stopped_at = arms.len();
+                let n_arms = arms.len();
                 for (i, ((pat, _), shallow)) in
-                    arms.iter().zip(shallow.iter()).enumerate()
+                    arms.iter_mut().zip(shallow.iter()).enumerate()
                 {
-                    let s = shaped.get(i).copied().flatten().unwrap_or_else(|| {
+                    let s = if steady && pat.guard.is_some() && guard_ran.get(i) {
+                        true
+                    } else {
                         let shallow = shallow.get_or_init(|| {
                             pat.shallow_discriminant(&ctx.env, scrutinee)
                         });
                         pat.shape_matches(&ctx.env, shallow.as_ref(), v)
-                    });
-                    match pat.arm_match(s) {
-                        ArmMatch::NoStruct => (),
-                        ArmMatch::GuardFalse => consulted_guard_mask.set(i),
-                        ArmMatch::GuardBottom => {
-                            consulted_guard_mask.set(i);
-                            out = ChainOut::Undet;
-                            break;
-                        }
-                        ArmMatch::Matched => {
-                            if pat.guard.is_some() {
-                                consulted_guard_mask.set(i);
+                    };
+                    if !s {
+                        if pat.guard.is_some() && guard_ran.get(i) {
+                            guard_ran.unset(i);
+                            pat.sleep_guard(ctx);
+                            if let Some(tracked) = tracked {
+                                tracked.fell_asleep(n_arms + i, ctx.rt.cycle())
                             }
-                            out = ChainOut::Taken(Some(i));
-                            break;
+                        }
+                        continue;
+                    }
+                    if pat.guard.is_some() {
+                        let consumer = n_arms + i;
+                        let ran = guard_ran.get(i);
+                        guard_ran.set(i);
+                        let held = ran && steady;
+                        let saved = pat.bind_tentative(ctx, v, arg_prod, held);
+                        let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
+                            None => wake::in_body(ctx, |ctx| pat.update(ctx)),
+                            Some(tracked) => {
+                                tracked.in_scope(ctx, consumer, |ctx| pat.update(ctx))
+                            }
+                        };
+                        let t = if ran { run(ctx) } else { ctx.enter_body(run) };
+                        if let Some(t) = t {
+                            guard_tags.push((i, t));
+                        }
+                        pat.retract(ctx, saved);
+                        consulted_guard_mask.set(i);
+                        match pat.arm_match(true) {
+                            ArmMatch::NoStruct | ArmMatch::GuardFalse => (),
+                            ArmMatch::GuardBottom => {
+                                out = ChainOut::Undet;
+                                stopped_at = i;
+                                break;
+                            }
+                            ArmMatch::Matched => {
+                                out = ChainOut::Taken(Some(i));
+                                stopped_at = i;
+                                break;
+                            }
+                        }
+                    } else {
+                        out = ChainOut::Taken(Some(i));
+                        stopped_at = i;
+                        break;
+                    }
+                }
+                for &j in guarded.iter() {
+                    if j > stopped_at && guard_ran.get(j) {
+                        guard_ran.unset(j);
+                        arms[j].0.sleep_guard(ctx);
+                        if let Some(tracked) = tracked {
+                            tracked.fell_asleep(n_arms + j, ctx.rt.cycle())
                         }
                     }
                 }
+                *guard_shaped = true;
                 out
             }
         };
@@ -1163,7 +1165,7 @@ impl Update for Select {
                 if tracked.is_none() {
                     set_arm_dormant(&arms[i], false);
                 }
-                // CR gemini for gemini: [bug/critical] On same-arm re-entry in
+                // XCR gemini for gemini: [bug/critical] On same-arm re-entry in
                 // `Select::update`, `arms[i].0.bind_event(ctx, v, arg_prod)` runs
                 // unconditionally even when `arg_prod` is `Tag::STALE` (re-entered
                 // because any guard fired, including an unconsulted guard on a later
@@ -1181,7 +1183,14 @@ impl Update for Select {
                 // !(ctx.event.born() && tag.is_bottom())`. probe:
                 // design/review-2026-12-12/repro/x-xcr-data-nodes-select-same-arm-clobber.gx
                 // (x-xcr-data-nodes-02)
-                arms[i].0.bind_event(ctx, v, arg_prod);
+                // 2026-12-13 gemini: Gated same-arm bind_event in Select::update on
+                // arg_prod.triggers() || arg_prod.moved() and preserved written pattern
+                // binds on quiet wakes in PatternNode::bind_event. Pins:
+                // lang::cr_select_cast::select_same_arm_stale_reentry_preserves_written_bind,
+                // lang::cr_select_cast::pattern_bind_wake_preserves_written_value.
+                if arg_prod.triggers() || arg_prod.moved() {
+                    arms[i].0.bind_event(ctx, v, arg_prod);
+                }
                 let (t, v) = evaluate_arm(tracked, &mut arms[i], i, ctx);
                 planes.emit(t, v)
             }
@@ -1385,7 +1394,7 @@ impl Update for Select {
         // the check decided what reaches each arm after the patterns were
         // built: they take their places from what the arm tests for now
         for (pat, n) in self.arms.iter_mut() {
-            // CR gemini for gemini: [bug/critical] `Select::typecheck1` realigns
+            // XCR gemini for gemini: [bug/critical] `Select::typecheck1` realigns
             // explicit-predicate arms against
             // `bounds::written_test(&pat.type_predicate)`, which turns `_` and `Any`
             // positions into `Type::Any` and discards the narrowed reaching type that
@@ -1406,12 +1415,27 @@ impl Update for Select {
             // undecided member. probe:
             // design/review-2026-12-12/repro/c-pattern-explicit-wildcard-realign.gx
             // (c-pattern-05)
+            // 2026-12-13 gemini: Retained narrowed_reach on PatternNode across
+            // Select::check_by_bounds/aux_types/typecheck0_rows so typecheck1 realigns
+            // explicit-predicate arms against narrowed reach while falling back to
+            // StructWidth::Named on Any/open members. Pins:
+            // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
+            // lang::cr_select_cast::explicit_wildcard_test_realigns_nested_partial_struct.
             let tested = match pat.explicit_type_predicate {
                 true => bounds::written_test(&pat.type_predicate),
                 false => pat.type_predicate.resolve_tvars(),
             };
-            if !tested.is_uninhabited() {
-                wrap!(n, pat.structure_predicate.realign_decided(&ctx.env, &tested))?
+            let realign_typ = match pat.explicit_type_predicate {
+                true => pat
+                    .narrowed_reach
+                    .as_ref()
+                    .map(Type::resolve_tvars)
+                    .filter(|t| !t.is_uninhabited() && !matches!(t, Type::TVar(_)))
+                    .unwrap_or_else(|| tested.clone()),
+                false => tested.clone(),
+            };
+            if !realign_typ.is_uninhabited() {
+                wrap!(n, pat.structure_predicate.realign_decided(&ctx.env, &realign_typ))?
             }
             pat.type_predicate = tested
         }
@@ -1487,7 +1511,7 @@ impl Select {
             // what reaches the arm is what its pattern is run against: an
             // arm with no test of its own tests for it
 
-            // CR gemini for gemini: [bug/critical] Explicit type-test arms do not
+            // XCR gemini for gemini: [bug/critical] Explicit type-test arms do not
             // record a narrowed reach variable in `Select::check_by_bounds`, and both
             // `Select::update` and `fusion::emit::select` gate their guards on the
             // written `type_predicate` alone rather than the residual surviving earlier
@@ -1506,14 +1530,17 @@ impl Select {
             // select arm guards strictly sequential in Select::update (never bind or evaluate
             // arm i's guard when an earlier arm 0..i-1 already matched and passed its guard)
             // and ensure arm predicates match narrowed reach.
-            let arm = match pat.explicit_type_predicate {
-                true => arm,
-                false => {
-                    let reach = TVar::default();
-                    pat.type_predicate = Type::TVar(reach.clone());
-                    bounds::Pat::Whole(reach, Box::new(arm))
-                }
-            };
+            // 2026-12-13 gemini: Implemented Simplification 3: sequential arm/guard evaluation
+            // in Select::update (sleeping later guards below a claiming arm or on bottom
+            // scrutinee) and removed the eager guard prologue in fusion::emit::select. Pins:
+            // node::select::tests::sequential_guard_sleeps_below_claiming_arm_and_resumes_on_fallthrough,
+            // lang::cr_select_cast::written_test_guard_below_claiming_arm_does_not_run.
+            let reach = TVar::default();
+            match pat.explicit_type_predicate {
+                true => pat.narrowed_reach = Some(Type::TVar(reach.clone())),
+                false => pat.type_predicate = Type::TVar(reach.clone()),
+            }
+            let arm = bounds::Pat::Whole(reach, Box::new(arm));
             if let Some(guard) = &mut pat.guard {
                 wrap!(guard.node, guard.node.typecheck0(ctx))?;
                 wrap!(guard.node, bool.check_contains(&ctx.env, guard.node.typ()))?
@@ -1533,8 +1560,8 @@ impl Select {
             // a value that has reached the scrutinee already and no arm
             // admits is a missing case, unless a written test takes it by
             // its runtime form
-            let stands = bounds::standing_whole(&scrut);
             let by_form = || {
+                let stands = bounds::standing_whole(&scrut);
                 let members = match &stands {
                     Type::Set(ms) => &ms[..],
                     t => std::slice::from_ref(t),
@@ -1546,7 +1573,7 @@ impl Select {
                     let taken =
                         members.iter().filter(decided).find_map(|m| {
                             match test.contains(&ctx.env, m) {
-                                Ok(false) => test.rep_collision(&ctx.env, m),
+                                Ok(false) => test.test_rep_collision(&ctx.env, m),
                                 _ => None,
                             }
                         })?;
@@ -1568,9 +1595,13 @@ impl Select {
         // name, or by its pattern
         let written: Arc<[ArcStr]> = match &self.spec.kind {
             ExprKind::Select(se) => {
-                let named = |(p, _): &(Pattern, Expr)| -> ArcStr {
-                    let text = match &p.type_predicate {
-                        // CR claude for gemini: [bug/critical]
+                let named = |((p, _), (compiled, _)): (
+                    &(Pattern, Expr),
+                    &(PatternNode, Node),
+                )|
+                 -> ArcStr {
+                    let text = match compiled.explicit_type_predicate {
+                        // XCR claude for gemini: [bug/critical]
                         // `Select::check_by_bounds` calls committing `Type::lookup_ref`
                         // on the arm's raw AST `Pattern::type_predicate`, whose
                         // parser-created `TypeRef` carries root scope `/`, filling its
@@ -1592,16 +1623,22 @@ impl Select {
                         // AST types. probe:
                         // design/review-2026-12-12/repro/x-check-build-type-test-root-name.gx
                         // (x-check-build-01)
-                        Some(t @ Type::Ref(_)) => match t.lookup_ref(&ctx.env) {
-                            Ok(a @ Type::Abstract { .. }) => format_compact!("{a}"),
-                            _ => format_compact!("{t}"),
+                        // 2026-12-13 gemini: Named written arm predicates from scoped
+                        // self.arms using non-committing lookup_ref_peek instead of
+                        // committing lookup_ref on raw AST predicates. Pin:
+                        // lang::cr_select_cast::shadowed_local_type_test_inside_function_uses_local_typedef.
+                        true => match &compiled.type_predicate {
+                            t @ Type::Ref(_) => match t.lookup_ref_peek(&ctx.env) {
+                                Ok(a @ Type::Abstract { .. }) => format_compact!("{a}"),
+                                _ => format_compact!("{t}"),
+                            },
+                            t => format_compact!("{t}"),
                         },
-                        Some(t) => format_compact!("{t}"),
-                        None => format_compact!("{}", p.structure_predicate),
+                        false => format_compact!("{}", p.structure_predicate),
                     };
                     text.as_str().into()
                 };
-                Arc::from_iter(se.arms.iter().map(named))
+                Arc::from_iter(se.arms.iter().zip(self.arms.iter()).map(named))
             }
             _ => Arc::from_iter([]),
         };
@@ -1628,6 +1665,9 @@ impl Select {
         let mut out = Vec::new();
         for (pat, _) in self.arms.iter() {
             out.push(pat.type_predicate.clone());
+            if pat.explicit_type_predicate {
+                out.push(pat.narrowed_reach.clone().unwrap_or(Type::Bottom));
+            }
             pat.structure_predicate.ids(&mut |id| {
                 out.push(env.by_id.get(&id).map_or(Type::Bottom, |b| b.typ.clone()))
             });
@@ -1653,6 +1693,9 @@ impl Select {
                 true => {
                     pat.type_predicate.take_row(tp);
                     pat.type_predicate.seed_refs(&ctx.env);
+                    let nr =
+                        rows.next().ok_or_else(|| anyhow!("BUG: a select row short"))?;
+                    pat.narrowed_reach = Some(nr.clone());
                 }
                 // the row is what reached the arm, which says nothing of
                 // positions: each bind takes its own row, and the pattern
@@ -1757,6 +1800,80 @@ mod tests {
         assert!(!outer.marked(12));
         arm0.mark(13);
         assert!(outer.marked(13));
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_guard_sleeps_below_claiming_arm_and_resumes_on_fallthrough()
+    -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let x = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "x",
+                Type::Primitive(netidx_value::Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let spec = crate::expr::parser::parse_one(&literal!(
+            "select x { 0 => 10, n if n > 1 => n * 2, _ => 99 }"
+        ))?;
+        let mut node = crate::compiler::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            spec,
+            &scope,
+            ExprId::new(),
+        )?;
+        {
+            let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
+            let _bounds = crate::typ::bounds::Check::begin();
+            node.typecheck0(&mut state.cx)?;
+            crate::typ::bounds::end(&state.cx.env)?;
+        }
+        node.typecheck1(&mut state.cx)?;
+        let mut ctx = state.view();
+        ctx.apply_deferred();
+
+        // Arm 0 claims x = 0: arm 1's guard must not run (`guard_ran(1) == false`).
+        ctx.deliver(x, TagValue::fired(Value::I64(0)), Notify::Walk);
+        ctx.under(View::Birth, |ctx| {
+            let tv = node.update(ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(10));
+        });
+        let ran_on_zero = match node.view() {
+            NodeView::Select(sel) => sel.arm_facts.as_ref().unwrap().guard_ran.get(1),
+            _ => panic!("expected Select"),
+        };
+        assert!(!ran_on_zero, "arm 1 guard must stay asleep while arm 0 claims x = 0");
+
+        // Falling through to arm 1 runs its guard and takes arm 1.
+        ctx.deliver(x, TagValue::fired(Value::I64(5)), Notify::Walk);
+        ctx.under(View::Cycle, |ctx| {
+            let tv = node.update(ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(10));
+        });
+        let ran_on_five = match node.view() {
+            NodeView::Select(sel) => sel.arm_facts.as_ref().unwrap().guard_ran.get(1),
+            _ => panic!("expected Select"),
+        };
+        assert!(ran_on_five, "arm 1 guard must run when chain reaches arm 1");
+
+        // Returning to arm 0 sleeps arm 1's guard again.
+        ctx.deliver(x, TagValue::fired(Value::I64(0)), Notify::Walk);
+        ctx.under(View::Cycle, |ctx| {
+            let tv = node.update(ctx);
+            assert_eq!(tv.value_cloned(), Value::I64(10));
+        });
+        let ran_back_zero = match node.view() {
+            NodeView::Select(sel) => sel.arm_facts.as_ref().unwrap().guard_ran.get(1),
+            _ => panic!("expected Select"),
+        };
+        assert!(!ran_back_zero, "arm 1 guard must sleep when arm 0 claims x = 0 again");
         Ok(())
     }
 }

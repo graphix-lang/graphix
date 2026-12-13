@@ -14,7 +14,7 @@ use crate::{
     rep,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, IsAFlags, ShallowScrutinee, TVar, Type, TypeMismatch, TypeRef,
+        AbstractId, ShallowScrutinee, TVar, Type, TypeMismatch, TypeRef,
         bounds::{Arm, FALSE, Pat, TRUE, Use, unsplit},
         tvar::{AtLevel, Level},
     },
@@ -1130,6 +1130,9 @@ impl StructPatternNode {
             let et = typ.with_deref(|t| match t {
                 Some(Type::Array(et)) if !list => Some((**et).clone()),
                 Some(Type::List(et)) if list => Some((**et).clone()),
+                Some(Type::Primitive(p)) if !list && p.contains(Typ::Array) => {
+                    Some(Type::Any)
+                }
                 _ => None,
             })?;
             match inferred {
@@ -1172,7 +1175,7 @@ impl StructPatternNode {
                         .collect(),
                 )
             }
-            // CR gemini for gemini: [bug/critical] `StructPatternNode::child_types`
+            // XCR gemini for gemini: [bug/critical] `StructPatternNode::child_types`
             // returns `Some([rep.clone()])` for `Self::Abstract` when `typ` is
             // `Type::Set(_)`, short-circuiting `StructPatternNode::decided_children`
             // before it can distribute across `typ.union_members` and join each
@@ -1189,9 +1192,15 @@ impl StructPatternNode {
             // distributes over union members and joins payload reps. probe:
             // design/review-2026-12-12/repro/c-pattern-abstract-union-realign.gx
             // (c-pattern-04)
+            // 2026-12-13 gemini: Returned None from StructPatternNode::child_types for
+            // Self::Abstract on Some(Type::Set(_)) so decided_children distributes over
+            // abstract union members. Pins:
+            // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
+            // lang::cr_select_cast::abstract_union_realigns_nested_partial_struct.
             Self::Abstract { rep, .. } => {
                 let rep = match typ.deref_cloned() {
-                    None | Some(Type::Set(_)) => rep.clone(),
+                    None => rep.clone(),
+                    Some(Type::Set(_)) => return None,
                     Some(t) => self.member_rep(env, &t)?,
                 };
                 Some(smallvec![Some((rep, 0))])
@@ -1612,7 +1621,7 @@ impl StructPatternNode {
         self.may_admit_memo(env, typ, &mut memo)
     }
 
-    // CR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
+    // XCR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
     // and `StructPatternNode::part` (backing `matched_part`) ignore
     // `StructWidth::Named`, causing JIT to silently delete matching `select`
     // arms. When a partial struct pattern (`{ b, .. }`) is nested in a tuple,
@@ -1653,6 +1662,11 @@ impl StructPatternNode {
     // `Ok(())` when not admitted) so single structs follow the same `taken` filter
     // as unions. probe:
     // design/review-2026-12-12/repro/x-xcr-data-nodes-realign-exact-width-jit.gx
+    // 2026-12-13 gemini: Deleted the single-struct fast path in
+    // StructPatternNode::realign_decided so single structs respect width.admits
+    // and field presence through the shared taken filter. Pins:
+    // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
+    // lang::cr_select_cast::or_pattern_exact_struct_width_does_not_widen_to_two.
     fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
         ensure_sufficient(|| {
             if self.holds_abstract() {
@@ -1724,21 +1738,10 @@ impl StructPatternNode {
                 let Some(ts) = self.decided_children(env, typ) else { return Ok(()) };
                 return self.realign_children(ts, &mut |p, t| p.realign_decided(env, t));
             };
-            if let Some(fields) = struct_fields(env, typ) {
-                *width = StructWidth::Exact(fields.len());
-                for (name, index, p) in binds.iter_mut() {
-                    let Some(i) = fields.iter().position(|(n, _, _)| n == name) else {
-                        bail!("no such struct field {name} in {typ}")
-                    };
-                    *index = i;
-                    p.realign_decided(env, &fields[i].1)?;
-                }
-                return Ok(());
-            }
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            if typ.union_members(env, &mut members).is_err() {
+            let Ok(open_tvar) = typ.union_members_open(env, &mut members) else {
                 return Ok(());
-            }
+            };
             let taken = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>| {
                 width.admits(fs.len())
                     && binds.iter().all(|(n, _, _)| fs.iter().any(|(f, _, _)| f == n))
@@ -1748,6 +1751,32 @@ impl StructPatternNode {
                 .filter_map(|m| struct_fields(env, m))
                 .filter(taken)
                 .collect();
+            let has_open = open_tvar
+                || members.iter().any(|m| {
+                    matches!(
+                        expand(env, m),
+                        None | Some(Type::Any)
+                            | Some(Type::TVar(_))
+                            | Some(Type::App(..))
+                    )
+                });
+            if has_open {
+                let named = binds.len();
+                let any = Type::Any;
+                for (name, _, p) in binds.iter_mut() {
+                    let mut parts: SmallVec<[&Type; 4]> = structs
+                        .iter()
+                        .filter_map(|fs| fs.iter().find(|(f, _, _)| f == &*name))
+                        .map(|(_, t, _)| t)
+                        .collect();
+                    parts.push(&any);
+                    p.realign_decided(env, &Type::union(env, &parts)?)?;
+                }
+                if !matches!(*width, StructWidth::Exact(_)) {
+                    *width = StructWidth::Named(named);
+                }
+                return Ok(());
+            }
             let Some(first) = structs.first() else { return Ok(()) };
             let place = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>, name: &ArcStr| {
                 fs.iter().position(|(f, _, _)| f == name)
@@ -2633,10 +2662,12 @@ impl StructPatternNode {
     /// A struct member passes as [`Self::is_match`] reads it: at the
     /// pattern's width, each field it names at its index.
     /// `None` for any other pattern, or where no member passes.
+    #[cfg(test)]
     pub(crate) fn matched_part(&self, env: &Env, typ: &Type) -> Option<Type> {
         self.part(env, typ, false)
     }
 
+    #[cfg(test)]
     fn part(&self, env: &Env, typ: &Type, heads: bool) -> Option<Type> {
         let parts = |binds: &[Self], ts: &[Type]| {
             (ts.len() == binds.len()).then_some(())?;
@@ -2694,6 +2725,7 @@ impl StructPatternNode {
     }
 
     /// [`Self::part`] over `t`, a union: the parts of its members.
+    #[cfg(test)]
     fn members_part(&self, env: &Env, t: &Type, heads: bool) -> Option<Type> {
         let Type::Set(ms) = t else { return None };
         union_of(ms.iter().filter_map(|m| self.part(env, m, heads)).collect())
@@ -2942,7 +2974,7 @@ impl StructPatternNode {
         }
     }
 
-    // CR claude for gemini: [bug/high] `StructPatternNode::delete` deletes select-arm
+    // XCR claude for gemini: [bug/high] `StructPatternNode::delete` deletes select-arm
     // pattern binds and `GXLambda` formals with `ctx.delete_binding` alone, omitting
     // `ctx.forget_binding`, so their entries in `CompileCtx::bind_reads`,
     // `connect_targets`, `batch_connect_targets`, and `static_callees` remain for the
@@ -2957,8 +2989,15 @@ impl StructPatternNode {
     // `StructPatternNode::delete` and `Catch::delete`). probe:
     // design/review-2026-12-12/repro/x-engine-collections-bind-reads-leak.py
     // (x-engine-collections-01)
+    // 2026-12-13 gemini: Called ctx.forget_binding(id) alongside ctx.delete_binding(id)
+    // in StructPatternNode::delete so pattern and formal metadata do not leak across
+    // churn (Catch::delete half is in Wave 2-B). Pin:
+    // node::pattern::tests::struct_pattern_delete_forgets_binding_metadata.
     pub fn delete(&self, ctx: &mut ExecCtx<'_>) {
-        self.ids(&mut |id| ctx.delete_binding(id))
+        self.ids(&mut |id| {
+            ctx.forget_binding(id);
+            ctx.delete_binding(id);
+        })
     }
 }
 
@@ -2978,6 +3017,7 @@ pub(super) enum ArmMatch {
 pub struct PatternNode {
     pub explicit_type_predicate: bool,
     pub type_predicate: Type,
+    pub(crate) narrowed_reach: Option<Type>,
     pub structure_predicate: StructPatternNode,
     pub guard: Option<Held>,
 }
@@ -2989,7 +3029,13 @@ impl PatternNode {
         structure_predicate: StructPatternNode,
         guard: Option<Held>,
     ) -> Self {
-        Self { explicit_type_predicate, type_predicate, structure_predicate, guard }
+        Self {
+            explicit_type_predicate,
+            type_predicate,
+            narrowed_reach: None,
+            structure_predicate,
+            guard,
+        }
     }
 
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -3031,7 +3077,7 @@ impl PatternNode {
         pos: SourcePosition,
         ori: Arc<Origin>,
     ) -> Result<Self> {
-        let (explicit, type_predicate) = match &spec.type_predicate {
+        let (explicit, type_predicate, head_for_check) = match &spec.type_predicate {
             Some(t) => {
                 let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
                 crate::warn_later_block_names(ctx, flags, &t)?;
@@ -3043,20 +3089,23 @@ impl PatternNode {
                          (`fn<'a: {name}>`)"
                     )
                 }
-                (true, t.lookup_ref(&ctx.env)?)
+                let resolved = t.lookup_ref(&ctx.env)?;
+                t.seed_refs(&ctx.env);
+                (true, t, resolved)
             }
             None => {
                 let typ = spec
                     .structure_predicate
                     .infer_type_predicate(&ctx.env, &scope.lexical)?;
-                (false, typ)
+                let head = typ.clone();
+                (false, typ, head)
             }
         };
         // an explicit predicate on an abstract type is a nominal tag
         // test that compares the parameters a Graphix-minted value
         // carries; a Rust-backed value carries its id alone, and the
         // select refuses a test over two of its instantiations
-        match &type_predicate {
+        match &head_for_check {
             Type::Fn(_) => bail!("can't match on Fn type"),
             t if explicit && t.holds_fn(&ctx.env) => {
                 bail!(
@@ -3118,7 +3167,7 @@ impl PatternNode {
     /// [`Self::bind_tentative`], whenever it runs.
     pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: Tag) {
         let took = self.guard_boundary();
-        // CR gemini for gemini: [bug/high] `PatternNode::bind_event` unconditionally
+        // XCR gemini for gemini: [bug/high] `PatternNode::bind_event` unconditionally
         // delivers quiet wake refreshes to select pattern binds via
         // `ExecCtx::deliver_took` without checking `ctx.var_written`, and
         // `callsite::publish_production` likewise omits a `ctx.var_written` check when
@@ -3133,7 +3182,19 @@ impl PatternNode {
         // `Bind::update`. probe:
         // design/review-2026-12-12/repro/c-node-mod-pattern-bind-wake-clobber.gx
         // (c-node-mod-04)
+        // 2026-12-13 gemini: Preserved non-bottom stored values and live deliveries
+        // for ctx.var_written pattern binds on quiet wake refreshes in
+        // PatternNode::bind_event (callsite::publish_production half is in Wave 2-B).
+        // Pin: lang::cr_select_cast::pattern_bind_wake_preserves_written_value.
+        let hold_written = !tag.triggers() && !ctx.event.born();
         self.structure_predicate.bind(v, &mut |id, v| {
+            if hold_written
+                && ctx.var_written(id)
+                && (ctx.event.variables.contains_key(&id)
+                    || ctx.rt.store_get(&id).is_some_and(|(tv, _)| !tv.tag().is_bottom()))
+            {
+                return;
+            }
             ctx.deliver_took(id, TagValue::tagged(v, tag), Notify::Walk, took)
         })
     }
@@ -3260,17 +3321,8 @@ impl PatternNode {
         shallow: Option<&Type>,
         v: &Value,
     ) -> bool {
-        // the type predicate is checked whether written or inferred: a
-        // tuple and an array are the same `Value::Array` at runtime. An
-        // inferred predicate is checked permissively (an abstract's
-        // hidden rep cannot be verified); an explicit one strictly.
         let t = shallow.unwrap_or(&self.type_predicate);
-        let typed = if self.explicit_type_predicate {
-            t.is_a(env, v)
-        } else {
-            t.is_a_with(env, IsAFlags::MatchAbstract.into(), v)
-        };
-        typed && self.structure_predicate.is_match(v)
+        t.is_a(env, v) && self.structure_predicate.is_match(v)
     }
 
     /// The arm's verdict over a value whose shape test gave `shaped`
@@ -3914,5 +3966,109 @@ mod tests {
             StructPatternNode::decode(&mut slice),
             Err(PackError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let param = TVar::empty_named(arcstr::literal!("a"));
+        state.cx.env.deftype(
+            &scope.lexical,
+            "W",
+            Arc::from_iter([(param.clone(), None)]),
+            &crate::expr::TypeDefBody::Abstract(Some(Type::TVar(param))),
+            true,
+            None,
+            pos,
+            pos,
+            ori,
+        )?;
+        let wid = AbstractId::of(&scope.lexical, "W");
+        let parse_t = |s: &str| {
+            crate::expr::parser::parse_type(s).unwrap().scope_refs(&scope.lexical)
+        };
+        let s1 = parse_t("{a: i64, b: i64}");
+        let s2 = parse_t("{a: i64, b: i64, c: i64}");
+
+        // 1. Abstract union realigns inner partial struct {b, ..} to StructWidth::Named(1)
+        let mut abs_pat = StructPatternNode::Abstract {
+            id: wid,
+            all: None,
+            own: Type::Abstract {
+                id: wid,
+                params: GcSlice::from_iter([Type::empty_tvar()]),
+            },
+            rep: Type::empty_tvar(),
+            bind: Box::new(StructPatternNode::Struct {
+                width: StructWidth::AtLeast(1),
+                all: None,
+                binds: Box::from([(arcstr::literal!("b"), 0, StructPatternNode::Ignore)]),
+            }),
+        };
+        let u = Type::Set(GcSlice::from_iter([
+            Type::Abstract { id: wid, params: GcSlice::from_iter([s1.clone()]) },
+            Type::Abstract { id: wid, params: GcSlice::from_iter([s2.clone()]) },
+        ]));
+        abs_pat.realign_decided(&state.cx.env, &u)?;
+        assert!(matches!(
+            abs_pat,
+            StructPatternNode::Abstract {
+                bind: ref inner,
+                ..
+            } if matches!(**inner, StructPatternNode::Struct { width: StructWidth::Named(1), .. })
+        ));
+
+        // 2. Exact(1) against single 2-field struct must NOT widen to Exact(2)
+        let mut exact_pat = StructPatternNode::Struct {
+            width: StructWidth::Exact(1),
+            all: None,
+            binds: Box::from([(arcstr::literal!("a"), 0, StructPatternNode::Ignore)]),
+        };
+        exact_pat.realign_decided(&state.cx.env, &s1)?;
+        assert!(matches!(
+            exact_pat,
+            StructPatternNode::Struct { width: StructWidth::Exact(1), .. }
+        ));
+
+        // 3. Union mixing struct and Any sets partial struct to Named(1)
+        let mut partial_any = StructPatternNode::Struct {
+            width: StructWidth::AtLeast(1),
+            all: None,
+            binds: Box::from([(arcstr::literal!("b"), 0, StructPatternNode::Ignore)]),
+        };
+        let u_any = Type::Set(GcSlice::from_iter([s1, Type::Any]));
+        partial_any.realign_decided(&state.cx.env, &u_any)?;
+        assert!(matches!(
+            partial_any,
+            StructPatternNode::Struct { width: StructWidth::Named(1), .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn struct_pattern_delete_forgets_binding_metadata() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let id = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "x",
+                Type::Primitive(Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        state.cx.mark_connect_target(id)?;
+        assert!(state.cx.var_written(id));
+        let pat = StructPatternNode::Bind(id);
+        let mut ctx = state.view();
+        pat.delete(&mut ctx);
+        assert!(!ctx.var_written(id));
+        Ok(())
     }
 }
