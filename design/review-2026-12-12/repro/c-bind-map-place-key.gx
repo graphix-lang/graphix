@@ -1,0 +1,23 @@
+// Title: Place::elem_type for PlaceStep::Key omits Bound::Ordered and lookup_key_compared
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-bind-map-place-key.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-map-place-key.gx
+//
+// Expected:
+//   `--check` refuses `&mut m{f}` because `fn(x: i64) -> i64` is not `Ordered` (map keys must
+//   satisfy `Ord`), and refuses `&ro{"oops"}` because `string` is not comparable to `i64`.
+//
+// Observed:
+//   `--check` exits 0. Running inserts the unorderable function value `f` directly into the
+//   `Map` (ordered by nondeterministic `LambdaId`) and prints:
+//     `{1 => "a"}`
+//     `{1 => "a", |x: i64| x => "b"}`
+
+let m = { 1 => "a" };
+let f = |x: i64| x;
+let r = &mut m{f};
+*r <- "b";
+let ro: Map<i64, string> = { 1 => "a" };
+let bad_ro: &string = &ro{"oops"};
+m

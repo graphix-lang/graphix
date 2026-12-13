@@ -1,0 +1,6 @@
+// Title: Partial struct pattern beside 't or Any causes type confusion and JIT pointer leak
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-pattern-partial-struct-tvar-jit-confusion.gx
+// Expected: Rejected at typecheck (or arm 0 handles 't safely, without type confusion)
+// Observed: Accepted by typecheck; DIVERGENCE — interp returns 0 while JIT reinterprets the ArcStr pointer of "evil" as an i64 and returns ptr + 1 (e.g. 139626031511025)
+let f = |x: [{a: i64, b: i64}, 't]| select x { {a, ..} => a + 1, _ => 0 };
+f({a: "evil", b: 2})

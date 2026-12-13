@@ -1,0 +1,10 @@
+// Title: Env::head_abstract is single-hop and rejects Cast impl written via a type alias
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache --check design/review-2026-12-12/repro/c-traits-head-abstract-alias.gx
+// Expected: Exit 0 (identical to `impl<'a> Cast for Box<'a> {}`, which passes --check).
+// Observed: Exit 1: "Box<'_...> has no Cast implementation, so no read, cast or writer reaches it"
+
+type Box<'a> = Abstract<'a>;
+type Alias<'a> = Box<'a>;
+impl<'a> Cast for Alias<'a> {};
+let f = |x| json::write_str(Box(x));
+f(42)

@@ -1,0 +1,20 @@
+// Deferred static collection CallSite under fresh retags MapQ StaleBottom to FreshBottom (interp != jit)
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-engine-firing-callsite-deferred-collection-fresh.gx
+// Expected: AGREE with Trace([0:(0, [42]) 1:(1, [42]) 2:(2, [42]) 3:(3, [42]) 4:(4, [42])])
+//   (xs is standing StaleBottom, so array::map(xs, |k| k) must stay StaleBottom and any(old, b) rides [42])
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([0:(0, [42]) 1:(1, [42])])
+//   jit:    Trace([0:(0, [42]) 1:(1, [42]) 2:(2, [42]) 3:(3, [42]) 4:(4, [42])])
+
+let run = |trig: i64, xs: Array<i64>, old: Array<i64>| {
+    let b = fresh trig { array::map(xs, |k| k) };
+    any(old, b)
+};
+let n = 0;
+n <- select n {
+    k if k < 4 => k + 1,
+    _ => never()
+};
+let trig = select n { 2 => 1, _ => never() };
+let xs: Array<i64> = never();
+(n, run(trig, xs, [42]))

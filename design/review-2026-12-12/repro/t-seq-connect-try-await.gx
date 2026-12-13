@@ -1,0 +1,16 @@
+// Title: awaits and lower_awaits omit ExprKind::Connect, refusing await inside `out <- try { ... } with(e) { ... }`
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-seq-connect-try-await.gx
+// Expected: --check exits 0 (let a = await(ev) is a valid let step inside the try body, identical to `let tmp = try { ... }; out <- tmp`)
+// Observed: --check exits 1 with "`await(e)` waits for the next event of `e` as a step of a seq block: write it as a statement of the seq, `let r = await(e)`, and use `r` after"
+
+let ev = 0;
+let out = 0;
+seq 1 {
+    out <- try {
+        let a = await(ev);
+        a
+    } with(e) {
+        0
+    };
+    out
+}

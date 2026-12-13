@@ -1,0 +1,36 @@
+// Title: Kind::Abstract wire markers escape into live Graphix values via Type::Any and Cast::from_value
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/t-rep-kind-abstract-leak-any.gx
+// Expected: No Kind::Abstract wire marker leaks into live Graphix values (reading into Array<Any> either strips Kind::Abstract to 42 or fails with InvalidCast, and Outer::from_value casting v to i64 behaves consistently between json and pack).
+// Observed: pack::read into Array<Any> leaks raw [AMARK, "M", 42]: it prints as "M(42)" yet fails `== M(42)`, matches no select arm (neither M, i64, nor Array<Any>), and fails cast<i64>; meanwhile Outer::from_value succeeds in json (Outer(Inner(42))) and fails in pack with `InvalidCast("can't cast Inner(…) to Outer: can't cast Inner(…) to i64: no primitive holds it")`.
+use pack;
+use json;
+
+type M = Abstract<i64>;
+impl Cast for M {};
+
+type Inner = Abstract<i64>;
+impl Cast for Inner {};
+
+type Outer = Abstract<Inner>;
+impl Cast for Outer {
+    let to_value = |o: Outer| o.0;
+    let from_value = |v: Any| select cast<i64>(v) {
+        error as e => e,
+        n => Outer(Inner(n))
+    }
+};
+
+let arr: Array<Any> = pack::read(pack::write_bytes([M(42)])$)$;
+let leaked = arr[0]$;
+let real: Any = M(42);
+let json_outer: Result<Outer, json::ReadError> = json::read(json::write_str(Outer(Inner(42)))$);
+let pack_outer: Result<Outer, pack::ReadError> = pack::read(pack::write_bytes(Outer(Inner(42)))$);
+{
+    leaked_str: "[leaked]",
+    eq_real: leaked == real,
+    sel_leaked: select leaked { M as _ => "M", i64 as _ => "i64", Array<Any> as _ => "arr", _ => "unmatchable" },
+    cast_leaked: cast<i64>(leaked),
+    cast_real: cast<i64>(real),
+    json_outer,
+    pack_outer
+}

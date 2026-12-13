@@ -1,0 +1,16 @@
+// MapRef (and bytes ArrayRef/ArraySlice) fail to fuse under #[native] through a type alias
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-data-map-typedef-map-bytes-native.gx
+//
+// Expected:
+//   AGREE (trace): `Dict` is a transparent alias for `Map<string, i64>`, so `#[native] d{"a"}$` compiles and fuses just like `Map<string, i64>`.
+//
+// Observed:
+//   DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([0:1])
+//   jit: CompileErr(... #[native] expression did not fully fuse to native code: - map-ref source of type Dict isn't a Map)
+
+type Dict = Map<string, i64>;
+let f = |d: Dict| #[native] d{"a"}$;
+f({ "a" => 1 })

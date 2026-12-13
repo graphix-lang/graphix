@@ -1,0 +1,15 @@
+// Solving::meet returns Bottom from a Bottom-bound union member, falsely refusing valid programs
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-meet-bottom-member.gx
+//
+// Expected:
+//   --check exits 0 (as it does for `let p: i64 = str::parse("1")$; (p, opt::is_some(p))`)
+//   and running evaluates to `(1, true)`.
+//
+// Observed:
+//   --check exits 1:
+//   the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes
+let p = str::parse("1")$;
+let a: i64 = p;
+(a, opt::is_some(p))

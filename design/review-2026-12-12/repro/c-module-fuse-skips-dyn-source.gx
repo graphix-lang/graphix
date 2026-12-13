@@ -1,0 +1,15 @@
+// Title: Module::fuse skips Body::Dynamic::source, causing interp != jit divergence on #[native] inside source
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-module-fuse-skips-dyn-source.gx
+// Expected: Both interp and jit agree and produce `(null, 2)`.
+// Observed: `graphix-fuzz check` exits 1 with `DIVERGENCE — fusion/JIT bug (interp != jit)`: interp produces `Trace([0:(null, 2)])`, while jit fails to compile with `attribute in a position the fusion pass cannot check`.
+
+let n = 1;
+let f = |x: i64| x + 1;
+let st = mod m dynamic {
+  sig { val x: i64 };
+  source {
+    let k = #[native] f(n);
+    "let x = [k]"
+  }
+};
+(st, m::x)

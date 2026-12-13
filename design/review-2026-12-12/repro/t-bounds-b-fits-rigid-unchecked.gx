@@ -1,0 +1,17 @@
+// bounds::fits skips predicate checks while declared variables are rigid (SIGABRT / UB)
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-fits-rigid-unchecked.gx
+//   timeout -s KILL 5 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-b-fits-rigid-unchecked.gx
+//
+// Expected:
+//   --check rejects `impl T for i64 { let f = helper }` because `str::parse` requires `'a: Concrete + NoError`, which `T::f` does not declare.
+//
+// Observed:
+//   --check exits 0. Running aborts (exit 134, SIGABRT) with `misaligned pointer dereference: address must be a multiple of 0x8 but is 0x2a` in `arcstr::ArcStr` because `str::parse("42")` elaborates with `'a = _` (Bottom) as `Value::I64(42)` into a `KernelType::String` slot and the JIT dereferences `0x2a` as an `ArcStr`.
+
+let helper = |s: i64| str::parse("42");
+trait T { val f: fn(self) -> Result<'a, `ParseError(string)> };
+impl T for i64 { let f = helper };
+let res: Result<string, `ParseError(string)> = T::f(1);
+str::len(res$)

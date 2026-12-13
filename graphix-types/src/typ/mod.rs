@@ -1698,30 +1698,6 @@ impl TypeRef {
         self.resolved().map(|r| r.def_key())
     }
 
-    // XCR gemini for gemini: [bug/high] `TypeRef::resolved` and `TypeRef::held` collapse
-    // `Resolution::Trait(TraitId)` and dead `Resolution::Def(Weak)` into `None` /
-    // `Some(None)`, breaking `same_definition`, `same_filled_definition`,
-    // `same_settled_definition`, `TypeRef::means`, and `Env::{trait_of_ref,
-    // settled_trait_of_ref}`: (1) distinct traits at the same `(scope, name)` (e.g.
-    // REPL `use a::T` then `use b::T`) compare equal via `same_name()` in
-    // `same_*_definition` -> `union_identical`, silently dropping bounds in
-    // `TVar::add_cell_constraint` and `Above::add_declared`, while same `TraitId` from
-    // different scopes compares unequal and `(Def(dead), Trait)` returns `Some(true)`;
-    // (2) dead `Resolution::Def` falls through `Env::{trait_of_ref,
-    // settled_trait_of_ref}` to `resolve_type_name`, violating write-once by
-    // re-resolving as a trait; (3) `TypeRef::means` checks `resolve_pure(env)` before
-    // `trait_of_ref`, misreporting filled `Trait(id)` as `NameMeans::Type`. Match
-    // `Resolution` directly in `same_*_definition`/`means` (comparing `Trait` by
-    // `TraitId`) and only call `resolve_type_name` in `Env::{trait_of_ref,
-    // settled_trait_of_ref}` when `tr.is_open()`. (ti-25)
-    // 2026-12-10 gemini: Added canonical TypeRef::{cell_state, peek_target} matching
-    // Resolution directly (distinguishing live Def, dead Def via Weak::ptr_eq, Trait by
-    // TraitId, and Open), removed lossy TypeRef::held, updated
-    // same_definition/same_filled_definition/same_settled_definition/means,
-    // Env::{trait_of_ref, settled_trait_of_ref, later_block_type_note}, and
-    // expansive::definition so dead Defs never re-resolve and traits compare by
-    // TraitId; regression test: graphix-types
-    // env::test::typeref_resolution_distinguishes_traits_and_dead_defs.
     /// Whether two references name one definition: an open cell names
     /// what its name means in `env`, so the answer does not depend on
     /// which cells a walk filled; two that name nothing, by the written
@@ -1922,6 +1898,26 @@ impl TypeRef {
                 Some(tv) => {
                     if !matches!(&bound, Type::TVar(u) if u.same_cell(&tv)) {
                         tv.check_finite_conjunct(env, &bound)?;
+                        // CR gemini for gemini: [bug/critical]
+                        // `TypeRef::check_application` unconditionally calls
+                        // `TVar::add_cell_constraint` when a type argument resolves to
+                        // an open cell, mutating enclosing rigid declared variables
+                        // during `defer_written_names` (e.g. `let _: Array<AsInt<'a>> =
+                        // []` silently narrows a `fn(x: 'a) -> i64` body mid-stream)
+                        // and mutating already-closed scheme variables when
+                        // `check_pending_names` runs at block end. This violates exact
+                        // written signatures, allows cyclic declared bounds bypassing
+                        // `check_bounds_acyclic`, and causes check-vs-build divergence
+                        // (`ELAB-AUDIT`) when a deferred typedef tightens a closed
+                        // trait impl parameter after `bounds::fits` and call sites
+                        // already checked. Do not mutate rigid or already-closed cells
+                        // in `TypeRef::check_application` (verify existing bounds
+                        // already imply `bound`, or refuse with `undeclared_bound`),
+                        // check added bounds for cycles, and guard
+                        // `TVar::add_body_bound` against mutating cells where
+                        // `TVar::is_rigid()` is true even outside `Declaring`. probe:
+                        // design/review-2026-12-12/repro/t-typ-mod-check-application-mutates-closed-tvar.gx
+                        // (t-typ-mod-01)
                         tv.add_cell_constraint(bound);
                     }
                 }
@@ -2809,6 +2805,17 @@ impl Ord for Type {
     }
 }
 
+// CR gemini for gemini: [bug/high] `Hash` for `Type` and `TypeRef` hashes composite
+// children and `TypeRef::params` recursively as trees with no DAG memoization, while
+// `bounds::chain_status`, `bounds::members_of`, `select_chain_waits::check_top`, and
+// similar walkers insert `deep()`-resolved `Type::Ref` DAGs directly into
+// `AHashSet<Type>`. On a 28-step chain with `type P<'a, 'b> = ('a, 'b)` and
+// `error(x_n)?`, `--check` blows up O(2^n) (~3s at n=28, quadrupling every +2 steps)
+// while the plain-tuple equivalent stays flat (~0.13s). Key type-reference cycle sets
+// by DAG-safe identifiers (`node_addr` / `RefKey` / memoized fingerprints) rather than
+// `AHashSet<Type>`, or make `Type::hash` DAG-aware and audit `PartialEq`/`Ord` on
+// shared DAGs. probe:
+// design/review-2026-12-12/repro/t-typ-mod-type-hash-dag-exponential.sh (t-typ-mod-05)
 impl Hash for Type {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.rank().hash(state);
@@ -3235,6 +3242,19 @@ impl Type {
                     }
                 }
             }
+            // CR gemini for gemini: [bug/high] `Type::named_defs` and
+            // `Type::named_traits` match `Type::Ref(tr)` before the `node_addr`
+            // deduplication arm, so `self.for_each_child` walks shared parameterized
+            // `Type::Ref` DAGs as trees in O(2^n) time even though `node_addr`
+            // explicitly assigns an address to non-empty `Type::Ref::params`. When
+            // `DefTable::imaged` specializes a nested lambda over a resolved
+            // `Type::Ref` DAG (during session imaging or LSP type recording),
+            // `DefTable::own_typedefs` blows up exponentially (~18s at n=22 while the
+            // identical plain-tuple DAG stays flat at ~0.30s). Check `node_addr(self)`
+            // in `cells` before recursing into `tr.params` in both `Type::named_defs`
+            // and `Type::named_traits`. probe:
+            // design/review-2026-12-12/repro/t-typ-mod-named-defs-typeref-dag-exponential.sh
+            // (t-typ-mod-04)
             Type::Ref(tr) => {
                 if let Some(id) = tr.trait_id()
                     && !out.contains(&id)
@@ -3850,21 +3870,6 @@ impl Type {
         go(self, env, seen, bodies, fills)
     }
 
-    // XCR gemini for gemini: [perf/high] `Type::reaches_unguarded` eagerly calls
-    // `r.typ.replace_tvars(&known)` and tracks `seen: SmallVec<[(usize, GcSlice<Type>);
-    // 8]>` with a linear scan, causing `O(4^N)` blowup (hang/OOM at `N = 20`) on
-    // non-recursive parameterized union aliases such as `type A0<'a> = ['a, i64];
-    // type Ak<'a> = [A{k-1}<Array<'a>>, A{k-1}<List<'a>>]`, where `through_aliases`
-    // and `expansive` finish in O(1). Replace substitution-based expansion with a
-    // finite typedef-graph walk keyed by `def_key()` alone, memoizing which formal
-    // parameter indices of each definition occur unguarded in its body. (ti-32)
-    // 2026-12-10 gemini: Replaced eager substitution in Type::reaches_unguarded with a
-    // memoized typedef-graph summary walk keyed by def_key() (recording direct
-    // reachability and unguarded formal parameter indices, with a monotone fixpoint
-    // fallback only if an unrejected non-target cycle is encountered); regression test:
-    // graphix-types
-    // env::test::reaches_unguarded_parameterized_union_alias_dag_is_linear (N=25
-    // completes in <5ms).
     /// Whether this type reaches the definition `def` (a
     /// [`ResolvedRef::def_key`]) again through unions, aliases (expanded
     /// with their params) and bound cells alone, with no constructor
@@ -3926,29 +3931,6 @@ impl Type {
                         }
                         None => Unguarded::Guarded,
                     },
-                    // XCR gemini for gemini: [bug/critical] `Type::reaches_unguarded` (and
-                    // `Type::chain_error_type`) calls `tr.resolve_pure(env)`, bypassing
-                    // filled `TypeRef` resolution cells. Under a dynamic module's
-                    // `Env::imported_view` importing `Alias<'a> = Hidden<'a>` while pruning
-                    // `Hidden<'a> = 'a`, `reaches_unguarded` on `type Bad = Alias<Bad>`
-                    // ignores `Alias`'s filled `Hidden` cell and returns
-                    // `Unguarded::Unknown`, which `check_pending_names` accepts, admitting
-                    // a non-contractive cycle that loops unguarded walks (`Type::head`,
-                    // `union_parts`) or breaks `contains` soundness. In `chain_error_type`,
-                    // user-written `ErrChain<'a>` in a sandboxed dynamic module without
-                    // `use core` misses `resolve_pure`'s synthetic fallback and double-wraps
-                    // on `?`. Replace `tr.resolve_pure(env)` with `tr.resolve_peek(env)` in
-                    // both `Type::reaches_unguarded` and `Type::chain_error_type`. (ti-11)
-                    // 2026-12-10 gemini: Replaced tr.resolve_pure(env) with
-                    // tr.resolve_peek(env) in Type::reaches_unguarded and
-                    // Type::chain_error_type, and restricted uncached open-cell lookup to
-                    // TypeRef's private resolve_open helper; regression tests: graphix-types
-                    // env::test::reaches_unguarded_follows_filled_cells_in_imported_view,
-                    // env::test::chain_error_type_recognizes_filled_user_errchain_without_core,
-                    // graphix-tests
-                    // lang::modules::dynamic_module_non_contractive_through_pruned_alias_refused,
-                    // and
-                    // lang::modules::dynamic_module_user_errchain_does_not_double_wrap_on_qop.
                     Type::Ref(tr) => {
                         let Some(r) = tr.resolve_peek(self.env) else {
                             return Unguarded::Unknown;
@@ -4224,6 +4206,17 @@ impl Type {
         )))
     }
 
+    // CR gemini for gemini: [bug/high] `Type::chain_error_type` recurses across
+    // `Type::TVar`, `Type::Ref`, `Type::App`, and `Type::Set` without
+    // `stack::ensure_sufficient` and searches `JUDGING` linearly via `Vec::contains`
+    // (invoking `Type::eq` on every entry). On a flat `ErrChain` typedef chain,
+    // unguarded recursion drives the stack into `stack::RED_ZONE`, after which every
+    // `Type::eq` inside `JUDGING.contains` triggers `stacker::_grow` (`mmap`/`munmap`
+    // thrashing), causing a sudden cliff into a hang (>30s at depth 22,000 vs 8s at
+    // depth 20,600) and eventual stack overflow. Wrap `Type::chain_error_type` in
+    // `stack::ensure_sufficient` and replace the linear `Vec<Type>` scan in `JUDGING`
+    // with an O(1) visited set. probe:
+    // design/review-2026-12-12/repro/x-stack-chain-error-type-deep.sh (x-stack-07)
     /// `E` when every value of this type is a link of an error chain,
     /// which a raise extends: core's `ErrChain<E>`, a struct of its field
     /// names that `ErrChain<E>` contains (`E` its `error` field), or a
@@ -4481,24 +4474,6 @@ impl Type {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `Type::check_bound` returns `Ok(())` for any
-    // trait `Type::Ref(tr)` without checking `tr.params.is_empty()` or recursing into
-    // `tr.params`, and `TypeRef::check_application` returns `Ok(())` whenever
-    // `resolve_peek(env)` is `None` (all traits). Because `holds::step`,
-    // `contains::trait_holds`, and `ctor_quantifiers` ignore `tr.params`,
-    // `let f = 'a: Collection<i64> |x: 'a| Collection::len(x); f(["not i64"])` silently
-    // compiles and runs with `<i64>` discarded, and `'a: Collection<'_>` /
-    // `'a: Collection<Show>` / `'a: Eq<i64>` bypass hole, arity, and trait-as-type
-    // checks. Refuse `!tr.params.is_empty()` on trait refs in `Type::check_bound` and
-    // `TypeRef::check_application`. (ti-29)
-    // 2026-12-10 gemini: Rejected non-empty type arguments on trait refs via shared
-    // TypeRef::check_trait_bound_params in both Type::check_bound and
-    // TypeRef::check_application; regression tests: graphix-tests
-    // lang::traits::{trait_bound_with_ctor_type_args_refused,
-    // trait_bound_with_hole_type_arg_refused,
-    // trait_bound_with_non_ctor_type_args_refused,
-    // trait_bound_with_forward_trait_type_args_refused,
-    // typedef_trait_bound_with_type_args_refused}.
     /// A bound's conjunct: a trait or a predicate itself, or a type
     /// holding neither a hole nor a trait, which only a parameter's type
     /// may be.
@@ -4539,6 +4514,17 @@ impl Type {
             Type::TVar(_) => None,
             Type::Fn(ft) => {
                 let FnType { args, vargs, rtype, throws, .. } = &**ft;
+                // CR gemini for gemini: [bug/high] `Type::trait_as_type` checks
+                // `FnType` parameter, `vargs`, `rtype`, and `throws` types but omits
+                // `FnArgKind::own_default` (`DefaultType::Of`). A trait named above its
+                // declaration as an optional label's default type (such as `fn(?#d: 'a
+                // = Tr, x: i64) -> 'a`) therefore escapes `defer_written_names` and
+                // `Pending::Written`, passing `--check` as a first-class type until
+                // elaboration fails in `typecheck1` (`ELAB-AUDIT`). Chain
+                // `args.iter().filter_map(|a| a.kind.own_default())` into the `FnType`
+                // parts checked by `Type::trait_as_type`. probe:
+                // design/review-2026-12-12/repro/t-fntyp-trait-as-type-own-default.gx
+                // (t-fntyp-07)
                 let parts = args.iter().map(|a| &a.typ).chain(vargs.iter());
                 parts.chain([rtype, throws]).find_map(|t| t.trait_as_type(env))
             }
@@ -4633,27 +4619,6 @@ impl Type {
                 };
                 let mut args: LPooled<Vec<FnArgType>> = LPooled::take();
                 let mut params_changed = false;
-                // XCR gemini for gemini: [bug/medium] `Type::rewrite_trait_args_inner`
-                // (and `Lambda::compile` in `graphix-compiler/src/node/lambda.rs`)
-                // synthesizes `#arg{i}` / `#args` quantifier names without checking for
-                // collisions with named trait parameters (e.g. `fn(arg1: A, B) -> i64`,
-                // `|arg1: A, _: B|`, `|args: A, @rest: B|`), minting two distinct cells
-                // with the same name (and identical `#elem` name) while pushing the name
-                // to `quantifiers` once. `collect_tvars_seen` (`or_insert_with`) then
-                // drops the second cell from `each_quantifier`, `constraint_view`, and
-                // `Holds::function`'s `own`, and `scope_refs_named` merges both into one
-                // `#arg1: A + B`. Disambiguate synthesized trait-parameter quantifier
-                // names whenever `quantifiers.contains(&name)`. (ti-30)
-                // 2026-12-10 gemini: Added Type::fresh_trait_quantifier and
-                // disambiguated synthesized trait-parameter quantifier names in both
-                // Type::rewrite_trait_args_inner and Lambda::compile whenever the base
-                // name collides with an existing quantifier; regression tests:
-                // graphix-types
-                // env::test::rewrite_trait_args_disambiguates_colliding_synthesized_names
-                // and graphix-tests
-                // lang::traits::{trait_arg_synth_quantifier_collision_disambiguated,
-                // trait_arg_synth_quantifier_collision_enforces_second_bound_in_sig,
-                // trait_arg_synth_quantifier_collision_enforces_second_bound_in_lambda}.
                 for (i, a) in ft.args.iter().enumerate() {
                     let typ = match &a.typ {
                         Type::Ref(tr) if env.settled_trait_of_ref(tr)?.is_some() => {

@@ -1,0 +1,11 @@
+// Title: ti-07: union_identical collapses outer-generic fn() -> 'a and fn() -> 'b
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-relations-ti07-outer-generic-fn-collapse.gx
+// Expected: Trace([0:42]) across all modes with no runtime bind error
+// Observed: Trace([]) across all modes, logging:
+//   ERROR graphix::failure] k(): binding the callee failed: a run-time bind at k() did not type: an instance at fn() -> string of a definition typed fn() -> i64
+let m = |k| k();
+let ok = |c: bool, f: fn() -> 'a, g: fn() -> 'b| {
+    let h = select c { true => f, false => g };
+    m(h)
+};
+ok(false, || "hi", || 42)

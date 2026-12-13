@@ -1,0 +1,24 @@
+// Title: Writes::write skips writes under nested glob imports, breaking written_formal_names
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-bind-writes-glob-live.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-writes-glob-live.gx
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-bind-writes-glob-live.gx
+//
+// Expected:
+//   `x` is written by `x <- "hello"` inside the block, so `written_formal_names` must report
+//   `x` and keep its instantiated parameter type at `[i64, string]`. Both interpreter and JIT
+//   should produce `true` then `false`.
+//
+// Observed:
+//   `--check` exits 0; `--no-fusion` prints `true` then `false`; default JIT panics the
+//   runtime thread at `graphix-compiler/src/fusion/kernel.rs:316`:
+//     `kernel param x: runtime String("hello") does not match the compiled Scalar(I64) slot`
+//   `graphix-fuzz check` aborts (exit 134).
+
+let f = |x: [i64, string]| {
+    let u = { use str::*; x <- "hello"; 0 };
+    x == 1
+};
+let apply = |h: fn(x: i64) -> bool| h(1);
+apply(f)

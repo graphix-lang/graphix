@@ -1,0 +1,52 @@
+// SeqMachine awaited() and forget_before leak nested seq awaits, miss *r targets, and trust MOVED stamps
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-select-seq-awaited-tracking-bugs.gx
+// Expected: ([(1, 20)], [10], []) — (1) await(*r) waits past pre-run 10 & 20 so only Run 1 gets 20; (2) outer live(once(ev)) is not wiped by an untaken nested seq's await(ev); (3) await(ev2) does not complete on a pre-run fire stamped by a quiet MOVED wake
+// Observed: ([(1, 10), (2, 20)], [], [11]) — all three invariants fail
+
+let step = 0;
+step <- select step { n if n < 18 => n + 1, _ => never() };
+
+// (1) await(*r) completes on pre-run / between-run fires because awaited() misses runtime Deref targets
+let ev1 = 0;
+let r1 = &ev1;
+ev1 <- select step { 1 => 10, 7 => 20, _ => never() };
+let go1 = select step { 4 => 1, 10 => 2, _ => never() };
+let s_deref = seq go1 { let x = await(*r1); (go1, x) };
+let l_deref = []; l_deref <- s_deref ~ array::push(l_deref, s_deref);
+
+// (2) untaken nested seq's await(ev2) wipes outer seq's live(once(ev2)) because awaited() enters SeqMachine
+let ev2 = never();
+let inner_go = never();
+ev2 <- select step { 1 => 10, _ => never() };
+let go2 = select step { 4 => 1, _ => never() };
+let s_nested = seq go2 {
+    let a = live(once(ev2));
+    let _ = select false {
+        true => seq inner_go { await(ev2) },
+        false => 0
+    };
+    a
+};
+let l_nested = []; l_nested <- s_nested ~ array::push(l_nested, s_nested);
+
+// (3) quiet MOVED wake updates store stamp and tricks forget_before into keeping a pre-run fire
+let outer = true;
+outer <- select step { 3 => false, 5 => true, _ => never() };
+let src = 0;
+src <- select step { 1 => 10, _ => never() };
+let h = never();
+let _ = select outer {
+    true => {
+        let inner = src + 1;
+        h <- once(inner) ~ (|u: i64| inner);
+        0
+    },
+    false => 0
+};
+let ev3 = h(0);
+let go3 = select step { 6 => 1, _ => never() };
+let s_moved = seq go3 { await(ev3) };
+let l_moved = []; l_moved <- s_moved ~ array::push(l_moved, s_moved);
+
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+select step { 17 => (l_deref, l_nested, l_moved), _ => never() }

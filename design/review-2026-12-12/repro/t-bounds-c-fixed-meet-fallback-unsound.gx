@@ -1,0 +1,21 @@
+// Solving::fixed meet-error fallbacks drop conflicting upper bounds on made_at cells
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-fixed-meet-fallback-unsound.gx
+//   /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/t-bounds-c-fixed-meet-fallback-unsound.gx
+//
+// Expected:
+//   --check refuses the program because `p` (parsed as `i64`) flows via `v` into `first(v, "s")`
+//   and `str::len(s)` (which requires `string`), and the verdict must not depend on statement order.
+//
+// Observed:
+//   --check exits 0 (and --expand exits 0), while moving `let a: i64 = v` below `let p = ...`
+//   causes --check to refuse. Running aborts the JIT runtime (exit 134):
+//   graphix_arcstr_clone: null ArcStr — JIT codegen bug
+let first = |x: 'a, y: 'a| -> 'a x;
+let v = never();
+let a: i64 = v;
+let p = str::parse("1")$;
+v <- p;
+let s = first(v, "s");
+str::len(s)

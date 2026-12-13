@@ -1,0 +1,14 @@
+// Title: holds_its_form accepts &mut Any over declared type variable (runtime panic / type corruption)
+// Command: timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-b-mut-any-tvar.gx
+// Expected: compile error refusing `&mut Any` test over declared type variable `'a` (cannot distinguish `&i64` from `&mut Any`)
+// Observed: `--check` succeeds; at runtime `*r <- r ~ "boom"` writes String("boom") into read-only `n: i64` and panics JIT at graphix-compiler/src/fusion/kernel.rs:316 (`runtime String("boom") does not match the compiled Scalar(I64) slot`)
+
+let f = 'a: Any |x: 'a| select x {
+    &mut Any as r => { *r <- r ~ "boom"; 0 },
+    _ => 1
+};
+let n: i64 = 1;
+let _ = f(&n);
+let out = n + 1;
+sys::exit(sys::time::after_idle(duration:150.ms, 0));
+out

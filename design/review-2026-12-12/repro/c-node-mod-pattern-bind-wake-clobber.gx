@@ -1,0 +1,24 @@
+// Title: PatternNode::bind_event clobbers a written select pattern bind on wake (dropping even a live same-cycle write)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-node-mod-pattern-bind-wake-clobber.gx
+// Expected: Cycles 5, 6, 7 output `(5, 99)`, `(6, 99)`, `(7, 99)` because `*rx <- 99` fires in cycle 5 while the scrutinee `a` is quiet on wake.
+// Observed: Cycles 5, 6, 7 output `(5, 10)`, `(6, 10)`, `(7, 10)` — `PatternNode::bind_event` overwrites `event.variables[x]` and `rt.store[x]` with `Tag::MOVED(10)`, dropping the live write.
+
+let arm = true;
+let a = 10;
+let rx = never();
+let step = 0;
+step <- select step {
+    0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
+};
+*rx <- select step { 4 => 99, _ => never() };
+arm <- select step { 2 => false, 4 => true, _ => never() };
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(step, select arm {
+    true => select a {
+        x => {
+            rx <- once(x) ~ &mut x;
+            x
+        }
+    },
+    false => -1
+})

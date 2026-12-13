@@ -1,0 +1,9 @@
+// Title: Abstract union patterns skip struct realignment, causing coverage holes and bottom
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-pattern-abstract-union-realign.gx
+// Expected: Trace([0:42])
+// Observed: Trace([]) in both Interp and JIT with "no arm matches abstract:...: a coverage hole in the check"
+type W<'a> = Abstract<'a>;
+let x: [W<{a: i64, b: i64}>, W<{a: i64, b: i64, c: i64}>] = W({a: 1, b: 42});
+select x {
+    W({b, ..}) => b
+}

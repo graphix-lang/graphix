@@ -1,0 +1,17 @@
+// Title: receiver_constructor and Type::app_split reject aliased constructor receivers that --check accepts
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/c-traits-receiver-constructor-alias.gx
+// Expected: AGREE (trace) with (1, 3, 1, 1) — every form decomposes to Array<'_> or Map<i64, '_>.
+// Observed: DIVERGENCE — the check accepted what the build refused:
+//   "cannot resolve Collection::len: U is not a type constructor"
+//   (and independently fails on 2-hop bare alias B, [Map<K, i64>, Map<i64, string>], and [M<i64>, Map<i64, string>]).
+
+type U = [Array<i64>, Array<string>];
+type A = Array<i64>;
+type B = A;
+type K = i64;
+type M<'a> = Map<i64, 'a>;
+let x1: U = [1];
+let x2: B = [1, 2, 3];
+let x3: [Map<K, i64>, Map<i64, string>] = { 1 => 2 };
+let x4: [M<i64>, Map<i64, string>] = { 1 => 2 };
+(Collection::len(x1), Collection::len(x2), Collection::len(x3), Collection::len(x4))

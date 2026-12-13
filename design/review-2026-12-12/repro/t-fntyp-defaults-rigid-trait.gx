@@ -1,0 +1,13 @@
+// Title: Solving::apply refuses rigid trait-bounded receiver calling a trait method omitting an optional labeled argument
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-fntyp-defaults-rigid-trait.gx
+// Expected: accepted (exit 0); call(0, 5) evaluates to 6
+// Observed: rejected (exit 1) with "calling a method needs its type known here: annotate the binding"
+
+trait Tr {
+    val m: fn(?#d: i64, self, x: i64) -> i64
+};
+impl Tr for i64 {
+    let m = |#d = 1, s, x| d + x
+};
+let call = |v: Tr, x: i64| -> i64 Tr::m(v, x);
+call(0, 5)

@@ -1,0 +1,13 @@
+// Title: ti-31: FnType::cow_polarized corrupts DefaultType::Param when only param changes
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-relations-ti31-cow-polarized-param-default.gx
+// Expected: AGREE with Trace([0:(42, 0)])
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit):
+//   interp: Trace([0:(42, 0)])
+//   jit:    Trace([0:(0, 0)])  (fused=2)
+type W<'a> = Abstract<'a>;
+let h = |cb: fn(?#opt: _) -> i64| 0;
+let run = |x: [W<fn(cb: fn(?#opt: _) -> i64) -> i64>, i64]| select x {
+    W(g) => 42,
+    _ => 0
+};
+(run(W(h)), run(7))

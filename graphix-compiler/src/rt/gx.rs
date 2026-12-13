@@ -731,7 +731,7 @@ impl GX {
         Ok(())
     }
 
-    // XCR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
+    // CR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
     // program roots or drop newly queued program wakeups. `GX::do_cycle` parks
     // pre-existing program roots from `ctx.rt.updated` via `Sessions::park`, runs
     // `GX::update_nodes` without filtering by `Sessions::owns`, and then clears
@@ -749,6 +749,24 @@ impl GX {
     // entries added to ctx.rt.updated alongside parked (merging init flags) at cycle
     // end. Regression test: graphix-compiler tests/rt
     // runtime_api::held_debugger_cycle_neither_runs_program_roots_nor_drops_wakeups.
+    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The `rt-07` fix
+    // retains non-debugger program roots in `ctx.rt.updated` across held (`quiet`)
+    // debugger cycles and then increments `ctx.rt.cycle` at cycle end without
+    // re-marking their walk-pruning boundaries when the program resumes. Any `Prune`
+    // boundary marked before or during a held cycle (via `Sessions::park`,
+    // `RtView::notify_set`, `deliver` with `Notify::Roots`, or
+    // `GX::readers_in_other_roots` on a `!r.late` reader such as `Callee::Imaged`)
+    // keeps the older cycle stamp, so on resume `Prune::can_skip` sees a stale stamp
+    // under `View::Cycle` and silently skips the woken subtree (or panics under
+    // `GRAPHIX_PRUNE=audit`, while `ctx.event.clear()` also drops the fire for `s > i
+    // && held_program && !r.late`). Independently, `GXRt::notify_set` inserts
+    // `r.root` into `self.updated` without calling `r.mark(self.cycle)`, so direct
+    // embedder calls via `GXHandle::with_ctx` fail to mark `Prune`-wrapped subtrees
+    // even when unpaused. Mark readers in `GXRt::notify_set` (keeping an internal
+    // `notify_marked` helper for `RtView::notify_marked_var`), and route deferred
+    // non-debugger boundary wakeups across held cycles through `GXRt::late_pollers`
+    // (or record and re-mark parked boundaries in `GX::deliver_late` on resume).
+    // Found by reading; not run.
     /// One cycle's updates of the scheduled roots; what fired goes into
     /// `batch`.
     fn update_nodes(&mut self, quiet: bool, batch: &mut GPooled<Vec<GXEvent>>) {
@@ -1030,6 +1048,19 @@ impl GX {
         if let Some(tr) = self.trace.as_mut() {
             tr.cycle_end(self.ctx.rt.cycle, worked);
         }
+        // CR gemini for gemini: [bug/high] `GX::do_cycle` increments `ctx.rt.cycle`
+        // even on quiet debugger cycles (`eval`, `set`, or `break ... == ...` while
+        // held). When a `seq` block's trigger and awaited event fire in cycle `C`, its
+        // reset queues `pc <- 0` for the next program cycle, where
+        // `SeqMachine::update_serial` calls `TrackedFires::forget_before` with
+        // `ctx.rt.cycle().saturating_sub(1)` assuming the trigger ran in `cycle - 1`.
+        // Any quiet cycle during the hold advances `ctx.rt.cycle` past `C + 1`, wiping
+        // the pending fire from `C` so `await` drops events and changes program output
+        // in both engines. Track the last non-quiet program cycle on `GXRt` (or record
+        // the trigger's cycle in `SeqMachine`) and pass that to
+        // `TrackedFires::forget_before` instead of `ctx.rt.cycle().saturating_sub(1)`;
+        // probe: design/review-2026-12-12/repro/x-debugger-quiet-cycle-await.sh
+        // (x-debugger-03)
         self.ctx.rt.cycle += 1;
         if !interrupted {
             if !batch.is_empty() {
@@ -1087,7 +1118,37 @@ impl GX {
     /// logging one that does not: the nodes and kernels that read `id` were
     /// compiled for that type.
     fn admits(&self, id: BindId, v: &Value) -> bool {
+        // CR gemini for gemini: [bug/critical] `GX::admits` and debugger `Command::Set`
+        // check `env.by_id` only for the single target `BindId`, ignoring narrower
+        // bindings joined to the same runtime variable via `StaticCallees::join` (such
+        // as an implementation `let x: i64` exported under a widened interface `val x:
+        // [i64, string]`). Writing a value that fits the widened outer `val` delivers
+        // it directly into the shared runtime variable read by internal nodes and fused
+        // kernels compiled for the narrower inner type, panicking the runtime thread in
+        // `FusedKernel` on scalar inputs or silently corrupting results in composite
+        // fused kernels. Check every `BindId` returned by `StaticCallees::variable` in
+        // `GX::admits` (and route `Command::Set` through the same check) so a write is
+        // admitted only if every live binding sharing the variable accepts it; probe:
+        // design/review-2026-12-12/repro/c-rt-admits-widened-val.sh (c-rt-02)
         match self.ctx.env.by_id.get(&id) {
+            // CR gemini for gemini: [bug/critical] `GX::admits`, `check_args`, and
+            // debugger `Command::Set` (which also discards `out.typ` returned by
+            // `Session::value_of`) validate untyped external values with `Type::is_a`
+            // using empty `IsAFlags`. In `Type::is_a_int`, `Type::Bottom` and unbound
+            // `Type::TVar` admit every value (including in nested positions like
+            // `Array<_>`), `Type::ByRef` admits any reference regardless of referent
+            // type or `&` vs `&mut` mutability, and `Type::Fn` admits any lambda
+            // regardless of signature. Injecting ill-typed values into `_` or
+            // `Array<_>` bindings, swapping `&mut string`/`&i64` into `&mut i64`, or
+            // setting a mismatched lambda panics the runtime thread in `FusedKernel`,
+            // silently computes wrong results in composite fused kernels, or mutates
+            // immutable bindings. Replace `Type::is_a` at all external boundaries with
+            // a dedicated admission check (not bare `IsAFlags::Strict`, which rejects
+            // `Type::Any`) that keeps `Type::Any` open, rejects `Type::Bottom` and
+            // unbound `TVar`s, checks `LambdaDef::typ` for `Type::Fn`, and verifies
+            // reference mutability and referent type (including static compatibility
+            // against `out.typ` in `Command::Set`); probe:
+            // design/review-2026-12-12/repro/c-rt-admits-is-a-unsound.sh (c-rt-01)
             Some(b) if !b.typ.is_a(&self.ctx.env, v) => {
                 error!("a write of {v} to {} was refused: it is not a {}", b.name, b.typ);
                 false
@@ -1153,6 +1214,20 @@ impl GX {
                 if self.ctx.control.interrupted() {
                     return;
                 }
+                // CR gemini for gemini: [bug/critical] `GX::set_deref` validates
+                // untyped embedder place patches (`EmbedderWrite::Patch`) eagerly
+                // against the pre-batch stored root and fails open via
+                // `patched.is_none_or(...)`, while `GX::deliver` computes and delivers
+                // `VarUpdate::Patch` with no `GX::admits` check. If the root currently
+                // has no stored value (e.g., a bottom struct initialized by a queued
+                // `set`), if `patch_value` fails against a stale pre-batch root (e.g.,
+                // an empty array resized by a queued `set`), or if a queued write
+                // changes a union root's variant before delivery, an ill-typed value
+                // bypasses `GX::admits` and is delivered into the typed root, crashing
+                // fused kernels or corrupting typed state. Remove the racy eager
+                // `patch_value` check from `GX::set_deref` and validate the produced
+                // root with `GX::admits` inside `GX::deliver` for untyped embedder
+                // patches (`writer.is_none()`). Found by reading; not run. (c-rt-03)
                 if patched.is_none_or(|root| self.admits(id, &root)) {
                     sets.push(EmbedderWrite::Patch(id, path, v))
                 }
@@ -1214,24 +1289,6 @@ impl GX {
         )
     }
 
-    // XCR gemini for gemini: [bug/high] Budget and interrupt bypass when patching a
-    // map keyed by an `Abstract` type with a user `Ord`/`Eq` impl. Both
-    // `GX::deliver` (called from `GX::deliver_pending` in `GX::do_cycle` before
-    // `crate::with_control`) and `GX::set_deref` (called from `process_input_batch`
-    // outside `crate::with_control`) run `coretraits::with_hooks` around
-    // `place::write_path`. With `CONTROL` TLS null, user `Ord::cmp`/`Eq::eq` code
-    // sees `stack::interrupted() == false`, `stack::grow_exceeds_budget() == false`,
-    // `stack::activation_born() == None`, and forked work inherits `in_cycle = false`,
-    // so a diverging or recursive impl bypasses `GXHandle::interrupt()`/`abort()`,
-    // `GRAPHIX_STACK_BUDGET`, and `GRAPHIX_ACTIVATION_BUDGET` and hangs or OOMs the
-    // runtime thread. Wrap `GX::deliver_pending` (or the `coretraits::with_hooks`
-    // blocks in `GX::deliver` and `GX::set_deref`) in `crate::with_control` and
-    // check `self.ctx.control.interrupted()` immediately after. (rt-01)
-    // 2026-12-10 gemini: Wrapped GX::deliver_pending and map-patch
-    // coretraits::with_hooks (via GX::patch_value in GX::deliver and GX::set_deref) in
-    // crate::with_control with immediate interrupted() bailouts across deliver,
-    // deliver_pending, set_deref, process_input_batch, and GX::run. Regression test:
-    // graphix-tests lang::cr_compiler_rt::map_patch_abstract_ord_honors_budget.
     /// Deliver `u` to `id` this cycle: into the store, which advances here
     /// for a written variable as at a let's publication (a patch resolves
     /// against it now, so patches to one root land in order on each
@@ -1838,24 +1895,6 @@ impl GX {
         })
     }
 
-    // XCR gemini for gemini: [bug/medium] Missing `Saved::rollback` on error in
-    // `GX::compile_script_root` (via `GX::load_program`) and `GX::compile_callable`.
-    // In `GX::compile_script_root`, `crate::compile_script` commits `use` imports,
-    // typedefs, `lambda_defs`, and tags before `GX::warn_unused_imports` can fail
-    // under `CFlag::WarningsAreErrors`, and the error arm only calls `n.delete`,
-    // leaving `use` imports (which compile to `Nop`) and other env/registry additions
-    // permanently polluting `self.ctx.env`. In `GX::compile_callable`,
-    // `crate::check_and_fuse_with` requires its caller to restore `Saved` on error,
-    // so a failure in `typecheck1`, `analysis::analyze`, or `fusion::fuse` after
-    // elaborating a lambda instance leaves `env`, `lambda_defs`, `connect_targets`,
-    // `tags`, and `bind_reads` mutated. Take `Saved::take(&mut self.ctx.cx)` before
-    // compiling in both methods and restore via `Saved::rollback` on error. (rt-05)
-    // 2026-12-10 gemini: Took Saved::take(&mut self.ctx.cx) before compiling in
-    // GX::compile_script_root and GX::compile_callable and restored via
-    // Saved::rollback on warn_unused_imports, genn::apply, and check_and_fuse_with
-    // errors (preserving LSP partial_env on script warning errors). Regression test:
-    // graphix-compiler tests/rt
-    // runtime_api::failed_script_warning_and_callable_compile_roll_back_state.
     /// Compile a resolved script's statements as one block, checking
     /// `sig` and warning of unused imports added since `before`.
     fn compile_script_root(
@@ -2111,31 +2150,6 @@ impl GX {
         idle_owed
     }
 
-    // XCR gemini for gemini: [bug/medium] Debugger sessions hang permanently on `eval`,
-    // `set`, `break ... == <expr>`, and `wait` after `Control::exit()`. `GX::run_exited`
-    // keeps processing `ToGX::Debug` via `GX::process_input_batch` and keeps
-    // `self.debug.by_id` channels open, while never running `GX::do_cycle` or
-    // `GX::debug_cycle` and clearing `sets` every loop. Any command awaiting
-    // `Fired::Cycled` (`Session::cycled`, `Session::until_cycled`, `Session::value_of`
-    // in `rt/debug/mod.rs`) or `Fired::Held` (when not already paused) blocks forever,
-    // and `Op::Eval` still compiles into `env`/`nodes` before hanging. Needs a UX
-    // decision on post-exit debugger behavior: (1) keep read-only inspection (`print`,
-    // `list`, `why`, `cycles`, `state`) open while rejecting mutating/cycle-waiting
-    // ops (`Op::Eval`, `Op::Write`, `Op::Cycle`, `Op::WhenHeld`) with an exited error;
-    // (2) run quiet held cycles for `Op::Eval` after exit while rejecting `Op::Write`;
-    // or (3) drop `self.debug.by_id` on entry to `GX::run_exited` so sessions end with
-    // "the runtime ended". Recommendation: (1) keep post-mortem inspection working and
-    // return an explicit exited error for cycle-waiting/mutating ops. (rt-04)
-    // 2026-12-10 gemini: Eric ruled (2026-12-10, D86): Option 1 — keep post-mortem
-    // read-only inspection working after Control::exit() and return an explicit exited
-    // error for mutating/cycle-waiting ops (Op::Eval, Op::Write, Op::Cycle,
-    // Op::WhenHeld, break ==).
-    // 2026-12-10 gemini: Implemented D86 Option 1: GX::run checks control.exited() after
-    // process_input_batch too, GX::run_exited flushes pending awaited/waiting debug
-    // tokens with Fired::Exited, and GX::debug_op rejects Op::Eval/Write/Cycle/WhenHeld
-    // with 'the program has exited' while keeping read-only inspection open; regression
-    // test: graphix-compiler --test rt
-    // runtime_api::debugger_post_exit_allows_inspection_and_rejects_mutating_or_waiting_ops.
     /// What is left of a runtime whose program ended itself
     /// (`Control::exit`): it runs no cycle, so nothing the program left
     /// queued or in flight is delivered and no write of its embedder's
@@ -2232,6 +2246,20 @@ impl GX {
             // Drain every non-blocking source before the idle test: an
             // undelivered update in a watch channel is pending work that
             // `cycle_ready` cannot see until it is drained.
+
+            // CR gemini for gemini: [bug/high] While the runtime is held
+            // (`Sessions::held`), `GX::run` still drains `watches`, `tasks`,
+            // `timer_tasks`, `var_watches`, and `custom_tasks` unconditionally in
+            // `peek!` and polls all five arms in its `select!` loop without gating on
+            // `!held`, contrary to `design/debugger.md` ("stops polling the embedder's
+            // sources"). Any active watch source backed by a bounded `mpsc::channel`
+            // (such as `sys::fs::watch`, `sys::tcp::serve`, or `sys::net`) is
+            // continuously drained into unbounded local `Vec` buffers while paused,
+            // breaking backpressure, waking `GX::run` on every event, growing memory
+            // without bound while held, and underreporting `rt.tasks.len()` in `info`.
+            // Compute `held` before draining sources and gate both the `peek!` drains
+            // of program sources and those five `select!` arms on `!held`; probe:
+            // design/review-2026-12-12/repro/c-debug-held-polls-sources.py (c-debug-05)
             peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input);
             self.prune_stale_timers(&mut timer_fires);
             // A held runtime starts no cycle of the program's: what waits
@@ -2378,6 +2406,22 @@ impl GX {
                 first_cycle = false;
                 info!("first cycle time: {:?}", st.elapsed());
             }
+            // CR gemini for gemini: [bug/high] `GX::run` checks
+            // `control.process_exit()` and `control.exited()` after `do_cycle` without
+            // first checking `control.interrupted()`, and enters `GX::run_exited` after
+            // `send_batch` without rechecking `control.interrupted()`, where
+            // `run_exited` calls `debug.fail_pending_exited()` before its loop guard.
+            // If a cycle calls `sys::exit(code)` and then aborts on
+            // `GRAPHIX_ACTIVATION_BUDGET`, stack depth, or `GXHandle::interrupt()`, an
+            // embedder without `ExitRequest` immediately kills the host process via
+            // `std::process::exit(code)` instead of stopping the runtime with the abort
+            // error, and an embedder with `ExitRequest` enters `run_exited` and falsely
+            // sends `Fired::Exited` ("the program has exited") to waiting debugger
+            // sessions. Return `Ok(())` whenever `self.ctx.control.interrupted()` is
+            // set immediately after `do_cycle` (before `process_exit` and `exited`) and
+            // guard `GX::run_exited` against calling `fail_pending_exited` when already
+            // interrupted; probe:
+            // design/review-2026-12-12/repro/c-rt-run-exit-after-interrupt.sh (c-rt-04)
             if let Some(code) = self.ctx.control.process_exit() {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();

@@ -121,25 +121,6 @@ pub(crate) fn emit_map_new_node(
     close_buf(cx);
     let check =
         entries.chunks_exact(2).any(|kv| kv[0].typ().orders_refs(cx.ctx.type_env));
-    // XCR gemini for gemini: [bug/medium] When `orders_refs` key checking fails on an
-    // `Abstract`/`Error` key containing refs or functions, `graphix_map_finalize` (here)
-    // and `graphix_map_ref` (in `emit_map_ref_node`) return `TagValue::phantom()`
-    // (`NULL | TAINT | STALE`). `producer_disc` and `propagate_flags` OR into
-    // `base`/`rdisc` without clearing `STALE`, so JIT emits `STALE_BOTTOM` even when an
-    // input fired, diverging from the interpreter (`node/map.rs` `Map::update` and
-    // `MapRef::update` emit `Tag::FRESH_BOTTOM`). Both helpers also run key-ordering
-    // checks and log failures even when another operand is already tainted. Strip `STALE`
-    // from `base`/`rdisc` (or have `graphix_map_finalize` and `graphix_map_ref` return
-    // `TagValue::fresh_bottom()`) and skip key checks when any operand is tainted.
-    // (fe-06)
-    // 2026-12-10 gemini: Added emit_unless_tainted in nodes.rs for emit_map_new_node and
-    // emit_map_ref_node to skip graphix_map_finalize/graphix_map_ref (dropping the
-    // in-flight buf on map literals) when any operand is tainted, and stripped STALE from
-    // the helper return disc before folding operand flags so failed key checks emit
-    // FRESH_BOTTOM when an operand fired. Regression tests: graphix-tests
-    // lang::fusion_review::map_literal_and_ref_unorderable_key_clears_binding_to_bottom
-    // and graphix-compiler
-    // fusion::emit::nodes::tests::map_new_and_ref_strip_stale_and_skip_when_tainted.
     let (base, payload) = emit_unless_tainted(
         cx,
         &discs,
@@ -939,6 +920,21 @@ pub(crate) fn emit_string_interpolate_node(
     open_buf(cx, BufKind::String, buf);
     // A tainted part renders harmlessly; its taint folds into the result.
     let mut part_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
+    // CR gemini for gemini: [bug/high] `emit_string_interpolate_node` evaluates each
+    // interpolation part and immediately calls `graphix_string_buf_push_value` (which
+    // checks only that single part's `is_bottom` bit and dispatches `Display::fmt`
+    // hooks via `TVal`) without checking whether another part of the interpolation is
+    // tainted. By contrast, `StringInterpolate::update` evaluates all parts first and
+    // short-circuits via `dense_gate!` without formatting any part when any part is
+    // bottom. Consequently, when one part is bottom (`never()` or `y$` on `null`) and
+    // another part has a diverging or panicking `Display` impl, the JIT still runs
+    // `Display::fmt` and hangs or hits the activation budget while the interpreter
+    // completes cleanly. Evaluate all parts first (holding owned operands across
+    // sibling emissions), check `any_tainted` across `part_discs`, and skip `StringBuf`
+    // formatting when tainted (dropping owned parts and returning an empty tainted
+    // `ArcStr` with `propagate_flags` over `part_discs`). probe:
+    // design/review-2026-12-12/repro/f-nodes-scalar-interp-tainted-display-hook.gx
+    // (f-nodes-scalar-02)
     for (part, typ) in args.iter().zip(typs.iter()) {
         // Normalized so a select-valued part (an arm union) still classifies.
         let frozen = kernel_abi::freeze_for_abi_normalized(part.typ());
@@ -1549,16 +1545,6 @@ pub(super) fn emit_never(
     args: &[Node],
     kind: AbiKind,
 ) -> Result<CompiledExpr> {
-    // XCR gemini for gemini: [bug/low] `emit_never` calls `emit_bottom_of_kind` (which
-    // clones `EMPTY_ARR` via `graphix_valarray_empty` for composite kinds) before
-    // emitting `args`, without registering `cv` with `cx.hold(...)`. If evaluating any
-    // argument triggers `emit_pending_abort`, `cv`'s `ValArray` refcount is leaked. Emit
-    // and discard `args` before calling `emit_bottom_of_kind(cx, kind)`. (fe-08)
-    // 2026-12-10 gemini: Reordered emit_never to emit and discard args before calling
-    // emit_bottom_of_kind so an aborting argument cannot leak EMPTY_ARR's refcount.
-    // Regression tests: graphix-compiler
-    // fusion::emit::nodes::tests::emit_never_emits_args_before_valarray_empty and
-    // graphix-tests lang::fusion_review::never_with_arg_in_composite_arm.
     for arg in args.iter() {
         let av = arg.emit_clif(cx)?;
         super::flow::emit_discard_result(cx, arg, av)?;
@@ -1827,6 +1813,19 @@ pub(crate) fn emit_map_ref_node(
     source: &Node,
     key: &Node,
 ) -> Result<CompiledExpr> {
+    // CR gemini for gemini: [bug/high] `emit_map_ref_node` tests
+    // `lowering::is_map(source.typ())` (and `emit_array_ref_node` and
+    // `emit_array_slice_node` test `lowering::is_bytes(source.typ())`) without
+    // expanding `Type::Ref` through `cx.ctx.type_env`, because `lowering::is_map` and
+    // `lowering::is_bytes` only call `Type::with_deref`. Indexing a `Map` or
+    // indexing/slicing `bytes` through a transparent type alias such as `type Dict =
+    // Map<string, i64>` or `type Buf = bytes` therefore fails `emit_clif`, refusing
+    // valid `#[native]` expressions under JIT (`map-ref source of type Dict isn't a
+    // Map`) while `--check`, `--no-fusion`, and direct `Map`/`bytes` types succeed.
+    // Expand typedefs via `resolve_node_typ` or `freeze_node_typ` (or pass `env: &Env`
+    // into `lowering::is_map` and `lowering::is_bytes`) at all three sites. probe:
+    // design/review-2026-12-12/repro/c-data-map-typedef-map-bytes-native.gx
+    // (c-data-map-04)
     if !lowering::is_map(source.typ()) {
         return Err(anyhow!(
             "emit_clif: map-ref source of type {} isn't a Map",

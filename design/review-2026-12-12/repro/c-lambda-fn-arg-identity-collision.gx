@@ -1,0 +1,17 @@
+// Title: FnArgIdentity ignores closure captures, falsely knotting distinct HOF calls and dropping parallel write conflict detection
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-lambda-fn-arg-identity-collision.gx
+// Expected: AGREE (trace) with Trace([0:(1, 0, 0) 1:(1, 10, 10)]) in both serial and parallel modes
+// Observed: DIVERGENCE — parallel evaluation bug (forked node-walk != serial node-walk):
+//   interp:     Trace([0:(1, 0, 0) 1:(1, 10, 10)])
+//   interp/par: Trace([0:(1, 0, 0)])
+
+let x = 0;
+let h = |n: i64, cb: fn(k: i64) -> i64| cb(n);
+let mk = |n: i64, f: fn(k: i64) -> i64| {
+    let g = |k: i64| f(k);
+    h(n, g)
+};
+let r = &mut x;
+let a = mk(1, |k| mk(0, |y| { *r <- 10; y }) + k);
+let b = *r;
+(a, b, x)

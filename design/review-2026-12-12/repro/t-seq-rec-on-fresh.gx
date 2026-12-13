@@ -1,0 +1,9 @@
+// Title: walk_unguarded_rec skips on and fresh bodies, allowing unguarded let rec recursion that aborts the runtime
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-seq-rec-on-fresh.gx && GRAPHIX_ACTIVATION_BUDGET=200 timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-seq-rec-on-fresh.gx
+// Expected: --check refuses unguarded self-call `f(x)` inside `on` (just as it refuses `let rec f = |x: i64| f(x)`)
+// Observed: --check exits 0 (accepts), and running immediately exceeds GRAPHIX_ACTIVATION_BUDGET and aborts the runtime (even though trig is never())
+
+let trig = never();
+let rec f = |x: i64| on trig { f(x) };
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+f(1)

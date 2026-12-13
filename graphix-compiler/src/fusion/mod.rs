@@ -656,6 +656,20 @@ impl FusionCtx {
         self.serial = serial;
     }
 
+    // CR gemini for gemini: [bug/high] Failed fusion attempts leak both
+    // `FusionCtx::fingerprints.by_instance` and `Emission::caches.referenced` without
+    // bound. `build_lambda_kernel` inserts callee `BodyPrint`s into
+    // `fingerprints.by_instance` before checking fusibility, yet `by_instance` is
+    // cleared only inside `kernel_node` when a region succeeds and splices (never in
+    // `FusionCtx::link`, `forget_def`, `relocate_kernels`, or `GXLambda::delete`,
+    // growing `FusionStats::retained` monotonically across non-fusing compiles or
+    // dynamic-module reloads); likewise `Emission::cache_kernel` inserts callee
+    // `LambdaId`s into `caches.referenced`, `Emission::forget_attempt` removes aborted
+    // keys only from `caches.kernels`, and `Emission::forget` skips rebuilding
+    // `referenced` when no entry matched in `kernels`. Clear `self.fingerprints`
+    // (bumping `generation` and clearing `by_instance`) in `FusionCtx::link`, and roll
+    // back or rebuild `caches.referenced` in `Emission::forget_attempt`. probe:
+    // design/review-2026-12-12/repro/x-leaks-fusion-attempt-cache.py (x-leaks-06)
     /// The DAG-shared fingerprint of the instance `g`'s body
     /// ([`lowering::BodyPrint`]), each body walked once until a kernel is
     /// spliced.
@@ -990,6 +1004,17 @@ impl FusionCtx {
         }
     }
 
+    // CR gemini for gemini: [bug/high] `FusionCtx::record_failure` and
+    // `FusionCtx::forget_failures` key retained `FusionFailure` records (and
+    // `bound_failures`) solely by the enclosing top-level `top_id`, and
+    // `Module::retire` never forgets a retired dynamic module load's failures. Because
+    // each dynamic reload parses a fresh `Arc<Origin>` holding the load's full source
+    // text with fresh `ExprId`s under the persistent enclosing `top_id`, every declined
+    // expression appends another `FusionFailure` that pins the entire source string of
+    // every retired load forever until the top-level program exits. Tag failures
+    // recorded during dynamic module loads with a load-scoped owner id and forget them
+    // in `Module::retire`. probe:
+    // design/review-2026-12-12/repro/x-leaks-dyn-reload-fusion-log.gx (x-leaks-05)
     /// Record a fusion failure under the current top-level compile root.
     pub(crate) fn record_failure(&mut self, spec: &Expr, reason: &str) {
         if let Some(top) = self.top_id {
@@ -2151,6 +2176,22 @@ pub(crate) fn fuse_instance(
     apply: &mut dyn crate::Apply,
     asserted: bool,
 ) -> anyhow::Result<()> {
+    // CR gemini for gemini: [bug/high] `fuse_instance` computes `BoundKey::of` before
+    // `apply.fuse` -> `prepare_for_try_fuse` -> `materialize_deferred_collections`
+    // resolves deferred collection calls inside `g.body()`, so
+    // `body_fingerprint_bound`, `collect_region_inputs`, and `BoundEntry`'s
+    // `callees`/`abstract_ids` miss `Qop` handlers, capture aliasing, callees, and
+    // abstract types inside deferred collection callbacks. When a function containing a
+    // deferred collection using `?` (e.g. `#[native] array::map(a, |x| x?)`) is
+    // dynamically bound once outside `catch` and once inside `catch`, both binds
+    // collide on `BoundKey`; the second takes `share::fuse_slot` with no prototype
+    // fallback, fails `RegionPrint::redirects` on mismatched raise counts, and fails
+    // its `#[native]` bind at runtime even though each site fuses cleanly alone.
+    // Materialize deferred collections before computing/storing `BoundKey` and
+    // `BoundEntry` (or fall back from `share::fuse_slot` to `share::fuse_prototype` on
+    // `RegionPrint` refusal and record post-materialization metadata). probe:
+    // design/review-2026-12-12/repro/f-mod-lowering-boundkey-deferred-qop-native.gx
+    // (f-mod-lowering-05)
     let bound_key = match apply.view() {
         ApplyView::Lambda(g) => Some(BoundKey::of(def, g, ctx)),
         _ => None,

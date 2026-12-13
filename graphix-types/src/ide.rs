@@ -227,6 +227,19 @@ impl IdeMode {
     /// appends to this one's in order, whatever order the tasks ran in.
     pub(crate) fn fork(&self) -> Self {
         match self {
+            // CR gemini for gemini: [bug/high] `IdeMode::fork` allocates a fresh
+            // `Ide::new()` with an empty `lowered` map, hiding `Ide::lowered` entries
+            // recorded serially during `Node::compile` via `Env::note_lowered` before
+            // `typecheck0_modules` forks sibling static modules. Inside each forked
+            // module's `typecheck0`, `Env::push_reference` (for lambda bodies inside a
+            // `seq`) and `Env::mirror_bind` (for retyped lowered bindings) miss
+            // `lowered` and silently drop LSP reference and binding records, breaking
+            // go-to-definition, hover, and find-references in any multi-module project
+            // with two or more sibling `.gxi` modules. Give forked `Ide` sinks
+            // read-only visibility into the parent's `lowered` map (e.g. an `Arc`
+            // snapshot consulted on lookup without re-merging it in `Ide::append` so
+            // `sites` are not duplicated). probe:
+            // design/review-2026-12-12/repro/t-misc-ide-fork-lowered.py (t-misc-01)
             Self::Lsp(Some(_)) => Self::Lsp(Some(Arc::new(Mutex::new(Ide::new())))),
             Self::Off | Self::Warnings(_) => {
                 Self::Warnings(Arc::new(Mutex::new(Vec::new())))

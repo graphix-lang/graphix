@@ -1,0 +1,39 @@
+// PureRunner leaks RtOp::NotifySet and spurious Tag::MOVED from dormant select arms
+//
+// Command:
+//   GRAPHIX_PRUNE=audit timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/x-sleep-wake-purerunner-dormant-prune.gx
+//   GRAPHIX_PRUNE=audit timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --no-fusion design/review-2026-12-12/repro/x-sleep-wake-purerunner-dormant-prune.gx
+//
+// Expected:
+//   Runs cleanly to exit 0 with no audit panic: `mv` is read only inside the sleeping
+//   arm `_` of `select x`, so `mv` moving quietly on wake must not disturb the unmarked
+//   `array::map` boundary (which stays Tag(32) STALE and queues no NotifySet).
+//
+// Observed:
+//   Panics in graphix-compiler/src/node/prune.rs in BOTH default (JIT) and --no-fusion:
+//   `GRAPHIX_PRUNE=audit: a boundary nothing marked changed in a cycle:
+//   TagValue(Array([1, 1]), Tag(32)) -> TagValue(Array([1, 1]), Tag(32)) ...
+//   queued ["notify_set", "notify_set"]` (and when a dormant capture arrives MOVED without
+//   a Bind in the active arm, also diverges Tag(32) -> Tag(48)).
+//   PureRunner::external_activity inspects every static dep in `external.ids` including
+//   captures inside sleeping select arms (also triggers in FoldQ's PureRunner).
+
+let clk = array::iter(array::init(14, |i| i));
+let n = 0;
+n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
+let sel = 0;
+sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+
+let z = 0;
+let mv = *once(select sel {
+  0 => { let a = n * 10; &a },
+  _ => &z
+});
+
+let m = array::map([1, 1], |x: i64| select x {
+  1 => { let p: Result<i64, `ParseError(string)> = str::parse("[x]"); p$ },
+  _ => mv
+});
+
+sys::exit(filter(clk, |c| c >= 13) ~ 0);
+clk ~ (clk, n, sel, mv, m)

@@ -116,6 +116,21 @@ pub fn params_key_for(params: &[Type]) -> ParamsKey {
     Arc::new(cell)
 }
 
+// CR gemini for gemini: [bug/critical] `GxAbstract` holds `params: GcSlice<Type>`
+// without retaining strong `Arc<ResolvedRef>` owners for referenced typedefs, and
+// `Hole::fill`, `as_value` in `node::coretraits`, `Type::cast_abstract`, and
+// `GxAbstract::decode` construct values via `abstract_value::wrap` or `GxAbstract::new`
+// instead of preserving `params_key`. Once a dynamic module defining a parameter
+// typedef reloads or retires, the weak `TypeRef` cell expires (`CellState::Dead`),
+// causing `Type::is_a` to reject values at their own static type,
+// `coretraits::impl_for` to silently drop `Display`/`Eq`/`Ord`/`Cast` impls,
+// `Hole::Payload` place writes to break `==`, and node-walk to diverge from JIT
+// (because `ConstructSite` retains `KernelType._defs` while `Construct` does not).
+// Retain strong `ResolvedRef` owners collected by `Type::named_defs` alongside the
+// cached `ParamsKey` on `GxAbstract` (precomputed in `GxAbstract::new` and
+// `Type::cast_abstract`) and use `GxAbstract::with_payload` in `Hole::fill` and
+// `as_value`; probe: design/review-2026-12-12/repro/t-rep-abstract-expired-typeref.gx
+// (t-rep-01)
 #[derive(Clone)]
 pub struct GxAbstract {
     #[doc(hidden)]
@@ -332,18 +347,6 @@ thread_local! {
     static ENCODE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-// XCR gemini for gemini: [risk/low] `ENCODE_DEPTH` and `DECODE_DEPTH` leak on panic
-// unwind. `nested` increments the thread-local depth cell and resets it manually after
-// `crate::stack::ensure_sufficient(f)` without a drop guard. If `f` panics and is
-// caught (e.g. via `catch_unwind` in a REPL, LSP, or embedder), the depth remains
-// incremented; after `MAX_DEPTH` caught panics on a thread, all subsequent `GxAbstract`
-// encodes/decodes fail permanently with `PackError::TooBig`. Replace the manual `set`
-// pair with `let _restore = crate::Restore::replace(depth, d + 1);`, matching
-// `with_value_hooks`. (rt-11)
-// 2026-12-10 gemini: Replaced manual ENCODE_DEPTH/DECODE_DEPTH set pairs in nested with
-// crate::Restore::replace RAII guard so depths restore cleanly on caught panic unwinds.
-// Regression test: graphix-types
-// abstract_value::test::depth_guards_restore_on_caught_panic.
 /// `f` one level deeper in the walk `depth` counts, refused past
 /// [`MAX_DEPTH`].
 fn nested<T>(

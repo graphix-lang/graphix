@@ -1,0 +1,31 @@
+// Title: t-parser-b-02 variant: bounds solver refuses concrete collections
+//   against unions containing Type::App (`['c<T>, null]`, `Result<'c<T>, `E>`)
+//   and fails to unfold parameterized type aliases against Type::App
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check \
+//     design/review-2026-12-12/repro/x-rerun-2-app-in-union-and-alias-refused.gx
+//
+// Expected:
+//   --check exits 0 and the program evaluates to ([1], [1], [1], 2).
+//   Each call passes a concrete `Array<i64>` to a function whose parameter or
+//   return type places `'c<i64>` (`'c: Collection`) inside a union or alias.
+//
+// Observed:
+//   --check fails immediately on `r1 = f1([2], [1])`:
+//     type mismatch [null, 'c: unbound within Collection above Array<'_><i64>] does not contain Array<i64>
+//   Each of the other three cases also fails --check on its own:
+//   - r2 = f2([1]):            type mismatch Result<'c<i64>, `E> does not contain Array<i64>
+//   - f3 body:                 type mismatch Maybe<'_> does not contain 'c: unbound within Collection
+//   - r4 = str::len(f4(v, "ok")): type mismatch string does not contain [string, Array<i64>]
+let f1 = 'c: Collection |d: 'c<i64>, c: ['c<i64>, null]| opt::or_default(c, d);
+let r1 = f1([2], [1]);
+let f2 = 'c: Collection |r: Result<'c<i64>, `E>| r$;
+let r2 = f2([1]);
+type Maybe<'a> = ['a, null];
+let f3 = 'c: Collection |c: 'c<i64>| -> Maybe<'c<i64>> c;
+let r3 = f3([1]);
+let f4 = 'c: Collection |x: ['c<i64>, 'b], y: 'b| -> 'b y;
+let v: [Array<i64>, string] = "hi";
+let r4 = str::len(f4(v, "ok"));
+(r1, r2, r3, r4)

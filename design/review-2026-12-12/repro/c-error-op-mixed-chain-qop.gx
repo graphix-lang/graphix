@@ -1,0 +1,20 @@
+// Title: `?` on union of ErrChain and non-chain Error collapses chain statically while runtime wraps whole
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-error-op-mixed-chain-qop.gx
+// Expected: AGREE with `inner.0.error` typed `[ErrChain<i64>, i64]` matching the wrapped runtime chain value.
+// Observed: DIVERGENCE — type soundness bug: `TypeViolation(... value {cause: null, error: 42, ...} is not of its type i64)` (exit 1).
+
+let out = never();
+{
+    catch(outer) {
+        let r = select true {
+            true => outer,
+            false => error(1)
+        };
+        {
+            catch(inner) out <- inner.0.error;
+            r?
+        }
+    };
+    error(42)?
+};
+out

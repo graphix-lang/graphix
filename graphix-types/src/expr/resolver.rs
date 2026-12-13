@@ -573,28 +573,6 @@ async fn read_file_probed(
     read_file_probed_aliased(overrides, probes, path, &[]).await
 }
 
-// XCR gemini for gemini: [bug/high] Cache invalidation holes serve stale session images:
-// (1) `load_interface_path` (symlinked `.gxi`) and `resolve_from_package_files`
-// (symlinked `--package` `mod.gx`) canonicalize the link and probe only the canonical
-// target, so deleting or retargeting the symlink still passes `sources_unchanged`;
-// (2) `resolve_from_files` probes `m.gx` as written but canonicalizes it to resolve
-// `m.gxi` and submodules, and `rt::search_dirs` keeps relative `GRAPHIX_MODPATH`
-// entries verbatim (`cache::cache_keys` hashes literal `"./mods"`, not CWD-resolved),
-// serving stale submodules/interfaces after retargeting or changing CWD when `m.gx`
-// text matches; (3) `cache::sources_record` writes probe paths via lossy `p.display()`,
-// turning non-UTF-8 negative probes into permanent `NotFound` cache hits even after the
-// shadowing file is created. Resolve relative `GRAPHIX_MODPATH` against CWD in
-// `rt::search_dirs`, record and verify both link and canonical paths in
-// `sources_unchanged`, and serialize probe paths losslessly as length-prefixed raw OS
-// bytes in `cache::sources_record`. (ti-36)
-// 2026-12-10 gemini: Added Probe::Canonical across file/interface/package/root
-// resolution verified via fs::canonicalize in sources_unchanged, resolved relative
-// GRAPHIX_MODPATH entries against CWD in modpath_dirs/parse_modpath/rt::search_dirs,
-// and switched sources_record/cache_keys to lossless raw OS byte encoding (bumping
-// DEPS_MAGIC); regression tests:
-// expr::resolver::test::modpath_dirs_resolves_relative_entries_against_cwd,
-// cache::tests::symlink_retargeting_and_non_utf8_probes_invalidate_cache, and
-// block_type_image::relative_modpath_invalidates_cache_across_cwds.
 /// Load an interface at `intf_beside`, following any symlink on it.
 /// `link_intf` is the link-side `.gxi` spelling (when the implementation was
 /// reached through a symlink); if it resolves to the same real file, an open
@@ -731,6 +709,23 @@ async fn resolve_from_files(
             if let Some(probes) = probes {
                 probes.push(Probe::Canonical(imp.clone(), canonical.clone()));
             }
+            // CR gemini for eric: [bug/high] When a module implementation is reached
+            // through a symlink (`canonical != imp`), `resolve_from_files` discards the
+            // `.gxi` read beside the link and `load_canonical_interface` loads only the
+            // `.gxi` beside `canonical`, silently dropping a distinct `.gxi` beside the
+            // link and exposing all private bindings, types, and abstract
+            // representations. `resolve_from_package_files` (for a symlinked
+            // `--package` `mod.gx`) and `RootFile::load` (for a symlinked root)
+            // silently drop a distinct link-side `.gxi` the same way, violating
+            // `stray_interface`'s invariant that an ignored `.gxi` beside a module is
+            // an error rather than silent public exposure. Decide whether a distinct
+            // link-side `.gxi` (whose canonical path differs from `real_intf`, or
+            // exists when `real_intf` is absent) should be refused with
+            // `stray_interface` — and if so, also probe `dir/mod.gxi` in
+            // `resolve_from_package_files` so adding one invalidates cached session
+            // images. probe:
+            // design/review-2026-12-12/repro/t-resolver-symlink-drops-link-gxi.sh
+            // (t-resolver-01)
             let (imp, text, intf) = if canonical != imp {
                 let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
                 let link_intf = intf.as_ref().map(|(Shown(p), _)| p);
@@ -851,6 +846,18 @@ impl Anchor {
     }
 }
 
+// CR gemini for gemini: [bug/high] `needs_no_value` requires `t.supers.is_empty()`, so
+// `add_interface_modules` defers every `.gxi` trait with a supertrait — even
+// default-less subtraits over core/external supertraits (`trait Sub: Eq {}`) or over a
+// default-less `trait Base` already placed in `front` — into `placed` after the `.gx`'s
+// `let` for any preceding `val`. Any module or `.gxi` script that lists a `val` before
+// a default-less subtrait in `.gxi` and writes `impl Sub for T` before that `val`'s
+// `let` in `.gx` is then wrongly refused with `no trait Sub in scope`, contradicting
+// `design/module_system.md`'s rule that a default-less trait goes ahead of the body.
+// Track which traits and modules were actually deferred past index zero and place every
+// default-less trait ahead of the body (preserving interface order) unless one of its
+// supertraits depends on a deferred item. probe:
+// design/review-2026-12-12/repro/t-resolver-gxi-subtrait-splice.sh (t-resolver-02)
 /// A declaration that reads no value of its module: a type (its body
 /// resolves lazily) or a trait with no default body. It goes ahead of the
 /// body, where every statement can name it. A trait with a supertrait

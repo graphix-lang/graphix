@@ -1,0 +1,17 @@
+// emit_string_interpolate_node runs Display hooks when another interpolation part is tainted
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-nodes-scalar-interp-tainted-display-hook.gx
+// Expected: AGREE (both engines evaluate to "done" without calling Display::fmt on W(0) because y$ is bottom)
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit)
+//           interp: Trace([0:"done"])
+//           jit: Timeout(ActivationBudget)
+{
+  type W = Abstract<i64>;
+  let rec blow = |k: i64| -> string select k == 0 {
+    true => "[blow(0)]x",
+    false => "ok"
+  };
+  impl Display for W { let fmt = |w| blow(w.0) };
+  let f = |w: W, y: [i64, null]| "[y$]-[w]";
+  let r = f(W(0), null);
+  any(r, "done")
+}

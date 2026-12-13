@@ -1,0 +1,21 @@
+// Title: BoundKey::of runs before materialize_deferred_collections, colliding caught and uncaught deferred-collection binds and failing valid #[native]
+// Command: timeout -s KILL 180 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/f-mod-lowering-boundkey-deferred-qop-native.gx
+// Expected: AGREE — both h1 (uncaught) and h2 (caught) fuse #[native] array::map(a, |x| x?) cleanly and produce Trace([3:(2, 1, [2], [2])]).
+// Observed: DIVERGENCE — interp produces Trace([3:(2, 1, [2], [2])]), jit produces Trace([]) after failing to bind h2(a) with "#[native] expression did not fully fuse to native code".
+
+let f = |a: Array<[i64, Error<string>]>| #[native] array::map(a, |x| x?);
+let tick = 0;
+tick <- select tick { 0 => 1, 1 => 2, _ => never() };
+let a: Array<[i64, Error<string>]> = [1];
+a <- select tick { 1 => [error("boom")], 2 => [2], _ => never() };
+let seen2 = 0;
+let h1 = never();
+h1 <- select tick { 0 => f, _ => never() };
+let r1 = h1(a);
+let r2 = {
+    catch(e2) seen2 <- e2 ~ (seen2 + 1);
+    let h2 = never();
+    h2 <- select tick { 1 => f, _ => never() };
+    h2(a)
+};
+(tick, seen2, r1, r2)

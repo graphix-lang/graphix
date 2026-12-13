@@ -1,0 +1,36 @@
+// Title: select_chain_waits AHashSet<Type> collapses distinct unbound TVars, bypassing ErrChain ambiguity check
+// Command: timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-b-errchain-seen-collision.gx
+// Expected: compile error refusing ambiguous ErrChain<'b> read in `select (ra, rb)` ("the error of a chain raised over 'b is not known here")
+// Observed: `--check` succeeds; at runtime interp reports "no arm matches ...: a coverage hole in the check" and JIT panics at graphix-compiler/src/fusion/kernel.rs:316 (`Error: graphix runtime is dead`)
+
+type R<'x> = { e: ErrChain<'x> };
+let unpack = |e: Error<'x>| -> 'x e.0;
+let g = 'a: i64, 'b: Any |a: 'a, y: 'b| -> 'b {
+    let ea = {
+        let got = never();
+        catch(e) got <- unpack(e);
+        let _ = error(a)?;
+        got
+    };
+    let eb = {
+        let got = never();
+        catch(e) got <- unpack(e);
+        let _ = error(y)?;
+        got
+    };
+    let ra: R<'a> = { e: ea };
+    let rb: R<'b> = { e: eb };
+    select (ra, rb) {
+        ({ e: { error: _, .. } }, { e: { error, .. } }) => error
+    }
+};
+let inner = {
+    let got = never();
+    catch(e1) got <- e1;
+    let _ = error("boom")?;
+    got
+};
+let v: ErrChain<string> = g(1, inner.0);
+let out = str::len(v.error);
+sys::exit(sys::time::after_idle(duration:150.ms, 0));
+out

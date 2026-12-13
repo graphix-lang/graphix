@@ -1,0 +1,41 @@
+// A sample of a lambda literal passed as an argument (`f(k ~! |x| ..)`) is
+// bound statically as if the sample were not there: the callee's calls
+// through that parameter run when the program starts, while the argument
+// is still bottom, and do not fire when the sample does. `on k { f(|x| ..)
+// }` lowers to exactly that call (`f(#onk ~! |x| ..)`, the lowering
+// `on.rs` pins as "a function an argument is ... is fired, in place, only
+// where the call has nothing else to be issued by"), so such a block
+// answers at the program's start, with no event, and never at an event.
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-sampled-lambda-argument-is-unconditional.gx
+//           (the same with --no-fusion)
+//
+// `k` is bottom until step 3 and fires at steps 3, 6 and 9. `named` is
+// the same call with the sample bound to a name first, which the compiler
+// does not see through. The three columns count the answers of
+//   direct:  reg(k ~! |x: i64| x + 1)
+//   named:   let g = k ~! |x: i64| x + 1; reg(g)
+//   block:   on k { reg(|x: i64| x + 1) }
+//
+// expected: (s, 0, 0, 0) for steps 0 to 3, then every column 1, 2, 3 from
+//           steps 4, 7 and 10 (as `named` does)
+// observed: (1, 1, 0, 1): `direct` and `block` answered in the program's
+//           first cycle, before any `k`, and stay at 1 for ever:
+//           (10, 1, 3, 1)
+let step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let k = never<i64>();
+k <- select step { 2 | 5 | 8 => step, _ => never() };
+let reg = |f: fn(x: i64) -> i64| f(1);
+let direct = reg(k ~! |x: i64| x + 1);
+let g = k ~! |x: i64| x + 1;
+let named = reg(g);
+let block = on k { reg(|x: i64| x + 1) };
+let nd = 0;
+nd <- direct ~ nd + 1;
+let nn = 0;
+nn <- named ~ nn + 1;
+let nb = 0;
+nb <- block ~ nb + 1;
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+dbg((step, nd, nn, nb))

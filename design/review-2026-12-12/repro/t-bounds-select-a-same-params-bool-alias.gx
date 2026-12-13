@@ -1,0 +1,10 @@
+// Title: same_params and leaks_form call contains/holds on split types without unsplit, falsely rejecting valid bool type aliases
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-select-a-same-params-bool-alias.gx
+// Expected: Typechecks cleanly (exit 0): `B` is an alias for `bool`, so `W<B>` and `W<bool>` are identical types.
+// Observed: Falsely refused with `missing match cases: nothing matches W<B>`.
+type B = bool;
+type W<'a> = Abstract<'a>;
+let x: W<B> = W(true);
+select x {
+    W<bool> as W(b) => b
+}

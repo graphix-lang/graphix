@@ -1010,6 +1010,24 @@ pub fn node_composite_source(node: &Node) -> CompositeSource {
     loop {
         match n.view() {
             NodeView::Ref(_) => {
+                // CR gemini for gemini: [bug/high] `node_composite_source` classifies
+                // `NodeView::Ref` with raw `kernel_abi::abi_kind` instead of
+                // `BodyCx::node_kind`, whereas `emit_ref_node` uses `BodyCx::node_kind`
+                // (falling back to the env local's `LocalKind` via `read_local_as`) to
+                // decide whether to call `graphix_arcstr_clone`. When a `Ref` carries a
+                // non-canonical union collapsing to `string` (such as `['a, string]`
+                // instantiated with `'a = Bottom`) or an unexpanded string `Type::Ref`,
+                // `emit_ref_node` returns an owned cloned `ArcStr` while
+                // `node_composite_source` returns `CompositeSource::Borrowed`, so
+                // `Value`-slot consumers (`emit_let_node`, `emit_tail_rebind_jump`,
+                // `scaffold::push_field`, `scaffold::emit_fold_loop`) clone the
+                // `ArcStr` a second time and leak one allocation per execution. Pass
+                // `cx: &BodyCx` to `node_composite_source` and classify with
+                // `cx.node_kind(n.typ())` (matching `emit_ref_node`/`read_local_as`'s
+                // local-kind fallback) so producer and consumer ownership always agree.
+                // probe:
+                // design/review-2026-12-12/repro/f-scaffold-body-string-ref-double-clone-leak.py
+                // (f-scaffold-body-01)
                 return match kernel_abi::abi_kind(n.typ()) {
                     Some(AbiKind::String) => CompositeSource::Owned,
                     _ => CompositeSource::Borrowed,

@@ -151,24 +151,6 @@ impl Lives {
         pinned
     }
 
-    // XCR gemini for gemini: [bug/medium] Orphan cycle GC starvation leak under steady
-    // dirty-orphan activity. A dead orphan cycle whose last external `Arc<Keep>` or
-    // `Arc<Abstract>` dropped (strong count 2 -> 1 without running `Keep::drop` /
-    // `Lives::unpin`) is never added to `st.dirty` and relies on `st.countdown`
-    // reaching 0 to trigger a full sweep. Whenever any unrelated binding enters
-    // `st.dirty` before `st.countdown` hits 0, `!st.dirty.is_empty()` takes the
-    // dirty-sweep branch without decrementing `st.countdown`, and if any dirty orphan
-    // is still live (`kept == true`) it resets `st.wait = 1; st.countdown = 1`. Steady
-    // temporary closure/ref orphaning therefore starves full sweeps indefinitely,
-    // leaking dead orphan cycles and their `env.by_id`/`rt.store`/`byref_chain`
-    // entries. Decrement `st.countdown` on every `Lives::collect` call and run a full
-    // sweep (draining `st.dirty`) whenever `st.countdown == 0`. (rt-06)
-    // 2026-12-10 gemini: Changed Lives::collect to run a full sweep (clearing
-    // st.dirty) whenever st.countdown == 0, decrement st.countdown on every collect
-    // call with orphans before taking a dirty sweep, and stop resetting
-    // st.wait/st.countdown on dirty sweeps so steady dirty-orphan activity cannot
-    // starve full sweeps. Regression test: graphix-types
-    // reference::test::steady_dirty_orphans_do_not_starve_full_sweep.
     /// Release the orphans nothing outside the orphans keeps: every pin
     /// of each is held by a reference or a function value that only
     /// orphans' values, and the cells such references own, hold. Run at a
@@ -186,6 +168,21 @@ impl Lives {
         let (dirty_sweep, seeds): (bool, LPooled<Vec<BindId>>) = {
             let mut st = self.0.lock();
             let st = &mut *st;
+            // CR claude for gemini: [bug/high] A reference cycle rooted in a deleted
+            // `ByRef` cell's own stored value is never collected, leaking memory
+            // without bound. `Lives::collect` returns immediately when `st.orphaned` is
+            // empty and only seeds collection from orphaned bindings, while
+            // `Lives::keep` never pins `cell` itself and `ByRef::delete` leaves a cell
+            // with a live `Keep` unregistered when deleting the `&`. Two shapes leak
+            // permanently: a chainless `&mut <expr>` cell holding a reference to itself
+            // (`*r <- {next: r}`), and the mirror cell of `&x` (or `&a[i]`) over an
+            // outliving outer binding `x` that temporarily held `{me: &x, ...}` and was
+            // later overwritten. Pin `cell` in `Lives::keep` (unpinning in `Keep::drop`
+            // and accounting for it in `Graph::keep`) and register `self.id` via
+            // `Lives::orphan_if_pinned` in `ByRef::delete` after dropping `self.keep`
+            // and `self.resident` so deleted cells become collection roots just like
+            // orphaned bindings; probe:
+            // design/review-2026-12-12/repro/t-rep-byref-cell-cycle-leak.py (x-refs-02)
             if st.orphaned.is_empty() {
                 return;
             }
@@ -506,6 +503,22 @@ impl fmt::Debug for Keep {
 impl Drop for Keep {
     fn drop(&mut self) {
         let mut st = self.lives.0.lock();
+        // CR claude for gemini: [bug/high] `Keep::drop` unconditionally pushes
+        // `self.cell` to `st.released` without checking `st.pins` (and the `g.cells`
+        // release loop in `Lives::collect` has the same omission). When a chainless
+        // `&<expr>` or `&mut <expr>` cell is deleted (e.g., by `fresh` restart or a
+        // deleted collection slot) while a subplace reference derived from it (`&mut
+        // (*r).x`, `&(*r).x`, `&*r`) has escaped and pins `r.id` via `RefPath::At` and
+        // `LivesState::name`, `ExecCtx::release_references` frees the cell's
+        // `env.by_id` and `rt.store` entries while the subplace reference is still
+        // live. Subsequent writes through the escaped place reference are dropped ("its
+        // root has no value"), reads return bottom or stay stuck on the stale value,
+        // and debugger runs diverge from standalone runs because the debugger log keeps
+        // `r`'s `Keep` alive. Unpin `st.targets.remove(&self.cell)` first, push
+        // `self.cell` to `st.released` only when `!st.pins.contains_key(&self.cell)`
+        // (otherwise insert it into `st.orphaned` and `st.dirty`), and apply the same
+        // pin guard to `g.cells` in `Lives::collect`; probe:
+        // design/review-2026-12-12/repro/x-refs-place-in-cell-released.gx (x-refs-01)
         st.released.push(self.cell);
         if let Some(t) = st.targets.remove(&self.cell) {
             st.unpin(t)

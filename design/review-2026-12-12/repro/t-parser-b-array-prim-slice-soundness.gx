@@ -1,0 +1,11 @@
+// Title: Solving::route_in omits Type::Primitive(Typ::Array) under slice patterns, breaking soundness
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/t-parser-b-array-prim-slice-soundness.gx
+// Expected: Compile error refusing `*h <- (h ~ 999)` because `(array, i64)` reaches `([h, ..], _)` and binds `h: Any` (not `&mut i64`).
+// Observed: `--check` accepts the program; interp completes cycle 0 (`Trace([0:4])`) then JIT aborts (`SIGABRT`, exit -6 / 134) at `graphix-compiler/src/fusion/kernel.rs:316`: `kernel param \`s\`: runtime I64(999) does not match the compiled String slot`.
+
+let s = "BOOM";
+let r = &mut s;
+let x: [(array, i64), (Array<&mut i64>, [i64, string])] = ([r], 2);
+let _ = select x { ([h, ..], _) => *h <- (h ~ 999), _ => never() };
+let f = |t: string| str::len(t);
+f(s)

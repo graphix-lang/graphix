@@ -1,0 +1,47 @@
+// bottom_of, Uniq, Invocation::Bottom, and WrapperApply drop Tag::MOVED on quiet bottom
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-core-bottom-of-moved.gx
+//
+// Expected:
+//   At clk=7, arm 0 wakes with flag=1 so `mv` moves quietly to bottom
+//   (Tag::STALE_BOTTOM | Tag::MOVED). Every consumer (`u`, `c`, `t`, `f`, `q`) must also
+//   become bottom, stopping all counters at 7 (matching `s_mv == 7` and `s_dir == 7`).
+//
+// Observed:
+//   In both Interp and JIT, `s_mv` and `s_dir` (inline `uniq(mv)`) stop at 7, while `s_u`,
+//   `s_c`, `s_t`, `s_f`, and `s_q` keep counting to 11 (final [7, 7, 11, 11, 11, 11, 11]).
+//   `bottom_of` collapses tags to `Option<bool>` (triggers only), `Uniq::update` calls
+//   `set_bottom(tv.tag().triggers())`, and `WrapperApply::update` calls `set_bottom(false)`
+//   on `StaleBottom`, stripping Tag::MOVED so `let`-bound outputs stay stuck non-bottom.
+
+let clk = array::iter(array::init(12, |i| i));
+let sel = 0;
+sel <- filter(clk, |c| c == 2) ~ 1;
+sel <- filter(clk, |c| c == 6) ~ 0;
+
+let flag = 0;
+flag <- filter(clk, |c| c == 4) ~ 1;
+
+let z = 0;
+let mv = *once(select sel {
+  0 => { let a = select flag { 0 => 5, _ => never() }; &a },
+  _ => &z
+});
+
+let u = uniq(mv);
+let c = count(mv);
+let t = take(#n: 5, mv);
+let f = filter(mv, |x| x > 0);
+let qf = queuefn(#clock: clk, |x: i64| x + 1);
+let q = qf(mv);
+
+let s_mv = 0; s_mv <- clk ~ (mv * 0 + s_mv + 1);
+let s_dir = 0; s_dir <- clk ~ (uniq(mv) * 0 + s_dir + 1);
+let s_u = 0; s_u <- clk ~ (u * 0 + s_u + 1);
+let s_c = 0; s_c <- clk ~ (c * 0 + s_c + 1);
+let s_t = 0; s_t <- clk ~ (t * 0 + s_t + 1);
+let s_f = 0; s_f <- clk ~ (f * 0 + s_f + 1);
+let s_q = 0; s_q <- clk ~ (q * 0 + s_q + 1);
+
+clk ~ (clk, sel, [s_mv, s_dir, s_u, s_c, s_t, s_f, s_q])

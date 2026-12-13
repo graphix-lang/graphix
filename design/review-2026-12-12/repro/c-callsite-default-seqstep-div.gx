@@ -1,0 +1,20 @@
+// Title: `checked_default` leaks call-site `CFlag::SeqStep` into labeled defaults (Interp vs JIT divergence)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-callsite-default-seqstep-div.gx
+// Expected: AGREE (trace) with Trace([0:0]) — the `select` in `f`'s default is lexically outside `seq`, so entering `true => error(`E)?` under bind-driven semantics does not fire the constant error and `caught` stays 0 in both interp and jit.
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp produces Trace([0:0 4:1]) (leaked CFlag::SeqStep compiles default's select as seq-world with View::Birth on first arm entry), while jit produces Trace([0:0]) (fuses default as bind-driven).
+
+{
+    let flag = false;
+    let tick = 0;
+    tick <- select tick { k if k < 4 => k + 1, _ => never() };
+    flag <- select tick { 2 => true, _ => never() };
+    let caught = 0;
+    let f = |#d: i64 = select flag { false => 0, true => error(`E)? }, y: i64| d + y;
+    let _ = {
+        catch(e) caught <- e ~ (caught + 1);
+        seq once(tick) {
+            (f(1), select live(tick) { 4 => 0, _ => never() })
+        }
+    };
+    caught
+}

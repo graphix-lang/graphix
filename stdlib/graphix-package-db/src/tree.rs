@@ -549,6 +549,18 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
             self.push(RNode::Leaf(ArcStr::from(format_compact!("{t}").as_str())))
         }
 
+        // CR gemini for gemini: [bug/high] `stored_type::Graph::node` and
+        // `stored_type::render` recurse on arbitrarily deep types without
+        // `graphix_types::stack::ensure_sufficient`. Furthermore, `Graph::node` checks
+        // `self.nodes.len() >= MAX_NODES` on entry while every container arm (`Array`,
+        // `List`, `Tuple`, `Struct`, `Variant`, `Map`, `Set`, `Error`, `ByRef`,
+        // `Abstract`, `TVar`) recurses on its children before calling `self.push`, so
+        // `self.nodes.len()` stays zero all the way down a deep composite type and the
+        // process aborts with a stack overflow during `typecheck1` (`--expand` or run)
+        // before `MAX_NODES` can fire. Wrap `Graph::node` in `ensure_sufficient`,
+        // count/reserve nodes before descending so `MAX_NODES` actually bounds depth,
+        // and guard or make `stored_type::render` iterative like `typ::regular`. probe:
+        // design/review-2026-12-12/repro/x-stack-db-stored-type-deep.sh (x-stack-06)
         fn node(&mut self, t: &Type, env: &Env) -> usize {
             if self.nodes.len() >= MAX_NODES {
                 return self.leaf(t);

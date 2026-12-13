@@ -1,0 +1,14 @@
+// Title: `resolve_deferred_collection` materializes deferred collections after analysis without analyzing them (Interp vs JIT divergence)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-callsite-defer-collection-analysis.gx
+// Expected: AGREE (trace) with Trace([0:[15, 55]]), matching static `f([5, 10])` which analyzes `go` (`self_call` set by `mark_recursion`) and fuses the `#[native] array::map` loop cleanly.
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp produces Trace([0:[15, 55]]), while jit fails runtime bind with `#[native] expression did not fully fuse to native code: call go(k - 1, acc + k) has no static callee` -> Trace([]).
+
+let f = |arr: Array<i64>| #[native] array::map(arr, |n| {
+  let rec go = |k: i64, acc: i64| -> i64 select k {
+    0 => acc,
+    _ => go(k - 1, acc + k)
+  };
+  go(n, 0)
+});
+let dyn_f = select true { true => f, false => f };
+dyn_f([5, 10])

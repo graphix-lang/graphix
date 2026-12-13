@@ -1,0 +1,39 @@
+// delivered_view fails to promote Tag::STALE to Tag::FIRED under View::Birth
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-fresh-reads-stale-arm-let.gx
+//
+// Expected:
+//   When arm 0 is late-entered at clk=3 (sel: 1 -> 0), `k` fires and starts both `fresh k`
+//   blocks under View::Birth. Inside a fresh block, every standing value reads FIRED, so
+//   both `fresh k { outer ~ 42 }` and `fresh k { a ~ 42 }` (where `let a = 10` is bound in
+//   the same arm) must produce 42, setting (out_o, out_l) to (42, 42).
+//
+// Observed:
+//   In both Interp and JIT, `fresh k { outer ~ 42 }` produces 42 while `fresh k { a ~ 42 }`
+//   stays permanently stuck at bottom, giving (42, -9) from clk=4 onward. Bind::update
+//   inserts `a` into `ctx.event.variables` with Tag::STALE, and `delivered_view` only
+//   retags `if tag.moved()`, failing to promote plain Tag::STALE to Tag::FIRED under View::Birth.
+
+let clk = array::iter(array::init(8, |i| i));
+let sel = 1;
+sel <- filter(clk, |c| c == 2) ~ 0;
+
+let outer = 10;
+let out_o = -9;
+let out_l = -9;
+
+let arm = select sel {
+  k@ 0 => {
+    let a = 10;
+    let r_outer = fresh k { outer ~ 42 };
+    let r_local = fresh k { a ~ 42 };
+    out_o <- r_outer;
+    out_l <- r_local;
+    0
+  },
+  _ => 1
+};
+let _ = arm;
+
+clk ~ (clk, sel, out_o, out_l)

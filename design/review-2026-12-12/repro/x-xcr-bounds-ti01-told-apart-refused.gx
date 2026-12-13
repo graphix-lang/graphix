@@ -1,0 +1,29 @@
+// Title: ti-01: `leaks_form` ignores disjoint sibling fields in tuples,
+//        variants, and structs, falsely refusing valid recursive typedef
+//        narrowing
+//
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/x-xcr-bounds-ti01-told-apart-refused.gx
+//
+// `A` holds `` `P(&string, string) `` and `` `P(&i64, i64) ``; `B` holds only
+// `` `P(&i64, i64) ``. At runtime, the second field (`i64` vs `string`) tells
+// the two variants completely apart (the non-recursive twin
+// `let x: [`Node([`P(&string, string), `P(&i64, i64), `Leaf]), `Leaf] = ...`
+// checks and runs cleanly, per `select.md`). Yet `ti-01`'s `Solving::leaks_form`
+// uses `.any(...)` over product fields without checking whether another field
+// is disjoint, so `leaks_form(A, B)` returns `true` and `Solving::paired`
+// leaves `v` un-narrowed as `A`, falsely refusing `B as v`.
+//
+// Expected: `--check` exits 0 (and running produces `6`).
+// Observed: `--check` fails (exit 1):
+//           `this pattern can't tell &i64 from &string: both have the same runtime form; wrap them in distinct variants`
+type A = [`Node(A), `P(&string, string), `P(&i64, i64), `Leaf];
+type B = [`Node(B), `P(&i64, i64), `Leaf];
+let n = 5;
+let x: A = `Node(`P(&n, 1));
+select x {
+  B as v => select v {
+    `Node(`P(r, k)) => *r + k,
+    _ => 0
+  },
+  _ => -1
+}

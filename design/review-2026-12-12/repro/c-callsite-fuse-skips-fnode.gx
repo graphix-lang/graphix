@@ -1,0 +1,10 @@
+// Title: `CallSite::fuse` never recurses into `self.fnode`, failing `#[native]` and skipping fusion on curried/computed-callee calls
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-callsite-fuse-skips-fnode.gx
+// Expected: AGREE (trace) with Trace([0:16]) — `CallSite::fuse` visits `self.fnode` (`make_adder(10)`), fusing `#[native] (a + 1)` cleanly.
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp produces Trace([0:16]), while jit fails with `CompileErr: attribute in a position the fusion pass cannot check — put the decorated expression in its own statement (or a select arm)`.
+
+let make_adder = |a: i64| {
+  let k = #[native] (a + 1);
+  |b: i64| k + b
+};
+make_adder(10)(5)

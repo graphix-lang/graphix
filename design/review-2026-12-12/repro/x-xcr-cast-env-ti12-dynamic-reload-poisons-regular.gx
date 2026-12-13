@@ -1,0 +1,36 @@
+// ti-12 (narrow): a failed speculative dynamic module load permanently sets
+// ResolvedRef::regular (OnceLock<()>) on outer typedefs, allowing a subsequent
+// reload to admit an expansive recursive cycle and hang infinitely on `==`.
+//
+// Load 1 compiles `type W<'a> = Abstract<Array<'a>>; type K<'a> = Helper<'a>;`
+// before failing on `nothing_here`. Checking `K` runs `expansive::check` with
+// Load 1's non-cyclic `W` abstract rep and sets `Helper`'s shared
+// `ResolvedRef::regular` OnceLock permanently. Load 2 then defines the
+// expansive cycle `type W<'a> = Abstract<Helper<'a>>` (`W<'a> -> Helper<'a> ->
+// W<Array<'a>>`): `expansive::check` skips `Helper` because `regular` is set,
+// accepts Load 2, and `a == b` hangs infinitely.
+//
+// command:  timeout -s KILL 5 graphix --no-cache design/review-2026-12-12/repro/x-xcr-cast-env-ti12-dynamic-reload-poisons-regular.gx
+// expected: Load 2 refused with `recursive type W grows its parameter 'a`; exits cleanly.
+// observed: Load 2 is accepted and compiling `a == b` hangs infinitely (killed by timeout, exit 137).
+type Helper<'a> = [`N, `C(m::W<Array<'a>>)];
+let step = 0;
+step <- select step { 0 => 1, _ => never() };
+let src = select step {
+  0 => r#"
+    type W<'a> = Abstract<Array<'a>>;
+    type K<'a> = Helper<'a>;
+    let x = nothing_here
+  "#,
+  _ => r#"
+    type W<'a> = Abstract<Helper<'a>>;
+    let f = |a: W<i64>, b: W<i64>| a == b;
+    let x = 2
+  "#
+};
+let st = mod m dynamic {
+  sig { use core; use super::Helper; type W<'a>; val x: i64 };
+  source src
+};
+sys::exit(sys::time::after_idle(duration:300.ms, 0));
+(m::x, select st { error as e => "[e]", null as _ => "loaded" })

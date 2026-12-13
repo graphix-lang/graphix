@@ -106,6 +106,23 @@ fn annotate_lambda_expr(
     Some(e)
 }
 
+// CR gemini for gemini: [bug/high] `annotate_lambda` (used by
+// `Trait::compile_defaults_block` and `Impl::compile`) calls `annotate_lambda_expr`
+// with `fill = |_| true` and `fill_constraints = false` and descends only through
+// `ExplicitParens`, unlike `annotate_val_lambda` for interface `val`s. For Graphix
+// trait impl methods and defaults this breaks four valid shapes that succeed under
+// `.gxi` `val`s: partially annotated methods naming their own type variable (`|s, x:
+// 'b| x`) get the trait's own `-> 'a` injected and fail; partially annotated methods
+// widening a reused variable name (`'a: [Number, string] |s, x: 'a| ...`) have their
+// bound silently narrowed by the injected `-> 'a` (making valid select arms dead);
+// unannotated methods naming a quantifier declared only in another quantifier's bound
+// fail because `fill_constraints` is false; and block-tail method lambdas (`{ let k =
+// 1; |s, x| ... }`) are skipped. Mirror `annotate_val_lambda`'s partial-annotation,
+// `fill_constraints`, and `ExprKind::Block`-tail rules for `LambdaBody::Expr` trait
+// methods (keeping full annotation for `LambdaBody::Builtin` and updating
+// `Impl::compile` to use `has_lambda_tail`). probe:
+// design/review-2026-12-12/repro/t-expr-core-declared-annotate-lambda.gx
+// (t-expr-core-04)
 /// Fill a method lambda's missing parameter and return annotations
 /// from the declared signature (positional by position, labeled by
 /// name), through parentheses. Written annotations are kept.
@@ -263,6 +280,21 @@ fn has_lambda_tail(mut value: &Expr) -> bool {
     }
 }
 
+// CR gemini for gemini: [bug/high] `declared::fn_sig` and
+// `graphix_compiler::script_may_be_trait` compare a bare `Name` (`td.name.as_str()`)
+// against `&**tr.name`, which is a `ModPath` whose string always begins with `'/'`. All
+// three comparisons are unconditionally false: in standalone `.gx`+`.gxi` scripts
+// (`compile_script`, where `sig` is not yet bound into `env` before `declare_vals`),
+// `fn_sig` never expands local function type aliases (breaking `let f = |x| x$` under
+// `val f: NullFn` and alias expansion in `graphix-ast-pack`), and `script_may_be_trait`
+// fails to recognize local traits (causing `is_monomorphic_val` to emit an illegal
+// `let` annotation for `val f: fn(x: Sh) -> string` implemented by `let f = g`).
+// Compare single-segment `ModPath`s via `*tr.name == [td.name.as_str()]` in both
+// `fn_sig` and `script_may_be_trait`, and pre-bind script `.gxi`
+// typedefs/traits/imports before `declare_vals` (matching `Module::compile_inner`) so
+// parameterized and imported aliases also work in scripts. probe:
+// design/review-2026-12-12/repro/t-expr-core-declared-modpath-compare.sh
+// (t-expr-core-05)
 /// Expand `t` through resolved type aliases (or unapplied aliases in
 /// `sig` itself) to its underlying function signature, if it is one.
 fn fn_sig(sig: &Sig, t: &Type) -> Option<Gc<FnType>> {

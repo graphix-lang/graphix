@@ -226,6 +226,18 @@ fn collect_source_members(
         kind: &str,
         one: &mut impl FnMut(&Type) -> bool,
     ) -> Result<()> {
+        // CR gemini for gemini: [bug/high] `collect_source_members` guards typedef
+        // recursion by inserting `TypeRef::def_key()` alone into a non-backtracking
+        // `seen` set, ignoring type arguments. A nested wrapper typedef such as
+        // `Id<Id<fn(i64) -> i64>>` or a union of distinct instantiations such as
+        // `[MyFn<i64>, MyFn<string>]` collides on the same `def_key`, silently dropping
+        // the inner or second instantiation so `Callback::of_args` builds a wrong
+        // callback signature (`fn(i64) -> _` or a truncated return union), causing
+        // runtime bind failure and an interpreter/JIT divergence. Key typedef expansion
+        // deduplication on `(def_key, params)` (comparing params structurally, as
+        // `typ::contains::first_expansion` does) rather than `def_key()` alone. probe:
+        // design/review-2026-12-12/repro/c-collection-defkey-typedef-drop.gx
+        // (c-collection-01)
         if let Type::Ref(r) = t
             && let Some(k) = r.def_key()
             && !seen.insert(k)
@@ -1078,11 +1090,38 @@ struct ExternalActivity {
     late: bool,
 }
 
+// CR gemini for gemini: [bug/high] `external_activity` inspects every static binding in
+// `ExternalDeps::ids`, including captures that belong only to dormant `select` arms
+// inside a `PureRunner` (`MapQ` and `FoldQ`). When a dormant arm's capture fires or
+// arrives `Tag::MOVED`, `PureRunner` evaluates its body on an unmarked boundary, where
+// inner `Bind` nodes queue `RtOp::NotifySet` (crashing `GRAPHIX_PRUNE=audit` in both
+// default and `--no-fusion` runs) and `genuine_moved` from dormant `ext.moved` can tag
+// an unchanged collection result `Tag::MOVED`. Gate `PureRunner` external activity and
+// `genuine_moved` on live reads of active arms rather than all static captures across
+// sleeping arms, and avoid queuing `Notify::Roots` for `PureRunner`-local bindings that
+// cannot be externally referenced. probe:
+// design/review-2026-12-12/repro/x-sleep-wake-purerunner-dormant-prune.gx
+// (x-sleep-wake-07)
 fn external_activity(
     ctx: &ExecCtx<'_>,
     deps: &ExternalDeps,
     top_id: ExprId,
 ) -> ExternalActivity {
+    // CR gemini for gemini: [bug/high] When `ExternalDeps::opaque` is true (set by
+    // `inspect_pure_call` for any pure callback touching an `Abstract` type, a
+    // core-trait hook, or a `compares_refs` builtin), `external_activity`
+    // unconditionally returns `ExternalActivity { any: true, moved: true, .. }` even on
+    // quiet cycles. In `MapQ::update` and `FoldQ::update`, `ext.moved` forces
+    // `genuine_moved`/`genuine_base` true so `normalize_pure_tag` preserves the
+    // synthetic `Tag::MOVED` injected by `PureRunner::eval`, emitting `Tag::STALE |
+    // Tag::MOVED` and running core-trait hooks on every unpruned cycle while walk
+    // pruning skips the unmarked boundary. This panics under `GRAPHIX_PRUNE=audit`,
+    // diverges between pruned and unpruned walks (unpruned livelocks forever when an
+    // earlier reader observes the result via late fires), and livelocks even under
+    // default `GRAPHIX_PRUNE=on` when the callback reads that earlier binding. Remove
+    // `ExternalDeps::opaque` once `compared_refs` is rejected from `inspect_pure_call`,
+    // or never fabricate `any`/`moved` on quiet cycles. probe:
+    // design/review-2026-12-12/repro/x-prune-puremap-opaque-livelock.gx (x-prune-02)
     if deps.opaque {
         return ExternalActivity {
             any: true,
@@ -1148,6 +1187,16 @@ fn inspect_pure_call(
         has_select: bool,
         opaque: bool,
     }
+    // CR gemini for gemini: [bug/high] `inspect_pure_call::walk` and `walk_selects`
+    // descend through `for_each_child`/`for_each_child_mut` and across `CallSite` edges
+    // into `GXLambda` bodies without `stack::ensure_sufficient`. Because a call chain
+    // of functions each within the parser nesting cap can build an arbitrarily deep
+    // pure node tree, passing it as a collection callback passes `--check` and direct
+    // invocation but aborts the runtime thread with a fatal stack overflow under both
+    // default fusion and `--no-fusion`. Wrap both `inspect_pure_call::walk` and
+    // `walk_selects` in `crate::stack::ensure_sufficient` (or use explicit worklists).
+    // probe: design/review-2026-12-12/repro/x-stack-collection-walk-deep.sh
+    // (x-stack-04)
     fn walk(n: &Node, ctx: &ExecCtx<'_>, st: &mut State) -> bool {
         let env = &ctx.env;
         let holds_abs = |n: &Node| n.typ().holds_abstract(env);
@@ -1219,6 +1268,21 @@ fn inspect_pure_call(
                 st.has_select = true;
                 children(n, st)
             }
+            // CR gemini for gemini: [bug/high] `inspect_pure_call` admits
+            // `NodeView::Eq` and `NodeView::Ne` when `compared_refs` holds, sharing one
+            // `PureRunner` across every element. Because `Eq`/`Ne` over references
+            // dynamically subscribes to moving place reference cells via `TargetWatch`
+            // and `PureRunner::reset` sleeps the shared node between elements
+            // (`TargetWatch::release`), only the last element's moving place references
+            // remain subscribed after the pass. When an earlier element's moving
+            // reference later moves while the collection itself is unchanged, neither
+            // `MapQ`/`FoldQ`'s `Prune` boundary nor its root is marked, so walk pruning
+            // skips the update and returns stale results (and `GRAPHIX_PRUNE=audit`
+            // panics). Return `false` from `inspect_pure_call` for `NodeView::Eq` and
+            // `NodeView::Ne` when `compared_refs` holds (matching `NodeView::Deref`) so
+            // collections comparing references use per-element slots. probe:
+            // design/review-2026-12-12/repro/x-prune-puremap-ref-eq-targetwatch.gx
+            // (x-prune-01)
             NodeView::Eq(o) => {
                 if holds_abs(&o.lhs)
                     || holds_abs(&o.rhs)
@@ -2350,32 +2414,6 @@ fn merge_tags(a: Option<Tag>, b: Option<Tag>) -> Option<Tag> {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `woken_slots` hardcodes `standing: View::Cycle`
-// when `!paused` and `ctx.under(View::Wake, ...)` when `paused`, clobbering the
-// enclosing `View::Step`, `View::Birth`, and `View::Wake` inside `SlotViews::run`
-// and `PureRunner::eval`. Because `MapQ::sleep` and `FoldQ::sleep` leave
-// `self.seen == SourceSeen::Present`, `read_source` returns `su.paused = false` on
-// `seq` step re-entry (`View::Step`), `fresh` rebirth (`View::Birth`), and `select`
-// arm wake (`View::Wake`), forcing standing slots to run under `View::Cycle`:
-// (1) `seq trigger { array::map(xs, |_| 42) }` hangs on Run 2+ because `Constant`
-// sees `!ctx.event.born()`, returns `Tag::STALE`, and `MapQ::update` emits
-// `Tag::STALE` instead of `Tag::FIRED` so `SeqGuard` never completes; (2) in
-// `PerElement` slots inside `seq`/`fresh`, `Bind::update` sees `!ctx.event.born()`
-// and retains Run 1's written value of `let s = never()` instead of resetting to
-// bottom; (3) on `select` arm wake, `wake::resumes` returns `false`, so `Ref` of
-// an outer var changed while asleep returns `Tag::STALE` instead of `Tag::MOVED`
-// and `update_slots_in_order`/`MapQ::update` drops `MOVED`; (4) when `paused` is
-// true inside `View::Step`/`View::Birth`, `ctx.under(View::Wake, ...)` downgrades
-// both standing and fresh slots to `View::Wake`. Derive `standing` from
-// `ctx.event.view` (preserving `View::Birth`/`View::Step`/`View::Wake` when
-// `!paused`, and using `ctx.event.view.join(View::Wake)` when `paused`). (nd-03)
-// 2026-12-10 gemini: Preserved enclosing ctx.event.view in woken_slots (keeping
-// Birth/Step/Wake when !paused and mapping Cycle -> Wake while keeping
-// Birth/Step/Wake when paused) and cleared stale slots on birth with a bottom
-// source in MapQ::update and FoldQ::update. Regression tests: graphix-tests
-// lang::collection::{seq_step_reentry_constant_map_and_fold_complete,
-// seq_per_element_slot_resets_written_bottom_bind,
-// select_arm_wake_map_updates_moved_outer_capture}.
 /// Run `update` over a collection's slots, `old_len` of them standing:
 /// when the source `paused` them, they resume.
 fn woken_slots<T>(
@@ -2944,6 +2982,21 @@ impl<C: MapCollection> Update for MapQ<C> {
         };
         let old_slot_len = slots_vec.len();
         let (callback, element_types) = (&self.callback, &self.base.element_types);
+        // CR gemini for gemini: [bug/high] `MapQ::update` and `FoldQ::update` treat a
+        // same-length `ValueMap` key replacement (`born.is_some()` from `fit_slots`,
+        // with `resized == false`) as unmoved when slots produce quiet values (such as
+        // a newly born stateful slot entering under `View::Wake` or starting at
+        // bottom). In `MapQ::update`, `production` stays `None` so it rides the old
+        // `resident` (or sets `STALE_BOTTOM` without `MOVED` when poisoned) instead of
+        // rebuilding from `slots_vec`; in `FoldQ::update`, `prod` omits `Tag::MOVED` on
+        // `reseated`, so a `Bind` never publishes a new last slot that ignored `acc` or
+        // started at bottom, leaving both stuck on the deleted key's value forever.
+        // Merge `Tag::MOVED` into `production` whenever `born.is_some()` in
+        // `MapQ::update` and into `prod` whenever `reseated` in `FoldQ::update` (and
+        // plumb `reseated` into `SlotFlags::exact_stale` if keyed fused map loops can
+        // change quiet per-slot state). probe:
+        // design/review-2026-12-12/repro/c-collection-map-same-len-key-swap.gx
+        // (c-collection-03)
         let (_, born) = fit_slots::<C, _>(
             ctx,
             &self.base.prototype,
@@ -3227,6 +3280,24 @@ impl FoldQBase {
         let elements = Elements { params: &params, types: &self.element_types };
         let fold = FoldParts { init, body: &self.prototype, acc: &acc, elements };
         let prev = cx.swap_recursion_call(Some((call.spec().id, name)));
+        // CR gemini for gemini: [bug/critical] `FoldQBase::emit_recursion` passes
+        // `&ftype.rtype` (the recursive callback's declared return type) to
+        // `emit_fold_kind` instead of `&self.typ` (the fold's accumulator and result
+        // type), and `FoldQBase::emit` similarly passes `&callback.typ().rtype`.
+        // Because the callback's return type can be strictly narrower than the
+        // accumulator type (or disjoint from `init`'s type, e.g. `null` or `string`
+        // `init` with a callback returning `string`, `i32`, `i64`, or a tuple),
+        // `emit_fold_kind` picks the wrong `FoldAcc` representation and passes `init`'s
+        // raw CLIF payload directly without conversion while `GXLambda::emit_clif`
+        // adapts against `&self.typ.rtype`, causing SIGSEGV via
+        // `graphix_arcstr_drop(0)`, Cranelift IR verifier panics, zero-`ValArray`
+        // panics, or silent type confusion leaking raw `ArcStr` heap pointers as `i64`.
+        // Pass `&self.typ` to `emit_fold_kind` in both `FoldQBase::emit_recursion` and
+        // `FoldQBase::emit`, and validate in `emit_fold_kind` that `init` and `body`
+        // match `acc_shape`'s `AbiKind` rather than only gating `node_is_bottom` and
+        // `AbiKind::Unit` (reopening the narrow `fe-02` fix). probe:
+        // design/review-2026-12-12/repro/f-nodes-scalar-fold-recursion-acc-type.gx
+        // (f-nodes-scalar-01)
         let r = emit_fold_kind(cx, source, fold, &ftype.rtype, self.flavor);
         cx.swap_recursion_call(prev);
         r
@@ -3462,6 +3533,22 @@ impl<C: MapCollection> Update for FoldQ<C> {
             // a resize or a return is a new result, fired as the source fired
             let tag = su.tag.moved_if(resized || su.back);
             return match init.tag() {
+                // CR gemini for gemini: [bug/high] When `FoldQ::update` evaluates an
+                // empty collection (`new_len == 0`) with a bottom `init`, calling
+                // `self.resident.set_bottom(tag.join(t).triggers())` strips
+                // `Tag::MOVED` from `tag.join(t)` and emits plain `Tag::STALE_BOTTOM`.
+                // Whether a previously non-empty fold shrinks quietly to empty with a
+                // bottom `init` or an empty fold's `init` transitions quietly to bottom
+                // (`STALE_BOTTOM | MOVED`), downstream `Bind::update` and `Any::update`
+                // fail to observe the transition to bottom and remain permanently stuck
+                // on the stale pre-bottom value in the node-walk while the JIT
+                // preserves `MOVED` and publishes bottom (`interp != jit` divergence).
+                // Replace `self.resident.set_bottom(tag.join(t).triggers())` with
+                // `self.resident.set_bottom_as(tag.join(t))` to preserve `Tag::MOVED`,
+                // matching the adjacent bottom-source and non-bottom-init branches and
+                // `MapQ::update`. probe:
+                // design/review-2026-12-12/repro/c-collection-fold-empty-bottom-moved.gx
+                // (c-collection-02)
                 t if t.is_bottom() => self.resident.set_bottom(tag.join(t).triggers()),
                 t => {
                     self.resident.set(TagValue::tagged(init.value_cloned(), tag.join(t)))

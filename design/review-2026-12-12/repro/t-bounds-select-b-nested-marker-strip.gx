@@ -1,0 +1,10 @@
+// Title: Residual markers (#lengths/#payload/#within) stripped inside composites by less_in/both_in plain() (narrow ti-17 fix)
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-select-b-nested-marker-strip.gx
+// Expected: `--check` exits 0 (arms cover empty array, non-empty array with null, and non-empty array with i64)
+// Observed: `--check` fails with `missing match cases: nothing matches (Array<i64>, i64)`
+
+|x: (Array<i64>, [i64, null])| select x {
+    ([], _) => 0,
+    (Array<i64>, null) as (_, _) => 1,
+    ([h, ..], n) => h + n
+}

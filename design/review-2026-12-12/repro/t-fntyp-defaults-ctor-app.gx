@@ -1,0 +1,13 @@
+// Title: Solving::watch drops Use::Defaults on Type::App constructor-trait receivers (check accepts what build refuses)
+// Command: GRAPHIX_ELAB_AUDIT=1 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-fntyp-defaults-ctor-app.gx
+// Expected: rejected by both --check and build (Array impl's default 1: i64 does not fit string)
+// Observed: DIVERGENCE — --check accepts (exit 0) while build/typecheck1 refuses with ELAB-AUDIT ("type mismatch string does not contain i64")
+
+trait C {
+    val m: fn(?#d: 'a, self<'a>) -> 'a
+};
+impl C for Array<'_> {
+    let m = |#d = 1, s| d
+};
+let call = |c: C<string>| -> string C::m(c);
+str::len(call(["hello"]))

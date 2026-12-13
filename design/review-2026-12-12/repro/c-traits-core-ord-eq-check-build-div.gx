@@ -1,0 +1,13 @@
+// Title: Ord::cmp and Eq::eq pass --check on unordered/indiscernible types that lower_core_call refuses at elaboration
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/c-traits-core-ord-eq-check-build-div.gx
+// Expected: AGREE (reject) — both --check and build refuse Ord::cmp on functions and Eq::eq on indiscernible unions.
+// Observed: DIVERGENCE — the check accepted what the build refused:
+//   check: Checked
+//   build: CompileErr("fn(x: i64) -> i64 must be Ordered here ...")
+//   (Eq::eq({ v: x }, { v: y }) on x: [fn(i64) -> i64, fn(string) -> string] likewise passes --check and fails build with "must be Discernible here").
+
+let f = |x: i64| x;
+let g = |x: string| x;
+let x: [fn(i64) -> i64, fn(string) -> string] = f;
+let y: [fn(i64) -> i64, fn(string) -> string] = g;
+(Ord::cmp(f, f), Eq::eq({ v: x }, { v: y }))

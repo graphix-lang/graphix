@@ -185,6 +185,18 @@ pub(crate) fn emit_builtin_call_node(
             stale_mask = cx.b.ins().bor(stale_mask, bit);
         }
         let zero = cx.b.ins().iconst(types::I64, 0);
+        // CR gemini for gemini: [bug/critical] `emit_fastcall` zeroes `stale_mask`
+        // whenever `born_flag != 0` and `wake_flag == 0`, ignoring the actual `STALE`
+        // bits on argument discs. Under `View::Birth` (such as a `fresh` block's entry)
+        // or `View::Step`, a fused fastcall (e.g. `str::len`) over a standing
+        // `StaleBottom` input passes `stale_mask = 0` to `fast_dispatch`, promoting
+        // `StaleBottom` to `FreshBottom` (and `Stale` to `Fired`) and causing an
+        // interpreter-vs-JIT divergence where downstream consumers such as `any()` lose
+        // their held value. Remove the `genuine` override on `stale_mask` so
+        // `fast_dispatch` derives its output tag directly from `arg_discs`, matching
+        // `CachedArgs::update_inner` and other fused nodes. probe:
+        // design/review-2026-12-12/repro/x-engine-firing-jit-fastcall-stale-bottom.gx
+        // (x-engine-firing-01)
         let stale_mask = cx.b.ins().select(genuine, zero, stale_mask);
         match trigger {
             Some(t) => {
@@ -242,6 +254,20 @@ pub(crate) fn emit_builtin_call_node(
     cx.b.append_block_param(dmerge, pay_ty);
     // a value the call computes moved when an argument it reads did; an
     // `Io` call's result follows its trigger alone
+
+    // CR gemini for gemini: [bug/high] Both fused `SiteDispatch::Io` (here and where
+    // `stale_mask` forces non-trigger arguments stale) and `PrintCall::update` in
+    // `graphix-package-core` discard `#dest`'s `FIRED` and `MOVED` bits when `#dest`
+    // transitions to or from bottom. Because `PrintCall::update` returns
+    // `self.out.set_bottom_as(msg.tag())` and the JIT forces `#dest` stale and masks
+    // `moved` to `trigger` (`msg`) alone, `let y = dbg(#dest: d, 42)` (in both
+    // node-walk and `#[native]` JIT) emits `STALE_BOTTOM` without `MOVED` when `d` goes
+    // to `never()`, never clearing `rt.store` and staying stuck non-bottom forever
+    // while inline `dbg(#dest: d, 42)` goes bottom. Propagate bottom/recovery
+    // transitions from `#dest` into the output tag's `FIRED`/`MOVED` bits in both
+    // `PrintCall::update` and `SiteDispatch::Io` (`graphix_iocall` / `emit_fastcall`)
+    // while still gating the I/O side effect on `trigger` alone. probe:
+    // design/review-2026-12-12/repro/x-sleep-wake-dbg-dest-bottom.gx (x-sleep-wake-06)
     let moved = match trigger {
         Some(t) => cx.b.ins().band_imm_u(arg_discs[t], MOVED),
         None => {
@@ -1150,19 +1176,6 @@ pub(super) fn emit_pending_abort(
     env: &mut JitEnv,
     ctx: &LowerCtx,
 ) -> Result<()> {
-    // XCR gemini for gemini: [bug/high] `emit_pending_abort` iterates `in_flight_bufs`
-    // forward (FIFO) instead of reverse (LIFO). Inline `list::*` and `map::*` loops push
-    // `BufKind::Walked` before `BufKind::Cursor` (`scaffold::open_buf`), and `Cursor`
-    // holds `'static` iterators borrowing from `Walked`'s held `Map`/`List`
-    // (`graphix_walk_drop` requires dropping only after no cursor reads it). Aborting
-    // inside an inline `map::*` or `list::*` loop frees `Box<Walked>` before
-    // `graphix_cursor_drop` drops the cursor (use-after-free / UB). Iterate both
-    // `ctx.in_flight_bufs.borrow().iter().rev()` and
-    // `ctx.owned_input_stack.borrow().iter().rev()` in LIFO order. (fe-05)
-    // 2026-12-10 gemini: Iterated both in_flight_bufs and owned_input_stack in reverse
-    // (LIFO) order in emit_pending_abort so BufKind::Cursor drops before the
-    // BufKind::Walked it borrows from. Regression test: graphix-compiler
-    // fusion::emit::call::tests::pending_abort_drops_in_flight_bufs_and_owned_inputs_lifo.
     for (kind, var) in ctx.in_flight_bufs.borrow().iter().rev() {
         let helper = match kind {
             BufKind::Value => "graphix_value_buf_drop",

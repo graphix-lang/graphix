@@ -1,0 +1,14 @@
+// Type::Set memoization (cx.read) in cast_inner omits src, poisoning later union members
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-cast-set-memo-src-poison.gx
+// Expected: ([<"array", "array">], [<"array", "array">])
+// Observed: ([<"array", "array">], [<"tuple", "array">])
+type U = [(i64, i64), Array<i64>];
+let x: Array<Array<i64>> = [[1, 2], [300, 4]];
+let show = |u: U| select u { (i64, i64) as _ => "tuple", Array<i64> as _ => "array" };
+let a = list::map(cast<List<U>>(x)$, show);
+let b = select cast<[(U, Array<i8>), List<U>]>(x)$ {
+    List<U> as l => list::map(l, show),
+    _ => [<"other">]
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(a, b)

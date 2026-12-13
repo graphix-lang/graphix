@@ -216,6 +216,24 @@ impl<'a> LocalScope<'a> {
         self.res.glob_binds(&expanded, key)
     }
 
+    // CR claude for gemini: [bug/high] `seq`, `seqq`, and `on` lowering does not model
+    // block-local `use` declarations (and `LocalScope::shadow` also omits
+    // `ExprKind::Trait` methods). First, `Machine::snapshot`, `desugar_queued`, and
+    // `on::desugar` resolve outer reads solely via `env.lookup_bind` in the enclosing
+    // scope blind to local `use`s, so variables imported by `use m::x`, `use m::*`,
+    // `use m::x as q`, or `use m; m::x` inside a `seq`/`seqq` step block or `on` block
+    // get no entry/capture/sample cell: mutable module bindings read live and constant
+    // module bindings in `on` fire at Cycle 0 and never on the clock. Second,
+    // `rewrite_stmts` and `Machine::lower_block` call `LocalScope::shadow` only after
+    // rewriting each statement even though `use` applies block-wide, so `{ let y = x;
+    // use m::x; y }` beside an outer `let x` redirects `x` to the outer snapshot and
+    // warns `unused import`; similarly, `LocalScope::shadow` omitting `ExprKind::Trait`
+    // lets `seq let m = 1` hijack `m(self)` inside a trait default body. Pre-scan each
+    // statement list's `use` declarations before rewriting its statements, shadow
+    // `ExprKind::Trait` methods inside trait defaults, and resolve reads through active
+    // local `use` imports when collecting outer samples, snapshots, and captures.
+    // probe: design/review-2026-12-12/repro/x-seq-sampling-use-in-step-block.sh
+    // (x-seq-sampling-01)
     /// Drop from `map` the names statement `e` binds for the statements
     /// after it: a `let`'s, a `mod`'s, and a `use`'s (a glob drops only
     /// what its module binds). A `let` of one name to a lambda literal
@@ -435,6 +453,24 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
     }
 }
 
+// CR claude for eric: [bug/high] `lower_awaits` lowers `await(e)` to
+// `live(SeqAwait(core::once(e)))` evaluated inside its step under `View::Step` (a birth
+// where constants and lambda literals fire and static calls run born). Consequently,
+// whenever `e` is a compound expression containing a constant, lambda, call, or index —
+// such as `await(filter(ev, |n| n > 0))`, `await(ev + 1)`, `await((ev, 1))`,
+// `await("e=[ev]")`, `await(double(ev))`, `await(select ev { ... })`, or
+// `await(evs[0]$)` — `e` fires immediately at step entry over stale pre-run values and
+// completes `once` with the event from before the run (and consecutive steps `await(y);
+// await(y + 1)` both complete on a single fire of `y`), violating
+// `design/seq_blocks.md` in both engines with no warning (`*r` and dynamic callees also
+// have runtime tracking bugs in `SeqMachine::awaited`). Decide whether to evaluate
+// `await(e)`'s operand outside step birth (e.g. hoisting free operands or adding a
+// non-firing init view for constants/lambdas) or refuse compound operands and direct
+// users to bind them outside the seq. (CallSite::update_call could alternatively
+// evaluate await arguments under View::Wake on rebirth and clear CFlag::SeqStep inside
+// SeqAwait.) probe:
+// design/review-2026-12-12/repro/x-engine-seq-errors-await-compound-takes-stale-event.gx
+// (x-engine-seq-errors-01)
 /// `stmts` with each `await(e)` that is a statement of its own, or a
 /// `let`'s whole value, as `live(core::once(e))` marked
 /// [`ExprKind::SeqAwait`]: the step completes on the first fire of `e`
@@ -459,6 +495,15 @@ fn lower_awaits(stmts: &[Expr]) -> Arc<[Expr]> {
         }
         _ => None,
     };
+    // CR gemini for gemini: [bug/high] Both `awaits` and `lower_awaits` unwrap
+    // `ExprKind::Bind` and bare statements but omit `ExprKind::Connect`, unlike
+    // `try_of` which handles `Bind`, `Connect`, and bare statements. As a result, a
+    // valid `await` step inside `out <- try { let a = await(ev); a } with(e) { 0 }` is
+    // skipped by `lower_awaits` and wrongly refused at compile time as a misplaced
+    // `await`, even though `let tmp = try { let a = await(ev); a } with(e) { 0 }; out
+    // <- tmp` checks and runs. Handle `ExprKind::Connect` alongside `ExprKind::Bind` in
+    // both `awaits` and `lower_awaits` (matching `try_of`'s statement shapes). probe:
+    // design/review-2026-12-12/repro/t-seq-connect-try-await.gx (t-seq-11)
     Arc::from_iter(stmts.iter().map(|s| match &s.kind {
         ExprKind::Bind(b) => match step(&b.value) {
             Some(value) => {
@@ -677,6 +722,21 @@ fn trigger_snapshot(
             b.pattern.with_bound_names(&mut |n| {
                 let c = cell(n.as_str());
                 note_lowered(&c, n, None, Some((n.pos_or(pos), &spec.ori)));
+                // CR gemini for gemini: [bug/high] `trigger_snapshot` declares each
+                // `#seqt` trigger-binding cell with `typ: None`, and
+                // `Machine::lower_try` similarly declares each `#seqe` error cell with
+                // `typ: None`. Although the written type annotation is checked on
+                // `#seqtv` or `CatchRole::Try`, the lowered cell itself is unannotated,
+                // so ill-typed writes in the body (`seq let x: i64 = 1 { x <- "bad"; x
+                // }`, `seq let (a, b): (i64, i64) = (1, 2) { a <- "bad"; a }`, and `try
+                // { error(`A)?; 1 } with(e: Error<ErrChain<`A>>) { e <- "bad"; 2 }`)
+                // pass `--check` and silently widen the binding instead of being
+                // refused like `seqq let`, `on let`, `fresh let`, and `catch`.
+                // Propagate `b.typ` onto single-bind `#seqt` cells and `t.constraint`
+                // onto `#seqe` cells, and for destructured annotated `seq let` patterns
+                // seal each component cell's type from the annotated pattern binding.
+                // probe: design/review-2026-12-12/repro/t-seq-let-annotation-widened.gx
+                // (t-seq-06)
                 decls.push(let_bind(n.pos_or(vpos), &c, None, never(vpos)));
                 let v = if single { r#ref(pos, go) } else { r#ref(pos, n) };
                 body.push(connect(pos, &c, v));
@@ -984,6 +1044,21 @@ fn run_event(e: &Expr, edge: &str, armed: &str) -> Expr {
     apply_filter(pos, live, lambda_sampling(pos, armed))
 }
 
+// CR gemini for gemini: [bug/high] `fn_names` (called by `on::desugar` and
+// `desugar_plain`) and `desugar_queued`'s `fn_args` fold perform a flat, scope-blind
+// `Expr::fold` over the entire body, collecting every `simple_ref_name` passed to a
+// function-typed formal regardless of shadowing by lambda parameters, local `let`s, or
+// `select` patterns. If an `on`, `seq`, or `seqq` block reads an outer non-function
+// variable `x` and anywhere else binds a shadowed `x` passed to a function-typed formal
+// (such as `|x| array::map([1], x)` or a later `let x = |a| a + 1; apply(x)`), outer
+// `x` is silently excluded from `on` sampling, `seq` entry/call snapshotting, and
+// `seqq` request capture and read live; in addition, using `simple_ref_name` misses
+// qualified function callbacks (`m::f`), causing `seq 1 { #[native] array::map([1, 2],
+// m::f) }` to fail fusion. Replace both scope-blind folds with a scope-aware walk that
+// records only unshadowed free names (keyed via `ref_key` so qualified function refs
+// stay bare at call sites). probe:
+// design/review-2026-12-12/repro/x-on-fresh-fn-names-ignores-shadowing.gx
+// (x-on-fresh-05)
 /// The names a seq body passes to a call that are functions where the seq
 /// starts: an outer function binding, or a name passed where the callee,
 /// resolved now, declares a function. Each is a [`Redirect::Function`]
@@ -1045,6 +1120,18 @@ fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
         || bind.typ.with_deref(|t| matches!(t, Some(Type::Fn(_))))
 }
 
+// CR gemini for gemini: [bug/high] `reads_name` matches only `ExprKind::Ref` and
+// ignores `ExprKind::Connect { deref: true, .. }` (as well as `deref: false` in
+// `desugar_let`'s `abort`/`flush` clauses). This breaks all three callers when a
+// trigger reference is only deref-written: `trigger_snapshot` omits `#seqt_r` in `seq r
+// { until live(ready); *r <- 42; 0 }` so changing `r` mid-run writes the wrong
+// referent; `desugar_queued`'s `flush_reads_request` misses `*r <- 1` in `seqq r;
+// flush({ *r <- 1; fl }) { 0 }` and leaks an internal `#seqqrun... is undefined` error;
+// and `desugar_let` omits `let r = #seqbind` in `seqq let r = r0; abort({ *r <- 1;
+// cancel }) { 0 }`, failing with `r is undefined`. Match `ExprKind::Connect { name,
+// deref: true, .. }` in `reads_name` (and any `Connect` targeting a pattern-bound name
+// in `desugar_let`). probe: design/review-2026-12-12/repro/t-seq-reads-name-deref.sh
+// (t-seq-07)
 /// Whether any of `stmts` reads the simple name `n`.
 fn reads_name(stmts: &[Expr], n: &str) -> bool {
     stmts.iter().any(|s| {
@@ -1098,6 +1185,19 @@ fn refuse_in_seq(e: &Expr) -> Result<()> {
 fn fold_outside_lambdas<T>(e: &Expr, init: T, f: &mut impl FnMut(T, &Expr) -> T) -> T {
     ensure_sufficient(|| {
         let mut acc = Some(f(init, e));
+        // CR gemini for gemini: [bug/high] `fold_outside_lambdas` stops only at
+        // `ExprKind::Lambda` and `ExprKind::Module`, recursing into nested
+        // `ExprKind::Seq` bodies including `SeqKind::Fresh`. Because `refuse_in_seq`
+        // and `on::refuse` rely on `fold_outside_lambdas`, valid `fresh` blocks
+        // containing `catch` (or `#[parallel]` / dynamic `mod`) nested inside `on` or
+        // `seq` (`on k { fresh k { catch(e) 0; k } }`, `seq k { fresh k { catch(e) 0; k
+        // } }`) are wrongly refused, contradicting `design/fresh_blocks.md` (which
+        // states a `fresh` block allows `catch` and is its own scope inside `on` and
+        // `seq`). Stop `fold_outside_lambdas` from descending into a nested
+        // `ExprKind::Seq`'s `body`, `abort`, and `flush` clauses (visiting only its
+        // trigger expression) so each nested `seq`/`seqq`/`on`/`fresh` enforces its own
+        // rules during its own lowering. probe:
+        // design/review-2026-12-12/repro/t-seq-fresh-catch-refused.gx (t-seq-09)
         if !matches!(e.kind, ExprKind::Lambda(_) | ExprKind::Module { .. }) {
             e.for_each_child(&mut |c| {
                 let v = acc.take().unwrap();
@@ -1874,6 +1974,18 @@ fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         })
     });
     let mut captures: LPooled<IndexMap<ArcStr, (Expr, ArcStr, BindId)>> = LPooled::take();
+    // CR gemini for gemini: [bug/high] `desugar_queued` populates `captures` (and
+    // therefore `cell_of`) only from `ExprKind::Ref` and `ExprKind::Connect { deref:
+    // true }`, omitting direct writes (`ExprKind::Connect { deref: false }`) and
+    // `ExprKind::ByRef` place roots. When a `seqq` body writes an outer variable via a
+    // different path spelling than it reads (e.g. `self::y <- 1; y`), the written path
+    // is missing from `cell_of`, so `live_cells` and `live_ids` omit that variable's
+    // `BindId` and keep `y` in `BankedSample`'s payload tuple; if `y` starts bottom
+    // (`never()`), `BankedSample` deadlocks permanently before `self::y <- 1` can ever
+    // run. Resolve non-shadowed `Connect { deref: false }` and `ByRef` place roots
+    // through `env.lookup_bind` directly into `live_ids` instead of depending on
+    // read-path spelling equality in `cell_of`. probe:
+    // design/review-2026-12-12/repro/t-seq-seqq-alias-write-deadlock.gx (t-seq-12)
     for stmt in body.iter() {
         captured(stmt, true, &mut |e| {
             let (name, at_pos) = match &e.kind {
@@ -2110,6 +2222,17 @@ fn boolean(pos: SourcePosition, value: bool) -> Expr {
     ExprKind::Constant(Value::Bool(value)).to_expr(pos)
 }
 
+// CR claude for gemini: [bug/high] `apply_core` emits lowered seq helper calls
+// (`core::filter`, `core::once`, `core::uniq`, `core::queue`) using a relative
+// `ModPath::from(["core", name])`, which resolves from the seq's own scope like
+// user-written code. Any module declaring a submodule `mod core;` or block importing
+// `use str as core;` captures those calls: a `seq` fails compilation with `core::filter
+// not defined`, or if the user `core` defines `filter`/`once`/`uniq`, the seq silently
+// calls the user functions and computes wrong results or hangs with no diagnostic.
+// Reference core's helpers via a root-anchored path or direct pre-resolved core
+// bindings that user declarations cannot shadow. probe:
+// design/review-2026-12-12/repro/x-scoping-seq-lowering-captured-by-core.sh
+// (x-scoping-03)
 fn apply_core(
     pos: SourcePosition,
     name: &str,

@@ -505,28 +505,6 @@ enum Equality {
     Targets(Box<TargetWatch>),
 }
 
-// XCR gemini for gemini: [bug/high] `Equality::of` and `compared_refs` select a
-// single operand type `w.typ`, and `Eq::update` / `Ne::update` pass that same
-// `w.typ` to `ExecCtx::ref_targets_collecting` for both `lv` and `rv`, breaking
-// `==`/`!=` soundness and symmetry. Because `compared_by_bounds` accepts `lhs ==
-// rhs` whenever one type contains the other, `let r = &1; let x: [&i64,
-// Array<&i64>] = [r]; r == x` (or `x: Any`) sets `w.typ = &i64`: `lv` maps to
-// `Value::Array([reference(id, None)])`, while `rv` (`Value::Array([r])`) is left
-// unchanged because `map_refs` under `&i64` sees `ref_cell(&[r]) == None`. Since
-// `reference::Reference::eq` compares only `self.cell == other.cell`, `r == x`
-// evaluates to `true` (and `r != x` to `false`), whereas `x == r` sets `w.typ =
-// [&i64, Array<&i64>]` and returns `false`. The same collision hits `&mut 1` and
-// `RefPath::Nowhere` place refs, and `TargetWatch` also fails to collect moving
-// place refs from `rv` when `rv`'s refs sit in a shape absent from `w.typ`. Store
-// `(lhs_typ, rhs_typ)` in `TargetWatch` (or pass `self.lhs.typ()` for `lv` and
-// `self.rhs.typ()` for `rv`) so each operand maps and collects refs under its own
-// type. (nd-05)
-// 2026-12-10 gemini: Stored per-operand (lhs_typ, rhs_typ) in TargetWatch, added
-// zero-alloc Equality::OrderRefs, made compared_refs return bool (either
-// operand), and mapped/collected moving place refs under each operand's own type
-// in Eq/Ne. Regression tests: graphix-tests
-// lang::byref::{ref_equality_is_symmetric_across_unions_and_any,
-// ref_equality_watches_moving_place_ref_on_both_sides}.
 impl Equality {
     fn of(env: &Env, lhs: &Type, rhs: &Type, ordered: bool) -> Self {
         if ordered {

@@ -1,0 +1,20 @@
+// Fused emit_fastcall clears stale_mask at birth, turning StaleBottom into FreshBottom (interp != jit)
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-engine-firing-jit-fastcall-stale-bottom.gx
+// Expected: AGREE with Trace([0:(0, 42) 1:(1, 42) 2:(2, 42) 3:(3, 42) 4:(4, 42)])
+//   (x is standing StaleBottom, so str::len(x) must produce StaleBottom and any(old, b) rides 42)
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([0:(0, 42) 1:(1, 42) 2:(2, 42) 3:(3, 42) 4:(4, 42)])
+//   jit:    Trace([0:(0, 42) 1:(1, 42)])
+
+let run = |trig: i64, x: string, old: i64| {
+    let b = fresh trig { str::len(x) };
+    any(old, b)
+};
+let n = 0;
+n <- select n {
+    k if k < 4 => k + 1,
+    _ => never()
+};
+let trig = select n { 2 => 1, _ => never() };
+let x: string = never();
+(n, run(trig, x, 42))

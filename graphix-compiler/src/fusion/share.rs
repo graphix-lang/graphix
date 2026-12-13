@@ -167,6 +167,21 @@ pub(crate) enum Share {
     Reuse { table: Table, next: usize, skipped: bool },
 }
 
+// CR gemini for gemini: [bug/high] `Share::Reuse` tracks skipped deferred nested
+// collections with a single `skipped` boolean and forward-scans by root `ExprId` in
+// `resolve_index`, causing two ordinal desynchronizations: if outer code after a
+// skipped collection shares a root `ExprId` with the skipped collection's callback
+// (such as a polymorphic helper called both inside and around the deferred map),
+// `resolve_index` matches inside the skipped collection's entries at the wrong
+// monomorphization; and when a skipped deferred collection sits in argument position of
+// an enclosing collection, `share::fuse_prototype` captures the stale pre-skip `next`
+// as `base`, returning a `SlotShare` pointing into the skipped slice so later slots
+// miss every entry. In addition, `share::reuse` advances `*next` and clears `*skipped`
+// unconditionally even when `entries[at].root != node.spec().id`, corrupting subsequent
+// siblings. Record explicit prototype span lengths in the share table so `note_skipped`
+// jumps `next` directly past the skipped collection's slice without rescanning, and
+// advance `*next` in `share::reuse` only when the entry root matches. probe:
+// design/review-2026-12-12/repro/f-kernel-share-skipped-collection.gx (f-kernel-03)
 fn resolve_index(
     entries: &[SharedAttempt],
     next: usize,
@@ -307,24 +322,6 @@ pub(crate) fn reuse(
         );
         Ok(FusionAttempt::Refused(None))
     };
-    // XCR gemini for gemini: [bug/critical] `collect_region_inputs` orders kernel inputs
-    // by global `BindId`, while `share::reuse` checks only `i.name == p.name && i.kind ==
-    // p.kind`. When two shadowed free variables share a name and `ParamKind` and flip
-    // their relative `BindId` allocation order across reused instances (e.g. statically
-    // bound closures `mk(1000)`/`mk(2000)` capturing `x` with `BindId`s straddling a
-    // dynamic HOF's captured `x`, hitting `BoundKernels` -> `share::reuse`), the two
-    // feeders wire into swapped kernel slots, causing silent interp-vs-JIT divergence.
-    // Refuse reuse when any two inputs share a name, or match inputs by structural
-    // reference provenance in the region instead of global `BindId` order and name alone.
-    // (fc-01)
-    // 2026-12-10 gemini: Ordered collect_region_inputs by deterministic structural
-    // first-appearance walk (RegionInputs { inputs, ref_slots, all_mapped }) instead of
-    // global BindId order, recorded ref_slots and all_mapped in BoundKey and
-    // RegionPrint/SlotShare image codec, and refused reuse on unmapped or mismatched
-    // ref_slots; regression tests:
-    // lang::cr_compiler_fusion::{reused_kernel_shadowed_captures_bind_id_flip,
-    // reused_kernel_shadowed_captures_reuses_and_wires_correctly,
-    // reused_kernel_capture_aliasing_mismatch}.
     if !all_mapped
         || !entry.print.all_mapped
         || inputs.len() != params.len()
@@ -340,24 +337,6 @@ pub(crate) fn reuse(
     let Some(redirects) = entry.print.redirects(&slot_print) else {
         return refused("its callees, captures or raises differ");
     };
-    // XCR gemini for gemini: [bug/high] Calling `discover_lambda_calls` here solely to
-    // gather `decorated` ids invokes `lowering::build_lambda_kernel` ->
-    // `FusionCtx::cache_kernel` -> `Emission::cache_kernel`, inserting bodyless
-    // `(key, info)` entries into `Emission::caches.kernels` (even lazily creating
-    // `Emission` on a warm start) without emitting into `Emission::caches.by_kernel`.
-    // The next `build_region` calls `Emission::attempt`, clearing `attempt_kernels` and
-    // stranding those entries permanently so a later region reaching the same
-    // `KernelCacheKey` from another lambda instance emits its body against the first
-    // instance's slots (`Emission::forget_attempt` documents this hazard). This block
-    // also skips `check_attribute_targets` (unlike `build_region`). Walk
-    // `for_each_reachable_node` directly to collect decorated nodes and run
-    // `check_attribute_targets` instead of calling `discover_lambda_calls`. (fc-06)
-    // 2026-12-10 gemini: Replaced discover_lambda_calls in share::reuse with a direct
-    // for_each_reachable_node walk collecting decorated nodes and running
-    // check_attribute_targets before kernel_node, and added debug_assert in
-    // Emission::attempt against stranded bodyless kernel cache entries; regression
-    // test:
-    // lang::cr_compiler_fusion::share_reuse_with_attr_census_does_not_strand_bodyless_kernels.
     let mut decorated: LPooled<Vec<&Node>> = LPooled::take();
     if !ctx.attr_census.lock().is_empty() {
         for_each_reachable_node(node, &mut |n| {

@@ -1,0 +1,11 @@
+// Title: Exponential O(3^d) blowup in product_rests / route_in on 2-arm nested pattern over recursive union (narrow select-slicepat-01 fix)
+// Command: timeout -s KILL 8 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-select-b-nested-rest-blowup.gx
+// Expected: `--check` completes in < 0.2s (linear in depth 13)
+// Observed: `--check` exceeds 8s timeout (SIGKILL, exit 137); depth 12 takes ~4.6s and grows ~3.3x per level
+
+type Expr = [`Add(Expr, Expr), `Lit(i64)];
+|x: Expr| select x {
+    `Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Lit(0), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)), `Lit(0)) => 0,
+    `Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Add(`Lit(1), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)), `Lit(1)) => 1,
+    _ => 2
+}

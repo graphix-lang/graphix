@@ -1,0 +1,79 @@
+// Handler re-latches SlotSite independence from old in-flight requests after handler swap
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-cost-misc-handler-stale-fork-verdict.gx
+//   timeout -s KILL 30 env GRAPHIX_PAR_AUDIT=1 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-cost-misc-handler-stale-fork-verdict.gx
+//   timeout -s KILL 30 env GRAPHIX_PAR=off /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-cost-misc-handler-stale-fork-verdict.gx
+//
+// Expected (all modes, matching GRAPHIX_PAR=off):
+//   Final tuple is (20, 0) (zero mismatches), and GRAPHIX_PAR_AUDIT=1 exits 0.
+//
+// Observed:
+//   Default Auto mode prints (20, N) with N > 0 (e.g. (20, 7)) because dependent f2
+//   instances fork in parallel; GRAPHIX_PAR_AUDIT=1 panics in branch::audit
+//   ("GRAPHIX_PAR_AUDIT: a forked branch read BindId(...), which its left sibling
+//   published in the same cycle").
+
+use sys::tcp;
+use sys::time;
+
+let shared_ref: [&i64, null] = null;
+let tick = 0;
+let mismatches = 0;
+
+let burn = |k: i64| -> i64
+    #[serial]
+    array::fold(array::init(200000, |i| i + k), 0, |a, b| a + b);
+
+// Independent handler: holds its connection open while doing steady work.
+let f1 = |conn: tcp::TcpStream| -> i64 {
+    let _ = (conn, burn(tick));
+    never()
+};
+
+// Dependent handler: first instance publishes &local, second reads *shared_ref
+// in the same cycle. analysis::independent([f2, f2]) is false.
+let f2 = |conn: tcp::TcpStream| -> i64 {
+    let is_first = select shared_ref { null => true, _ => false };
+    let role = once(conn ~ is_first);
+    let _ = burn(tick);
+    let local = tick + 1;
+    let r = &local;
+    shared_ref <- select role { true => r, false => never() };
+    let seen = select shared_ref {
+        null => 0,
+        p => *p
+    };
+    let bad = select role {
+        false => select tick > 0 {
+            true => seen != tick + 1,
+            false => false
+        },
+        true => false
+    };
+    mismatches <- select bad { true => tick ~ (mismatches + 1), false => never() };
+    never()
+};
+
+let h: fn(conn: tcp::TcpStream) -> i64 = f1;
+let srv = tcp::serve(#addr: "127.0.0.1:0", #handler: h)$;
+let addr = tcp::server_addr(srv);
+
+let clk = time::timer(duration:30.ms, true);
+tick <- on clk { select tick < 20 { true => tick + 1, false => never() } };
+
+// Two connections under f1 keep running when h switches to f2 at tick 2.
+let c1 = tcp::connect(addr)$;
+let c2 = tcp::connect(addr)$;
+
+let switched = select tick { 2 => f2, _ => never() };
+h <- switched;
+
+// Two connections under f2 arrive after Handler::update re-latched independent=true
+// against [f1, f1].
+let c3 = tcp::connect(select tick { 4 => addr, _ => never() })$;
+let c4 = tcp::connect(select tick { 6 => addr, _ => never() })$;
+
+let done = select tick >= 20 { true => true, false => never() };
+let _ = sys::exit(time::after_idle(duration:50.ms, done ~ 0));
+(tick, mismatches)

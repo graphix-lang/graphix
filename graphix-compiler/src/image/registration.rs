@@ -304,24 +304,6 @@ impl ExecState {
 }
 
 impl ExecCtx<'_> {
-    // XCR gemini for gemini: [bug/medium] Failed `ExecCtx::read_registration` rollback
-    // leaves leaked `DefAssertion`s and `StaticCallees` joins in `CompileCtx` when
-    // `GX::new` falls back to cold compile (`Saved` ignores both `def_assertions` and
-    // `static_callees`): `restore_tables` appends decoded assertions into
-    // `ctx.def_assertions` (re-serialized into later images by `Tables::collect`), and
-    // `Module::image_decode` eagerly calls `p.join(ctx)` (`static_callees.join`) before
-    // later sibling decoding finishes, dropping `Module` without `delete`/`unjoin` on
-    // error and leaking stale entries into `static_callees` / `VarAliases`. Snapshot
-    // and truncate `ctx.def_assertions` on rollback, and defer `p.join(ctx)` until
-    // `apply_deferred()` (or save/restore `static_callees` joins in `Saved`). (ti-37)
-    // 2026-12-10 gemini: Snapshotted and truncated CompileCtx::def_assertions in
-    // Saved::take_with/restore, deferred Module::image_decode interface joins via
-    // CompileCtx::pending_joins until ExecCtx::apply_deferred (cleared on
-    // drop_deferred), bounded registration body slice to body_at..heap_at, and used
-    // decode_count/PREALLOC_CAP in registration table/node decoding; regression tests:
-    // image::registration::tests::failed_read_registration_rolls_back_def_assertions_and_static_callees_joins
-    // and
-    // lang::image::corrupt_registration_and_fused_program_images_never_panic_oom_or_poison_ids
     /// Restore a registration image into this session, which must have
     /// its builtins registered and nothing compiled. The decoder stays
     /// with the session for anything decoded later. A bad image fails

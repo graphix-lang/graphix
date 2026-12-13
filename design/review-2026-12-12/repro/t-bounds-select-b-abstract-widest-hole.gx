@@ -1,0 +1,13 @@
+// Title: Pat::Abs over Type::Any fabricates W<Any> for invariant parameterized abstract (runtime coverage hole)
+// Command: timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-b-abstract-widest-hole.gx
+// Expected: either compile refusal on whole capture `w@ W(_)` over `Any`, or runtime output `1`
+// Observed: `--check` succeeds (and adding `_ => 2` is refused as dead arm), then runtime prints nothing and logs `select w { W<Any> as W(v) => 1 }: no arm matches ...: a coverage hole in the check`
+
+type W<'a> = Abstract<'a>;
+let f = |x: Any| select x {
+    w@ W(_) => select w { W<Any> as W(v) => 1 },
+    _ => 0
+};
+let out = f(W(5));
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+out

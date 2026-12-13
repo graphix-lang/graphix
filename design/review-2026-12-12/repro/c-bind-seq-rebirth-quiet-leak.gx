@@ -1,0 +1,36 @@
+// Title: Bind::update and ByRef::publish leak Run 1's written value across seq rebirth for quiet non-bottom initializers
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-seq-rebirth-quiet-leak.gx
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-bind-seq-rebirth-quiet-leak.gx
+//
+// Expected:
+//   Both Run 1 and Run 2 re-initialize `y` to `10` and `r` to `(10, 10)` before writing `99`,
+//   so both runs print `((10, 99), ((10, 10), (99, 99)))`.
+//
+// Observed:
+//   Run 1 prints `((10, 99), ((10, 10), (99, 99)))`,
+//   Run 2 prints `((99, 99), ((99, 99), (99, 99)))` — both `Bind::update` and `ByRef::publish`
+//   retain Run 1's written value across `View::Step` rebirth because both guard `holds` with
+//   `!(ctx.event.born() && tag.is_bottom())` instead of `!ctx.event.born()`.
+
+let x = 10;
+let go = 0;
+let res = seq go {
+    let bind_res = select true {
+        true => {
+            let y = live(x);
+            let first = true ~ y;
+            y <- 99;
+            select y { 99 => (first, y), _ => never() }
+        },
+        false => never()
+    };
+    let r = &mut (live(x), live(x));
+    let r_first = *r;
+    *r <- (99, 99);
+    let r_second = *r;
+    (bind_res, (r_first, r_second))
+};
+go <- once(res) ~ 1;
+res

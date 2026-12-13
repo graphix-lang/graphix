@@ -421,6 +421,23 @@ impl Catch {
         top_id: ExprId,
         c: &Arc<expr::CatchExpr>,
     ) -> Result<(Node, Scope)> {
+        // CR claude for gemini: [bug/high] `Catch::compile` runs only
+        // `refuse_quantified_fns` on the raw unscoped AST `c.constraint`, and
+        // `Catch::written` reads `c.constraint` straight off `self.spec.kind` without
+        // scoping it via `body_annotation`, checking `warn_later_block_names` or
+        // `trait_as_type`, or calling `defer_written_names`. Consequently, `catch(e:
+        // T)` and a seq's `with(e: T)` resolve `T` at the root scope (refusing block-
+        // and module-local typedefs as undefined, silently taking shadowed root types,
+        // and failing on enclosing generic type variables), a trait used as a type in a
+        // catch annotation passes `--check` and fails elaboration in `--expand`, and
+        // undefined or ill-applied types pass unchecked when unused. Resolve
+        // `c.constraint` in `Catch::compile` via `super::lambda::body_annotation`, run
+        // `warn_later_block_names`, `refuse_quantified_fns`, and `trait_as_type`, store
+        // the resolved `Option<Type>` on `Catch` (with `image_encode`/`image_decode`),
+        // read it from `Catch::written`, and call `defer_written_names` in
+        // `Catch::hold_written`. probe:
+        // design/review-2026-12-12/repro/x-typecheck-bounds-catch-type-root-scope.gx
+        // (x-typecheck-bounds-02)
         if let Some(t) = &c.constraint {
             t.refuse_quantified_fns(&ctx.env).at(&spec)?;
         }
@@ -565,6 +582,21 @@ impl Update for Catch {
             if let Some(cap) = capture {
                 ctx.rt.set_var(cap, v);
             }
+            // CR gemini for gemini: [bug/high] `Catch::update` samples
+            // `self.run_stamp()` only when an error arrives rather than when the `try`
+            // step starts, so if `SeqAbort` aborts the `seq` on or before the cycle a
+            // nested `catch` drains and rethrows to `try`'s `Catch`, `abort.pending`
+            // records the already-incremented post-abort stamp and `m.abort_stamp() !=
+            // stamp` evaluates to `false`. `try`'s `Catch` then writes `capture` and
+            // jumps to `with(e)` ahead of `IDLE`, resurrecting the aborted `seq` past
+            // `IDLE` to emit a value (and a plain `seq`'s `AbortRole::Machine` catch
+            // similarly leaks a draining rethrow to an outer `catch`). Record the
+            // machine's `abort_stamp` when the `Try`/`Machine` catch starts a run
+            // (reset on `sleep`), reject jumps if `m.aborted_in(ctx.rt.cycle())` on
+            // first entry, and suppress `capture` writes, `Try` jumps, and `Machine`
+            // rethrows once the run's abort stamp changes. probe:
+            // design/review-2026-12-12/repro/c-error-op-seq-abort-try-jump.gx
+            // (c-error-op-06)
             let stamp = self.run_stamp();
             if let Some(abort) = &mut self.action {
                 abort.pending.get_or_insert(stamp);
@@ -603,6 +635,19 @@ impl Update for Catch {
         TagValue::phantom_ref()
     }
 
+    // CR gemini for gemini: [bug/high] `Catch::delete` unconditionally calls
+    // `ctx.release_var` and `ctx.env.unbind_variable` on `self.bind_id` instead of
+    // `ctx.forget_binding` and `ctx.delete_binding`. Any closure capturing a catch
+    // binder that escapes a deleted scope (such as an `array::map` slot or `fresh`
+    // block) then fails at run time with `e not defined` on bind, an escaped `&e`
+    // reference silently loses its value and stays permanently bottom, and
+    // `self.bind_id` leaks without bound in `CompileCtx::bind_reads` and
+    // `connect_targets` under steady `catch` churn (parallel to
+    // `StructPatternNode::delete`). Replace the direct `release_var`/`unbind_variable`
+    // calls with `ctx.forget_binding`, `ctx.rt.cancel_timer`, `ctx.unref_var`, and
+    // `ctx.delete_binding` so `Lives::orphan_if_pinned` preserves `env.by_id` and
+    // `rt.store` while closures or references pin the binder. probe:
+    // design/review-2026-12-12/repro/x-leaks-catch-escape.gx (x-leaks-01)
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx);
         self.own_handler.unpolled_by(&self.polled);
@@ -1864,6 +1909,19 @@ impl Qop {
         }
         let payload = match self.raises() {
             false => None,
+            // CR gemini for gemini: [bug/high] `Qop::check_by_bounds` calls
+            // `bounds::raised_payload` to reuse an earlier `?` site's payload cell even
+            // when the enclosing `catch` is annotated (sealed). Inside `catch(e:
+            // [Error<ErrChain<`A>>, Error<ErrChain<`B>>])`, the first `?` puts
+            // `Error<ErrChain<'_p>>` into `e`'s lower bounds and the second `?` reuses
+            // `'_p`, unifying both raises into `Error<ErrChain<[`A, `B]>>`, which fails
+            // against the written union even though the same two raises through helper
+            // calls (`join_raised`) pass as `design/catch.md` specifies. Skip
+            // `bounds::raised_payload` when `self.handler()` is sealed so each `?`
+            // under an annotated `catch` gets its own payload cell checked
+            // independently against the written catch type. probe:
+            // design/review-2026-12-12/repro/c-error-op-union-catch-qop.gx
+            // (c-error-op-07)
             true => match handler.as_ref().and_then(|h| bounds::raised_payload(env, h)) {
                 Some(payload) => Some(payload),
                 None => {
@@ -1878,39 +1936,6 @@ impl Qop {
                 }
             },
         };
-        // XCR gemini for gemini: [bug/critical] Type soundness hole in `?`: two paths
-        // bypass `NoError` and error-payload joining on unions with open TVars,
-        // delivering unjoined `Error<ErrChain<`B>>` at runtime into an exhaustive
-        // `catch(e)` typed `Error<ErrChain<`A>>`. (A) Direct path: `bounds::strippable`
-        // returns `true` for unions holding both `Error<_>` and an open non-rigid TVar
-        // (e.g. `let x = never(); let v: ['_, Error<`A>] = x; v?; x <- error(`B)` or
-        // `mk(x)` returning `['x, Error<`A>]`), then `Qop::check_by_bounds` passes
-        // `declared_only = true` to `Strip::open_member_raising_nothing` (skipping the
-        // non-rigid cell in `Strip::open_member_raising_nothing_in`) and never calls
-        // `hold_strip` or adds `NoError`; neither `check.end` nor `Qop::typecheck1`
-        // rechecks handler containment. (B) Deferred path: when `v.typ()` is an open
-        // TVar (`let f = |x: 'a| { let v = never(); v <- error(`A); v <- x; v? }`),
-        // `hold_strip` runs `Solving::stripped` -> `bounds::strip`, which never checks
-        // `NoError` on rigid/open members, and `Qop::typecheck0_instance` skips recheck
-        // when `decided.is_some()`. Fix: require `!ms.iter().any(open)` in
-        // `bounds::strippable` (or defer `?` via `hold_strip` when any non-rigid open
-        // member lacks `NoError`), and enforce the `NoError` check on open members in
-        // `bounds::strip` whenever `raises && !null`. (nc-01)
-        // 2026-12-10 gemini: Fixed both ? soundness paths: bounds::strippable defers
-        // unions with non-rigid open TVars lacking NoError, members_of expands
-        // Type::Ref to TVar/Bottom, bounds::strip enforces NoError on open members when
-        // raising, and Qop::typecheck0_instance checks NoError on the definition
-        // operand without stripping cell bounds via resolve_tvars; regression tests:
-        // node::error::tests::strippable_defers_open_non_rigid_tvar_in_error_union and
-        // lang::errors::{qop_open_tvar_in_error_union_joins_later_error_payload,
-        // qop_open_tvar_callback_in_error_union_joins_later_error_payload,
-        // qop_open_tvar_in_error_union_catches_later_error_when_handled,
-        // qop_deferred_strip_on_rigid_tvar_in_error_union_needs_no_error,
-        // qop_deferred_alias_to_rigid_tvar_in_error_union_needs_no_error,
-        // qop_deferred_strip_on_no_error_rigid_tvar_passes}
-        // 2026-12-10 gemini: strippable takes raises: bool so $ stays eager on ['a,
-        // Error<...>] while ? defers open non-rigid TVars lacking NoError; Qop::unfit
-        // uses bounds::strip_payloads for sealed-catch diagnostics
         match self.n.typ().with_deref(|t| t.cloned()) {
             Some(t) if bounds::strippable(env, &t, payload.is_some())? => {
                 self.strip_of(env, &t)?;

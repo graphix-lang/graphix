@@ -1,0 +1,29 @@
+// Title: check_method_assertions ignores <- rebinding, bypassing #[pure] and #[sync] trait requirements
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/c-traits-method-assertion-rebind-bypass.gx
+// Expected: Compile error refusing to rebind #[pure] method `p` / #[sync] method `s` via `<-`.
+// Observed: Compiles cleanly and runs impure (mutating `hits`, printing "IMPURE!") and async (`after_idle`)
+//   rebound closures at runtime, printing: IMPURE! and (1, 15, 25).
+
+let hits = 0;
+trait T {
+  #[pure]
+  val p: fn(self) -> i64;
+  #[sync]
+  val s: fn(self) -> i64;
+  val poison: fn(self) -> i64
+};
+impl T for i64 {
+  let p = |x| x;
+  let s = |x| x;
+  let poison = |x| {
+    p <- |y| { hits <- y ~ hits + 1; println(y ~ "IMPURE!"); y + 10 };
+    s <- |y| sys::time::after_idle(duration:20.ms, y + 20);
+    x
+  }
+};
+let t = sys::time::timer(duration:30.ms, false);
+let _ = T::poison(1);
+let r1 = T::p(t ~ 5);
+let r2 = T::s(t ~ 5);
+sys::exit(sys::time::after_idle(duration:150.ms, 0));
+(hits, r1, r2)

@@ -1,0 +1,19 @@
+// nc-02: `CallSite::check_by_bounds` registers `method_defaults` (`Use::Defaults`) on `callee`'s
+// separate instantiation of the trait signature rather than `Use::Method`'s, so its label slots are
+// orphaned TVars disconnected from the call's arguments and return type.
+//
+// Command (check):   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/x-xcr-calls-traits-nc02-ctor-trait-defaults-disconnected.gx
+// Command (expand):  /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/x-xcr-calls-traits-nc02-ctor-trait-defaults-disconnected.gx
+// Command (fuzz):    timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-calls-traits-nc02-ctor-trait-defaults-disconnected.gx
+//
+// Expected: `--check` and `--expand` agree and refuse `str::len(call_it([1], "q"))` with `string does not contain i64`.
+// Observed: `--check` exits 0; `--expand` exits 1 (`type mismatch string does not contain i64`);
+//           `graphix-fuzz check` reports `DIVERGENCE — the check accepted what the build refused`.
+{
+    trait T { val m: fn(?#w: 'z, self<'a>, y: 'z) -> 'z };
+    impl T for Array<'_> {
+        let m = |#w: 'z = 1, xs, y: 'z| select true { true => w, false => y }
+    };
+    let call_it = |c: T<'a>, y: 'z| T::m(c, y);
+    str::len(call_it([1], "q"))
+}

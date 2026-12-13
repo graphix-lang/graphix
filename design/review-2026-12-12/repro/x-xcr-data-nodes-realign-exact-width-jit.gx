@@ -1,0 +1,19 @@
+// nd-01: StructPatternNode::realign_decided corrupts StructWidth::Exact, causing JIT type confusion
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-data-nodes-realign-exact-width-jit.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-data-nodes-realign-exact-width-jit.gx
+//
+// Expected:
+//   AGREE: both Interp and JIT evaluate `43` (alt 0 `{ a: x }` has Exact(1) so it does not match a 2-field struct; alt 1 `{ a: _, b: x }` binds `x = 42`).
+//
+// Observed:
+//   DIVERGENCE (exit 1): `realign_decided` overwrites alt 0's `StructWidth::Exact(1)` to `Exact(2)`.
+//   Alt 0 then matches `{ a: "oops", b: 42 }` and binds `x: i64` to `"oops": string`:
+//   - Interp logs `arith error: Parse error ... Unexpected 'o'` and produces `Trace([])`.
+//   - JIT (fused) reads the raw `ArcStr` pointer word as `i64` and produces a nondeterministic heap address (e.g. `Trace([0:139982785389889])`).
+
+let f = |s| select s {
+    { a: x } | { a: _, b: x } => x + 1
+};
+f({ a: "oops", b: 42 })

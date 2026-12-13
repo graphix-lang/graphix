@@ -1,0 +1,12 @@
+// Re-entrant Cast::from_value bypasses MAX_DEPTH, hanging uninterruptibly while leaking ~400 MB/s
+// Command: timeout -s KILL 3 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-cast-cast-reentrant-oom.gx
+// Expected: returns error:`InvalidCast(...) past MAX_DEPTH (1024) and exits 0 after 100ms
+// Observed: hangs uninterruptibly (killed at timeout, exit 137) while allocating ~400 MB/s of HookSite graphs
+type Loop = Abstract<i64>;
+impl Cast for Loop {
+    let to_value = |x| x.0;
+    let from_value = |v| cast<Loop>(v)
+};
+let r = cast<Loop>(1);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

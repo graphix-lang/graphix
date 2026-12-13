@@ -1,0 +1,84 @@
+// An `on` block does not clock a function or a reference: a connect whose
+// value is a named function, a lambda literal or a `&place` (or data holding
+// only those), and a call whose arguments are only those, are left as plain
+// constants. Each acts once when the program starts, with no event, and
+// never at an event; in a select arm of the block it never acts at all.
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-fn-and-ref-values-not-clocked.gx
+//           (the same with --no-fusion: both engines run the one lowered block)
+//           graphix --no-cache --expand <this file> shows the lowered blocks:
+//           `{ let #onk.. = key; cb <- settings; cur <- &b; lit <- |x: i64| x + 100;
+//           n <- #onc.._0 }` samples only the `7`, and the call is
+//           `{ let #onk.. = key; apply(settings) }`.
+//
+// `key` first fires at step 3 (then 6 and 9), and a write lands a cycle
+// later. By design/on_blocks.md (`on x { y <- z }` is `y <- x ~! z`; "a
+// constant acts once an event"; "a function an argument is ... is fired, in
+// place, only where the call has nothing else to be issued by") nothing
+// below may act before step 3, and each write and call acts at 3, 6 and 9.
+//
+// expected: ("top", s, "menu 1", 10, 1, 0, 0) for steps 0 to 3, then
+//           ("top", s, "settings 1", 20, 101, 7, c) with c = 1, 2, 3 from
+//           steps 4, 7 and 10;
+//           ("in arm", s, "menu 1", 10, 0) until the arm for key 5 is taken
+//           at step 6, then ("in arm", s, "settings 1", 20, 1) from step 7
+// observed: ("top", 1, "settings 1", 20, 101, 0, 1) at step 1, two cycles
+//           before the first key: the three writes and the call acted at the
+//           program's start, and the call count stays 1 for ever; only
+//           `n <- 7` waits for the key (0 until step 4);
+//           ("in arm", s, "menu 1", 10, 1) from step 7 for ever: `screen <-
+//           settings` and `cur2 <- &b` never write, where `tag <- 1` beside
+//           them does (the check warns "this write reads no variable ..
+//           Sample the event that selects the arm", inside the block whose
+//           purpose is that sample)
+//
+// And a function-typed variable that something writes is read live, not at
+// the event. `strategy` becomes `dbl` at step 7, between the keys at 6 and 9:
+// expected: ("live", s, 10) until step 3, 11 from step 4 (`inc`, taken at
+//           the first key), and 20 only from step 10 (`dbl`, taken at the
+//           key at step 9)
+// observed: ("live", 1, 11) at step 1 (no key yet), and ("live", 8, 20) at
+//           step 8: the write followed `strategy`, with no key
+let step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let key = never<i64>();
+key <- select step { 2 | 5 | 8 => step, _ => never() };
+let menu = |x: i64| "menu [x]";
+let settings = |x: i64| "settings [x]";
+let a = 10;
+let b = 20;
+
+// at the block's top level
+let cb: fn(x: i64) -> string = menu;
+let cur = &a;
+let lit: fn(x: i64) -> i64 = |x: i64| x;
+let n = 0;
+on key { cb <- settings; cur <- &b; lit <- |x: i64| x + 100; n <- 7 };
+let apply = |f: fn(x: i64) -> string| f(1);
+let answer = on key { apply(settings) };
+let calls = 0;
+calls <- answer ~ calls + 1;
+dbg(("top", step, cb(1), *cur, lit(1), n, calls));
+
+// in an arm of a handler
+let screen: fn(x: i64) -> string = menu;
+let cur2 = &a;
+let tag = 0;
+let h = |e: i64| on e {
+    select e {
+        5 => { screen <- settings; cur2 <- &b; tag <- 1; `Stop },
+        _ => `Continue
+    }
+};
+h(key);
+dbg(("in arm", step, screen(1), *cur2, tag));
+
+// a function-typed variable something writes
+let inc = |x: i64| x + 1;
+let dbl = |x: i64| x * 2;
+let strategy: fn(x: i64) -> i64 = inc;
+strategy <- select step { 6 => dbl, _ => never() };
+let saved: fn(x: i64) -> i64 = |x: i64| x;
+on key { saved <- strategy };
+dbg(("live", step, saved(10)));
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

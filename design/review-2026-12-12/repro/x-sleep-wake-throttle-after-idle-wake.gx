@@ -1,0 +1,52 @@
+// Throttle and AfterIdle overwrite held last_v with standing values on wake; Throttle fires on wake
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/x-sleep-wake-throttle-after-idle-wake.gx
+//
+// Expected:
+//   At tick 1, x fires 2 (held by both throttle and after_idle). At tick 2, arm 0 sleeps.
+//   At tick 3 (while asleep), x changes to 99. At tick 5 (after 200ms), arm 0 wakes with
+//   x standing at 99 (NOT fired!). Neither throttle nor after_idle may overwrite its held
+//   event (2) with 99, and throttle must not fire synchronously on the wake cycle (tick 5):
+//   both emitted values must be 2 (never 99), and th_fires must NOT increment on tick 5.
+//
+// Observed:
+//   On the wake cycle (tick 6, when sel becomes 0), `throttle` immediately overwrites
+//   `last_v` with standing 99 and fires 99 synchronously (`th_fires: 1 -> 2, th_val: 99`),
+//   and `after_idle` also overwrites `last_v` with standing 99 and emits 99
+//   (`ai_fires: 0 -> 1, ai_val: 99`). Both Throttle::update and AfterIdle::update write
+//   `self.last_v = Some(tv.value_cloned())` on any `seam_value` regardless of `tv.is_fired()`,
+//   and Throttle's `Run::Held` arm runs `maybe_schedule!` synchronously on wake.
+
+let t = sys::time::timer(duration:40.ms, true);
+let tick = 0;
+tick <- t ~ (tick + 1);
+
+let sel = 0;
+sel <- filter(tick, |k| k == 2) ~ 1;
+sel <- filter(tick, |k| k == 5) ~ 0;
+
+let x = 1;
+x <- filter(tick, |k| k == 1) ~ 2;
+x <- filter(tick, |k| k == 3) ~ 99;
+
+let th_fires = 0;
+let th_val = -1;
+let ai_fires = 0;
+let ai_val = -1;
+
+let arm = select sel {
+  0 => {
+    let th = throttle(#rate: duration:120.ms, x);
+    th_fires <- th ~ (th_fires + 1);
+    th_val <- th;
+    let ai = sys::time::after_idle(duration:120.ms, x);
+    ai_fires <- ai ~ (ai_fires + 1);
+    ai_val <- ai;
+    (any(th, tick ~ -9), any(ai, tick ~ -9))
+  },
+  _ => (-1, -1)
+};
+
+sys::exit(filter(tick, |k| k == 12) ~ 0);
+tick ~ (tick, sel, x, arm, [th_fires, th_val], [ai_fires, ai_val])

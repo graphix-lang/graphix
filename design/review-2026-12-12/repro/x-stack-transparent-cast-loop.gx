@@ -1,0 +1,24 @@
+// Title: Type::cast_abstract infinitely recurses and overflows the stack on a
+//        recursive Transparent<T> typedef under json::read / toml::read
+//        (and bypasses ensure_sufficient on finite deep Transparent chains)
+//
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/x-stack-transparent-cast-loop.gx
+//
+// `--check --no-cache` accepts this program (exit 0).
+// `cast<Loop>(1)` cleanly returns:
+//   error:`InvalidCast("can't cast 1 to Loop: the type recurses without consuming it")
+// because `cast_int` records `(Type::Ref, v_ptr)` in `cx.hist`.
+// Under `json::read` / `toml::read` (`wrapped = true`), `cast_abstract` strips
+// `Type::Ref` via `rep_head` and calls `t.cast_abstract(..., true)` directly,
+// bypassing both `cx.hist` and `ensure_sufficient`.
+//
+// Expected: returns an `InvalidCast` error (like `cast<Loop>(1)`), never aborts.
+// Observed (debug build at 669c64ea4):
+//   thread 'graphix-runtime' (..) has overflowed its stack
+//   fatal runtime error: stack overflow, aborting          (exit 134)
+// gdb: repeating frames of Type::cast_abstract -> AbstractRep::instantiate_with
+//   -> Type::cast_abstract until SIGSEGV in stacker::_grow.
+type Loop = Transparent<Loop>;
+let r: Loop = json::read("1")$;
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

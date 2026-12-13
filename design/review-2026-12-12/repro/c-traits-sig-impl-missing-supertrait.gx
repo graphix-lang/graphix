@@ -1,0 +1,21 @@
+// Title: bind_sig omits supertrait checking for interface/sig impl declarations — check accepts what build refuses
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/c-traits-sig-impl-missing-supertrait.gx
+// Expected: AGREE (reject) — --check refuses `impl Sub for W;` in sig because Base is a supertrait of Sub.
+// Observed: DIVERGENCE — the check accepted what the build refused:
+//   check: Checked
+//   build: CompileErr("... in: Base::b(x) ... no implementation of Base for W")
+
+trait Base { val b: fn(self) -> i64 };
+trait Sub: Base {};
+let st = mod m dynamic {
+  sig {
+    use core;
+    use super::{Base, Sub};
+    type W;
+    impl Sub for W;
+    val mk: fn(i64) -> W
+  };
+  source "type W = Abstract<i64>; impl Sub for W {}; let mk = |x| W(x)"
+};
+let g = |x: Sub| Base::b(x);
+g(m::mk(1))

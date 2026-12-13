@@ -1,0 +1,19 @@
+// Title: SelectArmBind::Or drops MOVED bit on tainted scrutinees, causing stale values to stick
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-select-nested-or-drops-moved.gx
+// Expected: AGREE (both interp and jit produce Trace([]))
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp: Trace([]), jit: Trace([2:11])
+
+trait T { val m: fn(self) -> ([`A(i64), `B(i64)], i64) };
+impl T for i64 { let m = |s| (`A(10), 0) };
+impl T for string { let m = |s| never() };
+let r: [i64, string] = 1;
+let step = 0;
+step <- select step { 0 => 1, 1 => 2, _ => never() };
+r <- select step { 1 => "switch", _ => never() };
+let extract = |s: ([`A(i64), `B(i64)], i64)| #[native] {
+  let (`A(x) | `B(x), _) = s;
+  x
+};
+let v = extract(T::m(r));
+let res = v + 1;
+select step { 2 => 1, _ => never() } ~! res

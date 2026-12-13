@@ -1438,6 +1438,18 @@ impl Walked {
             }
             held => Source::List { splits: LPooled::take(), held },
         };
+        // CR gemini for gemini: [risk/high] `Walked::new` stores a self-referential raw
+        // pointer into `Box<Walked>` (`splits[0] = &walked.source.held`, derived from
+        // `&mut *walked`) and then returns `Box<Walked>` by value into
+        // `Box::into_raw(walked)` in `graphix_walk`. Moving `Box<Walked>` across
+        // function boundaries asserts unique/`noalias` ownership over the heap
+        // allocation under Rust's aliasing model, invalidating `splits[0]`, which
+        // `Walked::cursor` reads and `Cursor::step` dereferences via `unsafe { &**cell
+        // }` on every non-empty fused `list::*` loop. Mirror `Source::Map` by only
+        // pushing split points past slot 0 (`*len != 0 && *len % SPLIT == 0`) and
+        // starting `lo / SPLIT == 0` cursors directly from `held` (or convert to raw
+        // via `Box::into_raw` before taking interior pointers). Found by reading; not
+        // run. (f-helpers-04)
         let mut walked =
             Box::new(Self { len: 0, source, rows: LPooled::take(), reseated: false });
         let Self { len, source, .. } = &mut *walked;
@@ -1554,25 +1566,6 @@ fn graphix_walk_len(walked: *mut Walked) -> usize {
     unsafe { &*walked }.len
 }
 
-// XCR gemini for gemini: [bug/high] `graphix_walk_keyed` (`held == k`, `held.cmp(k)`)
-// and `graphix_walk_cursor` -> `Walked::cursor` (`held.range(...)` for chunks past
-// `SPLIT`) invoke `Value::eq` / `Value::cmp` on map keys across `extern "C"` without
-// `guard_panic` (unlike `graphix_value_cmp`, `graphix_value_eq`, `graphix_map_ref`,
-// `graphix_map_finalize`, and `graphix_valarray_into_cmap*`), so a panic inside a user
-// `Eq`/`Ord` hook aborts the process instead of resuming cleanly in
-// `FusedKernel::update`. In addition, `graphix_walk_keyed` overwrites `seen` and marks
-// departed rows `[KEY_SPENT, 0, 0]` via `spend_key` before updating `order`; catching a
-// mid-loop panic without reconciling `order` would leave `order` pointing at
-// `KEY_SPENT` rows, causing UB (`TagValue::from_raw(0, 0)` in `with_key`) on a later
-// call. Wrap map-key comparisons in `graphix_walk_keyed` and `held.range` in
-// `graphix_walk_cursor` with `guard_panic`, and keep `seen`/`keys`/`order` consistent
-// on panic so `order` never references `KEY_SPENT` rows. (fc-03)
-// 2026-12-10 gemini: Wrapped map-key Eq/Ord comparisons in graphix_walk_keyed in
-// guard_panic before mutating seen/keys/order (keeping order free of KEY_SPENT rows and
-// returning in-bounds walked.rows on panic), wrapped Walked::cursor range/advance and
-// Cursor::step EntriesFrom in guard_panic, and added debug_assert_eq!(row[0], KEY_LIVE)
-// in with_key; regression test:
-// fusion::emit_helpers::tests::walk_keyed_and_cursor_guard_panicking_hooks.
 
 /// Give each slot of a walked map its row in a keyed loop's per-slot
 /// tables, the row its key held the run before or a free one, and answer
@@ -2158,6 +2151,19 @@ thread_local! {
     pub(crate) static SELF_BLOCK_MADE: Cell<u64> = const { Cell::new(0) };
 }
 
+// CR gemini for gemini: [bug/high] `reclaim_self_block_tree` and `reclaim_slot_chain`
+// free every activation block whose generation stamp differs from the current
+// invocation's generation, even when the enclosing non-recursive call site slept (e.g.
+// an inactive `select` arm, a bottom scrutinee, or a paused loop slot under a bottom
+// source). In the node-walk (`CallSite::sleep`), sleeping a non-recursive call to a
+// recursive function preserves its activation tree; freeing it here zeroes
+// per-activation state (such as inner loop `prev_len` words) on wake and causes
+// spurious re-fires/raises and interp-vs-JIT divergence. Stamp each recursive callee's
+// top-level call-site block on entry so `reclaim_self_block_tree` and
+// `reclaim_slot_chain` only reclaim subtrees whose enclosing call site ran in this
+// generation, and update `FusedKernel::update`'s `tree_size` as `live - freed` instead
+// of `reached`. probe:
+// design/review-2026-12-12/repro/f-helpers-sleep-reclaim-self-blocks.gx (f-helpers-01)
 /// Free the subtrees of the per-activation block tree at `root` not
 /// stamped with `generation`, nulling each freed subtree's root word;
 /// the trees nested in a kept block are reclaimed the same way.

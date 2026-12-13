@@ -1,0 +1,38 @@
+// QueueFn::update fires TagValue::fired on late arm entry (violating bind-driven bodies)
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-queuefn-late-arm-and-moved.gx
+//
+// Expected:
+//   Arm 0 is first entered at clk=3 (late entry, View::Cycle) with NO fired inputs (`x` is
+//   standing 100, `never_clk` never fires, and `|a| a + 1` is a constant lambda). Under
+//   bind-driven bodies, entering the arm must fire nothing: `qf_fires` and `res_fires`
+//   must both remain 0.
+//
+// Observed:
+//   In both Interp and JIT, entering arm 0 at clk=3 fires `qf` (`qf_fires: 0 -> 1`) AND
+//   fires `let r = qf(x)` (`res_fires: 0 -> 1`), finishing with [1, 1], because
+//   QueueFn::update unconditionally sets `TagValue::fired(v)` on `new_lambda` even when
+//   `from[a::f]` is stale and `!ctx.event.born()`.
+
+let clk = array::iter(array::init(8, |i| i));
+let sel = 1;
+sel <- filter(clk, |c| c == 2) ~ 0;
+
+let never_clk: i64 = never();
+let x = 100;
+let qf_fires = 0;
+let res_fires = 0;
+
+let arm = select sel {
+  0 => {
+    let qf = queuefn(#clock: never_clk, |a: i64| a + 1);
+    qf_fires <- qf ~ (qf_fires + 1);
+    let r = qf(x);
+    res_fires <- r ~ (res_fires + 1);
+    any(r, clk ~ -9)
+  },
+  _ => -1
+};
+
+clk ~ (clk, sel, arm, [qf_fires, res_fires])

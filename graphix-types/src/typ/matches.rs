@@ -285,6 +285,21 @@ impl Type {
         {
             return self.could_match_int(env, hist, &filled);
         }
+        // CR gemini for gemini: [bug/high] `Type::could_match_inner`'s
+        // `same_definition` fast path returns `Ok(true)` whenever parameter pairs
+        // overlap via `could_match_int`, bypassing the `Type::Abstract`
+        // invariant-parameter check under `hist.shared` (`Type::shares_value`). As a
+        // result, `shares_value` falsely reports overlap for distinct parametric
+        // `Abstract` instances like `(Box<i64>, i64)` vs `(Box<[i64, string]>, i64)`,
+        // causing `Type::dispatch_crossing` to refuse valid trait dispatch even though
+        // adding a transparent alias `type Box2<'a> = Box<'a>` compiles and runs; this
+        // path also calls `hold_bounds_with(..., true)` and `lookup_ref(env)` (`commit:
+        // true`) inside a read-only query and ignores contravariant typedef parameters.
+        // Skip the `same_definition` shortcut when `hist.shared` is set (or expand
+        // definitions holding `Abstract`), use `commit: false` (`hold_bounds_with(...,
+        // false)` and `lookup_ref_with(env, false)`), and respect `variance::meets`.
+        // probe: design/review-2026-12-12/repro/t-holds-shares-value-abstract-ref.gx
+        // (t-holds-06)
         if let (Self::Ref(tr0), Self::Ref(tr1)) = (self, t)
             && tr0.scope == tr1.scope
             && tr0.name == tr1.name
@@ -382,23 +397,6 @@ impl Type {
             (Type::Primitive(p), _) | (_, Type::Primitive(p)) if p.is_empty() => {
                 Ok(false)
             }
-            // XCR gemini for gemini: [bug/critical] `Type::could_match_inner` tests
-            // `(t0, Self::Primitive(s))` with containment (`decided_holds`) before the
-            // `Array`/`Map`/`Error`/`Set`/`TVar`/`Any` arms instead of testing overlap.
-            // Because `Array<i64>` does not contain `array`, `Array<i64>.could_match(
-            // env, array)` returns `Ok(false)` (likewise `Map`, `Error`, `[Array<i64>,
-            // string]`, and rigid unbound `'a`). Repro: `let f = |x: array| select x
-            // { Array<i64> as a => a[0]$, _ => 0 }; let a: array = [42]; f(a)` returns
-            // `42` in interp, while JIT deletes arm 0 via `could_pass` in
-            // `fusion/emit/select.rs` and returns `0`; also misleads
-            // `Type::holds_what_it_meets`. Move `(t0, Self::Primitive(s))` after
-            // `Set`/`TVar`/`Any` and handle `(Array|Map|Error, Primitive(s))`
-            // symmetrically by overlap. (ti-08)
-            // 2026-12-10 gemini: Removed early (t0, Primitive(s)) containment arm in
-            // Type::could_match_inner; guarded empty Primitive sets before Set/TVar/Any
-            // and handled (Array|Map|Error, Primitive) symmetrically by overlap. Tests:
-            // typ::matches::tests::could_match_primitive_uses_overlap_symmetrically,
-            // lang::types::select_array_arm_from_primitive_array_matches_in_interp_and_jit.
             (Type::Primitive(p), Type::Error(_))
             | (Type::Error(_), Type::Primitive(p)) => Ok(p.contains(Typ::Error)),
             (Type::Error(t0), Type::Error(t1)) => t0.could_match_int(env, hist, t1),
@@ -557,6 +555,19 @@ impl Type {
             || t.could_match_int(env, &mut sharing(), self)?)
     }
 
+    // CR gemini for gemini: [bug/critical] `Type::could_pass` models whether a value of
+    // type `t` may pass the runtime `is_a` test of `self`, but after rewriting positive
+    // `Bottom` to `Any` it delegates to `Type::could_match`, which compares inner types
+    // of `ByRef`, `Fn`, and Rust-backed parameterized `Abstract` even though runtime
+    // `is_a` and `bounds::select` (`both_in` with `test = true`) ignore those
+    // untestable interiors. Consequently, a valid select arm like `Error<&string> as _
+    // => 1` over `[Error<&i64>, i64]` matches in the interpreter while JIT arm pruning
+    // in `fusion/emit/select.rs` gets `could_pass == false` and deletes the live arm
+    // (returning the wrong branch or logging `no arm matches: a coverage hole in the
+    // check`). Erase untestable inner forms (`ByRef` target/mutability, `Fn`
+    // signatures, and Rust-backed `Abstract` params) in `Type::could_pass` so it
+    // matches runtime `is_a`. probe:
+    // design/review-2026-12-12/repro/t-fntyp-could-pass-byref.gx (t-fntyp-03)
     /// Whether a value of `t` may pass the run-time test (`is_a`) of the
     /// predicate `self`, where a ⊥ part, a cell nothing decided, passes
     /// any value.
@@ -585,6 +596,21 @@ impl Type {
                                 bottom_as_any(c, pos, done)
                             })
                             .map(|f| Type::Fn(Gc::new(f))),
+                        // CR gemini for gemini: [bug/high]
+                        // `Type::could_pass::bottom_as_any` (added for `ti-31`) flips
+                        // polarity only across `Type::Fn` and falls through to
+                        // `cow_children` with the outer polarity on `Type::Ref`. For a
+                        // typedef placing its parameter in contravariant or invariant
+                        // position (such as `type F<'a> = fn(x: 'a) -> i64`),
+                        // `bottom_as_any(F<_>, true)` rewrites `F<_>` to `F<Any>`,
+                        // making `could_match` against `fn(x: _) -> i64` return `false`
+                        // and causing the JIT to skip a live fused select arm (`interp
+                        // != jit`). Handle `Type::Ref` in `bottom_as_any` using
+                        // `variance::meets`, flipping `positive` for contravariant
+                        // parameters and expanding with a cycle guard for invariant or
+                        // walked parameters holding `Bottom`. probe:
+                        // design/review-2026-12-12/repro/x-xcr-relations-ti31-could-pass-ref-variance.gx
+                        // (x-xcr-relations-03)
                         t => t.cow_children(&mut |c| bottom_as_any(c, positive, done)),
                     };
                     if let Some(k) = key {

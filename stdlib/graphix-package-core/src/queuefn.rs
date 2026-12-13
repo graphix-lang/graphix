@@ -614,6 +614,21 @@ impl Apply for QueueFn {
         if let Some(v) =
             seam_value(from[a::count].update(ctx)).map(|tv| tv.value_cloned())
         {
+            // CR gemini for gemini: [bug/high] `QueueFn::update` polls
+            // `ExecCtx::write_target` on `#count`'s reference cell to detect when a
+            // moving place reference changes target (`s.count_ref != new_ref`), but
+            // never subscribes `QueueFn` as a reader of that cell via
+            // `ExecCtx::ref_var`. When `#count` holds a moving place reference whose
+            // argument expression does not re-fire on move (e.g. `once(&mut
+            // counts[idx])`), moving `idx` marks readers of the cell but leaves
+            // `QueueFn`'s `Prune` boundary unmarked, so walk pruning skips
+            // `QueueFn::update`, leaves the new target slot stale, and panics under
+            // `GRAPHIX_PRUNE=audit`. Subscribe to the active `#count` cell via
+            // `ExecCtx::ref_var` on bind/change and in `QueueFn::image_decode`,
+            // unsubscribe via `ExecCtx::unref_var` on change/clear and in
+            // `QueueFn::delete`, and report it in `QueueFn::refs`. probe:
+            // design/review-2026-12-12/repro/x-prune-queuefn-moving-count-ref.gx
+            // (x-prune-03)
             let new_ref =
                 graphix_compiler::reference::cell(&v).map(|c| (c, ctx.write_target(c)));
             let mut s = self.state.lock();
@@ -659,6 +674,20 @@ impl Apply for QueueFn {
             release(ctx, popped);
         }
         self.maybe_write_count(ctx);
+        // CR gemini for gemini: [bug/high] `QueueFn::update` unconditionally emits
+        // `TagValue::fired(v)` whenever `new_lambda` is built on first evaluation, even
+        // in a late-entered `select` arm (`!ctx.event.born()`) where `from[a::f]` is
+        // stale and no input fired. This violates `design/bind_driven_bodies.md`:
+        // entering the arm fires both `qf` and downstream calls `qf(x)` with no fired
+        // inputs. In addition, `WrapperApply::update` passes `Tag::MOVED` standing
+        // arguments directly to `ExecCtx::stand` whenever `arg_state` is
+        // `ArgState::Present`, overwriting the wrapper's live argument binding while
+        // earlier calls remain queued. Emit `new_lambda` with a tag derived from
+        // `ctx.event.born()` and `from[a::f]`'s tag (stale on quiet late entry), and
+        // avoid bypassing pending queued calls on `Tag::MOVED` in
+        // `WrapperApply::update`. probe:
+        // design/review-2026-12-12/repro/x-sleep-wake-queuefn-late-arm-and-moved.gx
+        // (x-sleep-wake-09)
         let res = if ctx.event.born() { self.lambda.clone() } else { new_lambda };
         match res {
             Some(v) => self.out.set(TagValue::fired(v)),

@@ -1,0 +1,21 @@
+// Title: leaks_form and has_untestable_form do not filter trait bounds on TVars, bypassing ti-01 and causing type soundness break and JIT panic
+// Command: timeout -s KILL 20 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-a-leaks-form-trait-bound.gx
+// Expected: Rejected at typecheck time because `'a: T` can be `&string`, which passes the runtime `(B, i64)` test as `&mut i64`.
+// Observed: Passes `--check`, writes `I64(42)` into read-only `string` binding `s`, and panics the JIT: "kernel param 's': runtime I64(42) does not match the compiled String slot".
+trait T { val k: fn(self) -> i64 };
+impl T for &string { let k = |s| 1 };
+type A<'a> = [`Dummy(&mut i64), `Node(A2<'a>), `End];
+type A2<'a> = [`Node(A<'a>), `Ref('a)];
+type B = [`Dummy(&i64), `Node(B2), `End];
+type B2 = [`Node(B), `Ref(&mut i64)];
+let f = 'a: T |x: (A<'a>, i64)| select x {
+    (B, i64) as (v, _) => select v {
+        `Node(`Ref(r)) => { *r <- r ~ 42; *r + 1 },
+        _ => 0
+    },
+    _ => 0
+};
+let s = "hello";
+let r = f((`Node(`Ref(&s)), 0));
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(r, str::len(s))

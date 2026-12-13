@@ -1,0 +1,10 @@
+// Title: Holds::ident omits DefaultType kind on Type::Fn, colliding distinct function types
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-holds-fn-default-ident-collision.gx && timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-holds-fn-default-ident-collision.gx
+// Expected: --check refuses `coerce` because `fn(?#a: Any, ?#b: [i64, string] = i64) -> i64` does not contain `fn(?#a: Any = [i64, string], ?#b: i64) -> i64`
+// Observed: --check and --expand both exit 0; running fails at runtime with `g(#b: "boom"): binding the callee failed: a run-time bind at g(#b: "boom") did not type: type mismatch i64 does not contain string`
+
+let coerce = |f: fn(?#a: Any = [i64, string], ?#b: i64) -> i64| -> fn(?#a: Any, ?#b: [i64, string] = i64) -> i64 f;
+let f0 = |#a = 1, #b: i64 = 0| -> i64 { let u: Any = a; b + 1 };
+let g = coerce(f0);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+g(#b: "boom")

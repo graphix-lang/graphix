@@ -1,0 +1,10 @@
+// Title: `CallSite::check_by_bounds` ignores `handler.sealed()`, leaking typed `catch` binder TVar into unreached fn-param signatures
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-callsite-sealed-catch-param.gx
+// Expected: Exit 0 — `e` is explicitly annotated `Error<Any>`, so `e?` has a known type (just as when `h` is annotated or a known/union/constructor-trait function is called).
+// Observed: Exit 1 — `the type of the operand of ? or $ is not known here: annotate it` at `e?`, because `check_by_bounds` put `e`'s raw `TVar` (instead of its sealed written type) into `used(raised)` for `h`, generalizing `e` as a type parameter of `r_param`.
+
+let r_param = |h| {
+  catch(e: Error<Any>) e?;
+  h(0)
+};
+r_param

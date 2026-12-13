@@ -256,6 +256,18 @@ fn audit_standing(
 pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     let tag = tv.tag();
     let mut tv = tv.clone();
+    // CR gemini for gemini: [bug/high] `delivered_view` only retags entries when
+    // `tag.moved()` is set, leaving plain `Tag::STALE` entries in `ctx.event.variables`
+    // as `Tag::STALE` even under `View::Birth`. In a late-entered or woken select arm,
+    // a local binding such as `let a = 10` publishes `TagValue::stale(10)` into
+    // `ctx.event.variables`; a subsequent `fresh` block runs under `View::Birth`, reads
+    // `a` as `VarRead::Delivered(Tag::STALE)`, and never sees it fire, leaving `fresh k
+    // { a ~ 42 }` stuck at bottom forever while an outer `let outer = 10` (read via
+    // `standing_view`) produces `42`. Promote any non-triggering, non-bottom delivered
+    // entry under `View::Birth` to `tag.fresh()` (matching `standing_view`), while
+    // still clearing `MOVED` on `View::Birth | View::Step`. probe:
+    // design/review-2026-12-12/repro/x-sleep-wake-fresh-reads-stale-arm-let.gx
+    // (x-sleep-wake-03)
     if tag.moved() {
         let tag = match event.view {
             View::Birth if !tag.is_bottom() => tag.fresh(),
@@ -1923,26 +1935,6 @@ impl Block {
         !self.catches.is_empty()
     }
 
-    // XCR gemini for gemini: [bug/high] Unvalidated indices and empty `Or` patterns in
-    // node image decoders cause OOB panics and infinite loops on malformed images:
-    // (1) `Block::image_decode` and `Module::image_decode` do not validate
-    // `catches[k] < len` or `Runs::image_decode`'s `runs.planned` ranges
-    // (`a <= b <= len`), panicking OOB in `Runs::update`; (2) `SeqMachine::image_decode`
-    // (`node/seq_machine.rs`) does not validate `step.next < steps.len()` (OOB panic in
-    // `update_serial` and `plan`) or `same_cycle` transition acyclicity (infinite loop
-    // and OOM in `update_serial`); (3) `StructPatternNode::decode_inner`
-    // (`node/pattern.rs`) accepts `Or { alts: [] }`, panicking on `alts[0]` in
-    // `ids_inner` (including during rollback via `Bind::delete`). Validate `catches`
-    // and `runs.planned` bounds, `step.next` bounds and `same_cycle` DAG acyclicity,
-    // and `!alts.is_empty()` during decode. (ti-33)
-    // 2026-12-10 gemini: Validated strictly ascending catches < len and runs.planned a
-    // <= b <= len in Block/Module/Runs decoders with decode_count/PREALLOC_CAP,
-    // validated SeqMachine step.next < steps.len() and O(N) same_cycle DAG acyclicity,
-    // and rejected empty Or { alts: [] } in StructPatternNode::decode_inner; regression
-    // tests:
-    // node::decode_validation_tests::block_and_runs_decode_reject_oob_catches_and_ranges,
-    // node::seq_machine::decode_validation_tests::seq_machine_decode_rejects_oob_next_and_same_cycle_loops,
-    // and node::pattern::tests::struct_pattern_decode_rejects_empty_or
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
@@ -1996,6 +1988,24 @@ impl Update for Block {
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.delete(ctx));
         if let Some(scope) = &self.declared {
+            // CR gemini for gemini: [bug/high] Plain static modules without a `.gxi`
+            // (`ModuleKind::Resolved { sig: None }`) compile to `Block` with `declared:
+            // Some(scope)` rather than `Module`, and `Block::delete` still calls
+            // `unbind_lexical_under(scope)` without `clear_names_under` (omitted by
+            // `nc-09`). Deleting such a module leaves its `ScopeNames` in global
+            // `ctx.env.names` whenever `input` is `None` or another binding from the
+            // same compile input keeps its `InputHold` alive across `Env::sweep_names`.
+            // If a sandboxed `mod m dynamic` with no `use` in `sig` is later compiled
+            // at the same path, `bind_sig` never displaces that entry and
+            // `Module::compile_dynamic` passes the leaked `ScopeNames` into
+            // `Env::imported_view`, granting the untrusted dynamic body every import
+            // the deleted module had (and recompiling a plain static module inherits
+            // stale imports or hits redeclaration conflicts). Call
+            // `ctx.env.clear_names_under(scope,
+            // Some(&crate::env::InputHold::default()))` before
+            // `unbind_lexical_under(scope)` in `Block::delete`, matching
+            // `Module::delete`'s `Body::Static` path. Found by reading; not run.
+            // (x-xcr-calls-traits-09)
             ctx.env.unbind_lexical_under(scope);
         }
     }
@@ -2514,6 +2524,23 @@ impl Update for ConnectDeref {
             f.note_read(self.src_id);
         }
         let mut r_fired = false;
+        // CR gemini for gemini: [bug/high] `ConnectDeref::update` reads
+        // `ctx.event.variables` and `late_fire` directly and falls back to `read_var`
+        // only when `self.cell.is_none() || woke`, bypassing same-cycle `rt.store`
+        // updates written via `ExecCtx::stand` (such as quiet `Tag::MOVED` or
+        // `STALE_BOTTOM | MOVED` formal arguments from `publish_production` in
+        // `CallSite` and `WrapperApply` in `queuefn`). In addition,
+        // `ConnectDeref::cell` does not reject bottom `TagValue`s and `update` does not
+        // clear `self.cell` when waking to an absent variable. Once `self.cell` is
+        // populated, a quiet `Tag::MOVED` retarget of a formal `&mut` reference leaves
+        // `*r <- v` silently writing to the stale (or bottomed) variable while `*r`
+        // reads the new target. Read `self.src_id` through `read_var_by`, refresh
+        // `self.cell` and `r_fired` on `VarRead::Delivered` and `VarRead::Late` (and on
+        // `Standing`/`None` when `self.cell.is_none() || woke`), guard
+        // `ConnectDeref::cell` with `!tv.tag().is_bottom()`, and drop the duplicate
+        // fork `note_read`. probe:
+        // design/review-2026-12-12/repro/c-node-mod-connect-deref-misses-stand.gx
+        // (c-node-mod-05)
         if let Some(tv) = ctx
             .event
             .variables
@@ -2981,6 +3008,19 @@ impl Update for Any {
         // triggering bottom never beats one (`any(risky?, default)`); at a
         // wake, or when the child the resident came from moves to bottom,
         // the resident stands bottom, moved
+
+        // CR gemini for gemini: [bug/high] `Any::update` consumes `self.slept.take()`
+        // without resetting `self.resident` and `self.from` when `woke &&
+        // ctx.event.born()`, unlike `Sample::update`, `ConnectDeref::update`,
+        // `Select::update`, and `CallSite::update_call`. Across `seq` step rebirth
+        // (`View::Step`), when a previously winning `live(...)` input stands non-bottom
+        // and quiet on Run 2, `Any::update` rides Run 1's stale resident instead of
+        // starting bottom and waiting, causing the `seq` step to complete Run 2
+        // immediately with Run 1's stale answer and drop Run 2's actual event. Reset
+        // `self.resident = TagValue::phantom()` and `self.from = None` immediately
+        // after `let woke = self.slept.take()` when `woke && ctx.event.born()`. probe:
+        // design/review-2026-12-12/repro/x-engine-firing-any-seq-rebirth.gx
+        // (x-engine-firing-05)
         let woke = self.slept.take();
         let mut winner: Option<(usize, TagValue)> = None;
         let mut bottomed = false;

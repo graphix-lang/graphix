@@ -1,0 +1,77 @@
+// Title: RtView::each_reader ignores alias departures in ForkRt, causing bogus RtOp::Late fires on outer after reload
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-branch-fork-alias-left-late.gx
+// Expected: AGREE (serial and forked evaluation produce identical traces: Trace([2:((1, 1, 0), 2) 3:((1, 1, 0), 3) 4:((1, 2, 0), 4)]))
+// Observed: DIVERGENCE — parallel evaluation bug (forked node-walk != serial node-walk)
+//   interp:     Trace([2:((1, 1, 0), 2) 3:((1, 1, 0), 3) 4:((1, 2, 0), 4)])
+//   interp/par: Trace([2:((1, 1, 0), 2) 3:((1, 1, 0), 3) 4:((2, 2, 0), 4)])
+
+let tick = 0;
+let wake_arm = true;
+let flag = 0;
+let p_inner: [&i64, null] = null;
+let p_outer: [&i64, null] = null;
+let r_outer: [&&i64, null] = null;
+
+let step = select tick {
+  t@ 0 => {
+    tick <- t ~ 1;
+    t
+  },
+  t@ 1 => {
+    tick <- t ~ 2;
+    wake_arm <- t ~ false;
+    t
+  },
+  t@ 2 => {
+    tick <- t ~ 3;
+    flag <- t ~ 1;
+    t
+  },
+  t@ 3 => {
+    tick <- t ~ 4;
+    wake_arm <- t ~ true;
+    t
+  },
+  t@ 4 => t,
+  _ => never()
+};
+
+let src = select tick {
+  t@ 0 => t ~ "let x = 1; let r = &x",
+  t@ 3 => t ~ "let x = 2; let r = &x",
+  _ => never()
+};
+
+let res = #[parallel] (
+  {
+    let w = select wake_arm {
+      true => {
+        let slot_y = select flag {
+          0 => p_inner$,
+          _ => p_outer$
+        };
+        r_outer <- once(slot_y) ~ &slot_y;
+        0
+      },
+      false => 0
+    };
+    let d = select r_outer {
+      null as _ => never(),
+      &&i64 as pp => **pp
+    };
+    let c = count(d);
+    let st = mod m dynamic {
+      sig {
+        val x: i64;
+        val r: &i64
+      };
+      source src
+    };
+    p_inner <- once(m::r);
+    p_outer <- once(m::x) ~ &m::x;
+    (c, d, w)
+  },
+  1 + 2
+);
+
+(res.0, tick)

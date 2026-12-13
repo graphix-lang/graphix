@@ -212,23 +212,6 @@ impl<'a> Scan<'a> {
                     self.walk(d, m, at)
                 }
             }
-            // XCR gemini for gemini: [bug/critical] `Scan::walk` ignores labeled-argument
-            // defaults (`arg.kind.default()`) on `Type::Fn` (unlike `covariant_in`,
-            // `held_at_every`, and `bodies_embed`), computing `CONTRAVARIANT` instead of
-            // `INVARIANT` for `type F<'a> = fn(?#x: 'a) -> i64` (`DefaultType::Param`)
-            // and `UNUSED` instead of `COVARIANT` for `type G<'a> = fn(?#x: [i64,
-            // string] = 'a) -> i64` (`DefaultType::Of`), used by `Solving::relate_in`
-            // and `Holds::expanded`. Repro: `type F<'a> = fn(?#x: 'a) -> i64; let c =
-            // |f: F<[i64, string]>| -> F<i64> f` runs `"oops"` default as `F<i64>`, and
-            // `type G<'c, 'a> = fn(?#x: 'c = 'a) -> 'c` allows `G<i64, string> <=
-            // G<i64, i64> <= fn() -> i64`. Also walk `DefaultType::Of(def)` at `at` and
-            // `DefaultType::Param` (`&arg.typ`) at `at`. (ti-10)
-            // 2026-12-10 gemini: Added FnType::try_for_each_polarized and routed
-            // Scan::walk and Co::walk through it so DefaultType::Param is invariant
-            // (HOLDS|HELD_SWAPPED) and DefaultType::Of is covariant. Tests:
-            // typ::variance::test::fn_labeled_defaults_record_covariant_and_invariant_variance,
-            // lang::types::{typedef_optional_label_param_is_invariant,
-            // typedef_optional_label_explicit_default_is_covariant}.
             Type::Fn(f) => {
                 let at = match f.quantifiers.is_empty() {
                     true => at,
@@ -291,6 +274,21 @@ impl<'a> Scan<'a> {
         if bounded {
             return to_walk(self);
         }
+        // CR gemini for gemini: [bug/high] `Scan::apply` discards `inner`'s direction
+        // bits by passing `Meets::TO_WALK` on `at.walk()`, `bounded`,
+        // `is_core_errchain`, and recursive `expansion == None` (and `Scan::walk` does
+        // the same for quantified `Type::Fn` and `Type::App`). When another occurrence
+        // of the parameter records `HOLDS`, `Meets::asks` still returns `true` while
+        // `HELD_SWAPPED`/`HELD` is lost; `Solving::unfolded` then takes the
+        // `self.deriving && m.asks()` shortcut during `bounds::instance`, constraining
+        // only `'x <= i64` and fixing `'x` to `_`, so valid programs pass `--check` and
+        // `--expand` and fail at runtime bind when calling returned closures. Propagate
+        // `at.through(*inner)` when `at.walk()` holds (and where `inner` is known), and
+        // add an explicit opaque bit on `Meets` whenever a position's polarity cannot
+        // be determined so `Meets::asks` returns `false` and `Solving::unfolded`
+        // unfolds instead. probe:
+        // design/review-2026-12-12/repro/t-settle-variance-walk-polarity.gx
+        // (t-settle-04)
         if at.walk() {
             let reached =
                 tr.params.iter().zip(inner.iter()).filter(|(_, m)| **m != Meets::UNUSED);

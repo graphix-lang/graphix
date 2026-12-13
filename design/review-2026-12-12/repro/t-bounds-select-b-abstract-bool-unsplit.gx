@@ -1,0 +1,11 @@
+// Title: route_in on Pat::Abs omits split() on rep(env, have, params), refusing valid select over Abstract<bool>
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-select-b-abstract-bool-unsplit.gx
+// Expected: `--check` exits 0 (and running returns 1)
+// Observed: `--check` fails with `missing match cases: nothing matches Flag`
+
+type Flag = Abstract<bool>;
+let f = |x: Flag| select x {
+    Flag(true) => 1,
+    Flag(false) => 0
+};
+f(Flag(true))

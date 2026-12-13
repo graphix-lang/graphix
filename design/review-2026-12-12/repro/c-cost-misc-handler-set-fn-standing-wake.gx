@@ -1,0 +1,68 @@
+// Handler::set_fn ignores standing handlers on arm entry and moved handlers after arm sleep/wake
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-cost-misc-handler-set-fn-standing-wake.gx
+//
+// Expected:
+//   Final tuple is (["A"], ["OLD", "NEW"]):
+//   - Server A, entered in a select arm after cycle 0 with fired #addr and standing #handler,
+//     invokes f_a and records "A".
+//   - Server B, slept while #handler changed from f1 to f2 and then woken, invokes f2
+//     and records ["OLD", "NEW"].
+//
+// Observed:
+//   Final tuple is ([], ["OLD", "OLD"]):
+//   - Server A accepts c_a but never runs f_a (hangs every request in Handler::pending).
+//   - Server B restarts on wake but keeps running stale f1 ("OLD").
+
+use sys::tcp;
+use sys::time;
+
+let got_a: Array<string> = [];
+let got_b: Array<string> = [];
+
+let f_a = |conn: tcp::TcpStream| -> i64 {
+    got_a <- conn ~ array::push(got_a, "A");
+    never()
+};
+
+let f1 = |conn: tcp::TcpStream| -> i64 {
+    got_b <- conn ~ array::push(got_b, "OLD");
+    never()
+};
+
+let f2 = |conn: tcp::TcpStream| -> i64 {
+    got_b <- conn ~ array::push(got_b, "NEW");
+    never()
+};
+
+// Part 1: server entered in a select arm after cycle 0 with fired #addr and standing #handler.
+let start_a = false;
+start_a <- time::after_idle(duration:20.ms, true);
+let srv_a = select start_a {
+    k@ true => tcp::serve(#addr: k ~ "127.0.0.1:0", #handler: f_a)$,
+    false => never()
+};
+let addr_a = tcp::server_addr(srv_a);
+let c_a = tcp::connect(addr_a)$;
+
+// Part 2: server slept while #handler changes from f1 to f2, then woken.
+let on_off = true;
+let h: fn(conn: tcp::TcpStream) -> i64 = f1;
+let srv_b = select on_off {
+    k@ true => tcp::serve(#addr: k ~ "127.0.0.1:0", #handler: h)$,
+    false => never()
+};
+let addr_b = tcp::server_addr(srv_b);
+
+let c_b1 = tcp::connect(once(addr_b))$;
+let s2 = time::after_idle(duration:30.ms, c_b1 ~ false);
+on_off <- s2;
+let s3 = time::after_idle(duration:30.ms, s2 ~ f2);
+h <- s3;
+let s4 = time::after_idle(duration:30.ms, s3 ~ true);
+on_off <- s4;
+let c_b2 = tcp::connect(time::after_idle(duration:30.ms, s4 ~ addr_b))$;
+
+let _ = sys::exit(time::after_idle(duration:100.ms, (c_a, c_b2) ~ 0));
+(got_a, got_b)

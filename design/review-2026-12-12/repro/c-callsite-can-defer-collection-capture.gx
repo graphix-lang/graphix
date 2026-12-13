@@ -1,0 +1,11 @@
+// Title: `can_defer_collection` misses `captured_ids` of `Ref`-referenced lambdas, deferring past `unregister_fn_params` (Interp vs JIT divergence)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-callsite-can-defer-collection-capture.gx
+// Expected: AGREE (trace) with Trace([0:[2, 3, 4]]), matching static `f(|x| x + 1, [1, 2, 3])` where `h` resolves `g` statically via `ctx.fn_param_args` and fuses.
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp produces Trace([0:[2, 3, 4]]), while jit fails runtime bind with `#[native] expression did not fully fuse to native code: call g(x) has no static callee` -> Trace([]).
+
+let f = |g: fn(i64) -> i64, arr: Array<i64>| {
+  let h = |x: i64| g(x);
+  #[native] array::map(arr, h)
+};
+let dyn_f = select true { true => f, false => f };
+dyn_f(|x| x + 1, [1, 2, 3])

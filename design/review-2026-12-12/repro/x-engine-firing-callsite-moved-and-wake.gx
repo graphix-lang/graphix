@@ -1,0 +1,29 @@
+// CallSite drops Tag::MOVED on bottom callee (resurrecting dead values) and forces Tag::FIRED on quiet wake return
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-engine-firing-callsite-moved-and-wake.gx
+// Expected:
+//   (1) At n=6..11, hfn(1) moves quietly to bottom, so dc must become bottom (no value emitted for (n, dc) at n=6..11).
+//   (2) At n=12, hfn(1) returns quietly from bottom (craw stays 1, never fired), so dc must NOT fire (cdc stays 1).
+// Observed (both interp and jit):
+//   (1) dc stays 6 in Bind store throughout n=6..11 while hfn(1) is bottom.
+//   (2) At n=12, dc spuriously fires on quiet return, incrementing cdc from 1 to 2 at n=13 while craw stays 1.
+
+let n = 0;
+select n { k if k < 14 => n <- k + 1, _ => never() };
+let m = select n / 3 { 1 => `B, 3 => `B, _ => `A };
+let dd = 1;
+dd <- select n { 3 => 0, 9 => 1, _ => never() };
+let hfn: fn(x: i64) -> fn(y: i64) -> i64 = never();
+select uniq(m) {
+    t@ `A => {
+        let g = select dd { 0 => never(), _ => |z: i64| z + 1 };
+        hfn <- once(t) ~ (|x: i64| g)
+    },
+    `B => never()
+};
+let dc = (hfn(1))(5);
+let cdc = 0;
+cdc <- dc ~ cdc + 1;
+let raw = hfn(1);
+let craw = 0;
+craw <- raw ~ craw + 1;
+(n, dc, cdc, craw)

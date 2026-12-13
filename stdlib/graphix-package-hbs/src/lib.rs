@@ -110,6 +110,19 @@ fn compile(name: &str, text: &str) -> std::result::Result<Template, String> {
             "blocks and subexpressions nest more than {MAX_BLOCK_DEPTH} deep"
         ));
     }
+    // CR gemini for gemini: [bug/high] `compile` counts every `'{'`, `'['`, and `'('`
+    // byte across the entire template—including plain literal text outside handlebars
+    // tags—and requests `STACK_BASE + brackets * STACK_PER_BRACKET` contiguous stack
+    // bytes from `stacker::maybe_grow` with unchecked arithmetic and no cap. A plain 2
+    // MB template containing two million `'('` bytes asks `stacker` to mmap ~8 GiB of
+    // contiguous stack, panicking `graphix-runtime` inside `stacker`'s
+    // `mmap_stack_restore_guard` assertion instead of rendering or returning a
+    // catchable `HbsError`; `surely_deeper` also returns `false` on triple-stash or raw
+    // blocks before the quadratic parser runs. Count only actual handlebars
+    // tag/subexpression nesting (not literal text brackets), cap the
+    // `stacker::maybe_grow` request with saturating/checked arithmetic, and return an
+    // `HbsError` if parser nesting exceeds the bound. probe:
+    // design/review-2026-12-12/repro/x-panics-hbs-stack-oom.gx (x-panics-05)
     let brackets = text.bytes().filter(|b| matches!(b, b'{' | b'[' | b'(')).count();
     let stack = STACK_BASE + brackets * STACK_PER_BRACKET;
     stacker::maybe_grow(stack, stack, || {

@@ -1,0 +1,23 @@
+// Title: `Solving::copy_frozen` bars cells inside composite lower bounds -> O(2^n) check blowup
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-tvar-b-copy-frozen-exponential.gx
+// Expected: Checks in <0.2s (all 17 functions have identical monomorphic type `fn(x: i64) -> {a: i64}`, matching the `-> {a: i64}` annotated control at 0.13s).
+// Observed: Exponential O(2^n) blowup (~4x per +2 functions): n=10 takes 0.35s, n=12 takes 1.15s, n=14 takes 4.77s, and n=16 takes 21.33s.
+
+let g0 = |x: i64| {a: x};
+let g1 = |x: i64| { let p = g0(x); let q = g0(x); {a: p.a + q.a} };
+let g2 = |x: i64| { let p = g1(x); let q = g1(x); {a: p.a + q.a} };
+let g3 = |x: i64| { let p = g2(x); let q = g2(x); {a: p.a + q.a} };
+let g4 = |x: i64| { let p = g3(x); let q = g3(x); {a: p.a + q.a} };
+let g5 = |x: i64| { let p = g4(x); let q = g4(x); {a: p.a + q.a} };
+let g6 = |x: i64| { let p = g5(x); let q = g5(x); {a: p.a + q.a} };
+let g7 = |x: i64| { let p = g6(x); let q = g6(x); {a: p.a + q.a} };
+let g8 = |x: i64| { let p = g7(x); let q = g7(x); {a: p.a + q.a} };
+let g9 = |x: i64| { let p = g8(x); let q = g8(x); {a: p.a + q.a} };
+let g10 = |x: i64| { let p = g9(x); let q = g9(x); {a: p.a + q.a} };
+let g11 = |x: i64| { let p = g10(x); let q = g10(x); {a: p.a + q.a} };
+let g12 = |x: i64| { let p = g11(x); let q = g11(x); {a: p.a + q.a} };
+let g13 = |x: i64| { let p = g12(x); let q = g12(x); {a: p.a + q.a} };
+let g14 = |x: i64| { let p = g13(x); let q = g13(x); {a: p.a + q.a} };
+let g15 = |x: i64| { let p = g14(x); let q = g14(x); {a: p.a + q.a} };
+let g16 = |x: i64| { let p = g15(x); let q = g15(x); {a: p.a + q.a} };
+0

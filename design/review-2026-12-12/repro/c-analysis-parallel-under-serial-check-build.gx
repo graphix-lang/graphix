@@ -1,0 +1,13 @@
+// Title: ForkControl::typecheck1 rejects #[parallel] under #[serial] only at build, not --check
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-analysis-parallel-under-serial-check-build.gx
+// Also:    /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/c-analysis-parallel-under-serial-check-build.gx
+// Expected: --check and build agree (both refuse `#[parallel] under #[serial] never forks`).
+// Observed: --check exits 0; build refuses; graphix-fuzz check reports DIVERGENCE — the check accepted what the build refused.
+#[serial] {
+    let a = 1 + 1;
+    #[parallel] {
+        let x = a + 1;
+        let y = a + 2;
+        x + y
+    }
+}

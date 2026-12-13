@@ -1,0 +1,9 @@
+// Title: Explicit type test with _ or Any skips partial struct realignment (interp/JIT divergence)
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-pattern-explicit-wildcard-realign.gx
+// Expected: Trace([0:42])
+// Observed: DIVERGENCE — interp returns Trace([]) with "a coverage hole in the check" while JIT drops arm 0 and returns Trace([0:999])
+let x: [({a: i64, b: i64}, i64), ({a: i64, b: i64}, string)] = ({a: 1, b: 42}, 0);
+select x {
+    (_, i64) as ({b, ..}, n) => b + n,
+    _ => 999
+}

@@ -253,6 +253,18 @@ fn check_method_assertions<'a>(
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
         let Some((bind, site)) = lookup(method) else { continue };
+        // CR gemini for gemini: [bug/high] `check_method_assertions` verifies `#[pure]`
+        // and `#[sync]` only against the initial `LambdaDef` in `ctx.bind_to_lambda`
+        // without checking `!ctx.rebinds(bind)` or `!ctx.var_written(bind)`. Because
+        // `Impl::compile` compiles all methods of an `impl` into one `Block` and
+        // `CallSite::resolve_trait_call` now dispatches dynamically whenever
+        // `ctx.rebinds(bind)` is true, a sibling method can rebind a `#[pure]` method
+        // via `<-` (or `&mut`) to an impure closure or a `#[sync]` method to an async
+        // closure, completely bypassing trait purity/sync contracts at runtime. Refuse
+        // any method with non-empty `requires` in `check_method_assertions` when
+        // `ctx.rebinds(bind)` or `ctx.var_written(bind)` is true. probe:
+        // design/review-2026-12-12/repro/c-traits-method-assertion-rebind-bypass.gx
+        // (c-traits-08)
         let Some(def) =
             ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
         else {
@@ -351,6 +363,18 @@ pub(crate) fn impl_outside_functions(
     )
 }
 
+// CR gemini for gemini: [bug/high] `receiver_constructor` and `Type::app_split`
+// disagree with `--check` on aliased constructor-trait receivers: (1)
+// `receiver_constructor` only matches an outermost `Type::Set` without expanding a
+// `Type::Ref` aliasing a union (`type U = [Array<i64>, Array<string>]`); (2)
+// `Type::app_split` expands a bare `Type::Ref` only one hop, failing on 2-hop bare
+// aliases (`type A = Array<i64>; type B = A`); and (3) `receiver_constructor` compares
+// union member constructors with raw `*seen == c` (`Type::eq`), failing when members
+// differ by a type alias (`[Map<K, i64>, Map<i64, string>]` or `[M<i64>, Map<i64,
+// string>]`). Loop bare-alias expansion in `Type::app_split` with a cycle guard, expand
+// `Type::Ref`-to-`Type::Set` unions in `receiver_constructor`, and compare member
+// constructors semantically (via equivalence/holds rather than raw `Type::eq`). probe:
+// design/review-2026-12-12/repro/c-traits-receiver-constructor-alias.gx (c-traits-05)
 /// The constructor a constructor trait selects its implementation by,
 /// and the receiver as one application of it. A union's constructor is
 /// the one each member applies, as the check held each member to the
@@ -984,6 +1008,19 @@ fn check_hole_overlap(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
+    // CR gemini for gemini: [bug/high] `check_hole_overlap` reads raw
+    // `env.impls.get(&trait_def.id)` instead of filtering through `env.impls_of`, and
+    // `Env::register_impl` and `Env::impl_entry` likewise scan raw `self.impls` without
+    // skipping private impls of other dynamic module loads. Because undeclared non-core
+    // impls in a dynamic module are private to its load, two independent dynamic
+    // modules that each define a local structural ADT (e.g. `Tree<'a>`) and privately
+    // implement `Collection` for it collide and fail to load the second module with a
+    // spurious conflicting-implementation error. Skip entries where
+    // `other.load.is_some() && env.impl_hidden(other)` in `check_hole_overlap`,
+    // `Env::register_impl`, and `Env::impl_entry` (preserving sibling static-module
+    // conflict detection within one package). probe:
+    // design/review-2026-12-12/repro/c-traits-dyn-mod-private-hole-conflict.gx
+    // (c-traits-04)
     let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
     let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
         return Ok(());
@@ -1122,7 +1159,7 @@ pub(crate) fn check_target(
             ),
             _ => (),
         }
-        // XCR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
+        // CR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
         // bypass via type aliases in `check_target`: for constructor traits
         // (`trait_def.hole`), alias expansion resolves `canonical` but `type_scope` is
         // read from the outermost alias `tr.resolve_in(env)`, so any package or dynamic
@@ -1142,6 +1179,20 @@ pub(crate) fn check_target(
         // lang::traits::{orphan_constructor_trait_alias_to_builtin_array_in_dyn_mod_refused,
         // orphan_constructor_trait_alias_to_foreign_abstract_in_dyn_mod_refused,
         // orphan_non_hole_trait_alias_to_rust_abstract_refused}
+        // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `check_target`
+        // assigns `type_scope = "/core"` for
+        // `Array`/`List`/`Map`/`Error`/`ByRef`/`Primitive` constructor-trait aliases, but
+        // its `_` fallback reads `canonical.resolved.canonical_scope()` for structural
+        // non-abstract aliases (`Type::Tuple`, `Type::Struct`, `Type::Fn`). Any package or
+        // dynamic module can therefore declare `type MyPair<'a> = ('a, 'a); impl Collection
+        // for MyPair<'_> { ... }`, bypassing the orphan rule and dynamic-module coherence;
+        // moreover, `--check` accepts `Collection::fold((1, 2), ...)` via structural
+        // expansion while elaboration refuses it (`(i64, i64) is not a type constructor`).
+        // Only allow `canonical.resolved`'s scope for nominal/variant ADTs (`Type::Variant`
+        // / variant `Type::Set` / `Type::Abstract`), and treat non-nominal structural
+        // targets (`Tuple`, `Struct`, `Fn`) as `"/core"` or reject them as constructor-trait
+        // targets in `check_target`. probe:
+        // design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
         let type_scope = match &canonical.typ {
             Type::Abstract { id, .. } => match env.abstract_reps.get(id) {
                 Some(rep) => &*rep.scope,
@@ -1171,30 +1222,6 @@ pub(crate) fn check_target(
         check_hole_overlap(env, scope, trait_def, target, declared)?;
         return Ok(());
     }
-    // XCR gemini for gemini: [bug/high] Single-hop `Type::lookup_ref` breaks 2-hop type
-    // aliases across trait validation and core-trait dispatch. Unlike the
-    // `trait_def.hole` loop above, `check_target` expands `target` once, leaving
-    // `canonical = Type::Ref(A)` for `type A = ...; type B = A;`: for a local trait
-    // (`owns_trait`), unions (`[i64, string]`, `Number`), `Any`, `Bottom`, and traits
-    // fall into `_ =>` and are accepted, while 2-hop aliases to local abstracts are
-    // wrongly rejected by `impl Cast`/`impl Eq`. `Impl::compile`,
-    // `Impl::check_core_self_recursion`, and `coretraits::impls_on` likewise use a
-    // single-hop `lookup_ref`, missing `Type::Abstract` past one hop; `Impl::compile`
-    // also checks `rep.rep.holds_ref || rep.rep.holds_fn` without instantiating
-    // `rep.instantiate_with(params)`, accepting `impl Cast for Box<fn(i64) -> i64> {}`.
-    // Fix: loop `lookup_ref` through `Type::Ref` (checking `trait_of_ref` each hop) at
-    // all four sites, and instantiate `rep.instantiate_with(params)` in
-    // `Impl::compile`. (nc-04)
-    // 2026-12-10 gemini: Used multi-hop traits::resolve_target (checking trait_of_ref
-    // each hop) across check_target, Impl::compile, Impl::check_core_self_recursion,
-    // expr_holds_self, and coretraits::impls_on, and instantiated
-    // rep.instantiate_with(tparams) before holds_ref/holds_fn in Impl::compile;
-    // regression tests: lang::traits::{two_hop_alias_to_union_impl_target_refused,
-    // two_hop_alias_to_any_impl_target_refused,
-    // two_hop_alias_to_trait_impl_target_refused,
-    // two_hop_alias_to_local_abstract_cast_and_eq_work,
-    // two_hop_alias_core_trait_self_recursion_refused,
-    // cast_impl_for_parameterized_abstract_holding_fn_refused}
     if let Some(native) = crate::typ::native_trait(&trait_def.path) {
         let registered = match (&canonical.typ, &canonical.resolved) {
             (Type::Abstract { id, .. }, Some((r, tr_name)))
@@ -1677,6 +1704,20 @@ impl Impl {
                 segments: Some(im.head.trait_at.clone()),
             });
         }
+        // CR gemini for gemini: [bug/high] `Impl::compile` calls `impl_head` without
+        // calling `defer_unresolved_names` or seeding `TypeRef` cells (`seed_refs`) on
+        // `target` and `params`. Two bugs follow: (1) a forward-declared trait bound
+        // with type arguments (or an undefined name) in `impl<'a: Late<i64>>` passes
+        // `--check` and runs when methods are binding references or defaults rather
+        // than inline lambdas, bypassing `TypeRef::check_trait_bound_params`; (2) a
+        // valid `impl<'a: Late> A for Array<'a> {}` using a trait default declared
+        // above `Late` passes `--check` but fails elaboration (`graphix-fuzz check`
+        // divergence) because `Late`'s `TypeRef` cell stays `Open` inside the default
+        // method's earlier lexical env. Defer unresolved names on `target` and `params`
+        // in `Impl::compile` and seed `ImplDef`'s `TypeRef` cells (including after
+        // `check_pending_names`). probe:
+        // design/review-2026-12-12/repro/x-xcr-cast-env-ti29-impl-head-unchecked.sh
+        // (x-xcr-cast-env-04)
         let (target, params) =
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
         let bscope = scope.append_place("impl", &spec, None);
@@ -2290,22 +2331,6 @@ impl CallSite {
         };
         let bind = method_bind(&def, m, &im, &self_t).at(&self.spec)?;
         self.retarget(ctx, bind);
-        // XCR gemini for gemini: [bug/high] `CallSite::resolve_trait_call` statically
-        // freezes `<-`-rebound impl methods and omits `hold_static`. `Impl::compile`
-        // compiles all methods of an `impl` in one `Block`, so one method can rebind
-        // another via `<-` (`ctx.rebinds(bind) == true`), while `Bind::typecheck0`
-        // still records the initial `LambdaDef` in `ctx.bind_to_lambda`. Unlike
-        // `CallSite::try_static_resolve`, this path skips `!ctx.rebinds(bind)` and
-        // `self.hold_static(ctx, bind)`, freezing calls (e.g. `T::f(0)`) to the initial
-        // lambda and ignoring `f <- ...` at runtime. Fix: guard the `bind_to_lambda`
-        // lookup with `if !ctx.rebinds(bind)` and call `self.hold_static(ctx, bind)`
-        // before `self.resolve_static(ctx, ldef)?`. (nc-05)
-        // 2026-12-10 gemini: Guarded bind_to_lambda with !ctx.rebinds(bind) and
-        // recorded self.hold_static(ctx, bind) in CallSite::resolve_trait_call, and
-        // excluded lambda methods from Impl::method_took_declared so rebound impl
-        // methods typecheck cleanly; regression tests:
-        // lang::traits::trait_impl_rebound_method_follows_connect_at_runtime and
-        // node::callsite::test::resolve_trait_call_records_static_hold_on_impl_method
         if !ctx.rebinds(bind)
             && let Some(fv) = ctx.bind_to_lambda.get(&bind).cloned()
             && let Some(ldef) = fv.downcast_ref::<LambdaDef>()

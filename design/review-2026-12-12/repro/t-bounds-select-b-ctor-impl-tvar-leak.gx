@@ -1,0 +1,10 @@
+// Title: route_in on Type::App leaks raw im.target TVar from env.impls_of (breaks Collection/CoreCollection on Map)
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-select-b-ctor-impl-tvar-leak.gx
+// Expected: `--check` exits 0 (and running returns 1)
+// Observed: `--check` fails with `this input would decide a type of an earlier input: annotate fold (line 190, column 1 in module /core)`
+
+let f = 'c: Collection |x: 'c<i64>| select x {
+    Map<Any, Any> as m => map::len(m),
+    _ => 0
+};
+f({"a" => 1})

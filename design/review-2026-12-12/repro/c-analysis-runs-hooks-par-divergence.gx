@@ -1,0 +1,16 @@
+// Title: runs_hooks/own_access omit TypeCast, MapQ/FoldQ, ByRef keys, and builtin return types
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-analysis-runs-hooks-par-divergence.gx
+// Also:    GRAPHIX_PAR=force GRAPHIX_PAR_AUDIT=1 timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-analysis-runs-hooks-par-divergence.gx
+// Expected: AGREE (trace [0:33]); `let k = base * 10` and `cast<i64>(Key(base))$` must not fork in the same run.
+// Observed: DIVERGENCE — parallel evaluation bug (interp: Trace([0:33]), interp/par: Trace([])); GRAPHIX_PAR_AUDIT=1 panics.
+{
+    type Key = Abstract<i64>;
+    let base = 3;
+    let k = base * 10;
+    let out = cast<i64>(Key(base))$;
+    impl Cast for Key {
+        let to_value = |a| a.0 + k;
+        let from_value = |v| select v { i64 as n => Key(n + k), _ => error(`InvalidCast("bad")) }
+    };
+    out
+}

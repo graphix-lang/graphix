@@ -1,0 +1,18 @@
+// Any::update omits woke && ctx.event.born() reset, leaking Run 1's value across seq step rebirth
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-engine-firing-any-seq-rebirth.gx
+// Expected: r_any and r_samp both emit 10 on Run 1 (after ev=10 at n=2) and 20 on Run 2 (after ev=20 at n=9)
+// Observed (both interp and jit): r_samp emits 10 then 20, while r_any immediately emits stale 10 on Run 2 (ignoring ev=20)
+
+let n = 0;
+select n { k if k < 12 => n <- k + 1, _ => never() };
+let ev: i64 = never();
+ev <- select n { 2 => 10, 9 => 20, _ => never() };
+let trig: i64 = never();
+trig <- select n { 0 => 1, 5 => 2, _ => never() };
+let r_any = seq trig {
+    any(live(ev), never())
+};
+let r_samp = seq trig {
+    live(ev) ~ live(ev)
+};
+(n, r_any, r_samp)

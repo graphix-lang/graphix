@@ -1,0 +1,14 @@
+// Title: ti-31: Type::could_pass::bottom_as_any ignores Type::Ref parameter variance
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-relations-ti31-could-pass-ref-variance.gx
+// Expected: AGREE with Trace([0:(42, 0)])
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit):
+//   interp: Trace([0:(42, 0)])
+//   jit:    Trace([0:(0, 0)])  (fused=2)
+type F<'a> = fn(x: 'a) -> i64;
+type W<'a> = Abstract<'a>;
+let h: fn(x: _) -> i64 = |x: i64| x;
+let run = 'a: [W<F<_>>, i64] |x: 'a| select x {
+    W(g) => 42,
+    _ => 0
+};
+(run(W(h)), run(7))

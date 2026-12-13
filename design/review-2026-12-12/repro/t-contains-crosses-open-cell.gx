@@ -1,0 +1,11 @@
+// Title: Type::crosses skips open-cell crossing check when bounds.is_empty() or !shares_form(env, t), diverging check vs build
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-contains-crosses-open-cell.gx
+// Expected: AGREE (--check and build both refuse the crossing union dispatch [(i64, [i64, string]), ([i64, string], i64)])
+// Observed: DIVERGENCE (exit 1): --check accepts f and f(x), while build refuses the crossing dispatch
+
+trait T { val m: fn(self) -> string };
+impl T for (i64, [i64, string]) { let m = |_| "first" };
+impl T for ([i64, string], i64) { let m = |_| "second" };
+let f = 'a: T |x: ['a, ([i64, string], i64)]| T::m(x);
+let x: [(i64, [i64, string]), ([i64, string], i64)] = (1, 2);
+f(x)

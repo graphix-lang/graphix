@@ -97,6 +97,16 @@ fn flatten_members(
 /// The most members [`unfold`] takes one composite apart into.
 const UNFOLDED: usize = 64;
 
+// CR gemini for gemini: [bug/high] `contains::unfold` and its helper `position`
+// recursively traverse shared `Tuple`, `Variant`, and `Struct` DAGs and bound `TVar`s
+// with no DAG memoization, taking O(2^d) time on a depth-d shared composite DAG even
+// when it holds no union. Because `Type::trait_holds_inner` calls
+// `Type::trait_dispatches_by_member` -> `unfold` unconditionally before checking
+// `find_impl`, an ordinary valid trait call on a union-free shared tuple DAG hangs
+// exponentially during `--check`. Memoize `unfold` by `node_addr` and `TVar::cell_addr`
+// (or run a memoized union-presence scan first), and check `find_impl` before unfolding
+// in `Type::trait_dispatches_by_member`. probe:
+// design/review-2026-12-12/repro/t-contains-unfold-dag-blowup.gx (t-contains-03)
 /// The members a tuple, variant or struct over a union at a position
 /// stands for, one per type of that position: a union folds members that
 /// differ at one position into one composite over the union there
@@ -712,6 +722,16 @@ impl<'a> DataMeet<'a> {
                 .then(|| other.clone()),
             };
         }
+        // CR gemini for gemini: [bug/high] `DataMeet::walk_inner` keys `self.seen` only
+        // by `(node_addr(t[0]), node_addr(t[1]))`, while `lookup_ref_probe` allocates
+        // fresh `Gc`/`GcSlice` nodes on every expansion of a parameterized recursive
+        // `Type::Ref`. When walking a union containing two parameterized recursive
+        // typedefs (including `not_data` called with `[t, t]`), every unfolding misses
+        // `self.seen` and retains the newly allocated pair until the compiler aborts
+        // with OOM. Key `DataMeet::seen` by structural identity (`holds::identity` or
+        // expanded `(def_key, params)`) instead of raw `node_addr`, and skip `DataMeet`
+        // when neither side holds an open `Data` cell. probe:
+        // design/review-2026-12-12/repro/t-contains-datameet-oom.gx (t-contains-02)
         if let (Some(a), Some(b)) = (node_addr(t[0]), node_addr(t[1]))
             && self.seen.insert((a, b), (t[0].clone(), t[1].clone())).is_some()
         {
@@ -1566,6 +1586,19 @@ impl Type {
         };
         if let Some((cell, t)) = cell {
             let bounds = cell.typed_bounds(env);
+            // CR gemini for gemini: [bug/high] `Type::crosses` treats an open cell as
+            // non-crossing whenever `bounds.is_empty()` or `!shares_form(env, t)`,
+            // conflating runtime-form collision with subtype crossing. A composite over
+            // a union such as `([i64, string], i64)` has `shares_form == false` yet
+            // crosses `(i64, [i64, string])`, and a trait-only bounded variable (`'a:
+            // T`) has `bounds.is_empty() == true`, so `--check` accepts `['a, ([i64,
+            // string], i64)]` at a trait call while elaboration refuses the
+            // instantiated crossing dispatch. Check whether `t` can be crossed by
+            // another type (including composites holding unions, multi-primitives, or
+            // `Any` through `Type::Ref`), and treat an empty `bounds` list as
+            // unconstrained rather than non-crossing. probe:
+            // design/review-2026-12-12/repro/t-contains-crosses-open-cell.gx
+            // (t-contains-05)
             if bounds.is_empty() || !shares_form(env, t) {
                 return Ok(false);
             }
@@ -1641,6 +1674,20 @@ impl Type {
 
     fn trait_holds_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
         // Eq, Ord and Display have a structural default for every type
+
+        // CR gemini for gemini: [bug/high] `Type::trait_holds_inner` unconditionally
+        // returns `Ok(true)` for structural core traits (`Eq`, `Ord`, `Display`) on
+        // every type and `core/mod.gxi` omits `Ordered`/`Discernible` bounds on
+        // `Ord::cmp` and `Eq::eq`, whereas `CallSite::lower_core_call` lowers
+        // `Ord::cmp` to `<`/`>` (requiring `Ordered`) and `Eq::eq` to `==` (requiring
+        // `Discernible`) during elaboration. Consequently, `--check` accepts `Ord::cmp`
+        // on functions/references and `Eq::eq` on indiscernible unions that elaboration
+        // refuses. Enforce `Ordered` for `CoreTrait::Ord` and `Discernible` for
+        // `CoreTrait::Eq` during `--check` (in `trait_holds_inner` and/or
+        // `traits::method_sig`/`core/mod.gxi`) so checking agrees with
+        // `CallSite::lower_core_call`. probe:
+        // design/review-2026-12-12/repro/c-traits-core-ord-eq-check-build-div.gx
+        // (c-traits-06)
         if CoreTrait::of_id(tid).is_some_and(CoreTrait::structural) {
             return Ok(true);
         }
@@ -2438,6 +2485,18 @@ pub(crate) fn find_impl(
     // that fit it would each commit a guess; a declared (rigid) cell is a
     // constant, which takes the impl's bounds as a body's call hands a
     // declared variable a bound it needs, so each call checks them.
+
+    // CR gemini for gemini: [bug/high] `find_impl` prematurely freezes open cells via
+    // `t.frozen(env)` whenever `t.lowered_cells()` is `Some`, causing two bugs: (1)
+    // `Use::Defaults` resolves a single impl from a cell's early lower bound and
+    // retires its wait before later writes widen the cell, dropping other impls'
+    // defaults and causing check-vs-build divergence; (2) `lowered_cells()` ignores
+    // rigid cells while `Type::frozen` replaces every unbound cell—including rigid
+    // ones—with `witness(env)` (`Type::Bottom`), letting a rigid variable paired with
+    // an open cell falsely match unrelated impl bounds. Return `Ok(None)` whenever
+    // `t.has_free()` and let the bounds solver re-query `find_impl` once cells are
+    // fixed. probe: design/review-2026-12-12/repro/t-contains-find-impl-early-freeze.gx
+    // (t-contains-06)
     if t.has_free() {
         return match t.lowered_cells() {
             Some(_) => find_impl(env, trait_id, &t.frozen(env)),

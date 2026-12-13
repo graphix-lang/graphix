@@ -1,0 +1,18 @@
+// Recursive fold passes callee return type instead of fold accumulator type to emit_fold_kind
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-nodes-scalar-fold-recursion-acc-type.gx
+// Expected: AGREE (both engines produce ("empty", "a"))
+// Observed: exit 139 (SIGSEGV, core dumped) in JIT when null init (payload 0) is dropped/returned as ArcStr;
+//           interp produces Trace([0:("empty", "a")]).
+//           Same root cause with -> i32 panics Cranelift IR verifier, with -> (i32, i32) panics on zero ValArray bits,
+//           and with -> i64 and string init returns the raw ArcStr heap pointer as an i64.
+{
+  type Tree = [`Leaf(string), `Node(Array<Tree>)];
+  let rec g = |acc: [string, null], x: Tree| -> string select x {
+    `Leaf(s) => s,
+    `Node(xs) => select array::fold(xs, null, g) {
+      string as s => s,
+      null => "empty"
+    }
+  };
+  (g(null, `Node([])), g(null, `Node([`Leaf("a")])))
+}

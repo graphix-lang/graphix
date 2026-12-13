@@ -1,0 +1,22 @@
+// Title: Writing through `&mut *r` drops writes whenever the referent binding is currently bottom
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-bare-deref-never.gx
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-bind-bare-deref-never.gx
+//
+// Expected:
+//   `&mut *r` names the same root binding `b` with an empty path, so `*s <- 99` should set `b`
+//   to `99` (just as `*r <- 99` does) and print `99`.
+//
+// Observed:
+//   `ExecCtx::write_target` returns `WriteTarget::Place(root, Path::empty())`, which routes
+//   through `rt.patch_var` -> `GX::deliver(VarUpdate::Patch)`. Because `b` currently holds no
+//   value (bottom), the write is dropped with:
+//     `a write through a reference ... was dropped: its root has no value`
+//   and `b` remains bottom forever (nothing printed / `Trace([])`).
+
+let b: i64 = never();
+let r = &mut b;
+let s = &mut *r;
+*s <- 99;
+b

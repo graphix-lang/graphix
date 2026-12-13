@@ -1,0 +1,29 @@
+// x-debugger: an eval at a hold (a quiet cycle) changes what a seq's `await` computes
+//
+// Run alone:
+//   graphix --no-cache x-debugger-quiet-cycle-await.gx
+// prints r=1, then r=11, 21, 31 .. 91: one run of the seq for each n, the
+// `await(e)` of each completing on the fire of `e` in its trigger's cycle
+// (design/seq_blocks.md: "The cycle the run's trigger fired in .. counts as
+// the run").
+//
+// Run under the debugger, breaking on the trigger and evaluating at the break
+// (x-debugger-quiet-cycle-await.sh does it):
+//   graphix --no-cache --debug=/tmp/s.sock x-debugger-quiet-cycle-await.gx &
+//   graphix debug /tmp/s.sock -c 'break n'
+//   graphix debug /tmp/s.sock -c wait -c 'n + 1' -c continue     (repeated)
+// Expected: the same lines. Observed: r=1, 21, 41, 61, 81: every `await`
+// drops the fire it is owed and waits for the next event, so half the runs
+// are lost (and a program whose event never comes again stalls for good).
+// The same script with `print n` in place of the eval `n + 1` (no quiet
+// cycle) leaves the output unchanged. Both engines (--no-fusion too).
+let clk = sys::time::timer(duration:300.ms, true);
+let n = 0;
+n <- clk ~ n + 1;
+let e = n * 10;
+let r = seq n {
+    let v = await(e);
+    v + 1
+};
+println("n=[n] r=[r]");
+sys::exit(select n { 10 => 0, _ => never() })

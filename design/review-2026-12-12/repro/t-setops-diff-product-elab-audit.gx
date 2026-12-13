@@ -1,0 +1,15 @@
+// Title: Type::diff (diff_one_part) fails on Error inside products, nested products, and multi-axis products, causing check-vs-build disagreement
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-setops-diff-product-elab-audit.gx
+// Expected: AGREE (both --check and build accept, evaluating to 0)
+// Observed: DIVERGENCE (exit 1) — --check accepts (exit 0), but --expand/build fails with ELAB-AUDIT:
+//   pattern (Error<[`A, `B]>, i64) will never match: nothing reaches it
+//   (Same DIVERGENCE for nested product ((i64, [`A, `B]), i64) and multi-axis product ([`A, `B], [`C, `D]).)
+
+type U = [bool, (Error<`A>, i64), (Error<`B>, i64), (Error<[`A, `B]>, i64)];
+trait T {
+    val f: fn(self) -> i64
+};
+impl T for bool { let f = |self| 0 };
+impl<'a, 'b> T for ('a, 'b) { let f = |self| 1 };
+let x: U = true;
+T::f(x)

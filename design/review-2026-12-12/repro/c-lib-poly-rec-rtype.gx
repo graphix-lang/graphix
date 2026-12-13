@@ -1,0 +1,36 @@
+// same_param_types in CompileCtx::resolving ignores return type (rtype) and throws
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-lib-poly-rec-rtype.gx
+//
+// Expected:
+//   AGREE (trace): both interp and jit produce Trace([0:1])
+//
+// Observed:
+//   DIVERGENCE — fusion/JIT bug (interp != jit)
+//     interp: Trace([0:1])
+//     jit: Trace([])
+//   with stderr:
+//     ERROR graphix::failure: select s { f64 as x => ..., string as _ => "was_str" }: no arm matches: a coverage hole in the check
+//   (Value::I64(1) is returned by the [i64, string] self-call kernel into `s: [f64, string]`.)
+
+use math;
+{
+  trait Rec {
+    val rec_fn: fn<'a: Concrete + Number + Singleton>(self, n: i64) -> ['a, string];
+  };
+  impl Rec for i64 {
+    let rec_fn = |self, n| select n {
+      0 => math::one(),
+      _ => {
+        let s: [f64, string] = Rec::rec_fn(self, n - 1);
+        select s {
+          f64 as x => select x == 1.0 { true => math::one(), false => "wrong" },
+          string as _ => "was_str"
+        }
+      }
+    }
+  };
+  let a: [i64, string] = Rec::rec_fn(0, 1);
+  a
+}

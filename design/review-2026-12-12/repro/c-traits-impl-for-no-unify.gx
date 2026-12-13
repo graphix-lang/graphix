@@ -1,0 +1,29 @@
+// Title: coretraits::impl_for uses non-binding holds instead of unification
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz run design/review-2026-12-12/repro/c-traits-impl-for-no-unify.gx
+// Expected: (true, "ok:Box<i64>", "diff", error:`InvalidCast(..)) and no core trait site error;
+//   a: Box<i64> from Cast::from_value should carry params=[i64], Pair<i64, string> should hit
+//   `impl Display for Pair<i64, string>` ("diff"), and Pair<i64, string> has no Cast impl.
+// Observed: (false, "WRONG:Box<string>", "Pair((1, \"s\"))", (1, "s")) with
+//   ERROR core trait site for Pair<i64, string>: type mismatch Pair<'a, 'a> does not contain Pair<i64, string>
+
+type Box<'a> = Abstract<Array<'a>>;
+impl<'a> Cast for Box<'a> {
+  let to_value = |b| array::len(b.0);
+  let from_value = |v| Box([])
+};
+let a: Box<i64> = cast<Box<i64>>(0)$;
+let b: Box<i64> = Box([]);
+let u: [Box<i64>, Box<string>] = a;
+let picked = select u {
+  Box<string> as _ => "WRONG:Box<string>",
+  Box<i64> as _ => "ok:Box<i64>"
+};
+
+type Pair<'a, 'b> = Abstract<('a, 'b)>;
+impl<'a> Display for Pair<'a, 'a> { let fmt = |p| "same" };
+impl Display for Pair<i64, string> { let fmt = |p| "diff" };
+impl<'a> Cast for Pair<'a, 'a> {};
+let p: Pair<i64, string> = Pair((1, "s"));
+let pa: Any = p;
+
+(a == b, picked, "[p]", cast<(i64, string)>(pa))

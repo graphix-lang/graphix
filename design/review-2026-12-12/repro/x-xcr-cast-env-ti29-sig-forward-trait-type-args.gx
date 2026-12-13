@@ -1,0 +1,27 @@
+// ti-29 (narrow): module interfaces (.gxi and dynamic sig) resolve
+// forward-declared names in `check_interface_names` via
+// `Type::resolve_names_only_in` -> `TypeRef::resolve_only_in` without calling
+// `TypeRef::check_application`. A forward-declared trait bound with type
+// arguments on a `val` (e.g. `val f: fn<'a: Late<i64>>(x: 'a) -> i64` above
+// `trait Late`) bypasses `check_trait_bound_params`, passes `--check` and
+// build, and runs while silently discarding `<i64>` (same in static `.gxi`).
+//
+// command:  graphix --no-cache --check design/review-2026-12-12/repro/x-xcr-cast-env-ti29-sig-forward-trait-type-args.gx
+// command:  graphix --no-cache design/review-2026-12-12/repro/x-xcr-cast-env-ti29-sig-forward-trait-type-args.gx
+// expected: refused at `--check` with `trait Late takes no type arguments`.
+// observed: `--check` exits 0; running prints `("ok", 77)`.
+let st = mod m dynamic {
+  sig {
+    val f: fn<'a: Late<i64>>(x: 'a) -> i64;
+    trait Late {
+      val g: fn(self) -> i64
+    };
+    impl Late for string
+  };
+  source r#"
+    impl Late for string { let g = |s| 77 };
+    let f = 'a: Late |x: 'a| Late::g(x)
+  "#
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(select st { error as e => "[e]", null as _ => "ok" }, m::f("not i64"))

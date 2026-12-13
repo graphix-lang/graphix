@@ -1,0 +1,23 @@
+// Title: FoldQ::update drops Tag::MOVED when shrinking quietly to empty with a bottom init
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-collection-fold-empty-bottom-moved.gx
+// Expected: AGREE (trace), producing Trace([0:11]) (when xs moves quietly from [10] to [], f moves to bottom so clk=5 does not emit 11).
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([0:11 5:11])
+//   jit: Trace([0:11])
+{
+    let clk = 0;
+    clk <- select clk { n if n < 8 => n + 1, _ => never() };
+    let on_arm = select clk { 0 | 1 | 4 | 5 | 6 => true, _ => false };
+    let xs = [10];
+    xs <- select clk { 2 => [], _ => never() };
+    let get_xs = once(select on_arm {
+        true => {
+            let v = xs;
+            || v
+        },
+        false => || [99]
+    });
+    let f = array::fold(get_xs(), never(), |acc, x| x);
+    let r = f + 1;
+    select clk { 0 | 5 => r, _ => never() }
+}

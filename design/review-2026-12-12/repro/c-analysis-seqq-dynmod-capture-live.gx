@@ -1,0 +1,18 @@
+// Title: plan_machines leaves seqq captures non-live on dynamic module calls
+// Command: GXDBG_SEQPLAN=1 timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-analysis-seqq-dynmod-capture-live.gx
+// Expected: capture for `m::x` is live and output is 42 (matching `seq go { m::set(42); m::x }`).
+// Observed: capture for `m::x` has `live false` and output is stale 0.
+let st = mod m dynamic {
+    sig {
+        val x: i64;
+        val set: fn(v: i64) -> i64
+    };
+    source "let x = 0; let set = |v| { x <- v; v }"
+};
+let go = select st { null as _ => 1, error as _ => never() };
+let r = seqq go {
+    m::set(42);
+    m::x
+};
+sys::exit(r ~ 0);
+r

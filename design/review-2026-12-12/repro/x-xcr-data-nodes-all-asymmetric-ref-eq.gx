@@ -1,0 +1,17 @@
+// nd-05: core::all (AllEv) inspects only from[0].typ(), falsely equating r == [r] across union/Any args
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-data-nodes-all-asymmetric-ref-eq.gx
+//
+// Expected:
+//   Trace([0:(false, false)]) — `r` (`&i64`) is not equal to `[r]` (`Array<&i64>`), so both `all(r, x)` and `all(x, r)` must be bottom.
+//
+// Observed:
+//   Trace([0:(true, false)]) — `AllEv::init` checks only `from[0].typ()` (`&i64`) and `AllEv::eval` passes
+//   that single type to `ctx.ref_targets` for every argument, so `all(r, x)` falsely produces `r` while `all(x, r)` is bottom.
+
+let r = &1;
+let x: [&i64, Array<&i64>] = [r];
+let lr = any(all(r, x) ~ true, false);
+let rl = any(all(x, r) ~ true, false);
+(lr, rl)

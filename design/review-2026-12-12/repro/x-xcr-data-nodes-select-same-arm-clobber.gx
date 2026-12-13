@@ -1,0 +1,26 @@
+// nd-06: Select::update re-binds pattern vars on same-arm guard/wake re-entry, causing interp/JIT split-brain
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-data-nodes-select-same-arm-clobber.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-data-nodes-select-same-arm-clobber.gx
+//
+// Expected:
+//   AGREE: after `x <- 99` takes effect at clk=2, re-firing `flag <- true` at clk=3 leaves `x = 99`
+//   (scrutinee `s` did not fire), so both `x` and `x + 0` remain `99` on clk=4 and clk=5.
+//
+// Observed:
+//   DIVERGENCE (exit 1): `Select::update` calls `arms[i].0.bind_event(ctx, v, Tag::STALE)` on `pat_up`,
+//   clobbering the written pattern bind `x = 99` back to `10` without `FIRED`/`MOVED`:
+//   - Interp produces split-brain `(4, 10, 99)` and `(5, 10, 99)` (`x` is `10` while `x + 0` stays `99`).
+//   - JIT produces `(4, 10, 10)` and `(5, 10, 10)`.
+
+let clk = array::iter([0, 1, 2, 3, 4, 5]);
+let ev = select clk { 1 => 99, _ => never() };
+let flag = true;
+flag <- select clk { 3 => true, _ => never() };
+let s = 10;
+let f = |v: i64| v + 0;
+select s {
+    x if flag => { x <- ev; (clk, x, f(x)) },
+    _ => (-1, -1, -1)
+}

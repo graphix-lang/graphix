@@ -1,0 +1,11 @@
+// Title: Collection slot loses enclosing fn parameter's static resolution after unregister_fn_params
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-fusion-core-slot-fn-param-native-divergence.gx
+// Expected: AGREE (trace) with [20, 30] (same as --expand which exits 0, and same as adding `let g1 = g`)
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit); interp: Trace([0:[20, 30]]), jit: Trace([]) with runtime #[native] refusal on f(collection_element)
+{
+    let hof = |ys: Array<i64>, g: fn(i64) -> i64| array::map(ys, |v| {
+        let _ = count(v);
+        #[native] (g(v) * 10)
+    });
+    hof([1, 2], |y| y + 1)
+}

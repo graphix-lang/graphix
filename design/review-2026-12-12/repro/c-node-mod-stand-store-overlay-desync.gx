@@ -1,0 +1,19 @@
+// Title: ExecCtx::stand overwrites rt.store behind a live same-cycle event.variables write
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-node-mod-stand-store-overlay-desync.gx
+// Expected: AGREE (pruned and unpruned walks agree, preserving `99` on cycles 5, 6, 7).
+// Observed: `DIVERGENCE — walk pruning bug (pruned node-walk != unpruned node-walk)` (exit 1): `interp/unpruned` produces `(6, 10)` and `(7, 10)` while `interp` (pruned) produces `(6, 99)` and `(7, 99)`.
+
+let arm = true;
+let a = 10;
+let rx = never();
+let step = 0;
+step <- select step {
+    0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
+};
+let f2 = |x: i64| {
+    rx <- once(x) ~ &mut x;
+    x
+};
+*rx <- select step { 4 => 99, _ => never() };
+arm <- select step { 2 => false, 4 => true, _ => never() };
+(step, select arm { true => f2(a), false => -1 })

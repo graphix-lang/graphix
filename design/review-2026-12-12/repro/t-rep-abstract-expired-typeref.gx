@@ -1,0 +1,34 @@
+// Title: GxAbstract loses ResolvedRef targets and params_key after dynamic module reload
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-rep-abstract-expired-typeref.gx
+// Expected: AGREE with Trace([4:("custom(1)", true, 1, true)])
+// Observed: DIVERGENCE — interp produces Trace([4:("B(1)", false, error:`InvalidCast("can't cast B(…) to i64: it has no Cast implementation"), false)]) while jit produces Trace([4:("custom(1)", true, 1, true)]), and interp logs `ERROR graphix_types::typ: type 'Int' outlived its definition`. (If `mk` does not fuse, e.g. `|x: 'a| B(*(&x))`, both engines produce the broken interp trace.)
+type B<'p> = Abstract<'p>;
+impl Display for B<i64> {
+    let fmt = |b: B<i64>| "custom([b.0])"
+};
+impl Cast for B<i64> {};
+let mk = |x: 'a| B(x);
+let src = r"type Int = i64; let v: Int = 1; let x: B<Int> = mk(v); let out: Any = x";
+let st = mod d dynamic {
+    sig {
+        use super::B;
+        use super::mk;
+        val out: Any
+    };
+    source src
+};
+let saved: B<i64> = never();
+saved <- select once(d::out) { B<i64> as b => b, _ => never() };
+let phase = 0;
+phase <- select once(saved) { B(_) => 1 };
+src <- select phase { 1 => r"let out: Any = 0", _ => never() };
+let reloaded = select st { null => count(st), _ => never() };
+let done = select reloaded { 2 => true, _ => never() };
+let a_saved: Any = done ~ saved;
+let disp = "[done ~ saved]";
+let sel_ok = select a_saved { B<i64> as _ => true, _ => false };
+let cast_i64 = cast<i64>(done ~ saved);
+let r = &mut saved.0;
+*r <- done ~ 2;
+let eq_after_patch = select saved { B(2) => saved == B(2), _ => never() };
+(disp, sel_ok, cast_i64, eq_after_patch)

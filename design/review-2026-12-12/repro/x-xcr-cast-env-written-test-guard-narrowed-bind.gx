@@ -1,0 +1,33 @@
+// ti-06 (narrow): a guard under a WRITTEN type test runs on values the unguarded
+// arm above took, with its bind typed as only what that arm leaves.
+//
+// The check routes `string` to arm 1, so arm 2's `n` is `i64` (drop arm 1 and the
+// check refuses `n * 2`: "i64 does not contain [i64, string]"). At run time the
+// guard is gated by the written test `[i64, string]` alone, so it runs on "hello"
+// with `n: i64`.
+//
+// command:  graphix --no-cache x-xcr-cast-env-written-test-guard-narrowed-bind.gx
+// expected: ("", 0)  ("hello", 0)  ("hello", 5), nothing on stderr
+// observed: thread 'graphix-runtime' panicked at graphix-compiler/src/fusion/kernel.rs:
+//           kernel param `n`: runtime String("hello") does not match the compiled
+//           Scalar(I64) slot
+//           Error: runtime did not respond
+// command:  graphix --no-cache --no-fusion x-xcr-cast-env-written-test-guard-narrowed-bind.gx
+// observed: the right values, and on stderr
+//           arith error .. at line: 29, column: 27 "Parse error .. Unexpected `h`"
+//           (`n * 2` computed over the string)
+//
+// The inferred form of the same arm (`Wrap(n)` below `Wrap(string) as _`) is
+// gated by the narrowed type and runs clean: see ti-06.
+let step = 0;
+step <- select step { n if n < 3 => n + 1, _ => never() };
+let x: [i64, string] = select step { 0 => "hello", 1 => 5, 2 => 1, _ => never() };
+let label = "";
+let total = 0;
+select x {
+    string as s => label <- s,
+    [i64, string] as n if n * 2 > 6 => total <- n ~ total + n,
+    _ => never()
+};
+sys::exit(sys::time::after_idle(duration:300.ms, 0));
+(label, total)

@@ -1,0 +1,70 @@
+// Title: RtView::unref_var leaves stale parent readers visible in ForkRt::each_reader, causing bogus RtOp::Late fires
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-branch-fork-unref-late.gx
+// Expected: AGREE (serial and forked evaluation produce identical traces: Trace([1:(1, 10, 0) 2:(2, 1, 0) 3:(2, 30, 0)]))
+// Observed: DIVERGENCE — parallel evaluation bug (forked node-walk != serial node-walk)
+//   interp:     Trace([1:(1, 10, 0) 2:(2, 1, 0) 3:(2, 30, 0)])
+//   interp/par: Trace([1:(1, 10, 0) 2:(2, 1, 0) 3:(3, 30, 0)])
+
+let tick = 0;
+let other = 1;
+let wake_arm = true;
+let flag = 0;
+let p_late: [&i64, null] = null;
+let p_y: [&&i64, null] = null;
+let r_outer: [&&i64, null] = null;
+
+let step = select tick {
+  t@ 0 => {
+    tick <- t ~ 1;
+    wake_arm <- t ~ false;
+    t
+  },
+  t@ 1 => {
+    tick <- t ~ 2;
+    flag <- t ~ 1;
+    t
+  },
+  t@ 2 => {
+    wake_arm <- t ~ true;
+    t
+  },
+  _ => never()
+};
+
+let res = #[parallel] (
+  {
+    let w = select wake_arm {
+      true => {
+        let slot_y = select flag {
+          0 => &other,
+          _ => p_late$
+        };
+        p_y <- once(slot_y) ~ &slot_y;
+        0
+      },
+      false => 0
+    };
+    let d = select r_outer {
+      null as _ => never(),
+      &&i64 as pp => **pp
+    };
+    let c = count(d);
+    let late_x = select tick {
+      0 => 10,
+      1 => 20,
+      2 => 30,
+      _ => 30
+    };
+    let slot_x = &late_x;
+    p_late <- once(late_x) ~ &late_x;
+    r_outer <- select tick {
+      t@ 0 => t ~ &slot_x,
+      t@ 1 => t ~ p_y$,
+      _ => never()
+    };
+    (c, d, w)
+  },
+  1 + 2
+);
+
+res.0

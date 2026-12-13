@@ -1,0 +1,19 @@
+// Title: ExternalDeps::opaque in PureMap/PureFold fabricates Tag::MOVED on quiet cycles, causing livelock and prune divergence
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/x-prune-puremap-opaque-livelock.gx
+// Also:    GRAPHIX_PRUNE=audit timeout -s KILL 10 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/x-prune-puremap-opaque-livelock.gx
+// Expected: AGREE (trace), Trace([0:[] 1:[true, false]]); no GRAPHIX_PRUNE=audit panic
+// Observed: DIVERGENCE — walk pruning bug (pruned node-walk != unpruned node-walk)
+//           interp/unpruned: Trace([0:[] 1:[true, false] …capped]) vs interp: Trace([0:[] 1:[true, false]])
+//           GRAPHIX_PRUNE=audit panics at graphix-compiler/src/node/prune.rs:169 (Tag(32) -> Tag(48) + store writes)
+{
+    type K = Abstract<i64>;
+    impl Eq for K { let eq = |a, b| a.0 == b.0 };
+    let k1 = once(K(1));
+    let xs = once([k1, K(2)]);
+    let f = once(|x: K| x == k1);
+    let cb: fn() -> Array<bool> = || [];
+    let obs = cb();
+    let eqs = array::map(xs, f);
+    cb <- once(xs) ~ || eqs;
+    obs
+}

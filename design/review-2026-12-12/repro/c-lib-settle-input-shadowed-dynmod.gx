@@ -1,0 +1,29 @@
+// settle_input misses shadowed bindings captured by dynamic modules, allowing Bottom-returning Concrete fn to panic JIT
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-lib-settle-input-shadowed-dynmod.gx
+//   (also check: --check accepts this program even though removing `let f = 0;` rejects it at settle_input)
+//
+// Expected:
+//   Refused at compile time by settle_input / check_settled_fn_returns ("the type 'a must be known here"),
+//   just as when `let f = 0;` is absent.
+//
+// Observed:
+//   --check accepts; running with JIT panics the runtime thread at graphix-compiler/src/fusion/kernel.rs:316:
+//     kernel param `n`: runtime String("hello") does not match the compiled Scalar(I64) slot
+//   Running with --no-fusion feeds Value::String("hello") to `n + 1` (`i64 + i64`), emitting a runtime arith error.
+
+use str;
+let mk = |u| 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$;
+let f = mk(0);
+let src = "let n: i64 = f(1); let res = n + 1";
+let st = mod d dynamic {
+    sig {
+        use core;
+        use super::f;
+        val res: i64
+    };
+    source src
+};
+let f = 0;
+(st, d::res)

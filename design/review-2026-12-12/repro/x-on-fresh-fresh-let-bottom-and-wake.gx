@@ -1,0 +1,43 @@
+// `fresh let x = e { .. }` lowers to `(|#frv| { let x = #frv; .. })(e)` and
+// `CallSite::update_call` runs `update_args` on every cycle even when `!renew`.
+// (1) When `e` is an event that is bottom between fires (`select .. { _ =>
+// never() }`, the standard pattern in `design/fresh_blocks.md`), `#frv` and
+// `x` go bottom on the cycle right after `e` fires, killing any body reading
+// `x` (including a `seq` that stalls forever) despite the rule "An event that
+// goes bottom starts nothing over, and the block keeps running."
+// (2) Inside a select arm that sleeps while `k` changes and wakes without `k`
+// firing, `update_args` stands the new `k` into `#frv`, mutating `x` mid-life
+// from 1 to 99 while `count(step)` resumes from 3 to 4 (no restart).
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-fresh-let-bottom-and-wake.gx
+//
+// expected: `a` runs live across steps 2..5 with `(20, 1..4)` and steps 6..12
+//           with `(60, 1..7)`; `a_seq` completes with `(20, 40)` and `(60, 80)`;
+//           on arm wake at step 7 without a restart, `c` keeps `x = 1`: `(1, 4)`.
+// observed: `a` prints ONLY at steps 2 and 6 (bottom on every other step);
+//           `a_seq` NEVER prints (stalls forever because `run` went bottom at
+//           step 3); `c` prints `(99, 4)` at step 7 (mutated `x` without restart).
+let step = 0;
+step <- select step { n if n < 12 => n + 1, _ => never() };
+let ev = select step { 2 => 20, 6 => 60, _ => never() };
+let reply = never<i64>();
+reply <- select step { 3 => 40, 7 => 80, _ => never() };
+
+let a = fresh let x = ev { (x, count(step)) };
+
+let a_seq = fresh let run = ev {
+    seq { let r = await(reply); (run, r) }
+};
+
+let k = 1;
+k <- select step { 4 => 99, _ => never() };
+let mode = select step { 3 | 4 | 5 | 6 => `B, _ => `A };
+let c = select mode {
+    `A => fresh let x = k { (x, count(step)) },
+    `B => (-1, -1)
+};
+
+dbg(("a", step, a));
+dbg(("a_seq", a_seq));
+dbg(("c", step, c));
+sys::exit(select step { 12 => 0, _ => never() })

@@ -1,0 +1,30 @@
+// Title: `Catch::update` samples `run_stamp()` on raise arrival, letting an aborted `seq` execute `with(e)` and emit a value past `IDLE`
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-error-op-seq-abort-try-jump.gx
+// Expected: `abort(ab)` ends the `seq` silently: `with_ran` stays `0` and `out` stays `0`.
+// Observed: `with_ran` becomes `1` and `out` becomes `2` (`... 5:(5, 1, 0) ... 8:(8, 1, 2) ...`) because `try`'s `Catch` samples the post-abort stamp and jumps to `with(e)` ahead of `IDLE`.
+
+let trig = 1;
+let c = 0;
+c <- select c { n if n < 10 => n + 1, _ => never() };
+let ab = select c { 3 => true, _ => never() };
+let e1: [i64, Error<`E1>] = select c { 2 => error(`E1), _ => never() };
+let e2: [i64, Error<`E2>] = select c { 2 => error(`E2), _ => never() };
+let with_ran = 0;
+let out = 0;
+let helper = |a: [i64, Error<`E1>], b: [i64, Error<`E2>]| {
+    catch(e) select e.0.error { `E2 => e?, _ => never() };
+    let _ = a?;
+    let _ = b?;
+    never()
+};
+let s = seq trig; abort(ab) {
+    try {
+        let _ = helper(live(e1), live(e2));
+        1
+    } with(e) {
+        with_ran <- with_ran + 1;
+        2
+    }
+};
+out <- s;
+(c, with_ran, out)

@@ -1,0 +1,19 @@
+// Solving::fixed ignores rigid/quantified upper bounds when a made_at cell also has a concrete demand
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-fixed-drops-rigid-var.gx
+//   /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/t-bounds-c-fixed-drops-rigid-var.gx
+//
+// Expected:
+//   --check refuses `f` because `z` cannot simultaneously be `i64` and an arbitrary caller type `'a`.
+//
+// Observed:
+//   --check exits 0 (and --expand exits 0); running panics in the JIT runtime (exit 134):
+//   kernel param `r`: runtime I64(1) does not match the compiled String slot
+let f = |x: 'a| -> 'a {
+    let z = str::parse("1")$;
+    let _: i64 = z;
+    z
+};
+let r: string = f("hello");
+str::len(r)

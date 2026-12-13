@@ -1907,25 +1907,6 @@ pub(crate) fn loop_body(cx: &BodyCx, node: &Node) -> LoopBody {
             if collection {
                 sites.push(StateSite::Loop(id));
             }
-            // XCR gemini for gemini: [bug/critical] `loop_body` omits direct self-calls
-            // (`cx.own_call(cs)`) from `LoopBody.sites`, recording `StateSite::Call` only
-            // for `cx.lambda_site(id)`. In `list::fold` calling the enclosing recursive
-            // fn directly (e.g. `list::fold(cs, 0, |acc, c| acc + sum(c))`), empty
-            // `sites` makes `LoopBody::stateless` true, so `into_fold_src` chooses
-            // `FoldSrc::Cells` (`len = 0`), `open_slot_tables` pushes a zero-length
-            // `SlotTableFrame`, `resize_slot_table` returns `NonNull::dangling()` (0x8),
-            // and `slot_root_word` -> `graphix_site_child_block` dereferences 0x8
-            // (instant SIGSEGV). In `map::*` loops, empty `sites` makes
-            // `BodyCx::keeps_slot_state` return false (forcing `keyed = None`),
-            // corrupting keyed recursive slot state across key insertions/deletions.
-            // Include `cx.own_call(cs).is_some()` alongside
-            // `cx.lambda_site(id).is_some()` when pushing `StateSite::Call(id)`. (fe-01)
-            // 2026-12-10 gemini: Included cx.own_call(cs).is_some() alongside
-            // cx.lambda_site(id).is_some() when recording StateSite::Call in loop_body so
-            // list::fold and map::* loops with direct self-calls size slot tables and
-            // keep keyed state. Regression tests: graphix-tests
-            // lang::fusion_review::list_fold_direct_self_call_in_recursive_fn and
-            // map_fold_direct_self_call_preserves_keyed_state.
             if cx.lambda_site(id).is_some() || cx.own_call(cs).is_some() {
                 sites.push(StateSite::Call(id));
             }

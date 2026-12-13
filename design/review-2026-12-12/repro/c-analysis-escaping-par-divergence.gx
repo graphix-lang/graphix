@@ -1,0 +1,19 @@
+// Title: escaping and hands_out_callee_binds miss module exports and dynamic modules
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-analysis-escaping-par-divergence.gx
+// Also:    GRAPHIX_PAR=force GRAPHIX_PAR_AUDIT=1 timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-analysis-escaping-par-divergence.gx
+// Expected: AGREE (trace [0:(0, -1) 1:(1, 1) 2:(2, 2) 3:(3, 3) 4:(3, 4)]).
+// Observed: DIVERGENCE — parallel evaluation bug (interp/par cycle 2 is (2, 1) instead of (2, 2)); GRAPHIX_PAR_AUDIT=1 panics.
+{
+    let x = 0;
+    let slot: [&i64, null] = null;
+    let read_r = select slot { null as _ => -1, r => *r };
+    let z = x + 1;
+    let st = mod d dynamic {
+        sig { use super::z; val get: fn(u: i64) -> &i64 };
+        source "let get = |u| &z"
+    };
+    let loaded = select st { null as _ => 1, error as _ => never() };
+    slot <- loaded ~ d::get(loaded);
+    x <- select (loaded, x) { (1, n) if n < 3 => n + 1, _ => never() };
+    (x, read_r)
+}

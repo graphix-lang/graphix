@@ -1,0 +1,10 @@
+// Title: emit_value_leaf_cond drops exact=false on non-composite alternatives, causing JIT false match
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-select-nonbinding-or-exact-loss.gx
+// Expected: AGREE (both interp and jit produce Trace([0:2]))
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp: Trace([0:2]), jit: Trace([0:1])
+
+let f = |x: [`W(`A((bool, i64))), `W(`A((null, i64)))]| select x {
+  `W(`A((false, 0)) | `A((true, 1))) => 1,
+  _ => 2
+};
+f(`W(`A((null, 0))))

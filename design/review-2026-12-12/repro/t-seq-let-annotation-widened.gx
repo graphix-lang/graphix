@@ -1,0 +1,24 @@
+// Title: seq let and try...with discard explicit type annotations on their lowered cells, allowing ill-typed writes
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-seq-let-annotation-widened.gx && timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-seq-let-annotation-widened.gx
+// Expected: --check refuses `x <- "bad"` on `x: i64`, `a <- "bad"` on `(a, b): (i64, i64)`, and `e <- "bad"` on `e: Error<ErrChain<`A>>` (matching `seqq let`, `on let`, `fresh let`, and `catch`)
+// Observed: --check exits 0 (accepts all three) and running prints ("bad", "bad", 2)
+
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+let r1 = seq let x: i64 = 1 {
+    x <- "bad";
+    x
+};
+let r2 = seq let (a, b): (i64, i64) = (1, 2) {
+    a <- "bad";
+    a
+};
+let r3 = seq 1 {
+    try {
+        error(`A)?;
+        1
+    } with(e: Error<ErrChain<`A>>) {
+        e <- "bad";
+        2
+    }
+};
+(r1, r2, r3)

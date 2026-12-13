@@ -1,0 +1,21 @@
+// Solving::apply unwraps rigid type variables to covariant upper bounds on writable places
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-rigid-write-place.gx
+//   /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-c-rigid-write-place.gx
+//
+// Expected:
+//   --check refuses `&mut s.x` on rigid `'a: {x: [i64, string]}` because `'a` may be instantiated
+//   to a narrower subtype such as `{x: i64}`.
+//
+// Observed:
+//   --check exits 0 (and --expand exits 0); runtime writes `"oops"` into a `{x: i64}` struct.
+//   graphix-fuzz check exits 1 with DIVERGENCE: Interp logs `arith error` and yields Trace([0:2]),
+//   while JIT yields Trace([0:2 1:1]).
+let f = 'a: {x: [i64, string]} |s: 'a| -> 'a {
+    let r = &mut s.x;
+    *r <- "oops";
+    s
+};
+let rec2: {x: i64} = f({x: 1});
+rec2.x + 1

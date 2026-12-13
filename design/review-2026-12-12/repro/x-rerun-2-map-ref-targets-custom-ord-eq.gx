@@ -1,0 +1,57 @@
+// Title: x-panics-01 variant: ref_targets / Type::map_refs rebuilds Value::Map
+//   without value hooks, corrupting key order in `==`, `!=`, `all`, and `uniq`
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run \
+//     design/review-2026-12-12/repro/x-rerun-2-map-ref-targets-custom-ord-eq.gx
+//
+// Expected:
+//   1. `rev1`, `rev2`, and `rev3` all hold `{R(1) => 10, R(2) => 20}` under a
+//      strictly injective reverse total `Ord`, so `(rev1 == rev2, rev1 != rev2,
+//      rev1 == rev3, rev3 == rev2)` is `(true, false, true, true)`.
+//   2. `m1 = {W(1) => r, W(12) => r}` and `m2 = {W(11) => r, W(2) => r}` are
+//      equal under `W`'s lawful `mod 10` `Eq`/`Ord` (just as `n1` and `n2` are),
+//      so `(m1 == m2, n1 == n2, all_m, all_n, uniq_m, uniq_n)` is
+//      `(true, true, true, true, 1, 1)`.
+//
+// Observed (both engines, every mode):
+//   Cycle 1: ((false, true, false, true), (false, true, false, true, 1, 1))
+//   Cycle 2: ((false, true, false, true), (false, true, false, true, 2, 1))
+//   `rev1 == rev2`, `rev1 == rev3`, `m1 == m2`, and `all(m1, m2)` all return
+//   false/bottom and `uniq` emits both `m1` and `m2` (count 2) because
+//   `ref_targets` runs `Type::map_refs` outside `with_value_hooks`, re-sorting
+//   the map keys by structural order instead of `R`/`W`'s `Ord`.
+{
+  type R = Abstract<i64>;
+  impl Eq for R { let eq = |a, b| a.0 == b.0 };
+  impl Ord for R {
+    let cmp = |a, b| select a.0 < b.0 {
+      true => `Greater,
+      false => select a.0 > b.0 { true => `Less, false => `Equal }
+    }
+  };
+  let rev1: Map<R, [i64, &i64]> = {R(1) => 10, R(2) => 20};
+  let rev2: Map<R, i64> = {R(1) => 10, R(2) => 20};
+  let rev3: Any = rev2;
+
+  type W = Abstract<i64>;
+  impl Eq for W { let eq = |a, b| a.0 % 10 == b.0 % 10 };
+  impl Ord for W {
+    let cmp = |a, b| select a.0 % 10 < b.0 % 10 {
+      true => `Less,
+      false => select a.0 % 10 > b.0 % 10 { true => `Greater, false => `Equal }
+    }
+  };
+  let x = 7;
+  let r = &x;
+  let m1 = {W(1) => r, W(12) => r};
+  let m2 = {W(11) => r, W(2) => r};
+  let n1 = {W(1) => 7, W(12) => 7};
+  let n2 = {W(11) => 7, W(2) => 7};
+  let c_m = count(uniq(array::iter([m1, m2])));
+  let c_n = count(uniq(array::iter([n1, n2])));
+  (
+    (rev1 == rev2, rev1 != rev2, rev1 == rev3, rev3 == rev2),
+    (m1 == m2, n1 == n2, any(all(m1, m2) ~ true, false), any(all(n1, n2) ~ true, false), c_m, c_n)
+  )
+}

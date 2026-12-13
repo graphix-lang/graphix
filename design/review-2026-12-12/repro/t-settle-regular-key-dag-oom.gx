@@ -1,0 +1,37 @@
+// Title: regular::key lacks composite-node memoization and OOMs exponentially on shared type DAGs
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache design/review-2026-12-12/repro/t-settle-regular-key-dag-oom.gx
+// Expected: Prints `0` in <0.3s (matching `--check` at 0.13s and the same program without `mk(x24)` at 0.26s).
+// Observed: `regular::key` unrolls the 24-deep tuple DAG into 2^25 - 1 nodes, attempting a 2.4 GB allocation
+//           and aborting with `memory allocation of 2415919032 bytes failed`.
+{
+    type Box<'t> = Abstract<i64>;
+    let mk = |v: 't| -> Box<'t> Box(1);
+    let x0 = 1;
+    let x1 = (x0, x0);
+    let x2 = (x1, x1);
+    let x3 = (x2, x2);
+    let x4 = (x3, x3);
+    let x5 = (x4, x4);
+    let x6 = (x5, x5);
+    let x7 = (x6, x6);
+    let x8 = (x7, x7);
+    let x9 = (x8, x8);
+    let x10 = (x9, x9);
+    let x11 = (x10, x10);
+    let x12 = (x11, x11);
+    let x13 = (x12, x12);
+    let x14 = (x13, x13);
+    let x15 = (x14, x14);
+    let x16 = (x15, x15);
+    let x17 = (x16, x16);
+    let x18 = (x17, x17);
+    let x19 = (x18, x18);
+    let x20 = (x19, x19);
+    let x21 = (x20, x20);
+    let x22 = (x21, x21);
+    let x23 = (x22, x22);
+    let x24 = (x23, x23);
+    let b = mk(x24);
+    sys::exit(sys::time::after_idle(duration:100.ms, 0));
+    0
+}

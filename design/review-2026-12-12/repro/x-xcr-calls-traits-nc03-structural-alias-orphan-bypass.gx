@@ -1,0 +1,22 @@
+// nc-03: `check_target` treats `Array`/`List`/`Map`/`Error`/`ByRef`/`Primitive` aliases as `/core`
+// for constructor traits, but falls through to `canonical.resolved` for structural `Tuple`/`Struct`/`Fn`
+// aliases, letting any package or dynamic module bypass the orphan rule for `core::Collection` (and
+// causing `--check` to accept calls that `--expand` refuses).
+//
+// Command (check):   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
+// Command (expand):  /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
+// Command (fuzz):    timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
+//
+// Expected: `--check` refuses `impl Collection for MyPair<'_>` under the orphan rule (structural tuple is not owned by this package).
+// Observed: `--check` exits 0 (accepting the orphan impl and `Collection::fold((1, 2), ...)`);
+//           `--expand` exits 1 (`cannot resolve Collection::fold: (i64, i64) is not a type constructor`);
+//           `graphix-fuzz check` reports `DIVERGENCE — the check accepted what the build refused`.
+{
+    type MyPair<'a> = ('a, 'a);
+    impl Collection for MyPair<'_> {
+        let fold = |p, init, f| f(f(init, p.0), p.1);
+        let filter_map = |p, f| never();
+        let flat_map = |p, f| never()
+    };
+    Collection::fold((1, 2), 0, |a, x| a + x)
+}

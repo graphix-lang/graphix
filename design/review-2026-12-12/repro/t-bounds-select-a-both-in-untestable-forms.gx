@@ -1,0 +1,13 @@
+// Title: Solving::both_in narrows untestable forms (&mut, Rust-backed Abstract) out of error/array/Primitive/App/TVar, causing type soundness break and JIT panic
+// Command: timeout -s KILL 20 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-a-both-in-untestable-forms.gx
+// Expected: Rejected at typecheck time because a runtime `Error<&mut i64>` test cannot distinguish `Error<&string>` from `Error<&mut i64>` inside `error`.
+// Observed: Passes `--check`, executes the arm with `p = &s`, overwrites read-only `string` binding `s` with `I64(42)`, and panics the JIT: "kernel param 's': runtime I64(42) does not match the compiled String slot".
+// Note: The same bug in `both_in` triggers identically via `array` -> `Array<&mut i64>`, `Primitive` -> `Map<string, &mut i64>`, `'c: Collection |x: 'c<Any>|` / `'c: Collection |x: 'c<'a>|` -> `Array<&mut i64>`, `|x: (&mut i64, 'a)|` -> `(&i64, &mut i64)`, and `Any` -> `db::Tree<string, i64>`.
+let s = "hello";
+let e: error = error(&s);
+let r = select e {
+    Error<&mut i64> as err => { let p = err.0; *p <- p ~ 42; *p + 1 },
+    _ => 0
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(r, str::len(s))

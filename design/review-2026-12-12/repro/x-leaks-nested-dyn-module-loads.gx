@@ -1,0 +1,35 @@
+// Reloading a dynamic module that contains a nested dynamic module leaks
+// BlockRegistry::module_loads (and module_load_owners when body-scoped)
+// unboundedly, even with --no-fusion.
+//
+// Each reload of `m` increments `ori.load`, so Env::module_load_place mints a
+// fresh key for every nested dynamic module on every reload. Neither
+// Module::retire nor Module::delete removes those keys; top-level nested
+// dynamic modules never even register an owner in module_load_owners (so
+// sweep_module_loads can never drop them), and body-scoped ones bind to the
+// enclosing program's live InputHold.
+//
+//   timeout -s KILL 60 design/review-2026-12-12/repro/x-leaks-rss.sh \
+//       design/review-2026-12-12/repro/x-leaks-nested-dyn-module-loads.gx 30 --no-fusion
+//
+// expected: resident memory flat after startup (as it is when `m` reloads
+//   without nested dynamic modules, which stays flat at 87-88MB).
+// observed (--no-fusion): t=5s rss=91MB  t=10s rss=97MB  t=15s rss=105MB
+//   t=20s rss=108MB  t=25s rss=111MB  t=30s rss=124MB (+33 MB in 25s).
+//   massif places the growth in BlockTypes::own_module_load / next_module_load
+//   via Env::module_load_place.
+let n = 0;
+n <- n + 1;
+let src = "let get = |x: i64| { let s = \"let k = \[x\]\"; let _ = mod a dynamic { sig { val k: i64 }; source s }; let _ = mod b dynamic { sig { val k: i64 }; source s }; let _ = mod c dynamic { sig { val k: i64 }; source s }; let _ = mod d dynamic { sig { val k: i64 }; source s }; a::k + b::k + c::k + d::k }; let v = [n]";
+let st = mod m dynamic {
+    sig {
+        val get: fn(i64) -> i64;
+        val v: i64
+    };
+    source src
+};
+let out = m::get(n);
+select n % 2000 {
+    0 => (n, out, st),
+    _ => never()
+}

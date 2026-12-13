@@ -1,0 +1,9 @@
+// Title: DataMeet::walk_inner OOM-aborts on parameterized recursive typedefs because seen keys only by node_addr
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-contains-datameet-oom.gx
+// Expected: Clean type error refusing fn(i64) -> i64 as non-Data in json::write_str
+// Observed: Compiler OOM-aborts ("memory allocation of ... bytes failed", exit 134) as lookup_ref_probe allocates fresh Gc nodes on every expansion
+
+type R1<'a> = [`Nil, `Cons('a, R1<'a>)];
+type R2<'a> = [`Nil, `Cons('a, R2<'a>)];
+let x: [R1<i64>, R2<i64>, fn(i64) -> i64] = `Nil;
+json::write_str(x)

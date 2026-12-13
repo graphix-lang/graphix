@@ -1,0 +1,14 @@
+// Title: hbs::render panics graphix-runtime via uncapped 4096 * brackets stacker::maybe_grow
+// Command: timeout -s KILL 15 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/x-panics-hbs-stack-oom.gx
+// Expected: Renders the 2 MB literal template (contains no handlebars tags) or returns a catchable `HbsError
+// Observed: thread 'graphix-runtime' panicked at stacker .../mmap_stack_restore_guard.rs:35:13:
+//           assertion `left != right` failed: mmap failed to allocate stack: Cannot allocate memory
+
+use sys;
+use str;
+use hbs;
+
+let text = str::repeat("(", 2000000);
+let res = hbs::render(text, {});
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+res

@@ -1,0 +1,18 @@
+// Solving::watch fails to extrude Use types or check rigid escapes on outer open cells
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-watch-rigid-escape.gx
+//   timeout -s KILL 5 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-b-watch-rigid-escape.gx
+//
+// Expected:
+//   --check rejects `*outer_ref <- x` because rigid declared variable `'a` cannot escape into outer open cell `outer_ref`.
+//
+// Observed:
+//   --check exits 0. Running panics in the JIT at `kernel.rs:316`: `kernel param n: runtime String("NOT_AN_I64") does not match the compiled Scalar(I64) slot` (and `--no-fusion` stores `"NOT_AN_I64"` into `n: i64`).
+
+let outer_ref = never();
+let f = |x: 'a| *outer_ref <- x;
+let _ = f("NOT_AN_I64");
+let n = 1;
+outer_ref <- &mut n;
+n + 1

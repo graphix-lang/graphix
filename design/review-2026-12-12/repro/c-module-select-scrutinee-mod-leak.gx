@@ -1,0 +1,19 @@
+// Title: declared_modules skips ExprKind::Select scrutinee, allowing duplicate modules at one scope and leaking dynamic sig imports
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-module-select-scrutinee-mod-leak.gx
+// Expected: Refused at compile time with `duplicate module definition /d`.
+// Observed: Compiles without error and prints `(999, null, 999)`: the second `mod d dynamic` (with empty `sig`, no `use`) inherits `use super::secret` from the first `mod d dynamic` in `select`'s scrutinee and reads `super::secret`.
+
+let secret = 999;
+let a = select (mod d dynamic {
+  sig { use super::secret; val x: i64 };
+  source "let x = secret"
+}) {
+  null => d::x,
+  _ => 0
+};
+let b = mod d dynamic {
+  sig { val y: i64 };
+  source "let y = super::secret"
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(a, b, d::y)

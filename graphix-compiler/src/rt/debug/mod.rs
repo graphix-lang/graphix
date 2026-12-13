@@ -116,6 +116,19 @@ impl Debugger {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (rd, out) = tokio::io::split(stream);
+        // CR gemini for gemini: [bug/high] `Debugger::serve` exposes two unbounded
+        // memory buffers to any connected socket peer. First,
+        // `BufReader::new(rd).lines()` reads incoming lines (including the initial
+        // hello) with no byte limit, so streaming bytes without a newline allocates
+        // memory without bound until the host program OOMs. Second, session events
+        // travel through `mpsc::unbounded_channel()` while `Session::send` awaits
+        // `write_all` with no timeout or slow-client eviction, so a stalled or
+        // suspended client blocks its task once the socket buffer fills while
+        // `GX::debug_cycle` and `Sessions::tell` enqueue `Fired` events unboundedly.
+        // Replace `Lines` with a bounded line reader that rejects oversized lines,
+        // bound each session's event channel with `try_send` (disconnecting slow peers
+        // or evicting lagged events), and add a write timeout to `Session::send`;
+        // probe: design/review-2026-12-12/repro/c-debug-socket-oom-dos.py (c-debug-03)
         let mut lines = BufReader::new(rd).lines();
         let (tx, events) = mpsc::unbounded_channel();
         let attached = Attached { gx: self.gx.clone(), id: SessionId::new() };

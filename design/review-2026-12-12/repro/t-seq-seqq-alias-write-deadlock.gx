@@ -1,0 +1,19 @@
+// Title: desugar_queued omits Connect { deref: false } when building cell_of, deadlocking seqq on aliased direct writes (self::x <- 1; x) to bottom variables
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-seq-seqq-alias-write-deadlock.gx
+// Expected: prints (1, 1) — both direct `x <- 1; x` and aliased `self::y <- 1; y` write the variable and return 1
+// Observed: prints (-1, -1) then (1, -1) — out_alias stalls forever because y stays in BankedSample's payload tuple waiting for never() while out_direct completes with 1
+
+let x: i64 = never();
+let y: i64 = never();
+let out_direct = -1;
+let out_alias = -1;
+out_direct <- seqq 1 {
+    x <- 1;
+    x
+};
+out_alias <- seqq 1 {
+    self::y <- 1;
+    y
+};
+sys::exit(sys::time::after_idle(duration:150.ms, 0));
+(out_direct, out_alias)

@@ -1,0 +1,40 @@
+// A call site that is deleted aborts a call whose eval is not cancel-safe:
+// a `read_exact` in flight when its `fresh` block starts over is dropped
+// mid-way and the bytes it had already taken from the stream are lost.
+//
+// design/async_sleep_outputs.md: a call whose eval is not
+// `EvalCachedAsync::CANCEL_SAFE` "is not aborted: stopping it mid-way would
+// lose what it already did (the bytes a read consumed, a partial write ..)".
+// `CachedArgsAsync::sleep` keeps that (the read finishes asleep and its
+// bytes go back to the stream), `CachedArgsAsync::delete` does not: it
+// runs `drop_calls`, which drops `abort` and so the eval future.
+//
+// The server writes "hello", the first `read_exact(client, 10)` takes those
+// 5 bytes and waits for 5 more; 300 ms later `k` fires and the fresh block
+// starts over (its old instance is deleted); 300 ms after that the server
+// writes "0123456789".
+//
+// Command:
+//   timeout -s KILL 8 graphix --no-cache x-node-contract-delete-aborts-read-exact.gx
+//   (the same with --no-fusion)
+//
+// Expected: "hello01234", as the two controls print:
+//   - the same program without `k <- again ~ 1;` (no restart);
+//   - the same program with the read in a select arm that sleeps at `again`
+//     and wakes at `later` (`let is_on = true; is_on <- again ~ false;
+//     is_on <- later ~ true; let got = select is_on { true =>
+//     Read::read_exact(is_on ~ client, u64:10)?, false => never() }`).
+// Observed (35c244f57): "0123456789" - the stream lost "hello".
+use sys::io::{Read, Write};
+let server: sys::tcp::TcpStream = never();
+let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
+let addr = sys::tcp::server_addr(srv);
+let client = sys::tcp::connect(addr)?;
+let w1 = Write::write_exact(server, buffer::from_string("hello"))?;
+let again = sys::time::timer(w1 ~ duration:300.ms, false)?;
+let k = 0;
+k <- again ~ 1;
+let later = sys::time::timer(again ~ duration:300.ms, false)?;
+let w2 = Write::write_exact(later ~ server, buffer::from_string("0123456789"))?;
+let got = fresh k { Read::read_exact(client, u64:10)? };
+select got { `Eof => "<eof>", b => buffer::to_string(b)? }

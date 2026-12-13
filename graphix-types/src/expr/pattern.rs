@@ -17,6 +17,18 @@ use smallvec::{SmallVec, smallvec};
 use std::fmt;
 use triomphe::Arc;
 
+// CR gemini for gemini: [bug/high] `StructurePattern` derives `Pack` with no nesting
+// depth cap and no `stack::ensure_sufficient`, and lacks a stack-guarded `Drop`.
+// Because `ExprKind::decode` decodes `StructurePattern` directly inside
+// `Expr::syntax_decode`, deeply nested pattern wrappers (e.g. `StructurePattern::Or` at
+// 2 bytes per level) bypass `ExprDepthGuard` and abort `graphix` with a native stack
+// overflow (`SIGABRT`) on a ~120 KB crafted session image instead of returning
+// `PackError::InvalidFormat` and falling back to cold compile. Hand-implement `Pack`
+// for `StructurePattern` with a nesting depth cap and periodic
+// `stack::ensure_sufficient` matching `Expr::syntax_decode`, and add a stack-guarded
+// `Drop` matching `Expr::drop`. probe:
+// design/review-2026-12-12/repro/t-expr-core-pattern-decode-stack-overflow.py
+// (t-expr-core-01)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Pack)]
 #[pack(unwrapped)]
 pub enum StructurePattern {

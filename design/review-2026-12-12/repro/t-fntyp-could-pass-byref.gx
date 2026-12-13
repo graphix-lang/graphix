@@ -1,0 +1,14 @@
+// Title: Type::could_pass tests untestable ByRef target type instead of matching runtime is_a (interp vs JIT divergence)
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-fntyp-could-pass-byref.gx
+// Expected: AGREE — both interp and jit trace [0:1] (runtime is_a(Error<&string>) passes Error<&i64>)
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp traces [0:1], jit deletes arm 0 via could_pass and hits "no arm matches: a coverage hole in the check" (Trace([]))
+
+let x = 1;
+let run = |b: bool| {
+    let v: [Error<&i64>, i64] = select b { true => error(&x), false => 0 };
+    select v {
+        Error<&string> as _ => 1,
+        i64 as _ => 2
+    }
+};
+run(true)

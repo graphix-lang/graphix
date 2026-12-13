@@ -1,0 +1,13 @@
+// struct_head ignores printed_nonfinite under printed_data, breaking str::parse on Map<f32, V>
+// Command: timeout -s KILL 10 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/t-parser-a-printed-f32-nonfinite-map.gx
+// Expected: ({f32:-inf => 1, f32:1.0 => 2}, {f32:inf => 1}, {f32:NaN => 1}) — all three parse cleanly
+// Observed: all three return error:`ParseError("cannot parse \"{f32:... => ...}\" as Map<f32, i64>")
+
+let m_ninf: Map<f32, i64> = { (f32:-1.0 / f32:0.0) => 1, f32:1.0 => 2 };
+let m_inf: Map<f32, i64> = { (f32:1.0 / f32:0.0) => 1 };
+let m_nan: Map<f32, i64> = { (f32:0.0 / f32:0.0) => 1 };
+let p_ninf: [Map<f32, i64>, Error<`ParseError(string)>] = str::parse("[m_ninf]");
+let p_inf: [Map<f32, i64>, Error<`ParseError(string)>] = str::parse("[m_inf]");
+let p_nan: [Map<f32, i64>, Error<`ParseError(string)>] = str::parse("[m_nan]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(p_ninf, p_inf, p_nan)

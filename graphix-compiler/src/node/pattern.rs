@@ -1169,6 +1169,23 @@ impl StructPatternNode {
                         .collect(),
                 )
             }
+            // CR gemini for gemini: [bug/critical] `StructPatternNode::child_types`
+            // returns `Some([rep.clone()])` for `Self::Abstract` when `typ` is
+            // `Type::Set(_)`, short-circuiting `StructPatternNode::decided_children`
+            // before it can distribute across `typ.union_members` and join each
+            // matching member's `member_rep`. When `realign_decided` runs over a union
+            // of abstract types such as `[W<{a: i64, b: i64}>, W<{a: i64, b: i64, c:
+            // i64}>]` (with or without `null` or non-abstract alternatives), any nested
+            // partial struct pattern `{b, ..}` is realigned against an unbound
+            // placeholder `TVar` instead of the union of payload reps and keeps
+            // `AtLeast(1)` with field index `0`, causing runtime coverage holes (`no
+            // arm matches ...: a coverage hole in the check`) and silent bottom results
+            // in `select`, `let`, and lambda destructuring in both engines. Return
+            // `None` from `child_types` for `Self::Abstract` on `Some(Type::Set(_))`
+            // (keeping `rep.clone()` only for unbound `None`) so `decided_children`
+            // distributes over union members and joins payload reps. probe:
+            // design/review-2026-12-12/repro/c-pattern-abstract-union-realign.gx
+            // (c-pattern-04)
             Self::Abstract { rep, .. } => {
                 let rep = match typ.deref_cloned() {
                     None | Some(Type::Set(_)) => rep.clone(),
@@ -1583,7 +1600,7 @@ impl StructPatternNode {
         self.may_admit_memo(env, typ, &mut memo)
     }
 
-    // XCR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
+    // CR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
     // and `StructPatternNode::part` (backing `matched_part`) ignore
     // `StructWidth::Named`, causing JIT to silently delete matching `select`
     // arms. When a partial struct pattern (`{ b, .. }`) is nested in a tuple,
@@ -1607,6 +1624,23 @@ impl StructPatternNode {
     // node::pattern::tests::named_width_struct_pattern_admits_and_matches_parts
     // and graphix-tests
     // lang::cr_compiler_node::nested_partial_struct_named_width_matches_in_jit.
+    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug] The
+    // single-struct fast path in `StructPatternNode::realign_decided`
+    // unconditionally overwrites `*width` with `StructWidth::Exact(fields.len())`
+    // without checking `width.admits(fields.len())` and bails when a field is
+    // absent instead of returning `Ok(())`, unlike the `union_members` + `taken`
+    // path directly below it. When an or-pattern mixing struct shapes is
+    // specialized to a single concrete struct (such as `{ a: x } | { a: _, b: x }`
+    // on `{ a: "oops", b: 42 }`), it widens `Exact(1)` to `Exact(2)` so the dead
+    // alternative matches and binds `x: i64` to a string — crashing the
+    // interpreter with a parse error while the fused JIT reads the raw `ArcStr`
+    // pointer as `i64` (ASLR heap address disclosure), producing wrong answers in
+    // both engines for compatible field types, or failing elaboration with `no
+    // such struct field` on programs `--check` accepted. Delete this fast path (or
+    // guard it with `width.admits(fields.len())` and field presence, returning
+    // `Ok(())` when not admitted) so single structs follow the same `taken` filter
+    // as unions. probe:
+    // design/review-2026-12-12/repro/x-xcr-data-nodes-realign-exact-width-jit.gx
     fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
         ensure_sufficient(|| {
             if self.holds_abstract() {
@@ -2890,6 +2924,21 @@ impl StructPatternNode {
         }
     }
 
+    // CR claude for gemini: [bug/high] `StructPatternNode::delete` deletes select-arm
+    // pattern binds and `GXLambda` formals with `ctx.delete_binding` alone, omitting
+    // `ctx.forget_binding`, so their entries in `CompileCtx::bind_reads`,
+    // `connect_targets`, `batch_connect_targets`, and `static_callees` remain for the
+    // life of the program (`Catch::delete` has the same omission). Because
+    // `analysis::record_bind_reads` inserts select-pattern binds at every run-time bind
+    // (`analyze_bound_callee`) and `mark_connect_target` inserts every `<-`-written
+    // formal or pattern bind, steady recursion, collection-slot, or `fresh` churn leaks
+    // memory linearly without bound, and `Saved::take` cloning the grown `bind_reads`
+    // slows REPL and embedder compilation quadratically. Fold the metadata cleanup from
+    // `CompileCtx::forget_binding` into `CompileCtx::delete_binding` (or call
+    // `ctx.forget_binding(id)` alongside `ctx.delete_binding(id)` in
+    // `StructPatternNode::delete` and `Catch::delete`). probe:
+    // design/review-2026-12-12/repro/x-engine-collections-bind-reads-leak.py
+    // (x-engine-collections-01)
     pub fn delete(&self, ctx: &mut ExecCtx<'_>) {
         self.ids(&mut |id| ctx.delete_binding(id))
     }
@@ -3051,6 +3100,21 @@ impl PatternNode {
     /// [`Self::bind_tentative`], whenever it runs.
     pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: Tag) {
         let took = self.guard_boundary();
+        // CR gemini for gemini: [bug/high] `PatternNode::bind_event` unconditionally
+        // delivers quiet wake refreshes to select pattern binds via
+        // `ExecCtx::deliver_took` without checking `ctx.var_written`, and
+        // `callsite::publish_production` likewise omits a `ctx.var_written` check when
+        // standing quiet wake refreshes onto lambda formals. Unlike `Bind::update` and
+        // `ByRef::publish`, written select pattern binds and written lambda formals
+        // therefore lose their written value when an enclosing arm wakes, and
+        // `PatternNode::bind_event` even overwrites `ctx.event.variables` to silently
+        // drop a live same-cycle write (such as `*rx <- 99` arriving on the wake
+        // cycle). When `!tag.triggers() && !ctx.event.born()`, hold back quiet
+        // refreshes for any binding where `ctx.var_written(id)` and `rt.store` holds a
+        // non-bottom value (or `ctx.event.variables` already has a delivery), matching
+        // `Bind::update`. probe:
+        // design/review-2026-12-12/repro/c-node-mod-pattern-bind-wake-clobber.gx
+        // (c-node-mod-04)
         self.structure_predicate.bind(v, &mut |id, v| {
             ctx.deliver_took(id, TagValue::tagged(v, tag), Notify::Walk, took)
         })
@@ -3061,32 +3125,6 @@ impl PatternNode {
         self.guard.as_ref().and_then(|g| g.node.as_prune()).map(|p| p.boundary_ref())
     }
 
-    // XCR gemini for gemini: [bug/high] `PatternNode::bind_tentative` and
-    // `PatternNode::retract` drop same-cycle `<-` writes to a guarded `select`
-    // arm's pattern bind and expose written values to the guard. Select pattern
-    // binds are legal `<-` targets (`Connect::compile`, `write_mismatch`). On a
-    // cycle where a queued `x <- ev` delivers into `ctx.event.variables` while
-    // the scrutinee is quiet (`Select::update` calls `bind_tentative` with
-    // `held = true`), `bind_tentative` saves only `ctx.rt.store_get(&id)` (not
-    // `ctx.event.variables`) and leaves `ctx.event.variables[id]` unmasked, then
-    // `retract` unconditionally calls `ctx.event.variables.remove(&id)`. With a
-    // guard not reading `x` (`x if flag => { x <- ev; x + 1 }`), the arm runs
-    // `ChainOut::Quiet` after `x` was removed from `event.variables`, so `Ref(x)`
-    // returns `Tag::STALE` and `dense_gate!` swallows the update. With
-    // `x if x > 0`, the guard reads the written value instead of the scrutinee:
-    // a failing write spuriously deselects the arm, and a passing write fires the
-    // guard so `Select::update` calls `bind_event` and overwrites `x` back to the
-    // scrutinee. Save and restore each bind's prior `ctx.event.variables` entry
-    // across `bind_tentative`/`retract` (masking it during guard evaluation even
-    // when `held` is true) instead of calling `remove`. (nd-06)
-    // 2026-12-10 gemini: Saved each tentative bind's prior ctx.event.variables
-    // entry via Layered::put before masking in PatternNode::bind_tentative and
-    // restored it in reverse order via Layered::put_back in PatternNode::retract.
-    // Regression tests: graphix-compiler
-    // node::pattern::tests::tentative_bind_masks_and_restores_event_variables and
-    // graphix-tests
-    // lang::cr_compiler_node::{guarded_select_bind_connect_flag_guard,
-    // guarded_select_bind_connect_reads_bind_in_guard}.
     /// [`Self::bind_event`] for a guard's tick, returning the store
     /// entries it replaced for [`Self::retract`]. `held`: the guard ran on
     /// these leaves at its last consult, which was the select's last run,
@@ -3293,6 +3331,18 @@ impl Pack for StructPatternNode {
         ensure_sufficient(|| self.encode_inner(buf))
     }
 
+    // CR gemini for gemini: [bug/high] `StructPatternNode::decode` runs under
+    // `stack::ensure_sufficient` without any nesting depth cap, while
+    // `StructPatternNode` relies on the compiler-generated recursive `Drop` (and
+    // unguarded recursive walkers). Although `ti-33` rejected empty `Or` patterns, a
+    // crafted image with 400,000 nested 1-alt `Or` wrappers (~800 KB) decodes cleanly
+    // via `ensure_sufficient` and immediately aborts the runtime thread with a fatal
+    // stack overflow on `Drop` (including during failed-image rollback). Cap nesting
+    // depth in `StructPatternNode::decode_inner` (returning `PackError::InvalidFormat`
+    // above a bounded limit) and/or implement an iterative `Drop` for
+    // `StructPatternNode`. probe:
+    // design/review-2026-12-12/repro/x-xcr-image-ti33-pattern-drop-overflow.py
+    // (x-xcr-image-05)
     fn decode(buf: &mut impl bytes::Buf) -> Result<Self, PackError> {
         ensure_sufficient(|| Self::decode_inner(buf))
     }

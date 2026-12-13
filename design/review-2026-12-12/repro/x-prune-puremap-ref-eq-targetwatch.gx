@@ -1,0 +1,23 @@
+// Title: PureMap/PureFold shares one Eq/Ne TargetWatch across elements, losing moving place-ref subscriptions
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/x-prune-puremap-ref-eq-targetwatch.gx
+// Also:    GRAPHIX_PRUNE=audit timeout -s KILL 10 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/x-prune-puremap-ref-eq-targetwatch.gx
+// Expected: AGREE (trace), Trace([5:[true, false]]); no GRAPHIX_PRUNE=audit panic
+// Observed: DIVERGENCE — walk pruning bug (pruned node-walk != unpruned node-walk)
+//           interp/unpruned: Trace([5:[true, false]]) vs interp: Trace([5:[false, false]])
+//           GRAPHIX_PRUNE=audit panics at graphix-compiler/src/node/prune.rs:169
+{
+    let n = 0;
+    n <- select n { k if k < 6 => k + 1, _ => never() };
+    let xs = [10, 20, 30];
+    let i0 = uniq(select n { k if k < 3 => 0, _ => 2 });
+    let i1 = 1;
+    let r0 = once(&xs[i0]);
+    let r1 = once(&xs[i1]);
+    let target = once(&xs[2]);
+    let refs = once([r0, r1]);
+    let eqs = {
+        let _ = 0;
+        array::map(refs, |r| r == target)
+    };
+    select n { 5 => n ~ eqs, _ => never() }
+}

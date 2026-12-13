@@ -1,0 +1,27 @@
+// TrackedFires keys by raw BindId instead of canonical Var across module interfaces
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-prune-wake-tracked-fires-alias.gx
+// Expected: (0, 0) .. (12, 0) — Arm 0 already consumed every fire of m::x via m::read_inner, so switching to Arm 1 must deliver 0 phantom fires.
+// Observed: (4, 3) .. (11, 10) (12, 10) — TrackedFires keeps separate pending bits for inner x and interface val x, injecting two phantom fires into Arm 1.
+
+let _ = mod m dynamic {
+    sig {
+        val x: i64;
+        val bump: fn(v: i64) -> null;
+        val read_inner: fn(k: i64) -> i64
+    };
+    source "let x = 0; let bump = |v: i64| -> null { x <- v; null }; let read_inner = |k: i64| -> i64 x"
+};
+let step = 0;
+step <- select step { n if n < 12 => n + 1, _ => never() };
+let _ = m::bump(select step { 6 => 10, _ => never() });
+let arm = 0;
+arm <- select step { 2 => 1, 4 => 0, 9 => 1, _ => never() };
+let hits = 0;
+let _ = seq {
+    select live(arm) {
+        0 => { let _ = m::read_inner(0); never() },
+        _ => { hits <- live(m::x) ~ live(step); never() }
+    }
+};
+sys::exit(sys::time::after_idle(duration:50.ms, 0));
+(step, hits)

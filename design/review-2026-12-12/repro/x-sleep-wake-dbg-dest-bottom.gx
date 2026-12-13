@@ -1,0 +1,39 @@
+// PrintCall::update and fused SiteDispatch::Io drop #dest's tag on bottom transitions
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-dbg-dest-bottom.gx
+//
+// Expected:
+//   When `d` fires to never() at phase=1 (clk=3..6), `let y = dbg(#dest: d, 42)` and
+//   `let y_jit = f(d)` must both become bottom (matching inline `s_dir`), pausing their
+//   counters while phase==1 and finishing with s_dir=5, s_let=5, s_jit=5.
+//
+// Observed:
+//   In both Interp and JIT (fused=6), `s_dir` pauses during phase==1 and finishes at 5,
+//   while `s_let` and `s_jit` never become bottom and keep counting to 9 (final
+//   (9, 2, 5, 9, 9)). PrintCall::update returns `set_bottom_as(msg.tag())` ignoring `dest.tag()`,
+//   and JIT SiteDispatch::Io forces #dest stale and masks MOVED to `trigger` (`msg`) alone.
+
+let clk = array::iter(array::init(10, |i| i));
+let phase = 0;
+phase <- filter(clk, |c| c == 2) ~ 1;
+phase <- filter(clk, |c| c == 6) ~ 2;
+
+let d: `Stderr = select phase {
+  0 => `Stderr,
+  1 => never(),
+  _ => `Stderr
+};
+
+let y = dbg(#dest: d, 42);
+let f = |dst: `Stderr| #[native] dbg(#dest: dst, 42);
+let y_jit = f(d);
+
+let s_dir = 0;
+s_dir <- clk ~ (dbg(#dest: d, 42) * 0 + s_dir + 1);
+let s_let = 0;
+s_let <- clk ~ (y * 0 + s_let + 1);
+let s_jit = 0;
+s_jit <- clk ~ (y_jit * 0 + s_jit + 1);
+
+clk ~ (clk, phase, s_dir, s_let, s_jit)

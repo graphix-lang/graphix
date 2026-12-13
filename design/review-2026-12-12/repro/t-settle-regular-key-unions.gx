@@ -1,0 +1,32 @@
+// Title: regular::key miskeys equivalent union types (2-hop aliases, Bottom, Any), breaking == and maps
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache design/review-2026-12-12/repro/t-settle-regular-key-unions.gx
+// Expected: Prints `(true, true, true, true, true, "found")`.
+// Observed: Prints `(false, false, false, false, false, error:`MapKeyError("map key Box(…) not found"))`.
+{
+    type P = [i64, string];
+    type Q = P;
+    type Bot = _;
+    type UBot = [Bot, i64];
+    type All = Any;
+    type UAll = [All, i64];
+    type Box<'a> = Abstract<i64>;
+
+    let a1: Box<[Q, f64]> = Box(1);
+    let b1: Box<[i64, string, f64]> = Box(1);
+    let c1: Box<[i64, string, f64]> = a1;
+    let m = { b1 => "found" };
+
+    let a2: Box<UBot> = Box(1);
+    let b2: Box<i64> = Box(1);
+
+    let a3: Box<UAll> = Box(1);
+    let b3: Box<Any> = Box(1);
+
+    let f = |x: 'a| -> Box<[i64, 'a]> Box(1);
+    let any_v: Any = 1;
+    let a4 = f(any_v);
+
+    let res = (a1 == b1, c1 == b1, a2 == b2, a3 == b3, a4 == b3, m{c1});
+    sys::exit(sys::time::after_idle(duration:150.ms, 0));
+    res
+}

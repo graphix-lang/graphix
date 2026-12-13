@@ -1,0 +1,16 @@
+// Title: Unfoldings (UNFOLDINGS = 1) cuts off non-recursive nested parameterized typedefs in Type::diff and could_match
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-setops-unfoldings-nonrec.gx
+// Expected: AGREE (both --check and build accept, evaluating to 0)
+// Observed: DIVERGENCE (exit 1) — --check accepts (exit 0), but --expand/build fails with ELAB-AUDIT:
+//   pattern Error<E<E<[`A, `B]>>> will never match: nothing reaches it
+//   (Unfoldings::again cuts off the non-recursive inner (E, E) unfolding in diff_inner, leaving the covered arm alive.)
+
+type E<'a> = Error<'a>;
+type U = [bool, Error<E<E<`A>>>, Error<E<E<`B>>>, Error<E<E<[`A, `B]>>>];
+trait T {
+    val f: fn(self) -> i64
+};
+impl T for bool { let f = |self| 0 };
+impl<'a> T for Error<'a> { let f = |self| 1 };
+let x: U = true;
+T::f(x)

@@ -1,0 +1,12 @@
+// Title: find_impl prematurely freezes open cells via t.frozen(env), causing Use::Defaults to lock in a single impl before later writes widen the cell
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-contains-find-impl-early-freeze.gx
+// Expected: AGREE (--check and build both reject r + 1 because r has type [i64, string] once b <- "hi" widens b)
+// Observed: DIVERGENCE (exit 1): --check freezes (i64, 'b) to (i64, i64) before b <- "hi", drops string's default, and accepts r + 1, which build then refuses
+
+trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
+impl T for (i64, i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
+impl T for (i64, string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
+let b = 1;
+let r = T::m((0, b), 2, 7);
+b <- "hi";
+r + 1

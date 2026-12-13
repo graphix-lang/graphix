@@ -1,0 +1,38 @@
+// A place reference rooted in a `&mut <expr>` cell does not keep the cell
+// alive: once the cell's own references are gone its value is released,
+// and the write through the place reference that is still held is dropped.
+//
+// The fresh block makes a cell (`r`) and hands out a reference to a part
+// of it (`&mut (*r).x`). At step 2 the block starts over, so `r`, its `&`
+// and every copy of `r`'s reference go; `held` still holds the place
+// reference. design/place_references.md: "A reference keeps its cell, its
+// place and the binding it names alive while any copy of it lives".
+//
+// Commands:
+//   timeout -s KILL 10 graphix --no-cache x-refs-place-in-cell-released.gx
+//   timeout -s KILL 180 graphix-fuzz check x-refs-place-in-cell-released.gx
+//
+// Expected: 99 (the write at step 6 lands in the cell and `*w` reads it),
+//   as it does with `let r = &mut {x: 10, y: 0}` replaced by a binding,
+//   `let st = {x: 10, y: 0}` and `&mut st.x`.
+// Observed (35c244f57): the run prints
+//   a write through a reference in file .. at line: 36, column: 1 was dropped: its root has no value
+//   10
+// and the fuzzer reports
+//   DIVERGENCE — the debugger changed the program (a run a session watches != the run alone)
+//     interp: Trace([10:10])
+//     interp/watched: Trace([10:99])
+let step = 0;
+step <- select step { s if s < 12 => s + 1, _ => never() };
+let held: [&mut i64, null] = null;
+let k = 0;
+k <- select step { 2 => 1, _ => never() };
+fresh k {
+  let r = &mut {x: 10, y: 0};
+  held <- select k { 0 => &mut (*r).x, _ => never() };
+  k
+};
+let w = held$;
+*w <- select step { 6 => 99, _ => never() };
+let t = select step { 10 => null, _ => never() };
+t ~ *w

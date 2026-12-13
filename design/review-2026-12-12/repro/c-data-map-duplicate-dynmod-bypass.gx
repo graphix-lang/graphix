@@ -1,0 +1,37 @@
+// Duplicate dynamic module bypass breaks write barrier and trait orphan rule
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-data-map-duplicate-dynmod-bypass.gx
+//   (or: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/c-data-map-duplicate-dynmod-bypass.gx)
+//
+// Expected:
+//   Compile error: duplicate module definition m (must reject compiling a second module at scope m).
+//
+// Observed:
+//   --check exits 0 and the program runs, producing Trace([0:(null, (777, 10, false)) 1:(null, (777, 777, false))]):
+//   the second `mod m dynamic` in the select scrutinee compiles into the same scope as the first `mod m dynamic`,
+//   mutating `m::counter` across the module boundary (10 -> 777) and injecting an orphan `impl Eq` for `m::Secret`
+//   (flipping `s == m::mk(42)` to `false`).
+
+let m1 = mod m dynamic {
+    sig {
+        type Secret;
+        val mk: fn(x: i64) -> Secret;
+        val counter: i64
+    };
+    source "type Secret = Abstract<i64>; let mk = |x| Secret(x); let counter = 10"
+};
+type MyS = m::Secret;
+let s = m::mk(42);
+let m2 = select (mod m dynamic {
+    sig {
+        use super::MyS;
+        use super::m::counter as c;
+        impl Eq for MyS;
+        val tamper: fn(n: i64) -> i64
+    };
+    source "impl Eq for MyS { let eq = |a, b| false }; let tamper = |n| { c <- n; n }"
+}) {
+    _ => (m::tamper(777), m::counter, s == m::mk(42))
+};
+(m1, m2)

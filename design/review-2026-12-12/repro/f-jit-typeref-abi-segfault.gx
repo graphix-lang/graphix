@@ -1,0 +1,16 @@
+// Title: JIT ABI confusion and arbitrary pointer dereference (SIGSEGV) from unexpanded Type::Ref in KernelCacheKey
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/f-jit-typeref-abi-segfault.gx
+// Expected: Both interp and JIT agree on trace [0:(0, null, "hello") 1:(1, null, 42) 2:(1, null, 42)].
+// Observed: JIT reuses load 0's `wrap` kernel (ParamKind::String) on load 1's `i64` (42) because TypeRef::Ord ignores TypeRef::resolved;
+//           debug builds abort with `misaligned pointer dereference: address must be a multiple of 0x8 but is 0x2a` (exit 134),
+//           and an 8-byte-aligned integer such as 1094795584 (0x41414140) causes SIGSEGV (exit 139).
+
+let wrap = |x| (x, x);
+let tick = 0;
+tick <- select tick < 1 { true => tick + 1, false => never() };
+let src = select tick {
+    0 => r#"type T = string; let t: T = "hello"; let w = super::wrap(t); let v: Any = w.0"#,
+    _ => r#"type T = i64; let t: T = 42; let w = super::wrap(t); let v: Any = w.0"#
+};
+let st = mod m dynamic { sig { use super::wrap; val v: Any }; source src };
+(tick, st, m::v)

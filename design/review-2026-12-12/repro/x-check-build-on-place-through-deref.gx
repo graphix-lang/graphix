@@ -1,0 +1,23 @@
+// An `on` block loses a write made through a place under a dereference
+// (`&mut (*r)[0]`, `&mut *r`, `&mut (*r).f`): the lowering samples the `*r`
+// inside the place path, so the place is rooted at the block's own sample
+// cell and the write never reaches the referent. The check also accepts a
+// write of any type there (`*s <- "kiwi"` over an Array<i64>).
+//
+// run:      graphix --no-cache x-check-build-on-place-through-deref.gx
+//           (also --no-fusion: both engines run the same lowered block)
+// expected: ([10, 20], [10, 20]) then ([5, 20], [5, 20]): the hand-written
+//           form in `by_hand` and the same block as a `seq k { .. }` both
+//           write the element
+// observed: ([10, 20], [10, 20]) then ([10, 20], [5, 20]): the on block's
+//           write is dropped
+// `graphix --expand` shows `let s = &mut #ond.._r[0]` in the lowered block.
+let a = [10, 20];
+let b = [10, 20];
+let k = 1;
+let in_on = |r: &mut Array<i64>, k| on k { let s = &mut (*r)[0]; *s <- 5; 0 };
+let by_hand = |r: &mut Array<i64>, k| { let s = &mut (*r)[0]; *s <- k ~ 5; 0 };
+in_on(&mut a, k);
+by_hand(&mut b, k);
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+(a, b)

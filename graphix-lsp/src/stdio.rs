@@ -58,6 +58,16 @@ fn read_frame(
         }
     }
     let len = len.ok_or_else(|| invalid(&"a frame without a Content-Length"))?;
+    // CR gemini for gemini: [bug/high] `read_frame` parses the client's
+    // `Content-Length` header into an unbounded `usize` and immediately calls
+    // `body.resize(len, 0)` with no maximum frame size check, and reads header lines
+    // via `r.read_line` with no line-length bound. A single malformed LSP header with
+    // `Content-Length: 9999999999999999999` panics the `lsp reader` thread with a
+    // `raw_vec` capacity overflow, while `Content-Length: 100000000000` immediately
+    // aborts `graphix lsp` with OOM `SIGABRT` before any body bytes arrive. Enforce a
+    // maximum frame length (returning `ErrorKind::InvalidData` before resizing `body`)
+    // and bound header line reads; probe:
+    // design/review-2026-12-12/repro/x-panics-lsp-content-length.sh (x-panics-06)
     body.resize(len, 0);
     r.read_exact(body)?;
     Ok(true)

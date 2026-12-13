@@ -1,0 +1,17 @@
+// #[native] in a labeled default leaks into attr_census and fails JIT compilation
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-data-map-native-in-labeled-default.gx
+//
+// Expected:
+//   AGREE (trace): both interp and JIT compile and evaluate h(2) to 5 (and f(#d: 10, 2) or uncalled f also compile).
+//
+// Observed:
+//   DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([0:5])
+//   jit: CompileErr(... attribute in a position the fusion pass cannot check — put the decorated expression in its own statement (or a select arm))
+
+let f = |#d = #[native] (1 + 2), x: i64| x + d;
+let g = |x: i64| x;
+let h = select true { true => f, false => g };
+h(2)

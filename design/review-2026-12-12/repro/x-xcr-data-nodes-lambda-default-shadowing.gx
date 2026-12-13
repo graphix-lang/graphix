@@ -1,0 +1,24 @@
+// nd-08: analysis.rs default walkers shadow earlier lambda params during later defaults, hiding writes from seqq
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-data-nodes-lambda-default-shadowing.gx
+//
+// Expected:
+//   Trace([10:[99, 99]]) — `#b`'s default evaluates in the outer scope (writing outer `a <- 99`),
+//   matching the exact same program when `#a` is renamed to `#k`.
+//
+// Observed:
+//   Trace([10:[0, 0]]) — `collect_lambda_writes` (and `walk_lambda_writes` / `DefWalker` in `analysis.rs`,
+//   plus `check_unguarded_rec_value` in `bind.rs` and `check_core_method_body` in `traits.rs`) pushes `#a`
+//   into `locals` before walking `#b`'s default, hiding `a <- 99` so `seqq` reads stale captured `0`.
+
+let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7]);
+let a = 0;
+let w1 = |#a = 1, #b = { a <- 99; 0 }, z: i64| z + a + b;
+let w2 = |#a = 1, #b = 0, z: i64| z + a + b;
+let fn_var = select clk { n if n < 4 => w1, _ => w2 };
+let res = seqq clk {
+    let _ = fn_var(1);
+    a
+};
+once(array::group(res, |n, _| n == 2))

@@ -1,0 +1,22 @@
+// Title: Same-length ValueMap key replacement never marks MOVED or rebuilds MapQ::resident
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-collection-map-same-len-key-swap.gx
+// Expected: At clk=3..5 (after m <- {"b" => 2} replaces key "a" with fresh key "b"), r is {"x" => 10} and f is 10, matching fresh slot "b"'s state.
+// Observed: Trace([0:(0, {"a" => 1}, {"x" => 10}, 10) 1:(1, {"a" => 1}, {"x" => 10}, 10) 2:(2, {"a" => 1}, {"x" => 100}, 100) 3:(3, {"b" => 2}, {"x" => 100}, 100) 4:(4, {"b" => 2}, {"x" => 100}, 100) 5:(5, {"b" => 2}, {"x" => 100}, 100)])
+//   Both map::map_kv (r) and map::fold_kv (f) stay permanently stuck at deleted slot "a"'s value (100).
+{
+    let clk = 0;
+    clk <- select clk { n if n < 5 => n + 1, _ => never() };
+    let m = {"a" => 1};
+    m <- select clk { 2 => {"b" => 2}, _ => never() };
+    let r = map::map_kv(m, |_, _| {
+        let s = 10;
+        s <- select clk { 1 => 100, _ => never() };
+        ("x", s)
+    });
+    let f = map::fold_kv(m, 0, |_, _, _| {
+        let s = 10;
+        s <- select clk { 1 => 100, _ => never() };
+        s
+    });
+    (clk, m, r, f)
+}

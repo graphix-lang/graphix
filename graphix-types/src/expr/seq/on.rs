@@ -41,36 +41,6 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // XCR gemini for gemini: [bug/high] `Clock::fired` (called from `root` and
-    // `clocked`/`clocked_stmts`) hoists side-effecting 0-arg calls, raising `?`
-    // over constants, failing ops, and `&mut <const>` cells out of untaken
-    // `select` arms and guards into top-level `let #onc_N = #onk ~! <expr>`
-    // bindings in `desugar`. Because `fires` skips `callee_ref` and only checks
-    // for `Ref`/`Seq`/`Live`, expressions such as `boom()`, `cast<i64>("bad")?`,
-    // `[1][5]?`, `1 / 0`, and `&mut 0` return `fires == false`. In `on tick {
-    // select flag { true => { out <- boom() }, false => { out <- 0 } } }` (or
-    // `out <- cast<i64>("bad")?`), `~!` evaluates its RHS unconditionally on
-    // every cycle including Cycle 1 `View::Birth`, running `boom()`'s side
-    // effects or raising `CastError` / div-by-zero even when `flag == false` and
-    // `tick` has never fired (also violating `design/on_blocks.md` on 0-arg
-    // calls). Restrict `#onc_N` hoisting in `Clock::fired` to pure, non-raising,
-    // non-stateful constant expressions (keeping `at(self.name, expr)` inline
-    // for `Apply`, `Qop`, `ByRef(Mut, _)`, `TypeCast`, indexing, or fallible
-    // ops, and leaving 0-arg `Apply` unclocked). (nd-04)
-    // 2026-12-10 gemini: Guarded #onc_N hoisting in Clock::fired with an
-    // exhaustive hoistable() predicate so 0-arg calls, ?, $, casts, indexing,
-    // fallible arithmetic, and &mut cells stay inline as #onk ~! <expr> inside
-    // their arms/guards instead of hoisting. Regression tests: graphix-types
-    // expr::seq::on::test::{what_names_a_binding_of_the_block_is_fired_where_it_is_written,
-    // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms} and
-    // graphix-tests
-    // lang::on_blocks::{untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted,
-    // unfired_on_block_does_not_run_arm_calls_or_raises}.
-    // 2026-12-10 gemini: Allowed infallible constant Div/Mod (non-zero constant divisor,
-    // and != -1 for integer Div, with no decimal/datetime/duration literals) to hoist in
-    // on.rs::hoistable so pure constant expressions like `select (5 % 3)` still stand in
-    // arms woken between clock events (D79); pin:
-    // graphix-fuzz/findings/soak-dec10c/01_infallible_div_mod_constant_hoists_in_on_block.gx.
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it is not hoistable or names what no cell ahead of the
     /// body reaches (a function or local declaration the block defines).
@@ -248,6 +218,19 @@ fn has_type_ref(t: &crate::typ::Type) -> bool {
     })
 }
 
+// CR gemini for gemini: [bug/high] `names_declared` checks `ExprKind::Construct`,
+// `ExprKind::Trait`, `ExprKind::Impl`, and `Expr::map_written_types`, but omits
+// `StructurePattern::Abstract` in lambda parameters, `Bind`, `Select`, and
+// `SeqTrigger::Bind` patterns. When a nested block inside an `on` block declares a
+// local abstract `type W = Abstract<i64>` and constructs a constant containing a lambda
+// with an abstract pattern and no variable `Ref` (such as `{ check: |W(_)| 1 }`),
+// `Clock::fired` hoists that constant into `#onc_N` above the inner block, either
+// refusing valid code inside the inner block (`unknown type W`) or silently resolving
+// `W(_)` to an outer shadowed nominal `W` and accepting an ill-typed match. Walk
+// `StructurePattern` trees via `StructurePattern::for_each_sub` in `names_declared` and
+// return `true` when any `StructurePattern::Abstract` is present. probe:
+// design/review-2026-12-12/repro/t-expr-core-on-hoist-abstract-pattern.gx
+// (t-expr-core-03)
 /// Whether `e` mentions a type reference, constructor, trait, or impl
 /// that a nested declaration below the block's top level could resolve.
 fn names_declared(e: &Expr) -> bool {
@@ -307,6 +290,21 @@ fn at(clock: &str, v: Expr) -> Expr {
     .to_expr(pos)
 }
 
+// CR gemini for gemini: [bug/critical] `on` blocks leave named functions (both outer
+// bindings and local `let` inline lambdas), lambda literals in `root`, `&place`
+// references, and containers holding only those unclocked, and read written
+// function-typed variables live between events. `on::desugar` excludes every outer
+// binding where `is_function` holds from `#ons` sampling even in value position (`saved
+// <- strategy` tracks writes between events), `fires` returns `true` for unsampled
+// function refs, local `standing` lambda bindings, and `ExprKind::ByRef` place roots
+// (so `cb <- settings`, `cur <- &b`, `bump(inc)`, and `bump(local_inc)` fire at Cycle 0
+// before the event, never on the event, and never execute in select arms), and
+// `standing` skips `inline_lambda` in `root` (leaving `lit <- |x| ...` unclocked too).
+// Sample outer function bindings in value position (leaving only `callee_ref`
+// unsampled), track non-firing function bindings and exclude `ByRef` place roots in
+// `fires`, and clock `Lambda` values in `root`. probe:
+// design/review-2026-12-12/repro/x-on-fresh-fn-and-ref-values-not-clocked.gx
+// (x-on-fresh-03)
 /// Whether anything in `e` fires by itself: a read of a variable, live or
 /// not, a nested seq or on block. A call's function is where the call
 /// resolves it, and a lambda literal is a value.
@@ -338,6 +336,18 @@ fn root(e: Expr, clock: &mut Clock) -> Expr {
     }
 }
 
+// CR claude for gemini: [bug/critical] `on::through` and `on::clocked` descend into
+// `ExprKind::ByRef` place chains and rewrite `ExprKind::Deref` roots (`&mut (*r)[0]`,
+// `&mut (*r).f`, `&mut *r`) into synthetic value copies (`#ond_r` for sampled outer
+// refs, `#onk ~! *lr` for local refs). Writes through the resulting reference silently
+// mutate the temporary copy and never reach the real referent, and because the copy is
+// a fresh unannotated local binding, `--check` unsoundly accepts wrong-typed writes
+// (`*s <- "kiwi"` over `Array<i64>`) and `&mut` places taken through read-only `&`
+// references. Handle `ExprKind::ByRef` over places in both `through` and `clocked`
+// matching `seq::rewrite_place`, keeping `Deref` place roots untouched and sampling
+// only inner pointer/index/key subexpressions. probe:
+// design/review-2026-12-12/repro/x-check-build-on-place-through-deref.gx
+// (x-check-build-02)
 /// `e` with each read through a reference the block samples as that
 /// read's own cell: the target's value at the event wherever the read
 /// stands, in an arm that wakes between two events and in a lambda the
@@ -365,6 +375,21 @@ fn through(e: &Expr, targets: &AHashMap<ArcStr, ArcStr>) -> Expr {
 /// literal's body, a nested seq and what a `live` reads are their own.
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
+        // CR gemini for gemini: [bug/high] `on::through` rewrites `ExprKind::Deref`
+        // only when its operand is an unparenthesized `simple_ref_name` in `targets`,
+        // missing parenthesized `*(r)`, double derefs `**rr`, struct/tuple field derefs
+        // `*(s.r)` / `*s.p`, and local refs `let loc = &v; *loc`; `on::clocked` then
+        // returns immediately on `ExprKind::Lambda(_)`. Consequently, any non-trivial
+        // deref inside a lambda written in an `on` block is left completely unclocked
+        // and reads its target live between events, violating `design/on_blocks.md`,
+        // while outside lambdas those derefs stay inline `#onk ~! *...` instead of
+        // hoisting to `#ond` cells and yield bottom in a `select live(..)` arm woken
+        // between events. Unwrap parentheses and hoist pure deref expressions over
+        // sampled cells into `#ond` cells in `through` (preserving `ExprKind::ByRef`
+        // place roots), and clock remaining non-live derefs inside lambdas in
+        // `clocked`. probe:
+        // design/review-2026-12-12/repro/x-on-fresh-on-deref-compound-and-lambda.gx
+        // (x-on-fresh-07)
         ExprKind::Lambda(_)
         | ExprKind::Seq(_)
         | ExprKind::Module { .. }
@@ -433,6 +458,16 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let exprs = clocked_stmts(exprs, clock);
             renewed(e, ExprKind::Block { exprs })
         }
+        // CR gemini for gemini: [bug/high] `on::clocked` has no arm for `ExprKind::Any`
+        // and falls through to `map_children` without clocking its constant arguments.
+        // Because `any` is non-strict and `fires(any(#ons_late, 0))` returns `true`,
+        // constant arms in `on k { out <- any(late, 0) }` or `on k { any(v, 999) }`
+        // stay unclocked: they fire at Cycle 0 before `k` ever fires and remain stale
+        // on subsequent `k` events when the other arm is bottom, so the fallback never
+        // fires on `k`. Handle `ExprKind::Any { args }` explicitly in `clocked` by
+        // applying `root(clocked(arg, clock), clock)` to each arm. probe:
+        // design/review-2026-12-12/repro/x-on-fresh-on-any-constant-not-clocked.gx
+        // (x-on-fresh-04)
         _ => e.map_children(&mut |c| clocked(c, clock)),
     })
 }
@@ -460,6 +495,19 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
 /// Every name a `let` or a select arm of `body` binds, and whether a
 /// declaration stands below its top level.
 fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
+    // CR gemini for gemini: [bug/high] `on::bound_in` omits `ExprKind::Trait` and
+    // `ExprKind::Impl` from `declares` and excludes top-level declarations via
+    // `!std::ptr::eq(x, stmt)`, even though `on::desugar` emits all hoisted `#onc`
+    // cells ahead of `body` (above top-level `mod` and `trait` declarations, which are
+    // statement-ordered). Valid `on` blocks declaring a top-level `mod` or `trait` or a
+    // nested `trait` (e.g. inside a select arm) hoist pure composite-wrapped lambdas
+    // ahead of the declaration, failing compilation with `m::v not defined`, `trait Foo
+    // used as a type above its declaration`, or `Foo::g not defined`, or silently
+    // dispatching to an outer shadowed `trait Foo` and computing the wrong result.
+    // Include `ExprKind::Trait` and `ExprKind::Impl` in `bound_in`'s declaration check
+    // and block hoisting above top-level order-sensitive declarations (`mod`, `trait`,
+    // `impl`) as well as nested declarations. probe:
+    // design/review-2026-12-12/repro/t-seq-on-hoist-above-decl.sh (t-seq-10)
     let declares = |x: &Expr| {
         matches!(
             x.kind,

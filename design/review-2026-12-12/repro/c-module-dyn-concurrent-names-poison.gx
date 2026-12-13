@@ -1,0 +1,18 @@
+// Title: Module::compile_source leaves guest body `use` imports in global ctx.env.names, breaking concurrent function instances
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-module-dyn-concurrent-names-poison.gx
+// Expected: Prints `[(null, 43)]` then `[(null, 43), (null, 44)]`.
+// Observed: Prints only `[(null, 43)]` and logs `f(collection_element): binding the callee failed: ... the sig imports `B`, which nothing above this module declares`.
+
+let xs = [1];
+let out = array::map(xs, |e| {
+  let st = mod d dynamic {
+    sig { val v: i64 };
+    source "type A = i64; use self::A as B; let v: B = 42"
+  };
+  (st, d::v + e)
+});
+let step = 0;
+step <- select step { 0 => 1, _ => never() };
+xs <- select step { 1 => [1, 2], _ => never() };
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+out

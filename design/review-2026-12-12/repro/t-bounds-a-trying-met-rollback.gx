@@ -1,0 +1,14 @@
+// Title: Solving::trying fails to roll back Kept::Met, leaving struct field uses permanently suppressed
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-a-trying-met-rollback.gx
+// Also:    timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-a-trying-met-rollback.gx
+// Expected: Typecheck refuses `r + 1` because `w` is `{foo: string}` so `r = w.foo` is `string`, not `i64`.
+// Observed: `--check` and `--expand` exit 0; running panics the JIT runtime with
+//           `kernel param 'r': runtime String("WRONG") does not match the compiled Scalar(I64) slot`
+//           (and `graphix-fuzz check` aborts on the JIT panic, exit 134).
+
+let w = json::read(r#"{"foo": "WRONG"}"#)$;
+let r = w.foo;
+let f = |y: &mut 'a, x: [('a, i64), ('b, string)]| 0;
+let _ = f(&mut w, ({foo: 1}, "bad"));
+let p: {foo: string} = w;
+r + 1

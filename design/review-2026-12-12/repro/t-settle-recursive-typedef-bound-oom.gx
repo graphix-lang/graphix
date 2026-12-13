@@ -1,0 +1,9 @@
+// Title: Recursive/expansive typedef parameter bounds bypass checks and OOM-crash the checker
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache --check design/review-2026-12-12/repro/t-settle-recursive-typedef-bound-oom.gx
+// Expected: Clean type-check error refusing the cyclic/expansive parameter bound on `T`.
+// Observed: Checker recurses infinitely in TypeRef::check_application / hold_bounds_of until stacker exhausts
+//           8 GB virtual memory and panics (`mmap failed to allocate stack: Cannot allocate memory`).
+{
+    type T<'a: T<i64>> = [`N, `C('a)];
+    0
+}

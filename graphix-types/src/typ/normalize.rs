@@ -771,6 +771,21 @@ impl Type {
                     None
                 }
             }
+            // CR gemini for gemini: [bug/high] `Type::merge_inner` places
+            // `(Type::Ref(_), _) | (_, Type::Ref(_)) => None` and the
+            // `Type::App`/`Type::Hole`/`Type::Bound` arm ahead of the `Type::Bottom`,
+            // `Type::Any`, empty `Type::Primitive`, `Type::Set`, and bound `Type::TVar`
+            // arms. Consequently, `merge_one_differing` fails to merge `(R, i64)` with
+            // `([List<i64>, (i64, i64)], i64)` (producing `false` for `Box(1) ==
+            // Box(1)` on structurally identical types where replacing `R` with
+            // `Array<i64>` returns `true`), `Type::normalize` on `Type::Set([R,
+            // tv_bound_to_Set, i64])` emits a non-flat nested `Type::Set([R,
+            // Type::Set([...])])` breaking normalization idempotence, and `[R,
+            // tv_bound_to_Any]` fails to collapse to `Any`. Move the `Bottom`, `Any`,
+            // empty `Primitive`, `Set`, and bound `TVar` arms above the
+            // `Ref`/`App`/`Hole`/`Bound` arms in `Type::merge_inner`. probe:
+            // design/review-2026-12-12/repro/t-settle-normalize-ref-merge.gx
+            // (t-settle-07)
             (Type::Ref(_), _) | (_, Type::Ref(_)) => None,
             (Type::App(..), _)
             | (_, Type::App(..))

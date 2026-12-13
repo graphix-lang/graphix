@@ -1,0 +1,9 @@
+// Title: judge_default relates uninstantiated Level::Generic scheme cells in place
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-node-mod-judge-default-generic-scheme.gx
+// Expected: Both `--check` and build reject `|x, y| { let _ = x + y; 0 }` for `#d: fn(x: i64, y: f64) -> i64` because `x + y` cannot compute with `[i64, f64]`.
+// Observed: `DIVERGENCE — the check accepted what the build refused` (exit 1); `--check` accepts it while mutating the default's generic scheme in place, and elaboration fails with `an instance at fn(x: i64, y: f64) -> i64 of a definition typed fn(x: [i64, f64], y: [i64, f64]) -> i64`.
+
+{
+    let g = |#d: fn(x: i64, y: f64) -> i64 = |x, y| { let _ = x + y; 0 }, z: i64| d(z, 1.5);
+    g(1)
+}

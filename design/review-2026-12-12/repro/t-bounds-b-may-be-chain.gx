@@ -1,0 +1,27 @@
+// may_be_chain tests ErrChain<Bottom> <= c instead of intersection with ErrChain<Any>
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-may-be-chain.gx
+//   timeout -s KILL 5 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-b-may-be-chain.gx
+//
+// Expected:
+//   --check rejects `out <- e.0.error` (or types `e.0.error` as `string`, not `FakeChain`), because `FakeChain` is a structural subtype of `ErrChain<string>` that `?` extends at runtime.
+//
+// Observed:
+//   --check exits 0. Running panics in the JIT at `kernel.rs:316`: `kernel param got: runtime String("NOT_A_STRUCT") does not match the compiled Struct slot` (and `--no-fusion` binds `got: FakeChain` to `"NOT_A_STRUCT"`).
+
+type FakeChain = { cause: null, error: string, ori: Ori, pos: Pos };
+let f = 'a: FakeChain |x: 'a| {
+    let out: 'a = never();
+    catch(e) out <- e.0.error;
+    let r = error(x)?;
+    out
+};
+let fc: FakeChain = {
+    cause: null,
+    error: "NOT_A_STRUCT",
+    ori: { parent: null, source: `Program, text: "hi" },
+    pos: { line: i32:1, column: i32:1 }
+};
+let got: FakeChain = f(fc);
+(got, got.error)

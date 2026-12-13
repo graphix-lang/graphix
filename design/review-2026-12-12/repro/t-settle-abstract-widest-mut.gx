@@ -1,0 +1,18 @@
+// Title: AbstractRep::widest ignores variance in parameter bounds, causing &mut unsoundness
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache design/review-2026-12-12/repro/t-settle-abstract-widest-mut.gx
+// Expected: Refused by the type checker (`r` must be read-only `&Any`, not `&mut Any`, so `*r <- ...` is refused).
+// Observed: Passes `--check` with zero warnings, writes String("boom") into `x: i64`, and panics JIT at
+//           graphix-compiler/src/fusion/kernel.rs:316 (`runtime String("boom") does not match the compiled Scalar(I64) slot`).
+{
+    type W<'a, 'b: &mut 'a> = Abstract<'b>;
+    let x: i64 = 1;
+    let w: W<i64, &mut i64> = W(&mut x);
+    let a: Any = w;
+    let _ = select a {
+        W(r) => *r <- r ~ "boom",
+        _ => never()
+    };
+    let out = x + 1;
+    sys::exit(sys::time::after_idle(duration:150.ms, 0));
+    out
+}

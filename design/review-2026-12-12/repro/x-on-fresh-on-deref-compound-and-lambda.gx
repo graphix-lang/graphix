@@ -1,0 +1,44 @@
+// `on.rs::through` only hoists `ExprKind::Deref(r)` where `simple_ref_name(r)`
+// matches a sampled outer binding, missing `*(r)`, `**rr`, `*(s.r)`, and local
+// refs (`let loc = &v; *loc`). Because `on.rs::clocked` does not descend into
+// `ExprKind::Lambda(_)`, any deref `through` missed inside a lambda written in
+// the `on` block is never clocked and reads its target LIVE between events; in
+// a `select live(..)` arm woken between events, those derefs stay inline as
+// `#onk ~! *...` and evaluate to bottom instead of the last event's value.
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-on-deref-compound-and-lambda.gx
+//
+// `k` lands at steps 3 (`v = 30`) and 7 (`v = 70`).
+// expected: all five `lam_*` columns match `lam_plain`: 30 at steps 3..6 and
+//           70 at steps 7..10; at step 4 (arm woken between events), all four
+//           `wake_*` columns equal 30 (`wake_plain` = 30).
+// observed: `lam_paren`, `lam_dbl`, `lam_field`, and `lam_local` all read `v`
+//           LIVE every step (30, 40, 50, 60, 70, 80, 90, 100); at step 4,
+//           `wake_paren`, `wake_dbl`, and `wake_field` are all bottom (only
+//           `wake_plain` outputs 30).
+let step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let k = never<i64>();
+k <- select step { 2 | 6 => step, _ => never() };
+let v = step * 10;
+let r = &v;
+let rr = &r;
+let s = { r };
+
+let lam_plain = on k { let f = |q: i64| q + *r; f(0) };
+let lam_paren = on k { let f = |q: i64| q + *(r); f(0) };
+let lam_dbl   = on k { let f = |q: i64| q + **rr; f(0) };
+let lam_field = on k { let f = |q: i64| q + *(s.r); f(0) };
+let lam_local = on k { let loc = &v; let f = |q: i64| q + *loc; f(0) };
+
+let wake_plain = on k { select live(step) { 4 => *r, _ => -1 } };
+let wake_paren = on k { select live(step) { 4 => *(r), _ => -1 } };
+let wake_dbl   = on k { select live(step) { 4 => **rr, _ => -1 } };
+let wake_field = on k { select live(step) { 4 => *(s.r), _ => -1 } };
+
+dbg(("lam", step, lam_plain, lam_paren, lam_dbl, lam_field, lam_local));
+dbg(("wake_plain", step, wake_plain));
+dbg(("wake_paren", step, wake_paren));
+dbg(("wake_dbl", step, wake_dbl));
+dbg(("wake_field", step, wake_field));
+sys::exit(select step { 10 => 0, _ => never() })

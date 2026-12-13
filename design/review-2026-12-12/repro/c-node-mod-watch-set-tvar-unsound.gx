@@ -1,0 +1,11 @@
+// Title: Solving::apply drops open TVars inside Type::Set / Type::Ref, allowing arbitrary type confusion
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-node-mod-watch-set-tvar-unsound.gx
+// Expected: Compile error rejecting `*r <- 42` because `r` has type `[&mut string, &mut i64]` (`string` does not contain `i64`).
+// Observed: Both `--check` and `--expand` accept the program; `*r <- 42` writes `I64(42)` into `s: string`, and `graphix-runtime` panics at `graphix-compiler/src/fusion/kernel.rs:316`: `kernel param `s`: runtime I64(42) does not match the compiled String slot`.
+
+let mk: fn('a) -> ['a, &mut i64] = |x| x;
+let s = "hello";
+let r = mk(&mut s);
+*r <- 42;
+let f = |x: string| str::len(x);
+f(s)

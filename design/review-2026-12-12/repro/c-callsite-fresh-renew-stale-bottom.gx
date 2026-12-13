@@ -1,0 +1,15 @@
+// Title: `fresh` renew returning StaleBottom leaves old value stuck in `let` store
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-callsite-fresh-renew-stale-bottom.gx
+// Expected: Trace([2:(2, 10)]) — on step=3, `tick` fires 1 and `fresh` tears down its old instance and starts a new one whose `acc` is `never()` (bottom), matching inline `(step, fresh ...)`, so `r` must become bottom on steps 3 and 4.
+// Observed: Trace([2:(2, 10) 3:(3, 10) 4:(4, 10)]) — `CallSite::update_call` returns unmoved `StaleBottom` on `renew` when `fnode` is stale, so `Bind::update` skips updating `r` in the store and `r` (and any downstream `select r`) keeps the dead instance's `10` indefinitely.
+
+let step = 0;
+step <- select step { s if s < 4 => s + 1, _ => never() };
+let tick = select step { 0 => 0, 3 => 1, _ => never() };
+let ev = select step { 1 => 10, 2 => never(), _ => never() };
+let r = fresh let t = tick {
+  let acc = never();
+  acc <- ev;
+  acc
+};
+(step, r)

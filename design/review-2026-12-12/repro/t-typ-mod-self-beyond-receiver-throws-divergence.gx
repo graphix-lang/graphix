@@ -1,0 +1,15 @@
+// Title: TraitDef::self_beyond_receiver omits throws, causing check-vs-build divergence on union trait dispatch
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-typ-mod-self-beyond-receiver-throws-divergence.gx
+// Expected: Check and build agree (both reject calling `T::m(u)` on union `[i64, string]` because `m`'s `throws` takes `self` in contravariant position).
+// Observed: DIVERGENCE — `--check` exits 0 (`Checked`) because `TraitDef::self_beyond_receiver` checks `m.typ.rtype.mentions_self_taken_in(env)` but not `m.typ.throws.mentions_self_taken_in(env)`; `--expand` / build exits 1 in elaboration (`type mismatch Error<ErrChain<fn(self: [i64, string]) -> i64>> does not contain Error<ErrChain<fn(self: i64) -> i64>>`).
+
+trait T { val m: fn(self) -> i64 throws Error<ErrChain<fn(self) -> i64>> };
+impl T for i64 { let m = |self| { error(|x: i64| x + 1)?; self } };
+impl T for string { let m = |self| { error(|x: string| str::len(x))?; 0 } };
+let f = |u: [i64, string]| {
+    let out = 0;
+    catch(e) out <- (e.0.error)("boom");
+    let r = T::m(u);
+    out + r
+};
+f(1)

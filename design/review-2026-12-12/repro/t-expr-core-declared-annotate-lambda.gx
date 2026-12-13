@@ -1,0 +1,52 @@
+// Title: declared::annotate_lambda breaks partially annotated, bound-only-quantifier, and block-tail trait methods
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-expr-core-declared-annotate-lambda.gx
+//
+// Expected:
+//   EXIT 0: every impl below satisfies its trait signature (and the identical forms pass under a .gxi `val`).
+//
+// Observed:
+//   EXIT 1: fails on `impl Foo for i64` with `type mismatch 'a: unbound does not contain 'b: unbound`
+//   because `annotate_lambda` injects the trait's `-> 'a` onto `|s, x: 'b| x`.
+//   Each of the other three impls also fails individually for related `annotate_lambda` omissions:
+//   - `Widen`: `'a: [Number, string] |s, x: 'a| { ... }` fails with `pattern string will never match`
+//     (injected `-> 'a` silently narrows the user's `'a` to `Number`; adding explicit `-> 'a` passes);
+//   - `BoundOnly`: `|s, x| { let g = |y: 'a| y + y; ... }` fails because `fill_constraints = false`;
+//   - `BlockTail`: `let m = { let k = 1; |s, x| s + x$ + k }` fails because `annotate_lambda` skips `Block` tails.
+
+trait Foo {
+    val id: fn(self, x: 'a) -> 'a
+};
+impl Foo for i64 {
+    let id = |s, x: 'b| x
+};
+trait Widen {
+    val m: fn<'a: Number>(self, x: 'a) -> 'a
+};
+impl Widen for i64 {
+    let m = 'a: [Number, string] |s, x: 'a| {
+        let _ = select x { string as _ => 0, Number as _ => 1 };
+        x
+    }
+};
+trait BoundOnly {
+    val b: fn<'a: Number + Singleton, 'b: Array<'a>>(self, x: 'b) -> i64
+};
+impl BoundOnly for i64 {
+    let b = |s, x| {
+        let g = |y: 'a| y + y;
+        let _ = g(x[0]$);
+        0
+    }
+};
+trait BlockTail {
+    val u: fn(self, x: [i64, null]) -> i64
+};
+impl BlockTail for i64 {
+    let u = {
+        let k = 1;
+        |s, x| s + x$ + k
+    }
+};
+(Foo::id(1, "hi"), Widen::m(1, 2), BoundOnly::b(1, [2]), BlockTail::u(1, 2))

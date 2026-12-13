@@ -1,0 +1,27 @@
+// Filter::update and array::group ignore predicate function f going bottom
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-filter-group-fn-bottom.gx
+//
+// Expected:
+//   At clk=4, predicate `f` becomes bottom (never()). `filter(clk, f)` must become bottom
+//   and stop firing events, so `out_log` must stop at [0, 1, 2, 3].
+//
+// Observed:
+//   In both Interp and JIT, `filter(clk, f)` ignores `f` becoming bottom and keeps firing
+//   events using the dead previous predicate `f`, producing [0, 1, 2, 3, 4, 5, 6, 7, 8].
+//   Filter::update only updates `self.pred` inside `if let Some(tv) = seam_value(from[a::f])`
+//   and omits `f`'s tag from `self.out.eclipse(...)` (same pattern in array::group).
+
+let clk = array::iter(array::init(10, |i| i));
+let f_ok: fn(i64) -> bool = |x| x >= 0;
+let f: fn(i64) -> bool = select clk {
+  c if c < 4 => f_ok,
+  _ => never()
+};
+
+let flt = filter(clk, f);
+let out_log: Array<i64> = [];
+out_log <- flt ~ array::push(out_log, flt);
+
+clk ~ (clk, out_log)

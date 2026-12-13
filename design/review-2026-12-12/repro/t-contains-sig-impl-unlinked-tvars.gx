@@ -1,0 +1,20 @@
+// Title: node/module.rs check_sig_items passes unlinked im.target.scope_refs to Env::impl_entry, making an earlier disjoint impl shadow a parameterized sig impl
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-contains-sig-impl-unlinked-tvars.gx
+// Expected: null (dynamic module loads cleanly; removing the unrelated `impl T for Pair<i64, string>` makes it succeed)
+// Observed: error:`DynamicLoadError("... sig item impl<'a> T for Pair<'a, 'a> is missing an implementation")
+
+type Pair<'a, 'b> = Abstract<('a, 'b)>;
+trait T { val m: fn(self) -> string };
+impl T for Pair<i64, string> { let m = |_| "I64_STR" };
+let src = "use super::T; use super::Pair; impl<'a> T for Pair<'a, 'a> { let m = |_| \"SAME\" }; let mk = |a: Pair<i64, i64>| T::m(a)";
+let st = mod dynm dynamic {
+    sig {
+        use super::T;
+        use super::Pair;
+        impl<'a> T for Pair<'a, 'a>;
+        val mk: fn(Pair<i64, i64>) -> string
+    };
+    source src
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+st

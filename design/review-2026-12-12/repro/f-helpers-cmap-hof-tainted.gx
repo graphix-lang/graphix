@@ -1,0 +1,31 @@
+// Title: Map HOFs run graphix_valarray_into_cmap* when tainted, invoking Ord and logging errors
+// Command: GRAPHIX_ACTIVATION_BUDGET=200 timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/f-helpers-cmap-hof-tainted.gx
+// Expected: AGREE — interp and jit both trace [0:42] (slot 1 is bottom, so map::map_kv
+//   is bottom and never runs pairs_to_map / Ord::cmp on the remaining slots).
+// Observed: DIVERGENCE — interp: Trace([0:42]), jit: Timeout(ActivationBudget)
+//   (Flavor::CMap::emit_result calls graphix_valarray_into_cmap unconditionally even when
+//   a slot is tainted, running Ord::cmp on K(99); without a budget, JIT hangs indefinitely.
+//   The same bug occurs in Flavor::CMap::emit_elements -> graphix_valarray_into_cmap_entries
+//   for map::flat_map / map::filter.)
+
+type K = Abstract<i64>;
+let rec spin = |n: i64| -> i64 select n {
+  0 => 0,
+  n => spin(n + 1) + 1
+};
+impl Ord for K {
+  let cmp = |a, b| select (a.0 == 99 || b.0 == 99) {
+    true => { let _ = spin(1); `Equal },
+    false => select a.0 < b.0 {
+      true => `Less,
+      false => select a.0 > b.0 { true => `Greater, false => `Equal }
+    }
+  }
+};
+let m = {K(1) => 1, K(2) => 2, K(3) => 3};
+let f = |xs: Map<K, i64>| #[native] map::map_kv(xs, |k, v| select k.0 {
+  1 => never(),
+  _ => (K(99), v)
+});
+let _ = f(m);
+42

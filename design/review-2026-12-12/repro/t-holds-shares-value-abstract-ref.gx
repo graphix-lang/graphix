@@ -1,0 +1,18 @@
+// Title: Type::could_match_inner same_definition fast path bypasses Type::Abstract invariance under shares_value
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-holds-shares-value-abstract-ref.gx
+// Expected: --check exits 0 and running prints `"i64"` (identical program with `type Box2<'a> = Box<'a>` on the second member checks and prints `"i64"`)
+// Observed: --check exits 1 with `type mismatch Show does not contain [(Box<i64>, i64), (Box<[i64, string]>, i64)]`
+
+type Box<'a> = Abstract<'a>;
+trait Show {
+    val show: fn(self) -> string
+};
+impl Show for (Box<i64>, i64) {
+    let show = |s| "i64"
+};
+impl Show for (Box<[i64, string]>, i64) {
+    let show = |s| "union"
+};
+let x: [(Box<i64>, i64), (Box<[i64, string]>, i64)] = (Box(1), 0);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+Show::show(x)

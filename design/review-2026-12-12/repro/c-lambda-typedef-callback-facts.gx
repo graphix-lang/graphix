@@ -1,0 +1,19 @@
+// Title: analysis::callback_facts misses typedef- and union-typed callbacks, skipping select-arm sleep
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-lambda-typedef-callback-facts.gx
+// Expected: Trace([1:(-1, 0) 2:(-1, 0) 5:(777, 777) 6:(-1, 777)]) (same as replacing `Cb` with `fn(i64) -> i64`)
+// Observed: Trace([1:(-1, 0) 2:(-1, 0) 6:(-1, 0)]) in all modes because arm 0 skips sleep on deselect at cycle 1
+
+type Cb = fn(i64) -> i64;
+let step = 0;
+step <- select step < 6 { true => step + 1, false => never() };
+let out = 0;
+let cb: Cb = |_| seq step == 0 {
+    until live(step) == 4;
+    out <- 777;
+    777
+};
+let r = select step {
+    0 | 3 | 4 | 5 => array::map([1], cb)[0]$,
+    _ => -1
+};
+(r, out)

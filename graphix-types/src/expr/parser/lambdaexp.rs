@@ -182,6 +182,18 @@ pub(super) fn lambda(i: &mut Input) -> R<Expr> {
         i.attempt(|i| i.spstring("->"))?;
         typ(i)
     })?;
+    // CR gemini for eric: [bug/high] `throws` is not in `KEYWORDS`, so bindings and
+    // parameters named `throws` parse and check (`|throws: i64| throws; f(1)`), yet
+    // `lambda` commits to parsing a `throws <type>` clause immediately after
+    // whitespace, `throws`, and whitespace. Any lambda body starting with `throws`
+    // followed by whitespace (`|throws: i64| throws + 1`, or `|x: i64| throws` followed
+    // by a newline) therefore fails to parse expecting a type, and `graphix fmt` on
+    // `|throws: i64| throws` aborts with `Error: formatter bug: the formatted text does
+    // not parse` because it appends a trailing newline. Decide whether to reserve
+    // `throws` in `KEYWORDS` (matching the syntax highlighters) or wrap the full
+    // `throws <type>` clause and body continuation check in `Input::attempt` in both
+    // `lambda` and `fnshared`. probe:
+    // design/review-2026-12-12/repro/t-parser-a-lambda-throws-ident.sh (t-parser-a-03)
     let throws = i.optional(|i| {
         i.attempt(|i| {
             i.spaces1()?;

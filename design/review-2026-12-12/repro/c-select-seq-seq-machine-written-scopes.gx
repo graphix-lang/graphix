@@ -1,0 +1,26 @@
+// SeqMachine::compile flattens try/with scopes in ctx.written, unsoundly generalizing written lets
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/c-select-seq-seq-machine-written-scopes.gx && timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-select-seq-seq-machine-written-scopes.gx
+// Expected: --check refuses the program (type mismatch i64 does not contain string), matching the version without the unrelated local `let f = 1` inside `try`
+// Observed: --check accepts (exit 0), and runtime fails on Run 2 with "binding the callee failed: a run-time bind at f.g(...) did not type: an instance at fn(string) -> string of a definition typed fn(x: i64) -> i64"
+
+let step = 0;
+step <- select step { n if n < 25 => n + 1, _ => never() };
+let go = select step { 1 => 1, 10 => 2, _ => never() };
+let late = select step { 3 => 1, 18 => 2, _ => never() };
+let fire_write = select step { 14 => { g: |x: i64| x + 1 }, _ => never() };
+let ptr = never();
+*ptr <- fire_write;
+let res = seq go {
+    let f = { g: |x| x };
+    let a = (late, str::len(f.g("hello")));
+    let _ = try {
+        let f = 1;
+        f
+    } with(_) {
+        0
+    };
+    ptr <- &mut f;
+    a
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+res

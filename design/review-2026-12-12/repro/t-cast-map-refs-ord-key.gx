@@ -1,0 +1,20 @@
+// map_refs skips Type::Map keys, breaking == on maps with Ord-only abstract keys holding references
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-cast-map-refs-ord-key.gx
+// Expected: (true, true, true)
+// Observed: (true, false, true)
+type Key = Abstract<(i64, &i64)>;
+impl Ord for Key {
+    let cmp = |a, b| select a.0.0 < b.0.0 {
+        true => `Less,
+        false => select a.0.0 > b.0.0 { true => `Greater, false => `Equal }
+    }
+};
+let a = [1, 2];
+let k1 = Key((1, &a[0]));
+let k2 = Key((1, &a[0]));
+let m1: Map<Key, i64> = {k1 => 1};
+let m2: Map<Key, i64> = {k2 => 1};
+let a1: Any = m1;
+let a2: Any = m2;
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(k1 == k2, m1 == m2, a1 == a2)

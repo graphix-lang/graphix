@@ -1,0 +1,18 @@
+// Title: `?`/`$` on filled `Type::App` error constructor sets `Strip::Null` in `Qop::typecheck1`, passing `Value::Error` as `i64` and panicking JIT
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-error-op-app-qop-strip.gx && timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-error-op-app-qop-strip.gx
+// Expected: `r?` strips `Value::Error(`A)` (raising/bottoming), never delivering `Error` to `x: i64` or `f(x)`.
+// Observed: `--check` exits 0; `r?` runs `Strip::Null`, passes `Error(`A)` into `x: i64`, and panics JIT at `fusion/kernel.rs` (`kernel param 'x': runtime Error(...) does not match the compiled Scalar(I64) slot`, exit 134).
+
+trait Id {
+    val id: fn(self<'a>) -> self<'a>;
+};
+type ErrBox<'e> = Error<'e>;
+impl Id for ErrBox<'_> {
+    let id = |x: ErrBox<'a>| x;
+};
+let f = |n: i64| #[native] n + 1;
+let run = 'c: Id |x: 'c<`A>| Id::id(x);
+let b: ErrBox<`A> = error(`A);
+let r = run(b);
+let x: i64 = r?;
+f(x)

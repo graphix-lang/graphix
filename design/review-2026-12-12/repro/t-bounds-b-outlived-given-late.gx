@@ -1,0 +1,21 @@
+// given_late and outlived let a cell holding a rigid declared variable in lower escape to an outer level
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-outlived-given-late.gx
+//   timeout -s KILL 5 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-b-outlived-given-late.gx
+//
+// Expected:
+//   --check rejects `f` because declared variable `'a` meets the undecided outer field read `outer.a` and escapes `f`.
+//
+// Observed:
+//   --check exits 0. Running panics in the JIT at `kernel.rs:316`: `kernel param res: runtime I64(42) does not match the compiled String slot`.
+
+let outer = never();
+let f = |x: 'a| {
+    let y = outer.a;
+    let z = select false { true => y, false => x };
+    z$
+};
+outer <- { a: error(`E) };
+let res: string = f(42);
+str::len(res)

@@ -1,0 +1,32 @@
+// fresh inside a seq step keeps its prior run's activation on step rebirth
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-sleep-wake-fresh-in-seq-rebirth.gx
+//
+// Expected:
+//   Run 1 starts at clk=1 and waits for `ev` (fires 3 at clk=3), completing Run 1 with (3, 10)
+//   and log=[(3, 10)]. Run 2 starts at clk=6, while `ev` NEVER fires again, so Run 2 must
+//   remain waiting at the `fresh let x = ev` step and `log` must stay [(3, 10)].
+//
+// Observed:
+//   In both Interp and JIT, on step rebirth at clk=7 (`reborn = woke && ctx.event.born()`),
+//   CallSite::update_call calls `f.reborn(ctx)` without resetting a `fresh` site back to
+//   Callee::DynamicUnbound. Run 2 reuses Run 1's zombie activation with stale x=3 and
+//   spuriously completes Run 2, giving log=[(3, 10), (3, 10)] without `ev` firing.
+
+let clk = array::iter(array::init(12, |i| i));
+let trig = filter(clk, |c| c == 1 || c == 6);
+let ev = filter(clk, |c| c == 3);
+let log: Array<(i64, i64)> = [];
+
+let r = seq trig {
+  let res = fresh let x = ev {
+    let c = 10;
+    (x, c)
+  };
+  log <- array::push(log, res);
+  res
+};
+let _ = r;
+
+clk ~ (clk, log)

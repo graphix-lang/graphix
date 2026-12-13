@@ -1,0 +1,23 @@
+// Solving::copy_in leaves Use::Defaults::level stale, causing spurious escape refusals
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-copy-defaults-level.gx
+//
+// Expected:
+//   --check exits 0 and running yields `"hi"` (as it does when calling `Tr::m(1)` directly
+//   instead of through the wrapper `f(1)`).
+//
+// Observed:
+//   --check exits 1:
+//   a declared type variable meets a value from outside the definition that declares it (fn('a) -> 'a)
+trait Tr { val m: fn(?#d: 'q, self) -> 'q };
+impl Tr for i64 { let m = |#d = |u| u, s| d };
+let f = |x| Tr::m(x);
+let outer = |k: i64| {
+    let g = 'a: Any |y: 'a| -> 'a {
+        let r: fn('a) -> 'a = f(1);
+        r(y)
+    };
+    g("hi")
+};
+outer(1)

@@ -1,0 +1,17 @@
+// Title: emit_fold_kind unpackable_acc crashes on Value-shaped fold init (fe-02 gap)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-call-flow-fold-fields-init-crash.gx
+// Expected: AGREE (trace) with Trace([]) across interp and jit
+// Observed: JIT aborts with core dump (exit 134):
+//   panicked at graphix-compiler/src/fusion/emit_helpers.rs:315:5:
+//   graphix: zero ValArray bits — JIT codegen bug
+let step = 0;
+step <- select step { x if x < 2 => x + 1, _ => never() };
+let b1 = (never(), 20);
+let b2 = (10, never());
+
+let f = |a: Array<i64>, st: i64| {
+    let fl = select st { 0 => never(), 1 => true, _ => false };
+    array::fold(a, select fl { true => b1, false => b2 }, |acc, x| (acc.0 + x, acc.1 + x))
+};
+
+f([1, 2], step)

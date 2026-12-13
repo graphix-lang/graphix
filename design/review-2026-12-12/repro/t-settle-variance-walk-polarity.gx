@@ -1,0 +1,19 @@
+// Title: Scan::apply drops variance polarity under WALK, breaking dynamic/HOF instance derivation
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache design/review-2026-12-12/repro/t-settle-variance-walk-polarity.gx
+// Expected: Prints `"41"`.
+// Observed: Passes `--check` and `--expand`, then fails at runtime with:
+//           `cb(41): binding the callee failed: a run-time bind at cb(41) did not type: an instance at fn(i64) -> string of a definition typed fn(a: 'x: _) -> string`
+//           and prints nothing (bottom).
+{
+    type N<'t> = fn(x: 't) -> string;
+    type T<'a> = ['a, N<'a>];
+    let f = |u: i64| -> T<'x> |a: 'x| -> string "[a]";
+    let g: fn(u: i64) -> T<i64> = f;
+    let r = g(0);
+    let out = select r {
+        i64 as n => "[n]",
+        cb => cb(41)
+    };
+    sys::exit(sys::time::after_idle(duration:150.ms, 0));
+    out
+}

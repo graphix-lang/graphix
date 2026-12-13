@@ -1,0 +1,18 @@
+// Title: Module::typecheck0_instance skips sig TypeRef resolution on Body::Dynamic, breaking dynamic modules inside functions
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-module-dyn-in-fn-unseeded-sig.gx
+// Expected: Prints `(null, null)` (both top-level and function-scoped dynamic modules load cleanly).
+// Observed: Prints `(null, error:`DynamicLoadError("compile error ... undefined type Number ..."))`.
+
+let run = |s: string| {
+  let st = mod d dynamic {
+    sig { val f: fn(x: Number) -> i64 };
+    source s
+  };
+  st
+};
+let st_top = mod t dynamic {
+  sig { val f: fn(x: Number) -> i64 };
+  source "let f = |x| 1"
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(st_top, run("let f = |x| 1"))

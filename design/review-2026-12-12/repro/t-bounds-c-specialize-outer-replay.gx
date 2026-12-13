@@ -1,0 +1,24 @@
+// Solving::copy_in skips outer-cell replay under bounds::specialize (self.scheming)
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-specialize-outer-replay.gx
+//   /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-c-specialize-outer-replay.gx
+//
+// Expected:
+//   --check accepts and both Interp and JIT match `duration:30.m` in the wildcard arm, yielding
+//   Trace([1:(1, 0, [false, "hi", 30.m])]).
+//
+// Observed:
+//   graphix-fuzz check exits 1 with a runtime coverage hole and Interp/JIT divergence:
+//   ERROR graphix::failure: select v { i64 as n => n > 3, _ => v }: no arm matches duration:30.m: a coverage hole in the check
+//   DIVERGENCE — fusion/JIT bug (interp != jit): interp: Trace([]), jit: Trace([1:(1, 0, [false, "hi", 30.m])]).
+{
+    let x = never();
+    let a = [0, "hi", x];
+    let outer = |k| {
+        let h = |y| (k, y, array::map(a, |v| select v { i64 as n => n > 3, _ => v }));
+        h
+    };
+    x <- duration:30.m;
+    outer(1)(0)
+}

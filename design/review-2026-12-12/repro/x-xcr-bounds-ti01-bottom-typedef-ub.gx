@@ -1,0 +1,36 @@
+// Title: ti-01: Type::Bottom inside a typedef body passes runtime is_a for any
+//        value while both_in and ti-01's paired/leaks_form narrow it to Bottom,
+//        causing arbitrary pointer dereference (UB / abort) in JIT code
+//
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/x-xcr-bounds-ti01-bottom-typedef-ub.gx
+//          timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/x-xcr-bounds-ti01-bottom-typedef-ub.gx
+//          timeout -s KILL 20 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-bounds-ti01-bottom-typedef-ub.gx
+//
+// `type B = [`Node(B), `Box(Array<_>), `Leaf]` puts `Type::Bottom` inside a
+// recursive typedef body (the same happens non-recursively with
+// `type C = Array<_>; let x: `Node(Array<i64>) = `Node([42]);
+//  select x { `Node(C) as `Node(a) => { let xs: Array<string> = a; str::len(xs[0]$) }, _ => 0 }`).
+// At runtime, `Type::is_a_int_inner` (`cast.rs`) evaluates
+// `Type::Bottom => !flags.contains(IsAFlags::Strict)` (`true`), so `[42]`
+// passes `Array<_>`. At check time, neither `Solving::tested` nor
+// `Type::blind_bottoms` expands `Type::Ref`; `Solving::both_in` intersects
+// `(i64, Bottom)` to `Bottom`, and `ti-01`'s `has_untestable_form`/`leaks_form`
+// omits `Type::Bottom` so `Solving::paired` returns `B` (with `Array<_>`).
+// Thus `a` types as `Array<Bottom> <= Array<string>` while holding `[42]`.
+//
+// Expected: `is_a` rejects non-empty arrays for `Array<_>` (producing `-1`),
+//           or the checker narrows `Array<_>` in a test to `Array<i64>` and
+//           refuses `let xs: Array<string> = a`.
+// Observed: `--check` exits 0; running aborts with:
+//           `misaligned pointer dereference: address must be a multiple of 0x8 but is 0x2a`
+//           (exit 134, core dumped — reading `i64(42)` as an `ArcStr` pointer).
+type A = [`Node(A), `Box(Array<i64>), `Leaf];
+type B = [`Node(B), `Box(Array<_>), `Leaf];
+let x: A = `Node(`Box([42]));
+select x {
+  B as v => select v {
+    `Node(`Box(a)) => { let xs: Array<string> = a; str::len(xs[0]$) },
+    _ => 0
+  },
+  _ => -1
+}

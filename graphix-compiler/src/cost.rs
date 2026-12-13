@@ -110,20 +110,6 @@ pub fn start_calibration() {
     }
 }
 
-// XCR gemini for gemini: [bug/low] Shift and arithmetic overflow on extreme
-// `GRAPHIX_PAR_T` values. `start_calibration` passes any `u64` from `GRAPHIX_PAR_T`
-// into `fix_calibration`, yielding `shift >= 49` for `t >= 1 << 61`; then
-// `Calibration::floor` computes `1u64 << (b as u32 + self.shift)` with shift `>= 64`
-// for `b == 15` (debug panic; wraps to `1` in release, inverting the cost model).
-// `RECHECK as u64 * cal.t` in `LoopSite::grain` overflows at `t >= 1 << 54`, and
-// `2 * cal.t` in `Meter::done` overflows at `t >= 1 << 63`. Clamp `t` in
-// `fix_calibration` (e.g. `t.clamp(1, 1 << 48)`) and use saturating shift/mul in
-// `Calibration::floor`, `Meter::done`, and `LoopSite::grain`. (rt-10)
-// 2026-12-10 gemini: Clamped calibration thresholds to [1, 1 << 48] via
-// calibration_of in fix_calibration and calibrate, and switched Calibration::floor,
-// Meter::done, Splits::split, SlotSite, ProbeSite, and LoopSite::grain to
-// checked/saturating shift and arithmetic. Regression test: graphix-compiler
-// cost::tests::extreme_calibration_does_not_overflow.
 /// Upper bound on a fork threshold: large enough that `RECHECK * t`
 /// and `floor(Hist::TOP)` stay well below `u64::MAX`.
 const MAX_T: u64 = 1 << 48;

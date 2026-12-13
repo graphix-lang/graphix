@@ -1,0 +1,11 @@
+// Title: Narrow ti-22 fix: rep_collision uses strictly_identical without alias expansion, falsely colliding transparent aliases in ByRef and Fn
+// Command: timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-setops-rep-collision-alias.gx
+// Expected: exit 0 (A = i64, so &A and &i64 are the same type and do not collide)
+// Observed: exit 1: [(&i64, [i64, string]), (&A, [i64, null])] must be Discernible here,
+//   but it holds &i64 and &A, which have the same runtime form; wrap them in distinct variants
+//   (Same false collision for fn(A) -> i64 vs fn(i64) -> i64, and for trait dispatch over [bool, &i64, &A].)
+
+type A = i64;
+let n = 1;
+let x: [(&A, [i64, null]), (&i64, [i64, string])] = (&n, 1);
+x == x

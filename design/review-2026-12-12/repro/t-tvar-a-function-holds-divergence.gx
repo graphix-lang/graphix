@@ -1,0 +1,10 @@
+// Type::function_holds returns true for open rigid/skolem TVar under Type::Ref alias
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-tvar-a-function-holds-divergence.gx
+// Expected: AGREE (reject) -- impl T for i64 requires Function on Id<'a> where 'a does not declare Function
+// Observed: DIVERGENCE -- the check accepted what the build refused (elaboration refused T::m(1, "not a fn"))
+type Id<'x> = 'x;
+trait T { val m: fn(self, x: Id<'a>) -> i64 };
+impl T for i64 {
+    let m = 'q: Function |s, x: 'q| -> i64 { let _ = queuefn(#clock: never(), x); 0 }
+};
+T::m(1, "not a fn")

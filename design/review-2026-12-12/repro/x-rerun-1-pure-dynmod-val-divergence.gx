@@ -1,0 +1,36 @@
+// Title: c-prune-wake-03 variant: #[pure] / var_varies misses dynamic module val exports,
+//   allowing core-trait impls (Eq/Ord) to capture reload-varying values (interp != jit
+//   divergence and map corruption).
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check \
+//     design/review-2026-12-12/repro/x-rerun-1-pure-dynmod-val-divergence.gx
+//
+// Expected: build refuses `impl Eq for T` under `#[pure]` because `d::strict` is a dynamic
+//   module export whose value changes on reload (just as it refuses written bindings, derived
+//   bindings, and timers).
+//
+// Observed: accepted by `#[pure]`; `graphix-fuzz check` exits 1:
+//   DIVERGENCE — fusion/JIT bug (interp != jit)
+//     interp: Trace([1:(1, false, true, true) 2:(2, false, true, true) 3:(3, true, true, false) 4:(4, true, false, false) ...])
+//     jit:    Trace([1:(1, false, true, true) 2:(2, false, true, true) 3:(3, true, false, false) 4:(4, true, false, false) ...])
+//   The same bypass accepts `#[pure] let f = |x: i64| x + d::k` and lets an `impl Ord` reading
+//   a dynamic module val flip ordering on reload and corrupt existing maps (`MapKeyError`).
+let n = 0;
+n <- select n { k if k < 6 => k + 1, _ => never() };
+let src: string = never();
+src <- select n {
+    0 => "let strict = false",
+    2 => "let strict = true",
+    _ => never()
+};
+let st = mod d dynamic {
+    sig { val strict: bool };
+    source src
+};
+type T = Abstract<i64>;
+impl Eq for T { let eq = |a, b| !d::strict || a.0 == b.0 };
+let plain = |a: T, b: T| !d::strict || a.0 == b.0;
+let x = T(uniq(select n { 0 => 1, 1 => 1, 2 => 1, 3 => 1, _ => 2 }));
+let y = T(5);
+(n, d::strict, x == y, plain(x, y))

@@ -1,0 +1,39 @@
+// ErrorHandler::mark_pollers misses same-boundary / enclosing-boundary passed SeqGuard pollers
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-lib-same-boundary-seqguard-poller.gx
+//   (and GRAPHIX_PRUNE=audit timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-lib-same-boundary-seqguard-poller.gx)
+//
+// Expected:
+//   AGREE (trace): seq { 42 } completes after f(0)'s nested catch drains, producing 42.
+//
+// Observed:
+//   DIVERGENCE — walk pruning bug (pruned node-walk != unpruned node-walk):
+//     interp/unpruned: Trace([6:42])
+//     interp: Trace([])
+//   (With `tick` removed after cycle 1, both pruned and unpruned stall permanently at Trace([]).)
+//   Under GRAPHIX_PRUNE=audit, panics at graphix-compiler/src/node/prune.rs:169:
+//     GRAPHIX_PRUNE=audit: a boundary nothing marked changed in a cycle
+
+use array;
+{
+  let tick = 0;
+  tick <- select tick { n if n < 8 => n + 1, _ => never() };
+  let trig = select tick { 1 => 1, _ => never() };
+  let f = |_: i64| {
+    catch(err) err;
+    array::map([1, 2, 3], |v| {
+      let r: [i64, Error<`Bad(i64)>] = error(`Bad(v));
+      r?
+    });
+    0
+  };
+  let a = seq trig {
+    let pair = (
+      seq { 42 },
+      f(0)
+    );
+    pair.0
+  };
+  a
+}

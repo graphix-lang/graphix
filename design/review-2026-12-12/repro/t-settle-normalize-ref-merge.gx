@@ -1,0 +1,16 @@
+// Title: merge_inner puts Type::Ref before Type::Set/Bottom/Any/TVar, breaking union normalization
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix -n -i --no-cache design/review-2026-12-12/repro/t-settle-normalize-ref-merge.gx
+// Expected: Prints `(true, true)`.
+// Observed: Prints `(true, false)` — replacing `Array<i64>` with `type R = { a: i64 }` prevents
+//           `merge_inner` from merging `R` with `[List<i64>, (i64, i64)]`, leaving the tuples unmerged.
+{
+    type R = { a: i64 };
+    type Box<'a> = Abstract<i64>;
+    let a1: Box<[(Array<i64>, i64), ([List<i64>, (i64, i64)], i64)]> = Box(1);
+    let b1: Box<([Array<i64>, List<i64>, (i64, i64)], i64)> = Box(1);
+    let a2: Box<[(R, i64), ([List<i64>, (i64, i64)], i64)]> = Box(1);
+    let b2: Box<([R, List<i64>, (i64, i64)], i64)> = Box(1);
+    let res = (a1 == b1, a2 == b2);
+    sys::exit(sys::time::after_idle(duration:150.ms, 0));
+    res
+}

@@ -431,22 +431,6 @@ fn classify_scrutinee(
             let s = emit_into_slot(cx, node, LocalKind::Scalar(p))?;
             SelectScrut::Scalar { disc: s.cv.disc, value: s.cv.payload, prim: p }
         }
-        // XCR gemini for gemini: [bug/high] `classify_scrutinee` calls `node.emit_clif`
-        // directly instead of `emit_into_slot(cx, node, LocalKind::Value)` in this arm.
-        // When reached via `emit_let_binds` for an annotated non-single-bind `let` whose
-        // pattern type is a union/nullable while `node.typ()` is a narrower scalar (e.g.
-        // `let _: [f64, null] = g(x);` or `let _: [f64, null] = (1.0 /? x)$;`, kept live
-        // by `block_live`), `cv.payload` has CLIF type `F64` (or `F32`/`I8`/`I16`/`I32`)
-        // rather than `I64`, and `adopt` -> `bind_local` passes it to `def_var` on an
-        // `I64` `LocalKind::Value` variable (Cranelift IR verifier panic). Emit through
-        // `let s = emit_into_slot(cx, node, LocalKind::Value)?;`, adopt with
-        // `s.owns.is_some()`, and pass `s.cv.disc`/`s.cv.payload` into
-        // `SelectScrut::Value`. (fe-04)
-        // 2026-12-10 gemini: Routed classify_scrutinee's Variant|Nullable|Value|Null arm
-        // through emit_into_slot(cx, node, LocalKind::Value) and adopted with
-        // s.owns.is_some() so narrower scalar/string/composite productions widen cleanly
-        // into Value locals. Regression test: graphix-tests
-        // lang::fusion_review::annotated_wildcard_let_union_over_narrow_scalar.
         AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null => {
             let s = emit_into_slot(cx, node, LocalKind::Value)?;
             adopt(cx, LocalKind::Value, s.cv.disc, s.cv.payload, s.owns.is_some());
@@ -1097,6 +1081,21 @@ fn emit_value_leaf_cond(
                     emit_composite_pattern_cond(cx, ptr, &member, alt, true, &mut binds)?;
                 Some(cx.b.ins().band(test, c))
             }
+            // CR gemini for gemini: [bug/critical] `emit_value_leaf_cond` forwards
+            // `exact` for composite alternatives, but for non-composite alternatives it
+            // passes `scrut_typ = typ` into `emit_structure_cond`, discarding `exact =
+            // false`. For a nested variant or list alternative inside a non-binding
+            // or-pattern at an inexact leaf (such as a shared-tag variant payload),
+            // `emit_variant_cond` (`unique_variant_payloads`) and
+            // `emit_list_pattern_cond` (`list_pattern_type`) treat `typ` as the value's
+            // exact runtime type and skip `graphix_inferred_type_matches`, letting
+            // typed scalar reads falsely match values of another union member (e.g.
+            // `null` matching `false`). Thread `exact` into `emit_structure_cond` (or
+            // handle variant and list alternatives in `emit_value_leaf_cond` with
+            // `exact.then_some(typ)` and `exact`) so `exact = false` is never upgraded
+            // to `true`. probe:
+            // design/review-2026-12-12/repro/f-select-nonbinding-or-exact-loss.gx
+            // (f-select-01)
             false => emit_structure_cond(cx, alt, typ, false, scrut, typ, &mut binds)?,
         };
         let c = match c {
@@ -2058,6 +2057,26 @@ fn install_arm_binds(
                     LocalKind::Scalar(p) => {
                         let call = cx.call_helper("graphix_list_head_borrowed", &args)?;
                         let raw = call[1];
+                        // CR gemini for gemini: [bug/critical] `install_arm_binds`
+                        // calls `cast_u64_to_prim` for `PrimType::Bool` without
+                        // checking `clean_disc == value_disc::BOOL` in both
+                        // `SelectArmBind::ListHead` (on `graphix_list_head_borrowed`'s
+                        // result) and `SelectArmBind::Value` (on
+                        // `sdisc`/`value_payload`). In a guard prologue over a narrowed
+                        // union with an or-pattern binding `v` as `Bool` in a list-head
+                        // alternative and another type in a sibling alternative,
+                        // `emit_or_chain` reduces an arbitrary non-bool byte (e.g. `42`
+                        // from `List<i64>`), tags it with `value_disc::BOOL | TAINT |
+                        // STALE`, spills it into a `LocalKind::Value` slot, and drops
+                        // it via `graphix_value_drop` -> `TagValue::drop`, transmuting
+                        // `[0x4000, 42]` into `Value::Bool` (immediate Rust UB, the
+                        // same class `fe-03` fixed in `emit_qop_node` and
+                        // `read_local_as`). When `p == PrimType::Bool`, zero the
+                        // payload unless `clean_disc(cx.b, disc) == value_disc::BOOL`
+                        // in both `SelectArmBind::ListHead` and `SelectArmBind::Value`.
+                        // probe:
+                        // design/review-2026-12-12/repro/f-select-list-head-bool-ub.sh
+                        // (f-select-02)
                         (scalar_disc(cx.b, p), cast_u64_to_prim(cx.b, raw, p))
                     }
                     LocalKind::Composite => {
@@ -2104,6 +2123,19 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
+                // CR gemini for gemini: [bug/high] `SelectArmBind::Or` in
+                // `install_arm_binds` masks `sdisc` with `STALE` instead of `STALE |
+                // MOVED` when constructing `NoMatch::Placeholders` (unlike
+                // `emit_select_node`, which preserves `STALE | MOVED`). When an
+                // irrefutable destructuring `let` (`emit_let_binds`) or loop pattern
+                // (`emit_composite_binds`) containing a nested binding or-pattern
+                // receives a quiet moved bottom (`TAINT | STALE | MOVED`), no
+                // alternative matches and the placeholder drops `MOVED`, causing
+                // downstream nodes in the JIT to keep riding their previous resident
+                // value instead of clearing to bottom. Mask `sdisc` with `STALE |
+                // MOVED`. probe:
+                // design/review-2026-12-12/repro/f-select-nested-or-drops-moved.gx
+                // (f-select-03)
                 let stale = cx.b.ins().band_imm_u(sdisc, STALE);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());

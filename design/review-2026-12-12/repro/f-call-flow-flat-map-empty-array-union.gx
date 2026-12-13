@@ -1,0 +1,16 @@
+// Title: emit_flat_map_kind rejects Value-shaped array union in array::flat_map
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-call-flow-flat-map-empty-array-union.gx
+// Expected: AGREE (trace) with Trace([0:[2, 3] 1:[2, 3, 3, 4]]) — matches list::flat_map and map::flat_map_kv
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit):
+//   interp: Trace([0:[2, 3] 1:[2, 3, 3, 4]])
+//   jit: CompileErr: #[native] expression did not fully fuse to native code:
+//     - lambda call site `array::flat_map(a, |x| select x > 1 { true => [x, x + 1], false => [] })` not discovered
+let step = 0;
+step <- select step { x if x < 1 => x + 1, _ => never() };
+
+let f = |a: Array<i64>| array::flat_map(a, |x| select x > 1 {
+    true => [x, x + 1],
+    false => []
+});
+
+#[native] f([step, step + 1, step + 2])

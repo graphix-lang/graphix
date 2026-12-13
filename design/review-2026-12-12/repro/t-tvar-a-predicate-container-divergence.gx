@@ -1,0 +1,10 @@
+// Rigid TVar inside container bypasses Data/Concrete/JsonData/TomlData in Holds::predicate & bounds
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-tvar-a-predicate-container-divergence.gx
+// Expected: AGREE (reject) -- impl T for i64 requires Data on Array<'a> where 'a does not declare Data
+// Observed: DIVERGENCE -- the check accepted what the build refused (elaboration refused T::m(1, [|z: i64| z]))
+// (Same DIVERGENCE reproduces for Concrete on Array<'a>, JsonData on Array<'a>, and TomlData on {a: 'a}.)
+trait T { val m: fn(self, x: Array<'a>) -> i64 };
+impl T for i64 {
+    let m = 'q: Data |s, x: 'q| -> i64 0
+};
+T::m(1, [|z: i64| z])

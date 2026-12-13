@@ -1,0 +1,10 @@
+// Title: Type::trait_as_type omits FnArgKind::own_default, allowing forward-referenced trait as a type (check accepts what build refuses)
+// Command: GRAPHIX_ELAB_AUDIT=1 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-fntyp-trait-as-type-own-default.gx
+// Expected: rejected by both --check and build ("trait Tr used as a type above its declaration")
+// Observed: DIVERGENCE — --check accepts (exit 0) while build/typecheck1 refuses with ELAB-AUDIT ("an instance at fn(?#d: Tr, x: i64) -> Tr ...")
+
+let f: fn(?#d: 'a = Tr, x: i64) -> 'a = |#d = 1, x: i64| d;
+trait Tr { val m: fn(self) -> i64 };
+impl Tr for i64 { let m = |s| s };
+let v = f(0);
+v

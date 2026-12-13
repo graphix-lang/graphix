@@ -1,0 +1,16 @@
+// StructRef and StructWith elaboration fail on a typedef expanding to bottom
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-data-map-field-place-bottom-typedef.gx
+//
+// Expected:
+//   AGREE (trace): check and build both accept (as they do for direct `never()` or `x.0` / `x{"a"}`).
+//
+// Observed:
+//   DIVERGENCE — the check accepted what the build refused (elaboration refused a program the definition and call-site checks passed: a type-system bug)
+//   check: Checked
+//   build: CompileErr(... in: x.a | expected struct not _)
+
+type Id<'a> = 'a;
+let f = 'a: {a: i64} |x: Id<'a>| (x.a, {x with a: 1});
+f(never())

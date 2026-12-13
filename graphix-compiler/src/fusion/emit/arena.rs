@@ -274,6 +274,9 @@ unsafe fn mark_bti(_: *mut u8, _: usize, _: BranchProtection) -> io::Result<()> 
 // and switched to RX before clear_cache in Arena::finalize); unit pin:
 // fusion::emit::arena::tests::jit_write_protect_state_nesting_and_exec_transitions
 // (runtime verification on macOS Apple Silicon pending on katana before release).
+// 2026-12-12 gemini: Reviewed 2026-12-12: macOS aarch64 MAP_JIT implementation looks
+// sound by reading, but cfg(all(target_os = "macos", target_arch = "aarch64")) remains
+// uncompiled and unpinned until tested on Apple Silicon (katana).
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod os {

@@ -1466,6 +1466,19 @@ pub(crate) enum ResolvingMatch {
     DepthCap,
 }
 
+// CR gemini for gemini: [bug/critical] `same_param_types` compares only `args` and
+// `vargs`, ignoring `rtype` and `throws`. When a return-type-polymorphic recursive
+// function calls itself with identical parameter types but a different return type
+// (such as `fn<'a: Concrete + Number + Singleton>(self, n: i64) -> ['a, string]`
+// recursing at `[f64, string]` inside a `[i64, string]` instantiation),
+// `CompileCtx::resolving` returns `ResolvingMatch::Same` and attaches `static_target`
+// to the outer instance; because `fusion::lowering::self_calls_abi_consistent` also
+// checks only parameter slots, the JIT emits a direct self-call returning `Value::I64`
+// into a `[f64, string]` binding, causing JIT type confusion, coverage-hole failures,
+// or wrong arm entry. Compare `rtype.resolve_tvars()` and `throws.resolve_tvars()` in
+// `same_param_types` and verify return ABI/type consistency in
+// `self_calls_abi_consistent`. probe:
+// design/review-2026-12-12/repro/c-lib-poly-rec-rtype.gx (c-lib-01)
 fn same_param_types(a: &FnType, b: &FnType) -> bool {
     a.args.len() == b.args.len()
         && a.args
@@ -2386,6 +2399,17 @@ impl<'a> ExecCtx<'a> {
     /// while it is a place whose address is bottom.
     pub fn write_target(&self, cell: BindId) -> Option<WriteTarget> {
         match self.rt.ref_path(&cell) {
+            // CR gemini for gemini: [bug/high] `ExecCtx::write_target` returns
+            // `WriteTarget::Place(*root, path.clone())` even when `path` is empty, as
+            // produced by `&mut *r`. `ConnectDeref` then routes `*s <- v` through
+            // `GXRt::patch_var` into `GX::deliver`'s `VarUpdate::Patch` arm, which
+            // drops the write with `its root has no value` whenever `*root` is
+            // currently bottom (e.g. initialized with `never()`), violating the
+            // `design/place_references.md` invariant that `&mut *r` names what `r`
+            // names. Return `WriteTarget::Bind(*root)` in `ExecCtx::write_target` when
+            // `path.is_empty()`, and treat an empty path in `GX::deliver`'s
+            // `VarUpdate::Patch` arm as setting the root directly. probe:
+            // design/review-2026-12-12/repro/c-bind-bare-deref-never.gx (c-bind-06)
             Some(node::place::RefPath::At(root, path)) => {
                 Some(WriteTarget::Place(*root, path.clone()))
             }
@@ -2417,6 +2441,22 @@ impl<'a> ExecCtx<'a> {
         })
     }
 
+    // CR gemini for gemini: [bug/high] `ExecCtx::ref_targets` and
+    // `ExecCtx::ref_targets_collecting` (called by `Equality::Targets` in `node::op`,
+    // `AllEv::eval`, and `Uniq::update`) invoke `Type::map_refs` outside
+    // `coretraits::with_value_hooks`. Inside `Type::map_refs` (`typ::cast`) and
+    // `rep::map_parts`, every `Value::Map` is rebuilt via `.collect()` /
+    // `Map::from_iter`, which re-sorts keys by structural `Ord` instead of the key
+    // type's custom `impl Ord`; consequently `==`, `!=`, `all`, and `uniq` return wrong
+    // results on equal maps with custom `Ord` keys whenever the value type can hold a
+    // reference (even `{R(1) => 10, R(2) => 20}: Map<R, [i64, &i64]> == {R(1) => 10,
+    // R(2) => 20}: Map<R, i64>` returns `false`). Arm `coretraits::with_value_hooks`
+    // around map rebuilds in `ref_targets`/`ref_targets_collecting` (or map values
+    // without re-sorting unchanged keys) and use pair-by-pair `Map::insert_cow` when
+    // `abstract_value::value_hooks_loaned()` in `Type::map_refs` and `rep::map_parts`
+    // so a non-total user `Ord` cannot panic the bulk sort. probe:
+    // design/review-2026-12-12/repro/x-rerun-2-map-ref-targets-custom-ord-eq.gx
+    // (t-rep-03)
     fn ref_targets_with(
         &self,
         t: &Type,
@@ -2723,6 +2763,23 @@ impl<'a> ExecCtx<'a> {
     /// recomputes from.
     pub fn stand(&mut self, id: BindId, tv: TagValue) {
         let var = self.rt.var_of(id);
+        // CR gemini for gemini: [bug/critical] `ExecCtx::stand` writes `rt.store`
+        // without checking whether `event.variables` already holds a live same-cycle
+        // write for `id` (such as a queued `<-` write delivered at cycle start into
+        // both `event.variables` and `rt.store`), and when `tv.tag().moved()` holds it
+        // leaves the prior `event.variables` entry intact. Reached via
+        // `publish_production` (`QuietAtRoot::Stand`) or `ByRef::publish`, this
+        // desynchronizes the overlay from the persistent store: readers see the live
+        // write on that cycle, then on the next cycle unpruned readers revert to the
+        // standing value in `rt.store` while pruned boundaries keep the written value,
+        // causing pruned-vs-unpruned divergence and `GRAPHIX_PRUNE=audit` /
+        // `GRAPHIX_QUIET=audit` panics. Guard `ExecCtx::stand` against overwriting
+        // `rt.store` behind a live same-cycle `event.variables` entry, and publish
+        // intentional rebirth resets (such as `ByRef::publish` on `ctx.event.born()`)
+        // via `ExecCtx::deliver` so overlay, store, and boundary marks stay consistent.
+        // probe:
+        // design/review-2026-12-12/repro/c-node-mod-stand-store-overlay-desync.gx
+        // (c-node-mod-03)
         match tv.tag().moved() {
             true => self.deliver_fire(var, tv, Notify::Walk, None),
             false => self.rt.store_insert_standing_var(var, tv),
@@ -3202,6 +3259,21 @@ impl ErrorHandler {
         }
     }
 
+    // CR gemini for gemini: [bug/high] `ErrorHandler::mark_pollers` detects an
+    // already-passed `SeqGuard` poller only via `p.boundary.innermost_visited(cycle)`
+    // not holding `ctx.boundary` (with no per-poller `ReadStamp`), and hardcodes `root
+    // = self.0.catch.1` instead of the poller's own `top_id`. When a `SeqGuard` in
+    // boundary `B` runs earlier in the cycle and becomes `PollerState::Owed`, and a
+    // sibling in `B` (or a child boundary of `B`) drains the last nested error in that
+    // same cycle, `B.holds(ctx.boundary)` is true so `passed` is wrongly false;
+    // `mark_pollers` only marks `B` for the current cycle and never schedules
+    // `ctx.rt.late_poller`, hanging the `seq` or diverging between pruned and unpruned
+    // walks. Likewise, a `SeqGuard` in a later top-level statement under an earlier
+    // statement's `catch` has a different root than `self.0.catch.1`, waking the wrong
+    // root. Store each poller's own `top_id` and a `ReadStamp` stamped at the end of
+    // `SeqGuard::update` (mirroring `prune::Reader::passed_by`) and check
+    // `read.read_in(cycle)` in `passed`. probe:
+    // design/review-2026-12-12/repro/c-lib-same-boundary-seqguard-poller.gx (c-lib-03)
     fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
         let cycle = ctx.rt.cycle();
         let root = self.0.catch.1;
@@ -4411,11 +4483,44 @@ impl Saved {
         ctx.fn_forward_resolutions = fn_forward_resolutions;
         ctx.connect_targets = connect_targets;
         ctx.batch_connect_targets = batch_connect_targets;
+        // CR gemini for gemini: [bug/high] `CompileCtx::fork` shares `bind_reads` as a
+        // single `Arc<Mutex<IntMap>>` across all forked branches (including runtime
+        // forks via `CxView::deref_mut`), so `Saved::restore` in a failing branch
+        // mutates the map seen by concurrent siblings: `Saved::take_runtime`'s `retain`
+        // deletes every `BindId` absent from the failing branch's own unjoined
+        // `env.by_id` (wiping every sibling's newly compiled `bind_reads`), and
+        // `Saved::take` overwrites the entire map with a pre-compile snapshot.
+        // Downstream `analysis::plan_machines` then marks live `seq`/`seqq` captures as
+        // stale snapshots and returns wrong values in parallel execution (`interp:
+        // Trace([5:11])` vs `jit/par: Trace([4:1])`). Replace `CompileCtx::bind_reads`
+        // with a forkable `TrackedMap` (like `env.by_id` and `lambda_defs`) forked in
+        // `CompileCtx::fork` and joined in `CompileCtx::join` so `Saved` snapshots and
+        // restores only the branch's own entries. probe:
+        // design/review-2026-12-12/repro/c-branch-fork-saved-bind-reads.gx
+        // (c-branch-01)
         match bind_reads {
             Some(br) => *ctx.bind_reads.lock() = br,
             None => ctx.bind_reads.lock().retain(|id, _| ctx.env.by_id.contains_key(id)),
         }
         ctx.tags = tags;
+        // CR gemini for gemini: [bug/high] `Saved::take_with` records only
+        // `def_assertions.len()` and `Saved::restore` rolls back via `truncate`, while
+        // `CxView::deref_mut` also shares `parent.def_assertions` across all forked
+        // runtime branches. Because `analysis::check_def_assertions` mutates
+        // `ctx.def_assertions` in place during a compile (removing passed
+        // `DefAssertionKind::Async` entries, rewriting `TailRecursive` to `TailLoop`,
+        // and setting `said`), any subsequent compile failure and rollback permanently
+        // loses retired `#[async]` assertions (letting later synchronous calls to an
+        // `#[async]` function succeed) and can leave failed-compile assertions behind;
+        // under parallel evaluation, a failing branch's `Saved::restore` truncates the
+        // shared `Vec` and silently drops concurrent sibling branches' pending
+        // `#[tail_recursive]`/`#[sync]`/`#[async]`/`#[pure]` checks. Replace the shared
+        // `Arc<Mutex<Vec<DefAssertion>>>` and `len`/`truncate` rollback with a
+        // forkable, value-snapshotted `TrackedMap` keyed by a fresh assertion ID
+        // (removing `CxView::deref_mut`'s shared override) so serial rollbacks and
+        // parallel forks isolate `def_assertions` cleanly. probe:
+        // design/review-2026-12-12/repro/c-lib-saved-def-assertions-rollback.gx
+        // (c-lib-04)
         ctx.def_assertions.lock().truncate(def_assertions);
     }
 }
@@ -4633,6 +4738,21 @@ fn settle_input(
     since: BindId,
     typ: Option<&Type>,
 ) -> Result<()> {
+    // CR gemini for gemini: [bug/critical] `settle_input` collects bindings only from
+    // `named.binds` (the final lexical table) and marks a block-scoped binding as
+    // surviving only when `named.modules` contains a module path under its scope. A
+    // binding holding a monomorphic function whose return contains a
+    // `Concrete`/`Function`-bounded cell settled to `Bottom` is missed both when a
+    // later `let` shadows its name after a dynamic module's `sig` imported it (`use
+    // super::f`) and when it lives in a block captured by a lambda-enclosed dynamic
+    // module, bypassing `typ::settle::check_settled_fn_returns` so a later load binds
+    // `let n: i64 = f(1)` to `Value::String("hello")` and panics the JIT runtime thread
+    // in `FusedKernel` (and fails arithmetic in `--no-fusion`). Gather all non-lowered
+    // bindings created since `since` from `ctx.env.by_id` instead of only unshadowed
+    // `named.binds`, treat bindings reachable from dynamic modules (including inside
+    // lambdas) as surviving, and reject `bottom_td`-returning monomorphic functions
+    // when resolving cross-input references in `Module::compile_source`. probe:
+    // design/review-2026-12-12/repro/c-lib-settle-input-shadowed-dynmod.gx (c-lib-02)
     let mut made: LPooled<Vec<&Arc<env::Bind>>> = named
         .binds
         .into_iter()

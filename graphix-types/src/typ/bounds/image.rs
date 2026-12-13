@@ -146,6 +146,17 @@ impl Pat {
         })
     }
 
+    // CR gemini for gemini: [bug/high] `Pat::image_decode` (called from `cell_decode`
+    // via `Known::image_decode`) recurses through `stack::ensure_sufficient` with no
+    // nesting depth cap, and `Pat` has no stack-guarded `Drop`. A ~601 KB crafted
+    // registration image encoding 300,000 nested `Pat::Or` frames inside a single
+    // `TVar` cell decodes to a 300,000-deep `Pat` tree and aborts `graphix-runtime`
+    // with a native stack overflow (`SIGABRT`) as soon as it is dropped on rollback or
+    // teardown. Add a nesting depth cap to `Pat::image_decode` (matching
+    // `origin_decode` and `Expr::syntax_decode`), and bound
+    // `ImageDecoder::defining.len()` in `decode_at` so distinct-ordinal `REF` chains in
+    // other unguarded recursive decoders cannot overflow the stack on drop either.
+    // probe: design/review-2026-12-12/repro/t-image-pat-stack-overflow.py (t-image-03)
     fn image_decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let all = |buf: &mut _| -> Result<Vec<Pat>, PackError> {
             (0..get_len(buf)?).map(|_| Pat::image_decode(buf)).collect()

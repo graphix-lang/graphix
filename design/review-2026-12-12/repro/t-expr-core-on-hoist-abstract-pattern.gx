@@ -1,0 +1,27 @@
+// Title: on::names_declared omits StructurePattern::Abstract, hoisting abstract patterns above their declaring block
+//
+// Command:
+//   timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-expr-core-on-hoist-abstract-pattern.gx
+//
+// Expected:
+//   Compile error (`missing match cases: nothing matches W`), identical to the same code without `on tick`:
+//   `ops.check` matches the inner nominal `type W`, not the outer `type W`.
+//   (Without an outer `type W`, `on tick { let r = { type W = Abstract<i64>; let ops = { check: |W(_)| 1 }; ops.check(W(42)) }; r }`
+//    is also wrongly refused with `unknown type W`.)
+//
+// Observed:
+//   Checks and runs cleanly, printing `1`: `Clock::fired` hoists `{ check: |W(_)| 1 }` into `#onc_0`
+//   above the inner block, silently binding `W(_)` to the outer shadowed nominal `type W`.
+
+type W = Abstract<i64>;
+let tick = true;
+let res = on tick {
+    let r = {
+        type W = Abstract<i64>;
+        let ops = { check: |W(_)| 1 };
+        ops
+    };
+    r.check(W(42))
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+res

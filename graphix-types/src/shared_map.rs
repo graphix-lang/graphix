@@ -266,19 +266,6 @@ where
 /// `0..MAX_TREE_DEPTH` and collision leaves at `0..=MAX_TREE_DEPTH`.
 const MAX_TREE_DEPTH: u8 = 13;
 
-// XCR gemini for gemini: [bug/high] Unbounded recursion stack overflow on crafted or
-// corrupt session images in `node_decode`. For `!leaf`, `node_decode` reads `depth`,
-// `leaf`, and `n` and immediately recurses into `node_decode` for child slots without
-// `crate::stack::ensure_sufficient` and before validating `depth` (`NodeHandle::inner`
-// only checks `depth` after all children decode). Repeating `DEF`, `depth=0`,
-// `leaf=false`, `n=1`, `is_node=true` ~20k times (~100 KB, valid outer CRC32) aborts
-// the process with a stack overflow. Pass an `expected_depth: u8` capped at the 64-bit
-// HAMT max depth (13), reject `depth != expected_depth || depth >= 13` before
-// recursing, and guard recursion with `crate::stack::ensure_sufficient`. (rt-03)
-// 2026-12-10 gemini: Validated expected_depth and depth < MAX_TREE_DEPTH (13) before
-// recursing in shared_map::node_decode, bounded decoded counts, and guarded recursion
-// with stack::ensure_sufficient; regression test:
-// shared_map::tests::crafted_deep_or_mismatched_depth_map_nodes_are_rejected.
 /// A node the map could not have built (a corrupt image, or one hashed
 /// by another build) fails the read.
 fn node_decode<K, V>(

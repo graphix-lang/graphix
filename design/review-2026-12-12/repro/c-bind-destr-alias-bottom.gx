@@ -1,0 +1,21 @@
+// Title: Aliasing a destructured literal's generic binding leaves the alias typed as Bottom
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-bind-destr-alias-bottom.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-destr-alias-bottom.gx
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-bind-destr-alias-bottom.gx
+//
+// Expected:
+//   `--check` refuses `let bad: i64 = h;` with a type mismatch (fn('a) -> 'a is not i64).
+//
+// Observed:
+//   `--check` exits 0 and `--expand` exits 0. Running under the default JIT panics the
+//   runtime thread at `graphix-compiler/src/fusion/kernel.rs:316`:
+//     `kernel param bad: runtime Abstract(Abstract(|x| x)) does not match the compiled Scalar(I64) slot`
+//   `--no-fusion` fails at runtime with `arith error: "can't add abstract types"`.
+//   `graphix-fuzz check` aborts (exit 134).
+
+let (f, g) = (|x| x, |y| y);
+let h = f;
+let bad: i64 = h;
+bad + 1

@@ -1,0 +1,20 @@
+// Solving::demanded eagerly commits writable places to the first upper bound (Kept::Met)
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-demanded-write-place.gx
+//   /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-c-demanded-write-place.gx
+//
+// Expected:
+//   --check refuses `*r <- "oops"` because `s` is demanded as `(i64, i64)`.
+//
+// Observed:
+//   --check exits 0 (and --expand exits 0); `demanded` commits `r` to `([i64, string], i64)` and
+//   marks `Kept::Met`, so `out: (i64, i64)` narrows `s` without re-checking `r`.
+//   graphix-fuzz check exits 1 with DIVERGENCE: Interp logs `arith error` and yields Trace([0:2]),
+//   while JIT yields Trace([0:2 1:1]).
+let s = str::parse("(1, 2)")$;
+let r = &mut s.0;
+let sink: ([i64, string], i64) = s;
+*r <- "oops";
+let out: (i64, i64) = s;
+out.0 + 1

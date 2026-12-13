@@ -134,6 +134,25 @@ struct Tracking {
     awaited: IntSet<BindId>,
 }
 
+// CR gemini for gemini: [bug/high] SeqMachine's `awaited` collection and
+// `TrackedFires::forget_before` have three runtime tracking defects affecting `await`
+// and outer `live` catch-up: (1) `awaited` recurses through nested
+// `NodeView::SeqMachine` children, leaking an inner seq's `await(ev)` (even in an
+// untaken `select false` arm) into the outer machine's `Tracking::awaited` so starting
+// the outer run wipes pending fires owed to the outer seq's own `live(once(ev))`; (2)
+// `awaited` runs only once at first update before any step runs, so `await(*r)` and
+// `await(cb())` never record runtime-learned deref targets or dynamic callees in
+// `Tracking::awaited`, completing immediately on stale pre-run and between-run fires on
+// every run (via `CatchUp::unseen` in `Deref::update` / `wake::owed` on Run 1 and
+// unforgotten `pending` on Run 2+); (3) `TrackedFires::forget_before` checks
+// `store_get`'s `Stamp`, which a quiet `Tag::MOVED` stand from a waking select arm
+// updates without firing, tricking even bare `await(ev)` into completing on a pre-run
+// fire. Stop `awaited` at `NodeView::SeqMachine`, track a run start cycle and per-step
+// await flags so `forget_before` and `CatchUp::unseen` cover runtime-learned `per_arm`
+// inputs of awaiting steps from the run start cycle, and record actual observed fire
+// cycles in `TrackedFires` instead of trusting `store_get`'s `Stamp`. probe:
+// design/review-2026-12-12/repro/c-select-seq-awaited-tracking-bugs.gx
+// (c-select-seq-06)
 /// What the `await`s under `n` read.
 fn awaited(n: &Node, out: &mut IntSet<BindId>) {
     crate::stack::ensure_sufficient(|| match n.view() {
@@ -274,6 +293,20 @@ impl SeqMachine {
             let took = ctx.boundary.clone();
             ctx.deliver_took(*pc_id, TagValue::fired(at), Notify::Roots, took.as_ref());
         }
+        // CR gemini for gemini: [bug/high] `SeqMachine::update_serial` calls only
+        // `TrackedFires::observe_except` (which inspects `ctx.event.variables`) and
+        // never calls `TrackedFires::observe_late`, unlike `Select::update` and
+        // `Absent::observe`. When a variable produced later in the same root (reached
+        // through a reference or closure) fires while an earlier seq step is active or
+        // the machine is idle, `ExecCtx::deliver` delivers that fire on the next cycle
+        // in `Event::late` alone; `SeqMachine` permanently drops it, causing a
+        // subsequent `await(...)` or `live(once(...))` step to miss the event and stall
+        // forever. Call `tracked.observe_late` alongside `observe_except` in
+        // `SeqMachine::update_serial` for every step not in `evaluated` whose statement
+        // boundaries hold the late reader's boundary (via `BoundaryRef::held_by`).
+        // probe:
+        // design/review-2026-12-12/repro/c-select-seq-seq-machine-drops-late-fires.gx
+        // (c-select-seq-04)
         tracked.observe_except(ctx, &evaluated, Some(&*lets));
         TagValue::phantom_ref()
     }
@@ -298,6 +331,23 @@ impl SeqMachine {
         }
         // a step's lets are visible to the steps after it, whose writes
         // write them
+
+        // CR gemini for gemini: [bug/critical] `SeqMachine::compile` flattens every
+        // step's items across `m.steps` into a single slice for `ctx.written.enter`,
+        // ignoring `SeqMachineExpr::scopes` (which isolates `try` and `with` child
+        // scopes from outer steps). A shadowing `let f` inside a `try` body therefore
+        // masks subsequent writes (`f <- ...` or `&mut f`) to an outer `let f`, causing
+        // `Bind::compile` to wrongly generalize outer `f` as `Held::Definition` — which
+        // both creates a type soundness hole (`--check` accepts calling `f.g("hello")`
+        // as `string -> string` while a later `&mut f` writes `{ g: |x: i64| x + 1 }`,
+        // failing at runtime during callee bind) and wrongly refuses valid lambdas
+        // writing outer `f` as narrowing a generic binding; conversely, an outer write
+        // `f <- ...` after `try` falsely marks an inner generic `let f` inside `try` as
+        // written, refusing valid polymorphic calls. Add a scope-aware entry point on
+        // `Writes` (walking `m.steps` with `m.scopes` parent links) so child
+        // `try`/`with` scopes do not shadow sibling or outer steps. probe:
+        // design/review-2026-12-12/repro/c-select-seq-seq-machine-written-scopes.gx
+        // (c-select-seq-02)
         let writers: SmallVec<[&Expr; 32]> =
             m.steps.iter().flat_map(|s| s.items.iter()).collect();
         let top = super::block_top(ctx, scope);

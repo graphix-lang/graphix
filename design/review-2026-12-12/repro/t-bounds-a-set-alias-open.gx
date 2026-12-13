@@ -1,0 +1,10 @@
+// Title: Set <= Set counts open members before unfolding Type::Ref, breaking 2-hop union and identity aliases
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-a-set-alias-open.gx
+// Expected: `--check` exits 0 (`Opt2<'a>` unfolds to `['a, null]`, so `[Opt2<'a>, 'b]` has two open members `'a` and `'b`, matching `[Opt<'a>, 'b]`).
+// Observed: `--check` exits 1 with `type mismatch string does not contain [string, Array<i64>]` (forcing `Array<i64>` into `'b: string`).
+
+type Opt<'a> = ['a, null];
+type Opt2<'a> = Opt<'a>;
+let f = 'b: string |x: [Opt2<'a>, 'b], y: 'a, z: 'b| (y, z);
+let v: [Array<i64>, string] = "hi";
+f(v, [1], "s")

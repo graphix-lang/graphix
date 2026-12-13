@@ -1,0 +1,20 @@
+// Title: Solving::extrude smuggles escaping rigid vars inside twin lower/above bounds
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-a-extrude-twin-escape.gx
+// Also:    timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-a-extrude-twin-escape.gx
+// Expected: Typecheck refuses escaping rigid `'a` inside `&mut y` stored into outer binding `outer`.
+// Observed: `--check` and `--expand` exit 0; running panics the JIT runtime with
+//           `kernel param 'got': runtime String("WRONG") does not match the compiled Scalar(I64) slot`
+//           (and `graphix-fuzz check` aborts on the JIT panic, exit 134).
+
+let outer = never();
+let f = |z: 'a| {
+    let y: 'a = z;
+    let x = never();
+    x <- &mut y;
+    outer <- [x];
+    y
+};
+let got = f(10);
+let r = outer[0]$;
+*r <- "WRONG";
+got + 1

@@ -1,0 +1,13 @@
+// Title: record_bind_reads omits function and collection formals, breaking seq/seqq and #[pure]
+// Command: GXDBG_SEQPLAN=1 timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-analysis-formal-bind-reads-seq.gx
+// Expected: S0 -> S1 next and output 42 (matching `let a = x; seq go { x <- 42; a }`).
+// Observed: S0 -> S1 same and output 0 (step 1 reads `a` before `x <- 42` lands because formal `a` is absent from `bind_reads`).
+let x = 0;
+let go = 1;
+let run = |a: i64| seq go {
+    x <- 42;
+    a
+};
+let r = run(x);
+sys::exit(r ~ 0);
+r

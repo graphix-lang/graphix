@@ -1,0 +1,17 @@
+// connect_target rejects bare `self` in `*self <- expr` and `self <- expr`
+// Command: ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache --check design/review-2026-12-12/repro/t-parser-a-self-connect.gx
+// Expected: exits 0 (same as `{ let r = self; *r <- *self + n; null }`, which checks and runs)
+// Observed: parse error at `<-`: "`self` is a reserved word and cannot be used as a name"
+
+trait Inc {
+    val inc: fn(self, n: i64) -> null
+};
+impl Inc for &mut i64 {
+    let inc = |self, n| {
+        *self <- n ~ *self + n;
+        null
+    }
+};
+let x = 0;
+let _ = Inc::inc(&mut x, 1);
+x

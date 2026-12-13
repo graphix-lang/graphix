@@ -1,0 +1,26 @@
+// Title: `CallSite::sleep` tears down unrun `Callee::Static { first_update: true }` recursive edges on cold runs while keeping `Callee::Imaged` on warm starts (`nc-06` cold-vs-warm divergence)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-callsite-sleep-unrun-rec-cold-warm.gx
+// Expected: Cold and warm runs agree (`Trace([0:(0, 0) 1:(1, 0) 2:(2, 2) 3:(3, 2) 4:(4, 2)])` in both Jit/cold and Jit/warm) — an unrun `Callee::Static { first_update: true }` has no live state and matches `Callee::Imaged`.
+// Observed: Jit/cold fails at step 2 with `b(k): binding the callee failed: #[native] expression did not fully fuse to native code: call cb(1) has no static callee` -> `Trace([0:(0, 0) 1:(1, 0)])`, while Jit/warm (and Interp/cold, Interp/warm) succeeds -> `Trace([0:(0, 0) 1:(1, 0) 2:(2, 2) 3:(3, 2) 4:(4, 2)])`.
+
+let step = 0;
+step <- select step { s if s < 4 => s + 1, _ => never() };
+let outer = select step { 0 => 1, 1 => 0, 2 => 1, _ => 1 };
+let inner = select step { 0 => 0, 1 => 0, 2 => 1, _ => 1 };
+let run_rec = |cb: fn(i64) -> i64| {
+  let rec a = |k: i64| -> i64 {
+    let b = |m: i64| -> i64 select m {
+      0 => #[native] cb(1),
+      _ => a(m - 1)
+    };
+    select outer {
+      0 => 0,
+      _ => select inner {
+        0 => 0,
+        _ => b(k)
+      }
+    }
+  };
+  a(0)
+};
+(step, run_rec(|x| x + 1))

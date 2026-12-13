@@ -1,0 +1,16 @@
+// Solving::hold skips trait bounds on non-union demand-fixed cells (check vs build disagreement)
+//
+// Command:
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-c-trait-bound-dropped.gx
+//   /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/t-bounds-c-trait-bound-dropped.gx
+//
+// Expected:
+//   --check refuses `Collection::len(z)` because `z` is fixed to `string`, which does not
+//   implement `Collection`.
+//
+// Observed:
+//   --check exits 0, while --expand exits 1:
+//   cannot resolve Collection::len: string is not a type constructor
+let z = str::parse("1")$;
+let s: string = z;
+Collection::len(z)

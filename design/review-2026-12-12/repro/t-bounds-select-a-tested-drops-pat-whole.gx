@@ -1,0 +1,12 @@
+// Title: Solving::tested omits Pat::Whole when test has no type variables, silently matching colliding runtime forms
+// Command: timeout -s KILL 20 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/t-bounds-select-a-tested-drops-pat-whole.gx
+// Expected: Rejected at typecheck time because `(&i64, i64)` cannot distinguish `(&string, i64)` from `(&i64, i64)` at runtime (just as `(&i64, i64) as p` is rejected).
+// Observed: Passes `--check`, matches `(&s, 42)` under the explicit `(&i64, i64)` test arm, and outputs `"hello"`.
+let s = "hello";
+let x: [(&string, i64), i64] = (&s, 42);
+let r = select x {
+    (&i64, i64) as (p, n) => *p,
+    _ => ""
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

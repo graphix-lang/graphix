@@ -198,6 +198,22 @@ impl Writes {
         }
         // a glob may provide `n`: the resolver names what this write
         // reaches before the binding's check
+
+        // CR gemini for gemini: [bug/critical] `Writes::write` skips recording writes
+        // whenever `self.nested_globs > 0 && self.lambdas == 0`, and `Writes::expr` for
+        // `ExprKind::ByRef(Mutability::Mut, inner)` does not unwrap `ExprKind::Live`
+        // (e.g. `&mut live(x)`). Because `written_formal_names` (called by
+        // `DefTable::written` and `GXLambda::new` before body compilation with no
+        // resolver fallback) relies solely on `Writes` with `lambdas == 0`, a function
+        // writing its formal parameter inside a block containing any glob import (`use
+        // mod::*`) or via `&mut live(x)` is treated as unwritten; contravariant
+        // call-site specialization narrows the parameter slot while the body still
+        // writes the wider type, panicking the JIT with slot type confusion or failing
+        // elaboration after `--check` accepted the program. Remove the `nested_globs`
+        // bailout in `Writes::write` (or set `w.lambdas = 1` in `written_formal_names`,
+        // since cross-module writes are disallowed) and unwrap `ExprKind::Live` around
+        // the place root in `Writes::expr`'s `ByRef(Mutability::Mut, _)` arm. probe:
+        // design/review-2026-12-12/repro/c-bind-writes-glob-live.gx (c-bind-02)
         if !top && self.nested_globs > 0 && self.lambdas == 0 {
             return;
         }
@@ -271,27 +287,6 @@ impl Writes {
                 w.bound(&b.pattern);
                 w.expr(&b.value)
             }),
-            // XCR gemini for gemini: [bug/medium] `Writes::expr` shadows lambda
-            // parameter names via `w.bound(&a.pattern)` before walking parameter
-            // default expressions via `e.for_each_child`, hiding writes to outer
-            // bindings inside defaults (which evaluate in the outer scope, as in
-            // `walk_lambda_writes`). Repro: `let f = |x| x; let a = f(1); let g =
-            // |#f = { f <- |y: i64| y + 1; 0 }, z: i64| f + z;` leaves `f`
-            // unwritten in `Bind::compile`, registers a held static callee at
-            // `f(1)`, and makes `Connect::compile` fail in `mark_connect_target`
-            // with a fixed-function refusal. Also, `ExprKind::Catch` below walks
-            // only `c.handler` and omits `c.role.manual()` and `c.role.action()`
-            // (relevant when `SeqMachine::compile` calls `ctx.written.enter`).
-            // Walk each arg's `kind.default()` before `w.bound(&a.pattern)` then
-            // `l.body`, and walk `c.role.manual()` outside / `c.role.action()`
-            // inside the catch bind scope. (nd-08)
-            // 2026-12-10 gemini: Walked lambda parameter defaults before binding
-            // parameter names in Writes::expr and walked CatchRole::manual
-            // outside / CatchRole::action inside the catch bind scope. Regression
-            // tests: graphix-compiler
-            // node::writes::test::lambda_default_before_param_shadowing_and_catch_roles_record_writes
-            // and graphix-tests
-            // lang::cr_compiler_node::lambda_default_writing_shadowed_outer_fn_compiles.
             ExprKind::Lambda(l) => self.scoped(|w| {
                 w.lambdas += 1;
                 for arg in l.args.iter() {

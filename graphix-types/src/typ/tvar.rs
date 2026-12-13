@@ -592,6 +592,21 @@ impl<'a> CycleWalk<'a> {
                 })
             }
             Type::TVar(tv) => self.cell(tv, toward, under),
+            // CR gemini for gemini: [bug/high] `CycleWalk::parts` walks each `Type::Fn`
+            // argument's `a.typ` contravariantly (`toward.flip()`) while omitting
+            // `a.kind.own_default()` (`DefaultType::Of`, covariant like `rtype`) and
+            // failing to walk `a.typ` invariantly (`Toward::Any`) when `a.kind` carries
+            // `DefaultType::Param`. As a result, `TVar::check_finite_conjunct`,
+            // `would_cycle_open`, and `would_cycle` miss occurs-check cycles through
+            // labeled defaults, admitting self-cyclic and multi-hop cyclic declared
+            // cell bounds (such as `'c: fn(?#x: Any = 'c) -> i64`) that violate the
+            // finite-type invariant, break non-image `Pack::encode` on `TVar`
+            // (`PackError::InvalidFormat`), and compound the `Type::take_row_inner`
+            // cyclic-default crash. Walk `a.kind.own_default()` with `toward` and walk
+            // `a.typ` with `Toward::Any` when `a.kind` is `FnArgKind::Labeled` with
+            // `DefaultType::Param`. probe:
+            // design/review-2026-12-12/repro/t-tvar-a-cyclewalk-default-type.gx
+            // (t-tvar-a-04)
             Type::Fn(ft) => {
                 for a in ft.args.iter() {
                     self.go(&a.typ, toward.flip(), parts_under)?;
@@ -2261,6 +2276,25 @@ impl TVar {
                 && c.level.depth() > level.depth()
                 && !(earlier_task(&c) && c.binding.is_some()))
             .then(|| {
+                // CR claude for gemini: [bug/high] `TVar::claim` reports a level
+                // lowering on an earlier input's unbound cell via `written(&c)` as a
+                // decision about that input's type and mutates `c.level` without
+                // rollback, even though a definition's first instance lowers every cell
+                // its body left open (`Catch::typecheck0_instance`,
+                // `InstanceTypes::settle`, `Type::take_row`). In the REPL, the first
+                // call from a later input to any function whose body holds a
+                // `seq`/`seqq` (the machine's internal catch), an undecided `catch`
+                // binder, or an unused `never()` local is refused with `"this input
+                // would decide a type of an earlier input: annotate the binding it
+                // decides"` (naming no binding); the lowered level persists so retrying
+                // the same call succeeds, while defining and calling on one line (`let
+                // v = ...; v(1)`) fails every time and rolls back the definition (and
+                // debugger eval hits the same refusal). Do not count a non-binding
+                // level claim as an earlier-input decision (matching `gated`), or fix
+                // cells held by `DefTable` rows at the definition's input end, and
+                // ensure a refused input leaves no cell mutated. probe:
+                // design/review-2026-12-12/repro/x-repl-seq-fn-first-call-refused.sh
+                // (x-repl-02)
                 written(&c);
                 c.level = level;
                 (
@@ -2275,6 +2309,17 @@ impl TVar {
             for t in binding.iter().chain(cons.iter()).chain(below.iter()) {
                 lower(t, level)
             }
+            // CR gemini for gemini: [risk/high] `TVar::claim` lowers
+            // `binding`/`cons`/`below` through guarded `lower`, but recurses directly
+            // into `f.claim(level)` for every feeder cell without
+            // `stack::ensure_sufficient` (even though its callers `lower_in` and
+            // `Type::claim_free` guard their own walks). A long flat feeder chain (`a_i
+            // <- a_{i-1}` inside a lambda, claimed in `Solving::quantify_in` via
+            // `produced_from_outside`/`late_targets` or via `lower`) can overflow the
+            // stack—currently masked on `quantify_in` only because unguarded
+            // `Solving::reach_above` overflows first on the same chain. Wrap
+            // `TVar::claim` in `stack::ensure_sufficient` or make its feeder traversal
+            // iterative. Found by reading; not run. (x-stack-08)
             for f in feeders.iter() {
                 if f.level() != Level::Generic {
                     f.claim(level)
@@ -3857,6 +3902,28 @@ pub(super) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -> R {
 // plain recursion (chiefly whether `Ref` params are walked); the rest
 // routes through `Type::try_for_each_child` / `Type::cow_children`.
 impl Type {
+    // CR gemini for gemini: [bug/critical] `Type::function_holds` returns `Ok(true)`
+    // for any unbound `TVar` reached through a `Type::Ref` alias or forwarding chain
+    // without checking sealed/rigid/skolem status or
+    // `TVar::conjunct_implies(Bound::Function)`, and `Solving::relate_in` routes
+    // `Bound::Function` via `!a.has_free()` straight to `self.hold` before
+    // `Solving::of_declared`. Likewise, `Type::singleton_holds` omits
+    // `conjunct_implies(Bound::Singleton)` for a single rigid/skolem variable (and
+    // `UnionParts::same_member` still pushes into the dead, never-read
+    // `UnionParts::same` field via `open_pairs`, collapsing `[Array<'a>, Array<'b>]`
+    // for non-rigid/skolem variables), while `Type::one_number_holds`
+    // (`UnionParts::count_rigid_numbers`), `UnionParts::rigid_apart`, and
+    // `Type::may_be_error_past` check `TVar::is_rigid` only and ignore `Holds::skolems`
+    // added in ti-18. This causes check-vs-build divergence on traits/interfaces/bodies
+    // using `type Id<'x> = 'x` and lets `Holds::function` skolems bypass `Function`,
+    // `Singleton`, `OneNumber`, and `NoError`. Thread a fixed-variable (`(sealed &&
+    // tv.is_rigid()) || skolems.contains(..)`) check from `Holds::predicate` into all
+    // four helpers (checking `conjunct_implies` on fixed open cells), delete dead
+    // `UnionParts::same`/`open_pairs` collapsing, and guard `Solving::relate_in`'s
+    // `Bound::Function` fast-path on `!a.has_unbound()` so rigid-bearing types fall
+    // through to `of_declared`. probe:
+    // design/review-2026-12-12/repro/t-tvar-a-function-holds-divergence.gx
+    // (t-tvar-a-02)
     /// Whether `Function ⊇ self` holds as the type stands: a function
     /// type a generated call passes every argument of (no variadic, no
     /// defaulted label), through bindings and type references; an open
@@ -4056,6 +4123,22 @@ impl Type {
                 Some(b) => b.take_row_at(row, lenient, seen),
                 None => match row {
                     Type::TVar(r) if r.cell_addr() == tv.cell_addr() => true,
+                    // CR gemini for gemini: [bug/critical] `Type::take_row_inner` gates
+                    // its occurs check `would_cycle_inner(&tv.cell(), row)` on
+                    // `lenient`, so `bounds::take` (`lenient = false`) blindly installs
+                    // cyclic `TCell::binding` links, while `judge_default`
+                    // (`node::lambda`) discards the `bool` returned by `bounds::take`.
+                    // Together with `CycleWalk::parts` omitting `a.kind.own_default()`,
+                    // a self-referential labeled default such as `let rec f = |#d = f,
+                    // x| x; f(1)` binds the default cell directly to `f`'s own
+                    // `FnType`, causing infinite recursion and a `stacker` mmap OOM
+                    // panic during `--check` and `--expand`. Run
+                    // `would_cycle_inner(&tv.cell(), row)` unconditionally in
+                    // `Type::take_row_inner` (alongside fixing `CycleWalk::parts` to
+                    // walk `own_default()`), and have `judge_default` return an
+                    // infinite-type error when `bounds::take` returns `false`. probe:
+                    // design/review-2026-12-12/repro/t-tvar-b-cyclic-default-crash.gx
+                    // (t-tvar-b-01)
                     row if lenient && would_cycle_inner(&tv.cell(), row) => false,
                     row => {
                         if lenient {

@@ -1,0 +1,15 @@
+// Title: bind_sig linear pass skips trait rewriting when val precedes use/trait, causing check != build divergence
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-module-bind-sig-trait-order.gx
+// Expected: Check refuses `val v: Show;` as a trait used in value position (and rewrites `val f: fn(x: Show) -> string;` when `use`/`trait` follows `val`).
+// Observed: `graphix-fuzz check` exits 1 with `DIVERGENCE — the check accepted what the build refused`: `--check` accepts raw trait `Type::Ref(Show)` in value position, then elaboration fails with `no implementation of Show for Show`.
+
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |s| "[s]" };
+let st = mod d dynamic {
+  sig {
+    val v: Show;
+    use super::Show;
+  };
+  source "let v = 1"
+};
+(st, Show::show(d::v))

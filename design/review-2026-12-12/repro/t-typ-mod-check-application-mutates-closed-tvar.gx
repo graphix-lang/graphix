@@ -1,0 +1,16 @@
+// Title: TypeRef::check_application mutates closed scheme TVar bounds, causing check-vs-build divergence
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-typ-mod-check-application-mutates-closed-tvar.gx
+// Expected: Check and build agree (both reject `never<Array<I64Box<'a>>>()` because `'a` does not declare `: i64`).
+// Observed: DIVERGENCE — `--check` exits 0 (`Checked`) because `check_pending_names` calls `TypeRef::check_application`, which mutates the closed scheme variable `'a` via `add_cell_constraint(i64)` after `m` passed `bounds::fits` and `T::m(0, "boom")` checked; `--expand` / build exits 1 in elaboration (`ELAB-AUDIT instance-signature: ... x: string ... of a definition typed ... x: 'a: unbound within i64`).
+
+use m::I64Box;
+trait T { val m: fn(self, x: 'a) -> i64 };
+impl T for i64 {
+    let m = |self, x: 'a| -> i64 {
+        let n = never<Array<I64Box<'a>>>();
+        1
+    }
+};
+let r = T::m(0, "boom");
+let st = mod m dynamic { sig { type I64Box<'n: i64> = ['n, null] }; source "0" };
+r

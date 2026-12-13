@@ -1,0 +1,21 @@
+// Title: Module::compile_source wipes sig_traits default method block `use` imports on load/reload
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-module-sig-trait-default-use-wiped.gx
+// Expected: Prints `(null, 1)`.
+// Observed: Produces nothing and logs `Show::show(1): binding the callee failed: ... in: len: len not defined`.
+
+let st = mod m dynamic {
+  sig {
+    use core;
+    trait Show {
+      val show: fn(self) -> i64 = {
+        use array::len;
+        |s| len([s])
+      }
+    };
+    impl Show for i64;
+    val x: i64
+  };
+  source "impl Show for i64 {}; let x = Show::show(1)"
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(st, m::x)

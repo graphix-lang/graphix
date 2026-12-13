@@ -1,0 +1,35 @@
+// nd-07: ByRef::publish resets written chainless `&mut never()` via ctx.stand without Tag::MOVED
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/x-xcr-data-nodes-byref-reset-missing-moved.gx
+//   GRAPHIX_QUIET=1 timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/x-xcr-data-nodes-byref-reset-missing-moved.gx
+//
+// Expected:
+//   On Run 2 (clk >= 6), `*h`, `v_let`, and `v_any` all see bottom (`-1`), and `GRAPHIX_QUIET=1` succeeds.
+//
+// Observed:
+//   - On Run 2 (clk=6..10), `*h` reads bottom (`-1`), while awake outer `v_let` and `v_any` stay stuck at `88` forever:
+//     `7:(6, -1, 88, 88) ... 11:(10, -1, 88, 88)`.
+//   - With `GRAPHIX_QUIET=1`, the runtime panics in `audit_standing`:
+//     `GRAPHIX_QUIET=audit: a value changed under a reader nothing told to recompute: TagValue(I64(88), Tag(0)) -> TagValue(Null, Tag(96))`.
+
+let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+let trig = select clk { 0 => 1, 5 => 2, _ => never() };
+let h: &mut i64 = &mut 0;
+let inner = seq trig {
+    let r: &mut i64 = &mut never();
+    let _ = select live(clk) {
+        1 => { h <- r; *r <- 88; 1 },
+        7 => 2,
+        _ => never()
+    };
+    trig
+};
+let v_let = *h;
+let v_any = any(*h, never());
+(
+    clk,
+    any(clk ~! *h, clk ~ -1),
+    any(clk ~! v_let, clk ~ -1),
+    any(clk ~! v_any, clk ~ -1)
+)

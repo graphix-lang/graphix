@@ -1,0 +1,35 @@
+// Title: Closed-world env.impls_of routing on constructor-trait 'c<'b> causes type confusion and JIT panic
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/x-typecheck-patterns-ctor-trait-closed-world-select.gx
+// Expected: Refused at typecheck (or arm 0 cannot assume L's variant layout for arbitrary 'c: Collection)
+// Observed: Check accepts; runtime writes I64(42) into s: string and panics graphix-runtime at graphix-compiler/src/fusion/kernel.rs:316:13 ("kernel param `s`: runtime I64(42) does not match the compiled String slot")
+
+type L<'a> = [`C('a, &i64), `N];
+impl Collection for L<'_> {
+    let fold = |l, init, f| init;
+    let filter_map = |l, f| `N;
+    let flat_map = |l, f| `N
+};
+let g = 'c: Collection |x: 'c<'b>| -> ['b, null] select x { `C(h, _) => h, _ => null };
+let _ = mod m dynamic {
+    sig {
+        use core;
+        use str;
+        use super::g;
+        val out: i64
+    };
+    source r#"
+        type K<'a> = [`C(&mut string, &string), `E('a)];
+        impl Collection for K<'_> {
+            let fold = |l, init, f| init;
+            let filter_map = |l, f| `E(never());
+            let flat_map = |l, f| `E(never())
+        };
+        let s = "hello";
+        let k: K<&mut i64> = `C(&mut s, &s);
+        let p: &mut i64 = g(k)$;
+        *p <- 42;
+        let f = |x: string| str::len(x);
+        let out = f(s)
+    "#
+};
+m::out

@@ -153,6 +153,18 @@ impl<'a> Flow<'a> {
         i
     }
 
+    // CR gemini for gemini: [bug/critical] Neither `Flow::scan` nor
+    // `Type::reaches_unguarded` walks typedef parameter bounds (`params`), and
+    // `TypeRef::hold_bounds_of` / `TypeRef::check_application` invoke `check_contains`
+    // / `decided_holds` with a fresh `Holds` and no active-bound cycle guard. Cyclic or
+    // expansive typedef parameter bounds such as `type T<'a: T<i64>> = [`N, `C('a)]`
+    // (even with zero uses) recurse infinitely and crash `graphix --check` and `graphix
+    // lsp` with a stacker OOM panic. Walk parameter bounds in `Flow::scan`, reject
+    // cyclic or unguarded typedef parameter bounds in `Env::typedef_shape`, and guard
+    // re-entrant bound checks in `TypeRef::hold_bounds_of` and
+    // `TypeRef::check_application`. probe:
+    // design/review-2026-12-12/repro/t-settle-recursive-typedef-bound-oom.gx
+    // (t-settle-03)
     fn scan(&mut self, d: usize) {
         #[cfg(test)]
         SCANS.with(|n| n.set(n.get() + 1));
@@ -232,35 +244,6 @@ impl<'a> Flow<'a> {
                     self.walk(d, formals, arg)
                 }
             }
-            // XCR gemini for gemini: [bug/critical] Dynamic module `sig` (and static
-            // `.gxi`) bypasses expansiveness and contractiveness checks via two paths:
-            // (A) in `Flow::walk`, when `self.env.abstract_reps.get(id)` is `None` for
-            // an opaque abstract `type W<'a>` declared in a dynamic module's `sig`,
-            // `Flow::walk` does not set `self.unknown = true`, so `expansive`
-            // permanently caches `Helper.regular.set(())` on an outer
-            // `type Helper<'a> = [`N, `C(m::W<Array<'a>>)]`; when `m` loads
-            // `type W<'a> = Abstract<Helper<'a>>`, `Flow::walk` skips `Helper` via
-            // `c.regular.get().is_some()`, admitting an expansive cycle (`compared_rep`
-            // unfolds infinitely); (B) `node/module.rs::bind_sig_item` discards
-            // `Env::deftype`'s `Unguarded::Unknown` without queuing `Pending::Typedef`
-            // or calling `recheck_pending_typedefs`, admitting forward non-contractive
-            // and expansive typedefs in `sig`/`.gxi`. Set `self.unknown = true` on
-            // unrepresented `Type::Abstract` (or bypass cached `regular` for newly
-            // registered `AbstractRep`), mark `Env::deftype` `#[must_use]`, and
-            // queue/recheck `Unguarded::Unknown` in `node/module.rs::bind_sig_item`.
-            // (ti-12)
-            // 2026-12-10 gemini: Set self.unknown = true on unrepresented
-            // Type::Abstract in Flow::walk (and interned represented Type::Abstract
-            // definitions under Key::Abstract in Flow::from so sig/body cycles close
-            // through the abstract id), marked Env::deftype and Env::deftype_in_block
-            // #[must_use], and wired bind_sig_item to recheck_pending_typedefs and
-            // queue Pending::Typedef on Unguarded::Unknown; regression tests:
-            // graphix-types
-            // typ::expansive::test::opaque_abstract_does_not_cache_regular_before_rep_registered,
-            // graphix-tests
-            // lang::modules::dynamic_sig_opaque_abstract_expansive_cycle_refused,
-            // lang::modules::sig_forward_non_contractive_typedef_refused, and
-            // lang::modules::sig_forward_expansive_typedef_refused.
             Type::Abstract { id, params } => {
                 if passes_formal(params, formals) {
                     match self.env.abstract_reps.get(id) {
@@ -576,6 +559,18 @@ pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
     if flow.unknown {
         return Expansive::Unknown;
     }
+    // CR gemini for gemini: [bug/high] `expansive::expansive` permanently sets the
+    // shared `OnceLock` `ResolvedRef::regular` on outer typedefs visited during a
+    // speculative dynamic module load whose compilation later fails and whose
+    // `AbstractRep`s are discarded. When a later load of that dynamic module defines an
+    // expansive cycle through the outer typedef (`type W<'a> = Abstract<Helper<'a>>`
+    // where `Helper<'a>` references `m::W<Array<'a>>`), `Flow::walk` skips `Helper`
+    // because `regular` is already set, accepting the expansive cycle and hanging
+    // infinitely when compiling `==` (showing the `ti-12` fix is narrow). Do not
+    // persist `ResolvedRef::regular` on definitions whose `Flow` crossed any
+    // dynamic-module `AbstractRep` that may roll back or reload. probe:
+    // design/review-2026-12-12/repro/x-xcr-cast-env-ti12-dynamic-reload-poisons-regular.gx
+    // (x-xcr-cast-env-03)
     for d in flow.defs.iter().filter(|d| !grows(d)) {
         if let Some(named) = &d.named {
             let _ = named.regular.set(());

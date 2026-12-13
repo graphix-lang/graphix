@@ -109,6 +109,16 @@ impl Update for ForkControl {
         wrap!(self.n, self.n.typecheck0(ctx))
     }
 
+    // CR gemini for gemini: [bug/high] `ForkControl::typecheck1` rejects `#[parallel]`
+    // lexically nested under `#[serial]` during elaboration rather than in
+    // `typecheck0`, and its message is absent from `analysis::BUILD_ONLY_REFUSALS`.
+    // Because `CallSite::for_each_child` does not descend into bound callees,
+    // `fusion::for_each_node` here is purely lexical and needs no elaboration facts,
+    // yet `--check` and the language server accept programs that the build then refuses
+    // (check-vs-build disagreement). Move the `ForkKind::Serial` nested-`#[parallel]`
+    // check into `ForkControl::typecheck0`. probe:
+    // design/review-2026-12-12/repro/c-analysis-parallel-under-serial-check-build.gx
+    // (c-analysis-08)
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck1(ctx))?;
         match self.kind {

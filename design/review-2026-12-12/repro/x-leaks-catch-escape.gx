@@ -1,0 +1,25 @@
+// Catch::delete destroys its error binder instead of calling delete_binding:
+// a closure capturing `e` that escapes a deleted scope fails at run time with
+// `e not defined` (and an escaped `&e` loses its value).
+//
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache \
+//       design/review-2026-12-12/repro/x-leaks-catch-escape.gx
+//
+// expected: prints `(0, "init", 0)`, `(2, "`Boom(1)", 0)`, `(4, "`Boom(3)", 0)`,
+//   `(6, "`Boom(5)", 0)` with no runtime error (matching a `let` binder escaping
+//   the same deleted array::map slot via Lives::orphan_if_pinned).
+// observed: prints only `(0, "init", 0)` and logs on stderr:
+//   saved(n): binding the callee failed: a run-time bind at saved(n) did not type:
+//   at: line: 19, column: 33 in file ..., in: e: e not defined
+let n = 0;
+n <- select n < 6 { true => n + 1, false => never() };
+let saved: fn(i64) -> string = |_| "init";
+let xs = array::init(n % 2, |i| i + n);
+let ys = array::map(xs, |x| {
+    catch(e) saved <- e ~ |_| "[e.0.error]";
+    let r: Result<i64, `Boom(i64)> = error(`Boom(x));
+    r?
+});
+let out = saved(n);
+sys::exit(select n { 6 => 0, _ => never() });
+(n, out, array::len(ys))

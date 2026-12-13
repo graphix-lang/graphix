@@ -1,0 +1,15 @@
+// Title: share::resolve_index and share::fuse_prototype desynchronize slot attempt ordinals after a skipped deferred collection
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-kernel-share-skipped-collection.gx
+// Expected: AGREE (interp and jit both produce Trace([0:[20, 20]]))
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit): interp: Trace([0:[20, 20]]), jit: Trace([]) (runtime #[native] failure on slot bind)
+
+let dyn_id = |b: bool| select b { true => |x: i64| x, false => |x: i64| x + 1 };
+let df = dyn_id(true);
+let h = |x| {
+  let k = #[native] (select x {
+    i64 as n => n * 2 + 1,
+    Array<i64> as xs => array::len(xs) * 10
+  });
+  df(k)
+};
+array::map([1, 2], |z: i64| h(array::map([z, z + 1], h)))

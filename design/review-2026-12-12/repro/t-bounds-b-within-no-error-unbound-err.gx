@@ -1,0 +1,14 @@
+// within_no_error retains Error<...> whenever its payload contains an unbound TVar
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-within-no-error-unbound-err.gx
+//
+// Expected:
+//   --check exits 0: `str::parse(s)` is demanded as `Result<i64, ['e, `ParseError(string)]>`, so under `NoError` its target type narrows to `i64` (as when `'e` is replaced with concrete `` `MyErr ``).
+//
+// Observed:
+//   --check exits 1 with `the body needs 'e within Concrete, which the signature does not declare: add Concrete to the bound of 'e` (and adding `'e: Concrete` still fails with `[i64, Error<[`MyErr, `ParseError(string)]>] must be NoError here`).
+
+let f = |s: string, x: 'e| -> Result<i64, ['e, `ParseError(string)]>
+    select true { true => str::parse(s), false => error(x) };
+f("42", `MyErr)

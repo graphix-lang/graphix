@@ -1,0 +1,16 @@
+// Title: def_body_facts treats trait calls as PURE, bypassing #[sync] and uncalled trait #[pure]
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/c-analysis-def-body-facts-trait-pure.gx
+// Expected: build refuses `#[sync] let f` because `cb` calls `Bad::bad`, which runs an async timer.
+// Observed: exit 0 (accepted by build because `def_body_facts` returns `LambdaFacts::PURE` for trait calls and `callback_facts` trusts `def_facts(cb)`).
+{
+    trait Bad { val bad: fn(self) -> bool };
+    impl Bad for i64 {
+        let bad = |s| {
+            let t = sys::time::timer(duration:1.ms, false);
+            t ~ (s > 0)
+        }
+    };
+    let cb = |x: i64| Bad::bad(x);
+    #[sync] let f = |x: i64| core::filter(x, cb);
+    f(1)
+}

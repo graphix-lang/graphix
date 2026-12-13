@@ -1,0 +1,8 @@
+// CycleWalk::parts omits DefaultType::Of and treats DefaultType::Param as contravariant, bypassing occurs check
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-tvar-a-cyclewalk-default-type.gx
+// Expected: compile error -- cannot infer a finite type here (as for `type T<'a: fn() -> 'b, 'b> = ('a, 'b); let f = |x: T<'c, 'c>| 0; f`)
+// Observed: --check succeeds (exit 0), creating self-cyclic declared conjunct `'c: fn(?#x: Any = 'c) -> i64`
+// (2-hop DefaultType::Of + Array<'a> and 2-hop invariant DefaultType::Param cycles are also accepted.)
+type T<'a: fn(?#x: Any = 'b) -> i64, 'b> = ('a, 'b);
+let f = |x: T<'c, 'c>| 0;
+f

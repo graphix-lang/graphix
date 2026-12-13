@@ -1,0 +1,20 @@
+// Title: node_facts omits builtin_eq_arg (core::all) on refs, bypassing #[pure] and diverging JIT
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-analysis-core-all-pure-jit-divergence.gx
+// Expected: build refuses `impl Eq for K` under #[pure] because `all(x.0, y.0)` compares reference places (as `x.0 == y.0` does).
+// Observed: build accepts `impl Eq for K`, and `graphix-fuzz check` reports DIVERGENCE — fusion/JIT bug (interp: Trace([0:(true, 0) 1:(true, 1)]), jit: Trace([0:(true, 0) 1:(false, 1)])).
+{
+    type K = Abstract<&i64>;
+    let arr = [10, 20];
+    let i = 0;
+    let r1 = &arr[i];
+    let r2 = &arr[0];
+    let k1 = once(K(r1));
+    let k2 = once(K(r2));
+    impl Eq for K {
+        let eq = |x, y| select all(x.0, y.0) { _ => true }
+    };
+    let check = |t: i64| (k1 == k2, t);
+    let out = check(i);
+    select i { t@ 0 => i <- t ~ 1, _ => never() };
+    out
+}

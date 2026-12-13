@@ -1,0 +1,16 @@
+// Title: collect_source_members keys seen by def_key(), dropping parameterized typedef instantiations
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-collection-defkey-typedef-drop.gx
+// Expected: AGREE (trace), producing Trace([0:[2, 3]]) on both interp and jit.
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit)
+//   interp: Trace([]) with error:
+//     f(collection_element): binding the callee failed: a run-time bind at f(collection_element) did not type: an instance at fn(i64) -> _ of a definition typed fn(x: i64) -> i64
+//   jit: Trace([0:[2, 3]])
+// Note: A union of two instantiations of one parameterized typedef
+//   (type MyFn<'a> = fn(i64) -> 'a; let f: [MyFn<i64>, MyFn<string>] = |x: i64| "boom"; map([1, 2], f))
+//   similarly drops MyFn<string> and fails at runtime in BOTH interp and jit (Trace([])).
+{
+    use core::Collection::*;
+    type Id<'a> = 'a;
+    let f: Id<Id<fn(i64) -> i64>> = |x: i64| x + 1;
+    map([1, 2], f)
+}

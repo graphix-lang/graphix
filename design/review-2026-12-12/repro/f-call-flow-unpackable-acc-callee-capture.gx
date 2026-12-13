@@ -1,0 +1,16 @@
+// Title: unpackable_acc misses callee captures of acc in tuple-literal fold body
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/f-call-flow-unpackable-acc-callee-capture.gx
+// Expected: AGREE (trace) with Trace([0:(13, 23) 1:(15, 25)]) — FoldAcc::Composite fuses this cleanly
+// Observed: DIVERGENCE — fusion/JIT bug (interp != jit):
+//   interp: Trace([0:(13, 23) 1:(15, 25)])
+//   jit: CompileErr: #[native] expression did not fully fuse to native code:
+//     - lambda call `g`: capture `acc` not in the calling kernel's env
+let step = 0;
+step <- select step { x if x < 1 => x + 1, _ => never() };
+
+let f = |a: Array<i64>| array::fold(a, (10, 20), |acc, x| (
+    { let g = |z: i64| acc.0 + z; g(x) },
+    acc.1 + x
+));
+
+#[native] f([step + 1, step + 2])

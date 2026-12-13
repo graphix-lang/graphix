@@ -325,6 +325,20 @@ impl Graph {
     }
 }
 
+// CR gemini for gemini: [bug/high] `Type::read_off` walks shared type DAGs as trees:
+// `stands` has no visited set at all (and omits labeled argument defaults),
+// `open_cells` deduplicates only unbound `TVar` cells rather than composite
+// `node_addr`s or bound cells, and `substitute` rebuilds shared nodes without a
+// `part_key` memo—unfolding a depth-`n` DAG into an O(2^n) tree in time and memory
+// (`Type::name_auto_variables`, `occurrences`, and `standing_cells` in `typ::fntyp`
+// share the same missing DAG memoization). Even though `--check` verifies a 22-level
+// chained-pair function in ~0.13s and the printer caps output at 64 KiB, `graphix lsp`
+// hover and REPL display quadruple per +2 levels and time out (>10s) at `n=22`. Add
+// composite `node_addr`/bound-cell deduplication to `open_cells` and `(addr, pol)`
+// deduplication (plus default-type traversal) to `stands`, memoize `substitute` by
+// `part_key` when `active` is empty, and add DAG memoization to
+// `Type::name_auto_variables`, `occurrences`, and `standing_cells`. probe:
+// design/review-2026-12-12/repro/t-holds-readoff-dag-blowup.py (t-holds-07)
 /// How the cells of `t` stand, and the cells that name a variable the
 /// program declared.
 fn stands(

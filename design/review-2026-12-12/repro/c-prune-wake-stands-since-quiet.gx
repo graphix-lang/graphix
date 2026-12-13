@@ -1,0 +1,31 @@
+// wake::stands_since gates on ctx.catch_up.is_none(), dropping Tag::MOVED on nested wakes
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-prune-wake-stands-since-quiet.gx
+// Also panics under: GRAPHIX_QUIET=audit /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-prune-wake-stands-since-quiet.gx
+// Expected: (6, 111) (7, 111) (8, 111) — when outer_tab and inner_tab both wake at step 5, y = a + 100 moves from 100 to 110 and awake reader held(0) recomputes to 111 (matches running without outer_tab sleeping).
+// Observed: (6, 101) (7, 101) (8, 101) — y is published Tag::STALE without Tag::MOVED so held(0) never recomputes (and GRAPHIX_QUIET=audit panics at node/mod.rs:243).
+
+let step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+let outer_tab = 0;
+outer_tab <- select step { 3 => 1, 5 => 0, _ => never() };
+let inner_tab = 0;
+inner_tab <- select step { 1 => 1, 4 => 0, _ => never() };
+let ev = 0;
+ev <- select step { 2 => 10, _ => never() };
+let getter = select outer_tab {
+    0 => {
+        let a = ev ~ ev;
+        select inner_tab {
+            0 => {
+                let y = a + 100;
+                |_: i64| y + 1
+            },
+            _ => never()
+        }
+    },
+    _ => never()
+};
+let held = once(getter);
+let res = held(0);
+sys::exit(sys::time::after_idle(duration:50.ms, 0));
+(step, res)

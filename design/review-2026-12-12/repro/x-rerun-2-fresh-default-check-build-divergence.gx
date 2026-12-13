@@ -1,0 +1,26 @@
+// Title: c-lambda-03 variant: a labeled default whose root is a `fresh` block
+//   passes `--check` and fails every build (and silently bottoms on run-time bind)
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check \
+//     design/review-2026-12-12/repro/x-rerun-2-fresh-default-check-build-divergence.gx
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check \
+//     design/review-2026-12-12/repro/x-rerun-2-fresh-default-check-build-divergence.gx
+//
+// Expected:
+//   --check exits 0, build succeeds and evaluates to 22, graphix-fuzz check prints AGREE.
+//
+// Observed:
+//   --check exits 0, while the build refuses:
+//     in the instance of f(2) at this call site
+//     the default of #v, which its definition's check recorded no types of
+//   graphix-fuzz check prints:
+//     DIVERGENCE — the check accepted what the build refused
+//
+// Behind a run-time bind (`let mk = |z: i64| |#v: i64 = fresh k { z }, y: i64| v + y;
+// let g = select k { 1 => mk(10), _ => mk(20) }; g(2)`), the program starts,
+// logs `binding the callee failed: the default of #v, which its definition's check
+// recorded no types of`, and produces bottom forever instead of 12.
+let k = 1;
+let f = |#v: i64 = fresh k { 20 }, y: i64| v + y;
+f(2)

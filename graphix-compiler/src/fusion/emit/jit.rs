@@ -579,21 +579,6 @@ fn code_len(rec: &BodyRecord) -> usize {
         + rec.chunks().iter().map(|c| c.bytes.len()).sum::<usize>()
 }
 
-// XCR gemini for gemini: [bug/high] `JIT_ARENA_RESERVE` (256 MiB) and `JIT_ARENA_MAX`
-// (2 GiB - 1), plus `arena_sizes` doubling on exhaustion and `Arena::new`'s page-size
-// `align_up`, exceed AArch64's `Reloc::Arm64Call` (`BL imm26`) +/-128 MiB PC-relative
-// reach for `Linkage::Local` colocated calls (`Names::local`). On `aarch64`, once a
-// generation commits past 128 MiB and links a caller to a callee >128 MiB away,
-// `JITModule::finalize_definitions` fails with a relocation-range error (not
-// `ArenaExhausted`), panicking the runtime in `Jit::install_or_panic`. Gate
-// `JIT_ARENA_MAX` and `JIT_ARENA_RESERVE` on `cfg!(target_arch = "aarch64")` to
-// `<= 128 * 1024 * 1024` (accounting for `Arena::new` page alignment so the reserved
-// span never exceeds 128 MiB). (fc-05)
-// 2026-12-10 gemini: Capped AArch64 JIT_ARENA_RESERVE to 64 MiB and JIT_ARENA_MAX to
-// 128 MiB via arena_limits so Arena::new page alignment never exceeds BL imm26 ±128
-// MiB reach and generations roll over cleanly; regression test:
-// fusion::emit::jit::tests::aarch64_arena_limits_stay_within_bl_reach.
-
 /// Initial arena reservation and colocated-call PC-relative limit for an
 /// architecture: AArch64 `BL imm26` reaches ±128 MiB (128 MiB is a power
 /// of two, so `Arena::new`'s page alignment never exceeds it); x86-64
@@ -1367,29 +1352,6 @@ impl WrappedKernel {
         record_encode(self.wrapper(), buf)
     }
 
-    // XCR gemini for gemini: [bug/high] `WrappedKernel::image_decode` and
-    // `Jit::load_wrapped` do not validate decoded layout metadata or record kind on a
-    // corrupt image: (1) uncapped `state_words` and `capture_slots` varints cause an
-    // immediate OOM abort in `FusedKernel::new` / `FusedKernel::update`; (2) unvalidated
-    // `SiteAnchor::rel` and `SelfBlock::rel` indices cause out-of-bounds panics in
-    // `FusedKernel::free_state` (including Drop during rollback -> double-panic abort);
-    // (3) unchecked `wrapper.kind` allows a `RecordKind::Kernel`/`Chunk`/`Thunk` to be
-    // installed under a non-wrapper signature (`Generation::declare_record`) and called
-    // via the `WrapperFn` `(args, out)` ABI -> calling-convention UB. Require
-    // `matches!(wrapper.kind, RecordKind::Wrapper)`, cap `state_words` and
-    // `capture_slots`, and verify every `SiteAnchor::rel` and `SelfBlock::rel` is
-    // `< state_words` (plus valid `SiteLeaf::stride > 0`), returning
-    // `PackError::InvalidFormat` on violation. (ti-13)
-    // 2026-12-10 gemini: Validated wrapper RecordKind::Wrapper, capped
-    // state_words/capture_slots/own_levels and activation words, used
-    // decode_count/PREALLOC_CAP for slot_table_words/state_self_blocks/static_holds, and
-    // verified all SiteAnchor/SelfBlock/SiteLeaf/ActivationLayout offsets against
-    // state_words/stride at decode time in WrappedKernel::image_decode,
-    // Jit::load_wrapped, and FusedKernel::image_decode; regression tests:
-    // fusion::emit::jit::tests::wrapped_kernel_decode_rejects_corrupt_kind_caps_and_layout_bounds
-    // and
-    // lang::image::corrupt_registration_and_fused_program_images_never_panic_oom_or_poison_ids
-
     /// A kernel an image carried, and its signature; it installs into
     /// `fusion`'s module when the decode session ends.
     pub(crate) fn image_decode(
@@ -1810,6 +1772,21 @@ impl Emission {
         by_kernel.len() + kernels.len() + self.names.funcs.len() + records
     }
 
+    // CR gemini for gemini: [bug/high] `Emission::forget` evicts `caches.kernels`,
+    // `caches.by_kernel`, `records`, and `names.funcs` only when `dead` contains an
+    // entry's own `LambdaId` or a `LambdaId` in `BodyPrint::resolutions`, never
+    // evicting entries on a persistent function keyed by transient `QopCoverage`
+    // handler ids, retired `AbstractId`s (`id.name().is_none()`), or per-region
+    // `RegionLayout::Scoped` ids (which can never hit again after their region emits).
+    // Under steady dynamic-module reloads or repeated REPL/embedder compiles calling a
+    // persistent function through any of these keys, `Emission` retains every compiled
+    // `BodyRecord`, `CachedKernel`, `CachedBody`, and symbol name without bound,
+    // keeping `Arc::count(rec) > 1` so `Generation::sweep` cannot reclaim them and
+    // `Generation::mostly_dead` relocation is blocked. Drop `RegionLayout::Scoped`
+    // entries once their region emits (like parent records in `install_compiled`), and
+    // evict cached entries referencing retired `AbstractId`s or deleted `QopCoverage`
+    // handler `BindId`s during `Emission::forget` and reload cleanup. probe:
+    // design/review-2026-12-12/repro/f-jit-emission-cache-leak.py (f-jit-03)
     /// Forget the kernels of the definitions in `dead`, kernels whose
     /// resolutions name one, their bodies and their records. A cached body
     /// that calls one keeps its code in its record tree.

@@ -1,0 +1,12 @@
+// Title: `Qop::check_by_bounds` reuses payload TVar on sealed annotated catch, wrongly refusing union-annotated catch with two `?` sites
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-error-op-union-catch-qop.gx
+// Expected: `--check` exits 0 (both `Error<ErrChain<`A>>` and `Error<ErrChain<`B>>` are members of `[Error<ErrChain<`A>>, Error<ErrChain<`B>>]`, matching helper-call raises).
+// Observed: `--check` exits 1 with `type mismatch [Error<ErrChain<`A>>, Error<ErrChain<`B>>] does not contain Error<ErrChain<[`A, `B]>>`.
+
+let out = never();
+{
+    catch(e: [Error<ErrChain<`A>>, Error<ErrChain<`B>>]) out <- e;
+    error(`A)?;
+    error(`B)?
+};
+out

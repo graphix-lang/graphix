@@ -1,0 +1,13 @@
+// Title: bounds::unifies skips predicate bounds (Ordered/NoError/Singleton) and held union checks
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-a-unifies-predicates.gx
+// Also:    timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-a-unifies-predicates.gx
+// Expected: `--check` refuses `T::m([f])` because `fn(x: i64) -> i64` does not satisfy `'a: Ordered` on `impl<'a: Ordered> T for Array<'a>`.
+// Observed: `--check` exits 0 while `--expand` exits 1 (instance refusal); `graphix-fuzz check` exits 1 with
+//           `DIVERGENCE — the check accepted what the build refused`.
+
+trait T { val m: fn(self) -> i64 };
+impl<'a: Ordered> T for Array<'a> {
+    let m = |s| { let _ = array::sort(s); 0 }
+};
+let f = |x: i64| x;
+T::m([f])

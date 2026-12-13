@@ -1,0 +1,11 @@
+// Title: Use::Defaults in typ/bounds/mod.rs fails to dispatch folded-composite and multi-primitive union receivers by member, diverging check vs build
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-contains-use-defaults-folded-union.gx
+// Expected: AGREE (--check and build both see both impl defaults #w=1 and #w="a" and handle the mismatch consistently)
+// Observed: DIVERGENCE (exit 1): --check skips Use::Defaults because [`L(i64), `L(string)] folds to `L([i64, string]) and find_impl returns None, while build refuses during elaboration
+
+trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
+impl T for `L(i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
+impl T for `L(string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
+let x: [`L(i64), `L(string)] = `L(1);
+let r = T::m(x, 2, 7);
+r

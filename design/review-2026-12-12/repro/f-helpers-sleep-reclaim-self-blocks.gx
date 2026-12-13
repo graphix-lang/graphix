@@ -1,0 +1,36 @@
+// Title: reclaim_self_block_tree frees sleeping recursive call sites' activation trees
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/f-helpers-sleep-reclaim-self-blocks.gx
+// Expected: AGREE — interp and jit both trace [0:(0, 0, 3) 1:(1, 1, 0) 2:(2, 1, 3)]
+//   (g(3, a) sleeps on cycle 1 and retains its activation tree, so waking on cycle 2
+//   with same-length xs keeps prev_len=2 and does not re-raise `E).
+// Observed: DIVERGENCE — interp: Trace([0:(0, 0, 3) 1:(1, 1, 0) 2:(2, 1, 3)]),
+//   jit: Trace([0:(0, 0, 3) 1:(1, 1, 0) 2:(2, 1, 3) 3:(2, 2, 3)])
+//   (reclaim_self_block_tree frees g's activation blocks on cycle 1; cycle 2 allocates
+//   zeroed blocks with prev_len=0, causing array::map to fire and spuriously raise `E).
+
+let k: [i64, Error<`E>] = error(`E);
+let step = 0;
+let xs = [1, 2];
+let raised = 0;
+let rec g = |d: i64, a: Array<i64>| -> i64 select d {
+  0 => {
+    let m = array::map(a, |_| k);
+    let _ = select m { [x, ..] => x?, [] => 0 };
+    0
+  },
+  n => g(n - 1, a) + 1
+};
+let run = |s: i64, a: Array<i64>| #[native] select s {
+  0 | 2 => g(3, a),
+  _ => 0
+};
+let out = {
+  catch(e) raised <- e ~ raised + 1;
+  run(step, xs)
+};
+select step {
+  s@ 0 => { step <- s ~ 1; never() },
+  s@ 1 => { step <- s ~ 2; xs <- s ~ [1, 2]; never() },
+  _ => never()
+};
+(step, raised, out)

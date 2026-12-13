@@ -1,0 +1,37 @@
+// `on.rs::clocked` does not clock constant arguments of `ExprKind::Any`: in
+// `on k { out <- any(late, 0) }` or `on k { any(v, 999) }`, `fires` returns
+// true because of the sampled read, so the constant arm is left bare. Because
+// `any` is non-strict, the constant fires at Cycle 0 (before `k` ever fires)
+// and stays stale on later `k` pulses when the other arm is bottom, so the
+// fallback never fires on `k`.
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-on-any-constant-not-clocked.gx
+//           graphix --no-cache --expand x-on-fresh-on-any-constant-not-clocked.gx
+//
+// `k` lands at steps 3 and 7; `late` lands at step 6 (bottom at step 3).
+// expected: `out_any` stays -1 (`cnt_any = 0`) until step 3, becomes 0 at
+//           step 4 (`cnt_any = 1`, fallback fired on first `k`), then 555 at
+//           step 8 (`cnt_any = 2`); `val_any` is bottom until step 3, then 30
+//           (`cnt_val = 1`) and 70 (`cnt_val = 2`).
+// observed: `out_any` becomes 0 at step 1 (two cycles before `k`!) and does
+//           NOT fire on the first `k` at step 3 (`cnt_any` stays 2 through
+//           step 7); `val_any` fires 999 at step 0 (`cnt_val` ends at 3).
+let step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let k = never<i64>();
+k <- select step { 2 | 6 => step, _ => never() };
+let v = step * 10;
+let late = never<i64>();
+late <- select step { 5 => 555, _ => never() };
+
+let out_any = -1;
+let cnt_any = 0;
+cnt_any <- out_any ~ cnt_any + 1;
+on k { out_any <- any(late, 0) };
+
+let val_any = on k { any(v, 999) };
+let cnt_val = 0;
+cnt_val <- val_any ~ cnt_val + 1;
+
+dbg((step, out_any, cnt_any, val_any, cnt_val));
+sys::exit(select step { 10 => 0, _ => never() })

@@ -48,25 +48,6 @@ use super::{
 pub(super) fn stmt_subtree_effect_free(node: &Node) -> bool {
     let mut ok = true;
     fusion::for_each_node(node, &mut |n| {
-        // XCR gemini for gemini: [bug/medium] `stmt_subtree_effect_free` only treats
-        // `CallSite`, `Qop`, and `effect_blocker` as effectful, so `block_live` and
-        // `call::emit_lambda_call_args` elide dead unchecked `Div`/`Mod` (e.g.
-        // `{ 10 / y; 42 }` or `{ let _ = 10 / y; 42 }` at `y = 0` or `i64::MIN / -1`)
-        // and fallible decimal `Add`/`Sub`/`Mul` statements. The interpreter's
-        // `Block::update` runs them and logs to `FAILURE_TARGET`, whereas JIT suppresses
-        // the diagnostic. Design decision: (1) keep `NodeView::Div(_) | NodeView::Mod(_)`
-        // and decimal-overflowing ops live in `stmt_subtree_effect_free` for strict
-        // interpreter diagnostic parity, or (2) permit dead-statement elision and treat
-        // dropped `FAILURE_TARGET` diagnostics on unused statements as unspecified.
-        // Recommendation: (1) to preserve differential parity. (fe-07)
-        // 2026-12-10 gemini: Eric ruled (2026-12-10, D88): Option 2 — permit
-        // dead-statement elision in JIT and treat dropped FAILURE_TARGET diagnostics on
-        // unused statements as unspecified across interp vs JIT; update
-        // stmt_subtree_effect_free doc comment / docs accordingly.
-        // 2026-12-10 gemini: Applied D88 Option 2: updated stmt_subtree_effect_free doc
-        // comment in fusion/emit/flow.rs and design/distributed_jit.md to state
-        // dead-statement elision permits dropping FAILURE_TARGET diagnostics on unused
-        // Div/Mod and decimal-overflow statements across engines.
         let delivers = matches!(n.view(), NodeView::CallSite(_) | NodeView::Qop(_));
         ok &= !delivers && fusion::effect_blocker(n).is_none();
     });
@@ -646,6 +627,19 @@ pub(crate) fn emit_qop_node(
             return emit_owned_node(cx, inner);
         }
         if !type_always(&inner_typ, marker) {
+            // CR gemini for gemini: [bug/high] When `TypeMemo::frozen` declines a large
+            // DAG type exceeding `FUSION_SIZE_CAP`, `emit_qop_node` (and sibling
+            // `emit_clif` bailouts in `emit_select_node`, `classify_select_scrutinee`,
+            // `emit_select_value_arm`, `emit_structure_cond`, and
+            // `emit_builtin_call_node`) formats the full `Type` without `Brief(...)`
+            // into an `anyhow` error string that fusion immediately discards. This
+            // defeats `FUSION_SIZE_CAP` and causes an O(2^n) compile-time and memory
+            // blowup during `--expand` and normal runs on small valid programs without
+            // `#[native]` while `--check` stays flat. Wrap all `Type` format arguments
+            // in fusion `emit_clif` bailouts with `Brief(...)`, matching
+            // `frozen_or_blocked` in `fusion::lowering`. probe:
+            // design/review-2026-12-12/repro/t-typ-mod-emit-qop-unbounded-type-format.sh
+            // (t-typ-mod-09)
             return Err(anyhow!(
                 "emit_clif: `?`/`$` inner type {inner_typ} can be {marker:?} \
                  but is not a two member union — node-walk handles it"
@@ -684,26 +678,6 @@ pub(crate) fn emit_qop_node(
             cx.b.ins().jump(after, &[]);
             cx.b.switch_to_block(after);
             cx.b.seal_block(after);
-            // XCR gemini for gemini: [bug/high] When `success_typ` is `PrimType::Bool`
-            // (e.g. `[bool, Error<`E>]` under `?` or `$`), `is_err == 1` leaves
-            // `payload` holding the heap `Arc<Value>` pointer of `Value::Error` whose
-            // low byte is arbitrary (not 0 or 1). Running `cast_u64_to_prim` (`ireduce`
-            // to `I8`) unconditionally produces `(BOOL | TAINT, <non-bool byte>)`;
-            // materializing `Value::Bool` via `TagValue::drop`/`clone`, return widening,
-            // loop caching, or `fast_dispatch` is immediate Rust UB. The same bug exists
-            // in `nodes::read_local_as` (`LocalKind::Value` -> `Scalar(Bool)`), which
-            // narrows without checking `clean_disc == value_disc::BOOL`. Zero `value`
-            // when `is_err` here (via `select(is_err, zero_const(p), value)`) and zero
-            // `payload` in `nodes::read_local_as` when `p == PrimType::Bool` and
-            // `clean_disc != value_disc::BOOL`. (fe-03)
-            // 2026-12-10 gemini: Guarded scalar narrowing in emit_qop_node (checking
-            // clean != value_disc::BOOL for PrimType::Bool and is_err for other scalars)
-            // and in nodes::read_local_as (checking clean_disc == value_disc::BOOL for
-            // PrimType::Bool) so non-bool payloads zero to 0 instead of producing
-            // invalid bool bit patterns. Regression tests: graphix-compiler
-            // fusion::emit::flow::tests::qop_bool_error_clears_payload,
-            // fusion::emit::nodes::tests::read_local_as_value_to_bool_zeros_non_bool_payload,
-            // and graphix-tests lang::fusion_review::qop_bool_result_error_path_parity.
             let raw = cast_u64_to_prim(cx.b, payload, p);
             let zero = zero_const(cx.b, p);
             let bad = match p {

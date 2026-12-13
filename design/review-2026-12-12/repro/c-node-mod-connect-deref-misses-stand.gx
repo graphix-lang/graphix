@@ -1,0 +1,39 @@
+// Title: ConnectDeref::update misses quiet/Tag::MOVED updates delivered via ExecCtx::stand
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-node-mod-connect-deref-misses-stand.gx
+// Expected: At cycle 7, `*r <- 99` writes `99` to `y` (the moved referent of `r`), printing `(7, 1, 99, 99)`.
+// Observed: At cycle 7, `*r <- 99` writes `99` to stale `x` while `*r` reads `y` (`2`), printing `(7, 99, 2, 2)`.
+
+let x = 1;
+let y = 2;
+let arm = true;
+let pick = true;
+let go = never();
+let ref_fn = never();
+
+let _ = select arm {
+    true => {
+        let r = select pick { true => &mut x, false => &mut y };
+        ref_fn <- once(r) ~ || r;
+        0
+    },
+    false => 0
+};
+
+let writer = |r: &mut i64, v: i64| {
+    *r <- v;
+    *r
+};
+
+let cur = writer(ref_fn(), go);
+
+let step = 0;
+step <- select step {
+    0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
+};
+
+arm <- select step { 2 => false, 4 => true, _ => never() };
+pick <- select step { 3 => false, _ => never() };
+go <- select step { 6 => 99, _ => never() };
+
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(step, x, y, cur)

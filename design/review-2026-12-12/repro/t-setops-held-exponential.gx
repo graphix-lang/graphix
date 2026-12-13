@@ -1,0 +1,53 @@
+// Title: Held::of_inner unfolds t0 @ Type::Ref without WALK_PAIRS budget or structural memoization, causing O(2^N) compiler hangs
+// Command: timeout -s KILL 10 /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/t-setops-held-exponential.gx
+// Expected: completes quickly (bounded by WALK_PAIRS / structural memoization)
+// Observed: hangs and is killed by 10s timeout (exit 137); N=12 takes ~0.2s, N=16 ~1.0s, N=18 ~3.6s, N=20 >10s (4x per +2 depth)
+
+type L0<'a> = [`A('a), `B('a)];
+type M0<'a> = [`B('a), `C('a)];
+type L1<'a> = [L0<'a>, M0<'a>];
+type M1<'a> = [M0<'a>, L0<'a>];
+type L2<'a> = [L1<'a>, M1<'a>];
+type M2<'a> = [M1<'a>, L1<'a>];
+type L3<'a> = [L2<'a>, M2<'a>];
+type M3<'a> = [M2<'a>, L2<'a>];
+type L4<'a> = [L3<'a>, M3<'a>];
+type M4<'a> = [M3<'a>, L3<'a>];
+type L5<'a> = [L4<'a>, M4<'a>];
+type M5<'a> = [M4<'a>, L4<'a>];
+type L6<'a> = [L5<'a>, M5<'a>];
+type M6<'a> = [M5<'a>, L5<'a>];
+type L7<'a> = [L6<'a>, M6<'a>];
+type M7<'a> = [M6<'a>, L6<'a>];
+type L8<'a> = [L7<'a>, M7<'a>];
+type M8<'a> = [M7<'a>, L7<'a>];
+type L9<'a> = [L8<'a>, M8<'a>];
+type M9<'a> = [M8<'a>, L8<'a>];
+type L10<'a> = [L9<'a>, M9<'a>];
+type M10<'a> = [M9<'a>, L9<'a>];
+type L11<'a> = [L10<'a>, M10<'a>];
+type M11<'a> = [M10<'a>, L10<'a>];
+type L12<'a> = [L11<'a>, M11<'a>];
+type M12<'a> = [M11<'a>, L11<'a>];
+type L13<'a> = [L12<'a>, M12<'a>];
+type M13<'a> = [M12<'a>, L12<'a>];
+type L14<'a> = [L13<'a>, M13<'a>];
+type M14<'a> = [M13<'a>, L13<'a>];
+type L15<'a> = [L14<'a>, M14<'a>];
+type M15<'a> = [M14<'a>, L14<'a>];
+type L16<'a> = [L15<'a>, M15<'a>];
+type M16<'a> = [M15<'a>, L15<'a>];
+type L17<'a> = [L16<'a>, M16<'a>];
+type M17<'a> = [M16<'a>, L16<'a>];
+type L18<'a> = [L17<'a>, M17<'a>];
+type M18<'a> = [M17<'a>, L17<'a>];
+type L19<'a> = [L18<'a>, M18<'a>];
+type M19<'a> = [M18<'a>, L18<'a>];
+type L20<'a> = [L19<'a>, M19<'a>];
+type M20<'a> = [M19<'a>, L19<'a>];
+type U = [bool, (`Tag(L20<i64>), [i64, string]), (`Tag([`A(i64), `B(i64), `C(i64)]), i64)];
+trait T { val f: fn(self) -> i64 };
+impl T for bool { let f = |self| 0 };
+impl<'a, 'b> T for (`Tag('a), 'b) { let f = |self| 1 };
+let x: U = true;
+T::f(x)

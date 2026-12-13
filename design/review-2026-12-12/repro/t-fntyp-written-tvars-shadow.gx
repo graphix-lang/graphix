@@ -1,0 +1,13 @@
+// Title: FnType::written_tvars omits in_name_scope, letting an outer quantifier's bound shadow an inner declared quantifier
+// Command: /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-fntyp-written-tvars-shadow.gx
+// Expected: accepted (exit 0); inner 'd: string shadows outer 'd: Number, so let v: 'd = z is valid
+// Observed: rejected (exit 1) with "type mismatch 'd1: unbound within Number does not contain 'd: unbound within string"
+
+let outer = 'w: Array<'d>, 'd: Number |a: 'w| {
+    let inner = 'd: string |y: fn(q: 'w) -> i64, z: 'd| -> 'd {
+        let v: 'd = z;
+        v
+    };
+    inner(|q| 0, "hello")
+};
+outer([1])

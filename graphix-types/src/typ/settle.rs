@@ -273,7 +273,7 @@ pub fn settle_input(
     Ok(())
 }
 
-// XCR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
+// CR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
 // exempts any `bottom_td` (`Concrete`/`Function`) cell occurring syntactically
 // anywhere in `ft.args` or `vargs`, even inside inhabited parameters such as
 // `[i64, 'a]`, `Array<'a>`, `fn('a) -> i64`, or optional labels. Repro (REPL):
@@ -288,6 +288,24 @@ pub fn settle_input(
 // labels/vargs/unrelated Bottom; regression tests
 // typ::settle::tests::settled_fn_return_only_exempts_uninhabited_required_params and
 // lang::repl_inputs::settled_fn_return_inhabited_param_refused.
+// 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug]
+// `check_settled_fn_returns` (updated in ti-04) leaves three type-soundness holes for
+// surviving monomorphic functions holding `Concrete`/`Function` cells settled to
+// `Bottom` across REPL inputs or dynamic module loads: (1) `ft.throws` is walked with
+// `check_settled_fn_returns` instead of `check_return`, leaking wrong-typed values
+// through `catch`; (2) `ft.args`, `DefaultType::Of`, and `ft.vargs` are also walked
+// only with `check_settled_fn_returns`, missing covariant callback parameters (`cb:
+// fn(v: 'a) -> i64`) and invariant `&mut 'a` parameters; and (3) the
+// `makes_uninhabited` exemption is unsound because Graphix lets callers pass
+// `never()` or live `&z` over `let z = never()` (and `makes_uninhabited` also
+// misclassifies `Type::ByRef` as uninhabited), executing parameter-independent reads
+// like `str::parse` at `Bottom` and panicking `FusedKernel` on a `String` in a
+// `Scalar(I64)` slot. Remove the `makes_uninhabited` exemption for type-directed
+// producer cells, check all covariant/invariant positions (`ft.rtype`, `ft.throws`,
+// `DefaultType::Of`, `&mut`, `Abstract`, and callback arguments) in surviving
+// monomorphic `FnType`s, and refuse `Type::Bottom` as a runtime cast target in
+// `cast_target`/`Type::cast_inner`. probe:
+// design/review-2026-12-12/repro/t-settle-settled-fn-soundness.sh
 /// Whether substituting ⊥ for `target` renders `t` uninhabited.
 fn makes_uninhabited(env: &Env, t: &Type, target: usize) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,72 @@
+// `seq.rs::fn_names` (and `desugar_queued`'s `fn_args` fold) walks the entire
+// block body with a scope-blind `Expr::fold`, recording every simple name
+// passed to a function-typed formal regardless of shadowing by lambda
+// parameters, local `let`s, or select patterns. Any outer non-function
+// variable sharing that name is excluded from `on` sampling, `seq` entry
+// snapshotting, and `seqq` request capture and silently read LIVE.
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-on-fresh-fn-names-ignores-shadowing.gx
+//
+// `k` lands at steps 4 and 8 (writes land at 5 and 9).
+// expected: `out_a` and `out_b` match `out_ctrl`: -1 until step 4, 40 at
+//           steps 5..8, 80 at steps 9..10; `s_bug` stalls (entry snapshot of
+//           `x` at step 3 is 30 <= 40); `sq_bug` matches `sq_ctrl`: (20, 6).
+// observed: `out_a` and `out_b` track `x` LIVE every step (0, 10, 20, ..., 90)
+//           before `k` even fires; `s_bug` completes with (50, 5); `sq_bug`
+//           reads live (60, 6) instead of captured (20, 6).
+let step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let k = never<i64>();
+k <- select step { 3 | 7 => step, _ => never() };
+let t = select step { 2 => 1, _ => never() };
+let x = step * 10;
+let apply = |f: fn(i64) -> i64| f(1);
+
+let out_a = -1;
+on k {
+    out_a <- x;
+    let g = |x: fn(i64) -> i64| apply(x);
+    g(|a| a + 1)
+};
+
+let out_b = -1;
+on k {
+    out_b <- x;
+    let x = |a: i64| a + 1;
+    apply(x)
+};
+
+let out_ctrl = -1;
+on k {
+    out_ctrl <- x;
+    let g = |q: fn(i64) -> i64| apply(q);
+    g(|a| a + 1)
+};
+
+let s_bug = seq t {
+    let v = select x > 40 { true => x, false => never() };
+    let g = |x: fn(i64) -> i64| apply(x);
+    let _ = g(|a| a + 1);
+    (v, live(step))
+};
+
+let sq_bug = seqq t {
+    until live(step) >= 6;
+    let v = x;
+    let g = |x: fn(i64) -> i64| apply(x);
+    let _ = g(|a| a + 1);
+    (v, live(step))
+};
+
+let sq_ctrl = seqq t {
+    until live(step) >= 6;
+    let v = x;
+    let g = |q: fn(i64) -> i64| apply(q);
+    let _ = g(|a| a + 1);
+    (v, live(step))
+};
+
+dbg(("on", step, out_a, out_b, out_ctrl));
+dbg(("s_bug", s_bug));
+dbg(("sq", sq_bug, sq_ctrl));
+sys::exit(select step { 10 => 0, _ => never() })

@@ -1,0 +1,34 @@
+// Saved::restore only truncates def_assertions.len(), permanently losing retired #[async] assertions on rollback
+//
+// Command:
+//   timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-lib-saved-def-assertions-rollback.gx
+//
+// Expected:
+//   Dynamic load 1 fails on `#[sync] let bad` and rolls back; dynamic load 2 calls `#[async] let f`
+//   with a purely synchronous callback `|x| x + 1` and must be refused with `#[async]: this function is sync`
+//   (producing Trace([]) for `(m, d::v)`).
+//
+// Observed:
+//   Load 1's analysis::check_def_assertions removes `Async(f)` from ctx.def_assertions in place before
+//   failing on `bad`; Saved::restore calls `truncate(saved_len)`, failing to restore `Async(f)`.
+//   Load 2 is wrongly accepted in both Interp and Jit: Trace([2:(null, 42)]).
+
+{
+  let step = 0;
+  step <- select step { n if n < 4 => n + 1, _ => never() };
+  #[async] let f = |cb: fn(i64) -> i64, x: i64| cb(x);
+  let src = select step {
+    1 => r"#[sync] let bad = |x: i64| seq x { x }; let a = f(|x| seq x { x }, 1); let v = bad(a)",
+    2 => r"let v = f(|x| x + 1, 41)",
+    _ => never()
+  };
+  let m = mod d dynamic {
+    sig {
+      use core;
+      use super::f;
+      val v: i64
+    };
+    source src
+  };
+  (m, d::v)
+}

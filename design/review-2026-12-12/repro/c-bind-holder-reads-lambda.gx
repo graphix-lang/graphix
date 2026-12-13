@@ -1,0 +1,24 @@
+// Title: HolderReads leaks into lambdas inside data literals, refusing valid structs of functions
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-bind-holder-reads-lambda.gx
+//
+// Expected:
+//   `--check` exits 0 and running prints `([1, 2], ["a", "b"])`.
+//   Binding `a` and `b` as standalone `let`s instead of fields of a struct literal passes
+//   `--check` and runs cleanly.
+//
+// Observed:
+//   `--check` fails with:
+//     `type mismatch i64 does not contain string`
+//   because `HolderReads` installed for `let h = { ... }` stays active inside the lambdas `a`
+//   and `b`, sharing one instantiation of `uniq` across both lambdas at `h`'s level.
+//   A single lambda with a declared type variable (`let s = |x| x; let h = { id: 'a: Any |y: 'a| -> Array<'a> array::map([y], s) };`)
+//   similarly fails with `a declared type variable meets a value from outside the definition that declares it ('a)`.
+
+let h = {
+    a: |xs: Array<i64>| array::map(xs, uniq),
+    b: |ys: Array<string>| array::map(ys, uniq)
+};
+let r: Array<i64> = h.a([1, 2]);
+(r, h.b(["a", "b"]))

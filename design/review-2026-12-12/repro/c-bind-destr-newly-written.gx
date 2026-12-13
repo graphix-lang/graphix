@@ -1,0 +1,19 @@
+// Title: Dead newly_written cleanup leaks quantified scheme cells into written destructuring siblings
+//
+// Command:
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-bind-destr-newly-written.gx
+//   timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache design/review-2026-12-12/repro/c-bind-destr-newly-written.gx
+//
+// Expected:
+//   `--check` refuses `f(1, 1.5)` because `x + y` requires a single numeric type (`Singleton`
+//   bound: cannot compute with `[i64, f64]`).
+//
+// Observed:
+//   `--check` exits 0 and `--expand` exits 0; running evaluates `1 + 1.5` and prints
+//   `(2.5, 1, "s")`. Adding `#[native]` on `x + y` passes `--check` and `--expand` and then
+//   fails at runtime during elaboration/fusion.
+
+let (f, k) = (|x, y| x + y, |z| z);
+use self::f as g;
+let r = &mut g;
+(f(1, 1.5), k(1), k("s"))

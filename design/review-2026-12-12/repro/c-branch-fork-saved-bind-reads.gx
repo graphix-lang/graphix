@@ -1,0 +1,60 @@
+// Title: Saved::restore in a forked branch wipes sibling branches' shared CompileCtx::bind_reads, miscompiling live seq captures
+// Command: timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/c-branch-fork-saved-bind-reads.gx
+// Expected: AGREE (dyn_ok::f returns 11 in all modes: y = x + 1 is live across x <- 10 inside seqq)
+// Observed: DIVERGENCE — parallel evaluation bug (forked fused/JIT != serial node-walk)
+//   interp:  Trace([5:11])
+//   jit/par: Trace([4:1])
+
+trait T {
+  val m: fn(self) -> i64
+};
+impl T for i64 {
+  let m = |n| n + 1
+};
+impl T for string {
+  let m = |s| {
+    let p: [i64, Error<`ParseError(string)>] = str::parse(s);
+    select p { error as _ => 0, i64 as n => n }
+  }
+};
+let h = |x: T| #[native] T::m(x);
+let ok = h(1);
+let rec fail_rec = |n: i64, s: string| select n {
+  0 => h(s),
+  _ => fail_rec(n - 1, s)
+};
+let rec spin = |n: i64| select n {
+  0 => 0,
+  _ => spin(n - 1)
+};
+type W2 = Abstract<string>;
+impl Eq for W2 {
+  let eq = |a, b| {
+    let z = spin(200);
+    fail_rec(1 + (z - z), a.0) == fail_rec(1, b.0)
+  }
+};
+let tick = 0;
+let step = select tick {
+  t@ 0 => {
+    tick <- t ~ 1;
+    t
+  },
+  t@ 1 => t,
+  _ => never()
+};
+let pair = #[parallel] (
+  W2("1") == W2("1"),
+  mod dyn_ok dynamic {
+    sig {
+      use core;
+      val f: fn(t: i64) -> i64
+    };
+    source "let x = 0; let y = x + 1; let f = |t: i64| seqq t { x <- 10; y }"
+  }
+);
+let out = select tick {
+  t@ 1 => dyn_ok::f(t),
+  _ => never()
+};
+out

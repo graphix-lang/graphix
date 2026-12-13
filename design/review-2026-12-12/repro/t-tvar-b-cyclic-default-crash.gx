@@ -1,0 +1,9 @@
+// Title: Cyclic labeled default crashes compiler with infinite recursion / stacker OOM panic
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-tvar-b-cyclic-default-crash.gx
+// Expected: Clean compile-time error refusing the infinite/cyclic default type (exit 1).
+// Observed: Infinite recursion through `stacker::maybe_grow` until exhausting memory and panicking:
+//   thread 'graphix-runtime' panicked at .../stacker-0.1.25/src/mmap_stack_restore_guard.rs:35:13:
+//   assertion `left != right` failed: mmap failed to allocate stack: Cannot allocate memory
+
+let rec f = |#d = f, x| x;
+f(1)

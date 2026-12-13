@@ -1,0 +1,27 @@
+// The type written for a catch's binder (`catch(e: T)`, and a seq's
+// `with(e: T)`) is resolved at the ROOT scope, never where it is written.
+//
+// Command:
+//   timeout -s KILL 30 /home/eric/tmp/review-2026-12-12/bin/graphix --no-cache \
+//     design/review-2026-12-12/repro/x-typecheck-bounds-catch-type-root-scope.gx
+//
+// Expected: "none", then "`Boom" (what it prints with `type E` moved to the
+// top of the script, or with the type written out in the catch).
+// Observed: the check refuses the program:
+//   .. in: catch(e: E) out <- e ~ "[e.0.error]"
+//   undefined type E at line: 22, column: 14
+// The same refusal for a type its MODULE declares, named by a catch in a
+// function of that module (m.gx: `type E = ..; let f = |x: i64| { ..
+// catch(e: E) .. }`), and for `try { .. } with(e: E) { .. }`. Where the root
+// scope holds another type of the name, the binder silently takes that one:
+// with `type E = Error<ErrChain<`Other>>;` as the script's first line the
+// refusal becomes "type mismatch `Other does not contain `Boom".
+let r = {
+    type E = Error<ErrChain<`Boom>>;
+    let out = "none";
+    catch(e: E) out <- e ~ "[e.0.error]";
+    error(`Boom)?;
+    out
+};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

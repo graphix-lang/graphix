@@ -558,20 +558,6 @@ impl Pack for Env {
         block_types.encode(buf)
     }
 
-    // XCR gemini for gemini: [bug/medium] Only `lexical_decode` calls `id.named(name)`,
-    // leaving block-scoped abstract types (which leave `lexical.typedefs` at block exit
-    // and survive only in `abstract_reps` and `block_types`) and module-private
-    // abstract types inside lazily-imaged callees or standalone `Env::decode` unnamed
-    // in `ABSTRACT_NAMES` on warm restore in a fresh process. This changes printed
-    // types (`abstract` / `<abstract#...>` instead of the declared name) and alters
-    // diagnostics in `node/module.rs`. Call `id.named(&rep.name)` for every decoded
-    // `(id, rep)` in `abstract_reps` during `Env::decode`, and `id.named(&name)` for
-    // `Type::Abstract` entries decoded in `BlockTypes::decode`. (ti-42)
-    // 2026-12-10 gemini: Restored ABSTRACT_NAMES during Env::decode (via map_decode
-    // over abstract_reps calling id.named(&rep.name)) and BlockTypes::decode (calling
-    // id.named(&name) for Type::Abstract entries); regression tests:
-    // image::env::tests::env_decode_restores_block_and_private_abstract_names and
-    // block_type_image::a_block_abstract_type_keeps_its_name_on_warm_restore.
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let lexical = lexical_decode(buf)?;
         let mut env = Env {

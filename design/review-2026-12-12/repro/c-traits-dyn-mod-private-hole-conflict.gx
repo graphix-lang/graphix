@@ -1,0 +1,32 @@
+// Title: check_hole_overlap and Env::register_impl fail to ignore hidden dynamic-module private impls
+// Command: timeout -s KILL 30 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/c-traits-dyn-mod-private-hole-conflict.gx
+// Expected: (null, null) — both independent dynamic modules load cleanly because undeclared
+//   non-core impls are private to each dynamic module load.
+// Observed: (null, error:`DynamicLoadError("compile error ... conflicting implementation: Collection is already implemented for Tree<'_> ..."))
+
+let code = r"
+type Tree<'a> = [`Leaf('a), `Node(Array<Tree<'a>>)];
+impl Collection for Tree<'_> {
+    let fold = |t, init, f| init;
+    let filter_map = |t, f| `Node([]);
+    let flat_map = |t, f| `Node([])
+};
+let t: Tree<i64> = `Leaf(1);
+let v = Collection::len(t)
+";
+let st1 = mod m1 dynamic {
+  sig {
+    use core;
+    val v: i64
+  };
+  source code
+};
+let st2 = mod m2 dynamic {
+  sig {
+    use core;
+    val v: i64
+  };
+  source code
+};
+sys::exit(sys::time::after_idle(duration:150.ms, 0));
+(st1, st2)

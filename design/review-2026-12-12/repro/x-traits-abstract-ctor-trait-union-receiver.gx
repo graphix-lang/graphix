@@ -1,0 +1,32 @@
+// Title: a Collection (constructor-trait) call whose receiver is inferred as
+//        two arrays of different elements passes the check and is refused by
+//        the build
+//
+// Command (check):  graphix --no-cache --check x-traits-abstract-ctor-trait-union-receiver.gx
+//   observed: exit 0, nothing printed (accepted)
+// Command (run):    graphix --no-cache x-traits-abstract-ctor-trait-union-receiver.gx
+//   (`--expand` refuses the same way)
+//   observed: Error ..
+//     in the instance of Collection::filter(u, |x| x != null) at this call site
+//     an instance at fn(Array<[i64, null]>, fn(x: [i64, null]) -> bool)
+//       -> [Array<i64>, Array<null>] of a definition typed
+//       fn(a: Array<'a>, f: fn(x: 'a) -> bool throws 'e) -> Array<'a> throws 'e
+// Expected: the program runs and prints [1, 2], as it does with
+//   `array::filter(u, |x| x != null)` in place of the Collection call.
+// `graphix-fuzz check` on this file: "DIVERGENCE — the check accepted what
+//   the build refused (.. a type-system bug)".
+//
+// The check types the call once for each type that reaches the receiver
+// (Array<i64>, then Array<null>), so the result is [Array<i64>, Array<null>];
+// the build types it once, over Array<[i64, null]>, whose result that is not.
+// Same refusal for: `select b { true => [1, 2], false => [1.5] }`, two lists,
+// two maps, an element of `[[1, 2], ["a"]]`, and Collection::to_array.
+//
+// Related programs from the same per-member typing (beside this file):
+//   x-traits-abstract-ctor-trait-union-receiver-two-ctors.gx   check accepts,
+//     build: ".. is not a type constructor"
+//   x-traits-abstract-ctor-trait-union-receiver-runtime.gx     check AND build
+//     accept, the call fails to bind at run time
+let b = true;
+let u = select b { true => [1, 2], false => [null] };
+Collection::filter(u, |x| x != null)

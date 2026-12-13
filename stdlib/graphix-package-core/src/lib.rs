@@ -995,6 +995,19 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
     })
 }
 
+// CR gemini for gemini: [bug/high] `bottom_of`, `Resident::set_bottom`, `Uniq::update`,
+// `CachedVals::update` (`Invocation::Bottom`), and `WrapperApply::update` in `queuefn`
+// collapse bottom input tags to a single boolean (`triggers()`), discarding
+// `Tag::MOVED`. Whenever an input transitions quietly to bottom on wake
+// (`Tag::STALE_BOTTOM | Tag::MOVED`), every raw-`Apply` builtin built on these helpers
+// (`uniq`, `count`, `take`, `skip`, `filter`, `filter_err`, `queue`, `iter`, `iterq`,
+// `throttle`, `once`, `range`, `CachedArgsAsync`, and `queuefn` wrappers) returns bare
+// `Tag::STALE_BOTTOM` without `MOVED`, so `Bind::update` skips publishing bottom and
+// every `let`-bound consumer resurrects its stale non-bottom value forever in both
+// Interp and JIT. Preserve `Tag::MOVED` across `bottom_of`, `Resident::set_bottom_as`,
+// `Uniq::update`, `CachedVals::update` (`Invocation::Bottom`), and
+// `WrapperApply::update`. probe:
+// design/review-2026-12-12/repro/x-sleep-wake-core-bottom-of-moved.gx (x-sleep-wake-08)
 /// The production of a raw builtin whose consumed values are `tags`
 /// (a trigger's fire is not a value), when any of them is bottom: a
 /// bottom (a fresh one if any bottom fired), which the builtin returns
@@ -1812,31 +1825,6 @@ impl CachedVals {
         Ok(())
     }
 
-    // XCR gemini for gemini: [bug/high] `CachedVals::image_decode` passes an uncapped
-    // varint directly to `Vec::with_capacity(n)` (OOM abort on corrupt images), and
-    // builtin/collection/callback decoders omit arity validation causing OOB panics on
-    // cycle 0: `BuiltInLambda::image_decode` (`node/lambda.rs`) and
-    // `CallSite::image_decode` (`node/callsite.rs`) never check `from.len()` /
-    // `CachedVals::len()` against the builtin's required arity; `MapQ::image_decode`
-    // and `FoldQ::image_decode` (`node/collection.rs`) do not validate
-    // `element_types.len()` against `callback.typ.args.len()` (panicking in
-    // `Callback::call`); `Handler::image_decode` (`handler.rs`) omits
-    // `ftyp.args.len() == 1` (panicking in `Request::new`); and `Filter`, `Group`, and
-    // `Publish` (`sys/src/net.rs`) omit `Callback::args().len()` checks before
-    // `feed_arg`. Cap `CachedVals::image_decode` with `count_decode`/`prealloc` and
-    // require `n == from.len()`, and validate `from.len()` and callback/element arities
-    // across all builtin and collection/callback decoders. (ti-14)
-    // 2026-12-10 gemini: Capped CachedVals::image_decode with decode_count/PREALLOC_CAP
-    // and required n == from.len(), validated from.len() and typ/Built arities in
-    // BuiltInLambda/GXLambda/CallSite/CachedArgs/CachedArgsAsync and hand-written
-    // stdlib builtin decoders, enforced MapCollection::SLOT_ARITY and callback arg
-    // counts in MapQ/FoldQ, and validated Callback/FnType arities in Handler, Filter,
-    // Group, and Publish; regression tests:
-    // node::lambda::settle_tests::builtin_and_lambda_decode_reject_mismatched_arity,
-    // node::collection::decode_validation_tests::collection_decode_rejects_mismatched_element_and_callback_arities,
-    // order_check_test::filter_and_handler_decode_reject_mismatched_arities,
-    // test::group_image_decode_rejects_bad_arity, and
-    // net::test::net_builtins_image_decode_reject_bad_arity
     pub fn image_decode(from: &[Node], buf: &mut &[u8]) -> Result<Self, PackError> {
         let n = image::decode_count(buf, 2)?;
         if n != from.len() {
@@ -2960,6 +2948,21 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
+    // CR claude for gemini: [bug/high] `CachedArgsAsync::delete` runs `release` ->
+    // `drop_calls`, which drops `self.abort` and aborts calls in flight even when the
+    // eval is not `EvalCachedAsync::CANCEL_SAFE` (`self.kept.is_some()`), because every
+    // spawned task selects on `aborted`. Unlike `CachedArgsAsync::sleep` (which leaves
+    // `self.abort` intact so the future finishes and `KeptReplies::reclaim_all` returns
+    // unread bytes to the stream), deleting a site—such as restarting a `fresh` block,
+    // removing a collection slot, or replacing a callee—drops a `Read::read_exact` or
+    // `Read::read_all` future mid-way and permanently loses bytes already taken from
+    // the stream (or cuts `Write::write_exact` mid-write), violating
+    // `design/async_sleep_outputs.md`. Spawn calls for sites with `self.kept.is_some()`
+    // without selecting on `self.abort` (nothing else cancels them, as `Calls::Latest`
+    // requires `CANCEL_SAFE` and `renew` is only for cancel-safe sleep) so
+    // `KeptReplies::reclaim_all` in `drop_calls` reclaims their replies cleanly. probe:
+    // design/review-2026-12-12/repro/x-node-contract-delete-aborts-read-exact.gx
+    // (x-node-contract-01)
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
@@ -3292,6 +3295,18 @@ impl EvalCached for AllEv {
         _top_id: ExprId,
     ) -> Self {
         use crate::sig::core_all::index as a;
+        // CR gemini for gemini: [bug/high] `AllEv::init` inspects only the first
+        // argument's type (`from.get(a::a)`) and `AllEv::eval` passes that single
+        // `Type` to `ExecCtx::ref_targets` for every variadic argument. When the first
+        // argument is `r: &i64` and a later argument is `x: [&i64, Array<&i64>] = [r]`
+        // (or `Any`), `ref_targets` normalizes `[r]` under `&i64` instead of its own
+        // type, causing `all(r, x)` to falsely equate `r == [r]` and emit `r` while
+        // `all(x, r)` returns bottom. Store per-argument types whenever any argument
+        // satisfies `compares_refs`, pass each argument's own type to
+        // `ExecCtx::ref_targets` in `AllEv::eval`, and update `AllEv`'s `ImageState`
+        // encode/decode accordingly. probe:
+        // design/review-2026-12-12/repro/x-xcr-data-nodes-all-asymmetric-ref-eq.gx
+        // (x-xcr-data-nodes-09)
         let refs = from.get(a::a).map(|n| n.typ()).filter(|t| t.compares_refs(&ctx.env));
         Self { refs: refs.cloned() }
     }
@@ -3497,6 +3512,18 @@ impl Apply for Filter {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_filter::index as a;
+        // CR gemini for gemini: [bug/high] `Filter::update` (and `Group::update` in
+        // `graphix-package-array`) silently ignore `from[a::f]` transitioning to
+        // bottom: both only update `self.pred` inside `if let Some(tv) =
+        // seam_value(...)` and omit `f`'s tag from `self.out.eclipse` / `bottom_of`.
+        // When the predicate `f` becomes `never()`, `filter(x, f)` (and `array::group`)
+        // neither goes bottom nor stops filtering—it keeps firing events using the dead
+        // previous predicate indefinitely, violating `design/representable_bottom.md`.
+        // Capture `f`'s tag, include it in `self.out.eclipse` / `bottom_of` (preserving
+        // `Tag::MOVED`), and stop running `self.pred` with the stale function while `f`
+        // is bottom in both `Filter::update` and `Group::update`. probe:
+        // design/review-2026-12-12/repro/x-sleep-wake-filter-group-fn-bottom.gx
+        // (x-sleep-wake-11)
         if let Some(tv) = seam_value(from[a::f].update(ctx)) {
             self.pred.feed_fn(ctx, tv.clone());
         }
@@ -4013,6 +4040,19 @@ impl Apply for Throttle {
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         let mut up1 = false;
+        // CR gemini for gemini: [bug/high] `Throttle::update` and `AfterIdle::update`
+        // in `graphix-package-sys` overwrite `self.last_v` on every non-bottom
+        // `seam_value` even when `tv.is_fired()` is false, so a value that changed
+        // while the arm slept (`Tag::MOVED` / standing on wake) silently replaces the
+        // held pre-sleep event. In addition, `Throttle::update` runs `maybe_schedule!`
+        // on `Run::Held` during the wake cycle, synchronously emitting
+        // `TagValue::fired` on wake when the window elapsed while asleep—violating both
+        // `design/bind_driven_bodies.md` and `design/async_sleep_outputs.md`. Guard
+        // `self.last_v` updates with `if tv.is_fired()` in both `Throttle::update` and
+        // `AfterIdle::update`, and in `Throttle::update`'s `Run::Held` branch arm a
+        // timer rather than emitting synchronously on wake. probe:
+        // design/review-2026-12-12/repro/x-sleep-wake-throttle-after-idle-wake.gx
+        // (x-sleep-wake-10)
         if let Some(tv) = seam_value(x) {
             up1 = tv.is_fired();
             self.last_v = Some(tv.value_cloned());

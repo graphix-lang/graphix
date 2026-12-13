@@ -59,6 +59,18 @@ impl Graph {
         Some((tr.def_key()?, tr.expand_cell()?))
     }
 
+    // CR gemini for gemini: [bug/high] `regular::Graph::node` memoizes only expanded
+    // `Type::Ref` applications in `self.refs`, never shared composite nodes (`Tuple`,
+    // `Struct`, `Variant`, `Array`, `List`, `Map`, `Fn`, `Set`, `Abstract`) or `TVar`
+    // cells, so constructing a parametric `Abstract` value (`Construct::update` ->
+    // `abstract_value::params_key_for` -> `regular::key`) over a shared depth-n tuple
+    // DAG unrolls into O(2^n) nodes and OOM-aborts at runtime. `Type::frozen` in
+    // `typ/settle.rs` has the same gap on resolved composite DAGs because it caches
+    // only `TVar` addresses and neither short-circuits on `tvar_free` nor memoizes
+    // composite nodes. Memoize composite nodes by `Type::part_key`/`node_addr` and
+    // `TVar` cells by address in `regular::Graph::node`, and add `tvar_free`
+    // short-circuiting plus composite memoization in `Type::frozen`. probe:
+    // design/review-2026-12-12/repro/t-settle-regular-key-dag-oom.gx (t-settle-05)
     fn node(&mut self, t: &Type) -> usize {
         crate::stack::ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
@@ -167,6 +179,18 @@ impl Graph {
         })
     }
 
+    // CR gemini for gemini: [bug/high] `regular::Graph::members` expands a `Type::Ref`
+    // inside a union only when its immediate body is `Type::Set` or `Type::Primitive`,
+    // failing to flatten multi-hop aliases (`type P = [i64, string]; type Q = P; [Q,
+    // f64]`), aliases to `Type::Bottom`, and aliases or bound cells resolving to
+    // `Type::Any`, while `Graph::node` never collapses a union containing `Type::Any`
+    // to `Any`. Parametric `Abstract` values of identical static types therefore
+    // receive different `params_key`s, making `==` evaluate to `false` and `Map`
+    // lookups fail with `MapKeyError`. Follow `Type::Ref` through
+    // `Ref`/`Set`/`Primitive`/`Bottom`/`Any`/`TVar` inside `Graph::members` (with an
+    // active-def cycle guard) and collapse any union reaching `Type::Any` to the `Any`
+    // leaf in `Graph::node`. probe:
+    // design/review-2026-12-12/repro/t-settle-regular-key-unions.gx (t-settle-06)
     /// A union's members, nested unions flattened through bindings and
     /// references (a typedef is contractive, so a union never reaches
     /// itself without a constructor between), its primitives merged.

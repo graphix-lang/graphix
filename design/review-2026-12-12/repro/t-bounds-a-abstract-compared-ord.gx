@@ -1,0 +1,12 @@
+// Title: compared/compared_through_lowers skip Type::Abstract, bypassing Ordered/Discernible checks
+// Command: timeout -s KILL 180 /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-bounds-a-abstract-compared-ord.gx
+// Also:    timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-a-abstract-compared-ord.gx
+// Expected: `--check` refuses `x < x` in `impl T for i64` because `Wrap<'a>` has no `Ord` impl and compares by its representation `'a` (not bounded `Ordered`).
+// Observed: `--check` exits 0 while `--expand` exits 1 (`an instance at fn(self: i64, x: Wrap<fn(z: i64) -> i64>) -> bool of a definition typed fn(s: i64, x: Wrap<'a: unbound>) -> bool`);
+//           `graphix-fuzz check` exits 1 with `DIVERGENCE — the check accepted what the build refused`.
+
+type Wrap<'a> = Abstract<'a>;
+trait T { val m: fn(self, x: Wrap<'a>) -> bool };
+impl T for i64 { let m = |s, x| x < x };
+let g = |z: i64| z;
+T::m(1, Wrap(g))

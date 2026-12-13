@@ -151,7 +151,7 @@ impl IdSpans {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
+// CR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
 // decoding the image body, and `IdSpans::valid` admits extents right up to `MINT_LIMIT`
 // and `MINT_BASE`. Moreover `reserve_above` executes `minted.fetch_max(...)` before
 // `reserved.try_update(...)` (and earlier domains mutate before later domains validate).
@@ -168,6 +168,20 @@ impl IdSpans {
 // counter; regression tests:
 // ids::tests::rejected_reserve_all_leaves_all_counters_unchanged and
 // image::decode_tests::corrupt_id_counts_do_not_poison_global_counters.
+// 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The `ti-35` fix is
+// incomplete: `IdSpans::valid` and `IdSpans::valid_for_image` admit narrow 1-element
+// spans right at `MAX_EXTENT_OFFSET` (`reserved`) and `MINT_BASE + MAX_EXTENT_OFFSET`
+// (`minted`), and `ImageDecoder::new` calls `ids::reserve_all` before decoding the image
+// body with no rollback on failure. A single corrupt image with a 1-element span at
+// `MAX_EXTENT_OFFSET` lifts global `NEXT` to `MINT_BASE + MAX_EXTENT_OFFSET` or
+// `RESERVED` past `MAX_EXTENT_OFFSET` (since `reserve_all` checks `*end <= MINT_BASE`
+// rather than `MAX_EXTENT_OFFSET`) before body decode fails, causing every image
+// subsequently written by that process (including immediate cold-compile fallback
+// images) to exceed `MAX_EXTENT_OFFSET` and fail `IdSpans::valid` with
+// `PackError::InvalidFormat` permanently. Defer lifting global `NEXT` until image decode
+// succeeds, roll back or avoid untrusted `RESERVED` jumps before body decode, and keep
+// `reserve_all`'s ceiling strictly consistent with `IdSpans::valid`; probe:
+// design/review-2026-12-12/repro/c-image-id-counter-poison.py
 /// Validate and reserve below [`MINT_BASE`] a block for every domain in
 /// `domains`, above every reserved id each holds, and lift each `minted`
 /// counter past every minted id it holds, so neither a relocated id nor a

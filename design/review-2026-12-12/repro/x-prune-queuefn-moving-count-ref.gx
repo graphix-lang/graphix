@@ -1,0 +1,20 @@
+// Title: QueueFn polls moving #count place references without subscribing to the reference cell
+// Command: timeout -s KILL 60 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix-fuzz check design/review-2026-12-12/repro/x-prune-queuefn-moving-count-ref.gx
+// Also:    GRAPHIX_PRUNE=audit timeout -s KILL 10 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --no-cache design/review-2026-12-12/repro/x-prune-queuefn-moving-count-ref.gx
+// Expected: AGREE (trace), Trace([5:[1, 1]]); no GRAPHIX_PRUNE=audit panic
+// Observed: DIVERGENCE — walk pruning bug (pruned node-walk != unpruned node-walk)
+//           interp/unpruned: Trace([5:[1, 1]]) vs interp: Trace([5:[1, 99]])
+//           GRAPHIX_PRUNE=audit panics at graphix-compiler/src/node/prune.rs:169 (queued ["patch_level"])
+{
+    let n = 0;
+    n <- select n { k if k < 6 => k + 1, _ => never() };
+    let counts = [99, 99];
+    let idx = 0;
+    idx <- select n { 2 => 1, _ => never() };
+    let c = &mut counts[idx];
+    let r = once(c);
+    let clk: i64 = never();
+    let qf = queuefn(#clock: clk, #count: r, |x: i64| -> i64 x + 1);
+    let out = qf(select n { 1 => 10, 2 => 20, _ => never() });
+    select n { 5 => n ~ counts, _ => never() }
+}

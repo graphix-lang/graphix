@@ -1,0 +1,8 @@
+// Title: Solving::below_union omits probe filtering on loose members under self.resolving (arg-order dependent)
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-a-below-union-loose-order.gx
+// Expected: `--check` exits 0 (`'a <= string`, `'b <= i64`, so `[1]` fits `Array<'b>`, matching the identical program where parameter `b` is placed last).
+// Observed: `--check` exits 1 with `type mismatch [Array<'a: unbound within string>, Array<_>] does not contain Array<i64>`.
+
+let f = |b: [Array<'a>, Array<'b>], a: fn(x: 'a) -> i64, c: fn(x: 'b) -> i64| -> (Array<'a>, Array<'b>) ([], []);
+let r = f([1], |x: string| 0, |x: i64| 0);
+select r.1 { [n, ..] => n + 1, [] => 0 }

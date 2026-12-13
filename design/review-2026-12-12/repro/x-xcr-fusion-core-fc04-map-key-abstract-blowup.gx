@@ -1,0 +1,44 @@
+// Title: fc-04: map_key_holds_abstract pops seen on unwind, causing O(phi^n) hang on typedef DAGs
+// Command: timeout -s KILL 10 ${GRAPHIX_BIN_DIR:-/tmp/review-2026-12-12/bin}/graphix --expand design/review-2026-12-12/repro/x-xcr-fusion-core-fc04-map-key-abstract-blowup.gx
+// Expected: completes in <0.1s (same as --check, which takes ~0.04s)
+// Observed: hangs in map_key_holds_abstract (n=24: 0.18s, n=28: 1.04s, n=32: 6.72s, n=35: killed at 10s timeout)
+{
+    type T0 = Map<i64, i64>;
+    type T1 = Map<i64, i64>;
+    type T2 = [T1, T0];
+    type T3 = [T2, T1];
+    type T4 = [T3, T2];
+    type T5 = [T4, T3];
+    type T6 = [T5, T4];
+    type T7 = [T6, T5];
+    type T8 = [T7, T6];
+    type T9 = [T8, T7];
+    type T10 = [T9, T8];
+    type T11 = [T10, T9];
+    type T12 = [T11, T10];
+    type T13 = [T12, T11];
+    type T14 = [T13, T12];
+    type T15 = [T14, T13];
+    type T16 = [T15, T14];
+    type T17 = [T16, T15];
+    type T18 = [T17, T16];
+    type T19 = [T18, T17];
+    type T20 = [T19, T18];
+    type T21 = [T20, T19];
+    type T22 = [T21, T20];
+    type T23 = [T22, T21];
+    type T24 = [T23, T22];
+    type T25 = [T24, T23];
+    type T26 = [T25, T24];
+    type T27 = [T26, T25];
+    type T28 = [T27, T26];
+    type T29 = [T28, T27];
+    type T30 = [T29, T28];
+    type T31 = [T30, T29];
+    type T32 = [T31, T30];
+    type T33 = [T32, T31];
+    type T34 = [T33, T32];
+    type T35 = [T34, T33];
+    let f = |m: T35| m{1}$;
+    f({ 1 => 2 })
+}

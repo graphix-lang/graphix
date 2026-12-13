@@ -1,0 +1,43 @@
+// await(e) over anything but a bare read completes at once on the event
+// BEFORE the run: the stale reply `await` exists to wait past.
+//
+// run:      timeout -s KILL 5 graphix --no-cache x-engine-seq-errors-await-compound-takes-stale-event.gx
+// also:     graphix-fuzz check <this file>   -> AGREE (every mode gives the same wrong answer)
+//
+// `ev` fires 3 (before the first run), 12, 20 (between the runs), 30.
+// Run 1 starts at step 5, run 2 at step 25. Each column awaits the same
+// stream, so by design/seq_blocks.md ("completes on the first fire of `e`
+// since its run was started": an event from before the run or between
+// two runs is waited past) every column of a row is made from the same
+// event, 12 in the first run and 30 in the second:
+//
+// expected: (5, 12, 12, 24, 12, 12, 24, 12)
+//           (25, 30, 30, 60, 30, 30, 60, 30)
+// observed: (5, 12, 3, 6, 3, 3, 6, 12)
+//           (25, 30, 20, 40, 20, 20, 40, 30)
+//
+// Only the bare `await(ev)` waits. A filter, a call of a function whose
+// body holds a constant, a read through a reference, an index and an
+// operator with a constant operand all answer the event the stream held
+// when the step was entered (steps 7 and 27, before 12 and 30 arrive).
+// The last column awaits the same filter bound by a `let` outside the seq,
+// and waits.
+let step = 0;
+step <- select step { n if n < 50 => n + 1, _ => never() };
+let t = never<i64>();
+t <- select step { 5 | 25 => step, _ => never() };
+let ev = never<i64>();
+ev <- select step { 3 | 12 | 20 | 30 => step, _ => never() };
+let evs = never<Array<i64>>();
+evs <- [ev];
+let r = &ev;
+let double = |x: i64| x * 2;
+let bare = seq t { let a = await(ev); a };
+let filtered = seq t { let a = await(filter(ev, |n| n > 0)); a };
+let called = seq t { let a = await(double(ev)); a };
+let deref = seq t { let a = await(*r); a };
+let indexed = seq t { let a = await(evs[0]$); a };
+let scaled = seq t { let a = await(ev * 2); a };
+let fev = filter(ev, |n| n > 0);
+let hoisted = seq t { let a = await(fev); a };
+bare ~ (t, bare, filtered, called, deref, indexed, scaled, hoisted)

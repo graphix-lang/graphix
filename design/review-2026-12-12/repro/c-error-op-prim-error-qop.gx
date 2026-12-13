@@ -1,0 +1,13 @@
+// Title: `?` on primitive `error` drops payload in `bounds::strip_members`, leaving catch payload unconstrained and panicking JIT
+// Command: timeout -s KILL 30 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/c-error-op-prim-error-qop.gx && timeout -s KILL 60 /tmp/review-2026-12-12/bin/graphix-fuzz run design/review-2026-12-12/repro/c-error-op-prim-error-qop.gx
+// Expected: `--check` rejects `f(e.0.error)` because `e.0.error` has type `Any`, not `i64`.
+// Observed: `--check` exits 0; `graphix-fuzz run` panics JIT at `fusion/kernel.rs` (`kernel param 'n': runtime String("boom") does not match the compiled Scalar(I64) slot`, exit 134).
+
+let out = never();
+let x: [i64, error] = error("boom");
+let f = |n: i64| #[native] n + 1;
+{
+    catch(e) out <- f(e.0.error);
+    x?
+};
+out

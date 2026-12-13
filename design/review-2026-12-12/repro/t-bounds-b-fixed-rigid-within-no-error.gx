@@ -1,0 +1,20 @@
+// Solving::fixed skips undeclared_needs when within_no_error yields a rigid TVar, and generalize omits Bound::Function
+//
+// Command:
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --check design/review-2026-12-12/repro/t-bounds-b-fixed-rigid-within-no-error.gx
+//   timeout -s KILL 15 /tmp/review-2026-12-12/bin/graphix --no-cache --expand design/review-2026-12-12/repro/t-bounds-b-fixed-rigid-within-no-error.gx
+//
+// Expected:
+//   --check rejects `let f = 'a: NoError |x: i64| -> Result<'a, `E> make_q(x)` because the body requires `'a: Function`, which `f`'s signature does not declare (and --check and --expand agree).
+//
+// Observed:
+//   --check exits 0, while --expand fails during elaboration with `queuefn: third argument must be a function`.
+
+let make_q = 'b: Function + NoError |x: i64| -> Result<'b, `E> {
+    let v: 'b = never();
+    let _ = queuefn(#clock: x, v);
+    never()
+};
+let f = 'a: NoError |x: i64| -> Result<'a, `E> make_q(x);
+let r: Result<fn(i64) -> i64, `E> = f(1);
+r

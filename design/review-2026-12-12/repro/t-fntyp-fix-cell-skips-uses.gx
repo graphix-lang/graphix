@@ -1,0 +1,9 @@
+// Title: Solving::fix_cell skips unmet Use::Element/Method/Defaults on demand-fixed cells (JIT panic & type soundness break)
+// Command: /tmp/review-2026-12-12/bin/graphix-fuzz check design/review-2026-12-12/repro/t-fntyp-fix-cell-skips-uses.gx
+// Expected: compile error (string does not contain u8), since x is fixed to bytes and x[0]$ has type u8
+// Observed: passes --check and --expand; at runtime x[0]$ produces U8(1) in a string slot and panics the JIT kernel at graphix-compiler/src/fusion/kernel.rs:316 ("kernel param `r`: runtime U8(1) does not match the compiled String slot")
+
+let x = str::parse("bytes:AQID")$;
+let r: string = x[0]$;
+let _: bytes = x;
+str::len(r)

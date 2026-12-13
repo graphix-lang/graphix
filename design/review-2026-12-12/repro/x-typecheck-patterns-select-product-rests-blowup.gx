@@ -1,0 +1,20 @@
+// Title: O(4^n) exponential type-check blowup in select over multi-field structs (product_rests x Solving::absorbed)
+// Command: time timeout -s KILL 20 /tmp/review-2026-12-12/bin/graphix --check design/review-2026-12-12/repro/x-typecheck-patterns-select-product-rests-blowup.gx
+// Expected: Check completes in milliseconds on a 20-field struct with 10 two-field arms
+// Observed: --check takes ~7.1s at n=10 (47ms at n=6, 111ms at n=7, 392ms at n=8, 1693ms at n=9, 7149ms at n=10; ~4x per arm)
+
+type S = {f00: [i64, null], f01: [i64, null], f02: [i64, null], f03: [i64, null], f04: [i64, null], f05: [i64, null], f06: [i64, null], f07: [i64, null], f08: [i64, null], f09: [i64, null], f10: [i64, null], f11: [i64, null], f12: [i64, null], f13: [i64, null], f14: [i64, null], f15: [i64, null], f16: [i64, null], f17: [i64, null], f18: [i64, null], f19: [i64, null]};
+let f = |s: S| select s {
+    {f00: null, f01: null, ..} => 0,
+    {f02: null, f03: null, ..} => 1,
+    {f04: null, f05: null, ..} => 2,
+    {f06: null, f07: null, ..} => 3,
+    {f08: null, f09: null, ..} => 4,
+    {f10: null, f11: null, ..} => 5,
+    {f12: null, f13: null, ..} => 6,
+    {f14: null, f15: null, ..} => 7,
+    {f16: null, f17: null, ..} => 8,
+    {f18: null, f19: null, ..} => 9,
+    _ => -1
+};
+f
