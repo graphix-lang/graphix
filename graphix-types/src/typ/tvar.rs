@@ -2144,12 +2144,8 @@ impl Deref for TVar {
     }
 }
 
-/// Binding equality: two vars are equal when they stand for one cell
-/// ([`TVar::end_cell`]) or those cells' bindings are equal, so two
-/// distinct unbound cells compare equal. Use [`union_identical`] where
-/// identity is meant.
-impl PartialEq for TVar {
-    fn eq(&self, other: &Self) -> bool {
+impl TVar {
+    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
         let (c0, c1) = (self.end_cell(), other.end_cell());
         if CellRef::ptr_eq(&c0, &c1) {
             return true;
@@ -2159,22 +2155,12 @@ impl PartialEq for TVar {
             None => c1.read().binding.is_none(),
             Some(b0) => {
                 let b1 = c1.read().binding.clone();
-                b1.is_some_and(|b1| b0 == b1)
+                b1.is_some_and(|b1| b0.eq_with(&b1, rc))
             }
         }
     }
-}
 
-impl Eq for TVar {}
-
-impl PartialOrd for TVar {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TVar {
-    fn cmp(&self, other: &Self) -> Ordering {
+    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
         let (c0, c1) = (self.end_cell(), other.end_cell());
         if CellRef::ptr_eq(&c0, &c1) {
             return Ordering::Equal;
@@ -2189,17 +2175,55 @@ impl Ord for TVar {
                 let b1 = c1.read().binding.clone();
                 match b1 {
                     None => Ordering::Greater,
-                    Some(b1) => b0.cmp(&b1),
+                    Some(b1) => b0.cmp_with(&b1, rc),
                 }
+            }
+        }
+    }
+
+    pub(crate) fn hash_with<H: std::hash::Hasher, R: super::RefCmp>(
+        &self,
+        state: &mut H,
+        rc: R,
+    ) {
+        let b = self.end_cell().read().binding.clone();
+        match b {
+            None => 0u8.hash(state),
+            Some(t) => {
+                1u8.hash(state);
+                t.hash_with(state, rc);
             }
         }
     }
 }
 
+/// Binding equality: two vars are equal when they stand for one cell
+/// ([`TVar::end_cell`]) or those cells' bindings are equal, so two
+/// distinct unbound cells compare equal. Use [`union_identical`] where
+/// identity is meant.
+impl PartialEq for TVar {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_with(other, super::LexicalRef)
+    }
+}
+
+impl Eq for TVar {}
+
+impl PartialOrd for TVar {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TVar {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_with(other, super::LexicalRef)
+    }
+}
+
 impl Hash for TVar {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let b = self.end_cell().read().binding.clone();
-        b.hash(state)
+        self.hash_with(state, super::LexicalRef)
     }
 }
 
@@ -4884,7 +4908,7 @@ impl Type {
     fn widest_abstracts(&self, env: &Env, walk: &mut AnyWalk) -> Result<()> {
         ensure_sufficient(|| match &self.deref_cloned() {
             Some(Type::Abstract { id, params }) => {
-                let widest = env.abstract_reps.get(id).map(|r| r.widest());
+                let widest = env.abstract_reps.get(id).map(|r| r.widest(env));
                 for (i, p) in params.iter().enumerate() {
                     match widest.as_ref().and_then(|w| w.get(i)) {
                         Some(w) if !matches!(w, Type::Any) => {

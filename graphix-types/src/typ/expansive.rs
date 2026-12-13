@@ -68,7 +68,7 @@ impl Wrap {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
-    Def(usize),
+    Def(super::TypeDefId),
     Abstract(AbstractId),
 }
 
@@ -341,7 +341,7 @@ struct Aliases<'a> {
     env: &'a Env,
     formals: &'a [ArcStr],
     /// The definitions being expanded: one met again is recursive.
-    active: LPooled<Vec<usize>>,
+    active: LPooled<Vec<super::TypeDefId>>,
     /// Each application looked through, held so its key stays its own.
     seen: LPooled<AHashMap<AppKey, (Type, Look)>>,
 }

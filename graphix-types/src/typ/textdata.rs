@@ -139,7 +139,7 @@ fn known_members(union: &Type) -> CompactString {
 /// abstract type's representation by its identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Named {
-    Def(usize),
+    Def(super::TypeDefId),
     Abstract(AbstractId),
 }
 
@@ -148,8 +148,8 @@ enum Named {
 /// (`leaned`).
 #[derive(Default)]
 struct Same {
-    path: LPooled<Vec<(Type, Type)>>,
-    known: LPooled<AHashMap<(Type, Type), bool>>,
+    path: LPooled<Vec<(super::DefType, super::DefType)>>,
+    known: LPooled<AHashMap<(super::DefType, super::DefType), bool>>,
     leaned: bool,
 }
 
@@ -160,7 +160,7 @@ struct Walk<'a> {
     read_by: Option<ArcStr>,
     /// Each named type expanded, by what it names, whether it is in data
     /// a `from_value` reads, and its arguments.
-    seen: LPooled<AHashSet<(Named, bool, GcSlice<Type>)>>,
+    seen: LPooled<AHashSet<(Named, bool, super::DefSlice)>>,
     /// Structural nodes already walked cleanly under the current `read_by`
     /// mode, keyed by node address so shared DAGs are walked once.
     walked: LPooled<AHashSet<(usize, bool)>>,
@@ -190,7 +190,13 @@ impl<'a> Walk<'a> {
         params: &GcSlice<Type>,
         body: Type,
     ) -> Result<(), TextRefusal> {
-        if !self.seen.insert((named, read_by.is_some(), params.clone())) {
+        let params = Type::cow_slice(params, |p| p.detach_open_refs(Some(self.env)))
+            .unwrap_or_else(|| params.clone());
+        if !self.seen.insert((
+            named,
+            read_by.is_some(),
+            super::DefSlice::from_filled(params),
+        )) {
             return Ok(());
         }
         let outer = std::mem::replace(&mut self.read_by, read_by);
@@ -202,7 +208,7 @@ impl<'a> Walk<'a> {
 
     /// The typedef reference `t`'s body at its arguments; `None` when it
     /// names nothing known. Fills no cell and adds no constraint.
-    fn expand(&self, t: &Type) -> Option<(usize, Type)> {
+    fn expand(&self, t: &Type) -> Option<(super::TypeDefId, Type)> {
         let Type::Ref(tr) = t else { return None };
         let def = tr.resolve_peek(self.env)?;
         let known = def.bindings(&tr.params)?;
@@ -363,10 +369,11 @@ impl<'a> Walk<'a> {
     /// expanded: unions alike as sets of members, and a pair met again
     /// inside itself alike.
     fn same(&self, cx: &mut Same, a: &Type, b: &Type) -> bool {
-        if a == b {
+        if a.eq_with_defs_in(b, self.env) {
             return true;
         }
-        let key = (a.clone(), b.clone());
+        let key =
+            (super::DefType::resolve(a, self.env), super::DefType::resolve(b, self.env));
         if let Some(r) = cx.known.get(&key) {
             return *r;
         }
@@ -448,7 +455,7 @@ impl<'a> Walk<'a> {
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
         for (head, written) in members.iter() {
             let Some(tag) = self.tag(head) else {
-                if members.iter().any(|(h, _)| h != head) {
+                if members.iter().any(|(h, _)| !h.eq_with_defs_in(head, self.env)) {
                     let (member, read_by) = (head.clone(), self.read_by.clone());
                     return Err(TextRefusal::Untagged {
                         union: t.clone(),
@@ -494,7 +501,14 @@ impl<'a> Walk<'a> {
             }
             Type::Ref(tr) => {
                 let (def, body) = self.expand(t)?;
-                if !self.seen.insert((Named::Def(def), false, tr.params.clone())) {
+                let params =
+                    Type::cow_slice(&tr.params, |p| p.detach_open_refs(Some(self.env)))
+                        .unwrap_or_else(|| tr.params.clone());
+                if !self.seen.insert((
+                    Named::Def(def),
+                    false,
+                    super::DefSlice::from_filled(params),
+                )) {
                     return None;
                 }
                 let r = self.unsupported_toml_leaf(&body);
@@ -528,7 +542,14 @@ impl<'a> Walk<'a> {
                 {
                     return None;
                 }
-                if !self.seen.insert((Named::Abstract(*id), false, params.clone())) {
+                let params_frozen =
+                    Type::cow_slice(params, |p| p.detach_open_refs(Some(self.env)))
+                        .unwrap_or_else(|| params.clone());
+                if !self.seen.insert((
+                    Named::Abstract(*id),
+                    false,
+                    super::DefSlice::from_filled(params_frozen),
+                )) {
                     return None;
                 }
                 let body = rep.instantiate_with(params);

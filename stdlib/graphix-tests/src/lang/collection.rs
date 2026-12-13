@@ -1596,3 +1596,16 @@ run!(
 }"#,
     prints("[[i64:101, i64:102], [i64:101, i64:102]]")
 );
+
+run!(
+    nested_and_union_parameterized_fn_typedefs_in_map,
+    r#"{
+        use core::Collection::*;
+        type Id<'a> = 'a;
+        type MyFn<'a> = fn(i64) -> 'a;
+        let f: Id<Id<fn(i64) -> i64>> = |x: i64| x + 1;
+        let g: [MyFn<i64>, MyFn<string>] = |x: i64| "s[x]";
+        (map([1, 2], f), map([1, 2], g))
+    }"#,
+    prints("[[i64:2, i64:3], [\"s1\", \"s2\"]]")
+);

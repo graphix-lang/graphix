@@ -29,10 +29,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::Value;
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use std::{
-    fmt,
-    sync::{OnceLock, atomic::AtomicBool},
-};
+use std::{fmt, sync::atomic::AtomicBool};
 use triomphe::Arc;
 
 /// The addresses the module resolves imported constant symbols to,
@@ -112,7 +109,7 @@ impl ConstructSite {
         let typ = KernelType::new(typ);
         let params_key = match &typ.typ {
             Type::Abstract { params, .. } => abstract_value::params_key_for(params),
-            _ => Arc::new(OnceLock::new()),
+            _ => abstract_value::params_key_for(&[]),
         };
         Self { typ, name, params_key }
     }

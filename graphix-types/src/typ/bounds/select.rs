@@ -783,7 +783,7 @@ struct RouteMemo {
     /// is never reused for the duration of the call, so this is O(1) and safe
     /// even when `Type` contains unbound `TVar`s.
     by_addr: LPooled<AHashMap<(usize, bool, usize), (Type, Routed)>>,
-    // CR gemini for gemini: [bug/critical] `RouteMemo::by_closed` and
+    // XCR gemini for gemini: [bug/critical] `RouteMemo::by_closed` and
     // `has_errchain::refs_closed` key directly by `Type` whenever `small_kind` returns
     // `SmallKind::Closed`, which classifies TVar-free `Type::Ref` values as closed even
     // though `TypeRef`'s `PartialEq` and `Hash` ignore the resolved definition cell.
@@ -796,6 +796,10 @@ struct RouteMemo {
     // checks resolved definition identity). probe:
     // design/review-2026-12-12/repro/t-bounds-select-a-routememo-typeref-collision.sh
     // (t-bounds-select-a-02)
+    // 2026-12-13 gemini: Classified Type::Ref as SmallKind::Open in small_kind (still
+    // accounting for params budget) and removed dead refs_closed in has_errchain so
+    // RouteMemo compares refs via strictly_identical; pin: graphix-types
+    // typ::bounds::select::tests::route_memo_distinguishes_same_named_distinct_typedefs.
     /// Structural hits for small `TVar`-free types (catching distinct `Arc`s
     /// of the same `Type::Ref` or small union).
     by_closed: LPooled<AHashMap<(usize, bool, Type), Routed>>,
@@ -832,6 +836,10 @@ fn small_kind(t: &Type) -> SmallKind {
             Type::TVar(_) => {
                 *open = true;
                 true
+            }
+            Type::Ref(r) => {
+                *open = true;
+                r.params.iter().all(|c| go(c, budget, open))
             }
             Type::Fn(_) => false,
             t => t
@@ -1391,7 +1399,6 @@ fn has_errchain(env: &Env, t: &Type) -> Result<bool> {
     struct Walk {
         nodes: LPooled<AHashSet<usize>>,
         keep: LPooled<Vec<Type>>,
-        refs_closed: LPooled<AHashSet<Type>>,
         refs_open: LPooled<Vec<Type>>,
         abs_ids: LPooled<AHashSet<AbstractId>>,
     }
@@ -1415,19 +1422,10 @@ fn has_errchain(env: &Env, t: &Type) -> Result<bool> {
                     {
                         return Ok(false);
                     }
-                    match small_kind(&t) {
-                        SmallKind::Closed => {
-                            if !w.refs_closed.insert(t.clone()) {
-                                return Ok(false);
-                            }
-                        }
-                        SmallKind::Open | SmallKind::TooLarge => {
-                            if w.refs_open.iter().any(|s| strictly_identical(s, &t)) {
-                                return Ok(false);
-                            }
-                            w.refs_open.push(t.clone());
-                        }
+                    if w.refs_open.iter().any(|s| strictly_identical(s, &t)) {
+                        return Ok(false);
                     }
+                    w.refs_open.push(t.clone());
                     match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
                         Some(body) => {
                             w.keep.push(body.clone());
@@ -1485,7 +1483,6 @@ fn has_errchain(env: &Env, t: &Type) -> Result<bool> {
     let mut w = Walk {
         nodes: LPooled::take(),
         keep: LPooled::take(),
-        refs_closed: LPooled::take(),
         refs_open: LPooled::take(),
         abs_ids: LPooled::take(),
     };
@@ -2927,7 +2924,7 @@ impl Solving {
                     // Any for all parameterized abstracts (!made.params.is_empty() in blind,
                     // while allowing W(x)/W(_)/W<T> as w), and stop Solving::tested from
                     // binding 'q to a fabricated W<widest>.
-                    let params: GcSlice<Type> = GcSlice::from_iter(made.widest());
+                    let params: GcSlice<Type> = GcSlice::from_iter(made.widest(env));
                     let whole = Type::Abstract { id: *id, params };
                     let r =
                         self.route_memo(env, p, &split(&made.at_any_instance(env)), memo);
@@ -4985,5 +4982,91 @@ mod tests {
             &parsed(&env, "Array<i64>"),
             true
         )));
+    }
+
+    #[test]
+    fn route_memo_distinguishes_same_named_distinct_typedefs() {
+        use super::{Pat, RouteMemo, nothing};
+        use crate::{Gc, expr::ModPath, typ::TypeRef};
+        use arcstr::literal;
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let m1 = ModPath::from(["m1"]);
+        let m2 = ModPath::from(["m2"]);
+        let pos = crate::SourcePosition::default();
+        let ori = triomphe::Arc::new(crate::expr::Origin::default());
+        env.deftype(
+            &m1,
+            "T",
+            triomphe::Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::Null.into())),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        env.deftype(
+            &m2,
+            "T",
+            triomphe::Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::String.into())),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        let mk_imp = |scope: &ModPath| crate::env::ImportEntry {
+            scope: scope.clone(),
+            name: "T".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: triomphe::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        env.import(&root, "T", mk_imp(&m1), true).unwrap();
+        let t_null = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        )));
+        t_null.seed_refs(&env);
+        env.import(&root, "T", mk_imp(&m2), true).unwrap();
+        let t_str = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        )));
+        t_str.seed_refs(&env);
+
+        let a_pair = Type::Tuple(GcSlice::from_iter([
+            Type::Variant(literal!("A"), GcSlice::from_iter([]), Default::default()),
+            t_null,
+        ]));
+        let b_pair = Type::Tuple(GcSlice::from_iter([
+            Type::Variant(literal!("B"), GcSlice::from_iter([]), Default::default()),
+            t_str,
+        ]));
+        let scrut = Type::Set(GcSlice::from_iter([a_pair, b_pair]));
+        let pat = Pat::Tuple(
+            None,
+            vec![
+                Pat::Any(None),
+                Pat::Test(Type::Primitive(Typ::Null.into()), Box::new(Pat::Any(None))),
+            ],
+        );
+        let s = Solving::default();
+        let mut memo = RouteMemo::new();
+        let r = s.route_memo(&env, &pat, &scrut, Some(&mut memo));
+        assert!(!nothing(&r.part));
+        assert!(
+            !nothing(&r.rest),
+            "(`B, m2::T) must remain uncovered after routing (_, null)"
+        );
     }
 }

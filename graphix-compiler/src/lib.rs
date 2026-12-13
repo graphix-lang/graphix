@@ -3671,6 +3671,11 @@ pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
                     return Err(typ::UnresolvableRef::error(&tr, &ctx.env).at(&spec));
                 }
                 tr.check_application(&ctx.env).at(&spec)?;
+                if matches!(tr.target(), typ::RefTarget::Open)
+                    && tr.resolve_in(&ctx.env).is_none()
+                {
+                    let _ = tr.resolve_only_in(&ctx.env);
+                }
             }
             Pending::Typedef(scope, name, spec, _) => {
                 ctx.env.check_typedef(&scope, &name).at(&spec)?;

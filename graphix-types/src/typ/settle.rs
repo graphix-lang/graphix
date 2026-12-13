@@ -323,7 +323,7 @@ fn makes_uninhabited(env: &Env, t: &Type, target: usize) -> bool {
         t: &Type,
         target: usize,
         tvars: &mut SmallVec<[usize; 4]>,
-        defs: &mut SmallVec<[usize; 4]>,
+        defs: &mut SmallVec<[super::TypeDefId; 4]>,
         abs: &mut SmallVec<[AbstractId; 4]>,
     ) -> Inhab {
         if t.tvar_free() {
@@ -679,7 +679,7 @@ impl Type {
 
 /// The typedefs a walk is expanding, by key, with their parameters.
 #[derive(Default)]
-struct Expanding(SmallVec<[(usize, GcSlice<Type>); 4]>);
+struct Expanding(SmallVec<[(super::TypeDefId, GcSlice<Type>); 4]>);
 
 /// How a walk meets a reference to a typedef ([`Expanding::meets`]).
 enum Meeting {
@@ -692,7 +692,7 @@ enum Meeting {
 }
 
 impl Expanding {
-    fn meets(&self, key: usize, params: &[Type]) -> Meeting {
+    fn meets(&self, key: super::TypeDefId, params: &[Type]) -> Meeting {
         match self.0.iter().find(|(k, _)| *k == key) {
             None => Meeting::Fresh,
             Some((_, p))

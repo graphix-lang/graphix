@@ -11,7 +11,7 @@ use crate::{
     tracked::{TrackedMap, TrackedSet},
     typ::{
         AbstractId, CellState, CoreTrait, FnType, Peeked, ResolvedRef, TVar, TraitId,
-        Type, TypeRef, Unguarded,
+        Type, TypeDefId, TypeRef, Unguarded,
         expansive::{Blind, Expansive, through_aliases},
         variance,
     },
@@ -90,16 +90,10 @@ impl fmt::Debug for Bind {
     }
 }
 
-#[derive(Debug)]
-struct AbstractOwner {
-    def: Weak<ResolvedRef>,
-    input: Weak<InputTables>,
-}
-
-impl AbstractOwner {
-    fn alive(&self) -> bool {
-        self.def.strong_count() > 0 || self.input.strong_count() > 0
-    }
+#[derive(Debug, Default)]
+struct EphemeralOwners {
+    defs: SmallVec<[Weak<ResolvedRef>; 1]>,
+    inputs: SmallVec<[Weak<InputTables>; 1]>,
 }
 
 /// Ownership and RAII `ABSTRACT_NAMES` guard for a block-scoped abstract type:
@@ -109,7 +103,7 @@ impl AbstractOwner {
 #[derive(Debug)]
 pub(crate) struct EphemeralAbstract {
     id: AbstractId,
-    owners: RwLock<SmallVec<[AbstractOwner; 1]>>,
+    owners: RwLock<EphemeralOwners>,
 }
 
 /// Keeps block-scoped [`EphemeralAbstract`] registrations made during a
@@ -169,10 +163,18 @@ pub fn current_abstracts() -> Option<EphemeralKeep> {
 }
 
 impl EphemeralAbstract {
-    fn new(id: AbstractId, name: &str, owner: AbstractOwner) -> Arc<Self> {
+    fn new(
+        id: AbstractId,
+        name: &str,
+        def: Weak<ResolvedRef>,
+        input: Weak<InputTables>,
+    ) -> Arc<Self> {
         id.named_by_load(name, None);
-        let eph =
-            Arc::new(Self { id, owners: RwLock::new(SmallVec::from_iter([owner])) });
+        let owners = EphemeralOwners {
+            defs: SmallVec::from_iter([def]),
+            inputs: SmallVec::from_iter([input]),
+        };
+        let eph = Arc::new(Self { id, owners: RwLock::new(owners) });
         ABSTRACTS.with_borrow(|slot| {
             if let Some(keep) = slot {
                 keep.push(eph.clone());
@@ -181,7 +183,7 @@ impl EphemeralAbstract {
         eph
     }
 
-    // CR claude for gemini: [bug/high] `EphemeralAbstract::add_owner` linearly scans
+    // XCR claude for gemini: [bug/high] `EphemeralAbstract::add_owner` linearly scans
     // and appends every `AbstractOwner` without pruning entries whose `def:
     // Weak<ResolvedRef>` is dead, and `AbstractOwner::alive` remains true as long as
     // the program's `InputHold` lives. When a block-scoped `Abstract` typedef is
@@ -194,21 +196,29 @@ impl EphemeralAbstract {
     // `EphemeralAbstract::add_owner` so `owners` stays bounded by live instances.
     // probe: design/review-2026-12-12/repro/x-recursion-abstract-owner-growth.sh
     // (x-recursion-02)
-    fn add_owner(&self, owner: AbstractOwner) {
+    // 2026-12-13 gemini: Split EphemeralAbstract owners into EphemeralOwners { defs,
+    // inputs } and pruned dead Weak<ResolvedRef>/Weak<InputTables> in add_owner and
+    // alive; pin: graphix-types
+    // env::test::ephemeral_abstract_prunes_dead_defs_and_dedups_inputs.
+    fn add_owner(&self, def: Weak<ResolvedRef>, input: Weak<InputTables>) {
         let mut owners = self.owners.write();
-        let (dp, ip) = (Weak::as_ptr(&owner.def), Weak::as_ptr(&owner.input));
-        if !owners
-            .iter()
-            .any(|o| Weak::as_ptr(&o.def) == dp && Weak::as_ptr(&o.input) == ip)
-        {
-            owners.push(owner);
+        owners.defs.retain(|w| w.strong_count() > 0);
+        owners.inputs.retain(|w| w.strong_count() > 0);
+        let dp = Weak::as_ptr(&def);
+        if !owners.defs.iter().any(|w| Weak::as_ptr(w) == dp) {
+            owners.defs.push(def);
+        }
+        let ip = Weak::as_ptr(&input);
+        if !owners.inputs.iter().any(|w| Weak::as_ptr(w) == ip) {
+            owners.inputs.push(input);
         }
     }
 
     fn alive(&self) -> bool {
         let mut owners = self.owners.write();
-        owners.retain(|o| o.alive());
-        !owners.is_empty()
+        owners.defs.retain(|w| w.strong_count() > 0);
+        owners.inputs.retain(|w| w.strong_count() > 0);
+        !owners.defs.is_empty() || !owners.inputs.is_empty()
     }
 }
 
@@ -261,7 +271,7 @@ impl AbstractRep {
         self.rep.replace_tvars(&self.formals(params))
     }
 
-    // CR gemini for gemini: [bug/critical] `AbstractRep::widest` substitutes
+    // XCR gemini for gemini: [bug/critical] `AbstractRep::widest` substitutes
     // `Type::Any` into each formal's bound via `Type::replace_tvars` regardless of
     // variance—turning `&mut 'b` into `&mut Any`, invariant `Box<'a>` into `Box<Any>`,
     // and `fn('b) -> R` into `fn(Any) -> R`—and returns trait `Type::Ref` and
@@ -278,29 +288,62 @@ impl AbstractRep {
     // `AbstractRep::widest_holds_each` to be covariant in `formals` and satisfied by
     // the widened parameters. probe:
     // design/review-2026-12-12/repro/t-settle-abstract-widest-mut.gx (t-env-a-01)
-    /// The parameters of the widest instance: each formal's bound, a
-    /// formal it names at `Any`, or `Any`. Every instance's parameters are
-    /// inside them.
-    pub fn widest(&self) -> SmallVec<[Type; 4]> {
-        let anys: SmallVec<[Type; 4]> = self.params.iter().map(|_| Type::Any).collect();
-        let known = self.formals(&anys);
-        self.params
-            .iter()
-            .map(|(_, bound)| match bound {
-                Some(bound) => bound.replace_tvars(&known),
-                None => Type::Any,
-            })
-            .collect()
+    // 2026-12-13 gemini: Passed env to AbstractRep::widest, widened concrete formal
+    // bounds iteratively via variance::held_at_every while mapping predicate/trait
+    // bounds to Type::Any, and required formal bounds in widest_holds_each to be
+    // covariant and satisfied by widened params; pins: graphix-types
+    // env::test::abstract_rep_widest_respects_variance_and_predicate_bounds and
+    // graphix-tests lang::modules::abstract_widest_forbids_mut_ref_write_through_any.
+    /// The parameters of the widest instance: each formal's concrete bound
+    /// widened by variance, or `Any` for predicate/trait bounds and unbounded
+    /// formals. Every instance's parameters are inside them.
+    pub fn widest(&self, env: &Env) -> SmallVec<[Type; 4]> {
+        if self.params.is_empty() {
+            return SmallVec::new();
+        }
+        let mut cur: SmallVec<[Type; 4]> =
+            self.params.iter().map(|_| Type::Any).collect();
+        for _ in 0..self.params.len() {
+            let known = self.formals(&cur);
+            let next: SmallVec<[Type; 4]> = self
+                .params
+                .iter()
+                .map(|(_, bound)| match bound {
+                    None => Type::Any,
+                    Some(b) if b.is_predicate() || b.is_trait_ref(env) => Type::Any,
+                    Some(b) => variance::held_at_every(env, b, &known),
+                })
+                .collect();
+            let unchanged = cur.len() == next.len()
+                && cur.iter().zip(next.iter()).all(|(a, b)| a.eq_with_defs_in(b, env));
+            cur = next;
+            if unchanged {
+                break;
+            }
+        }
+        cur
     }
 
     /// Whether the representation at the widest instance holds it at
     /// every instance: it meets each parameter covariantly or not at all,
     /// never under a writable reference, a function's argument or an
-    /// abstract type's parameter.
+    /// abstract type's parameter, and each formal's bound is covariant in
+    /// the formals and satisfied by the widened parameters.
     pub fn widest_holds_each(&self, env: &Env) -> bool {
         let formals: SmallVec<[ArcStr; 4]> =
             self.params.iter().map(|(tv, _)| tv.name.clone()).collect();
-        variance::covariant_in(env, &self.rep, &formals)
+        if !variance::covariant_in(env, &self.rep, &formals) {
+            return false;
+        }
+        let widest = self.widest(env);
+        let known = self.formals(&widest);
+        self.params.iter().zip(widest.iter()).all(|((_, bound), w)| match bound {
+            None => true,
+            Some(b) => {
+                variance::covariant_in(env, b, &formals)
+                    && b.replace_tvars(&known).decided_holds(env, w).unwrap_or(false)
+            }
+        })
     }
 
     /// The representation as every instance's fits it, which a value
@@ -308,7 +351,7 @@ impl AbstractRep {
     /// ([`variance::held_at_every`]): the widest instance's where
     /// [`Self::widest_holds_each`].
     pub fn at_any_instance(&self, env: &Env) -> Type {
-        variance::held_at_every(env, &self.rep, &self.formals(&self.widest()))
+        variance::held_at_every(env, &self.rep, &self.formals(&self.widest(env)))
     }
 
     fn formals(&self, params: &[Type]) -> LPooled<AHashMap<ArcStr, Type>> {
@@ -506,6 +549,19 @@ impl BlockTypes {
         });
     }
 
+    /// Reclaim `module_loads` and `module_load_owners` keys owned by a
+    /// retiring dynamic load.
+    pub fn remove_module_loads(&self, places: &[CompactString]) {
+        if places.is_empty() {
+            return;
+        }
+        let mut reg = self.0.write();
+        for place in places {
+            reg.module_loads.remove(place);
+            reg.module_load_owners.remove(place);
+        }
+    }
+
     /// Every live entry at `scope` or below, with its name.
     pub fn live_under(&self, scope: &str) -> Vec<(CompactString, BlockType)> {
         let reg = self.0.read();
@@ -580,15 +636,55 @@ pub struct ScopeNames {
 #[derive(Clone, Debug, Default)]
 pub struct InputHold(std::sync::Arc<InputTables>);
 
+impl InputHold {
+    fn with_root(root: ScopeNames) -> Self {
+        Self(std::sync::Arc::new(InputTables {
+            any_displaced: AtomicBool::new(false),
+            displaced: RwLock::default(),
+            has_root: AtomicBool::new(true),
+            root: RwLock::new(root),
+        }))
+    }
+
+    pub(crate) fn set_root(&self, root: ScopeNames) {
+        *self.0.root.write() = root;
+        self.0.has_root.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_root_ready(&self) {
+        self.0.has_root.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<InputTables> {
+        std::sync::Arc::downgrade(&self.0)
+    }
+
+    fn clone_with_root(&self, root: ScopeNames) -> Self {
+        let any_displaced = self.0.any_displaced.load(Ordering::Acquire);
+        let displaced =
+            if any_displaced { self.0.displaced.read().clone() } else { Map::default() };
+        Self(std::sync::Arc::new(InputTables {
+            any_displaced: AtomicBool::new(any_displaced),
+            displaced: RwLock::new(displaced),
+            has_root: AtomicBool::new(true),
+            root: RwLock::new(root),
+        }))
+    }
+}
+
 /// What an input's views read in place of the registry's table at a scope
-/// a later input's module declared at: the tables of the scopes it made
-/// that the later module took the registry's slot of
+/// a later input's module declared at — and at the root scope `/` — so
+/// earlier views keep the imports they were checked with
 /// ([`Env::names_mut`]).
 #[derive(Debug, Default)]
 pub struct InputTables {
     /// Set once `displaced` holds a table: it only grows.
     any_displaced: AtomicBool,
     displaced: RwLock<Map<ModPath, ScopeNames>>,
+    /// Set once `root` holds this input's snapshot of `/` (including an empty
+    /// root table when `/` had no entries yet).
+    has_root: AtomicBool,
+    root: RwLock<ScopeNames>,
 }
 
 impl ScopeNames {
@@ -632,6 +728,12 @@ impl crate::tracked::SameValue for ScopeNames {
 }
 
 impl crate::tracked::SameValue for TraitMethodRef {
+    fn same_value(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl crate::tracked::SameValue for TraitId {
     fn same_value(&self, other: &Self) -> bool {
         self == other
     }
@@ -688,7 +790,7 @@ impl Pack for ScopeNames {
         self.site.encode(buf)
     }
 
-    // CR gemini for gemini: [bug/high] `ScopeNames::decode` and
+    // XCR gemini for gemini: [bug/high] `ScopeNames::decode` and
     // `image::env::lexical_decode` restore session-image import tables and lexical
     // views with `input: None`, omitting the `InputHold` identity that `nc-09`'s
     // `Module::delete` -> `Env::clear_names_under` and `Env::displace_foreign` rely on.
@@ -700,6 +802,12 @@ impl Pack for ScopeNames {
     // decoded `Lexical` views and non-root `ScopeNames` so warm runs displace and sweep
     // restored import tables identically to cold runs. probe:
     // design/review-2026-12-12/repro/c-module-warm-image-delete-names.sh (t-env-a-05)
+    // 2026-12-13 gemini: Added a shared InputHold to ImageDecoder attached to decoded
+    // Lexical views and non-root ScopeNames (with root snapshot on '/') while leaving
+    // top-level Env::lexical.input None; pins: graphix-types
+    // image::env::tests::env_decode_attaches_shared_input_hold_for_displace_and_root
+    // and graphix-tests
+    // lang::image::warm_image_static_module_delete_preserves_scope_names.
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let imports = crate::shared_map::map_decode(buf, &mut |buf| {
             Ok((CompactString::decode(buf)?, ImportEntry::decode(buf)?))
@@ -770,7 +878,7 @@ impl TraitDef {
                 .any(|(i, a)| Some(i) != m.self_index && a.typ.mentions_self())
                 || m.typ.vargs.as_ref().is_some_and(|t| t.mentions_self())
                 || m.typ.bound_mentions_self()
-                // CR gemini for gemini: [bug/high] `TraitDef::self_beyond_receiver`
+                // XCR gemini for gemini: [bug/high] `TraitDef::self_beyond_receiver`
                 // checks `m.typ.rtype.mentions_self_taken_in(env)` but omits
                 // `m.typ.throws.mentions_self_taken_in(env)`, even though
                 // `Type::self_taken_in` already inspects `throws` on nested function
@@ -782,7 +890,12 @@ impl TraitDef {
                 // `TraitDef::self_beyond_receiver`. probe:
                 // design/review-2026-12-12/repro/t-typ-mod-self-beyond-receiver-throws-divergence.gx
                 // (t-typ-mod-03)
+                // 2026-12-13 gemini: Added m.typ.throws.mentions_self_taken_in(env) to
+                // TraitDef::self_beyond_receiver; pins: graphix-types
+                // env::test::self_beyond_receiver_checks_throws and graphix-tests
+                // lang::modules::trait_self_in_throws_refused_on_union_receiver.
                 || m.typ.rtype.mentions_self_taken_in(env)
+                || m.typ.throws.mentions_self_taken_in(env)
         })
     }
 }
@@ -839,7 +952,7 @@ fn collect_prev_load_privates(
     env: &Env,
     t: &Type,
     seen: &mut AddrSet,
-    seen_defs: &mut AHashSet<usize>,
+    seen_defs: &mut AHashSet<crate::typ::TypeDefId>,
     out: &mut Vec<ArcStr>,
 ) {
     crate::stack::ensure_sufficient(|| {
@@ -985,6 +1098,9 @@ fn expansive_through(name: &str, param: &TVar, alias: &ModPath, why: Blind) -> S
 #[derive(Debug, Clone)]
 pub struct ImplDef {
     pub trait_id: TraitId,
+    /// Anchor binding of the [`TraitDef`] declaration this impl belongs to,
+    /// isolating impls across delete-and-redeclare of a trait at the same path.
+    pub trait_anchor: BindId,
     /// The target type, scoped; may mention `params`.
     pub target: Type,
     /// The head's declared type variables (`impl<'a: C> T for P<'a>`);
@@ -1025,6 +1141,7 @@ impl ImplDef {
     /// interface, a block every load names alike, so its load's.
     pub(crate) fn same_definition(&self, other: &ImplDef) -> bool {
         self.trait_id == other.trait_id
+            && self.trait_anchor == other.trait_anchor
             && self.scope == other.scope
             && self.declared == other.declared
             && self.pos == other.pos
@@ -1241,7 +1358,7 @@ fn collect_candidate_abstracts(
         }
         Type::Ref(tr) => {
             if let Some(r) = tr.resolved()
-                && seen.insert(r.def_key())
+                && seen.insert((&*r as *const ResolvedRef).addr())
             {
                 collect_candidate_abstracts(r.typ(), candidates, pinned, seen);
                 for (_, c) in r.params().iter() {
@@ -1435,6 +1552,7 @@ impl ActiveLoads {
 #[derive(Debug, Default)]
 struct LoadState {
     types: SmallVec<[AbstractId; 2]>,
+    module_load_places: SmallVec<[CompactString; 2]>,
     names: Option<Map<ModPath, ScopeNames>>,
 }
 
@@ -1540,18 +1658,26 @@ impl LoadToken {
         self.state.read().types.contains(&id)
     }
 
+    fn record_module_load_place(&self, place: CompactString) {
+        let mut st = self.state.write();
+        if !st.module_load_places.contains(&place) {
+            st.module_load_places.push(place);
+        }
+    }
+
     /// Retire this load, forget its private abstract type names and import
-    /// snapshot, and return its private abstract type ids for immediate
-    /// representation and hook cleanup.
-    pub fn retire(&self) -> SmallVec<[AbstractId; 2]> {
+    /// snapshot, and return its private abstract type ids and nested dynamic
+    /// module load places for immediate cleanup.
+    pub fn retire(&self) -> (SmallVec<[AbstractId; 2]>, SmallVec<[CompactString; 2]>) {
         self.retired.store(true, Ordering::Release);
         let mut st = self.state.write();
         st.names = None;
         let ids = mem::take(&mut st.types);
+        let places = mem::take(&mut st.module_load_places);
         for id in &ids {
             id.load_gone();
         }
-        ids
+        (ids, places)
     }
 }
 
@@ -1688,6 +1814,8 @@ pub struct Env {
     pub trait_defs: TrackedMap<TraitId, Arc<TraitDef>>,
     /// Dispatcher binding → the trait method it names; global.
     pub trait_methods: TrackedMap<BindId, TraitMethodRef>,
+    /// Anchor binding → the trait it anchors (interface, spliced, or local); global.
+    pub trait_anchors: TrackedMap<BindId, TraitId>,
     /// Every trait's implementations; global (scope governs only the
     /// trait's name).
     pub impls: TrackedMap<TraitId, Arc<Vec<Arc<ImplDef>>>>,
@@ -1771,6 +1899,7 @@ impl Env {
             abstract_reps: self.abstract_reps.fork(),
             trait_defs: self.trait_defs.fork(),
             trait_methods: self.trait_methods.fork(),
+            trait_anchors: self.trait_anchors.fork(),
             impls: self.impls.fork(),
             kept_traits: self.kept_traits.fork(),
             kept_impls: self.kept_impls.fork(),
@@ -1798,6 +1927,7 @@ impl Env {
             abstract_reps,
             trait_defs,
             trait_methods,
+            trait_anchors,
             impls,
             kept_traits,
             kept_impls,
@@ -1820,6 +1950,7 @@ impl Env {
         self.abstract_reps.join(abstract_reps);
         self.trait_defs.join(trait_defs);
         self.trait_methods.join(trait_methods);
+        self.trait_anchors.join(trait_anchors);
         self.impls.join(impls);
         self.kept_traits.join(kept_traits);
         self.kept_impls.join(kept_impls);
@@ -2617,7 +2748,7 @@ impl Env {
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         td.def.typ().named_defs(&mut cells, &mut defs);
-        defs.insert(td.def.def_key(), td.def.clone());
+        defs.insert(std::sync::Arc::as_ptr(&td.def) as usize, td.def.clone());
         let _named = defs.drain().map(|(_, d)| d).collect();
         Some(Arc::new(CoreErrChain { def: td.def.clone(), _named }))
     }
@@ -2816,10 +2947,12 @@ impl Env {
         if self.lexical.modules.contains(&path) {
             bail!("{name} is already defined as a module {}", in_scope(scope))
         }
-        self.lexical.modules.insert_cow(path.clone());
         let mut defs: LPooled<Vec<TraitMethodDef>> = LPooled::take();
         let (mut applied, mut bare) = (false, false);
         for sup in supers {
+            if *sup == id || self.trait_extends(*sup, id) {
+                bail!("trait {name}: supertrait cycle")
+            }
             let Some(sup) = self.trait_def(*sup) else {
                 bail!("trait {name}: a supertrait of it is not declared")
             };
@@ -2836,6 +2969,7 @@ impl Env {
                  is one of the two"
             )
         }
+        self.lexical.modules.insert_cow(path.clone());
         for TraitMethodSig { name: mname, pos: mpos, typ, self_index, requires } in
             methods
         {
@@ -2876,6 +3010,7 @@ impl Env {
                 ori.clone(),
             )
             .id;
+        self.trait_anchors.insert(anchor, id);
         let def = Arc::new(TraitDef {
             id,
             name: name.clone(),
@@ -2901,7 +3036,7 @@ impl Env {
         Ok(def)
     }
 
-    // CR gemini for gemini: [bug/high] `Env::trait_extends` recurses through
+    // XCR gemini for gemini: [bug/high] `Env::trait_extends` recurses through
     // `TraitDef::supers` with no visited set and no `stack::ensure_sufficient`, relying
     // on supertrait edges being acyclic. Because `TraitId::of` is deterministic and
     // `Env::deftrait` only checks that each supertrait currently exists, declaring
@@ -2914,15 +3049,33 @@ impl Env {
     // `Env::trait_extends`. probe:
     // design/review-2026-12-12/repro/t-env-a-trait-extends-cycle-overflow.sh
     // (t-env-a-02)
+    // 2026-12-13 gemini: Rejected supertrait cycles in Env::deftrait (*sup == id ||
+    // self.trait_extends(*sup, id)) before mutating lexical.modules and rewrote
+    // Env::trait_extends iteratively with pooled IntSet<TraitId> visited set; pin:
+    // graphix-types
+    // env::test::deftrait_rejects_supertrait_cycle_and_trait_extends_handles_diamond.
     /// Whether a type that implements `sub` implements `sup`: they are
-    /// one trait, or `sup` is a supertrait of `sub` at some depth. A
-    /// supertrait is declared before the trait that names it, so the walk
-    /// ends.
+    /// one trait, or `sup` is a supertrait of `sub` at some depth.
     pub fn trait_extends(&self, sub: TraitId, sup: TraitId) -> bool {
-        sub == sup
-            || self
-                .trait_def(sub)
-                .is_some_and(|d| d.supers.iter().any(|s| self.trait_extends(*s, sup)))
+        if sub == sup {
+            return true;
+        }
+        let mut visited: LPooled<IntSet<TraitId>> = LPooled::take();
+        let mut stack: LPooled<Vec<TraitId>> = LPooled::take();
+        visited.insert(sub);
+        stack.push(sub);
+        while let Some(cur) = stack.pop() {
+            let Some(def) = self.trait_def(cur) else { continue };
+            for &s in def.supers.iter() {
+                if s == sup {
+                    return true;
+                }
+                if visited.insert(s) {
+                    stack.push(s);
+                }
+            }
+        }
+        false
     }
 
     /// Record the compiled default-method bindings of trait `id` on
@@ -2962,7 +3115,7 @@ impl Env {
         self.unrecord_trait(def)
     }
 
-    // CR gemini for gemini: [bug/high] `Env::unrecord_trait` removes `def.id` from
+    // XCR gemini for gemini: [bug/high] `Env::unrecord_trait` removes `def.id` from
     // `self.trait_defs` without clearing `self.impls[def.id]`. Because `TraitId::of` is
     // deterministic, deleting a trait whose external `impl`s remain live and
     // redeclaring a new trait at the same `(scope, name)` causes the redeclared trait
@@ -2976,11 +3129,16 @@ impl Env {
     // `self.impls` beforehand and `Saved::rollback` restores it on failed reloads).
     // probe: design/review-2026-12-12/repro/t-env-b-unrecord-trait-leaks-impls.sh
     // (t-env-b-02)
+    // 2026-12-13 gemini: Removed self.impls[def.id] inside Env::unrecord_trait when def
+    // matches trait_defs[def.id] so redeclared traits never inherit deleted traits'
+    // impls; pin: graphix-types
+    // env::test::unrecord_trait_clears_impls_for_redeclared_trait.
     /// Give the definition of record back where `def` is it, so another
     /// declaration of the trait registers as the first did.
     pub fn unrecord_trait(&mut self, def: &Arc<TraitDef>) {
         if self.trait_defs.get(&def.id).is_some_and(|d| d.same_definition(def)) {
             self.trait_defs.remove(&def.id);
+            self.impls.remove(&def.id);
         }
     }
 
@@ -2992,7 +3150,7 @@ impl Env {
             .or_else(|| self.trait_defs.get(&id).cloned())
     }
 
-    // CR gemini for gemini: [bug/high] `Env::bound_dispatchers` always emits
+    // XCR gemini for gemini: [bug/high] `Env::bound_dispatchers` always emits
     // `def.anchor` from `Env::trait_defs`, and `Env::trait_of_binding` only scans
     // `Env::trait_defs` for `TraitDef::ANCHOR`. In a static interface module (`.gxi` +
     // `.gx`), `bind_sig` mints the interface anchor stored in `trait_defs` while
@@ -3007,6 +3165,10 @@ impl Env {
     // interface, spliced, and kept anchors. probe:
     // design/review-2026-12-12/repro/t-env-a-interface-trait-anchor-drop.sh
     // (t-env-a-04)
+    // 2026-12-13 gemini: Tracked all minted trait anchors in Env::trait_anchors
+    // (relocated in images and cleaned on release/unbind) and emitted the active
+    // lexical anchor first in Env::bound_dispatchers; pin: graphix-types
+    // env::test::bound_dispatchers_and_trait_of_binding_handle_spliced_anchors.
     /// The dispatchers of the traits the signature `ft` names as a
     /// bound ([`Type::named_traits`]): a function whose types name a
     /// trait names them, and a declaration deleted while one does is kept
@@ -3017,7 +3179,14 @@ impl Env {
         ft.for_each_type(&mut |t| t.named_traits(&mut cells, &mut ids));
         for id in ids {
             if let Some(def) = self.trait_def(id) {
-                f(def.anchor)
+                let anchor = self
+                    .lexical
+                    .binds
+                    .get(&def.path)
+                    .and_then(|b| b.get(TraitDef::ANCHOR))
+                    .copied()
+                    .unwrap_or(def.anchor);
+                f(anchor)
             }
         }
     }
@@ -3027,9 +3196,17 @@ impl Env {
     pub fn trait_of_binding(&self, id: BindId, name: &str) -> Option<TraitId> {
         match self.trait_methods.get(&id) {
             Some(r) => Some(r.trait_id),
-            None if name == TraitDef::ANCHOR => {
-                self.trait_defs.iter().find(|(_, d)| d.anchor == id).map(|(tid, _)| *tid)
-            }
+            None if name == TraitDef::ANCHOR => self
+                .trait_anchors
+                .get(&id)
+                .copied()
+                .or_else(|| self.kept_traits.get(&id).map(|k| k.def.id))
+                .or_else(|| {
+                    self.trait_defs
+                        .iter()
+                        .find(|(_, d)| d.anchor == id)
+                        .map(|(tid, _)| *tid)
+                }),
             None => None,
         }
     }
@@ -3115,6 +3292,7 @@ impl Env {
     /// of its declaration goes when the last of that declaration's does.
     pub fn release_dispatcher(&mut self, id: BindId) {
         self.trait_methods.remove(&id);
+        self.trait_anchors.remove(&id);
         self.kept_traits.remove(&id);
         self.kept_impls.remove(&id);
     }
@@ -3138,7 +3316,7 @@ impl Env {
         }
     }
 
-    // CR gemini for gemini: [bug/high] `Env::kept_impls_named` filters
+    // XCR gemini for gemini: [bug/high] `Env::kept_impls_named` filters
     // `self.kept_impls` solely by deterministic `k.im.trait_id == trait_id` without
     // checking which `TraitDef` declaration (`TraitDef::anchor`) each `ImplDef`
     // belonged to, leaving a gap in `ti-27`'s `Env::impls_all` isolation. Even when
@@ -3152,10 +3330,20 @@ impl Env {
     // entries matching `self.trait_def(trait_id)`'s `anchor`. probe:
     // design/review-2026-12-12/repro/t-env-b-kept-impls-cross-trait-leak.sh
     // (t-env-b-03)
-    /// The entries kept for `trait_id` this view names.
-    fn kept_impls_named(&self, trait_id: TraitId, own: &mut Vec<Arc<ImplDef>>) {
+    // 2026-12-13 gemini: Recorded ImplDef::trait_anchor (including in image codec and
+    // same_definition) and filtered Env::kept_impls_named / Env::impls_all to entries
+    // matching the active or kept trait's anchor; pin: graphix-types
+    // env::test::kept_impls_isolated_by_trait_anchor_across_redeclaration.
+    /// The entries kept for `trait_id` (declaration `anchor`) this view names.
+    fn kept_impls_named(
+        &self,
+        trait_id: TraitId,
+        anchor: BindId,
+        own: &mut Vec<Arc<ImplDef>>,
+    ) {
         for (id, k) in self.kept_impls.iter() {
             if k.im.trait_id == trait_id
+                && k.im.trait_anchor == anchor
                 && k.named_by(id, &self.lexical)
                 && !own.iter().any(|o| Arc::ptr_eq(o, &k.im))
             {
@@ -3352,7 +3540,7 @@ impl Env {
         self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
     }
 
-    // CR gemini for gemini: [bug/high] `Env::head_abstract` and
+    // XCR gemini for gemini: [bug/high] `Env::head_abstract` and
     // `Type::resolved_abstract` still expand at most one `Type::Ref` hop, a site missed
     // by `nc-04`. Because an abstract type itself is already one `Type::Ref` hop, any
     // alias `type Alias<'a> = Box<'a>; impl<'a> Cast for Alias<'a> {}` requires two
@@ -3364,19 +3552,50 @@ impl Env {
     // chains with a cycle guard in both `Type::resolved_abstract` and
     // `Env::head_abstract`. probe:
     // design/review-2026-12-12/repro/c-traits-head-abstract-alias.gx (c-traits-03)
-    /// The abstract type an impl head names, through its typedef: two
+    // 2026-12-13 gemini: Looped through multi-hop Type::Ref chains and bound TVars with
+    // (TypeDefId, params) cycle guard and hop cap in Type::resolved_abstract and
+    // Env::head_abstract; pins: graphix-types
+    // env::test::resolved_and_head_abstract_follow_alias_chains_with_cycle_guard and
+    // graphix-tests lang::modules::cast_impl_on_multi_hop_abstract_alias_works.
+    /// The abstract type an impl head names, through its typedef chain: two
     /// heads of different abstract types never overlap.
     fn head_abstract(&self, t: &Type) -> Option<AbstractId> {
         if let Some(id) = t.resolved_abstract() {
             return Some(id);
         }
-        match t {
-            Type::Ref(_) => match t.lookup_ref(self).ok()? {
-                Type::Abstract { id, .. } => Some(id),
-                _ => None,
-            },
-            _ => None,
+        const MAX_HOPS: usize = 64;
+        let mut cur = t.clone();
+        let mut seen: SmallVec<[(TypeDefId, GcSlice<Type>); 4]> = SmallVec::new();
+        for _ in 0..MAX_HOPS {
+            match cur {
+                Type::Abstract { id, .. } => return Some(id),
+                Type::TVar(ref tv) => match tv.binding() {
+                    Some(b) => cur = b,
+                    None => return None,
+                },
+                Type::Ref(ref tr) => {
+                    let def = tr.resolve_peek(self)?;
+                    if let Type::Abstract { id, .. } = def.typ() {
+                        return Some(*id);
+                    }
+                    let key = def.def_key();
+                    if seen.iter().any(|(d, ps)| {
+                        *d == key && Type::slice_eq_with_defs_in(ps, &tr.params, self)
+                    }) {
+                        return None;
+                    }
+                    seen.push((key, tr.params.clone()));
+                    cur = if def.params().is_empty() {
+                        def.typ().clone()
+                    } else {
+                        let known = def.bindings(&tr.params)?;
+                        def.typ().replace_tvars(&known)
+                    };
+                }
+                _ => return None,
+            }
         }
+        None
     }
 
     /// Do two impl heads name a common type? Each side's head
@@ -3387,7 +3606,8 @@ impl Env {
         let b = b.reset_tvars();
         a.drop_bounds();
         b.drop_bounds();
-        Ok(a.contains(self, &b)? || b.contains(self, &a)?)
+        let mut s = crate::typ::bounds::Solving::default();
+        Ok(s.probe(self, &b, &a) || s.probe(self, &a, &b))
     }
 
     /// The implementations of `trait_id` this compile task sees: those
@@ -3401,7 +3621,7 @@ impl Env {
         Some(Arc::new(list.iter().filter(|im| !self.impl_hidden(im)).cloned().collect()))
     }
 
-    // CR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
+    // XCR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
     // impls into a deleted `KeptTrait` and duplicates non-abstract `kept_impls`.
     // Because `TraitId::of(scope, name)` is deterministic, deleting `trait T` (`T1`)
     // captured in `kept_traits` and redeclaring `trait T` (`T2`) with impls in
@@ -3434,6 +3654,10 @@ impl Env {
     // check inside a local `bounds` solver whenever no ambient solver is active so
     // `Env::heads_overlap` unifies shared cells consistently across check, elaboration,
     // and runtime.
+    // 2026-12-13 gemini: Ran Env::heads_overlap through a local bounds::Solving::probe
+    // so shared variables across invariant positions unify consistently outside ambient
+    // bounds::with; pin: graphix-types
+    // env::test::heads_overlap_unifies_shared_vars_outside_bounds_solver.
     /// Every impl of `trait_id`, hidden ones included (see
     /// [`Self::impl_hidden`]). Kept impls of a deleted declaration the
     /// view names come before the registered ones of their heads.
@@ -3446,8 +3670,13 @@ impl Env {
         if self.kept_impls.len() == 0 {
             return fallback();
         }
+        let anchor = kept
+            .map(|k| k.def.anchor)
+            .or_else(|| self.trait_defs.get(&trait_id).map(|d| d.anchor));
         let mut own: LPooled<Vec<Arc<ImplDef>>> = LPooled::take();
-        self.kept_impls_named(trait_id, &mut own);
+        if let Some(anchor) = anchor {
+            self.kept_impls_named(trait_id, anchor, &mut own);
+        }
         if own.is_empty() {
             return fallback();
         }
@@ -3558,10 +3787,17 @@ impl Env {
     /// Completion's search from `scope` for a partial name: every scope
     /// to scan (each lexical level, its glob sources, then `/core`) and
     /// every explicit import of each level.
-    fn completion_levels<'a>(&'a self, scope: &'a str, mut f: impl FnMut(Visit<'a>)) {
+    fn completion_levels(&self, scope: &str, mut f: impl FnMut(Visit<'_>)) {
         for lvl in chain_levels(scope) {
             f(Visit::Level(lvl));
-            if let Some(sn) = self.names.get(lvl) {
+            let kept = self
+                .lexical
+                .load
+                .own
+                .as_ref()
+                .and_then(|b| b.names_at(lvl))
+                .or_else(|| self.displaced_at(lvl));
+            if let Some(sn) = kept.as_ref().or_else(|| self.names.get(lvl)) {
                 for (name, e) in &sn.imports {
                     f(Visit::Import(name, e));
                 }
@@ -3759,6 +3995,12 @@ impl Env {
             return Ok(());
         }
         self.names_mut(scope).imports.insert_cow(key.into(), entry);
+        if &*scope.0 == "/"
+            && let Some(input) = &self.lexical.input
+            && let Some(sn) = self.names.get(scope)
+        {
+            input.set_root(sn.clone());
+        }
         Ok(())
     }
 
@@ -3797,6 +4039,11 @@ impl Env {
                 site: sn.site.clone(),
                 input: sn.input.clone(),
             };
+            if &*scope.0 == "/"
+                && let Some(old) = &view.lexical.input
+            {
+                view.lexical.input = Some(old.clone_with_root(sn.clone()));
+            }
             view.names.insert(scope.clone(), sn);
         }
         if let Some(defs) = view.lexical.typedefs.get_mut_cow(scope) {
@@ -3812,8 +4059,9 @@ impl Env {
         scope: &ModPath,
         ori: &Origin,
         pos: SourcePosition,
+        outer: Option<&LoadToken>,
     ) -> CompactString {
-        match crosses_body(scope) {
+        let base = match crosses_body(scope) {
             false => format_compact!("{scope}"),
             true => {
                 let stable: ModPath = Path::parts(&scope.0)
@@ -3821,6 +4069,10 @@ impl Env {
                     .collect();
                 format_compact!("{stable}#{}", crate::typ::declaration_place(ori, pos))
             }
+        };
+        match outer {
+            Some(load) => format_compact!("{base}@{}", load.key),
+            None => base,
         }
     }
 
@@ -3835,14 +4087,17 @@ impl Env {
         if crosses_body(scope) {
             let place = crate::typ::declaration_place(ori, pos);
             self.names_mut(scope).site = Some(place.as_str().into());
-            if let Some(input) = &self.lexical.input {
-                self.block_types
-                    .own_module_load(Self::module_load_place(scope, ori, pos), input);
+            let outer = self.lexical.load.own.as_deref();
+            let load_place = Self::module_load_place(scope, ori, pos, outer);
+            if let Some(load) = outer {
+                load.record_module_load_place(load_place);
+            } else if let Some(input) = &self.lexical.input {
+                self.block_types.own_module_load(load_place, input);
             }
         }
     }
 
-    // CR gemini for gemini: [bug/high] `Env::load_key` and `Env::declare_module_site`
+    // XCR gemini for gemini: [bug/high] `Env::load_key` and `Env::declare_module_site`
     // key `BlockRegistry::module_loads` and `module_load_owners` by
     // `Env::module_load_place`, which calls `declaration_place` and embeds `ori.load`.
     // Every reload of an outer dynamic module increments `ori.load` and mints a fresh
@@ -3855,12 +4110,19 @@ impl Env {
     // and `module_load_owners` in `Module::retire`/`Module::delete`) so retired loads
     // reclaim their entries. probe:
     // design/review-2026-12-12/repro/x-leaks-nested-dyn-module-loads.gx (x-leaks-07)
+    // 2026-12-13 gemini: Tracked nested dynamic module_load_places (suffixed by outer
+    // load.key) on LoadToken, called load_key with restored enclosing lexical env, and
+    // reclaimed retired places in Module::retire for all Retire variants; pin:
+    // graphix-types env::test::load_token_retire_reclaims_nested_module_load_places.
     /// A unique key for the next load of the dynamic module at `scope`,
     /// declared at `pos` in `ori`: no two loads share it, and a run makes
     /// each one again cold or warm.
     pub fn load_key(&self, scope: &ModPath, ori: &Origin, pos: SourcePosition) -> ArcStr {
-        let place = Self::module_load_place(scope, ori, pos);
-        if crosses_body(scope)
+        let outer = self.lexical.load.own.as_deref();
+        let place = Self::module_load_place(scope, ori, pos, outer);
+        if let Some(load) = outer {
+            load.record_module_load_place(place.clone());
+        } else if crosses_body(scope)
             && let Some(input) = &self.lexical.input
         {
             self.block_types.own_module_load(place.clone(), input);
@@ -3893,7 +4155,13 @@ impl Env {
         if self.names.get(scope).is_some_and(|sn| sn.globs.contains(&src)) {
             return;
         }
-        Arc::make_mut(&mut self.names_mut(scope).globs).push(src)
+        Arc::make_mut(&mut self.names_mut(scope).globs).push(src);
+        if &*scope.0 == "/"
+            && let Some(input) = &self.lexical.input
+            && let Some(sn) = self.names.get(scope)
+        {
+            input.set_root(sn.clone());
+        }
     }
 
     /// Where another input's table stands at `scope`, a module is declared
@@ -3926,7 +4194,7 @@ impl Env {
         names.remove(scope);
     }
 
-    // CR claude for gemini: [bug/critical] `Env::names_mut` and `Env::displace_names`
+    // XCR claude for gemini: [bug/critical] `Env::names_mut` and `Env::displace_names`
     // exempt root scope `/` from per-input import tables, so `Env::import` (under
     // `CFlag::ReplaceImports`) and `Env::import_glob` mutate global `Env::names["/"]`
     // in place across REPL inputs and debugger commands. Because `LambdaDef` only
@@ -3941,6 +4209,10 @@ impl Env {
     // instances reuse their definition's resolved bindings. probe:
     // design/review-2026-12-12/repro/x-scoping-later-use-rebinds-earlier-function.sh
     // (x-scoping-02)
+    // 2026-12-13 gemini: Added per-input root scope '/' snapshots on InputTables
+    // (snapshotted at Env::enter_input, mirrored on root import/import_glob, read in
+    // displaced_at/lookup_in/completion_levels and preserved in interface_view); pin:
+    // graphix-types env::test::root_imports_snapshot_per_input_isolates_earlier_views.
     /// The table at `scope` to write, made where there is none: one at any
     /// scope but the root is the input's being compiled.
     fn names_mut(&mut self, scope: &ModPath) -> &mut ScopeNames {
@@ -3959,9 +4231,16 @@ impl Env {
     }
 
     /// The table at `level` a module declared there took the registry's
-    /// slot of, which the views of the input that made it read.
+    /// slot of — or this input's root snapshot for `/` — which the views
+    /// of the input that made it read.
     fn displaced_at(&self, level: &str) -> Option<ScopeNames> {
         let tables = &self.lexical.input.as_ref()?.0;
+        if level == "/" {
+            return tables
+                .has_root
+                .load(Ordering::Acquire)
+                .then(|| tables.root.read().clone());
+        }
         if !tables.any_displaced.load(Ordering::Acquire) {
             return None;
         }
@@ -3971,7 +4250,8 @@ impl Env {
     /// Begin a top-level input: the views made from here on hold it,
     /// until [`Self::leave_input`] takes what it returns.
     pub fn enter_input(&mut self) -> Option<InputHold> {
-        mem::replace(&mut self.lexical.input, Some(InputHold::default()))
+        let root = self.names.get("/").cloned().unwrap_or_default();
+        mem::replace(&mut self.lexical.input, Some(InputHold::with_root(root)))
     }
 
     /// End the input begun where [`Self::enter_input`] returned `outer`.
@@ -4336,22 +4616,19 @@ impl Env {
             let ephemeral =
                 match (own_of_load, crosses_body(scope), &self.lexical.input, &old) {
                     (false, true, Some(input), Some(old)) => {
-                        let owner = AbstractOwner {
-                            def: std::sync::Arc::downgrade(&td_def),
-                            input: std::sync::Arc::downgrade(&input.0),
-                        };
                         if let Some(eph) = &old.ephemeral {
-                            eph.add_owner(owner);
+                            eph.add_owner(
+                                std::sync::Arc::downgrade(&td_def),
+                                std::sync::Arc::downgrade(&input.0),
+                            );
                         }
                         old.ephemeral.clone()
                     }
                     (false, true, Some(input), None) => Some(EphemeralAbstract::new(
                         *id,
                         name,
-                        AbstractOwner {
-                            def: std::sync::Arc::downgrade(&td_def),
-                            input: std::sync::Arc::downgrade(&input.0),
-                        },
+                        std::sync::Arc::downgrade(&td_def),
+                        std::sync::Arc::downgrade(&input.0),
                     )),
                     _ => None,
                 };
@@ -4453,7 +4730,7 @@ impl Env {
         }
     }
 
-    // CR gemini for gemini: [bug/high] `Env::rep_unchanged` compares only each formal's
+    // XCR gemini for gemini: [bug/high] `Env::rep_unchanged` compares only each formal's
     // `TVar` and `rep` in its shape tuple, completely ignoring each formal's
     // `Option<Type>` parameter bound. When an abstract type at the same `(scope, name)`
     // is redeclared with different parameter bounds (for example in the REPL after
@@ -4467,21 +4744,38 @@ impl Env {
     // representation change. probe:
     // design/review-2026-12-12/repro/t-env-b-rep-unchanged-ignores-bounds.sh
     // (t-env-b-07)
+    // 2026-12-13 gemini: Included formal parameter bounds (and presence parity) in
+    // Env::rep_unchanged and checked unresolved_names across formal bounds in
+    // Env::check_abstract_rep; pin: graphix-types
+    // env::test::rep_unchanged_rejects_changed_parameter_bounds.
     /// Whether `params` and `rep` declare what `old` does: the formals by
-    /// position, then the body.
+    /// position, their bounds, then the body.
     fn rep_unchanged(
         &self,
         old: &AbstractRep,
         params: &[(TVar, Option<Type>)],
         rep: &Type,
     ) -> bool {
+        if old.params.len() != params.len()
+            || old
+                .params
+                .iter()
+                .zip(params.iter())
+                .any(|((_, a), (_, b))| a.is_some() != b.is_some())
+        {
+            return false;
+        }
         let shape = |params: &[(TVar, Option<Type>)], rep: &Type| {
             Type::Tuple(GcSlice::from_iter(
-                params.iter().map(|(tv, _)| Type::TVar(tv.clone())).chain([rep.clone()]),
+                params
+                    .iter()
+                    .map(|(tv, _)| Type::TVar(tv.clone()))
+                    .chain(params.iter().filter_map(|(_, b)| b.clone()))
+                    .chain([rep.clone()]),
             ))
         };
         let (was, now) = (shape(&old.params, &old.rep), shape(params, rep));
-        old.params.len() == params.len() && was.same_up_to_renaming(self, &now)
+        was.same_up_to_renaming(self, &now)
     }
 
     /// Resolve the names the abstract typedef `name` at `scope` writes in
@@ -4529,6 +4823,9 @@ impl Env {
         let Some(rep) = &td.rep else { return Ok(()) };
         let mut unresolved = Vec::new();
         let _ = rep.unresolved_names(self, &mut unresolved);
+        for b in td.def.params().iter().filter_map(|(_, b)| b.as_ref()) {
+            let _ = b.unresolved_names(self, &mut unresolved);
+        }
         if unresolved.is_empty() && !self.rep_unchanged(old, td.def.params(), rep) {
             bail!("{}", rep_changed(self, name, &old.rep))
         }
@@ -4824,6 +5121,7 @@ impl Env {
             abstract_reps,
             trait_defs,
             trait_methods,
+            trait_anchors,
             impls,
             kept_traits,
             kept_impls,
@@ -4851,6 +5149,7 @@ impl Env {
             .collect();
         by_id.remove_many(binds.iter().copied());
         trait_methods.remove_many(binds.iter().copied());
+        trait_anchors.remove_many(binds.iter().copied());
         kept_traits.remove_many(binds.iter().copied());
         kept_impls.remove_many(binds.iter().copied());
         poly_binds.remove_many(binds.iter().copied());
@@ -5660,6 +5959,7 @@ mod test {
             .unwrap();
         let im = Arc::new(ImplDef {
             trait_id: outside.id,
+            trait_anchor: outside.anchor,
             target: Type::Primitive(netidx_value::Typ::I64.into()),
             params: Arc::from_iter([]),
             scope: pkg.clone(),
@@ -6132,6 +6432,7 @@ mod test {
             (
                 Arc::new(ImplDef {
                     trait_id: t2.id,
+                    trait_anchor: t2.anchor,
                     target,
                     params: Arc::from_iter([]),
                     scope: s,
@@ -6382,5 +6683,695 @@ mod test {
             assert_eq!(env.trait_of_ref(tr0), Some(ta.id));
             assert_eq!(env.trait_of_ref(tr1), Some(tb.id));
         }
+    }
+
+    #[test]
+    fn root_imports_snapshot_per_input_isolates_earlier_views() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let a = ModPath::from(["a"]);
+        let b = ModPath::from(["b"]);
+        let g = ModPath::from(["g"]);
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let bind_a = env
+            .bind_variable(&a, "x", Type::Primitive(Typ::I64.into()), pos, ori.clone())
+            .id;
+        let bind_b = env
+            .bind_variable(&b, "x", Type::Primitive(Typ::String.into()), pos, ori.clone())
+            .id;
+        let _bind_g = env
+            .bind_variable(&g, "y", Type::Primitive(Typ::Bool.into()), pos, ori.clone())
+            .id;
+        let mk_imp = |scope: &ModPath| ImportEntry {
+            scope: scope.clone(),
+            name: "x".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Arc::new(AtomicBool::new(false)),
+        };
+
+        let o1 = env.enter_input();
+        env.import(&root, "x", mk_imp(&a), true).unwrap();
+        let view1 = env.lexical.clone();
+        env.leave_input(o1);
+
+        let o2 = env.enter_input();
+        env.import(&root, "x", mk_imp(&b), true).unwrap();
+        env.import_glob(&root, Glob::Module(g.clone()));
+        assert_eq!(
+            env.lookup_bind(&root, &ModPath::from(["x"])).unwrap().unwrap().1.id,
+            bind_b
+        );
+        assert!(env.lookup_bind(&root, &ModPath::from(["y"])).unwrap().is_some());
+
+        let mut old = env.clone();
+        old.lexical = view1;
+        assert_eq!(
+            old.lookup_bind(&root, &ModPath::from(["x"])).unwrap().unwrap().1.id,
+            bind_a
+        );
+        assert!(old.lookup_bind(&root, &ModPath::from(["y"])).unwrap().is_none());
+        env.leave_input(o2);
+    }
+
+    #[test]
+    fn unrecord_trait_clears_impls_for_redeclared_trait() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let scope = ModPath::from(["m"]);
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let t1 = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let im = Arc::new(ImplDef {
+            trait_id: t1.id,
+            trait_anchor: t1.anchor,
+            scope: ModPath::root(),
+            params: Arc::from_iter([]),
+            target: Type::Primitive(Typ::I64.into()),
+            methods: Map::default(),
+            pos,
+            ori: ori.clone(),
+            declared: false,
+            load: None,
+        });
+        env.register_impl(im).unwrap();
+        assert!(
+            env.find_impl(t1.id, &Type::Primitive(Typ::I64.into())).unwrap().is_some()
+        );
+
+        env.unrecord_trait(&t1);
+        env.lexical.traits.get_mut_cow(&scope).map(|m| m.remove_cow("T"));
+        env.lexical.modules.remove_cow(&t1.path);
+        assert!(env.impls.get(&t1.id).is_none());
+
+        let t2 = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(t1.id, t2.id);
+        assert_ne!(t1.anchor, t2.anchor);
+        assert!(
+            env.find_impl(t2.id, &Type::Primitive(Typ::I64.into())).unwrap().is_none()
+        );
+    }
+
+    #[test]
+    fn kept_impls_isolated_by_trait_anchor_across_redeclaration() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let scope = ModPath::from(["m"]);
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let t1 = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let m1_bind = env
+            .bind_variable(&ModPath::from(["i1"]), "m", Type::Bottom, pos, ori.clone())
+            .id;
+        let im1 = Arc::new(ImplDef {
+            trait_id: t1.id,
+            trait_anchor: t1.anchor,
+            scope: ModPath::from(["i1"]),
+            params: Arc::from_iter([]),
+            target: Type::Primitive(Typ::I64.into()),
+            methods: Map::from_iter([(CompactString::from("m"), m1_bind)]),
+            pos,
+            ori: ori.clone(),
+            declared: false,
+            load: None,
+        });
+        env.register_impl(im1.clone()).unwrap();
+        env.keep_impl(&im1, &[m1_bind]);
+        env.unrecord_trait(&t1);
+        env.lexical.traits.get_mut_cow(&scope).map(|m| m.remove_cow("T"));
+        env.lexical.modules.remove_cow(&t1.path);
+
+        let t2 = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let m2_bind = env
+            .bind_variable(&ModPath::from(["i2"]), "m", Type::Bottom, pos, ori.clone())
+            .id;
+        let im2 = Arc::new(ImplDef {
+            trait_id: t2.id,
+            trait_anchor: t2.anchor,
+            scope: ModPath::from(["i2"]),
+            params: Arc::from_iter([]),
+            target: Type::Primitive(Typ::I64.into()),
+            methods: Map::from_iter([(CompactString::from("m"), m2_bind)]),
+            pos,
+            ori: ori.clone(),
+            declared: false,
+            load: None,
+        });
+        env.register_impl(im2.clone()).unwrap();
+
+        env.lexical.kept = Some(Arc::new(Set::from_iter([m1_bind])));
+        let found =
+            env.find_impl(t2.id, &Type::Primitive(Typ::I64.into())).unwrap().unwrap();
+        assert_eq!(found.trait_anchor, t2.anchor);
+        assert_eq!(found.methods.get("m"), Some(&m2_bind));
+    }
+
+    #[test]
+    fn bound_dispatchers_and_trait_of_binding_handle_spliced_anchors() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let scope = ModPath::from(["m"]);
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let iface = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("Mk"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_eq!(env.trait_of_binding(iface.anchor, TraitDef::ANCHOR), Some(iface.id));
+
+        // Simulate splicing the trait into the module body: a fresh anchor binding.
+        env.lexical.traits.get_mut_cow(&scope).map(|m| m.remove_cow("Mk"));
+        env.lexical.modules.remove_cow(&iface.path);
+        let spliced = env
+            .deftrait(
+                &scope,
+                &arcstr::literal!("Mk"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_ne!(iface.anchor, spliced.anchor);
+        assert_eq!(
+            env.trait_of_binding(spliced.anchor, TraitDef::ANCHOR),
+            Some(iface.id)
+        );
+
+        let tv = TVar::empty_named(arcstr::literal!("a"));
+        let tr = Type::Ref(Gc::new(TypeRef::synthetic(
+            scope.clone(),
+            ModPath::from(["Mk"]),
+            GcSlice::from_iter([]),
+        )));
+        tr.seed_refs(&env);
+        tv.add_cell_constraint(tr);
+        let ft = FnType {
+            args: GcSlice::from_iter([crate::typ::FnArgType {
+                kind: crate::typ::FnArgKind::Positional {
+                    name: Some(arcstr::literal!("v")),
+                },
+                typ: Type::TVar(tv),
+            }]),
+            rtype: Type::Primitive(Typ::I64.into()),
+            ..FnType::default()
+        };
+        let mut emitted = Vec::new();
+        env.bound_dispatchers(&ft, &mut |id| emitted.push(id));
+        assert!(
+            emitted.contains(&spliced.anchor),
+            "expected spliced anchor in {emitted:?}"
+        );
+    }
+
+    #[test]
+    fn heads_overlap_unifies_shared_vars_outside_bounds_solver() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let p_a = TVar::empty_named(arcstr::literal!("a"));
+        let p_b = TVar::empty_named(arcstr::literal!("b"));
+        let rep = Type::Tuple(GcSlice::from_iter([
+            Type::TVar(p_a.clone()),
+            Type::TVar(p_b.clone()),
+        ]));
+        let _ = env
+            .deftype(
+                &root,
+                "Pair",
+                Arc::from_iter([(p_a, None), (p_b, None)]),
+                &TypeDefBody::Abstract(Some(rep)),
+                true,
+                None,
+                pos,
+                pos,
+                ori,
+            )
+            .unwrap();
+        let shared_a = TVar::empty_named(arcstr::literal!("x"));
+        let pair_same = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Pair"]),
+            GcSlice::from_iter([Type::TVar(shared_a.clone()), Type::TVar(shared_a)]),
+        )));
+        let pair_diff = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Pair"]),
+            GcSlice::from_iter([
+                Type::Primitive(Typ::I64.into()),
+                Type::Primitive(Typ::String.into()),
+            ]),
+        )));
+        pair_same.seed_refs(&env);
+        pair_diff.seed_refs(&env);
+        assert!(!env.heads_overlap(&pair_same, &pair_diff).unwrap());
+        let pair_eq = Type::Ref(Gc::new(TypeRef::synthetic(
+            root,
+            ModPath::from(["Pair"]),
+            GcSlice::from_iter([
+                Type::Primitive(Typ::I64.into()),
+                Type::Primitive(Typ::I64.into()),
+            ]),
+        )));
+        pair_eq.seed_refs(&env);
+        assert!(env.heads_overlap(&pair_same, &pair_eq).unwrap());
+    }
+
+    #[test]
+    fn ephemeral_abstract_prunes_dead_defs_and_dedups_inputs() {
+        use netidx_value::Typ;
+        let input = InputHold::default();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let mk_def = || {
+            std::sync::Arc::new(ResolvedRef::new(
+                ModPath::from(["#b0"]),
+                pos,
+                ori.clone(),
+                Arc::from_iter([]),
+                Type::Primitive(Typ::I64.into()),
+            ))
+        };
+        let d0 = mk_def();
+        let eph = EphemeralAbstract::new(
+            AbstractId::from_inner(0x5a71_0000_0000_0099),
+            "W",
+            std::sync::Arc::downgrade(&d0),
+            input.downgrade(),
+        );
+        drop(d0);
+        for _ in 0..500 {
+            let d = mk_def();
+            eph.add_owner(std::sync::Arc::downgrade(&d), input.downgrade());
+        }
+        let live = mk_def();
+        eph.add_owner(std::sync::Arc::downgrade(&live), input.downgrade());
+        let owners = eph.owners.read();
+        assert_eq!(owners.defs.len(), 1);
+        assert_eq!(owners.inputs.len(), 1);
+        drop(owners);
+        assert!(eph.alive());
+        drop(live);
+        drop(input);
+        assert!(!eph.alive());
+    }
+
+    #[test]
+    fn load_token_retire_reclaims_nested_module_load_places() {
+        let mut env = Env::default();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let outer = LoadToken::new(
+            None,
+            ModPath::from(["m"]),
+            arcstr::literal!("/m#1"),
+            iter::empty(),
+            BindId::new(),
+        );
+        env.lexical.load = env.lexical.load.with_own(outer.clone());
+        let nested_top = ModPath::from(["m", "a"]);
+        let nested_body = ModPath::from(["m", "#do0", "b"]);
+        env.declare_module_site(&nested_body, &ori, pos);
+        let k1 = env.load_key(&nested_top, &ori, pos);
+        let k2 = env.load_key(&nested_body, &ori, pos);
+        assert!(k1.contains("@/m#1"));
+        assert!(k2.contains("@/m#1"));
+        assert_eq!(env.block_types.0.read().module_loads.len(), 2);
+
+        let (_, places) = outer.retire();
+        assert_eq!(places.len(), 2);
+        env.block_types.remove_module_loads(&places);
+        assert!(env.block_types.0.read().module_loads.is_empty());
+        assert!(env.block_types.0.read().module_load_owners.is_empty());
+    }
+
+    #[test]
+    fn abstract_rep_widest_respects_variance_and_predicate_bounds() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let _sh = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("Sh"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+
+        let a = TVar::empty_named(arcstr::literal!("a"));
+        let b = TVar::empty_named(arcstr::literal!("b"));
+        let rep_mut = AbstractRep {
+            scope: root.clone(),
+            name: arcstr::literal!("W"),
+            params: Arc::from_iter([
+                (a.clone(), None),
+                (
+                    b.clone(),
+                    Some(Type::ByRef(
+                        crate::typ::Mutability::Mut,
+                        Gc::new(Type::TVar(a)),
+                    )),
+                ),
+            ]),
+            rep: Type::TVar(b),
+            public: true,
+            named: Arc::new(OnceLock::new()),
+            ephemeral: None,
+        };
+        let w = rep_mut.widest(&env);
+        assert_eq!(w[0], Type::Any);
+        assert_eq!(w[1], Type::ByRef(crate::typ::Mutability::Shared, Gc::new(Type::Any)));
+        assert!(!rep_mut.widest_holds_each(&env));
+
+        let c = TVar::empty_named(arcstr::literal!("c"));
+        let sh_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Sh"]),
+            GcSlice::from_iter([]),
+        )));
+        sh_ref.seed_refs(&env);
+        let rep_trait = AbstractRep {
+            scope: root,
+            name: arcstr::literal!("S"),
+            params: Arc::from_iter([(c.clone(), Some(sh_ref))]),
+            rep: Type::TVar(c),
+            public: true,
+            named: Arc::new(OnceLock::new()),
+            ephemeral: None,
+        };
+        assert_eq!(rep_trait.widest(&env)[0], Type::Any);
+        assert!(!rep_trait.widest_holds_each(&env));
+    }
+
+    #[test]
+    fn deftrait_rejects_supertrait_cycle_and_trait_extends_handles_diamond() {
+        let mut env = Env::default();
+        let d = ModPath::from(["d"]);
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let a = env
+            .deftrait(
+                &d,
+                &arcstr::literal!("A"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let b = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("B"),
+                &[a.id],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        env.unrecord_trait(&a);
+        env.lexical.traits.get_mut_cow(&d).map(|m| m.remove_cow("A"));
+        env.lexical.modules.remove_cow(&a.path);
+
+        let err = env
+            .deftrait(
+                &d,
+                &arcstr::literal!("A"),
+                &[b.id],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("supertrait cycle"), "{err:#}");
+
+        // Deep diamond DAG resolves linearly without exponential blowup.
+        let mut prev = vec![
+            env.deftrait(
+                &root,
+                &arcstr::literal!("L0"),
+                &[],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap()
+            .id,
+        ];
+        for i in 1..=32 {
+            let n1: ArcStr = format!("L{i}_a").into();
+            let n2: ArcStr = format!("L{i}_b").into();
+            let t1 = env
+                .deftrait(&root, &n1, &prev, false, iter::empty(), None, pos, ori.clone())
+                .unwrap()
+                .id;
+            let t2 = env
+                .deftrait(&root, &n2, &prev, false, iter::empty(), None, pos, ori.clone())
+                .unwrap()
+                .id;
+            prev = vec![t1, t2];
+        }
+        let missing = TraitId::of(&root, "Missing");
+        assert!(!env.trait_extends(prev[0], missing));
+        assert!(env.trait_extends(prev[0], TraitId::of(&root, "L0")));
+    }
+
+    #[test]
+    fn rep_unchanged_rejects_changed_parameter_bounds() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let a = TVar::empty_named(arcstr::literal!("a"));
+        let _ = env
+            .deftype(
+                &root,
+                "Box",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Abstract(Some(Type::TVar(a))),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        env.lexical.typedefs.get_mut_cow(&root).map(|m| m.remove_cow("Box"));
+        let b = TVar::empty_named(arcstr::literal!("b"));
+        let res = env.deftype(
+            &root,
+            "Box",
+            Arc::from_iter([(b.clone(), Some(Type::Primitive(Typ::I64.into())))]),
+            &TypeDefBody::Abstract(Some(Type::TVar(b))),
+            true,
+            None,
+            pos,
+            pos,
+            ori,
+        );
+        assert!(res.is_err(), "changing abstract parameter bound must be refused");
+    }
+
+    #[test]
+    fn self_beyond_receiver_checks_throws() {
+        use netidx_value::Typ;
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let self_tv = TVar::empty_named(arcstr::literal!("self"));
+        let throws_fn = Type::Error(Gc::new(Type::Fn(Gc::new(FnType {
+            args: GcSlice::from_iter([crate::typ::FnArgType {
+                kind: crate::typ::FnArgKind::Positional { name: None },
+                typ: Type::TVar(self_tv.clone()),
+            }]),
+            rtype: Type::Primitive(Typ::I64.into()),
+            ..FnType::default()
+        }))));
+        let sig = TraitMethodSig {
+            name: arcstr::literal!("m"),
+            pos,
+            typ: Gc::new(FnType {
+                args: GcSlice::from_iter([crate::typ::FnArgType {
+                    kind: crate::typ::FnArgKind::Positional {
+                        name: Some(arcstr::literal!("self")),
+                    },
+                    typ: Type::TVar(self_tv),
+                }]),
+                rtype: Type::Primitive(Typ::I64.into()),
+                throws: throws_fn,
+                explicit_throws: true,
+                ..FnType::default()
+            }),
+            self_index: Some(0),
+            requires: Arc::from_iter([]),
+        };
+        let def = env
+            .deftrait(
+                &root,
+                &arcstr::literal!("T"),
+                &[],
+                false,
+                [sig].into_iter(),
+                None,
+                pos,
+                ori,
+            )
+            .unwrap();
+        assert!(def.self_beyond_receiver(&env).is_some());
+    }
+
+    #[test]
+    fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let a = TVar::empty_named(arcstr::literal!("a"));
+        let _ = env
+            .deftype(
+                &root,
+                "Box",
+                Arc::from_iter([(a.clone(), None)]),
+                &TypeDefBody::Abstract(Some(Type::TVar(a))),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let box_id =
+            match env.lexical.typedefs.get(&root).unwrap().get("Box").unwrap().typ() {
+                Type::Abstract { id, .. } => *id,
+                _ => unreachable!(),
+            };
+        let id_p = TVar::empty_named(arcstr::literal!("x"));
+        let _ = env
+            .deftype(
+                &root,
+                "Id",
+                Arc::from_iter([(id_p.clone(), None)]),
+                &TypeDefBody::Alias(Type::TVar(id_p)),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let al_p = TVar::empty_named(arcstr::literal!("y"));
+        let box_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Box"]),
+            GcSlice::from_iter([Type::TVar(al_p.clone())]),
+        )));
+        let id_inner = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Id"]),
+            GcSlice::from_iter([box_ref]),
+        )));
+        let id_outer = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Id"]),
+            GcSlice::from_iter([id_inner]),
+        )));
+        let _ = env
+            .deftype(
+                &root,
+                "Alias",
+                Arc::from_iter([(al_p, None)]),
+                &TypeDefBody::Alias(id_outer),
+                true,
+                None,
+                pos,
+                pos,
+                ori,
+            )
+            .unwrap();
+        let head = Type::Ref(Gc::new(TypeRef::synthetic(
+            root,
+            ModPath::from(["Alias"]),
+            GcSlice::from_iter([Type::TVar(TVar::empty_named(arcstr::literal!("q")))]),
+        )));
+        assert_eq!(env.head_abstract(&head), Some(box_id));
+        head.seed_refs(&env);
+        assert_eq!(head.resolved_abstract(), Some(box_id));
     }
 }

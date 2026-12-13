@@ -470,10 +470,14 @@ impl Mirror {
         else {
             return;
         };
+        let Some(def) = self.env.trait_def(trait_id) else {
+            return;
+        };
         let mut params = AHashMap::default();
         target.collect_tvars(&mut params);
         let _ = self.env.register_impl(Arc::new(ImplDef {
             trait_id,
+            trait_anchor: def.anchor,
             target,
             params: Arc::from_iter(params.into_values()),
             scope: ModPath::root(),

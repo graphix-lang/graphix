@@ -2077,3 +2077,50 @@ let stepped = seq total {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn warm_image_static_module_delete_preserves_scope_names() -> Result<()> {
+    let mk_vfs = || -> Vec<std::sync::Arc<dyn ModuleResolver>> {
+        vec![VfsResolver::new(ahash::AHashMap::from_iter([
+            (
+                netidx_core::path::Path::from("/m.gxi"),
+                VfsEntry::from(literal!("val f: fn(x: Array<'a>) -> i64;")),
+            ),
+            (
+                netidx_core::path::Path::from("/m.gx"),
+                VfsEntry::from(literal!("use array::len;\nlet f = |x| len(x);")),
+            ),
+        ]))]
+    };
+    let program = r#"
+        let xs = [1, 2];
+        let trigger = 0;
+        let out = array::map(xs, |e| {
+            mod m;
+            let f: [fn(x: Array<i64>) -> i64, null] = null;
+            f <- e ~ m::f;
+            select trigger {
+                t@ 2 => (t ~ f)$([1, 2, e]),
+                _ => 0
+            }
+        });
+        let step = 0;
+        step <- select step { 0 => 1, 1 => 2, _ => never() };
+        xs <- select step { 1 => [1], _ => never() };
+        trigger <- select step { 2 => 2, _ => never() };
+        select (step, out) { (2, [3]) => 3, _ => never() }
+    "#;
+    let (cold, mut cold_rx, image) =
+        start_cold(program, BitFlags::empty(), mk_vfs(), |_| {}).await?;
+    let cold_vals = first_values(&cold.rt, &mut cold_rx).await?;
+    assert_eq!(cold_vals, vec![Value::I64(3)]);
+    cold.shutdown().await;
+
+    let (warm, mut warm_rx) =
+        start_warm(image, BitFlags::empty(), mk_vfs(), None, |_| {}).await?;
+    let _program = warm.rt.program().await?.expect("program restored");
+    let warm_vals = first_values(&warm.rt, &mut warm_rx).await?;
+    assert_eq!(warm_vals, vec![Value::I64(3)]);
+    warm.shutdown().await;
+    Ok(())
+}

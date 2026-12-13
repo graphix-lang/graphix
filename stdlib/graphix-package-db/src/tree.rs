@@ -536,7 +536,10 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
     #[derive(Default)]
     struct Graph {
         nodes: Vec<RNode>,
-        refs: AHashMap<(usize, graphix_compiler::GcSlice<Type>), usize>,
+        refs: AHashMap<
+            (graphix_compiler::typ::TypeDefId, graphix_compiler::typ::DefSlice),
+            usize,
+        >,
     }
 
     impl Graph {
@@ -576,7 +579,12 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
                     if let Some(def) = tr.resolve_in(env)
                         && let Ok(body) = t.lookup_ref(env)
                     {
-                        let key = (&*def as *const _ as usize, tr.params.clone());
+                        let key = (
+                            def.def_key(),
+                            graphix_compiler::typ::DefSlice::from_filled(
+                                tr.params.clone(),
+                            ),
+                        );
                         if let Some(&id) = self.refs.get(&key) {
                             return id;
                         }

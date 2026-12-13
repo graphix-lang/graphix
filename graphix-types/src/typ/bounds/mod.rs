@@ -618,7 +618,7 @@ impl Use {
 struct Unfold {
     a: Type,
     b: Type,
-    defs: (Option<usize>, Option<usize>),
+    defs: (Option<super::TypeDefId>, Option<super::TypeDefId>),
     /// The print of each side, of a pair met among more than a few.
     prints: Option<(Print, Print)>,
 }
@@ -633,7 +633,7 @@ impl Unfold {
     }
 
     fn is(&self, other: &Unfold) -> bool {
-        let apart = |x: Option<usize>, y: Option<usize>| matches!((x, y), (Some(x), Some(y)) if x != y);
+        let apart = |x: Option<super::TypeDefId>, y: Option<super::TypeDefId>| matches!((x, y), (Some(x), Some(y)) if x != y);
         let (mine, theirs) = (self.prints.unzip(), other.prints.unzip());
         !apart(self.defs.0, other.defs.0)
             && !apart(self.defs.1, other.defs.1)
@@ -809,7 +809,7 @@ pub struct Solving {
     /// How many expansions each `(def_a, def_b)` key pair has performed in the
     /// current outermost [`Self::unfolded`] walk; each pair is capped at
     /// [`WALK_PAIRS`].
-    unfold_steps: AHashMap<(Option<usize>, Option<usize>), usize>,
+    unfold_steps: AHashMap<(Option<super::TypeDefId>, Option<super::TypeDefId>), usize>,
     /// What each cell has had added since the outermost attempt began, in
     /// order, each the last of its list when added: a failed attempt takes
     /// its own back.

@@ -10,7 +10,7 @@ use crate::{
     BindId,
     env::{
         AbstractRep, ActiveLoads, Bind, BlockNames, BlockType, BlockTypes, Env, ImplDef,
-        ImportEntry, Lexical, Map, TraitDef, TypeDef,
+        ImportEntry, Lexical, Map, ScopeNames, TraitDef, TypeDef,
     },
     expr::ModPath,
     shared_map::{self, RelocatedMap, RelocatedSet, SharedMap, SharedSet},
@@ -310,6 +310,7 @@ impl Pack for ImplDef {
     fn encoded_len(&self) -> usize {
         let ImplDef {
             trait_id,
+            trait_anchor,
             target,
             params,
             scope,
@@ -320,6 +321,7 @@ impl Pack for ImplDef {
             ori,
         } = self;
         trait_id.encoded_len()
+            + trait_anchor.encoded_len()
             + target.encoded_len()
             + params.encoded_len()
             + scope.encoded_len()
@@ -332,6 +334,7 @@ impl Pack for ImplDef {
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
         let ImplDef {
             trait_id,
+            trait_anchor,
             target,
             params,
             scope,
@@ -345,6 +348,7 @@ impl Pack for ImplDef {
             return Err(PackError::InvalidFormat);
         }
         trait_id.encode(buf)?;
+        trait_anchor.encode(buf)?;
         target.encode(buf)?;
         params.encode(buf)?;
         scope.encode(buf)?;
@@ -357,6 +361,7 @@ impl Pack for ImplDef {
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         Ok(ImplDef {
             trait_id: Pack::decode(buf)?,
+            trait_anchor: Pack::decode(buf)?,
             target: Pack::decode(buf)?,
             params: Pack::decode(buf)?,
             scope: Pack::decode(buf)?,
@@ -476,7 +481,7 @@ pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
             Ok((scope, Arc::new(BlockNames { names, owners: smallvec::SmallVec::new() })))
         })?,
         load: ActiveLoads::default(),
-        input: None,
+        input: crate::image::decoding(|d| d.input_hold()),
         open: Map::default(),
         kept: None,
     })
@@ -495,6 +500,7 @@ impl Pack for Env {
             abstract_reps,
             trait_defs,
             trait_methods,
+            trait_anchors,
             impls,
             // none before a program's first cycle, when an image is written
             kept_traits: _,
@@ -516,6 +522,7 @@ impl Pack for Env {
             + SharedMap((**abstract_reps).clone()).encoded_len()
             + SharedMap((**trait_defs).clone()).encoded_len()
             + RelocatedMap((**trait_methods).clone()).encoded_len()
+            + RelocatedMap((**trait_anchors).clone()).encoded_len()
             + SharedMap((**impls).clone()).encoded_len()
             + shared_map::relocated_set_len(poly_binds.len(), poly_binds.iter())
             + shared_map::set_map_len(package_roots.as_map())
@@ -531,6 +538,7 @@ impl Pack for Env {
             abstract_reps,
             trait_defs,
             trait_methods,
+            trait_anchors,
             impls,
             // none before a program's first cycle, when an image is written
             kept_traits: _,
@@ -552,6 +560,7 @@ impl Pack for Env {
         SharedMap((**abstract_reps).clone()).encode(buf)?;
         SharedMap((**trait_defs).clone()).encode(buf)?;
         RelocatedMap((**trait_methods).clone()).encode(buf)?;
+        RelocatedMap((**trait_anchors).clone()).encode(buf)?;
         SharedMap((**impls).clone()).encode(buf)?;
         shared_map::relocated_set_encode(poly_binds.len(), poly_binds.iter(), buf)?;
         shared_map::set_map_encode(package_roots.as_map(), buf)?;
@@ -559,11 +568,31 @@ impl Pack for Env {
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let lexical = lexical_decode(buf)?;
+        let mut lexical = lexical_decode(buf)?;
+        lexical.input = None;
+        let hold = crate::image::decoding(|d| d.input_hold());
+        let by_id = RelocatedMap::<BindId, Arc<Bind>>::decode(buf)?.0.into();
+        let byref_chain = RelocatedMap::decode(buf)?.0.into();
+        let names = shared_map::map_decode(buf, &mut |buf| {
+            let scope = ModPath::decode(buf)?;
+            let mut sn = ScopeNames::decode(buf)?;
+            if let Some(hold) = &hold {
+                if &*scope.0 == "/" {
+                    hold.set_root(sn.clone());
+                } else {
+                    sn.input = Some(hold.downgrade());
+                }
+            }
+            Ok((scope, sn))
+        })?
+        .into();
+        if let Some(hold) = &hold {
+            hold.mark_root_ready();
+        }
         let mut env = Env {
-            by_id: RelocatedMap::<BindId, Arc<Bind>>::decode(buf)?.0.into(),
-            byref_chain: RelocatedMap::decode(buf)?.0.into(),
-            names: SharedMap::decode(buf)?.0.into(),
+            by_id,
+            byref_chain,
+            names,
             abstract_reps: shared_map::map_decode(buf, &mut |buf| {
                 let id = AbstractId::decode(buf)?;
                 let rep = Arc::<AbstractRep>::decode(buf)?;
@@ -573,6 +602,7 @@ impl Pack for Env {
             .into(),
             trait_defs: SharedMap::decode(buf)?.0.into(),
             trait_methods: RelocatedMap::decode(buf)?.0.into(),
+            trait_anchors: RelocatedMap::decode(buf)?.0.into(),
             impls: SharedMap::decode(buf)?.0.into(),
             poly_binds: RelocatedSet::decode(buf)?.0.into(),
             package_roots: SharedSet::decode(buf)?.0.into(),
@@ -670,5 +700,93 @@ mod tests {
             "BlockOpaque"
         );
         drop(bt_resolved);
+    }
+
+    #[test]
+    fn env_decode_attaches_shared_input_hold_for_displace_and_root() {
+        let mut env = Env::default();
+        let outer = env.enter_input();
+        let root = ModPath::root();
+        let m = ModPath::from(["m"]);
+        let a = ModPath::from(["a"]);
+        let pos = SourcePosition::default();
+        let ori = Arc::new(Origin::default());
+        let bind_a = env
+            .bind_variable(&a, "v", Type::Primitive(Typ::I64.into()), pos, ori.clone())
+            .id;
+        let mk_imp = |scope: &ModPath, name: &str| ImportEntry {
+            scope: scope.clone(),
+            name: name.into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Arc::new(AtomicBool::new(false)),
+        };
+        env.import(&root, "v", mk_imp(&a, "v"), true).unwrap();
+        env.import(&m, "v", mk_imp(&a, "v"), false).unwrap();
+        let saved_lexical = env.lexical.clone();
+        env.leave_input(outer);
+
+        let mut enc = ImageEncoder::new();
+        let measured = EncodeImage::with(&mut enc, || {
+            env.encoded_len() + super::lexical_len(&saved_lexical)
+        });
+        let mut buf = EncodeImage::with(&mut enc, || {
+            let mut buf = ImageBuf::with_capacity(measured);
+            env.encode(&mut buf).unwrap();
+            super::lexical_encode(&saved_lexical, &mut buf).unwrap();
+            buf
+        });
+        assert_eq!(buf.len(), measured);
+        let offsets = enc.finish(&mut buf);
+        let image = buf.freeze();
+
+        let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+        let (mut restored, restored_lex) = DecodeImage::with(&mut dec, || {
+            let mut slice = &image[..measured];
+            let e = Env::decode(&mut slice).unwrap();
+            let l = super::lexical_decode(&mut slice).unwrap();
+            assert!(!slice.has_remaining());
+            (e, l)
+        });
+
+        assert!(restored.lexical.input.is_none());
+        assert!(restored_lex.input.is_some());
+        assert!(restored.names.get(&m).unwrap().input.is_some());
+        let relocated_a =
+            restored.lookup_bind(&a, &ModPath::from(["v"])).unwrap().unwrap().1.id;
+
+        // Static module delete clears `m` with a fresh dummy InputHold, displacing
+        // `m`'s ScopeNames into the shared decoder InputHold so surviving views
+        // still resolve `v` in `m`.
+        restored.clear_names_under(&m, Some(&crate::env::InputHold::default()));
+        assert!(restored.names.get(&m).is_none());
+        let mut view = restored.clone();
+        view.lexical = restored_lex.clone();
+        assert_eq!(
+            view.lookup_bind(&m, &ModPath::from(["v"])).unwrap().unwrap().1.id,
+            relocated_a
+        );
+
+        // A later input replacing `/` imports does not mutate the restored view's `/`.
+        let b = ModPath::from(["b"]);
+        let bind_b = restored
+            .bind_variable(&b, "v", Type::Primitive(Typ::String.into()), pos, ori.clone())
+            .id;
+        let outer2 = restored.enter_input();
+        restored.import(&root, "v", mk_imp(&b, "v"), true).unwrap();
+        assert_eq!(
+            restored.lookup_bind(&root, &ModPath::from(["v"])).unwrap().unwrap().1.id,
+            bind_b
+        );
+        let mut view = restored.clone();
+        view.lexical = restored_lex;
+        assert_eq!(
+            view.lookup_bind(&root, &ModPath::from(["v"])).unwrap().unwrap().1.id,
+            relocated_a
+        );
+        let _ = bind_a;
+        restored.leave_input(outer2);
     }
 }

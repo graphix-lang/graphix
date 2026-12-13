@@ -4422,3 +4422,144 @@ async fn dynamic_call_rebind_releases_fn_arg_static_hold(mode: Mode) -> Result<(
 }
 
 modes!(dynamic_call_rebind_releases_fn_arg_static_hold);
+
+run!(
+    dynamic_reload_redefining_type_does_not_collide_in_jit_kernel_cache,
+    r##"{
+        let wrap = |x| (x, x);
+        let tick = 0;
+        tick <- select tick < 1 { true => tick + 1, false => never() };
+        let src = select tick {
+            0 => r#"type T = string; let t: T = "hello"; let w = super::wrap(t); let v: Any = w.0"#,
+            _ => r#"type T = i64; let t: T = 42; let w = super::wrap(t); let v: Any = w.0"#
+        };
+        let st = mod m dynamic { sig { use super::wrap; val v: Any }; source src };
+        select (tick, st, m::v) {
+            (i64, null, i64) as (1, null, n) => n,
+            _ => never()
+        }
+    }"##,
+    is(Value::I64(42))
+);
+
+run!(
+    abstract_value_retains_param_typedef_and_key_after_dynamic_reload,
+    r##"{
+        type B<'p> = Abstract<'p>;
+        impl Display for B<i64> {
+            let fmt = |b: B<i64>| "custom([b.0])"
+        };
+        impl Cast for B<i64> {};
+        let mk = |x: 'a| B(x);
+        let src = r"type Int = i64; let v: Int = 1; let x: B<Int> = mk(v); let out: Any = x";
+        let st = mod d dynamic {
+            sig {
+                use super::B;
+                use super::mk;
+                val out: Any
+            };
+            source src
+        };
+        let saved: B<i64> = never();
+        saved <- select once(d::out) { B<i64> as b => b, _ => never() };
+        let phase = 0;
+        phase <- select once(saved) { B(_) => 1 };
+        src <- select phase { 1 => r"let out: Any = 0", _ => never() };
+        let reloaded = select st { null => count(st), _ => never() };
+        let done = select reloaded { 2 => true, _ => never() };
+        let a_saved: Any = done ~ saved;
+        let disp = "[done ~ saved]";
+        let sel_ok = select a_saved { B<i64> as _ => true, _ => false };
+        let cast_i64 = cast<i64>(done ~ saved);
+        let r = &mut saved.0;
+        *r <- done ~ 2;
+        let eq_after_patch = select saved { B(2) => saved == B(2), _ => never() };
+        (disp, sel_ok, cast_i64, eq_after_patch)
+    }"##,
+    prints(r#"["custom(1)", true, i64:1, true]"#)
+);
+
+run!(
+    abstract_widest_forbids_mut_ref_write_through_any,
+    r#"{
+        type W<'a, 'b: &mut 'a> = Abstract<'b>;
+        let x: i64 = 1;
+        let w: W<i64, &mut i64> = W(&mut x);
+        let a: Any = w;
+        select a {
+            W(r) => *r <- r ~ "boom",
+            _ => never()
+        }
+    }"#,
+    refused("can't write through a read-only reference");
+    FuseExpect::None
+);
+
+run!(
+    trait_self_in_throws_refused_on_union_receiver,
+    r#"{
+        trait T { val m: fn(self) -> i64 throws Error<ErrChain<fn(self) -> i64>> };
+        impl T for i64 { let m = |self| { error(|x: i64| x + 1)?; self } };
+        impl T for string { let m = |self| { error(|x: string| str::len(x))?; 0 } };
+        let f = |u: [i64, string]| {
+            let out = 0;
+            catch(e) out <- (e.0.error)("boom");
+            out + T::m(u)
+        };
+        f(1)
+    }"#,
+    refused("self");
+    FuseExpect::None
+);
+
+run!(
+    cast_impl_on_multi_hop_abstract_alias_works,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        type Alias<'a> = Box<'a>;
+        impl<'a> Cast for Alias<'a> {};
+        let f = |x| json::write_str(Box(x));
+        f(42)$
+    }"#,
+    is(Value::String("{\"Box\":42}".into()));
+    FuseExpect::None
+);
+
+async fn deleted_dynamic_module_keeps_sig_trait_for_host_closure(
+    mode: Mode,
+) -> Result<()> {
+    use arcstr::literal;
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags()),
+    )
+    .await?;
+    let mod_res = ctx
+        .rt
+        .compile(literal!(
+            r#"mod m dynamic { sig { trait T { val m: fn(self) -> i64 } }; source "let _ = 0" }"#
+        ))
+        .await?;
+    let _ = next_update(&ctx.rt, &mut rx, mod_res.exprs[0].id).await?;
+    let _host = ctx
+        .rt
+        .compile(literal!(
+            r#"impl m::T for i64 { let m = |s| s + 100 };
+               let host_fn = |x: i64| m::T::m(x)"#
+        ))
+        .await?;
+    // Delete the dynamic module while the host closure survives.
+    drop(mod_res);
+    ctx.rt.wait_idle().await?;
+    let call = ctx.rt.compile(literal!("host_fn(42)")).await?;
+    let v = next_update(&ctx.rt, &mut rx, call.exprs[0].id).await?;
+    assert_eq!(v, Value::I64(142), "{mode:?}");
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(deleted_dynamic_module_keeps_sig_trait_for_host_closure);

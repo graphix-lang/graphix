@@ -633,7 +633,7 @@ unsafe fn lent<'s>(state: *mut u8) -> &'s mut ExecCtx<'s> {
 /// Re-wrap a `GxAbstract` (received by reference inside the vtable
 /// call) as the `Value` a hook site's argument binding carries.
 fn as_value(g: &GxAbstract) -> Value {
-    abstract_value::wrap(g.id, g.name.clone(), g.params.clone(), g.payload.clone())
+    g.with_payload(g.payload.clone())
 }
 
 fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display) {

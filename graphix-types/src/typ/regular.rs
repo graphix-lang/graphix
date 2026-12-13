@@ -3,10 +3,7 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
-use crate::{
-    GcSlice,
-    typ::{DefaultType, FnArgKind, FnArgType, Type},
-};
+use crate::typ::{DefSlice, DefaultType, FnArgKind, FnArgType, Type, TypeDefId};
 use ahash::AHashMap;
 use compact_str::format_compact;
 use netidx_core::pack::encode_varint;
@@ -28,7 +25,7 @@ enum Node {
 struct Graph {
     nodes: Vec<Node>,
     /// Each reference by its definition and its arguments.
-    refs: AHashMap<(usize, GcSlice<Type>), usize>,
+    refs: AHashMap<(TypeDefId, DefSlice), usize>,
 }
 
 fn label(tag: u8, rest: &[u8]) -> LPooled<Vec<u8>> {
@@ -54,7 +51,7 @@ impl Graph {
     }
 
     /// The expansion of a resolved reference, else `None`.
-    fn expand(t: &Type) -> Option<(usize, Type)> {
+    fn expand(t: &Type) -> Option<(TypeDefId, Type)> {
         let Type::Ref(tr) = t else { return None };
         Some((tr.def_key()?, tr.expand_cell()?))
     }
@@ -83,7 +80,7 @@ impl Graph {
                     self.ordered(b'r', name.as_bytes(), &tr.params)
                 }
                 Some((def, body)) => {
-                    let key = (def, tr.params.clone());
+                    let key = (def, DefSlice::from_filled(tr.params.clone()));
                     if let Some(id) = self.refs.get(&key) {
                         return *id;
                     }

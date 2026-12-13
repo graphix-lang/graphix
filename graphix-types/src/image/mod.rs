@@ -429,7 +429,7 @@ pub struct ImageDecoder {
     entered: Vec<u32>,
     /// Typedef definitions being built, which a cell inside one reaches
     /// weakly.
-    resolving: AHashMap<u32, Weak<ResolvedRef>>,
+    resolving: AHashMap<u32, (crate::typ::TypeDefId, Weak<ResolvedRef>)>,
     relocations: Relocations,
     reservation: crate::ids::Reservation<5>,
     /// Active recursive decode nesting depth across `decode_at` and
@@ -444,6 +444,9 @@ pub struct ImageDecoder {
     /// The handle the session holds this decoder by, for a definition
     /// that decodes part of the image later.
     shared: Weak<Mutex<ImageDecoder>>,
+    /// The input identity shared by restored lexical views and non-root
+    /// `ScopeNames` tables from this image.
+    input: crate::env::InputHold,
 }
 
 /// A session's decoder as the context and its restored definitions
@@ -531,6 +534,7 @@ impl ImageDecoder {
             allow_def: false,
             ext: None,
             shared: Weak::new(),
+            input: crate::env::InputHold::default(),
         })
     }
 
@@ -544,6 +548,10 @@ impl ImageDecoder {
     #[doc(hidden)]
     pub fn shared(&self) -> Weak<Mutex<ImageDecoder>> {
         self.shared.clone()
+    }
+
+    pub(crate) fn input_hold(&self) -> crate::env::InputHold {
+        self.input.clone()
     }
 
     /// The image every offset in the session refers into. Set before
@@ -772,7 +780,7 @@ fn cell_state(cell: &RefCell) -> CellState {
     match &*cell.lock() {
         Resolution::Open => CellState::Empty,
         Resolution::Trait(id) => CellState::Trait(*id),
-        Resolution::Def(w) => match w.upgrade() {
+        Resolution::Def(_, w) => match w.upgrade() {
             Some(r) => CellState::Live(r),
             None => CellState::Dead,
         },
@@ -826,8 +834,14 @@ pub(crate) fn refcell_decode(buf: &mut impl Buf) -> Result<RefCell, PackError> {
             }
             match sub.get_u8() {
                 CELL_EMPTY => {}
-                CELL_LIVE => *cell.lock() = Resolution::Def(resolved_decode_weak(sub)?),
-                CELL_DEAD => *cell.lock() = Resolution::Def(Weak::new()),
+                CELL_LIVE => {
+                    let (id, w) = resolved_decode_weak(sub)?;
+                    *cell.lock() = Resolution::Def(id, w);
+                }
+                CELL_DEAD => {
+                    *cell.lock() =
+                        Resolution::Def(crate::typ::TypeDefId::new(), Weak::new());
+                }
                 CELL_TRAIT => {
                     *cell.lock() =
                         Resolution::Trait(TraitId::from_inner(u64::decode(sub)?))
@@ -862,7 +876,7 @@ pub fn resolved_encode<B: BufMut>(r: &Resolved, buf: &mut B) -> Result<(), PackE
 /// inside it can meet it then).
 enum ResolvedRead {
     Built(Resolved),
-    Building(Weak<ResolvedRef>),
+    Building(crate::typ::TypeDefId, Weak<ResolvedRef>),
 }
 
 fn resolved_read(buf: &mut impl Buf) -> Result<ResolvedRead, PackError> {
@@ -871,7 +885,11 @@ fn resolved_read(buf: &mut impl Buf) -> Result<ResolvedRead, PackError> {
         |ord| {
             decoding(|d| match d.get::<Resolved>(ord) {
                 Some(r) => Some(ResolvedRead::Built(r)),
-                None => d.resolving.get(&ord).cloned().map(ResolvedRead::Building),
+                None => d
+                    .resolving
+                    .get(&ord)
+                    .cloned()
+                    .map(|(id, w)| ResolvedRead::Building(id, w)),
             })
             .flatten()
         },
@@ -881,12 +899,14 @@ fn resolved_read(buf: &mut impl Buf) -> Result<ResolvedRead, PackError> {
                 .ok_or(PackError::InvalidFormat)?;
             // Built cyclic: the cells in its body take the weak half
             // before the definition exists.
+            let id = crate::typ::TypeDefId::new();
             let mut failed = None;
             let r = sync::Arc::new_cyclic(|w| {
-                decoding(|d| d.resolving.insert(at, w.clone()));
-                crate::typ::resolved_decode(sub).unwrap_or_else(|e| {
+                decoding(|d| d.resolving.insert(at, (id, w.clone())));
+                crate::typ::resolved_decode(id, sub).unwrap_or_else(|e| {
                     failed = Some(e);
-                    ResolvedRef::new(
+                    ResolvedRef::with_id(
+                        id,
                         ModPath::root(),
                         Default::default(),
                         Arc::default(),
@@ -915,16 +935,18 @@ fn resolved_read(buf: &mut impl Buf) -> Result<ResolvedRead, PackError> {
 pub fn resolved_decode(buf: &mut impl Buf) -> Result<Resolved, PackError> {
     match resolved_read(buf)? {
         ResolvedRead::Built(r) => Ok(r),
-        ResolvedRead::Building(_) => Err(PackError::InvalidFormat),
+        ResolvedRead::Building(..) => Err(PackError::InvalidFormat),
     }
 }
 
 /// A typedef's definition, or the weak half of one still being decoded.
 #[doc(hidden)]
-pub fn resolved_decode_weak(buf: &mut impl Buf) -> Result<Weak<ResolvedRef>, PackError> {
+pub fn resolved_decode_weak(
+    buf: &mut impl Buf,
+) -> Result<(crate::typ::TypeDefId, Weak<ResolvedRef>), PackError> {
     Ok(match resolved_read(buf)? {
-        ResolvedRead::Built(r) => sync::Arc::downgrade(&r),
-        ResolvedRead::Building(w) => w,
+        ResolvedRead::Built(r) => (r.def_key(), sync::Arc::downgrade(&r)),
+        ResolvedRead::Building(id, w) => (id, w),
     })
 }
 

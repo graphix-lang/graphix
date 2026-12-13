@@ -218,7 +218,7 @@ pub(crate) struct TypeMemo {
 /// is kept. A result is the same whichever task computes it.
 struct Table<V> {
     by_id: DashMap<Identity, (Type, V)>,
-    by_content: DashMap<(Type, u64), V>,
+    by_content: DashMap<crate::typ::DefType, V>,
 }
 
 impl<V> Default for Table<V> {
@@ -259,34 +259,25 @@ fn identity(t: &Type) -> Option<(Identity, Type)> {
     Some(((std::mem::discriminant(t), x, y), t.clone()))
 }
 
-/// The definitions the named types in `t` resolve to; `None` when one
-/// is not resolved yet, so its expansion reads the env it is given.
-fn resolutions(t: &Type) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    fn walk(t: &Type, h: &mut ahash::AHasher) -> bool {
-        crate::stack::ensure_sufficient(|| match t {
-            Type::Ref(tr) => match tr.def_key() {
-                None => false,
-                Some(k) => {
-                    k.hash(h);
-                    tr.params.iter().all(|p| walk(p, h))
-                }
-            },
-            Type::TVar(tv) => tv.binding().is_none_or(|b| walk(&b, h)),
-            Type::Fn(ft) => {
-                let mut ok = true;
-                ft.for_each_part(&mut |t, _| ok = ok && walk(t, h));
-                ok
-            }
-            t => {
-                let mut ok = true;
-                t.for_each_child(&mut |c| ok = ok && walk(c, h));
-                ok
-            }
-        })
-    }
-    let mut h = ahash::AHasher::default();
-    walk(t, &mut h).then(|| h.finish())
+/// Whether every named type in `t` already holds a resolved definition: an
+/// unresolved ref depends on the env it is given, so it is not cached across envs.
+fn all_refs_resolved(t: &Type) -> bool {
+    crate::stack::ensure_sufficient(|| match t {
+        Type::Ref(tr) => {
+            tr.def_key().is_some() && tr.params.iter().all(all_refs_resolved)
+        }
+        Type::TVar(tv) => tv.binding().is_none_or(|b| all_refs_resolved(&b)),
+        Type::Fn(ft) => {
+            let mut ok = true;
+            ft.for_each_part(&mut |t, _| ok = ok && all_refs_resolved(t));
+            ok
+        }
+        t => {
+            let mut ok = true;
+            t.for_each_child(&mut |c| ok = ok && all_refs_resolved(c));
+            ok
+        }
+    })
 }
 
 thread_local! {
@@ -331,8 +322,10 @@ impl TypeMemo {
         }
         let Some((id, owner)) = identity else { return compute() };
         let Some(tb) = tb else { return compute() };
-        let Some(resolved) = resolutions(t) else { return compute() };
-        let key = (!t.has_unbound()).then(|| (t.clone(), resolved));
+        if !all_refs_resolved(t) {
+            return compute();
+        }
+        let key = (!t.has_unbound()).then(|| crate::typ::DefType::from_filled(t.clone()));
         let hit = key.as_ref().and_then(|k| tb.by_content.get(k).map(|v| v.clone()));
         let v = hit.unwrap_or_else(compute);
         if let Some(k) = key {
@@ -379,7 +372,7 @@ impl TypeMemo {
 const LINK_BATCH: usize = 256;
 
 pub(crate) type KernelCacheKey =
-    (LambdaId, Arc<FnType>, lowering::BodyPrint, lowering::RegionLayout);
+    (LambdaId, Arc<crate::typ::DefFnType>, lowering::BodyPrint, lowering::RegionLayout);
 
 static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -392,9 +385,9 @@ static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 /// the first one's bind built.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BoundKey {
-    typ: FnType,
-    enclosing: Box<[FnType]>,
-    captures: Box<[Type]>,
+    typ: crate::typ::DefFnType,
+    enclosing: Box<[crate::typ::DefFnType]>,
+    captures: Box<[crate::typ::DefType]>,
     coverage: lowering::QopCoverage,
     resolutions: lowering::BoundResolutions,
     ref_slots: Box<[u32]>,
@@ -407,11 +400,11 @@ impl BoundKey {
         g: &GXLambda,
         ctx: &CompileCtx,
     ) -> (Self, SmallVec<[LambdaId; 2]>, SmallVec<[AbstractId; 2]>) {
-        let enclosing = lowering::def_enclosing(def);
-        let mut captures: LPooled<Vec<Type>> = LPooled::take();
+        let enclosing = lowering::def_enclosing(def, &ctx.env);
+        let mut captures: LPooled<Vec<crate::typ::DefType>> = LPooled::take();
         def.captured_ids(&mut |id| {
             if let Some(b) = ctx.env.by_id.get(&id) {
-                captures.push(b.typ.resolve_tvars())
+                captures.push(crate::typ::DefType::resolve(&b.typ, &ctx.env))
             }
         });
         let (coverage, resolutions, callees) =
@@ -419,7 +412,7 @@ impl BoundKey {
         let RegionInputs { mut ref_slots, all_mapped, .. } =
             collect_region_inputs(g.body(), ctx);
         let key = Self {
-            typ: g.typ().resolve_tvars(),
+            typ: crate::typ::DefFnType::resolve(g.typ(), &ctx.env),
             enclosing,
             captures: captures.drain(..).collect(),
             coverage,
@@ -428,7 +421,7 @@ impl BoundKey {
             all_mapped,
         };
         let mut abstract_ids = SmallVec::new();
-        let mut seen_refs: LPooled<AHashSet<(ModPath, ModPath)>> = LPooled::take();
+        let mut seen_refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
         let mut seen_fns: LPooled<AddrSet> = LPooled::take();
         collect_fn_abstract_ids(
             &key.typ,
@@ -489,7 +482,7 @@ impl BoundKey {
 fn collect_fn_abstract_ids(
     ft: &FnType,
     env: &Env,
-    seen_refs: &mut AHashSet<(ModPath, ModPath)>,
+    seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
     seen_fns: &mut AddrSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
@@ -506,7 +499,7 @@ fn collect_fn_abstract_ids(
 fn collect_abstract_ids(
     t: &Type,
     env: &Env,
-    seen_refs: &mut AHashSet<(ModPath, ModPath)>,
+    seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
     seen_fns: &mut AddrSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
@@ -523,8 +516,8 @@ fn collect_abstract_ids(
             for p in tr.params.iter() {
                 collect_abstract_ids(p, env, seen_refs, seen_fns, out);
             }
-            if seen_refs.insert((tr.scope.clone(), tr.name.clone()))
-                && let Ok(resolved) = t.lookup_ref_peek(env)
+            if let Some((def, resolved)) = t.lookup_ref_probe(env)
+                && seen_refs.insert(def)
             {
                 collect_abstract_ids(&resolved, env, seen_refs, seen_fns, out);
             }
@@ -2675,7 +2668,7 @@ mod tests {
         let uncached_id = LambdaId::new();
         let key: KernelCacheKey = (
             cached_id,
-            Arc::new(FnType::default()),
+            Arc::new(crate::typ::DefFnType::from_filled(FnType::default())),
             lowering::BodyPrint::from_parts(
                 lowering::QopCoverage::new(),
                 lowering::FnResolutions::new(),
@@ -2729,7 +2722,7 @@ mod tests {
         res.push(dead_callee.inner());
         let key: KernelCacheKey = (
             live_hof,
-            Arc::new(FnType::default()),
+            Arc::new(crate::typ::DefFnType::from_filled(FnType::default())),
             lowering::BodyPrint::from_parts(lowering::QopCoverage::new(), res),
             lowering::RegionLayout::empty(),
         );

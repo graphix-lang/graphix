@@ -348,8 +348,7 @@ impl Hole<'_> {
     fn fill(self, inner: Value) -> Value {
         match self {
             Hole::Payload(c) => {
-                let g = abstract_value::get(c).expect("an abstract value");
-                abstract_value::wrap(g.id, g.name.clone(), g.params.clone(), inner)
+                abstract_value::get(c).expect("an abstract value").with_payload(inner)
             }
             Hole::Indexed(c, j) => rep::replace_indexed(c, j, inner).expect("indexed"),
             Hole::Error => Value::Error(ValError::new(inner)),

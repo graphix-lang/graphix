@@ -1159,7 +1159,7 @@ impl StructurePattern {
             Self::Or(alts) if !matches!(met, Met::Decided(_)) => {
                 let pat_ptr = self as *const Self as usize;
                 let open = matches!(met, Met::Decided(_)) || typ.has_unbound();
-                if written.is_none() && none.get(pat_ptr, typ, open).is_some() {
+                if written.is_none() && none.get(env, pat_ptr, typ, open).is_some() {
                     return Ok(None);
                 }
                 for a in alts.iter() {
@@ -1170,14 +1170,14 @@ impl StructurePattern {
                     }
                 }
                 if written.is_none() {
-                    none.insert(pat_ptr, typ.clone(), (), open);
+                    none.insert(env, pat_ptr, typ.clone(), (), open);
                 }
                 Ok(None)
             }
             _ => {
                 let pat_ptr = self as *const Self as usize;
                 let open = matches!(met, Met::Decided(_)) || typ.has_unbound();
-                if written.is_none() && none.get(pat_ptr, typ, open).is_some() {
+                if written.is_none() && none.get(env, pat_ptr, typ, open).is_some() {
                     return Ok(None);
                 }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
@@ -1225,7 +1225,7 @@ impl StructurePattern {
                         }
                     }
                     if written.is_none() {
-                        none.insert(pat_ptr, typ.clone(), (), open);
+                        none.insert(env, pat_ptr, typ.clone(), (), open);
                     }
                     return Ok(None);
                 }
@@ -1251,7 +1251,7 @@ impl StructurePattern {
                     }
                 }
                 if written.is_none() {
-                    none.insert(pat_ptr, typ.clone(), (), open);
+                    none.insert(env, pat_ptr, typ.clone(), (), open);
                 }
                 Ok(None)
             }
@@ -1300,7 +1300,7 @@ impl StructurePattern {
             }
             let pat_ptr = p as *const StructurePattern as usize;
             let open_key = typ.has_unbound();
-            if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+            if let Some(&hit) = memo.get(env, pat_ptr, typ, open_key) {
                 return Ok(hit);
             }
             let res = crate::stack::ensure_sufficient(|| -> Result<bool> {
@@ -1321,7 +1321,7 @@ impl StructurePattern {
                 }
                 Ok(true)
             })?;
-            memo.insert(pat_ptr, typ.clone(), res, open_key);
+            memo.insert(env, pat_ptr, typ.clone(), res, open_key);
             Ok(res)
         }
         Ok(self.only_destructures() && fits(self, env, ids, typ, &mut PatMemo::new())?)
@@ -1390,7 +1390,7 @@ impl StructurePattern {
             Self::Or(alts) => {
                 let pat_ptr = self as *const Self as usize;
                 let open_key = matches!(met, Met::Decided(_)) || typ.has_unbound();
-                if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+                if let Some(&hit) = memo.get(env, pat_ptr, typ, open_key) {
                     return Ok(hit);
                 }
                 let mut res = false;
@@ -1400,13 +1400,13 @@ impl StructurePattern {
                         break;
                     }
                 }
-                memo.insert(pat_ptr, typ.clone(), res, open_key);
+                memo.insert(env, pat_ptr, typ.clone(), res, open_key);
                 Ok(res)
             }
             _ => {
                 let pat_ptr = self as *const Self as usize;
                 let open_key = matches!(met, Met::Decided(_)) || typ.has_unbound();
-                if let Some(&hit) = memo.get(pat_ptr, typ, open_key) {
+                if let Some(&hit) = memo.get(env, pat_ptr, typ, open_key) {
                     return Ok(hit);
                 }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
@@ -1434,7 +1434,7 @@ impl StructurePattern {
                     }
                     matched
                 };
-                memo.insert(pat_ptr, typ.clone(), res, open_key);
+                memo.insert(env, pat_ptr, typ.clone(), res, open_key);
                 Ok(res)
             }
         })
@@ -1557,11 +1557,11 @@ fn slice_type(list: bool, elem: Type) -> Type {
 }
 
 /// Memo over `(pattern_ptr, Type)` for recursive pattern walks (`meets`,
-/// `may_hold_met`, `destructures`). Closed types key by structural equality;
-/// open or `Met::Decided` types compare by `strictly_identical` so distinct
-/// cells never collide.
+/// `may_hold_met`, `destructures`). Closed types key by definition-aware
+/// equality (`DefType`); open or `Met::Decided` types compare by
+/// `strictly_identical` so distinct cells never collide.
 struct PatMemo<V> {
-    closed: LPooled<AHashMap<(usize, Type), V>>,
+    closed: LPooled<AHashMap<(usize, crate::typ::DefType), V>>,
     open: LPooled<AHashMap<usize, SmallVec<[(Type, V); 2]>>>,
 }
 
@@ -1570,9 +1570,9 @@ impl<V> PatMemo<V> {
         Self { closed: LPooled::take(), open: LPooled::take() }
     }
 
-    fn get(&self, pat_ptr: usize, typ: &Type, open: bool) -> Option<&V> {
+    fn get(&self, env: &Env, pat_ptr: usize, typ: &Type, open: bool) -> Option<&V> {
         if !open {
-            self.closed.get(&(pat_ptr, typ.clone()))
+            self.closed.get(&(pat_ptr, crate::typ::DefType::resolve(typ, env)))
         } else {
             self.open
                 .get(&pat_ptr)?
@@ -1581,9 +1581,9 @@ impl<V> PatMemo<V> {
         }
     }
 
-    fn insert(&mut self, pat_ptr: usize, typ: Type, val: V, open: bool) {
+    fn insert(&mut self, env: &Env, pat_ptr: usize, typ: Type, val: V, open: bool) {
         if !open {
-            self.closed.insert((pat_ptr, typ), val);
+            self.closed.insert((pat_ptr, crate::typ::DefType::resolve(&typ, env)), val);
         } else {
             let bucket = self.open.entry(pat_ptr).or_default();
             if !bucket.iter().any(|(t, _)| strictly_identical(t, &typ)) {

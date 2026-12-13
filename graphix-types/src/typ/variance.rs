@@ -127,10 +127,10 @@ struct Def {
 
 struct Scan<'a> {
     env: &'a Env,
-    index: LPooled<AHashMap<usize, usize>>,
+    index: LPooled<AHashMap<super::TypeDefId, usize>>,
     defs: LPooled<Vec<Def>>,
     /// The definitions looked through on the way to here.
-    active: LPooled<Vec<usize>>,
+    active: LPooled<Vec<super::TypeDefId>>,
     unknown: bool,
     changed: bool,
     steps: usize,
@@ -455,7 +455,7 @@ pub(crate) fn covariant_in(env: &Env, t: &Type, formals: &[ArcStr]) -> bool {
     struct Co<'a> {
         env: &'a Env,
         formals: &'a [ArcStr],
-        active: LPooled<Vec<usize>>,
+        active: LPooled<Vec<super::TypeDefId>>,
         steps: usize,
     }
     impl Co<'_> {
@@ -553,7 +553,7 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
     struct View<'a> {
         env: &'a Env,
         at: &'a AHashMap<ArcStr, Type>,
-        active: LPooled<Vec<usize>>,
+        active: LPooled<Vec<super::TypeDefId>>,
         steps: usize,
     }
     fn all(above: bool) -> Type {
@@ -670,8 +670,8 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
     }
     struct Cmp<'a> {
         env: &'a Env,
-        sub_key: usize,
-        sup_key: usize,
+        sub_key: super::TypeDefId,
+        sup_key: super::TypeDefId,
         sub_formals: SmallVec<[&'a ArcStr; 8]>,
         sup_formals: SmallVec<[&'a ArcStr; 8]>,
         strict_subset: bool,

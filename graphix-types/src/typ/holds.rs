@@ -115,7 +115,7 @@ struct Holds<'e> {
     expansions: LPooled<AHashMap<Side, Option<Type>>>,
     /// Expansions performed per `(def_a, def_b)` key pair; each pair is capped
     /// at `WALK_PAIRS`.
-    steps: LPooled<AHashMap<(Option<usize>, Option<usize>), usize>>,
+    steps: LPooled<AHashMap<(Option<super::TypeDefId>, Option<super::TypeDefId>), usize>>,
 }
 
 /// `t` with the bindings of its top cells followed.
@@ -1189,7 +1189,7 @@ impl<'e> Holds<'e> {
                 Type::TVar(tv) => tv.cell_addr().hash(&mut h),
                 Type::Primitive(p) => p.bits().hash(&mut h),
                 Type::Bound(b) => b.hash(&mut h),
-                // CR claude for gemini: [bug/critical] `Holds::ident` hashes
+                // XCR claude for gemini: [bug/critical] `Holds::ident` hashes
                 // `Type::Ref` solely by `(r.scope, r.name)` instead of its resolved
                 // definition (`TypeRef::peek_target`), so two references with the same
                 // written scope and name resolving to different definitions—an
@@ -1209,10 +1209,16 @@ impl<'e> Holds<'e> {
                 // `check_one_meaning` accordingly. probe:
                 // design/review-2026-12-12/repro/x-scoping-type-name-identity-by-written-name.sh
                 // (x-scoping-01)
-                Type::Ref(r) => {
-                    r.scope.hash(&mut h);
-                    r.name.hash(&mut h);
-                }
+                // 2026-12-13 gemini: Added monotonic TypeDefId on ResolvedRef and hashed
+                // TypeRef::peek_target(env) (Def(TypeDefId) / Trait(TraitId) / Dead(TypeDefId) /
+                // Unresolved) in Holds::ident; pin: graphix-types
+                // typ::holds::tests::holds_ident_distinguishes_same_named_distinct_typedefs.
+                Type::Ref(r) => match r.peek_target(self.env) {
+                    super::Peeked::Def(d) => (0u8, d.def_key()).hash(&mut h),
+                    super::Peeked::Trait(tid) => (1u8, tid).hash(&mut h),
+                    super::Peeked::Dead(id) => (2u8, id).hash(&mut h),
+                    super::Peeked::Unresolved => (3u8, &r.scope, &r.name).hash(&mut h),
+                },
                 Type::Abstract { id, .. } => id.hash(&mut h),
                 Type::Struct(fs) => fs.iter().for_each(|(n, _, _)| n.hash(&mut h)),
                 Type::Variant(tag, _, _) => tag.hash(&mut h),
@@ -1828,5 +1834,68 @@ mod tests {
             holds(&env, &parsed(&env, "[`Wrap(`Inner(`X)), `Wrap(`Inner(`Y))]"), &sub)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn holds_ident_distinguishes_same_named_distinct_typedefs() {
+        use crate::{expr::ModPath, typ::TypeRef};
+        let mut env = Env::default();
+        let root = ModPath::root();
+        let a_scope = ModPath::from(["a"]);
+        let b_scope = ModPath::from(["b"]);
+        let pos = crate::SourcePosition::default();
+        let ori = triomphe::Arc::new(crate::expr::Origin::default());
+        env.deftype(
+            &a_scope,
+            "T",
+            triomphe::Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::I64.into())),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        env.deftype(
+            &b_scope,
+            "T",
+            triomphe::Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::String.into())),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        let mk_imp = |scope: &ModPath| crate::env::ImportEntry {
+            scope: scope.clone(),
+            name: "T".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: triomphe::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        env.import(&root, "T", mk_imp(&a_scope), true).unwrap();
+        let t_i64 = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        )));
+        t_i64.seed_refs(&env);
+        env.import(&root, "T", mk_imp(&b_scope), true).unwrap();
+        let t_str = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["T"]),
+            GcSlice::from_iter([]),
+        )));
+        t_str.seed_refs(&env);
+
+        assert!(!holds(&env, &t_str, &t_i64).unwrap());
+        assert!(!holds(&env, &t_i64, &t_str).unwrap());
+        assert!(holds(&env, &t_i64, &t_i64).unwrap());
+        assert!(holds(&env, &t_str, &t_str).unwrap());
     }
 }

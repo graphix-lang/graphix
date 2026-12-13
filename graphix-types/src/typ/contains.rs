@@ -1,5 +1,5 @@
 use crate::{
-    AddrMap, AddrSet, GcSlice, PrintFlag, SourcePosition,
+    AddrSet, GcSlice, PrintFlag, SourcePosition,
     dbgenv::{graphix_dbg_bind, graphix_dbg_cycle_bt},
     env::{Env, EphemeralKeep, ImplDef, current_abstracts},
     expr::{ModPath, Told},
@@ -44,10 +44,14 @@ impl std::error::Error for InfiniteType {}
 
 /// The named types a member walk expanded: each definition's parameter
 /// lists, told apart by [`strictly_identical`], so two open cells are two.
-type Expanded = AddrMap<SmallVec<[GcSlice<Type>; 1]>>;
+type Expanded = AHashMap<super::TypeDefId, SmallVec<[GcSlice<Type>; 1]>>;
 
 /// Whether `params` of `def` is not in `seen` yet; adds it.
-fn first_expansion(seen: &mut Expanded, def: usize, params: &GcSlice<Type>) -> bool {
+fn first_expansion(
+    seen: &mut Expanded,
+    def: super::TypeDefId,
+    params: &GcSlice<Type>,
+) -> bool {
     let applied = seen.entry(def).or_default();
     let same = |ps: &GcSlice<Type>| {
         ps.len() == params.len()

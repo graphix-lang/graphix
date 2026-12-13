@@ -222,11 +222,15 @@ fn collect_source_members(
     fn go(
         env: &Env,
         t: &Type,
-        seen: &mut AddrSet,
+        seen_nodes: &mut AddrSet,
+        seen_refs: &mut ahash::AHashMap<
+            crate::typ::TypeDefId,
+            SmallVec<[GcSlice<Type>; 1]>,
+        >,
         kind: &str,
         one: &mut impl FnMut(&Type) -> bool,
     ) -> Result<()> {
-        // CR gemini for gemini: [bug/high] `collect_source_members` guards typedef
+        // XCR gemini for gemini: [bug/high] `collect_source_members` guards typedef
         // recursion by inserting `TypeRef::def_key()` alone into a non-backtracking
         // `seen` set, ignoring type arguments. A nested wrapper typedef such as
         // `Id<Id<fn(i64) -> i64>>` or a union of distinct instantiations such as
@@ -238,39 +242,56 @@ fn collect_source_members(
         // `typ::contains::first_expansion` does) rather than `def_key()` alone. probe:
         // design/review-2026-12-12/repro/c-collection-defkey-typedef-drop.gx
         // (c-collection-01)
-        if let Type::Ref(r) = t
-            && let Some(k) = r.def_key()
-            && !seen.insert(k)
-        {
-            return Ok(());
-        }
-        if let Some(id) = t.shared_identity()
-            && !seen.insert(id)
-        {
-            return Ok(());
-        }
-        match t {
-            Type::Bottom => Ok(()),
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => go(env, &b, seen, kind, one),
-                None => bail!("expected {kind}, got {t}"),
-            },
-            Type::Ref(_) => {
-                let expanded = t.lookup_ref(env)?;
-                go(env, &expanded, seen, kind, one)
+        // 2026-12-13 gemini: Split collect_source_members recursion guards into AddrSet
+        // seen_nodes and AHashMap<TypeDefId, SmallVec<[GcSlice<Type>; 1]>> seen_refs
+        // comparing params via strictly_identical inside ensure_sufficient; pin:
+        // graphix-tests
+        // lang::collection::nested_and_union_parameterized_fn_typedefs_in_map.
+        crate::stack::ensure_sufficient(|| {
+            if let Some(id) = t.shared_identity()
+                && !seen_nodes.insert(id)
+            {
+                return Ok(());
             }
-            Type::Set(ms) => {
-                for m in ms.iter() {
-                    go(env, m, seen, kind, one)?;
+            match t {
+                Type::Bottom => Ok(()),
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => go(env, &b, seen_nodes, seen_refs, kind, one),
+                    None => bail!("expected {kind}, got {t}"),
+                },
+                Type::Ref(r) => {
+                    if let Some(def) = r.resolve_in(env) {
+                        let applied = seen_refs.entry(def.def_key()).or_default();
+                        let same = |ps: &GcSlice<Type>| {
+                            ps.len() == r.params.len()
+                                && ps.iter().zip(r.params.iter()).all(|(p0, p1)| {
+                                    crate::typ::strictly_identical(p0, p1)
+                                })
+                        };
+                        if applied.iter().any(same) {
+                            return Ok(());
+                        }
+                        applied.push(r.params.clone());
+                    }
+                    let expanded = t.lookup_ref(env)?;
+                    go(env, &expanded, seen_nodes, seen_refs, kind, one)
                 }
-                Ok(())
+                Type::Set(ms) => {
+                    for m in ms.iter() {
+                        go(env, m, seen_nodes, seen_refs, kind, one)?;
+                    }
+                    Ok(())
+                }
+                t if one(t) => Ok(()),
+                t => bail!("expected {kind}, got {t}"),
             }
-            t if one(t) => Ok(()),
-            t => bail!("expected {kind}, got {t}"),
-        }
+        })
     }
-    let mut seen: LPooled<AddrSet> = LPooled::take();
-    go(env, t, &mut seen, kind, &mut one)
+    let mut seen_nodes: LPooled<AddrSet> = LPooled::take();
+    let mut seen_refs: LPooled<
+        ahash::AHashMap<crate::typ::TypeDefId, SmallVec<[GcSlice<Type>; 1]>>,
+    > = LPooled::take();
+    go(env, t, &mut seen_nodes, &mut seen_refs, kind, &mut one)
 }
 
 fn union_elems(mut elems: LPooled<Vec<Type>>) -> Type {

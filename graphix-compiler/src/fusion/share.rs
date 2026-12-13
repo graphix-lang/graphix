@@ -14,7 +14,7 @@ use crate::{
         emit::WrappedKernel, for_each_reachable_node, kernel_abi::KernelSig, lowering,
     },
     image::{self, ImageBuf},
-    typ::{FnType, Type},
+    typ::{DefFnType, FnType, Type},
 };
 use anyhow::Result;
 use bytes::BufMut;
@@ -26,8 +26,8 @@ use triomphe::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CalleePrint {
     body: ExprId,
-    enclosing: Box<[FnType]>,
-    typ: FnType,
+    enclosing: Box<[DefFnType]>,
+    typ: DefFnType,
 }
 
 /// What a region's code bakes beyond its inputs: the callee bodies it
@@ -57,10 +57,10 @@ impl RegionPrint {
                     print.callees.push(CalleePrint {
                         body: g.body().spec().id,
                         enclosing: lowering::callee_enclosing(g.id(), ctx),
-                        typ: cs
-                            .resolved_ftype()
-                            .unwrap_or_else(|| g.typ())
-                            .resolve_tvars(),
+                        typ: DefFnType::resolve(
+                            cs.resolved_ftype().unwrap_or_else(|| g.typ()),
+                            &ctx.env,
+                        ),
                     })
                 }
             }
@@ -511,9 +511,9 @@ impl SlotShare {
                 let nenclosing = decode_varint(buf)? as usize;
                 let mut enclosing = Vec::with_capacity(image::prealloc(nenclosing));
                 for _ in 0..nenclosing {
-                    enclosing.push(FnType::decode(buf)?);
+                    enclosing.push(DefFnType::from_filled(FnType::decode(buf)?));
                 }
-                let typ = FnType::decode(buf)?;
+                let typ = DefFnType::from_filled(FnType::decode(buf)?);
                 callees.push(CalleePrint {
                     body,
                     enclosing: enclosing.into_boxed_slice(),

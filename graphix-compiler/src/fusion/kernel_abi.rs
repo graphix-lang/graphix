@@ -183,7 +183,11 @@ fn is_single_prim(t: &Type, which: Typ) -> bool {
 /// type, so applications `==` alike get one answer.
 struct Applied<V> {
     fp: TypeFp,
-    map: Option<LPooled<AHashMap<(usize, u64), SmallVec<[(GcSlice<Type>, V); 1]>>>>,
+    map: Option<
+        LPooled<
+            AHashMap<(crate::typ::TypeDefId, u64), SmallVec<[(GcSlice<Type>, V); 1]>>,
+        >,
+    >,
 }
 
 impl<V> Default for Applied<V> {
@@ -193,7 +197,7 @@ impl<V> Default for Applied<V> {
 }
 
 impl<V: Copy> Applied<V> {
-    // CR gemini for gemini: [bug/critical] `TypeFp::fp_ref` hashes only `(scope, name,
+    // XCR gemini for gemini: [bug/critical] `TypeFp::fp_ref` hashes only `(scope, name,
     // params)`, and its memoized table callers — `Applied::get`/`set`/`remove` and
     // `Freeze::find` in `fusion::kernel_abi` plus `ResolveCx::intern` in
     // `fusion::lowering` — compare `TypeRef` via `TypeRef::eq`, omitting
@@ -210,29 +214,37 @@ impl<V: Copy> Applied<V> {
     // `ResolveCx::intern`, and `ParamKind`. probe:
     // design/review-2026-12-12/repro/f-kernel-applied-typeref-defkey-abort.sh
     // (f-kernel-01)
-    fn get(&mut self, def: usize, params: &GcSlice<Type>) -> Option<V> {
+    // 2026-12-13 gemini: Hashed TypeRef::peek_target_id in TypeFp::fp_ref_in and
+    // switched Applied, Freeze::find, ResolveCx::intern, and ParamKind to
+    // definition-aware TypeDefId equality (slice_eq_with_defs / eq_with_defs_in); pin:
+    // graphix-compiler
+    // fusion::kernel_abi::tests::same_named_distinct_typedefs_do_not_collide_in_abi_caches.
+    fn get(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>) -> Option<V> {
         self.map.as_ref()?;
         let key = (def, self.fp.fp_slice(params).0);
         let applied = self.map.as_ref()?.get(&key)?;
-        applied.iter().find(|(ps, _)| **ps == **params).map(|(_, v)| *v)
+        applied
+            .iter()
+            .find(|(ps, _)| Type::slice_eq_with_defs(ps, params))
+            .map(|(_, v)| *v)
     }
 
-    fn set(&mut self, def: usize, params: &GcSlice<Type>, v: V) {
+    fn set(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>, v: V) {
         let key = (def, self.fp.fp_slice(params).0);
         let applied = self.map.get_or_insert_with(LPooled::take).entry(key).or_default();
-        match applied.iter_mut().find(|(ps, _)| **ps == **params) {
+        match applied.iter_mut().find(|(ps, _)| Type::slice_eq_with_defs(ps, params)) {
             Some((_, old)) => *old = v,
             None => applied.push((params.clone(), v)),
         }
     }
 
-    fn remove(&mut self, def: usize, params: &GcSlice<Type>) {
+    fn remove(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>) {
         if self.map.is_none() {
             return;
         }
         let key = (def, self.fp.fp_slice(params).0);
         if let Some(applied) = self.map.as_mut().and_then(|m| m.get_mut(&key)) {
-            applied.retain(|(ps, _)| **ps != **params)
+            applied.retain(|(ps, _)| !Type::slice_eq_with_defs(ps, params))
         }
     }
 }
@@ -515,10 +527,23 @@ pub(crate) struct TypeFp {
 impl TypeFp {
     /// Structural fingerprint of `tr` and whether its parameters are TVar-free.
     pub(crate) fn fp_ref(&mut self, tr: &Gc<TypeRef>) -> (u64, bool) {
+        self.fp_ref_in(tr, None)
+    }
+
+    /// Structural fingerprint of `tr`, peeking open cells in `env` when provided.
+    pub(crate) fn fp_ref_in(
+        &mut self,
+        tr: &Gc<TypeRef>,
+        env: Option<&crate::env::Env>,
+    ) -> (u64, bool) {
+        let target = tr.peek_target_id(env);
         if tr.params.is_empty() {
             let mut h = ahash::AHasher::default();
-            tr.scope.hash(&mut h);
-            tr.name.hash(&mut h);
+            target.hash(&mut h);
+            if matches!(target, crate::typ::RefTarget::Open) {
+                tr.scope.hash(&mut h);
+                tr.name.hash(&mut h);
+            }
             0usize.hash(&mut h);
             return (h.finish(), true);
         }
@@ -526,10 +551,13 @@ impl TypeFp {
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
-        let (params_fp, closed) = self.fp_slice(&tr.params);
+        let (params_fp, closed) = self.fp_slice_in(&tr.params, env);
         let mut h = ahash::AHasher::default();
-        tr.scope.hash(&mut h);
-        tr.name.hash(&mut h);
+        target.hash(&mut h);
+        if matches!(target, crate::typ::RefTarget::Open) {
+            tr.scope.hash(&mut h);
+            tr.name.hash(&mut h);
+        }
         tr.params.len().hash(&mut h);
         params_fp.hash(&mut h);
         let fp = h.finish();
@@ -540,6 +568,14 @@ impl TypeFp {
     }
 
     pub(crate) fn fp_slice(&mut self, ts: &GcSlice<Type>) -> (u64, bool) {
+        self.fp_slice_in(ts, None)
+    }
+
+    fn fp_slice_in(
+        &mut self,
+        ts: &GcSlice<Type>,
+        env: Option<&crate::env::Env>,
+    ) -> (u64, bool) {
         if ts.is_empty() {
             return (0, true);
         }
@@ -551,7 +587,7 @@ impl TypeFp {
         ts.len().hash(&mut h);
         let mut closed = true;
         for t in ts.iter() {
-            let (tfp, tc) = self.fp_type(t);
+            let (tfp, tc) = self.fp_type_in(t, env);
             tfp.hash(&mut h);
             closed &= tc;
         }
@@ -562,19 +598,23 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_one(&mut self, t: &Gc<Type>) -> (u64, bool) {
+    fn fp_one(&mut self, t: &Gc<Type>, env: Option<&crate::env::Env>) -> (u64, bool) {
         let ptr = Gc::as_ptr(t) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
-        let (fp, closed) = self.fp_type(t);
+        let (fp, closed) = self.fp_type_in(t, env);
         self.memo
             .get_or_insert_with(LPooled::take)
             .insert(ptr, (FpPin::Type(t.clone()), fp, closed));
         (fp, closed)
     }
 
-    fn fp_fields(&mut self, fs: &GcSlice<(ArcStr, Type, WrittenAt)>) -> (u64, bool) {
+    fn fp_fields(
+        &mut self,
+        fs: &GcSlice<(ArcStr, Type, WrittenAt)>,
+        env: Option<&crate::env::Env>,
+    ) -> (u64, bool) {
         if fs.is_empty() {
             return (0, true);
         }
@@ -587,7 +627,7 @@ impl TypeFp {
         let mut closed = true;
         for (name, t, _) in fs.iter() {
             name.hash(&mut h);
-            let (tfp, tc) = self.fp_type(t);
+            let (tfp, tc) = self.fp_type_in(t, env);
             tfp.hash(&mut h);
             closed &= tc;
         }
@@ -598,13 +638,13 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_map(&mut self, m: &Gc<MapType>) -> (u64, bool) {
+    fn fp_map(&mut self, m: &Gc<MapType>, env: Option<&crate::env::Env>) -> (u64, bool) {
         let ptr = Gc::as_ptr(m) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
-        let (kfp, kc) = self.fp_type(&m.key);
-        let (vfp, vc) = self.fp_type(&m.value);
+        let (kfp, kc) = self.fp_type_in(&m.key, env);
+        let (vfp, vc) = self.fp_type_in(&m.value, env);
         let mut h = ahash::AHasher::default();
         kfp.hash(&mut h);
         vfp.hash(&mut h);
@@ -616,7 +656,7 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_fn(&mut self, ft: &Gc<FnType>) -> (u64, bool) {
+    fn fp_fn(&mut self, ft: &Gc<FnType>, env: Option<&crate::env::Env>) -> (u64, bool) {
         let ptr = Gc::as_ptr(ft) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
@@ -626,7 +666,7 @@ impl TypeFp {
         ft.vargs.is_some().hash(&mut h);
         let mut closed = true;
         ft.for_each_type(&mut |t| {
-            let (tfp, tc) = self.fp_type(t);
+            let (tfp, tc) = self.fp_type_in(t, env);
             tfp.hash(&mut h);
             closed &= tc;
         });
@@ -637,7 +677,7 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_type(&mut self, t: &Type) -> (u64, bool) {
+    fn fp_type_in(&mut self, t: &Type, env: Option<&crate::env::Env>) -> (u64, bool) {
         crate::stack::ensure_sufficient(|| {
             let mut h = ahash::AHasher::default();
             match t {
@@ -665,13 +705,13 @@ impl TypeFp {
                 }
                 Type::Ref(tr) => {
                     5u8.hash(&mut h);
-                    let (rfp, closed) = self.fp_ref(tr);
+                    let (rfp, closed) = self.fp_ref_in(tr, env);
                     rfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Fn(ft) => {
                     6u8.hash(&mut h);
-                    let (ffp, closed) = self.fp_fn(ft);
+                    let (ffp, closed) = self.fp_fn(ft, env);
                     ffp.hash(&mut h);
                     (h.finish(), closed)
                 }
@@ -685,7 +725,7 @@ impl TypeFp {
                     7u8.hash(&mut h);
                     if let Some(b) = cur {
                         1u8.hash(&mut h);
-                        let (bfp, _) = self.fp_type(&b);
+                        let (bfp, _) = self.fp_type_in(&b, env);
                         bfp.hash(&mut h);
                     } else {
                         0u8.hash(&mut h);
@@ -694,71 +734,71 @@ impl TypeFp {
                 }
                 Type::Set(ts) => {
                     8u8.hash(&mut h);
-                    let (sfp, closed) = self.fp_slice(ts);
+                    let (sfp, closed) = self.fp_slice_in(ts, env);
                     sfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Tuple(ts) => {
                     9u8.hash(&mut h);
-                    let (sfp, closed) = self.fp_slice(ts);
+                    let (sfp, closed) = self.fp_slice_in(ts, env);
                     sfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Error(inner) => {
                     10u8.hash(&mut h);
-                    let (ifp, closed) = self.fp_one(inner);
+                    let (ifp, closed) = self.fp_one(inner, env);
                     ifp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Array(inner) => {
                     11u8.hash(&mut h);
-                    let (ifp, closed) = self.fp_one(inner);
+                    let (ifp, closed) = self.fp_one(inner, env);
                     ifp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::List(inner) => {
                     12u8.hash(&mut h);
-                    let (ifp, closed) = self.fp_one(inner);
+                    let (ifp, closed) = self.fp_one(inner, env);
                     ifp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::ByRef(m, inner) => {
                     13u8.hash(&mut h);
                     m.hash(&mut h);
-                    let (ifp, closed) = self.fp_one(inner);
+                    let (ifp, closed) = self.fp_one(inner, env);
                     ifp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Struct(fs) => {
                     14u8.hash(&mut h);
-                    let (ffp, closed) = self.fp_fields(fs);
+                    let (ffp, closed) = self.fp_fields(fs, env);
                     ffp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Variant(name, ts, _) => {
                     15u8.hash(&mut h);
                     name.hash(&mut h);
-                    let (sfp, closed) = self.fp_slice(ts);
+                    let (sfp, closed) = self.fp_slice_in(ts, env);
                     sfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Map(m) => {
                     16u8.hash(&mut h);
-                    let (mfp, closed) = self.fp_map(m);
+                    let (mfp, closed) = self.fp_map(m, env);
                     mfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::Abstract { id, params } => {
                     17u8.hash(&mut h);
                     id.hash(&mut h);
-                    let (pfp, closed) = self.fp_slice(params);
+                    let (pfp, closed) = self.fp_slice_in(params, env);
                     pfp.hash(&mut h);
                     (h.finish(), closed)
                 }
                 Type::App(c, a) => {
                     18u8.hash(&mut h);
-                    let (cfp, cc) = self.fp_one(c);
-                    let (afp, ac) = self.fp_one(a);
+                    let (cfp, cc) = self.fp_one(c, env);
+                    let (afp, ac) = self.fp_one(a, env);
                     cfp.hash(&mut h);
                     afp.hash(&mut h);
                     (h.finish(), cc && ac)
@@ -964,7 +1004,7 @@ impl Freeze {
 
     fn find(&self, fp: u64, tr: &TypeRef) -> Option<usize> {
         let (index, refs) = (self.index.borrow(), self.refs.borrow());
-        index.get(&fp)?.iter().copied().find(|r| *refs[*r].key == *tr)
+        index.get(&fp)?.iter().copied().find(|r| refs[*r].key.eq_with_defs(tr))
     }
 
     /// What an expansion of `r` froze to where the refs it met that are
@@ -1289,7 +1329,7 @@ pub struct KernelParam {
 /// The shape of one kernel parameter with the static metadata the body
 /// emitter and packer need. The wire shape is a two-word Value pair
 /// for every kind.
-#[derive(Debug, Clone, PartialEq, Pack)]
+#[derive(Debug, Clone, Pack)]
 #[pack(unwrapped)]
 pub enum ParamKind {
     Scalar(PrimType),
@@ -1317,6 +1357,41 @@ pub enum ParamKind {
         typ: Type,
     },
 }
+
+impl PartialEq for ParamKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => a == b,
+            (Self::Array { elem: a }, Self::Array { elem: b })
+            | (Self::Nullable { elem: a }, Self::Nullable { elem: b }) => {
+                a.eq_with_defs(b)
+            }
+            (Self::Tuple { elems: a }, Self::Tuple { elems: b }) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| x.eq_with_defs(y))
+            }
+            (Self::Struct { fields: a }, Self::Struct { fields: b }) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|((n0, t0), (n1, t1))| n0 == n1 && t0.eq_with_defs(t1))
+            }
+            (Self::Variant { cases: a }, Self::Variant { cases: b }) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|((t0, p0), (t1, p1))| {
+                        t0 == t1
+                            && p0.len() == p1.len()
+                            && p0.iter().zip(p1.iter()).all(|(x, y)| x.eq_with_defs(y))
+                    })
+            }
+            (Self::String, Self::String) => true,
+            (Self::Value { typ: a }, Self::Value { typ: b }) => a.eq_with_defs(b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ParamKind {}
 
 /// The [`PrimType`] of a scalar [`Value`]; variable-width integers
 /// collapse to their fixed-width form. `None` for a non-scalar.
@@ -1995,16 +2070,22 @@ mod tests {
         assert_eq!(frozen, N);
         assert_eq!(crate::fusion::lowering::expand_refs(&typ, &env), i64_t());
 
-        // Equal TypeRefs at distinct allocations (and with TVar alias chains)
-        // must produce identical `TypeFp` fingerprints.
-        let (_, a) = typed(&defs, "W<W<i64>>");
-        let (_, b) = typed(&defs, "W<W<i64>>");
-        let (Type::Ref(ra), Type::Ref(rb)) = (&a, &b) else { unreachable!() };
+        // Equal TypeRefs to the same definition at distinct allocations produce
+        // identical `TypeFp` fingerprints, while distinct definitions with the
+        // same name produce distinct fingerprints.
+        let (_, pair) = typed(&defs, "(W<W<i64>>, W<W<i64>>)");
+        let Type::Tuple(elts) = &pair else { unreachable!() };
+        let (Type::Ref(ra), Type::Ref(rb)) = (&elts[0], &elts[1]) else { unreachable!() };
         assert!(!Gc::ptr_eq(ra, rb));
-        assert_eq!(ra, rb);
+        assert!(Type::eq_with_defs(&elts[0], &elts[1]));
         let mut fp = TypeFp::default();
         assert_eq!(fp.fp_ref(ra), fp.fp_ref(rb));
         assert!(fp.fp_ref(ra).1);
+
+        let (_, other) = typed(&defs, "W<W<i64>>");
+        let Type::Ref(rc) = &other else { unreachable!() };
+        assert!(!Type::eq_with_defs(&elts[0], &other));
+        assert_ne!(fp.fp_ref(ra).0, fp.fp_ref(rc).0);
 
         let open_leaf = TVar::empty_named(literal!("a"));
         let alias_open = TVar::named(literal!("b"), Type::TVar(open_leaf.clone()));
@@ -2173,6 +2254,107 @@ mod tests {
         drop(members);
         // outermost first, so no drop recurses
         while levels.pop().is_some() {}
+    }
+
+    #[test]
+    fn same_named_distinct_typedefs_do_not_collide_in_abi_caches() {
+        let mut env = crate::env::Env::default();
+        let root = ModPath::root();
+        let a = ModPath::from(["a"]);
+        let b = ModPath::from(["b"]);
+        let pos = crate::SourcePosition::default();
+        let ori = Arc::new(crate::expr::Origin::default());
+        let _ = env
+            .deftype(
+                &a,
+                "T",
+                Arc::from_iter([]),
+                &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::String.into())),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let _ = env
+            .deftype(
+                &b,
+                "T",
+                Arc::from_iter([]),
+                &crate::expr::TypeDefBody::Alias(Type::Primitive(Typ::I64.into())),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let id_p = TVar::empty_named(literal!("a"));
+        let _ = env
+            .deftype(
+                &root,
+                "Id",
+                Arc::from_iter([(id_p.clone(), None)]),
+                &crate::expr::TypeDefBody::Alias(Type::TVar(id_p)),
+                true,
+                None,
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let mk_imp = |scope: &ModPath| crate::env::ImportEntry {
+            scope: scope.clone(),
+            name: "T".into(),
+            keyword_anchored: false,
+            pos,
+            ori: ori.clone(),
+            name_at: pos,
+            used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        env.import(&root, "T", mk_imp(&a), true).unwrap();
+        let id_str = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Id"]),
+            GcSlice::from_iter([Type::Ref(Gc::new(TypeRef::synthetic(
+                root.clone(),
+                ModPath::from(["T"]),
+                GcSlice::from_iter([]),
+            )))]),
+        )));
+        id_str.seed_refs(&env);
+        env.import(&root, "T", mk_imp(&b), true).unwrap();
+        let id_i64 = Type::Ref(Gc::new(TypeRef::synthetic(
+            root.clone(),
+            ModPath::from(["Id"]),
+            GcSlice::from_iter([Type::Ref(Gc::new(TypeRef::synthetic(
+                root,
+                ModPath::from(["T"]),
+                GcSlice::from_iter([]),
+            )))]),
+        )));
+        id_i64.seed_refs(&env);
+
+        let union = Type::Set(GcSlice::from_iter([id_str.clone(), id_i64.clone()]));
+        assert_eq!(
+            primitive_union(&[id_str.clone(), id_i64.clone()], &mut Folds::default()),
+            Some(Type::Primitive(Typ::String | Typ::I64))
+        );
+        assert_eq!(abi_kind(&union), Some(AbiKind::Value));
+        let frozen = freeze_for_abi_normalized(&union).unwrap();
+        assert_eq!(frozen, Type::Primitive(Typ::String | Typ::I64));
+        assert_ne!(
+            ParamKind::Value { typ: id_str.clone() },
+            ParamKind::Value { typ: id_i64.clone() }
+        );
+        assert_eq!(
+            crate::fusion::lowering::expand_refs(&union, &env),
+            Type::Set(GcSlice::from_iter([
+                Type::Primitive(Typ::String.into()),
+                Type::Primitive(Typ::I64.into()),
+            ]))
+        );
     }
 }
 

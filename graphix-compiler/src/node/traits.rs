@@ -1816,6 +1816,7 @@ impl Impl {
         }
         let def = Arc::new(ImplDef {
             trait_id,
+            trait_anchor: trait_def.anchor,
             target,
             params,
             scope: bscope.lexical.clone(),

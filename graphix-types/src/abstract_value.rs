@@ -4,20 +4,21 @@
 
 use crate::{
     GcSlice,
-    typ::{AbstractId, Type},
+    typ::{AbstractId, ResolvedRef, Type},
 };
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Abstract, Value, abstract_type::AbstractWrapper};
+use poolshark::local::LPooled;
 use std::{
     cell::Cell,
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
     ptr,
-    sync::{LazyLock, OnceLock},
+    sync::{self, LazyLock},
 };
 use triomphe::Arc;
 
@@ -105,18 +106,40 @@ fn hooked<T>(f: impl FnOnce(&ValueHookDispatch) -> Option<T>) -> Option<T> {
     f(unsafe { &*p })
 }
 
-/// Shared regular-tree key cell for a parametric abstract type's type arguments.
-pub type ParamsKey = Arc<OnceLock<Arc<[u8]>>>;
-
-/// Pre-compute a shared regular-tree parameter key cell for `params` while
-/// referenced typedef resolutions are still live.
-pub fn params_key_for(params: &[Type]) -> ParamsKey {
-    let cell = OnceLock::new();
-    let _ = cell.set(crate::typ::regular::key(params));
-    Arc::new(cell)
+/// Shared regular-tree key and strong typedef owners for a parametric abstract
+/// type's type arguments, keeping referenced `ResolvedRef`s alive past module
+/// unload/reload so `Type::is_a` and core-trait dispatch never observe expired
+/// weak refs.
+#[derive(Debug)]
+pub struct ParamsKeyData {
+    key: Arc<[u8]>,
+    _defs: Box<[sync::Arc<ResolvedRef>]>,
 }
 
-// CR gemini for gemini: [bug/critical] `GxAbstract` holds `params: GcSlice<Type>`
+/// Shared regular-tree parameter key handle for an abstract value.
+pub type ParamsKey = Arc<ParamsKeyData>;
+
+static EMPTY_PARAMS_KEY: LazyLock<ParamsKey> = LazyLock::new(|| {
+    Arc::new(ParamsKeyData { key: crate::typ::regular::key(&[]), _defs: Box::from([]) })
+});
+
+/// Pre-compute a shared regular-tree parameter key and retain strong owners for
+/// all referenced typedef resolutions in `params`.
+pub fn params_key_for(params: &[Type]) -> ParamsKey {
+    if params.is_empty() {
+        return EMPTY_PARAMS_KEY.clone();
+    }
+    let key = crate::typ::regular::key(params);
+    let mut cells: LPooled<ahash::AHashSet<usize>> = LPooled::take();
+    let mut defs: LPooled<ahash::AHashMap<usize, sync::Arc<ResolvedRef>>> =
+        LPooled::take();
+    for p in params {
+        p.named_defs(&mut cells, &mut defs);
+    }
+    Arc::new(ParamsKeyData { key, _defs: defs.drain().map(|(_, d)| d).collect() })
+}
+
+// XCR gemini for gemini: [bug/critical] `GxAbstract` holds `params: GcSlice<Type>`
 // without retaining strong `Arc<ResolvedRef>` owners for referenced typedefs, and
 // `Hole::fill`, `as_value` in `node::coretraits`, `Type::cast_abstract`, and
 // `GxAbstract::decode` construct values via `abstract_value::wrap` or `GxAbstract::new`
@@ -131,6 +154,10 @@ pub fn params_key_for(params: &[Type]) -> ParamsKey {
 // `Type::cast_abstract`) and use `GxAbstract::with_payload` in `Hole::fill` and
 // `as_value`; probe: design/review-2026-12-12/repro/t-rep-abstract-expired-typeref.gx
 // (t-rep-01)
+// 2026-12-13 gemini: Retained strong Arc<ResolvedRef> owners alongside eagerly computed
+// ParamsKeyData on GxAbstract, seeded refs in Type::cast_abstract, and used
+// GxAbstract::with_payload in Hole::fill and coretraits::as_value; pin: graphix-tests
+// lang::modules::abstract_value_retains_param_typedef_and_key_after_dynamic_reload.
 #[derive(Clone)]
 pub struct GxAbstract {
     #[doc(hidden)]
@@ -157,7 +184,8 @@ pub struct GxAbstract {
 
 impl GxAbstract {
     fn new(id: AbstractId, name: ArcStr, params: GcSlice<Type>, payload: Value) -> Self {
-        Self::new_with_key(id, name, params, Arc::new(OnceLock::new()), payload)
+        let params_key = params_key_for(&params);
+        Self::new_with_key(id, name, params, params_key, payload)
     }
 
     fn new_with_key(
@@ -193,7 +221,7 @@ impl GxAbstract {
     }
 
     pub fn params_key(&self) -> &[u8] {
-        self.params_key.get_or_init(|| crate::typ::regular::key(&self.params))
+        &self.params_key.key
     }
 }
 

@@ -941,12 +941,14 @@ impl std::fmt::Debug for MemoEntry {
 
 impl ResolveCx {
     /// Intern `tr` to a dense index and return `(id, closed)`.
-    fn intern(&self, tr: &Gc<TypeRef>) -> (usize, bool) {
-        let (fp, closed) = self.fp.borrow_mut().fp_ref(tr);
+    fn intern(&self, tr: &Gc<TypeRef>, env: &Env) -> (usize, bool) {
+        let (fp, closed) = self.fp.borrow_mut().fp_ref_in(tr, Some(env));
         let index = self.index.borrow();
         if let Some(bucket) = index.get(&fp) {
             let refs = self.refs.borrow();
-            if let Some(&r) = bucket.iter().find(|&&r| *refs[r].key == **tr) {
+            if let Some(&r) =
+                bucket.iter().find(|&&r| refs[r].key.eq_with_defs_in(tr, env))
+            {
                 return (r, refs[r].closed);
             }
         }
@@ -1134,7 +1136,7 @@ fn expand_ref_node(typ: &Type, env: &Env, cx: &ResolveCx) -> Option<Type> {
             None => None,
         },
         Type::Ref(tr) => {
-            let (r, closed) = cx.intern(tr);
+            let (r, closed) = cx.intern(tr, env);
             if cx.open.borrow().contains(r) {
                 cx.consult(r);
                 return None;
@@ -1339,22 +1341,31 @@ pub(crate) fn body_own_fingerprint<'a>(
 
 /// Resolved enclosing instance signatures of `def` (a type written in
 /// the body may name their type variables).
-pub(crate) fn def_enclosing(def: &LambdaDef) -> Box<[FnType]> {
+pub(crate) fn def_enclosing(def: &LambdaDef, env: &Env) -> Box<[crate::typ::DefFnType]> {
     match &def.origin {
         DefOrigin::Source { data, .. } => data
             .get()
-            .map(|d| d.enclosing.instances.iter().map(|t| t.resolve_tvars()).collect())
+            .map(|d| {
+                d.enclosing
+                    .instances
+                    .iter()
+                    .map(|t| crate::typ::DefFnType::resolve(t, env))
+                    .collect()
+            })
             .unwrap_or_default(),
         DefOrigin::Runtime(_) => Box::default(),
     }
 }
 
 /// Resolved enclosing instance signatures of the lambda definition `id`.
-pub(crate) fn callee_enclosing(id: LambdaId, ec: &CompileCtx) -> Box<[FnType]> {
+pub(crate) fn callee_enclosing(
+    id: LambdaId,
+    ec: &CompileCtx,
+) -> Box<[crate::typ::DefFnType]> {
     ec.lambda_defs
         .get(&id)
         .and_then(|v| v.downcast_ref::<LambdaDef>())
-        .map(def_enclosing)
+        .map(|d| def_enclosing(d, &ec.env))
         .unwrap_or_default()
 }
 
@@ -1364,12 +1375,20 @@ pub(crate) fn callee_enclosing(id: LambdaId, ec: &CompileCtx) -> Box<[FnType]> {
 /// its resolved type at the call site.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BoundResolution {
-    Callee { source: u64, enclosing: Box<[FnType]>, typ: FnType },
-    Arg { source: u64, enclosing: Box<[FnType]>, typ: Type },
+    Callee {
+        source: u64,
+        enclosing: Box<[crate::typ::DefFnType]>,
+        typ: crate::typ::DefFnType,
+    },
+    Arg {
+        source: u64,
+        enclosing: Box<[crate::typ::DefFnType]>,
+        typ: crate::typ::DefType,
+    },
 }
 
 impl BoundResolution {
-    pub(crate) fn enclosing(&self) -> &[FnType] {
+    pub(crate) fn enclosing(&self) -> &[crate::typ::DefFnType] {
         match self {
             Self::Callee { enclosing, .. } | Self::Arg { enclosing, .. } => enclosing,
         }
@@ -1398,7 +1417,9 @@ pub(crate) fn body_fingerprint_bound(
         ec.lambda_defs
             .get(&id)
             .and_then(|v| v.downcast_ref::<LambdaDef>())
-            .map_or((u64::MAX, Box::default()), |d| (d.source.inner(), def_enclosing(d)))
+            .map_or((u64::MAX, Box::default()), |d| {
+                (d.source.inner(), def_enclosing(d, &ec.env))
+            })
     };
     fusion::for_each_reachable_node(body, &mut |n| match n.view() {
         NodeView::Lambda(l) => {
@@ -1420,11 +1441,20 @@ pub(crate) fn body_fingerprint_bound(
             let (callee_id, callee_typ) = match cs.resolved_apply() {
                 Some(ApplyView::Lambda(callee)) => (
                     callee.id(),
-                    cs.resolved_ftype().unwrap_or_else(|| callee.typ()).resolve_tvars(),
+                    crate::typ::DefFnType::resolve(
+                        cs.resolved_ftype().unwrap_or_else(|| callee.typ()),
+                        &ec.env,
+                    ),
                 ),
                 _ => match cs.deferred_collection(ec).and_then(|v| {
                     let d = v.downcast_ref::<LambdaDef>()?;
-                    Some((d.id, cs.ftype().unwrap_or(&d.typ).resolve_tvars()))
+                    Some((
+                        d.id,
+                        crate::typ::DefFnType::resolve(
+                            cs.ftype().unwrap_or(&d.typ),
+                            &ec.env,
+                        ),
+                    ))
                 }) {
                     Some(pair) => pair,
                     None => return,
@@ -1449,7 +1479,7 @@ pub(crate) fn body_fingerprint_bound(
                 res.push(BoundResolution::Arg {
                     source,
                     enclosing,
-                    typ: a.typ().resolve_tvars(),
+                    typ: crate::typ::DefType::resolve(a.typ(), &ec.env),
                 });
             });
         }
@@ -1594,7 +1624,7 @@ pub(crate) fn build_lambda_kernel(
         region_inputs,
         region_id,
     );
-    // CR gemini for gemini: [bug/critical] `build_lambda_kernel` keys `KernelCacheKey`
+    // XCR gemini for gemini: [bug/critical] `build_lambda_kernel` keys `KernelCacheKey`
     // by `site_ftype.resolve_tvars()`, leaving `Type::Ref` unexpanded while
     // `TypeRef::Eq`/`Ord`/`Hash` deliberately ignore `TypeRef::resolved` and compare
     // only `(scope, name, params)`; `BoundKey::of`, `def_enclosing`,
@@ -1611,7 +1641,13 @@ pub(crate) fn build_lambda_kernel(
     // eviction, since pointer-based `def_key()` can be reused after dynamic retirement)
     // so distinct definitions never collide. probe:
     // design/review-2026-12-12/repro/f-jit-typeref-abi-segfault.gx (f-jit-01)
-    let resolved_typ = triomphe::Arc::new(site_ftype.resolve_tvars());
+    // 2026-12-13 gemini: Introduced monotonic TypeDefId, definition-aware RefCmp
+    // comparison, and DefType/DefFnType/DefSlice wrappers across KernelCacheKey,
+    // BoundKey, BoundResolution, def_enclosing, callee_enclosing, CalleePrint,
+    // TypeMemo, and instance_agrees; pin: graphix-tests
+    // lang::modules::dynamic_reload_redefining_type_does_not_collide_in_jit_kernel_cache.
+    let resolved_typ =
+        triomphe::Arc::new(crate::typ::DefFnType::resolve(site_ftype, &ec.env));
     let print = ec.fusion.fingerprint(g, ec);
     let key = (g.id(), resolved_typ, print, region_layout);
     if let Some(cached) = ec.fusion.kernel(&key) {
@@ -1695,9 +1731,14 @@ fn instance_agrees(g: &GXLambda, site: &FnType, ec: &CompileCtx) -> Result<(), R
             // An fn-typed arg is never a value slot and is keyed by
             // `FnResolutions`; its `throws` differs benignly here.
             let (af, bf) = (a.typ.is_function(&ec.env), b.typ.is_function(&ec.env));
-            if af || bf { af && bf } else { a.typ == b.typ }
+            if af || bf { af && bf } else { a.typ.eq_with_defs_in(&b.typ, &ec.env) }
         });
-    if !args_agree || gt.vargs != site.vargs || gt.rtype != site.rtype {
+    let vargs_agree = match (&gt.vargs, &site.vargs) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_with_defs_in(b, &ec.env),
+        _ => false,
+    };
+    if !args_agree || !vargs_agree || !gt.rtype.eq_with_defs_in(&site.rtype, &ec.env) {
         return Err(format_compact!(
             "the instance's type {gt} disagrees with the site's {site}"
         ));

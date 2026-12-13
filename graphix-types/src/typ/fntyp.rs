@@ -87,6 +87,38 @@ impl DefaultType {
             DefaultType::Of(t) => Some(t),
         }
     }
+
+    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+        match (self, other) {
+            (DefaultType::Param, DefaultType::Param)
+            | (DefaultType::Each, DefaultType::Each) => true,
+            (DefaultType::Of(a), DefaultType::Of(b)) => a.eq_with(b, rc),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        match (self, other) {
+            (DefaultType::Param, DefaultType::Param)
+            | (DefaultType::Each, DefaultType::Each) => Ordering::Equal,
+            (DefaultType::Param, _) => Ordering::Less,
+            (_, DefaultType::Param) => Ordering::Greater,
+            (DefaultType::Of(a), DefaultType::Of(b)) => a.cmp_with(b, rc),
+            (DefaultType::Of(_), DefaultType::Each) => Ordering::Less,
+            (DefaultType::Each, DefaultType::Of(_)) => Ordering::Greater,
+        }
+    }
+
+    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+        match self {
+            DefaultType::Param => 0u8.hash(state),
+            DefaultType::Of(t) => {
+                1u8.hash(state);
+                t.hash_with(state, rc);
+            }
+            DefaultType::Each => 2u8.hash(state),
+        }
+    }
 }
 
 impl FnArgKind {
@@ -141,18 +173,67 @@ impl FnArgKind {
     pub fn own_default(&self) -> Option<&Type> {
         self.default().and_then(DefaultType::own)
     }
-}
 
-impl PartialEq for FnArgKind {
-    fn eq(&self, other: &Self) -> bool {
+    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
         match (self, other) {
             (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => true,
             (
                 FnArgKind::Labeled { name: n0, default: d0 },
                 FnArgKind::Labeled { name: n1, default: d1 },
-            ) => n0 == n1 && d0 == d1,
+            ) => {
+                n0 == n1
+                    && match (d0, d1) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.eq_with(b, rc),
+                        _ => false,
+                    }
+            }
             _ => false,
         }
+    }
+
+    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        match (self, other) {
+            (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => {
+                Ordering::Equal
+            }
+            (FnArgKind::Positional { .. }, FnArgKind::Labeled { .. }) => Ordering::Less,
+            (FnArgKind::Labeled { .. }, FnArgKind::Positional { .. }) => {
+                Ordering::Greater
+            }
+            (
+                FnArgKind::Labeled { name: n0, default: d0 },
+                FnArgKind::Labeled { name: n1, default: d1 },
+            ) => n0.cmp(n1).then_with(|| match (d0, d1) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp_with(b, rc),
+            }),
+        }
+    }
+
+    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+        match self {
+            FnArgKind::Positional { .. } => 0u8.hash(state),
+            FnArgKind::Labeled { name, default } => {
+                1u8.hash(state);
+                name.hash(state);
+                match default {
+                    None => 0u8.hash(state),
+                    Some(d) => {
+                        1u8.hash(state);
+                        d.hash_with(state, rc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for FnArgKind {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_with(other, super::LexicalRef)
     }
 }
 
@@ -166,32 +247,13 @@ impl PartialOrd for FnArgKind {
 
 impl Ord for FnArgKind {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (FnArgKind::Positional { .. }, FnArgKind::Positional { .. }) => {
-                Ordering::Equal
-            }
-            (FnArgKind::Positional { .. }, FnArgKind::Labeled { .. }) => Ordering::Less,
-            (FnArgKind::Labeled { .. }, FnArgKind::Positional { .. }) => {
-                Ordering::Greater
-            }
-            (
-                FnArgKind::Labeled { name: n0, default: d0 },
-                FnArgKind::Labeled { name: n1, default: d1 },
-            ) => n0.cmp(n1).then_with(|| d0.cmp(d1)),
-        }
+        self.cmp_with(other, super::LexicalRef)
     }
 }
 
 impl Hash for FnArgKind {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            FnArgKind::Positional { .. } => 0u8.hash(state),
-            FnArgKind::Labeled { name, default } => {
-                1u8.hash(state);
-                name.hash(state);
-                default.hash(state);
-            }
-        }
+        self.hash_with(state, super::LexicalRef)
     }
 }
 
@@ -221,6 +283,21 @@ impl FnArgType {
 
     pub fn has_default(&self) -> bool {
         self.kind.has_default()
+    }
+
+    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+        self.kind.eq_with(&other.kind, rc) && self.typ.eq_with(&other.typ, rc)
+    }
+
+    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        self.kind
+            .cmp_with(&other.kind, rc)
+            .then_with(|| self.typ.cmp_with(&other.typ, rc))
+    }
+
+    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+        self.kind.hash_with(state, rc);
+        self.typ.hash_with(state, rc);
     }
 }
 
@@ -1051,17 +1128,107 @@ impl FnType {
     }
 }
 
+impl FnType {
+    pub(crate) fn eq_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> bool {
+        let _scope = PartsDepth::enter();
+        self.args.len() == other.args.len()
+            && self.args.iter().zip(other.args.iter()).all(|(a, b)| a.eq_with(b, rc))
+            && match (&self.vargs, &other.vargs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_with(b, rc),
+                _ => false,
+            }
+            && self.rtype.eq_with(&other.rtype, rc)
+            && self.throws.eq_with(&other.throws, rc)
+            && {
+                let c0 = self.constraint_view();
+                let c1 = other.constraint_view();
+                c0.len() == c1.len()
+                    && c0.iter().zip(c1.iter()).all(|((tv0, t0), (tv1, t1))| {
+                        tv0.eq_with(tv1, rc) && t0.eq_with(t1, rc)
+                    })
+            }
+    }
+
+    pub(crate) fn cmp_with<R: super::RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        let _scope = PartsDepth::enter();
+        for (a, b) in self.args.iter().zip(other.args.iter()) {
+            let ord = a.cmp_with(b, rc);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        self.args
+            .len()
+            .cmp(&other.args.len())
+            .then_with(|| match (&self.vargs, &other.vargs) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp_with(b, rc),
+            })
+            .then_with(|| self.rtype.cmp_with(&other.rtype, rc))
+            .then_with(|| {
+                let c0 = self.constraint_view();
+                let c1 = other.constraint_view();
+                for ((tv0, t0), (tv1, t1)) in c0.iter().zip(c1.iter()) {
+                    let ord = tv0.cmp_with(tv1, rc).then_with(|| t0.cmp_with(t1, rc));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                c0.len().cmp(&c1.len())
+            })
+            .then_with(|| self.throws.cmp_with(&other.throws, rc))
+    }
+
+    pub(crate) fn hash_with<H: Hasher, R: super::RefCmp>(&self, state: &mut H, rc: R) {
+        self.args.len().hash(state);
+        for a in self.args.iter() {
+            a.hash_with(state, rc);
+        }
+        match &self.vargs {
+            None => 0u8.hash(state),
+            Some(v) => {
+                1u8.hash(state);
+                v.hash_with(state, rc);
+            }
+        }
+        self.rtype.hash_with(state, rc);
+        self.throws.hash_with(state, rc);
+    }
+
+    /// Definition-aware equality using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn eq_with_defs(&self, other: &Self) -> bool {
+        self.eq_with(other, super::FilledRef)
+    }
+
+    /// Definition-aware equality peeking open cells in `env` without mutating them.
+    #[doc(hidden)]
+    pub fn eq_with_defs_in(&self, other: &Self, env: &Env) -> bool {
+        self.eq_with(other, super::PeekRef(env))
+    }
+
+    /// Definition-aware ordering using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn cmp_with_defs(&self, other: &Self) -> Ordering {
+        self.cmp_with(other, super::FilledRef)
+    }
+
+    /// Definition-aware hash using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn hash_with_defs<H: Hasher>(&self, state: &mut H) {
+        self.hash_with(state, super::FilledRef)
+    }
+}
+
 /// Structural: `lambda_ids` is provenance, `explicit_throws` does not
 /// survive a print round-trip when throws is Bottom, and the declared
 /// constraints compare only once the shape is equal.
 impl PartialEq for FnType {
     fn eq(&self, other: &Self) -> bool {
-        let _scope = PartsDepth::enter();
-        self.args == other.args
-            && self.vargs == other.vargs
-            && self.rtype == other.rtype
-            && self.throws == other.throws
-            && *self.constraint_view() == *other.constraint_view()
+        self.eq_with(other, super::LexicalRef)
     }
 }
 
@@ -1075,23 +1242,14 @@ impl PartialOrd for FnType {
 
 impl Ord for FnType {
     fn cmp(&self, other: &Self) -> Ordering {
-        let _scope = PartsDepth::enter();
-        self.args
-            .cmp(&other.args)
-            .then_with(|| self.vargs.cmp(&other.vargs))
-            .then_with(|| self.rtype.cmp(&other.rtype))
-            .then_with(|| (*self.constraint_view()).cmp(&*other.constraint_view()))
-            .then_with(|| self.throws.cmp(&other.throws))
+        self.cmp_with(other, super::LexicalRef)
     }
 }
 
 /// The shape only: equal signatures have equal shapes.
 impl Hash for FnType {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.args.hash(state);
-        self.vargs.hash(state);
-        self.rtype.hash(state);
-        self.throws.hash(state);
+        self.hash_with(state, super::LexicalRef)
     }
 }
 

@@ -622,6 +622,7 @@ fn bind_sig_item(
             }
             let def = Arc::new(ImplDef {
                 trait_id,
+                trait_anchor: trait_def.anchor,
                 target,
                 params,
                 scope: bscope.lexical,
@@ -1044,7 +1045,7 @@ fn reaches_in_data(env: &Env, t: &Type, targets: &AHashSet<usize>) -> bool {
         targets: &AHashSet<usize>,
         seen_cells: &mut AHashSet<usize>,
         seen_nodes: &mut AHashSet<usize>,
-        expanding: &mut SmallVec<[usize; 4]>,
+        expanding: &mut SmallVec<[crate::typ::TypeDefId; 4]>,
     ) -> bool {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
@@ -2422,7 +2423,9 @@ impl Module {
             SigKind::TypeDef(td) => Some(td.name.name.clone()),
             _ => None,
         });
-        let key = ctx.env.load_key(&self.scope.lexical, &self.spec.ori, self.spec.pos);
+        let key = ctx.with_restored(env.clone(), |ctx| {
+            ctx.env.load_key(&self.scope.lexical, &self.spec.ori, self.spec.pos)
+        });
         let (sig_env, reload_var) = match &self.body {
             Body::Static { .. } => unreachable!("compile_source on a static module"),
             Body::Dynamic { sig_env, reload_var, .. } => {
@@ -2930,7 +2933,7 @@ impl Module {
         let LoadedBody { mut env, nodes, proxy, .. } = body;
         let dynamic = matches!(self.body, Body::Dynamic { .. });
         let load = own_load(&self.base, &env).cloned();
-        let own_types = load.as_ref().map(|l| l.retire());
+        let retired = load.as_ref().map(|l| l.retire());
         for Proxy { inner, outer, .. } in proxy.iter() {
             ctx.unref_var(*inner, self.top_id);
             ctx.unref_var(*outer, self.top_id);
@@ -2947,14 +2950,17 @@ impl Module {
                 n.delete(ctx)
             }
         });
-        if let Some(own_types) = own_types
-            && !matches!(kind, Retire::Rollback)
-        {
-            for id in &own_types {
-                ctx.env.abstract_reps.remove(id);
-            }
-            if !own_types.is_empty() {
-                super::coretraits::drop_sites(ctx, |_, _, id| own_types.contains(&id));
+        if let Some((own_types, own_places)) = retired {
+            ctx.env.block_types.remove_module_loads(&own_places);
+            if !matches!(kind, Retire::Rollback) {
+                for id in &own_types {
+                    ctx.env.abstract_reps.remove(id);
+                }
+                if !own_types.is_empty() {
+                    super::coretraits::drop_sites(ctx, |_, _, id| {
+                        own_types.contains(&id)
+                    });
+                }
             }
         }
         if let Some(load) = load
@@ -3226,7 +3232,7 @@ impl Update for Module {
                 Some(*reload_var)
             }
         };
-        // CR gemini for gemini: [bug/high] `Module::delete` guards `ctx.keep_trait`
+        // XCR gemini for gemini: [bug/high] `Module::delete` guards `ctx.keep_trait`
         // with `if reload_var.is_none()`, skipping kept-trait registration for dynamic
         // modules' `sig` traits. Because a dynamic module's `sig` lives in the
         // enclosing host scope rather than inside the dynamic load, live host functions
@@ -3240,7 +3246,12 @@ impl Update for Module {
         // trait with empty splice bindings. probe:
         // design/review-2026-12-12/repro/t-env-b-dyn-mod-delete-skips-keep-trait.sh
         // (t-env-b-06)
-        if reload_var.is_none() {
+        // 2026-12-13 gemini: Gated Module::delete's ctx.keep_trait on
+        // ctx.env.lexical.load.own.is_none() and kept Body::Dynamic sig traits after
+        // clear_compiled with empty splice bindings; pin: graphix-tests
+        // lang::modules::deleted_dynamic_module_keeps_sig_trait_for_host_closure.
+        let keep_sig_traits = ctx.env.lexical.load.own.is_none();
+        if reload_var.is_none() && keep_sig_traits {
             for def in self.sig_decls.traits.iter() {
                 let body = self.loaded.env.binds.get(&def.path);
                 let names = def.methods.iter().map(|m| m.name.as_str());
@@ -3252,7 +3263,26 @@ impl Update for Module {
         if let Some(reload_var) = reload_var {
             ctx.rt.store_release(&reload_var);
         }
-        self.sig_decls.unregister(&mut ctx.env);
+        if reload_var.is_some() {
+            for im in self.sig_decls.impls.iter() {
+                ctx.env.unregister_impl(im);
+            }
+            if keep_sig_traits {
+                for def in self.sig_decls.traits.iter() {
+                    let has_host_impls =
+                        ctx.env.impls.get(&def.id).is_some_and(|l| !l.is_empty());
+                    let has_default = def.methods.iter().any(|m| m.default.is_some());
+                    if has_host_impls || has_default {
+                        ctx.keep_trait(def, std::iter::empty())
+                    }
+                }
+            }
+            for def in self.sig_decls.traits.iter() {
+                ctx.env.unrecord_trait(def);
+            }
+        } else {
+            self.sig_decls.unregister(&mut ctx.env);
+        }
         if self.sig_decls.impls.iter().any(|im| CoreTrait::of_id(im.trait_id).is_some()) {
             super::coretraits::drop_sites(ctx, |env, of, id| {
                 self.sig_decls

@@ -201,7 +201,7 @@ struct CastCx {
     hist: LPooled<AHashSet<(RefKey, usize)>>,
     /// Each reference's expansion, by definition and params allocation,
     /// with the params held so the allocation stays theirs.
-    expanded: LPooled<AHashMap<(usize, usize), (GcSlice<Type>, Type)>>,
+    expanded: LPooled<AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Type)>>,
     /// Each union's reading of a value inside another union's, by the
     /// union's members, the value's address and `holds`, with the union
     /// held so the members stay its: a union tries several members over
@@ -442,8 +442,8 @@ impl CastCx {
 /// root, so an address is one value.
 #[derive(Default)]
 struct IsAHist {
-    met: AHashMap<((usize, usize), usize), Met>,
-    expanded: AHashMap<(usize, usize), (GcSlice<Type>, Option<Type>)>,
+    met: AHashMap<((super::TypeDefId, usize), usize), Met>,
+    expanded: AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Option<Type>)>,
     cuts: usize,
 }
 
@@ -461,7 +461,7 @@ fn ref_key(tr: &TypeRef) -> Option<RefKey> {
 /// A type reference as a walk deciding a property that composes over a
 /// type's parts keys it: its definition and whether each parameter has
 /// the property: exact, and one of finitely many per definition.
-type ShapeKey = (usize, SmallVec<[bool; 4]>);
+type ShapeKey = (super::TypeDefId, SmallVec<[bool; 4]>);
 
 /// What a walk knows of one application: it is being decided, at its
 /// depth in the walk, what was decided, or a verdict that holds if the
@@ -1726,6 +1726,9 @@ impl Type {
             return self.cast_out_abstract(env, cx, g, v);
         }
         let wrap = |payload: Option<Value>, data: &Value| {
+            for p in params.iter() {
+                p.seed_refs(env);
+            }
             Ok(Some(abstract_value::wrap(
                 *id,
                 rep.name.clone(),

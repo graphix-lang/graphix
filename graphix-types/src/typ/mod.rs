@@ -61,7 +61,8 @@ pub(crate) mod regular;
 mod textdata;
 pub use textdata::{TextRefusal, toml_root_refusal};
 mod setops;
-pub(crate) use setops::strictly_identical;
+#[doc(hidden)]
+pub use setops::strictly_identical;
 #[doc(hidden)]
 pub mod settle;
 pub(crate) mod tval;
@@ -326,16 +327,16 @@ pub struct ParamKey(SmallVec<[usize; 8]>);
 
 /// A typedef application as a walk that meets it many times keys it: its
 /// definition and its parameters' keys ([`Type::param_key`]).
-pub type AppKey = (usize, SmallVec<[ParamKey; 2]>);
+pub type AppKey = (TypeDefId, SmallVec<[ParamKey; 2]>);
 
 impl TypeRef {
     /// The [`AppKey`] of this application of the definition `def`.
-    pub fn app_key(&self, def: usize) -> AppKey {
+    pub fn app_key(&self, def: TypeDefId) -> AppKey {
         self.app_key_with(def, &mut |_| None)
     }
 
     /// [`Self::app_key`] over [`Type::param_key_with`].
-    pub(super) fn app_key_with(&self, def: usize, app: AppWords<'_>) -> AppKey {
+    pub(super) fn app_key_with(&self, def: TypeDefId, app: AppWords<'_>) -> AppKey {
         (def, self.params.iter().map(|p| p.param_key_with(app)).collect())
     }
 }
@@ -540,12 +541,12 @@ struct RefHist<H: IsoPoolable> {
     empty: OnceCell<H>,
     /// Definition key → the resolution it came from, pinned so the key
     /// is not reused.
-    ref_defs: Lazy<AddrMap<sync::Arc<ResolvedRef>>>,
+    ref_defs: Lazy<AHashMap<TypeDefId, sync::Arc<ResolvedRef>>>,
     /// (Definition key, param list address) → the param list, pinned,
     /// and its application's id: a ref met again keeps its id.
-    ref_nodes: Lazy<AHashMap<(usize, usize), (GcSlice<Type>, usize)>>,
+    ref_nodes: Lazy<AHashMap<(TypeDefId, usize), (GcSlice<Type>, usize)>>,
     /// (Definition key, the params' [`Self::param_id`]s) → id.
-    ref_apps: Lazy<AHashMap<(usize, SmallVec<[usize; 4]>), usize>>,
+    ref_apps: Lazy<AHashMap<(TypeDefId, SmallVec<[usize; 4]>), usize>>,
     /// Content identity → id for non-Ref types, so the cycle memo does
     /// not conflate distinct finite sub-problems, each type held so the
     /// address its key reads stays its own.
@@ -1258,6 +1259,128 @@ impl CoreTrait {
     }
 }
 
+// Monotonic identity of a resolved typedef definition (`ResolvedRef`).
+netidx_core::atomic_id!(TypeDefId);
+
+/// The resolved target identity of a [`TypeRef`], independent of whether a
+/// weak typedef handle can still upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefTarget {
+    Open,
+    Def(TypeDefId),
+    Trait(TraitId),
+}
+
+/// How [`TypeRef`]s compare and hash during `Type`/`FnType`/`TVar` operations.
+pub(crate) trait RefCmp: Copy {
+    fn ref_eq(self, a: &TypeRef, b: &TypeRef) -> bool;
+    fn ref_cmp(self, a: &TypeRef, b: &TypeRef) -> Ordering;
+    fn ref_hash<H: Hasher>(self, r: &TypeRef, state: &mut H);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LexicalRef;
+
+impl RefCmp for LexicalRef {
+    fn ref_eq(self, a: &TypeRef, b: &TypeRef) -> bool {
+        a.scope == b.scope
+            && a.name == b.name
+            && Type::slice_eq_with(&a.params, &b.params, self)
+    }
+
+    fn ref_cmp(self, a: &TypeRef, b: &TypeRef) -> Ordering {
+        a.scope
+            .cmp(&b.scope)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| Type::slice_cmp_with(&a.params, &b.params, self))
+    }
+
+    fn ref_hash<H: Hasher>(self, r: &TypeRef, state: &mut H) {
+        r.scope.hash(state);
+        r.name.hash(state);
+        Type::slice_hash_with(&r.params, state, self);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FilledRef;
+
+impl RefCmp for FilledRef {
+    fn ref_eq(self, a: &TypeRef, b: &TypeRef) -> bool {
+        let same_target = match (a.target(), b.target()) {
+            (RefTarget::Def(d0), RefTarget::Def(d1)) => d0 == d1,
+            (RefTarget::Trait(t0), RefTarget::Trait(t1)) => t0 == t1,
+            (RefTarget::Open, RefTarget::Open) => a.scope == b.scope && a.name == b.name,
+            _ => false,
+        };
+        same_target && Type::slice_eq_with(&a.params, &b.params, self)
+    }
+
+    fn ref_cmp(self, a: &TypeRef, b: &TypeRef) -> Ordering {
+        let ta = a.target();
+        let tb = b.target();
+        ta.cmp(&tb)
+            .then_with(|| match (ta, tb) {
+                (RefTarget::Open, RefTarget::Open) => {
+                    a.scope.cmp(&b.scope).then_with(|| a.name.cmp(&b.name))
+                }
+                _ => Ordering::Equal,
+            })
+            .then_with(|| Type::slice_cmp_with(&a.params, &b.params, self))
+    }
+
+    fn ref_hash<H: Hasher>(self, r: &TypeRef, state: &mut H) {
+        let t = r.target();
+        t.hash(state);
+        if matches!(t, RefTarget::Open) {
+            r.scope.hash(state);
+            r.name.hash(state);
+        }
+        Type::slice_hash_with(&r.params, state, self);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PeekRef<'a>(pub(crate) &'a Env);
+
+impl RefCmp for PeekRef<'_> {
+    fn ref_eq(self, a: &TypeRef, b: &TypeRef) -> bool {
+        let same_target =
+            match (a.peek_target_id(Some(self.0)), b.peek_target_id(Some(self.0))) {
+                (RefTarget::Def(d0), RefTarget::Def(d1)) => d0 == d1,
+                (RefTarget::Trait(t0), RefTarget::Trait(t1)) => t0 == t1,
+                (RefTarget::Open, RefTarget::Open) => {
+                    a.scope == b.scope && a.name == b.name
+                }
+                _ => false,
+            };
+        same_target && Type::slice_eq_with(&a.params, &b.params, self)
+    }
+
+    fn ref_cmp(self, a: &TypeRef, b: &TypeRef) -> Ordering {
+        let ta = a.peek_target_id(Some(self.0));
+        let tb = b.peek_target_id(Some(self.0));
+        ta.cmp(&tb)
+            .then_with(|| match (ta, tb) {
+                (RefTarget::Open, RefTarget::Open) => {
+                    a.scope.cmp(&b.scope).then_with(|| a.name.cmp(&b.name))
+                }
+                _ => Ordering::Equal,
+            })
+            .then_with(|| Type::slice_cmp_with(&a.params, &b.params, self))
+    }
+
+    fn ref_hash<H: Hasher>(self, r: &TypeRef, state: &mut H) {
+        let t = r.peek_target_id(Some(self.0));
+        t.hash(state);
+        if matches!(t, RefTarget::Open) {
+            r.scope.hash(state);
+            r.name.hash(state);
+        }
+        Type::slice_hash_with(&r.params, state, self);
+    }
+}
+
 /// What a `TypeRef`'s name means: the definition [`Type::lookup_ref`]
 /// reads, held by its `TypeDef` and weakly by the ref's write-once
 /// `resolved` cell, so a ref resolved once in its native env is
@@ -1266,6 +1389,7 @@ impl CoreTrait {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ResolvedRef {
+    id: TypeDefId,
     canonical_scope: ModPath,
     pos: SourcePosition,
     ori: Arc<Origin>,
@@ -1316,12 +1440,16 @@ impl ResolvedRef {
     /// `memo` holds each (definition, parameter) asked and its answer,
     /// false while it is asked: a path back to it adds nothing a shorter
     /// path does not.
-    fn guarded_memo(&self, i: usize, memo: &mut AHashMap<(usize, usize), bool>) -> bool {
+    fn guarded_memo(
+        &self,
+        i: usize,
+        memo: &mut AHashMap<(TypeDefId, usize), bool>,
+    ) -> bool {
         fn go(
             t: &Type,
             name: &ArcStr,
             under: bool,
-            memo: &mut AHashMap<(usize, usize), bool>,
+            memo: &mut AHashMap<(TypeDefId, usize), bool>,
         ) -> bool {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => under && &tv.name == name,
@@ -1360,7 +1488,19 @@ impl ResolvedRef {
         params: Arc<[(TVar, Option<Type>)]>,
         typ: Type,
     ) -> Self {
+        Self::with_id(TypeDefId::new(), canonical_scope, pos, ori, params, typ)
+    }
+
+    pub(crate) fn with_id(
+        id: TypeDefId,
+        canonical_scope: ModPath,
+        pos: SourcePosition,
+        ori: Arc<Origin>,
+        params: Arc<[(TVar, Option<Type>)]>,
+        typ: Type,
+    ) -> Self {
         Self {
+            id,
             canonical_scope,
             pos,
             ori,
@@ -1411,10 +1551,10 @@ impl ResolvedRef {
         Some(known)
     }
 
-    /// The definition's identity: every cell filled from one `TypeDef`
-    /// shares its params allocation.
-    pub(crate) fn def_key(&self) -> usize {
-        Arc::as_ptr(&self.params) as *const () as usize
+    /// The definition's monotonic identity.
+    #[doc(hidden)]
+    pub fn def_key(&self) -> TypeDefId {
+        self.id
     }
 
     #[doc(hidden)]
@@ -1430,7 +1570,7 @@ impl ResolvedRef {
 pub enum Resolution {
     #[default]
     Open,
-    Def(Weak<ResolvedRef>),
+    Def(TypeDefId, Weak<ResolvedRef>),
     Trait(TraitId),
 }
 
@@ -1438,7 +1578,7 @@ pub enum Resolution {
 pub(crate) enum CellState {
     Open,
     Def(sync::Arc<ResolvedRef>),
-    Dead(Weak<ResolvedRef>),
+    Dead(TypeDefId),
     Trait(TraitId),
 }
 
@@ -1446,7 +1586,7 @@ pub(crate) enum CellState {
 pub(crate) enum Peeked {
     Def(sync::Arc<ResolvedRef>),
     Trait(TraitId),
-    Dead(Weak<ResolvedRef>),
+    Dead(TypeDefId),
     Unresolved,
 }
 
@@ -1484,13 +1624,22 @@ impl TypeRef {
 
 /// A type reference as a path walk keys it: its definition and the
 /// parameters it is applied to, so `Id<i64>` and `Id<&i64>` are two.
-pub(crate) type RefKey = (usize, GcSlice<Type>);
+pub(crate) type RefKey = (TypeDefId, GcSlice<Type>);
 
 pub(crate) fn resolved_encode(
     r: &ResolvedRef,
     buf: &mut impl BufMut,
 ) -> Result<(), PackError> {
-    let ResolvedRef { canonical_scope, pos, ori, params, typ, regular: _, meets: _ } = r;
+    let ResolvedRef {
+        id: _,
+        canonical_scope,
+        pos,
+        ori,
+        params,
+        typ,
+        regular: _,
+        meets: _,
+    } = r;
     canonical_scope.encode(buf)?;
     image::pos_encode(pos, buf)?;
     image::origin_encode(ori, buf)?;
@@ -1498,8 +1647,12 @@ pub(crate) fn resolved_encode(
     typ.encode(buf)
 }
 
-pub(crate) fn resolved_decode(buf: &mut impl Buf) -> Result<ResolvedRef, PackError> {
+pub(crate) fn resolved_decode(
+    id: TypeDefId,
+    buf: &mut impl Buf,
+) -> Result<ResolvedRef, PackError> {
     Ok(ResolvedRef {
+        id,
         canonical_scope: PackTrait::decode(buf)?,
         pos: image::pos_decode(buf)?,
         ori: image::origin_decode(buf)?,
@@ -1621,11 +1774,35 @@ impl TypeRef {
     pub(crate) fn cell_state(&self) -> CellState {
         match &*self.resolved.lock() {
             Resolution::Open => CellState::Open,
-            Resolution::Def(w) => match w.upgrade() {
+            Resolution::Def(id, w) => match w.upgrade() {
                 Some(d) => CellState::Def(d),
-                None => CellState::Dead(w.clone()),
+                None => CellState::Dead(*id),
             },
             Resolution::Trait(id) => CellState::Trait(*id),
+        }
+    }
+
+    /// The resolved target identity stored in the cell, without upgrading any `Weak`.
+    #[doc(hidden)]
+    pub fn target(&self) -> RefTarget {
+        match &*self.resolved.lock() {
+            Resolution::Open => RefTarget::Open,
+            Resolution::Def(id, _) => RefTarget::Def(*id),
+            Resolution::Trait(id) => RefTarget::Trait(*id),
+        }
+    }
+
+    /// The resolved target identity of this ref, peeking into `env` when open
+    /// without mutating the cell.
+    #[doc(hidden)]
+    pub fn peek_target_id(&self, env: Option<&Env>) -> RefTarget {
+        match self.target() {
+            RefTarget::Open => match env.and_then(|e| self.resolve_open(e)) {
+                Some(crate::env::TypeName::Def(d)) => RefTarget::Def(d.def_key()),
+                Some(crate::env::TypeName::Trait(id)) => RefTarget::Trait(id),
+                None => RefTarget::Open,
+            },
+            settled => settled,
         }
     }
 
@@ -1635,7 +1812,7 @@ impl TypeRef {
         match self.cell_state() {
             CellState::Def(d) => Peeked::Def(d),
             CellState::Trait(id) => Peeked::Trait(id),
-            CellState::Dead(w) => Peeked::Dead(w),
+            CellState::Dead(id) => Peeked::Dead(id),
             CellState::Open => match self.resolve_open(env) {
                 Some(crate::env::TypeName::Def(d)) => Peeked::Def(d),
                 Some(crate::env::TypeName::Trait(id)) => Peeked::Trait(id),
@@ -1682,7 +1859,7 @@ impl TypeRef {
                 Some(id)
             }
             Resolution::Trait(id) => Some(*id),
-            Resolution::Def(_) => None,
+            Resolution::Def(..) => None,
         }
     }
 
@@ -1694,7 +1871,7 @@ impl TypeRef {
 
     /// [`ResolvedRef::def_key`] of the filled cell.
     #[doc(hidden)]
-    pub fn def_key(&self) -> Option<usize> {
+    pub fn def_key(&self) -> Option<TypeDefId> {
         self.resolved().map(|r| r.def_key())
     }
 
@@ -1710,7 +1887,7 @@ impl TypeRef {
         match (self.peek_target(env), other.peek_target(env)) {
             (Peeked::Def(a), Peeked::Def(b)) => a.def_key() == b.def_key(),
             (Peeked::Trait(a), Peeked::Trait(b)) => a == b,
-            (Peeked::Dead(a), Peeked::Dead(b)) => Weak::ptr_eq(&a, &b),
+            (Peeked::Dead(a), Peeked::Dead(b)) => a == b,
             (Peeked::Unresolved, Peeked::Unresolved) => same_name(),
             _ => false,
         }
@@ -1719,11 +1896,10 @@ impl TypeRef {
     /// [`Self::same_definition`] by what the cells hold, for a walk with
     /// no env: a filled cell and an open one are two definitions.
     pub(crate) fn same_filled_definition(&self, other: &Self) -> bool {
-        match (self.cell_state(), other.cell_state()) {
-            (CellState::Def(a), CellState::Def(b)) => a.def_key() == b.def_key(),
-            (CellState::Trait(a), CellState::Trait(b)) => a == b,
-            (CellState::Dead(a), CellState::Dead(b)) => Weak::ptr_eq(&a, &b),
-            (CellState::Open, CellState::Open) => {
+        match (self.target(), other.target()) {
+            (RefTarget::Def(a), RefTarget::Def(b)) => a == b,
+            (RefTarget::Trait(a), RefTarget::Trait(b)) => a == b,
+            (RefTarget::Open, RefTarget::Open) => {
                 self.scope == other.scope && self.name == other.name
             }
             _ => false,
@@ -1733,13 +1909,24 @@ impl TypeRef {
     /// [`Self::same_filled_definition`] where neither cell is open; `None`
     /// where one is, whose fill may change the answer.
     pub(crate) fn same_settled_definition(&self, other: &Self) -> Option<bool> {
-        match (self.cell_state(), other.cell_state()) {
-            (CellState::Open, _) | (_, CellState::Open) => None,
-            (CellState::Def(a), CellState::Def(b)) => Some(a.def_key() == b.def_key()),
-            (CellState::Trait(a), CellState::Trait(b)) => Some(a == b),
-            (CellState::Dead(a), CellState::Dead(b)) => Some(Weak::ptr_eq(&a, &b)),
+        match (self.target(), other.target()) {
+            (RefTarget::Open, _) | (_, RefTarget::Open) => None,
+            (RefTarget::Def(a), RefTarget::Def(b)) => Some(a == b),
+            (RefTarget::Trait(a), RefTarget::Trait(b)) => Some(a == b),
             _ => Some(false),
         }
+    }
+
+    /// Definition-aware equality using filled cells.
+    #[doc(hidden)]
+    pub fn eq_with_defs(&self, other: &Self) -> bool {
+        FilledRef.ref_eq(self, other)
+    }
+
+    /// Definition-aware equality peeking open cells in `env` without mutating them.
+    #[doc(hidden)]
+    pub fn eq_with_defs_in(&self, other: &Self, env: &Env) -> bool {
+        PeekRef(env).ref_eq(self, other)
     }
 
     /// Hold the arguments to `def`'s parameter bounds, as an expansion
@@ -1824,7 +2011,7 @@ impl TypeRef {
     fn fill(&self, def: &sync::Arc<ResolvedRef>) {
         let mut cell = self.resolved.lock();
         if let Resolution::Open = &*cell {
-            *cell = Resolution::Def(sync::Arc::downgrade(def))
+            *cell = Resolution::Def(def.def_key(), sync::Arc::downgrade(def))
         }
     }
 
@@ -1991,10 +2178,10 @@ impl TypeRef {
         };
         let mut cell = self.resolved.lock();
         match &*cell {
-            Resolution::Def(w) => w.upgrade().or_else(dead),
+            Resolution::Def(_, w) => w.upgrade().or_else(dead),
             Resolution::Trait(_) => None,
             Resolution::Open => {
-                *cell = Resolution::Def(sync::Arc::downgrade(&r));
+                *cell = Resolution::Def(r.def_key(), sync::Arc::downgrade(&r));
                 Some(r)
             }
         }
@@ -2010,7 +2197,9 @@ impl TypeRef {
         let mut cell = self.resolved.lock();
         if let Resolution::Open = &*cell {
             *cell = match hit {
-                TypeName::Def(d) => Resolution::Def(sync::Arc::downgrade(&d)),
+                TypeName::Def(d) => {
+                    Resolution::Def(d.def_key(), sync::Arc::downgrade(&d))
+                }
                 TypeName::Trait(id) => Resolution::Trait(id),
             }
         }
@@ -2607,6 +2796,14 @@ impl PackTrait for Type {
 /// new variant fails to compile.
 impl PartialEq for Type {
     fn eq(&self, other: &Self) -> bool {
+        self.eq_with(other, LexicalRef)
+    }
+}
+
+impl Eq for Type {}
+
+impl Type {
+    pub(crate) fn eq_with<R: RefCmp>(&self, other: &Self, rc: R) -> bool {
         match (self, other) {
             (Type::Bottom, _) => matches!(other, Type::Bottom),
             (Type::Any, _) => matches!(other, Type::Any),
@@ -2640,21 +2837,50 @@ impl PartialEq for Type {
                 matches!(other, Type::Bound(Bound::TomlData))
             }
             (Type::Primitive(a), _) => matches!(other, Type::Primitive(b) if a == b),
-            _ => ensure_sufficient(|| self.eq_composite(other)),
+            _ => ensure_sufficient(|| self.eq_composite_with(other, rc)),
         }
     }
-}
 
-impl Eq for Type {}
+    pub(crate) fn slice_eq_with<R: RefCmp>(
+        a: &GcSlice<Type>,
+        b: &GcSlice<Type>,
+        rc: R,
+    ) -> bool {
+        GcSlice::ptr_eq(a, b)
+            || (a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| x.eq_with(y, rc)))
+    }
 
-impl Type {
-    fn eq_composite(&self, other: &Self) -> bool {
-        fn slice_eq(a: &GcSlice<Type>, b: &GcSlice<Type>) -> bool {
-            GcSlice::ptr_eq(a, b) || **a == **b
+    pub(crate) fn slice_cmp_with<R: RefCmp>(
+        a: &GcSlice<Type>,
+        b: &GcSlice<Type>,
+        rc: R,
+    ) -> Ordering {
+        if GcSlice::ptr_eq(a, b) {
+            return Ordering::Equal;
         }
-        fn one_eq(a: &Gc<Type>, b: &Gc<Type>) -> bool {
-            Gc::ptr_eq(a, b) || a == b
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = x.cmp_with(y, rc);
+            if ord != Ordering::Equal {
+                return ord;
+            }
         }
+        a.len().cmp(&b.len())
+    }
+
+    pub(crate) fn slice_hash_with<H: Hasher, R: RefCmp>(
+        ts: &GcSlice<Type>,
+        state: &mut H,
+        rc: R,
+    ) {
+        ts.len().hash(state);
+        for t in ts.iter() {
+            t.hash_with(state, rc);
+        }
+    }
+
+    fn eq_composite_with<R: RefCmp>(&self, other: &Self, rc: R) -> bool {
+        let one_eq = |a: &Gc<Type>, b: &Gc<Type>| Gc::ptr_eq(a, b) || a.eq_with(b, rc);
         match self {
             Type::Bottom => matches!(other, Type::Bottom),
             Type::Any => matches!(other, Type::Any),
@@ -2676,40 +2902,90 @@ impl Type {
             Type::Bound(Bound::JsonData) => matches!(other, Type::Bound(Bound::JsonData)),
             Type::Bound(Bound::TomlData) => matches!(other, Type::Bound(Bound::TomlData)),
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
-            Type::Ref(a) => matches!(other, Type::Ref(b) if Gc::ptr_eq(a, b) || a == b),
-            Type::Fn(a) => {
-                matches!(other, Type::Fn(b) if Gc::ptr_eq(a, b) || a == b)
+            Type::Ref(a) => {
+                matches!(other, Type::Ref(b) if Gc::ptr_eq(a, b) || rc.ref_eq(a, b))
             }
-            Type::Set(a) => matches!(other, Type::Set(b) if slice_eq(a, b)),
-            Type::TVar(a) => matches!(other, Type::TVar(b) if a == b),
+            Type::Fn(a) => {
+                matches!(other, Type::Fn(b) if Gc::ptr_eq(a, b) || a.eq_with(b, rc))
+            }
+            Type::Set(a) => {
+                matches!(other, Type::Set(b) if Self::slice_eq_with(a, b, rc))
+            }
+            Type::TVar(a) => matches!(other, Type::TVar(b) if a.eq_with(b, rc)),
             Type::Error(a) => matches!(other, Type::Error(b) if one_eq(a, b)),
             Type::Array(a) => matches!(other, Type::Array(b) if one_eq(a, b)),
             Type::List(a) => matches!(other, Type::List(b) if one_eq(a, b)),
             Type::ByRef(m, a) => {
                 matches!(other, Type::ByRef(n, b) if m == n && one_eq(a, b))
             }
-            Type::Tuple(a) => matches!(other, Type::Tuple(b) if slice_eq(a, b)),
+            Type::Tuple(a) => {
+                matches!(other, Type::Tuple(b) if Self::slice_eq_with(a, b, rc))
+            }
             Type::Struct(a) => matches!(
                 other,
-                Type::Struct(b) if GcSlice::ptr_eq(a, b) || **a == **b
+                Type::Struct(b) if GcSlice::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|((n0, t0, w0), (n1, t1, w1))| {
+                            n0 == n1 && t0.eq_with(t1, rc) && w0 == w1
+                        }))
             ),
             Type::Variant(t0, a, _) => {
-                matches!(other, Type::Variant(t1, b, _) if t0 == t1 && slice_eq(a, b))
+                matches!(other, Type::Variant(t1, b, _) if t0 == t1 && Self::slice_eq_with(a, b, rc))
             }
             Type::Map(m0) => matches!(
                 other,
                 Type::Map(m1) if Gc::ptr_eq(m0, m1)
-                    || (m0.key == m1.key && m0.value == m1.value)
+                    || (m0.key.eq_with(&m1.key, rc) && m0.value.eq_with(&m1.value, rc))
             ),
             Type::Abstract { id: i0, params: p0 } => matches!(
                 other,
-                Type::Abstract { id: i1, params: p1 } if i0 == i1 && slice_eq(p0, p1)
+                Type::Abstract { id: i1, params: p1 } if i0 == i1 && Self::slice_eq_with(p0, p1, rc)
             ),
             Type::App(c0, a0) => matches!(
                 other,
                 Type::App(c1, a1) if one_eq(c0, c1) && one_eq(a0, a1)
             ),
         }
+    }
+
+    /// Definition-aware equality using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn eq_with_defs(&self, other: &Self) -> bool {
+        self.eq_with(other, FilledRef)
+    }
+
+    /// Definition-aware equality peeking open `TypeRef` cells in `env` without mutating them.
+    #[doc(hidden)]
+    pub fn eq_with_defs_in(&self, other: &Self, env: &Env) -> bool {
+        self.eq_with(other, PeekRef(env))
+    }
+
+    /// Definition-aware slice equality using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn slice_eq_with_defs(a: &GcSlice<Type>, b: &GcSlice<Type>) -> bool {
+        Self::slice_eq_with(a, b, FilledRef)
+    }
+
+    /// Definition-aware slice equality peeking open cells in `env`.
+    #[doc(hidden)]
+    pub fn slice_eq_with_defs_in(
+        a: &GcSlice<Type>,
+        b: &GcSlice<Type>,
+        env: &Env,
+    ) -> bool {
+        Self::slice_eq_with(a, b, PeekRef(env))
+    }
+
+    /// Definition-aware total ordering using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn cmp_with_defs(&self, other: &Self) -> Ordering {
+        self.cmp_with(other, FilledRef)
+    }
+
+    /// Definition-aware hash using filled `TypeRef` cells.
+    #[doc(hidden)]
+    pub fn hash_with_defs<H: Hasher>(&self, state: &mut H) {
+        self.hash_with(state, FilledRef)
     }
 
     /// The variant's position in declaration order (its image tag).
@@ -2747,42 +3023,239 @@ impl Type {
     }
 
     /// Two types of one variant, field by field in declaration order.
-    fn cmp_fields(&self, other: &Self) -> Ordering {
-        fn slice_cmp<T: Trace + Ord>(a: &GcSlice<T>, b: &GcSlice<T>) -> Ordering {
-            if GcSlice::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
-        }
-        fn one_cmp<T: Trace + Ord>(a: &Gc<T>, b: &Gc<T>) -> Ordering {
-            if Gc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp(b) }
-        }
+    fn cmp_fields_with<R: RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        let one_cmp = |a: &Gc<Type>, b: &Gc<Type>| {
+            if Gc::ptr_eq(a, b) { Ordering::Equal } else { a.cmp_with(b, rc) }
+        };
         match (self, other) {
             (Type::Primitive(a), Type::Primitive(b)) => a.cmp(b),
-            (Type::Ref(a), Type::Ref(b)) => one_cmp(a, b),
-            (Type::Fn(a), Type::Fn(b)) => one_cmp(a, b),
-            (Type::TVar(a), Type::TVar(b)) => a.cmp(b),
+            (Type::Ref(a), Type::Ref(b)) => {
+                if Gc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    rc.ref_cmp(a, b)
+                }
+            }
+            (Type::Fn(a), Type::Fn(b)) => {
+                if Gc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp_with(b, rc)
+                }
+            }
+            (Type::TVar(a), Type::TVar(b)) => a.cmp_with(b, rc),
             (Type::Set(a), Type::Set(b)) | (Type::Tuple(a), Type::Tuple(b)) => {
-                slice_cmp(a, b)
+                Self::slice_cmp_with(a, b, rc)
             }
             (Type::Error(a), Type::Error(b))
             | (Type::Array(a), Type::Array(b))
             | (Type::List(a), Type::List(b))
             | (Type::ByRef(_, a), Type::ByRef(_, b)) => one_cmp(a, b),
-            (Type::Struct(a), Type::Struct(b)) => slice_cmp(a, b),
-            (Type::Variant(t0, a, w0), Type::Variant(t1, b, w1)) => {
-                t0.cmp(t1).then_with(|| slice_cmp(a, b)).then_with(|| w0.cmp(w1))
+            (Type::Struct(a), Type::Struct(b)) => {
+                if GcSlice::ptr_eq(a, b) {
+                    return Ordering::Equal;
+                }
+                for ((n0, t0, w0), (n1, t1, w1)) in a.iter().zip(b.iter()) {
+                    let ord = n0
+                        .cmp(n1)
+                        .then_with(|| t0.cmp_with(t1, rc))
+                        .then_with(|| w0.cmp(w1));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
             }
+            (Type::Variant(t0, a, w0), Type::Variant(t1, b, w1)) => t0
+                .cmp(t1)
+                .then_with(|| Self::slice_cmp_with(a, b, rc))
+                .then_with(|| w0.cmp(w1)),
             (Type::Map(m0), Type::Map(m1)) if Gc::ptr_eq(m0, m1) => Ordering::Equal,
-            (Type::Map(m0), Type::Map(m1)) => {
-                m0.key.cmp(&m1.key).then_with(|| m0.value.cmp(&m1.value))
-            }
+            (Type::Map(m0), Type::Map(m1)) => m0
+                .key
+                .cmp_with(&m1.key, rc)
+                .then_with(|| m0.value.cmp_with(&m1.value, rc)),
             (
                 Type::Abstract { id: i0, params: p0 },
                 Type::Abstract { id: i1, params: p1 },
-            ) => i0.cmp(i1).then_with(|| slice_cmp(p0, p1)),
+            ) => i0.cmp(i1).then_with(|| Self::slice_cmp_with(p0, p1, rc)),
             (Type::App(c0, a0), Type::App(c1, a1)) => {
                 one_cmp(c0, c1).then_with(|| one_cmp(a0, a1))
             }
             _ => Ordering::Equal,
         }
+    }
+
+    pub(crate) fn cmp_with<R: RefCmp>(&self, other: &Self, rc: R) -> Ordering {
+        self.rank().cmp(&other.rank()).then_with(|| match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Hole
+            | Type::Bound(_)
+            | Type::Primitive(_) => self.cmp_fields_with(other, rc),
+            _ => ensure_sufficient(|| self.cmp_fields_with(other, rc)),
+        })
+    }
+
+    pub(crate) fn hash_with<H: Hasher, R: RefCmp>(&self, state: &mut H, rc: R) {
+        self.rank().hash(state);
+        match self {
+            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) => (),
+            Type::Primitive(p) => p.hash(state),
+            t => ensure_sufficient(|| match t {
+                Type::Ref(r) => rc.ref_hash(r, state),
+                Type::Fn(f) => f.hash_with(state, rc),
+                Type::TVar(tv) => tv.hash_with(state, rc),
+                Type::Set(ts) | Type::Tuple(ts) => Self::slice_hash_with(ts, state, rc),
+                Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                    t.hash_with(state, rc)
+                }
+                Type::Struct(fs) => {
+                    fs.len().hash(state);
+                    for (n, t, w) in fs.iter() {
+                        n.hash(state);
+                        t.hash_with(state, rc);
+                        w.hash(state);
+                    }
+                }
+                Type::Variant(tag, ts, at) => {
+                    tag.hash(state);
+                    Self::slice_hash_with(ts, state, rc);
+                    at.hash(state)
+                }
+                Type::Map(m) => {
+                    m.key.hash_with(state, rc);
+                    m.value.hash_with(state, rc)
+                }
+                Type::Abstract { id, params } => {
+                    id.hash(state);
+                    Self::slice_hash_with(params, state, rc)
+                }
+                Type::App(c, a) => {
+                    c.hash_with(state, rc);
+                    a.hash_with(state, rc)
+                }
+                Type::Bottom
+                | Type::Any
+                | Type::Hole
+                | Type::Bound(_)
+                | Type::Primitive(_) => (),
+            }),
+        }
+    }
+
+    /// Snapshot any open `TypeRef` cells into private cells (resolving in `env`
+    /// if provided without mutating the original cells), returning `None` when
+    /// every ref in the tree is already settled.
+    pub(crate) fn detach_open_refs(&self, env: Option<&Env>) -> Option<Type> {
+        let mut memo = DetachMemo::new();
+        self.detach_open_refs_memo(env, &mut memo)
+    }
+
+    fn detach_open_refs_memo(
+        &self,
+        env: Option<&Env>,
+        memo: &mut DetachMemo,
+    ) -> Option<Type> {
+        match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => None,
+            Type::TVar(tv) => {
+                tv.binding().and_then(|b| b.detach_open_refs_memo(env, memo))
+            }
+            Type::Tuple(ts) => memo.detach_slice(ts, env).map(Type::Tuple),
+            Type::Set(ts) => memo.detach_slice(ts, env).map(Type::Set),
+            Type::Variant(tag, ts, at) => {
+                memo.detach_slice(ts, env).map(|ts| Type::Variant(tag.clone(), ts, *at))
+            }
+            Type::Abstract { id, params } => memo
+                .detach_slice(params, env)
+                .map(|params| Type::Abstract { id: *id, params }),
+            Type::App(..) => ensure_sufficient(|| {
+                self.cow_children(&mut |c| c.detach_open_refs_memo(env, memo))
+            }),
+            Type::Ref(tr) => {
+                let addr = Gc::as_ptr(tr).addr();
+                if let Some(cached) = memo.types.get(&addr) {
+                    return cached.clone();
+                }
+                let res = ensure_sufficient(|| {
+                    let new_params = memo.detach_slice(&tr.params, env);
+                    if tr.is_open() {
+                        let res = match env.and_then(|e| tr.resolve_open(e)) {
+                            Some(crate::env::TypeName::Def(d)) => {
+                                Resolution::Def(d.def_key(), sync::Arc::downgrade(&d))
+                            }
+                            Some(crate::env::TypeName::Trait(id)) => {
+                                Resolution::Trait(id)
+                            }
+                            None => Resolution::Open,
+                        };
+                        Some(Type::Ref(Gc::new(TypeRef {
+                            scope: tr.scope.clone(),
+                            name: tr.name.clone(),
+                            params: new_params.unwrap_or_else(|| tr.params.clone()),
+                            pos: tr.pos,
+                            ori: tr.ori.clone(),
+                            resolved: Arc::new(Mutex::new(res)),
+                        })))
+                    } else {
+                        new_params
+                            .map(|params| Type::Ref(Gc::new(tr.with_params(params))))
+                    }
+                });
+                memo.types.insert(addr, res.clone());
+                res
+            }
+            Type::Struct(_)
+            | Type::Fn(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Error(_)
+            | Type::ByRef(..)
+            | Type::Map(_) => {
+                let addr = node_addr(self).expect("heap-backed type has node_addr");
+                if let Some(cached) = memo.types.get(&addr) {
+                    return cached.clone();
+                }
+                let res = ensure_sufficient(|| {
+                    self.cow_children(&mut |c| c.detach_open_refs_memo(env, memo))
+                });
+                memo.types.insert(addr, res.clone());
+                res
+            }
+        }
+    }
+}
+
+struct DetachMemo {
+    types: LPooled<AHashMap<usize, Option<Type>>>,
+    slices: LPooled<AHashMap<usize, Option<GcSlice<Type>>>>,
+}
+
+impl DetachMemo {
+    fn new() -> Self {
+        Self { types: LPooled::take(), slices: LPooled::take() }
+    }
+
+    fn detach_slice(
+        &mut self,
+        ts: &GcSlice<Type>,
+        env: Option<&Env>,
+    ) -> Option<GcSlice<Type>> {
+        if ts.is_empty() {
+            return None;
+        }
+        let addr = (**ts).as_ptr().addr();
+        if let Some(cached) = self.slices.get(&addr) {
+            return cached.clone();
+        }
+        let res = Type::cow_slice(ts, |t| t.detach_open_refs_memo(env, self));
+        self.slices.insert(addr, res.clone());
+        res
     }
 }
 
@@ -2794,14 +3267,7 @@ impl PartialOrd for Type {
 
 impl Ord for Type {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.rank().cmp(&other.rank()).then_with(|| match self {
-            Type::Bottom
-            | Type::Any
-            | Type::Hole
-            | Type::Bound(_)
-            | Type::Primitive(_) => self.cmp_fields(other),
-            _ => ensure_sufficient(|| self.cmp_fields(other)),
-        })
+        self.cmp_with(other, LexicalRef)
     }
 }
 
@@ -2818,43 +3284,164 @@ impl Ord for Type {
 // design/review-2026-12-12/repro/t-typ-mod-type-hash-dag-exponential.sh (t-typ-mod-05)
 impl Hash for Type {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.rank().hash(state);
-        match self {
-            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) => (),
-            Type::Primitive(p) => p.hash(state),
-            t => ensure_sufficient(|| match t {
-                Type::Ref(r) => r.hash(state),
-                Type::Fn(f) => f.hash(state),
-                Type::TVar(tv) => tv.hash(state),
-                Type::Set(ts) | Type::Tuple(ts) => ts.hash(state),
-                Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
-                    t.hash(state)
-                }
-                Type::Struct(fs) => fs.hash(state),
-                Type::Variant(tag, ts, at) => {
-                    tag.hash(state);
-                    ts.hash(state);
-                    at.hash(state)
-                }
-                Type::Map(m) => {
-                    m.key.hash(state);
-                    m.value.hash(state)
-                }
-                Type::Abstract { id, params } => {
-                    id.hash(state);
-                    params.hash(state)
-                }
-                Type::App(c, a) => {
-                    c.hash(state);
-                    a.hash(state)
-                }
-                Type::Bottom
-                | Type::Any
-                | Type::Hole
-                | Type::Bound(_)
-                | Type::Primitive(_) => (),
-            }),
-        }
+        self.hash_with(state, LexicalRef)
+    }
+}
+
+/// A [`Type`] keyed by resolved [`TypeDefId`]/[`TraitId`] identity, with open
+/// [`TypeRef`] cells snapshotted into private cells so map/set keys are
+/// permanently immutable.
+#[derive(Debug, Clone)]
+pub struct DefType(Type);
+
+impl DefType {
+    /// Resolve `TVar`s, snapshot open `TypeRef`s in `env` without mutating caller
+    /// cells, and isolate any unresolved open cells.
+    pub fn resolve(t: &Type, env: &Env) -> Self {
+        let t = t.resolve_tvars();
+        let t = t.detach_open_refs(Some(env)).unwrap_or(t);
+        Self(t)
+    }
+
+    /// Wrap a type whose `TypeRef` cells are already settled, isolating any
+    /// remaining open cells.
+    pub fn from_filled(t: Type) -> Self {
+        let t = t.detach_open_refs(None).unwrap_or(t);
+        Self(t)
+    }
+
+    pub fn as_type(&self) -> &Type {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for DefType {
+    type Target = Type;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for DefType {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_with(&other.0, FilledRef)
+    }
+}
+
+impl Eq for DefType {}
+
+impl PartialOrd for DefType {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DefType {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp_with(&other.0, FilledRef)
+    }
+}
+
+impl Hash for DefType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash_with(state, FilledRef)
+    }
+}
+
+/// A [`FnType`] keyed by resolved [`TypeDefId`]/[`TraitId`] identity, with open
+/// [`TypeRef`] cells snapshotted into private cells.
+#[derive(Debug, Clone)]
+pub struct DefFnType(FnType);
+
+impl DefFnType {
+    /// Resolve `TVar`s and snapshot open `TypeRef`s in `env` into private cells.
+    pub fn resolve(ft: &FnType, env: &Env) -> Self {
+        let ft = ft.resolve_tvars();
+        let mut memo = DetachMemo::new();
+        let ft =
+            ft.cow_walk(|t| t.detach_open_refs_memo(Some(env), &mut memo)).unwrap_or(ft);
+        Self(ft)
+    }
+
+    pub fn from_filled(ft: FnType) -> Self {
+        let mut memo = DetachMemo::new();
+        let ft = ft.cow_walk(|t| t.detach_open_refs_memo(None, &mut memo)).unwrap_or(ft);
+        Self(ft)
+    }
+
+    pub fn as_fn(&self) -> &FnType {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for DefFnType {
+    type Target = FnType;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for DefFnType {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_with(&other.0, FilledRef)
+    }
+}
+
+impl Eq for DefFnType {}
+
+impl PartialOrd for DefFnType {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DefFnType {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp_with(&other.0, FilledRef)
+    }
+}
+
+impl Hash for DefFnType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash_with(state, FilledRef)
+    }
+}
+
+/// A `GcSlice<Type>` keyed by resolved [`TypeDefId`]/[`TraitId`] identity.
+#[derive(Debug, Clone)]
+pub struct DefSlice(GcSlice<Type>);
+
+impl DefSlice {
+    pub fn from_filled(ts: GcSlice<Type>) -> Self {
+        let mut memo = DetachMemo::new();
+        let ts = memo.detach_slice(&ts, None).unwrap_or(ts);
+        Self(ts)
+    }
+}
+
+impl PartialEq for DefSlice {
+    fn eq(&self, other: &Self) -> bool {
+        Type::slice_eq_with(&self.0, &other.0, FilledRef)
+    }
+}
+
+impl Eq for DefSlice {}
+
+impl PartialOrd for DefSlice {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DefSlice {
+    fn cmp(&self, other: &Self) -> Ordering {
+        Type::slice_cmp_with(&self.0, &other.0, FilledRef)
+    }
+}
+
+impl Hash for DefSlice {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Type::slice_hash_with(&self.0, state, FilledRef)
     }
 }
 
@@ -3020,7 +3607,7 @@ impl SeedMemo {
     }
 
     fn visit_def_inner(&mut self, r: &ResolvedRef, env: &Env) -> (bool, u32) {
-        self.visit_node(r.def_key(), |memo| {
+        self.visit_node((r as *const ResolvedRef).addr(), |memo| {
             let (mut ok, mut low) = (true, u32::MAX);
             for (_, c) in r.params.iter() {
                 if let Some(c) = c {
@@ -3294,7 +3881,7 @@ impl Type {
         &self,
         env: &Env,
         taken: bool,
-        seen: &mut SmallVec<[(usize, bool, GcSlice<Type>); 4]>,
+        seen: &mut SmallVec<[(TypeDefId, bool, GcSlice<Type>); 4]>,
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
@@ -3877,7 +4464,7 @@ impl Type {
     /// same type. A name not defined yet leaves the answer
     /// [`Unguarded::Unknown`]. The walk ends: a cycle among other
     /// definitions was refused when its last member was defined.
-    pub(crate) fn reaches_unguarded(&self, env: &Env, def: usize) -> Unguarded {
+    pub(crate) fn reaches_unguarded(&self, env: &Env, def: TypeDefId) -> Unguarded {
         #[derive(Clone)]
         struct Summary {
             direct: Unguarded,
@@ -3886,10 +4473,10 @@ impl Type {
 
         struct Walk<'a> {
             env: &'a Env,
-            target: usize,
-            memo: LPooled<AHashMap<usize, Summary>>,
-            active: LPooled<Vec<usize>>,
-            cyclic: LPooled<AHashMap<usize, (sync::Arc<ResolvedRef>, Summary)>>,
+            target: TypeDefId,
+            memo: LPooled<AHashMap<TypeDefId, Summary>>,
+            active: LPooled<Vec<TypeDefId>>,
+            cyclic: LPooled<AHashMap<TypeDefId, (sync::Arc<ResolvedRef>, Summary)>>,
         }
 
         impl Walk<'_> {
@@ -4018,7 +4605,7 @@ impl Type {
             }
 
             fn solve_cyclic(&mut self) {
-                let keys: LPooled<Vec<usize>> = self.cyclic.keys().copied().collect();
+                let keys: LPooled<Vec<TypeDefId>> = self.cyclic.keys().copied().collect();
                 loop {
                     let mut changed = false;
                     for &key in keys.iter() {
@@ -4066,17 +4653,42 @@ impl Type {
         walk.eval(self, &[], &mut [], &mut dummy, false)
     }
 
-    /// The abstract type this names without a lookup: itself, or the
-    /// body of the typedef its filled resolution cell holds.
+    /// The abstract type this names without a lookup: itself, or through
+    /// filled resolution cells and bound type variables.
     pub(crate) fn resolved_abstract(&self) -> Option<AbstractId> {
-        match self {
-            Type::Abstract { id, .. } => Some(*id),
-            Type::Ref(tr) => match tr.resolved()?.typ {
-                Type::Abstract { id, .. } => Some(id),
-                _ => None,
-            },
-            _ => None,
+        const MAX_HOPS: usize = 64;
+        let mut cur = self.clone();
+        let mut seen: SmallVec<[(TypeDefId, GcSlice<Type>); 4]> = SmallVec::new();
+        for _ in 0..MAX_HOPS {
+            match cur {
+                Type::Abstract { id, .. } => return Some(id),
+                Type::TVar(ref tv) => match tv.binding() {
+                    Some(b) => cur = b,
+                    None => return None,
+                },
+                Type::Ref(ref tr) => {
+                    let r = tr.resolved()?;
+                    if let Type::Abstract { id, .. } = r.typ() {
+                        return Some(*id);
+                    }
+                    let key = r.def_key();
+                    if seen.iter().any(|(d, ps)| {
+                        *d == key && Type::slice_eq_with_defs(ps, &tr.params)
+                    }) {
+                        return None;
+                    }
+                    seen.push((key, tr.params.clone()));
+                    cur = if r.params().is_empty() {
+                        r.typ().clone()
+                    } else {
+                        let known = r.bindings(&tr.params)?;
+                        r.typ().replace_tvars(&known)
+                    };
+                }
+                _ => return None,
+            }
         }
+        None
     }
 
     pub fn lookup_ref(&self, env: &Env) -> Result<Type> {
@@ -4111,7 +4723,7 @@ impl Type {
     /// resolve it in another environment. `None` where it does not
     /// resolve or a parameter bound is violated.
     #[doc(hidden)]
-    pub fn lookup_ref_probe(&self, env: &Env) -> Option<(usize, Type)> {
+    pub fn lookup_ref_probe(&self, env: &Env) -> Option<(TypeDefId, Type)> {
         self.lookup_ref_def(env).map(|(def, t)| (def.def_key(), t))
     }
 
@@ -4157,6 +4769,7 @@ impl Type {
                     UnresolvableRef::error(tr, env)
                 })?;
                 let ResolvedRef {
+                    id: _,
                     canonical_scope,
                     pos: _,
                     ori: _,

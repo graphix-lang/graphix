@@ -241,7 +241,7 @@ impl Pairs {
 
 /// The definitions of a pair of named types a walk unfolds, their
 /// arguments ignored.
-pub(super) type DefPair = (usize, usize);
+pub(super) type DefPair = (super::TypeDefId, super::TypeDefId);
 
 /// The pair [`Unfoldings`] counts: none unless both sides are named types.
 /// A side that is not walks into its own parts, smaller at every step, until
@@ -463,7 +463,7 @@ pub(super) fn strictly_same_unordered(a: &[Type], b: &[Type]) -> bool {
 
 /// [`union_identical`] with every unbound cell by identity, inside a
 /// function type too: one signature's variables are its own.
-pub(crate) fn strictly_identical(t0: &Type, t1: &Type) -> bool {
+pub fn strictly_identical(t0: &Type, t1: &Type) -> bool {
     Identity::new(Pairing::Strict, &mut NodePairs::default()).same(t0, t1)
 }
 
@@ -769,16 +769,26 @@ struct Identity<'a> {
     /// The pair being walked has read a cell so far.
     read_cell: bool,
     /// Where two names mean different definitions, the pairs of
-    /// definitions whose expansions are being compared
+    /// definitions and types whose expansions are being compared
     /// ([`Type::same_up_to_renaming`]); `None` for a walk that tells names
     /// apart by their definitions.
-    expanding: Option<SmallVec<[(usize, usize); 4]>>,
+    expanding: Option<SmallVec<[ExpandingPair; 4]>>,
     /// Walking `cell_lower` of a paired cell outside `throws`: do not invent a
     /// new cell pair for distinct open feeders not already paired by `args`.
     in_lower: bool,
     /// Walking a function type's `throws` component.
     in_throws: bool,
 }
+
+#[derive(Clone)]
+struct ExpandingPair {
+    d0: Option<super::TypeDefId>,
+    d1: Option<super::TypeDefId>,
+    t0: Type,
+    t1: Type,
+}
+
+const MAX_EXPANSIONS: usize = 64;
 
 impl<'a> Identity<'a> {
     fn new(pairing: Pairing<'a>, found: &'a mut NodePairs) -> Self {
@@ -809,17 +819,15 @@ impl<'a> Identity<'a> {
     fn expansions(&mut self, t0: &Type, t1: &Type) -> bool {
         let Some(env) = self.env else { return false };
         let def = |t: &Type| match t {
-            Type::Ref(r) => {
-                r.resolve_peek(env).map(|d| std::sync::Arc::as_ptr(&d) as usize)
-            }
-            _ => Some(0),
+            Type::Ref(r) => Some(Some(r.resolve_peek(env)?.def_key())),
+            _ => Some(None),
         };
         let expand = |t: &Type| match t {
             Type::Ref(_) => t.lookup_ref(env).ok(),
             t => Some(t.clone()),
         };
         let (Some(d0), Some(d1)) = (def(t0), def(t1)) else { return false };
-        // CR gemini for gemini: [bug/critical] `Identity::expansions` keys cycle
+        // XCR gemini for gemini: [bug/critical] `Identity::expansions` keys cycle
         // detection only on typedef definition pointers `(d0, d1)` (using `0` for
         // non-`Ref` types) and returns `true` on any repeat, ignoring type parameters.
         // For any nested parameterized typedef (`type Box<'a> = `B('a)`),
@@ -831,12 +839,39 @@ impl<'a> Identity<'a> {
         // definition pointers and parameter lists compared under active `self.pairs`,
         // returning `false` on budget overflow rather than assuming equality. probe:
         // design/review-2026-12-12/repro/t-setops-expansions-unsound.gx (t-setops-01)
-        if self.expanding.as_ref().is_some_and(|met| met.contains(&(d0, d1))) {
-            return true;
+        // 2026-12-13 gemini: Keyed Identity::expanding by both typedef definition ids
+        // and parameter lists matched under active Pairing::Strict with MAX_EXPANSIONS
+        // cap returning false; pin: graphix-types
+        // typ::setops::tests::same_up_to_renaming_distinguishes_nested_parameterized_typedefs.
+        if let Some(met) = &self.expanding {
+            let mut found = NodePairs::default();
+            let seen = met.iter().any(|m| {
+                if m.d0 != d0 || m.d1 != d1 {
+                    return false;
+                }
+                let mut s0 = Identity {
+                    env: Some(env),
+                    ..Identity::new(Pairing::Strict, &mut found)
+                };
+                if !s0.same(&m.t0, t0) {
+                    return false;
+                }
+                let mut s1 = Identity {
+                    env: Some(env),
+                    ..Identity::new(Pairing::Strict, &mut found)
+                };
+                s1.same(&m.t1, t1)
+            });
+            if seen {
+                return true;
+            }
+            if met.len() >= MAX_EXPANSIONS {
+                return false;
+            }
         }
         let (Some(e0), Some(e1)) = (expand(t0), expand(t1)) else { return false };
         if let Some(met) = &mut self.expanding {
-            met.push((d0, d1))
+            met.push(ExpandingPair { d0, d1, t0: t0.clone(), t1: t1.clone() });
         }
         let same = self.same(&e0, &e1);
         if let Some(met) = &mut self.expanding {
@@ -2304,12 +2339,12 @@ fn parts_of(t: &Type) -> (BitFlags<Typ>, SmallVec<[Type; 4]>) {
 
 /// Whether `t` reaches a reference to definition `target`, following
 /// typedef bodies and bound cells once per definition and shared node.
-fn reaches_def(env: &Env, target: usize, t: &Type) -> bool {
+fn reaches_def(env: &Env, target: super::TypeDefId, t: &Type) -> bool {
     fn go(
         env: &Env,
-        target: usize,
+        target: super::TypeDefId,
         t: &Type,
-        defs: &mut AddrSet,
+        defs: &mut AHashSet<super::TypeDefId>,
         nodes: &mut AddrSet,
     ) -> ControlFlow<()> {
         ensure_sufficient(|| match t {
@@ -2344,7 +2379,7 @@ fn reaches_def(env: &Env, target: usize, t: &Type) -> bool {
 /// typedef names) is a union of two or more.
 fn union_parts(env: &Env, t: &Type) -> Option<(BitFlags<Typ>, SmallVec<[Type; 4]>)> {
     let mut cur = deref_or_open(t);
-    let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut seen: SmallVec<[super::TypeDefId; 4]> = SmallVec::new();
     while let Type::Ref(ref tr) = cur {
         let def = tr.resolve_in(env)?.def_key();
         if seen.contains(&def) {
@@ -2382,7 +2417,7 @@ struct Held<'a> {
     hist: &'a mut DiffHist,
     /// The definition of each name of `t1` the path is reading, with the
     /// count of `t0`'s names the path was reading when it began.
-    read: SmallVec<[(usize, usize); 4]>,
+    read: SmallVec<[(super::TypeDefId, usize); 4]>,
     /// How many names of `t0` the path is reading.
     minuend_reads: usize,
     /// Answers for pairs of shared nodes whose walk read no name of `t1`,
@@ -4252,5 +4287,17 @@ pub(crate) mod tests {
             "n = 20 another_pairing took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn same_up_to_renaming_distinguishes_nested_parameterized_typedefs() {
+        let (env, _) = crate::typ::cast::tests::typed(&[("Box<'a>", "`B('a)")], "null");
+        let a = crate::typ::cast::tests::parsed(&env, "Box<Box<string>>");
+        let b = crate::typ::cast::tests::parsed(&env, "`B(`B(i64))");
+        let c = crate::typ::cast::tests::parsed(&env, "`B(`B(string))");
+        assert!(!a.same_up_to_renaming(&env, &b));
+        assert!(!b.same_up_to_renaming(&env, &a));
+        assert!(a.same_up_to_renaming(&env, &c));
+        assert!(c.same_up_to_renaming(&env, &a));
     }
 }

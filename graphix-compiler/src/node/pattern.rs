@@ -353,10 +353,13 @@ pub(super) struct Leaf {
 
 #[derive(Default)]
 struct PatMemo {
-    footprints: Option<LPooled<AHashMap<(usize, Type, bool), Option<Type>>>>,
-    admits: Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
-    leaves: Option<LPooled<AHashMap<(usize, Type, bool, bool), SmallVec<[Leaf; 4]>>>>,
-    may_admit: Option<LPooled<AHashMap<(usize, Type), bool>>>,
+    footprints:
+        Option<LPooled<AHashMap<(usize, crate::typ::DefType, bool), Option<Type>>>>,
+    admits: Option<LPooled<AHashMap<(usize, crate::typ::DefType, bool), bool>>>,
+    leaves: Option<
+        LPooled<AHashMap<(usize, crate::typ::DefType, bool, bool), SmallVec<[Leaf; 4]>>>,
+    >,
+    may_admit: Option<LPooled<AHashMap<(usize, crate::typ::DefType), bool>>>,
 }
 
 /// `leaves` gathered over several members or alternatives, each name
@@ -1313,17 +1316,20 @@ impl StructPatternNode {
             }
             let cacheable = !typ.has_unbound();
             let ptr = self as *const Self as usize;
-            if cacheable
+            let key = cacheable.then(|| crate::typ::DefType::resolve(typ, env));
+            if let Some(ref k) = key
                 && let Some(m) = memo.leaves.as_ref()
-                && let Some(cached) = m.get(&(ptr, typ.clone(), inferred, checking))
+                && let Some(cached) = m.get(&(ptr, k.clone(), inferred, checking))
             {
                 out.extend(cached.iter().cloned());
                 return Ok(());
             }
             let mut local: SmallVec<[Leaf; 4]> = SmallVec::new();
             self.leaves_inner(env, typ, inferred, checking, memo, &mut local)?;
-            if cacheable && let Some(m) = memo.leaves.as_mut() {
-                m.insert((ptr, typ.clone(), inferred, checking), local.clone());
+            if let Some(k) = key
+                && let Some(m) = memo.leaves.as_mut()
+            {
+                m.insert((ptr, k, inferred, checking), local.clone());
             }
             out.extend(local);
             Ok(())
@@ -1432,9 +1438,10 @@ impl StructPatternNode {
             }
             let cacheable = !typ.has_unbound();
             let ptr = self as *const Self as usize;
-            if cacheable
+            let key = cacheable.then(|| crate::typ::DefType::resolve(typ, env));
+            if let Some(ref k) = key
                 && let Some(m) = memo.footprints.as_ref()
-                && let Some(cached) = m.get(&(ptr, typ.clone(), inferred))
+                && let Some(cached) = m.get(&(ptr, k.clone(), inferred))
             {
                 return cached.clone();
             }
@@ -1508,8 +1515,10 @@ impl StructPatternNode {
                     }
                 }
             };
-            if cacheable && let Some(m) = memo.footprints.as_mut() {
-                m.insert((ptr, typ.clone(), inferred), res.clone());
+            if let Some(k) = key
+                && let Some(m) = memo.footprints.as_mut()
+            {
+                m.insert((ptr, k, inferred), res.clone());
             }
             res
         })
@@ -1573,9 +1582,10 @@ impl StructPatternNode {
     ) -> Result<bool> {
         let cacheable = !typ.has_unbound();
         let ptr = self as *const Self as usize;
-        if cacheable
+        let key = cacheable.then(|| crate::typ::DefType::resolve(typ, env));
+        if let Some(ref k) = key
             && let Some(m) = memo.admits.as_ref()
-            && let Some(&cached) = m.get(&(ptr, typ.clone(), inferred))
+            && let Some(&cached) = m.get(&(ptr, k.clone(), inferred))
         {
             return Ok(cached);
         }
@@ -1583,8 +1593,10 @@ impl StructPatternNode {
             Some(fp) => fp.could_match(env, typ)?,
             None => false,
         };
-        if cacheable && let Some(m) = memo.admits.as_mut() {
-            m.insert((ptr, typ.clone(), inferred), res);
+        if let Some(k) = key
+            && let Some(m) = memo.admits.as_mut()
+        {
+            m.insert((ptr, k, inferred), res);
         }
         Ok(res)
     }
@@ -1651,9 +1663,10 @@ impl StructPatternNode {
             }
             let cacheable = !typ.has_unbound();
             let ptr = self as *const Self as usize;
-            if cacheable
+            let key = cacheable.then(|| crate::typ::DefType::resolve(typ, env));
+            if let Some(ref k) = key
                 && let Some(m) = memo.may_admit.as_ref()
-                && let Some(&cached) = m.get(&(ptr, typ.clone()))
+                && let Some(&cached) = m.get(&(ptr, k.clone()))
             {
                 return cached;
             }
@@ -1692,8 +1705,10 @@ impl StructPatternNode {
                         })
                 }
             };
-            if cacheable && let Some(m) = memo.may_admit.as_mut() {
-                m.insert((ptr, typ.clone()), res);
+            if let Some(k) = key
+                && let Some(m) = memo.may_admit.as_mut()
+            {
+                m.insert((ptr, k), res);
             }
             res
         })
@@ -2700,7 +2715,7 @@ impl StructPatternNode {
         env: &Env,
         typ: &Type,
         inferred: bool,
-        memo: &mut Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
+        memo: &mut Option<LPooled<AHashMap<(usize, crate::typ::DefType, bool), bool>>>,
     ) -> bool {
         ensure_sufficient(|| {
             if let Self::Bind(_) | Self::Ignore = self {
@@ -2717,15 +2732,18 @@ impl StructPatternNode {
             }
             let cacheable = !typ.has_unbound();
             let ptr = self as *const Self as usize;
-            if cacheable
+            let key = cacheable.then(|| crate::typ::DefType::resolve(typ, env));
+            if let Some(ref k) = key
                 && let Some(m) = memo.as_ref()
-                && let Some(&res) = m.get(&(ptr, typ.clone(), inferred))
+                && let Some(&res) = m.get(&(ptr, k.clone(), inferred))
             {
                 return res;
             }
             let res = self.covers_inner(env, typ, inferred, memo);
-            if cacheable && let Some(m) = memo.as_mut() {
-                m.insert((ptr, typ.clone(), inferred), res);
+            if let Some(k) = key
+                && let Some(m) = memo.as_mut()
+            {
+                m.insert((ptr, k, inferred), res);
             }
             res
         })
@@ -2736,7 +2754,7 @@ impl StructPatternNode {
         env: &Env,
         typ: &Type,
         inferred: bool,
-        memo: &mut Option<LPooled<AHashMap<(usize, Type, bool), bool>>>,
+        memo: &mut Option<LPooled<AHashMap<(usize, crate::typ::DefType, bool), bool>>>,
     ) -> bool {
         // alternatives cover a type when each of its members is covered by
         // one of them

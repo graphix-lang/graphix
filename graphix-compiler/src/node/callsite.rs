@@ -553,7 +553,8 @@ struct HiddenWalk {
     visited: LPooled<AHashMap<(usize, usize), (Type, Type)>>,
     /// The value-side typedef applications already expanded against a
     /// declared type, keyed by the value typedef's definition key.
-    visited_refs: LPooled<IntMap<usize, SmallVec<[(Type, GcSlice<Type>); 1]>>>,
+    visited_refs:
+        LPooled<IntMap<crate::typ::TypeDefId, SmallVec<[(Type, GcSlice<Type>); 1]>>>,
     /// The copies [`Narrowing::Copy`] made of a declaration's cells, by
     /// the cell's address.
     copies: LPooled<AHashMap<usize, TVar>>,
@@ -642,7 +643,7 @@ fn holds_defaulted(ctx: &CompileCtx, t: &Type, seen: &mut AHashSet<usize>) -> bo
 
 /// The named types expanded on one unfolding chain, keyed by definition
 /// key with the parameter lists already seen.
-type Expanded = IntMap<usize, SmallVec<[GcSlice<Type>; 1]>>;
+type Expanded = IntMap<crate::typ::TypeDefId, SmallVec<[GcSlice<Type>; 1]>>;
 
 fn same_type_strict(a: &Type, b: &Type, ends: &mut StandingEnds) -> bool {
     a.walks_as_one_of(std::slice::from_ref(b), ends)
@@ -655,7 +656,7 @@ fn same_params_strict(a: &[Type], b: &[Type], ends: &mut StandingEnds) -> bool {
 
 fn first_expansion(
     seen: &mut Expanded,
-    def: usize,
+    def: crate::typ::TypeDefId,
     params: &GcSlice<Type>,
     ends: &mut StandingEnds,
 ) -> bool {
@@ -5139,10 +5140,11 @@ mod test {
         let mut ends = StandingEnds::default();
         let pa: GcSlice<Type> = GcSlice::from_iter([a.clone()]);
         let pb: GcSlice<Type> = GcSlice::from_iter([b.clone()]);
-        assert!(first_expansion(&mut seen, 1, &pa, &mut ends));
-        assert!(first_expansion(&mut seen, 1, &pb, &mut ends));
-        assert!(!first_expansion(&mut seen, 1, &pa, &mut ends));
-        assert!(!first_expansion(&mut seen, 1, &pb, &mut ends));
+        let def = crate::typ::TypeDefId::new();
+        assert!(first_expansion(&mut seen, def, &pa, &mut ends));
+        assert!(first_expansion(&mut seen, def, &pb, &mut ends));
+        assert!(!first_expansion(&mut seen, def, &pa, &mut ends));
+        assert!(!first_expansion(&mut seen, def, &pb, &mut ends));
         assert!(!same_type_strict(&a, &b, &mut ends));
         assert!(same_type_strict(&a, &a, &mut ends));
     }
