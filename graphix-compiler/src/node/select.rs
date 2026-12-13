@@ -1502,6 +1502,10 @@ impl Select {
             // arms (matching `ti-06` for inferred predicates). probe:
             // design/review-2026-12-12/repro/x-xcr-cast-env-written-test-guard-narrowed-bind.gx
             // (x-xcr-cast-env-01)
+            // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 3 — make
+            // select arm guards strictly sequential in Select::update (never bind or evaluate
+            // arm i's guard when an earlier arm 0..i-1 already matched and passed its guard)
+            // and ensure arm predicates match narrowed reach.
             let arm = match pat.explicit_type_predicate {
                 true => arm,
                 false => {

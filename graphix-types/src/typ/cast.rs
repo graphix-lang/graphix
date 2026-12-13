@@ -2153,6 +2153,11 @@ impl Type {
             // inferred arm predicates too. probe:
             // design/review-2026-12-12/repro/t-cast-match-abstract-unsound.sh
             // (t-cast-01)
+            // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 3 —
+            // make select arm guards strictly sequential in Select::update (never bind
+            // or evaluate arm i's guard when an earlier arm 0..i-1 already matched and
+            // passed its guard) and delete IsAFlags::MatchAbstract so runtime is_a
+            // always checks GxAbstract params and Rust abstract UUIDs.
             Type::Abstract { id, params } => match v {
                 Value::Abstract(a) => {
                     match a.downcast_ref::<crate::abstract_value::GxAbstract>() {

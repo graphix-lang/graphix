@@ -231,6 +231,8 @@ fn has_type_ref(t: &crate::typ::Type) -> bool {
 // return `true` when any `StructurePattern::Abstract` is present. probe:
 // design/review-2026-12-12/repro/t-expr-core-on-hoist-abstract-pattern.gx
 // (t-expr-core-03)
+// 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 — declarations
+// (use, mod, type, trait, impl) are forbidden inside on bodies (outside lambdas).
 /// Whether `e` mentions a type reference, constructor, trait, or impl
 /// that a nested declaration below the block's top level could resolve.
 fn names_declared(e: &Expr) -> bool {
@@ -508,6 +510,9 @@ fn bound_in(body: &[Expr]) -> (LPooled<AHashSet<ArcStr>>, bool) {
     // and block hoisting above top-level order-sensitive declarations (`mod`, `trait`,
     // `impl`) as well as nested declarations. probe:
     // design/review-2026-12-12/repro/t-seq-on-hoist-above-decl.sh (t-seq-10)
+    // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 —
+    // declarations (use, mod, type, trait, impl) are forbidden inside on bodies
+    // (outside lambdas), eliminating hoisting past local traits/impls.
     let declares = |x: &Expr| {
         matches!(
             x.kind,

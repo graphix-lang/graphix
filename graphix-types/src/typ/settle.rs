@@ -306,6 +306,10 @@ pub fn settle_input(
 // monomorphic `FnType`s, and refuse `Type::Bottom` as a runtime cast target in
 // `cast_target`/`Type::cast_inner`. probe:
 // design/review-2026-12-12/repro/t-settle-settled-fn-soundness.sh
+// 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 1 — at
+// input/load end in settle.rs, refuse any surviving binding whose type still holds an
+// undecided Concrete/Function cell (asking for an annotation), deleting the
+// makes_uninhabited / check_settled_fn_returns position-whitelisting heuristic.
 /// Whether substituting ⊥ for `target` renders `t` uninhabited.
 fn makes_uninhabited(env: &Env, t: &Type, target: usize) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]

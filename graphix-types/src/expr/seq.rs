@@ -234,6 +234,10 @@ impl<'a> LocalScope<'a> {
     // local `use` imports when collecting outer samples, snapshots, and captures.
     // probe: design/review-2026-12-12/repro/x-seq-sampling-use-in-step-block.sh
     // (x-seq-sampling-01)
+    // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 — forbid
+    // declarations (use, mod, type, trait, impl) anywhere inside on blocks and seq/seqq
+    // step sub-blocks outside lambda literals (extending seq's existing 'a declaration
+    // is not a seq step' rule uniformly).
     /// Drop from `map` the names statement `e` binds for the statements
     /// after it: a `let`'s, a `mod`'s, and a `use`'s (a glob drops only
     /// what its module binds). A `let` of one name to a lambda literal
