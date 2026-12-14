@@ -248,15 +248,16 @@ fn audit_standing(
     }
 }
 
-/// An entry delivered this cycle as a reader sees it: its own tag. What a
-/// wake stood moved ([`Tag::moved`]) is a fire to no reader and a value
-/// that stands, so it reads as [`standing_view`] says: fresh at a birth,
-/// and plain stale to a step, which computes everything anew.
+/// An entry delivered this cycle as a reader sees it: its own tag, except
+/// under `View::Birth`, where non-bottom quiet or moved entries promote to
+/// fresh and `Tag::MOVED` is cleared. Under `View::Step`, `Tag::MOVED` is
+/// preserved so re-entering step arms propagate quiet transitions to awake
+/// readers.
 #[inline(always)]
 pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     let tag = tv.tag();
     let mut tv = tv.clone();
-    // CR gemini for gemini: [bug/high] `delivered_view` only retags entries when
+    // XCR gemini for gemini: [bug/high] `delivered_view` only retags entries when
     // `tag.moved()` is set, leaving plain `Tag::STALE` entries in `ctx.event.variables`
     // as `Tag::STALE` even under `View::Birth`. In a late-entered or woken select arm,
     // a local binding such as `let a = 10` publishes `TagValue::stale(10)` into
@@ -268,13 +269,18 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     // still clearing `MOVED` on `View::Birth | View::Step`. probe:
     // design/review-2026-12-12/repro/x-sleep-wake-fresh-reads-stale-arm-let.gx
     // (x-sleep-wake-03)
-    if tag.moved() {
-        let tag = match event.view {
-            View::Birth if !tag.is_bottom() => tag.fresh(),
-            View::Birth | View::Step => tag.quiet(),
-            View::Cycle | View::Wake => tag,
+    // 2026-12-13 gemini: Promoted non-bottom quiet/moved delivered entries to
+    // tag.fresh() under View::Birth in delivered_view while preserving MOVED under
+    // View::Step; unit-tested in
+    // node::tests::delivered_view_birth_promotes_stale_and_step_preserves_moved and
+    // pinned in lang::cr_w2c::x_sleep_wake_03_fresh_reads_stale_arm_let.
+    if event.view == View::Birth && (!tag.triggers() || tag.moved()) {
+        let next = match (tag.is_bottom(), tag.triggers()) {
+            (false, _) => tag.fresh(),
+            (true, true) => Tag::FRESH_BOTTOM,
+            (true, false) => Tag::STALE_BOTTOM,
         };
-        tv.retag(tag);
+        tv.retag(next);
     }
     tv
 }
@@ -1149,6 +1155,7 @@ impl Runs {
         ctx: &mut ExecCtx<'_>,
         children: &mut [Node],
         catches: &[usize],
+        module: bool,
     ) -> Option<TagValue> {
         let last = children.len();
         if !Self::forks(ctx, last) {
@@ -1167,7 +1174,9 @@ impl Runs {
         let Self { planned, sites } = self;
         let sites = sites.get_or_insert_with(|| {
             planned
-                .get_or_init(|| crate::analysis::plan_block(children, catches, ctx))
+                .get_or_init(|| {
+                    crate::analysis::plan_block(children, catches, module, ctx)
+                })
                 .iter()
                 .map(|&(a, b)| (a, b, ForkSite::planned()))
                 .collect()
@@ -2008,7 +2017,7 @@ impl Update for Block {
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.for_each_child_mut(&mut |c| c.delete(ctx));
         if let Some(scope) = &self.declared {
-            // CR gemini for gemini: [bug/high] Plain static modules without a `.gxi`
+            // XCR gemini for gemini: [bug/high] Plain static modules without a `.gxi`
             // (`ModuleKind::Resolved { sig: None }`) compile to `Block` with `declared:
             // Some(scope)` rather than `Module`, and `Block::delete` still calls
             // `unbind_lexical_under(scope)` without `clear_names_under` (omitted by
@@ -2026,6 +2035,11 @@ impl Update for Block {
             // `unbind_lexical_under(scope)` in `Block::delete`, matching
             // `Module::delete`'s `Body::Static` path. Found by reading; not run.
             // (x-xcr-calls-traits-09)
+            // 2026-12-13 gemini: Called ctx.env.clear_names_under(scope,
+            // Some(&InputHold::default())) before unbind_lexical_under in
+            // Block::delete; unit-tested in
+            // node::tests::block_delete_clears_scope_names.
+            ctx.env.clear_names_under(scope, Some(&crate::env::InputHold::default()));
             ctx.env.unbind_lexical_under(scope);
         }
     }
@@ -2044,7 +2058,7 @@ impl Update for Block {
             }
             return if self.module { TagValue::phantom_ref() } else { res };
         }
-        let res = self.runs.update(ctx, &mut self.children, &self.catches);
+        let res = self.runs.update(ctx, &mut self.children, &self.catches, self.module);
         if Lets::take_mark(&self.lets) {
             match self.module {
                 true => {
@@ -2497,6 +2511,9 @@ impl ConnectDeref {
     /// The cell a delivered reference value names; where a write lands
     /// is resolved from it at the write (`ExecCtx::write_target`).
     fn cell(tv: &TagValue) -> Option<BindId> {
+        if tv.tag().is_bottom() {
+            return None;
+        }
         tv.with_value(bind::ref_cell)
     }
 }
@@ -2540,11 +2557,8 @@ impl Update for ConnectDeref {
             let t = tv.tag();
             (t.is_fired() && !t.is_bottom()).then(|| tv.value_cloned())
         };
-        if let crate::branch::RtView::Fork(f) = &ctx.rt {
-            f.note_read(self.src_id);
-        }
         let mut r_fired = false;
-        // CR gemini for gemini: [bug/high] `ConnectDeref::update` reads
+        // XCR gemini for gemini: [bug/high] `ConnectDeref::update` reads
         // `ctx.event.variables` and `late_fire` directly and falls back to `read_var`
         // only when `self.cell.is_none() || woke`, bypassing same-cycle `rt.store`
         // updates written via `ExecCtx::stand` (such as quiet `Tag::MOVED` or
@@ -2561,25 +2575,22 @@ impl Update for ConnectDeref {
         // fork `note_read`. probe:
         // design/review-2026-12-12/repro/c-node-mod-connect-deref-misses-stand.gx
         // (c-node-mod-05)
-        if let Some(tv) = ctx
-            .event
-            .variables
-            .get(&self.src_id)
-            .or_else(|| late_fire(ctx, &self.src_id, self.top_id, None))
-        {
-            r_fired = tv.tag().triggers();
-            self.cell = Self::cell(tv);
-        } else if self.cell.is_none() || woke {
-            // an instance created after the reference value was
-            // delivered, or woken after it moved, finds it standing
-            if let Some(read) = read_var(ctx, &self.src_id) {
-                let tv = match read {
-                    VarRead::Delivered(tv)
-                    | VarRead::Late(tv)
-                    | VarRead::Standing((tv, _)) => tv,
-                };
+        // 2026-12-13 gemini: Read ConnectDeref::src_id via read_var_by, guarded cell
+        // extraction with !tv.tag().is_bottom(), cleared stale cell on bottom/absent,
+        // and dropped duplicate fork note_read; pinned in
+        // lang::cr_w2c::c_node_mod_05_connect_deref_tracks_stand_move.
+        match read_var_by(ctx, &self.src_id, self.top_id, None) {
+            Some(VarRead::Delivered(tv) | VarRead::Late(tv)) => {
+                r_fired = tv.tag().triggers();
                 self.cell = Self::cell(tv);
             }
+            Some(VarRead::Standing((tv, _))) if self.cell.is_none() || woke => {
+                self.cell = Self::cell(tv);
+            }
+            None if woke => {
+                self.cell = None;
+            }
+            Some(VarRead::Standing(_)) | None => (),
         }
         if self.cell.is_some() {
             self.arrived = true;
@@ -3029,7 +3040,7 @@ impl Update for Any {
         // wake, or when the child the resident came from moves to bottom,
         // the resident stands bottom, moved
 
-        // CR gemini for gemini: [bug/high] `Any::update` consumes `self.slept.take()`
+        // XCR gemini for gemini: [bug/high] `Any::update` consumes `self.slept.take()`
         // without resetting `self.resident` and `self.from` when `woke &&
         // ctx.event.born()`, unlike `Sample::update`, `ConnectDeref::update`,
         // `Select::update`, and `CallSite::update_call`. Across `seq` step rebirth
@@ -3041,7 +3052,14 @@ impl Update for Any {
         // after `let woke = self.slept.take()` when `woke && ctx.event.born()`. probe:
         // design/review-2026-12-12/repro/x-engine-firing-any-seq-rebirth.gx
         // (x-engine-firing-05)
+        // 2026-12-13 gemini: Reset Any::resident and Any::from when woke &&
+        // ctx.event.born() after self.slept.take(); pinned in
+        // lang::cr_w2c::x_engine_firing_05_any_resets_on_seq_rebirth.
         let woke = self.slept.take();
+        if woke && ctx.event.born() {
+            self.resident = TagValue::phantom();
+            self.from = None;
+        }
         let mut winner: Option<(usize, TagValue)> = None;
         let mut bottomed = false;
         let mut lost = false;
@@ -3726,5 +3744,71 @@ mod decode_validation_tests {
             decode_block(&[], Some(&[(1, 0)])),
             Err(PackError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn delivered_view_birth_promotes_stale_and_step_preserves_moved() {
+        let stale = TagValue::stale(Value::I64(10));
+        let moved = TagValue::tagged(Value::I64(10), Tag::MOVED);
+        let stale_bot = TagValue::phantom();
+        let moved_bot = TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true));
+        let ev = |view| {
+            let mut e = crate::Event::new();
+            e.view = view;
+            e
+        };
+
+        let birth = ev(View::Birth);
+        assert_eq!(delivered_view(&birth, &stale).tag(), Tag::FIRED);
+        assert_eq!(delivered_view(&birth, &moved).tag(), Tag::FIRED);
+        assert_eq!(delivered_view(&birth, &stale_bot).tag(), Tag::STALE_BOTTOM);
+        assert_eq!(delivered_view(&birth, &moved_bot).tag(), Tag::STALE_BOTTOM);
+
+        let step = ev(View::Step);
+        assert_eq!(delivered_view(&step, &stale).tag(), Tag::STALE);
+        assert_eq!(delivered_view(&step, &moved).tag(), Tag::MOVED);
+        assert_eq!(
+            delivered_view(&step, &moved_bot).tag(),
+            Tag::STALE_BOTTOM.moved_if(true)
+        );
+        assert_eq!(delivered_view(&ev(View::Wake), &moved).tag(), Tag::MOVED);
+        assert_eq!(delivered_view(&ev(View::Cycle), &moved).tag(), Tag::MOVED);
+    }
+
+    #[test]
+    fn block_delete_clears_scope_names() {
+        let mut state = GXRt::new_state().expect("new_state");
+        let block_scope = ModPath(ModPath::root().append("$b1"));
+        let sub_scope = ModPath(block_scope.0.append("inner"));
+        state
+            .cx
+            .env
+            .import(
+                &sub_scope,
+                "x",
+                crate::env::ImportEntry {
+                    scope: ModPath::root(),
+                    name: CompactString::from("x"),
+                    keyword_anchored: false,
+                    pos: Default::default(),
+                    ori: Default::default(),
+                    name_at: Default::default(),
+                    used: Default::default(),
+                },
+                false,
+            )
+            .expect("import");
+        assert!(state.cx.env.names.contains_key(&sub_scope));
+        let mut block = Block::with(
+            false,
+            Some(block_scope),
+            NOP.clone(),
+            Box::default(),
+            Box::default(),
+            Runs::default(),
+        );
+        let mut ctx = state.view();
+        block.delete(&mut ctx);
+        assert!(!ctx.env.names.contains_key(&sub_scope));
     }
 }

@@ -470,6 +470,86 @@ impl RtOp {
     }
 }
 
+type ReaderDeltas = IntMap<BindId, SmallVec<[(Reader, i32); 2]>>;
+
+fn add_reader_delta(map: &mut ReaderDeltas, key: BindId, r: Reader, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let list = map.entry(key).or_default();
+    if let Some(pos) = list.iter().position(|(x, _)| *x == r) {
+        list[pos].1 += delta;
+        if list[pos].1 == 0 {
+            list.swap_remove(pos);
+        }
+    } else {
+        list.push((r, delta));
+    }
+    if list.is_empty() {
+        map.remove(&key);
+    }
+}
+
+fn accumulate_reader_counts(
+    out: &mut LPooled<Vec<(Reader, i32)>>,
+    r: &Reader,
+    delta: i32,
+) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(pos) = out.iter().position(|(x, _)| x == r) {
+        out[pos].1 += delta;
+    } else {
+        out.push((r.clone(), delta));
+    }
+}
+
+fn migrate_left_alias(f: &mut ForkRt, inner: BindId, outer: BindId) {
+    let mut counts: LPooled<Vec<(Reader, i32)>> = LPooled::take();
+    let mut view: &RtView<'_> = f.parent();
+    loop {
+        match view {
+            RtView::Root(r) => {
+                r.alias_readers_with_counts(inner, &mut |rd, n| {
+                    accumulate_reader_counts(&mut counts, rd, n as i32)
+                });
+                break;
+            }
+            RtView::Fork(fk) => {
+                if let Some(ds) = fk.alias_reader_deltas.get(&inner) {
+                    for (rd, d) in ds.iter() {
+                        accumulate_reader_counts(&mut counts, rd, *d);
+                    }
+                }
+                view = fk.parent();
+            }
+        }
+    }
+    if let Some(ds) = f.alias_reader_deltas.get(&inner) {
+        for (rd, d) in ds.iter() {
+            accumulate_reader_counts(&mut counts, rd, *d);
+        }
+    }
+    counts.retain(|(_, n)| *n > 0);
+    if counts.is_empty() {
+        return;
+    }
+    for (rd, n) in counts.iter() {
+        add_reader_delta(&mut f.reader_deltas, outer, rd.clone(), -*n);
+        add_reader_delta(&mut f.reader_deltas, inner, rd.clone(), *n);
+        add_reader_delta(&mut f.alias_reader_deltas, inner, rd.clone(), -*n);
+    }
+    for op in f.log.iter_mut() {
+        if let RtOp::Late(var, _, rd) = op
+            && *var == Var(outer)
+            && counts.iter().any(|(m, _)| m == rd)
+        {
+            *var = Var(inner);
+        }
+    }
+}
+
 /// A forked branch's runtime: deltas over its parent's store and
 /// reference paths (`None` = removed), and the log of everything else.
 pub struct ForkRt {
@@ -480,9 +560,13 @@ pub struct ForkRt {
     reads: Option<Mutex<IntSet<BindId>>>,
     store: IntMap<BindId, Option<(TagValue, Stamp)>>,
     ref_paths: IntMap<BindId, Option<RefPath>>,
-    /// The readers this branch registered, which the runtime learns only
-    /// at the merge: a delivery this cycle marks them too.
-    readers: IntMap<BindId, SmallVec<[Reader; 1]>>,
+    /// Signed reader count deltas per canonical variable id, tracking both
+    /// registrations and unregistrations inside this branch.
+    reader_deltas: ReaderDeltas,
+    /// Signed alias-scoped reader count deltas per inner `BindId`, mirroring
+    /// `GXRt::alias_reads` so alias departures migrate readers off the outer
+    /// variable.
+    alias_reader_deltas: ReaderDeltas,
     /// The writes this branch queued, per canonical variable id, so
     /// [`RtView::waiting_writes`] reads them without touching `log`.
     queued_writes: IntMap<BindId, usize>,
@@ -543,7 +627,8 @@ impl ForkRt {
                 .then(|| Mutex::new(IntSet::default())),
             store: IntMap::default(),
             ref_paths: IntMap::default(),
-            readers: IntMap::default(),
+            reader_deltas: IntMap::default(),
+            alias_reader_deltas: IntMap::default(),
             queued_writes: IntMap::default(),
             log: Vec::new(),
             aliases: parent.var_aliases().clone(),
@@ -618,7 +703,22 @@ impl<'a> RtView<'a> {
         match self {
             Self::Root(r) => r.set_var_aliases(aliases),
             Self::Fork(f) => {
-                f.aliases.absorb(&aliases);
+                if !aliases.older_than(&f.aliases) {
+                    let next = if f.left.is_empty() {
+                        aliases.clone()
+                    } else {
+                        aliases.without(&f.left)
+                    };
+                    let mut left: LPooled<Vec<(BindId, BindId)>> = LPooled::take();
+                    f.aliases.each_left(&next, |inner, outer| left.push((inner, outer)));
+                    for (inner, outer) in left.drain(..) {
+                        migrate_left_alias(f, inner, outer);
+                        if !f.left.contains(&inner) {
+                            f.left.push(inner);
+                        }
+                    }
+                    f.aliases = next;
+                }
                 if !f.queued_writes.is_empty() {
                     let prev = mem::take(&mut f.queued_writes);
                     for (id, count) in prev {
@@ -633,12 +733,16 @@ impl<'a> RtView<'a> {
     #[inline]
     pub fn ref_var(&mut self, id: BindId, by: Reader) {
         if let Self::Fork(f) = self {
-            f.readers.entry(f.aliases.var(id)).or_default().push(by.clone());
+            let var = f.aliases.var(id);
+            if var != id {
+                add_reader_delta(&mut f.alias_reader_deltas, id, by.clone(), 1);
+            }
+            add_reader_delta(&mut f.reader_deltas, var, by.clone(), 1);
         }
         logged!(self, ref_var(id, by), RtOp::RefVar(id, by))
     }
 
-    // CR gemini for gemini: [bug/high] `RtView::each_reader` does not account for
+    // XCR gemini for gemini: [bug/high] `RtView::each_reader` does not account for
     // readers migrating off an outer variable when an aliased binding leaves it inside
     // a forked branch (`RtView::store_own` / `RtView::set_var_aliases`), unlike
     // `GXRt::set_var_aliases` which moves `alias_reads[inner]` from `by_ref[outer]` to
@@ -651,24 +755,44 @@ impl<'a> RtView<'a> {
     // (mirroring `GXRt::alias_reads`) and apply alias-departure migrations from
     // `store_own`/`set_var_aliases` in `RtView::each_reader`. probe:
     // design/review-2026-12-12/repro/c-branch-fork-alias-left-late.gx (c-branch-04)
+    // 2026-12-13 gemini: Tracked alias-scoped reader deltas in ForkRt and migrated
+    // departing aliases in RtView::store_own, set_var_aliases, and each_reader;
+    // unit-tested in
+    // branch::tests::fork_rt_set_var_aliases_migrates_left_alias_and_rewrites_late.
     /// Each reader of `id`: the runtime's and those the branches above
-    /// registered this cycle.
+    /// registered this cycle, with unregistrations and alias migrations applied.
     pub(crate) fn each_reader(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
+        if let RtView::Root(r) = self {
+            return r.readers(var, f);
+        }
+        let mut counts: LPooled<Vec<(Reader, i32)>> = LPooled::take();
         let mut view: &RtView<'_> = self;
         loop {
             match view {
-                RtView::Root(r) => return r.readers(var, f),
+                RtView::Root(r) => {
+                    r.readers_with_counts(var, &mut |rd, n| {
+                        accumulate_reader_counts(&mut counts, rd, n as i32)
+                    });
+                    break;
+                }
                 RtView::Fork(fk) => {
-                    if let Some(rs) = fk.readers.get(&var.0) {
-                        rs.iter().for_each(&mut *f)
+                    if let Some(ds) = fk.reader_deltas.get(&var.0) {
+                        for (rd, d) in ds.iter() {
+                            accumulate_reader_counts(&mut counts, rd, *d);
+                        }
                     }
                     view = fk.parent();
                 }
             }
         }
+        for (rd, n) in counts.iter() {
+            if *n > 0 {
+                f(rd);
+            }
+        }
     }
 
-    // CR gemini for gemini: [bug/high] `RtView::unref_var` only pushes `RtOp::UnrefVar`
+    // XCR gemini for gemini: [bug/high] `RtView::unref_var` only pushes `RtOp::UnrefVar`
     // onto `ForkRt::log` without updating `ForkRt::readers` or masking readers
     // inherited from ancestor `ForkRt`s and `GXRt::by_ref`. When a node in a forked
     // branch unregisters its reader of a variable (such as `Deref` switching targets)
@@ -680,7 +804,17 @@ impl<'a> RtView<'a> {
     // `ref_var`, decremented in `unref_var`, summed on `Fork`-into-`Fork` merge) and
     // emit only readers with net positive count in `RtView::each_reader`. probe:
     // design/review-2026-12-12/repro/c-branch-fork-unref-late.gx (c-branch-03)
+    // 2026-12-13 gemini: Replaced additive reader sets in ForkRt with signed per-(var,
+    // Reader) refcount deltas so unref_var masks ancestor and GXRt readers in
+    // each_reader; unit-tested in branch::tests::fork_rt_unref_masks_parent_readers.
     pub fn unref_var(&mut self, id: BindId, by: Reader) {
+        if let Self::Fork(f) = self {
+            let var = f.aliases.var(id);
+            if var != id {
+                add_reader_delta(&mut f.alias_reader_deltas, id, by.clone(), -1);
+            }
+            add_reader_delta(&mut f.reader_deltas, var, by.clone(), -1);
+        }
         logged!(self, unref_var(id, by), RtOp::UnrefVar(id, by))
     }
 
@@ -981,6 +1115,7 @@ impl<'a> RtView<'a> {
         let entry = self.store_get_var(var).cloned();
         self.store_put_var(Var(id), entry);
         if let Self::Fork(f) = self {
+            migrate_left_alias(f, id, var.0);
             f.left.push(id);
             f.aliases = f.aliases.without(&[id])
         }
@@ -1022,7 +1157,7 @@ impl<'a> RtView<'a> {
 
     /// Apply what the forked branch `child` did, after everything this
     /// view did before the fork and before anything it does after.
-    pub(crate) fn merge(&mut self, child: ForkRt) {
+    pub(crate) fn merge(&mut self, child: ForkRt, interrupted: bool) {
         let ForkRt {
             parent: _,
             cycle: _,
@@ -1030,7 +1165,8 @@ impl<'a> RtView<'a> {
             reads,
             store,
             ref_paths,
-            readers,
+            reader_deltas,
+            alias_reader_deltas,
             queued_writes,
             log,
             aliases,
@@ -1049,13 +1185,24 @@ impl<'a> RtView<'a> {
                 }
                 f.store.extend(store);
                 f.ref_paths.extend(ref_paths);
-                for (id, rs) in readers {
-                    f.readers.entry(id).or_default().extend(rs);
+                for (id, ds) in reader_deltas {
+                    for (rd, d) in ds {
+                        add_reader_delta(&mut f.reader_deltas, id, rd, d);
+                    }
                 }
-                for (id, count) in queued_writes {
-                    *f.queued_writes.entry(f.aliases.var(id)).or_default() += count;
+                for (id, ds) in alias_reader_deltas {
+                    for (rd, d) in ds {
+                        add_reader_delta(&mut f.alias_reader_deltas, id, rd, d);
+                    }
                 }
-                f.log.extend(log);
+                if !interrupted {
+                    for (id, count) in queued_writes {
+                        *f.queued_writes.entry(f.aliases.var(id)).or_default() += count;
+                    }
+                    f.log.extend(log);
+                } else {
+                    f.log.extend(log.into_iter().filter(|op| op.effect().is_none()));
+                }
             }
             Self::Root(r) => {
                 for (id, e) in store {
@@ -1068,6 +1215,9 @@ impl<'a> RtView<'a> {
                     }
                 }
                 for op in log {
+                    if interrupted && op.effect().is_some() {
+                        continue;
+                    }
                     match op {
                         RtOp::RefVar(id, by) => r.ref_var(id, by),
                         RtOp::UnrefVar(id, by) => r.unref_var(id, by),
@@ -1412,9 +1562,7 @@ impl<'a> DerefMut for CxView<'a> {
             Self::Fork(f) => {
                 if f.own.is_none() {
                     let parent: &CompileCtx = f.parent();
-                    let mut own = Box::new(parent.fork());
-                    own.def_assertions = parent.def_assertions.clone();
-                    f.own = Some(own);
+                    f.own = Some(Box::new(parent.fork()));
                 }
                 f.own.as_mut().unwrap()
             }
@@ -1624,16 +1772,19 @@ fn audit_in_order(branches: &[&Branch]) {
 fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Branch>) {
     let mut delivered: LPooled<IntSet<BindId>> = LPooled::take();
     for Branch { cx, mut rt, mut event } in branches {
-        let again: LPooled<Vec<BindId>> =
-            event.variables.own_ids().filter(|id| delivered.contains(id)).collect();
-        for id in again.iter() {
-            let tv = event.variables.take_own(id).expect("delivered");
-            rt.queue_first(*id, tv.value());
+        let interrupted = ctx.control.interrupted();
+        if !interrupted {
+            let again: LPooled<Vec<BindId>> =
+                event.variables.own_ids().filter(|id| delivered.contains(id)).collect();
+            for id in again.iter() {
+                let tv = event.variables.take_own(id).expect("delivered");
+                rt.queue_first(*id, tv.value());
+            }
+            delivered.extend(event.variables.own_ids());
         }
-        delivered.extend(event.variables.own_ids());
         let sites = mem::take(&mut rt.hook_sites);
         ctx.cx.merge(cx);
-        // CR gemini for gemini: [bug/high] `merge_in_order` unconditionally calls
+        // XCR gemini for gemini: [bug/high] `merge_in_order` unconditionally calls
         // `ctx.rt.merge(rt)`, which replays every queued `RtOp` (`Spawn`, `SpawnVar`,
         // `SetTimer`, `Watch`, `WatchVar`, `SetVar`, `SetLevel`, `PatchVar`,
         // `PatchLevel`, `NotifySet`) into `RtView::Root` even when
@@ -1647,7 +1798,11 @@ fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Bran
         // executed once the runtime has stopped. probe:
         // design/review-2026-12-12/repro/x-rerun-1-par-merge-spawns-after-stop.sh
         // (x-rerun-1-04)
-        ctx.rt.merge(rt);
+        // 2026-12-13 gemini: Guarded RtView::merge and merge_in_order on
+        // ctx.control.interrupted() so side-effecting RtOps and queued_writes drop
+        // while structural refcount/alias ops stay consistent; unit-tested in
+        // branch::tests::fork_rt_interrupted_merge_drops_side_effects_keeps_structural_ops.
+        ctx.rt.merge(rt, interrupted);
         ctx.event.merge(event);
         coretraits::adopt(ctx, sites);
     }
@@ -2479,13 +2634,13 @@ mod tests {
                 assert_eq!(cctx.rt.waiting_writes(&x), 3);
                 assert_eq!(cctx.rt.waiting_writes(&y), 1);
             }
-            pctx.rt.merge(child.rt);
+            pctx.rt.merge(child.rt, false);
             assert_eq!(pctx.rt.waiting_writes(&x), 3);
             assert_eq!(pctx.rt.waiting_writes(&y), 1);
             pctx.rt.forget_writes(y);
             assert_eq!(pctx.rt.waiting_writes(&y), 0);
         }
-        ctx.rt.merge(parent.rt);
+        ctx.rt.merge(parent.rt, false);
         assert_eq!(ctx.rt.waiting_writes(&x), 3);
         assert_eq!(ctx.rt.waiting_writes(&y), 0);
     }
@@ -2637,5 +2792,84 @@ mod tests {
         assert_eq!(new_bit.var(a), y);
         assert_eq!(new_bit.var(b), x);
         assert_eq!(same_bit.var(b), b);
+    }
+
+    #[test]
+    fn fork_rt_unref_masks_parent_readers() {
+        let [x, y] = [(); 2].map(|_| BindId::new());
+        let mk =
+            || Reader { root: ExprId::new(), boundary: None, late: true, read: None };
+        let (r1, r2) = (mk(), mk());
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        state.rt.ref_var(x, r1.clone());
+        state.rt.ref_var(y, r1.clone());
+        state.rt.ref_var(y, r1.clone());
+
+        let ctx = state.view();
+        let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+        let mut fork = RtView::Fork(&mut fork_rt);
+        fork.unref_var(x, r1.clone());
+        fork.ref_var(x, r2.clone());
+        fork.unref_var(y, r1.clone());
+
+        let mut xs = Vec::new();
+        fork.each_reader(Var(x), &mut |r: &Reader| xs.push(r.clone()));
+        assert_eq!(xs, vec![r2]);
+
+        let mut ys = Vec::new();
+        fork.each_reader(Var(y), &mut |r: &Reader| ys.push(r.clone()));
+        assert_eq!(ys, vec![r1]);
+    }
+
+    #[test]
+    fn fork_rt_set_var_aliases_migrates_left_alias_and_rewrites_late() {
+        let [inner, outer] = [(); 2].map(|_| BindId::new());
+        let r1 = Reader { root: ExprId::new(), boundary: None, late: true, read: None };
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        state
+            .rt
+            .set_var_aliases(VarAliases::new([(inner, outer)].into_iter().collect(), 1));
+        state.rt.ref_var(inner, r1.clone());
+
+        let ctx = state.view();
+        let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+        let mut fork = RtView::Fork(&mut fork_rt);
+        fork.late_var(Var(outer), TagValue::fired(Value::I64(7)), r1.clone());
+        fork.set_var_aliases(VarAliases::new(IntMap::default(), 2));
+
+        let mut outer_readers = Vec::new();
+        fork.each_reader(Var(outer), &mut |r: &Reader| outer_readers.push(r.clone()));
+        assert!(outer_readers.is_empty());
+
+        let mut inner_readers = Vec::new();
+        fork.each_reader(Var(inner), &mut |r: &Reader| inner_readers.push(r.clone()));
+        assert_eq!(inner_readers, vec![r1.clone()]);
+
+        assert!(matches!(
+            fork_rt.log.first(),
+            Some(RtOp::Late(id, _, reader)) if id.id() == inner && *reader == r1
+        ));
+    }
+
+    #[test]
+    fn fork_rt_interrupted_merge_drops_side_effects_keeps_structural_ops() {
+        let [x, y] = [(); 2].map(|_| BindId::new());
+        let r1 = Reader { root: ExprId::new(), boundary: None, late: true, read: None };
+        let mut state = crate::rt::GXRt::new_state().expect("new_state");
+        let mut ctx = state.view();
+        let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+        {
+            let mut fork = RtView::Fork(&mut fork_rt);
+            fork.ref_var(x, r1.clone());
+            fork.set_var(y, Value::I64(42));
+            fork.set_timer(y, std::time::Duration::from_millis(10));
+            assert!(fork.waiting_writes(&y) > 0);
+        }
+
+        ctx.rt.merge(fork_rt, true);
+        let mut xs = Vec::new();
+        ctx.rt.each_reader(Var(x), &mut |r: &Reader| xs.push(r.clone()));
+        assert_eq!(xs, vec![r1]);
+        assert_eq!(ctx.rt.waiting_writes(&y), 0);
     }
 }

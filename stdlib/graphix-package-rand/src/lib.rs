@@ -137,7 +137,7 @@ impl Apply for Rand {
             };
         }
         let res = match self.args.update(ctx, from) {
-            Invocation::Bottom { fresh } => return self.out.set_bottom(fresh),
+            Invocation::Bottom(tag) => return self.out.set_bottom_as(tag),
             Invocation::Quiet => None,
             Invocation::Fired => {
                 use crate::sig::rand::index as a;

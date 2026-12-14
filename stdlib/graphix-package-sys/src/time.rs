@@ -102,8 +102,14 @@ impl Apply for AfterIdle {
             self.timeout_v = Some(tv.value_cloned());
         }
         let mut val_up = false;
-        if let Some(tv) = seam_value(from[a::v].update(ctx)) {
-            val_up = tv.is_fired();
+        let v_tv = from[a::v].update(ctx);
+        if let Some(tv) = seam_tick(v_tv) {
+            val_up = true;
+            self.last_v = Some(tv.value_cloned());
+        } else if timeout_up
+            && self.last_v.is_none()
+            && let Some(tv) = seam_value(v_tv)
+        {
             self.last_v = Some(tv.value_cloned());
         }
         if let Some(Value::Duration(dur)) = &self.timeout_v

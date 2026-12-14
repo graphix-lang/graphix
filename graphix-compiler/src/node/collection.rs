@@ -1,7 +1,7 @@
 use super::{
     NOP, VarRead, WakeBit,
     bind::Ref,
-    callsite::{CallNode, CallSite},
+    callsite::{ArgKey, CallNode, CallSite},
     coretraits::with_value_hooks,
     genn,
     lambda::GXLambda,
@@ -1086,13 +1086,199 @@ fn fit_slots<C: MapCollection, S: Send>(
     (prev_len != slots.len(), Some(born))
 }
 
-/// External bindings read by a pure callback runner, plus whether the body
-/// can observe dynamic state (abstract-type core-trait hooks or reference
-/// comparisons) that static ids do not cover.
+/// Dense bitmask over [`ExternalDeps::ids`].
+#[derive(Debug, Clone, Default)]
+struct DepMask(SmallVec<[u64; 1]>);
+
+impl DepMask {
+    fn zeros(len: usize) -> Self {
+        let mut words = SmallVec::new();
+        words.resize(len.div_ceil(64), 0);
+        Self(words)
+    }
+
+    fn all(len: usize) -> Self {
+        let mut m = Self::zeros(len);
+        for i in 0..len {
+            m.set(i);
+        }
+        m
+    }
+
+    fn set(&mut self, i: usize) {
+        if let Some(w) = self.0.get_mut(i / 64) {
+            *w |= 1 << (i % 64);
+        }
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+
+    fn or_with(&mut self, other: &Self) {
+        if other.0.len() > self.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (a, b) in self.0.iter_mut().zip(other.0.iter()) {
+            *a |= *b;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SelectEntry {
+    scrutinee: DepMask,
+    arms: Box<[(DepMask, DepMask)]>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectPlan {
+    always_mask: DepMask,
+    by_select: ahash::AHashMap<usize, SelectEntry>,
+}
+
+impl SelectPlan {
+    fn build(call: &Node, external_ids: &[BindId]) -> Self {
+        let len = external_ids.len();
+        let mut idx: LPooled<nohash::IntMap<BindId, usize>> = LPooled::take();
+        for (i, &id) in external_ids.iter().enumerate() {
+            idx.insert(id, i);
+        }
+        let mut by_select: ahash::AHashMap<usize, SelectEntry> =
+            ahash::AHashMap::default();
+        fn walk(
+            n: &Node,
+            len: usize,
+            idx: &nohash::IntMap<BindId, usize>,
+            mask: &mut DepMask,
+            by_select: &mut ahash::AHashMap<usize, SelectEntry>,
+        ) {
+            crate::stack::ensure_sufficient(|| match n.view() {
+                NodeView::Ref(r) => {
+                    if let Some(&i) = idx.get(&r.id) {
+                        mask.set(i);
+                    }
+                }
+                NodeView::Select(sel) => {
+                    let mut scrutinee = DepMask::zeros(len);
+                    walk(&sel.arg.node, len, idx, &mut scrutinee, by_select);
+                    let arms: Box<[(DepMask, DepMask)]> = sel
+                        .arms
+                        .iter()
+                        .map(|(pat, arm)| {
+                            let mut gm = DepMask::zeros(len);
+                            if let Some(g) = &pat.guard {
+                                walk(&g.node, len, idx, &mut gm, by_select);
+                            }
+                            let mut bm = DepMask::zeros(len);
+                            walk(arm, len, idx, &mut bm, by_select);
+                            (gm, bm)
+                        })
+                        .collect();
+                    by_select.insert(
+                        sel as *const Select as usize,
+                        SelectEntry { scrutinee, arms },
+                    );
+                }
+                NodeView::CallSite(cs) => {
+                    if !matches!(
+                        cs.fnode().view(),
+                        NodeView::Constant(_) | NodeView::Lambda(_)
+                    ) {
+                        walk(cs.fnode(), len, idx, mask, by_select);
+                    }
+                    for arg in cs.args.values() {
+                        if let Some(a) = &arg.node {
+                            walk(a, len, idx, mask, by_select);
+                        }
+                    }
+                    if let Some(ApplyView::Lambda(g)) = cs.resolved_apply() {
+                        walk(g.body(), len, idx, mask, by_select);
+                    }
+                }
+                NodeView::FusedKernel(k) => {
+                    for c in k.feeders() {
+                        walk(c, len, idx, mask, by_select);
+                    }
+                }
+                _ => n.for_each_child(&mut |c| walk(c, len, idx, mask, by_select)),
+            });
+        }
+        let mut always_mask = DepMask::zeros(len);
+        walk(call, len, &idx, &mut always_mask, &mut by_select);
+        Self { always_mask, by_select }
+    }
+
+    fn collect_live(&self, call: &Node, mask: &mut DepMask) {
+        fn walk(n: &Node, plan: &SelectPlan, mask: &mut DepMask) {
+            crate::stack::ensure_sufficient(|| match n.view() {
+                NodeView::Select(sel) => {
+                    let key = sel as *const Select as usize;
+                    if let Some(entry) = plan.by_select.get(&key) {
+                        mask.or_with(&entry.scrutinee);
+                        walk(&sel.arg.node, plan, mask);
+                        match sel.selected() {
+                            Some(k) => {
+                                for (g, _) in entry.arms.iter().take(k + 1) {
+                                    mask.or_with(g);
+                                }
+                                for (p, _) in sel.arms.iter().take(k + 1) {
+                                    if let Some(g) = &p.guard {
+                                        walk(&g.node, plan, mask);
+                                    }
+                                }
+                                if let Some((_, body_mask)) = entry.arms.get(k) {
+                                    mask.or_with(body_mask);
+                                }
+                                if let Some((_, arm)) = sel.arms.get(k) {
+                                    walk(arm, plan, mask);
+                                }
+                            }
+                            None => {
+                                for (g, _) in entry.arms.iter() {
+                                    mask.or_with(g);
+                                }
+                                for (p, _) in sel.arms.iter() {
+                                    if let Some(g) = &p.guard {
+                                        walk(&g.node, plan, mask);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                NodeView::CallSite(cs) => {
+                    if !matches!(
+                        cs.fnode().view(),
+                        NodeView::Constant(_) | NodeView::Lambda(_)
+                    ) {
+                        walk(cs.fnode(), plan, mask);
+                    }
+                    for arg in cs.args.values() {
+                        if let Some(a) = &arg.node {
+                            walk(a, plan, mask);
+                        }
+                    }
+                    if let Some(ApplyView::Lambda(g)) = cs.resolved_apply() {
+                        walk(g.body(), plan, mask);
+                    }
+                }
+                NodeView::FusedKernel(k) => {
+                    for c in k.feeders() {
+                        walk(c, plan, mask);
+                    }
+                }
+                _ => n.for_each_child(&mut |c| walk(c, plan, mask)),
+            });
+        }
+        walk(call, self, mask);
+    }
+}
+
+/// External bindings read by a pure callback runner.
 #[derive(Debug, Clone)]
 struct ExternalDeps {
     ids: Box<[BindId]>,
-    opaque: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1103,15 +1289,15 @@ struct PureInfo {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ExternalActivity {
-    /// Any external input was delivered this cycle (or deps are opaque).
+    /// Any live external input was delivered this cycle.
     any: bool,
-    /// Any external input stood moved this cycle (or deps are opaque).
+    /// Any live external input stood moved this cycle.
     moved: bool,
-    /// Any external input has a late fire queued for this cycle.
+    /// Any live external input has a late fire queued for this cycle.
     late: bool,
 }
 
-// CR gemini for gemini: [bug/high] `external_activity` inspects every static binding in
+// XCR gemini for gemini: [bug/high] `external_activity` inspects every static binding in
 // `ExternalDeps::ids`, including captures that belong only to dormant `select` arms
 // inside a `PureRunner` (`MapQ` and `FoldQ`). When a dormant arm's capture fires or
 // arrives `Tag::MOVED`, `PureRunner` evaluates its body on an unmarked boundary, where
@@ -1123,12 +1309,17 @@ struct ExternalActivity {
 // cannot be externally referenced. probe:
 // design/review-2026-12-12/repro/x-sleep-wake-purerunner-dormant-prune.gx
 // (x-sleep-wake-07)
+// 2026-12-13 gemini: Tracked per-select active external-dep masks in PureRunner
+// (SelectPlan) so external_activity only watches live arms and suppresses Notify::Roots
+// via Event::local_only; pinned in
+// lang::cr_w2c::x_sleep_wake_07_purerunner_dormant_arm_clean.
 fn external_activity(
     ctx: &ExecCtx<'_>,
     deps: &ExternalDeps,
+    live_mask: Option<&DepMask>,
     top_id: ExprId,
 ) -> ExternalActivity {
-    // CR gemini for gemini: [bug/high] When `ExternalDeps::opaque` is true (set by
+    // XCR gemini for gemini: [bug/high] When `ExternalDeps::opaque` is true (set by
     // `inspect_pure_call` for any pure callback touching an `Abstract` type, a
     // core-trait hook, or a `compares_refs` builtin), `external_activity`
     // unconditionally returns `ExternalActivity { any: true, moved: true, .. }` even on
@@ -1143,15 +1334,14 @@ fn external_activity(
     // `ExternalDeps::opaque` once `compared_refs` is rejected from `inspect_pure_call`,
     // or never fabricate `any`/`moved` on quiet cycles. probe:
     // design/review-2026-12-12/repro/x-prune-puremap-opaque-livelock.gx (x-prune-02)
-    if deps.opaque {
-        return ExternalActivity {
-            any: true,
-            moved: true,
-            late: ctx.event.late.is_some(),
-        };
-    }
+    // 2026-12-13 gemini: Removed ExternalDeps::opaque from pure collection callbacks so
+    // quiet cycles never fabricate any/moved or livelock; pinned in
+    // lang::cr_w2c::x_prune_02_puremap_abstract_eq_no_livelock.
     let mut act = ExternalActivity::default();
-    for &id in &deps.ids {
+    for (i, &id) in deps.ids.iter().enumerate() {
+        if live_mask.is_some_and(|m| !m.get(i)) {
+            continue;
+        }
         if let Some(late) = &ctx.event.late
             && ctx.event.variables.get(&id).is_none()
             && let Some(fires) = late.get(&ctx.event.variables.var_of(id).id())
@@ -1206,9 +1396,8 @@ fn inspect_pure_call(
     struct State {
         visited: LPooled<IntSet<LambdaInstanceId>>,
         has_select: bool,
-        opaque: bool,
     }
-    // CR gemini for gemini: [bug/high] `inspect_pure_call::walk` and `walk_selects`
+    // XCR gemini for gemini: [bug/high] `inspect_pure_call::walk` and `walk_selects`
     // descend through `for_each_child`/`for_each_child_mut` and across `CallSite` edges
     // into `GXLambda` bodies without `stack::ensure_sufficient`. Because a call chain
     // of functions each within the parser nesting cap can build an arbitrarily deep
@@ -1218,212 +1407,172 @@ fn inspect_pure_call(
     // `walk_selects` in `crate::stack::ensure_sufficient` (or use explicit worklists).
     // probe: design/review-2026-12-12/repro/x-stack-collection-walk-deep.sh
     // (x-stack-04)
+    // 2026-12-13 gemini: Wrapped inspect_pure_call::walk, walk_selects, and
+    // SelectPlan::build::walk in stack::ensure_sufficient; pinned in
+    // lang::cr_w2c::x_stack_04_deep_pure_collection_walk_no_overflow.
     fn walk(n: &Node, ctx: &ExecCtx<'_>, st: &mut State) -> bool {
-        let env = &ctx.env;
-        let holds_abs = |n: &Node| n.typ().holds_abstract(env);
-        let children = |n: &Node, st: &mut State| {
-            let mut ok = true;
-            n.for_each_child(&mut |c| {
-                if ok {
-                    ok = walk(c, ctx, st);
-                }
-            });
-            ok
-        };
-        match n.view() {
-            NodeView::CallSite(cs) => {
-                if cs.is_recursive_edge() {
-                    return false;
-                }
-                if !matches!(
-                    cs.fnode().view(),
-                    NodeView::Constant(_) | NodeView::Lambda(_)
-                ) && !walk(cs.fnode(), ctx, st)
-                {
-                    return false;
-                }
-                for arg in cs.args.values() {
-                    if let Some(a) = &arg.node
-                        && !walk(a, ctx, st)
+        crate::stack::ensure_sufficient(|| {
+            let env = &ctx.env;
+            let children = |n: &Node, st: &mut State| {
+                let mut ok = true;
+                n.for_each_child(&mut |c| {
+                    if ok {
+                        ok = walk(c, ctx, st);
+                    }
+                });
+                ok
+            };
+            match n.view() {
+                NodeView::CallSite(cs) => {
+                    if cs.is_recursive_edge() {
+                        return false;
+                    }
+                    if !matches!(
+                        cs.fnode().view(),
+                        NodeView::Constant(_) | NodeView::Lambda(_)
+                    ) && !walk(cs.fnode(), ctx, st)
                     {
                         return false;
                     }
-                }
-                match cs.resolved_apply() {
-                    Some(ApplyView::BuiltIn(name)) => {
-                        if !matches!(ctx.builtin_effect(name), Effect::Stateless(_)) {
+                    for arg in cs.args.values() {
+                        if let Some(a) = &arg.node
+                            && !walk(a, ctx, st)
+                        {
                             return false;
                         }
-                        if cs.typ().holds_abstract(env)
-                            || cs
-                                .args
-                                .values()
-                                .filter_map(|a| a.node.as_ref())
-                                .any(|a| holds_abs(a) || a.typ().compares_refs(env))
-                        {
-                            st.opaque = true;
-                        }
-                        true
                     }
-                    Some(ApplyView::Lambda(g)) => {
-                        if st.visited.insert(g.instance_id()) {
-                            walk(g.body(), ctx, st)
-                        } else {
+                    match cs.resolved_apply() {
+                        Some(ApplyView::BuiltIn(name)) => {
+                            if !matches!(ctx.builtin_effect(name), Effect::Stateless(_)) {
+                                return false;
+                            }
+                            if let Some(start) = ctx.builtin_eq_arg(name)
+                                && cs.args.iter().any(|(k, a)| {
+                                    matches!(k, ArgKey::Positional(i) if *i >= start)
+                                        && a.node
+                                            .as_ref()
+                                            .is_some_and(|n| n.typ().compares_refs(env))
+                                })
+                            {
+                                return false;
+                            }
                             true
                         }
+                        Some(ApplyView::Lambda(g)) => {
+                            if st.visited.insert(g.instance_id()) {
+                                walk(g.body(), ctx, st)
+                            } else {
+                                true
+                            }
+                        }
+                        None | Some(ApplyView::Opaque) => false,
                     }
-                    None | Some(ApplyView::Opaque) => false,
                 }
-            }
-            NodeView::FusedKernel(k) => {
-                let f = k.facts();
-                if k.has_state() || f.raises || f.io || f.recurses {
-                    return false;
+                NodeView::FusedKernel(k) => {
+                    let f = k.facts();
+                    if k.has_state() || f.raises || f.io || f.recurses {
+                        return false;
+                    }
+                    k.feeders().iter().all(|c| walk(c, ctx, st))
                 }
-                if f.hooks {
-                    st.opaque = true;
+                NodeView::Select(_) => {
+                    st.has_select = true;
+                    children(n, st)
                 }
-                k.feeders().iter().all(|c| walk(c, ctx, st))
-            }
-            NodeView::Select(_) => {
-                st.has_select = true;
-                children(n, st)
-            }
-            // CR gemini for gemini: [bug/high] `inspect_pure_call` admits
-            // `NodeView::Eq` and `NodeView::Ne` when `compared_refs` holds, sharing one
-            // `PureRunner` across every element. Because `Eq`/`Ne` over references
-            // dynamically subscribes to moving place reference cells via `TargetWatch`
-            // and `PureRunner::reset` sleeps the shared node between elements
-            // (`TargetWatch::release`), only the last element's moving place references
-            // remain subscribed after the pass. When an earlier element's moving
-            // reference later moves while the collection itself is unchanged, neither
-            // `MapQ`/`FoldQ`'s `Prune` boundary nor its root is marked, so walk pruning
-            // skips the update and returns stale results (and `GRAPHIX_PRUNE=audit`
-            // panics). Return `false` from `inspect_pure_call` for `NodeView::Eq` and
-            // `NodeView::Ne` when `compared_refs` holds (matching `NodeView::Deref`) so
-            // collections comparing references use per-element slots. probe:
-            // design/review-2026-12-12/repro/x-prune-puremap-ref-eq-targetwatch.gx
-            // (x-prune-01)
-            NodeView::Eq(o) => {
-                if holds_abs(&o.lhs)
-                    || holds_abs(&o.rhs)
-                    || compared_refs(env, o.lhs.typ(), o.rhs.typ())
-                {
-                    st.opaque = true;
+                // XCR gemini for gemini: [bug/high] `inspect_pure_call` admits
+                // `NodeView::Eq` and `NodeView::Ne` when `compared_refs` holds, sharing one
+                // `PureRunner` across every element. Because `Eq`/`Ne` over references
+                // dynamically subscribes to moving place reference cells via `TargetWatch`
+                // and `PureRunner::reset` sleeps the shared node between elements
+                // (`TargetWatch::release`), only the last element's moving place references
+                // remain subscribed after the pass. When an earlier element's moving
+                // reference later moves while the collection itself is unchanged, neither
+                // `MapQ`/`FoldQ`'s `Prune` boundary nor its root is marked, so walk pruning
+                // skips the update and returns stale results (and `GRAPHIX_PRUNE=audit`
+                // panics). Return `false` from `inspect_pure_call` for `NodeView::Eq` and
+                // `NodeView::Ne` when `compared_refs` holds (matching `NodeView::Deref`) so
+                // collections comparing references use per-element slots. probe:
+                // design/review-2026-12-12/repro/x-prune-puremap-ref-eq-targetwatch.gx
+                // (x-prune-01)
+                // 2026-12-13 gemini: Rejected Eq/Ne with compared_refs from
+                // inspect_pure_call so reference-comparing callbacks use per-element slots
+                // with intact TargetWatch subscriptions; pinned in
+                // lang::cr_w2c::x_prune_01_puremap_ref_eq_tracks_moving_places.
+                NodeView::Eq(o) => {
+                    if compared_refs(env, o.lhs.typ(), o.rhs.typ()) {
+                        return false;
+                    }
+                    children(n, st)
                 }
-                children(n, st)
-            }
-            NodeView::Ne(o) => {
-                if holds_abs(&o.lhs)
-                    || holds_abs(&o.rhs)
-                    || compared_refs(env, o.lhs.typ(), o.rhs.typ())
-                {
-                    st.opaque = true;
+                NodeView::Ne(o) => {
+                    if compared_refs(env, o.lhs.typ(), o.rhs.typ()) {
+                        return false;
+                    }
+                    children(n, st)
                 }
-                children(n, st)
+                NodeView::Lt(_)
+                | NodeView::Gt(_)
+                | NodeView::Lte(_)
+                | NodeView::Gte(_)
+                | NodeView::StringInterpolate(_)
+                | NodeView::Map(_)
+                | NodeView::MapRef(_)
+                | NodeView::TypeCast(_) => children(n, st),
+                NodeView::Qop(q) => !q.raises() && children(n, st),
+                NodeView::Module(m) => !analysis::is_dynamic_module(m) && children(n, st),
+                NodeView::ByRef(_)
+                | NodeView::Deref(_)
+                | NodeView::Lambda(_)
+                | NodeView::MapQ(_)
+                | NodeView::FoldQ(_)
+                | NodeView::Connect(_)
+                | NodeView::ConnectDeref(_)
+                | NodeView::Catch(_)
+                | NodeView::SeqGuard(_)
+                | NodeView::SeqAbort(_)
+                | NodeView::SeqMachine(_)
+                | NodeView::SeqCapture(_)
+                | NodeView::Sample(_)
+                | NodeView::Any(_) => false,
+                NodeView::Bind(_)
+                | NodeView::Block(_)
+                | NodeView::ExplicitParens(_)
+                | NodeView::ForkControl(_)
+                | NodeView::Never(_)
+                | NodeView::Struct(_)
+                | NodeView::StructWith(_)
+                | NodeView::Tuple(_)
+                | NodeView::Variant(_)
+                | NodeView::Construct(_)
+                | NodeView::Array(_)
+                | NodeView::ListLit(_)
+                | NodeView::StructRef(_)
+                | NodeView::TupleRef(_)
+                | NodeView::ArrayRef(_)
+                | NodeView::ArraySlice(_)
+                | NodeView::Ref(_)
+                | NodeView::Add(_)
+                | NodeView::Sub(_)
+                | NodeView::Mul(_)
+                | NodeView::Div(_)
+                | NodeView::Mod(_)
+                | NodeView::CheckedAdd(_)
+                | NodeView::CheckedSub(_)
+                | NodeView::CheckedMul(_)
+                | NodeView::CheckedDiv(_)
+                | NodeView::CheckedMod(_)
+                | NodeView::And(_)
+                | NodeView::Or(_)
+                | NodeView::Not(_)
+                | NodeView::Neg(_)
+                | NodeView::Constant(_)
+                | NodeView::TypeDef(_)
+                | NodeView::Impl(_)
+                | NodeView::Nop(_) => children(n, st),
             }
-            NodeView::Lt(o) => {
-                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::Gt(o) => {
-                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::Lte(o) => {
-                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::Gte(o) => {
-                if holds_abs(&o.lhs) || holds_abs(&o.rhs) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::StringInterpolate(si) => {
-                if si.args.iter().any(holds_abs) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::Map(m) => {
-                if m.typ.holds_abstract(env) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::MapRef(m) => {
-                if holds_abs(&m.source) || holds_abs(&m.key) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::TypeCast(tc) => {
-                if tc.target.holds_abstract(env) {
-                    st.opaque = true;
-                }
-                children(n, st)
-            }
-            NodeView::Qop(q) => !q.raises() && children(n, st),
-            NodeView::Module(m) => !analysis::is_dynamic_module(m) && children(n, st),
-            NodeView::ByRef(_)
-            | NodeView::Deref(_)
-            | NodeView::Lambda(_)
-            | NodeView::MapQ(_)
-            | NodeView::FoldQ(_)
-            | NodeView::Connect(_)
-            | NodeView::ConnectDeref(_)
-            | NodeView::Catch(_)
-            | NodeView::SeqGuard(_)
-            | NodeView::SeqAbort(_)
-            | NodeView::SeqMachine(_)
-            | NodeView::SeqCapture(_)
-            | NodeView::Sample(_)
-            | NodeView::Any(_) => false,
-            NodeView::Bind(_)
-            | NodeView::Block(_)
-            | NodeView::ExplicitParens(_)
-            | NodeView::ForkControl(_)
-            | NodeView::Never(_)
-            | NodeView::Struct(_)
-            | NodeView::StructWith(_)
-            | NodeView::Tuple(_)
-            | NodeView::Variant(_)
-            | NodeView::Construct(_)
-            | NodeView::Array(_)
-            | NodeView::ListLit(_)
-            | NodeView::StructRef(_)
-            | NodeView::TupleRef(_)
-            | NodeView::ArrayRef(_)
-            | NodeView::ArraySlice(_)
-            | NodeView::Ref(_)
-            | NodeView::Add(_)
-            | NodeView::Sub(_)
-            | NodeView::Mul(_)
-            | NodeView::Div(_)
-            | NodeView::Mod(_)
-            | NodeView::CheckedAdd(_)
-            | NodeView::CheckedSub(_)
-            | NodeView::CheckedMul(_)
-            | NodeView::CheckedDiv(_)
-            | NodeView::CheckedMod(_)
-            | NodeView::And(_)
-            | NodeView::Or(_)
-            | NodeView::Not(_)
-            | NodeView::Neg(_)
-            | NodeView::Constant(_)
-            | NodeView::TypeDef(_)
-            | NodeView::Impl(_)
-            | NodeView::Nop(_) => children(n, st),
-        }
+        })
     }
-    let mut st = State { visited: LPooled::take(), has_select: false, opaque: false };
+    let mut st = State { visited: LPooled::take(), has_select: false };
     if !walk(call, ctx, &mut st) {
         return None;
     }
@@ -1434,38 +1583,43 @@ fn inspect_pure_call(
         return None;
     }
     let own_binds: Box<[BindId]> = refs.bound.iter().copied().collect();
-    let external_ids: Box<[BindId]> = refs
+    let mut external_ids: LPooled<Vec<BindId>> = refs
         .refed
         .iter()
         .copied()
         .filter(|id| !refs.bound.contains(id) && *id != callback_id)
         .collect();
+    external_ids.sort_unstable();
+    external_ids.dedup();
+    let external_ids: Box<[BindId]> = external_ids.drain(..).collect();
     Some((
         own_binds,
         PureInfo {
             has_select: st.has_select,
-            external: ExternalDeps { ids: external_ids, opaque: st.opaque },
+            external: ExternalDeps { ids: external_ids },
         },
     ))
 }
 
 /// Visit every `Select` inside a pure runner's call tree.
 fn walk_selects(n: &mut Node, f: &mut impl FnMut(&mut Select)) {
-    if let Some(p) = n.as_prune_mut() {
-        return walk_selects(p.child_mut(), f);
-    }
-    if let Some(CallNode::Lowered(inner, _)) = n.downcast_mut::<CallNode>() {
-        return walk_selects(inner, f);
-    }
-    if let Some(sel) = n.downcast_mut::<Select>() {
-        f(sel);
-    }
-    if let Some(cs) = n.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
-        && let Some(apply) = cs.callee.apply_mut()
-    {
-        apply.for_each_body_mut(&mut |body| walk_selects(body, f));
-    }
-    n.for_each_child_mut(&mut |c| walk_selects(c, f));
+    crate::stack::ensure_sufficient(|| {
+        if let Some(p) = n.as_prune_mut() {
+            return walk_selects(p.child_mut(), f);
+        }
+        if let Some(CallNode::Lowered(inner, _)) = n.downcast_mut::<CallNode>() {
+            return walk_selects(inner, f);
+        }
+        if let Some(sel) = n.downcast_mut::<Select>() {
+            f(sel);
+        }
+        if let Some(cs) = n.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
+            && let Some(apply) = cs.callee.apply_mut()
+        {
+            apply.for_each_body_mut(&mut |body| walk_selects(body, f));
+        }
+        n.for_each_child_mut(&mut |c| walk_selects(c, f));
+    });
 }
 
 /// Activation-budget charge for a collection slot whose call does not hold its
@@ -1531,6 +1685,7 @@ struct PureRunner {
     ids: ArgIds,
     call: Node,
     own_binds: Box<[BindId]>,
+    select_plan: Option<SelectPlan>,
     used: bool,
     charge: SlotCharge,
 }
@@ -1546,12 +1701,15 @@ impl PureRunner {
         else {
             return Err(slot);
         };
+        let select_plan = (info.has_select && !info.external.ids.is_empty())
+            .then(|| SelectPlan::build(&slot.call, &info.external.ids));
         Ok((
             Self {
                 acc_id: None,
                 ids: slot.ids,
                 call: slot.call,
                 own_binds,
+                select_plan,
                 used: false,
                 charge: slot.charge,
             },
@@ -1571,17 +1729,30 @@ impl PureRunner {
         else {
             return Err(slot);
         };
+        let select_plan = (info.has_select && !info.external.ids.is_empty())
+            .then(|| SelectPlan::build(&slot.call, &info.external.ids));
         Ok((
             Self {
                 acc_id: Some(slot.acc_id),
                 ids: slot.element_ids,
                 call: slot.call,
                 own_binds,
+                select_plan,
                 used: false,
                 charge: slot.charge,
             },
             info,
         ))
+    }
+
+    fn always_mask(&self) -> DepMask {
+        self.select_plan.as_ref().map(|p| p.always_mask.clone()).unwrap_or_default()
+    }
+
+    fn record_live(&self, mask: &mut DepMask) {
+        if let Some(plan) = &self.select_plan {
+            plan.collect_live(&self.call, mask);
+        }
     }
 
     fn is_retired(&self) -> bool {
@@ -1635,6 +1806,7 @@ impl PureRunner {
         // event.root keeps store_fire from treating the runner's already-visited
         // boundaries as passed readers and queuing late fires into the next cycle.
         let saved_root = ctx.event.root.take();
+        let saved_local = std::mem::replace(&mut ctx.event.local_only, true);
         if let (Some(acc_id), Some(acc_tv)) = (self.acc_id, acc) {
             let acc_deliver = if acc_tv.tag().triggers() {
                 acc_tv
@@ -1654,6 +1826,7 @@ impl PureRunner {
         } else {
             ctx.under(standing, |ctx| self.call.update(ctx).clone())
         };
+        ctx.event.local_only = saved_local;
         ctx.event.root = saved_root;
         res
     }
@@ -1779,12 +1952,15 @@ fn callback_state(
 struct PureMap {
     runners: SmallVec<[PureRunner; 1]>,
     info: PureInfo,
+    live_mask: Option<DepMask>,
     len: usize,
 }
 
 impl PureMap {
     fn new(runner: PureRunner, info: PureInfo) -> Self {
-        Self { runners: smallvec![runner], info, len: 0 }
+        let live_mask = (info.has_select && !info.external.ids.is_empty())
+            .then(|| DepMask::all(info.external.ids.len()));
+        Self { runners: smallvec![runner], info, live_mask, len: 0 }
     }
 
     fn ensure_runners(
@@ -1910,12 +2086,15 @@ impl MapSlots {
 struct PureFold {
     runner: PureRunner,
     info: PureInfo,
+    live_mask: Option<DepMask>,
     len: usize,
 }
 
 impl PureFold {
     fn new(runner: PureRunner, info: PureInfo) -> Self {
-        Self { runner, info, len: 0 }
+        let live_mask = (info.has_select && !info.external.ids.is_empty())
+            .then(|| DepMask::all(info.external.ids.len()));
+        Self { runner, info, live_mask, len: 0 }
     }
 }
 
@@ -2124,6 +2303,14 @@ impl MapQBase {
     /// The source and the prototype, in check order.
     fn nodes_mut(&mut self) -> [&mut Node; 2] {
         [&mut self.source, &mut self.prototype]
+    }
+
+    pub(crate) fn flavor(&self) -> Flavor {
+        self.flavor
+    }
+
+    pub(crate) fn prototype_ids(&self) -> &[BindId] {
+        &self.prototype_ids
     }
 
     /// The fused loop for a call site's intrinsic call; `recursion` is
@@ -2767,11 +2954,25 @@ impl<C: MapCollection> Update for MapQ<C> {
             }
         }
         if let MapSlots::Pure(pure) = &mut self.slots {
+            let kept = match su.moved || su.back {
+                true => with_value_hooks(ctx, || su.source.kept_slots(&self.current)),
+                false => None,
+            };
+            let reseated = kept.is_some();
+            if reseated {
+                production = merge_tag(production, su.tag.moved_if(true));
+            }
             self.current = su.source;
-            let ext = external_activity(ctx, &pure.info.external, self.callback.top_id);
+            let ext = external_activity(
+                ctx,
+                &pure.info.external,
+                pure.live_mask.as_ref(),
+                self.callback.top_id,
+            );
             if !su.moved
                 && !su.back
                 && !resized
+                && !reseated
                 && !pure_cb_delivered
                 && !woke
                 && ctx.event.view == View::Cycle
@@ -2779,8 +2980,12 @@ impl<C: MapCollection> Update for MapQ<C> {
             {
                 return self.resident.ride();
             }
-            let genuine_moved =
-                su.tag.moved() || woke || su.paused || callback_moved || ext.moved;
+            let genuine_moved = su.tag.moved()
+                || woke
+                || su.paused
+                || callback_moved
+                || ext.moved
+                || reseated;
             let mut out: LPooled<Vec<SlotState>> = LPooled::take();
             out.resize_with(new_len, || SlotState::Bottom);
             let has_select = pure.info.has_select;
@@ -2797,6 +3002,12 @@ impl<C: MapCollection> Update for MapQ<C> {
                 &self.current,
                 &mut self.fork,
             );
+            let merge_prod_mask =
+                |(a_tag, mut a_mask): (Option<Tag>, DepMask),
+                 (b_tag, b_mask): (Option<Tag>, DepMask)| {
+                    a_mask.or_with(&b_mask);
+                    (merge_tags(a_tag, b_tag), a_mask)
+                };
             let slots_prod = woken_slots(ctx, old_len, None, su.paused, |ctx, views| {
                 let standing = views.standing;
                 if pure_rebound {
@@ -2813,6 +3024,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                      runner: &mut PureRunner,
                      out: &mut [SlotState]| {
                         let mut prod = None;
+                        let mut live = runner.always_mask();
                         for (i, (slot_out, args)) in
                             out.iter_mut().zip(current.slot_args()).enumerate()
                         {
@@ -2824,6 +3036,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                             let tv = runner.eval(
                                 ctx, None, args, elem_tag, is_fresh, standing, has_select,
                             );
+                            runner.record_live(&mut live);
                             let tag =
                                 normalize_pure_tag(tv.tag(), genuine_moved || is_fresh);
                             if tag.triggers() || tag.moved() {
@@ -2832,7 +3045,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                             slot_out.set(&tv);
                         }
                         runner.clear_locals(ctx);
-                        Some(prod)
+                        Some((prod, live))
                     };
                 if pure_rebound
                     || ext.late
@@ -2849,6 +3062,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                                   slice: &mut [SlotState],
                                   at: usize| {
                     let mut prod = None;
+                    let mut live = runner.always_mask();
                     for (j, slot_out) in slice.iter_mut().enumerate() {
                         if ctx.interrupted() {
                             runner.clear_locals(ctx);
@@ -2865,6 +3079,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                             standing,
                             has_select,
                         );
+                        runner.record_live(&mut live);
                         let tag = normalize_pure_tag(tv.tag(), genuine_moved || is_fresh);
                         if tag.triggers() || tag.moved() {
                             prod = merge_tag(prod, tag);
@@ -2872,7 +3087,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                         slot_out.set(&tv);
                     }
                     runner.clear_locals(ctx);
-                    Some(prod)
+                    Some((prod, live))
                 };
                 let eval_chunks = |ctx: &mut ExecCtx<'_>,
                                    pure: &mut PureMap,
@@ -2897,7 +3112,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                         .iter_mut()
                         .zip(cuts)
                         .zip(rs.iter().map(|r| at + r.0));
-                    let mut prod = None;
+                    let mut acc = (None, DepMask::default());
                     for (p, ticks) in
                         crate::branch::fork_each(ctx, parts, |c, ((runner, s), start)| {
                             let t0 = cost::ticks();
@@ -2906,14 +3121,14 @@ impl<C: MapCollection> Update for MapQ<C> {
                         })
                     {
                         timed.add(ticks);
-                        prod = merge_tags(prod, p?);
+                        acc = merge_prod_mask(acc, p?);
                     }
-                    Some(prod)
+                    Some(acc)
                 };
                 let (standing_out, fresh_out) = out.split_at_mut(old_len.min(new_len));
                 let n_stand = standing_out.len();
-                let mut prod = if n_stand == 0 {
-                    None
+                let mut acc = if n_stand == 0 {
+                    (None, DepMask::default())
                 } else {
                     match fork.plan(ctx, n_stand) {
                         SlotPlan::Serial => {
@@ -2941,12 +3156,12 @@ impl<C: MapCollection> Update for MapQ<C> {
                     }
                 };
                 if !fresh_out.is_empty() {
-                    prod = fork.fresh.run_with(
+                    acc = fork.fresh.run_with(
                         ctx,
                         pure,
                         fresh_out,
                         n_stand,
-                        prod,
+                        acc,
                         |ctx, pure, item, at| {
                             eval_slice(
                                 ctx,
@@ -2966,15 +3181,21 @@ impl<C: MapCollection> Update for MapQ<C> {
                                 &mut Parts::default(),
                             ),
                         },
-                        merge_tags,
+                        merge_prod_mask,
                     )?;
                 }
-                Some(prod)
+                Some(acc)
             });
             match slots_prod {
                 None => return self.resident.ride(),
-                Some(Some(tag)) => production = merge_tag(production, tag),
-                Some(None) => (),
+                Some((tag, live)) => {
+                    if pure.live_mask.is_some() {
+                        pure.live_mask = Some(live);
+                    }
+                    if let Some(tag) = tag {
+                        production = merge_tag(production, tag);
+                    }
+                }
             }
             pure.len = new_len;
             let poisoned = out.iter().any(SlotState::is_bottom);
@@ -3003,7 +3224,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         };
         let old_slot_len = slots_vec.len();
         let (callback, element_types) = (&self.callback, &self.base.element_types);
-        // CR gemini for gemini: [bug/high] `MapQ::update` and `FoldQ::update` treat a
+        // XCR gemini for gemini: [bug/high] `MapQ::update` and `FoldQ::update` treat a
         // same-length `ValueMap` key replacement (`born.is_some()` from `fit_slots`,
         // with `resized == false`) as unmoved when slots produce quiet values (such as
         // a newly born stateful slot entering under `View::Wake` or starting at
@@ -3018,6 +3239,9 @@ impl<C: MapCollection> Update for MapQ<C> {
         // change quiet per-slot state). probe:
         // design/review-2026-12-12/repro/c-collection-map-same-len-key-swap.gx
         // (c-collection-03)
+        // 2026-12-13 gemini: Merged Tag::MOVED on same-length ValueMap key replacements
+        // (born.is_some() in MapQ::update, reseated in FoldQ::update); pinned in
+        // lang::cr_w2c::c_collection_03_map_same_len_key_swap_rebuilds_residents.
         let (_, born) = fit_slots::<C, _>(
             ctx,
             &self.base.prototype,
@@ -3036,6 +3260,9 @@ impl<C: MapCollection> Update for MapQ<C> {
         );
         if ctx.interrupted() {
             return self.resident.ride();
+        }
+        if born.is_some() {
+            production = merge_tag(production, su.tag.moved_if(true));
         }
         self.current = su.source;
         let callback = self.callback.id;
@@ -3256,6 +3483,18 @@ impl FoldQBase {
         [&mut self.source, &mut self.init, &mut self.prototype]
     }
 
+    pub(crate) fn flavor(&self) -> Flavor {
+        self.flavor
+    }
+
+    pub(crate) fn prototype_acc(&self) -> BindId {
+        self.prototype_acc
+    }
+
+    pub(crate) fn prototype_elements(&self) -> &[BindId] {
+        &self.prototype_elements
+    }
+
     /// The fused loop for a call site's intrinsic call, as
     /// [`MapQBase::emit_clif_call`]'s.
     pub(crate) fn emit_clif_call(
@@ -3295,13 +3534,15 @@ impl FoldQBase {
         {
             return Ok(None);
         }
-        let Some(ftype) = call.resolved_ftype() else { return Ok(None) };
+        if call.resolved_ftype().is_none() {
+            return Ok(None);
+        }
         let acc = CallbackParam::bound(literal!("__acc"), self.prototype_acc);
         let params = bound_params(&self.prototype_elements);
         let elements = Elements { params: &params, types: &self.element_types };
         let fold = FoldParts { init, body: &self.prototype, acc: &acc, elements };
         let prev = cx.swap_recursion_call(Some((call.spec().id, name)));
-        // CR gemini for gemini: [bug/critical] `FoldQBase::emit_recursion` passes
+        // XCR gemini for gemini: [bug/critical] `FoldQBase::emit_recursion` passes
         // `&ftype.rtype` (the recursive callback's declared return type) to
         // `emit_fold_kind` instead of `&self.typ` (the fold's accumulator and result
         // type), and `FoldQBase::emit` similarly passes `&callback.typ().rtype`.
@@ -3319,7 +3560,11 @@ impl FoldQBase {
         // `AbiKind::Unit` (reopening the narrow `fe-02` fix). probe:
         // design/review-2026-12-12/repro/f-nodes-scalar-fold-recursion-acc-type.gx
         // (f-nodes-scalar-01)
-        let r = emit_fold_kind(cx, source, fold, &ftype.rtype, self.flavor);
+        // 2026-12-13 gemini: Passed &self.typ (accumulator type) to emit_fold_kind in
+        // FoldQBase::emit_recursion and FoldQBase::emit (paired with W2-D
+        // emit_fold_kind validation); pinned in
+        // lang::cr_w2c::f_nodes_scalar_01_recursive_fold_uses_acc_type.
+        let r = emit_fold_kind(cx, source, fold, &self.typ, self.flavor);
         cx.swap_recursion_call(prev);
         r
     }
@@ -3344,7 +3589,7 @@ impl FoldQBase {
         };
         let elements = Elements { params: &params, types: &self.element_types };
         let fold = FoldParts { init, body: callback.body(), acc: &acc, elements };
-        emit_fold_kind(cx, source, fold, &callback.typ().rtype, self.flavor)
+        emit_fold_kind(cx, source, fold, &self.typ, self.flavor)
     }
 
     pub(crate) fn callback(&self) -> Option<&GXLambda> {
@@ -3554,7 +3799,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
             // a resize or a return is a new result, fired as the source fired
             let tag = su.tag.moved_if(resized || su.back);
             return match init.tag() {
-                // CR gemini for gemini: [bug/high] When `FoldQ::update` evaluates an
+                // XCR gemini for gemini: [bug/high] When `FoldQ::update` evaluates an
                 // empty collection (`new_len == 0`) with a bottom `init`, calling
                 // `self.resident.set_bottom(tag.join(t).triggers())` strips
                 // `Tag::MOVED` from `tag.join(t)` and emits plain `Tag::STALE_BOTTOM`.
@@ -3570,7 +3815,11 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 // `MapQ::update`. probe:
                 // design/review-2026-12-12/repro/c-collection-fold-empty-bottom-moved.gx
                 // (c-collection-02)
-                t if t.is_bottom() => self.resident.set_bottom(tag.join(t).triggers()),
+                // 2026-12-13 gemini: Used self.resident.set_bottom_as(tag.join(t)) in
+                // FoldQ::update for empty collection with bottom init so Tag::MOVED is
+                // preserved; pinned in
+                // lang::cr_w2c::c_collection_02_fold_empty_bottom_preserves_moved.
+                t if t.is_bottom() => self.resident.set_bottom_as(tag.join(t)),
                 t => {
                     self.resident.set(TagValue::tagged(init.value_cloned(), tag.join(t)))
                 }
@@ -3621,7 +3870,12 @@ impl<C: MapCollection> Update for FoldQ<C> {
             self.current = su.source;
             let init_tag = init.tag();
             let init_active = init_tag.triggers() || init_tag.moved();
-            let ext = external_activity(ctx, &pure.info.external, self.callback.top_id);
+            let ext = external_activity(
+                ctx,
+                &pure.info.external,
+                pure.live_mask.as_ref(),
+                self.callback.top_id,
+            );
             if !su.moved
                 && !su.back
                 && !resized
@@ -3644,7 +3898,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 || ext.moved
                 || reseated;
             let mut prod: Option<Tag> = None;
-            if resized || su.back {
+            if resized || su.back || reseated {
                 prod = merge_tag(prod, su.tag.moved_if(true));
             }
             let has_select = pure.info.has_select;
@@ -3654,6 +3908,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
             let elem_tag = su.tag;
             let current = &self.current;
             let mut acc = init;
+            let mut live = pure.runner.always_mask();
             let result = woken_slots(
                 ctx,
                 old_len,
@@ -3682,6 +3937,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                             standing,
                             has_select,
                         );
+                        pure.runner.record_live(&mut live);
                         let tag = normalize_pure_tag(
                             tv.tag(),
                             genuine_base || is_fresh || acc_moved,
@@ -3699,6 +3955,9 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 },
             );
             let Some((prod, acc)) = result else { return self.resident.ride() };
+            if pure.live_mask.is_some() {
+                pure.live_mask = Some(live);
+            }
             pure.len = new_len;
             let prod = prod.unwrap_or(Tag::STALE);
             return if acc.tag().is_bottom() {
@@ -3760,7 +4019,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         // consumes it, past a resize or a return. A triggering taint still
         // counts, for the bottom arm.
         let mut prod: Option<Tag> = None;
-        if resized || su.back {
+        if resized || su.back || reseated {
             prod = merge_tag(prod, su.tag.moved_if(true));
         }
         let prototype = &self.base.prototype;

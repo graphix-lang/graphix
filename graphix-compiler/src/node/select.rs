@@ -846,6 +846,10 @@ impl Select {
     /// Clear per-element selection state before reusing a pure `Select`
     /// for another collection element, preserving arm dormancy across the
     /// collection pass so any arm taken by an earlier element stays active.
+    pub(crate) fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
     pub(crate) fn reset_for_reuse(&mut self) {
         self.selected = None;
         self.arg.value = None;

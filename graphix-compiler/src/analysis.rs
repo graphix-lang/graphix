@@ -9,11 +9,11 @@
 
 use crate::{
     AddrMap, AddrSet, ApplyView, BindId, CompileCtx, DefAssertion, DefAssertionKind,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Update,
+    LambdaId, LambdaInstanceId, Node, NodeView, Refs, UnresolvedTraitCalls, Update,
     cost::{ForkSite, Siblings},
     dbgenv::{gxdbg_effect, gxdbg_seqplan},
     effects::{LambdaFacts, NoLoop, RecursionKind},
-    env::Env,
+    env::{Env, TraitMethodRef},
     expr::{
         At, BinOp, CatchRole, Expr, ExprKind, LambdaBody, ModPath, ModuleKind, NOP,
         SeqKind, SeqTrigger, StructurePattern,
@@ -23,7 +23,7 @@ use crate::{
         Runs,
         bind::Bind,
         callsite::{ArgKey, CallSite, lambda_literal},
-        collection::{CollectionIntrinsic, Flavor, MapQBase},
+        collection::{CollectionIntrinsic, Flavor, FoldQBase, MapQBase},
         fork_control::{ForkControl, ForkKind},
         lambda::{
             DefBody, DefKind, DefOrigin, GXLambda, LambdaDef, ParamCalls, SelfCall,
@@ -34,7 +34,8 @@ use crate::{
         seq_machine::{SeqCapture, SeqMachine},
     },
     profile::{self, Phase},
-    typ::{FnType, Type},
+    tracked::{SameValue, TrackedMap},
+    typ::{Bound, FnType, TVar, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
@@ -53,12 +54,36 @@ use std::{cell::OnceCell, collections::hash_map::Entry, ptr, sync::atomic::Order
 /// Direct reads and initializer purity of an unwritten binding (including
 /// its static callees), kept on [`CompileCtx`] for transitive read closure
 /// in `seq`/`seqq` planning and `#[pure]` verification.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BindReads {
     all: bool,
     refs: bool,
     impure: bool,
+    dyn_export: bool,
     ids: Box<[BindId]>,
+}
+
+impl SameValue for BindReads {
+    fn same_value(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl BindReads {
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        let mut merged: LPooled<Vec<BindId>> = LPooled::take();
+        merged.extend_from_slice(&self.ids);
+        merged.extend_from_slice(&other.ids);
+        merged.sort_unstable();
+        merged.dedup();
+        Self {
+            all: self.all || other.all,
+            refs: self.refs || other.refs,
+            impure: self.impure || other.impure,
+            dyn_export: self.dyn_export || other.dyn_export,
+            ids: merged.drain(..).collect(),
+        }
+    }
 }
 
 impl Pack for BindReads {
@@ -68,7 +93,10 @@ impl Pack for BindReads {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let bits = self.all as u8 | (self.refs as u8) << 1 | (self.impure as u8) << 2;
+        let bits = self.all as u8
+            | (self.refs as u8) << 1
+            | (self.impure as u8) << 2
+            | (self.dyn_export as u8) << 3;
         buf.put_u8(bits);
         encode_varint(self.ids.len() as u64, buf);
         for id in self.ids.iter() {
@@ -79,7 +107,7 @@ impl Pack for BindReads {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
-        if bits > 7 {
+        if bits > 15 {
             return Err(PackError::InvalidFormat);
         }
         let n = decode_varint(buf)? as usize;
@@ -91,6 +119,7 @@ impl Pack for BindReads {
             all: bits & 1 != 0,
             refs: bits & 2 != 0,
             impure: bits & 4 != 0,
+            dyn_export: bits & 8 != 0,
             ids: ids.into_boxed_slice(),
         })
     }
@@ -129,8 +158,15 @@ struct StaticCallGraph<'a> {
     self_binds: LPooled<IntMap<BindId, SmallVec<[LambdaInstanceId; 2]>>>,
     machines: LPooled<Vec<(&'a SeqMachine, Holder)>>,
     /// Statement lists of two or more statements (a block's, a module's)
-    /// with their runs to plan.
-    blocks: LPooled<Vec<(&'a [Node], &'a [usize], &'a Runs)>>,
+    /// with their runs to plan and whether the block is a module.
+    blocks: LPooled<Vec<(&'a [Node], &'a [usize], &'a Runs, bool)>>,
+    /// Dynamic modules met, whose signature exports vary on reload and whose
+    /// imports may be written by dynamic loads.
+    dyn_modules: LPooled<Vec<&'a Module>>,
+    /// Collection map/fold nodes met, for recording prototype element and
+    /// accumulator reads.
+    maps: LPooled<Vec<&'a MapQBase>>,
+    folds: LPooled<Vec<&'a FoldQBase>>,
     /// The `#[parallel]` sites.
     parallels: LPooled<Vec<&'a ForkControl>>,
     /// Fork points other than blocks whose siblings nothing decided yet.
@@ -157,6 +193,9 @@ impl<'a> StaticCallGraph<'a> {
             self_binds: LPooled::take(),
             machines: LPooled::take(),
             blocks: LPooled::take(),
+            dyn_modules: LPooled::take(),
+            maps: LPooled::take(),
+            folds: LPooled::take(),
             parallels: LPooled::take(),
             forks: LPooled::take(),
             captures: LPooled::take(),
@@ -235,10 +274,29 @@ fn walk_static_graph<'a>(
                 NodeView::CallSite(site) => site,
                 NodeView::SeqMachine(m) => return graph.machines.push((m, caller)),
                 NodeView::Block(b) if b.children.len() > 1 => {
-                    return graph.blocks.push((&b.children, &b.catches, &b.runs));
+                    return graph.blocks.push((
+                        &b.children,
+                        &b.catches,
+                        &b.runs,
+                        b.module,
+                    ));
                 }
-                NodeView::Module(m) if m.nodes().len() > 1 => {
-                    return graph.blocks.push((m.nodes(), m.catches(), m.runs()));
+                NodeView::Module(m) => {
+                    if is_dynamic_module(m) {
+                        graph.dyn_modules.push(m);
+                    }
+                    if m.nodes().len() > 1 {
+                        graph.blocks.push((m.nodes(), m.catches(), m.runs(), true));
+                    }
+                    return;
+                }
+                NodeView::MapQ(m) => {
+                    graph.maps.push(m);
+                    return;
+                }
+                NodeView::FoldQ(f) => {
+                    graph.folds.push(f);
+                    return;
                 }
                 NodeView::ForkControl(f) if matches!(f.kind, ForkKind::Parallel(_)) => {
                     return graph.parallels.push(f);
@@ -481,14 +539,16 @@ impl TailLoops {
     fn report(ctx: &CompileCtx, found: (&DefAssertion, Option<&Expr>, NoLoopAt)) {
         let (a, call, why) = found;
         let mut pending = ctx.def_assertions.lock();
-        let Some(p) = pending
-            .iter_mut()
-            .find(|p| p.id == a.id && p.kind == DefAssertionKind::TailLoop)
+        let Some(key) =
+            pending.find_key(|p| p.id == a.id && p.kind == DefAssertionKind::TailLoop)
         else {
             return;
         };
+        let Some(p) = pending.get(&key) else { return };
         if !p.said {
-            p.said = true;
+            if let Some(p) = pending.get_mut(&key) {
+                p.said = true;
+            }
             drop(pending);
             let e = anyhow!("{}", why.message(call)).at(&a.spec);
             crate::node::error::report_failure!(&format_compact!("{e:#}"));
@@ -701,13 +761,13 @@ fn check_def_assertions(
     }
     let covered: LPooled<IntSet<LambdaId>> =
         graph.instances.values().map(|g| g.id()).collect();
-    let mut i = 0;
-    while i < pending.len() {
-        let is_covered = covered.contains(&pending[i].id);
-        let Some(d) = lambda_def(ctx, pending[i].id)
-            .filter(|_| is_covered || pending[i].kind == DefAssertionKind::Pure)
+    let keys = pending.keys_sorted();
+    for key in keys.iter() {
+        let Some(a) = pending.get(key) else { continue };
+        let is_covered = covered.contains(&a.id);
+        let Some(d) = lambda_def(ctx, a.id)
+            .filter(|_| is_covered || a.kind == DefAssertionKind::Pure)
         else {
-            i += 1;
             continue;
         };
         let d_facts = graph
@@ -715,27 +775,32 @@ fn check_def_assertions(
             .iter()
             .filter(|(_, g)| g.id() == d.id)
             .fold(def_facts(d), |acc, (iid, _)| acc.join(facts[iid]));
-        if let Some(msg) = assertion_failure(pending[i].kind, d, Some(d_facts), ctx) {
+        if let Some(msg) =
+            assertion_failure(a.kind, d, is_covered.then_some(d_facts), ctx)
+        {
+            let spec = a.spec.clone();
             if runtime_bind {
-                if pending[i].said {
-                    i += 1;
+                if a.said {
                     continue;
                 }
-                pending[i].said = true;
+                if let Some(p) = pending.get_mut(key) {
+                    p.said = true;
+                }
             }
-            return Err(anyhow!("{msg}").at(&pending[i].spec));
+            return Err(anyhow!("{msg}").at(&spec));
         }
         if !is_covered {
-            i += 1;
             continue;
         }
-        let a = &mut pending[i];
         if a.kind == DefAssertionKind::Pure && !a.said && d_facts.io {
-            a.said = true;
-            let (pos, end) = (a.spec.pos, a.spec.end.0);
+            let (spec, flags) = (a.spec.clone(), a.flags);
+            if let Some(p) = pending.get_mut(key) {
+                p.said = true;
+            }
+            let (pos, end) = (spec.pos, spec.end.0);
             ctx.env.warn(
-                a.flags,
-                &a.spec,
+                flags,
+                &spec,
                 pos,
                 end,
                 "#[pure]: this function prints with `dbg`, and it may run more often \
@@ -743,17 +808,22 @@ fn check_def_assertions(
                  lookup, a kernel recomputing), as many times as each engine needs",
             )?;
         }
-
+        let Some(kind) = pending.get(key).map(|a| a.kind) else { continue };
         // an instance a later analysis reaches can still make the
         // function async, or build no loop
-        match pending[i].kind {
-            DefAssertionKind::Sync | DefAssertionKind::Pure => i += 1,
-            DefAssertionKind::TailRecursive | DefAssertionKind::TailLoop => {
-                pending[i].kind = DefAssertionKind::TailLoop;
-                due.owe(&pending[i], graph);
-                i += 1
+        match kind {
+            DefAssertionKind::Sync | DefAssertionKind::Pure => (),
+            DefAssertionKind::TailRecursive => {
+                let p = pending.get_mut(key).unwrap();
+                p.kind = DefAssertionKind::TailLoop;
+                due.owe(p, graph);
             }
-            DefAssertionKind::Async => drop(pending.remove(i)),
+            DefAssertionKind::TailLoop => {
+                due.owe(pending.get(key).unwrap(), graph);
+            }
+            DefAssertionKind::Async => {
+                pending.remove(key);
+            }
         }
     }
     Ok(())
@@ -777,7 +847,7 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
-// CR gemini for gemini: [bug/high] `var_varies` only treats `ctx.var_written`
+// XCR gemini for gemini: [bug/high] `var_varies` only treats `ctx.var_written`
 // (`connect_targets`) and bindings marked `impure`/`refs` in `ctx.bind_reads` as
 // time-varying; dynamic module `sig` value exports (`Module::sig_binds`) are neither,
 // even though reloads update them at run time. As a result, `#[pure]` accepts functions
@@ -788,9 +858,12 @@ pub fn build_only_refusal(msg: &str) -> bool {
 // `CompileCtx::bind_reads` (in `Module::compile_dynamic` or `record_bind_reads`) so
 // `var_varies` and session images track them transitively. probe:
 // design/review-2026-12-12/repro/x-rerun-1-pure-dynmod-val-divergence.gx (x-rerun-1-03)
+// 2026-12-13 gemini: Marked dynamic module sig_binds as impure+dyn_export in bind_reads
+// (including codec bit 3) so var_varies and #[pure] treat reloads as time-varying;
+// pinned in lang::cr_w2c::x_rerun_1_03_pure_refuses_dynmod_val_export.
 fn var_varies(
     id: BindId,
-    bind_reads: &IntMap<BindId, BindReads>,
+    bind_reads: &TrackedMap<BindId, BindReads>,
     ctx: &CompileCtx,
 ) -> bool {
     let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
@@ -836,7 +909,8 @@ pub(crate) fn assertion_failure(
     facts: Option<LambdaFacts>,
     ctx: &CompileCtx,
 ) -> Option<CompactString> {
-    let d_facts = facts.unwrap_or_else(|| def_facts(d));
+    let d_facts =
+        facts.unwrap_or_else(|| def_facts(d).join(unresolved_trait_facts(d, ctx)));
     let effect = d_facts.effect;
     let said = |s: &str| Some(CompactString::from(s));
     match kind {
@@ -978,7 +1052,7 @@ fn body_facts(
     g: &GXLambda,
     graph: &StaticCallGraph<'_>,
     ctx: &CompileCtx,
-    bind_reads: &IntMap<BindId, BindReads>,
+    bind_reads: &TrackedMap<BindId, BindReads>,
 ) -> BodyFacts {
     let mut callees = SmallVec::new();
     let known = walk_body(g, ctx, bind_reads, &mut |cs| {
@@ -1033,12 +1107,14 @@ pub(crate) fn def_body_facts(
             false
         }
     };
+    let mut unresolved_traits: SmallVec<[(TraitMethodRef, Option<Type>); 2]> =
+        SmallVec::new();
     let bind_reads = ctx.bind_reads.lock();
     let facts = walk_body(g, ctx, &bind_reads, &mut |cs| match cs.fnode().view() {
         NodeView::Ref(r) if param(r.id, &mut calls) => LambdaFacts::PURE,
         // a trait method resolves by its receiver at typecheck1
 
-        // CR gemini for gemini: [bug/high] `def_body_facts` unconditionally returns
+        // XCR gemini for gemini: [bug/high] `def_body_facts` unconditionally returns
         // `LambdaFacts::PURE` for calls to trait methods, assuming instance-level
         // `infer_effects` will later re-infer the resolved call. Two paths trust
         // `def_facts` directly without instantiating the lambda in `infer_effects`:
@@ -1054,7 +1130,18 @@ pub(crate) fn def_body_facts(
         // or `#[sync]` assertions. probe:
         // design/review-2026-12-12/repro/c-analysis-def-body-facts-trait-pure.gx
         // (c-analysis-07)
+        // 2026-12-13 gemini: Tracked unresolved trait calls per LambdaDef (with image
+        // registration codec), checked them in def_body_facts/callback_facts/of_def,
+        // and extended Impl::build_prototypes to non-core trait methods with
+        // #[pure]/#[sync] (skipping fn-param methods so callback effects stay
+        // parametric); pinned in lang::cr_w2c::c_analysis_07_*.
         NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
+            if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
+                let entry = (tm, trait_call_receiver_type(cs, tm, &ctx.env));
+                if !unresolved_traits.contains(&entry) {
+                    unresolved_traits.push(entry);
+                }
+            }
             LambdaFacts::PURE
         }
         _ if recursive(cs) => LambdaFacts::PURE,
@@ -1064,6 +1151,13 @@ pub(crate) fn def_body_facts(
             if let Some(d) = callee
                 && !d.is_builtin()
             {
+                if let Some(ut) = ctx.unresolved_trait_calls.lock().get(&d.id) {
+                    for entry in ut.0.iter() {
+                        if !unresolved_traits.contains(entry) {
+                            unresolved_traits.push(entry.clone());
+                        }
+                    }
+                }
                 let dc = d.param_calls.lock();
                 callee_calls_own = dc.own || d.is_collection();
                 for &id in dc.captured.iter() {
@@ -1071,9 +1165,16 @@ pub(crate) fn def_body_facts(
                 }
             }
             let builtin = calls_builtin(cs, ctx);
+            let builtin_ft = if builtin { callee.map(|d| &d.typ) } else { None };
             if builtin || callee_calls_own {
-                for a in cs.arg_nodes() {
-                    if !a.typ().is_function(&ctx.env) {
+                for (key, arg) in cs.args.iter() {
+                    let Some(a) = arg.node.as_ref() else { continue };
+                    let is_cb = match builtin_ft {
+                        Some(ft) => formal_type_of_key(ft, key)
+                            .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
+                        None => may_be_function(a.typ(), &ctx.env),
+                    };
+                    if !is_cb {
                         continue;
                     }
                     if let NodeView::Ref(r) = a.view() {
@@ -1085,12 +1186,24 @@ pub(crate) fn def_body_facts(
                         for &id in cb.param_calls.lock().captured.iter() {
                             param(id, &mut calls);
                         }
+                        if let Some(ut) = ctx.unresolved_trait_calls.lock().get(&cb.id) {
+                            for entry in ut.0.iter() {
+                                if !unresolved_traits.contains(entry) {
+                                    unresolved_traits.push(entry.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }
             callee_facts(cs, None, ctx, &unresolved, &mut |_| ())
         }
     });
+    if !unresolved_traits.is_empty() {
+        ctx.unresolved_trait_calls
+            .lock()
+            .insert(g.id(), UnresolvedTraitCalls(unresolved_traits));
+    }
     (facts, calls)
 }
 
@@ -1109,7 +1222,7 @@ pub(crate) fn for_each_call(g: &GXLambda, f: &mut dyn FnMut(&CallSite)) {
 fn walk_body(
     g: &GXLambda,
     ctx: &CompileCtx,
-    bind_reads: &IntMap<BindId, BindReads>,
+    bind_reads: &TrackedMap<BindId, BindReads>,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     let body = g.body();
@@ -1173,7 +1286,7 @@ fn node_facts(
     n: &Node,
     ctx: &CompileCtx,
     own: OwnTargets,
-    bind_reads: Option<&IntMap<BindId, BindReads>>,
+    bind_reads: Option<&TrackedMap<BindId, BindReads>>,
     call: &mut dyn FnMut(&CallSite) -> LambdaFacts,
 ) -> LambdaFacts {
     match n.view() {
@@ -1215,7 +1328,7 @@ fn node_facts(
             OwnTargets::Bound(_) | OwnTargets::All => LambdaFacts::PURE,
         },
         NodeView::Deref(_) => LambdaFacts::READS_WRITTEN,
-        // CR gemini for gemini: [bug/high] `node_facts` marks `Eq` and `Ne` over
+        // XCR gemini for gemini: [bug/high] `node_facts` marks `Eq` and `Ne` over
         // reference-bearing types as `LambdaFacts::READS_WRITTEN` so `#[pure]` rejects
         // comparing mutable moving reference places, but neither `node_facts` nor
         // `callee_own_facts` checks builtins with `builtin_eq_arg` (`core::all`), whose
@@ -1229,6 +1342,10 @@ fn node_facts(
         // `compares_refs(&ctx.env)`. probe:
         // design/review-2026-12-12/repro/c-analysis-core-all-pure-jit-divergence.gx
         // (c-analysis-03)
+        // 2026-12-13 gemini: Checked ctx.builtin_eq_arg in node_facts/callee_own_facts
+        // so builtins like core::all comparing ref-bearing types join
+        // LambdaFacts::READS_WRITTEN; pinned in
+        // lang::cr_w2c::c_analysis_03_pure_refuses_core_all_on_refs.
         NodeView::Eq(_) | NodeView::Ne(_) if compares_places(n, &ctx.env) => {
             LambdaFacts::READS_WRITTEN
         }
@@ -1490,7 +1607,10 @@ fn summarize_def(
                 || ft.vargs.as_ref().is_some_and(|t| formal_reaches(ft, t, env));
             if reaches {
                 s.dynamic_call();
-            } else if may_abstract {
+            } else if may_abstract
+                || ft.rtype.holds_abstract(env)
+                || ft.rtype.holds_unknown(env)
+            {
                 s.hook_reads();
             }
         }
@@ -1517,6 +1637,8 @@ fn summarize_def(
                 if let Some(d) = arg.kind.default() {
                     walker.walk(d, &mut locals, s);
                 }
+            }
+            for arg in def.argspec.iter() {
                 arg.pattern.with_names(&mut |n| locals.push(n.clone()));
             }
             walker.walk(body, &mut locals, s);
@@ -1654,8 +1776,13 @@ impl DefWalker<'_> {
                 self.saw_hook_op = true;
                 e.for_each_child(&mut |c| self.walk(c, locals, s));
             }
-            Construct { .. } | TypeCast { .. } => {
+            Construct { .. } => {
                 self.may_abstract = true;
+                e.for_each_child(&mut |c| self.walk(c, locals, s));
+            }
+            TypeCast { .. } => {
+                self.may_abstract = true;
+                self.saw_hook_op = true;
                 e.for_each_child(&mut |c| self.walk(c, locals, s));
             }
             ExplicitParens(_)
@@ -1723,6 +1850,8 @@ impl DefWalker<'_> {
                     if let Some(d) = arg.kind.default() {
                         self.walk(d, locals, s);
                     }
+                }
+                for arg in lam.args.iter() {
                     arg.pattern.with_names(&mut |n| locals.push(n.clone()));
                 }
                 self.walk(lbody, locals, s);
@@ -1815,7 +1944,8 @@ impl DefWalker<'_> {
                         }) || cft.vargs.as_ref().is_some_and(|t| {
                             t.holds_abstract(env)
                                 || (t.holds_unknown(env) && self.may_abstract)
-                        });
+                        }) || cft.rtype.holds_abstract(env)
+                            || (cft.rtype.holds_unknown(env) && self.may_abstract);
                         if reaches {
                             s.dynamic_call();
                         } else if hooks {
@@ -1849,8 +1979,11 @@ impl DefWalker<'_> {
                     DefOrigin::Source {
                         kind: DefKind::Collection(intrinsic), ..
                     } => {
-                        if matches!(intrinsic, CollectionIntrinsic::Map(_, Flavor::CMap))
-                        {
+                        if matches!(
+                            intrinsic,
+                            CollectionIntrinsic::Map(_, Flavor::CMap)
+                                | CollectionIntrinsic::Fold(Flavor::CMap)
+                        ) {
                             self.saw_hook_op = true;
                         }
                         // A collection intrinsic invokes its function argument(s) over
@@ -1984,6 +2117,202 @@ fn captured_param_facts(
 /// The facts of the functions a builtin, collection, or higher-order call is
 /// handed: each argument of function type, by the definition it is, else
 /// `unresolved`'s.
+fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
+    match key {
+        ArgKey::Named(name) => {
+            ft.args.iter().find(|a| a.label() == Some(name)).map(|a| &a.typ)
+        }
+        ArgKey::Positional(pos) => ft
+            .args
+            .iter()
+            .filter(|a| a.is_positional())
+            .nth(*pos)
+            .map(|a| &a.typ)
+            .or(ft.vargs.as_ref()),
+    }
+}
+
+pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
+    fn walk(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
+        t.with_deref(|inner| match inner {
+            None | Some(Type::Fn(_) | Type::Any) => true,
+            Some(Type::Bound(b)) => matches!(b, Bound::Function),
+            Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
+            Some(r @ Type::Ref(_)) => match r.lookup_ref_probe(env) {
+                Some((id, expanded)) => seen.insert(id) && walk(&expanded, env, seen),
+                None => false,
+            },
+            _ => false,
+        })
+    }
+    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    walk(t, env, &mut seen)
+}
+
+fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {
+    fn walk(ft: &FnType, t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
+        match t {
+            Type::Fn(_) => true,
+            Type::Bound(b) => matches!(b, Bound::Function),
+            Type::Set(ms) => ms.iter().any(|m| walk(ft, m, env, seen)),
+            Type::TVar(tv) => t.with_deref(|inner| match inner {
+                Some(inner) => walk(ft, inner, env, seen),
+                None => ft
+                    .constraint_view()
+                    .iter()
+                    .any(|(c, bound)| c.name == tv.name && walk(ft, bound, env, seen)),
+            }),
+            Type::Ref(_) => match t.lookup_ref_probe(env) {
+                Some((id, expanded)) => seen.insert(id) && walk(ft, &expanded, env, seen),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    walk(ft, formal, env, &mut seen)
+}
+
+fn trait_method_floor(env: &Env, tm: TraitMethodRef) -> LambdaFacts {
+    let Some(d) = env.trait_def(tm.trait_id) else {
+        return LambdaFacts::ASYNC;
+    };
+    let Some(m) = d.methods.get(tm.index) else {
+        return LambdaFacts::ASYNC;
+    };
+    if m.requires.iter().any(|r| r.as_str() == "pure") {
+        LambdaFacts::PURE
+    } else if m.requires.iter().any(|r| r.as_str() == "sync") {
+        LambdaFacts::STATEFUL.join(LambdaFacts::EVENT).join(LambdaFacts::READS_WRITTEN)
+    } else {
+        LambdaFacts::ASYNC
+    }
+}
+
+fn trait_call_receiver_type(
+    cs: &CallSite,
+    tm: TraitMethodRef,
+    env: &Env,
+) -> Option<Type> {
+    let def = env.trait_def(tm.trait_id)?;
+    let m = def.methods.get(tm.index)?;
+    let pos = m.typ.args[..m.self_index?].iter().filter(|a| a.is_positional()).count();
+    let arg = cs.args.get(&ArgKey::Positional(pos))?.node.as_ref()?;
+    let t = arg.typ().resolve_tvars().normalize();
+    let unknown = {
+        let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+        t.collect_tvars(&mut tvs);
+        tvs.values().any(|tv| Type::TVar(tv.clone()).has_unbound())
+    };
+    (!unknown && !matches!(t, Type::Any | Type::Bottom)).then_some(t)
+}
+
+fn resolve_trait_call_facts(
+    tm: TraitMethodRef,
+    recv: Option<&Type>,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+    seen: &mut IntSet<LambdaId>,
+) -> LambdaFacts {
+    let floor = trait_method_floor(&ctx.env, tm);
+    let Some(def) = ctx.env.trait_def(tm.trait_id) else {
+        return floor;
+    };
+    let Some(m) = def.methods.get(tm.index) else {
+        return floor;
+    };
+    let Some(recv) = recv else {
+        return floor;
+    };
+    if def.hole {
+        return floor;
+    }
+    let mut self_t = recv.clone();
+    while let Type::Ref(tr) = &self_t
+        && ctx.env.trait_of_ref(tr).is_none()
+    {
+        match self_t.lookup_ref(&ctx.env) {
+            Ok(next) => self_t = next,
+            Err(_) => return floor,
+        }
+    }
+    let of_member = |member: &Type, seen: &mut IntSet<LambdaId>| -> LambdaFacts {
+        let Ok(Some(im)) = ctx.env.find_impl(def.id, member) else {
+            return floor;
+        };
+        let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default) else {
+            return floor;
+        };
+        if ctx.rebinds(bind) || ctx.var_written(bind) {
+            return floor;
+        }
+        let md = ctx
+            .bind_to_lambda
+            .get(&bind)
+            .and_then(|v| v.downcast_ref::<LambdaDef>())
+            .or_else(|| {
+                ctx.fn_forward_resolutions
+                    .get(&bind)
+                    .and_then(|lid| lambda_def(ctx, *lid))
+            });
+        match md {
+            Some(md) => {
+                if !seen.insert(md.id) {
+                    return LambdaFacts::PURE;
+                }
+                let own = match md.is_collection() || md.param_calls.lock().own {
+                    true => LambdaFacts::ASYNC,
+                    false => LambdaFacts::PURE,
+                };
+                def_facts(md)
+                    .join(own)
+                    .join(captured_param_facts(md, ctx, unresolved))
+                    .join(unresolved_trait_facts_seen(md, ctx, unresolved, seen))
+            }
+            None => floor,
+        }
+    };
+    if Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t).unwrap_or(false) {
+        match Type::dispatch_members_of(&ctx.env, def.id, &self_t) {
+            Ok(members) => members
+                .iter()
+                .fold(LambdaFacts::PURE, |acc, mem| acc.join(of_member(mem, seen))),
+            Err(_) => floor,
+        }
+    } else {
+        of_member(&self_t, seen)
+    }
+}
+
+fn unresolved_trait_facts_seen(
+    d: &LambdaDef,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+    seen: &mut IntSet<LambdaId>,
+) -> LambdaFacts {
+    let entries = match ctx.unresolved_trait_calls.lock().get(&d.id) {
+        Some(u) if !u.0.is_empty() => u.0.clone(),
+        _ => return LambdaFacts::PURE,
+    };
+    entries.iter().fold(LambdaFacts::PURE, |acc, (tm, recv)| {
+        acc.join(resolve_trait_call_facts(*tm, recv.as_ref(), ctx, unresolved, seen))
+    })
+}
+
+fn unresolved_trait_facts(d: &LambdaDef, ctx: &CompileCtx) -> LambdaFacts {
+    let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+    seen.insert(d.id);
+    unresolved_trait_facts_seen(d, ctx, &Unresolved::ASYNC, &mut seen)
+}
+
+fn builtin_compares_places(cs: &CallSite, name: &str, ctx: &CompileCtx) -> bool {
+    let Some(start) = ctx.builtin_eq_arg(name) else { return false };
+    cs.args.iter().any(|(k, a)| {
+        matches!(k, ArgKey::Positional(i) if *i >= start)
+            && a.node.as_ref().is_some_and(|n| n.typ().compares_refs(&ctx.env))
+    })
+}
+
 fn callback_facts(
     cs: &CallSite,
     ctx: &CompileCtx,
@@ -1996,7 +2325,12 @@ fn callback_facts(
             true => LambdaFacts::ASYNC,
             false => LambdaFacts::PURE,
         };
-        def_facts(d).join(own).join(captured_param_facts(d, ctx, unresolved))
+        let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+        seen.insert(d.id);
+        def_facts(d)
+            .join(own)
+            .join(captured_param_facts(d, ctx, unresolved))
+            .join(unresolved_trait_facts_seen(d, ctx, unresolved, &mut seen))
     };
     let function = |n: &Node| -> LambdaFacts {
         match n.view() {
@@ -2004,10 +2338,12 @@ fn callback_facts(
             _ => handed_def(n, ctx).map_or(unresolved.facts, of_def),
         }
     };
+    let builtin_ft =
+        if calls_builtin(cs, ctx) { callee_def(cs, ctx).map(|d| &d.typ) } else { None };
     cs.args
-        .values()
-        .filter_map(|a| a.node.as_ref())
-        // CR gemini for gemini: [bug/critical] `callback_facts` filters callback
+        .iter()
+        .filter_map(|(key, a)| a.node.as_ref().map(|n| (key, n)))
+        // XCR gemini for gemini: [bug/critical] `callback_facts` filters callback
         // arguments with `n.typ().with_deref(|t| matches!(t, Some(Type::Fn(_))))`,
         // which dereferences `TVar`s but does not expand `Type::Ref` typedef aliases or
         // inspect `Type::Set` function unions (and `Type::is_function` used in
@@ -2024,8 +2360,16 @@ fn callback_facts(
         // `Type::Any`, and unbound `TVar`s. probe:
         // design/review-2026-12-12/repro/c-lambda-typedef-callback-facts.gx
         // (c-lambda-04)
-        .filter(|n| n.typ().with_deref(|t| matches!(t, Some(Type::Fn(_)))))
-        .fold(LambdaFacts::PURE, |acc, n| acc.join(function(n)))
+        // 2026-12-13 gemini: Replaced fn-type check in callback_facts and
+        // def_body_facts with may_be_function(&ctx.env) expanding Type::Ref aliases,
+        // Type::Set unions, Type::Any, and unbound TVars; pinned in
+        // lang::cr_w2c::c_lambda_04_typedef_and_union_callback_facts.
+        .filter(|(key, n)| match builtin_ft {
+            Some(ft) => formal_type_of_key(ft, key)
+                .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
+            None => may_be_function(n.typ(), &ctx.env),
+        })
+        .fold(LambdaFacts::PURE, |acc, (_, n)| acc.join(function(n)))
 }
 
 /// The definition a function argument `n` is: a lambda literal, bare or
@@ -2057,7 +2401,11 @@ fn callee_own_facts(
 ) -> LambdaFacts {
     let of_def = |lid: LambdaId| -> LambdaFacts {
         lambda_def(ctx, lid)
-            .map(|d| def_facts(d).join(captured_param_facts(d, ctx, unresolved)))
+            .map(|d| {
+                def_facts(d)
+                    .join(captured_param_facts(d, ctx, unresolved))
+                    .join(unresolved_trait_facts(d, ctx))
+            })
             .unwrap_or(unresolved.facts)
     };
     let mut instance = |iid: LambdaInstanceId, lid: LambdaId| match graph {
@@ -2073,12 +2421,32 @@ fn callee_own_facts(
     if let Some(ApplyView::Lambda(g)) = cs.resolved_apply() {
         return instance(g.instance_id(), g.id());
     }
+    if let Some(ApplyView::BuiltIn(name)) = cs.resolved_apply()
+        && cs.bound_statically()
+    {
+        let mut f = ctx.builtin_effect(name).facts();
+        if builtin_compares_places(cs, name, ctx) {
+            f = f.join(LambdaFacts::READS_WRITTEN);
+        }
+        return f;
+    }
     if let NodeView::Ref(r) = cs.fnode().view() {
         if let Some(ids) = graph.and_then(|graph| graph.self_binds.get(&r.id))
             && can_use_self_bind(cs, r.id, ctx)
         {
             ids.iter().for_each(|iid| pending(*iid));
             return LambdaFacts::PURE;
+        }
+        if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
+            let recv = trait_call_receiver_type(cs, tm, &ctx.env);
+            let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+            return resolve_trait_call_facts(
+                tm,
+                recv.as_ref(),
+                ctx,
+                unresolved,
+                &mut seen,
+            );
         }
         if !ctx.var_written(r.id) {
             if let Some(d) =
@@ -2090,7 +2458,11 @@ fn callee_own_facts(
                 return of_def(*lid);
             }
             if let Some(info) = ctx.builtin_binding(r.id) {
-                return ctx.builtin_effect(info.name.as_str()).facts();
+                let mut f = ctx.builtin_effect(info.name.as_str()).facts();
+                if builtin_compares_places(cs, info.name.as_str(), ctx) {
+                    f = f.join(LambdaFacts::READS_WRITTEN);
+                }
+                return f;
             }
         }
     }
@@ -2409,7 +2781,7 @@ impl Summary {
     }
 }
 
-// CR gemini for gemini: [bug/critical] `runs_hooks` omits `NodeView::TypeCast`,
+// XCR gemini for gemini: [bug/critical] `runs_hooks` omits `NodeView::TypeCast`,
 // `NodeView::MapQ`, `NodeView::FoldQ`, `NodeView::ByRef` with abstract map-key steps,
 // and `CallSite` return types on builtins (`json::read`, `toml::read`, `pack::read`,
 // etc.); `own_access` also returns early on `NodeView::ByRef` and checks only
@@ -2424,6 +2796,9 @@ impl Summary {
 // `DefWalker`, and `summarize_def`. probe:
 // design/review-2026-12-12/repro/c-analysis-runs-hooks-par-divergence.gx
 // (c-analysis-01)
+// 2026-12-13 gemini: Covered TypeCast, MapQ, FoldQ, ByRef abstract map keys, and
+// builtin return types in runs_hooks, own_access, DefWalker, and summarize_def; pinned
+// in lang::cr_w2c::c_analysis_01_cast_hook_serializes_under_par.
 /// Whether `n` itself may run a core-trait impl (`Eq`, `Ord`,
 /// `Display`): a comparison or a print of a value that can hold an
 /// abstract one, a map literal or lookup keyed by one, a builtin handed
@@ -2440,11 +2815,15 @@ fn runs_hooks(n: &Node, ctx: &CompileCtx) -> bool {
         NodeView::StringInterpolate(si) => si.args.iter().any(holds),
         NodeView::Map(m) => m.n.iter().step_by(2).any(holds),
         NodeView::MapRef(mr) => holds(&mr.key),
+        NodeView::TypeCast(tc) => holds(&tc.n) || tc.target.holds_abstract(&ctx.env),
+        NodeView::MapQ(m) => m.flavor() == Flavor::CMap && (holds(&m.source) || holds(n)),
+        NodeView::FoldQ(f) => f.flavor() == Flavor::CMap && holds(&f.source),
+        NodeView::ByRef(b) => b.has_abstract_key(&ctx.env),
         NodeView::CallSite(cs)
             if matches!(cs.resolved_apply(), Some(ApplyView::BuiltIn(_)))
                 || (cs.resolved_apply().is_none() && calls_builtin(cs, ctx)) =>
         {
-            cs.arg_nodes().any(holds)
+            cs.arg_nodes().any(holds) || holds(n)
         }
         NodeView::FusedKernel(k) => k.facts().hooks,
         _ => false,
@@ -2567,7 +2946,12 @@ fn own_access(
 ) {
     let ids = detail == Detail::Ids;
     match x.view() {
-        NodeView::ByRef(_) => s.makes_refs = true,
+        NodeView::ByRef(_) => {
+            s.makes_refs = true;
+            if runs_hooks(x, ctx) {
+                s.hook_reads();
+            }
+        }
         NodeView::Ref(r) => {
             if ids {
                 s.reads.ids.insert(r.id);
@@ -2634,7 +3018,12 @@ fn own_access(
                 {
                     s.ordered |= ctx.builtin_ordered(name);
                     builtin_access(cs, ctx, detail, s);
-                    if cs.arg_nodes().any(|a| a.typ().holds_abstract(&ctx.env)) {
+                    if builtin_compares_places(cs, name, ctx) {
+                        s.reads.refs = true;
+                    }
+                    if cs.arg_nodes().any(|a| a.typ().holds_abstract(&ctx.env))
+                        || cs.typ().holds_abstract(&ctx.env)
+                    {
                         s.hook_reads();
                     }
                     if (s.reads.all || s.writes.all || s.writes.dynamic)
@@ -2812,9 +3201,10 @@ fn instance_summaries(
 pub(crate) fn plan_block(
     children: &[Node],
     catches: &[usize],
+    module: bool,
     ctx: &CompileCtx,
 ) -> Box<[(u32, u32)]> {
-    plan_block_explained(children, catches, ctx, &mut |_, _| ())
+    plan_block_explained(children, catches, module, ctx, &mut |_, _| ())
 }
 
 /// What each of `children` reads, writes and calls, its callees
@@ -2889,7 +3279,7 @@ fn with_callees(
 /// each would walk everything below it again.
 fn plan_forks(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
     let mut cx = ForkCx::new(graph, ctx);
-    for (children, catches, runs) in graph.blocks.iter() {
+    for (children, catches, runs, module) in graph.blocks.iter() {
         if runs.planned.get().is_some() {
             continue;
         }
@@ -2897,7 +3287,8 @@ fn plan_forks(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             &local_summaries(children.iter(), graph, ctx, Detail::Ids, Sites::Statements),
             cx.sums(Detail::Ids),
         );
-        let plan = plan_runs(children, catches, &accesses, &ctx.env, &mut |_, _| ());
+        let plan =
+            plan_runs(children, catches, *module, &accesses, &ctx.env, &mut |_, _| ());
         let _ = runs.planned.set(plan);
     }
     let mut kids: SmallVec<[&Node; 8]> = SmallVec::new();
@@ -3078,7 +3469,7 @@ fn publishes(n: &Node, published: &mut Vars) {
     });
 }
 
-// CR gemini for gemini: [bug/critical] `escaping` only inspects `ByRef` and `Lambda`
+// XCR gemini for gemini: [bug/critical] `escaping` only inspects `ByRef` and `Lambda`
 // nodes inside the current block's `children`, missing bindings exported by a module
 // (`Block { module: true }` or `NodeView::Module`) that outside code references via
 // `&m::z` or captures in a closure, as well as outer bindings imported via `use
@@ -3092,6 +3483,9 @@ fn publishes(n: &Node, published: &mut Vars) {
 // true`), set `esc.all = true` in `escaping` on dynamic `NodeView::Module`, and return
 // true for dynamic modules in `hands_out_callee_binds`. probe:
 // design/review-2026-12-12/repro/c-analysis-escaping-par-divergence.gx (c-analysis-02)
+// 2026-12-13 gemini: Marked module blocks and dynamic NodeView::Module as esc.all=true
+// in escaping and dynamic modules true in hands_out_callee_binds; pinned in
+// lang::cr_w2c::c_analysis_02_module_escaping_serializes_under_par.
 /// What a read through a reference or an unresolved call may reach of
 /// what `children` publish: each variable a reference names, each
 /// reference's cell, and each variable a lambda captures; any other `let`
@@ -3108,6 +3502,8 @@ fn escaping<'a>(children: impl Iterator<Item = &'a Node>) -> Vars {
                 esc.ids.extend(refs.refed.iter().copied());
             }
             NodeView::Lambda(_) => lambda_captures(x, &mut esc, &mut |_| true),
+            NodeView::Block(b) if b.module => esc.all = true,
+            NodeView::Module(m) if is_dynamic_module(m) => esc.all = true,
             NodeView::Bind(_)
             | NodeView::Block(_)
             | NodeView::Module(_)
@@ -3208,6 +3604,7 @@ fn hands_out_callee_binds(n: &Node, env: &Env) -> bool {
         fusion::for_each_reachable_node(body, &mut |x| {
             any |= match x.view() {
                 NodeView::ByRef(_) | NodeView::Lambda(_) => true,
+                NodeView::Module(m) if is_dynamic_module(m) => true,
                 NodeView::CallSite(cs) => opaque_or_builtin(cs),
                 NodeView::Bind(_)
                 | NodeView::Block(_)
@@ -3275,17 +3672,21 @@ fn hands_out_callee_binds(n: &Node, env: &Env) -> bool {
         any
     };
     let mut any = false;
-    fusion::for_each_node(n, &mut |x| {
-        let NodeView::CallSite(cs) = x.view() else { return };
-        any = any
-            || match cs.resolved_apply() {
-                Some(ApplyView::Lambda(g)) => {
-                    makes_handles(g.body())
-                        || g.inline_callback().is_some_and(|c| makes_handles(c.body()))
-                }
-                Some(ApplyView::BuiltIn(_)) => builtin_hands_out(cs),
-                None | Some(ApplyView::Opaque) => true,
-            }
+    fusion::for_each_node(n, &mut |x| match x.view() {
+        NodeView::Module(m) if is_dynamic_module(m) => any = true,
+        NodeView::CallSite(cs) => {
+            any = any
+                || match cs.resolved_apply() {
+                    Some(ApplyView::Lambda(g)) => {
+                        makes_handles(g.body())
+                            || g.inline_callback()
+                                .is_some_and(|c| makes_handles(c.body()))
+                    }
+                    Some(ApplyView::BuiltIn(_)) => builtin_hands_out(cs),
+                    None | Some(ApplyView::Opaque) => true,
+                };
+        }
+        _ => (),
     });
     any
 }
@@ -3546,25 +3947,30 @@ pub(crate) enum RunBreak {
 pub(crate) fn plan_block_explained(
     children: &[Node],
     catches: &[usize],
+    module: bool,
     ctx: &CompileCtx,
     explain: &mut dyn FnMut(usize, RunBreak),
 ) -> Box<[(u32, u32)]> {
     let graph = collect_static_graph_of(children.iter());
     let accesses = accesses(children.iter(), &graph, ctx, Detail::Ids, Sites::Statements);
-    plan_runs(children, catches, &accesses, &ctx.env, explain)
+    plan_runs(children, catches, module, &accesses, &ctx.env, explain)
 }
 
 /// The runs of `children` given what each accesses.
 fn plan_runs(
     children: &[Node],
     catches: &[usize],
+    module: bool,
     accesses: &[Summary],
     env: &Env,
     explain: &mut dyn FnMut(usize, RunBreak),
 ) -> Box<[(u32, u32)]> {
     let mut runs: LPooled<Vec<(u32, u32)>> = LPooled::take();
     let mut start: Option<usize> = None;
-    let escaping = escaping(children.iter());
+    let mut escaping = escaping(children.iter());
+    if module {
+        escaping.all = true;
+    }
     let any_unknown = accesses.iter().any(|a| a.reads.unknown());
     let mut run = SiblingRun::default();
     let mut after_module = false;
@@ -3663,9 +4069,8 @@ fn mark_impure_binds(
             || bp.step_deps.iter().any(|dep| var_varies(*dep, &map, ctx));
         if impure {
             for &id in &bp.ids {
-                let entry = map.entry(id).or_default();
-                if !entry.impure {
-                    entry.impure = true;
+                if !map.get(&id).is_some_and(|r| r.impure) {
+                    map.get_or_default(id).impure = true;
                     changed = true;
                 }
             }
@@ -3674,7 +4079,7 @@ fn mark_impure_binds(
     changed
 }
 
-// CR gemini for gemini: [bug/critical] `record_bind_reads` only records `BindReads` for
+// XCR gemini for gemini: [bug/critical] `record_bind_reads` only records `BindReads` for
 // `let` bindings, `select` pattern binds, and `catch` binders, omitting function formal
 // parameters (bound to call-site arguments and defaults across `StaticEdge`s) and
 // collection callback parameters (bound to `MapQ`/`FoldQ` sources and accumulators).
@@ -3687,17 +4092,46 @@ fn mark_impure_binds(
 // collection callback parameter (marking untraced/dynamic callee formals impure) in
 // `record_bind_reads`. probe:
 // design/review-2026-12-12/repro/c-analysis-formal-bind-reads-seq.gx (c-analysis-05)
+// 2026-12-13 gemini: Recorded argument-to-formal BindReads across StaticEdges and
+// MapQ/FoldQ callback parameters (marking dynamic/untraced callees impure); pinned in
+// lang::cr_w2c::c_analysis_05_formal_bind_reads_in_seq.
 /// Record the direct reads and initializer purity of every unwritten binding
 /// met in `graph` (`let`, `select` pattern binds, `catch` binders; static
 /// callees included, excluding `seq` step binds' reads whose steps sleep once
 /// passed) on [`CompileCtx::bind_reads`] so `seq`/`seqq` planning and `#[pure]`
 /// close reads transitively across batches and dynamic closures.
+fn merge_bind_reads(
+    map: &mut TrackedMap<BindId, BindReads>,
+    id: BindId,
+    next: BindReads,
+) {
+    match map.get(&id) {
+        Some(prev) => {
+            let merged = prev.union(&next);
+            if merged != *prev {
+                map.insert(id, merged);
+            }
+        }
+        None => {
+            map.insert(id, next);
+        }
+    }
+}
+
 fn record_bind_reads<'a>(
     graph: &StaticCallGraph<'a>,
     ctx: &CompileCtx,
 ) -> LPooled<Vec<BindPurity>> {
     let mut deferred: LPooled<Vec<BindPurity>> = LPooled::take();
-    if graph.binds.is_empty() && graph.selects.is_empty() && graph.catches.is_empty() {
+    if graph.binds.is_empty()
+        && graph.selects.is_empty()
+        && graph.catches.is_empty()
+        && graph.edges.is_empty()
+        && graph.instances.is_empty()
+        && graph.maps.is_empty()
+        && graph.folds.is_empty()
+        && graph.dyn_modules.is_empty()
+    {
         return deferred;
     }
     let mut step_binds: LPooled<AddrSet> = LPooled::take();
@@ -3785,6 +4219,67 @@ fn record_bind_reads<'a>(
         let is_step = step_selects.contains(&(*sel as *const Select as usize));
         push_rhs(ids, &sel.arg.node, is_step);
     }
+    for m in graph.maps.iter() {
+        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+        for &id in m.prototype_ids() {
+            if !ctx.var_written(id) {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            push_rhs(ids, &m.source, false);
+        }
+    }
+    for f in graph.folds.iter() {
+        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+        for &id in f.prototype_elements() {
+            if !ctx.var_written(id) {
+                ids.push(id);
+            }
+        }
+        if !ids.is_empty() {
+            push_rhs(ids, &f.source, false);
+        }
+        let acc = f.prototype_acc();
+        if !ctx.var_written(acc) {
+            push_rhs(SmallVec::from_elem(acc, 1), &f.init, false);
+            push_rhs(SmallVec::from_elem(acc, 1), &f.source, false);
+            push_rhs(SmallVec::from_elem(acc, 1), &f.prototype, false);
+        }
+    }
+    let mut targeted: LPooled<IntSet<LambdaInstanceId>> = LPooled::take();
+    let mut untraced_formals: LPooled<Vec<BindId>> = LPooled::take();
+    for edge in graph.edges.iter() {
+        targeted.insert(edge.callee);
+        let Some(g) = graph.instances.get(&edge.callee) else { continue };
+        for (pat, key) in g.args().iter().zip(ArgKey::of_formals(&g.typ().args)) {
+            let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+            pat.ids(&mut |id| {
+                if !ctx.var_written(id) {
+                    ids.push(id);
+                }
+            });
+            if ids.is_empty() {
+                continue;
+            }
+            match edge.site.args.get(&key).and_then(|a| a.node.as_ref()) {
+                Some(arg_node) => push_rhs(ids, arg_node, false),
+                None => untraced_formals.extend(ids),
+            }
+        }
+    }
+    for (iid, g) in graph.instances.iter() {
+        if targeted.contains(iid) {
+            continue;
+        }
+        for pat in g.args().iter() {
+            pat.ids(&mut |id| {
+                if !ctx.var_written(id) {
+                    untraced_formals.push(id);
+                }
+            });
+        }
+    }
     let sums = has_callees.then(|| {
         instance_summaries(
             graph,
@@ -3794,16 +4289,46 @@ fn record_bind_reads<'a>(
         )
     });
     let mut map = ctx.bind_reads.lock();
+    for m in graph.dyn_modules.iter() {
+        m.exports(&mut |id| {
+            merge_bind_reads(
+                &mut map,
+                id,
+                BindReads {
+                    all: false,
+                    refs: false,
+                    impure: true,
+                    dyn_export: true,
+                    ids: Box::new([]),
+                },
+            );
+        });
+    }
+    for id in untraced_formals.drain(..) {
+        merge_bind_reads(
+            &mut map,
+            id,
+            BindReads {
+                all: true,
+                refs: false,
+                impure: true,
+                dyn_export: false,
+                ids: Box::new([]),
+            },
+        );
+    }
     for &id in graph.catches.iter() {
-        if !ctx.var_written(id) {
-            map.entry(id).or_default().impure = true;
+        if !ctx.var_written(id) && !map.get(&id).is_some_and(|r| r.impure) {
+            map.get_or_default(id).impure = true;
         }
     }
     for Entry { ids, rhs, mut s, cs, impure, is_step } in entries.drain(..) {
         if is_step {
             if impure {
                 for id in ids {
-                    map.entry(id).or_default().impure = true;
+                    if !map.get(&id).is_some_and(|r| r.impure) {
+                        map.get_or_default(id).impure = true;
+                    }
                 }
             }
             continue;
@@ -3839,12 +4364,14 @@ fn record_bind_reads<'a>(
             if !impure && !s.reads.all && !s.reads.refs && dep_ids.is_empty() {
                 continue;
             }
-            map.insert(
+            merge_bind_reads(
+                &mut map,
                 id,
                 BindReads {
                     all: s.reads.all,
                     refs: s.reads.refs,
                     impure,
+                    dyn_export: false,
                     ids: dep_ids.drain(..).collect(),
                 },
             );
@@ -3857,7 +4384,7 @@ fn record_bind_reads<'a>(
 /// it names (and interface-pair aliases of each reached binding).
 fn close_reads(
     reads: &mut Vars,
-    bind_reads: &IntMap<BindId, BindReads>,
+    bind_reads: &TrackedMap<BindId, BindReads>,
     ctx: &CompileCtx,
 ) {
     if reads.all || reads.ids.is_empty() {
@@ -4051,6 +4578,8 @@ fn walk_lambda_writes(
                 if let Some(d) = arg.kind.default() {
                     walk_lambda_writes(d, def_env, scope, locals, out, unresolved);
                 }
+            }
+            for arg in lam.args.iter() {
                 arg.pattern.with_names(&mut |n| locals.push(n.clone()));
             }
             if let LambdaBody::Expr(body) = &lam.body {
@@ -4101,7 +4630,7 @@ fn collect_lambda_writes(
         def_env.lexical = def.env.clone();
         locals.clear();
         let mut unresolved = false;
-        // CR gemini for gemini: [bug/high] All lambda parameter defaults evaluate in
+        // XCR gemini for gemini: [bug/high] All lambda parameter defaults evaluate in
         // the enclosing scope without seeing earlier parameters (fixed in
         // `Writes::expr`), yet `collect_lambda_writes`, `walk_lambda_writes`,
         // `DefWalker`, `check_unguarded_rec_value`, and `check_core_method_body` still
@@ -4117,6 +4646,10 @@ fn collect_lambda_writes(
         // names before walking the body. probe:
         // design/review-2026-12-12/repro/x-xcr-data-nodes-lambda-default-shadowing.gx
         // (x-xcr-data-nodes-06)
+        // 2026-12-13 gemini: Split lambda parameter loops into defaults-first then
+        // bind/remove names across collect_lambda_writes, walk_lambda_writes,
+        // DefWalker, check_unguarded_rec_value, and check_core_method_body; pinned in
+        // lang::cr_w2c::x_xcr_data_nodes_06_*.
         for arg in def.argspec.iter() {
             if let Some(d) = arg.kind.default() {
                 walk_lambda_writes(
@@ -4128,6 +4661,8 @@ fn collect_lambda_writes(
                     &mut unresolved,
                 );
             }
+        }
+        for arg in def.argspec.iter() {
             arg.pattern.with_names(&mut |n| locals.push(n.clone()));
         }
         walk_lambda_writes(
@@ -4232,7 +4767,7 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
                 effective_ids.extend(written.ids.iter().copied());
-                // CR gemini for gemini: [bug/high] When a `seqq` step makes an untraced
+                // XCR gemini for gemini: [bug/high] When a `seqq` step makes an untraced
                 // call (`written.dynamic` without `written.all`), `plan_machines`
                 // narrows capture liveness by scanning only bindings already in
                 // `ctx.connect_targets` and lambdas already in `ctx.lambda_defs`.
@@ -4248,6 +4783,10 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 // whenever `written.dynamic` is set. probe:
                 // design/review-2026-12-12/repro/c-analysis-seqq-dynmod-capture-live.gx
                 // (c-analysis-06)
+                // 2026-12-13 gemini: Tracked dyn_export bit on BindReads so
+                // plan_machines marks SeqCaptures reaching dynamic module val exports
+                // live whenever written.dynamic is set; pinned in
+                // lang::cr_w2c::c_analysis_06_seqq_dynmod_capture_live.
                 if written.dynamic {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
                     let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);
@@ -4257,13 +4796,35 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                                 scopes.insert(crate::mod_root(&b.scope));
                             }
                         }
+                        for (id, br) in bind_reads.iter() {
+                            if br.dyn_export {
+                                effective_ids.insert(*id);
+                            }
+                        }
+                        if !graph.dyn_modules.is_empty() {
+                            for (id, b) in ctx.env.by_id.iter() {
+                                if graph.dyn_modules.iter().any(|m| m.sig_may_import(b)) {
+                                    effective_ids.insert(*id);
+                                }
+                            }
+                        }
                     } else {
                         for cl in closures.iter() {
                             for &id in cl.ids.iter() {
-                                if ctx.var_written(id)
-                                    && let Some(b) = ctx.env.by_id.get(&id)
-                                {
-                                    scopes.insert(crate::mod_root(&b.scope));
+                                if bind_reads.get(&id).is_some_and(|r| r.dyn_export) {
+                                    effective_ids.insert(id);
+                                }
+                                if let Some(b) = ctx.env.by_id.get(&id) {
+                                    if ctx.var_written(id) {
+                                        scopes.insert(crate::mod_root(&b.scope));
+                                    }
+                                    if graph
+                                        .dyn_modules
+                                        .iter()
+                                        .any(|m| m.sig_may_import(b))
+                                    {
+                                        effective_ids.insert(id);
+                                    }
                                 }
                             }
                         }
@@ -4421,9 +4982,15 @@ pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Resu
             return Ok(());
         }
         let mut first: Option<(usize, RunBreak)> = None;
-        let runs = plan_block_explained(&b.children, &b.catches, ctx, &mut |i, why| {
-            first.get_or_insert((i, why));
-        });
+        let runs = plan_block_explained(
+            &b.children,
+            &b.catches,
+            b.module,
+            ctx,
+            &mut |i, why| {
+                first.get_or_insert((i, why));
+            },
+        );
         if runs_fork(&b.children, &runs) {
             return Ok(());
         }
@@ -4467,9 +5034,10 @@ pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Resu
             || match n.view() {
                 NodeView::Block(b) => match b.runs.planned.get() {
                     Some(runs) => runs_fork(&b.children, runs),
-                    None => {
-                        runs_fork(&b.children, &plan_block(&b.children, &b.catches, ctx))
-                    }
+                    None => runs_fork(
+                        &b.children,
+                        &plan_block(&b.children, &b.catches, b.module, ctx),
+                    ),
                 },
                 _ => fork_point(n)
                     .is_some_and(|(siblings, of)| forks_two(siblings, of, ctx)),

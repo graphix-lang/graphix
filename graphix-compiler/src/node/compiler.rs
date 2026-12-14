@@ -305,17 +305,14 @@ fn compile_inner(
         if flags.contains(CFlag::CheckOnly) {
             return Ok(node);
         }
-        let mut pending = ctx.def_assertions.lock();
         for kind in def_asserts.drain(..) {
-            if !pending.iter().any(|a| a.id == id && a.kind == kind) {
-                pending.push(DefAssertion {
-                    id,
-                    kind,
-                    spec: spec.clone(),
-                    flags,
-                    said: false,
-                });
-            }
+            ctx.push_def_assertion(DefAssertion {
+                id,
+                kind,
+                spec: spec.clone(),
+                flags,
+                said: false,
+            });
         }
         return Ok(node);
     }

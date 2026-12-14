@@ -267,10 +267,10 @@ impl Apply for DbSubscribe {
         let prefix = self.args.value(a::prefix).cloned();
         let t = self.args.value(a::t).cloned();
         match self.args.update(ctx, from) {
-            Invocation::Bottom { fresh } => {
+            Invocation::Bottom(tag) => {
                 self.slept = WakeBit::default();
                 self.stop();
-                self.out.set_bottom(fresh)
+                self.out.set_bottom_as(tag)
             }
             Invocation::Fired => {
                 self.slept = WakeBit::default();
@@ -407,11 +407,11 @@ macro_rules! db_event_accessor {
 
             fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
                 match self.cached.update(ctx, from) {
-                    Invocation::Bottom { fresh } => {
+                    Invocation::Bottom(tag) => {
                         if let Some(bid) = self.bind_id.take() {
                             ctx.unref_var(bid, self.top_id);
                         }
-                        return self.out.set_bottom(fresh);
+                        return self.out.set_bottom_as(tag);
                     }
                     // after a sleep, the standing subscription again
                     Invocation::Quiet if self.bind_id.is_some() => (),

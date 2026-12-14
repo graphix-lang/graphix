@@ -234,10 +234,19 @@ impl Apply for Group {
         use crate::sig::array_group::index as a;
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
-        if let Some(tv) = seam_tick(x) {
-            self.queue.push_back(tv.value_cloned());
+        let x_tick = seam_tick(x).map(|tv| tv.value_cloned());
+        let f = from[a::f].update(ctx);
+        let f_tag = f.tag();
+        if f_tag.is_bottom() {
+            if self.in_flight == GroupInFlight::Sent {
+                self.in_flight = GroupInFlight::Resend;
+            }
+            return self.out.ride_or(bottom_of([f_tag, x_tag]));
         }
-        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
+        if let Some(v) = x_tick {
+            self.queue.push_back(v);
+        }
+        if let Some(tv) = seam_value(f) {
             self.pred.feed_fn(ctx, tv.clone());
         }
         let landed =
@@ -298,7 +307,7 @@ impl Apply for Group {
         // place of a ride
         match res {
             Some(v) => self.out.set(TagValue::fired(v)),
-            None => self.out.ride_or(bottom_of([x_tag])),
+            None => self.out.ride_or(bottom_of([f_tag, x_tag])),
         }
     }
 

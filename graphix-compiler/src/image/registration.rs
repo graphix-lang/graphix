@@ -101,6 +101,7 @@ struct Tables<'a> {
     connect_targets: Vec<BindId>,
     batch_connect_targets: Vec<BindId>,
     bind_reads: Vec<(BindId, BindReads)>,
+    unresolved_trait_calls: Vec<(LambdaId, crate::UnresolvedTraitCalls)>,
     tags: Vec<ArcStr>,
     /// The definition assertions a later compile or run-time bind still
     /// checks.
@@ -138,9 +139,16 @@ impl<'a> Tables<'a> {
         let mut bind_reads: Vec<_> =
             ctx.bind_reads.lock().iter().map(|(b, r)| (*b, r.clone())).collect();
         bind_reads.sort_by_key(|(b, _)| *b);
+        let mut unresolved_trait_calls: Vec<_> = ctx
+            .unresolved_trait_calls
+            .lock()
+            .iter()
+            .map(|(l, u)| (*l, u.clone()))
+            .collect();
+        unresolved_trait_calls.sort_by_key(|(l, _)| *l);
         let mut tags: Vec<_> = ctx.tags.iter().cloned().collect();
         tags.sort();
-        let def_assertions = ctx.def_assertions.lock().clone();
+        let def_assertions = ctx.def_assertions.lock().to_vec_sorted();
         Ok(Tables {
             defs,
             bind_to_lambda,
@@ -149,6 +157,7 @@ impl<'a> Tables<'a> {
             connect_targets,
             batch_connect_targets,
             bind_reads,
+            unresolved_trait_calls,
             tags,
             def_assertions,
         })
@@ -165,6 +174,7 @@ impl<'a> Tables<'a> {
         self.connect_targets.encode(buf)?;
         self.batch_connect_targets.encode(buf)?;
         self.bind_reads.encode(buf)?;
+        self.unresolved_trait_calls.encode(buf)?;
         self.tags.encode(buf)?;
         self.def_assertions.encode(buf)
     }
@@ -188,6 +198,9 @@ fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackE
     ctx.connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
     ctx.batch_connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
     ctx.bind_reads.lock().extend(<Vec<(BindId, BindReads)> as Pack>::decode(buf)?);
+    ctx.unresolved_trait_calls
+        .lock()
+        .extend(<Vec<(LambdaId, crate::UnresolvedTraitCalls)> as Pack>::decode(buf)?);
     ctx.tags.extend(<Vec<ArcStr> as Pack>::decode(buf)?);
     ctx.def_assertions.lock().extend(<Vec<DefAssertion> as Pack>::decode(buf)?);
     Ok(())

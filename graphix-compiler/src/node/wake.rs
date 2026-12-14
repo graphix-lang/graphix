@@ -5,8 +5,8 @@
 
 use super::{VarRead, read_var};
 use crate::{
-    BindId, Event, ExecCtx, Refs, TagValue, View,
-    branch::{Prior, Stamp},
+    BindId, Event, ExecCtx, Refs, TagValue,
+    branch::{Prior, Stamp, VarAliases},
     env::Env,
     prune::BoundaryRef,
 };
@@ -186,15 +186,16 @@ pub(crate) fn in_fresh_frame(ctx: &ExecCtx<'_>) -> bool {
 /// fire the step missed.
 pub(crate) fn owed(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
     let Some(scope) = &ctx.catch_up else { return false };
+    let var = ctx.rt.var(*id);
     ctx.event
         .variables
-        .get(id)
-        .is_none_or(|tv| tv.tag().moved() || stands_since(ctx, id, tv).is_some())
+        .get(&var)
+        .is_none_or(|tv| tv.tag().moved() || stands_since(ctx, &var, tv).is_some())
         && ctx
             .rt
-            .store_get(id)
+            .store_get(&var)
             .is_some_and(|(tv, stamp)| scope.reached_by(*stamp) && !tv.tag().is_bottom())
-        && scope.owes(id)
+        && scope.owes(&var)
 }
 
 /// Whether the evaluation resumes or enters a body: what it reads that
@@ -202,7 +203,7 @@ pub(crate) fn owed(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
 /// from it moved ([`crate::Tag::moved`]).
 #[inline]
 pub(crate) fn resumes(ctx: &ExecCtx<'_>) -> bool {
-    // CR gemini for gemini: [bug/high] `wake::resumes` returns `true` only for
+    // XCR gemini for gemini: [bug/high] `wake::resumes` returns `true` only for
     // `View::Wake`, excluding `View::Step`, and `delivered_view` in `node::mod` strips
     // `Tag::MOVED` under `View::Step`. Because `standing_view` yields plain
     // `Tag::STALE` under `View::Step`, a re-entering `seq` step or step `select` arm
@@ -213,7 +214,10 @@ pub(crate) fn resumes(ctx: &ExecCtx<'_>) -> bool {
     // | View::Step`) and preserve `Tag::MOVED` under `View::Step` in `delivered_view`.
     // probe: design/review-2026-12-12/repro/c-prune-wake-step-view-moved.gx
     // (c-prune-wake-03)
-    ctx.event.view == View::Wake
+    // 2026-12-13 gemini: Changed wake::resumes to check ctx.event.wake() (View::Wake |
+    // View::Step) and preserved Tag::MOVED under View::Step in delivered_view; pinned
+    // in lang::cr_w2c::c_prune_wake_03_step_view_preserves_moved.
+    ctx.event.wake()
 }
 
 /// The stamp `id`'s store entry keeps beside `delivered`, its quiet
@@ -227,7 +231,7 @@ pub(crate) fn stands_since(
     delivered: &TagValue,
 ) -> Option<Stamp> {
     let tag = delivered.tag();
-    // CR gemini for gemini: [bug/high] `wake::stands_since` returns `None` whenever
+    // XCR gemini for gemini: [bug/high] `wake::stands_since` returns `None` whenever
     // `ctx.catch_up` is `None`, so outside a `seq` block a quietly republished outer
     // binding (such as a waking `let` bound to a `Sample`) hides its earlier standing
     // stamp in `event.variables` from `VarRead::standing`. A nested waking `select` arm
@@ -238,7 +242,10 @@ pub(crate) fn stands_since(
     // `wake::stands_since` (`wake::owed` already guards on `ctx.catch_up`). probe:
     // design/review-2026-12-12/repro/c-prune-wake-stands-since-quiet.gx
     // (c-prune-wake-02)
-    if !ctx.event.wake() || tag.triggers() || tag.moved() || ctx.catch_up.is_none() {
+    // 2026-12-13 gemini: Removed ctx.catch_up.is_none() guard from wake::stands_since
+    // so nested waking select arms outside seq see standing stamps; pinned in
+    // lang::cr_w2c::c_prune_wake_02_stands_since_nested_wake_preserves_moved.
+    if !ctx.event.wake() || tag.triggers() || tag.moved() {
         return None;
     }
     let (_, stamp) = ctx.rt.store_get_var(ctx.rt.var_of(*id))?;
@@ -259,7 +266,7 @@ pub(crate) fn deliver_owed(
     with_external_refs(|| fill(&mut r));
     for id in r.refed.difference(&r.bound) {
         if owed(ctx, id) {
-            inject(ctx, *id, &mut injected);
+            inject(ctx, ctx.rt.var(*id), &mut injected);
         }
     }
     injected
@@ -320,6 +327,9 @@ pub(crate) struct TrackedFires {
     /// it bound captures them, a reference took one as its target). It
     /// reads them live, and is delivered none of their owed fires.
     learned: Vec<IntSet<BindId>>,
+    /// The `VarAliases::read_at` generation this tracker's keys were last
+    /// canonicalized against (`u64::MAX` before the first sync).
+    aliases_read_at: u64,
 }
 
 /// What [`TrackedFires::open`] put aside, for [`TrackedFires::ran`].
@@ -462,13 +472,15 @@ impl TrackedFires {
     /// arm's refs with its own binds in `bound`.
     fn arm_refs(
         env: &Env,
+        aliases: Option<&VarAliases>,
         r: &Refs,
         inputs: &mut IntSet<BindId>,
         consumes: &mut IntSet<BindId>,
     ) {
         inputs.clear();
         consumes.clear();
-        // CR gemini for gemini: [bug/high] `TrackedFires` (`per_arm`, `consumes`,
+        let canon = |id: BindId| aliases.map_or(id, |a| a.var(id));
+        // XCR gemini for gemini: [bug/high] `TrackedFires` (`per_arm`, `consumes`,
         // `all`, `pending`, `carried`, `learned`) and `CatchUp` (`tracked`, `taken`,
         // `owes`) key by raw `BindId` instead of the canonical variable ID from
         // `RtView::var_of`, even though `StaticCallees::join` aliases a module binding
@@ -483,12 +495,67 @@ impl TrackedFires {
         // `CatchUp::owes`). probe:
         // design/review-2026-12-12/repro/c-prune-wake-tracked-fires-alias.gx
         // (c-prune-wake-04)
+        // 2026-12-13 gemini: Canonicalized all BindIds via ctx.rt.var_of / var_aliases
+        // across TrackedFires and CatchUp (auto-recanonicalizing on first use via
+        // aliases_read_at = u64::MAX and on alias epoch changes); pinned in
+        // lang::cr_w2c::c_prune_wake_04_tracked_fires_canonicalizes_aliases.
         for id in r.refed.difference(&r.bound).copied() {
             match env.pattern_inputs(id) {
                 None => {
-                    inputs.insert(id);
+                    inputs.insert(canon(id));
                 }
-                Some(ids) => consumes.extend(ids.iter().copied()),
+                Some(ids) => consumes.extend(ids.iter().map(|pid| canon(*pid))),
+            }
+        }
+    }
+
+    fn sync_aliases(&mut self, aliases: &VarAliases) {
+        let read_at = aliases.read_at();
+        if self.aliases_read_at == read_at {
+            return;
+        }
+        self.aliases_read_at = read_at;
+        let remap_set = |set: &mut IntSet<BindId>| {
+            if set.iter().all(|id| aliases.var(*id) == *id) {
+                return;
+            }
+            let old = mem::take(set);
+            for id in old {
+                set.insert(aliases.var(id));
+            }
+        };
+        let mut rebuilt_all = false;
+        for set in self.per_arm.iter_mut() {
+            if set.iter().any(|id| aliases.var(*id) != *id) {
+                remap_set(set);
+                rebuilt_all = true;
+            }
+        }
+        for set in self.consumes.iter_mut() {
+            remap_set(set);
+        }
+        for set in self.learned.iter_mut() {
+            remap_set(set);
+        }
+        remap_set(&mut self.carried);
+        if self.pending.iter().any(|id| aliases.var(*id) != *id) {
+            let pending = Arc::make_mut(&mut self.pending);
+            remap_set(pending);
+        }
+        if self.fired_at.keys().any(|id| aliases.var(*id) != *id) {
+            let old = mem::take(&mut self.fired_at);
+            for (id, c) in old {
+                let var = aliases.var(id);
+                self.fired_at
+                    .entry(var)
+                    .and_modify(|prev| *prev = (*prev).max(c))
+                    .or_insert(c);
+            }
+        }
+        if rebuilt_all || self.all.counts.keys().any(|id| aliases.var(*id) != *id) {
+            self.all = Inputs::default();
+            for id in self.per_arm.iter().flatten() {
+                self.all.add(*id);
             }
         }
     }
@@ -511,11 +578,12 @@ impl TrackedFires {
             ran: ArmMask::new(n),
             clock: vec![ArmClock::Asleep(cycle); n],
             learned: (0..n).map(|_| IntSet::default()).collect(),
+            aliases_read_at: u64::MAX,
         };
         for i in 0..n {
             let mut r = Refs::default();
             with_external_refs(|| fill(i, &mut r));
-            Self::arm_refs(env, &r, &mut t.per_arm[i], &mut t.consumes[i]);
+            Self::arm_refs(env, None, &r, &mut t.per_arm[i], &mut t.consumes[i]);
         }
         for id in t.per_arm.iter().flatten() {
             t.all.add(*id);
@@ -535,6 +603,7 @@ impl TrackedFires {
         slept: bool,
         fill: impl FnOnce(&mut Refs),
     ) {
+        self.sync_aliases(ctx.rt.var_aliases());
         let Self {
             per_arm,
             consumes,
@@ -558,7 +627,13 @@ impl TrackedFires {
             fill(&mut r);
         }
         let old = mem::take(&mut per_arm[i]);
-        Self::arm_refs(&ctx.env, &r, &mut per_arm[i], &mut consumes[i]);
+        Self::arm_refs(
+            &ctx.env,
+            Some(ctx.rt.var_aliases()),
+            &r,
+            &mut per_arm[i],
+            &mut consumes[i],
+        );
         for id in per_arm[i].iter() {
             if !old.contains(id) {
                 all.add(*id);
@@ -616,16 +691,18 @@ impl TrackedFires {
         changed: bool,
         fill: impl Fn(&mut Refs),
     ) {
+        self.sync_aliases(ctx.rt.var_aliases());
         let first = !self.ran.replace(i);
         if !first && !changed {
             return;
         }
+        let aliases = ctx.rt.var_aliases();
         let (mut inputs, mut consumed): (Scratch, Scratch) =
             (LPooled::take(), LPooled::take());
         if first {
             let mut r = Refs::without_callees();
             fill(&mut r);
-            Self::arm_refs(&ctx.env, &r, &mut inputs, &mut consumed);
+            Self::arm_refs(&ctx.env, Some(aliases), &r, &mut inputs, &mut consumed);
             let Self { per_arm, consumes, all, pending, fired_at, .. } = self;
             for id in inputs.drain() {
                 if per_arm[i].insert(id) {
@@ -643,7 +720,7 @@ impl TrackedFires {
         }
         let mut r = Refs::default();
         with_external_refs(|| fill(&mut r));
-        Self::arm_refs(&ctx.env, &r, &mut inputs, &mut consumed);
+        Self::arm_refs(&ctx.env, Some(aliases), &r, &mut inputs, &mut consumed);
         let Self { per_arm, all, pending, fired_at, carried, learned, .. } = self;
         let learned = &mut learned[i];
         learned.retain(|id| inputs.contains(id));
@@ -684,7 +761,10 @@ impl TrackedFires {
         evaluated: &[usize],
         carried: Option<&IntSet<BindId>>,
     ) {
+        self.sync_aliases(ctx.rt.var_aliases());
         let cycle = ctx.rt.cycle();
+        let carry_vars: Option<Scratch> =
+            carried.map(|c| c.iter().map(|id| ctx.rt.var(*id)).collect());
         let Self {
             all, pending, fired_at, carried: carried_bits, per_arm, learned, ..
         } = self;
@@ -693,7 +773,7 @@ impl TrackedFires {
             .flat_map(|i| per_arm[*i].iter().chain(learned[*i].iter()).copied())
             .collect();
         for id in all.keys.iter() {
-            let carry = carried.is_some_and(|c| c.contains(id));
+            let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
             if (carry || !seen.contains(id)) && fires(ctx, id) {
                 if carry {
                     carried_bits.insert(*id);
@@ -719,6 +799,7 @@ impl TrackedFires {
         let (Some(late), Some(root)) = (&ctx.event.late, ctx.event.root) else {
             return;
         };
+        self.sync_aliases(ctx.rt.var_aliases());
         let cycle = ctx.rt.cycle();
         let Self { all, pending, fired_at, per_arm, .. } = self;
         for id in all.keys.iter() {
@@ -798,6 +879,7 @@ impl TrackedFires {
     /// Arm `i` runs: under a wake or step view, open the catch-up scope
     /// for what it learns as it runs; what to put back, for [`Self::ran`].
     fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
+        self.sync_aliases(ctx.rt.var_aliases());
         let learned = mem::take(&mut ctx.event.learned);
         if !ctx.event.init() {
             return Opened { scope: None, learned };
@@ -867,7 +949,8 @@ impl TrackedFires {
     }
 
     /// Arm `i` is entered: the carried fires it reads are its entry's.
-    pub(crate) fn enter(&mut self, i: usize) {
+    pub(crate) fn enter(&mut self, ctx: &ExecCtx<'_>, i: usize) {
+        self.sync_aliases(ctx.rt.var_aliases());
         let Some(set) = self.per_arm.get(i) else { return };
         let Self { carried, pending, .. } = self;
         if carried.is_empty() || set.is_empty() {
@@ -897,6 +980,7 @@ impl TrackedFires {
     /// and injects nothing. An input the arm learned as it ran spends
     /// its bit where it fires this cycle, and is delivered nothing.
     fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
+        self.sync_aliases(ctx.rt.var_aliases());
         let mut injected = Injected::new();
         if self.pending.is_empty() {
             return injected;
@@ -939,16 +1023,23 @@ impl TrackedFires {
 
     /// Forget the fires of `inputs` made before the cycle `since`: a run
     /// that starts owes what it awaits nothing from before it.
-    pub(crate) fn forget_before(&mut self, inputs: &IntSet<BindId>, since: u64) {
+    pub(crate) fn forget_before(
+        &mut self,
+        ctx: &ExecCtx<'_>,
+        inputs: &IntSet<BindId>,
+        since: u64,
+    ) {
+        self.sync_aliases(ctx.rt.var_aliases());
         if self.pending.is_empty() || inputs.is_empty() {
             return;
         }
+        let canon: Scratch = inputs.iter().map(|id| ctx.rt.var(*id)).collect();
         let stale = |id: &BindId| self.fired_at.get(id).is_none_or(|c| *c < since);
-        if inputs.iter().any(|id| self.pending.contains(id) && stale(id)) {
+        if canon.iter().any(|id| self.pending.contains(id) && stale(id)) {
             let fired_at = &mut self.fired_at;
             Arc::make_mut(&mut self.pending).retain(|id| {
                 let drop =
-                    inputs.contains(id) && fired_at.get(id).is_none_or(|c| *c < since);
+                    canon.contains(id) && fired_at.get(id).is_none_or(|c| *c < since);
                 if drop {
                     fired_at.remove(id);
                 }

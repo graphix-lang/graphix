@@ -245,7 +245,7 @@ impl SeqMachine {
             Some(None) => *running = false,
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
-                tracked.forget_before(awaits, ctx.rt.last_program_cycle())
+                tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle())
             }
             _ => (),
         }
@@ -528,7 +528,7 @@ fn evaluate(
     let view = if entered { View::Step } else { View::Cycle };
     ctx.under(view, |ctx| {
         if entered {
-            tracked.enter(k)
+            tracked.enter(ctx, k)
         }
         tracked.evaluate(
             ctx,

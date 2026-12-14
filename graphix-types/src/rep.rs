@@ -15,11 +15,10 @@
 use anyhow::bail;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
-use immutable_chunkmap::map::Map;
 use netidx_core::pack::{
     MAX_VEC, Pack, PackError, decode_varint, encode_varint, varint_len,
 };
-use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
+use netidx_value::{Abstract, Map, ValArray, Value, abstract_type::AbstractWrapper};
 use poolshark::local::LPooled;
 use std::{cell::Cell, convert::Infallible, fmt, mem, sync::LazyLock};
 
@@ -563,7 +562,7 @@ pub fn decode_marked_data(buf: &mut impl Buf) -> Result<Value, PackError> {
                         let Some(Frame::Map { mut pairs, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        Value::Map(Map::from_iter(pairs.drain(..)))
+                        Value::Map(build_map(pairs.drain(..)))
                     }
                 },
                 Frame::Error => {
@@ -1015,12 +1014,27 @@ pub fn map_parts<E>(
                         ));
                     }
                 }
-                kvs.map(|mut kvs| Value::Map(Map::from_iter(kvs.drain(..))))
+                kvs.map(|mut kvs| Value::Map(build_map(kvs.drain(..))))
             }
             Value::Error(e) => f(e)?.map(|e| Value::Error(e.into())),
             _ => None,
         })
     })
+}
+
+/// Build a `Map` from key-value pairs. When custom `Ord` hooks are loaned,
+/// inserts pair-by-pair via `insert_cow` so a non-total user `Ord` cannot
+/// panic `Map::from_iter`'s bulk sort.
+pub fn build_map(kvs: impl IntoIterator<Item = (Value, Value)>) -> Map {
+    if crate::abstract_value::value_hooks_loaned() {
+        let mut m = Map::new();
+        for (k, v) in kvs {
+            m.insert_cow(k, v);
+        }
+        m
+    } else {
+        Map::from_iter(kvs)
+    }
 }
 
 /// [`map_parts`] of the list cell `v`, walking its spine in a loop (a

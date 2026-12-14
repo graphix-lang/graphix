@@ -4,6 +4,7 @@
 
 use crate::env::{Map, Set};
 use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{fmt::Debug, hash::Hash, ops::Deref};
 
 /// Add a joined fork's touched keys to the parent's, whose order does
@@ -210,6 +211,59 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
                 }
             }
         }
+        if let Some(mine) = &mut self.touched {
+            absorb(mine, &mut touched)
+        }
+    }
+
+    /// Write back what `fork` wrote, resolving keys modified in both `self`
+    /// and `fork` since the fork via `merge(mine, theirs)`.
+    pub fn join_with(
+        &mut self,
+        fork: Self,
+        mut merge: impl FnMut(Option<&V>, Option<&V>) -> Option<V>,
+    ) {
+        let Self { map, touched, generation, forked_at, base } = fork;
+        if self.generation == forked_at {
+            self.map = map;
+            self.generation = generation;
+            if let (Some(mine), Some(mut theirs)) = (&mut self.touched, touched) {
+                absorb(mine, &mut theirs)
+            }
+            return;
+        }
+        let Some(mut touched) = touched.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        self.generation += 1;
+        let same = |a: Option<&V>, b: Option<&V>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_value(b),
+            _ => false,
+        };
+        let mut merged_keys: SmallVec<[&K; 4]> = SmallVec::new();
+        for k in touched.iter() {
+            let theirs = map.get(k);
+            let mine = self.map.get(k);
+            if same(theirs, mine) || merged_keys.contains(&k) {
+                continue;
+            }
+            let next = if base.as_ref().is_none_or(|base| same(mine, base.get(k))) {
+                theirs.cloned()
+            } else {
+                merged_keys.push(k);
+                merge(mine, theirs)
+            };
+            match next {
+                Some(v) => {
+                    self.map.insert_cow(k.clone(), v);
+                }
+                None => {
+                    self.map.remove_cow(k);
+                }
+            }
+        }
+        drop(merged_keys);
         if let Some(mine) = &mut self.touched {
             absorb(mine, &mut touched)
         }
@@ -431,5 +485,29 @@ mod tests {
         parent.insert(2, 2);
         parent.join(fork);
         assert_eq!(entries(&parent), [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn join_with_merges_conflicting_writes_deduping_touched_keys() {
+        let mut parent = map(&[(1, 1), (2, 0b001)]);
+        let mut a = parent.fork();
+        let mut b = parent.fork();
+        a.insert(2, 0b011);
+        a.remove(&1);
+        b.insert(2, 0b101);
+        b.insert(2, 0b101);
+        b.insert(3, 9);
+        let mut calls = 0usize;
+        parent.join_with(a, |l, r| {
+            calls += 1;
+            Some(l.copied().unwrap_or(0) | r.copied().unwrap_or(0))
+        });
+        assert_eq!(calls, 0);
+        parent.join_with(b, |l, r| {
+            calls += 1;
+            Some(l.copied().unwrap_or(0) | r.copied().unwrap_or(0))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(entries(&parent), [(2, 0b111), (3, 9)]);
     }
 }

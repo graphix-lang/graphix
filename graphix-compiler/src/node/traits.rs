@@ -1782,6 +1782,8 @@ fn check_core_method_body(
                             in_arm,
                         )?;
                     }
+                }
+                for a in lam.args.iter() {
                     a.pattern.with_names(&mut |n| {
                         inner.remove(n);
                     });
@@ -2003,17 +2005,45 @@ impl Impl {
     /// synthesized argument bindings of the target type, typechecked
     /// and statically resolved like any call, never updated.
     fn build_prototypes(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        if CoreTrait::of_id(self.def.trait_id).is_none() {
+        let is_core = CoreTrait::of_id(self.def.trait_id).is_some();
+        if !is_core
+            && (!self.def.params.is_empty()
+                || !self.trait_def.methods.iter().any(|m| !m.requires.is_empty()))
+        {
             return Ok(());
         }
         let scope = Scope { lexical: self.def.scope.clone(), ..Scope::root() };
         let top_id = self.spec.id;
-        for (k, (_, bind)) in self.def.methods.clone().into_iter().enumerate() {
+        for (k, (name, bind)) in self.def.methods.clone().into_iter().enumerate() {
+            if !is_core
+                && !self
+                    .trait_def
+                    .methods
+                    .iter()
+                    .any(|m| *name == m.name && !m.requires.is_empty())
+            {
+                continue;
+            }
             let Some(ftype) = method_ftype(&ctx.env, *bind) else {
                 bail!("impl method {:?} is not a function", bind)
             };
+            if !is_core
+                && (ftype.vargs.is_some()
+                    || !ftype.quantifiers.is_empty()
+                    || ftype.args.iter().any(|a| !a.is_positional()))
+            {
+                continue;
+            }
             let prefix = format_compact!("#proto{}_{k}", self.spec.id.inner());
             let instance = ftype.instantiate(current_level());
+            if !is_core
+                && instance.args.iter().any(|a| {
+                    a.typ.has_unbound()
+                        || crate::analysis::may_be_function(&a.typ, &ctx.env)
+                })
+            {
+                continue;
+            }
             let types = instance.args.iter().map(|a| a.typ.clone());
             let call =
                 SynthCall::build(ctx, &scope, &prefix, *bind, &ftype, types, top_id)?;

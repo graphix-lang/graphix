@@ -23,7 +23,10 @@ use crate::{
     },
     prune::ReadStamp,
     rep,
-    typ::{Mutability, Type, bounds::Use},
+    typ::{
+        Bound, Mutability, Type,
+        bounds::{self, Use},
+    },
     wrap,
 };
 use anyhow::{Result, anyhow, bail};
@@ -674,7 +677,7 @@ impl Place {
                     }
                     et
                 }
-                // CR gemini for gemini: [bug/high] `Place::elem_type` for
+                // XCR gemini for gemini: [bug/high] `Place::elem_type` for
                 // `PlaceStep::Key` neither constrains the map key type with
                 // `Bound::Ordered` when `writable` nor checks
                 // `bounds::lookup_key_compared` when read-only. For a writable map
@@ -689,13 +692,22 @@ impl Place {
                 // and call `bounds::lookup_key_compared(&ctx.env, &cur, k.typ())`
                 // (matching `MapRef::typecheck0_with`) when read-only. probe:
                 // design/review-2026-12-12/repro/c-bind-map-place-key.gx (c-bind-04)
+                // 2026-12-13 gemini: Constrained PlaceStep::Key key type with
+                // Bound::Ordered when writable and checked bounds::lookup_key_compared
+                // when read-only in Place::elem_type; pinned in
+                // lang::cr_w2c::c_bind_04_*.
                 PlaceStep::Key(k, _) => {
                     let (kt, vt) = (Type::empty_tvar(), Type::empty_tvar());
                     let mt = Type::map(kt.clone(), vt.clone());
                     mt.check_contains(&ctx.env, &cur)?;
-                    kt.check_contains(&ctx.env, k.typ())?;
                     if writable {
+                        if let Type::TVar(key) = &kt {
+                            solving(|s| s.declare(key, Type::Bound(Bound::Ordered)))
+                        }
+                        kt.check_contains(&ctx.env, k.typ())?;
                         cur.check_contains(&ctx.env, &mt)?
+                    } else {
+                        wrap!(k, bounds::lookup_key_compared(&ctx.env, &cur, k.typ()))?
                     }
                     vt
                 }
@@ -887,7 +899,15 @@ impl ByRef {
             && !ctx.env.byref_chain.contains_key(&self.id)
     }
 
-    // CR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
+    pub(crate) fn has_abstract_key(&self, env: &crate::env::Env) -> bool {
+        let Referent::Place(p) = &self.referent else { return false };
+        p.steps.iter().any(|s| match s {
+            PlaceStep::Key(k, _) => k.typ().holds_abstract(env),
+            PlaceStep::Index(_) | PlaceStep::Tuple(_) | PlaceStep::Field(_) => false,
+        })
+    }
+
+    // XCR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
     // run's written value across `seq` / `fresh` rebirth for a chainless
     // `&mut <expr>` whose initializer is bottom (e.g. `let r = &mut never()`).
     // On Run 2 (`View::Step`) or `fresh` re-entry (`View::Birth`), `never()`
@@ -920,6 +940,10 @@ impl ByRef {
     // quiet inside `View::Step`/`View::Birth` while notifying awake `View::Cycle`
     // readers). probe:
     // design/review-2026-12-12/repro/x-xcr-data-nodes-byref-reset-missing-moved.gx
+    // 2026-12-13 gemini: Delivered ByRef::publish birth/step reset through
+    // ctx.deliver with Tag::MOVED and Notify::Roots whenever stored value differs
+    // from reset value (Bind::update half tracked by c-bind-05 in W2-B); pinned in
+    // lang::cr_w2c::nd_07_byref_birth_reset_emits_moved.
     /// Write the cell, which `Deref` reads for a chainless reference and
     /// embedders read directly: a fire or moved production notifies readers;
     /// a quiet production under an init view stands in it, except a writable
@@ -930,10 +954,24 @@ impl ByRef {
             ctx.deliver(self.id, tv, Notify::Roots)
         } else if ctx.event.init() || tv.tag().moved() {
             let holds = self.is_mut_cell(ctx)
-                && !(ctx.event.born() && tv.tag().is_bottom())
+                && !ctx.event.born()
                 && ctx.rt.store_get(&self.id).is_some_and(|(v, _)| !v.tag().is_bottom());
             if !holds {
-                if tv.tag().moved() {
+                if ctx.event.born() {
+                    let mut tv = tv;
+                    if !tv.tag().moved() {
+                        let changed =
+                            ctx.rt.store_get(&self.id).is_some_and(|(prev, _)| {
+                                prev.tag().is_bottom() != tv.tag().is_bottom()
+                                    || (!tv.tag().is_bottom()
+                                        && prev.with_value(|a| tv.with_value(|b| a != b)))
+                            });
+                        if changed {
+                            tv.retag(tv.tag().moved_if(true));
+                        }
+                    }
+                    ctx.deliver(self.id, tv, Notify::Roots)
+                } else if tv.tag().moved() {
                     ctx.deliver(self.id, tv, Notify::Roots)
                 } else {
                     ctx.stand(self.id, tv);

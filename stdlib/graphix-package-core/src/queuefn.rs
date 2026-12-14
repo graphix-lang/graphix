@@ -3,7 +3,7 @@ use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
     Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, Gc, InitFn, LambdaId,
-    Node, Notify, Refs, Scope, Tag, TagValue, TagView, WriteTarget,
+    Node, Notify, Refs, Scope, Tag, TagValue, TagView, View, WriteTarget,
     env::Env,
     expr::{Arg, ArgKind, ExprId, StructurePattern, WrittenAt},
     image::{self, ImageBuf},
@@ -304,19 +304,25 @@ impl Apply for WrapperApply {
         if bottom.is_some() {
             delta.clear();
         }
-        for (i, bid, tv) in standing.drain(..) {
-            if ctx.event.variables.contains_key(&bid) {
-                continue;
-            }
-            match self.arg_state[i] {
-                ArgState::Unset => {
-                    ctx.stand(bid, TagValue::tagged(tv.value_cloned(), Tag::MOVED));
-                    self.arg_state[i] = ArgState::Present;
+        if !standing.is_empty() {
+            let has_pending = {
+                let s = self.state.lock();
+                s.has_in_flight(self.site) || s.queue.iter().any(|e| e.site == self.site)
+            };
+            for (i, bid, tv) in standing.drain(..) {
+                if ctx.event.variables.contains_key(&bid) {
+                    continue;
                 }
-                ArgState::Present if tv.tag().moved() => {
-                    ctx.stand(bid, tv);
+                match self.arg_state[i] {
+                    ArgState::Unset => {
+                        ctx.stand(bid, TagValue::tagged(tv.value_cloned(), Tag::MOVED));
+                        self.arg_state[i] = ArgState::Present;
+                    }
+                    ArgState::Present if tv.tag().moved() && !has_pending => {
+                        ctx.stand(bid, tv);
+                    }
+                    ArgState::Queued | ArgState::Present => (),
                 }
-                ArgState::Queued | ArgState::Present => (),
             }
         }
         if !delta.is_empty() {
@@ -375,7 +381,9 @@ impl Apply for WrapperApply {
                 write_count(ctx, w);
             }
         }
-        match self.call.update(ctx).view() {
+        let tv = self.call.update(ctx);
+        let tag = tv.tag();
+        match tv.view() {
             TagView::Fired(v) => self.out.set(TagValue::fired(v.value_cloned())),
             _ if bottom.is_some() => self.out.ride_or(bottom),
             TagView::Stale(v) if v.tag().moved() => {
@@ -386,8 +394,7 @@ impl Apply for WrapperApply {
             }
             TagView::Stale(_) => self.out.ride(),
             // the wrapped call's bottom is the wrapper's
-            TagView::FreshBottom => self.out.set_bottom(true),
-            TagView::StaleBottom => self.out.set_bottom(false),
+            TagView::FreshBottom | TagView::StaleBottom => self.out.set_bottom_as(tag),
         }
     }
 
@@ -461,6 +468,7 @@ pub(crate) struct QueueFn {
     /// The wrapped LambdaDef value, emitted as the queuefn call site's
     /// output. Built lazily once `ftyp` and `f`'s value are known.
     lambda: Option<Value>,
+    count_cell: Option<BindId>,
     top_id: ExprId,
     scope: Scope,
     out: TagValue,
@@ -476,19 +484,23 @@ impl BuiltIn for QueueFn {
             return Err(PackError::InvalidFormat);
         }
         let pop_count = i64::decode(buf)?;
-        let count_ref = Option::<BindId>::decode(buf)?.map(|c| (c, ctx.write_target(c)));
+        let count_cell = Option::<BindId>::decode(buf)?;
+        let count_ref = count_cell.map(|c| (c, ctx.write_target(c)));
         let last_written_depth = i64::decode(buf)?;
         let fid = BindId::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
         let ftyp = Option::<FnType>::decode(buf)?.map(Gc::new);
         let scope = image::scope_decode(buf)?;
         ctx.record_ref(fid, top_id);
+        if let Some(c) = count_cell {
+            ctx.record_ref(c, top_id);
+        }
         let state = Arc::new(Mutex::new(QueueState::with(
             pop_count,
             count_ref,
             last_written_depth,
         )));
-        Ok(Box::new(Self::with(state, fid, ftyp, top_id, scope)))
+        Ok(Box::new(Self::with(state, fid, ftyp, count_cell, top_id, scope)))
     }
 
     const EFFECT: Effect = Effect::Async;
@@ -511,7 +523,7 @@ impl BuiltIn for QueueFn {
         ctx.record_ref(fid, top_id);
         let ftyp = resolved.and_then(|r| extract_fn_arg_type(&ctx.env, r, a::f));
         let state = Arc::new(Mutex::new(QueueState::new()));
-        Ok(Box::new(Self::with(state, fid, ftyp, top_id, scope.clone())))
+        Ok(Box::new(Self::with(state, fid, ftyp, None, top_id, scope.clone())))
     }
 }
 
@@ -520,10 +532,33 @@ impl QueueFn {
         state: StateRef,
         fid: BindId,
         ftyp: Option<Gc<FnType>>,
+        count_cell: Option<BindId>,
         top_id: ExprId,
         scope: Scope,
     ) -> Self {
-        Self { state, fid, ftyp, lambda: None, top_id, scope, out: TagValue::phantom() }
+        Self {
+            state,
+            fid,
+            ftyp,
+            lambda: None,
+            count_cell,
+            top_id,
+            scope,
+            out: TagValue::phantom(),
+        }
+    }
+
+    fn set_count_cell(&mut self, ctx: &mut ExecCtx<'_>, next: Option<BindId>) {
+        if self.count_cell == next {
+            return;
+        }
+        if let Some(old) = self.count_cell.take() {
+            ctx.unref_var(old, self.top_id);
+        }
+        if let Some(cell) = next {
+            ctx.ref_var(cell, self.top_id);
+            self.count_cell = Some(cell);
+        }
     }
 
     fn build_lambda(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Value> {
@@ -611,26 +646,31 @@ impl Apply for QueueFn {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_queuefn::index as a;
-        if let Some(v) =
-            seam_value(from[a::count].update(ctx)).map(|tv| tv.value_cloned())
+        let count_tv = from[a::count].update(ctx);
+        let next_cell = seam_value(count_tv)
+            .and_then(|tv| tv.with_value(graphix_compiler::reference::cell));
+        self.set_count_cell(ctx, next_cell);
+        // XCR gemini for gemini: [bug/high] `QueueFn::update` polls
+        // `ExecCtx::write_target` on `#count`'s reference cell to detect when a
+        // moving place reference changes target (`s.count_ref != new_ref`), but
+        // never subscribes `QueueFn` as a reader of that cell via
+        // `ExecCtx::ref_var`. When `#count` holds a moving place reference whose
+        // argument expression does not re-fire on move (e.g. `once(&mut
+        // counts[idx])`), moving `idx` marks readers of the cell but leaves
+        // `QueueFn`'s `Prune` boundary unmarked, so walk pruning skips
+        // `QueueFn::update`, leaves the new target slot stale, and panics under
+        // `GRAPHIX_PRUNE=audit`. Subscribe to the active `#count` cell via
+        // `ExecCtx::ref_var` on bind/change and in `QueueFn::image_decode`,
+        // unsubscribe via `ExecCtx::unref_var` on change/clear and in
+        // `QueueFn::delete`, and report it in `QueueFn::refs`. probe:
+        // design/review-2026-12-12/repro/x-prune-queuefn-moving-count-ref.gx
+        // (x-prune-03)
+        // 2026-12-13 gemini: Subscribed QueueFn to active #count place reference
+        // cell via ref_var/unref_var, image_decode record_ref, refs(), and
+        // delete(); pinned in
+        // lang::cr_w2c::x_prune_03_queuefn_tracks_moving_count_ref.
+        let new_ref = next_cell.map(|c| (c, ctx.write_target(c)));
         {
-            // CR gemini for gemini: [bug/high] `QueueFn::update` polls
-            // `ExecCtx::write_target` on `#count`'s reference cell to detect when a
-            // moving place reference changes target (`s.count_ref != new_ref`), but
-            // never subscribes `QueueFn` as a reader of that cell via
-            // `ExecCtx::ref_var`. When `#count` holds a moving place reference whose
-            // argument expression does not re-fire on move (e.g. `once(&mut
-            // counts[idx])`), moving `idx` marks readers of the cell but leaves
-            // `QueueFn`'s `Prune` boundary unmarked, so walk pruning skips
-            // `QueueFn::update`, leaves the new target slot stale, and panics under
-            // `GRAPHIX_PRUNE=audit`. Subscribe to the active `#count` cell via
-            // `ExecCtx::ref_var` on bind/change and in `QueueFn::image_decode`,
-            // unsubscribe via `ExecCtx::unref_var` on change/clear and in
-            // `QueueFn::delete`, and report it in `QueueFn::refs`. probe:
-            // design/review-2026-12-12/repro/x-prune-queuefn-moving-count-ref.gx
-            // (x-prune-03)
-            let new_ref =
-                graphix_compiler::reference::cell(&v).map(|c| (c, ctx.write_target(c)));
             let mut s = self.state.lock();
             if s.count_ref != new_ref {
                 // a reference that arrives or moves is told the depth
@@ -639,8 +679,9 @@ impl Apply for QueueFn {
             }
         }
         let mut new_lambda: Option<Value> = None;
-        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
-            let tag = tv.tag();
+        let f_tv = from[a::f].update(ctx);
+        let f_tag = f_tv.tag();
+        if let Some(tv) = seam_value(f_tv) {
             let v = tv.value_cloned();
             // A lazily-built instance never saw typecheck1; the runtime
             // `f` value carries the LambdaDef to derive the type from.
@@ -649,7 +690,7 @@ impl Apply for QueueFn {
                     self.ftyp = Some(Gc::new(def.typ.reset_tvars()));
                 }
             }
-            ctx.deliver(self.fid, TagValue::tagged(v, tag), Notify::Walk);
+            ctx.deliver(self.fid, TagValue::tagged(v, f_tag), Notify::Walk);
             if self.lambda.is_none() {
                 match self.build_lambda(ctx) {
                     Ok(lv) => {
@@ -674,7 +715,7 @@ impl Apply for QueueFn {
             release(ctx, popped);
         }
         self.maybe_write_count(ctx);
-        // CR gemini for gemini: [bug/high] `QueueFn::update` unconditionally emits
+        // XCR gemini for gemini: [bug/high] `QueueFn::update` unconditionally emits
         // `TagValue::fired(v)` whenever `new_lambda` is built on first evaluation, even
         // in a late-entered `select` arm (`!ctx.event.born()`) where `from[a::f]` is
         // stale and no input fired. This violates `design/bind_driven_bodies.md`:
@@ -688,10 +729,28 @@ impl Apply for QueueFn {
         // `WrapperApply::update`. probe:
         // design/review-2026-12-12/repro/x-sleep-wake-queuefn-late-arm-and-moved.gx
         // (x-sleep-wake-09)
-        let res = if ctx.event.born() { self.lambda.clone() } else { new_lambda };
-        match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
-            None => self.out.ride(),
+        // 2026-12-13 gemini: Derived new_lambda emission tag from ctx.event.born() and
+        // f's tag in QueueFn::update (quiet on late arm entry) and guarded
+        // WrapperApply::update MOVED standing updates against pending queued calls;
+        // pinned in lang::cr_w2c::x_sleep_wake_09_queuefn_late_arm_quiet.
+        if ctx.event.view == View::Birth {
+            match &self.lambda {
+                Some(v) if !f_tag.is_bottom() => self.out.set(TagValue::fired(v.clone())),
+                _ => self.out.ride(),
+            }
+        } else if ctx.event.born() {
+            match &self.lambda {
+                Some(v) if !f_tag.is_bottom() => {
+                    let tag = if f_tag.triggers() { Tag::FIRED } else { f_tag };
+                    self.out.set(TagValue::tagged(v.clone(), tag))
+                }
+                _ => self.out.ride(),
+            }
+        } else if let Some(v) = new_lambda {
+            let tag = if f_tag.triggers() { Tag::FIRED } else { f_tag };
+            self.out.set(TagValue::tagged(v, tag))
+        } else {
+            self.out.ride()
         }
     }
 
@@ -710,10 +769,17 @@ impl Apply for QueueFn {
         Ok(())
     }
 
-    fn refs(&self, _refs: &mut Refs) {}
+    fn refs(&self, refs: &mut Refs) {
+        if let Some(c) = self.count_cell {
+            refs.read(c);
+        }
+    }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         ctx.release_var(self.fid, self.top_id);
+        if let Some(c) = self.count_cell.take() {
+            ctx.unref_var(c, self.top_id);
+        }
         if let Some(def) =
             self.lambda.as_ref().and_then(|l| l.downcast_ref::<LambdaDef>())
         {

@@ -995,7 +995,7 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
     })
 }
 
-// CR gemini for gemini: [bug/high] `bottom_of`, `Resident::set_bottom`, `Uniq::update`,
+// XCR gemini for gemini: [bug/high] `bottom_of`, `Resident::set_bottom`, `Uniq::update`,
 // `CachedVals::update` (`Invocation::Bottom`), and `WrapperApply::update` in `queuefn`
 // collapse bottom input tags to a single boolean (`triggers()`), discarding
 // `Tag::MOVED`. Whenever an input transitions quietly to bottom on wake
@@ -1008,19 +1008,28 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
 // `Uniq::update`, `CachedVals::update` (`Invocation::Bottom`), and
 // `WrapperApply::update`. probe:
 // design/review-2026-12-12/repro/x-sleep-wake-core-bottom-of-moved.gx (x-sleep-wake-08)
+// 2026-12-13 gemini: Preserved Tag::MOVED across bottom_of,
+// Resident::set_bottom_as/eclipse/ride_or, Invocation::Bottom(Tag), CachedVals::update,
+// CachedArgsAsync, Uniq, Range, WrapperApply, and PrintCall::update (matching W2-D
+// x-sleep-wake-06 JIT SiteDispatch::Io); pinned in lang::cr_w2c::x_sleep_wake_08_* and
+// x_sleep_wake_06_*.
 /// The production of a raw builtin whose consumed values are `tags`
 /// (a trigger's fire is not a value), when any of them is bottom: a
 /// bottom (a fresh one if any bottom fired), which the builtin returns
 /// where it would ride. Pair with [`Resident`] so the first ride after a
 /// returned bottom carries [`Tag::MOVED`].
 pub fn bottom_of(tags: impl IntoIterator<Item = Tag>) -> Option<&'static TagValue> {
-    let mut bottom = None;
+    let mut any = false;
+    let mut trig = false;
+    let mut moved = false;
     for t in tags {
         if t.is_bottom() {
-            bottom = Some(bottom.unwrap_or(false) || t.triggers());
+            any = true;
+            trig |= t.triggers();
+            moved |= t.moved();
         }
     }
-    bottom.map(TagValue::bottom_null)
+    any.then(|| TagValue::bottom_null_as(trig, moved))
 }
 
 /// The resident output of a raw builtin whose consumed inputs can go
@@ -1048,13 +1057,23 @@ impl Resident {
         self.out.set_bottom(trig)
     }
 
+    pub fn set_bottom_as(&mut self, tag: Tag) -> &TagValue {
+        self.eclipsed = false;
+        self.out.set_bottom_as(tag)
+    }
+
     pub fn eclipse(
         &mut self,
         tags: impl IntoIterator<Item = Tag>,
     ) -> Option<&'static TagValue> {
         let bottom = bottom_of(tags)?;
+        let first = !self.eclipsed && !self.out.tag().is_bottom();
         self.eclipsed = !self.out.tag().is_bottom();
-        Some(bottom)
+        Some(if first && !bottom.tag().triggers() {
+            TagValue::bottom_null_as(false, true)
+        } else {
+            bottom
+        })
     }
 
     pub fn ride(&mut self) -> &TagValue {
@@ -1068,8 +1087,13 @@ impl Resident {
     pub fn ride_or(&mut self, bottom: Option<&'static TagValue>) -> &TagValue {
         match bottom {
             Some(b) => {
+                let first = !self.eclipsed && !self.out.tag().is_bottom();
                 self.eclipsed = !self.out.tag().is_bottom();
-                b
+                if first && !b.tag().triggers() {
+                    TagValue::bottom_null_as(false, true)
+                } else {
+                    b
+                }
             }
             None => self.ride(),
         }
@@ -1126,9 +1150,9 @@ pub enum Invocation {
     Quiet,
     /// an argument fired and every argument holds a value
     Fired,
-    /// an argument is bottom, so the invocation is: freshly when an
-    /// argument fired or tainted this cycle (design/dense_delivery.md R3)
-    Bottom { fresh: bool },
+    /// an argument is bottom, so the invocation is, carrying the joined
+    /// production tag (triggers and `Tag::MOVED` preserved)
+    Bottom(Tag),
 }
 
 /// A runtime variable a builtin answers through, and the expression that
@@ -1921,10 +1945,10 @@ impl CachedVals {
     /// its slot silently; a tainted one marks the slot's tag but keeps the
     /// value) and say what that means for the invocation.
     pub fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> Invocation {
-        let triggered = self.update_full(ctx, from).is_some_and(|t| t.triggers());
+        let prod = self.update_full(ctx, from);
         if self.any_bottom() {
-            Invocation::Bottom { fresh: triggered }
-        } else if triggered {
+            Invocation::Bottom(prod.unwrap_or(Tag::STALE_BOTTOM))
+        } else if prod.is_some_and(|t| t.triggers()) {
             Invocation::Fired
         } else {
             Invocation::Quiet
@@ -2881,20 +2905,31 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
                 let sleeps = k.lock().sleeps;
                 (k, sleeps, T::reclaim(&args))
             });
-            let aborted = self.abort.get_or_insert_with(Abort::new).rx.clone();
+            let aborted = kept
+                .is_none()
+                .then(|| self.abort.get_or_insert_with(Abort::new).rx.clone());
             let eval = std::panic::AssertUnwindSafe(T::eval(args)).catch_unwind();
             ctx.rt.spawn_var(async move {
-                let v = match future::select(std::pin::pin!(eval), aborted).await {
-                    future::Either::Left((Ok(v), _)) => v,
+                let outcome = match aborted {
+                    Some(aborted) => {
+                        match future::select(std::pin::pin!(eval), aborted).await {
+                            future::Either::Left((res, _)) => Some(res),
+                            future::Either::Right(_) => None,
+                        }
+                    }
+                    None => Some(eval.await),
+                };
+                let v = match outcome {
+                    Some(Ok(v)) => v,
                     // a panicking eval still answers, so the site runs its next call
-                    future::Either::Left((Err(_), _)) => {
+                    Some(Err(_)) => {
                         log::error!(target: graphix_compiler::FAILURE_TARGET, "{} panicked", T::NAME);
                         match &panic_tag {
                             Some(tag) => errf!(tag.clone(), "{} panicked", T::NAME),
                             None => PANICKED.clone(),
                         }
                     }
-                    future::Either::Right(_) => ABORTED.clone(),
+                    None => ABORTED.clone(),
                 };
                 match kept {
                     None => (id, v),
@@ -2928,7 +2963,7 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         match res {
             Some(v) => self.out.set(TagValue::fired(v)),
             None => match invocation {
-                Invocation::Bottom { fresh } => self.out.set_bottom(fresh),
+                Invocation::Bottom(tag) => self.out.set_bottom_as(tag),
                 Invocation::Quiet | Invocation::Fired => self.out.ride(),
             },
         }
@@ -2948,7 +2983,7 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
-    // CR claude for gemini: [bug/high] `CachedArgsAsync::delete` runs `release` ->
+    // XCR claude for gemini: [bug/high] `CachedArgsAsync::delete` runs `release` ->
     // `drop_calls`, which drops `self.abort` and aborts calls in flight even when the
     // eval is not `EvalCachedAsync::CANCEL_SAFE` (`self.kept.is_some()`), because every
     // spawned task selects on `aborted`. Unlike `CachedArgsAsync::sleep` (which leaves
@@ -2963,6 +2998,10 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
     // `KeptReplies::reclaim_all` in `drop_calls` reclaims their replies cleanly. probe:
     // design/review-2026-12-12/repro/x-node-contract-delete-aborts-read-exact.gx
     // (x-node-contract-01)
+    // 2026-12-13 gemini: Skipped abort select when self.kept.is_some() (!CANCEL_SAFE)
+    // in CachedArgsAsync so delete lets in-flight futures finish and
+    // KeptReplies::reclaim_all returns unread bytes cleanly; pinned in
+    // lang::cr_w2c::x_node_contract_01_fresh_delete_reclaims_read_exact_bytes.
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
@@ -3266,17 +3305,49 @@ fn fc_all(args: &[Value]) -> Option<Value> {
 /// compared by what they name, as `==` compares them.
 #[derive(Debug, Default)]
 pub(crate) struct AllEv {
-    /// the argument type, when it holds references
-    refs: Option<Type>,
+    /// per-argument types, when any argument may hold references
+    refs: Option<Box<[Type]>>,
+}
+
+impl AllEv {
+    fn ref_types(env: &Env, from: &[Node]) -> Option<Box<[Type]>> {
+        from.iter()
+            .any(|n| n.typ().compares_refs(env))
+            .then(|| from.iter().map(|n| n.typ().clone()).collect())
+    }
 }
 
 impl ImageState for AllEv {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        self.refs.encode(buf)
+        match &self.refs {
+            None => false.encode(buf),
+            Some(ts) => {
+                true.encode(buf)?;
+                encode_varint(ts.len() as u64, buf);
+                for t in ts {
+                    t.encode(buf)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn image_decode(_ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
-        Ok(Self { refs: Pack::decode(buf)? })
+        let refs = match bool::decode(buf)? {
+            false => None,
+            true => {
+                let n = decode_varint(buf)? as usize;
+                if n > netidx_core::pack::MAX_VEC {
+                    return Err(PackError::TooBig);
+                }
+                let mut ts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ts.push(Type::decode(buf)?);
+                }
+                Some(ts.into_boxed_slice())
+            }
+        };
+        Ok(Self { refs })
     }
 }
 
@@ -3294,8 +3365,7 @@ impl EvalCached for AllEv {
         from: &[Node],
         _top_id: ExprId,
     ) -> Self {
-        use crate::sig::core_all::index as a;
-        // CR gemini for gemini: [bug/high] `AllEv::init` inspects only the first
+        // XCR gemini for gemini: [bug/high] `AllEv::init` inspects only the first
         // argument's type (`from.get(a::a)`) and `AllEv::eval` passes that single
         // `Type` to `ExecCtx::ref_targets` for every variadic argument. When the first
         // argument is `r: &i64` and a later argument is `x: [&i64, Array<&i64>] = [r]`
@@ -3307,18 +3377,22 @@ impl EvalCached for AllEv {
         // encode/decode accordingly. probe:
         // design/review-2026-12-12/repro/x-xcr-data-nodes-all-asymmetric-ref-eq.gx
         // (x-xcr-data-nodes-09)
-        let refs = from.get(a::a).map(|n| n.typ()).filter(|t| t.compares_refs(&ctx.env));
-        Self { refs: refs.cloned() }
+        // 2026-12-13 gemini: Stored per-argument types Box<[Type]> in AllEv (with
+        // updated ImageState codec and with_value_hooks) so each variadic argument
+        // normalizes under its own type; pinned in
+        // lang::cr_w2c::x_xcr_data_nodes_09_all_asymmetric_ref_eq.
+        Self { refs: Self::ref_types(&ctx.env, from) }
     }
 
     fn eval(&mut self, ctx: &mut ExecCtx<'_>, from: &CachedVals) -> Option<Value> {
         use crate::sig::core_all::index as a;
-        let Some(t) = &self.refs else { return fast_eval(ctx, fc_all, from) };
+        let Some(typs) = &self.refs else { return fast_eval(ctx, fc_all, from) };
         let hd = from.value(a::a)?;
-        let named = ctx.ref_targets(t, hd);
-        for v in from.values().skip(a::args) {
+        let hd_t = typs.get(a::a)?;
+        let named = ctx.ref_targets(hd_t, hd);
+        for (t, v) in typs.iter().zip(from.values()).skip(a::args) {
             let v = ctx.ref_targets(t, v?);
-            if !coretraits::with_hooks(ctx, || v == named) {
+            if !coretraits::with_value_hooks(ctx, || v == named) {
                 return None;
             }
         }
@@ -3512,7 +3586,7 @@ impl Apply for Filter {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_filter::index as a;
-        // CR gemini for gemini: [bug/high] `Filter::update` (and `Group::update` in
+        // XCR gemini for gemini: [bug/high] `Filter::update` (and `Group::update` in
         // `graphix-package-array`) silently ignore `from[a::f]` transitioning to
         // bottom: both only update `self.pred` inside `if let Some(tv) =
         // seam_value(...)` and omit `f`'s tag from `self.out.eclipse` / `bottom_of`.
@@ -3524,17 +3598,27 @@ impl Apply for Filter {
         // is bottom in both `Filter::update` and `Group::update`. probe:
         // design/review-2026-12-12/repro/x-sleep-wake-filter-group-fn-bottom.gx
         // (x-sleep-wake-11)
-        if let Some(tv) = seam_value(from[a::f].update(ctx)) {
+        // 2026-12-13 gemini: Tracked predicate f's bottom tag in Filter::update and
+        // array::Group::update (moving GroupInFlight::Sent -> Resend on f bottom) so
+        // both go bottom with MOVED and stop using dead predicates; pinned in
+        // lang::cr_w2c::x_sleep_wake_11_filter_and_group_predicate_bottom.
+        let f = from[a::f].update(ctx);
+        let f_tag = f.tag();
+        if let Some(tv) = seam_value(f) {
             self.pred.feed_fn(ctx, tv.clone());
         }
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
+        if f_tag.is_bottom() {
+            self.pending = None;
+            return self.out.eclipse([f_tag, x_tag]).expect("f is bottom");
+        }
         if let Some(tv) = seam_value(x) {
             self.pending = Some(tv.value_cloned());
             self.pred.feed_arg(ctx, 0, tv.clone());
         }
         let pred = self.pred.update(ctx);
-        if let Some(bottom) = self.out.eclipse([x_tag, pred.tag()]) {
+        if let Some(bottom) = self.out.eclipse([f_tag, x_tag, pred.tag()]) {
             return bottom;
         }
         let res = seam_tick(pred).and_then(|b| match b.value_cloned() {
@@ -3926,7 +4010,7 @@ impl Apply for Range {
         match delivered {
             Some(v) => self.out.set(TagValue::fired(v)),
             None => match invocation {
-                Invocation::Bottom { fresh } => self.out.set_bottom(fresh),
+                Invocation::Bottom(tag) => self.out.set_bottom_as(tag),
                 _ => self.out.ride(),
             },
         }
@@ -4021,11 +4105,8 @@ impl Apply for Throttle {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        // A fired duration retunes the wait; any value-bearing delivery
-        // of the throttled arg lands in `last_v`, but only a fired one
-        // is an event to throttle.
-        // a standing rate this throttle has not taken (a sibling consumed
-        // its fire) is taken as a fired one is
+        // A standing or fired duration retunes the wait; only a fired
+        // delivery of the throttled arg is an event to throttle.
         use crate::sig::core_throttle::index as a;
         let rate = from[a::rate].update(ctx);
         let rate_tag = rate.tag();
@@ -4040,7 +4121,7 @@ impl Apply for Throttle {
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         let mut up1 = false;
-        // CR gemini for gemini: [bug/high] `Throttle::update` and `AfterIdle::update`
+        // XCR gemini for gemini: [bug/high] `Throttle::update` and `AfterIdle::update`
         // in `graphix-package-sys` overwrite `self.last_v` on every non-bottom
         // `seam_value` even when `tv.is_fired()` is false, so a value that changed
         // while the arm slept (`Tag::MOVED` / standing on wake) silently replaces the
@@ -4053,8 +4134,13 @@ impl Apply for Throttle {
         // timer rather than emitting synchronously on wake. probe:
         // design/review-2026-12-12/repro/x-sleep-wake-throttle-after-idle-wake.gx
         // (x-sleep-wake-10)
-        if let Some(tv) = seam_value(x) {
-            up1 = tv.is_fired();
+        // 2026-12-13 gemini: Guarded last_v updates with seam_tick in Throttle::update
+        // and AfterIdle::update (keeping initial timeout_up fallback), and armed a
+        // timer on Run::Held wake in Throttle::update instead of emitting
+        // synchronously; pinned in
+        // lang::cr_w2c::x_sleep_wake_10_throttle_and_after_idle_preserve_held_on_wake.
+        if let Some(tv) = seam_tick(x) {
+            up1 = true;
             self.last_v = Some(tv.value_cloned());
         }
         // a value held for a timer delivers; a bottom stands in place of
@@ -4098,7 +4184,15 @@ impl Apply for Throttle {
             }
         }
         if let Run::Held { last } = self.run {
-            maybe_schedule!(last)
+            let rem =
+                self.wait.saturating_sub(Instant::now().saturating_duration_since(last));
+            let tid = BindId::new();
+            ctx.ref_var(tid, self.top_id);
+            ctx.rt.set_timer(tid, rem);
+            self.run = Run::Pending { last, tid };
+            if !up1 {
+                ride!()
+            }
         }
         if up1 {
             match self.run {
@@ -4284,7 +4378,7 @@ impl Apply for Uniq {
         // is new
         if tv.tag().is_bottom() {
             *last = None;
-            return out.set_bottom(tv.tag().triggers());
+            return out.set_bottom_as(tv.tag());
         }
         let Some(v) = seam_tick(tv).map(|tv| tv.value_cloned()) else {
             return out.ride();
@@ -4507,22 +4601,32 @@ impl<const DEST: usize, const MSG: usize> Apply for PrintCall<DEST, MSG> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let dest = from[DEST].update(ctx);
-        let dest_bottom = dest.is_bottom();
+        let dest_tag = dest.tag();
         if let Some(d) =
             seam_value(dest).and_then(|tv| tv.value_cloned().cast_to::<LogDest>().ok())
         {
             self.dest = d;
         }
         let msg = from[MSG].update(ctx);
-        let tag = msg.tag();
+        let msg_tag = msg.tag();
         let v = match seam_value(msg) {
-            Some(tv) if !dest_bottom => tv.value_cloned(),
-            _ => return self.out.set_bottom_as(tag),
+            Some(tv) if !dest_tag.is_bottom() => tv.value_cloned(),
+            _ => {
+                let btag =
+                    if dest_tag.is_bottom() { msg_tag.join(dest_tag) } else { msg_tag };
+                return self.out.set_bottom_as(btag);
+            }
         };
-        if tag.is_fired() {
+        if msg_tag.is_fired() {
             self.printer.emit(ctx, self.dest, from[MSG].spec(), from[MSG].typ(), &v);
         }
-        self.out.set(TagValue::tagged(self.printer.result(&v), tag))
+        let out_tag = if msg_tag.is_fired() {
+            msg_tag
+        } else {
+            Tag::STALE
+                .moved_if(msg_tag.moved() || dest_tag.triggers() || dest_tag.moved())
+        };
+        self.out.set(TagValue::tagged(self.printer.result(&v), out_tag))
     }
 
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}

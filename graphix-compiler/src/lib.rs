@@ -63,14 +63,17 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
+use bytes::{Buf, BufMut};
 pub use enumflags2::BitFlags;
 use expr::{Attr, Expr, ExprKind, Told};
 use log::{info, warn};
+use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
 use node::compiler;
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::{global::Pool, local::LPooled};
+use serde_derive::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::{
     any::Any,
@@ -214,6 +217,9 @@ pub struct Event {
     /// callee, a reference took a target, or a reader was dropped
     /// (`node::wake::TrackedFires::evaluated`).
     pub(crate) learned: bool,
+    /// Private evaluation whose local bindings cannot escape (e.g.
+    /// `PureRunner::eval`): suppress cross-root `Notify::Roots` queuing.
+    pub(crate) local_only: bool,
 }
 
 const FEW_LATE: usize = 8;
@@ -344,6 +350,7 @@ impl Event {
             root: None,
             late: None,
             learned: false,
+            local_only: false,
         }
     }
 
@@ -392,24 +399,34 @@ impl Event {
             root: self.root,
             late: self.late.clone(),
             learned: false,
+            local_only: false,
         }
     }
 
     /// Apply what the forked branch's event `child` delivered.
     pub(crate) fn merge(&mut self, child: Self) {
-        let Self { view: _, variables, custom: _, root: _, late: _, learned } = child;
+        let Self {
+            view: _,
+            variables,
+            custom: _,
+            root: _,
+            late: _,
+            learned,
+            local_only: _,
+        } = child;
         self.variables.merge(variables);
         self.learned |= learned;
     }
 
     pub fn clear(&mut self) {
-        let Self { view, variables, custom, root, late, learned } = self;
+        let Self { view, variables, custom, root, late, learned, local_only } = self;
         *view = View::Cycle;
         variables.clear();
         custom.lock().clear();
         *root = None;
         *late = None;
         *learned = false;
+        *local_only = false;
     }
 }
 
@@ -498,7 +515,7 @@ impl Refs {
 
     /// Record a read of `id`, triggering unless under a sample's right
     /// side.
-    pub(crate) fn read(&mut self, id: BindId) {
+    pub fn read(&mut self, id: BindId) {
         self.refed.insert(id);
         if self.banked == 0 {
             self.triggering.insert(id);
@@ -1210,6 +1227,154 @@ pub(crate) struct DefAssertion {
     pub(crate) said: bool,
 }
 
+impl graphix_types::tracked::SameValue for DefAssertion {
+    fn same_value(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.said == other.said
+            && self.flags == other.flags
+            && self.spec == other.spec
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct UnresolvedTraitCalls(
+    pub(crate) SmallVec<[(crate::env::TraitMethodRef, Option<Type>); 2]>,
+);
+
+impl graphix_types::tracked::SameValue for UnresolvedTraitCalls {
+    fn same_value(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl UnresolvedTraitCalls {
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        let mut out = self.0.clone();
+        for item in other.0.iter() {
+            if !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        Self(out)
+    }
+}
+
+impl Pack for UnresolvedTraitCalls {
+    fn encoded_len(&self) -> usize {
+        use netidx_core::pack::varint_len;
+        varint_len(self.0.len() as u64)
+            + self
+                .0
+                .iter()
+                .map(|(tm, t)| tm.encoded_len() + t.encoded_len())
+                .sum::<usize>()
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        netidx_core::pack::encode_varint(self.0.len() as u64, buf);
+        for (tm, t) in self.0.iter() {
+            tm.encode(buf)?;
+            t.encode(buf)?;
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        let n = netidx_core::pack::decode_varint(buf)? as usize;
+        let mut out = SmallVec::with_capacity(crate::image::prealloc(n));
+        for _ in 0..n {
+            let tm = crate::env::TraitMethodRef::decode(buf)?;
+            let t = Option::<Type>::decode(buf)?;
+            out.push((tm, t));
+        }
+        Ok(Self(out))
+    }
+}
+
+netidx_core::atomic_id!(DefAssertionId);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DefAssertions(TrackedMap<DefAssertionId, DefAssertion>);
+
+impl DefAssertions {
+    pub(crate) fn push(&mut self, a: DefAssertion) {
+        self.0.insert(DefAssertionId::new(), a);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&DefAssertion) -> bool) {
+        self.0.retain(|_, a| keep(a));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &DefAssertion> {
+        self.0.iter().map(|(_, a)| a)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = DefAssertion>) {
+        for a in iter {
+            self.push(a);
+        }
+    }
+
+    pub(crate) fn find_key(
+        &self,
+        mut pred: impl FnMut(&DefAssertion) -> bool,
+    ) -> Option<DefAssertionId> {
+        self.0.iter().find(|(_, a)| pred(a)).map(|(k, _)| *k)
+    }
+
+    pub(crate) fn keys_sorted(&self) -> LPooled<Vec<DefAssertionId>> {
+        let mut ks: LPooled<Vec<DefAssertionId>> =
+            self.0.iter().map(|(k, _)| *k).collect();
+        ks.sort_unstable();
+        ks
+    }
+
+    pub(crate) fn to_vec_sorted(&self) -> Vec<DefAssertion> {
+        let mut pairs: LPooled<Vec<(DefAssertionId, DefAssertion)>> =
+            self.0.iter().map(|(k, a)| (*k, a.clone())).collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        pairs.drain(..).map(|(_, a)| a).collect()
+    }
+
+    pub(crate) fn get(&self, id: &DefAssertionId) -> Option<&DefAssertion> {
+        self.0.get(id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &DefAssertionId) -> Option<&mut DefAssertion> {
+        self.0.get_mut(id)
+    }
+
+    pub(crate) fn remove(&mut self, id: &DefAssertionId) -> Option<DefAssertion> {
+        self.0.remove(id)
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self(self.0.fork())
+    }
+
+    pub(crate) fn join(&mut self, fork: Self) {
+        self.0.join_with(fork.0, |mine, theirs| match (mine, theirs) {
+            (Some(a), Some(b)) => Some(DefAssertion {
+                kind: if a.kind == DefAssertionKind::TailLoop
+                    || b.kind == DefAssertionKind::TailLoop
+                {
+                    DefAssertionKind::TailLoop
+                } else {
+                    a.kind
+                },
+                said: a.said || b.said,
+                ..a.clone()
+            }),
+            _ => None,
+        });
+    }
+}
+
 /// Trait implemented by graphix attributes (`#[name]`; arguments are refused).
 pub trait Attribute {
     /// The bare attribute name (`native` for `#[native]`); a flat
@@ -1468,7 +1633,7 @@ pub(crate) enum ResolvingMatch {
     DepthCap,
 }
 
-// CR gemini for gemini: [bug/critical] `same_param_types` compares only `args` and
+// XCR gemini for gemini: [bug/critical] `same_param_types` compares only `args` and
 // `vargs`, ignoring `rtype` and `throws`. When a return-type-polymorphic recursive
 // function calls itself with identical parameter types but a different return type
 // (such as `fn<'a: Concrete + Number + Singleton>(self, n: i64) -> ['a, string]`
@@ -1481,6 +1646,10 @@ pub(crate) enum ResolvingMatch {
 // `same_param_types` and verify return ABI/type consistency in
 // `self_calls_abi_consistent`. probe:
 // design/review-2026-12-12/repro/c-lib-poly-rec-rtype.gx (c-lib-01)
+// 2026-12-13 gemini: Compared resolved rtype and throws in same_param_types (matching
+// W2-D return-ABI check in self_calls_abi_consistent); unit-tested in
+// lib::tests::same_param_types_distinguishes_rtype_and_throws and pinned in
+// lang::cr_w2c::c_lib_01_poly_rec_rtype_agrees_across_modes.
 fn same_param_types(a: &FnType, b: &FnType) -> bool {
     a.args.len() == b.args.len()
         && a.args
@@ -1492,6 +1661,8 @@ fn same_param_types(a: &FnType, b: &FnType) -> bool {
             (None, None) => true,
             _ => false,
         }
+        && a.rtype.resolve_tvars() == b.rtype.resolve_tvars()
+        && a.throws.resolve_tvars() == b.throws.resolve_tvars()
 }
 
 impl CompileCtx {
@@ -1692,9 +1863,17 @@ pub struct CompileCtx {
     pub(crate) static_callees: Arc<StaticCallees>,
     /// Direct reads of unwritten `let` initializers (static callees included),
     /// recorded by analysis so `seq`/`seqq` planning closes reads transitively
-    /// across compile batches and dynamic closures. `forget_binding` removes
+    /// across compile batches and dynamic closures. `delete_binding` removes
     /// deleted ids.
-    pub(crate) bind_reads: Arc<Mutex<nohash::IntMap<BindId, analysis::BindReads>>>,
+    pub(crate) bind_reads: Mutex<TrackedMap<BindId, analysis::BindReads>>,
+    /// Trait method calls left unresolved by `def_body_facts`, by definition,
+    /// so `callback_facts` and uncalled `assertion_failure` resolve them once
+    /// impls are registered instead of treating them as `PURE`.
+    pub(crate) unresolved_trait_calls: Mutex<TrackedMap<LambdaId, UnresolvedTraitCalls>>,
+    /// Lexical scopes of dynamic modules compiled in this session, including
+    /// those nested inside lambdas, so `settle_input` keeps enclosing block
+    /// bindings surviving across dynamic loads.
+    pub(crate) dyn_module_scopes: TrackedSet<ModPath>,
     /// The lets each block being compiled writes, by statement and name.
     pub(crate) written: node::BlockWrites,
     /// Per block being compiled that declares types, innermost last: its
@@ -1756,7 +1935,7 @@ pub struct CompileCtx {
     /// ([`check_pending_names`]).
     pub(crate) pending_names: Vec<Pending>,
     /// Pending definition assertions; see [`DefAssertion`].
-    pub(crate) def_assertions: Arc<Mutex<Vec<DefAssertion>>>,
+    pub(crate) def_assertions: Mutex<DefAssertions>,
     /// Registry attributes recorded this `compile_stmt`; each must be
     /// dispatched or absorbed by the fusion walk, or the statement errors.
     pub(crate) attr_census: Mutex<Vec<Expr>>,
@@ -1915,7 +2094,9 @@ impl CompileCtx {
             batch_connect_targets: self.batch_connect_targets.fork(),
             connect_targets: self.connect_targets.fork(),
             static_callees: self.static_callees.clone(),
-            bind_reads: self.bind_reads.clone(),
+            bind_reads: Mutex::new(self.bind_reads.lock().fork()),
+            unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
+            dyn_module_scopes: self.dyn_module_scopes.fork(),
             written: self.written.fork(),
             block_typedefs: self.block_typedefs.clone(),
             declared_returns: AHashSet::new(),
@@ -1933,7 +2114,7 @@ impl CompileCtx {
             body: self.body.clone(),
             pending_imports: Vec::new(),
             pending_names: Vec::new(),
-            def_assertions: Arc::new(Mutex::new(Vec::new())),
+            def_assertions: Mutex::new(self.def_assertions.lock().fork()),
             attr_census: Mutex::new(Vec::new()),
             attr_dispatched: Mutex::new(IntSet::default()),
             attr_absorbed: Mutex::new(IntSet::default()),
@@ -1945,6 +2126,18 @@ impl CompileCtx {
             partial_env: None,
             fusion: self.fusion.fork(),
         }
+    }
+
+    pub(crate) fn push_def_assertion(&self, a: DefAssertion) {
+        let mut pending = self.def_assertions.lock();
+        if !pending.iter().any(|p| p.id == a.id && p.kind == a.kind) {
+            pending.push(a);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_def_assertions_for(&self, id: LambdaId) {
+        self.def_assertions.lock().retain(|a| a.id != id);
     }
 
     /// Run `f`, a forked task's work, on this thread under the profile
@@ -1970,7 +2163,9 @@ impl CompileCtx {
             batch_connect_targets,
             connect_targets,
             static_callees: _,
-            bind_reads: _,
+            bind_reads,
+            unresolved_trait_calls,
+            dyn_module_scopes,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -2006,14 +2201,25 @@ impl CompileCtx {
         self.bind_to_lambda.join(bind_to_lambda);
         self.batch_connect_targets.join(batch_connect_targets);
         self.connect_targets.join(connect_targets);
+        self.bind_reads.lock().join_with(bind_reads.into_inner(), |mine, theirs| match (
+            mine, theirs,
+        ) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            _ => None,
+        });
+        self.unresolved_trait_calls.lock().join_with(
+            unresolved_trait_calls.into_inner(),
+            |mine, theirs| match (mine, theirs) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                _ => None,
+            },
+        );
+        self.dyn_module_scopes.join(dyn_module_scopes);
         self.builtin_bindings.join(builtin_bindings);
         self.fn_forward_resolutions.join(fn_forward_resolutions);
         self.pending_imports.extend(pending_imports);
         self.pending_names.extend(pending_names);
-        if !Arc::ptr_eq(&self.def_assertions, &def_assertions) {
-            let joined = mem::take(&mut *def_assertions.lock());
-            self.def_assertions.lock().extend(joined);
-        }
+        self.def_assertions.lock().join(def_assertions.into_inner());
         self.attr_census.lock().extend(attr_census.into_inner());
         self.attr_dispatched.lock().extend(attr_dispatched.into_inner());
         self.attr_absorbed.lock().extend(attr_absorbed.into_inner());
@@ -2318,7 +2524,9 @@ impl ExecState {
                 batch_connect_targets: TrackedSet::default(),
                 connect_targets: TrackedSet::default(),
                 static_callees: Arc::new(StaticCallees::default()),
-                bind_reads: Arc::new(Mutex::new(nohash::IntMap::default())),
+                bind_reads: Mutex::new(TrackedMap::default()),
+                unresolved_trait_calls: Mutex::new(TrackedMap::default()),
+                dyn_module_scopes: TrackedSet::default(),
                 written: node::BlockWrites::default(),
                 block_typedefs: Vec::new(),
                 declared_returns: AHashSet::new(),
@@ -2336,7 +2544,7 @@ impl ExecState {
                 body: None,
                 pending_imports: Vec::new(),
                 pending_names: Vec::new(),
-                def_assertions: Arc::new(Mutex::new(Vec::new())),
+                def_assertions: Mutex::new(DefAssertions::default()),
                 attr_census: Mutex::new(Vec::new()),
                 attr_dispatched: Mutex::new(IntSet::default()),
                 attr_absorbed: Mutex::new(IntSet::default()),
@@ -2430,7 +2638,7 @@ impl<'a> ExecCtx<'a> {
     /// while it is a place whose address is bottom.
     pub fn write_target(&self, cell: BindId) -> Option<WriteTarget> {
         match self.rt.ref_path(&cell) {
-            // CR gemini for gemini: [bug/high] `ExecCtx::write_target` returns
+            // XCR gemini for gemini: [bug/high] `ExecCtx::write_target` returns
             // `WriteTarget::Place(*root, path.clone())` even when `path` is empty, as
             // produced by `&mut *r`. `ConnectDeref` then routes `*s <- v` through
             // `GXRt::patch_var` into `GX::deliver`'s `VarUpdate::Patch` arm, which
@@ -2441,6 +2649,13 @@ impl<'a> ExecCtx<'a> {
             // `path.is_empty()`, and treat an empty path in `GX::deliver`'s
             // `VarUpdate::Patch` arm as setting the root directly. probe:
             // design/review-2026-12-12/repro/c-bind-bare-deref-never.gx (c-bind-06)
+            // 2026-12-13 gemini: Returned WriteTarget::Bind(*root) in
+            // ExecCtx::write_target when path.is_empty() (paired with W2-E GX::deliver
+            // empty-path handling); pinned in
+            // lang::cr_w2c::c_bind_06_bare_deref_write_over_never.
+            Some(node::place::RefPath::At(root, path)) if path.is_empty() => {
+                Some(WriteTarget::Bind(*root))
+            }
             Some(node::place::RefPath::At(root, path)) => {
                 Some(WriteTarget::Place(*root, path.clone()))
             }
@@ -2453,26 +2668,37 @@ impl<'a> ExecCtx<'a> {
     /// replaced by what it names, `[&root, step..]` (a reference's value
     /// is its own cell): equal results mean equal values, references
     /// equal when they name one place.
-    pub fn ref_targets(&self, t: &Type, v: &Value) -> Value {
-        self.ref_targets_with(t, v, &mut |_| ())
+    pub fn ref_targets(&mut self, t: &Type, v: &Value) -> Value {
+        self.ref_targets_with(t, v, None)
     }
 
     /// [`Self::ref_targets`], also recording every moving place reference
     /// cell encountered into `cells` (deduplicated).
     pub(crate) fn ref_targets_collecting(
-        &self,
+        &mut self,
         t: &Type,
         v: &Value,
         cells: &mut SmallVec<[BindId; 4]>,
     ) -> Value {
-        self.ref_targets_with(t, v, &mut |cell| {
-            if self.rt.ref_path(&cell).is_some() && !cells.contains(&cell) {
-                cells.push(cell);
-            }
-        })
+        self.ref_targets_with(t, v, Some(cells))
     }
 
-    // CR gemini for gemini: [bug/high] `ExecCtx::ref_targets` and
+    fn resolve_ref_cell(&self, cell: BindId) -> Value {
+        use node::place::Step;
+        let (root, path) = node::bind::ref_target(self, cell);
+        let root = self.rt.var_of(root).id();
+        let steps = path.iter().map(|s| match s {
+            Step::Index(i) => Value::I64(*i),
+            Step::Field(f) => Value::String(f.clone()),
+            Step::Key(k, _) => k.clone(),
+        });
+        // the root as a reference, which no data carries: the form
+        // equals no array of numbers
+        let target = std::iter::once(reference::reference(root, None)).chain(steps);
+        Value::Array(ValArray::from_iter(target))
+    }
+
+    // XCR gemini for gemini: [bug/high] `ExecCtx::ref_targets` and
     // `ExecCtx::ref_targets_collecting` (called by `Equality::Targets` in `node::op`,
     // `AllEv::eval`, and `Uniq::update`) invoke `Type::map_refs` outside
     // `coretraits::with_value_hooks`. Inside `Type::map_refs` (`typ::cast`) and
@@ -2488,30 +2714,82 @@ impl<'a> ExecCtx<'a> {
     // so a non-total user `Ord` cannot panic the bulk sort. probe:
     // design/review-2026-12-12/repro/x-rerun-2-map-ref-targets-custom-ord-eq.gx
     // (t-rep-03)
+    // 2026-12-13 gemini: Pre-resolved ref cells and armed coretraits::with_value_hooks
+    // around ref_targets/ref_targets_collecting, and added rep::build_map using
+    // pair-by-pair insert_cow when value hooks are loaned; pinned in
+    // lang::cr_w2c::t_rep_03_map_ref_targets_preserves_custom_ord.
     fn ref_targets_with(
-        &self,
+        &mut self,
         t: &Type,
         v: &Value,
-        on_cell: &mut dyn FnMut(BindId),
+        mut cells: Option<&mut SmallVec<[BindId; 4]>>,
     ) -> Value {
-        use node::place::Step;
-        t.map_refs(&self.env, v, &mut |r| match node::bind::ref_cell(r) {
-            Some(cell) => {
-                on_cell(cell);
-                let (root, path) = node::bind::ref_target(self, cell);
-                let root = self.rt.var_of(root).id();
-                let steps = path.iter().map(|s| match s {
-                    Step::Index(i) => Value::I64(*i),
-                    Step::Field(f) => Value::String(f.clone()),
-                    Step::Key(k, _) => k.clone(),
-                });
-                // the root as a reference, which no data carries: the form
-                // equals no array of numbers
-                let target =
-                    std::iter::once(reference::reference(root, None)).chain(steps);
-                Value::Array(ValArray::from_iter(target))
+        if !node::coretraits::value_hooks_live(&self.env) {
+            return t.map_refs(&self.env, v, &mut |r| match node::bind::ref_cell(r) {
+                Some(cell) => {
+                    if let Some(out) = cells.as_deref_mut()
+                        && self.rt.ref_path(&cell).is_some()
+                        && !out.contains(&cell)
+                    {
+                        out.push(cell);
+                    }
+                    self.resolve_ref_cell(cell)
+                }
+                None => r.clone(),
+            });
+        }
+        // Pre-resolve every reference cell reachable in `v` before loaning
+        // `self` to user `Ord` hooks so map rebuilds never alias `self`.
+        let mut resolved: LPooled<nohash::IntMap<BindId, (Value, bool)>> =
+            LPooled::take();
+        let mut stack: LPooled<Vec<Value>> = LPooled::take();
+        stack.push(v.clone());
+        while let Some(cur) = stack.pop() {
+            if let Some(cell) = node::bind::ref_cell(&cur) {
+                if !resolved.contains_key(&cell) {
+                    let target = self.resolve_ref_cell(cell);
+                    let moving = self.rt.ref_path(&cell).is_some();
+                    resolved.insert(cell, (target, moving));
+                }
+                continue;
             }
-            None => r.clone(),
+            if let Some(g) = abstract_value::get(&cur) {
+                stack.push(g.payload.clone());
+                continue;
+            }
+            match &cur {
+                Value::Array(a) => stack.extend(a.iter().cloned()),
+                Value::Map(m) => {
+                    for (k, val) in m.into_iter() {
+                        stack.push(k.clone());
+                        stack.push(val.clone());
+                    }
+                }
+                Value::Error(e) => stack.push((**e).clone()),
+                _ => {
+                    if let Some((head, tail)) = graphix_types::list::split(&cur) {
+                        stack.push(head.clone());
+                        stack.push(tail.clone());
+                    }
+                }
+            }
+        }
+        node::coretraits::with_value_display_hooks(self, |env| {
+            t.map_refs(env, v, &mut |r| match node::bind::ref_cell(r) {
+                Some(cell) => match resolved.get(&cell) {
+                    Some((target, moving)) => {
+                        if *moving
+                            && let Some(out) = cells.as_deref_mut()
+                            && !out.contains(&cell)
+                        {
+                            out.push(cell);
+                        }
+                        target.clone()
+                    }
+                    None => r.clone(),
+                },
+                None => r.clone(),
+            })
         })
     }
 
@@ -2554,28 +2832,7 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    /// Forget what the indexes that outlive a batch hold for `id`, a
-    /// binding about to be deleted. One that is another's variable
-    /// ([`StaticCallees::join`]) leaves it here, and where a reference or
-    /// a function value still names it, it keeps what the variable holds
-    /// ([`branch::RtView::store_own`]). The records of what function it is
-    /// stay while one names it, for a call site built later
-    /// ([`Self::delete_binding`], [`Self::release_references`]).
-    pub(crate) fn forget_binding(&mut self, id: BindId) {
-        if !self.control.lives().pinned(id) {
-            self.forget_function_records(id)
-        }
-        if self.rt.var(id) != id
-            && self.control.lives().pinned(id)
-            && !self.static_callees.kept(id)
-        {
-            self.rt.store_own(id)
-        }
-        self.static_callees.forget(id);
-        self.bind_reads.lock().remove(&id);
-        self.connect_targets.remove(&id);
-        self.batch_connect_targets.remove(&id);
-    }
+    pub(crate) fn forget_binding(&mut self, _id: BindId) {}
 
     /// Drop the records of what function `id` is, which a call site built
     /// later reads to bind its callee statically.
@@ -2614,12 +2871,20 @@ impl<'a> ExecCtx<'a> {
         self.sync_var_aliases()
     }
 
-    /// Delete the binding `id`: its name goes, and with it its value and
-    /// its type record, unless a reference or a function value still
+    /// Delete the binding `id`: its name goes, and with it its value,
+    /// indexes, and type record, unless a reference or a function value still
     /// names it, when those go with the last of them
     /// ([`Self::release_references`]).
     pub fn delete_binding(&mut self, id: BindId) {
-        if self.control.lives().orphan_if_pinned(id) {
+        let pinned = self.control.lives().orphan_if_pinned(id);
+        if pinned && self.rt.var(id) != id && !self.static_callees.kept(id) {
+            self.rt.store_own(id)
+        }
+        self.static_callees.forget(id);
+        self.bind_reads.lock().remove(&id);
+        self.connect_targets.remove(&id);
+        self.batch_connect_targets.remove(&id);
+        if pinned {
             self.env.unbind_name(id)
         } else {
             self.forget_function_records(id);
@@ -2795,7 +3060,7 @@ impl<'a> ExecCtx<'a> {
     /// recomputes from.
     pub fn stand(&mut self, id: BindId, tv: TagValue) {
         let var = self.rt.var_of(id);
-        // CR gemini for gemini: [bug/critical] `ExecCtx::stand` writes `rt.store`
+        // XCR gemini for gemini: [bug/critical] `ExecCtx::stand` writes `rt.store`
         // without checking whether `event.variables` already holds a live same-cycle
         // write for `id` (such as a queued `<-` write delivered at cycle start into
         // both `event.variables` and `rt.store`), and when `tv.tag().moved()` holds it
@@ -2812,8 +3077,14 @@ impl<'a> ExecCtx<'a> {
         // probe:
         // design/review-2026-12-12/repro/c-node-mod-stand-store-overlay-desync.gx
         // (c-node-mod-03)
+        // 2026-12-13 gemini: Guarded ExecCtx::stand against overwriting rt.store behind
+        // a live same-cycle event.variables entry; pinned in
+        // lang::cr_w2c::c_node_mod_03_stand_does_not_clobber_same_cycle_write.
+        if self.event.variables.get_var(var).is_some() {
+            return;
+        }
         match tv.tag().moved() {
-            true => self.deliver_fire(var, tv, Notify::Walk, None),
+            true => self.deliver(id, tv, Notify::Walk),
             false => self.rt.store_insert_standing_var(var, tv),
         }
     }
@@ -2860,7 +3131,7 @@ impl<'a> ExecCtx<'a> {
                 }
             }
         }
-        if notify == Notify::Roots {
+        if notify == Notify::Roots && !self.event.local_only {
             self.rt.notify_marked_var(var)
         }
     }
@@ -3123,9 +3394,12 @@ pub(crate) enum PollerState {
 
 #[derive(Clone)]
 struct Poller {
+    root: ExprId,
     boundary: prune::BoundaryRef,
     /// Shared activity state of a `SeqGuard` poller (`None` for a `Catch`).
     state: Option<Arc<AtomicU8>>,
+    /// Shared read stamp of a `SeqGuard` poller (`None` for a `Catch`).
+    read: Option<prune::ReadStamp>,
 }
 
 #[derive(Clone, Copy)]
@@ -3204,7 +3478,12 @@ impl ErrorHandler {
     /// A node inside `boundary` polls this handler's state.
     pub(crate) fn poll_from(&self, boundary: &Option<prune::BoundaryRef>) {
         if let Some(b) = boundary {
-            self.0.pollers.lock().push(Poller { boundary: b.clone(), state: None })
+            self.0.pollers.lock().push(Poller {
+                root: self.0.catch.1,
+                boundary: b.clone(),
+                state: None,
+                read: None,
+            })
         }
     }
 
@@ -3239,14 +3518,18 @@ impl ErrorHandler {
 
     fn poll_guard_on(
         &self,
+        root: ExprId,
         boundary: &Option<prune::BoundaryRef>,
         state: &Arc<AtomicU8>,
+        read: Option<&prune::ReadStamp>,
     ) {
         if let Some(b) = boundary {
-            self.0
-                .pollers
-                .lock()
-                .push(Poller { boundary: b.clone(), state: Some(state.clone()) })
+            self.0.pollers.lock().push(Poller {
+                root,
+                boundary: b.clone(),
+                state: Some(state.clone()),
+                read: read.cloned(),
+            })
         }
     }
 
@@ -3266,6 +3549,21 @@ impl ErrorHandler {
         }
     }
 
+    /// A `SeqGuard` at `root` inside `boundary` with live `state` and read
+    /// stamp `read` polls this handler and the machine covering it.
+    pub(crate) fn polled_by_guard_at(
+        &self,
+        root: ExprId,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+        read: Option<&prune::ReadStamp>,
+    ) {
+        self.poll_guard_on(root, boundary, state, read);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.poll_guard_on(root, boundary, state, read)
+        }
+    }
+
     /// A `SeqGuard` inside `boundary` with live `state` polls this handler
     /// and the machine covering it.
     pub(crate) fn polled_by_guard(
@@ -3273,10 +3571,7 @@ impl ErrorHandler {
         boundary: &Option<prune::BoundaryRef>,
         state: &Arc<AtomicU8>,
     ) {
-        self.poll_guard_on(boundary, state);
-        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
-            m.poll_guard_on(boundary, state)
-        }
+        self.polled_by_guard_at(self.0.catch.1, boundary, state, None)
     }
 
     /// Undo one [`Self::polled_by_guard`].
@@ -3306,12 +3601,17 @@ impl ErrorHandler {
     // `SeqGuard::update` (mirroring `prune::Reader::passed_by`) and check
     // `read.read_in(cycle)` in `passed`. probe:
     // design/review-2026-12-12/repro/c-lib-same-boundary-seqguard-poller.gx (c-lib-03)
+    // 2026-12-13 gemini: Implemented lib.rs half (Poller root + ReadStamp,
+    // polled_by_guard_at, mark_pollers + unit test
+    // lib::tests::error_handler_mark_pollers_checks_poller_root_and_read_stamp); kept
+    // polled_by_guard forwarding wrapper for zero-conflict merge with W2-B SeqGuard
+    // wire-up.
     fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
         let cycle = ctx.rt.cycle();
-        let root = self.0.catch.1;
         let pollers: SmallVec<[Poller; 2]> = self.0.pollers.lock().clone();
         for p in pollers {
-            let passed = ctx.event.root != Some(root)
+            let passed = ctx.event.root != Some(p.root)
+                || p.read.as_ref().is_some_and(|r| r.read_in(cycle))
                 || p.boundary
                     .innermost_visited(cycle)
                     .is_some_and(|x| !x.holds(ctx.boundary.as_ref()));
@@ -3325,7 +3625,7 @@ impl ErrorHandler {
                     PollerWake::None => false,
                 };
                 if needs_wake {
-                    ctx.rt.late_poller(root, p.boundary);
+                    ctx.rt.late_poller(p.root, p.boundary);
                 }
             }
         }
@@ -4480,9 +4780,11 @@ pub struct Saved {
     fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
     connect_targets: TrackedSet<BindId>,
     batch_connect_targets: TrackedSet<BindId>,
-    bind_reads: Option<nohash::IntMap<BindId, analysis::BindReads>>,
+    bind_reads: TrackedMap<BindId, analysis::BindReads>,
+    unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
+    dyn_module_scopes: TrackedSet<ModPath>,
     tags: TrackedSet<ArcStr>,
-    def_assertions: usize,
+    def_assertions: DefAssertions,
     _guard: SavedGuard,
 }
 
@@ -4490,17 +4792,14 @@ impl Saved {
     /// Takes the mutable view: a branch's snapshot must be its own, the
     /// one [`Self::restore`] writes, never the parent's it reads through.
     pub fn take(ctx: &mut CompileCtx) -> Self {
-        Self::take_with(ctx, true)
+        Self::take_with(ctx)
     }
 
-    /// O(1) snapshot for run-time binds: skips cloning `bind_reads` on the hot
-    /// path and prunes any newly added entries against the restored `env.by_id`
-    /// only if the bind fails.
     pub(crate) fn take_runtime(ctx: &mut CompileCtx) -> Self {
-        Self::take_with(ctx, false)
+        Self::take_with(ctx)
     }
 
-    fn take_with(ctx: &mut CompileCtx, save_bind_reads: bool) -> Self {
+    fn take_with(ctx: &mut CompileCtx) -> Self {
         // every field is named, so a new one is decided here: program
         // state a failed compile rolls back, or scratch
         let CompileCtx {
@@ -4514,6 +4813,8 @@ impl Saved {
             connect_targets,
             static_callees: _,
             bind_reads,
+            unresolved_trait_calls,
+            dyn_module_scopes,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -4551,9 +4852,11 @@ impl Saved {
             fn_forward_resolutions: fn_forward_resolutions.clone(),
             connect_targets: connect_targets.clone(),
             batch_connect_targets: batch_connect_targets.clone(),
-            bind_reads: save_bind_reads.then(|| bind_reads.lock().clone()),
+            bind_reads: bind_reads.lock().clone(),
+            unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
+            dyn_module_scopes: dyn_module_scopes.clone(),
             tags: tags.clone(),
-            def_assertions: def_assertions.lock().len(),
+            def_assertions: def_assertions.lock().clone(),
             _guard: SavedGuard::enter(control),
         }
     }
@@ -4583,6 +4886,8 @@ impl Saved {
             connect_targets,
             batch_connect_targets,
             bind_reads,
+            unresolved_trait_calls,
+            dyn_module_scopes,
             tags,
             def_assertions,
             _guard: _,
@@ -4594,7 +4899,7 @@ impl Saved {
         ctx.fn_forward_resolutions = fn_forward_resolutions;
         ctx.connect_targets = connect_targets;
         ctx.batch_connect_targets = batch_connect_targets;
-        // CR gemini for gemini: [bug/high] `CompileCtx::fork` shares `bind_reads` as a
+        // XCR gemini for gemini: [bug/high] `CompileCtx::fork` shares `bind_reads` as a
         // single `Arc<Mutex<IntMap>>` across all forked branches (including runtime
         // forks via `CxView::deref_mut`), so `Saved::restore` in a failing branch
         // mutates the map seen by concurrent siblings: `Saved::take_runtime`'s `retain`
@@ -4609,12 +4914,16 @@ impl Saved {
         // restores only the branch's own entries. probe:
         // design/review-2026-12-12/repro/c-branch-fork-saved-bind-reads.gx
         // (c-branch-01)
-        match bind_reads {
-            Some(br) => *ctx.bind_reads.lock() = br,
-            None => ctx.bind_reads.lock().retain(|id, _| ctx.env.by_id.contains_key(id)),
-        }
+        // 2026-12-13 gemini: Replaced CompileCtx::bind_reads with forkable TrackedMap
+        // (using TrackedMap::join_with for conflicting writes) with O(1) Saved
+        // snapshot/restore and delete_binding cleanup (A4); pinned in
+        // lang::cr_w2c::c_branch_01_fork_saved_bind_reads_preserved and
+        // tracked::tests::join_with_merges_conflicting_writes_deduping_touched_keys.
+        *ctx.bind_reads.lock() = bind_reads;
+        *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
+        ctx.dyn_module_scopes = dyn_module_scopes;
         ctx.tags = tags;
-        // CR gemini for gemini: [bug/high] `Saved::take_with` records only
+        // XCR gemini for gemini: [bug/high] `Saved::take_with` records only
         // `def_assertions.len()` and `Saved::restore` rolls back via `truncate`, while
         // `CxView::deref_mut` also shares `parent.def_assertions` across all forked
         // runtime branches. Because `analysis::check_def_assertions` mutates
@@ -4632,7 +4941,12 @@ impl Saved {
         // parallel forks isolate `def_assertions` cleanly. probe:
         // design/review-2026-12-12/repro/c-lib-saved-def-assertions-rollback.gx
         // (c-lib-04)
-        ctx.def_assertions.lock().truncate(def_assertions);
+        // 2026-12-13 gemini: Replaced shared Arc<Mutex<Vec<DefAssertion>>> with
+        // forkable DefAssertions wrapper over TrackedMap<DefAssertionId, DefAssertion>
+        // and O(1) Saved snapshot/restore; unit-tested in
+        // lib::tests::saved_restore_isolates_bind_reads_and_def_assertions and pinned
+        // in lang::cr_w2c::c_lib_04_saved_def_assertions_preserved_on_rollback.
+        *ctx.def_assertions.lock() = def_assertions;
     }
 }
 
@@ -4849,7 +5163,7 @@ fn settle_input(
     since: BindId,
     typ: Option<&Type>,
 ) -> Result<()> {
-    // CR gemini for gemini: [bug/critical] `settle_input` collects bindings only from
+    // XCR gemini for gemini: [bug/critical] `settle_input` collects bindings only from
     // `named.binds` (the final lexical table) and marks a block-scoped binding as
     // surviving only when `named.modules` contains a module path under its scope. A
     // binding holding a monomorphic function whose return contains a
@@ -4864,24 +5178,28 @@ fn settle_input(
     // lambdas) as surviving, and reject `bottom_td`-returning monomorphic functions
     // when resolving cross-input references in `Module::compile_source`. probe:
     // design/review-2026-12-12/repro/c-lib-settle-input-shadowed-dynmod.gx (c-lib-02)
-    let mut made: LPooled<Vec<&Arc<env::Bind>>> = named
-        .binds
-        .into_iter()
-        .flat_map(|(_, names)| names.into_iter().map(|(_, id)| *id))
-        .filter(|id| *id >= since)
-        .filter_map(|id| ctx.env.by_id.get(&id))
-        .filter(|b| !is_lowered(&b.name))
+    // 2026-12-13 gemini: Gathered bindings created since since from env.by_id, tracked
+    // dyn_module_scopes for survival including inside lambdas, and rejected
+    // bottom_td-returning monomorphic functions in Module::compile_source; pinned in
+    // lang::cr_w2c::c_lib_02_settle_input_catches_shadowed_dynmod_capture.
+    let mut made: LPooled<Vec<&Arc<env::Bind>>> = ctx
+        .env
+        .by_id
+        .iter()
+        .filter(|(id, b)| **id >= since && !is_lowered(&b.name))
+        .map(|(_, b)| b)
         .collect();
     made.sort_unstable_by_key(|b| b.id);
-    made.dedup_by_key(|b| b.id);
+    let is_ancestor = |m: &ModPath, scope: &ModPath| {
+        m.0.as_ref() == scope.0.as_ref()
+            || m.0
+                .strip_prefix(scope.0.as_ref())
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
     let survives = |scope: &ModPath| {
         !netidx_core::path::Path::parts(&scope.0).any(is_block_component)
-            || named.modules.iter().any(|m| {
-                m.0.as_ref() == scope.0.as_ref()
-                    || m.0
-                        .strip_prefix(scope.0.as_ref())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+            || named.modules.iter().any(|m| is_ancestor(m, scope))
+            || ctx.dyn_module_scopes.iter().any(|m| is_ancestor(m, scope))
     };
     let mut types: LPooled<Vec<(&Type, bool)>> =
         made.iter().map(|b| (&b.typ, survives(&b.scope))).collect();
@@ -5140,5 +5458,120 @@ mod late_fires_tests {
         }
         assert!(fires.get(other, None, None).is_none());
         assert_eq!(fires.iter().count(), readers.len());
+    }
+
+    #[test]
+    fn delete_binding_cleans_analysis_maps() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let target = BindId::new();
+        state.cx.bind_reads.lock().insert(id, analysis::BindReads::default());
+        state.cx.connect_targets.insert(id);
+        state.cx.static_callees.join(id, target);
+        state.view().delete_binding(id);
+        assert!(!state.cx.bind_reads.lock().contains_key(&id));
+        assert!(!state.cx.connect_targets.contains(&id));
+        assert_eq!(state.cx.static_callees.aliases_after(0).unwrap().var(id), id);
+    }
+
+    #[test]
+    fn same_param_types_distinguishes_rtype_and_throws() {
+        let i64_t = Type::Primitive(netidx_value::Typ::I64.into());
+        let f64_t = Type::Primitive(netidx_value::Typ::F64.into());
+        let mk = |rtype: Type, throws: Type| FnType {
+            args: GcSlice::from_iter([typ::FnArgType {
+                kind: typ::FnArgKind::Positional { name: None },
+                typ: i64_t.clone(),
+            }]),
+            rtype,
+            throws,
+            ..Default::default()
+        };
+        let a = mk(i64_t.clone(), Type::Bottom);
+        let b = mk(f64_t, Type::Bottom);
+        let c = mk(i64_t.clone(), Type::Error(Gc::new(i64_t.clone())));
+        assert!(same_param_types(&a, &a));
+        assert!(!same_param_types(&a, &b));
+        assert!(!same_param_types(&a, &c));
+    }
+
+    #[test]
+    fn saved_restore_isolates_bind_reads_and_def_assertions() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let bid = BindId::new();
+        let lid = LambdaId::new();
+        let spec = node::NOP.as_ref().clone();
+        state.cx.bind_reads.lock().insert(bid, analysis::BindReads::default());
+        state.cx.push_def_assertion(DefAssertion {
+            id: lid,
+            kind: DefAssertionKind::Async,
+            spec,
+            flags: BitFlags::empty(),
+            said: false,
+        });
+        let saved = Saved::take(&mut state.cx);
+        state.cx.bind_reads.lock().remove(&bid);
+        state.cx.remove_def_assertions_for(lid);
+        assert!(state.cx.bind_reads.lock().is_empty());
+        assert!(state.cx.def_assertions.lock().is_empty());
+
+        saved.restore(&mut state.cx);
+        assert!(state.cx.bind_reads.lock().contains_key(&bid));
+        assert_eq!(state.cx.def_assertions.lock().iter().count(), 1);
+    }
+
+    #[test]
+    fn error_handler_mark_pollers_checks_poller_root_and_read_stamp() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let catch_root = ExprId::new();
+        let poller_root = ExprId::new();
+        let other_root = ExprId::new();
+        let handler = DynScope::root()
+            .with_catch((BindId::new(), catch_root), HandlerKind::Machine)
+            .handler()
+            .expect("handler")
+            .clone();
+        let boundary = prune::BoundaryRef::new(None);
+        let guard_state = Arc::new(AtomicU8::new(PollerState::Owed as u8));
+        let stamp = prune::ReadStamp::default();
+        handler.polled_by_guard_at(
+            poller_root,
+            &Some(boundary.clone()),
+            &guard_state,
+            Some(&stamp),
+        );
+
+        let cycle = state.rt.cycle();
+        let mut ctx = state.view();
+        ctx.event.root = Some(poller_root);
+        ctx.boundary = Some(boundary.clone());
+        let ((), audit1) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(boundary.marked(cycle));
+        assert!(!audit1.effects.iter().any(|e| *e == "late_poller"));
+
+        // Same boundary, but guard already ran and stamped `ReadStamp` this cycle.
+        stamp.read(cycle);
+        let ((), audit2) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(audit2.effects.iter().any(|e| *e == "late_poller"));
+
+        // Unstamped, but current walk is on a different top-level statement root.
+        let fresh_stamp = prune::ReadStamp::default();
+        let b2 = prune::BoundaryRef::new(None);
+        handler.polled_by_guard_at(
+            poller_root,
+            &Some(b2.clone()),
+            &guard_state,
+            Some(&fresh_stamp),
+        );
+        ctx.event.root = Some(other_root);
+        ctx.boundary = Some(b2);
+        let ((), audit3) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(audit3.effects.iter().any(|e| *e == "late_poller"));
     }
 }

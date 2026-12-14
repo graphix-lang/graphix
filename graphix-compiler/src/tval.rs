@@ -274,9 +274,25 @@ impl TagValue {
     /// invocation without clobbering its resident: `FreshBottom` when
     /// `triggering`, else `StaleBottom` (the phantom).
     pub fn bottom_null(triggering: bool) -> &'static TagValue {
+        Self::bottom_null_as(triggering, false)
+    }
+
+    /// The shared bottom production preserving `Tag::MOVED`:
+    /// `FreshBottom` when `triggering`, `StaleBottom | MOVED` when
+    /// `!triggering && moved`, else `StaleBottom` (the phantom).
+    pub fn bottom_null_as(triggering: bool, moved: bool) -> &'static TagValue {
         static FRESH: LazyLock<TagValue> =
             LazyLock::new(|| TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM));
-        if triggering { &FRESH } else { Self::phantom_ref() }
+        static MOVED_BOTTOM: LazyLock<TagValue> = LazyLock::new(|| {
+            TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true))
+        });
+        if triggering {
+            &FRESH
+        } else if moved {
+            &MOVED_BOTTOM
+        } else {
+            Self::phantom_ref()
+        }
     }
 
     /// The tag byte, invariant-restored.

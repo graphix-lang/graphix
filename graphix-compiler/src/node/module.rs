@@ -2802,6 +2802,7 @@ impl Module {
             )
             .context(ParserContext { ori: si.ori.clone(), pos: si.pos }));
         }
+        ctx.dyn_module_scopes.insert(scope.lexical.clone());
         // the source expression compiles in the enclosing scope; only
         // the loaded text compiles under the module's own scope
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
@@ -3472,6 +3473,28 @@ impl Module {
         }
     }
 
+    /// Whether this dynamic module's `sig` imports a name or glob that can
+    /// reach `b`.
+    pub(crate) fn sig_may_import(&self, b: &crate::env::Bind) -> bool {
+        let Body::Dynamic { sig_names, .. } = &self.body else {
+            return false;
+        };
+        let in_chain = |anchor: &ModPath| {
+            crate::mod_root(anchor) == crate::mod_root(&b.scope)
+                && netidx_core::path::Path::is_parent(&*b.scope, &**anchor)
+        };
+        sig_names.into_iter().any(|(_, sn)| {
+            sn.imports.into_iter().any(|(_, imp)| {
+                imp.name == b.name
+                    && (imp.scope == b.scope
+                        || (imp.keyword_anchored && in_chain(&imp.scope)))
+            }) || sn.globs.iter().any(|g| match g {
+                crate::env::Glob::Module(mp) => *mp == b.scope,
+                crate::env::Glob::Chain(mp) => in_chain(mp),
+            })
+        })
+    }
+
     /// Map each signature `BindId` to its impl binding's `LambdaDef`, and
     /// to the builtin it names, so cross-module calls resolve statically.
     pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx) {
@@ -3820,7 +3843,12 @@ impl Update for Module {
         }
         let view = if compiled { View::Birth } else { View::Cycle };
         ctx.under(view, |ctx| {
-            self.loaded.runs.update(ctx, &mut self.loaded.nodes, &self.loaded.catches)
+            self.loaded.runs.update(
+                ctx,
+                &mut self.loaded.nodes,
+                &self.loaded.catches,
+                true,
+            )
         });
         if node::Lets::take_mark(&self.loaded.lets) {
             self.reraised = true;

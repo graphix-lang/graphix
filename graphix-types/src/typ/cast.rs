@@ -5341,16 +5341,14 @@ fn map_refs(
             // 2026-12-13 gemini: Updated map_refs to walk Type::Map keys as well as
             // values, covering Ord-only abstract keys. Pin:
             // lang::cr_select_cast::map_refs_walks_ord_only_abstract_map_keys.
-            (Type::Map(t), Value::Map(m)) => Value::Map(
-                m.into_iter()
-                    .map(|(k, v)| {
-                        (
-                            map_refs(env, holds, &t.key, k, f),
-                            map_refs(env, holds, &t.value, v, f),
-                        )
-                    })
-                    .collect(),
-            ),
+            (Type::Map(t), Value::Map(m)) => {
+                Value::Map(rep::build_map(m.into_iter().map(|(k, v)| {
+                    (
+                        map_refs(env, holds, &t.key, k, f),
+                        map_refs(env, holds, &t.value, v, f),
+                    )
+                })))
+            }
             (Type::Abstract { id, params }, v)
                 if let Some(g) = abstract_value::get(v)
                     && g.id == *id

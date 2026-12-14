@@ -181,6 +181,8 @@ pub struct Handler<Q> {
     /// Whether the running instances may run apart, once decided (a new
     /// function decides again), and when forking them pays.
     fork: SlotSite,
+    /// Bumped whenever the handler function value changes.
+    fn_gen: u64,
 }
 
 /// How a request's instance answered.
@@ -194,6 +196,7 @@ enum Answer {
 struct Request {
     call: genn::Callback,
     relay: ErrorRelay,
+    fn_gen: u64,
 }
 
 impl Request {
@@ -205,6 +208,7 @@ impl Request {
         ftyp: &Gc<FnType>,
         scope: &Scope,
         top_id: ExprId,
+        fn_gen: u64,
     ) -> Self {
         let (relay, scope) = match &function {
             Ok(_) => ErrorRelay::new(ctx, scope, top_id),
@@ -215,11 +219,11 @@ impl Request {
             Err(f) => genn::Callback::of_value(ctx, &scope, ftyp, &["x"], f, top_id),
         }
         .expect("Handler::new held the function to one argument");
-        Request::with(call, relay)
+        Request::with(call, relay, fn_gen)
     }
 
-    fn with(call: genn::Callback, relay: ErrorRelay) -> Self {
-        Request { call, relay }
+    fn with(call: genn::Callback, relay: ErrorRelay, fn_gen: u64) -> Self {
+        Request { call, relay, fn_gen }
     }
 
     /// The request's binding.
@@ -264,6 +268,7 @@ impl<Q: Reply> Handler<Q> {
             pending: Vec::new(),
             running: Vec::new(),
             fork: SlotSite::default(),
+            fn_gen: 0,
         }
     }
 
@@ -280,13 +285,13 @@ impl<Q: Reply> Handler<Q> {
         };
         let scope = scope.append_block("fn", LambdaId::new().inner());
         let pid = BindId::new();
-        let proto = Request::new(ctx, Ok(pid), &ftyp, &scope, top_id);
+        let proto = Request::new(ctx, Ok(pid), &ftyp, &scope, top_id, 0);
         Ok(Self::with(proto, pid, ftyp, scope, top_id))
     }
 
-    /// Take the function's value when its argument fires.
+    /// Take the function's value when its argument fires or changes.
     pub fn set_fn(&mut self, ctx: &mut ExecCtx<'_>, f: Option<Value>, fired: bool) {
-        // CR gemini for gemini: [bug/high] `Handler::set_fn` only stores `self.pid` and
+        // XCR gemini for gemini: [bug/high] `Handler::set_fn` only stores `self.pid` and
         // calls `SlotSite::redecide` when `fired` is true, while `Serve::update` and
         // `PublishRpc::update` pass `seam_arg`'s `tv.is_fired()` as `fired`. This
         // breaks two ordinary server lifecycles across `tcp::serve`, `http::serve`, and
@@ -302,9 +307,18 @@ impl<Q: Reply> Handler<Q> {
         // changes. probe:
         // design/review-2026-12-12/repro/c-cost-misc-handler-set-fn-standing-wake.gx
         // (c-cost-misc-02)
-        if fired && let Some(v) = f {
-            ctx.deliver(self.pid, TagValue::fired(v), Notify::Walk);
-            self.fork.redecide();
+        // 2026-12-13 gemini: Updated Handler::set_fn to deliver self.pid on fired ||
+        // changed and bump fn_gen + redecide fork whenever function value changes;
+        // pinned in lang::cr_w2c::c_cost_misc_02_handler_set_fn_standing_and_wake.
+        if let Some(v) = f {
+            let changed = ctx.rt.store_value(&self.pid).as_ref() != Some(&v);
+            if fired || changed {
+                ctx.deliver(self.pid, TagValue::fired(v), Notify::Walk);
+                if changed {
+                    self.fn_gen = self.fn_gen.wrapping_add(1);
+                    self.fork.redecide();
+                }
+            }
         }
     }
 
@@ -334,12 +348,16 @@ impl<Q: Reply> Handler<Q> {
                     &self.ftyp,
                     &self.scope,
                     self.top_id,
+                    self.fn_gen,
                 );
                 ctx.deliver(r.x(), TagValue::fired(req), Notify::Walk);
                 self.running.push((r, Asker::Waiting(q)));
             }
+            if ctx.deferred_pending() {
+                ctx.apply_deferred();
+            }
         }
-        // CR gemini for gemini: [bug/high] `Handler::set_fn` calls `SlotSite::redecide`
+        // XCR gemini for gemini: [bug/high] `Handler::set_fn` calls `SlotSite::redecide`
         // when `#handler` changes while `Handler::running` still holds in-flight
         // requests bound to the previous handler. `Handler::update` then passes that
         // slice to `branch::fork_instances`, which immediately re-latches `SlotSite`'s
@@ -355,14 +373,24 @@ impl<Q: Reply> Handler<Q> {
         // `branch::fork_instances`). probe:
         // design/review-2026-12-12/repro/c-cost-misc-handler-stale-fork-verdict.gx
         // (c-cost-misc-01)
-        let answers = branch::fork_instances(
-            ctx,
-            &mut self.fork,
-            &mut self.running,
-            standing,
-            call_of,
-            |ctx, (r, _)| r.update(ctx),
-        );
+        // 2026-12-13 gemini: Tagged Handler requests with fn_gen, applied deferred
+        // compile work after Request::new, and ran mixed-generation Handler::running
+        // serially with fork.redecide(); pinned in
+        // lang::cr_w2c::c_cost_misc_01_handler_mixed_gen_no_stale_fork_verdict.
+        let homogeneous = self.running.iter().all(|(r, _)| r.fn_gen == self.fn_gen);
+        let answers = if homogeneous {
+            branch::fork_instances(
+                ctx,
+                &mut self.fork,
+                &mut self.running,
+                standing,
+                call_of,
+                |ctx, (r, _)| r.update(ctx),
+            )
+        } else {
+            self.fork.redecide();
+            self.running.iter_mut().map(|(r, _)| r.update(ctx)).collect()
+        };
         // an instance answered and held goes on running, its fires
         // unread, until its hold is released
         for (i, answer) in answers.into_iter().enumerate().rev() {
@@ -460,6 +488,6 @@ impl<Q: Reply> Handler<Q> {
         if call.args().len() != 1 || ftyp.args.len() != 1 {
             return Err(PackError::InvalidFormat);
         }
-        Ok(Self::with(Request::with(call, relay), pid, ftyp, scope, top_id))
+        Ok(Self::with(Request::with(call, relay, 0), pid, ftyp, scope, top_id))
     }
 }
