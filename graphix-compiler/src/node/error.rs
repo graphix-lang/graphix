@@ -18,11 +18,12 @@ use crate::{
         self, ImageBuf,
         nodes::{NodeTag, decode_node, opt_node_decode, opt_node_encode, put_tag},
     },
-    prune::BoundaryRef,
+    prune::{BoundaryRef, ReadStamp},
     rep,
     typ::{Type, bounds},
     wrap,
 };
+use ahash::AHashSet;
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
@@ -192,6 +193,8 @@ pub struct Catch {
     top_id: ExprId,
     /// The boundary this catch polls its handler from.
     polled: Option<BoundaryRef>,
+    /// The lexically-resolved written annotation on the catch binder, if any.
+    written: Option<Type>,
 }
 
 /// A seq machine's handler, or a `try` body arm's jump: the action run
@@ -217,10 +220,20 @@ enum AbortRole {
         /// A `seqq`'s queue clock, and whether a sleep aborted a run
         /// whose credit it owes at the wake.
         clock: Option<(BindId, bool)>,
+        /// The machine's abort stamp sampled on run entry (`None` until first update).
+        run_stamp: Option<u64>,
+        /// True once `SeqAbort` aborts the current run until `abort.node` returns `pc` to `IDLE`.
+        aborting: bool,
     },
     /// A `try`'s capture cell (§7.3): receives the first error of each
     /// failure and the union of this handler's inferred throws.
-    Try { capture: BindId },
+    Try {
+        capture: BindId,
+        /// The covering machine's abort stamp sampled on `try` run entry.
+        run_stamp: Option<u64>,
+        /// True once the covering machine aborts this run.
+        aborted: bool,
+    },
 }
 
 impl CatchAction {
@@ -244,7 +257,7 @@ impl CatchAction {
 
     fn capture(&self) -> Option<BindId> {
         match self.role {
-            AbortRole::Try { capture } => Some(capture),
+            AbortRole::Try { capture, .. } => Some(capture),
             AbortRole::Machine { .. } => None,
         }
     }
@@ -252,7 +265,17 @@ impl CatchAction {
 
 impl AbortRole {
     fn machine(manual: Option<Node>, pc: BindId, clock: Option<BindId>) -> Self {
-        AbortRole::Machine { manual, pc, clock: clock.map(|c| (c, false)) }
+        AbortRole::Machine {
+            manual,
+            pc,
+            clock: clock.map(|c| (c, false)),
+            run_stamp: None,
+            aborting: false,
+        }
+    }
+
+    fn try_role(capture: BindId) -> Self {
+        AbortRole::Try { capture, run_stamp: None, aborted: false }
     }
 }
 
@@ -290,24 +313,14 @@ impl RaiseProbe {
     }
 }
 
-/// `etyp`, an error type raised to `handler`'s catch, flows into the
-/// type its bind infers.
-pub(crate) fn join_raised(env: &Env, handler: &ErrorHandler, etyp: &Type) -> Result<()> {
-    // a raise of nothing joins nothing
-    if etyp.with_deref(|t| matches!(t, Some(Type::Bottom))) {
-        return Ok(());
-    }
+/// The type a raise to `handler` targets: the sealed written constraint when
+/// `handler.sealed()` is set, else the catch binder's cell.
+pub(crate) fn handler_target_type(env: &Env, handler: &ErrorHandler) -> Option<Type> {
     let (catch, _) = handler.id();
-    let Some(bind_typ) = env.by_id.get(&catch).map(|b| &b.typ) else {
-        bail!("BUG: catch {catch:?} has no inferred bind")
+    let bind_typ = &env.by_id.get(&catch)?.typ;
+    let Type::TVar(tv) = bind_typ else {
+        return Some(bind_typ.clone());
     };
-    let tv = match bind_typ {
-        Type::TVar(tv) => tv,
-        other if handler.sealed() => return other.check_contains(env, etyp),
-        _ => bail!("BUG: catch {catch:?} has no inferred bind"),
-    };
-    // a catch its binding's written type seals takes what fits that type,
-    // and its binding learns nothing from a raise
     let written = handler
         .sealed()
         .then(|| {
@@ -316,10 +329,21 @@ pub(crate) fn join_raised(env: &Env, handler: &ErrorHandler, etyp: &Type) -> Res
                 .find(|u| !matches!(u, Type::TVar(_) | Type::Bound(_)))
         })
         .flatten();
-    match written {
-        Some(written) => written.check_contains(env, etyp),
-        None => Type::TVar(tv.clone()).check_contains(env, etyp),
+    Some(written.unwrap_or_else(|| Type::TVar(tv.clone())))
+}
+
+/// `etyp`, an error type raised to `handler`'s catch, flows into the
+/// type its bind infers.
+pub(crate) fn join_raised(env: &Env, handler: &ErrorHandler, etyp: &Type) -> Result<()> {
+    // a raise of nothing joins nothing
+    if etyp.with_deref(|t| matches!(t, Some(Type::Bottom))) {
+        return Ok(());
     }
+    let (catch, _) = handler.id();
+    let Some(target) = handler_target_type(env, handler) else {
+        bail!("BUG: catch {catch:?} has no inferred bind")
+    };
+    target.check_contains(env, etyp)
 }
 
 impl Catch {
@@ -332,6 +356,7 @@ impl Catch {
         bind_id: BindId,
         top_id: ExprId,
         polled: Option<BoundaryRef>,
+        written: Option<Type>,
     ) -> Node {
         Node::new(Self {
             spec,
@@ -343,6 +368,7 @@ impl Catch {
             bind_id,
             top_id,
             polled,
+            written,
         })
     }
 
@@ -356,9 +382,10 @@ impl Catch {
     /// before the region the catch covers, which is checked ahead of the
     /// catch, so its raises meet what is written; the catch's own check
     /// holds it where no block did (an input that is one catch).
-    pub(crate) fn hold_written(&self, ctx: &CompileCtx) -> Result<()> {
+    pub(crate) fn hold_written(&self, ctx: &mut CompileCtx) -> Result<()> {
         match self.written() {
             Some(written) => {
+                crate::defer_written_names(ctx, written, &self.spec)?;
                 let binder = self.binder(ctx)?;
                 written.check_contains(&ctx.env, &binder)?;
                 binder.check_contains(&ctx.env, written)
@@ -369,10 +396,7 @@ impl Catch {
 
     /// The type the catch's binding is written with.
     fn written(&self) -> Option<&Type> {
-        match &self.spec.kind {
-            ExprKind::Catch(c) => c.constraint.as_ref(),
-            _ => None,
-        }
+        self.written.as_ref()
     }
 
     /// The type of the catch's binding.
@@ -399,7 +423,7 @@ impl Catch {
                         Option::<BindId>::decode(buf)?,
                     )
                 } else {
-                    AbortRole::Try { capture: BindId::decode(buf)? }
+                    AbortRole::try_role(BindId::decode(buf)?)
                 };
                 Some(CatchAction::with(node, role))
             }
@@ -407,10 +431,21 @@ impl Catch {
         let own_handler = image::handler_decode(buf)?;
         let bind_id = BindId::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
+        let written = Option::<Type>::decode(buf)?;
         ctx.record_ref(bind_id, top_id);
         let polled = ctx.boundary.clone();
         own_handler.polled_by(&polled);
-        Ok(Self::with(spec, handler, action, own_handler, None, bind_id, top_id, polled))
+        Ok(Self::with(
+            spec,
+            handler,
+            action,
+            own_handler,
+            None,
+            bind_id,
+            top_id,
+            polled,
+            written,
+        ))
     }
 
     pub(crate) fn compile(
@@ -421,7 +456,7 @@ impl Catch {
         top_id: ExprId,
         c: &Arc<expr::CatchExpr>,
     ) -> Result<(Node, Scope)> {
-        // CR claude for gemini: [bug/high] `Catch::compile` runs only
+        // XCR claude for gemini: [bug/high] `Catch::compile` runs only
         // `refuse_quantified_fns` on the raw unscoped AST `c.constraint`, and
         // `Catch::written` reads `c.constraint` straight off `self.spec.kind` without
         // scoping it via `body_annotation`, checking `warn_later_block_names` or
@@ -438,9 +473,25 @@ impl Catch {
         // `Catch::hold_written`. probe:
         // design/review-2026-12-12/repro/x-typecheck-bounds-catch-type-root-scope.gx
         // (x-typecheck-bounds-02)
-        if let Some(t) = &c.constraint {
-            t.refuse_quantified_fns(&ctx.env).at(&spec)?;
-        }
+        // 2026-12-14 gemini: Catch resolves block-local typedefs and refuses traits
+        // used as types; pins lang::cr_w2b::x_typecheck_bounds_02_*
+        let written = match &c.constraint {
+            Some(t) => {
+                let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
+                crate::warn_later_block_names(ctx, flags, &t)?;
+                t.refuse_quantified_fns(&ctx.env).at(&spec)?;
+                if let Some(name) = t.trait_as_type(&ctx.env) {
+                    bailat!(
+                        spec,
+                        "trait {name} used as a type: a trait is a bound — write it as \
+                         a parameter's type (`fn(x: {name})`) or a quantifier's \
+                         (`fn<'a: {name}>`)"
+                    )
+                }
+                Some(t)
+            }
+            None => None,
+        };
         let catch_scope = scope.append_place("ca", &spec, None);
         let typ = Type::empty_tvar();
         let bind_id = ctx
@@ -488,13 +539,13 @@ impl Catch {
             CatchRole::Try { action, capture } => {
                 let node =
                     compile_sink(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
-                let role = AbortRole::Try { capture: lookup(ctx, capture)? };
+                let role = AbortRole::try_role(lookup(ctx, capture)?);
                 Some(CatchAction::with(node, role))
             }
         };
         ctx.record_ref(bind_id, top_id);
         let own_handler = covered.dynamic.handler().unwrap();
-        if c.constraint.is_some() {
+        if written.is_some() {
             own_handler.seal();
         }
         let polled = ctx.boundary.clone();
@@ -508,6 +559,7 @@ impl Catch {
             bind_id,
             top_id,
             polled,
+            written,
         );
         Ok((node, covered))
     }
@@ -541,24 +593,66 @@ impl Update for Catch {
         opt_node_encode(self.action.as_ref().map(|a| &a.node), buf)?;
         match self.action.as_ref().map(|a| &a.role) {
             None => (),
-            Some(AbortRole::Machine { manual, pc, clock }) => {
+            Some(AbortRole::Machine { manual, pc, clock, .. }) => {
                 true.encode(buf)?;
                 opt_node_encode(manual.as_ref(), buf)?;
                 pc.encode(buf)?;
                 clock.map(|(c, _)| c).encode(buf)?;
             }
-            Some(AbortRole::Try { capture }) => {
+            Some(AbortRole::Try { capture, .. }) => {
                 false.encode(buf)?;
                 capture.encode(buf)?;
             }
         }
         image::handler_encode(&self.own_handler, buf)?;
         self.bind_id.encode(buf)?;
-        self.top_id.encode(buf)
+        self.top_id.encode(buf)?;
+        self.written.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        let taken = match self.receipts.take(ctx, &self.own_handler) {
+        let cycle = ctx.rt.cycle();
+        let current_stamp = self.run_stamp();
+        let (suppress_rethrow, try_aborted) =
+            match self.action.as_mut().map(|a| &mut a.role) {
+                Some(AbortRole::Try { run_stamp, aborted, .. }) => {
+                    if ctx.event.born() {
+                        *run_stamp = None;
+                        *aborted = false;
+                    }
+                    if run_stamp.is_none() {
+                        *aborted = self
+                            .own_handler
+                            .machine()
+                            .is_some_and(|m| m.aborted_in(cycle));
+                        *run_stamp = Some(current_stamp);
+                    }
+                    if self.own_handler.machine().is_some_and(|m| {
+                        m.aborted_in(cycle) || Some(m.abort_stamp()) != *run_stamp
+                    }) {
+                        *aborted = true;
+                    }
+                    (*aborted, *aborted)
+                }
+                Some(AbortRole::Machine { run_stamp, aborting, .. }) => {
+                    if ctx.event.born() {
+                        *run_stamp = None;
+                        *aborting = false;
+                    }
+                    if run_stamp.is_none() {
+                        *aborting = self.own_handler.aborted_in(cycle);
+                        *run_stamp = Some(self.own_handler.abort_stamp());
+                    }
+                    if self.own_handler.aborted_in(cycle)
+                        || Some(self.own_handler.abort_stamp()) != *run_stamp
+                    {
+                        *aborting = true;
+                    }
+                    (*aborting, false)
+                }
+                None => (false, false),
+            };
+        let mut taken = match self.receipts.take(ctx, &self.own_handler) {
             Receipt::Passed(standing) => {
                 let prior = ctx.event.variables.put(self.bind_id, standing);
                 let _ = self.handler.update(ctx);
@@ -569,11 +663,26 @@ impl Update for Catch {
                 let _ = self.handler.update(ctx);
                 None
             }
+            Receipt::Taken(v) if suppress_rethrow => {
+                let prior = ctx
+                    .event
+                    .variables
+                    .put(self.bind_id, TagValue::tagged(v.clone(), Tag::MOVED));
+                let _ = self.handler.update(ctx);
+                ctx.event.variables.put_back(self.bind_id, prior);
+                Some(v)
+            }
             Receipt::Taken(v) => {
                 let _ = self.handler.update(ctx);
                 Some(v)
             }
         };
+        if try_aborted {
+            taken = None;
+            if let Some(abort) = &mut self.action {
+                abort.pending = None;
+            }
+        }
         let capture = self
             .action
             .as_ref()
@@ -582,7 +691,7 @@ impl Update for Catch {
             if let Some(cap) = capture {
                 ctx.rt.set_var(cap, v);
             }
-            // CR gemini for gemini: [bug/high] `Catch::update` samples
+            // XCR gemini for gemini: [bug/high] `Catch::update` samples
             // `self.run_stamp()` only when an error arrives rather than when the `try`
             // step starts, so if `SeqAbort` aborts the `seq` on or before the cycle a
             // nested `catch` drains and rethrows to `try`'s `Catch`, `abort.pending`
@@ -597,8 +706,14 @@ impl Update for Catch {
             // rethrows once the run's abort stamp changes. probe:
             // design/review-2026-12-12/repro/c-error-op-seq-abort-try-jump.gx
             // (c-error-op-06)
-            let stamp = self.run_stamp();
+            // 2026-12-14 gemini: Catch::update suppresses draining try jump when
+            // enclosing seq aborts; pin
+            // lang::cr_w2b::c_error_op_06_seq_abort_suppresses_draining_try_jump
             if let Some(abort) = &mut self.action {
+                let stamp = match abort.role {
+                    AbortRole::Try { run_stamp: Some(s), .. } => s,
+                    _ => current_stamp,
+                };
                 abort.pending.get_or_insert(stamp);
             }
         }
@@ -619,13 +734,23 @@ impl Update for Catch {
                 && !self.own_handler.has_nested_errors()
             {
                 abort.pending = None;
-                // a try's run aborted while its errors drained takes no jump
-                let aborted = matches!(abort.role, AbortRole::Try { .. })
-                    && self
-                        .own_handler
-                        .machine()
-                        .is_some_and(|m| m.abort_stamp() != stamp);
+                let aborted = match abort.role {
+                    AbortRole::Try { aborted, .. } => {
+                        aborted
+                            || self
+                                .own_handler
+                                .machine()
+                                .is_some_and(|m| m.abort_stamp() != stamp)
+                    }
+                    AbortRole::Machine { .. } => false,
+                };
                 if !aborted {
+                    if let AbortRole::Machine { run_stamp, aborting, .. } =
+                        &mut abort.role
+                    {
+                        *aborting = false;
+                        *run_stamp = Some(self.own_handler.abort_stamp());
+                    }
                     ctx.under(View::Birth, |ctx| {
                         let _ = abort.node.update(ctx);
                     });
@@ -635,7 +760,7 @@ impl Update for Catch {
         TagValue::phantom_ref()
     }
 
-    // CR gemini for gemini: [bug/high] `Catch::delete` unconditionally calls
+    // XCR gemini for gemini: [bug/high] `Catch::delete` unconditionally calls
     // `ctx.release_var` and `ctx.env.unbind_variable` on `self.bind_id` instead of
     // `ctx.forget_binding` and `ctx.delete_binding`. Any closure capturing a catch
     // binder that escapes a deleted scope (such as an `array::map` slot or `fresh`
@@ -648,16 +773,20 @@ impl Update for Catch {
     // `ctx.delete_binding` so `Lives::orphan_if_pinned` preserves `env.by_id` and
     // `rt.store` while closures or references pin the binder. probe:
     // design/review-2026-12-12/repro/x-leaks-catch-escape.gx (x-leaks-01)
+    // 2026-12-14 gemini: Catch::delete routes through delete_binding so escaped
+    // closures capturing catch binder survive; pin
+    // lang::cr_w2b::x_leaks_01_escaped_closure_capturing_catch_binder_survives_delete
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx);
         self.own_handler.unpolled_by(&self.polled);
-        ctx.release_var(self.bind_id, self.top_id);
-        ctx.env.unbind_variable(self.bind_id);
+        ctx.rt.cancel_timer(self.bind_id);
+        ctx.unref_var(self.bind_id, self.top_id);
         self.handler.delete(ctx);
         if let Some(abort) = &mut self.action {
             abort.node.delete(ctx);
             abort.manual_mut().into_iter().for_each(|n| n.delete(ctx));
         }
+        ctx.delete_binding(self.bind_id);
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -667,16 +796,24 @@ impl Update for Catch {
             abort.node.sleep(ctx);
             abort.manual_mut().into_iter().for_each(|n| n.sleep(ctx));
             abort.pending = None;
-            if let AbortRole::Machine { pc, clock, .. } = &mut abort.role {
-                let idle = Value::I64(crate::expr::seq::IDLE);
-                let running = ctx
-                    .rt
-                    .store_get(pc)
-                    .is_some_and(|(tv, _)| tv.with_value(|v| *v != idle));
-                if let Some((_, owed)) = clock {
-                    *owed |= running;
+            match &mut abort.role {
+                AbortRole::Machine { pc, clock, run_stamp, aborting, .. } => {
+                    *run_stamp = None;
+                    *aborting = false;
+                    let idle = Value::I64(crate::expr::seq::IDLE);
+                    let running = ctx
+                        .rt
+                        .store_get(pc)
+                        .is_some_and(|(tv, _)| tv.with_value(|v| *v != idle));
+                    if let Some((_, owed)) = clock {
+                        *owed |= running;
+                    }
+                    ctx.rt.set_var(*pc, idle);
                 }
-                ctx.rt.set_var(*pc, idle);
+                AbortRole::Try { run_stamp, aborted, .. } => {
+                    *run_stamp = None;
+                    *aborted = false;
+                }
             }
         }
     }
@@ -1044,22 +1181,49 @@ pub(crate) fn deliver_error(
 /// What the errors of `t` carry, the union of their payloads, or `None`
 /// when `t` holds no error.
 fn raised_payload(env: &Env, t: &Type) -> Result<Option<Type>> {
-    fn walk(env: &Env, t: &Type, payloads: &mut Vec<Type>) -> Result<()> {
-        t.with_deref(|t| match t {
-            None => Ok(()),
-            Some(t @ Type::Ref(_)) => walk(env, &t.lookup_ref_peek(env)?, payloads),
-            Some(Type::Set(ts)) => ts.iter().try_for_each(|t| walk(env, t, payloads)),
-            Some(Type::Error(payload)) => Ok(payloads.push(
-                payload.with_deref(|t| t.cloned()).unwrap_or_else(|| (**payload).clone()),
-            )),
-            Some(Type::Primitive(p)) if p.contains(Typ::Error) => {
-                Ok(payloads.push(Type::Any))
-            }
-            Some(_) => Ok(()),
+    fn walk(
+        env: &Env,
+        t: &Type,
+        payloads: &mut Vec<Type>,
+        seen: &mut AHashSet<Type>,
+    ) -> Result<()> {
+        crate::stack::ensure_sufficient(|| {
+            t.with_deref(|t| match t {
+                None => Ok(()),
+                Some(t @ Type::Ref(_)) => {
+                    if !seen.insert(t.clone()) {
+                        return Ok(());
+                    }
+                    walk(env, &t.lookup_ref_peek(env)?, payloads, seen)
+                }
+                Some(Type::App(c, x)) => {
+                    let filled = c.with_deref(|c| match c {
+                        None | Some(Type::TVar(_)) => None,
+                        Some(c) => c.fill_hole(x),
+                    });
+                    match filled {
+                        Some(body) => walk(env, &body, payloads, seen),
+                        None => Ok(()),
+                    }
+                }
+                Some(Type::Set(ts)) => {
+                    ts.iter().try_for_each(|t| walk(env, t, payloads, seen))
+                }
+                Some(Type::Error(payload)) => Ok(payloads.push(
+                    payload
+                        .with_deref(|t| t.cloned())
+                        .unwrap_or_else(|| (**payload).clone()),
+                )),
+                Some(Type::Primitive(p)) if p.contains(Typ::Error) => {
+                    Ok(payloads.push(Type::Any))
+                }
+                Some(_) => Ok(()),
+            })
         })
     }
     let mut payloads: LPooled<Vec<Type>> = LPooled::take();
-    walk(env, t, &mut payloads)?;
+    let mut seen: LPooled<AHashSet<Type>> = LPooled::take();
+    walk(env, t, &mut payloads, &mut seen)?;
     Ok(match payloads.len() {
         0 => None,
         1 => payloads.pop(),
@@ -1491,10 +1655,14 @@ pub struct SeqGuard {
     /// frame, everything it reads delivered.
     call: bool,
     resident: TagValue,
+    /// The top-level expression owning this guard.
+    top_id: ExprId,
     /// The boundary this guard polls its handlers from.
     polled: Option<BoundaryRef>,
     /// Shared poller activity state for passed-poller wakeups.
     poller_state: Arc<AtomicU8>,
+    /// Last cycle this guard finished updating.
+    read: ReadStamp,
 }
 
 impl SeqGuard {
@@ -1507,10 +1675,12 @@ impl SeqGuard {
         n: Node,
         handler: ErrorHandler,
         machine: ErrorHandler,
+        top_id: ExprId,
         polled: Option<BoundaryRef>,
     ) -> Node {
         let poller_state = Arc::new(AtomicU8::new(PollerState::Idle as u8));
-        handler.polled_by_guard(&polled, &poller_state);
+        let read = ReadStamp::default();
+        handler.polled_by_guard_at(top_id, &polled, &poller_state, Some(&read));
         let call = matches!(&spec.kind, ExprKind::SeqGuard(e)
             if matches!(e.kind, ExprKind::Apply(_)));
         Node::new(Self {
@@ -1521,8 +1691,10 @@ impl SeqGuard {
             state: GuardState::Sleeping,
             call,
             resident: TagValue::phantom(),
+            top_id,
             polled,
             poller_state,
+            read,
         })
     }
 
@@ -1534,8 +1706,9 @@ impl SeqGuard {
         let n = decode_node(ctx, buf)?;
         let handler = image::handler_decode(buf)?;
         let machine = image::handler_decode(buf)?;
+        let top_id = ExprId::decode(buf)?;
         let polled = ctx.boundary.clone();
-        Ok(Self::with(spec, n, handler, machine, polled))
+        Ok(Self::with(spec, n, handler, machine, top_id, polled))
     }
 
     pub(crate) fn compile(
@@ -1551,7 +1724,101 @@ impl SeqGuard {
         let machine = handler.machine().ok_or_else(|| anyhow!("BUG: seq machine"))?;
         let n = compile(ctx, flags, e.clone(), scope, top_id)?;
         let polled = ctx.boundary.clone();
-        Ok(Self::with(spec, n, handler, machine, polled))
+        Ok(Self::with(spec, n, handler, machine, top_id, polled))
+    }
+
+    fn update_inner(&mut self, ctx: &mut ExecCtx<'_>) {
+        let current = (self.handler.generation(), self.machine.generation());
+        let (generation, passed, owed, issue) = match self.state {
+            GuardState::Sleeping if self.machine.aborted_in(ctx.rt.cycle()) => {
+                self.state = GuardState::Failed;
+                self.set_poller_state(PollerState::Idle);
+                let _ = self.resident.set_bottom(true);
+                return;
+            }
+            GuardState::Sleeping => {
+                self.state = GuardState::Running {
+                    generation: current,
+                    passed: false,
+                    owed: false,
+                };
+                self.set_poller_state(PollerState::Running);
+                (current, false, false, self.call)
+            }
+            GuardState::Running { generation, passed, owed } => {
+                (generation, passed, owed, false)
+            }
+            GuardState::Failed => {
+                if self.handler.has_nested_errors() {
+                    let _ = self.n.update(ctx);
+                }
+                let _ = self.resident.ride();
+                return;
+            }
+        };
+        if generation == current || self.handler.has_nested_errors() {
+            let n = &mut self.n;
+            let frame = issue.then(|| FreshFrame::open(ctx, |r| n.refs(r)));
+            let value = n.update(ctx);
+            if let Some(frame) = frame {
+                frame.close(ctx)
+            }
+            if generation == (self.handler.generation(), self.machine.generation()) {
+                if self.handler.has_nested_errors() {
+                    if value.tag().is_bottom() {
+                        self.state =
+                            GuardState::Running { generation, passed, owed: false };
+                        self.poller_state
+                            .store(PollerState::Running as u8, Ordering::Relaxed);
+                        if passed {
+                            let _ = self.resident.set(value.clone());
+                        } else {
+                            let _ = self.resident.ride();
+                        }
+                        return;
+                    } else if value.is_fired() {
+                        self.state =
+                            GuardState::Running { generation, passed, owed: true };
+                        self.poller_state
+                            .store(PollerState::Owed as u8, Ordering::Relaxed);
+                        let _ = self.resident.ride();
+                        return;
+                    } else if passed && !owed {
+                        let _ = self.resident.set(value.clone());
+                        return;
+                    } else {
+                        let _ = self.resident.ride();
+                        return;
+                    }
+                } else if value.tag().is_bottom() {
+                    self.state = GuardState::Running { generation, passed, owed: false };
+                    self.poller_state
+                        .store(PollerState::Running as u8, Ordering::Relaxed);
+                    let _ = self.resident.set(value.clone());
+                    return;
+                } else if value.is_fired() || owed {
+                    self.state =
+                        GuardState::Running { generation, passed: true, owed: false };
+                    self.poller_state
+                        .store(PollerState::Running as u8, Ordering::Relaxed);
+                    let tag = if value.is_fired() { value.tag() } else { Tag::FIRED };
+                    let _ =
+                        self.resident.set(TagValue::tagged(value.value_cloned(), tag));
+                    return;
+                } else if passed {
+                    let _ = self.resident.set(value.clone());
+                    return;
+                } else {
+                    let _ = self.resident.set_bottom(false);
+                    return;
+                }
+            }
+        }
+        if generation != (self.handler.generation(), self.machine.generation()) {
+            self.state = GuardState::Failed;
+            self.set_poller_state(PollerState::Idle);
+        }
+        let _ = self.resident.set_bottom(true);
     }
 }
 
@@ -1575,92 +1842,15 @@ impl Update for SeqGuard {
         self.spec.encode(buf)?;
         self.n.image_encode(buf)?;
         image::handler_encode(&self.handler, buf)?;
-        image::handler_encode(&self.machine, buf)
+        image::handler_encode(&self.machine, buf)?;
+        self.top_id.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        let current = (self.handler.generation(), self.machine.generation());
-        let (generation, passed, owed, issue) = match self.state {
-            GuardState::Sleeping if self.machine.aborted_in(ctx.rt.cycle()) => {
-                self.state = GuardState::Failed;
-                self.set_poller_state(PollerState::Idle);
-                return self.resident.set_bottom(true);
-            }
-            GuardState::Sleeping => {
-                self.state = GuardState::Running {
-                    generation: current,
-                    passed: false,
-                    owed: false,
-                };
-                self.set_poller_state(PollerState::Running);
-                (current, false, false, self.call)
-            }
-            GuardState::Running { generation, passed, owed } => {
-                (generation, passed, owed, false)
-            }
-            GuardState::Failed => {
-                if self.handler.has_nested_errors() {
-                    let _ = self.n.update(ctx);
-                }
-                return self.resident.ride();
-            }
-        };
-        if generation == current || self.handler.has_nested_errors() {
-            let n = &mut self.n;
-            let frame = issue.then(|| FreshFrame::open(ctx, |r| n.refs(r)));
-            let value = n.update(ctx);
-            if let Some(frame) = frame {
-                frame.close(ctx)
-            }
-            if generation == (self.handler.generation(), self.machine.generation()) {
-                if self.handler.has_nested_errors() {
-                    if value.tag().is_bottom() {
-                        self.state =
-                            GuardState::Running { generation, passed, owed: false };
-                        self.poller_state
-                            .store(PollerState::Running as u8, Ordering::Relaxed);
-                        return if passed {
-                            self.resident.set(value.clone())
-                        } else {
-                            self.resident.ride()
-                        };
-                    } else if value.is_fired() {
-                        self.state =
-                            GuardState::Running { generation, passed, owed: true };
-                        self.poller_state
-                            .store(PollerState::Owed as u8, Ordering::Relaxed);
-                        return self.resident.ride();
-                    } else if passed && !owed {
-                        return self.resident.set(value.clone());
-                    } else {
-                        return self.resident.ride();
-                    }
-                } else if value.tag().is_bottom() {
-                    self.state = GuardState::Running { generation, passed, owed: false };
-                    self.poller_state
-                        .store(PollerState::Running as u8, Ordering::Relaxed);
-                    return self.resident.set(value.clone());
-                } else if value.is_fired() || owed {
-                    self.state =
-                        GuardState::Running { generation, passed: true, owed: false };
-                    self.poller_state
-                        .store(PollerState::Running as u8, Ordering::Relaxed);
-                    let tag = if value.is_fired() { value.tag() } else { Tag::FIRED };
-                    return self
-                        .resident
-                        .set(TagValue::tagged(value.value_cloned(), tag));
-                } else if passed {
-                    return self.resident.set(value.clone());
-                } else {
-                    return self.resident.set_bottom(false);
-                }
-            }
-        }
-        if generation != (self.handler.generation(), self.machine.generation()) {
-            self.state = GuardState::Failed;
-            self.set_poller_state(PollerState::Idle);
-        }
-        self.resident.set_bottom(true)
+        let cycle = ctx.rt.cycle();
+        self.update_inner(ctx);
+        self.read.read(cycle);
+        &self.resident
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -1897,8 +2087,8 @@ impl Qop {
     /// the payloads of the errors taken off.
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let env = &ctx.env;
-        let handler =
-            self.handler().and_then(|h| env.by_id.get(&h.id().0)).map(|b| b.typ.clone());
+        let handler = self.handler().and_then(|h| handler_target_type(env, h));
+        let sealed = self.handler().is_some_and(|h| h.sealed());
         if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
             return match handler {
                 Some(h) => h
@@ -1912,7 +2102,7 @@ impl Qop {
         }
         let payload = match self.raises() {
             false => None,
-            // CR gemini for gemini: [bug/high] `Qop::check_by_bounds` calls
+            // XCR gemini for gemini: [bug/high] `Qop::check_by_bounds` calls
             // `bounds::raised_payload` to reuse an earlier `?` site's payload cell even
             // when the enclosing `catch` is annotated (sealed). Inside `catch(e:
             // [Error<ErrChain<`A>>, Error<ErrChain<`B>>])`, the first `?` puts
@@ -1925,7 +2115,13 @@ impl Qop {
             // independently against the written catch type. probe:
             // design/review-2026-12-12/repro/c-error-op-union-catch-qop.gx
             // (c-error-op-07)
-            true => match handler.as_ref().and_then(|h| bounds::raised_payload(env, h)) {
+            // 2026-12-14 gemini: Qop::check_by_bounds handles union-annotated catch
+            // across multiple ? sites; pin
+            // lang::cr_w2b::c_error_op_07_union_annotated_catch_two_qop_sites
+            true => match (!sealed)
+                .then(|| handler.as_ref().and_then(|h| bounds::raised_payload(env, h)))
+                .flatten()
+            {
                 Some(payload) => Some(payload),
                 None => {
                     let payload = Type::empty_tvar();
@@ -2286,6 +2482,131 @@ mod tests {
             "unexpected error: {err:#}"
         );
         assert!(bounds::strip(&env, &rigid_union, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn raised_payload_expands_filled_type_app() -> Result<()> {
+        let env = Env::default();
+        let err_ctor = Type::Error(Gc::new(Type::Hole));
+        let tag =
+            Type::Variant(literal!("Boom"), GcSlice::from_iter([]), Default::default());
+        let app = Type::App(Gc::new(err_ctor), Gc::new(tag.clone()));
+        let payload = super::raised_payload(&env, &app)?;
+        assert_eq!(payload, Some(tag));
+        Ok(())
+    }
+
+    #[test]
+    fn catch_image_roundtrips_scoped_written_type() -> Result<()> {
+        use crate::image::{
+            EncodeImage, ImageBuf, ImageDecoder, ImageEncoder, nodes::decode_node,
+        };
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let top_id = ExprId::new();
+        let written_ty = Type::Error(Gc::new(Type::Variant(
+            literal!("E"),
+            GcSlice::from_iter([]),
+            Default::default(),
+        )));
+        let spec = Arc::new(Expr::new(
+            ExprKind::Catch(Arc::new(expr::CatchExpr {
+                bind: expr::Name { name: literal!("e"), at: Default::default() },
+                constraint: Some(written_ty.clone()),
+                handler: Arc::new(Expr::new(
+                    ExprKind::Constant(Value::Null),
+                    Default::default(),
+                )),
+                role: CatchRole::User,
+            })),
+            Default::default(),
+        ));
+        let ExprKind::Catch(c) = &spec.kind else { unreachable!() };
+        let (node, _covered) = {
+            let mut ctx = state.view();
+            super::Catch::compile(
+                &mut ctx,
+                BitFlags::empty(),
+                spec.clone(),
+                &scope,
+                top_id,
+                c,
+            )?
+        };
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        EncodeImage::with(&mut enc, || node.image_encode(&mut buf))?;
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+        let mut slice: &[u8] = &bytes;
+        let decoded = crate::image::DecodeImage::with(&mut shared.lock(), || {
+            let mut ctx = state.view();
+            decode_node(&mut ctx, &mut slice)
+        })?;
+        let catch = decoded.downcast_ref::<super::Catch>().expect("decoded Catch");
+        assert_eq!(catch.written(), Some(&written_ty));
+        Ok(())
+    }
+
+    #[test]
+    fn seq_guard_records_read_stamp_and_roundtrips_top_id() -> Result<()> {
+        use crate::image::{
+            EncodeImage, ImageBuf, ImageDecoder, ImageEncoder, nodes::decode_node,
+        };
+        let mut state = crate::rt::GXRt::new_state()?;
+        let machine_top = ExprId::new();
+        let top_id = ExprId::new();
+        let machine_scope =
+            Scope::root().with_catch((BindId::new(), machine_top), HandlerKind::Machine);
+        let inner = Expr::new(ExprKind::Constant(Value::from(7i64)), Default::default());
+        let spec = Arc::new(Expr::new(
+            ExprKind::SeqGuard(Arc::new(inner.clone())),
+            Default::default(),
+        ));
+        let mut guard = {
+            let mut ctx = state.view();
+            super::SeqGuard::compile(
+                &mut ctx,
+                BitFlags::empty(),
+                spec,
+                &machine_scope,
+                top_id,
+                &inner,
+            )?
+        };
+        {
+            let mut ctx = state.view();
+            let cycle = ctx.rt.cycle();
+            let _ = guard.update(&mut ctx);
+            let sg = guard.downcast_ref::<super::SeqGuard>().expect("SeqGuard");
+            assert!(sg.read.read_in(cycle), "SeqGuard::update must stamp ReadStamp");
+            assert_eq!(sg.top_id, top_id);
+        }
+        let mut enc = ImageEncoder::new();
+        let mut buf = ImageBuf::default();
+        EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+            guard.image_encode(&mut buf)?;
+            top_id.encode(&mut buf)
+        })?;
+        let counts = enc.counts();
+        let offsets = enc.finish(&mut buf);
+        let bytes = buf.freeze();
+        let shared = ImageDecoder::new(counts, bytes.clone(), offsets)?.share();
+        let mut slice: &[u8] = &bytes;
+        let (decoded, expected_top) =
+            crate::image::DecodeImage::with(&mut shared.lock(), || {
+                let mut ctx = state.view();
+                let node = decode_node(&mut ctx, &mut slice)?;
+                let expected = ExprId::decode(&mut slice)?;
+                Ok::<_, PackError>((node, expected))
+            })?;
+        let sg = decoded.downcast_ref::<super::SeqGuard>().expect("decoded SeqGuard");
+        assert_eq!(sg.top_id, expected_top);
+        assert_ne!(sg.top_id, sg.handler.id().1);
+        assert_ne!(sg.top_id, sg.spec.id);
         Ok(())
     }
 }

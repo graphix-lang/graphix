@@ -1567,7 +1567,8 @@ pub const DROPPED_TARGET: &str = "graphix::dropped";
 /// one instantiation (a self-call); different identities are distinct
 /// even while the def is resolving. Source identity, not `LambdaId`,
 /// because a literal in an instance body is re-minted per compile.
-pub(crate) type FnArgIdentity = SmallVec<[(node::callsite::ArgKey, Option<ExprId>); 4]>;
+pub(crate) type FnArgIdentity =
+    SmallVec<[(node::callsite::ArgKey, Option<(ExprId, u64)>); 4]>;
 
 #[derive(Clone)]
 pub(crate) struct ResolvingLambda {
@@ -1682,8 +1683,10 @@ impl CompileCtx {
         let stack = self.resolving_lambdas.lock();
         let mut depth = 0usize;
         for f in stack.iter() {
-            if f.def == def && f.r.identity == *identity {
-                if site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype)) {
+            if f.def == def {
+                if f.r.identity == *identity
+                    && site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype))
+                {
                     return ResolvingMatch::Same(f.r.clone());
                 }
                 depth += 1;
@@ -1898,14 +1901,14 @@ pub struct CompileCtx {
     /// The copies the value reads of a holder's literal being checked
     /// share, one per generic binding ([`node::bind::HolderReads`]).
     pub(crate) holder_reads: Option<node::bind::HolderReads>,
-    /// The fn-typed parameter BindIds of the defs being body-checked, with
-    /// their definition and position: a call through one unifies against
+    /// The parameter BindIds of the defs being body-checked, with their
+    /// definition source and position: a call through one unifies against
     /// the param's own declared cells, so `f(v)` types as the def's rigid 'b.
-    pub(crate) def_gate_params: nohash::IntMap<BindId, (LambdaId, u32)>,
-    /// The fn-typed formals of the instances whose bodies are being
-    /// checked, by definition and position: what an instance-defined
-    /// literal's recorded parameter calls name (`DefTable`).
-    pub(crate) instance_fn_params: AHashMap<(LambdaId, u32), BindId>,
+    pub(crate) def_gate_params: nohash::IntMap<BindId, (ExprId, u32)>,
+    /// The formals of the instances whose bodies are being checked, by
+    /// definition source and position: what an instance-defined literal's
+    /// recorded parameter calls name (`DefTable`).
+    pub(crate) instance_fn_params: AHashMap<(ExprId, u32), BindId>,
     /// The argument each of those formals was bound to at its call, by
     /// formal: where a collection callback's slots say they are.
     pub(crate) fn_param_args: nohash::IntMap<BindId, triomphe::Arc<Expr>>,
@@ -2832,8 +2835,6 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    pub(crate) fn forget_binding(&mut self, _id: BindId) {}
-
     /// Drop the records of what function `id` is, which a call site built
     /// later reads to bind its callee statically.
     fn forget_function_records(&mut self, id: BindId) {
@@ -3564,17 +3565,7 @@ impl ErrorHandler {
         }
     }
 
-    /// A `SeqGuard` inside `boundary` with live `state` polls this handler
-    /// and the machine covering it.
-    pub(crate) fn polled_by_guard(
-        &self,
-        boundary: &Option<prune::BoundaryRef>,
-        state: &Arc<AtomicU8>,
-    ) {
-        self.polled_by_guard_at(self.0.catch.1, boundary, state, None)
-    }
-
-    /// Undo one [`Self::polled_by_guard`].
+    /// Undo one [`Self::polled_by_guard_at`].
     pub(crate) fn unpolled_by_guard(
         &self,
         boundary: &Option<prune::BoundaryRef>,
@@ -3586,7 +3577,7 @@ impl ErrorHandler {
         }
     }
 
-    // CR gemini for gemini: [bug/high] `ErrorHandler::mark_pollers` detects an
+    // XCR gemini for gemini: [bug/high] `ErrorHandler::mark_pollers` detects an
     // already-passed `SeqGuard` poller only via `p.boundary.innermost_visited(cycle)`
     // not holding `ctx.boundary` (with no per-poller `ReadStamp`), and hardcodes `root
     // = self.0.catch.1` instead of the poller's own `top_id`. When a `SeqGuard` in
@@ -3606,6 +3597,8 @@ impl ErrorHandler {
     // lib::tests::error_handler_mark_pollers_checks_poller_root_and_read_stamp); kept
     // polled_by_guard forwarding wrapper for zero-conflict merge with W2-B SeqGuard
     // wire-up.
+    // 2026-12-14 gemini: ErrorHandler::mark_pollers compares SeqGuard::top_id against
+    // self.top_id; pin lang::cr_w2c::c_lib_03_same_boundary_seqguard_poller
     fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
         let cycle = ctx.rt.cycle();
         let pollers: SmallVec<[Poller; 2]> = self.0.pollers.lock().clone();
@@ -4144,7 +4137,7 @@ pub(crate) fn warn_later_block_names(
     flags: BitFlags<CFlag>,
     t: &Type,
 ) -> Result<()> {
-    if ctx.body.as_ref().is_some_and(|b| !b.checking) {
+    if ctx.body.as_ref().is_some_and(|b| !(b.checking && b.seed_specs)) {
         return Ok(());
     }
     let mut res = Ok(());

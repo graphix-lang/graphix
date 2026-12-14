@@ -2995,7 +2995,6 @@ impl StructPatternNode {
     // node::pattern::tests::struct_pattern_delete_forgets_binding_metadata.
     pub fn delete(&self, ctx: &mut ExecCtx<'_>) {
         self.ids(&mut |id| {
-            ctx.forget_binding(id);
             ctx.delete_binding(id);
         })
     }

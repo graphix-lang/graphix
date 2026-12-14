@@ -13,14 +13,14 @@ use super::{
     wake::{FreshFrame, TrackedFires},
 };
 use crate::{
-    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, FnArgIdentity, Gc,
-    GcSlice, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs, ResolvingLambda,
-    Scope, StaticHold, TagValue, Update, View, analysis, bailat,
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, DefAssertionKind, ExecCtx,
+    FnArgIdentity, Gc, GcSlice, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Refs,
+    ResolvingLambda, Scope, StaticHold, Tag, TagValue, Update, View, analysis, bailat,
     branch::timed,
     cost::{ForkSite, Meter},
     dbgenv,
     effects::RecursionKind,
-    env::{Env, KeptView, LoadToken},
+    env::{Env, KeptView, Lexical, LoadToken, TraitMethodRef},
     explain::{self, Because, Explain, Note, Reached},
     expr::{ApplyExpr, At, Expr, ExprId, ExprKind, Told},
     fusion::{
@@ -44,7 +44,7 @@ use crate::{
     seek::BoundBy,
     stack::ensure_sufficient,
     typ::{
-        DefaultType, FnArgKind, FnArgType, FnType, TVar, Type,
+        FnArgKind, FnArgType, FnType, TVar, Type,
         bounds::{self, Use},
         tvar::{
             AtLevel, BoundAt, InTask, Judgment, Level, RigidGate, StandingEnds,
@@ -67,8 +67,10 @@ use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
+    cell::RefCell,
     collections::hash_map::Entry,
     fmt::{self, Write as _},
+    hash::{BuildHasher, Hash, Hasher},
     mem,
     sync::{
         OnceLock,
@@ -169,11 +171,94 @@ impl fmt::Display for ArgKey {
 #[derive(Default)]
 struct FnParams {
     binds: LPooled<Vec<BindId>>,
-    formals: SmallVec<[((LambdaId, u32), Option<BindId>); 4]>,
+    formals: SmallVec<[((ExprId, u32), Option<BindId>); 4]>,
     args: SmallVec<[BindId; 4]>,
     /// The arguments' bindings the instance binds statically, which the
     /// site holds ([`CallSite::hold_static`]).
     held: SmallVec<[BindId; 2]>,
+}
+
+thread_local! {
+    static DEFERRED_TAIL_LOOPS: RefCell<Vec<Vec<analysis::TailLoops>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct DeferredTailLoopsFrame;
+
+impl DeferredTailLoopsFrame {
+    fn enter() -> Self {
+        DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().push(Vec::new()));
+        Self
+    }
+
+    fn finish(self) -> Vec<analysis::TailLoops> {
+        let out = DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().pop().unwrap_or_default());
+        mem::forget(self);
+        out
+    }
+}
+
+impl Drop for DeferredTailLoopsFrame {
+    fn drop(&mut self) {
+        DEFERRED_TAIL_LOOPS.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+
+fn record_deferred_tail_loops(due: analysis::TailLoops) {
+    DEFERRED_TAIL_LOOPS.with(|s| {
+        if let Some(frame) = s.borrow_mut().last_mut() {
+            frame.push(due);
+        }
+    });
+}
+
+fn fn_def_fingerprint(
+    def: &LambdaDef,
+    ctx: &CompileCtx,
+    stack: &mut SmallVec<[LambdaId; 4]>,
+) -> u64 {
+    ensure_sufficient(|| {
+        let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
+        def.source.hash(&mut h);
+        def.captured_ids(&mut |id| {
+            let mut hash_def = |cap_def: &LambdaDef| {
+                if let Some(pos) = stack.iter().position(|x| *x == cap_def.id) {
+                    1u8.hash(&mut h);
+                    pos.hash(&mut h);
+                } else {
+                    stack.push(cap_def.id);
+                    let sub = fn_def_fingerprint(cap_def, ctx, stack);
+                    stack.pop();
+                    2u8.hash(&mut h);
+                    sub.hash(&mut h);
+                }
+            };
+            if !ctx.rebinds(id)
+                && let Some(cap_def) = ctx
+                    .bind_to_lambda
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+            {
+                hash_def(cap_def);
+            } else if let Some(lid) = ctx.fn_forward_resolutions.get(&id).copied() {
+                if let Some(cap_def) =
+                    ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>())
+                {
+                    hash_def(cap_def);
+                } else {
+                    3u8.hash(&mut h);
+                    lid.hash(&mut h);
+                }
+            } else if ctx.env.by_id.get(&id).is_some_and(|b| b.typ.is_function(&ctx.env))
+            {
+                4u8.hash(&mut h);
+                id.hash(&mut h);
+            }
+        });
+        h.finish()
+    })
 }
 
 /// The call's argument nodes, keyed for signature lookups and iterating
@@ -255,6 +340,24 @@ type Join<'a> =
 /// the instance runs with; where the site hides the label, against `f`'s
 /// own parameter, and then against the label of `value`, the function as
 /// the site holds it, which it narrows.
+#[derive(Clone, Copy)]
+enum KeptImpls<'a> {
+    /// Static/check path: propagate `ctx.env`'s currently visible kept impls.
+    Current,
+    /// Dynamic-bind path: propagate the call site's saved `KeptView`.
+    Saved(Option<&'a KeptView>),
+}
+
+impl KeptImpls<'_> {
+    fn apply(self, ctx: &CompileCtx, env: &mut Lexical) {
+        match self {
+            KeptImpls::Current => ctx.env.name_kept_impls(env),
+            KeptImpls::Saved(Some(kept)) => kept.name_in(env),
+            KeptImpls::Saved(None) => (),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn checked_default(
     ctx: &mut CompileCtx,
@@ -266,10 +369,11 @@ fn checked_default(
     expr: &Expr,
     site: Option<&FnType>,
     value: Option<&FnType>,
+    kept: KeptImpls<'_>,
     judge: Judge,
     join: Option<&mut Join<'_>>,
 ) -> Result<Node> {
-    // CR gemini for gemini: [bug/critical] `checked_default` initializes
+    // XCR gemini for gemini: [bug/critical] `checked_default` initializes
     // `default_flags` from the call site's `flags` and only overrides `BindBuiltins |
     // NoBuiltins` from `f.origin`, leaking call-site context flags (`SeqStep`, `InArm`,
     // `RunEvent`, `Dispatch`, `ReplaceImports`) into the callee's labeled default
@@ -282,14 +386,23 @@ fn checked_default(
     // `WarnUnhandled`), and strip `SeqStep | InArm | RunEvent | Dispatch` in the
     // fallback path. probe:
     // design/review-2026-12-12/repro/c-callsite-default-seqstep-div.gx (c-callsite-02)
-    let mut default_flags = flags;
-    if let DefOrigin::Source { flags: def_flags, .. } = &f.origin {
-        let policy = CFlag::BindBuiltins | CFlag::NoBuiltins;
-        default_flags.remove(policy);
-        default_flags.insert(*def_flags & policy);
-    }
+    // 2026-12-14 gemini: checked_default compiles defaults under f.env lexical
+    // semantics without inheriting caller seq step view; pin
+    // lang::cr_w2b::c_callsite_02_default_select_inside_seq_step_keeps_lexical_semantics
+    let pass = CFlag::CheckOnly
+        | CFlag::FusionDisabled
+        | CFlag::ExpandSeq
+        | CFlag::WarningsAreErrors;
+    let lex_ctx = CFlag::SeqStep | CFlag::InArm | CFlag::RunEvent | CFlag::Dispatch;
+    let mut default_flags = match &f.origin {
+        DefOrigin::Source { flags: def_flags, .. } => {
+            (*def_flags & !(pass | lex_ctx)) | (flags & pass)
+        }
+        DefOrigin::Runtime(_) => flags & !(lex_ctx | CFlag::ReplaceImports),
+    };
+    default_flags.remove(CFlag::WarnUnhandled);
     let restored = f.restore_captures(&mut ctx.env);
-    // CR gemini for gemini: [bug/high] `checked_default` restores bare `f.env.clone()`
+    // XCR gemini for gemini: [bug/high] `checked_default` restores bare `f.env.clone()`
     // with `local_scope.load = f.env.load.clone()`, and
     // `CallSite::typecheck_static_defaults` likewise restores bare `def.env.clone()`,
     // omitting both `f.env.called_in(&scope.load)` and kept impls (`name_kept_impls` /
@@ -305,12 +418,17 @@ fn checked_default(
     // `CallSite::typecheck_static_defaults`. probe:
     // design/review-2026-12-12/repro/t-env-b-default-with-restored-load.sh
     // (c-callsite-08)
-    let compiled = ctx.with_restored(f.env.clone(), |ctx| {
-        let local_scope = Scope {
-            dynamic: scope.dynamic.clone(),
-            lexical: f.scope.lexical.clone(),
-            load: f.env.load.clone(),
-        };
+    // 2026-12-14 gemini: checked_default restores f.env.called_in(&scope.load) for
+    // load-private impl visibility and dynamic reload retirement; pins
+    // lang::cr_w2b::c_callsite_08_*
+    let mut env = f.env.called_in(&scope.load);
+    kept.apply(ctx, &mut env);
+    let local_scope = Scope {
+        dynamic: scope.dynamic.clone(),
+        lexical: f.scope.lexical.clone(),
+        load: env.load.clone(),
+    };
+    let compiled = ctx.with_restored(env, |ctx| {
         let types = match judge {
             Judge::Bind => Some(InstanceTypes::of_default(ctx, f, name, expr.id, site)?),
             Judge::Check(_) => None,
@@ -468,6 +586,7 @@ fn judge_hidden_defaults(
                 expr,
                 Some(formal),
                 Some(value),
+                KeptImpls::Current,
                 Judge::Check(match narrowing {
                     Narrowing::Constructed => Narrowing::Constructed,
                     Narrowing::Site | Narrowing::Written | Narrowing::Copy => {
@@ -1955,6 +2074,7 @@ impl CallSite {
         scope: &Scope,
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
+        kept: KeptImpls<'_>,
     ) -> Result<()> {
         let mut flags = flags;
         flags.remove(CFlag::WarnUnhandled);
@@ -1981,6 +2101,7 @@ impl CallSite {
                 name,
                 expr,
                 self.ftype.as_deref(),
+                kept,
                 Judge::Bind,
                 None,
             )?;
@@ -2018,6 +2139,7 @@ impl CallSite {
         name: &ArcStr,
         expr: &Expr,
         site: Option<&FnType>,
+        kept: KeptImpls<'_>,
         judge: Judge,
         join: Option<&mut Join<'_>>,
     ) -> Result<Node> {
@@ -2032,6 +2154,7 @@ impl CallSite {
             expr,
             site,
             None,
+            kept,
             judge,
             join,
         );
@@ -2097,7 +2220,8 @@ impl CallSite {
         flags: BitFlags<CFlag>,
         f: &LambdaDef,
     ) -> Result<(Box<dyn Apply>, FnParams)> {
-        self.prepare_bind(ctx, scope, flags, f)?;
+        let kept = self.kept.clone();
+        self.prepare_bind(ctx, scope, flags, f, KeptImpls::Saved(kept.as_deref()))?;
         let context =
             |spec: &Expr| format_compact!("a run-time bind at {spec} did not type");
         // a site its check never typed sees the callee as a call would
@@ -2114,9 +2238,9 @@ impl CallSite {
         let mut apply = f
             .instantiate(scope, ctx, &mut self.arg_refs, mode, self.top_id)
             .with_context(|| context(&self.spec))?;
-        let params = self.register_fn_params(ctx, &*apply, &apply.typ(), f.id);
+        let params = self.register_fn_params(ctx, &*apply, &apply.typ(), f.source);
         if let Err(e) = apply.typecheck0(ctx, &mut self.arg_refs) {
-            Self::unregister_fn_params(ctx, params);
+            Self::unregister_fn_params(ctx, params, false);
             ctx.discard_apply(apply);
             return Err(e.context(context(&self.spec)));
         }
@@ -2129,8 +2253,11 @@ impl CallSite {
         &mut self,
         ctx: &mut CompileCtx,
         def: &LambdaDef,
+        kept: KeptImpls<'_>,
     ) -> Result<()> {
-        ctx.with_restored(def.env.clone(), |ctx| {
+        let mut env = def.env.called_in(&self.scope.load);
+        kept.apply(ctx, &mut env);
+        ctx.with_restored(env, |ctx| {
             for (key, arg) in self.args.iter_mut() {
                 if arg.stage.is_default()
                     && let Some(node) = arg.node.as_mut()
@@ -2183,7 +2310,7 @@ impl CallSite {
         f: &LambdaDef,
     ) -> Result<(Box<dyn Apply>, FnType)> {
         let _profile = profile::phase(Phase::StaticBind);
-        self.prepare_bind(ctx, scope, flags, f)?;
+        self.prepare_bind(ctx, scope, flags, f, KeptImpls::Current)?;
         if self.ftype.is_none() {
             bail!("statically resolving an untyped call site: {}", self.spec)
         }
@@ -2214,6 +2341,7 @@ impl CallSite {
         f: &LambdaDef,
         set: &mut Published,
     ) -> Result<()> {
+        f.pin_captures(ctx.control.lives());
         // the previous binding leaves in a batch of its own, so the build's
         // holds only what it made: a failed build registers nothing it
         // recorded, and its deletes cancel only its own pending refs
@@ -2323,7 +2451,7 @@ impl CallSite {
                 let (apply, params) = self.setup_dynamic_bind(ctx, &scope, flags, f)?;
                 drop(setup_span);
                 let res = self.elaborate_bound(ctx, fv, f, apply);
-                Self::unregister_fn_params(ctx, params);
+                Self::unregister_fn_params(ctx, params, res.is_ok());
                 res
             })?;
             if !ctx.fusion.disabled() {
@@ -2346,6 +2474,22 @@ impl CallSite {
         Ok(())
     }
 
+    /// Fuse this site's compiled omitted defaults and its bound apply, in
+    /// the same order for a collection prototype and its slots.
+    pub(crate) fn fuse_defaults_and_apply(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        fusion::fuse_parts(
+            self.args
+                .values_mut()
+                .filter(|a| a.stage.is_default())
+                .filter_map(|a| a.node.as_mut()),
+            ctx,
+        )?;
+        if let Some(apply) = self.callee.apply_mut() {
+            apply.fuse(ctx)?;
+        }
+        Ok(())
+    }
+
     /// Fuse the instance of `f` [`Self::build_bound`] just built, and
     /// check the assertions the bind reaches.
     fn fuse_bound(
@@ -2354,19 +2498,46 @@ impl CallSite {
         f: &LambdaDef,
         tail_loops: analysis::TailLoops,
     ) -> Result<()> {
-        let asserted = !ctx.attr_census.lock().is_empty() || tail_loops.checking();
-        if let Some(apply) = self.callee.apply_mut() {
-            if let Some(share) = &self.share {
-                share::fuse_slot(ctx, share, self.top_id, |ctx| apply.fuse(ctx))?;
-            } else if ctx.fusion.available() {
+        let asserted = !ctx.attr_census.lock().is_empty()
+            || tail_loops.checking()
+            || ctx.def_assertions.lock().iter().any(|a| {
+                matches!(
+                    a.kind,
+                    DefAssertionKind::TailRecursive | DefAssertionKind::TailLoop
+                )
+            });
+        let frame = DeferredTailLoopsFrame::enter();
+        if let Some(share) = self.share.clone() {
+            if self.callee.apply().is_some() {
+                share::fuse_slot(ctx, &share, self.top_id, |ctx| {
+                    self.fuse_defaults_and_apply(ctx)
+                })?;
+            }
+        } else if ctx.fusion.available() {
+            if self.args.values().any(|a| a.stage.is_default() && a.node.is_some()) {
+                fusion::fuse_bound_defaults(
+                    ctx,
+                    self.top_id,
+                    f,
+                    self.args
+                        .values_mut()
+                        .filter(|a| a.stage.is_default())
+                        .filter_map(|a| a.node.as_mut()),
+                )?;
+            }
+            if let Some(apply) = self.callee.apply_mut() {
                 fusion::fuse_instance(ctx, self.top_id, f, apply, asserted)?;
             }
         }
+        let deferred_tail_loops = frame.finish();
         crate::check_attribute_census(ctx)?;
         if ctx.fusion.available()
             && let Some(ApplyView::Lambda(g)) = self.resolved_apply()
         {
             analysis::check_bound_tail_loops(tail_loops, &self.spec, g, ctx);
+            for due in deferred_tail_loops {
+                analysis::check_bound_tail_loops(due, &self.spec, g, ctx);
+            }
         }
         Ok(())
     }
@@ -2384,7 +2555,10 @@ impl CallSite {
     ) -> Result<analysis::TailLoops> {
         // its defaults are elaborated as a static bind's are: trait
         // dispatch resolves in typecheck1
-        if let Err(e) = self.typecheck_static_defaults(ctx, f) {
+        let kept = self.kept.clone();
+        if let Err(e) =
+            self.typecheck_static_defaults(ctx, f, KeptImpls::Saved(kept.as_deref()))
+        {
             ctx.discard_apply(apply);
             return Err(e);
         }
@@ -2525,8 +2699,8 @@ impl CallSite {
         match ctx.resolving(def.id, &identity, self.ftype.as_deref()) {
             crate::ResolvingMatch::Same(active) => {
                 let scope = self.scope.clone();
-                self.prepare_bind(ctx, &scope, self.flags, def)?;
-                self.typecheck_static_defaults(ctx, def)?;
+                self.prepare_bind(ctx, &scope, self.flags, def, KeptImpls::Current)?;
+                self.typecheck_static_defaults(ctx, def, KeptImpls::Current)?;
                 if self.ftype.is_none() {
                     bail!("statically resolving an untyped call site: {}", self.spec)
                 }
@@ -2602,7 +2776,7 @@ impl CallSite {
         // BindIds for the whole body typecheck (`register_fn_params`).
         let param_binds = {
             let apply = self.callee.apply().expect("static callee must have an apply");
-            self.register_fn_params(ctx, apply, &instance_ftype, def.id)
+            self.register_fn_params(ctx, apply, &instance_ftype, def.source)
         };
         param_binds.held.iter().for_each(|id| self.hold_static(ctx, *id));
         if let Some(instance) = instance {
@@ -2626,7 +2800,7 @@ impl CallSite {
         let resolved_ftype =
             self.refresh_static_ftype().expect("static callee must have an apply");
         let res = typecheck0
-            .and_then(|()| self.typecheck_static_defaults(ctx, def))
+            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current))
             .and_then(|()| {
                 self.callee
                     .apply_mut()
@@ -2649,7 +2823,7 @@ impl CallSite {
                 }
             }
         }
-        Self::unregister_fn_params(ctx, param_binds);
+        Self::unregister_fn_params(ctx, param_binds, res.is_ok());
         if let Some(instance) = instance {
             ctx.pop_resolving(def.id, instance);
         }
@@ -2730,14 +2904,43 @@ impl CallSite {
                             || *d.recursion.lock() != RecursionKind::NotRecursive
                     })
         };
+        fn check_def(
+            ctx: &CompileCtx,
+            def: &LambdaDef,
+            transient_bind: &impl Fn(BindId) -> bool,
+            seen_defs: &mut IntSet<LambdaId>,
+            depends: &mut bool,
+        ) {
+            if *depends || !seen_defs.insert(def.id) {
+                return;
+            }
+            ensure_sufficient(|| {
+                def.captured_ids(&mut |id| {
+                    if *depends {
+                        return;
+                    }
+                    if transient_bind(id) {
+                        *depends = true;
+                    } else if !ctx.rebinds(id)
+                        && let Some(cap_def) = ctx
+                            .bind_to_lambda
+                            .get(&id)
+                            .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    {
+                        check_def(ctx, cap_def, transient_bind, seen_defs, depends);
+                    }
+                });
+            });
+        }
         let mut depends = false;
-        let check = |node: &Node, depends: &mut bool| {
+        let mut seen_defs: LPooled<IntSet<LambdaId>> = LPooled::take();
+        let mut check = |node: &Node, depends: &mut bool| {
             fusion::for_each_node(node, &mut |n| {
                 if *depends {
                     return;
                 }
                 match n.view() {
-                    // CR gemini for gemini: [bug/high] `CallSite::can_defer_collection`
+                    // XCR gemini for gemini: [bug/high] `CallSite::can_defer_collection`
                     // checks direct `NodeView::Ref` hits against `transient_bind` and
                     // one level of `captured_ids` on inline `NodeView::Lambda`
                     // literals, missing `NodeView::Ref` bindings to local `LambdaDef`s
@@ -2754,14 +2957,24 @@ impl CallSite {
                     // present in `ctx.bind_to_lambda`. probe:
                     // design/review-2026-12-12/repro/c-callsite-can-defer-collection-capture.gx
                     // (c-callsite-04)
-                    NodeView::Ref(r) if transient_bind(r.id) => *depends = true,
+                    // 2026-12-14 gemini: CallSite::can_defer_collection transitively walks
+                    // LambdaDef::captured_ids for Lambda and non-rebound Ref bindings; pin
+                    // lang::cr_w2b::c_callsite_04_deferred_collection_checks_ref_captured_fn_param
+                    NodeView::Ref(r) => {
+                        if transient_bind(r.id) {
+                            *depends = true;
+                        } else if !ctx.rebinds(r.id)
+                            && let Some(d) = ctx
+                                .bind_to_lambda
+                                .get(&r.id)
+                                .and_then(|v| v.downcast_ref::<LambdaDef>())
+                        {
+                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
+                        }
+                    }
                     NodeView::Lambda(l) => {
                         if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
-                            d.captured_ids(&mut |id| {
-                                if transient_bind(id) {
-                                    *depends = true;
-                                }
-                            });
+                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
                         }
                     }
                     _ => (),
@@ -2819,7 +3032,7 @@ impl CallSite {
         let names = ctx.pending_names.len();
         let _task = InTask::enter(new_task());
         let _level = AtLevel::enter(Level::TOP);
-        // CR gemini for gemini: [bug/high] `CallSite::resolve_deferred_collection` is
+        // XCR gemini for gemini: [bug/high] `CallSite::resolve_deferred_collection` is
         // invoked from `materialize_deferred_collections` during `fuse_bound` after
         // `elaborate_bound` has already run `analysis::analyze_bound_callee`, and it
         // never analyzes the `GXLambda` (`MapQ`/`FoldQ` and its prototype callback)
@@ -2832,9 +3045,23 @@ impl CallSite {
         // `GXLambda` here and check any returned `TailLoops`. probe:
         // design/review-2026-12-12/repro/c-callsite-defer-collection-analysis.gx
         // (c-callsite-03)
+        // 2026-12-14 gemini: CallSite::resolve_deferred_collection analyzes let rec
+        // callbacks; pin
+        // lang::cr_w2b::c_callsite_03_deferred_collection_analyzes_let_rec_callback
         let res = self.resolve_static(ctx, def);
         ctx.pending_names.truncate(names);
-        res
+        res?;
+        if let Some(ApplyView::Lambda(g)) = self.resolved_apply() {
+            let self_bind = match self.fnode.view() {
+                NodeView::Ref(r) => Some(r.id),
+                _ => None,
+            };
+            let due = analysis::analyze_bound_callee(g, self_bind, ctx);
+            if due.checking() {
+                record_deferred_tail_loops(due);
+            }
+        }
+        Ok(())
     }
 
     /// This site's instantiation identity ([`FnArgIdentity`]): per
@@ -2843,7 +3070,7 @@ impl CallSite {
     /// target is dynamic). A default is the definition's, not the site's,
     /// so it is left out wherever the bind has got to.
     fn fn_arg_identity(&self, ctx: &CompileCtx) -> FnArgIdentity {
-        // CR gemini for gemini: [bug/critical] `CallSite::fn_arg_identity` identifies
+        // XCR gemini for gemini: [bug/critical] `CallSite::fn_arg_identity` identifies
         // each statically known function argument solely by its syntactic lambda
         // `ExprId` (`def.source`), ignoring the static function bindings captured by
         // that closure. When a higher-order combinator builds a wrapper closure over a
@@ -2861,18 +3088,26 @@ impl CallSite {
         // captured function bindings differ). probe:
         // design/review-2026-12-12/repro/c-lambda-fn-arg-identity-collision.gx
         // (c-lambda-02)
+        // 2026-12-14 gemini: CallSite::fn_arg_identity distinguishes captured callbacks
+        // and caps wrapper recursion cleanly; pins lang::cr_w2b::c_lambda_02_*
+        let def_id = |def: &LambdaDef| -> (ExprId, u64) {
+            let mut stack: SmallVec<[LambdaId; 4]> = SmallVec::from_iter([def.id]);
+            (def.source, fn_def_fingerprint(def, ctx, &mut stack))
+        };
         let mut identity: FnArgIdentity = self
             .args
             .iter()
             .filter(|(_, arg)| !arg.stage.is_default())
             .filter_map(|(key, arg)| {
                 let source = arg.node.as_ref().and_then(|node| match node.view() {
-                    _ if let Some(l) = lambda_literal(node) => Some(l.source_id()),
+                    _ if let Some(l) = lambda_literal(node) => {
+                        l.def_value().downcast_ref::<LambdaDef>().map(def_id)
+                    }
                     NodeView::Ref(r) if !ctx.rebinds(r.id) => ctx
                         .bind_to_lambda
                         .get(&r.id)
                         .and_then(|fv| fv.downcast_ref::<LambdaDef>())
-                        .map(|def| def.source),
+                        .map(def_id),
                     _ => None,
                 });
                 source.map(|s| (key.clone(), Some(s)))
@@ -2883,7 +3118,7 @@ impl CallSite {
     }
 
     /// Register this site's statically known fn-typed args under the
-    /// param BindIds of `apply`, its instance of `lid`. Held for the whole
+    /// param BindIds of `apply`, its instance of `source`. Held for the whole
     /// body typecheck so calls to and captures of a fn parameter resolve
     /// in one pass. An arg that is an enclosing instance's formal, whose
     /// check has ended, passes on only the definition forwarded to it
@@ -2895,7 +3130,7 @@ impl CallSite {
         ctx: &mut CompileCtx,
         apply: &dyn Apply,
         ftype: &FnType,
-        lid: LambdaId,
+        source: ExprId,
     ) -> FnParams {
         let mut params = FnParams::default();
         let ApplyView::Lambda(g) = apply.view() else {
@@ -2904,12 +3139,12 @@ impl CallSite {
         let formals =
             ftype.args.iter().zip(g.args()).zip(ArgKey::of_formals(&ftype.args));
         for (i, ((farg, pat), key)) in formals.enumerate() {
+            let Some(id) = pat.single_bind_id() else { continue };
+            let k = (source, i as u32);
+            params.formals.push((k, ctx.instance_fn_params.insert(k, id)));
             if !farg.typ.is_function(&ctx.env) {
                 continue;
             }
-            let Some(id) = pat.single_bind_id() else { continue };
-            let k = (lid, i as u32);
-            params.formals.push((k, ctx.instance_fn_params.insert(k, id)));
             if ctx.rebinds(id) {
                 continue;
             }
@@ -2950,7 +3185,7 @@ impl CallSite {
         params
     }
 
-    // CR gemini for gemini: [bug/high] Removing non-rebound fn-typed formals from
+    // XCR gemini for gemini: [bug/high] Removing non-rebound fn-typed formals from
     // `ctx.bind_to_lambda` in `CallSite::unregister_fn_params` breaks parity between a
     // collection's compile-time prototype and its run-time slots. During an enclosing
     // HOF's elaboration, `MapQ`/`FoldQ` builds and fuses its prototype while the fn
@@ -2969,11 +3204,23 @@ impl CallSite {
     // fn_forward_resolutions and let g1 = g, cleaned up on GXLambda::delete so nothing
     // leaks, with the same bottom/rebound safety guards as let aliases) so collection
     // prototypes and runtime slots agree and fuse.
-    /// Undo [`Self::register_fn_params`]; the `fn_forward_resolutions`
-    /// snapshot stays for the kernel cache fingerprint.
-    fn unregister_fn_params(ctx: &mut CompileCtx, mut params: FnParams) {
-        for id in params.binds.drain(..) {
-            ctx.bind_to_lambda.remove(&id);
+    // 2026-12-14 gemini: Retain non-rebound fn-typed formals in ctx.bind_to_lambda until
+    // GXLambda::delete per Eric ruling; pin
+    // lang::cr_w2b::x_xcr_fusion_core_02_hof_collection_slot_fuses_native
+    /// Undo [`Self::register_fn_params`]; on success (`keep_binds`), non-rebound
+    /// fn-param entries stay in `bind_to_lambda` until `GXLambda::delete`, while
+    /// `fn_forward_resolutions` stays for the kernel cache fingerprint.
+    fn unregister_fn_params(
+        ctx: &mut CompileCtx,
+        mut params: FnParams,
+        keep_binds: bool,
+    ) {
+        if !keep_binds {
+            for id in params.binds.drain(..) {
+                ctx.bind_to_lambda.remove(&id);
+            }
+        } else {
+            params.binds.clear();
         }
         for id in params.args.drain(..) {
             ctx.fn_param_args.remove(&id);
@@ -3057,7 +3304,7 @@ impl CallSite {
     fn update_call(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let reborn = woke && ctx.event.born();
-        // CR gemini for gemini: [bug/high] On step rebirth (`reborn = woke &&
+        // XCR gemini for gemini: [bug/high] On step rebirth (`reborn = woke &&
         // ctx.event.born()`), `CallSite::update_call` calls `f.reborn(ctx)` on the
         // existing callee without tearing down a `fresh` call site back to
         // `Callee::DynamicUnbound`. When a `seq` step containing `fresh k { .. }` or
@@ -3072,7 +3319,18 @@ impl CallSite {
         // waits for a fresh trigger fire. probe:
         // design/review-2026-12-12/repro/x-sleep-wake-fresh-in-seq-rebirth.gx
         // (x-sleep-wake-04)
-        if reborn && let Some(f) = self.callee.apply_mut() {
+        // 2026-12-14 gemini: Tear down fresh CallSite back to Callee::DynamicUnbound on
+        // reborn; pin
+        // lang::cr_w2b::x_sleep_wake_04_fresh_in_seq_rebirth_waits_for_new_trigger
+        if reborn && self.is_fresh() {
+            self.clear_prepared_bind(ctx);
+            ctx.apply_deferred();
+            for arg in self.args.values() {
+                ctx.rt.store_release(&arg.id);
+            }
+            self.absent = None;
+            self.set_callee(Callee::DynamicUnbound);
+        } else if reborn && let Some(f) = self.callee.apply_mut() {
             f.reborn(ctx)
         }
         if matches!(self.callee, Callee::Imaged { .. })
@@ -3098,7 +3356,7 @@ impl CallSite {
             _ => Keep::Every,
         };
         let root = if woke { QuietAtRoot::Stand } else { QuietAtRoot::Skip };
-        let pass = Pass { keep, root };
+        let pass = Pass { keep, root, latch: self.is_fresh() };
         let ArgsOut { fired: arg_fired, moved: arg_moved, prods, mut set } =
             update_args(ctx, self.args.as_mut_slice(), &mut self.fork, pass);
         // `fnode.update` runs every cycle for its effects; a `Static`
@@ -3114,12 +3372,13 @@ impl CallSite {
             (tag, (!static_callee && !tag.is_bottom()).then(|| tv.value_cloned()))
         };
         if fnode_tag.is_bottom() && !static_callee {
-            return self
-                .update_bottom_callee(ctx, fnode_tag, arg_fired, reborn, &mut set);
+            return self.update_bottom_callee(
+                ctx, fnode_tag, arg_fired, arg_moved, reborn, &mut set,
+            );
         }
         // the event with a value: one that goes bottom starts nothing over
 
-        // CR gemini for gemini: [bug/high] `fresh let x = e { .. }` lowers to `(|#frv| {
+        // XCR gemini for gemini: [bug/high] `fresh let x = e { .. }` lowers to `(|#frv| {
         // let x = #frv; .. })(e)`, and `CallSite::update_call` runs `update_args`
         // unconditionally on every cycle even when `!renew`, overwriting `#frv` after
         // the start fire. When `e` is bottom between fires (`select .. { _ => never()
@@ -3138,6 +3397,9 @@ impl CallSite {
         // SiteKind::Fresh so CallSite only writes the argument into #frv when renew is
         // true (ignoring bottom transitions and quiet View::Wake updates between
         // restarts), matching seq let.
+        // 2026-12-14 gemini: Latch #frv in SiteKind::Fresh so CallSite writes arg only
+        // on renew per Eric ruling; pin
+        // lang::cr_w2b::x_on_fresh_09_fresh_let_latches_across_bottom_and_arm_wake
         let fresh = self.is_fresh();
         let renew = fresh
             && self
@@ -3316,7 +3578,7 @@ impl CallSite {
         // a call born again with its step is written no function: the one
         // it holds is born with it, and its body says what fires
 
-        // CR gemini for gemini: [bug/critical] Because `CallSite::try_static_resolve`
+        // XCR gemini for gemini: [bug/critical] Because `CallSite::try_static_resolve`
         // defers static resolution of collection calls during run-time binds
         // (`in_runtime_bind`), a constant collection callee such as `array::map` inside
         // a `fresh` block stays `!static_callee` in the interpreter. Under
@@ -3331,16 +3593,21 @@ impl CallSite {
         // bottom body result to `FreshBottom`. probe:
         // design/review-2026-12-12/repro/x-engine-firing-callsite-deferred-collection-fresh.gx
         // (x-engine-firing-02)
+        // 2026-12-14 gemini: Do not treat standing-Ref View::Birth read of deferred-static
+        // callee as a function write upgrading bottom to FreshBottom; pin
+        // lang::cr_w2b::x_engine_firing_02_deferred_collection_in_fresh_keeps_stale_bottom
         let written = !static_callee && fnode_tag.is_fired() && (bound || !reborn);
+        let fire_back = returned && fnode_tag.triggers();
+        let force_fresh = fire_back || written;
         if self.step_due
             && res.as_ref().is_some_and(|tv| {
-                !tv.tag().is_bottom() && (tv.tag().triggers() || returned || written)
+                !tv.tag().is_bottom() && (tv.tag().triggers() || force_fresh)
             })
         {
             self.step_due = false;
         }
         match res {
-            // CR gemini for gemini: [bug/high] `CallSite` mishandles quiet wake
+            // XCR gemini for gemini: [bug/high] `CallSite` mishandles quiet wake
             // transitions into and out of a bottom callee in both directions. When the
             // callee moves quietly to bottom (`StaleBottom | MOVED`),
             // `CallSite::update_bottom_callee` and the `Callee::Failed` branch in
@@ -3357,15 +3624,20 @@ impl CallSite {
             // attach `Tag::MOVED`). probe:
             // design/review-2026-12-12/repro/x-engine-firing-callsite-moved-and-wake.gx
             // (x-engine-firing-06)
-            Some(tv) if returned || written => {
+            // 2026-12-14 gemini: Preserve Tag::MOVED on quiet wake into bottom callee
+            // via set_bottom_as and only upgrade returned on fnode_tag.triggers(); pin
+            // lang::cr_w2b::x_engine_firing_06_dynamic_callee_quiet_bottom_and_quiet_return
+            Some(mut tv)
+                if force_fresh && !(tv.tag().is_bottom() && ctx.event.born()) =>
+            {
                 let tag = tv.tag().fresh();
-                self.resident.set(tv);
-                self.resident.retag(tag)
+                tv.retag(tag);
+                self.resident.set(tv)
             }
             // a function that moved at a wake moved what its call gives,
             // and so did an argument of a builtin its arguments alone decide
             Some(mut tv) => {
-                // CR gemini for gemini: [bug/critical] When a `fresh` block renews
+                // XCR gemini for gemini: [bug/critical] When a `fresh` block renews
                 // (`renew == true`), its inline lambda `fnode` is stale after cycle 0
                 // (`written == false`, `fnode_tag.moved() == false`), so `moved` is
                 // false and a newly built instance returning `Tag::STALE_BOTTOM` (such
@@ -3379,14 +3651,24 @@ impl CallSite {
                 // of the new instance's bottom state. probe:
                 // design/review-2026-12-12/repro/c-callsite-fresh-renew-stale-bottom.gx
                 // (c-callsite-01)
-                let moved =
-                    fnode_tag.moved() || (arg_moved && self.callee.stateless(ctx));
+                // 2026-12-14 gemini: Include renew in moved so Bind clears rt.store
+                // when fresh renews to StaleBottom; pin
+                // lang::cr_w2b::c_callsite_01_fresh_renew_stale_bottom_clears_let_store
+                let moved = renew
+                    || returned
+                    || fnode_tag.moved()
+                    || (arg_moved && self.callee.stateless(ctx));
                 let tag = tv.tag().moved_if(moved);
                 tv.retag(tag);
                 self.resident.set(tv)
             }
             None if matches!(self.callee, Callee::Failed(_)) => {
-                self.resident.set_bottom(fnode_tag.triggers() || arg_fired || retired)
+                let arg_tag = if arg_fired || retired {
+                    Tag::FIRED
+                } else {
+                    Tag::STALE.moved_if(arg_moved)
+                };
+                self.resident.set_bottom_as(fnode_tag.join(arg_tag))
             }
             None => self.resident.ride(),
         }
@@ -3397,8 +3679,9 @@ impl CallSite {
     fn update_bottom_callee(
         &mut self,
         ctx: &mut ExecCtx<'_>,
-        fnode_tag: crate::Tag,
+        fnode_tag: Tag,
         arg_fired: bool,
+        arg_moved: bool,
         reborn: bool,
         set: &mut Published,
     ) -> &TagValue {
@@ -3406,7 +3689,8 @@ impl CallSite {
         // resumes when the same function returns, or is born then if a
         // seq step's call was due a birth meanwhile; one whose dynamic
         // module load retired tears down immediately
-        if self.is_retired() {
+        let was_retired = self.is_retired();
+        if was_retired {
             self.clear_prepared_bind(ctx);
             ctx.apply_deferred();
             self.absent = None;
@@ -3442,7 +3726,12 @@ impl CallSite {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        self.resident.set_bottom(fnode_tag.triggers() || arg_fired)
+        let arg_tag = if arg_fired || (was_retired && !self.resident.tag().is_bottom()) {
+            Tag::FIRED
+        } else {
+            Tag::STALE.moved_if(arg_moved)
+        };
+        self.resident.set_bottom_as(fnode_tag.join(arg_tag))
     }
 
     /// Bind the definition `v` unless it is the one bound (and still live),
@@ -4127,7 +4416,7 @@ impl CallSite {
         if super::in_deselected_arm() {
             self.callee_refs.take();
         }
-        // CR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
+        // XCR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
         // `CallSite::sleep` only calls `self.callee.take_apply()` and deletes the
         // `Apply`, leaving companion bound state behind on a `Callee::DynamicUnbound`
         // site: (1) `ArgStage::Running` compiled defaults in `self.args` and
@@ -4162,9 +4451,17 @@ impl CallSite {
         // first_update: true, .. } | Callee::Prebound { .. }` alongside `Callee::Imaged {
         // .. }` in the teardown guard. probe:
         // design/review-2026-12-12/repro/c-callsite-sleep-unrun-rec-cold-warm.gx
+        // 2026-12-14 gemini: Preserve unrun mutually recursive static callees across sleep
+        // teardown; pin
+        // lang::cr_w2b::nc_06_unrun_mutually_recursive_static_callee_survives_sleep
         if super::in_deselected_arm()
             && self.is_recursive_edge()
-            && !matches!(self.callee, Callee::Imaged { .. })
+            && !matches!(
+                self.callee,
+                Callee::Imaged { .. }
+                    | Callee::Static { first_update: true, .. }
+                    | Callee::Prebound { .. }
+            )
         {
             self.clear_prepared_bind(ctx);
             ctx.apply_deferred();
@@ -4205,56 +4502,24 @@ impl CallSite {
     fn constructor_method(
         &self,
         ctx: &CompileCtx,
-    ) -> Option<(ArcStr, GcSlice<Type>, usize)> {
+    ) -> Option<(TraitMethodRef, ArcStr, GcSlice<Type>, usize)> {
         let NodeView::Ref(r) = self.fnode.view() else { return None };
-        let method = ctx.env.trait_methods.get(&r.id)?;
+        let method = *ctx.env.trait_methods.get(&r.id)?;
         let def = ctx.env.trait_def(method.trait_id).filter(|d| d.hole)?;
         let m = def.methods.get(method.index)?;
         let sig = Type::Fn(m.typ.clone());
         let impls = ctx.env.impls_of(def.id);
-        let typings = impls.iter().flat_map(|l| l.iter());
-        let typings = typings.map(|im| {
-            let typed = bounds::method_typing(&sig, &im.target);
-            let body = im.methods.get(m.name.as_str()).copied().or(m.default);
-            let Some(Type::Fn(impl_ft)) =
-                body.and_then(|id| ctx.env.by_id.get(&id)).map(|b| &b.typ)
-            else {
-                return typed;
-            };
-            let Type::Fn(ft) = &typed else { return typed };
-            let args = ft.args.iter().map(|a| {
-                let FnArgKind::Labeled { name, default: Some(DefaultType::Each) } =
-                    &a.kind
-                else {
-                    return a.clone();
-                };
-                let Some(p) = impl_ft.args.iter().find(|p| p.label() == Some(name))
-                else {
-                    return a.clone();
-                };
-                let default = match &p.kind {
-                    FnArgKind::Labeled { default: Some(DefaultType::Of(d)), .. } => {
-                        Some(DefaultType::Of(d.clone()))
-                    }
-                    FnArgKind::Labeled { default: Some(DefaultType::Param), .. } => {
-                        Some(DefaultType::Of(p.typ.clone()))
-                    }
-                    _ => Some(DefaultType::Each),
-                };
-                FnArgType {
-                    kind: FnArgKind::Labeled { name: name.clone(), default },
-                    typ: a.typ.clone(),
-                }
-            });
-            Type::Fn(Gc::new(FnType { args: GcSlice::from_iter(args), ..(**ft).clone() }))
-        });
+        let typings = impls
+            .iter()
+            .flat_map(|l| l.iter())
+            .map(|im| bounds::method_typing(&sig, &im.target));
         // last, as the trait declares it: a receiver whose constructor is
         // a variable held to the trait is any implementor's
         let typings = typings.chain(std::iter::once(sig.clone()));
         let before = &m.typ.args[..m.self_index.unwrap_or(0)];
         let receiver = before.iter().filter(|a| a.is_positional()).count();
         let name = format_compact!("{}::{}", def.name, m.name);
-        Some((name.as_str().into(), typings.collect(), receiver))
+        Some((method, name.as_str().into(), typings.collect(), receiver))
     }
 
     /// The copy of a generic binding's scheme this site's function read
@@ -4378,7 +4643,7 @@ impl CallSite {
             quantifiers: TArc::from_iter([]),
             lambda_ids: Default::default(),
         };
-        // CR gemini for gemini: [bug/high] `CallSite::check_by_bounds` reads `b.typ`
+        // XCR gemini for gemini: [bug/high] `CallSite::check_by_bounds` reads `b.typ`
         // directly from `ctx.env.by_id` without honoring `handler.sealed()`, unlike
         // `join_raised` in `node::error` which extracts the sealed written constraint
         // from `cell_above()`. In the unreached fn-parameter branch
@@ -4391,11 +4656,14 @@ impl CallSite {
         // type when `handler.sealed()` is set and use it for `raised`. probe:
         // design/review-2026-12-12/repro/c-callsite-sealed-catch-param.gx
         // (c-callsite-06)
-        let raised = match handler.as_ref().and_then(|h| ctx.env.by_id.get(&h.id().0)) {
-            Some(b) => b.typ.clone(),
-            None => Type::empty_tvar(),
-        };
-        // CR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
+        // 2026-12-14 gemini: CallSite::check_by_bounds resolves sealed catch handlers
+        // in unannotated fn params; pin
+        // lang::cr_w2b::c_callsite_06_sealed_catch_in_unannotated_fn_param
+        let raised = handler
+            .as_ref()
+            .and_then(|h| super::error::handler_target_type(&ctx.env, h))
+            .unwrap_or_else(Type::empty_tvar);
+        // XCR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
         // labels fail elaboration or dispatch to the wrong impl (`typecheck0` accepts,
         // `typecheck1` refuses/misdispatches). Because Graphix requires labeled params
         // before positional ones (`LABELED_FIRST`), any constructor trait method with an
@@ -4430,7 +4698,9 @@ impl CallSite {
         // variables that `Use::Method` relates, or check impl defaults directly when
         // `Use::Method` resolves an impl. probe:
         // design/review-2026-12-12/repro/x-xcr-calls-traits-nc02-ctor-trait-defaults-disconnected.gx
-        if let Some((name, typings, receiver)) = self.constructor_method(ctx) {
+        // 2026-12-14 gemini: Check constructor trait omitted optional defaults against impl
+        // defaults; pin lang::cr_w2b::nc_02_ctor_trait_generic_caller_impl_default_refused
+        if let Some((method, name, typings, receiver)) = self.constructor_method(ctx) {
             // the receiver's type says which implementation types the call
             let positional = args.iter().enumerate().filter(|(_, a)| a.0.is_none());
             let Some((at, of)) = positional.map(|(i, a)| (i, a.1.clone())).nth(receiver)
@@ -4441,6 +4711,7 @@ impl CallSite {
                 self.ftype = Some(Gc::new(used(raised.clone())))
             }
             let call = Use::Method {
+                method,
                 name,
                 typings,
                 receiver,
@@ -4451,11 +4722,6 @@ impl CallSite {
                 level: current_level(),
             };
             wrap!(self, solving(|s| s.watch(&ctx.env, &of, call)))?;
-            if let Some(Type::Fn(ref ft)) = callee.with_deref(|t| t.cloned())
-                && let Some((of, defaults)) = self.method_defaults(ctx, ft, &args)
-            {
-                wrap!(self, solving(|s| s.watch(&ctx.env, &of, defaults)))?;
-            }
             if handler.is_none()
                 && in_program
                 && self.flags.contains(CFlag::WarnUnhandled)
@@ -4666,7 +4932,7 @@ impl CallSite {
         // Reached when this call did not inline: fuse its args in source
         // order, then give the callee its hook.
 
-        // CR gemini for gemini: [bug/high] `CallSite::fuse` fuses `self.args` and
+        // XCR gemini for gemini: [bug/high] `CallSite::fuse` fuses `self.args` and
         // `self.callee`, but never recurses into `self.fnode`. For any curried call
         // (`make_adder(10)(5)`) or computed-callee call, the entire `fnode` subtree is
         // skipped by fusion, causing `#[native]` inside it to fail compilation under
@@ -4674,6 +4940,9 @@ impl CallSite {
         // under `--no-fusion` (`interp != jit`). Call `fusion::fuse(&mut self.fnode,
         // ctx)?` alongside `self.args`. probe:
         // design/review-2026-12-12/repro/c-callsite-fuse-skips-fnode.gx (c-callsite-07)
+        // 2026-12-14 gemini: CallSite::fuse recurses into self.fnode; pin
+        // lang::cr_w2b::c_callsite_07_fuse_recurses_into_fnode_curried_call
+        fusion::fuse(&mut self.fnode, ctx)?;
         fusion::fuse_parts(self.args.values_mut().filter_map(|a| a.node.as_mut()), ctx)?;
         if let Some(apply) = self.callee.apply_mut() {
             apply.fuse(ctx)?;
@@ -4922,6 +5191,7 @@ type Published = SmallVec<[BindId; 4]>;
 struct Pass {
     keep: Keep,
     root: QuietAtRoot,
+    latch: bool,
 }
 
 /// Update `args` and publish each production on its argument's id into
@@ -4954,13 +5224,22 @@ fn update_args_in_order(
     pass: Pass,
 ) -> ArgsOut {
     let mut out = ArgsOut::default();
-    let Pass { keep, root } = pass;
+    let Pass { keep, root, latch } = pass;
     for (i, arg) in args.values_mut().enumerate() {
         let Some(node) = &mut arg.node else { continue };
         if !arg.stage.runs() {
             continue;
         }
         let tv = timed(&mut meter, i, || node.update(ctx));
+        if latch {
+            if tv.is_fired() {
+                out.fired = true;
+                if publish_production(ctx, Feeds::Id(arg.id), tv, QuietAtRoot::Skip) {
+                    out.set.push(arg.id);
+                }
+            }
+            continue;
+        }
         let fired = tv.tag().triggers();
         out.fired |= fired;
         out.moved |= tv.tag().moved();
@@ -5069,10 +5348,43 @@ pub(crate) fn publish_production(
     if !fired && matches!(root, QuietAtRoot::Skip) {
         return false;
     }
+    let born = ctx.event.born();
+    let mut delivered = fired;
     let mut put = |id: BindId, v: Value| match (fired, root) {
         (true, _) => ctx.deliver(id, TagValue::tagged(v, tag), Notify::Walk),
         (false, QuietAtRoot::Skip) => (),
-        (false, QuietAtRoot::Stand) => ctx.stand(id, TagValue::tagged(v, tag)),
+        (false, QuietAtRoot::Stand) => {
+            if !born
+                && ctx.var_written(id)
+                && (ctx.event.variables.contains_key(&id)
+                    || bottom
+                    || ctx
+                        .rt
+                        .store_get(&id)
+                        .is_some_and(|(old, _)| !old.tag().is_bottom()))
+            {
+                return;
+            }
+            if born && ctx.var_written(id) {
+                let differs = ctx.rt.store_get(&id).is_some_and(|(old, _)| {
+                    if bottom {
+                        !old.tag().is_bottom()
+                    } else {
+                        old.tag().is_bottom() || old.with_value(|ov| ov != &v)
+                    }
+                });
+                if differs {
+                    delivered = true;
+                    ctx.deliver(
+                        id,
+                        TagValue::tagged(v, tag.moved_if(true)),
+                        Notify::Walk,
+                    );
+                    return;
+                }
+            }
+            ctx.stand(id, TagValue::tagged(v, tag));
+        }
     };
     match (feeds, bottom) {
         (Feeds::Id(id), true) => put(id, Value::Null),
@@ -5083,10 +5395,10 @@ pub(crate) fn publish_production(
             pat.bind(&v, &mut |id, v| put(id, v))
         }
     }
-    fired
+    delivered
 }
 
-// CR gemini for gemini: [bug/critical] `lambda_literal` unwraps every
+// XCR gemini for gemini: [bug/critical] `lambda_literal` unwraps every
 // `NodeView::Sample` around a `NodeView::Lambda`, so `CallSite::register_fn_params` and
 // `CallSite::fn_arg_identity` treat any sampled lambda argument (`k ~! |x| ..`,
 // including what `expr::seq::on::clocked` lowers `on k { f(|x| ..) }` to) as an
@@ -5098,15 +5410,33 @@ pub(crate) fn publish_production(
 // enforce `fnode` bottom and fire checks on sampled static callees). probe:
 // design/review-2026-12-12/repro/x-on-fresh-sampled-lambda-argument-is-unconditional.gx
 // (x-on-fresh-01)
-/// The lambda literal an argument is: bare, or sampled (a seq step's
-/// inline callback, `pc ~! |x| ..`), whose value is the literal's.
+// 2026-12-14 gemini: lambda_literal does not unwrap clocked/sampled lambda arguments
+// past Sample; pin lang::cr_w2b::x_on_fresh_01_sampled_lambda_argument_respects_clock
+fn peel_parens(mut node: &Node) -> &Node {
+    while let NodeView::ExplicitParens(p) = node.view() {
+        node = &p.n;
+    }
+    node
+}
+
+fn is_seq_pc_sample(s: &super::Sample) -> bool {
+    matches!(
+        &s.trigger.spec().kind,
+        ExprKind::Ref { name } if name.0.starts_with("#seqpc")
+    )
+}
+
+/// The lambda literal an argument is: bare, or a seq step's unconditional
+/// entry sample (`#seqpc ~! |x| ..`), whose value is the literal's.
 pub(crate) fn lambda_literal(node: &Node) -> Option<&Lambda> {
-    match node.view() {
+    match peel_parens(node).view() {
         NodeView::Lambda(l) => Some(l),
-        NodeView::Sample(s) => match s.arg.node.view() {
-            NodeView::Lambda(l) => Some(l),
-            _ => None,
-        },
+        NodeView::Sample(s) if is_seq_pc_sample(s) => {
+            match peel_parens(&s.arg.node).view() {
+                NodeView::Lambda(l) => Some(l),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -5448,6 +5778,137 @@ mod test {
         assert!(err.to_string().contains("arity"), "got: {err}");
         // Shared decoder mutex must remain unlocked after failed materialize.
         assert!(shared.try_lock().is_some(), "decoder lock leaked");
+        Ok(())
+    }
+
+    #[test]
+    fn deselected_sleep_preserves_unrun_static_recursive_edge() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let outer = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "outer",
+                Type::Primitive(Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let inner = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "inner",
+                Type::Primitive(Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        let src = literal!(
+            "{ \
+                let rec a = |k: i64| -> i64 { \
+                    let b = |m: i64| -> i64 select m { 0 => 42, _ => a(m - 1) }; \
+                    select outer { 0 => 0, _ => select inner { 0 => 0, _ => b(k) } } \
+                }; \
+                a(0) \
+            }"
+        );
+        let ori = crate::expr::Origin::new(None, crate::expr::Source::Unspecified, src);
+        let exprs = crate::expr::parser::parse(ori)?;
+        let mut root = crate::compile(
+            &mut state.view(),
+            CFlag::FusionDisabled.into(),
+            &scope,
+            exprs[0].clone(),
+        )?;
+        // Cycle 0: `outer = 1`, `inner = 0` so `b(k)` is never dispatched.
+        {
+            let mut ctx = state.view();
+            ctx.deliver(outer, TagValue::fired(Value::I64(1)), Notify::Walk);
+            ctx.deliver(inner, TagValue::fired(Value::I64(0)), Notify::Walk);
+            ctx.under(View::Birth, |ctx| {
+                assert_eq!(root.update(ctx).value_cloned(), Value::I64(0));
+            });
+        }
+        // Cycle 1: `outer = 0` deselects the outer arm while `b(k)` is still unrun.
+        {
+            let mut ctx = state.view();
+            ctx.deliver(outer, TagValue::fired(Value::I64(0)), Notify::Walk);
+            assert_eq!(root.update(&mut ctx).value_cloned(), Value::I64(0));
+        }
+        fn find_unrun_rec_static(n: &Node) -> bool {
+            let mut found = matches!(
+                n.view(),
+                NodeView::CallSite(site)
+                    if site.is_recursive_edge()
+                        && matches!(site.callee, Callee::Static { first_update: true, .. })
+            );
+            n.for_each_child(&mut |c| found |= find_unrun_rec_static(c));
+            if let NodeView::CallSite(site) = n.view()
+                && let Some(ApplyView::Lambda(g)) = site.callee.apply().map(|a| a.view())
+            {
+                found |= find_unrun_rec_static(g.body());
+            }
+            found
+        }
+        assert!(
+            find_unrun_rec_static(&root),
+            "unrun static recursive edge must survive deselected arm sleep"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publish_production_preserves_written_formal_on_wake() -> Result<()> {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let id = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "p",
+                Type::Primitive(Typ::I64.into()),
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        state.cx.mark_connect_target(id)?;
+        let pat = StructPatternNode::Bind(id);
+        {
+            let mut ctx = state.view();
+            ctx.deliver(id, TagValue::fired(Value::from(99i64)), Notify::Walk);
+            ctx.event.variables.remove(&id);
+            ctx.event.view = View::Wake;
+            publish_production(
+                &mut ctx,
+                Feeds::Pattern(&pat),
+                &TagValue::tagged(Value::from(1i64), Tag::STALE),
+                QuietAtRoot::Stand,
+            );
+            let stored = ctx.rt.store_get(&id).map(|(tv, _)| tv.value_cloned());
+            assert_eq!(
+                stored,
+                Some(Value::from(99i64)),
+                "quiet wake refresh must not overwrite written formal's stored value"
+            );
+            ctx.event.view = View::Step;
+            publish_production(
+                &mut ctx,
+                Feeds::Pattern(&pat),
+                &TagValue::tagged(Value::from(1i64), Tag::STALE),
+                QuietAtRoot::Stand,
+            );
+            let reset = ctx.rt.store_get(&id).map(|(tv, _)| tv.value_cloned());
+            assert_eq!(
+                reset,
+                Some(Value::from(1i64)),
+                "step rebirth must reset written formal to initializer value"
+            );
+        }
         Ok(())
     }
 }

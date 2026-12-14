@@ -4167,9 +4167,9 @@ fn fuse_callback(
     if site.static_target.is_none() {
         return Ok(None);
     }
-    let Some(apply) = site.callee.apply_mut() else { return Ok(None) };
-    if matches!(apply.view(), ApplyView::Lambda(_)) {
-        callback.share = share::fuse_prototype(ctx, |ctx| apply.fuse(ctx))?;
+    if matches!(site.resolved_apply(), Some(ApplyView::Lambda(_))) {
+        callback.share =
+            share::fuse_prototype(ctx, |ctx| site.fuse_defaults_and_apply(ctx))?;
     }
     Ok(None)
 }

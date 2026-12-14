@@ -642,6 +642,8 @@ pub enum Use {
     /// receiver, which is the `at`th of `args`. What the method raises
     /// goes to `throws`, and the typing's cells are made at `level`.
     Method {
+        #[trace(ignore)]
+        method: TraitMethodRef,
         name: ArcStr,
         typings: GcSlice<Type>,
         receiver: usize,
@@ -697,18 +699,27 @@ impl Use {
             },
             Use::Select(id) => Use::Select(*id),
             Use::Routed(id, of) => Use::Routed(*id, of.clone()),
-            Use::Method { name, typings, receiver, at, args, out, throws, level } => {
-                Use::Method {
-                    name: name.clone(),
-                    typings: typings.clone(),
-                    receiver: *receiver,
-                    at: *at,
-                    args: args.iter().map(|(l, t)| (l.clone(), f(t))).collect(),
-                    out: f(out),
-                    throws: f(throws),
-                    level: *level,
-                }
-            }
+            Use::Method {
+                method,
+                name,
+                typings,
+                receiver,
+                at,
+                args,
+                out,
+                throws,
+                level,
+            } => Use::Method {
+                method: *method,
+                name: name.clone(),
+                typings: typings.clone(),
+                receiver: *receiver,
+                at: *at,
+                args: args.iter().map(|(l, t)| (l.clone(), f(t))).collect(),
+                out: f(out),
+                throws: f(throws),
+                level: *level,
+            },
         }
     }
 
@@ -1096,6 +1107,189 @@ pub struct Solving {
     keeps: Keeps,
     /// The writes it kept ([`Kept`]), in order.
     kept: Vec<(TVar, Kept)>,
+    /// Closed generic scheme instantiations recorded for untouched-copy collapse
+    /// during [`Self::generalize`].
+    instantiated: Vec<Instantiated>,
+    /// Set during [`Self::copy_in`] when any visited cell is not strictly above `above`.
+    copy_saw_non_generic: bool,
+}
+
+struct CellSnap {
+    cell: TVar,
+    level: Level,
+    was_bound: bool,
+    lower_len: usize,
+    declared_len: usize,
+    upper_len: usize,
+    uses_len: usize,
+    uses_met: usize,
+    left_len: usize,
+    feeders_len: usize,
+    sinks_len: usize,
+    from_len: usize,
+    demanded: bool,
+    made: bool,
+    facts_bits: u8,
+    rigid_gates: u32,
+}
+
+impl CellSnap {
+    fn of(cell: TVar) -> Self {
+        let (
+            level,
+            was_bound,
+            lower_len,
+            declared_len,
+            upper_len,
+            uses_len,
+            uses_met,
+            left_len,
+            feeders_len,
+            sinks_len,
+            from_len,
+            demanded,
+            made,
+            facts_bits,
+            rigid_gates,
+        ) = cell.peek(|c| {
+            let (
+                uses_len,
+                uses_met,
+                left_len,
+                feeders_len,
+                sinks_len,
+                from_len,
+                demanded,
+                made,
+            ) = match c.solving.as_ref() {
+                Some(k) => (
+                    k.uses.len(),
+                    k.uses.iter().filter(|(_, m, _)| *m).count(),
+                    k.left.len(),
+                    k.feeders.len(),
+                    k.sinks.len(),
+                    k.from.len(),
+                    k.demanded,
+                    k.made,
+                ),
+                None => (0, 0, 0, 0, 0, 0, false, false),
+            };
+            (
+                c.level,
+                c.binding.is_some(),
+                c.lower.len(),
+                c.above.declared().len(),
+                c.above.upper().len(),
+                uses_len,
+                uses_met,
+                left_len,
+                feeders_len,
+                sinks_len,
+                from_len,
+                demanded,
+                made,
+                c.facts.bits(),
+                c.rigid_gates,
+            )
+        });
+        Self {
+            cell,
+            level,
+            was_bound,
+            lower_len,
+            declared_len,
+            upper_len,
+            uses_len,
+            uses_met,
+            left_len,
+            feeders_len,
+            sinks_len,
+            from_len,
+            demanded,
+            made,
+            facts_bits,
+            rigid_gates,
+        }
+    }
+
+    fn unchanged(&self) -> bool {
+        self.cell.peek(|c| {
+            let level_ok = c.level == self.level || c.level.is_generic();
+            let (
+                uses_len,
+                uses_met,
+                left_len,
+                feeders_len,
+                sinks_len,
+                from_len,
+                demanded,
+                made,
+            ) = match c.solving.as_ref() {
+                Some(k) => (
+                    k.uses.len(),
+                    k.uses.iter().filter(|(_, m, _)| *m).count(),
+                    k.left.len(),
+                    k.feeders.len(),
+                    k.sinks.len(),
+                    k.from.len(),
+                    k.demanded,
+                    k.made,
+                ),
+                None => (0, 0, 0, 0, 0, 0, false, false),
+            };
+            level_ok
+                && c.binding.is_some() == self.was_bound
+                && c.lower.len() == self.lower_len
+                && c.above.declared().len() == self.declared_len
+                && c.above.upper().len() == self.upper_len
+                && uses_len == self.uses_len
+                && uses_met == self.uses_met
+                && left_len == self.left_len
+                && feeders_len == self.feeders_len
+                && sinks_len == self.sinks_len
+                && from_len == self.from_len
+                && demanded == self.demanded
+                && made == self.made
+                && c.facts.bits() == self.facts_bits
+                && c.rigid_gates == self.rigid_gates
+        })
+    }
+}
+
+struct Instantiated {
+    scheme: Type,
+    copy: Type,
+    cells: SmallVec<[CellSnap; 4]>,
+    cell_mark: usize,
+    at_depth: u32,
+}
+
+fn rewrite_collapsed(
+    t: &Type,
+    collapse: &AHashMap<usize, Type>,
+    memo: &mut AHashMap<usize, Option<Type>>,
+) -> Option<Type> {
+    ensure_sufficient(|| {
+        if let Some(addr) = node_addr(t) {
+            if let Some(scheme) = collapse.get(&addr) {
+                return Some(scheme.clone());
+            }
+            if let Some(cached) = memo.get(&addr) {
+                return cached.clone();
+            }
+            memo.insert(addr, None);
+            let out = t.cow_children(&mut |c| rewrite_collapsed(c, collapse, memo));
+            memo.insert(addr, out.clone());
+            out
+        } else {
+            match t {
+                Type::App(..) => {
+                    t.cow_children(&mut |ch| rewrite_collapsed(ch, collapse, memo))
+                }
+                _ => None,
+            }
+        }
+    })
 }
 
 /// Which of its writes a solver keeps ([`Kept`]) for the check around it
@@ -1748,6 +1942,8 @@ impl Solving {
             watching: _,
             keeps: _,
             mut kept,
+            instantiated: _,
+            copy_saw_non_generic: _,
         } = task;
         let select_base = self.selects.len();
         self.selects.extend(selects);
@@ -1926,6 +2122,7 @@ impl Solving {
             (self.asked.len(), self.judged.len(), self.strips.len());
         let (pending_defaults_mark, pending_demanded_mark) =
             (self.pending_defaults.len(), self.pending_demanded.len());
+        let instantiated_mark = self.instantiated.len();
         let sunk = self.sunk.clone();
         let has_type_directed = self.has_type_directed;
         self.attempts += 1;
@@ -1981,6 +2178,7 @@ impl Solving {
             self.asked.truncate(asked_mark);
             self.judged.truncate(judged_mark);
             self.strips.truncate(strips_mark);
+            self.instantiated.truncate(instantiated_mark);
             self.sunk = sunk;
             self.has_type_directed = has_type_directed;
             for key in self.twinned.drain(twinned..) {
@@ -3975,7 +4173,7 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
         out: &mut SmallVec<[Type; 4]>,
         seen: &mut TypeSeen,
     ) -> Result<()> {
-        // CR gemini for gemini: [bug/critical] `members_of` does not expand filled
+        // XCR gemini for gemini: [bug/critical] `members_of` does not expand filled
         // `Type::App(c, x)` via `Type::app_filled` (unlike `Solving::stripped`,
         // `chain_status`, and `Type::chain_error_type`). After `Solving::stripped`
         // strips an error constructor returned as a filled `Type::App` (such as `'c: Id
@@ -3993,6 +4191,9 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
         // and contains::flatten_members (pinned in
         // lang::cr_types::bounds_qop_strips_filled_type_app_error_constructor);
         // remaining Type::App arm in node::error::raised_payload lands in Wave 2-B.
+        // 2026-12-14 gemini: Added filled Type::App arm in node::error::raised_payload
+        // completing bounds::members_of and contains::flatten_members fix; pin
+        // lang::cr_w2b::c_error_op_03_filled_type_app_error_constructor_stripped
         ensure_sufficient(|| {
             let s = shallow(t);
             match &s {
@@ -7627,7 +7828,144 @@ impl Solving {
                 }
             }
         }
+        self.collapse_untouched(t, depth, mark);
         Ok(())
+    }
+
+    fn collapse_untouched(&mut self, t: &Type, depth: u32, mark: usize) {
+        let first = self
+            .instantiated
+            .iter()
+            .rposition(|e| e.cell_mark < mark || e.at_depth <= depth)
+            .map_or(0, |i| i + 1);
+        if first >= self.instantiated.len() {
+            return;
+        }
+        let entries: SmallVec<[Instantiated; 4]> =
+            self.instantiated.drain(first..).collect();
+        let mut pending: LPooled<AHashSet<usize>> = LPooled::take();
+        let add_cells = |ty: &Type, pending: &mut AHashSet<usize>| {
+            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+            cells_of(ty, true, &mut cs);
+            for v in cs {
+                pending.insert(v.cell_addr());
+            }
+        };
+        for v in self.judged.iter().chain(self.singles.iter()) {
+            pending.insert(v.cell_addr());
+        }
+        for c in self.compared.iter().chain(self.compared_kinds.iter()) {
+            add_cells(&c.a, &mut pending);
+            add_cells(&c.b, &mut pending);
+        }
+        for a in self.asked.iter() {
+            add_cells(&a.0, &mut pending);
+        }
+        for (a, b, _) in self.held.iter() {
+            add_cells(a, &mut pending);
+            add_cells(b, &mut pending);
+        }
+        for (op, out, raised, _) in self.strips.iter() {
+            add_cells(op, &mut pending);
+            add_cells(out, &mut pending);
+            if let Some(r) = raised {
+                add_cells(r, &mut pending);
+            }
+        }
+        for (ch, _) in self.chains.iter() {
+            match ch {
+                Chained::Read(u, ty) => {
+                    u.each(&mut |ut| add_cells(ut, &mut pending));
+                    add_cells(ty, &mut pending);
+                }
+                Chained::Relation(a, b) => {
+                    add_cells(a, &mut pending);
+                    add_cells(b, &mut pending);
+                }
+            }
+        }
+        for s in self.selects.iter() {
+            for w in s.waiting.iter() {
+                add_cells(w, &mut pending);
+            }
+        }
+        let mut collapse: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        for inst in entries {
+            let Some(addr) = node_addr(&inst.copy) else { continue };
+            let untouched = inst.cells.iter().all(|snap| {
+                !pending.contains(&snap.cell.cell_addr()) && snap.unchanged()
+            });
+            if untouched {
+                collapse.insert(addr, inst.scheme);
+            }
+        }
+        if collapse.is_empty() {
+            return;
+        }
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut target_cells: LPooled<Vec<TVar>> = LPooled::take();
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut consider = |v: &TVar| {
+            if (v.level().is_generic() || v.level().depth() > depth)
+                && seen.insert(v.cell_addr())
+            {
+                target_cells.push(v.clone());
+            }
+        };
+        for v in self.cells[mark..].iter() {
+            consider(v);
+        }
+        let mut in_t: SmallVec<[TVar; 4]> = SmallVec::new();
+        cells_of(t, true, &mut in_t);
+        for v in in_t.iter() {
+            consider(v);
+        }
+        for v in target_cells.drain(..) {
+            let binding = v.binding();
+            let new_binding =
+                binding.as_ref().and_then(|b| rewrite_collapsed(b, &collapse, &mut memo));
+            let lower = v.cell_lower();
+            let mut new_lower: Option<SmallVec<[Type; 1]>> = None;
+            for (i, l) in lower.iter().enumerate() {
+                if let Some(nl) = rewrite_collapsed(l, &collapse, &mut memo) {
+                    let vec = new_lower.get_or_insert_with(|| lower.clone());
+                    vec[i] = nl;
+                }
+            }
+            let declared = v.cell_declared();
+            let upper = v.cell_upper();
+            let mut new_decl: Option<SmallVec<[Type; 1]>> = None;
+            for (i, d) in declared.iter().enumerate() {
+                if let Some(nd) = rewrite_collapsed(d, &collapse, &mut memo) {
+                    let vec = new_decl.get_or_insert_with(|| declared.clone());
+                    vec[i] = nd;
+                }
+            }
+            let mut new_upper: Option<SmallVec<[Type; 1]>> = None;
+            for (i, u) in upper.iter().enumerate() {
+                if let Some(nu) = rewrite_collapsed(u, &collapse, &mut memo) {
+                    let vec = new_upper.get_or_insert_with(|| upper.clone());
+                    vec[i] = nu;
+                }
+            }
+            if new_binding.is_some()
+                || new_lower.is_some()
+                || new_decl.is_some()
+                || new_upper.is_some()
+            {
+                let cell = v.cell();
+                let mut w = cell.write();
+                if let Some(nb) = new_binding {
+                    w.set_binding(Some(nb));
+                }
+                if let Some(nl) = new_lower {
+                    w.lower = nl;
+                }
+                if new_decl.is_some() || new_upper.is_some() {
+                    w.above.set(new_decl.unwrap_or(declared), new_upper.unwrap_or(upper));
+                }
+            }
+        }
     }
 
     /// Whether the cell `v` reaches a variable of this scheme (`scheme_vars`).
@@ -8063,6 +8401,14 @@ impl Solving {
     ) -> Type {
         let outer = std::mem::take(&mut self.copied);
         let outer_parts = self.copied_parts.replace(LPooled::take());
+        let track_collapse = above == Level::GENERIC.depth() - 1
+            && at.depth() > 0
+            && !at.is_generic()
+            && !self.scheming
+            && !self.no_replay
+            && copies.is_empty();
+        let outer_saw = std::mem::replace(&mut self.copy_saw_non_generic, false);
+        let scheme = shallow(t);
         self.copy_frozen(t, at, copies);
         let t = self.copy(t, above, at, copies);
         // what the definition left to its instances, each once
@@ -8111,6 +8457,25 @@ impl Solving {
         }
         self.copied = outer;
         self.copied_parts = outer_parts;
+        let saw_non_generic =
+            std::mem::replace(&mut self.copy_saw_non_generic, outer_saw);
+        self.copy_saw_non_generic |= saw_non_generic;
+        if track_collapse
+            && !saw_non_generic
+            && !copies.is_empty()
+            && node_addr(&t).is_some()
+            && node_addr(&scheme).is_some()
+        {
+            let cells: SmallVec<[CellSnap; 4]> =
+                copies.values().map(|v| CellSnap::of(v.clone())).collect();
+            self.instantiated.push(Instantiated {
+                scheme,
+                copy: t.clone(),
+                cells,
+                cell_mark: self.cells.len(),
+                at_depth: at.depth(),
+            });
+        }
         t
     }
 
@@ -8365,6 +8730,7 @@ impl Solving {
         };
         let closing = self.closing.as_deref();
         let copied = &mut self.copied;
+        let mut saw_non_generic = false;
         let t = map_cells_in(
             t,
             &mut |v| {
@@ -8374,6 +8740,7 @@ impl Solving {
                 if v.level().depth() <= above
                     || closing.is_some_and(|c| c.contains(&v.cell_addr()))
                 {
+                    saw_non_generic = true;
                     return None;
                 }
                 let n = {
@@ -8387,6 +8754,7 @@ impl Solving {
             },
             mapped,
         );
+        self.copy_saw_non_generic |= saw_non_generic;
         self.copied_parts = parts;
         // the copy is bounded and fed as the original is
         for (v, n) in made {
@@ -8603,6 +8971,7 @@ impl Solving {
                 // lang::cr_types::bounds_copy_in_updates_use_defaults_level.
                 let u = match u {
                     Use::Method {
+                        method,
                         name,
                         typings,
                         receiver,
@@ -8612,6 +8981,7 @@ impl Solving {
                         throws,
                         ..
                     } => Use::Method {
+                        method,
                         name,
                         typings,
                         receiver,
@@ -10917,6 +11287,7 @@ impl Solving {
                 Ok(Use::Call { args, out, throws })
             }
             Use::Method {
+                method,
                 name,
                 typings,
                 receiver,
@@ -10937,6 +11308,7 @@ impl Solving {
                     level = at;
                 }
                 Ok(Use::Method {
+                    method,
                     name,
                     typings,
                     receiver,
@@ -10977,6 +11349,7 @@ impl Solving {
 
     fn watch_method_open(&mut self, env: &Env, recv: &Type, u: Use) -> Result<()> {
         let Use::Method {
+            method,
             name,
             typings,
             receiver,
@@ -11010,6 +11383,7 @@ impl Solving {
         );
         args[recv_at].1 = app.clone();
         let method_use = Use::Method {
+            method,
             name,
             typings,
             receiver,
@@ -11108,7 +11482,7 @@ impl Solving {
             Type::App(c, x) => Type::app_filled(c, x).unwrap_or(t),
             _ => t,
         };
-        // CR gemini for gemini: [bug/high] Incomplete fix for `nc-02`: `Solving::watch`
+        // XCR gemini for gemini: [bug/high] Incomplete fix for `nc-02`: `Solving::watch`
         // attaches uses only when `t` is a bare open `TVar`, returning early via
         // `Solving::apply` for `Type::App(c, elem)`. For a constructor-trait receiver
         // typed as a generic application such as `|c: C<string>| -> string C::m(c)`
@@ -11126,6 +11500,9 @@ impl Solving {
         // typ::bounds::tests::defaults_on_type_app_attaches_to_ctor_cell_and_replays);
         // end-to-end t-fntyp-defaults-ctor-app.gx awaits Wave 2-B nc-02 fix in
         // node/callsite.rs.
+        // 2026-12-14 gemini: Completed with Wave 2-B nc-02 constructor-trait default
+        // checking in CallSite; pin
+        // lang::cr_w2b::t_fntyp_05_ctor_trait_app_receiver_impl_default_refused
         if let Some(v) = open(&t) {
             if matches!(&u, Use::Method { .. }) {
                 return self.watch_method_open(env, &t, u);
@@ -11252,9 +11629,11 @@ impl Solving {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_method_typing(
         &mut self,
         env: &Env,
+        method: TraitMethodRef,
         recv: &Type,
         typings: &[Type],
         receiver: usize,
@@ -11274,7 +11653,32 @@ impl Solving {
                 let mut args: SmallVec<[Arg; 4]> = args.iter().cloned().collect();
                 args[at].1 = recv.clone();
                 self.call(env, ft, &args, out)?;
-                return self.constrain(env, &ft.throws, throws).map(|()| true);
+                self.constrain(env, &ft.throws, throws)?;
+                if let Some(mname) = env
+                    .trait_def(method.trait_id)
+                    .and_then(|d| d.methods.get(method.index).map(|m| m.name.clone()))
+                {
+                    let labels: SmallVec<[(ArcStr, Type); 1]> = ft
+                        .args
+                        .iter()
+                        .filter_map(|fa| match &fa.kind {
+                            FnArgKind::Labeled { name, default: Some(_) }
+                                if !args
+                                    .iter()
+                                    .any(|(l, _)| l.as_ref() == Some(name)) =>
+                            {
+                                Some((name.clone(), fa.typ.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !labels.is_empty() {
+                        let defaults =
+                            Use::Defaults { method, name: mname, labels, level };
+                        self.watch(env, recv, defaults)?;
+                    }
+                }
+                return Ok(true);
             }
         }
         Ok(false)
@@ -11324,7 +11728,18 @@ impl Solving {
         // lang::cr_types::{bounds_ctor_trait_collapses_same_constructor_union_receiver,
         // bounds_ctor_trait_refuses_multi_constructor_union_receiver,
         // bounds_ctor_trait_refuses_runtime_fn_over_multi_constructor_union}.
-        if let Use::Method { name, typings, receiver, at, args, out, throws, level } = u {
+        if let Use::Method {
+            method,
+            name,
+            typings,
+            receiver,
+            at,
+            args,
+            out,
+            throws,
+            level,
+        } = u
+        {
             if matches!(a, Type::Bottom) {
                 return Ok(false);
             }
@@ -11334,7 +11749,8 @@ impl Solving {
                     _ => a.clone(),
                 };
                 if self.apply_method_typing(
-                    env, &recv, typings, *receiver, *at, args, out, throws, *level,
+                    env, *method, &recv, typings, *receiver, *at, args, out, throws,
+                    *level,
                 )? {
                     return Ok(true);
                 }
@@ -11349,8 +11765,8 @@ impl Solving {
                     if let Type::App(_, elem) = &shallow(&args[*at].1) {
                         let recv = Type::App(Gc::new(a.clone()), elem.clone());
                         if self.apply_method_typing(
-                            env, &recv, typings, *receiver, *at, args, out, throws,
-                            *level,
+                            env, *method, &recv, typings, *receiver, *at, args, out,
+                            throws, *level,
                         )? {
                             return Ok(true);
                         }
@@ -11386,7 +11802,8 @@ impl Solving {
                         self.constrain(env, &a, &whole)?;
                     }
                     if self.apply_method_typing(
-                        env, &whole, typings, *receiver, *at, args, out, throws, *level,
+                        env, *method, &whole, typings, *receiver, *at, args, out, throws,
+                        *level,
                     )? {
                         Ok(true)
                     } else {

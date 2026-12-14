@@ -51,6 +51,7 @@ pub(super) fn written_formal_names(
     body: &Expr,
 ) -> LPooled<AHashSet<CompactString>> {
     let mut w = Writes::new(None);
+    w.lambdas = 1;
     for a in argspec {
         w.declare(body.id, &a.pattern);
     }
@@ -235,7 +236,7 @@ impl<'a> Writes<'a> {
         // a glob may provide `n`: the resolver names what this write
         // reaches before the binding's check
 
-        // CR gemini for gemini: [bug/critical] `Writes::write` skips recording writes
+        // XCR gemini for gemini: [bug/critical] `Writes::write` skips recording writes
         // whenever `self.nested_globs > 0 && self.lambdas == 0`, and `Writes::expr` for
         // `ExprKind::ByRef(Mutability::Mut, inner)` does not unwrap `ExprKind::Live`
         // (e.g. `&mut live(x)`). Because `written_formal_names` (called by
@@ -250,6 +251,8 @@ impl<'a> Writes<'a> {
         // since cross-module writes are disallowed) and unwrap `ExprKind::Live` around
         // the place root in `Writes::expr`'s `ByRef(Mutability::Mut, _)` arm. probe:
         // design/review-2026-12-12/repro/c-bind-writes-glob-live.gx (c-bind-02)
+        // 2026-12-14 gemini: Writes::write records writes under nested glob uses and
+        // &mut live(x); pins lang::cr_w2b::c_bind_02_*
         if !top && self.nested_globs > 0 && self.lambdas == 0 {
             return;
         }
@@ -326,11 +329,7 @@ impl<'a> Writes<'a> {
                 self.expr(value)
             }
             ExprKind::ByRef(Mutability::Mut, inner) => {
-                let root = match inner.unparen().place() {
-                    Some((root, _)) => root,
-                    None => inner.unparen(),
-                };
-                if let ExprKind::Ref { name } = &root.unparen().kind {
+                if let ExprKind::Ref { name } = &place_root(inner).kind {
                     self.target(name)
                 }
                 self.expr(inner)
@@ -513,6 +512,22 @@ impl<'a> Writes<'a> {
     }
 }
 
+fn place_root(mut e: &Expr) -> &Expr {
+    loop {
+        e = match &e.kind {
+            ExprKind::ExplicitParens(inner)
+            | ExprKind::Live(inner)
+            | ExprKind::SeqGuard(inner) => inner,
+            ExprKind::SeqCapture(c) => &c.live,
+            ExprKind::ArrayRef { source, .. }
+            | ExprKind::TupleRef { source, .. }
+            | ExprKind::StructRef { source, .. }
+            | ExprKind::MapRef { source, .. } => source,
+            _ => return e,
+        };
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::{BlockWrites, WRITES_STEPS};
@@ -675,5 +690,25 @@ mod test {
             "CatchRole::action sits inside catch bind scope"
         );
         written.exit();
+    }
+
+    #[test]
+    fn written_formal_names_handles_nested_globs_and_live_mut_places() {
+        let parsed = parse(
+            "|x: [i64, string], y: {a: i64}, z: i64| { \
+                let _ = { use str::*; x <- \"hi\"; 0 }; \
+                let r1 = &mut live(y).a; \
+                let r2 = &mut live(z); \
+                (r1, r2) \
+             }",
+        );
+        let ExprKind::Lambda(lam) = &parsed[0].kind else { panic!("expected lambda") };
+        let crate::expr::LambdaBody::Expr(body) = &lam.body else {
+            panic!("expected expr body")
+        };
+        let names = super::written_formal_names(&lam.args, body);
+        assert!(names.contains("x"), "write under glob import must be detected");
+        assert!(names.contains("y"), "&mut live(y).a must detect write to y");
+        assert!(names.contains("z"), "&mut live(z) must detect write to z");
     }
 }

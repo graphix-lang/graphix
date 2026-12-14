@@ -438,6 +438,14 @@ fn in_nested_span(
                 let any = entries[base.min(end)..end].iter().any(SharedAttempt::fused);
                 Ok(any.then(|| SlotShare::with(table, base)))
             } else {
+                // Keep Reuse active past the table end so a mismatched nested
+                // span node-walks cleanly instead of compiling unlinked kernels
+                // outside `in_runtime_emission`.
+                ctx.fusion.share = Some(Share::Reuse {
+                    table: table.clone(),
+                    next: entries.len(),
+                    current_node: None,
+                });
                 let r = f(ctx);
                 ctx.fusion.share = Some(Share::Reuse { table, next, current_node });
                 r?;

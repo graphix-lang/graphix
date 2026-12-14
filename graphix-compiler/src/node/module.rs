@@ -3990,7 +3990,6 @@ impl Update for Module {
         let SigDecls { traits, impls } = &self.sig_decls;
         let methods = impls.iter().flat_map(|im| im.methods.iter());
         for (_, id) in self.sig_binds.iter().chain(methods) {
-            ctx.forget_binding(*id);
             ctx.delete_binding(*id)
         }
         for id in traits.iter().flat_map(|def| def.dispatchers()) {

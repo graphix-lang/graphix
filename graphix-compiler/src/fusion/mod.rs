@@ -2351,6 +2351,30 @@ pub(crate) fn in_runtime_emission<T>(
     result
 }
 
+fn with_def_load<T>(
+    ctx: &mut CompileCtx,
+    def: &LambdaDef,
+    f: impl FnOnce(&mut CompileCtx) -> T,
+) -> T {
+    let next_load = def.env.load.called_in(&ctx.fusion.def_load);
+    let saved_load = std::mem::replace(&mut ctx.fusion.def_load, next_load);
+    let res = f(ctx);
+    ctx.fusion.def_load = saved_load;
+    res
+}
+
+/// Fuse omitted labeled defaults compiled for a run-time bind of `def`.
+pub(crate) fn fuse_bound_defaults<'a>(
+    ctx: &mut CompileCtx,
+    top_id: ExprId,
+    def: &LambdaDef,
+    defaults: impl IntoIterator<Item = &'a mut Node>,
+) -> anyhow::Result<()> {
+    with_def_load(ctx, def, |ctx| {
+        in_runtime_emission(ctx, top_id, |ctx| fuse_parts(defaults, ctx).map(|_| ()))
+    })
+}
+
 /// Fuse `apply`, an instance of `def` bound at run time, or give it the
 /// kernels an earlier bind of a definition of its lambda expression built
 /// at its [`BoundKey`]. An instance whose walk fused nothing is walked
@@ -2363,11 +2387,7 @@ pub(crate) fn fuse_instance(
     apply: &mut dyn crate::Apply,
     asserted: bool,
 ) -> anyhow::Result<()> {
-    let next_load = def.env.load.called_in(&ctx.fusion.def_load);
-    let saved_load = std::mem::replace(&mut ctx.fusion.def_load, next_load);
-    let res = fuse_instance_inner(ctx, top_id, def, apply, asserted);
-    ctx.fusion.def_load = saved_load;
-    res
+    with_def_load(ctx, def, |ctx| fuse_instance_inner(ctx, top_id, def, apply, asserted))
 }
 
 fn fuse_instance_inner(

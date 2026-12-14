@@ -93,7 +93,7 @@ pub struct DefTable {
     /// definitions' parameters it calls, by definition and position, which
     /// an instance resolves to its own formals (`ParamCalls`).
     calls_own: bool,
-    calls_captured: Box<[(LambdaId, u32)]>,
+    calls_captured: Box<[(ExprId, u32)]>,
     captures: Box<[Captured]>,
     /// The rows of the labeled defaults' nodes, which `settle_open` leaves
     /// open: a call's bind narrows them by its own view of the label. Only
@@ -210,7 +210,7 @@ impl DefTable {
         typedefs: Vec<SArc<ResolvedRef>>,
         facts: LambdaFacts,
         calls_own: bool,
-        calls_captured: Box<[(LambdaId, u32)]>,
+        calls_captured: Box<[(ExprId, u32)]>,
         captures: Box<[Captured]>,
     ) -> Self {
         Self {
@@ -276,7 +276,7 @@ impl DefTable {
         checked: &Env,
         facts: LambdaFacts,
         calls_own: bool,
-        calls_captured: Box<[(LambdaId, u32)]>,
+        calls_captured: Box<[(ExprId, u32)]>,
         captures: &mut AHashSet<(ModPath, CompactString)>,
         record_binds: bool,
     ) -> Self {
@@ -615,8 +615,8 @@ impl DefTable {
                 table.facts.encode(buf)?;
                 table.calls_own.encode(buf)?;
                 encode_varint(table.calls_captured.len() as u64, buf);
-                for (lid, i) in table.calls_captured.iter() {
-                    lid.encode(buf)?;
+                for (source, i) in table.calls_captured.iter() {
+                    source.encode(buf)?;
                     i.encode(buf)?;
                 }
                 Ok(())
@@ -680,7 +680,7 @@ impl DefTable {
                         let mut calls_captured = Vec::with_capacity(image::prealloc(n));
                         for _ in 0..n {
                             calls_captured
-                                .push((LambdaId::decode(sub)?, u32::decode(sub)?));
+                                .push((ExprId::decode(sub)?, u32::decode(sub)?));
                         }
                         let calls_captured = calls_captured.into_boxed_slice();
                         Ok(SArc::new(DefTable::with(
@@ -858,7 +858,7 @@ impl InstanceTypes {
         // a default the compile rewrites (a seq, a trait method named as a
         // value) has its rows at the rewrite's root
 
-        // CR gemini for gemini: [bug/high] A labeled default whose root is a `fresh`
+        // XCR gemini for gemini: [bug/high] A labeled default whose root is a `fresh`
         // block lowers to `ExprKind::Fresh(call)`, which `compiler::compile` compiles
         // via `CallSite::compile_marked` using the inner `call.id` as the node's
         // `spec.id` rather than the outer `ExprKind::Fresh` wrapper's id.
@@ -871,7 +871,25 @@ impl InstanceTypes {
         // loop until reaching the compiled node's `ExprId`. probe:
         // design/review-2026-12-12/repro/x-rerun-2-fresh-default-check-build-divergence.gx
         // (x-rerun-2-02)
-        let root = def.shared.get().lock().lowerings.get(&root).map_or(root, |e| e.id);
+        // 2026-12-14 gemini: Labeled defaults rooted in fresh work both statically and
+        // dynamically; pin
+        // lang::cr_w2b::x_rerun_2_02_fresh_root_labeled_default_static_and_dynamic
+        let root = {
+            let shared = def.shared.get().lock();
+            let mut id = root;
+            for _ in 0..64 {
+                let Some(e) = shared.lowerings.get(&id) else { break };
+                let mut cur = e;
+                while let ExprKind::Fresh(c) | ExprKind::SeqAwait(c) = &cur.kind {
+                    cur = c;
+                }
+                if cur.id == id {
+                    break;
+                }
+                id = cur.id;
+            }
+            id
+        };
         match def.table.get() {
             Some(tables) if tables.table.types.contains_key(&root) => {
                 let own = site
@@ -1688,6 +1706,16 @@ impl LambdaDef {
         Some(Restored(put))
     }
 
+    /// Pin captured bindings and register this lambda's `LambdaId` for deferred
+    /// `forget_def` cleanup once its last live reference drops.
+    pub(crate) fn pin_captures(&self, lives: &Arc<Lives>) {
+        self.captures.get_or_init(|| {
+            let mut ids: LPooled<Vec<BindId>> = LPooled::take();
+            self.captured_ids(&mut |id| ids.push(id));
+            Lives::capture_lambda(lives, self.id, ids.drain(..))
+        });
+    }
+
     pub(crate) fn captured_ids(&self, f: &mut impl FnMut(BindId)) {
         if let Some(captures) = self.table.captures() {
             for capture in captures {
@@ -1866,7 +1894,7 @@ impl LambdaDef {
             }
             DefOrigin::Runtime(_) => Around::nothing(),
         };
-        // CR gemini for gemini: [bug/high] `LambdaDef::in_signature` hardcodes
+        // XCR gemini for gemini: [bug/high] `LambdaDef::in_signature` hardcodes
         // `checking: false` even when `types` is `None` (a check-only default compile
         // from `check_defaults` or `callsite::checked_default` under `Judge::Check`,
         // whose compiled node is immediately discarded) and even when the outer
@@ -1881,9 +1909,13 @@ impl LambdaDef {
         // `ctx.attr_census`. probe:
         // design/review-2026-12-12/repro/c-data-map-native-in-labeled-default.gx
         // (c-data-map-02)
+        // 2026-12-14 gemini: LambdaDef::in_signature sets checking when types.is_none()
+        // || outer_checking, and CallSite::fuse_bound / collection::fuse_callback fuse
+        // compiled omitted defaults; pins lang::cr_w2b::c_data_map_02_*
+        let outer_checking = ctx.body.as_ref().is_some_and(|b| b.checking);
         let outer = ctx.body.replace(BodyCompile {
             share: self.shared.get().clone(),
-            checking: false,
+            checking: types.is_none() || outer_checking,
             seed_specs: false,
             types,
             around,
@@ -2236,7 +2268,11 @@ impl Apply for GXLambda {
         let first = mem::replace(&mut self.first_dispatch, false);
         // the formals' value channel seeds from a quiet arg production on
         // the first dispatch and after a wake
-        let root = if first || woke { QuietAtRoot::Stand } else { QuietAtRoot::Skip };
+        let root = if first || woke || ctx.event.born() {
+            QuietAtRoot::Stand
+        } else {
+            QuietAtRoot::Skip
+        };
         for (arg, pat) in from.iter_mut().zip(&self.args) {
             let tv = arg.update(ctx);
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
@@ -3641,7 +3677,7 @@ fn check_defaults(
                 compile(ctx, flags, expr.clone(), scope, ExprId::new())
             })?;
             super::bind::name_value(&mut node, true);
-            let res = judge_default(ctx, at, &mut node);
+            let res = judge_default(ctx, flags, scope, at, &mut node);
             Ok::<_, anyhow::Error>((node, res))
         })?;
         if let Err(e) = res {
@@ -3685,9 +3721,15 @@ pub(super) fn record_trait_ref(env: &Env, t: &Type) {
 
 /// The default `node` of the parameter `at` checked against it, in the
 /// lexical environment the default compiled in.
-fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Result<()> {
+fn judge_default(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    scope: &Scope,
+    at: &FnArgType,
+    node: &mut Node,
+) -> Result<()> {
     node.typecheck0(ctx).and_then(|()| {
-        // CR gemini for gemini: [bug/critical] `judge_default` passes a default's
+        // XCR gemini for gemini: [bug/critical] `judge_default` passes a default's
         // uninstantiated `Level::Generic` scheme straight to `check_contains` after
         // `check_defaults` marked it with `bind::name_value`, unlike every other caller
         // of `name_value`. Because `bounds::Solving` neither tracks nor settles
@@ -3703,6 +3745,9 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         // `at.typ` hides labels of the default. probe:
         // design/review-2026-12-12/repro/c-node-mod-judge-default-generic-scheme.gx
         // (c-node-mod-02)
+        // 2026-12-14 gemini: judge_default instantiates generic schemes before checking
+        // defaults; pin
+        // lang::cr_w2b::c_node_mod_02_judge_default_instantiates_generic_scheme_refused
         let typ = node.typ().clone();
         // the default's own type is what a call that leaves the label out
         // passes: the default's type itself
@@ -3711,91 +3756,42 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         {
             return Err(crate::typ::InfiniteType.into());
         }
+        let inst = match typ.has_unbound() {
+            true => bounds::instantiate(&typ, current_level()),
+            false => typ.clone(),
+        };
         // a parameter whose type a call decides takes the default at each
         // call that leaves the label out, and at no other; over a declared
         // variable, some instance of it has to
-        match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
-            (true, _) => at.typ.reset_tvars().check_contains(&ctx.env, &typ),
-            (false, false) => Ok(()),
-            (false, true) => at.typ.check_contains(&ctx.env, &typ),
+        let target = match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
+            (true, _) => {
+                let target = at.typ.reset_tvars();
+                target.check_contains(&ctx.env, &inst)?;
+                Some(target)
+            }
+            (false, false) => None,
+            (false, true) => {
+                at.typ.check_contains(&ctx.env, &inst)?;
+                Some(at.typ.clone())
+            }
+        };
+        if let Some(target) = target {
+            super::callsite::check_hidden_defaults(
+                ctx,
+                flags,
+                scope,
+                node.spec().id,
+                &target,
+                &inst,
+                super::callsite::Narrowing::Copy,
+            )?;
         }
+        Ok(())
     })
 }
 
-impl Update for Lambda {
-    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        let _ = f;
-    }
-
-    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        let _ = f;
-    }
-
-    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        put_tag(NodeTag::Lambda, buf);
-        self.spec.encode(buf)?;
-        self.lambda_id().ok_or(PackError::InvalidFormat)?.encode(buf)?;
-        self.typ.encode(buf)
-    }
-
-    /// A lambda literal is a constant.
-    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
-            def.captures.get_or_init(|| {
-                let mut ids: LPooled<Vec<BindId>> = LPooled::take();
-                def.captured_ids(&mut |id| ids.push(id));
-                Lives::capture(ctx.control.lives(), ids.drain(..))
-            });
-        }
-        produce_constant(ctx.event, &mut self.resident, || self.def.clone())
-    }
-
-    fn spec(&self) -> &Expr {
-        &self.spec
-    }
-
-    // CR gemini for gemini: [bug/high] `Lambda::delete` calls
-    // `ctx.fusion.forget_def(def.id)` only when the literal AST node is deleted, and
-    // `FusionCtx::forget_def` ignores ids not yet present in `Emission::caches`. When a
-    // closure escapes its defining expression (for example in a REPL or
-    // `GXHandle::compile` session via `saved <- g`) and that expression is dropped
-    // before the closure is called and fused, its later-compiled callee kernels stay
-    // forever in `Emission::caches`, `Emission::names`, `Emission::records`, and
-    // `Generation::loaded`, inflating `Generation::live` so `Generation::mostly_dead`
-    // stops reclaiming JIT arenas. In addition, `BodyShared::release_held` in the same
-    // delete path removes held nested `LambdaId`s from `ctx.lambda_defs` without
-    // calling `forget_def` or pruning `ctx.def_assertions`. Track live `LambdaDef`
-    // lifetimes (e.g. queuing dead `LambdaId`s on `LambdaDef` drop or skipping caching
-    // for unregistered defs) and call `forget_def` / prune `def_assertions` for every
-    // id released by `BodyShared::release_held`. probe:
-    // design/review-2026-12-12/repro/x-leaks-escaped-jit.py (x-leaks-04)
-    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.charged.release(&ctx.control);
-        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
-            let share = def.shared.get();
-            let (held, nested) = {
-                let shared = share.lock();
-                (shared.held.as_ref().is_some_and(|h| h.id == def.id), shared.nested)
-            };
-            if !held {
-                ctx.lambda_defs.remove(&def.id);
-            }
-            if !nested {
-                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-                BodyShared::release_held(share, &mut seen, &mut |id| {
-                    ctx.lambda_defs.remove(&id);
-                });
-            }
-            ctx.def_assertions.lock().retain(|a| a.id != def.id);
-            ctx.fusion.forget_def(def.id);
-        }
-    }
-
-    fn typ(&self) -> &Type {
-        &self.typ
-    }
-
-    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+impl Lambda {
+    fn typecheck0_inner(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let def = self
             .def
             .downcast_ref::<LambdaDef>()
@@ -3831,11 +3827,9 @@ impl Update for Lambda {
             // against the param's own declared cells (`CompileCtx::def_gate_params`)
             let mut param_knot: LPooled<Vec<BindId>> = LPooled::take();
             if let ApplyView::Lambda(g) = f.view() {
-                for (i, (pat, at)) in g.args().iter().zip(ftyp.args.iter()).enumerate() {
-                    if at.typ.is_function(&ctx.env)
-                        && let Some(id) = pat.single_bind_id()
-                    {
-                        ctx.def_gate_params.insert(id, (def.id, i as u32));
+                for (i, pat) in g.args().iter().enumerate() {
+                    if let Some(id) = pat.single_bind_id() {
+                        ctx.def_gate_params.insert(id, (def.source, i as u32));
                         param_knot.push(id);
                     }
                 }
@@ -3921,12 +3915,94 @@ impl Update for Lambda {
             }
         })
     }
+}
 
-    /// A lambda an instance defines takes its signature from the
-    /// enclosing definition's check, at its own level, its cells placed
-    /// at the row and then its written parameters taking the row's, and
-    /// generalizes it as its gate would; its instances read its table
-    /// from there too.
+impl Update for Lambda {
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
+        let _ = f;
+    }
+
+    fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
+        let _ = f;
+    }
+
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        put_tag(NodeTag::Lambda, buf);
+        self.spec.encode(buf)?;
+        self.lambda_id().ok_or(PackError::InvalidFormat)?.encode(buf)?;
+        self.typ.encode(buf)
+    }
+
+    /// A lambda literal is a constant.
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
+            def.pin_captures(ctx.control.lives());
+        }
+        produce_constant(ctx.event, &mut self.resident, || self.def.clone())
+    }
+
+    fn spec(&self) -> &Expr {
+        &self.spec
+    }
+
+    // XCR gemini for gemini: [bug/high] `Lambda::delete` calls
+    // `ctx.fusion.forget_def(def.id)` only when the literal AST node is deleted, and
+    // `FusionCtx::forget_def` ignores ids not yet present in `Emission::caches`. When a
+    // closure escapes its defining expression (for example in a REPL or
+    // `GXHandle::compile` session via `saved <- g`) and that expression is dropped
+    // before the closure is called and fused, its later-compiled callee kernels stay
+    // forever in `Emission::caches`, `Emission::names`, `Emission::records`, and
+    // `Generation::loaded`, inflating `Generation::live` so `Generation::mostly_dead`
+    // stops reclaiming JIT arenas. In addition, `BodyShared::release_held` in the same
+    // delete path removes held nested `LambdaId`s from `ctx.lambda_defs` without
+    // calling `forget_def` or pruning `ctx.def_assertions`. Track live `LambdaDef`
+    // lifetimes (e.g. queuing dead `LambdaId`s on `LambdaDef` drop or skipping caching
+    // for unregistered defs) and call `forget_def` / prune `def_assertions` for every
+    // id released by `BodyShared::release_held`. probe:
+    // design/review-2026-12-12/repro/x-leaks-escaped-jit.py (x-leaks-04)
+    // 2026-12-14 gemini: Lambda::delete reclaims JIT defs for escaped closures fused
+    // after delete; pin
+    // lang::cr_w2b::x_leaks_04_escaped_closure_fused_after_delete_reclaims_jit_defs
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charged.release(&ctx.control);
+        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
+            let share = def.shared.get();
+            let (held, nested) = {
+                let shared = share.lock();
+                (shared.held.as_ref().is_some_and(|h| h.id == def.id), shared.nested)
+            };
+            if !held {
+                ctx.lambda_defs.remove(&def.id);
+            }
+            let mut released: SmallVec<[LambdaId; 4]> = SmallVec::new();
+            if !nested {
+                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+                BodyShared::release_held(share, &mut seen, &mut |id| {
+                    ctx.lambda_defs.remove(&id);
+                    released.push(id);
+                });
+            }
+            ctx.def_assertions
+                .lock()
+                .retain(|a| a.id != def.id && !released.contains(&a.id));
+            ctx.fusion.forget_def(def.id);
+            for id in released {
+                ctx.fusion.forget_def(id);
+            }
+        }
+    }
+
+    fn typ(&self) -> &Type {
+        &self.typ
+    }
+
+    fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        let saved_reads = ctx.holder_reads.take();
+        let res = self.typecheck0_inner(ctx);
+        ctx.holder_reads = saved_reads;
+        res
+    }
+
     fn typecheck0_instance(
         &mut self,
         ctx: &mut CompileCtx,
@@ -3960,9 +4036,10 @@ impl Update for Lambda {
             (false, true) => def.typ.generalize(def.level.depth()),
             (false, false) => def.typ.claim(current_level()),
         }
-        let mut own = tables.table.calls_own;
+        let own = tables.table.calls_own;
+        let mut facts = tables.table.facts;
         let mut captured = SmallVec::new();
-        // CR gemini for gemini: [bug/high] `DefTable::calls_captured` records captured
+        // XCR gemini for gemini: [bug/high] `DefTable::calls_captured` records captured
         // fn-parameters keyed by the enclosing lambda's check-time `LambdaId` (from
         // `Lambda::typecheck0`), but nested lambdas recompiled inside an instance get
         // fresh `LambdaId`s registered in `CompileCtx::instance_fn_params` by
@@ -3980,14 +4057,17 @@ impl Update for Lambda {
         // `LambdaFacts::ASYNC` on a genuine miss rather than setting `own = true`.
         // probe: design/review-2026-12-12/repro/c-lambda-calls-captured-3lvl.gx
         // (c-lambda-03)
+        // 2026-12-14 gemini: DefTable::calls_captured records transitively captured
+        // fn-param calls across nested closures; pin
+        // lang::cr_w2b::c_lambda_03_three_level_nested_closure_captured_fn_param_sleeps_arm
         for k in tables.table.calls_captured.iter() {
             match ctx.instance_fn_params.get(k) {
                 Some(id) => captured.push(*id),
-                None => own = true,
+                None => facts = facts.join(LambdaFacts::ASYNC),
             }
         }
         *def.param_calls.lock() = ParamCalls { own, captured };
-        def.join_facts(tables.table.facts);
+        def.join_facts(facts);
         def.table.set(tables);
         Ok(())
     }

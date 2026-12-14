@@ -123,17 +123,25 @@ fn check_unguarded_rec_value(
     match &e.unparen().kind {
         ExprKind::Lambda(lam) => {
             let mark = scope.len();
+            let mut r = Ok(());
             for arg in lam.args.iter() {
                 if let Some(d) = arg.kind.default() {
-                    walk_unguarded_rec(d, scope)?;
+                    r = walk_unguarded_rec(d, scope);
+                    if r.is_err() {
+                        break;
+                    }
                 }
-                arg.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
             }
-            if let expr::LambdaBody::Expr(body) = &lam.body {
-                walk_unguarded_rec(body, scope)?;
+            if r.is_ok() {
+                for arg in lam.args.iter() {
+                    arg.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+                }
+                if let expr::LambdaBody::Expr(body) = &lam.body {
+                    r = walk_unguarded_rec(body, scope);
+                }
             }
             scope.truncate(mark);
-            Ok(())
+            r
         }
         ExprKind::Block { exprs } => {
             let Some((last, init)) = exprs.split_last() else { return Ok(()) };
@@ -160,12 +168,25 @@ fn is_rec_name(path: &ModPath, scope: &[(ArcStr, bool)]) -> bool {
     scope.iter().rev().find(|(n, _)| n.as_str() == first).is_some_and(|(_, rec)| *rec)
 }
 
+fn push_bind_rec_scope(b: &expr::BindExpr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) {
+    let is_alias = !b.rec
+        && matches!(
+            &b.value.unparen().kind,
+            ExprKind::Ref { name } if is_rec_name(name, scope)
+        );
+    if is_alias && let Some(n) = b.pattern.single_bind() {
+        scope.push((n.clone(), true));
+    } else {
+        b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
+    }
+}
+
 fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Result<()> {
     use ExprKind::*;
     crate::stack::ensure_sufficient(|| match &e.kind {
         Lambda(_) => Ok(()),
         Select(sel) => walk_unguarded_rec(&sel.arg, scope),
-        // CR gemini for gemini: [bug/high] `walk_unguarded_rec` skips `sq.body` for
+        // XCR gemini for gemini: [bug/high] `walk_unguarded_rec` skips `sq.body` for
         // every `ExprKind::Seq(sq)` regardless of `sq.kind`. Only `SeqKind::Plain` and
         // `SeqKind::Queued` yield across a cycle boundary via `SeqMachine`;
         // `SeqKind::On` lowers to a synchronous block (instantiating self-calls
@@ -177,6 +198,8 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
         // `walk_unguarded_rec` (scoping any `SeqTrigger::Bind` names first) when
         // `sq.kind` is `SeqKind::On` or `SeqKind::Fresh`. probe:
         // design/review-2026-12-12/repro/t-seq-rec-on-fresh.gx (t-seq-05)
+        // 2026-12-14 gemini: walk_unguarded_rec walks sq.body for on/fresh respecting
+        // fresh let shadowing; pins lang::cr_w2b::t_seq_05_*
         Seq(sq) => {
             if let Some(a) = &sq.abort {
                 walk_unguarded_rec(a, scope)?;
@@ -187,7 +210,41 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
             if let Some(t) = &sq.trigger {
                 walk_unguarded_rec(t.expr(), scope)?;
             }
+            if matches!(sq.kind, expr::SeqKind::On | expr::SeqKind::Fresh) {
+                let mark = scope.len();
+                if let Some(expr::SeqTrigger::Bind(b)) = &sq.trigger {
+                    push_bind_rec_scope(b, scope);
+                }
+                let mut r = Ok(());
+                for stmt in sq.body.iter() {
+                    if r.is_ok() {
+                        r = walk_unguarded_rec(stmt, scope);
+                    }
+                }
+                scope.truncate(mark);
+                return r;
+            }
             Ok(())
+        }
+        TryWith(t) => {
+            let mark = scope.len();
+            let mut r = Ok(());
+            for stmt in t.body.iter() {
+                if r.is_ok() {
+                    r = walk_unguarded_rec(stmt, scope);
+                }
+            }
+            scope.truncate(mark);
+            if r.is_ok() {
+                scope.push((t.bind.name.clone(), false));
+                for stmt in t.handler.iter() {
+                    if r.is_ok() {
+                        r = walk_unguarded_rec(stmt, scope);
+                    }
+                }
+                scope.truncate(mark);
+            }
+            r
         }
         SeqMachine(m) => walk_unguarded_rec(&m.pc, scope),
         Apply(a) => {
@@ -213,15 +270,7 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
                 walk_unguarded_rec(&b.value, scope)
             } else {
                 walk_unguarded_rec(&b.value, scope)?;
-                let is_alias = matches!(
-                    &b.value.unparen().kind,
-                    Ref { name } if is_rec_name(name, scope)
-                );
-                if is_alias && let Some(n) = b.pattern.single_bind() {
-                    scope.push((n.clone(), true));
-                } else {
-                    b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
-                }
+                push_bind_rec_scope(b, scope);
                 Ok(())
             }
         }
@@ -610,6 +659,15 @@ fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type>
     generic.then(|| bind.typ.clone())
 }
 
+/// The target binding of a `Held::Scheme` forwarding expression.
+fn scheme_ref_target(node: &Node) -> Option<BindId> {
+    match node.view() {
+        NodeView::Ref(r) => Some(r.id),
+        NodeView::ExplicitParens(p) => scheme_ref_target(&p.n),
+        _ => None,
+    }
+}
+
 /// A `Held::Scheme` binding forwards the target binding's scheme without
 /// instantiating a throwaway copy at the forwarding `Ref`.
 fn forward_scheme_ref(
@@ -656,6 +714,8 @@ pub struct Bind {
     /// The parts of a definition's value computed once, each with the
     /// level it is computed at ([`outside_parts`]).
     outside: SmallVec<[(ExprId, Level); 4]>,
+    /// The destructuring pattern bindings initially compiled generic.
+    generic_parts: SmallVec<[BindId; 4]>,
 }
 
 /// Rewrite a node into a block: each already-compiled operand becomes a
@@ -761,6 +821,7 @@ impl Bind {
             static_hold: None,
             held: Held::Value,
             outside: SmallVec::new(),
+            generic_parts: SmallVec::new(),
         })
     }
 
@@ -960,7 +1021,7 @@ impl Bind {
                 let written = annotation.is_some();
                 let typ = match (annotation, forwarded, held) {
                     (Some(t), ..) => own(Some(t)),
-                    (None, Some(scheme), _) => scheme,
+                    (None, Some(_), _) => own(None),
                     (None, None, Held::Definition(_)) => node.typ().clone(),
                     (None, None, _) => own(None),
                 };
@@ -987,6 +1048,7 @@ impl Bind {
         // Registered after the value compiled so a `let rec` body's
         // self-references keep the definition's cells.
         let mut node = node;
+        let mut generic_parts: SmallVec<[BindId; 4]> = SmallVec::new();
         if !matches!(held, Held::Value) {
             match &parts_generic {
                 Some(names) => {
@@ -1014,8 +1076,11 @@ impl Bind {
                     non_generic.push(id)
                 }
             });
-            for id in generic {
+            for &id in &generic {
                 ctx.env.poly_binds.insert(id);
+            }
+            if parts_generic.is_some() {
+                generic_parts = generic;
             }
             // non-generic parts of a destructuring literal take cells at the
             // enclosing level, not the definition's
@@ -1058,7 +1123,8 @@ impl Bind {
         let mut bind = Self::with(spec, typ, pattern, node);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.held = held;
-            b.outside = outside
+            b.outside = outside;
+            b.generic_parts = generic_parts;
         }
         Ok(bind)
     }
@@ -1118,40 +1184,45 @@ impl Bind {
             } else {
                 let mut newly_written: SmallVec<[ArcStr; 4]> = SmallVec::new();
                 let mut any_poly = false;
-                self.pattern.ids(&mut |id| {
-                    if ctx.connect_targets.contains(&id) {
-                        // CR gemini for gemini: [bug/critical] In `Bind::check_value`'s
-                        // destructuring-literal branch, `if
-                        // ctx.env.poly_binds.remove(&id)` is dead code whenever
-                        // `ctx.connect_targets.contains(&id)` is true for a binding in
-                        // the same batch, because `CompileCtx::mark_connect_target`
-                        // already removed `id` from `ctx.env.poly_binds` during
-                        // `Connect::compile` or `ByRef::compile`. When a destructured
-                        // binding becomes written after `Bind::compile` (via `use
-                        // self::f as g`, a glob import, or `&mut live(f)`) while a
-                        // sibling remains generic, its lambda keeps `Naming::Named` and
-                        // checks at the inner `Def` level; `DefGate::close` quantifies
-                        // its cells and defers `Left` checks (`Singleton`, `Ordered`,
-                        // `Compared`, `Concrete`, dead arms) onto a scheme stored into
-                        // a non-`poly_binds` variable whose readers never instantiate
-                        // it, silently dropping those checks (allowing `1 + 1.5` to
-                        // typecheck and evaluate to `2.5`). Track which destructuring
-                        // parts were compiled generic instead of gating cleanup on
-                        // `poly_binds.remove(&id)` so `claim_free`,
-                        // `mark_literal_parts(..., Naming::Unnamed)`, and
-                        // `extra_outside` run for every newly written part. probe:
-                        // design/review-2026-12-12/repro/c-bind-destr-newly-written.gx
-                        // (c-bind-03)
-                        if ctx.env.poly_binds.remove(&id)
-                            && let Some(bind) = ctx.env.by_id.get(&id)
-                        {
+                for &id in &self.generic_parts {
+                    // XCR gemini for gemini: [bug/critical] In `Bind::check_value`'s
+                    // destructuring-literal branch, `if
+                    // ctx.env.poly_binds.remove(&id)` is dead code whenever
+                    // `ctx.connect_targets.contains(&id)` is true for a binding in
+                    // the same batch, because `CompileCtx::mark_connect_target`
+                    // already removed `id` from `ctx.env.poly_binds` during
+                    // `Connect::compile` or `ByRef::compile`. When a destructured
+                    // binding becomes written after `Bind::compile` (via `use
+                    // self::f as g`, a glob import, or `&mut live(f)`) while a
+                    // sibling remains generic, its lambda keeps `Naming::Named` and
+                    // checks at the inner `Def` level; `DefGate::close` quantifies
+                    // its cells and defers `Left` checks (`Singleton`, `Ordered`,
+                    // `Compared`, `Concrete`, dead arms) onto a scheme stored into
+                    // a non-`poly_binds` variable whose readers never instantiate
+                    // it, silently dropping those checks (allowing `1 + 1.5` to
+                    // typecheck and evaluate to `2.5`). Track which destructuring
+                    // parts were compiled generic instead of gating cleanup on
+                    // `poly_binds.remove(&id)` so `claim_free`,
+                    // `mark_literal_parts(..., Naming::Unnamed)`, and
+                    // `extra_outside` run for every newly written part. probe:
+                    // design/review-2026-12-12/repro/c-bind-destr-newly-written.gx
+                    // (c-bind-03)
+                    // 2026-12-14 gemini: Bind::check_value checks ctx.is_written
+                    // singleton constraint on newly-written destructuring siblings;
+                    // pin
+                    // lang::cr_w2b::c_bind_03_destructuring_newly_written_sibling_checks_singleton_refused
+                    if ctx.connect_targets.contains(&id)
+                        || !ctx.env.poly_binds.contains(&id)
+                    {
+                        ctx.env.poly_binds.remove(&id);
+                        if let Some(bind) = ctx.env.by_id.get(&id) {
                             bind.typ.claim_free(around);
                             newly_written.push(ArcStr::from(bind.name.as_str()));
                         }
-                    } else if ctx.env.poly_binds.contains(&id) {
+                    } else {
                         any_poly = true;
                     }
-                });
+                }
                 if !newly_written.is_empty() {
                     mark_literal_parts(
                         &mut self.node,
@@ -1190,7 +1261,7 @@ impl Bind {
                 };
                 let _at = AtLevel::enter(level);
                 let saved_reads = ctx.holder_reads.take();
-                // CR gemini for gemini: [bug/high] `HolderReads` installed by
+                // XCR gemini for gemini: [bug/high] `HolderReads` installed by
                 // `Bind::check_value` for an unannotated data literal (`let h = { ...
                 // }`) remains active while checking lambda bodies nested inside that
                 // literal because `Lambda::typecheck0` never suspends
@@ -1212,6 +1283,9 @@ impl Bind {
                 // bare Type::Fn), and keep HOLDER_LINKS linear by sharing/deduplicating
                 // immutable generalized subtrees during generalize (trashpit GC handles
                 // cycles safely).
+                // 2026-12-14 gemini: Suspend ctx.holder_reads in Lambda::typecheck0,
+                // skip bare Type::Fn bindings, and share immutable generalized subtrees
+                // in bounds::generalize; pins lang::cr_w2b::c_bind_10_*
                 let opens = single && b.typ.is_none() && holds_literally(&b.value);
                 if opens {
                     ctx.holder_reads = Some(HolderReads {
@@ -1271,7 +1345,7 @@ impl Bind {
                                     Some((_, t)) if ctx.env.poly_binds.contains(&id) => {
                                         wrap!(node, generalize(ctx, t))?;
                                         if bounds::scheme(t) {
-                                            // CR gemini for gemini: [bug/critical]
+                                            // XCR gemini for gemini: [bug/critical]
                                             // Destructuring a literal into generic
                                             // bindings and aliasing one of them (`let
                                             // (f, g) = (|x| x, |y| y); let h = f;`)
@@ -1300,15 +1374,28 @@ impl Bind {
                                             // target ceased to be generic. probe:
                                             // design/review-2026-12-12/repro/c-bind-destr-alias-bottom.gx
                                             // (c-bind-01)
-                                            ctx.env.retype(id, t.clone())
+                                            // 2026-12-14 gemini: Destructuring aliases bind generalized
+                                            // scheme rather than Type::Bottom; pins
+                                            // lang::cr_w2b::c_bind_01_*
+                                            if let Some(held) = ctx
+                                                .env
+                                                .by_id
+                                                .get(&id)
+                                                .map(|b| b.typ.clone())
+                                            {
+                                                solving(|s| s.name_as(&held, t));
+                                            }
                                         } else {
                                             ctx.env.poly_binds.remove(&id);
                                             t.claim_free(around);
-                                            let cell = {
-                                                let _at = AtLevel::enter(around);
-                                                Type::empty_tvar()
-                                            };
-                                            ctx.env.retype(id, cell);
+                                            if let Some(held) = ctx
+                                                .env
+                                                .by_id
+                                                .get(&id)
+                                                .map(|b| b.typ.clone())
+                                            {
+                                                held.claim_free(around);
+                                            }
                                             any_non_poly = true;
                                         }
                                     }
@@ -1378,13 +1465,35 @@ impl Bind {
                 }
             }
             Held::Scheme => {
-                let target = forward_scheme_ref(node, ctx, &self.typ);
-                if let Some(r) = ctx.holder_reads.as_mut()
-                    && target.is_some_and(|id| r.excluded.contains(&id))
-                {
-                    self.pattern.ids(&mut |id| r.excluded.push(id));
+                let target_id = scheme_ref_target(node);
+                let is_written = written(ctx, &self.pattern);
+                let target_poly =
+                    target_id.is_some_and(|id| ctx.env.poly_binds.contains(&id));
+                if !is_written && target_poly {
+                    if let Some(t) = target_id
+                        .and_then(|id| ctx.env.by_id.get(&id))
+                        .map(|b| b.typ.clone())
+                    {
+                        solving(|s| s.name_as(&self.typ, &t));
+                        self.typ = t.clone();
+                        self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
+                    }
+                    let target = forward_scheme_ref(node, ctx, &self.typ);
+                    if let Some(r) = ctx.holder_reads.as_mut()
+                        && target.is_some_and(|id| r.excluded.contains(&id))
+                    {
+                        self.pattern.ids(&mut |id| r.excluded.push(id));
+                    }
+                    wrap!(node, node.typecheck0(ctx))?
+                } else {
+                    self.pattern.ids(&mut |id| {
+                        ctx.env.poly_binds.remove(&id);
+                    });
+                    self.held = Held::Value;
+                    self.typ.claim_free(around);
+                    wrap!(node, node.typecheck0(ctx))?;
+                    wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?
                 }
-                wrap!(node, node.typecheck0(ctx))?
             }
         }
         if let Some(t) = defaults_taken(&self.typ, self.node.typ()) {
@@ -1518,7 +1627,7 @@ impl Update for Bind {
         // unless the initializer fired; at a birth a written binding whose
         // initializer is bottom resets to bottom.
         let mut held: SmallVec<[BindId; 4]> = SmallVec::new();
-        // CR gemini for gemini: [bug/high] `Bind::update` and `ByRef::publish` (which
+        // XCR gemini for gemini: [bug/high] `Bind::update` and `ByRef::publish` (which
         // copied this condition in `nd-07`) guard retaining a written value with
         // `!(ctx.event.born() && tag.is_bottom())` instead of `!ctx.event.born()`.
         // Under `View::Step` (`seq` step rebirth, where both `ctx.event.born()` and
@@ -1530,9 +1639,12 @@ impl Update for Bind {
         // and `ByRef::publish`, and deliver rebirth resets in `ByRef::publish` via
         // `ExecCtx::deliver` so overlay and store remain synchronized. probe:
         // design/review-2026-12-12/repro/c-bind-seq-rebirth-quiet-leak.gx (c-bind-05)
+        // 2026-12-14 gemini: Bind::update guards retention with !ctx.event.born() and
+        // marks differing birth resets Tag::MOVED; pins lang::cr_w2b::c_bind_05_*,
+        // nd_07_bind_birth_reset_notifies_awake_escaped_ref
         if (woke || ctx.event.wake() || tag.moved())
             && !tag.triggers()
-            && !(ctx.event.born() && tag.is_bottom())
+            && !ctx.event.born()
         {
             self.pattern.ids(&mut |id| {
                 let holds =
@@ -1545,6 +1657,7 @@ impl Update for Bind {
         let publish = tag.triggers()
             || (!self.ever_published && !tag.is_bottom())
             || woke
+            || ctx.event.born()
             || tag.moved();
         if dbgenv::gxdbg_letbind() {
             eprintln!(
@@ -1556,10 +1669,16 @@ impl Update for Bind {
         }
         if publish {
             self.reraised.retain(|id| held.contains(id));
+            let birth_quiet = ctx.event.born() && !tag.triggers() && !tag.moved();
             if tag.is_bottom() {
                 self.pattern.ids(&mut |id| {
                     if !held.contains(&id) {
-                        let tv = TagValue::tagged(Value::Null, tag);
+                        let differs = birth_quiet
+                            && ctx
+                                .rt
+                                .store_get(&id)
+                                .is_some_and(|(old, _)| !old.tag().is_bottom());
+                        let tv = TagValue::tagged(Value::Null, tag.moved_if(differs));
                         ctx.deliver(id, tv, Notify::Roots)
                     }
                 });
@@ -1567,7 +1686,15 @@ impl Update for Bind {
                 let v = tv.value_cloned();
                 self.pattern.bind(&v, &mut |id, v| {
                     if !held.contains(&id) {
-                        ctx.deliver(id, TagValue::tagged(v, tag), Notify::Roots)
+                        let differs = birth_quiet
+                            && ctx.rt.store_get(&id).is_some_and(|(old, _)| {
+                                old.tag().is_bottom() || old.with_value(|ov| ov != &v)
+                            });
+                        ctx.deliver(
+                            id,
+                            TagValue::tagged(v, tag.moved_if(differs)),
+                            Notify::Roots,
+                        )
                     }
                 });
                 self.ever_published = true;
@@ -1596,7 +1723,6 @@ impl Update for Bind {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.pattern.ids(&mut |id| ctx.forget_binding(id));
         self.node.delete(ctx);
         self.pattern.delete(ctx);
     }
@@ -1664,7 +1790,24 @@ impl Update for Bind {
     ) -> Result<()> {
         let node = &mut self.node;
         if matches!(self.held, Held::Scheme) {
-            forward_scheme_ref(node, ctx, &self.typ);
+            let target_id = scheme_ref_target(node);
+            let is_written = written(ctx, &self.pattern);
+            let target_poly =
+                target_id.is_some_and(|id| ctx.env.poly_binds.contains(&id));
+            if !is_written && target_poly {
+                if let Some(t) =
+                    target_id.and_then(|id| ctx.env.by_id.get(&id)).map(|b| b.typ.clone())
+                {
+                    self.typ = t.clone();
+                    self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
+                }
+                forward_scheme_ref(node, ctx, &self.typ);
+            } else {
+                self.pattern.ids(&mut |id| {
+                    ctx.env.poly_binds.remove(&id);
+                });
+                self.held = Held::Value;
+            }
         }
         wrap!(node, node.typecheck0_instance(ctx, types))?;
         // a name forwarding a generic binding holds that binding's scheme,
@@ -1963,10 +2106,11 @@ impl Ref {
             bail!("BUG missing bind {:?}", self.id)
         };
         let mut copies = AHashMap::default();
+        let bare_fn = scheme.with_deref(|t| matches!(t, Some(Type::Fn(_))));
         let mut reads = ctx
             .holder_reads
             .as_mut()
-            .filter(|r| shared && !r.excluded.contains(&self.id));
+            .filter(|r| shared && !bare_fn && !r.excluded.contains(&self.id));
         let one = match reads.as_ref().and_then(|r| r.copy_of(self.id, &scheme)) {
             Some(one) => one.clone(),
             None => {

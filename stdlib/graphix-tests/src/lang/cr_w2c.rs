@@ -1599,3 +1599,30 @@ async fn c_cost_misc_01_handler_mixed_gen_no_stale_fork_verdict() -> Result<()> 
     }
     Ok(())
 }
+
+run!(
+    c_lib_03_same_boundary_seqguard_poller,
+    r#"{
+      use array;
+      let tick = 0;
+      tick <- select tick { n if n < 8 => n + 1, _ => never() };
+      let trig = select tick { 1 => 1, _ => never() };
+      let f = |_: i64| {
+        catch(err) err;
+        array::map([1, 2, 3], |v| {
+          let r: [i64, Error<`Bad(i64)>] = error(`Bad(v));
+          r?
+        });
+        0
+      };
+      let a = seq trig {
+        let pair = (
+          seq { 42 },
+          f(0)
+        );
+        pair.0
+      };
+      a
+    }"#,
+    is(Value::I64(42))
+);

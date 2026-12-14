@@ -371,8 +371,19 @@ impl Use {
                 buf.put_u8(5);
                 of.image_encode(buf)
             }
-            Use::Method { name, typings, receiver, at, args, out, throws, level } => {
+            Use::Method {
+                method,
+                name,
+                typings,
+                receiver,
+                at,
+                args,
+                out,
+                throws,
+                level,
+            } => {
                 buf.put_u8(6);
+                method.encode(buf)?;
                 name.encode(buf)?;
                 put_all(typings, buf)?;
                 put_len(*receiver, buf);
@@ -416,9 +427,11 @@ impl Use {
             // that copies its cell
             5 => Use::Routed(usize::MAX, Template::image_decode(buf)?),
             6 => {
+                let method = crate::env::TraitMethodRef::decode(buf)?;
                 let name = ArcStr::decode(buf)?;
                 let typings: SmallVec<[Type; 4]> = get_all(buf)?;
                 Use::Method {
+                    method,
                     name,
                     typings: GcSlice::from_iter(typings),
                     receiver: get_usize(buf)?,

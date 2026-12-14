@@ -14,6 +14,7 @@ pub mod cr_compiler_rt;
 pub mod cr_select_cast;
 pub mod cr_types;
 pub mod cr_w2a;
+pub mod cr_w2b;
 pub mod cr_w2c;
 pub mod cr_w2d;
 pub mod cr_w2e;
