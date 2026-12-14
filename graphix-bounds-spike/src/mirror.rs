@@ -13,11 +13,11 @@ use ahash::AHashMap;
 use arcstr::ArcStr;
 use graphix_types::{
     Gc, GcSlice, LambdaId,
-    env::{Env, ImplDef, TraitMethodSig},
+    env::{Env, ImplDef, TraitMethodRef, TraitMethodSig},
     expr::{ModPath, TraitMethod, TypeDefBody, WrittenAt, parser::parse_type},
     typ::{
         Bound, DefaultType, FnArgKind, FnArgType, FnType, MapType, Mutability, TVar,
-        Type,
+        TraitId, Type,
         bounds::{self, Solving, Use, union_of},
         tvar::{AtLevel, Level, RigidGate},
     },
@@ -543,6 +543,10 @@ impl Mirror {
                     _ => 0,
                 };
                 Use::Method {
+                    method: TraitMethodRef {
+                        trait_id: TraitId::of(&ModPath::root(), &of.name),
+                        index: 0,
+                    },
                     name: of.name.clone(),
                     typings: GcSlice::from_iter(typings),
                     receiver: of.receiver,

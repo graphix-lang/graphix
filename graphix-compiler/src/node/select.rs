@@ -850,6 +850,10 @@ impl Select {
         self.selected
     }
 
+    pub(crate) fn guard_consulted(&self, i: usize) -> bool {
+        self.consulted_guard_mask.get(i)
+    }
+
     pub(crate) fn reset_for_reuse(&mut self) {
         self.selected = None;
         self.arg.value = None;

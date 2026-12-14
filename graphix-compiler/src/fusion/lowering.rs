@@ -1540,7 +1540,27 @@ pub(crate) fn body_fingerprint_bound(
                         ),
                     ))
                 }) {
-                    Some(pair) => pair,
+                    Some(pair) => {
+                        // A deferred collection has not yet built its callback body,
+                        // so any `?` inside that callback will resolve against this
+                        // site's dynamic catch handler on materialization.
+                        match cs.raise_handler() {
+                            Some((h, own_top)) => {
+                                let (handler, handler_top) = h.id();
+                                let key = (handler, handler_top, own_top);
+                                let first = handlers
+                                    .iter()
+                                    .position(|k| *k == key)
+                                    .unwrap_or_else(|| {
+                                        handlers.push(key);
+                                        handlers.len() - 1
+                                    });
+                                cov.push(first as u64);
+                            }
+                            None => cov.push(u64::MAX),
+                        }
+                        pair
+                    }
                     None => return,
                 },
             };

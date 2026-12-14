@@ -841,7 +841,7 @@ impl GX {
             for (r, _) in readers.iter() {
                 let held_program = quiet && !self.debug.owns(&r.root);
                 match self.nodes.seq(&r.root) {
-                    Some(s) if (s < i && r.late) || (s > i && held_program) => {
+                    Some(s) if (s < i && r.late) || (s != i && held_program) => {
                         rt.late.push((id, tv.clone(), r.clone()))
                     }
                     Some(s) if s > i => {

@@ -195,7 +195,9 @@ async fn matching_interface_checks() -> Result<()> {
 }
 
 // A type the script declares and its interface does not is not the
-// interface's: there the name is what the interface has in view.
+// interface's: a qualified name in the interface resolves in the interface's
+// view without hitting the script's own type, while an unqualified collision
+// under the same name is refused by `check_one_meaning`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scripts_own_type_is_not_its_interfaces() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -208,14 +210,32 @@ async fn a_scripts_own_type_is_not_its_interfaces() -> Result<()> {
     )?;
     fs::write(
         dir.path().join("prog.gxi"),
-        "val f: fn(x: Result<i64, string>) -> i64;\n",
+        "val f: fn(x: core::Result<i64, string>) -> i64;\n",
     )?;
     ShellBuilder::default()
+        .cache(CacheMode::Off)
+        .mode(Mode::Check(Load::File(file.clone())))
+        .build()?
+        .check()
+        .await?;
+    fs::write(
+        dir.path().join("prog.gxi"),
+        "val f: fn(x: Result<i64, string>) -> i64;\n",
+    )?;
+    let err = ShellBuilder::default()
         .cache(CacheMode::Off)
         .mode(Mode::Check(Load::File(file)))
         .build()?
         .check()
         .await
+        .expect_err(
+            "unqualified interface name colliding with script typedef must be refused",
+        );
+    assert!(
+        format!("{err:#}").contains("a name is one type throughout a module"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
 }
 
 // Local function aliases (unparameterized and parameterized), imported

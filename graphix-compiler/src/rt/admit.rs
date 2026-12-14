@@ -15,7 +15,7 @@ use crate::{
     reference, rep,
     stack::ensure_sufficient,
     typ::{
-        FnType, Mutability, Type, TypeDefId, bounds,
+        AbstractId, FnType, Mutability, Type, TypeDefId, bounds,
         tvar::{AtLevel, Level, RigidGate, TVar, current_level},
     },
 };
@@ -313,9 +313,38 @@ fn src_permits_byref(env: &Env, target: &Type, src: &Type, rigid_sub: bool) -> b
     if peel_src_members(env, src, &mut members) {
         return true;
     }
-    members.iter().any(|m| {
-        matches!(m, Type::ByRef(..)) && types_subtyped_strict(env, target, m, rigid_sub)
-    })
+    let mut any = false;
+    for m in members.iter() {
+        if matches!(m, Type::ByRef(..)) {
+            any = true;
+            if !types_subtyped_strict(env, target, m, rigid_sub) {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+fn src_permits_rust_abstract(
+    env: &Env,
+    target: &Type,
+    id: AbstractId,
+    src: &Type,
+) -> bool {
+    let mut members: LPooled<Vec<Type>> = LPooled::take();
+    if peel_src_members(env, src, &mut members) {
+        return false;
+    }
+    let mut any = false;
+    for m in members.iter() {
+        if matches!(m, Type::Abstract { id: mid, .. } if *mid == id) {
+            any = true;
+            if !types_subtyped_strict(env, target, m, true) {
+                return false;
+            }
+        }
+    }
+    any
 }
 
 fn admits_int(
@@ -488,6 +517,10 @@ fn admits_inner(
                 None => {
                     !env.abstract_reps.contains_key(id)
                         && a.id().as_u64_pair().1 == id.inner()
+                        && (params.is_empty()
+                            || src.is_some_and(|st| {
+                                src_permits_rust_abstract(env, target, *id, st)
+                            }))
                 }
             },
             _ => false,
@@ -590,10 +623,34 @@ mod tests {
         assert!(!admits_type(&env, &mut_i64, &v_untyped, None));
         assert!(!admits_type(&env, &shared_i64, &v_untyped, None));
 
-        // Static narrowing `&i64` over a runtime `&mut i64` is rejected for `&mut i64`.
+        // Static narrowing `&i64` over a runtime `&mut i64` is rejected for `&mut i64`,
+        // including when `&i64` appears alongside `&mut i64` in a union.
         assert!(!admits_type(&env, &mut_i64, &v_mut_i64, Some(&shared_i64)));
+        let mixed_ref_union =
+            Type::Set(GcSlice::from_iter([mut_i64.clone(), shared_i64.clone()]));
+        assert!(!admits_type(&env, &mut_i64, &v_mut_i64, Some(&mixed_ref_union)));
+        let nullable_mut = Type::Set(GcSlice::from_iter([
+            mut_i64.clone(),
+            Type::Primitive(Typ::Null.into()),
+        ]));
+        assert!(admits_type(&env, &mut_i64, &v_mut_i64, Some(&nullable_mut)));
         assert!(admits_type(&env, &mut_i64, &v_mut_i64, Some(&mut_i64)));
         assert!(admits_type(&env, &mut_i64, &v_mut_i64, Some(&Type::Any)));
+
+        // Parameterized Rust-backed abstracts require a matching static source type.
+        let rust_abs_val = &v_untyped;
+        let rust_id = AbstractId::from_inner(match rust_abs_val {
+            Value::Abstract(a) => a.id().as_u64_pair().1,
+            _ => unreachable!(),
+        });
+        let param_i64 =
+            Type::Abstract { id: rust_id, params: GcSlice::from_iter([t_i64.clone()]) };
+        let param_str =
+            Type::Abstract { id: rust_id, params: GcSlice::from_iter([t_str.clone()]) };
+        assert!(!admits_type(&env, &param_i64, rust_abs_val, None));
+        assert!(!admits_type(&env, &param_i64, rust_abs_val, Some(&Type::Any)));
+        assert!(!admits_type(&env, &param_i64, rust_abs_val, Some(&param_str)));
+        assert!(admits_type(&env, &param_i64, rust_abs_val, Some(&param_i64)));
 
         // Bottom, unbound TVar, Array<Bottom>, and Any.
         assert!(!admits_type(&env, &Type::Bottom, &Value::I64(1), None));

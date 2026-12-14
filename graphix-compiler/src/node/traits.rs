@@ -16,8 +16,8 @@ use super::{
     lambda::LambdaDef,
 };
 use crate::{
-    BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Gc, GcSlice, Node, NodeView,
-    Scope, SourcePosition, TagValue, Update, bailat,
+    AddrSet, BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Gc, GcSlice, Node,
+    NodeView, Scope, SourcePosition, TagValue, Update, bailat,
     env::{
         Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
         TraitMethodSig, scope_is_under,
@@ -1872,15 +1872,20 @@ impl Impl {
         // impl_head_trait_default_with_late_bound_agrees}
         let (target, params) =
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
-        target.seed_refs(&ctx.env);
+        let mut seen: LPooled<AddrSet> = LPooled::take();
+        target.seed_refs_seen(&ctx.env, &mut seen);
         for tv in params.iter() {
-            Type::TVar(tv.clone()).seed_refs(&ctx.env);
+            Type::TVar(tv.clone()).seed_refs_seen(&ctx.env, &mut seen);
         }
+        seen.clear();
         crate::defer_written_names(ctx, &target, &spec)?;
         for tv in params.iter() {
-            for c in tv.cell_above().iter() {
-                crate::defer_unresolved_names(ctx, c, &spec)?;
-            }
+            crate::defer_unresolved_names_seen(
+                ctx,
+                &Type::TVar(tv.clone()),
+                &mut seen,
+                &spec,
+            )?;
         }
         let bscope = scope.append_place("impl", &spec, None);
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
@@ -2313,9 +2318,10 @@ impl Update for Impl {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        self.def.target.seed_refs(&ctx.env);
+        let mut seen: LPooled<AddrSet> = LPooled::take();
+        self.def.target.seed_refs_seen(&ctx.env, &mut seen);
         for tv in self.def.params.iter() {
-            Type::TVar(tv.clone()).seed_refs(&ctx.env);
+            Type::TVar(tv.clone()).seed_refs_seen(&ctx.env, &mut seen);
             for c in tv.cell_above().iter() {
                 c.check_bound(&ctx.env).at(&self.spec)?;
             }

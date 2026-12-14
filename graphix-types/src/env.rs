@@ -2419,9 +2419,10 @@ impl Env {
             return Ok(None);
         }
         let kind = || scope_kind(level);
-        let open_at = settle
-            .then(|| self.unsettled.get(level).or_else(|| self.lexical.open.get(level)))
-            .flatten();
+        let open_at = (settle
+            && (!self.unsettled.is_empty() || !self.lexical.open.is_empty()))
+        .then(|| self.unsettled.get(level).or_else(|| self.lexical.open.get(level)))
+        .flatten();
         if let Some((l, from)) = open_at {
             for wu in l.waiting_uses.iter() {
                 if wu.bound.as_str() == n
@@ -3464,6 +3465,12 @@ impl Env {
     /// view names whose scope `view` holds nothing at, so the instance
     /// dispatches to the impls its caller does, as [`Lexical::called_in`]
     /// does for a load.
+    pub fn has_kept_impls(&self, trait_id: TraitId, anchor: BindId) -> bool {
+        self.kept_impls
+            .iter()
+            .any(|(_, k)| k.im.trait_id == trait_id && k.im.trait_anchor == anchor)
+    }
+
     pub fn name_kept_impls(&self, view: &mut Lexical) {
         if self.kept_impls.len() == 0 {
             return;

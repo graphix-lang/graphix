@@ -259,35 +259,64 @@ impl Type {
     /// those has an unknown part), `Ordered` implies `Discernible` and
     /// `Singleton` implies `OneNumber`.
     pub fn implies(&self, env: &Env, c: &Type) -> Result<bool> {
-        if strictly_identical(self, c)
-            || matches!(
-                (self, c),
-                (Type::Bound(Bound::Ordered), Type::Bound(Bound::Discernible))
-                    | (Type::Bound(Bound::Singleton), Type::Bound(Bound::OneNumber))
-                    | (Type::Bound(Bound::Concrete), Type::Bound(Bound::Data))
-            )
-        {
-            return Ok(true);
-        }
-        if let (Type::Ref(r), Type::Bound(b)) = (self, c)
-            && let Some(tid) = env.trait_of_ref(r)
-        {
-            let implied = match CoreTrait::of_id(tid) {
-                Some(CoreTrait::Ord) => matches!(b, Bound::Ordered | Bound::Discernible),
-                Some(CoreTrait::Eq) => matches!(b, Bound::Discernible),
-                _ => false,
-            };
-            if implied {
+        self.implies_inner(env, c, &mut LPooled::take())
+    }
+
+    fn implies_inner(
+        &self,
+        env: &Env,
+        c: &Type,
+        seen: &mut AHashSet<usize>,
+    ) -> Result<bool> {
+        ensure_sufficient(|| {
+            if strictly_identical(self, c)
+                || matches!(
+                    (self, c),
+                    (Type::Bound(Bound::Ordered), Type::Bound(Bound::Discernible))
+                        | (Type::Bound(Bound::Singleton), Type::Bound(Bound::OneNumber))
+                        | (Type::Bound(Bound::Concrete), Type::Bound(Bound::Data))
+                )
+            {
                 return Ok(true);
             }
-        }
-        if self.is_predicate() || (c.is_predicate() && self.holds_unknown(env)) {
-            return Ok(false);
-        }
-        // the bound holds whatever types the declaring side's variables take
-        let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
-        hold_rigid_through_bounds(self, &mut LPooled::take(), &mut gates);
-        c.decided_holds(env, self)
+            if let (Type::Ref(r), Type::Bound(b)) = (self, c)
+                && let Some(tid) = env.trait_of_ref(r)
+            {
+                let implied = match b {
+                    Bound::Ordered => env.trait_extends(tid, CoreTrait::Ord.id()),
+                    Bound::Discernible => {
+                        env.trait_extends(tid, CoreTrait::Eq.id())
+                            || env.trait_extends(tid, CoreTrait::Ord.id())
+                    }
+                    _ => false,
+                };
+                if implied {
+                    return Ok(true);
+                }
+            }
+            if let Type::TVar(tv) = self {
+                if !seen.insert(tv.cell_addr()) {
+                    return Ok(false);
+                }
+                match tv.binding() {
+                    Some(b) => return b.implies_inner(env, c, seen),
+                    None => {
+                        for own in tv.cell_above().iter() {
+                            if own.implies_inner(env, c, seen)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.is_predicate() || (c.is_predicate() && self.holds_unknown(env)) {
+                return Ok(false);
+            }
+            // the bound holds whatever types the declaring side's variables take
+            let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
+            hold_rigid_through_bounds(self, &mut LPooled::take(), &mut gates);
+            c.decided_holds(env, self)
+        })
     }
 }
 
@@ -1929,9 +1958,9 @@ impl Type {
                     })),
                 None => Ok(true),
             },
-            Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => {
-                Ok(env.trait_extends(o, tid))
-            }
+            Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => Ok(env
+                .trait_extends(o, tid)
+                || (!ordered && env.trait_extends(o, CoreTrait::Ord.id()))),
             _ => {
                 if t.indiscernible(env, Open::Benign, ordered).is_some() {
                     return Ok(false);
@@ -2019,24 +2048,70 @@ impl Type {
             Self::Set(ts) if is_hole => {
                 // Constructor traits require a single constructor across all non-bottom
                 // members of a union; same-constructor unions collapse to that constructor.
-                fn collect(t: &Type, out: &mut SmallVec<[Type; 4]>) {
+                fn collect(
+                    env: &Env,
+                    t: &Type,
+                    seen: &mut SmallVec<[TypeDefId; 4]>,
+                    out: &mut SmallVec<[Type; 4]>,
+                ) -> Result<()> {
                     ensure_sufficient(|| match t {
-                        Type::Bottom => (),
-                        Type::Set(ms) => ms.iter().for_each(|m| collect(m, out)),
+                        Type::Bottom => Ok(()),
+                        Type::Set(ms) => {
+                            for m in ms.iter() {
+                                collect(env, m, seen, out)?;
+                            }
+                            Ok(())
+                        }
                         Type::TVar(tv) => match tv.binding() {
-                            Some(b) => collect(&b, out),
-                            None => out.push(t.clone()),
+                            Some(b) => collect(env, &b, seen, out),
+                            None => {
+                                out.push(t.clone());
+                                Ok(())
+                            }
                         },
                         Type::App(c, x) => match Type::app_filled(c, x) {
-                            Some(filled) => collect(&filled, out),
-                            None => out.push(t.clone()),
+                            Some(filled) => collect(env, &filled, seen, out),
+                            None => {
+                                out.push(t.clone());
+                                Ok(())
+                            }
                         },
-                        _ => out.push(t.clone()),
+                        Type::Ref(tr)
+                            if tr.params.is_empty() && env.trait_of_ref(tr).is_none() =>
+                        {
+                            let key = tr.resolve_in(env).map(|r| r.def_key());
+                            if let Some(k) = key
+                                && seen.contains(&k)
+                            {
+                                out.push(t.clone());
+                                return Ok(());
+                            }
+                            if let Ok(body) = t.lookup_ref(env)
+                                && !matches!(body, Type::Abstract { .. })
+                                && body != *t
+                            {
+                                if let Some(k) = key {
+                                    seen.push(k);
+                                }
+                                let r = collect(env, &body, seen, out);
+                                if key.is_some() {
+                                    seen.pop();
+                                }
+                                return r;
+                            }
+                            out.push(t.clone());
+                            Ok(())
+                        }
+                        _ => {
+                            out.push(t.clone());
+                            Ok(())
+                        }
                     })
                 }
                 let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
+                let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
                 for m in ts.iter() {
-                    collect(m, &mut flat);
+                    collect(env, m, &mut seen, &mut flat)?;
                 }
                 if flat.is_empty() {
                     return Ok(true);
@@ -2057,6 +2132,10 @@ impl Type {
                         (**c).clone()
                     } else if let Some((c, _)) = Self::app_split(m, env)? {
                         c
+                    } else if matches!(m, Type::TVar(tv) if tv.is_rigid())
+                        && Self::trait_holds(tid, env, m)?
+                    {
+                        m.clone()
                     } else {
                         return Ok(false);
                     };

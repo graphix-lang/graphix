@@ -1244,7 +1244,7 @@ fn run_event(e: &Expr, edge: &str, armed: &str) -> Expr {
 /// declarations, and `use` imports so callers inspecting free references or
 /// writes never mistake shadowed local names for outer bindings.
 struct ScopeWalk<'a, F> {
-    res: Resolve<'a>,
+    local: LocalScope<'a>,
     val_shadow: LPooled<AHashMap<CompactString, usize>>,
     val_stack: LPooled<Vec<CompactString>>,
     mod_shadow: LPooled<AHashMap<CompactString, usize>>,
@@ -1259,7 +1259,7 @@ where
 {
     fn new(res: Resolve<'a>, seed: &[ArcStr], visit: F) -> Self {
         let mut w = Self {
-            res,
+            local: LocalScope::new(res),
             val_shadow: LPooled::take(),
             val_stack: LPooled::take(),
             mod_shadow: LPooled::take(),
@@ -1292,6 +1292,8 @@ where
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
         let (vl, ml, gl) =
             (self.val_stack.len(), self.mod_stack.len(), self.glob_stack.len());
+        let (lm, lt, lu) =
+            (self.local.mods.len(), self.local.traits.len(), self.local.uses.len());
         f(self);
         for k in self.val_stack.drain(vl..) {
             if let Some(c) = self.val_shadow.get_mut(&k) {
@@ -1304,6 +1306,9 @@ where
             }
         }
         self.glob_stack.truncate(gl);
+        self.local.mods.truncate(lm);
+        self.local.traits.truncate(lt);
+        self.local.uses.truncate(lu);
     }
 
     fn walk_stmts(&mut self, stmts: &'a [Expr]) {
@@ -1311,8 +1316,14 @@ where
             // `mod`, `trait`, and `use` apply block-wide.
             for s in stmts {
                 match &s.kind {
-                    ExprKind::Module { name, .. } => w.bind_mod(name.as_str()),
-                    ExprKind::Trait(t) => w.bind_mod(t.name.as_str()),
+                    ExprKind::Module { name, value } => {
+                        w.local.mods.push((name.as_str(), value));
+                        w.bind_mod(name.as_str());
+                    }
+                    ExprKind::Trait(t) => {
+                        w.local.traits.push((t.name.as_str(), t));
+                        w.bind_mod(t.name.as_str());
+                    }
                     ExprKind::Use { names, .. } => {
                         for u in names.iter() {
                             if u.is_glob() {
@@ -1322,6 +1333,7 @@ where
                                     w.glob_stack.push(prefix.iter().copied().collect());
                                 }
                             } else if let Some(n) = u.bound_name() {
+                                w.local.uses.push((n, &u.path));
                                 w.bind_val(n);
                                 w.bind_mod(n);
                             }
@@ -1350,7 +1362,7 @@ where
         ensure_sufficient(|| {
             {
                 let view = ScopeWalkView {
-                    res: self.res,
+                    local: &self.local,
                     val_shadow: &self.val_shadow,
                     mod_shadow: &self.mod_shadow,
                     glob_stack: &self.glob_stack,
@@ -1454,7 +1466,7 @@ where
 }
 
 struct ScopeWalkView<'v, 'a> {
-    res: Resolve<'a>,
+    local: &'v LocalScope<'a>,
     val_shadow: &'v AHashMap<CompactString, usize>,
     mod_shadow: &'v AHashMap<CompactString, usize>,
     glob_stack: &'v [SmallVec<[&'a str; 4]>],
@@ -1466,7 +1478,10 @@ impl ScopeWalkView<'_, '_> {
         let Some(first) = parts.next() else { return false };
         if parts.next().is_none() {
             self.val_shadow.get(first).is_some_and(|c| *c > 0)
-                || self.glob_stack.iter().any(|prefix| self.res.glob_binds(prefix, first))
+                || self
+                    .glob_stack
+                    .iter()
+                    .any(|prefix| self.local.glob_binds(prefix, first))
         } else if matches!(first, "self" | "super" | "package") {
             false
         } else {
@@ -1474,7 +1489,7 @@ impl ScopeWalkView<'_, '_> {
                 || self
                     .glob_stack
                     .iter()
-                    .any(|prefix| self.res.glob_binds(prefix, p.0.as_ref()))
+                    .any(|prefix| self.local.glob_binds(prefix, p.0.as_ref()))
         }
     }
 }

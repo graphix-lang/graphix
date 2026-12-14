@@ -664,6 +664,8 @@ fn scheme_ref_target(node: &Node) -> Option<BindId> {
     match node.view() {
         NodeView::Ref(r) => Some(r.id),
         NodeView::ExplicitParens(p) => scheme_ref_target(&p.n),
+        NodeView::SeqGuard(g) => scheme_ref_target(&g.n),
+        NodeView::SeqCapture(c) => scheme_ref_target(&c.live),
         _ => None,
     }
 }
@@ -684,6 +686,10 @@ fn forward_scheme_ref(
         None
     } else if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
         forward_scheme_ref(&mut p.n, ctx, scheme)
+    } else if let Some(g) = node.downcast_mut::<super::error::SeqGuard>() {
+        forward_scheme_ref(&mut g.n, ctx, scheme)
+    } else if let Some(c) = node.downcast_mut::<super::seq_machine::SeqCapture>() {
+        forward_scheme_ref(&mut c.live, ctx, scheme)
     } else {
         None
     }
@@ -1021,6 +1027,9 @@ impl Bind {
                 let written = annotation.is_some();
                 let typ = match (annotation, forwarded, held) {
                     (Some(t), ..) => own(Some(t)),
+                    (None, Some(scheme), _) if scheme_ref_target(&node).is_none() => {
+                        scheme
+                    }
                     (None, Some(_), _) => own(None),
                     (None, None, Held::Definition(_)) => node.typ().clone(),
                     (None, None, _) => own(None),
@@ -1257,7 +1266,7 @@ impl Bind {
                 let mark = solving(|s| s.mark());
                 let depth = level.depth() - 1;
                 let generalize = |ctx: &CompileCtx, t: &Type| {
-                    solving(|s| s.generalize(&ctx.env, t, depth, mark))
+                    solving(|s| s.generalize_rewriting(&ctx.env, t, depth, mark))
                 };
                 let _at = AtLevel::enter(level);
                 let saved_reads = ctx.holder_reads.take();
@@ -1318,7 +1327,11 @@ impl Bind {
                     false => {
                         solving(|s| s.name_as(&self.typ, &value));
                         if single {
-                            wrap!(node, generalize(ctx, &value))?;
+                            if let Some(nt) = wrap!(node, generalize(ctx, &value))? {
+                                self.typ = nt.clone();
+                                self.pattern
+                                    .ids(&mut |id| ctx.env.retype(id, nt.clone()));
+                            }
                         } else {
                             // a pattern over a literal: generalize only the
                             // unwritten scheme parts; every other part flows
@@ -1343,7 +1356,8 @@ impl Bind {
                                 });
                                 match part {
                                     Some((_, t)) if ctx.env.poly_binds.contains(&id) => {
-                                        wrap!(node, generalize(ctx, t))?;
+                                        let collapsed = wrap!(node, generalize(ctx, t))?;
+                                        let t = collapsed.as_ref().unwrap_or(t);
                                         if bounds::scheme(t) {
                                             // XCR gemini for gemini: [bug/critical]
                                             // Destructuring a literal into generic
@@ -1431,10 +1445,11 @@ impl Bind {
                     // the written type is the scheme: one instance of
                     // the value fits it
                     true => {
-                        wrap!(node, generalize(ctx, &value))?;
+                        let value =
+                            wrap!(node, generalize(ctx, &value))?.unwrap_or(value);
                         let one = solving(|s| s.instantiate(&value, depth, level));
                         wrap!(node, self.typ.check_contains(&ctx.env, &one))?;
-                        wrap!(node, generalize(ctx, &self.typ))?
+                        wrap!(node, generalize(ctx, &self.typ))?;
                     }
                 }
             }
@@ -1468,7 +1483,7 @@ impl Bind {
                 let target_id = scheme_ref_target(node);
                 let is_written = written(ctx, &self.pattern);
                 let target_poly =
-                    target_id.is_some_and(|id| ctx.env.poly_binds.contains(&id));
+                    target_id.is_none_or(|id| ctx.env.poly_binds.contains(&id));
                 if !is_written && target_poly {
                     if let Some(t) = target_id
                         .and_then(|id| ctx.env.by_id.get(&id))
@@ -1792,8 +1807,7 @@ impl Update for Bind {
         if matches!(self.held, Held::Scheme) {
             let target_id = scheme_ref_target(node);
             let is_written = written(ctx, &self.pattern);
-            let target_poly =
-                target_id.is_some_and(|id| ctx.env.poly_binds.contains(&id));
+            let target_poly = target_id.is_none_or(|id| ctx.env.poly_binds.contains(&id));
             if !is_written && target_poly {
                 if let Some(t) =
                     target_id.and_then(|id| ctx.env.by_id.get(&id)).map(|b| b.typ.clone())
@@ -2106,11 +2120,10 @@ impl Ref {
             bail!("BUG missing bind {:?}", self.id)
         };
         let mut copies = AHashMap::default();
-        let bare_fn = scheme.with_deref(|t| matches!(t, Some(Type::Fn(_))));
         let mut reads = ctx
             .holder_reads
             .as_mut()
-            .filter(|r| shared && !bare_fn && !r.excluded.contains(&self.id));
+            .filter(|r| shared && !r.excluded.contains(&self.id));
         let one = match reads.as_ref().and_then(|r| r.copy_of(self.id, &scheme)) {
             Some(one) => one.clone(),
             None => {

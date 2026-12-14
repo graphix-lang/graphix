@@ -762,6 +762,13 @@ impl Type {
                                 None
                             }
                         }
+                        Type::App(c, x) => match Type::app_filled(c, x) {
+                            Some(filled) => {
+                                bottom_as_any(env, &filled, positive, done, active_refs)
+                            }
+                            None => bottom_as_any(env, c, positive, done, active_refs)
+                                .map(|nc| Type::App(Gc::new(nc), x.clone())),
+                        },
                         t => t.cow_children(&mut |c| {
                             bottom_as_any(env, c, positive, done, active_refs)
                         }),

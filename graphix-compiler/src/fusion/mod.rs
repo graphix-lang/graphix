@@ -1181,10 +1181,18 @@ impl FusionCtx {
     /// deleted, releasing its retained `Arc<Origin>` source text.
     pub(crate) fn forget_failures(&mut self, top_id: ExprId) {
         self.sweep_retired_failures();
-        if let EmissionSlot::Root(Some(em)) = self.emission.get_mut()
-            && em.mentions_top(top_id)
-        {
-            self.dead_tops.insert(top_id);
+        match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) => {
+                if em.mentions_top(top_id) {
+                    self.dead_tops.insert(top_id);
+                }
+            }
+            EmissionSlot::Root(None) => (),
+            EmissionSlot::Task(_)
+            | EmissionSlot::NonEmitting
+            | EmissionSlot::Local(_) => {
+                self.dead_tops.insert(top_id);
+            }
         }
         if !self.failure_tops.remove(&top_id) {
             return;
@@ -2416,20 +2424,6 @@ fn fuse_instance_inner(
     // 2026-12-13 gemini: fuse_instance materializes deferred collections before
     // computing BoundKey::of so caught and uncaught binds do not collide; pin
     // lang::cr_w2d::f_mod_lowering_05_boundkey_deferred_qop_native
-    if matches!(apply.view(), ApplyView::Lambda(_)) {
-        ctx.env.seed_typedef_refs();
-        let mut err = None;
-        apply.for_each_body_mut(&mut |body| {
-            if err.is_none()
-                && let Err(e) = materialize_deferred_collections(body, ctx)
-            {
-                err = Some(e);
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-    }
     let bound_key = match apply.view() {
         ApplyView::Lambda(g) => Some(BoundKey::of(def, g, ctx)),
         _ => None,
@@ -2454,7 +2448,20 @@ fn fuse_instance_inner(
     let shared = in_runtime_emission(ctx, top_id, |ctx| {
         share::fuse_prototype(ctx, |ctx| apply.fuse(ctx))
     })?;
-    if let Some((key, callees, abstract_ids)) = bound_key {
+    if let Some((key, mut callees, mut abstract_ids)) = bound_key {
+        if let ApplyView::Lambda(g) = apply.view() {
+            let (_, post_callees, post_abstracts) = BoundKey::of(def, g, ctx);
+            for id in post_callees {
+                if !callees.contains(&id) {
+                    callees.push(id);
+                }
+            }
+            for id in post_abstracts {
+                if !abstract_ids.contains(&id) {
+                    abstract_ids.push(id);
+                }
+            }
+        }
         let mut guard = def.shared.get().lock();
         guard.bound.retain(|_, entry| entry.is_live(ctx));
         guard.bound.insert(key, BoundEntry { share: shared, callees, abstract_ids });

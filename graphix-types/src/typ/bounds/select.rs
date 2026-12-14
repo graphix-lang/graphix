@@ -1995,7 +1995,15 @@ impl Solving {
                 Type::Struct(fs) => fs
                     .iter()
                     .any(|(_, t, _)| go(s, env, t, seen_refs, seen_nodes, seen_tvars)),
-                Type::App(_, x) => go(s, env, x, seen_refs, seen_nodes, seen_tvars),
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => {
+                        go(s, env, &filled, seen_refs, seen_nodes, seen_tvars)
+                    }
+                    None => {
+                        go(s, env, c, seen_refs, seen_nodes, seen_tvars)
+                            || go(s, env, x, seen_refs, seen_nodes, seen_tvars)
+                    }
+                },
                 _ => false,
             })
         }
@@ -2407,6 +2415,18 @@ impl Solving {
                         false => Type::Struct(GcSlice::from_iter(fs)),
                     }
                 }
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => go(s, env, &filled, memo, keep),
+                    None => {
+                        let nc = go(s, env, c, memo, keep);
+                        let nx = go(s, env, x, memo, keep);
+                        if nothing(&nc) || nothing(&nx) {
+                            Type::Bottom
+                        } else {
+                            Type::App(Gc::new(nc), Gc::new(nx))
+                        }
+                    }
+                },
                 Type::TVar(v) => {
                     let r = s.both(env, true, &Type::Any, &s.bound_of(env, v));
                     let errors = Type::Primitive(Typ::Error.into());

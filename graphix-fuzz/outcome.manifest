@@ -110,7 +110,7 @@ trace	deref-reads-the-referent-aug2026/02_write_then_read.gx
 trace	deref-reads-the-referent-aug2026/03_deref_in_callee.gx
 trace	deref-reads-the-referent-aug2026/04_retarget.gx
 trace	deref-reads-the-referent-aug2026/05_expression_ref_paces_like_connect.gx
-reject	N: type mismatch iN does not contain fn(i: '_N: unbound within '_N: unbound) -> '_N: unbound	dynamic-bind-default-sep2026/00_ill_typed_default_via_fn_var.gx
+reject	N: type mismatch iN does not contain fn(i: _) -> _	dynamic-bind-default-sep2026/00_ill_typed_default_via_fn_var.gx
 trace	dyncall-apply-unwired-aug2026/00_dbg_spec_lost.gx
 trace	dyncall-apply-unwired-aug2026/01_dbg_type_lost_naked_render.gx
 trace	dyncall-apply-unwired-aug2026/02_log_scope_lost.gx

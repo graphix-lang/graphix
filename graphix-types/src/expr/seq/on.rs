@@ -470,20 +470,261 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
     })
 }
 
-/// Clock every remaining non-live `Deref` inside a lambda written in an `on`
-/// block (leaving constants, calls, binds, and `ByRef` place roots alone).
-fn clocked_derefs(e: &Expr, clock: &str) -> Expr {
+/// Whether `e` reads any variable outside the lambda-local names in `locals`.
+fn expr_reads_outside(e: &Expr, locals: &mut LPooled<Vec<ArcStr>>) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Ref { name } => {
+            simple_name(name).is_none_or(|n| !locals.iter().any(|l| l.as_str() == n))
+        }
+        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => false,
+        ExprKind::Lambda(lam) => {
+            let mark = locals.len();
+            let mut outside = false;
+            for arg in lam.args.iter() {
+                if let Some(d) = arg.kind.default()
+                    && expr_reads_outside(d, locals)
+                {
+                    outside = true;
+                    break;
+                }
+                arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+            }
+            if !outside && let LambdaBody::Expr(body) = &lam.body {
+                outside = expr_reads_outside(body, locals);
+            }
+            locals.truncate(mark);
+            outside
+        }
+        ExprKind::Block { exprs } => {
+            let mark = locals.len();
+            let mut outside = false;
+            for stmt in exprs.iter() {
+                match &stmt.kind {
+                    ExprKind::Bind(b) if b.rec => {
+                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                        if expr_reads_outside(&b.value, locals) {
+                            outside = true;
+                            break;
+                        }
+                    }
+                    ExprKind::Bind(b) => {
+                        if expr_reads_outside(&b.value, locals) {
+                            outside = true;
+                            break;
+                        }
+                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                    }
+                    _ => {
+                        if expr_reads_outside(stmt, locals) {
+                            outside = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            locals.truncate(mark);
+            outside
+        }
+        ExprKind::Select(sel) => {
+            if expr_reads_outside(&sel.arg, locals) {
+                return true;
+            }
+            for (pat, arm) in sel.arms.iter() {
+                let mark = locals.len();
+                pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
+                let hit =
+                    pat.guard.as_ref().is_some_and(|g| expr_reads_outside(g, locals))
+                        || expr_reads_outside(arm, locals);
+                locals.truncate(mark);
+                if hit {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::Catch(c) => {
+            let mark = locals.len();
+            locals.push(c.bind.name.clone());
+            let mut hit = expr_reads_outside(&c.handler, locals);
+            if !hit && let CatchRole::Machine { action, .. } = &c.role {
+                hit = expr_reads_outside(action, locals);
+            }
+            locals.truncate(mark);
+            hit
+        }
+        ExprKind::TryWith(t) => {
+            let mark = locals.len();
+            let mut hit = false;
+            for stmt in t.body.iter() {
+                if expr_reads_outside(stmt, locals) {
+                    hit = true;
+                    break;
+                }
+                if let ExprKind::Bind(b) = &stmt.kind {
+                    b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                }
+            }
+            locals.truncate(mark);
+            if !hit {
+                locals.push(t.bind.name.clone());
+                for stmt in t.handler.iter() {
+                    if expr_reads_outside(stmt, locals) {
+                        hit = true;
+                        break;
+                    }
+                    if let ExprKind::Bind(b) = &stmt.kind {
+                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                    }
+                }
+                locals.truncate(mark);
+            }
+            hit
+        }
+        _ => {
+            let mut hit = false;
+            e.for_each_child(&mut |c| {
+                if !hit && expr_reads_outside(c, locals) {
+                    hit = true;
+                }
+            });
+            hit
+        }
+    })
+}
+
+fn clocked_derefs_stmts(
+    exprs: &[Expr],
+    clock: &str,
+    locals: &mut LPooled<Vec<ArcStr>>,
+) -> Arc<[Expr]> {
+    let mark = locals.len();
+    let out: Arc<[Expr]> = exprs
+        .iter()
+        .map(|stmt| match &stmt.kind {
+            ExprKind::Bind(b) if b.rec => {
+                b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                let value = clocked_derefs(&b.value, clock, locals);
+                renewed(
+                    stmt,
+                    ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
+                )
+            }
+            ExprKind::Bind(b) => {
+                let value = clocked_derefs(&b.value, clock, locals);
+                b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                renewed(
+                    stmt,
+                    ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
+                )
+            }
+            _ => clocked_derefs(stmt, clock, locals),
+        })
+        .collect();
+    locals.truncate(mark);
+    out
+}
+
+/// Clock every remaining non-live `Deref` of a captured reference inside a
+/// lambda written in an `on` block, leaving derefs of lambda parameters and
+/// lambda-local references unclocked so `&T` params and off-clock lambdas
+/// work as written.
+fn clocked_derefs(e: &Expr, clock: &str, locals: &mut LPooled<Vec<ArcStr>>) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
+        ExprKind::Lambda(lam) => {
+            let mark = locals.len();
+            let args: Arc<[Arg]> = lam
+                .args
+                .iter()
+                .map(|arg| {
+                    let kind = match &arg.kind {
+                        ArgKind::Defaulted(d) => {
+                            ArgKind::Defaulted(clocked_derefs(d, clock, locals))
+                        }
+                        other => other.clone(),
+                    };
+                    arg.pattern.with_names(&mut |n| locals.push(n.clone()));
+                    Arg { kind, ..arg.clone() }
+                })
+                .collect();
+            let body = match &lam.body {
+                LambdaBody::Expr(b) => LambdaBody::Expr(clocked_derefs(b, clock, locals)),
+                other => other.clone(),
+            };
+            locals.truncate(mark);
+            renewed(
+                e,
+                ExprKind::Lambda(Arc::new(LambdaExpr { args, body, ..(**lam).clone() })),
+            )
+        }
+        ExprKind::Block { exprs } => {
+            let exprs = clocked_derefs_stmts(exprs, clock, locals);
+            renewed(e, ExprKind::Block { exprs })
+        }
+        ExprKind::Select(sel) => {
+            let arg = Arc::new(clocked_derefs(&sel.arg, clock, locals));
+            let arms: Arc<[(Pattern, Expr)]> = sel
+                .arms
+                .iter()
+                .map(|(pat, arm)| {
+                    let mark = locals.len();
+                    pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
+                    let guard =
+                        pat.guard.as_ref().map(|g| clocked_derefs(g, clock, locals));
+                    let arm = clocked_derefs(arm, clock, locals);
+                    locals.truncate(mark);
+                    (Pattern { guard, ..pat.clone() }, arm)
+                })
+                .collect();
+            renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
+        }
+        ExprKind::Catch(c) => {
+            let mark = locals.len();
+            locals.push(c.bind.name.clone());
+            let handler = Arc::new(clocked_derefs(&c.handler, clock, locals));
+            let role = match &c.role {
+                CatchRole::Machine { action, manual, pc, clock: c_clk } => {
+                    CatchRole::Machine {
+                        action: Arc::new(clocked_derefs(action, clock, locals)),
+                        manual: manual.clone(),
+                        pc: pc.clone(),
+                        clock: c_clk.clone(),
+                    }
+                }
+                other => other.clone(),
+            };
+            locals.truncate(mark);
+            renewed(
+                e,
+                ExprKind::Catch(Arc::new(CatchExpr { handler, role, ..(**c).clone() })),
+            )
+        }
+        ExprKind::TryWith(t) => {
+            let body = clocked_derefs_stmts(&t.body, clock, locals);
+            let mark = locals.len();
+            locals.push(t.bind.name.clone());
+            let handler = clocked_derefs_stmts(&t.handler, clock, locals);
+            locals.truncate(mark);
+            renewed(
+                e,
+                ExprKind::TryWith(Arc::new(TryWithExpr {
+                    body,
+                    handler,
+                    ..(**t).clone()
+                })),
+            )
+        }
         ExprKind::ByRef(m, x) if x.place().is_some() => {
-            let inner = map_place(x, &mut |c| clocked_derefs(c, clock));
+            let inner = map_place(x, &mut |c| clocked_derefs(c, clock, locals));
             renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
         }
         ExprKind::Deref(x) => {
-            let read = renewed(e, ExprKind::Deref(Arc::new(clocked_derefs(x, clock))));
-            at(clock, read)
+            let reads_captured = expr_reads_outside(x, locals);
+            let read =
+                renewed(e, ExprKind::Deref(Arc::new(clocked_derefs(x, clock, locals))));
+            if reads_captured { at(clock, read) } else { read }
         }
-        _ => e.map_children(&mut |c| clocked_derefs(c, clock)),
+        _ => e.map_children(&mut |c| clocked_derefs(c, clock, locals)),
     })
 }
 
@@ -518,7 +759,10 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         // strip_live/names_read across both body and fired cells plus reverse
         // transitive used walk over hoisted derefs; pinned by
         // lang::on_blocks::on_compound_and_lambda_derefs_are_clocked.
-        ExprKind::Lambda(_) => clocked_derefs(e, clock.name),
+        ExprKind::Lambda(_) => {
+            let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
+            clocked_derefs(e, clock.name, &mut locals)
+        }
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
         ExprKind::ByRef(m, x) if x.place().is_some() => {
             let inner = map_place(x, &mut |c| clocked(c, clock));

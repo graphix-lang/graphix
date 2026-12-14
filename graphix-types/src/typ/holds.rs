@@ -1604,8 +1604,9 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
         rigid: RigidCheck,
         walked: LPooled<AHashSet<(usize, bool)>>,
         keep: LPooled<Vec<Type>>,
-        seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice)>>,
-        seen_abs: LPooled<AHashSet<(AbstractId, DefSlice)>>,
+        seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice, bool)>>,
+        seen_abs: LPooled<AHashSet<(AbstractId, DefSlice, bool)>>,
+        active_rigids: SmallVec<[usize; 4]>,
     }
     impl Walk<'_> {
         fn go(&mut self, t: &Type, nested: bool) -> Result<bool> {
@@ -1617,14 +1618,28 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                             if tv.conjunct_implies(self.env, &self.bound)? {
                                 return Ok(true);
                             }
+                            let addr = tv.cell_addr();
+                            if self.active_rigids.contains(&addr) {
+                                return Ok(false);
+                            }
+                            self.active_rigids.push(addr);
                             let sealed = self.rigid == RigidCheck::All;
-                            return Ok(tv.cell_above().iter().any(|c| {
-                                !c.is_predicate()
+                            let mut ok = false;
+                            for c in tv.cell_above().iter() {
+                                if !c.is_predicate()
                                     && !c.is_trait_ref(self.env)
                                     && !matches!(c, Type::Any)
+                                    && c.data_holds(self.env)
                                     && c.text_refusal_sealed(self.env, sealed).is_none()
                                     && !c.has_unsupported_toml_leaf(self.env)
-                            }));
+                                    && self.go(c, true)?
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                            self.active_rigids.pop();
+                            return Ok(ok);
                         }
                         tv.conjunct_implies(self.env, &self.bound)
                     }
@@ -1632,7 +1647,11 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                 },
                 Type::Ref(tr) => {
                     if let Some(r) = tr.resolve_peek(self.env) {
-                        let key = (r.def_key(), DefSlice::from_filled(tr.params.clone()));
+                        let key = (
+                            r.def_key(),
+                            DefSlice::resolve(&tr.params, self.env),
+                            nested,
+                        );
                         if !self.seen_refs.insert(key) {
                             return Ok(true);
                         }
@@ -1711,7 +1730,8 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                                 let Some(made) = self.env.abstract_reps.get(id) else {
                                     return Ok(true);
                                 };
-                                let key = (*id, DefSlice::from_filled(params.clone()));
+                                let key =
+                                    (*id, DefSlice::resolve(params, self.env), nested);
                                 if !self.seen_abs.insert(key) {
                                     return Ok(true);
                                 }
@@ -1731,7 +1751,8 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                                 let Some(made) = self.env.abstract_reps.get(id) else {
                                     return Ok(true);
                                 };
-                                let key = (*id, DefSlice::from_filled(params.clone()));
+                                let key =
+                                    (*id, DefSlice::resolve(params, self.env), nested);
                                 if !self.seen_abs.insert(key) {
                                     return Ok(true);
                                 }
@@ -1756,6 +1777,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
         keep: LPooled::take(),
         seen_refs: LPooled::take(),
         seen_abs: LPooled::take(),
+        active_rigids: SmallVec::new(),
     };
     walk.go(t, false)
 }

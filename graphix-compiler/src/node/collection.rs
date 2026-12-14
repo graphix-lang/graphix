@@ -1217,32 +1217,22 @@ impl SelectPlan {
                     if let Some(entry) = plan.by_select.get(&key) {
                         mask.or_with(&entry.scrutinee);
                         walk(&sel.arg.node, plan, mask);
-                        match sel.selected() {
-                            Some(k) => {
-                                for (g, _) in entry.arms.iter().take(k + 1) {
-                                    mask.or_with(g);
-                                }
-                                for (p, _) in sel.arms.iter().take(k + 1) {
-                                    if let Some(g) = &p.guard {
-                                        walk(&g.node, plan, mask);
-                                    }
-                                }
-                                if let Some((_, body_mask)) = entry.arms.get(k) {
-                                    mask.or_with(body_mask);
-                                }
-                                if let Some((_, arm)) = sel.arms.get(k) {
-                                    walk(arm, plan, mask);
+                        for (i, ((g_mask, _), (p, _))) in
+                            entry.arms.iter().zip(sel.arms.iter()).enumerate()
+                        {
+                            if sel.guard_consulted(i) {
+                                mask.or_with(g_mask);
+                                if let Some(g) = &p.guard {
+                                    walk(&g.node, plan, mask);
                                 }
                             }
-                            None => {
-                                for (g, _) in entry.arms.iter() {
-                                    mask.or_with(g);
-                                }
-                                for (p, _) in sel.arms.iter() {
-                                    if let Some(g) = &p.guard {
-                                        walk(&g.node, plan, mask);
-                                    }
-                                }
+                        }
+                        if let Some(k) = sel.selected() {
+                            if let Some((_, body_mask)) = entry.arms.get(k) {
+                                mask.or_with(body_mask);
+                            }
+                            if let Some((_, arm)) = sel.arms.get(k) {
+                                walk(arm, plan, mask);
                             }
                         }
                     }
@@ -3262,7 +3252,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             return self.resident.ride();
         }
         if born.is_some() {
-            production = merge_tag(production, su.tag.moved_if(true));
+            production = merge_tag(production, Tag::STALE.moved_if(true));
         }
         self.current = su.source;
         let callback = self.callback.id;
@@ -3898,8 +3888,10 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 || ext.moved
                 || reseated;
             let mut prod: Option<Tag> = None;
-            if resized || su.back || reseated {
+            if resized || su.back {
                 prod = merge_tag(prod, su.tag.moved_if(true));
+            } else if reseated {
+                prod = merge_tag(prod, Tag::STALE.moved_if(true));
             }
             let has_select = pure.info.has_select;
             if has_select {
@@ -4019,8 +4011,10 @@ impl<C: MapCollection> Update for FoldQ<C> {
         // consumes it, past a resize or a return. A triggering taint still
         // counts, for the bottom arm.
         let mut prod: Option<Tag> = None;
-        if resized || su.back || reseated {
+        if resized || su.back {
             prod = merge_tag(prod, su.tag.moved_if(true));
+        } else if reseated {
+            prod = merge_tag(prod, Tag::STALE.moved_if(true));
         }
         let prototype = &self.base.prototype;
         let callback_id = self.callback.id;

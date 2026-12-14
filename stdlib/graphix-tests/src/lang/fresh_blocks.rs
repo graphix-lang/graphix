@@ -242,7 +242,7 @@ run!(
         let r = t2 ~ 0;
         { let f = |#d = (r), x: i64| d; f(0) }
     };
-    array::group((out, v), |n, _| n == 3)
+    array::group((out, v), |n, _| n == 2)
 }"#,
-    prints("[[i64:2, i64:0], [i64:3, i64:0], [i64:3, i64:0]]")
+    prints("[[i64:2, i64:0], [i64:3, i64:0]]")
 );

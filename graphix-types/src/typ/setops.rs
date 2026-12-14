@@ -1139,8 +1139,11 @@ impl<'a> Identity<'a> {
                     }
                     used[j] = false;
                 }
-                if let Some(p) = &mut id.pairs {
+                if let Some(p) = &mut id.pairs
+                    && p.len() > pairs_len
+                {
                     p.truncate(pairs_len);
+                    id.found_in_fn.clear();
                 }
                 id.renamed = renamed;
                 id.paired = paired;
@@ -2605,9 +2608,12 @@ impl Held<'_> {
             (Some(Type::Map(ref m0)), Some(Type::Map(ref m1))) => {
                 self.of(&m0.key, &m1.key) && self.of(&m0.value, &m1.value)
             }
-            (Some(Type::ByRef(m0, ref r0)), Some(Type::ByRef(m1, ref r1))) => {
-                (m0 == m1 || m1 == super::Mutability::Shared) && self.of(r0, r1)
-            }
+            (Some(Type::ByRef(m0, ref r0)), Some(Type::ByRef(m1, ref r1))) => match m1 {
+                super::Mutability::Shared => self.of(r0, r1),
+                super::Mutability::Mut => {
+                    m0 == super::Mutability::Mut && self.of(r0, r1) && self.of(r1, r0)
+                }
+            },
             (Some(Type::Tuple(ref p0)), Some(Type::Tuple(ref p1))) => {
                 self.at_each(p0.iter(), p1.iter())
             }

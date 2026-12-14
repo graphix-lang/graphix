@@ -3887,18 +3887,23 @@ impl Update for Module {
                 // store_value(inner) whenever compiled || store_value(outer).is_none() and
                 // refresh quietly (Tag::MOVED) on wake when inner changed; pin:
                 // lang::cr_w2a::static_interface_non_lambda_trait_default_primed_on_late_select_arm
-                None if compiled || ctx.rt.store_value(outer).is_none() => {
-                    match ctx.rt.store_value(inner) {
-                        Some(v) => TagValue::fired(v.clone()),
-                        None => continue,
-                    }
-                }
-                None if woke => {
+                None if woke && !ctx.event.born() => {
                     match (ctx.rt.store_value(inner), ctx.rt.store_value(outer)) {
                         (Some(v), Some(cur)) if v != cur => {
                             TagValue::tagged(v.clone(), Tag::MOVED)
                         }
+                        (Some(v), None) => TagValue::tagged(v.clone(), Tag::MOVED),
+                        (None, Some(_)) => TagValue::tagged(
+                            Value::Null,
+                            Tag::STALE_BOTTOM.moved_if(true),
+                        ),
                         _ => continue,
+                    }
+                }
+                None if compiled || ctx.rt.store_value(outer).is_none() => {
+                    match ctx.rt.store_value(inner) {
+                        Some(v) => TagValue::fired(v.clone()),
+                        None => continue,
                     }
                 }
                 None => continue,
@@ -3919,11 +3924,8 @@ impl Update for Module {
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         let reload_var = match &mut self.body {
             Body::Static { .. } => None,
-            Body::Dynamic { source, sig_traits, reload_var, .. } => {
+            Body::Dynamic { source, reload_var, .. } => {
                 source.delete(ctx);
-                for n in sig_traits.iter_mut() {
-                    n.delete(ctx);
-                }
                 Some(*reload_var)
             }
         };
@@ -3964,12 +3966,25 @@ impl Update for Module {
             }
             if keep_sig_traits {
                 for def in self.sig_decls.traits.iter() {
+                    let live_def = ctx
+                        .env
+                        .trait_defs
+                        .get(&def.id)
+                        .cloned()
+                        .unwrap_or_else(|| def.clone());
                     let has_host_impls =
-                        ctx.env.impls.get(&def.id).is_some_and(|l| !l.is_empty());
-                    let has_default = def.methods.iter().any(|m| m.default.is_some());
+                        ctx.env.impls.get(&live_def.id).is_some_and(|l| !l.is_empty())
+                            || ctx.env.has_kept_impls(live_def.id, live_def.anchor);
+                    let has_default =
+                        live_def.methods.iter().any(|m| m.default.is_some());
                     if has_host_impls || has_default {
-                        ctx.keep_trait(def, std::iter::empty())
+                        ctx.keep_trait(&live_def, std::iter::empty())
                     }
+                }
+            }
+            if let Body::Dynamic { sig_traits, .. } = &mut self.body {
+                for n in sig_traits.iter_mut() {
+                    n.delete(ctx);
                 }
             }
             for def in self.sig_decls.traits.iter() {

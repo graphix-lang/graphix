@@ -594,9 +594,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
                         {
                             let key = (
                                 def.def_key(),
-                                graphix_compiler::typ::DefSlice::from_filled(
-                                    tr.params.clone(),
-                                ),
+                                graphix_compiler::typ::DefSlice::resolve(&tr.params, env),
                             );
                             if let Some(&id) = self.refs.get(&key) {
                                 self.nodes[slot] = RNode::Forward(Some(id));
@@ -900,7 +898,8 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
         if live.is_empty() {
             return 0;
         }
-        let mut parents: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
+        let mut parents: LPooled<Vec<SmallVec<[usize; 2]>>> = LPooled::take();
+        parents.resize_with(n, SmallVec::new);
         for &i in live.iter() {
             for_each_child(&g.nodes[i], |c| {
                 let ct = g.target(c);
@@ -913,7 +912,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
         let mut init_sigs: LPooled<Vec<(usize, Sig)>> =
             live.iter().map(|&i| (i, g.sig(i, rank))).collect();
         init_sigs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let mut class_members: Vec<Vec<usize>> = Vec::new();
+        let mut class_members: LPooled<Vec<LPooled<Vec<usize>>>> = LPooled::take();
         let mut idx = 0;
         while idx < init_sigs.len() {
             let start = idx;
@@ -956,7 +955,8 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
         is_dirty_now.resize(n, false);
         let mut by_class: LPooled<Vec<(usize, usize)>> = LPooled::take();
         let mut next_dirty: LPooled<Vec<usize>> = LPooled::take();
-        let mut pending_splits: LPooled<Vec<(usize, Vec<usize>)>> = LPooled::take();
+        let mut pending_splits: LPooled<Vec<(usize, LPooled<Vec<usize>>)>> =
+            LPooled::take();
         let mut sigs: LPooled<Vec<(usize, Sig)>> = LPooled::take();
         while !dirty.is_empty() {
             by_class.clear();
@@ -997,7 +997,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
                         continue;
                     }
                     sigs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    let mut groups: SmallVec<[Vec<usize>; 4]> = SmallVec::new();
+                    let mut groups: SmallVec<[LPooled<Vec<usize>>; 4]> = SmallVec::new();
                     let mut si = 0;
                     while si < sigs.len() {
                         let gs = si;
@@ -1021,7 +1021,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
                         let mut moved_mask: LPooled<Vec<usize>> =
                             sigs.iter().map(|(u, _)| *u).collect();
                         moved_mask.sort_unstable();
-                        let rem: Vec<usize> = class_members[c]
+                        let rem: LPooled<Vec<usize>> = class_members[c]
                             .iter()
                             .copied()
                             .filter(|u| moved_mask.binary_search(u).is_err())
@@ -1042,7 +1042,7 @@ fn stored_type(t: &Type, env: &Env) -> ArcStr {
                         sigs.push((u, g.sig(u, rank)));
                     }
                     sigs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    let mut groups: SmallVec<[Vec<usize>; 4]> = SmallVec::new();
+                    let mut groups: SmallVec<[LPooled<Vec<usize>>; 4]> = SmallVec::new();
                     let mut si = 0;
                     while si < sigs.len() {
                         let gs = si;

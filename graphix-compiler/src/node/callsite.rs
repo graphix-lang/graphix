@@ -179,7 +179,7 @@ struct FnParams {
 }
 
 thread_local! {
-    static DEFERRED_TAIL_LOOPS: RefCell<Vec<Vec<analysis::TailLoops>>> =
+    static DEFERRED_TAIL_LOOPS: RefCell<Vec<SmallVec<[analysis::TailLoops; 2]>>> =
         const { RefCell::new(Vec::new()) };
 }
 
@@ -187,11 +187,11 @@ struct DeferredTailLoopsFrame;
 
 impl DeferredTailLoopsFrame {
     fn enter() -> Self {
-        DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().push(Vec::new()));
+        DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().push(SmallVec::new()));
         Self
     }
 
-    fn finish(self) -> Vec<analysis::TailLoops> {
+    fn finish(self) -> SmallVec<[analysis::TailLoops; 2]> {
         let out = DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().pop().unwrap_or_default());
         mem::forget(self);
         out
@@ -2536,7 +2536,12 @@ impl CallSite {
         {
             analysis::check_bound_tail_loops(tail_loops, &self.spec, g, ctx);
             for due in deferred_tail_loops {
-                analysis::check_bound_tail_loops(due, &self.spec, g, ctx);
+                let defaults = self
+                    .args
+                    .values()
+                    .filter(|a| a.stage.is_default())
+                    .filter_map(|a| a.node.as_ref());
+                analysis::check_bound_tail_loops_in(due, &self.spec, g, defaults, ctx);
             }
         }
         Ok(())
@@ -3011,6 +3016,12 @@ impl CallSite {
             _ => return None,
         };
         fv.downcast_ref::<LambdaDef>().is_some_and(LambdaDef::is_collection).then_some(fv)
+    }
+
+    /// The active dynamic catch handler and owning top-level expression for
+    /// this call site, when inside a `catch` scope.
+    pub(crate) fn raise_handler(&self) -> Option<(crate::ErrorHandler, ExprId)> {
+        self.scope.dynamic.handler().map(|h| (h, self.top_id))
     }
 
     /// Statically resolve a deferred collection call so fusion can inspect

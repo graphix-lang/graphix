@@ -1067,13 +1067,8 @@ impl Resident {
         tags: impl IntoIterator<Item = Tag>,
     ) -> Option<&'static TagValue> {
         let bottom = bottom_of(tags)?;
-        let first = !self.eclipsed && !self.out.tag().is_bottom();
         self.eclipsed = !self.out.tag().is_bottom();
-        Some(if first && !bottom.tag().triggers() {
-            TagValue::bottom_null_as(false, true)
-        } else {
-            bottom
-        })
+        Some(bottom)
     }
 
     pub fn ride(&mut self) -> &TagValue {
@@ -1087,13 +1082,8 @@ impl Resident {
     pub fn ride_or(&mut self, bottom: Option<&'static TagValue>) -> &TagValue {
         match bottom {
             Some(b) => {
-                let first = !self.eclipsed && !self.out.tag().is_bottom();
                 self.eclipsed = !self.out.tag().is_bottom();
-                if first && !b.tag().triggers() {
-                    TagValue::bottom_null_as(false, true)
-                } else {
-                    b
-                }
+                b
             }
             None => self.ride(),
         }

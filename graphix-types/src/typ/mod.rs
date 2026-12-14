@@ -3589,7 +3589,17 @@ impl Type {
             | Type::Hole
             | Type::Bound(_) => None,
             Type::TVar(tv) => {
-                tv.binding().and_then(|b| b.detach_open_refs_memo(env, memo))
+                let Some(b) = tv.binding() else { return None };
+                let addr = tv.cell_addr();
+                if let Some(cached) = memo.types.get(&addr) {
+                    return cached.clone();
+                }
+                memo.types.insert(addr, Some(b.clone()));
+                let detached =
+                    ensure_sufficient(|| b.detach_open_refs_memo(env, memo).unwrap_or(b));
+                let res = Some(detached);
+                memo.types.insert(addr, res.clone());
+                res
             }
             Type::Tuple(ts) => memo.detach_slice(ts, env).map(Type::Tuple),
             Type::Set(ts) => memo.detach_slice(ts, env).map(Type::Set),
@@ -3840,6 +3850,12 @@ impl Hash for DefFnType {
 pub struct DefSlice(GcSlice<Type>);
 
 impl DefSlice {
+    pub fn resolve(ts: &GcSlice<Type>, env: &Env) -> Self {
+        let mut memo = DetachMemo::new();
+        let ts = memo.detach_slice(ts, Some(env)).unwrap_or_else(|| ts.clone());
+        Self(ts)
+    }
+
     pub fn from_filled(ts: GcSlice<Type>) -> Self {
         let mut memo = DetachMemo::new();
         let ts = memo.detach_slice(&ts, None).unwrap_or(ts);
@@ -4748,9 +4764,19 @@ impl Type {
     /// when some name means a trait.
     #[doc(hidden)]
     pub fn unresolved_names(&self, env: &Env, out: &mut Vec<TypeRef>) -> Result<bool> {
+        self.unresolved_names_seen(env, &mut LPooled::take(), out)
+    }
+
+    #[doc(hidden)]
+    pub fn unresolved_names_seen(
+        &self,
+        env: &Env,
+        seen: &mut AddrSet,
+        out: &mut Vec<TypeRef>,
+    ) -> Result<bool> {
         let mut res = Ok(());
         let mut trait_named = false;
-        self.for_each_written_name(&mut |tr| {
+        self.for_each_written_name_seen(seen, &mut |tr| {
             if res.is_ok() {
                 res = match tr.means(env) {
                     Some(m) => {
@@ -4781,6 +4807,15 @@ impl Type {
     /// looked through.
     #[doc(hidden)]
     pub fn for_each_written_name(&self, f: &mut impl FnMut(&TypeRef)) {
+        self.for_each_written_name_seen(&mut LPooled::take(), f)
+    }
+
+    #[doc(hidden)]
+    pub fn for_each_written_name_seen(
+        &self,
+        seen: &mut AddrSet,
+        f: &mut impl FnMut(&TypeRef),
+    ) {
         fn go(t: &Type, seen: &mut AddrSet, f: &mut impl FnMut(&TypeRef)) {
             ensure_sufficient(|| match t {
                 Type::Ref(tr) => {
@@ -4795,7 +4830,7 @@ impl Type {
                 t => t.for_each_child(&mut |c| go(c, seen, f)),
             })
         }
-        go(self, &mut LPooled::take(), f)
+        go(self, seen, f)
     }
 
     /// Fill the resolution cell of every `Type::Ref` reachable from

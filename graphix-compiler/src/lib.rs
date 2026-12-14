@@ -4097,9 +4097,18 @@ pub(crate) fn defer_unresolved_names(
     t: &Type,
     spec: &Expr,
 ) -> Result<bool> {
+    defer_unresolved_names_seen(ctx, t, &mut LPooled::take(), spec)
+}
+
+pub(crate) fn defer_unresolved_names_seen(
+    ctx: &mut CompileCtx,
+    t: &Type,
+    seen: &mut AddrSet,
+    spec: &Expr,
+) -> Result<bool> {
     use expr::At;
     let mut names = Vec::new();
-    let res = t.unresolved_names(&ctx.env, &mut names).at(spec);
+    let res = t.unresolved_names_seen(&ctx.env, seen, &mut names).at(spec);
     ctx.pending_names.extend(names.into_iter().map(|tr| Pending::Name(tr, spec.clone())));
     res
 }

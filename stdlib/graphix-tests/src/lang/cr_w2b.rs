@@ -833,3 +833,130 @@ run!(
     }"#,
     prints("i64:99")
 );
+
+// =========================================================================
+// Adversarial Audit Regression Pins (Wave 0-2)
+// =========================================================================
+
+run!(
+    audit_toml_nested_rigid_duration_refused,
+    r#"{
+        let f = 'a: 'b, 'b: duration |x: 'a| toml::write_str({ k: x });
+        0
+    }"#,
+    refused("toml");
+    FuseExpect::None
+);
+
+run!(
+    audit_toml_nested_rigid_fn_refused,
+    r#"{
+        let f = 'a: fn(i64) -> i64 |x: 'a| toml::write_str({ k: x });
+        0
+    }"#,
+    refused("toml");
+    FuseExpect::None
+);
+
+run!(
+    audit_toml_alias_seen_respects_nested_flag,
+    r#"{
+        type Id<'x> = 'x;
+        let f = 'a: i64 |x: [{ k: Id<'a> }, Id<'a>]| toml::write_str(x);
+        0
+    }"#,
+    refused("toml");
+    FuseExpect::None
+);
+
+run!(
+    audit_ord_subtrait_implies_ordered_and_transitive_rigid,
+    r#"{
+        trait MyOrd: Ord {};
+        impl MyOrd for i64 {};
+        let f = 'a: MyOrd |x: 'a, y: 'a| (x < y, x == y, Ord::cmp([x], [y]));
+        let g = 'a: 'b, 'b: MyOrd |x: 'a, y: 'a| (x < y, x == y, Ord::cmp(x, y), Ord::cmp([x], [y]));
+        (f(1, 2), g(2, 1))
+    }"#,
+    prints(r#"[[true, false, "Less"], [false, false, "Greater", "Greater"]]"#)
+);
+
+run!(
+    audit_on_lambda_deref_of_param_and_exported_cb_unclocked,
+    r#"{
+        let step = 0;
+        step <- select step { n if n < 6 => n + 1, _ => never() };
+        let k = select step { 1 => 1, _ => never() };
+        let cb: fn(p: &i64) -> i64 = |p| 0;
+        on k {
+            cb <- |p: &i64| *p + 1;
+            let f = |p: &i64| *p;
+            let v = 10;
+            f(&v)
+        };
+        let x = step * 10;
+        let r = cb(&x);
+        select step { 5 => r, _ => never() }
+    }"#,
+    prints("i64:51")
+);
+
+run!(
+    audit_seq_lambda_local_mod_glob_shadows_outer,
+    r#"{
+        trait T { val x: fn(self) -> i64 = |self| 1 };
+        impl T for i64 {};
+        let step = 0;
+        step <- select step { n if n < 4 => n + 1, _ => never() };
+        let len = 10;
+        len <- select step { 2 => 99, _ => never() };
+        let x = 20;
+        x <- select step { 2 => 88, _ => never() };
+        let r = seq step == 0 {
+            let f = || {
+                use array as a;
+                use a::*;
+                len([1, 2, 3])
+            };
+            let g = || {
+                use T as U;
+                use U::*;
+                x(0)
+            };
+            until live(step) == 3;
+            (len, x, f(), g())
+        };
+        r
+    }"#,
+    prints("[i64:99, i64:88, i64:3, i64:1]")
+);
+
+run!(
+    audit_dynamic_module_delete_keeps_sig_trait_default,
+    r#"{
+        let step = 0;
+        step <- select step { n if n < 4 => n + 1, _ => never() };
+        let alive = select step { 0 | 1 => true, _ => false };
+        let keep: fn(x: i64) -> i64 = |x| x;
+        let _ = select alive {
+            true => {
+                mod d dynamic {
+                    sig {
+                        trait T {
+                            val m: fn(self) -> i64 = |self| 42
+                        };
+                        impl T for i64;
+                        val dummy: i64
+                    };
+                    source "impl T for i64 {}; let dummy = 1"
+                };
+                impl d::T for string {};
+                keep <- |x: i64| d::T::m("hi") + x;
+                0
+            },
+            false => 1
+        };
+        select step { 3 => keep(8), _ => never() }
+    }"#,
+    prints("i64:50")
+);

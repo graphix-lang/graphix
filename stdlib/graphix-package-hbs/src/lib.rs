@@ -933,8 +933,8 @@ mod test {
         }
     }
 
-    /// Raw blocks and triple-stash tags no longer disable `surely_deeper`, and
-    /// an unrecognized construct the scan still leaves to `compile` is refused
+    /// Raw blocks and triple-stash tags are tracked by `surely_deeper`, and
+    /// an unrecognized construct the scan leaves to `compile` is refused
     /// cleanly without stack overflow.
     #[test]
     fn a_deep_text_the_scan_leaves_is_refused_by_the_compile() {

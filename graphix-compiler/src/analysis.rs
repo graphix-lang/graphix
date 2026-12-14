@@ -633,6 +633,16 @@ pub(crate) fn check_bound_tail_loops(
     g: &GXLambda,
     ctx: &CompileCtx,
 ) {
+    check_bound_tail_loops_in(due, call, g, std::iter::empty(), ctx)
+}
+
+pub(crate) fn check_bound_tail_loops_in<'a>(
+    due: TailLoops,
+    call: &Expr,
+    g: &GXLambda,
+    extra: impl IntoIterator<Item = &'a Node>,
+    ctx: &CompileCtx,
+) {
     if !due.checking() {
         return;
     }
@@ -643,7 +653,9 @@ pub(crate) fn check_bound_tail_loops(
             let looped = loops_in_its_kernel(g) && walked_call(g.body(), &due).is_none();
             (!looped).then(|| (a, written(call), NoLoopAt::Unfused))
         }
-        None => due.unbuilt(g.body()),
+        None => due
+            .unbuilt(g.body())
+            .or_else(|| extra.into_iter().find_map(|n| due.unbuilt(n))),
     };
     if let Some(found) = found {
         TailLoops::report(ctx, found)
@@ -1165,11 +1177,12 @@ pub(crate) fn def_body_facts(
                 }
             }
             let builtin = calls_builtin(cs, ctx);
-            let builtin_ft = if builtin { callee.map(|d| &d.typ) } else { None };
+            let formal_ft =
+                callee.filter(|d| d.is_builtin() || d.is_collection()).map(|d| &d.typ);
             if builtin || callee_calls_own {
                 for (key, arg) in cs.args.iter() {
                     let Some(a) = arg.node.as_ref() else { continue };
-                    let is_cb = match builtin_ft {
+                    let is_cb = match formal_ft {
                         Some(ft) => formal_type_of_key(ft, key)
                             .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
                         None => may_be_function(a.typ(), &ctx.env),
@@ -2139,7 +2152,14 @@ pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
             Some(Type::Bound(b)) => matches!(b, Bound::Function),
             Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
             Some(r @ Type::Ref(_)) => match r.lookup_ref_probe(env) {
-                Some((id, expanded)) => seen.insert(id) && walk(&expanded, env, seen),
+                Some((id, expanded)) => {
+                    if !seen.insert(id) {
+                        return false;
+                    }
+                    let res = walk(&expanded, env, seen);
+                    seen.remove(&id);
+                    res
+                }
                 None => false,
             },
             _ => false,
@@ -2163,7 +2183,14 @@ fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {
                     .any(|(c, bound)| c.name == tv.name && walk(ft, bound, env, seen)),
             }),
             Type::Ref(_) => match t.lookup_ref_probe(env) {
-                Some((id, expanded)) => seen.insert(id) && walk(ft, &expanded, env, seen),
+                Some((id, expanded)) => {
+                    if !seen.insert(id) {
+                        return false;
+                    }
+                    let res = walk(ft, &expanded, env, seen);
+                    seen.remove(&id);
+                    res
+                }
                 None => false,
             },
             _ => false,
@@ -2338,8 +2365,9 @@ fn callback_facts(
             _ => handed_def(n, ctx).map_or(unresolved.facts, of_def),
         }
     };
-    let builtin_ft =
-        if calls_builtin(cs, ctx) { callee_def(cs, ctx).map(|d| &d.typ) } else { None };
+    let formal_ft = callee_def(cs, ctx)
+        .filter(|d| d.is_builtin() || d.is_collection())
+        .map(|d| &d.typ);
     cs.args
         .iter()
         .filter_map(|(key, a)| a.node.as_ref().map(|n| (key, n)))
@@ -2364,7 +2392,7 @@ fn callback_facts(
         // def_body_facts with may_be_function(&ctx.env) expanding Type::Ref aliases,
         // Type::Set unions, Type::Any, and unbound TVars; pinned in
         // lang::cr_w2c::c_lambda_04_typedef_and_union_callback_facts.
-        .filter(|(key, n)| match builtin_ft {
+        .filter(|(key, n)| match formal_ft {
             Some(ft) => formal_type_of_key(ft, key)
                 .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
             None => may_be_function(n.typ(), &ctx.env),
