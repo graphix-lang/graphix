@@ -2,7 +2,11 @@
 //! no number and no other type's value can pass for, and what keeps the
 //! cell and the place it names alive while the reference does.
 
-use crate::{AddrMap, AddrSet, BindId, abstract_value, list, stack::ensure_sufficient};
+use crate::{
+    AddrMap, AddrSet, BindId, LambdaId, abstract_value, list,
+    stack::ensure_sufficient,
+    typ::{Mutability, Type},
+};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
@@ -40,6 +44,8 @@ struct LivesState {
     holds: IntMap<BindId, SmallVec<[BindId; 4]>>,
     /// Cells, and orphans unpinned, whose values may go.
     released: Vec<BindId>,
+    /// Lambdas whose last live `Captures` dropped and whose JIT defs can be forgotten.
+    dead_lambdas: Vec<LambdaId>,
     /// Orphans made or unpinned since the last collection.
     dirty: IntSet<BindId>,
     /// Cycles until an orphan a collection kept is looked at again, and
@@ -90,6 +96,17 @@ impl Lives {
     /// What every reference value of the cell `cell`, naming `target`,
     /// shares: the last one to drop releases them.
     pub fn keep(lives: &Arc<Self>, cell: BindId, target: Option<BindId>) -> Arc<Keep> {
+        Self::keep_typed(lives, cell, target, None)
+    }
+
+    /// Like [`Lives::keep`], also attaching the reference's static `(Mutability, Type)`
+    /// so external admission checks can validate reference values without fail-open casts.
+    pub fn keep_typed(
+        lives: &Arc<Self>,
+        cell: BindId,
+        target: Option<BindId>,
+        typ: Option<(Mutability, Type)>,
+    ) -> Arc<Keep> {
         {
             let mut st = lives.0.lock();
             *st.pins.entry(cell).or_default() += 1;
@@ -97,16 +114,48 @@ impl Lives {
                 st.name(cell, t);
             }
         }
-        Arc::new(Keep { cell, lives: lives.clone() })
+        Arc::new(Keep { cell, typ, lives: lives.clone() })
     }
 
     pub fn capture(lives: &Arc<Self>, ids: impl Iterator<Item = BindId>) -> Captures {
+        Self::capture_inner(lives, None, ids)
+    }
+
+    /// Pin `ids` for closure `lambda`, recording `lambda` in [`Lives::dead_lambdas`]
+    /// when the last reference to this `Captures` drops.
+    pub fn capture_lambda(
+        lives: &Arc<Self>,
+        lambda: LambdaId,
+        ids: impl Iterator<Item = BindId>,
+    ) -> Captures {
+        Self::capture_inner(lives, Some(lambda), ids)
+    }
+
+    fn capture_inner(
+        lives: &Arc<Self>,
+        lambda: Option<LambdaId>,
+        ids: impl Iterator<Item = BindId>,
+    ) -> Captures {
         let ids: Box<[BindId]> = ids.collect();
         let mut st = lives.0.lock();
         for id in &ids {
             *st.pins.entry(*id).or_default() += 1;
         }
-        Captures { ids, lives: lives.clone() }
+        Captures { ids, lambda, lives: lives.clone() }
+    }
+
+    /// Drain every `LambdaId` whose last `Captures` dropped since the last call.
+    pub fn dead_lambdas(&self, mut f: impl FnMut(LambdaId)) {
+        let dead = {
+            let mut st = self.0.lock();
+            if st.dead_lambdas.is_empty() {
+                return;
+            }
+            mem::take(&mut st.dead_lambdas)
+        };
+        for id in dead {
+            f(id);
+        }
     }
 
     /// `holder` pins `ids` as a function value pins its captures, until
@@ -492,6 +541,7 @@ impl Graph {
 #[derive(Debug)]
 pub struct Captures {
     ids: Box<[BindId]>,
+    lambda: Option<LambdaId>,
     lives: Arc<Lives>,
 }
 
@@ -501,12 +551,16 @@ impl Drop for Captures {
         for id in &self.ids {
             st.unpin(*id);
         }
+        if let Some(id) = self.lambda {
+            st.dead_lambdas.push(id);
+        }
     }
 }
 
 /// Shared by every reference value of one cell.
 pub struct Keep {
     cell: BindId,
+    typ: Option<(Mutability, Type)>,
     lives: Arc<Lives>,
 }
 
@@ -660,6 +714,19 @@ pub fn reference(cell: BindId, keep: Option<Arc<Keep>>) -> Value {
 pub fn cell(v: &Value) -> Option<BindId> {
     match v {
         Value::Abstract(a) => a.downcast_ref::<Reference>().map(|r| r.cell),
+        _ => None,
+    }
+}
+
+/// The static `(Mutability, &Type)` carried by `v`'s `Keep`, if `v` is a live
+/// reference minted with type metadata.
+pub fn ref_type(v: &Value) -> Option<(Mutability, &Type)> {
+    match v {
+        Value::Abstract(a) => a
+            .downcast_ref::<Reference>()
+            .and_then(|r| r._keep.as_ref())
+            .and_then(|k| k.typ.as_ref())
+            .map(|(m, t)| (*m, t)),
         _ => None,
     }
 }

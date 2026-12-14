@@ -475,6 +475,7 @@ impl RtOp {
 pub struct ForkRt {
     parent: *const RtView<'static>,
     cycle: u64,
+    last_program_cycle: u64,
     /// Under `GRAPHIX_PAR_AUDIT`, every variable this branch read.
     reads: Option<Mutex<IntSet<BindId>>>,
     store: IntMap<BindId, Option<(TagValue, Stamp)>>,
@@ -537,6 +538,7 @@ impl ForkRt {
         Self {
             parent: parent as *const RtView<'_> as *const RtView<'static>,
             cycle: parent.cycle(),
+            last_program_cycle: parent.last_program_cycle(),
             reads: crate::dbgenv::graphix_par_audit()
                 .then(|| Mutex::new(IntSet::default())),
             store: IntMap::default(),
@@ -815,6 +817,14 @@ impl<'a> RtView<'a> {
         }
     }
 
+    #[inline]
+    pub fn last_program_cycle(&self) -> u64 {
+        match self {
+            Self::Root(r) => r.last_program_cycle(),
+            Self::Fork(f) => f.last_program_cycle,
+        }
+    }
+
     /// The (production, cycle stamp) of `id`'s last delivery; see
     /// [`crate::rt::GXRt::store_get`].
     #[inline]
@@ -1016,6 +1026,7 @@ impl<'a> RtView<'a> {
         let ForkRt {
             parent: _,
             cycle: _,
+            last_program_cycle: _,
             reads,
             store,
             ref_paths,

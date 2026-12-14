@@ -2727,6 +2727,7 @@ impl<'a> ExecCtx<'a> {
                 break;
             }
         }
+        lives.dead_lambdas(|id| self.cx.fusion.forget_def(id));
     }
 
     /// The same view, borrowed for a shorter time, over `event`.

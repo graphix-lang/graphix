@@ -308,6 +308,56 @@ pub(super) fn match_head(
     ok.then(|| taken.unwrap())
 }
 
+/// Unify `head` (whose open cells are fresh copies in `params`) with concrete
+/// `target` in an isolated solver at `attempts == 0`, running `Solving::finish`
+/// so predicate bounds and held unions are enforced. Returns one concrete,
+/// normalized `Type` per cell in `params` (rejecting any unbound residual or
+/// unsatisfied declared bound).
+pub fn match_head_concrete(
+    env: &Env,
+    head: &Type,
+    target: &Type,
+    params: &[TVar],
+) -> Option<SmallVec<[Type; 4]>> {
+    let _at = AtLevel::enter(Level::TOP);
+    for p in params {
+        p.set_level(Level::TOP);
+    }
+    let declared_bounds: SmallVec<[SmallVec<[Type; 1]>; 4]> =
+        params.iter().map(|p| p.cell_above().into()).collect();
+    let mut gates: LPooled<Vec<super::tvar::RigidGate>> = LPooled::take();
+    super::contains::hold_rigid_through_bounds(target, &mut LPooled::take(), &mut gates);
+    let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
+    let res = s.equal(env, head, target).and_then(|()| s.finish(env));
+    if res.is_err() {
+        s.release();
+        return None;
+    }
+    let mut out: SmallVec<[Type; 4]> = SmallVec::with_capacity(params.len());
+    for p in params {
+        let resolved = p.binding()?.resolve_tvars().normalize();
+        if resolved.has_unbound() {
+            s.release();
+            return None;
+        }
+        out.push(resolved);
+    }
+    s.release();
+    let mut subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+    for (p, t) in params.iter().zip(out.iter()) {
+        subst.insert(p.name.clone(), t.clone());
+    }
+    for (bounds, resolved) in declared_bounds.iter().zip(out.iter()) {
+        for c in bounds {
+            let bound = c.replace_tvars(&subst);
+            if !bound.decided_holds(env, resolved).unwrap_or(false) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `f` over this thread's solver; none where no check by bounds is
 /// running, or where the solver itself is asking, of two decided types.
 pub fn with<T>(f: impl FnOnce(&mut Solving) -> T) -> Option<T> {

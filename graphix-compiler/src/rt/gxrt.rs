@@ -364,6 +364,9 @@ pub struct GXRt {
     /// Bumped after each cycle's nodes ran; also the trace
     /// recorder's cycle number.
     pub(super) cycle: u64,
+    /// Cycle number of the most recent non-quiet program cycle (unchanged across
+    /// held debugger `eval` cycles so `SeqMachine` awaits stay intact).
+    pub(super) last_program_cycle: u64,
     /// Each variable's readers (the root expression and the boundary
     /// around the read) and how many times each reads it.
     pub(super) by_ref: IntMap<BindId, Readers>,
@@ -443,6 +446,7 @@ impl GXRt {
         Self {
             store: IntMap::default(),
             cycle: 0,
+            last_program_cycle: 0,
             by_ref: IntMap::default(),
             var_updates: Waiting::default(),
             ref_paths: IntMap::default(),
@@ -549,6 +553,10 @@ impl GXRt {
         self.cycle
     }
 
+    pub fn last_program_cycle(&self) -> u64 {
+        self.last_program_cycle
+    }
+
     pub fn set_timer(&mut self, id: BindId, timeout: Duration) {
         self.timer_seq = self.timer_seq.wrapping_add(1);
         let seq = self.timer_seq;
@@ -594,6 +602,22 @@ impl GXRt {
     pub fn readers(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
         if let Some(readers) = self.by_ref.get(&var.id()) {
             readers.iter().for_each(|(r, _)| f(r))
+        }
+    }
+
+    pub(crate) fn readers_with_counts(&self, var: Var, f: &mut dyn FnMut(&Reader, u32)) {
+        if let Some(readers) = self.by_ref.get(&var.id()) {
+            readers.iter().for_each(|(r, n)| f(r, n))
+        }
+    }
+
+    pub(crate) fn alias_readers_with_counts(
+        &self,
+        inner: BindId,
+        f: &mut dyn FnMut(&Reader, u32),
+    ) {
+        if let Some(readers) = self.alias_reads.get(&inner) {
+            readers.iter().for_each(|(r, n)| f(r, n))
         }
     }
 

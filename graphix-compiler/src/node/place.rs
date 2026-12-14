@@ -1104,11 +1104,18 @@ impl Update for ByRef {
                     }
                     keep
                 }
-                None => self.keep.insert(crate::reference::Lives::keep(
-                    ctx.control.lives(),
-                    self.id,
-                    target,
-                )),
+                None => {
+                    let ref_typ = self.typ.with_deref(|t| match t {
+                        Some(Type::ByRef(m, inner)) => Some((*m, inner.snapshot())),
+                        _ => None,
+                    });
+                    self.keep.insert(crate::reference::Lives::keep_typed(
+                        ctx.control.lives(),
+                        self.id,
+                        target,
+                        ref_typ,
+                    ))
+                }
             };
             let r = crate::reference::reference(self.id, Some(keep.clone()));
             self.resident.set(TagValue::tagged(r, tag))
