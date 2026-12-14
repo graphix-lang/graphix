@@ -131,7 +131,16 @@ impl SharedRegion {
 
 pub(crate) enum SharedAttempt {
     Fused(SharedRegion),
-    Refused { root: ExprId, blocker: Option<ExprId> },
+    Refused {
+        root: ExprId,
+        blocker: Option<ExprId>,
+    },
+    /// Marks a nested `fuse_prototype` span occupying `(this_idx + 1)..end`
+    /// for the collection call site `root`.
+    Prototype {
+        root: Option<ExprId>,
+        end: usize,
+    },
 }
 
 impl SharedAttempt {
@@ -139,10 +148,11 @@ impl SharedAttempt {
         matches!(self, Self::Fused(_))
     }
 
-    fn root(&self) -> ExprId {
+    fn root(&self) -> Option<ExprId> {
         match self {
-            Self::Fused(r) => r.root,
-            Self::Refused { root, .. } => *root,
+            Self::Fused(r) => Some(r.root),
+            Self::Refused { root, .. } => Some(*root),
+            Self::Prototype { .. } => None,
         }
     }
 
@@ -159,15 +169,29 @@ type Table = Arc<OnceLock<Vec<SharedAttempt>>>;
 pub(crate) enum Share {
     /// A prototype walk: record every attempt into `attempts`, then publish
     /// them into `cell` when the outermost prototype ends.
-    Collect { attempts: Vec<SharedAttempt>, cell: Table },
+    Collect { attempts: Vec<SharedAttempt>, cell: Table, current_node: Option<ExprId> },
     /// A slot walk: answer attempt `next` from the table, never build.
-    /// `skipped` is set after an unmaterialized nested collection's
-    /// prototype walk is skipped so the next outer attempt resynchronizes
-    /// on its expression id.
-    Reuse { table: Table, next: usize, skipped: bool },
+    Reuse { table: Table, next: usize, current_node: Option<ExprId> },
 }
 
-// CR gemini for gemini: [bug/high] `Share::Reuse` tracks skipped deferred nested
+pub(crate) fn enter_node(ctx: &mut CompileCtx, id: ExprId) -> Option<ExprId> {
+    match &mut ctx.fusion.share {
+        Some(Share::Collect { current_node, .. } | Share::Reuse { current_node, .. }) => {
+            current_node.replace(id)
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn leave_node(ctx: &mut CompileCtx, prev: Option<ExprId>) {
+    if let Some(Share::Collect { current_node, .. } | Share::Reuse { current_node, .. }) =
+        &mut ctx.fusion.share
+    {
+        *current_node = prev;
+    }
+}
+
+// XCR gemini for gemini: [bug/high] `Share::Reuse` tracks skipped deferred nested
 // collections with a single `skipped` boolean and forward-scans by root `ExprId` in
 // `resolve_index`, causing two ordinal desynchronizations: if outer code after a
 // skipped collection shares a root `ExprId` with the skipped collection's callback
@@ -182,47 +206,39 @@ pub(crate) enum Share {
 // jumps `next` directly past the skipped collection's slice without rescanning, and
 // advance `*next` in `share::reuse` only when the entry root matches. probe:
 // design/review-2026-12-12/repro/f-kernel-share-skipped-collection.gx (f-kernel-03)
-fn resolve_index(
-    entries: &[SharedAttempt],
-    next: usize,
-    skipped: bool,
-    root: ExprId,
-) -> usize {
-    if entries.get(next).is_some_and(|e| e.root() == root) {
-        return next;
-    }
-    if skipped
-        && let Some(slice) = entries.get(next..)
-        && let Some(rel) = slice.iter().position(|e| e.root() == root)
-    {
-        return next + rel;
-    }
-    next
-}
-
+// 2026-12-13 gemini: SlotShare records explicit SharedAttempt::Prototype { root, end }
+// spans for collection prototypes and collection-bodied lambda callees
+// (in_collection_callee), note_skipped jumps directly to end, and reuse advances only
+// on matching root; pins
+// fusion::share::tests::{slot_share_prototype_span_roundtrip_and_validation,note_skipped_jumps_only_matching_prototype_span}
+// and lang::cr_w2d::f_kernel_03_share_skipped_collection_and_warm_image
 pub(crate) fn note_skipped(ctx: &mut CompileCtx) {
-    if let Some(Share::Reuse { skipped, .. }) = &mut ctx.fusion.share {
-        *skipped = true;
+    if let Some(Share::Reuse { table, next, current_node }) = &mut ctx.fusion.share {
+        let entries =
+            table.get().expect("prototype walk fills its share table before reuse");
+        if let Some(SharedAttempt::Prototype { root, end }) = entries.get(*next)
+            && *root == *current_node
+        {
+            *next = *end;
+        }
     }
 }
 
 pub(crate) fn next_is_fused(ctx: &CompileCtx, root: ExprId) -> bool {
-    let Some(Share::Reuse { table, next, skipped }) = &ctx.fusion.share else {
+    let Some(Share::Reuse { table, next, .. }) = &ctx.fusion.share else {
         return false;
     };
     let entries = table.get().expect("prototype walk fills its share table before reuse");
-    let at = resolve_index(entries, *next, *skipped, root);
-    matches!(entries.get(at), Some(SharedAttempt::Fused(e)) if e.root == root)
+    matches!(entries.get(*next), Some(SharedAttempt::Fused(e)) if e.root == root)
 }
 
 pub(crate) fn has_fused_for_root(ctx: &CompileCtx, root: ExprId) -> bool {
-    let Some(Share::Reuse { table, next, skipped }) = &ctx.fusion.share else {
+    let Some(Share::Reuse { table, next, .. }) = &ctx.fusion.share else {
         return false;
     };
     let entries = table.get().expect("prototype walk fills its share table before reuse");
-    let at = resolve_index(entries, *next, *skipped, root);
-    entries.get(at..).is_some_and(|s| {
-        s.iter().take_while(|e| e.root() == root).any(SharedAttempt::fused)
+    entries.get(*next..).is_some_and(|s| {
+        s.iter().take_while(|e| e.root() == Some(root)).any(SharedAttempt::fused)
     })
 }
 
@@ -285,29 +301,30 @@ pub(crate) fn reuse(
     node: &Node,
     return_type: &Type,
 ) -> Result<FusionAttempt> {
-    let Some(Share::Reuse { table, next, skipped }) = &mut ctx.fusion.share else {
+    let Some(Share::Reuse { table, next, .. }) = &mut ctx.fusion.share else {
         return Ok(FusionAttempt::Refused(None));
     };
     let table = table.clone();
+    let at = *next;
     let entries = table.get().expect("prototype walk fills its share table before reuse");
-    let at = resolve_index(entries, *next, *skipped, node.spec().id);
-    *next = at + 1;
-    *skipped = false;
     let entry = match entries.get(at) {
-        Some(SharedAttempt::Fused(entry)) => entry,
+        Some(SharedAttempt::Fused(entry)) if entry.root == node.spec().id => {
+            *next = at + 1;
+            entry
+        }
         Some(SharedAttempt::Refused { root, blocker }) if *root == node.spec().id => {
+            *next = at + 1;
             return Ok(FusionAttempt::Refused(*blocker));
         }
-        _ => return Ok(FusionAttempt::Refused(None)),
+        other => {
+            log::debug!(
+                "fusion::share: attempt {at} is {:?}, not {:?}",
+                other.and_then(SharedAttempt::root),
+                node.spec().id
+            );
+            return Ok(FusionAttempt::Refused(None));
+        }
     };
-    if entry.root != node.spec().id {
-        log::debug!(
-            "fusion::share: attempt {at} is {:?}, not {:?}",
-            entry.root,
-            node.spec().id
-        );
-        return Ok(FusionAttempt::Refused(None));
-    }
     if entry.kernel.return_type != *return_type {
         log::debug!("fusion::share: slot region {:?} returns another type", entry.root);
         return Ok(FusionAttempt::Refused(None));
@@ -367,6 +384,85 @@ pub(crate) fn reuse(
     Ok(FusionAttempt::Fused(fused))
 }
 
+/// Run `f` inside a nested `Prototype { root, end }` span of an active
+/// `Collect` or `Reuse` share walk, returning the child `SlotShare` (if any).
+fn in_nested_span(
+    ctx: &mut CompileCtx,
+    share: Share,
+    f: impl FnOnce(&mut CompileCtx) -> Result<()>,
+) -> Result<Option<SlotShare>> {
+    match share {
+        Share::Collect { mut attempts, cell, current_node } => {
+            let marker = attempts.len();
+            attempts
+                .push(SharedAttempt::Prototype { root: current_node, end: marker + 1 });
+            let base = marker + 1;
+            let shared_cell = cell.clone();
+            ctx.fusion.share =
+                Some(Share::Collect { attempts, cell, current_node: None });
+            let r = f(ctx);
+            let any = match &mut ctx.fusion.share {
+                Some(Share::Collect { attempts, current_node: cur, .. }) => {
+                    *cur = current_node;
+                    let end = attempts.len();
+                    attempts[marker] =
+                        SharedAttempt::Prototype { root: current_node, end };
+                    attempts[base.min(end)..end].iter().any(SharedAttempt::fused)
+                }
+                _ => false,
+            };
+            r?;
+            Ok(any.then(|| SlotShare::with(shared_cell, base)))
+        }
+        Share::Reuse { table, next, current_node } => {
+            let entries =
+                table.get().expect("prototype walk fills its share table before reuse");
+            if let Some(SharedAttempt::Prototype { root, end }) = entries.get(next)
+                && *root == current_node
+            {
+                let base = next + 1;
+                let end = (*end).min(entries.len());
+                ctx.fusion.share = Some(Share::Reuse {
+                    table: table.clone(),
+                    next: base,
+                    current_node: None,
+                });
+                let r = f(ctx);
+                if let Some(Share::Reuse { next: cur, current_node: cur_node, .. }) =
+                    &mut ctx.fusion.share
+                {
+                    *cur = end;
+                    *cur_node = current_node;
+                }
+                r?;
+                let any = entries[base.min(end)..end].iter().any(SharedAttempt::fused);
+                Ok(any.then(|| SlotShare::with(table, base)))
+            } else {
+                let r = f(ctx);
+                ctx.fusion.share = Some(Share::Reuse { table, next, current_node });
+                r?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Bracket a collection-bodied lambda callee's fusion walk inside an active
+/// `Collect`/`Reuse` walk so `note_skipped` on an unresolved deferred
+/// collection call site jumps past the entire callee span in one step.
+pub(crate) fn in_collection_callee(
+    ctx: &mut CompileCtx,
+    f: impl FnOnce(&mut CompileCtx) -> Result<()>,
+) -> Result<()> {
+    match ctx.fusion.share.take() {
+        None => f(ctx),
+        Some(share) => {
+            let _ = in_nested_span(ctx, share, f)?;
+            Ok(())
+        }
+    }
+}
+
 /// Fuse a collection's prototype through `f`: the table its slots
 /// share, or `None` when no slot would find a kernel in it.
 pub(crate) fn fuse_prototype(
@@ -376,9 +472,11 @@ pub(crate) fn fuse_prototype(
     match ctx.fusion.share.take() {
         None => {
             let cell: Table = Arc::new(OnceLock::new());
-            ctx.fusion.share = Some(Share::Collect { attempts: Vec::new(), cell });
+            ctx.fusion.share =
+                Some(Share::Collect { attempts: Vec::new(), cell, current_node: None });
             let r = f(ctx);
-            let Some(Share::Collect { attempts, cell }) = ctx.fusion.share.take() else {
+            let Some(Share::Collect { attempts, cell, .. }) = ctx.fusion.share.take()
+            else {
                 unreachable!("the walk restores its share")
             };
             r?;
@@ -386,32 +484,7 @@ pub(crate) fn fuse_prototype(
             let _ = cell.set(attempts);
             Ok(any.then(|| SlotShare::with(cell, 0)))
         }
-        Some(Share::Collect { attempts, cell }) => {
-            let base = attempts.len();
-            let shared_cell = cell.clone();
-            ctx.fusion.share = Some(Share::Collect { attempts, cell });
-            f(ctx)?;
-            let any = match &ctx.fusion.share {
-                Some(Share::Collect { attempts, .. }) => {
-                    attempts[base.min(attempts.len())..].iter().any(SharedAttempt::fused)
-                }
-                _ => false,
-            };
-            Ok(any.then(|| SlotShare::with(shared_cell, base)))
-        }
-        Some(Share::Reuse { table, next: base, skipped }) => {
-            ctx.fusion.share =
-                Some(Share::Reuse { table: table.clone(), next: base, skipped });
-            f(ctx)?;
-            let entries =
-                table.get().expect("prototype walk fills its share table before reuse");
-            let end = match &ctx.fusion.share {
-                Some(Share::Reuse { next, .. }) => (*next).min(entries.len()),
-                _ => base,
-            };
-            let any = entries[base.min(end)..end].iter().any(SharedAttempt::fused);
-            Ok(any.then(|| SlotShare::with(table, base)))
-        }
+        Some(share) => in_nested_span(ctx, share, f),
     }
 }
 
@@ -424,7 +497,7 @@ pub(crate) fn fuse_slot(
     f: impl FnOnce(&mut CompileCtx) -> Result<()>,
 ) -> Result<()> {
     let reuse =
-        Share::Reuse { table: share.table.clone(), next: share.base, skipped: false };
+        Share::Reuse { table: share.table.clone(), next: share.base, current_node: None };
     let saved = ctx.fusion.share.replace(reuse);
     let saved_top = ctx.fusion.top_id.replace(top_id);
     let result = f(ctx);
@@ -450,6 +523,12 @@ impl SlotShare {
                     buf.put_u8(0);
                     root.encode(buf)?;
                     blocker.encode(buf)?;
+                    continue;
+                }
+                SharedAttempt::Prototype { root, end } => {
+                    buf.put_u8(2);
+                    root.encode(buf)?;
+                    encode_varint(*end as u64, buf);
                     continue;
                 }
             };
@@ -499,6 +578,12 @@ impl SlotShare {
                     continue;
                 }
                 1 => (),
+                2 => {
+                    let root = Option::<ExprId>::decode(buf)?;
+                    let end = decode_varint(buf)? as usize;
+                    table.push(SharedAttempt::Prototype { root, end });
+                    continue;
+                }
                 _ => return Err(PackError::InvalidFormat),
             }
             let root = ExprId::decode(buf)?;
@@ -543,6 +628,110 @@ impl SlotShare {
                 root, kernel, jit, facts, print,
             )));
         }
+        if base > table.len() {
+            return Err(PackError::InvalidFormat);
+        }
+        for (idx, entry) in table.iter().enumerate() {
+            if let SharedAttempt::Prototype { end, .. } = entry
+                && (*end <= idx || *end > table.len())
+            {
+                return Err(PackError::InvalidFormat);
+            }
+        }
         Ok(Self::with(Arc::new(OnceLock::from(table)), base))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_share_prototype_span_roundtrip_and_validation() {
+        let mut state = crate::rt::GXRt::new_state().unwrap();
+        let outer = ExprId::new();
+        let inner = ExprId::new();
+        let sibling = ExprId::new();
+        let valid = SlotShare::with(
+            Arc::new(OnceLock::from(vec![
+                SharedAttempt::refused(outer, None),
+                SharedAttempt::Prototype { root: Some(inner), end: 3 },
+                SharedAttempt::refused(sibling, None),
+                SharedAttempt::Prototype { root: Some(outer), end: 4 },
+            ])),
+            0,
+        );
+        let mut buf = ImageBuf::default();
+        valid.image_encode(&mut buf).unwrap();
+        let bytes = buf.freeze();
+        let mut slice: &[u8] = &bytes;
+        let decoded = SlotShare::image_decode(&mut state.view(), &mut slice).unwrap();
+        assert!(slice.is_empty());
+        let entries = decoded.table.get().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(
+            entries[1],
+            SharedAttempt::Prototype { root: Some(r), end: 3 } if r == inner
+        ));
+        assert!(matches!(
+            entries[3],
+            SharedAttempt::Prototype { root: Some(r), end: 4 } if r == outer
+        ));
+
+        // Corrupt prototype spans (end <= idx, end > len) and base > len must fail decode.
+        for bad in [
+            SlotShare::with(
+                Arc::new(OnceLock::from(vec![SharedAttempt::Prototype {
+                    root: Some(inner),
+                    end: 0,
+                }])),
+                0,
+            ),
+            SlotShare::with(
+                Arc::new(OnceLock::from(vec![SharedAttempt::Prototype {
+                    root: Some(inner),
+                    end: 5,
+                }])),
+                0,
+            ),
+            SlotShare::with(Arc::new(OnceLock::from(vec![])), 1),
+        ] {
+            let mut buf = ImageBuf::default();
+            bad.image_encode(&mut buf).unwrap();
+            let bytes = buf.freeze();
+            let mut slice: &[u8] = &bytes;
+            assert!(matches!(
+                SlotShare::image_decode(&mut state.view(), &mut slice),
+                Err(PackError::InvalidFormat)
+            ));
+        }
+    }
+
+    #[test]
+    fn note_skipped_jumps_only_matching_prototype_span() {
+        let mut state = crate::rt::GXRt::new_state().unwrap();
+        let inner = ExprId::new();
+        let outer = ExprId::new();
+        let shared = ExprId::new();
+        let table: Table = Arc::new(OnceLock::from(vec![
+            SharedAttempt::Prototype { root: Some(inner), end: 2 },
+            SharedAttempt::refused(shared, None),
+            SharedAttempt::Prototype { root: Some(outer), end: 4 },
+            SharedAttempt::refused(shared, None),
+        ]));
+        state.cx.fusion.share = Some(Share::Reuse {
+            table: table.clone(),
+            next: 0,
+            current_node: Some(outer),
+        });
+        // Mismatched node id must not skip `inner`'s prototype span.
+        note_skipped(&mut state.cx);
+        assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 0, .. })));
+
+        // Matching node id jumps directly past `inner`'s span (0 -> 2).
+        let prev = enter_node(&mut state.cx, inner);
+        note_skipped(&mut state.cx);
+        leave_node(&mut state.cx, prev);
+        assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 2, .. })));
     }
 }

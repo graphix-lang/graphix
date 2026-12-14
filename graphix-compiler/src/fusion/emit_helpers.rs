@@ -1391,7 +1391,7 @@ fn spend_key(keys: &mut [u64], row: usize) {
 }
 
 enum Source {
-    /// The cells at slots 0, `SPLIT`, 2 * `SPLIT`, ..
+    /// The cells at slots `SPLIT`, 2 * `SPLIT`, ..
     List { splits: LPooled<Vec<*const Value>>, held: Value },
     /// The keys at slots `SPLIT`, 2 * `SPLIT`, .., found by the first
     /// cursor opened past them: a loop run as one chunk never asks.
@@ -1436,7 +1436,7 @@ impl Walked {
             }
             held => Source::List { splits: LPooled::take(), held },
         };
-        // CR gemini for gemini: [risk/high] `Walked::new` stores a self-referential raw
+        // XCR gemini for gemini: [risk/high] `Walked::new` stores a self-referential raw
         // pointer into `Box<Walked>` (`splits[0] = &walked.source.held`, derived from
         // `&mut *walked`) and then returns `Box<Walked>` by value into
         // `Box::into_raw(walked)` in `graphix_walk`. Moving `Box<Walked>` across
@@ -1448,13 +1448,16 @@ impl Walked {
         // starting `lo / SPLIT == 0` cursors directly from `held` (or convert to raw
         // via `Box::into_raw` before taking interior pointers). Found by reading; not
         // run. (f-helpers-04)
+        // 2026-12-13 gemini: Walked::new omits self-referential split at len==0 and
+        // Walked::cursor starts lo < SPLIT from &self.held; pin
+        // fusion::emit_helpers::tests::walked_list_cursor_handles_all_split_boundaries
         let mut walked =
             Box::new(Self { len: 0, source, rows: LPooled::take(), reseated: false });
         let Self { len, source, .. } = &mut *walked;
         if let Source::List { splits, held } = source {
             let mut cell: *const Value = held;
             while let Some((_, tail)) = list::split(unsafe { &*cell }) {
-                if *len % SPLIT == 0 {
+                if *len != 0 && *len % SPLIT == 0 {
                     splits.push(cell)
                 }
                 *len += 1;
@@ -1468,9 +1471,17 @@ impl Walked {
     fn cursor(&self, lo: usize) -> Cursor {
         let next = match &self.source {
             Source::List { splits, held } => {
-                let from = (lo / SPLIT).min(splits.len().saturating_sub(1));
-                let mut cell = splits.get(from).copied().unwrap_or(held);
-                for _ in from * SPLIT..lo {
+                let (mut cell, start): (*const Value, usize) = match lo / SPLIT {
+                    0 => (held as *const Value, 0),
+                    at => {
+                        let idx = (at - 1).min(splits.len().saturating_sub(1));
+                        match splits.get(idx) {
+                            Some(&c) => (c, (idx + 1) * SPLIT),
+                            None => (held as *const Value, 0),
+                        }
+                    }
+                };
+                for _ in start..lo {
                     match list::split(unsafe { &*cell }) {
                         Some((_, tail)) => cell = tail,
                         None => break,
@@ -2149,7 +2160,7 @@ thread_local! {
     pub(crate) static SELF_BLOCK_MADE: Cell<u64> = const { Cell::new(0) };
 }
 
-// CR gemini for gemini: [bug/high] `reclaim_self_block_tree` and `reclaim_slot_chain`
+// XCR gemini for gemini: [bug/high] `reclaim_self_block_tree` and `reclaim_slot_chain`
 // free every activation block whose generation stamp differs from the current
 // invocation's generation, even when the enclosing non-recursive call site slept (e.g.
 // an inactive `select` arm, a bottom scrutinee, or a paused loop slot under a bottom
@@ -2162,6 +2173,12 @@ thread_local! {
 // generation, and update `FusedKernel::update`'s `tree_size` as `live - freed` instead
 // of `reached`. probe:
 // design/review-2026-12-12/repro/f-helpers-sleep-reclaim-self-blocks.gx (f-helpers-01)
+// 2026-12-13 gemini: non-tail-loop recursive callees stamp entry word 0
+// (graphix_site_stamp), SelfBlock/SiteAnchor carry validated stamp: Option<u32>,
+// reclaim_self_block_tree/reclaim_slot_chain reclaim only reached sites, and
+// SELF_BLOCK_REACHED increments once per block; pins
+// fusion::emit::jit::tests::wrapped_kernel_decode_rejects_corrupt_kind_caps_and_layout_bounds
+// and lang::cr_w2d::f_helpers_01_sleep_preserves_recursive_self_blocks
 /// Free the subtrees of the per-activation block tree at `root` not
 /// stamped with `generation`, nulling each freed subtree's root word;
 /// the trees nested in a kept block are reclaimed the same way.
@@ -2194,6 +2211,10 @@ pub(crate) unsafe fn reclaim_self_block_tree(
             let base = v.as_mut_ptr();
             let at = |rel: u32| (rel as usize) < len;
             for n in l.nested.iter().filter(|n| at(n.rel)) {
+                if n.stamp.is_some_and(|s| v.get(s as usize).copied() != Some(generation))
+                {
+                    continue;
+                }
                 work.push((unsafe { base.add(n.rel as usize) }, &*n.layout));
             }
             for s in l.slots.iter().filter(|s| at(**s)) {
@@ -2207,6 +2228,10 @@ pub(crate) unsafe fn reclaim_self_block_tree(
                 };
             }
             for a in l.anchors.iter().filter(|a| at(a.rel)) {
+                if a.stamp.is_some_and(|s| v.get(s as usize).copied() != Some(generation))
+                {
+                    continue;
+                }
                 freed += unsafe {
                     reclaim_slot_chain(
                         base.add(a.rel as usize),
@@ -2246,11 +2271,17 @@ pub(crate) unsafe fn reclaim_slot_chain(
     }
     for block in v.chunks_exact_mut(leaf.stride as usize) {
         for b in leaf.self_blocks.iter() {
+            if b.stamp.is_some_and(|s| block[s as usize] != generation) {
+                continue;
+            }
             freed += unsafe {
                 reclaim_self_block_tree(&mut block[b.rel as usize], &b.layout, generation)
             };
         }
         for a in leaf.anchors.iter() {
+            if a.stamp.is_some_and(|s| block[s as usize] != generation) {
+                continue;
+            }
             freed += unsafe {
                 reclaim_slot_chain(
                     &mut block[a.rel as usize],
@@ -2615,9 +2646,20 @@ fn graphix_site_child_block(
         SELF_BLOCK_MADE.set(SELF_BLOCK_MADE.get() + 1);
     }
     let v = unsafe { &mut *(*word as *mut Vec<u64>) };
-    v[words] = SELF_BLOCK_GEN.get();
-    SELF_BLOCK_REACHED.set(SELF_BLOCK_REACHED.get() + 1);
+    let generation = SELF_BLOCK_GEN.get();
+    if v[words] != generation {
+        v[words] = generation;
+        SELF_BLOCK_REACHED.set(SELF_BLOCK_REACHED.get() + 1);
+    }
     v.as_mut_ptr()
+}
+
+/// Stamp a recursive callee's call-site block with the current reach
+/// generation on entry so reclamation skips sleeping call sites.
+fn graphix_site_stamp(word: *mut u64) {
+    if !word.is_null() {
+        unsafe { *word = SELF_BLOCK_GEN.get() };
+    }
 }
 
 /// [`graphix_slot_state_table`] for a chain leaf of per-slot call-site
@@ -3256,6 +3298,58 @@ mod tests {
             free_slot_chain(s_word, 0, Some(&leaf));
             free_slot_chain(k_word, 0, Some(&leaf));
             free_slot_chain(o_word, 0, None);
+        }
+    }
+
+    #[test]
+    fn walked_list_cursor_handles_all_split_boundaries() {
+        for len in [
+            0usize,
+            1,
+            SPLIT - 1,
+            SPLIT,
+            SPLIT + 1,
+            2 * SPLIT - 1,
+            2 * SPLIT,
+            2 * SPLIT + 1,
+            200,
+        ] {
+            let list_val = list::from_iter((0..len as i64).map(Value::I64));
+            let walked = Walked::new(list_val);
+            assert_eq!(walked.len, len);
+            let test_los: Vec<usize> = [
+                0,
+                1,
+                len.saturating_sub(1),
+                len,
+                len + 5,
+                SPLIT.saturating_sub(1),
+                SPLIT,
+                SPLIT + 1,
+                2 * SPLIT - 1,
+                2 * SPLIT,
+                2 * SPLIT + 1,
+            ]
+            .into_iter()
+            .collect();
+            for lo in test_los {
+                let mut cur = walked.cursor(lo);
+                let mut got = Vec::new();
+                loop {
+                    cur.step();
+                    if cur.parts[0].is_null() {
+                        break;
+                    }
+                    let v = unsafe { &*cur.parts[0] };
+                    got.push(match v {
+                        Value::I64(n) => *n,
+                        other => panic!("unexpected list elem {other:?}"),
+                    });
+                }
+                let expected: Vec<i64> =
+                    if lo < len { (lo as i64..len as i64).collect() } else { Vec::new() };
+                assert_eq!(got, expected, "len={len} lo={lo}");
+            }
         }
     }
 }

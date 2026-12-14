@@ -12,7 +12,7 @@ use crate::{
         lowering::formal_arg,
     },
     node::{callsite::CallSite, select::Select},
-    typ::Type,
+    typ::{Brief, Type},
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
@@ -107,9 +107,8 @@ pub(crate) fn emit_block_node(
 /// never a passthrough (the passthrough is a use-after-free).
 fn emit_owned_node(cx: &mut BodyCx, node: &Node) -> Result<CompiledExpr> {
     let cv = node.emit_clif(cx)?;
-    let src = node_composite_source(node);
-    let frozen = kernel_abi::freeze_for_abi_normalized(node.typ());
-    match frozen.as_ref().and_then(|t| kernel_abi::abi_kind(t)) {
+    let src = node_composite_source(cx, node);
+    match cx.node_kind(node.typ()) {
         Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
             let v = ensure_owned_composite_src(cx, src, cv.payload)?;
             Ok(CompiledExpr::new(cv.disc, v))
@@ -126,7 +125,7 @@ fn emit_owned_node(cx: &mut BodyCx, node: &Node) -> Result<CompiledExpr> {
         None => bail!(
             "emit_clif: a result of type {} doesn't classify — can't make it \
              outlive what it borrows",
-            node.typ()
+            Brief(node.typ())
         ),
     }
 }
@@ -214,7 +213,7 @@ pub(super) fn emit_body_tail(cx: &mut BodyCx, node: &Node, ret: &Type) -> Result
         TailPosition::Leaf(n) => {
             if let NodeView::Never(nv) = n.view() {
                 let kind = kernel_abi::abi_kind(ret)
-                    .ok_or_else(|| anyhow!("emit_clif: no never of {ret}"))?;
+                    .ok_or_else(|| anyhow!("emit_clif: no never of {}", Brief(ret)))?;
                 let cv = emit_never(cx, &nv.n, kind)?;
                 return emit_kernel_return(cx, ret, cv, CompositeSource::Owned);
             }
@@ -436,7 +435,7 @@ pub(super) fn emit_discard_result(
     node: &Node,
     cv: CompiledExpr,
 ) -> Result<()> {
-    let source = node_composite_source(node);
+    let source = node_composite_source(cx, node);
     match cx.node_kind(node.typ()) {
         Some(kind) => match owned_drop_kind(kind, source) {
             Some(k) => emit_owned_drop(cx.b, cx.ctx, k, cv),
@@ -445,7 +444,7 @@ pub(super) fn emit_discard_result(
         None if source == CompositeSource::Owned => bail!(
             "emit_clif: discarded result of type {} doesn't classify — can't \
              drop it",
-            node.typ()
+            Brief(node.typ())
         ),
         None => Ok(()),
     }
@@ -578,7 +577,7 @@ fn emit_qop_always_bad(
     let is_err = cx.b.ins().icmp_imm_s(IntCC::Equal, clean, sink.bad_disc());
     let fresh = is_fresh(cx.b, cv.disc);
     let deliverable = cx.b.ins().band(is_err, fresh);
-    let inner_owned = node_composite_source(inner) == CompositeSource::Owned;
+    let inner_owned = node_composite_source(cx, inner) == CompositeSource::Owned;
     emit_qop_error_disposal(cx, sink, deliverable, clean, cv.payload, inner_owned)?;
     emit_bottom_placeholder_of_kind(cx, stripped_kind(result_typ), cv.disc)
 }
@@ -608,7 +607,7 @@ pub(crate) fn emit_qop_node(
     let Some(inner_typ) = kernel_abi::freeze_for_abi_normalized(inner.typ()) else {
         return Err(anyhow!(
             "emit_clif: `?` inner type {} doesn't freeze concrete",
-            inner.typ()
+            Brief(inner.typ())
         ));
     };
     let marker = sink.marker();
@@ -627,7 +626,7 @@ pub(crate) fn emit_qop_node(
             return emit_owned_node(cx, inner);
         }
         if !type_always(&inner_typ, marker) {
-            // CR gemini for gemini: [bug/high] When `TypeMemo::frozen` declines a large
+            // XCR gemini for gemini: [bug/high] When `TypeMemo::frozen` declines a large
             // DAG type exceeding `FUSION_SIZE_CAP`, `emit_qop_node` (and sibling
             // `emit_clif` bailouts in `emit_select_node`, `classify_select_scrutinee`,
             // `emit_select_value_arm`, `emit_structure_cond`, and
@@ -640,17 +639,22 @@ pub(crate) fn emit_qop_node(
             // `frozen_or_blocked` in `fusion::lowering`. probe:
             // design/review-2026-12-12/repro/t-typ-mod-emit-qop-unbounded-type-format.sh
             // (t-typ-mod-09)
+            // 2026-12-13 gemini: wrapped Type format arguments in fusion bailout
+            // messages (flow.rs, select.rs, call.rs, nodes.rs, scaffold.rs, jit.rs) with
+            // Brief(...); pin
+            // lang::cr_w2d::t_typ_mod_09_qop_huge_dag_type_compiles_bounded
             return Err(anyhow!(
-                "emit_clif: `?`/`$` inner type {inner_typ} can be {marker:?} \
-                 but is not a two member union — node-walk handles it"
+                "emit_clif: `?`/`$` inner type {} can be {marker:?} \
+                 but is not a two member union — node-walk handles it",
+                Brief(&inner_typ)
             ));
         }
         return emit_qop_always_bad(cx, inner, result_typ, sink);
     }
     let Some(success_typ) = kernel_abi::freeze_for_abi_normalized(result_typ) else {
         return Err(anyhow!(
-            "emit_clif: `?` result type {:?} doesn't freeze concrete",
-            result_typ
+            "emit_clif: `?` result type {} doesn't freeze concrete",
+            Brief(result_typ)
         ));
     };
     let cv = inner.emit_clif(cx)?;
@@ -668,7 +672,7 @@ pub(crate) fn emit_qop_node(
         // ValError even for a scalar success, so an owned error must be
         // disposed or it leaks once per cycle.
         Some(AbiKind::Scalar(p)) => {
-            let inner_owned = node_composite_source(inner) == CompositeSource::Owned;
+            let inner_owned = node_composite_source(cx, inner) == CompositeSource::Owned;
             let err_block = cx.b.create_block();
             let after = cx.b.create_block();
             cx.b.ins().brif(is_err, err_block, &[], after, &[]);
@@ -700,7 +704,7 @@ pub(crate) fn emit_qop_node(
             let is_string = k == AbiKind::String;
             let base_disc =
                 if is_string { value_disc::STRING } else { value_disc::ARRAY };
-            let inner_owned = node_composite_source(inner) == CompositeSource::Owned;
+            let inner_owned = node_composite_source(cx, inner) == CompositeSource::Owned;
             let bad_bl = cx.b.create_block();
             let continue_block = cx.b.create_block();
             let qmerge = cx.b.create_block();
@@ -754,7 +758,7 @@ pub(crate) fn emit_qop_node(
         // The non-error Value is the result; the bad path continues on a
         // tainted Null placeholder.
         Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value | AbiKind::Null) => {
-            let src = node_composite_source(inner);
+            let src = node_composite_source(cx, inner);
             let inner_owned = src == CompositeSource::Owned;
             let bad_bl = cx.b.create_block();
             let continue_block = cx.b.create_block();
@@ -784,9 +788,10 @@ pub(crate) fn emit_qop_node(
             // A dropped error is a fresh bottom.
             Ok(CompiledExpr::new(params[0], params[1]))
         }
-        Some(AbiKind::Unit) | None => {
-            Err(anyhow!("emit_clif: `?` with unsupported success type {}", success_typ))
-        }
+        Some(AbiKind::Unit) | None => Err(anyhow!(
+            "emit_clif: `?` with unsupported success type {}",
+            Brief(&success_typ)
+        )),
     }
 }
 

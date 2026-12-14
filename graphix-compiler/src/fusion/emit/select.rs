@@ -15,7 +15,7 @@ use crate::{
         select::Select,
     },
     stack,
-    typ::{Type, bounds::union_of},
+    typ::{Brief, Type, bounds::union_of},
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
@@ -23,6 +23,7 @@ use compact_str::format_compact;
 use cranelift_codegen::ir::{
     Block, BlockArg, InstBuilder, Value as ClifValue, condcodes::IntCC, types,
 };
+use cranelift_frontend::FunctionBuilder;
 use netidx_value::{Typ, Value};
 use smallvec::SmallVec;
 use triomphe::Arc;
@@ -46,7 +47,7 @@ use super::{
     scalar::{
         ElementRead, cast_u64_to_prim, compile_cmp, compile_const, element_read_helper,
         prim_to_clif, scalar_to_payload_i64, struct_get_helper, valarray_get_helper,
-        variant_payload_helper,
+        variant_payload_helper, zero_const,
     },
 };
 
@@ -257,7 +258,10 @@ pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<Compiled
     }
     let result_typ =
         kernel_abi::freeze_for_abi_normalized(sel.typ()).ok_or_else(|| {
-            anyhow!("emit_clif: select result type {} doesn't freeze concrete", sel.typ())
+            anyhow!(
+                "emit_clif: select result type {} doesn't freeze concrete",
+                Brief(sel.typ())
+            )
         })?;
     let merge_shape = match kernel_abi::abi_kind(&result_typ) {
         Some(AbiKind::Scalar(p)) => SelectMerge::Scalar(p),
@@ -361,7 +365,7 @@ pub(super) fn classify_select_scrutinee(
 ) -> Result<(SelectScrut, Type, Option<ScrutDrop>)> {
     let typ = sel.arg.node.typ();
     let scrut_typ = kernel_abi::freeze_for_abi_normalized(typ).ok_or_else(|| {
-        anyhow!("emit_clif: select scrutinee type {typ} doesn't freeze concrete")
+        anyhow!("emit_clif: select scrutinee type {} doesn't freeze concrete", Brief(typ))
     })?;
     classify_scrutinee(cx, &sel.arg.node, scrut_typ, sel.spec.id)
 }
@@ -378,11 +382,14 @@ pub(super) fn emit_let_binds(
     value: &Node,
     id: ExprId,
 ) -> Result<()> {
-    let typ = freeze_node_typ(cx.ctx, typ)
-        .ok_or_else(|| anyhow!("emit_clif: let pattern type {typ} doesn't freeze"))?;
+    let typ = freeze_node_typ(cx.ctx, typ).ok_or_else(|| {
+        anyhow!("emit_clif: let pattern type {} doesn't freeze", Brief(typ))
+    })?;
     let (scrut, scrut_typ, _kept) = classify_scrutinee(cx, value, typ, id)?;
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-    emit_structure_cond(cx, pattern, &scrut_typ, false, scrut, &scrut_typ, &mut binds)?;
+    emit_structure_cond(
+        cx, pattern, &scrut_typ, false, scrut, &scrut_typ, true, &mut binds,
+    )?;
     install_arm_binds(cx, &binds, scrut, None)
 }
 
@@ -398,7 +405,7 @@ pub(super) fn emit_composite_binds(
 ) -> Result<()> {
     let scrut = SelectScrut::Composite { disc, ptr, exact: true };
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-    emit_structure_cond(cx, pattern, typ, false, scrut, typ, &mut binds)?;
+    emit_structure_cond(cx, pattern, typ, false, scrut, typ, true, &mut binds)?;
     install_arm_binds(cx, &binds, scrut, None)
 }
 
@@ -531,7 +538,8 @@ fn emit_composite_pattern_cond_inner(
                         }
                         t => Err(anyhow!(
                             "emit_clif: tuple pattern over non-tuple \
-                             scrutinee {t}"
+                             scrutinee {}",
+                            Brief(t)
                         )),
                     }
                 } else {
@@ -539,7 +547,8 @@ fn emit_composite_pattern_cond_inner(
                         Type::Array(t) => Ok((**t).clone()),
                         t => Err(anyhow!(
                             "emit_clif: slice pattern over non-array \
-                             scrutinee {t}"
+                             scrutinee {}",
+                            Brief(t)
                         )),
                     }
                 }
@@ -575,7 +584,8 @@ fn emit_composite_pattern_cond_inner(
                 Type::Array(t) => (**t).clone(),
                 t => {
                     return Err(anyhow!(
-                        "emit_clif: slice pattern over non-array scrutinee {t}"
+                        "emit_clif: slice pattern over non-array scrutinee {}",
+                        Brief(t)
                     ));
                 }
             };
@@ -607,7 +617,8 @@ fn emit_composite_pattern_cond_inner(
                 Type::Array(t) => (**t).clone(),
                 t => {
                     return Err(anyhow!(
-                        "emit_clif: slice pattern over non-array scrutinee {t}"
+                        "emit_clif: slice pattern over non-array scrutinee {}",
+                        Brief(t)
                     ));
                 }
             };
@@ -636,7 +647,8 @@ fn emit_composite_pattern_cond_inner(
                 Type::Struct(flds) => flds,
                 t => {
                     return Err(anyhow!(
-                        "emit_clif: struct pattern over non-struct scrutinee {t}"
+                        "emit_clif: struct pattern over non-struct scrutinee {}",
+                        Brief(t)
                     ));
                 }
             };
@@ -808,7 +820,10 @@ fn emit_leaf_cond_inner(
         StructPatternNode::Ignore => None,
         StructPatternNode::Bind(id) => {
             let kind = payload_local_kind(typ).ok_or_else(|| {
-                anyhow!("emit_clif: select pattern leaf bind {typ:?} not lowerable")
+                anyhow!(
+                    "emit_clif: select pattern leaf bind {} not lowerable",
+                    Brief(typ)
+                )
             })?;
             binds.push(at.bind(*id, typ, kind));
             None
@@ -816,7 +831,7 @@ fn emit_leaf_cond_inner(
         StructPatternNode::Literal { all: Some(id), value } => {
             let lit = Type::of_literal(value)?;
             let kind = payload_local_kind(&lit).ok_or_else(|| {
-                anyhow!("emit_clif: select pattern capture {lit:?} not lowerable")
+                anyhow!("emit_clif: select pattern capture {} not lowerable", Brief(&lit))
             })?;
             binds.push(at.bind(*id, &lit, kind));
             let bare = StructPatternNode::Literal { all: None, value: value.clone() };
@@ -1071,8 +1086,9 @@ fn emit_value_leaf_cond(
                     None => match composite_member(cx, alt, None, typ) {
                         Some(member) => (member, false),
                         None => bail!(
-                            "emit_clif: slice/tuple/struct select pattern over {typ} \
-                             not lowerable"
+                            "emit_clif: slice/tuple/struct select pattern over {} \
+                             not lowerable",
+                            Brief(typ)
                         ),
                     },
                 };
@@ -1081,7 +1097,7 @@ fn emit_value_leaf_cond(
                     emit_composite_pattern_cond(cx, ptr, &member, alt, true, &mut binds)?;
                 Some(cx.b.ins().band(test, c))
             }
-            // CR gemini for gemini: [bug/critical] `emit_value_leaf_cond` forwards
+            // XCR gemini for gemini: [bug/critical] `emit_value_leaf_cond` forwards
             // `exact` for composite alternatives, but for non-composite alternatives it
             // passes `scrut_typ = typ` into `emit_structure_cond`, discarding `exact =
             // false`. For a nested variant or list alternative inside a non-binding
@@ -1096,7 +1112,13 @@ fn emit_value_leaf_cond(
             // to `true`. probe:
             // design/review-2026-12-12/repro/f-select-nonbinding-or-exact-loss.gx
             // (f-select-01)
-            false => emit_structure_cond(cx, alt, typ, false, scrut, typ, &mut binds)?,
+            // 2026-12-13 gemini: threaded exact: bool through
+            // emit_structure_cond/emit_member_cond so non-binding or-branches preserve
+            // exact=false across composite, variant, and list leaves; pin
+            // lang::cr_w2d::f_select_01_nonbinding_or_inexact_leaf
+            false => {
+                emit_structure_cond(cx, alt, typ, false, scrut, typ, exact, &mut binds)?
+            }
         };
         let c = match c {
             Some(c) => c,
@@ -1132,7 +1154,9 @@ fn emit_arm_condition(
         let pred = &pat.type_predicate;
         let nomatch = match nomatch {
             Some(b) => NoMatch::Fail(b),
-            None => NoMatch::Placeholders(cx.b.ins().iconst(types::I64, STALE)),
+            None => {
+                NoMatch::Placeholders(cx.b.ins().band_imm_u(scrut.disc(), STALE | MOVED))
+            }
         };
         let mut alt = |cx: &mut BodyCx, k: usize| {
             emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ)
@@ -1184,7 +1208,7 @@ pub(super) fn emit_select_arms(
         })
         .collect();
     let Some(last) = live.iter().rposition(|l| *l) else {
-        bail!("emit_clif: no select arm can match {scrut_typ}")
+        bail!("emit_clif: no select arm can match {}", Brief(scrut_typ))
     };
     // At any read this holds the fold over exactly the consultation
     // points control flow executed.
@@ -1321,7 +1345,10 @@ fn emit_guard_eff(cx: &mut BodyCx, guard: &Node, gcv: CompiledExpr) -> Result<Cl
         Some(AbiKind::Unit) => Ok(cx.b.ins().iconst(types::I8, 0)),
         _ => Err(fusion::blocker(
             guard.spec(),
-            format_compact!("emit_clif: select guard of non-bool type {}", guard.typ()),
+            format_compact!(
+                "emit_clif: select guard of non-bool type {}",
+                Brief(guard.typ())
+            ),
         )),
     }
 }
@@ -1400,6 +1427,10 @@ fn emit_arm_cond(
     scrut_typ: &Type,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<(Option<ClifValue>, Option<ClifValue>)> {
+    let exact = match scrut {
+        SelectScrut::Composite { exact, .. } => exact,
+        _ => true,
+    };
     let member_test = match scrut {
         SelectScrut::Composite { .. } => !type_test_is_trivial(cx, pat, scrut_typ),
         _ => pat.explicit_type_predicate,
@@ -1412,6 +1443,7 @@ fn emit_arm_cond(
             pat.explicit_type_predicate,
             scrut,
             scrut_typ,
+            exact,
             binds,
         )?
     {
@@ -1425,6 +1457,7 @@ fn emit_arm_cond(
         tcond.is_some(),
         scrut,
         scrut_typ,
+        exact,
         binds,
     )?;
     Ok((tcond, scond))
@@ -1457,9 +1490,9 @@ fn emit_predicate_test(
     } else {
         let pred = freeze_node_typ(cx.ctx, &pat.type_predicate).ok_or_else(|| {
             anyhow!(
-                "emit_clif: select type predicate {:?} doesn't \
+                "emit_clif: select type predicate {} doesn't \
                          freeze concrete",
-                pat.type_predicate
+                Brief(&pat.type_predicate)
             )
         })?;
         match &pred {
@@ -1548,27 +1581,35 @@ fn emit_predicate_test(
                             (Some(_), _, None) => {
                                 return Err(anyhow!(
                                     "emit_clif: non-register type predicate \
-                                     {pred} over {scrut_typ} not lowerable"
+                                     {} over {} not lowerable",
+                                    Brief(&pred),
+                                    Brief(scrut_typ)
                                 ));
                             }
                             (None, ..) => {
                                 return Err(anyhow!(
                                     "emit_clif: Nullable scrutinee \
-                                     {scrut_typ} has no marker shape"
+                                     {} has no marker shape",
+                                    Brief(scrut_typ)
                                 ));
                             }
                         }
                     }
                     _ => {
                         return Err(anyhow!(
-                            "emit_clif: type predicate {pred} over \
-                                 scrutinee {scrut_typ} not lowerable"
+                            "emit_clif: type predicate {} over \
+                                 scrutinee {} not lowerable",
+                            Brief(&pred),
+                            Brief(scrut_typ)
                         ));
                     }
                 }
             }
             _ => {
-                return Err(anyhow!("emit_clif: type predicate {pred} not lowerable"));
+                return Err(anyhow!(
+                    "emit_clif: type predicate {} not lowerable",
+                    Brief(&pred)
+                ));
             }
         }
     })
@@ -1595,7 +1636,7 @@ fn emit_null_cond(cx: &mut BodyCx, scrut: SelectScrut, typ: &Type) -> Result<Cli
         SelectScrut::Value { kind: ValueKind::Nullable, .. }
             if kernel_abi::nullable_error_marked(typ) != Some(false) =>
         {
-            bail!("emit_clif: null predicate over a result union {typ}")
+            bail!("emit_clif: null predicate over a result union {}", Brief(typ))
         }
         SelectScrut::Value {
             kind: ValueKind::Nullable | ValueKind::Value, disc, ..
@@ -1603,7 +1644,7 @@ fn emit_null_cond(cx: &mut BodyCx, scrut: SelectScrut, typ: &Type) -> Result<Cli
             let disc = clean_disc(cx.b, disc);
             Ok(cx.b.ins().icmp_imm_s(IntCC::Equal, disc, value_disc::NULL))
         }
-        _ => bail!("emit_clif: null predicate over {typ}"),
+        _ => bail!("emit_clif: null predicate over {}", Brief(typ)),
     }
 }
 
@@ -1645,16 +1686,18 @@ fn list_pattern_type(cx: &BodyCx, scrut_typ: &Type) -> Result<(Type, bool)> {
     let mut elems: SmallVec<[Type; 2]> = SmallVec::new();
     for m in members.iter() {
         let frozen = freeze_node_typ(cx.ctx, m).ok_or_else(|| {
-            anyhow!("emit_clif: list pattern over non-list {scrut_typ}")
+            anyhow!("emit_clif: list pattern over non-list {}", Brief(scrut_typ))
         })?;
         match &frozen {
-            Type::Any => bail!("emit_clif: list pattern over {scrut_typ} not lowerable"),
+            Type::Any => {
+                bail!("emit_clif: list pattern over {} not lowerable", Brief(scrut_typ))
+            }
             Type::List(et) => elems.push((**et).clone()),
             _ => (),
         }
     }
     if elems.is_empty() {
-        bail!("emit_clif: list pattern over non-list {scrut_typ}");
+        bail!("emit_clif: list pattern over non-list {}", Brief(scrut_typ));
     }
     Ok((Type::List(Gc::new(union_of(elems))), false))
 }
@@ -1673,7 +1716,9 @@ fn emit_list_pattern_cond(
             Some(Type::List(et)) => Some((**et).clone()),
             _ => None,
         })
-        .ok_or_else(|| anyhow!("emit_clif: list pattern over non-list {list_typ}"))?;
+        .ok_or_else(|| {
+            anyhow!("emit_clif: list pattern over non-list {}", Brief(list_typ))
+        })?;
     let (all, elems, exact, tail) = match pat {
         StructPatternNode::Slice { kind: SliceKind::List, all, binds: pb } => {
             (all, pb, true, None)
@@ -1752,6 +1797,22 @@ fn owned_list_head(
 }
 
 /// Install an arm's `binds` into the env.
+fn cast_u64_to_prim_checked(
+    b: &mut FunctionBuilder,
+    disc: ClifValue,
+    raw: ClifValue,
+    prim: PrimType,
+) -> ClifValue {
+    let mut value = cast_u64_to_prim(b, raw, prim);
+    if prim == PrimType::Bool {
+        let cd = clean_disc(b, disc);
+        let is_bool = b.ins().icmp_imm_s(IntCC::Equal, cd, value_disc::BOOL);
+        let zero = zero_const(b, prim);
+        value = b.ins().select(is_bool, value, zero);
+    }
+    value
+}
+
 /// `mask` is the arm's pattern condition when the caller has NOT
 /// branched on it (the guard prologue); the take chain installs
 /// inside the matched block and passes `None`.
@@ -1781,7 +1842,8 @@ fn install_arm_binds(
                 (*id, scalar_disc(cx.b, prim), value, LocalKind::Scalar(prim))
             }
             SelectArmBind::Value { id, kind: LocalKind::Scalar(prim) } => {
-                let value = cast_u64_to_prim(cx.b, value_payload()?, *prim);
+                let value =
+                    cast_u64_to_prim_checked(cx.b, sdisc, value_payload()?, *prim);
                 (*id, scalar_disc(cx.b, *prim), value, LocalKind::Scalar(*prim))
             }
             SelectArmBind::Value { id, kind } => {
@@ -1816,8 +1878,8 @@ fn install_arm_binds(
                 let (d, p) = match *kind {
                     LocalKind::Scalar(p) => {
                         let call = cx.call_helper("graphix_list_head_borrowed", &args)?;
-                        let raw = call[1];
-                        // CR gemini for gemini: [bug/critical] `install_arm_binds`
+                        let (hdisc, raw) = (call[0], call[1]);
+                        // XCR gemini for gemini: [bug/critical] `install_arm_binds`
                         // calls `cast_u64_to_prim` for `PrimType::Bool` without
                         // checking `clean_disc == value_disc::BOOL` in both
                         // `SelectArmBind::ListHead` (on `graphix_list_head_borrowed`'s
@@ -1837,7 +1899,15 @@ fn install_arm_binds(
                         // probe:
                         // design/review-2026-12-12/repro/f-select-list-head-bool-ub.sh
                         // (f-select-02)
-                        (scalar_disc(cx.b, p), cast_u64_to_prim(cx.b, raw, p))
+                        // 2026-12-13 gemini: install_arm_binds uses
+                        // cast_u64_to_prim_checked checking clean_disc ==
+                        // value_disc::BOOL before materializing PrimType::Bool in
+                        // SelectArmBind::Value/ListHead; pin
+                        // lang::cr_w2d::f_select_02_or_bind_list_head_nonbool
+                        (
+                            scalar_disc(cx.b, p),
+                            cast_u64_to_prim_checked(cx.b, hdisc, raw, p),
+                        )
                     }
                     LocalKind::Composite => {
                         owned_list_head(cx, OwnedKind::Composite, &args)?
@@ -1883,7 +1953,7 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
-                // CR gemini for gemini: [bug/high] `SelectArmBind::Or` in
+                // XCR gemini for gemini: [bug/high] `SelectArmBind::Or` in
                 // `install_arm_binds` masks `sdisc` with `STALE` instead of `STALE |
                 // MOVED` when constructing `NoMatch::Placeholders` (unlike
                 // `emit_select_node`, which preserves `STALE | MOVED`). When an
@@ -1896,7 +1966,10 @@ fn install_arm_binds(
                 // MOVED`. probe:
                 // design/review-2026-12-12/repro/f-select-nested-or-drops-moved.gx
                 // (f-select-03)
-                let stale = cx.b.ins().band_imm_u(sdisc, STALE);
+                // 2026-12-13 gemini: SelectArmBind::Or and emit_arm_condition
+                // placeholder masks preserve STALE|MOVED on tainted scrutinees; pin
+                // lang::cr_w2d::f_select_03_nested_or_bind_propagates_moved_bottom
+                let stale = cx.b.ins().band_imm_u(sdisc, STALE | MOVED);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());
                 stack::ensure_sufficient(|| {
@@ -1927,7 +2000,10 @@ fn emit_select_value_arm(
 ) -> Result<()> {
     let body_frozen =
         kernel_abi::freeze_for_abi_normalized(body.typ()).ok_or_else(|| {
-            anyhow!("emit_clif: select arm type {} doesn't freeze concrete", body.typ())
+            anyhow!(
+                "emit_clif: select arm type {} doesn't freeze concrete",
+                Brief(body.typ())
+            )
         })?;
     // A never arm's fire follows the scrutinee and consulted guards,
     // independent of its arguments' fires. Its arguments still run.
@@ -1969,8 +2045,9 @@ fn emit_select_arm_value(
         SelectMerge::Scalar(rp) => {
             if kernel_abi::scalar_prim(body_frozen) != Some(rp) {
                 bail!(
-                    "emit_clif: select arm type {body_frozen:?} doesn't match the \
-                     scalar merge {rp:?}"
+                    "emit_clif: select arm type {} doesn't match the \
+                     scalar merge {rp:?}",
+                    Brief(body_frozen)
                 );
             }
             let cv = body.emit_clif(cx)?;
@@ -1986,20 +2063,25 @@ fn emit_select_arm_value(
                 Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct)
             ) {
                 bail!(
-                    "emit_clif: select arm type {body_frozen:?} doesn't match the \
-                     composite merge"
+                    "emit_clif: select arm type {} doesn't match the \
+                     composite merge",
+                    Brief(body_frozen)
                 );
             }
             let cv = body.emit_clif(cx)?;
-            let v =
-                ensure_owned_composite_src(cx, node_composite_source(body), cv.payload)?;
+            let v = ensure_owned_composite_src(
+                cx,
+                node_composite_source(cx, body),
+                cv.payload,
+            )?;
             (cv.disc, v)
         }
         SelectMerge::String => {
             if body_kind != Some(AbiKind::String) {
                 bail!(
-                    "emit_clif: select arm type {body_frozen:?} doesn't match the \
-                     string merge"
+                    "emit_clif: select arm type {} doesn't match the \
+                     string merge",
+                    Brief(body_frozen)
                 );
             }
             let cv = body.emit_clif(cx)?;
@@ -2038,14 +2120,15 @@ fn bind_scrut(
         // defaults on a mismatch), so a bind needs no test of its own:
         // the chain took this arm.
         SelectScrut::Value { kind: ValueKind::Nullable, .. } => {
-            let typ = kernel_abi::freeze_for_abi(typ);
-            match typ.as_ref().and_then(kernel_abi::scalar_prim) {
+            let frozen = kernel_abi::freeze_for_abi(typ);
+            match frozen.as_ref().and_then(kernel_abi::scalar_prim) {
                 Some(prim) => SelectArmBind::Value { id, kind: LocalKind::Scalar(prim) },
                 None => {
-                    let kind = typ.as_ref().and_then(owned_kind).ok_or_else(|| {
+                    let kind = frozen.as_ref().and_then(owned_kind).ok_or_else(|| {
                         anyhow!(
-                            "emit_clif: nullable scrutinee bind predicate {typ:?} \
-                             not lowerable"
+                            "emit_clif: nullable scrutinee bind predicate {} \
+                             not lowerable",
+                            Brief(typ)
                         )
                     })?;
                     SelectArmBind::Value { id, kind: kind.into() }
@@ -2054,9 +2137,9 @@ fn bind_scrut(
         }
         // the whole value, cloned out as an owned local of the bind's kind
         SelectScrut::Value { .. } => {
-            let typ = kernel_abi::freeze_for_abi_normalized(typ);
-            let kind = typ.as_ref().and_then(payload_local_kind).ok_or_else(|| {
-                anyhow!("emit_clif: scrutinee bind of type {typ:?} not lowerable")
+            let frozen = kernel_abi::freeze_for_abi_normalized(typ);
+            let kind = frozen.as_ref().and_then(payload_local_kind).ok_or_else(|| {
+                anyhow!("emit_clif: scrutinee bind of type {} not lowerable", Brief(typ))
             })?;
             SelectArmBind::Value { id, kind }
         }
@@ -2077,11 +2160,15 @@ fn emit_structure_cond(
     has_tcond: bool,
     scrut: SelectScrut,
     scrut_typ: &Type,
+    exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<ClifValue>> {
     if let StructPatternNode::Literal { all: Some(id), value } = sp {
         if let SelectScrut::Composite { .. } = scrut {
-            bail!("emit_clif: a literal's capture over the composite {scrut_typ}")
+            bail!(
+                "emit_clif: a literal's capture over the composite {}",
+                Brief(scrut_typ)
+            )
         }
         binds.push(bind_scrut(*id, &Type::of_literal(value)?, scrut, scrut_typ)?)
     }
@@ -2110,7 +2197,8 @@ fn emit_structure_cond(
             }
             _ => {
                 return Err(anyhow!(
-                    "emit_clif: a string literal pattern over {scrut_typ}"
+                    "emit_clif: a string literal pattern over {}",
+                    Brief(scrut_typ)
                 ));
             }
         },
@@ -2143,7 +2231,8 @@ fn emit_structure_cond(
                 _ => {
                     return Err(anyhow!(
                         "emit_clif: literal pattern prim {lit_prim:?} \
-                             doesn't match scrutinee {scrut_typ}"
+                             doesn't match scrutinee {}",
+                        Brief(scrut_typ)
                     ));
                 }
             }
@@ -2162,7 +2251,8 @@ fn emit_structure_cond(
                 _ => {
                     return Err(anyhow!(
                         "emit_clif: variant pattern over non-variant \
-                             scrutinee {scrut_typ}"
+                             scrutinee {}",
+                        Brief(scrut_typ)
                     ));
                 }
             };
@@ -2173,9 +2263,9 @@ fn emit_structure_cond(
                 .or_else(|| scrut_frozen.clone())
                 .ok_or_else(|| {
                     anyhow!(
-                        "emit_clif: variant pattern predicate {:?} \
+                        "emit_clif: variant pattern predicate {} \
                                  doesn't freeze concrete",
-                        pred_typ
+                        Brief(pred_typ)
                     )
                 })?;
             Some(emit_variant_cond(
@@ -2184,7 +2274,7 @@ fn emit_structure_cond(
                 tag,
                 pbinds,
                 &pred,
-                scrut_frozen.as_ref(),
+                exact.then_some(scrut_frozen.as_ref()).flatten(),
                 binds,
             )?)
         }
@@ -2197,7 +2287,10 @@ fn emit_structure_cond(
                 ));
             }
             let SelectScrut::Value { disc, payload, .. } = scrut else {
-                bail!("emit_clif: list pattern over a non-value scrutinee {scrut_typ}")
+                bail!(
+                    "emit_clif: list pattern over a non-value scrutinee {}",
+                    Brief(scrut_typ)
+                )
             };
             let whole = |id| SelectArmBind::Value { id, kind: LocalKind::Value };
             let (list_typ, typed) = list_pattern_type(cx, scrut_typ)?;
@@ -2206,7 +2299,7 @@ fn emit_structure_cond(
                 p,
                 (disc, payload),
                 &list_typ,
-                typed,
+                exact && typed,
                 whole,
                 binds,
             )?)
@@ -2215,21 +2308,28 @@ fn emit_structure_cond(
         | StructPatternNode::SlicePrefix { .. }
         | StructPatternNode::SliceSuffix { .. }
         | StructPatternNode::Struct { .. }) => match scrut {
-            SelectScrut::Composite { ptr, exact, .. } => {
+            SelectScrut::Composite { ptr, exact: scrut_exact, .. } => {
                 if has_tcond {
                     return Err(anyhow!(
                         "emit_clif: explicit type predicate on a \
                              structural composite pattern not lowerable"
                     ));
                 }
-                Some(emit_composite_pattern_cond(cx, ptr, scrut_typ, p, exact, binds)?)
+                Some(emit_composite_pattern_cond(
+                    cx,
+                    ptr,
+                    scrut_typ,
+                    p,
+                    exact && scrut_exact,
+                    binds,
+                )?)
             }
             _ => {
                 let member = match has_tcond {
                     true => None,
-                    false => {
-                        emit_member_cond(cx, p, pred_typ, false, scrut, scrut_typ, binds)?
-                    }
+                    false => emit_member_cond(
+                        cx, p, pred_typ, false, scrut, scrut_typ, exact, binds,
+                    )?,
                 };
                 match member {
                     Some((test, Some(c))) => Some(cx.b.ins().band(test, c)),
@@ -2237,7 +2337,8 @@ fn emit_structure_cond(
                     None => {
                         return Err(anyhow!(
                             "emit_clif: slice/tuple/struct select pattern over \
-                             {scrut_typ} not lowerable"
+                             {} not lowerable",
+                            Brief(scrut_typ)
                         ));
                     }
                 }
@@ -2270,6 +2371,7 @@ fn emit_member_cond(
     written: bool,
     scrut: SelectScrut,
     scrut_typ: &Type,
+    exact_in: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<(ClifValue, Option<ClifValue>)>> {
     let (disc, payload) = match scrut {
@@ -2286,9 +2388,14 @@ fn emit_member_cond(
         match (kernel_abi::nullable_inner(scrut_typ).filter(is_composite), pred) {
             (Some(inner), pred) if !written || pred.as_ref() == Some(&inner) => {
                 let cd = clean_disc(cx.b, disc);
-                (cx.b.ins().icmp_imm_s(IntCC::Equal, cd, value_disc::ARRAY), inner, true)
+                (
+                    cx.b.ins().icmp_imm_s(IntCC::Equal, cd, value_disc::ARRAY),
+                    inner,
+                    exact_in,
+                )
             }
             (_, pred) if written => {
+                let exact = pred.is_some() || exact_in;
                 let any_structure = StructPatternNode::Ignore;
                 let held = || holds_what_it_meets(cx.ctx.type_env, pred_typ, scrut_typ);
                 let member = pred.or_else(|| {
@@ -2298,7 +2405,7 @@ fn emit_member_cond(
                 let Some(member) = member else { return Ok(None) };
                 let typ = cx.interned_type(pred_typ)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
-                (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), member, true)
+                (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), member, exact)
             }
             (_, pred) => {
                 let (pred, unique) = match pred {
@@ -2314,7 +2421,9 @@ fn emit_member_cond(
                     Some(test) => test,
                     // a test every value passes tells this member's values
                     // from no other's
-                    None if unique && !matches!(scrut, SelectScrut::Composite { .. }) => {
+                    None if (unique || !exact_in)
+                        && !matches!(scrut, SelectScrut::Composite { .. }) =>
+                    {
                         let t = cx.interned_type(&pred)?;
                         let args = [disc, payload, t];
                         let call =
@@ -2323,13 +2432,22 @@ fn emit_member_cond(
                     }
                     None => is_untainted(cx.b, disc),
                 };
-                (test, pred, exact || unique)
+                (test, pred, exact_in && (exact || unique))
             }
         };
     let empty = cx.call_helper("graphix_valarray_empty_borrowed", &[])?[0];
     let ptr = cx.b.ins().select(test, payload, empty);
     let member_scrut = SelectScrut::Composite { disc, ptr, exact };
-    let c = emit_structure_cond(cx, sp, pred_typ, false, member_scrut, &member, binds)?;
+    let c = emit_structure_cond(
+        cx,
+        sp,
+        pred_typ,
+        false,
+        member_scrut,
+        &member,
+        exact,
+        binds,
+    )?;
     Ok(Some((test, c)))
 }
 
@@ -2411,11 +2529,15 @@ fn emit_variant_cond(
         .filter(|(t, e)| t == tag && e.len() == pbinds.len())
         .map(|(_, e)| e);
     let elts = cases.next().ok_or_else(|| {
-        anyhow!("emit_clif: variant pattern `{tag}` doesn't match its predicate {pred}")
+        anyhow!(
+            "emit_clif: variant pattern `{tag}` doesn't match its predicate {}",
+            Brief(pred)
+        )
     })?;
     if cases.any(|e| e != elts) {
         bail!(
-            "emit_clif: variant pattern `{tag}` over cases of {pred} whose payloads differ"
+            "emit_clif: variant pattern `{tag}` over cases of {} whose payloads differ",
+            Brief(pred)
         )
     }
     let tag_ptr = cx.interned_str(tag)?;
@@ -2536,12 +2658,17 @@ fn emit_alt_match(
         return Ok(None);
     }
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
+    let exact = match scrut {
+        SelectScrut::Composite { exact, .. } => exact,
+        _ => true,
+    };
     let typed = arm.test.is_some();
     if !typed
         && matches!(scrut, SelectScrut::Composite { .. })
         && !pred_test_is_trivial(cx, at, scrut_typ)
-        && let Some((test, c)) =
-            emit_member_cond(cx, &alts[k], at, false, scrut, scrut_typ, &mut binds)?
+        && let Some((test, c)) = emit_member_cond(
+            cx, &alts[k], at, false, scrut, scrut_typ, exact, &mut binds,
+        )?
     {
         let c = match c {
             Some(c) => Some(cx.b.ins().band(test, c)),
@@ -2549,7 +2676,9 @@ fn emit_alt_match(
         };
         return Ok(Some((c, binds)));
     }
-    let c = emit_structure_cond(cx, &alts[k], at, typed, scrut, scrut_typ, &mut binds)?;
+    let c = emit_structure_cond(
+        cx, &alts[k], at, typed, scrut, scrut_typ, exact, &mut binds,
+    )?;
     let c = match (arm.test, c) {
         (Some(t), Some(c)) => Some(cx.b.ins().band(t, c)),
         (t, c) => t.or(c),

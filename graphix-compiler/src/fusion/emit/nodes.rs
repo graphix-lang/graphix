@@ -14,7 +14,7 @@ use crate::{
     },
     node::op::{ArithOp, BoolOp, CmpOp},
     rep,
-    typ::Type,
+    typ::{Brief, Type},
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
@@ -146,7 +146,7 @@ fn any_tainted(b: &mut FunctionBuilder, discs: &[ClifValue]) -> ClifValue {
     is_tainted(b, or)
 }
 
-fn emit_unless_tainted(
+pub(super) fn emit_unless_tainted(
     cx: &mut BodyCx,
     discs: &[ClifValue],
     on_tainted: impl FnOnce(&mut BodyCx) -> Result<()>,
@@ -348,7 +348,10 @@ pub(crate) fn emit_arith_node(
             let Some(out_kind) = cx.node_kind(out_typ) else {
                 return Err(fusion::blocker(
                     spec,
-                    format_compact!("emit_clif: arith result of non-ABI type {out_typ}"),
+                    format_compact!(
+                        "emit_clif: arith result of non-ABI type {}",
+                        Brief(out_typ)
+                    ),
                 ));
             };
             let lcv = lhs.emit_clif(cx)?;
@@ -363,8 +366,8 @@ pub(crate) fn emit_arith_node(
             spec,
             format_compact!(
                 "emit_clif: arith operands of incompatible types {} and {}",
-                lhs.typ(),
-                rhs.typ()
+                Brief(lhs.typ()),
+                Brief(rhs.typ())
             ),
         )),
     }
@@ -490,7 +493,7 @@ fn emit_value_operand_node(cx: &mut BodyCx, node: &Node) -> Result<ValueOperand>
             ));
         }
     };
-    let owned = kind.and_then(|k| owned_drop_kind(k, node_composite_source(node)));
+    let owned = kind.and_then(|k| owned_drop_kind(k, node_composite_source(cx, node)));
     Ok(ValueOperand { cv, owned })
 }
 
@@ -761,7 +764,8 @@ pub(crate) fn emit_cmp_node(
             return Err(fusion::blocker(
                 n.spec(),
                 format_compact!(
-                    "emit_clif: operand of type {t} has no comparable runtime form"
+                    "emit_clif: operand of type {} has no comparable runtime form",
+                    Brief(t)
                 ),
             ));
         }
@@ -809,7 +813,7 @@ pub(crate) fn emit_bool_node(
                 n.spec(),
                 format_compact!(
                     "emit_clif: boolean operand of non-bool type {}",
-                    n.typ()
+                    Brief(n.typ())
                 ),
             ));
         }
@@ -832,7 +836,7 @@ pub(crate) fn emit_not_node(cx: &mut BodyCx, inner: &Node) -> Result<CompiledExp
             inner.spec(),
             format_compact!(
                 "emit_clif: logical not operand of non-bool type {}",
-                inner.typ()
+                Brief(inner.typ())
             ),
         ));
     }
@@ -915,12 +919,15 @@ pub(crate) fn emit_string_interpolate_node(
     args: &[Node],
     typs: &[Type],
 ) -> Result<CompiledExpr> {
-    let call = cx.call_helper("graphix_string_buf_new", &[])?;
-    let buf = call[0];
-    open_buf(cx, BufKind::String, buf);
-    // A tainted part renders harmlessly; its taint folds into the result.
+    enum InterpPart<'a> {
+        Str(ClifValue),
+        Scalar(PrimType, ClifValue),
+        Val(CompiledExpr, &'a Type),
+    }
+    let mut parts: SmallVec<[InterpPart; 8]> = SmallVec::new();
     let mut part_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
-    // CR gemini for gemini: [bug/high] `emit_string_interpolate_node` evaluates each
+    let mut held_count = 0usize;
+    // XCR gemini for gemini: [bug/high] `emit_string_interpolate_node` evaluates each
     // interpolation part and immediately calls `graphix_string_buf_push_value` (which
     // checks only that single part's `is_bottom` bit and dispatches `Display::fmt`
     // hooks via `TVal`) without checking whether another part of the interpolation is
@@ -935,40 +942,108 @@ pub(crate) fn emit_string_interpolate_node(
     // `ArcStr` with `propagate_flags` over `part_discs`). probe:
     // design/review-2026-12-12/repro/f-nodes-scalar-interp-tainted-display-hook.gx
     // (f-nodes-scalar-02)
+    // 2026-12-13 gemini: emit_string_interpolate_node evaluates all parts before
+    // branching on taint, skipping StringBuf/Display and dropping owned parts when
+    // tainted; pin lang::cr_w2d::f_nodes_scalar_02_interp_tainted_skips_display_hook
     for (part, typ) in args.iter().zip(typs.iter()) {
-        // Normalized so a select-valued part (an arm union) still classifies.
-        let frozen = kernel_abi::freeze_for_abi_normalized(part.typ());
-        match frozen.as_ref().and_then(|t| kernel_abi::abi_kind(t)) {
+        match cx.node_kind(part.typ()) {
             Some(AbiKind::String) => {
                 let cv = part.emit_clif(cx)?;
+                cx.hold(LocalKind::String, cv);
+                held_count += 1;
                 part_discs.push(cv.disc);
-                cx.call_helper("graphix_string_buf_push_arcstr", &[buf, cv.payload])?;
+                parts.push(InterpPart::Str(cv.payload));
             }
             Some(AbiKind::Scalar(p)) => {
                 let cv = part.emit_clif(cx)?;
                 part_discs.push(cv.disc);
-                cx.call_helper(string_buf_push_helper(p), &[buf, cv.payload])?;
+                parts.push(InterpPart::Scalar(p, cv.payload));
+            }
+            Some(AbiKind::Unit) => {
+                return Err(fusion::blocker(
+                    part.spec(),
+                    "emit_clif: string-interpolate part has unexpected type Unit".into(),
+                ));
             }
             Some(_) => {
                 let cv = emit_owned_value_operand_node(cx, part)?;
+                cx.hold(LocalKind::Value, cv);
+                held_count += 1;
                 part_discs.push(cv.disc);
-                let typ = cx.interned_type(typ)?;
-                cx.call_helper(
-                    "graphix_string_buf_push_value",
-                    &[buf, typ, cv.disc, cv.payload],
-                )?;
+                parts.push(InterpPart::Val(cv, typ));
             }
             None => {
                 return Err(anyhow!(
                     "emit_clif: string-interpolate part of type {} has no ABI kind",
-                    part.typ()
+                    Brief(part.typ())
                 ));
             }
         }
     }
-    close_buf(cx);
-    let call = cx.call_helper("graphix_string_buf_finalize", &[buf])?;
-    let payload = call[0];
+    for _ in 0..held_count {
+        cx.release();
+    }
+    let payload = if parts.is_empty() {
+        cx.call_helper("graphix_arcstr_empty", &[])?[0]
+    } else {
+        let tainted = any_tainted(cx.b, &part_discs);
+        let skip_bl = cx.b.create_block();
+        let live_bl = cx.b.create_block();
+        let merge = cx.b.create_block();
+        cx.b.append_block_param(merge, types::I64);
+        cx.b.ins().brif(tainted, skip_bl, &[], live_bl, &[]);
+
+        cx.b.switch_to_block(skip_bl);
+        cx.b.seal_block(skip_bl);
+        let str_disc = cx.b.ins().iconst(types::I64, value_disc::STRING);
+        for part in &parts {
+            match *part {
+                InterpPart::Str(s) => {
+                    emit_owned_drop(
+                        cx.b,
+                        cx.ctx,
+                        LocalKind::String,
+                        CompiledExpr::new(str_disc, s),
+                    )?;
+                }
+                InterpPart::Scalar(_, _) => {}
+                InterpPart::Val(cv, _) => {
+                    emit_owned_drop(cx.b, cx.ctx, LocalKind::Value, cv)?;
+                }
+            }
+        }
+        let empty = cx.call_helper("graphix_arcstr_empty", &[])?[0];
+        cx.b.ins().jump(merge, &[BlockArg::Value(empty)]);
+
+        cx.b.switch_to_block(live_bl);
+        cx.b.seal_block(live_bl);
+        let buf = cx.call_helper("graphix_string_buf_new", &[])?[0];
+        open_buf(cx, BufKind::String, buf);
+        for part in &parts {
+            match *part {
+                InterpPart::Str(s) => {
+                    cx.call_helper("graphix_string_buf_push_arcstr", &[buf, s])?;
+                }
+                InterpPart::Scalar(p, v) => {
+                    cx.call_helper(string_buf_push_helper(p), &[buf, v])?;
+                }
+                InterpPart::Val(cv, typ) => {
+                    let typ = cx.interned_type(typ)?;
+                    cx.call_helper(
+                        "graphix_string_buf_push_value",
+                        &[buf, typ, cv.disc, cv.payload],
+                    )?;
+                }
+            }
+        }
+        close_buf(cx);
+        let finalized = cx.call_helper("graphix_string_buf_finalize", &[buf])?[0];
+        cx.b.ins().jump(merge, &[BlockArg::Value(finalized)]);
+
+        cx.b.switch_to_block(merge);
+        cx.b.seal_block(merge);
+        cx.b.block_params(merge)[0]
+    };
     let base = cx.b.ins().iconst(types::I64, value_disc::STRING);
     let disc = propagate_flags(cx.b, base, &part_discs);
     Ok(CompiledExpr::new(disc, payload))
@@ -992,7 +1067,7 @@ pub(crate) fn emit_owned_value_operand_node(
             let cv = node.emit_clif(cx)?;
             let (disc, payload) = ensure_owned_value_src(
                 cx,
-                node_composite_source(node),
+                node_composite_source(cx, node),
                 cv.disc,
                 cv.payload,
             )?;
@@ -1015,8 +1090,11 @@ pub(crate) fn emit_owned_value_operand_node(
             // Same flag fold as the String arm: an empty placeholder must
             // not compute an untainted result.
             let cv = node.emit_clif(cx)?;
-            let bits =
-                ensure_owned_composite_src(cx, node_composite_source(node), cv.payload)?;
+            let bits = ensure_owned_composite_src(
+                cx,
+                node_composite_source(cx, node),
+                cv.payload,
+            )?;
             let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
             let disc = propagate_flags(cx.b, base, &[cv.disc]);
             Ok(CompiledExpr::new(disc, bits))
@@ -1105,12 +1183,14 @@ pub(crate) fn adapt_call_result(
 ) -> Result<CompiledExpr> {
     let Some(site) = cx.node_kind(site_typ) else {
         return Err(anyhow!(
-            "emit_clif: a call site of type {site_typ} has no kernel shape"
+            "emit_clif: a call site of type {} has no kernel shape",
+            Brief(site_typ)
         ));
     };
     let Some(prod) = cx.node_kind(produced_typ) else {
         return Err(anyhow!(
-            "emit_clif: call result type {produced_typ} has no kernel shape"
+            "emit_clif: call result type {} has no kernel shape",
+            Brief(produced_typ)
         ));
     };
     match (prod, site) {
@@ -1176,7 +1256,7 @@ fn emit_push_field_node(
             field.spec(),
             format_compact!(
                 "emit_clif: producer field of type {} — not representable",
-                field.typ()
+                Brief(field.typ())
             ),
         )
     })?;
@@ -1185,12 +1265,12 @@ fn emit_push_field_node(
             field.spec(),
             format_compact!(
                 "emit_clif: producer field of type {} — not representable",
-                field.typ()
+                Brief(field.typ())
             ),
         ));
     }
     let cv = field.emit_clif(cx)?;
-    scaffold::push_field(cx, buf, cv, &typ, node_composite_source(field))?;
+    scaffold::push_field(cx, buf, cv, &typ, node_composite_source(cx, field))?;
     Ok(cv.disc)
 }
 
@@ -1330,7 +1410,7 @@ pub(crate) fn emit_struct_with_node(
     replace: &[crate::node::data::Replace],
 ) -> Result<CompiledExpr> {
     let frozen = freeze_node_typ(cx.ctx, source.typ()).ok_or_else(|| {
-        anyhow!("emit_clif: struct-with source {} doesn't freeze", source.typ())
+        anyhow!("emit_clif: struct-with source {} doesn't freeze", Brief(source.typ()))
     })?;
     let single_fields: Option<poolshark::local::LPooled<Vec<(ArcStr, Type)>>> =
         match &frozen {
@@ -1439,7 +1519,7 @@ fn emit_accessor_source_node(
     want: AbiKind,
 ) -> Result<ArraySrc> {
     if cx.node_kind(source.typ()) == Some(want) {
-        let ownership = node_composite_source(source);
+        let ownership = node_composite_source(cx, source);
         let cv = source.emit_clif(cx)?;
         return Ok(ArraySrc {
             ptr: cv.payload,
@@ -1457,10 +1537,10 @@ fn emit_accessor_source_node(
     if !is_same_shape_union {
         return Err(anyhow!(
             "emit_clif: accessor source of type {} isn't {want:?}",
-            source.typ()
+            Brief(source.typ())
         ));
     }
-    let ownership = node_composite_source(source);
+    let ownership = node_composite_source(cx, source);
     let cv = source.emit_clif(cx)?;
     let tainted = is_tainted(cx.b, cv.disc);
     let read_bl = cx.b.create_block();
@@ -1507,7 +1587,7 @@ pub(super) fn emit_bottom_placeholder(
     governing: ClifValue,
 ) -> Result<CompiledExpr> {
     let kind = kernel_abi::abi_kind(elem)
-        .ok_or_else(|| anyhow!("emit_clif: no placeholder for {elem}"))?;
+        .ok_or_else(|| anyhow!("emit_clif: no placeholder for {}", Brief(elem)))?;
     emit_bottom_placeholder_of_kind(cx, kind, governing)
 }
 
@@ -1652,10 +1732,10 @@ pub(crate) fn emit_abstract_ref_node(
     rep: &Type,
 ) -> Result<CompiledExpr> {
     let rep = freeze_node_typ(cx.ctx, rep).ok_or_else(|| {
-        anyhow!("emit_clif: abstract payload type {rep} doesn't freeze")
+        anyhow!("emit_clif: abstract payload type {} doesn't freeze", Brief(rep))
     })?;
     let helper = element_read_helper(&rep, ElementRead::Abstract)?;
-    let src = node_composite_source(source);
+    let src = node_composite_source(cx, source);
     let cv = source.emit_clif(cx)?;
     let rv = emit_taint_guarded_read(cx, cv.disc, &rep, |cx| {
         let call = cx.call_helper(helper, &[cv.disc, cv.payload])?;
@@ -1718,8 +1798,9 @@ pub(crate) fn emit_field_ref_node(
     {
         return emit_abstract_ref_node(cx, source, elem_typ);
     }
-    let elem_typ = freeze_node_typ(cx.ctx, elem_typ)
-        .ok_or_else(|| anyhow!("emit_clif: field type {elem_typ} doesn't freeze"))?;
+    let elem_typ = freeze_node_typ(cx.ctx, elem_typ).ok_or_else(|| {
+        anyhow!("emit_clif: field type {} doesn't freeze", Brief(elem_typ))
+    })?;
     let arr = emit_accessor_source_node(cx, source, kind)?;
     let idx_const = cx.b.ins().iconst(types::I64, (base + idx) as i64);
     let result = emit_taint_guarded_read(cx, arr.disc, &elem_typ, |cx| {
@@ -1752,7 +1833,10 @@ fn emit_index_i64(
         return Ok((widen_to_i64(cx.b, cv.payload, p)?, cv.disc));
     }
     if !freeze_node_typ(cx.ctx, idx.typ()).is_some_and(|t| is_integer_type(&t)) {
-        return Err(anyhow!("emit_clif: {what} of non-integer type {}", idx.typ()));
+        return Err(anyhow!(
+            "emit_clif: {what} of non-integer type {}",
+            Brief(idx.typ())
+        ));
     }
     let v = emit_value_operand_node(cx, idx)?;
     let idx_i64 =
@@ -1787,7 +1871,7 @@ pub(crate) fn emit_array_ref_node(
         let disc = propagate_flags(cx.b, rdisc, &[src_disc, idx_disc]);
         return Ok(CompiledExpr::new(disc, rpay));
     }
-    if lowering::is_bytes(source.typ()) {
+    if lowering::is_bytes(source.typ(), cx.ctx.type_env) {
         let b = emit_value_operand_node(cx, source)?;
         let bcv = b.cv;
         let (idx_i64, idx_disc) =
@@ -1802,7 +1886,7 @@ pub(crate) fn emit_array_ref_node(
     }
     Err(anyhow!(
         "emit_clif: index source of type {} isn't an array or bytes",
-        source.typ()
+        Brief(source.typ())
     ))
 }
 
@@ -1813,7 +1897,7 @@ pub(crate) fn emit_map_ref_node(
     source: &Node,
     key: &Node,
 ) -> Result<CompiledExpr> {
-    // CR gemini for gemini: [bug/high] `emit_map_ref_node` tests
+    // XCR gemini for gemini: [bug/high] `emit_map_ref_node` tests
     // `lowering::is_map(source.typ())` (and `emit_array_ref_node` and
     // `emit_array_slice_node` test `lowering::is_bytes(source.typ())`) without
     // expanding `Type::Ref` through `cx.ctx.type_env`, because `lowering::is_map` and
@@ -1826,10 +1910,13 @@ pub(crate) fn emit_map_ref_node(
     // into `lowering::is_map` and `lowering::is_bytes`) at all three sites. probe:
     // design/review-2026-12-12/repro/c-data-map-typedef-map-bytes-native.gx
     // (c-data-map-04)
-    if !lowering::is_map(source.typ()) {
+    // 2026-12-13 gemini: lowering::is_map and lowering::is_bytes expand transparent
+    // typedefs via freeze_in_env at MapRef/ArrayRef/ArraySlice sites; pin
+    // lang::cr_w2d::c_data_map_04_typedef_map_and_bytes_native
+    if !lowering::is_map(source.typ(), cx.ctx.type_env) {
         return Err(anyhow!(
             "emit_clif: map-ref source of type {} isn't a Map",
-            source.typ()
+            Brief(source.typ())
         ));
     }
     let (m, k) = emit_value_pair(cx, source, key)?;
@@ -1864,11 +1951,11 @@ pub(crate) fn emit_array_slice_node(
     end: Option<&Node>,
 ) -> Result<CompiledExpr> {
     if !(cx.node_kind(source.typ()) == Some(AbiKind::Array)
-        || lowering::is_bytes(source.typ()))
+        || lowering::is_bytes(source.typ(), cx.ctx.type_env))
     {
         return Err(anyhow!(
             "emit_clif: slice source of type {} isn't an array or bytes",
-            source.typ()
+            Brief(source.typ())
         ));
     }
     let src = emit_value_operand_node(cx, source)?;
@@ -2075,6 +2162,44 @@ mod tests {
             arg_pos < empty_pos,
             "emit_never must evaluate args before allocating EMPTY_ARR, got calls: {calls:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn node_composite_source_classifies_normalized_and_fallback_string_ref_as_owned()
+    -> Result<()> {
+        use crate::node::genn;
+        use graphix_types::GcSlice;
+
+        let mut state = crate::rt::GXRt::new_state()?;
+        let id = BindId::new();
+        let top = ExprId::new();
+        let collapsed_str = Type::Set(GcSlice::from_iter([
+            Type::Bottom,
+            Type::Primitive(Typ::String.into()),
+        ]));
+        let str_ref = genn::reference(&mut state.cx, id, collapsed_str, top);
+        let fallback_ref = genn::reference(&mut state.cx, id, Type::Any, top);
+        let arr_ref = genn::reference(
+            &mut state.cx,
+            BindId::new(),
+            Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
+            top,
+        );
+        emit_test_fn(&[types::I64, types::I64], &[], |cx, params| {
+            bind_local(
+                cx,
+                literal!("s"),
+                params[0],
+                params[1],
+                LocalKind::String,
+                Some(id),
+            );
+            assert_eq!(node_composite_source(cx, &str_ref), CompositeSource::Owned);
+            assert_eq!(node_composite_source(cx, &fallback_ref), CompositeSource::Owned);
+            assert_eq!(node_composite_source(cx, &arr_ref), CompositeSource::Borrowed);
+            Ok(Some(Vec::new()))
+        })?;
         Ok(())
     }
 }

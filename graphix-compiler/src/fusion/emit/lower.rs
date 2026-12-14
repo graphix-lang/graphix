@@ -234,6 +234,16 @@ pub(super) fn compile_into_function<'a>(
         b.def_var(iters, next);
         emit_interrupt_check_every(b, &mut env, &lower, i)?;
     }
+    // Stamp non-tail-loop recursive callees on entry so reclamation skips
+    // sleeping call sites instead of freeing their activation trees.
+    let site_stamp = if !kernel.has_tail_loop && body.spec.self_call().is_some() {
+        let stamp_off = lower.site.claim();
+        let stamp_addr = b.ins().iadd_imm_s(site_ptr, stamp_off as i64);
+        lower.call_helper(b, "graphix_site_stamp", &[stamp_addr])?;
+        Some((stamp_off / 8) as u32)
+    } else {
+        None
+    };
     body.hook.emit(b, &mut env, &lower)?;
 
     if let Some((head, _)) = loop_head {
@@ -273,11 +283,15 @@ pub(super) fn compile_into_function<'a>(
     if let Some(stand_in) = child_roots.get() {
         let leaf = Arc::new(kernel_abi::SiteLeaf::child_roots(&activation));
         resolve_child_roots(stand_in, &leaf, consts, chunks);
-        anchors.extend(slot_roots.iter().map(|r| r.anchor(&leaf)));
+        anchors.extend(slot_roots.iter().map(|r| r.anchor(&leaf, site_stamp)));
     }
     let self_blocks: Vec<kernel_abi::SelfBlock> = slots
         .iter()
-        .map(|rel| kernel_abi::SelfBlock { rel: *rel, layout: activation.clone() })
+        .map(|rel| kernel_abi::SelfBlock {
+            rel: *rel,
+            stamp: site_stamp,
+            layout: activation.clone(),
+        })
         .chain(nested)
         .collect();
     Ok(EmittedBody {

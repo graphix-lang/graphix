@@ -14,7 +14,7 @@ use crate::{
     },
     node::pattern::StructPatternNode,
     tval::TAG_MASK,
-    typ::Type,
+    typ::{Brief, Type},
 };
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
@@ -752,7 +752,10 @@ pub fn push_field(
             ));
         }
         None => {
-            return Err(anyhow!("producer-op field has a non-fusable type {typ}"));
+            return Err(anyhow!(
+                "producer-op field has a non-fusable type {}",
+                Brief(typ)
+            ));
         }
     };
     // Pushing a tainted field is safe: every push helper masks the tag
@@ -846,6 +849,11 @@ impl SlotFlags {
             cx.slot_word(site).expect("every collection site has a slot word")
         };
         SlotFlags { accs, len, kind, word: word.0 }
+    }
+
+    /// Accumulated taint/moved bits across the loop's slots.
+    pub(super) fn slot_taint(&self, cx: &mut BodyCx) -> ClifValue {
+        cx.b.use_var(self.accs.taint)
     }
 
     /// Fold the accumulated flags and the source disc `src` into `r`'s
@@ -1616,12 +1624,11 @@ pub(crate) fn emit_fold_fields_loop<'a, 'f, 'c, I, F>(
     acc_names: &AccNames,
     elems: &[HofElem],
     facts: &LoopBody,
-    init_src: CompositeSource,
     init: I,
     fields: F,
 ) -> Result<(CompiledExpr, SlotFlags)>
 where
-    I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<CompiledExpr>,
+    I: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<(CompiledExpr, CompositeSource)>,
     F: FnOnce(&mut BodyCx<'a, 'f, 'c>) -> Result<SmallVec<[CompiledExpr; 4]>>,
 {
     src.src().hold(cx);
@@ -1631,7 +1638,7 @@ where
     // the acc's TAINT and STALE, which every field's disc carries
     let carry = cx.b.declare_var(types::I64);
     let mut flags = SlotFlags::new(cx, len, LoopKind::Fold);
-    let init_cv = init(cx)?;
+    let (init_cv, init_src) = init(cx)?;
     let read = |cx: &mut BodyCx, k: usize, p: PrimType| {
         let typ = Type::Primitive(p.to_typ().into());
         let idx = cx.b.ins().iconst(types::I64, (crate::rep::TUPLE_BASE + k) as i64);

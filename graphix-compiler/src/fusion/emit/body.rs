@@ -379,6 +379,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         channel.anchors.borrow_mut().push(kernel_abi::SiteAnchor {
             rel: (off / 8) as u32,
             own_levels,
+            stamp: None,
             leaf,
         });
         let anchor = match self.ctx.claims {
@@ -1005,12 +1006,12 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
 /// (a String read clones), grouping is transparent to its tail,
 /// everything else hands out an owned ref. Decides whether a clone is
 /// needed before the source's scope drops.
-pub fn node_composite_source(node: &Node) -> CompositeSource {
+pub fn node_composite_source(cx: &BodyCx, node: &Node) -> CompositeSource {
     let mut n: &dyn Update = &**node;
     loop {
         match n.view() {
-            NodeView::Ref(_) => {
-                // CR gemini for gemini: [bug/high] `node_composite_source` classifies
+            NodeView::Ref(r) => {
+                // XCR gemini for gemini: [bug/high] `node_composite_source` classifies
                 // `NodeView::Ref` with raw `kernel_abi::abi_kind` instead of
                 // `BodyCx::node_kind`, whereas `emit_ref_node` uses `BodyCx::node_kind`
                 // (falling back to the env local's `LocalKind` via `read_local_as`) to
@@ -1028,8 +1029,17 @@ pub fn node_composite_source(node: &Node) -> CompositeSource {
                 // probe:
                 // design/review-2026-12-12/repro/f-scaffold-body-string-ref-double-clone-leak.py
                 // (f-scaffold-body-01)
-                return match kernel_abi::abi_kind(n.typ()) {
-                    Some(AbiKind::String) => CompositeSource::Owned,
+                // 2026-12-13 gemini: node_composite_source classifies normalized/alias string
+                // Ref via cx.node_kind with cx.env.position fallback; pins
+                // fusion::emit::nodes::tests::node_composite_source_classifies_normalized_and_fallback_string_ref_as_owned
+                // and lang::cr_w2d::f_scaffold_body_01_normalized_string_ref_and_typedef
+                let declared = cx.node_kind(n.typ()).and_then(LocalKind::of);
+                let kind = declared.or_else(|| {
+                    let idx = cx.env.position(r.id, ref_local_name(n.spec()))?;
+                    Some(cx.env.locals[idx].kind)
+                });
+                return match kind {
+                    Some(LocalKind::String) => CompositeSource::Owned,
                     _ => CompositeSource::Borrowed,
                 };
             }
@@ -1097,6 +1107,34 @@ enum SlotFit {
     Same,
 }
 
+pub(super) fn node_fits_slot(cx: &BodyCx, node: &Node, slot: LocalKind) -> bool {
+    match (cx.node_kind(node.typ()), slot) {
+        (None | Some(AbiKind::Unit), _) => false,
+        (Some(_), LocalKind::Value) => true,
+        (
+            Some(
+                AbiKind::Array
+                | AbiKind::Tuple
+                | AbiKind::Struct
+                | AbiKind::Variant
+                | AbiKind::Nullable
+                | AbiKind::Value,
+            ),
+            LocalKind::Composite,
+        ) => true,
+        (
+            Some(AbiKind::String | AbiKind::Variant | AbiKind::Nullable | AbiKind::Value),
+            LocalKind::String,
+        ) => true,
+        (Some(AbiKind::Scalar(p2)), LocalKind::Scalar(p)) => p2 == p,
+        (
+            Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value),
+            LocalKind::Scalar(_),
+        ) => true,
+        _ => false,
+    }
+}
+
 fn slot_fit(cx: &BodyCx, node: &Node, slot: LocalKind) -> SlotFit {
     match (cx.node_kind(node.typ()), slot) {
         (Some(AbiKind::Scalar(p)), LocalKind::Value) => SlotFit::Widen(p),
@@ -1149,7 +1187,7 @@ pub(super) fn emit_into_slot(
     }
     let fit = slot_fit(cx, node, slot);
     let cv = node.emit_clif(cx)?;
-    let source = node_composite_source(node);
+    let source = node_composite_source(cx, node);
     Ok(match fit {
         SlotFit::Widen(p) => Slotted {
             cv: CompiledExpr::new(cv.disc, scalar_to_payload_i64(cx.b, p, cv.payload)),
@@ -1233,7 +1271,7 @@ pub(super) fn emit_return_from_node(
         }
         Some(AbiKind::Null) => {
             let cv = node.emit_clif(cx)?;
-            let src = node_composite_source(node);
+            let src = node_composite_source(cx, node);
             if matches!(
                 cx.node_kind(node.typ()),
                 Some(AbiKind::Variant | AbiKind::Nullable | AbiKind::Value)
@@ -1246,7 +1284,7 @@ pub(super) fn emit_return_from_node(
         }
         _ => {
             let cv = node.emit_clif(cx)?;
-            let src = node_composite_source(node);
+            let src = node_composite_source(cx, node);
             emit_kernel_return(cx, return_type, cv, src)
         }
     }

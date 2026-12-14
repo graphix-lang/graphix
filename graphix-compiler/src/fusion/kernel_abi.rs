@@ -1467,6 +1467,7 @@ pub struct KernelSig {
 #[derive(Debug, Clone)]
 pub struct SelfBlock {
     pub rel: u32,
+    pub stamp: Option<u32>,
     pub layout: Arc<ActivationLayout>,
 }
 
@@ -1497,10 +1498,11 @@ pub struct SlotRoots {
 impl SlotRoots {
     /// The chain as an anchor outside the activation that holds it,
     /// `leaf` the [`SiteLeaf::child_roots`] of that activation's layout.
-    pub fn anchor(&self, leaf: &Arc<SiteLeaf>) -> SiteAnchor {
+    pub fn anchor(&self, leaf: &Arc<SiteLeaf>, stamp: Option<u32>) -> SiteAnchor {
         SiteAnchor {
             rel: self.rel,
             own_levels: self.own_levels,
+            stamp,
             leaf: Some(leaf.clone()),
         }
     }
@@ -1516,6 +1518,7 @@ impl SlotRoots {
 pub struct SiteAnchor {
     pub rel: u32,
     pub own_levels: u32,
+    pub stamp: Option<u32>,
     pub leaf: Option<Arc<SiteLeaf>>,
 }
 
@@ -1683,7 +1686,7 @@ impl SiteLeaf {
     /// The leaf of a [`SlotRoots`] chain: one word per slot rooting an
     /// activation of `layout`.
     pub fn child_roots(layout: &Arc<ActivationLayout>) -> Self {
-        let root = SelfBlock { rel: 0, layout: layout.clone() };
+        let root = SelfBlock { rel: 0, stamp: None, layout: layout.clone() };
         SiteLeaf {
             stride: 1,
             anchors: Arc::from_iter(std::iter::empty()),
@@ -2362,8 +2365,9 @@ mod tests {
 /// callee's blocks share its layouts, a DAG the image keeps one.
 impl PackTrait for SelfBlock {
     fn encoded_len(&self) -> usize {
-        let SelfBlock { rel, layout } = self;
+        let SelfBlock { rel, stamp, layout } = self;
         rel.encoded_len()
+            + stamp.encoded_len()
             + crate::image::object_len(
                 &(Arc::as_ptr(layout) as usize),
                 |k| (*k, layout.clone()),
@@ -2372,8 +2376,9 @@ impl PackTrait for SelfBlock {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let SelfBlock { rel, layout } = self;
+        let SelfBlock { rel, stamp, layout } = self;
         rel.encode(buf)?;
+        stamp.encode(buf)?;
         crate::image::object_encode(
             &(Arc::as_ptr(layout) as usize),
             |k| (*k, layout.clone()),
@@ -2395,7 +2400,8 @@ impl PackTrait for SelfBlock {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let rel = u32::decode(buf)?;
-        Ok(SelfBlock { rel, layout: activation_layout_decode(buf)? })
+        let stamp = Option::<u32>::decode(buf)?;
+        Ok(SelfBlock { rel, stamp, layout: activation_layout_decode(buf)? })
     }
 }
 
@@ -2431,17 +2437,19 @@ fn activation_layout_decode(
 
 impl PackTrait for SiteAnchor {
     fn encoded_len(&self) -> usize {
-        let SiteAnchor { rel, own_levels, leaf } = self;
+        let SiteAnchor { rel, own_levels, stamp, leaf } = self;
         rel.encoded_len()
             + own_levels.encoded_len()
+            + stamp.encoded_len()
             + 1
             + leaf.as_ref().map_or(0, site_leaf_len)
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let SiteAnchor { rel, own_levels, leaf } = self;
+        let SiteAnchor { rel, own_levels, stamp, leaf } = self;
         rel.encode(buf)?;
         own_levels.encode(buf)?;
+        stamp.encode(buf)?;
         match leaf {
             None => Ok(buf.put_u8(0)),
             Some(l) => {
@@ -2454,12 +2462,13 @@ impl PackTrait for SiteAnchor {
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let rel = u32::decode(buf)?;
         let own_levels = u32::decode(buf)?;
+        let stamp = Option::<u32>::decode(buf)?;
         let leaf = match u8::decode(buf)? {
             0 => None,
             1 => Some(site_leaf_decode(buf)?),
             _ => return Err(PackError::UnknownTag),
         };
-        Ok(SiteAnchor { rel, own_levels, leaf })
+        Ok(SiteAnchor { rel, own_levels, stamp, leaf })
     }
 }
 

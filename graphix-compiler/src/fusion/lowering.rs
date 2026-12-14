@@ -622,7 +622,7 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     Some(Value::Map(map))
 }
 
-// CR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
+// XCR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
 // `map_key_holds_abstract(x.typ(), env)` for `NodeView::MapQ` (omitting input
 // `m.source.typ()`) and omits `NodeView::FoldQ` completely. For `map::find`,
 // `map::find_map`, key-remapped `map::map`/`map::flat_map`, and `map::fold` over
@@ -650,6 +650,10 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
 // both distinct parametric instantiations and cycles exactly in linear time. Delete
 // `seen.remove(&key)` and pass `key` directly to `seen.insert(key)`. probe:
 // design/review-2026-12-12/repro/x-xcr-fusion-core-fc04-map-key-abstract-blowup.gx
+// 2026-12-13 gemini: map_key_holds_abstract memoizes visited typedef instantiations
+// permanently and deduplicates Type::Set DAG nodes via seen_sets; pins
+// fusion::lowering::tests::map_key_holds_abstract_is_linear_on_typedef_dag and
+// lang::cr_w2d::fc_04_map_key_abstract_typedef_dag_bounded
 
 /// Whether a kernel built from `n`, its callees included, has any node
 /// that can dispatch through a core-trait value hook (equality, ordering,
@@ -749,31 +753,39 @@ fn pattern_has_literal(pat: &StructPatternNode) -> bool {
 
 fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
     type RefKey = (ModPath, ModPath, SmallVec<[Type; 2]>);
-    fn walk(t: &Type, env: &Env, seen: &mut ahash::AHashSet<RefKey>) -> bool {
+    fn walk(
+        t: &Type,
+        env: &Env,
+        seen_refs: &mut ahash::AHashSet<RefKey>,
+        seen_sets: &mut crate::AddrSet,
+    ) -> bool {
         crate::stack::ensure_sufficient(|| {
             t.with_deref(|r| match r {
                 Some(Type::Map(m)) => m.key.holds_abstract(env),
                 Some(Type::Any) => true,
-                Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
+                Some(Type::Set(ms)) => {
+                    if !seen_sets.insert(ms.as_ptr() as usize) {
+                        return false;
+                    }
+                    ms.iter().any(|m| walk(m, env, seen_refs, seen_sets))
+                }
                 Some(Type::Ref(tr)) => {
                     let key: RefKey = (
                         tr.scope.clone(),
                         tr.name.clone(),
                         tr.params.iter().map(Type::resolve_tvars).collect(),
                     );
-                    if !seen.insert(key.clone()) {
+                    if !seen_refs.insert(key) {
                         return false;
                     }
-                    let found =
-                        t.lookup_ref_peek(env).is_ok_and(|inner| walk(&inner, env, seen));
-                    seen.remove(&key);
-                    found
+                    t.lookup_ref_peek(env)
+                        .is_ok_and(|inner| walk(&inner, env, seen_refs, seen_sets))
                 }
                 _ => false,
             })
         })
     }
-    walk(typ, env, &mut LPooled::take())
+    walk(typ, env, &mut LPooled::take(), &mut LPooled::take())
 }
 
 /// Expand named types to their definitions through composites so
@@ -1159,12 +1171,25 @@ fn expand_ref_node(typ: &Type, env: &Env, cx: &ResolveCx) -> Option<Type> {
     }
 }
 
+/// One `?`/`$` site's catch coverage in [`BodyPrint`]: either unhandled
+/// or routed to `(handler, handler_top)` under `own_top`, matching
+/// `KernelConst::QopSite` and `FusedKernel::update`'s redirect lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum QopCover {
+    Unhandled,
+    Handled { handler: BindId, handler_top: ExprId, own_top: ExprId },
+}
+
 /// The catch-coverage fingerprint of a lambda instance's body: each
-/// `?`/`$` site's resolved handler in walk order (`u64::MAX` =
-/// handler-less). Part of the kernel cache key, because a kernel bakes
-/// its handler ids into its deliver sites and links the callee kernels
-/// built with theirs.
-pub(crate) type QopCoverage = SmallVec<[u64; 4]>;
+/// `?`/`$` site's resolved handler and raise top in walk order. Part of
+/// the kernel cache key, because a kernel bakes its handler and `own_top`
+/// ids into its deliver sites and links the callee kernels built with
+/// theirs.
+pub(crate) type QopCoverage = SmallVec<[QopCover; 4]>;
+
+/// Handler coverage normalized by order of first appearance for
+/// [`crate::fusion::BoundKey`].
+pub(crate) type BoundQopCoverage = SmallVec<[u64; 4]>;
 
 /// The lambda-resolution fingerprint of a lambda instance's body: per
 /// statically-resolved call site, the callee's definition and that of
@@ -1244,6 +1269,58 @@ impl BodyPrint {
         }
         walk(&self.0, &mut LPooled::take(), pred)
     }
+
+    /// Visit every handled `?` site `(handler, handler_top, own_top)`
+    /// across this print and its callees, each shared node once.
+    pub(crate) fn for_each_handler(&self, f: &mut impl FnMut(BindId, ExprId, ExprId)) {
+        fn walk(
+            node: &BodyPrintNode,
+            seen: &mut crate::AddrSet,
+            f: &mut impl FnMut(BindId, ExprId, ExprId),
+        ) {
+            if !seen.insert(node as *const BodyPrintNode as usize) {
+                return;
+            }
+            crate::stack::ensure_sufficient(|| {
+                for &c in &node.coverage {
+                    if let QopCover::Handled { handler, handler_top, own_top } = c {
+                        f(handler, handler_top, own_top);
+                    }
+                }
+                for c in &node.callees {
+                    walk(&c.0, seen, f);
+                }
+            })
+        }
+        walk(&self.0, &mut LPooled::take(), f);
+    }
+
+    /// Whether any handled `?` site `(handler, handler_top, own_top)`
+    /// across this print or its callees satisfies `pred`, visiting each
+    /// shared node once.
+    pub(crate) fn any_handler(
+        &self,
+        pred: &mut impl FnMut(BindId, ExprId, ExprId) -> bool,
+    ) -> bool {
+        fn walk(
+            node: &BodyPrintNode,
+            seen: &mut crate::AddrSet,
+            pred: &mut impl FnMut(BindId, ExprId, ExprId) -> bool,
+        ) -> bool {
+            if !seen.insert(node as *const BodyPrintNode as usize) {
+                return false;
+            }
+            crate::stack::ensure_sufficient(|| {
+                node.coverage.iter().any(|&c| match c {
+                    QopCover::Handled { handler, handler_top, own_top } => {
+                        pred(handler, handler_top, own_top)
+                    }
+                    QopCover::Unhandled => false,
+                }) || node.callees.iter().any(|c| walk(&c.0, seen, pred))
+            })
+        }
+        walk(&self.0, &mut LPooled::take(), pred)
+    }
 }
 
 impl PartialEq for BodyPrint {
@@ -1297,7 +1374,7 @@ pub(crate) fn body_own_fingerprint<'a>(
     let mut res = FnResolutions::new();
     let mut callees: SmallVec<[&'a GXLambda; 4]> = SmallVec::new();
     fusion::for_each_emitted_node(body, &mut |n| match n.view() {
-        // CR gemini for gemini: [bug/critical] `body_own_fingerprint` records only
+        // XCR gemini for gemini: [bug/critical] `body_own_fingerprint` records only
         // `q.handler().map(|h| h.id())` (`(handler_bind, handler_top)`) in
         // `QopCoverage` and omits `own_top` (`q.raise_site()`), even though
         // `Qop::emit_clif` bakes `QopSite { handler, own_top, .. }` into
@@ -1312,12 +1389,16 @@ pub(crate) fn body_own_fingerprint<'a>(
         // `q.raise_site()` in `body_own_fingerprint` and include `own_top.inner()`
         // alongside `(bind.inner(), handler_top.inner())` in `QopCoverage`. probe:
         // design/review-2026-12-12/repro/f-jit-qop-own-top-redirect.sh (f-jit-02)
-        NodeView::Qop(q) if q.raises() => match q.handler().map(|h| h.id()) {
-            Some((bind, top)) => {
-                cov.push(bind.inner());
-                cov.push(top.inner());
+        // 2026-12-13 gemini: QopCover::Handled records own_top in body_own_fingerprint
+        // and BoundQopCoverage; pins
+        // fusion::lowering::tests::body_print_distinguishes_own_top_and_visits_handlers
+        // and lang::cr_w2d::f_jit_02_qop_own_top_redirect
+        NodeView::Qop(q) if q.raises() => match q.raise_site() {
+            Some((h, own_top)) => {
+                let (handler, handler_top) = h.id();
+                cov.push(QopCover::Handled { handler, handler_top, own_top });
             }
-            None => cov.push(u64::MAX),
+            None => cov.push(QopCover::Unhandled),
         },
         NodeView::CallSite(cs) => {
             let Some(ApplyView::Lambda(callee)) = cs.resolved_apply() else {
@@ -1407,12 +1488,12 @@ pub(crate) fn body_fingerprint_bound(
     body: &Node,
     ec: &CompileCtx,
     exclude: LambdaId,
-) -> (QopCoverage, BoundResolutions, SmallVec<[LambdaId; 2]>) {
-    let mut cov = QopCoverage::new();
+) -> (BoundQopCoverage, BoundResolutions, SmallVec<[LambdaId; 2]>) {
+    let mut cov = BoundQopCoverage::new();
     let mut res = BoundResolutions::new();
     let mut callees: SmallVec<[LambdaId; 2]> = SmallVec::new();
     let mut own_lambdas: LPooled<IntSet<u64>> = LPooled::take();
-    let mut handlers: LPooled<Vec<(BindId, ExprId)>> = LPooled::take();
+    let mut handlers: LPooled<Vec<(BindId, ExprId, ExprId)>> = LPooled::take();
     let def_info = |id: LambdaId| {
         ec.lambda_defs
             .get(&id)
@@ -1427,12 +1508,15 @@ pub(crate) fn body_fingerprint_bound(
                 own_lambdas.insert(id.inner());
             }
         }
-        NodeView::Qop(q) if q.raises() => match q.handler().map(|h| h.id()) {
-            Some(h) => {
-                let first = handlers.iter().position(|k| *k == h).unwrap_or_else(|| {
-                    handlers.push(h);
-                    handlers.len() - 1
-                });
+        NodeView::Qop(q) if q.raises() => match q.raise_site() {
+            Some((h, own_top)) => {
+                let (handler, handler_top) = h.id();
+                let key = (handler, handler_top, own_top);
+                let first =
+                    handlers.iter().position(|k| *k == key).unwrap_or_else(|| {
+                        handlers.push(key);
+                        handlers.len() - 1
+                    });
                 cov.push(first as u64)
             }
             None => cov.push(u64::MAX),
@@ -1676,9 +1760,11 @@ pub(crate) fn build_lambda_kernel(
     // feeding a formal a differently-shaped value would marshal it under
     // the wrong ABI.
     if let Some(sb) = self_call
-        && !self_calls_abi_consistent(g, sb, &formals.by_position, ec)
+        && !self_calls_abi_consistent(g, sb, &formals.by_position, &return_type, ec)
     {
-        return Err("a self-call passes a formal a value of another shape".into());
+        return Err(
+            "a self-call passes a formal or expects a return of another shape".into()
+        );
     }
     let mut arg_types = std::mem::take(&mut formals.arg_types);
     let mut params = std::mem::take(&mut formals.params);
@@ -1716,7 +1802,8 @@ pub(crate) fn build_lambda_kernel(
         self_call,
         apply_sites: discovery.apply_sites,
     });
-    ec.fusion.cache_kernel(key, cached.clone());
+    let abstract_ids = fusion::fn_abstract_ids(&key.1, &ec.env);
+    ec.fusion.cache_kernel(key, cached.clone(), abstract_ids);
     Ok(cached)
 }
 
@@ -2117,7 +2204,7 @@ pub(crate) fn tail_loop_blocker(
     }
     let mut visiting: LPooled<Vec<LambdaInstanceId>> = LPooled::take();
     visiting.push(g.instance_id());
-    site_memory(g.body(), Some(self_bind), &mut visiting)
+    site_memory(g.body(), Some(self_bind), &mut visiting, ec)
 }
 
 /// The per-call-site memory a body holds that a native tail loop's
@@ -2130,6 +2217,7 @@ fn site_memory(
     body: &Node,
     self_bind: Option<BindId>,
     visiting: &mut LPooled<Vec<LambdaInstanceId>>,
+    ec: &CompileCtx,
 ) -> Option<NoLoop> {
     let is_self = |cs: &CallSite| {
         self_bind
@@ -2153,7 +2241,7 @@ fn site_memory(
             NodeView::CallSite(cs) if is_self(cs) => {
                 (!tail_calls.contains(&n.spec().id)).then_some(NoLoop::Memory)
             }
-            // CR gemini for gemini: [bug/critical] `lowering::site_memory` checks only
+            // XCR gemini for gemini: [bug/critical] `lowering::site_memory` checks only
             // materialized `MapQ`/`FoldQ` nodes and `CallSite::resolved_apply()`,
             // ignoring `CallSite::deferred_collection(ctx)` created during runtime
             // binds. Because `analysis::analyze` invokes `tail_loop_blocker` ->
@@ -2171,6 +2259,12 @@ fn site_memory(
             // gen`. probe:
             // design/review-2026-12-12/repro/f-kernel-rt-tail-deferred-collection.gx
             // (f-kernel-02)
+            // 2026-12-13 gemini: lowering::site_memory returns NoLoop::Memory when
+            // cs.deferred_collection(ec).is_some(); pins
+            // lang::cr_w2d::f_kernel_02_{rt_tail_deferred_collection,tail_recursive_refuses_deferred_collection}
+            NodeView::CallSite(cs) if cs.deferred_collection(ec).is_some() => {
+                Some(NoLoop::Memory)
+            }
             NodeView::CallSite(cs) => {
                 let callee = match cs.resolved_apply() {
                     Some(ApplyView::Lambda(g)) => Some(g),
@@ -2185,7 +2279,7 @@ fn site_memory(
                     }
                     Some(g) => {
                         visiting.push(g.instance_id());
-                        let held = site_memory(g.body(), g.self_bind(), visiting);
+                        let held = site_memory(g.body(), g.self_bind(), visiting, ec);
                         visiting.pop();
                         held
                     }
@@ -2219,12 +2313,21 @@ fn self_calls_abi_consistent(
     g: &GXLambda,
     self_bind: BindId,
     formal_slot_types_by_position: &[(usize, Type)],
+    return_type: &Type,
     ec: &CompileCtx,
 ) -> bool {
     let mut ok = true;
     let ftype = g.typ();
     for_each_self_call(g.body(), self_bind, &mut |cs| {
         if !ok {
+            return;
+        }
+        let Some(cs_ret) = freeze_in_env(cs.typ(), &ec.env) else {
+            ok = false;
+            return;
+        };
+        if !cs_ret.decided_holds(&ec.env, return_type).unwrap_or(false) {
+            ok = false;
             return;
         }
         for (i, formal_kt) in formal_slot_types_by_position.iter() {
@@ -2270,19 +2373,25 @@ pub(crate) fn param_kind(t: &Type) -> Option<ParamKind> {
     })
 }
 
-/// True if `t` derefs to the single-bit `bytes` primitive.
-pub(crate) fn is_bytes(t: &Type) -> bool {
-    t.with_deref(|r| match r {
+/// True if `t` derefs (or resolves through typedef aliases in `env`)
+/// to the single-bit `bytes` primitive.
+pub(crate) fn is_bytes(t: &Type, env: &Env) -> bool {
+    let check = |r: Option<&Type>| match r {
         Some(Type::Primitive(p)) => {
             p.contains(netidx_value::Typ::Bytes) && p.iter().count() == 1
         }
         _ => false,
-    })
+    };
+    t.with_deref(check)
+        || freeze_in_env(t, env).as_ref().is_some_and(|f| f.with_deref(check))
 }
 
-/// True if `t` derefs to the single-bit `Map` shape.
-pub(crate) fn is_map(t: &Type) -> bool {
-    t.with_deref(|r| matches!(r, Some(Type::Map { .. })))
+/// True if `t` derefs (or resolves through typedef aliases in `env`)
+/// to the single-bit `Map` shape.
+pub(crate) fn is_map(t: &Type, env: &Env) -> bool {
+    let check = |r: Option<&Type>| matches!(r, Some(Type::Map { .. }));
+    t.with_deref(check)
+        || freeze_in_env(t, env).as_ref().is_some_and(|f| f.with_deref(check))
 }
 
 #[cfg(test)]
@@ -2359,5 +2468,108 @@ mod tests {
         assert!(map_key_holds_abstract(&abs_map, &env));
         let union = Type::Set(GcSlice::from_iter([int_map, abs_map]));
         assert!(map_key_holds_abstract(&union, &env));
+    }
+
+    #[test]
+    fn map_key_holds_abstract_is_linear_on_typedef_dag() {
+        use crate::{
+            SourcePosition,
+            expr::{Origin, TypeDefBody},
+            typ::{AbstractId, MapType},
+        };
+        let mut env = Env::default();
+        let scope = ModPath::root();
+        let i64_map = Type::Map(Gc::new(MapType {
+            key: Type::Primitive(Typ::I64.into()),
+            value: Type::Primitive(Typ::I64.into()),
+        }));
+        let def_alias = |env: &mut Env, name: &str, body: Type| {
+            env.deftype(
+                &scope,
+                name,
+                Arc::from_iter([]),
+                &TypeDefBody::Alias(body),
+                true,
+                None,
+                SourcePosition::default(),
+                SourcePosition::default(),
+                Arc::new(Origin::default()),
+            )
+            .unwrap();
+        };
+        let mk_ref = |name: &str| {
+            Type::Ref(Gc::new(TypeRef::new(
+                scope.clone(),
+                ModPath::from([name]),
+                GcSlice::from_iter([]),
+                None,
+                None,
+            )))
+        };
+        def_alias(&mut env, "T0", i64_map.clone());
+        def_alias(&mut env, "T1", i64_map);
+        for i in 2..=35 {
+            let a = mk_ref(&format_compact!("T{}", i - 1));
+            let b = mk_ref(&format_compact!("T{}", i - 2));
+            def_alias(
+                &mut env,
+                &format_compact!("T{i}"),
+                Type::Set(GcSlice::from_iter([a, b])),
+            );
+        }
+        assert!(!map_key_holds_abstract(&mk_ref("T35"), &env));
+
+        let abs_map = Type::Map(Gc::new(MapType {
+            key: Type::Abstract {
+                id: AbstractId::of(&scope, "DagKey"),
+                params: GcSlice::from_iter([]),
+            },
+            value: Type::Primitive(Typ::I64.into()),
+        }));
+        def_alias(&mut env, "A0", abs_map);
+        def_alias(
+            &mut env,
+            "A1",
+            Type::Set(GcSlice::from_iter([mk_ref("T35"), mk_ref("A0")])),
+        );
+        assert!(map_key_holds_abstract(&mk_ref("A1"), &env));
+    }
+
+    #[test]
+    fn body_print_distinguishes_own_top_and_visits_handlers() {
+        let h = BindId::new();
+        let ht = ExprId::new();
+        let ot1 = ExprId::new();
+        let ot2 = ExprId::new();
+        let mut c1 = QopCoverage::new();
+        c1.push(QopCover::Handled { handler: h, handler_top: ht, own_top: ot1 });
+        let mut c2 = QopCoverage::new();
+        c2.push(QopCover::Handled { handler: h, handler_top: ht, own_top: ot2 });
+        let p1 = BodyPrint::from_parts(c1, FnResolutions::new());
+        let p2 = BodyPrint::from_parts(c2, FnResolutions::new());
+        assert_ne!(p1, p2, "different own_top with same handler must not collide");
+
+        let shared_leaf = BodyPrint::new(
+            smallvec::smallvec![QopCover::Handled {
+                handler: h,
+                handler_top: ht,
+                own_top: ot1,
+            }],
+            FnResolutions::new(),
+            SmallVec::new(),
+        );
+        let parent = BodyPrint::new(
+            QopCoverage::new(),
+            FnResolutions::new(),
+            smallvec::smallvec![shared_leaf.clone(), shared_leaf],
+        );
+        let mut visits = 0usize;
+        parent.for_each_handler(&mut |bh, bht, bot| {
+            assert_eq!((bh, bht, bot), (h, ht, ot1));
+            visits += 1;
+        });
+        assert_eq!(visits, 1, "DAG-shared callee should be visited once");
+        assert!(parent.any_handler(&mut |_, _, ot| ot == ot1));
+        assert!(!parent.any_handler(&mut |_, _, ot| ot == ot2));
     }
 }

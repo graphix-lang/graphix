@@ -12,7 +12,7 @@ use crate::{
         lowering::{BuiltinCallSiteInfo, CaptureSlot, SiteDispatch, formal_arg},
     },
     node::callsite::CallSite,
-    typ::Type,
+    typ::{Brief, Type},
 };
 use anyhow::{Result, anyhow};
 use compact_str::format_compact;
@@ -102,14 +102,16 @@ pub(crate) fn emit_builtin_call_node(
         let Some(frozen) = kernel_abi::freeze_for_abi_normalized(arg_node.typ()) else {
             return Err(anyhow!(
                 "emit_clif: call arg type {} doesn't freeze concrete",
-                arg_node.typ()
+                Brief(arg_node.typ())
             ));
         };
         let kind = kernel_abi::abi_kind(t);
         if kernel_abi::abi_kind(&frozen) != kind {
             return Err(anyhow!(
-                "emit_clif: call arg shape {frozen:?} disagrees with the \
-                 discovered arg type {t}"
+                "emit_clif: call arg shape {} disagrees with the \
+                 discovered arg type {}",
+                Brief(&frozen),
+                Brief(t)
             ));
         }
         let cv = arg_node.emit_clif(cx)?;
@@ -139,7 +141,7 @@ pub(crate) fn emit_builtin_call_node(
             }
         };
         if let Some(k) =
-            kind.and_then(|k| owned_drop_kind(k, node_composite_source(arg_node)))
+            kind.and_then(|k| owned_drop_kind(k, node_composite_source(cx, arg_node)))
         {
             hold_owned(cx, &mut drops, (k, cv));
         }
@@ -160,32 +162,23 @@ pub(crate) fn emit_builtin_call_node(
         let bit = cx.b.ins().ishl_imm_u(t64, i as i64);
         taint_mask = cx.b.ins().bor(taint_mask, bit);
     }
-    // Bit `i` set = the arg is present but did not fire this cycle.
-    // Suppressed under genuine init only (init minus wake): at init
-    // every input is born; a wake delivers standing inputs stale.
-    let genuine = {
-        let (init, wake) = (cx.born_flag(), cx.ctx.wake_flag);
-        let init_b = cx.b.ins().icmp_imm_s(IntCC::NotEqual, init, 0);
-        let no_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, wake, 0);
-        cx.b.ins().band(init_b, no_wake)
-    };
-    // an `Io` call answers its trigger alone: every other argument reads
-    // as stale
+    // an `Io` call answers its trigger alone for untainted non-trigger
+    // arguments; tainted non-trigger arguments keep their own staleness so
+    // transitions to bottom clear downstream bindings.
     let trigger = match &info.dispatch {
         SiteDispatch::Io { trigger, .. } => Some(*trigger),
         _ => None,
     };
     let stale_mask = {
-        let mut stale_mask = cx.b.ins().iconst(types::I64, 0);
+        let mut raw_stale_mask = cx.b.ins().iconst(types::I64, 0);
         for (i, d) in arg_discs.iter().enumerate() {
             let s = cx.b.ins().band_imm_u(*d, FIRE_TEST);
             let sb = cx.b.ins().icmp_imm_s(IntCC::NotEqual, s, 0);
             let s64 = cx.b.ins().uextend(types::I64, sb);
             let bit = cx.b.ins().ishl_imm_u(s64, i as i64);
-            stale_mask = cx.b.ins().bor(stale_mask, bit);
+            raw_stale_mask = cx.b.ins().bor(raw_stale_mask, bit);
         }
-        let zero = cx.b.ins().iconst(types::I64, 0);
-        // CR gemini for gemini: [bug/critical] `emit_fastcall` zeroes `stale_mask`
+        // XCR gemini for gemini: [bug/critical] `emit_fastcall` zeroes `stale_mask`
         // whenever `born_flag != 0` and `wake_flag == 0`, ignoring the actual `STALE`
         // bits on argument discs. Under `View::Birth` (such as a `fresh` block's entry)
         // or `View::Step`, a fused fastcall (e.g. `str::len`) over a standing
@@ -197,13 +190,17 @@ pub(crate) fn emit_builtin_call_node(
         // `CachedArgs::update_inner` and other fused nodes. probe:
         // design/review-2026-12-12/repro/x-engine-firing-jit-fastcall-stale-bottom.gx
         // (x-engine-firing-01)
-        let stale_mask = cx.b.ins().select(genuine, zero, stale_mask);
+        // 2026-12-13 gemini: emit_fastcall preserves stale_mask at birth instead of
+        // clearing it when genuine is set; pin
+        // lang::cr_w2d::x_engine_firing_01_fastcall_preserves_stale_bottom
         match trigger {
             Some(t) => {
                 let others = (u64::MAX >> (64 - args.len())) & !(1u64 << t);
-                cx.b.ins().bor_imm_u(stale_mask, others as i64)
+                let untainted = cx.b.ins().bnot(taint_mask);
+                let force_stale = cx.b.ins().band_imm_u(untainted, others as i64);
+                cx.b.ins().bor(raw_stale_mask, force_stale)
             }
-            None => stale_mask,
+            None => raw_stale_mask,
         }
     };
     let base = cx.b.ins().stack_addr(types::I64, slot, 0);
@@ -255,7 +252,7 @@ pub(crate) fn emit_builtin_call_node(
     // a value the call computes moved when an argument it reads did; an
     // `Io` call's result follows its trigger alone
 
-    // CR gemini for gemini: [bug/high] Both fused `SiteDispatch::Io` (here and where
+    // XCR gemini for gemini: [bug/high] Both fused `SiteDispatch::Io` (here and where
     // `stale_mask` forces non-trigger arguments stale) and `PrintCall::update` in
     // `graphix-package-core` discard `#dest`'s `FIRED` and `MOVED` bits when `#dest`
     // transitions to or from bottom. Because `PrintCall::update` returns
@@ -268,8 +265,38 @@ pub(crate) fn emit_builtin_call_node(
     // `PrintCall::update` and `SiteDispatch::Io` (`graphix_iocall` / `emit_fastcall`)
     // while still gating the I/O side effect on `trigger` alone. probe:
     // design/review-2026-12-12/repro/x-sleep-wake-dbg-dest-bottom.gx (x-sleep-wake-06)
+    // 2026-12-13 gemini: SiteDispatch::Io in fusion/emit/call.rs forces non-trigger
+    // args stale only when untainted and propagates MOVED across bottom transitions and
+    // non-bottom recovery (PrintCall::update half is W2-C x-sleep-wake-08); pin
+    // lang::cr_w2d::x_sleep_wake_06_jit_dbg_dest_bottom_transitions
+    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
+    const _: () = assert!((TAINT as u64) >> 2 == MOVED as u64);
+    let raw_stale = cx.b.ins().band_imm_u(raw0, STALE);
+    let out_stale = cx.b.ins().ushr_imm_u(raw_stale, 1);
+    let raw_taint = cx.b.ins().band_imm_u(raw0, TAINT);
+    let raw_untainted = cx.b.ins().bxor_imm_u(raw_taint, TAINT);
+    let out_untainted = cx.b.ins().ushr_imm_u(raw_untainted, 2);
     let moved = match trigger {
-        Some(t) => cx.b.ins().band_imm_u(arg_discs[t], MOVED),
+        Some(t) => {
+            let mut m = cx.b.ins().band_imm_u(arg_discs[t], MOVED);
+            for (i, &d) in arg_discs.iter().enumerate() {
+                if i == t {
+                    continue;
+                }
+                let dt = cx.b.ins().band_imm_u(d, TAINT);
+                let d_tainted = cx.b.ins().ushr_imm_u(dt, 2);
+                let ds = cx.b.ins().band_imm_u(d, STALE);
+                let d_fired = cx.b.ins().bxor_imm_u(ds, STALE);
+                let d_not_stale = cx.b.ins().ushr_imm_u(d_fired, 1);
+                let d_moved = cx.b.ins().band_imm_u(d, MOVED);
+                let d_active = cx.b.ins().bor(d_not_stale, d_moved);
+                let on_live = cx.b.ins().band(out_untainted, d_active);
+                let on_tainted = cx.b.ins().band(d_tainted, d_moved);
+                let contrib = cx.b.ins().bor(on_live, on_tainted);
+                m = cx.b.ins().bor(m, contrib);
+            }
+            m
+        }
         None => {
             let mut moved = cx.b.ins().iconst(types::I64, 0);
             for d in arg_discs.iter() {
@@ -279,6 +306,7 @@ pub(crate) fn emit_builtin_call_node(
             moved
         }
     };
+    let moved = cx.b.ins().band(moved, out_stale);
     // The returned disc's TAINT/STALE bits are the production's tag.
     let tagbits = cx.b.ins().band_imm_u(raw0, TAINT | STALE);
     let tagbits = cx.b.ins().bor(tagbits, moved);
@@ -450,16 +478,18 @@ fn claim_block_run(cx: &mut BodyCx, layout: &SiteLayout) -> ClifValue {
         chan.claim();
     }
     let rel0 = (first / 8) as u32;
-    chan.self_blocks.borrow_mut().extend(
-        layout.self_blocks.iter().map(|b| kernel_abi::SelfBlock {
+    chan.self_blocks.borrow_mut().extend(layout.self_blocks.iter().map(|b| {
+        kernel_abi::SelfBlock {
             rel: rel0 + b.rel,
+            stamp: b.stamp.map(|s| rel0 + s),
             layout: b.layout.clone(),
-        }),
-    );
+        }
+    }));
     chan.anchors.borrow_mut().extend(layout.anchors.iter().map(|a| {
         kernel_abi::SiteAnchor {
             rel: rel0 + a.rel,
             own_levels: a.own_levels,
+            stamp: a.stamp.map(|s| rel0 + s),
             leaf: a.leaf.clone(),
         }
     }));
@@ -782,7 +812,7 @@ fn call_slots<'a>(
             return Err(anyhow!(
                 "lambda call `{fn_name}`: arg/capture type {} not \
                  lowered on the calling side — subtree node-walks",
-                s.typ()
+                Brief(s.typ())
             ));
         }
     }
@@ -812,7 +842,10 @@ fn marshal_args(
         let cv = match &slots[i] {
             LambdaCallSlot::Arg(n, t) => {
                 let slot = kernel_abi::abi_kind(t).and_then(LocalKind::of).ok_or_else(|| {
-                    anyhow!("lambda call `{fn_name}`: an arg slot of type {t} has no local")
+                    anyhow!(
+                        "lambda call `{fn_name}`: an arg slot of type {} has no local",
+                        Brief(t)
+                    )
                 })?;
                 let s = emit_into_slot(cx, n, slot)?;
                 if let Some(k) = s.owns {
@@ -927,7 +960,8 @@ fn classify_call_ret_fit(
     };
     let Some(site_k) = cx.node_kind(site_typ) else {
         return Err(anyhow!(
-            "lambda call `{fn_name}`: call site of type {site_typ} has no kernel shape"
+            "lambda call `{fn_name}`: call site of type {} has no kernel shape",
+            Brief(site_typ)
         ));
     };
     match (ret_k, site_k) {

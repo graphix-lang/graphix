@@ -82,6 +82,7 @@ pub struct FusionFailure {
     pub reason: ArcStr,
     source: FusionSource,
     top_id: Option<ExprId>,
+    load: crate::env::ActiveLoads,
 }
 
 impl FusionFailure {
@@ -174,12 +175,19 @@ impl FusionStats {
         self.jit_kernels_moved += jit_kernels_moved;
     }
 
-    fn record_failure(&mut self, spec: &Expr, reason: &str, top_id: Option<ExprId>) {
+    fn record_failure(
+        &mut self,
+        spec: &Expr,
+        reason: &str,
+        top_id: Option<ExprId>,
+        load: crate::env::ActiveLoads,
+    ) {
         self.failed.push(FusionFailure {
             id: spec.id,
             reason: ArcStr::from(reason),
             source: FusionSource::new(spec),
             top_id,
+            load,
         });
     }
 
@@ -388,7 +396,7 @@ pub(crate) struct BoundKey {
     typ: crate::typ::DefFnType,
     enclosing: Box<[crate::typ::DefFnType]>,
     captures: Box<[crate::typ::DefType]>,
-    coverage: lowering::QopCoverage,
+    coverage: lowering::BoundQopCoverage,
     resolutions: lowering::BoundResolutions,
     ref_slots: Box<[u32]>,
     all_mapped: bool,
@@ -423,11 +431,13 @@ impl BoundKey {
         let mut abstract_ids = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
         let mut seen_fns: LPooled<AddrSet> = LPooled::take();
+        let mut seen_tvars: LPooled<AddrSet> = LPooled::take();
         collect_fn_abstract_ids(
             &key.typ,
             &ctx.env,
             &mut seen_refs,
             &mut seen_fns,
+            &mut seen_tvars,
             &mut abstract_ids,
         );
         for ft in key.enclosing.iter() {
@@ -436,6 +446,7 @@ impl BoundKey {
                 &ctx.env,
                 &mut seen_refs,
                 &mut seen_fns,
+                &mut seen_tvars,
                 &mut abstract_ids,
             );
         }
@@ -445,6 +456,7 @@ impl BoundKey {
                 &ctx.env,
                 &mut seen_refs,
                 &mut seen_fns,
+                &mut seen_tvars,
                 &mut abstract_ids,
             );
         }
@@ -455,6 +467,7 @@ impl BoundKey {
                     &ctx.env,
                     &mut seen_refs,
                     &mut seen_fns,
+                    &mut seen_tvars,
                     &mut abstract_ids,
                 );
             }
@@ -464,6 +477,7 @@ impl BoundKey {
                     &ctx.env,
                     &mut seen_refs,
                     &mut seen_fns,
+                    &mut seen_tvars,
                     &mut abstract_ids,
                 ),
                 lowering::BoundResolution::Arg { typ, .. } => collect_abstract_ids(
@@ -471,6 +485,7 @@ impl BoundKey {
                     &ctx.env,
                     &mut seen_refs,
                     &mut seen_fns,
+                    &mut seen_tvars,
                     &mut abstract_ids,
                 ),
             }
@@ -479,21 +494,38 @@ impl BoundKey {
     }
 }
 
+pub(crate) fn fn_abstract_ids(ft: &FnType, env: &Env) -> SmallVec<[AbstractId; 2]> {
+    let mut out = SmallVec::new();
+    let mut seen_refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
+    let mut seen_fns: LPooled<AddrSet> = LPooled::take();
+    let mut seen_tvars: LPooled<AddrSet> = LPooled::take();
+    collect_fn_abstract_ids(
+        ft,
+        env,
+        &mut seen_refs,
+        &mut seen_fns,
+        &mut seen_tvars,
+        &mut out,
+    );
+    out
+}
+
 fn collect_fn_abstract_ids(
     ft: &FnType,
     env: &Env,
     seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
     seen_fns: &mut AddrSet,
+    seen_tvars: &mut AddrSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
     for a in ft.args.iter() {
-        collect_abstract_ids(&a.typ, env, seen_refs, seen_fns, out);
+        collect_abstract_ids(&a.typ, env, seen_refs, seen_fns, seen_tvars, out);
     }
     if let Some(v) = &ft.vargs {
-        collect_abstract_ids(v, env, seen_refs, seen_fns, out);
+        collect_abstract_ids(v, env, seen_refs, seen_fns, seen_tvars, out);
     }
-    collect_abstract_ids(&ft.rtype, env, seen_refs, seen_fns, out);
-    collect_abstract_ids(&ft.throws, env, seen_refs, seen_fns, out);
+    collect_abstract_ids(&ft.rtype, env, seen_refs, seen_fns, seen_tvars, out);
+    collect_abstract_ids(&ft.throws, env, seen_refs, seen_fns, seen_tvars, out);
 }
 
 fn collect_abstract_ids(
@@ -501,34 +533,51 @@ fn collect_abstract_ids(
     env: &Env,
     seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
     seen_fns: &mut AddrSet,
+    seen_tvars: &mut AddrSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
     crate::stack::ensure_sufficient(|| match t {
         Type::Abstract { id, params } => {
-            if id.name().is_some() && !out.contains(id) {
+            if !out.contains(id) {
                 out.push(*id);
             }
             for p in params.iter() {
-                collect_abstract_ids(p, env, seen_refs, seen_fns, out);
+                collect_abstract_ids(p, env, seen_refs, seen_fns, seen_tvars, out);
+            }
+        }
+        Type::TVar(tv) => {
+            if seen_tvars.insert(tv.cell_addr()) {
+                if let Some(inner) = tv.binding() {
+                    collect_abstract_ids(
+                        &inner, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+                for bound in tv.cell_above().iter() {
+                    collect_abstract_ids(
+                        bound, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
             }
         }
         Type::Ref(tr) => {
             for p in tr.params.iter() {
-                collect_abstract_ids(p, env, seen_refs, seen_fns, out);
+                collect_abstract_ids(p, env, seen_refs, seen_fns, seen_tvars, out);
             }
             if let Some((def, resolved)) = t.lookup_ref_probe(env)
                 && seen_refs.insert(def)
             {
-                collect_abstract_ids(&resolved, env, seen_refs, seen_fns, out);
+                collect_abstract_ids(
+                    &resolved, env, seen_refs, seen_fns, seen_tvars, out,
+                );
             }
         }
         Type::Fn(ft) => {
             if seen_fns.insert(Gc::as_ptr(ft) as usize) {
-                collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, out);
+                collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, seen_tvars, out);
             }
         }
         other => other.for_each_child(&mut |c| {
-            collect_abstract_ids(c, env, seen_refs, seen_fns, out)
+            collect_abstract_ids(c, env, seen_refs, seen_fns, seen_tvars, out)
         }),
     })
 }
@@ -619,9 +668,23 @@ pub struct FusionCtx {
     /// that the root emission holds a kernel for (or recorded by a task for
     /// its join to filter).
     dead: IntSet<u64>,
+    /// Catch handler `BindId`s gone from `env.by_id` since the last forget.
+    dead_handlers: IntSet<BindId>,
+    /// Top-level `ExprId`s deleted since the last forget whose `QopCover`
+    /// appears in the root emission cache.
+    dead_tops: IntSet<ExprId>,
     /// Top-level roots whose failures live in `stats.failed`, so deleting a
     /// root drops its failures and their retained source text.
     failure_tops: IntSet<ExprId>,
+    /// Whether any failure in `stats.failed` was recorded inside a dynamic
+    /// module load and needs sweeping once its load retires.
+    has_load_failures: bool,
+    /// Dynamic module load(s) owning the lambda currently being fused by
+    /// [`fuse_instance`], merged into failures recorded while walking it.
+    def_load: crate::env::ActiveLoads,
+    /// Recursion depth inside [`fuse`], so dead-handler pruning runs once
+    /// per top-level fusion pass.
+    fuse_depth: u32,
     /// Each instance's body fingerprint, as a walk now would find it: a
     /// kernel spliced anywhere may change one, so any splice forgets them
     /// all ([`kernel_node`]). Shared with the context's compile tasks.
@@ -649,7 +712,7 @@ impl FusionCtx {
         self.serial = serial;
     }
 
-    // CR gemini for gemini: [bug/high] Failed fusion attempts leak both
+    // XCR gemini for gemini: [bug/high] Failed fusion attempts leak both
     // `FusionCtx::fingerprints.by_instance` and `Emission::caches.referenced` without
     // bound. `build_lambda_kernel` inserts callee `BodyPrint`s into
     // `fingerprints.by_instance` before checking fusibility, yet `by_instance` is
@@ -663,6 +726,13 @@ impl FusionCtx {
     // (bumping `generation` and clearing `by_instance`) in `FusionCtx::link`, and roll
     // back or rebuild `caches.referenced` in `Emission::forget_attempt`. probe:
     // design/review-2026-12-12/repro/x-leaks-fusion-attempt-cache.py (x-leaks-06)
+    // 2026-12-13 gemini: FusionCtx::link and in_runtime_emission clear
+    // fingerprints.by_instance, and Emission::forget_attempt rolls back refcounted
+    // cache indices; pins
+    // fusion::tests::link_clears_fingerprints_when_no_region_splices,
+    // fusion::emit::jit::tests::emission_forget_evicts_scoped_retired_abstract_and_dead_handlers_and_rolls_back_attempts,
+    // and
+    // lang::cr_w2d::f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded
     /// The DAG-shared fingerprint of the instance `g`'s body
     /// ([`lowering::BodyPrint`]), each body walked once until a kernel is
     /// spliced.
@@ -729,7 +799,12 @@ impl FusionCtx {
             top_id: self.top_id,
             share: None,
             dead: IntSet::default(),
+            dead_handlers: IntSet::default(),
+            dead_tops: IntSet::default(),
             failure_tops: IntSet::default(),
+            has_load_failures: false,
+            def_load: self.def_load.clone(),
+            fuse_depth: 0,
             fingerprints: self.fingerprints.clone(),
             bound_failures: self.bound_failures.clone(),
             serial: self.serial,
@@ -739,6 +814,7 @@ impl FusionCtx {
     pub(crate) fn join(&mut self, fork: Self) {
         self.stats.join(fork.stats);
         self.failure_tops.extend(fork.failure_tops);
+        self.has_load_failures |= fork.has_load_failures;
         match fork.emission.into_inner() {
             EmissionSlot::Task(task) => self
                 .emission
@@ -758,11 +834,25 @@ impl FusionCtx {
                         self.dead.insert(raw);
                     }
                 }
+                for h in fork.dead_handlers {
+                    if em.mentions_handler(h) {
+                        self.dead_handlers.insert(h);
+                    }
+                }
+                for t in fork.dead_tops {
+                    if em.mentions_top(t) {
+                        self.dead_tops.insert(t);
+                    }
+                }
             }
             EmissionSlot::Root(None) => (),
             EmissionSlot::Task(_)
             | EmissionSlot::NonEmitting
-            | EmissionSlot::Local(_) => self.dead.extend(fork.dead),
+            | EmissionSlot::Local(_) => {
+                self.dead.extend(fork.dead);
+                self.dead_handlers.extend(fork.dead_handlers);
+                self.dead_tops.extend(fork.dead_tops);
+            }
         }
     }
 
@@ -861,10 +951,49 @@ impl FusionCtx {
         self.emission.lock().as_ref()?.kernel(key)
     }
 
-    pub(crate) fn cache_kernel(&self, key: KernelCacheKey, info: LambdaCallInfo) {
+    pub(crate) fn cache_kernel(
+        &self,
+        key: KernelCacheKey,
+        info: LambdaCallInfo,
+        abstract_ids: SmallVec<[AbstractId; 2]>,
+    ) {
         if let Ok(mut em) = self.emission() {
-            em.cache_kernel(key, info)
+            em.cache_kernel(key, info, abstract_ids)
         }
+    }
+
+    /// Clear transient body fingerprints built during a fusion pass.
+    pub(crate) fn clear_fingerprints(&self) {
+        let mut f = self.fingerprints.lock();
+        f.generation += 1;
+        f.by_instance.clear();
+    }
+
+    /// Record any cached `QopCover::Handled` handlers no longer present in
+    /// `env.by_id` so the next `link()` / `relocate_kernels()` evicts them.
+    pub(crate) fn prune_dead_handlers(&mut self, env: &Env) {
+        if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
+            em.collect_dead_handlers(env, &mut self.dead_handlers);
+        }
+    }
+
+    /// Drop failures recorded during dynamic module loads that have since retired.
+    fn sweep_retired_failures(&mut self) {
+        if !self.has_load_failures {
+            return;
+        }
+        let mut bound = self.bound_failures.lock();
+        let mut any_load = false;
+        self.stats.failed.retain(|f| {
+            if f.load.is_retired() {
+                bound.remove(&(f.id, f.reason.clone()));
+                false
+            } else {
+                any_load |= !f.load.is_empty();
+                true
+            }
+        });
+        self.has_load_failures = any_load;
     }
 
     /// How many regions this context emitted wait for the next link; a
@@ -884,11 +1013,15 @@ impl FusionCtx {
     /// also forget what the definitions deleted since can no longer call
     /// and sweep code no kernel reaches.
     pub(crate) fn link(&mut self) {
+        self.clear_fingerprints();
+        self.sweep_retired_failures();
         self.with_jit(emit::Jit::link);
         match self.emission.get_mut() {
             EmissionSlot::Root(Some(em)) => {
-                em.forget(&self.dead);
+                em.forget(&self.dead, &self.dead_handlers, &self.dead_tops, true);
                 self.dead.clear();
+                self.dead_handlers.clear();
+                self.dead_tops.clear();
                 let mut jit = self.jit.lock();
                 if let JitSlot::Built(jit) = &mut *jit {
                     jit.sweep();
@@ -896,6 +1029,8 @@ impl FusionCtx {
             }
             EmissionSlot::Root(None) => {
                 self.dead.clear();
+                self.dead_handlers.clear();
+                self.dead_tops.clear();
                 let mut jit = self.jit.lock();
                 if let JitSlot::Built(jit) = &mut *jit {
                     jit.sweep();
@@ -948,15 +1083,26 @@ impl FusionCtx {
     /// when no batch is in flight. The runtime calls this at a cycle's
     /// start, where no kernel of this context runs.
     pub fn relocate_kernels(&mut self) {
-        if !self.dead.is_empty() {
+        self.sweep_retired_failures();
+        let has_evictions = !self.dead.is_empty()
+            || !self.dead_handlers.is_empty()
+            || !self.dead_tops.is_empty()
+            || matches!(
+                self.emission.get_mut(),
+                EmissionSlot::Root(Some(em)) if em.has_transient_to_evict()
+            );
+        if has_evictions {
             let can_forget = matches!(
                 &*self.jit.lock(),
                 JitSlot::Built(jit) if !jit.has_in_flight()
             );
             if can_forget {
                 let dead = std::mem::take(&mut self.dead);
+                let dead_handlers = std::mem::take(&mut self.dead_handlers);
+                let dead_tops = std::mem::take(&mut self.dead_tops);
                 if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
-                    em.forget(&dead);
+                    let evict_scoped = em.pending_is_empty();
+                    em.forget(&dead, &dead_handlers, &dead_tops, evict_scoped);
                 }
                 if let JitSlot::Built(jit) = &mut *self.jit.lock() {
                     jit.sweep();
@@ -997,7 +1143,7 @@ impl FusionCtx {
         }
     }
 
-    // CR gemini for gemini: [bug/high] `FusionCtx::record_failure` and
+    // XCR gemini for gemini: [bug/high] `FusionCtx::record_failure` and
     // `FusionCtx::forget_failures` key retained `FusionFailure` records (and
     // `bound_failures`) solely by the enclosing top-level `top_id`, and
     // `Module::retire` never forgets a retired dynamic module load's failures. Because
@@ -1008,17 +1154,38 @@ impl FusionCtx {
     // recorded during dynamic module loads with a load-scoped owner id and forget them
     // in `Module::retire`. probe:
     // design/review-2026-12-12/repro/x-leaks-dyn-reload-fusion-log.gx (x-leaks-05)
+    // 2026-12-13 gemini: FusionFailure records owning ActiveLoads (merging
+    // FusionCtx::def_load during fuse_instance) and sweeps retired loads from
+    // stats.failed and bound_failures; pins
+    // fusion::tests::retired_load_failures_are_swept_from_stats_and_bound_failures and
+    // lang::cr_w2d::f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded
     /// Record a fusion failure under the current top-level compile root.
-    pub(crate) fn record_failure(&mut self, spec: &Expr, reason: &str) {
+    pub(crate) fn record_failure(
+        &mut self,
+        spec: &Expr,
+        reason: &str,
+        load: &crate::env::ActiveLoads,
+    ) {
+        self.sweep_retired_failures();
         if let Some(top) = self.top_id {
             self.failure_tops.insert(top);
         }
-        self.stats.record_failure(spec, reason, self.top_id);
+        let load = load.called_in(&self.def_load);
+        if !load.is_empty() {
+            self.has_load_failures = true;
+        }
+        self.stats.record_failure(spec, reason, self.top_id, load);
     }
 
     /// Drop every fusion failure recorded under `top_id` when that root is
     /// deleted, releasing its retained `Arc<Origin>` source text.
     pub(crate) fn forget_failures(&mut self, top_id: ExprId) {
+        self.sweep_retired_failures();
+        if let EmissionSlot::Root(Some(em)) = self.emission.get_mut()
+            && em.mentions_top(top_id)
+        {
+            self.dead_tops.insert(top_id);
+        }
         if !self.failure_tops.remove(&top_id) {
             return;
         }
@@ -1078,7 +1245,12 @@ impl FusionCtx {
             top_id: None,
             share: None,
             dead: IntSet::default(),
+            dead_handlers: IntSet::default(),
+            dead_tops: IntSet::default(),
             failure_tops: IntSet::default(),
+            has_load_failures: false,
+            def_load: crate::env::ActiveLoads::default(),
+            fuse_depth: 0,
             fingerprints: Arc::new(parking_lot::Mutex::new(Fingerprints::default())),
             bound_failures: Arc::new(parking_lot::Mutex::new(AHashSet::default())),
             serial: false,
@@ -1749,13 +1921,21 @@ fn prepare_for_try_fuse(node: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result
 /// the highest subtree that fuses is spliced and nothing below it is
 /// attempted. `FusionDisabled` is checked once in [`crate::compile`].
 pub fn fuse(child: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
-    // a pruning boundary keeps its place: what fuses is its child, in it
-    if let Some(p) = child.as_prune_mut() {
-        return p.fuse_child(ctx);
+    let outermost = ctx.fusion.fuse_depth == 0;
+    if outermost && !ctx.fusion.reusing() {
+        ctx.fusion.prune_dead_handlers(&ctx.env);
     }
-    prepare_for_try_fuse(child, ctx)?;
-    let attempt = try_fuse(child, None, ctx)?;
-    take_attempt(child, attempt, ctx)
+    ctx.fusion.fuse_depth += 1;
+    let res = if let Some(p) = child.as_prune_mut() {
+        p.fuse_child(ctx)
+    } else {
+        prepare_for_try_fuse(child, ctx).and_then(|()| {
+            let attempt = try_fuse(child, None, ctx)?;
+            take_attempt(child, attempt, ctx)
+        })
+    };
+    ctx.fusion.fuse_depth -= 1;
+    res
 }
 
 /// [`fuse`] for the body of the instance `g`. A self-recursive instance's
@@ -1767,6 +1947,13 @@ pub(crate) fn fuse_instance_body(
     ctx: &mut CompileCtx,
 ) -> anyhow::Result<()> {
     if g.self_bind().is_none() {
+        let is_collection = matches!(
+            g.body().as_prune().map_or(g.body(), |p| p.child()).view(),
+            NodeView::MapQ(_) | NodeView::FoldQ(_)
+        );
+        if is_collection {
+            return share::in_collection_callee(ctx, |ctx| fuse(g.body_mut(), ctx));
+        }
         return fuse(g.body_mut(), ctx);
     }
     match g.body().as_prune().map(|p| p.boundary_ref().clone()) {
@@ -1984,7 +2171,10 @@ fn fuse_fed(
 }
 
 pub(crate) fn descend(child: &mut Node, ctx: &mut CompileCtx) -> anyhow::Result<()> {
-    if let Some(new) = child.fuse(ctx)? {
+    let prev = share::enter_node(ctx, child.spec().id);
+    let res = child.fuse(ctx);
+    share::leave_node(ctx, prev);
+    if let Some(new) = res? {
         ctx.discard(std::mem::replace(child, new));
     }
     check_node_attributes(child, ctx)
@@ -2145,11 +2335,15 @@ pub(crate) fn in_runtime_emission<T>(
     let top = ctx.fusion.top_id.replace(top_id);
     let result = TypeMemo::scope(|| f(ctx));
     ctx.fusion.top_id = top;
+    ctx.fusion.prune_dead_handlers(&ctx.env);
     if matches!(
         *ctx.fusion.emission.get_mut(),
         EmissionSlot::Root(Some(_)) | EmissionSlot::Local(Some(_))
     ) {
         ctx.fusion.link();
+    } else {
+        ctx.fusion.clear_fingerprints();
+        ctx.fusion.sweep_retired_failures();
     }
     if local {
         *ctx.fusion.emission.get_mut() = EmissionSlot::NonEmitting;
@@ -2169,7 +2363,21 @@ pub(crate) fn fuse_instance(
     apply: &mut dyn crate::Apply,
     asserted: bool,
 ) -> anyhow::Result<()> {
-    // CR gemini for gemini: [bug/high] `fuse_instance` computes `BoundKey::of` before
+    let next_load = def.env.load.called_in(&ctx.fusion.def_load);
+    let saved_load = std::mem::replace(&mut ctx.fusion.def_load, next_load);
+    let res = fuse_instance_inner(ctx, top_id, def, apply, asserted);
+    ctx.fusion.def_load = saved_load;
+    res
+}
+
+fn fuse_instance_inner(
+    ctx: &mut CompileCtx,
+    top_id: ExprId,
+    def: &LambdaDef,
+    apply: &mut dyn crate::Apply,
+    asserted: bool,
+) -> anyhow::Result<()> {
+    // XCR gemini for gemini: [bug/high] `fuse_instance` computes `BoundKey::of` before
     // `apply.fuse` -> `prepare_for_try_fuse` -> `materialize_deferred_collections`
     // resolves deferred collection calls inside `g.body()`, so
     // `body_fingerprint_bound`, `collect_region_inputs`, and `BoundEntry`'s
@@ -2185,6 +2393,23 @@ pub(crate) fn fuse_instance(
     // `RegionPrint` refusal and record post-materialization metadata). probe:
     // design/review-2026-12-12/repro/f-mod-lowering-boundkey-deferred-qop-native.gx
     // (f-mod-lowering-05)
+    // 2026-12-13 gemini: fuse_instance materializes deferred collections before
+    // computing BoundKey::of so caught and uncaught binds do not collide; pin
+    // lang::cr_w2d::f_mod_lowering_05_boundkey_deferred_qop_native
+    if matches!(apply.view(), ApplyView::Lambda(_)) {
+        ctx.env.seed_typedef_refs();
+        let mut err = None;
+        apply.for_each_body_mut(&mut |body| {
+            if err.is_none()
+                && let Err(e) = materialize_deferred_collections(body, ctx)
+            {
+                err = Some(e);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
     let bound_key = match apply.view() {
         ApplyView::Lambda(g) => Some(BoundKey::of(def, g, ctx)),
         _ => None,
@@ -2311,11 +2536,7 @@ pub(crate) fn kernel_node(
     kernel: Arc<KernelSig>,
     jit: emit::WrappedKernel,
 ) -> Node {
-    {
-        let mut f = ctx.fusion.fingerprints.lock();
-        f.generation += 1;
-        f.by_instance.clear();
-    }
+    ctx.fusion.clear_fingerprints();
     let top = ctx.fusion.top_id.unwrap_or(node.spec().id);
     let feeders: Box<[Node]> = inputs
         .iter()
@@ -2370,7 +2591,7 @@ fn build_region(
             let reason = format_compact!(
                 "two instances in one region call `{spec}`'s lambda apart"
             );
-            ctx.fusion.record_failure(node.spec(), &reason);
+            ctx.fusion.record_failure(node.spec(), &reason, &ctx.env.lexical.load);
         }
         return Ok((
             refuse(
@@ -2428,7 +2649,7 @@ fn build_region(
             };
             log::trace!("fusion::try_fuse: region {source_id:?} doesn't fuse: {e:#}");
             for (spec, why) in lambdas.refused.iter() {
-                ctx.fusion.record_failure(spec, why);
+                ctx.fusion.record_failure(spec, why, &ctx.env.lexical.load);
             }
             // the region's own record carries the causes: a refused callee
             // or a blocker may sit in a callee's body, outside the region
@@ -2536,7 +2757,7 @@ fn refuse(
     spec: &Expr,
     reason: &str,
 ) -> anyhow::Result<FusionAttempt> {
-    ctx.fusion.record_failure(spec, reason);
+    ctx.fusion.record_failure(spec, reason, &ctx.env.lexical.load);
     Ok(FusionAttempt::Refused(Some(spec.id)))
 }
 
@@ -2688,7 +2909,7 @@ mod tests {
             self_call: None,
             apply_sites: nohash::IntMap::default(),
         });
-        root.cache_kernel(key, dummy);
+        root.cache_kernel(key, dummy, SmallVec::new());
         let mut fork = root.fork();
         fork.forget_def(cached_id);
         fork.forget_def(uncached_id);
@@ -2739,12 +2960,60 @@ mod tests {
             self_call: None,
             apply_sites: nohash::IntMap::default(),
         });
-        root.cache_kernel(key.clone(), dummy);
+        root.cache_kernel(key.clone(), dummy, SmallVec::new());
         assert!(root.kernel(&key).is_some());
         root.forget_def(dead_callee);
         assert!(root.dead.contains(&dead_callee.inner()));
         root.relocate_kernels();
         assert!(root.dead.is_empty());
         assert!(root.kernel(&key).is_none());
+    }
+
+    #[test]
+    fn link_clears_fingerprints_when_no_region_splices() {
+        let mut root = FusionCtx::new();
+        {
+            let mut f = root.fingerprints.lock();
+            f.by_instance.insert(
+                crate::LambdaInstanceId::new(),
+                lowering::BodyPrint::from_parts(
+                    lowering::QopCoverage::new(),
+                    lowering::FnResolutions::new(),
+                ),
+            );
+        }
+        assert_eq!(root.stats().retained, 1);
+        root.link();
+        assert_eq!(root.stats().retained, 0);
+        assert!(root.fingerprints.lock().by_instance.is_empty());
+    }
+
+    #[test]
+    fn retired_load_failures_are_swept_from_stats_and_bound_failures() {
+        let mut root = FusionCtx::new();
+        let token = crate::env::LoadToken::new(
+            None,
+            crate::expr::ModPath::from(["m"]),
+            arcstr::literal!("/m#1"),
+            std::iter::empty(),
+            BindId::new(),
+        );
+        let load = crate::env::ActiveLoads::default().with_own(token.clone());
+        let spec = Expr::new(
+            crate::expr::ExprKind::Constant(netidx_value::Value::Null),
+            crate::SourcePosition::default(),
+        );
+        root.record_failure(&spec, "declined in dynamic load", &load);
+        root.keep_new_failures(0);
+        assert_eq!(root.stats.failed.len(), 1);
+        assert_eq!(root.bound_failures.lock().len(), 1);
+
+        root.relocate_kernels();
+        assert_eq!(root.stats.failed.len(), 1, "live load failure must remain");
+
+        token.retire();
+        root.relocate_kernels();
+        assert!(root.stats.failed.is_empty(), "retired load failure must sweep");
+        assert!(root.bound_failures.lock().is_empty(), "bound_failures must sweep");
     }
 }

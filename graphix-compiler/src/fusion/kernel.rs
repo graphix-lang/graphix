@@ -519,6 +519,9 @@ impl Update for FusedKernel {
             || self.jit.slot_table_words.iter().any(|a| a.roots_trees());
         let shrink_gen = has_self_blocks.then(|| {
             self.self_gen = self.self_gen.wrapping_add(1);
+            if self.self_gen == 0 {
+                self.self_gen = 1;
+            }
             self.self_gen
         });
         let generation =
@@ -605,11 +608,15 @@ impl Update for FusedKernel {
             if stopped || panic.is_some() {
                 self.tree_size = live;
             } else {
+                let mut freed = 0u64;
                 if reached < live {
                     // SAFETY: the root words are this kernel's own state,
                     // laid out as the wrapper describes.
                     for b in self.jit.state_self_blocks.iter() {
-                        unsafe {
+                        if b.stamp.is_some_and(|s| self.state[s as usize] != generation) {
+                            continue;
+                        }
+                        freed += unsafe {
                             reclaim_self_block_tree(
                                 (&mut self.state[b.rel as usize]) as *mut u64,
                                 &b.layout,
@@ -618,7 +625,10 @@ impl Update for FusedKernel {
                         };
                     }
                     for a in self.jit.slot_table_words.iter() {
-                        unsafe {
+                        if a.stamp.is_some_and(|s| self.state[s as usize] != generation) {
+                            continue;
+                        }
+                        freed += unsafe {
                             reclaim_slot_chain(
                                 (&mut self.state[a.rel as usize]) as *mut u64,
                                 a.own_levels as u64,
@@ -628,7 +638,7 @@ impl Update for FusedKernel {
                         };
                     }
                 }
-                self.tree_size = reached;
+                self.tree_size = live - freed;
             }
         }
         drop(generation);

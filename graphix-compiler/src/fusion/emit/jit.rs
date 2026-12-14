@@ -14,10 +14,11 @@ use crate::{
         CalleeBody, FusionCtx, LambdaCallInfo, LambdaSites, Loops,
         emit_helpers::all_helpers,
         kernel_abi::{self, KernelKey, KernelSig, PrimType},
-        lowering::{BuiltinCallSiteInfo, RegionCapture},
+        lowering::{BuiltinCallSiteInfo, RegionCapture, RegionLayout},
     },
     image::ImageBuf,
     profile::{self, Phase},
+    typ::{AbstractId, Brief},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context as AnyContext, Result, anyhow, bail};
@@ -42,7 +43,7 @@ use cranelift_module::{
 };
 use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 use netidx_value::{Typ, Value};
-use nohash::IntSet;
+use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -1092,7 +1093,7 @@ fn push_abi_params(sig: &mut Signature, kernel: &KernelSig) {
 /// `(disc, payload)` Value pair, a null one the NULL disc and no payload.
 fn push_abi_returns(sig: &mut Signature, kernel: &KernelSig) -> Result<()> {
     if kernel_abi::abi_kind(&kernel.return_type).is_none() {
-        bail!("kernel return type {} has no ABI kind", kernel.return_type)
+        bail!("kernel return type {} has no ABI kind", Brief(&kernel.return_type))
     }
     sig.returns.push(AbiParam::new(types::I64)); // disc
     sig.returns.push(AbiParam::new(types::I64)); // payload
@@ -1181,6 +1182,11 @@ fn validate_site_leaf(
             if a.rel >= leaf.stride {
                 bail!("site leaf anchor rel {} exceeds stride {}", a.rel, leaf.stride);
             }
+            if let Some(s) = a.stamp
+                && s >= leaf.stride
+            {
+                bail!("site leaf anchor stamp {s} exceeds stride {}", leaf.stride);
+            }
             if a.own_levels > MAX_OWN_LEVELS {
                 bail!("site leaf anchor depth {} exceeds {MAX_OWN_LEVELS}", a.own_levels);
             }
@@ -1195,6 +1201,11 @@ fn validate_site_leaf(
                     b.rel,
                     leaf.stride
                 );
+            }
+            if let Some(s) = b.stamp
+                && s >= leaf.stride
+            {
+                bail!("site leaf self-block stamp {s} exceeds stride {}", leaf.stride);
             }
             validate_activation_layout(&b.layout, seen_leaves, seen_layouts)?;
         }
@@ -1246,6 +1257,14 @@ fn validate_activation_layout(
                     layout.words
                 );
             }
+            if let Some(s) = a.stamp
+                && s >= layout.words
+            {
+                bail!(
+                    "activation layout anchor stamp {s} exceeds words {}",
+                    layout.words
+                );
+            }
             if a.own_levels > MAX_OWN_LEVELS {
                 bail!(
                     "activation layout anchor depth {} exceeds {MAX_OWN_LEVELS}",
@@ -1261,6 +1280,14 @@ fn validate_activation_layout(
                 bail!(
                     "activation layout nested rel {} exceeds words {}",
                     n.rel,
+                    layout.words
+                );
+            }
+            if let Some(s) = n.stamp
+                && s >= layout.words
+            {
+                bail!(
+                    "activation layout nested stamp {s} exceeds words {}",
                     layout.words
                 );
             }
@@ -1351,6 +1378,11 @@ fn validate_wrapped_layout(
         if (a.rel as usize) >= state_words {
             bail!("site anchor rel {} exceeds state_words {state_words}", a.rel);
         }
+        if let Some(s) = a.stamp
+            && (s as usize) >= state_words
+        {
+            bail!("site anchor stamp {s} exceeds state_words {state_words}");
+        }
         if a.own_levels > MAX_OWN_LEVELS {
             bail!("site anchor depth {} exceeds {MAX_OWN_LEVELS}", a.own_levels);
         }
@@ -1361,6 +1393,11 @@ fn validate_wrapped_layout(
     for b in state_self_blocks {
         if (b.rel as usize) >= state_words {
             bail!("self-block rel {} exceeds state_words {state_words}", b.rel);
+        }
+        if let Some(s) = b.stamp
+            && (s as usize) >= state_words
+        {
+            bail!("self-block stamp {s} exceeds state_words {state_words}");
         }
         validate_activation_layout(&b.layout, &mut seen_leaves, &mut seen_layouts)?;
     }
@@ -1512,6 +1549,11 @@ enum PendingOf {
     Wrapper { entry: SArc<KernelEntry> },
 }
 
+struct CachedKernelEntry {
+    info: LambdaCallInfo,
+    abstract_ids: SmallVec<[AbstractId; 2]>,
+}
+
 /// The emission caches, layered like [`Names`]: lambda kernel bodies
 /// and the lambda kernels' signatures.
 #[derive(Default)]
@@ -1522,11 +1564,39 @@ struct Caches {
     /// reused by a later allocation.
     by_kernel: BTreeMap<KernelKey, CachedBody>,
     /// The lambda kernels' signatures ([`crate::fusion::KernelCacheKey`]).
-    kernels: BTreeMap<crate::fusion::KernelCacheKey, LambdaCallInfo>,
-    /// Raw `LambdaId`s named by any entry in `kernels` (either its own id
-    /// or a resolved callee in its `FnResolutions`), so `forget_def` filters
-    /// uncached definitions in O(1).
-    referenced: IntSet<u64>,
+    kernels: BTreeMap<crate::fusion::KernelCacheKey, CachedKernelEntry>,
+    /// Refcounted raw `LambdaId`s named by entries in `kernels` (own id or
+    /// resolved callee in `BodyPrint::resolutions`), so `forget_def` filters
+    /// uncached definitions in O(1) and `forget_attempt` rolls back cleanly.
+    referenced: IntMap<u64, u32>,
+    /// Refcounted `QopCover::Handled` handler `BindId`s in `kernels`.
+    handlers: IntMap<BindId, u32>,
+    /// Refcounted `QopCover::Handled` `handler_top`/`own_top` `ExprId`s in `kernels`.
+    handler_tops: IntMap<ExprId, u32>,
+    /// Number of entries in `kernels` keyed by `RegionLayout::Scoped(_)`.
+    scoped_count: usize,
+    /// Number of entries in `kernels` tracking registered `AbstractId`s.
+    abstract_keys: usize,
+}
+
+fn bump_count<K: Eq + std::hash::Hash + nohash::IsEnabled>(
+    map: &mut IntMap<K, u32>,
+    k: K,
+) {
+    *map.entry(k).or_insert(0) += 1;
+}
+
+fn unbump_count<K: Eq + std::hash::Hash + nohash::IsEnabled>(
+    map: &mut IntMap<K, u32>,
+    k: K,
+) {
+    if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(k) {
+        if *e.get() <= 1 {
+            e.remove();
+        } else {
+            *e.get_mut() -= 1;
+        }
+    }
 }
 
 impl Caches {
@@ -1543,19 +1613,130 @@ impl Caches {
     }
 
     fn kernel(&self, key: &crate::fusion::KernelCacheKey) -> Option<&LambdaCallInfo> {
-        self.kernels.get(key).or_else(|| self.base.as_ref()?.kernel(key))
+        self.kernels.get(key).map(|e| &e.info).or_else(|| self.base.as_ref()?.kernel(key))
     }
 
-    fn note_key(referenced: &mut IntSet<u64>, key: &crate::fusion::KernelCacheKey) {
-        referenced.insert(key.0.inner());
-        key.2.for_each_resolution(&mut |r| {
-            referenced.insert(r);
+    fn note_entry(
+        &mut self,
+        key: &crate::fusion::KernelCacheKey,
+        entry: &CachedKernelEntry,
+    ) {
+        bump_count(&mut self.referenced, key.0.inner());
+        key.2.for_each_resolution(&mut |r| bump_count(&mut self.referenced, r));
+        key.2.for_each_handler(&mut |h, ht, ot| {
+            bump_count(&mut self.handlers, h);
+            bump_count(&mut self.handler_tops, ht);
+            bump_count(&mut self.handler_tops, ot);
         });
+        if matches!(key.3, RegionLayout::Scoped(_)) {
+            self.scoped_count += 1;
+        }
+        if !entry.abstract_ids.is_empty() {
+            self.abstract_keys += 1;
+        }
+    }
+
+    fn unnote_entry(
+        &mut self,
+        key: &crate::fusion::KernelCacheKey,
+        entry: &CachedKernelEntry,
+    ) {
+        unbump_count(&mut self.referenced, key.0.inner());
+        key.2.for_each_resolution(&mut |r| unbump_count(&mut self.referenced, r));
+        key.2.for_each_handler(&mut |h, ht, ot| {
+            unbump_count(&mut self.handlers, h);
+            unbump_count(&mut self.handler_tops, ht);
+            unbump_count(&mut self.handler_tops, ot);
+        });
+        if matches!(key.3, RegionLayout::Scoped(_)) {
+            self.scoped_count = self.scoped_count.saturating_sub(1);
+        }
+        if !entry.abstract_ids.is_empty() {
+            self.abstract_keys = self.abstract_keys.saturating_sub(1);
+        }
+    }
+
+    fn insert_kernel(
+        &mut self,
+        key: crate::fusion::KernelCacheKey,
+        entry: CachedKernelEntry,
+    ) {
+        if let Some(old) = self.kernels.remove(&key) {
+            self.unnote_entry(&key, &old);
+        }
+        self.note_entry(&key, &entry);
+        self.kernels.insert(key, entry);
+    }
+
+    fn remove_kernel(
+        &mut self,
+        key: &crate::fusion::KernelCacheKey,
+    ) -> Option<CachedKernelEntry> {
+        let old = self.kernels.remove(key)?;
+        self.unnote_entry(key, &old);
+        Some(old)
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.referenced.clear();
+        self.handlers.clear();
+        self.handler_tops.clear();
+        self.scoped_count = 0;
+        self.abstract_keys = 0;
+        for (key, entry) in self.kernels.iter() {
+            bump_count(&mut self.referenced, key.0.inner());
+            key.2.for_each_resolution(&mut |r| bump_count(&mut self.referenced, r));
+            key.2.for_each_handler(&mut |h, ht, ot| {
+                bump_count(&mut self.handlers, h);
+                bump_count(&mut self.handler_tops, ht);
+                bump_count(&mut self.handler_tops, ot);
+            });
+            if matches!(key.3, RegionLayout::Scoped(_)) {
+                self.scoped_count += 1;
+            }
+            if !entry.abstract_ids.is_empty() {
+                self.abstract_keys += 1;
+            }
+        }
     }
 
     fn mentions(&self, raw: u64) -> bool {
-        self.referenced.contains(&raw)
+        self.referenced.contains_key(&raw)
             || self.base.as_ref().is_some_and(|b| b.mentions(raw))
+    }
+
+    fn mentions_handler(&self, id: BindId) -> bool {
+        self.handlers.contains_key(&id)
+            || self.base.as_ref().is_some_and(|b| b.mentions_handler(id))
+    }
+
+    fn mentions_top(&self, id: ExprId) -> bool {
+        self.handler_tops.contains_key(&id)
+            || self.base.as_ref().is_some_and(|b| b.mentions_top(id))
+    }
+
+    fn collect_dead_handlers(&self, env: &Env, out: &mut IntSet<BindId>) {
+        for &h in self.handlers.keys() {
+            if !env.by_id.contains_key(&h) {
+                out.insert(h);
+            }
+        }
+        if let Some(base) = &self.base {
+            base.collect_dead_handlers(env, out);
+        }
+    }
+
+    fn has_scoped(&self) -> bool {
+        self.scoped_count > 0 || self.base.as_ref().is_some_and(|b| b.has_scoped())
+    }
+
+    fn has_retired_abstract(&self) -> bool {
+        (self.abstract_keys > 0
+            && self
+                .kernels
+                .values()
+                .any(|e| e.abstract_ids.iter().any(|id| id.name().is_none())))
+            || self.base.as_ref().is_some_and(|b| b.has_retired_abstract())
     }
 }
 
@@ -1618,16 +1799,37 @@ impl Emission {
         &mut self,
         key: crate::fusion::KernelCacheKey,
         info: LambdaCallInfo,
+        abstract_ids: SmallVec<[AbstractId; 2]>,
     ) {
-        Caches::note_key(&mut self.caches.referenced, &key);
         self.attempt_kernels.push(key.clone());
-        self.caches.kernels.insert(key, info);
+        self.caches.insert_kernel(key, CachedKernelEntry { info, abstract_ids });
     }
 
     /// Whether any cached kernel in this emission (or its frozen bases)
     /// belongs to or resolves the definition whose raw id is `raw`.
     pub(crate) fn mentions_def(&self, raw: u64) -> bool {
         self.caches.mentions(raw)
+    }
+
+    pub(crate) fn mentions_handler(&self, id: BindId) -> bool {
+        self.caches.mentions_handler(id)
+    }
+
+    pub(crate) fn mentions_top(&self, id: ExprId) -> bool {
+        self.caches.mentions_top(id)
+    }
+
+    pub(crate) fn collect_dead_handlers(&self, env: &Env, out: &mut IntSet<BindId>) {
+        self.caches.collect_dead_handlers(env, out);
+    }
+
+    pub(crate) fn pending_is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn has_transient_to_evict(&self) -> bool {
+        (self.pending.is_empty() && self.caches.has_scoped())
+            || self.caches.has_retired_abstract()
     }
 
     /// A region's attempt starts: what it caches stays only if it emits.
@@ -1648,7 +1850,7 @@ impl Emission {
     /// instance against this one's slots.
     pub(crate) fn forget_attempt(&mut self) {
         for key in self.attempt_kernels.drain(..) {
-            self.caches.kernels.remove(&key);
+            self.caches.remove_kernel(&key);
         }
     }
 
@@ -1691,15 +1893,15 @@ impl Emission {
         } = fork;
         let first = names.first;
         let to = self.names.next();
-        let Caches { base: _, by_kernel, kernels, referenced: _ } = caches;
+        let Caches { base: _, by_kernel, kernels, .. } = caches;
         // a kernel the task built that this one has: the task's calls go
         // to this one's body
         let mut same: LPooled<AHashMap<KernelKey, KernelKey>> = LPooled::take();
-        for (key, info) in kernels {
+        for (key, entry) in kernels {
             match self.caches.kernel(&key) {
                 Some(have) => {
                     let (k, h) = (
-                        kernel_abi::kernel_key(&info.kernel),
+                        kernel_abi::kernel_key(&entry.info.kernel),
                         kernel_abi::kernel_key(&have.kernel),
                     );
                     if k != h {
@@ -1707,8 +1909,7 @@ impl Emission {
                     }
                 }
                 None => {
-                    Caches::note_key(&mut self.caches.referenced, &key);
-                    self.caches.kernels.insert(key, info);
+                    self.caches.insert_kernel(key, entry);
                 }
             }
         }
@@ -1786,8 +1987,10 @@ impl Emission {
             match Arc::try_unwrap(base) {
                 Ok(mut base) => {
                     base.by_kernel.append(&mut self.caches.by_kernel);
-                    base.kernels.append(&mut self.caches.kernels);
-                    base.referenced.extend(self.caches.referenced.drain());
+                    let kernels = std::mem::take(&mut self.caches.kernels);
+                    for (k, v) in kernels {
+                        base.insert_kernel(k, v);
+                    }
                     self.caches = base;
                 }
                 Err(base) => {
@@ -1805,7 +2008,7 @@ impl Emission {
         by_kernel.len() + kernels.len() + self.names.funcs.len() + records
     }
 
-    // CR gemini for gemini: [bug/high] `Emission::forget` evicts `caches.kernels`,
+    // XCR gemini for gemini: [bug/high] `Emission::forget` evicts `caches.kernels`,
     // `caches.by_kernel`, `records`, and `names.funcs` only when `dead` contains an
     // entry's own `LambdaId` or a `LambdaId` in `BodyPrint::resolutions`, never
     // evicting entries on a persistent function keyed by transient `QopCoverage`
@@ -1820,29 +2023,56 @@ impl Emission {
     // evict cached entries referencing retired `AbstractId`s or deleted `QopCoverage`
     // handler `BindId`s during `Emission::forget` and reload cleanup. probe:
     // design/review-2026-12-12/repro/f-jit-emission-cache-leak.py (f-jit-03)
+    // 2026-12-13 gemini: Emission::forget evicts RegionLayout::Scoped, retired
+    // AbstractId (aid.name().is_none()), and dead QopCover::Handled handlers/tops;
+    // pins
+    // fusion::emit::jit::tests::emission_forget_evicts_scoped_retired_abstract_and_dead_handlers_and_rolls_back_attempts
+    // and
+    // lang::cr_w2d::f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded
     /// Forget the kernels of the definitions in `dead`, kernels whose
     /// resolutions name one, their bodies and their records. A cached body
     /// that calls one keeps its code in its record tree.
-    pub(crate) fn forget(&mut self, dead: &IntSet<u64>) {
+    pub(crate) fn forget(
+        &mut self,
+        dead: &IntSet<u64>,
+        dead_handlers: &IntSet<BindId>,
+        dead_tops: &IntSet<ExprId>,
+        evict_scoped: bool,
+    ) {
         self.thaw();
         debug_assert!(
             self.caches.base.is_none(),
             "forgetting while a fork holds a layer"
         );
         let caches = &mut self.caches;
-        if !dead.is_empty() {
+        let check_scoped = evict_scoped && caches.scoped_count > 0;
+        let check_abstract = caches.abstract_keys > 0;
+        let check_handlers = !dead_handlers.is_empty() || !dead_tops.is_empty();
+        if !dead.is_empty() || check_handlers || check_scoped || check_abstract {
+            let mut evicted = false;
             let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
-            caches.kernels.retain(|(id, _, print, _), info| {
-                let gone = dead.contains(&id.inner())
-                    || print.any_resolution(&mut |r| dead.contains(&r));
+            caches.kernels.retain(|(id, _, print, layout), entry| {
+                let gone = (!dead.is_empty()
+                    && (dead.contains(&id.inner())
+                        || print.any_resolution(&mut |r| dead.contains(&r))))
+                    || (check_scoped && matches!(layout, RegionLayout::Scoped(_)))
+                    || (check_abstract
+                        && entry.abstract_ids.iter().any(|aid| aid.name().is_none()))
+                    || (check_handlers
+                        && print.any_handler(&mut |h, ht, ot| {
+                            dead_handlers.contains(&h)
+                                || dead_tops.contains(&ht)
+                                || dead_tops.contains(&ot)
+                        }));
                 if gone {
-                    kernels.insert(kernel_abi::kernel_key(&info.kernel));
+                    evicted = true;
+                    kernels.insert(kernel_abi::kernel_key(&entry.info.kernel));
                 }
                 !gone
             });
-            if !kernels.is_empty() {
-                for info in caches.kernels.values() {
-                    kernels.remove(&kernel_abi::kernel_key(&info.kernel));
+            if evicted {
+                for entry in caches.kernels.values() {
+                    kernels.remove(&kernel_abi::kernel_key(&entry.info.kernel));
                 }
                 let mut records = self.records.as_ref().map(|r| r.0.lock());
                 caches.by_kernel.retain(|key, body| {
@@ -1853,10 +2083,7 @@ impl Emission {
                     }
                     !gone
                 });
-                caches.referenced.clear();
-                for key in caches.kernels.keys() {
-                    Caches::note_key(&mut caches.referenced, key);
-                }
+                caches.rebuild_indices();
             }
         }
         // only a cached body or its thunk is named after its link
@@ -3081,6 +3308,7 @@ mod tests {
             anchors: Box::from([SiteAnchor {
                 rel: 2,
                 own_levels: 0,
+                stamp: None,
                 leaf: Some(Arc::new(SiteLeaf::keys())),
             }]),
             nested: Box::from([]),
@@ -3088,17 +3316,20 @@ mod tests {
         let valid_anchor = SiteAnchor {
             rel: 0,
             own_levels: 1,
+            stamp: None,
             leaf: Some(Arc::new(SiteLeaf {
                 stride: 4,
                 anchors: Arc::from_iter([]),
                 self_blocks: Arc::from_iter([SelfBlock {
                     rel: 3,
+                    stamp: Some(0),
                     layout: valid_layout.clone(),
                 }]),
                 key: Some(0),
             })),
         };
-        let valid_block = SelfBlock { rel: 1, layout: valid_layout.clone() };
+        let valid_block =
+            SelfBlock { rel: 1, stamp: Some(0), layout: valid_layout.clone() };
 
         // Baseline valid wrapper and layout must decode cleanly.
         assert!(
@@ -3135,12 +3366,22 @@ mod tests {
             Err(PackError::InvalidFormat)
         ));
 
-        // OOB SiteAnchor::rel and SelfBlock::rel against state_words must fail at decode.
+        // OOB SiteAnchor::rel/stamp and SelfBlock::rel/stamp against state_words must fail at decode.
         assert!(matches!(
             roundtrip(
                 1,
                 0,
-                &[SiteAnchor { rel: 1, own_levels: 0, leaf: None }],
+                &[SiteAnchor { rel: 1, own_levels: 0, stamp: None, leaf: None }],
+                &[],
+                &valid_wrapper
+            ),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            roundtrip(
+                1,
+                0,
+                &[SiteAnchor { rel: 0, own_levels: 0, stamp: Some(1), leaf: None }],
                 &[],
                 &valid_wrapper
             ),
@@ -3151,7 +3392,17 @@ mod tests {
                 0,
                 0,
                 &[],
-                &[SelfBlock { rel: 0, layout: valid_layout.clone() }],
+                &[SelfBlock { rel: 0, stamp: None, layout: valid_layout.clone() }],
+                &valid_wrapper
+            ),
+            Err(PackError::InvalidFormat)
+        ));
+        assert!(matches!(
+            roundtrip(
+                1,
+                0,
+                &[],
+                &[SelfBlock { rel: 0, stamp: Some(1), layout: valid_layout.clone() }],
                 &valid_wrapper
             ),
             Err(PackError::InvalidFormat)
@@ -3161,6 +3412,7 @@ mod tests {
         let zero_stride = SiteAnchor {
             rel: 0,
             own_levels: 0,
+            stamp: None,
             leaf: Some(Arc::new(SiteLeaf {
                 stride: 0,
                 anchors: Arc::from_iter([]),
@@ -3175,6 +3427,7 @@ mod tests {
         let bad_key = SiteAnchor {
             rel: 0,
             own_levels: 0,
+            stamp: None,
             leaf: Some(Arc::new(SiteLeaf {
                 stride: 3,
                 anchors: Arc::from_iter([]),
@@ -3189,11 +3442,13 @@ mod tests {
         let bad_leaf_anchor = SiteAnchor {
             rel: 0,
             own_levels: 0,
+            stamp: None,
             leaf: Some(Arc::new(SiteLeaf {
                 stride: 2,
                 anchors: Arc::from_iter([SiteAnchor {
                     rel: 2,
                     own_levels: 0,
+                    stamp: None,
                     leaf: None,
                 }]),
                 self_blocks: Arc::from_iter([]),
@@ -3202,6 +3457,25 @@ mod tests {
         };
         assert!(matches!(
             roundtrip(1, 0, &[bad_leaf_anchor], &[], &valid_wrapper),
+            Err(PackError::InvalidFormat)
+        ));
+        let bad_leaf_stamp = SiteAnchor {
+            rel: 0,
+            own_levels: 0,
+            stamp: None,
+            leaf: Some(Arc::new(SiteLeaf {
+                stride: 2,
+                anchors: Arc::from_iter([]),
+                self_blocks: Arc::from_iter([SelfBlock {
+                    rel: 0,
+                    stamp: Some(2),
+                    layout: valid_layout.clone(),
+                }]),
+                key: None,
+            })),
+        };
+        assert!(matches!(
+            roundtrip(1, 0, &[bad_leaf_stamp], &[], &valid_wrapper),
             Err(PackError::InvalidFormat)
         ));
         let bad_layout = Arc::new(ActivationLayout {
@@ -3216,7 +3490,7 @@ mod tests {
                 1,
                 0,
                 &[],
-                &[SelfBlock { rel: 0, layout: bad_layout }],
+                &[SelfBlock { rel: 0, stamp: None, layout: bad_layout }],
                 &valid_wrapper
             ),
             Err(PackError::InvalidFormat)
@@ -3416,6 +3690,7 @@ mod tests {
                 anchors: Box::from([SiteAnchor {
                     rel: 0,
                     own_levels: 0,
+                    stamp: None,
                     leaf: Some(leaf),
                 }]),
                 nested: Box::from([]),
@@ -3423,12 +3698,179 @@ mod tests {
             leaf = Arc::new(SiteLeaf {
                 stride: 1,
                 anchors: Arc::from_iter([]),
-                self_blocks: Arc::from_iter([SelfBlock { rel: 0, layout }]),
+                self_blocks: Arc::from_iter([SelfBlock { rel: 0, stamp: None, layout }]),
                 key: None,
             });
         }
-        let anchor = SiteAnchor { rel: 0, own_levels: 0, leaf: Some(leaf) };
+        let anchor = SiteAnchor { rel: 0, own_levels: 0, stamp: None, leaf: Some(leaf) };
         let _ = anchor.roots_trees();
         drop(anchor);
+    }
+
+    #[test]
+    fn emission_forget_evicts_scoped_retired_abstract_and_dead_handlers_and_rolls_back_attempts()
+     {
+        use crate::{
+            LambdaId,
+            fusion::{
+                KernelCacheKey,
+                lowering::{
+                    BodyPrint, CachedKernel, FnResolutions, QopCover, QopCoverage,
+                },
+                sig_from_params,
+            },
+            typ::{DefFnType, FnType, Type},
+        };
+        use arcstr::literal;
+        use smallvec::smallvec;
+
+        let jit = Jit::new().unwrap();
+        let mut em = jit.emission();
+        let mk_info = |name: &'static str| {
+            Arc::new(CachedKernel {
+                kernel: Arc::new(sig_from_params(
+                    arcstr::ArcStr::from(name),
+                    std::iter::empty(),
+                    Type::Primitive(Typ::I64.into()),
+                )),
+                arg_types: Vec::new(),
+                captures: Vec::new(),
+                region_captures: Vec::new(),
+                transitive_region_slots: Some(Arc::from_iter(std::iter::empty())),
+                self_call: None,
+                apply_sites: IntMap::default(),
+            })
+        };
+
+        // 1. forget_attempt rolls back referenced, handlers, handler_tops, scoped_count, abstract_keys.
+        em.attempt();
+        let ab_id = LambdaId::new();
+        let ab_callee = LambdaId::new();
+        let ab_h = BindId::new();
+        let ab_ht = ExprId::new();
+        let ab_ot = ExprId::new();
+        let mut ab_cov = QopCoverage::new();
+        ab_cov.push(QopCover::Handled {
+            handler: ab_h,
+            handler_top: ab_ht,
+            own_top: ab_ot,
+        });
+        let mut ab_res = FnResolutions::new();
+        ab_res.push(ab_callee.inner());
+        let ab_key: KernelCacheKey = (
+            ab_id,
+            Arc::new(DefFnType::from_filled(FnType::default())),
+            BodyPrint::from_parts(ab_cov, ab_res),
+            RegionLayout::Scoped(ExprId::new().inner()),
+        );
+        let pos = crate::SourcePosition::default();
+        let ori = Arc::new(crate::expr::Origin::default());
+        let dead_abs = AbstractId::declared(
+            &crate::expr::ModPath::root(),
+            "AbortedAbs",
+            pos,
+            &ori,
+            None,
+        );
+        em.cache_kernel(ab_key.clone(), mk_info("aborted"), smallvec![dead_abs]);
+        assert!(em.mentions_def(ab_id.inner()));
+        assert!(em.mentions_def(ab_callee.inner()));
+        assert!(em.mentions_handler(ab_h));
+        assert!(em.mentions_top(ab_ht));
+        assert!(em.mentions_top(ab_ot));
+        em.forget_attempt();
+        assert!(em.kernel(&ab_key).is_none());
+        assert!(!em.mentions_def(ab_id.inner()));
+        assert!(!em.mentions_def(ab_callee.inner()));
+        assert!(!em.mentions_handler(ab_h));
+        assert!(!em.mentions_top(ab_ht));
+        assert!(!em.mentions_top(ab_ot));
+        assert!(!em.has_transient_to_evict());
+
+        // 2. Live Exact + live handler stays; Scoped, retired AbstractId, dead handler, dead top evict.
+        let persistent = LambdaId::new();
+        let live_h = BindId::new();
+        let live_ht = ExprId::new();
+        let live_ot = ExprId::new();
+        let dead_h = BindId::new();
+        let dead_ht = ExprId::new();
+        let dead_ot = ExprId::new();
+        let dead_top_h = BindId::new();
+        let dead_top_ht = ExprId::new();
+        let dead_top_ot = ExprId::new();
+
+        let mk_key = |h: Option<(BindId, ExprId, ExprId)>, layout: RegionLayout| {
+            let mut cov = QopCoverage::new();
+            if let Some((handler, handler_top, own_top)) = h {
+                cov.push(QopCover::Handled { handler, handler_top, own_top });
+            }
+            (
+                persistent,
+                Arc::new(DefFnType::from_filled(FnType::default())),
+                BodyPrint::from_parts(cov, FnResolutions::new()),
+                layout,
+            )
+        };
+        let live_key = mk_key(Some((live_h, live_ht, live_ot)), RegionLayout::empty());
+        let scoped_key = mk_key(None, RegionLayout::Scoped(ExprId::new().inner()));
+        let abs_key =
+            mk_key(None, RegionLayout::Exact(Arc::from_iter([(BindId::new(), 0u32)])));
+        let dead_h_key = mk_key(Some((dead_h, dead_ht, dead_ot)), RegionLayout::empty());
+        let dead_top_key =
+            mk_key(Some((dead_top_h, dead_top_ht, dead_top_ot)), RegionLayout::empty());
+
+        let mut env = crate::env::Env::default();
+        let load_scope = crate::expr::ModPath::from(["dyn_mod"]);
+        let load = crate::env::LoadToken::new(
+            None,
+            load_scope.clone(),
+            literal!("/dyn_mod#1"),
+            std::iter::empty(),
+            BindId::new(),
+        );
+        env.lexical.load = env.lexical.load.with_own(load.clone());
+        let _ = env
+            .deftype_in_block(
+                &load_scope,
+                "RetiringAbs",
+                Arc::from_iter([]),
+                &crate::expr::TypeDefBody::Abstract(None),
+                pos,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        let def = env
+            .lookup_typedef(&load_scope, &crate::expr::ModPath::from(["RetiringAbs"]))
+            .unwrap()
+            .unwrap();
+        let retiring_abs = match def.typ() {
+            Type::Abstract { id, .. } => *id,
+            other => panic!("expected abstract type, got {other:?}"),
+        };
+        assert!(retiring_abs.name().is_some());
+        em.cache_kernel(live_key.clone(), mk_info("live"), SmallVec::new());
+        em.cache_kernel(scoped_key.clone(), mk_info("scoped"), SmallVec::new());
+        em.cache_kernel(abs_key.clone(), mk_info("abs"), smallvec![retiring_abs]);
+        em.cache_kernel(dead_h_key.clone(), mk_info("dead_h"), SmallVec::new());
+        em.cache_kernel(dead_top_key.clone(), mk_info("dead_top"), SmallVec::new());
+        em.attempt_kernels.clear();
+
+        let _ = load.retire();
+        assert!(retiring_abs.name().is_none());
+        assert!(em.has_transient_to_evict());
+
+        let mut dead_handlers = IntSet::default();
+        dead_handlers.insert(dead_h);
+        let mut dead_tops = IntSet::default();
+        dead_tops.insert(dead_top_ot);
+        em.forget(&IntSet::default(), &dead_handlers, &dead_tops, true);
+
+        assert!(em.kernel(&live_key).is_some(), "live entry must remain cached");
+        assert!(em.kernel(&scoped_key).is_none(), "Scoped entry must evict");
+        assert!(em.kernel(&abs_key).is_none(), "retired AbstractId entry must evict");
+        assert!(em.kernel(&dead_h_key).is_none(), "dead handler entry must evict");
+        assert!(em.kernel(&dead_top_key).is_none(), "dead top entry must evict");
+        assert!(!em.has_transient_to_evict());
     }
 }
