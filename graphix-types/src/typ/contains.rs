@@ -2055,7 +2055,7 @@ impl Type {
                         m.clone()
                     } else if let Type::App(c, _) = m {
                         (**c).clone()
-                    } else if let Some((c, _)) = m.decompose() {
+                    } else if let Some((c, _)) = Self::app_split(m, env)? {
                         c
                     } else {
                         return Ok(false);

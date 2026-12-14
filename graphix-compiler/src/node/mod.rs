@@ -1407,13 +1407,23 @@ pub(crate) fn compile_block_children<'a>(
         }),
     );
     let pending = ctx.pending_imports.len();
-    let installed = module::install_uses(ctx, flags, scope, &exprs);
+    let mut waiting_uses = match module::install_uses(ctx, flags, scope, &exprs) {
+        Ok(wu) => wu,
+        Err(e) => {
+            if declares_types {
+                ctx.block_typedefs.pop();
+            }
+            ctx.env.close_block(list);
+            return Err(e);
+        }
+    };
     let mut later = env::Unsettled::default();
     for (i, e) in exprs.iter().enumerate() {
         module::declared_modules(e, &mut |name| {
             later.modules.push((i, name.name.as_str().into()))
         })
     }
+    waiting_uses.record_unsettled(&mut later);
     let brings = !later.is_empty();
     let reopened = ctx.env.open_list(list, later);
     let mut scope = scope.clone();
@@ -1441,7 +1451,7 @@ pub(crate) fn compile_block_children<'a>(
     let mut types: SmallVec<[(usize, Node); 4]> = SmallVec::new();
     let mut waiting: SmallVec<[(usize, &Expr); 4]> =
         exprs.iter().copied().enumerate().filter(declares).collect();
-    let declared = installed.and_then(|()| {
+    let declared = (|| -> Result<()> {
         loop {
             let before = waiting.len();
             let mut k = 0;
@@ -1452,7 +1462,12 @@ pub(crate) fn compile_block_children<'a>(
                         types.push((i, node));
                         waiting.remove(k);
                     }
-                    Err(e) if e.downcast_ref::<env::AppliedLate>().is_some() => k += 1,
+                    Err(e)
+                        if e.downcast_ref::<env::AppliedLate>().is_some()
+                            || e.downcast_ref::<env::ChangesLater>().is_some() =>
+                    {
+                        k += 1
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -1460,7 +1475,7 @@ pub(crate) fn compile_block_children<'a>(
                 return Ok(());
             }
         }
-    });
+    })();
     types.sort_unstable_by_key(|(i, _)| *i);
     let mut types = types.into_iter().peekable();
     let compiled = declared.and_then(|()| {
@@ -1468,7 +1483,9 @@ pub(crate) fn compile_block_children<'a>(
             if matches!(e.kind, ExprKind::Catch(_)) {
                 catches.push(i);
             }
-            if brings && module::declares_module(e) {
+            let declares_scope =
+                module::declares_module(e) || matches!(e.kind, ExprKind::Trait(_));
+            if brings && declares_scope {
                 ctx.env.settle_statement(list, i)
             }
             match types.next_if(|(at, _)| *at == i) {
@@ -1476,7 +1493,10 @@ pub(crate) fn compile_block_children<'a>(
                 None => {
                     let (node, next) = statement(ctx, &scope, i, e)?;
                     scope = next;
-                    children.push(node)
+                    children.push(node);
+                    if declares_scope {
+                        waiting_uses.retry(ctx, flags, &scope)?;
+                    }
                 }
             }
             Ok::<_, anyhow::Error>(())

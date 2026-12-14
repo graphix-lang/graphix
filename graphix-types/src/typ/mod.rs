@@ -4540,14 +4540,33 @@ impl Type {
     /// its expansion.
     #[doc(hidden)]
     pub fn app_split(t: &Type, env: &Env) -> Result<Option<(Type, Type)>> {
-        let Some(t) = t.deref_cloned() else { return Ok(None) };
-        if let Some(parts) = t.decompose() {
-            return Ok(Some(parts));
+        const MAX_HOPS: usize = 64;
+        let Some(mut cur) = t.deref_cloned() else { return Ok(None) };
+        let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+        for _ in 0..MAX_HOPS {
+            if let Some(parts) = cur.decompose() {
+                return Ok(Some(parts));
+            }
+            match &cur {
+                Type::Ref(tr) if tr.params.is_empty() => {
+                    if let Some(r) = tr.resolve_in(env) {
+                        let key = r.def_key();
+                        if seen.contains(&key) {
+                            return Ok(None);
+                        }
+                        seen.push(key);
+                    }
+                    let next = cur.lookup_ref(env)?;
+                    if next == cur {
+                        return Ok(None);
+                    }
+                    let Some(derefed) = next.deref_cloned() else { return Ok(None) };
+                    cur = derefed;
+                }
+                _ => return Ok(None),
+            }
         }
-        match &t {
-            Type::Ref(tr) if tr.params.is_empty() => Ok(t.lookup_ref(env)?.decompose()),
-            _ => Ok(None),
-        }
+        Ok(None)
     }
 
     /// How a trait signature spells its receiver: `applied` if `self`

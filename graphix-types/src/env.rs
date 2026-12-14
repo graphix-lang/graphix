@@ -1139,7 +1139,7 @@ impl ImplDef {
     /// One implementation, whether or not both sides were decoded from
     /// an image: its scope is its own block, or, declared by an
     /// interface, a block every load names alike, so its load's.
-    pub(crate) fn same_definition(&self, other: &ImplDef) -> bool {
+    pub fn same_definition(&self, other: &ImplDef) -> bool {
         self.trait_id == other.trait_id
             && self.trait_anchor == other.trait_anchor
             && self.scope == other.scope
@@ -1159,7 +1159,7 @@ pub enum NameNs {
 }
 
 /// What a name in type position names.
-pub(crate) enum TypeName {
+pub enum TypeName {
     Def(std::sync::Arc<ResolvedRef>),
     Trait(TraitId),
 }
@@ -1173,18 +1173,42 @@ enum Unseen {
     Later,
 }
 
+/// An explicit name bound by a `use` statement still waiting on a declaration
+/// later in the same statement list.
+#[derive(Debug, Clone)]
+pub struct WaitingUse {
+    pub bound: CompactString,
+    pub path: CompactString,
+    pub values_only: bool,
+    pub lead_trait_stmt: Option<usize>,
+}
+
+/// A glob `use` statement still waiting on a declaration later in the same
+/// statement list.
+#[derive(Debug, Clone)]
+pub struct WaitingGlob {
+    pub path: CompactString,
+    pub values_only: bool,
+    pub lead_trait_stmt: Option<usize>,
+}
+
 /// What the statements a list has still to compile may change of the
 /// names read through its level: the modules the list declares, each by
-/// its statement's index, whose names a `use` of the list imports. The
-/// list's imports themselves are installed before its statements compile.
-#[derive(Debug, Default)]
+/// its statement's index, whose names a `use` of the list imports, and
+/// any `use` statements waiting on those modules or traits of the list.
+#[derive(Debug, Default, Clone)]
 pub struct Unsettled {
     pub modules: SmallVec<[(usize, CompactString); 8]>,
+    pub claimed_modules: SmallVec<[CompactString; 8]>,
+    pub waiting_uses: SmallVec<[WaitingUse; 8]>,
+    pub waiting_globs: SmallVec<[WaitingGlob; 4]>,
 }
 
 impl Unsettled {
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
+            && self.waiting_uses.is_empty()
+            && self.waiting_globs.is_empty()
     }
 }
 
@@ -2365,12 +2389,13 @@ impl Env {
         origin: &str,
         level: &str,
         n: &str,
+        ns: NameNs,
         depth: usize,
         settle: bool,
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
     ) -> Result<Option<T>> {
         let inside = scope_is_under(origin, mod_root(level));
-        self.lookup_in(origin, level, inside, n, depth, settle, true, f)
+        self.lookup_in(origin, level, inside, n, ns, depth, settle, true, f)
     }
 
     /// [`Self::lookup_at`], with whether `origin` is inside the level's
@@ -2381,6 +2406,7 @@ impl Env {
         level: &str,
         inside: bool,
         n: &str,
+        ns: NameNs,
         depth: usize,
         settle: bool,
         pkg_ok: bool,
@@ -2393,6 +2419,25 @@ impl Env {
             return Ok(None);
         }
         let kind = || scope_kind(level);
+        let open_at = settle
+            .then(|| self.unsettled.get(level).or_else(|| self.lexical.open.get(level)))
+            .flatten();
+        if let Some((l, from)) = open_at {
+            for wu in l.waiting_uses.iter() {
+                if wu.bound.as_str() == n
+                    && (!wu.values_only || ns == NameNs::Value)
+                    && wu.lead_trait_stmt.is_none_or(|si| si >= *from)
+                {
+                    return Err(anyhow!(ChangesLater(format_compact!(
+                        "{n} names what a `use` of this {kind} (`use {}`) imports \
+                         from a declaration later in this {kind}: declare it before \
+                         the name's first use",
+                        wu.path,
+                        kind = kind()
+                    ))));
+                }
+            }
+        }
         let kept = self
             .lexical
             .load
@@ -2412,9 +2457,17 @@ impl Env {
             }
             if let Some(e) = sn.imports.get(n) {
                 let hit = if e.keyword_anchored {
-                    self.chain_lookup(origin, &e.scope, &e.name, depth + 1, settle, f)?
+                    self.chain_lookup(
+                        origin,
+                        &e.scope,
+                        &e.name,
+                        ns,
+                        depth + 1,
+                        settle,
+                        f,
+                    )?
                 } else {
-                    self.lookup_at(origin, &e.scope, &e.name, depth + 1, settle, f)?
+                    self.lookup_at(origin, &e.scope, &e.name, ns, depth + 1, settle, f)?
                 };
                 if let Some(t) = hit {
                     e.used.store(true, Ordering::Relaxed);
@@ -2470,6 +2523,21 @@ impl Env {
                 kind = kind()
             ))));
         }
+        if let Some((l, from)) = open_at {
+            for wg in l.waiting_globs.iter() {
+                if (!wg.values_only || ns == NameNs::Value)
+                    && wg.lead_trait_stmt.is_none_or(|si| si >= *from)
+                {
+                    return Err(anyhow!(ChangesLater(format_compact!(
+                        "{n} may name what a glob `use` of this {kind} (`use {}`) \
+                         imports from a declaration later in this {kind}: declare it \
+                         before the name's first use",
+                        wg.path,
+                        kind = kind()
+                    ))));
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -2479,6 +2547,35 @@ impl Env {
         self.unsettled
             .get(level)
             .is_some_and(|(l, _)| l.modules.iter().any(|(_, k)| k.as_str() == name))
+    }
+
+    /// Consume the pre-declaration of module `name` at `level`, returning
+    /// `true` at most once so a second module compiled at the same path
+    /// hits the duplicate guard.
+    pub fn claim_predeclared_module(&mut self, level: &str, name: &str) -> bool {
+        let Some((l, _)) = self.unsettled.get_mut_cow(level) else { return false };
+        if !l.modules.iter().any(|(_, k)| k.as_str() == name)
+            || l.claimed_modules.iter().any(|k| k.as_str() == name)
+        {
+            return false;
+        }
+        Arc::make_mut(l).claimed_modules.push(name.into());
+        true
+    }
+
+    /// Replace the still-waiting `use` entries recorded for the open list
+    /// at `scope` after one or more waiting `use` statements were installed.
+    pub fn update_waiting_uses(
+        &mut self,
+        scope: &ModPath,
+        uses: SmallVec<[WaitingUse; 8]>,
+        globs: SmallVec<[WaitingGlob; 4]>,
+    ) {
+        if let Some((l, _)) = self.unsettled.get_mut_cow(scope) {
+            let u = Arc::make_mut(l);
+            u.waiting_uses = uses;
+            u.waiting_globs = globs;
+        }
     }
 
     /// The module at or around `m` that a list being compiled declares
@@ -2509,6 +2606,7 @@ impl Env {
         origin: &str,
         from: &str,
         n: &str,
+        ns: NameNs,
         depth: usize,
         settle: bool,
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
@@ -2516,7 +2614,7 @@ impl Env {
         let inside = scope_is_under(origin, mod_root(from));
         for level in chain_levels(from) {
             if let Some(t) =
-                self.lookup_in(origin, level, inside, n, depth, settle, false, f)?
+                self.lookup_in(origin, level, inside, n, ns, depth, settle, false, f)?
             {
                 return Ok(Some(t));
             }
@@ -2556,7 +2654,9 @@ impl Env {
                 .then(|| self.module_at(lvl, n))
                 .flatten()
         };
-        if let Some(p) = self.chain_lookup(scope, scope, seg, 0, settle, &mut f)? {
+        if let Some(p) =
+            self.chain_lookup(scope, scope, seg, NameNs::Module, 0, settle, &mut f)?
+        {
             return Ok(Some(p));
         }
         // A dynamic module's view may keep `/sys/net` without `/sys`: the
@@ -2576,7 +2676,7 @@ impl Env {
         seg: &str,
         settle: bool,
     ) -> Result<Option<ModPath>> {
-        self.lookup_at(origin, cur, seg, 0, settle, &mut |lvl, n, _| {
+        self.lookup_at(origin, cur, seg, NameNs::Module, 0, settle, &mut |lvl, n, _| {
             self.module_at(lvl, n)
         })
     }
@@ -2620,7 +2720,7 @@ impl Env {
         // A bare `self` in value position is the receiver binding;
         // only `self::x` is the path keyword.
         if parts.len() == 1 && base == "self" && ns == NameNs::Value {
-            return self.chain_lookup(scope, scope, base, 0, settle, &mut f);
+            return self.chain_lookup(scope, scope, base, ns, 0, settle, &mut f);
         }
         let lead = match parts[0] {
             "self" | "package" => 1,
@@ -2640,7 +2740,7 @@ impl Env {
             Some(anchor) => anchor,
             None if parts.len() == 1 => {
                 if let Some(t) =
-                    self.chain_lookup(scope, scope, base, 0, settle, &mut f)?
+                    self.chain_lookup(scope, scope, base, ns, 0, settle, &mut f)?
                 {
                     return Ok(Some(t));
                 }
@@ -2654,7 +2754,7 @@ impl Env {
             None => match self.resolve_module_seg(scope, parts[0], settle)? {
                 Some(m) => {
                     let m = self.descend(scope, m, &interior[1..], settle)?;
-                    return self.lookup_at(scope, &m, base, 0, settle, &mut f);
+                    return self.lookup_at(scope, &m, base, ns, 0, settle, &mut f);
                 }
                 None => return Ok(None),
             },
@@ -2662,12 +2762,13 @@ impl Env {
         // `super::x` resolves along the anchor's own chain (a super
         // anchor may be a block level). No preludes for keyword roots.
         if interior.is_empty() {
-            return self.chain_lookup(scope, anchor, base, 0, settle, &mut f);
+            return self.chain_lookup(scope, anchor, base, ns, 0, settle, &mut f);
         }
         let first = match self.chain_lookup(
             scope,
             anchor,
             interior[0],
+            NameNs::Module,
             0,
             settle,
             &mut |lvl, n, pkg_ok| {
@@ -2680,7 +2781,7 @@ impl Env {
             None => bail!("no module `{}` in `{anchor}`", interior[0]),
         };
         let m = self.descend(scope, first, &interior[1..], settle)?;
-        self.lookup_at(scope, &m, base, 0, settle, &mut f)
+        self.lookup_at(scope, &m, base, ns, 0, settle, &mut f)
     }
 
     /// Walk `segs` down from module `cur`, erroring on a missing
@@ -2707,7 +2808,7 @@ impl Env {
         scope: &ModPath,
         name: &ModPath,
     ) -> Result<Option<(&ModPath, &Bind)>> {
-        self.resolve_visible(scope, name, NameNs::Value, |scope, name| {
+        self.resolve_path(scope, name, NameNs::Value, true, |scope, name| {
             self.lexical.binds.get_full(scope).and_then(|(scope, vars)| {
                 vars.get(name)
                     .and_then(|bid| self.by_id.get(bid).map(|bind| (scope, &**bind)))
@@ -2736,7 +2837,7 @@ impl Env {
         scope: &ModPath,
         name: &ModPath,
     ) -> Result<Option<TraitId>> {
-        self.resolve_visible(scope, name, NameNs::Type, |scope, name| {
+        self.resolve_path(scope, name, NameNs::Type, true, |scope, name| {
             self.lexical.traits.get(scope).and_then(|m| m.get(name)).copied()
         })
     }
@@ -2824,7 +2925,7 @@ impl Env {
     /// not compiled yet may change is refused: one its list declares
     /// below, and one a later `use` or a module declared below may bring
     /// to a level on the way ([`Self::open_list`]).
-    pub(crate) fn resolve_type_name(
+    pub fn resolve_type_name(
         &self,
         scope: &ModPath,
         name: &ModPath,
@@ -3432,6 +3533,9 @@ impl Env {
         let list = self.impls.get(&im.trait_id).cloned().unwrap_or(empty);
         let id = self.head_abstract(&im.target);
         for other in list.iter() {
+            if self.is_other_dyn_private_impl(other) {
+                continue;
+            }
             if self.impl_overlaps(id, other, &im.target)? {
                 if other.declared
                     && !im.declared
@@ -3726,6 +3830,12 @@ impl Env {
         self.hidden_impls.iter().any(|m| scope_is_under(&scope.0, &m.0))
     }
 
+    /// Whether `im` is a private implementation owned by another dynamic
+    /// module load, invisible here for both lookup and coherence.
+    pub fn is_other_dyn_private_impl(&self, im: &ImplDef) -> bool {
+        im.load.is_some() && self.impl_hidden(im)
+    }
+
     /// The registered impl whose head names the same types as
     /// `target` (an interface's `impl T for X;` pairing with the
     /// implementation's), parameterized heads included.
@@ -3736,6 +3846,9 @@ impl Env {
     ) -> Result<Option<Arc<ImplDef>>> {
         let Some(list) = self.impls.get(&trait_id) else { return Ok(None) };
         for im in list.iter() {
+            if self.is_other_dyn_private_impl(im) {
+                continue;
+            }
             if self.heads_overlap(&im.target, target)? {
                 return Ok(Some(im.clone()));
             }
@@ -4028,14 +4141,16 @@ impl Env {
     }
 
     /// This env with only what an interface states at `scope`: the
-    /// imports keyed `import`, the globs `glob` keeps and the types and
-    /// traits `declared` names.
+    /// imports keyed `import`, the globs `glob` keeps, the types and
+    /// traits `declared` names, and the direct child modules (and traits)
+    /// `declared_mod` keeps.
     pub fn interface_view(
         &self,
         scope: &ModPath,
         import: impl Fn(&str) -> bool,
         glob: impl Fn(&Glob) -> bool,
         declared: impl Fn(&str) -> bool,
+        declared_mod: impl Fn(&str) -> bool,
     ) -> Env {
         let mut view = self.clone();
         if let Some(sn) = self.names.get(scope) {
@@ -4057,6 +4172,34 @@ impl Env {
         }
         if let Some(traits) = view.lexical.traits.get_mut_cow(scope) {
             *traits = retain(traits, |k, _| declared(k));
+        }
+        let scope_str: &str = &scope.0;
+        let to_remove: LPooled<Vec<ModPath>> = view
+            .lexical
+            .modules
+            .iter()
+            .filter(|m| {
+                let ms: &str = &m.0;
+                let rest = if scope_str == "/" {
+                    ms.strip_prefix('/')
+                } else {
+                    ms.strip_prefix(scope_str).and_then(|r| r.strip_prefix('/'))
+                };
+                let Some(child) = rest.and_then(|r| r.split('/').next()) else {
+                    return false;
+                };
+                if child.is_empty() {
+                    return false;
+                }
+                if scope_str == "/" && self.package_roots.contains(child) {
+                    return false;
+                }
+                !declared_mod(child)
+            })
+            .cloned()
+            .collect();
+        for m in to_remove.iter() {
+            view.lexical.modules.remove_cow(m);
         }
         view
     }
@@ -4434,6 +4577,23 @@ impl Env {
             names.insert_cow(s.clone(), sn.clone());
         }
         names
+    }
+
+    /// Existing import tables at `scope` or any descendant, without
+    /// inserting a synthetic empty entry at `scope`.
+    pub fn existing_names_under(&self, scope: &ModPath) -> Map<ModPath, ScopeNames> {
+        let mut names = Map::new();
+        for (s, sn) in self.names.iter().filter(|(s, _)| scope_is_under(s, scope)) {
+            names.insert_cow(s.clone(), sn.clone());
+        }
+        names
+    }
+
+    /// Reinstall a previously snapshotted set of import tables.
+    pub fn restore_names(&mut self, saved: &Map<ModPath, ScopeNames>) {
+        for (s, sn) in saved.iter() {
+            self.names.insert(s.clone(), sn.clone());
+        }
     }
 
     #[must_use]

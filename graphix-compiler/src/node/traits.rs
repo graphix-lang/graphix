@@ -37,8 +37,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, AmbiguousMember, CoreTrait, DefaultType, FnArgKind, FnArgType,
-        FnType, ResolvedRef, TVar, TraitId, Type, TypeRef, bounds, check_bounds_acyclic,
-        seed_conjuncts,
+        FnType, ResolvedRef, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
+        check_bounds_acyclic, seed_conjuncts,
         tvar::{RigidGate, current_level},
     },
     wrap,
@@ -253,7 +253,7 @@ fn check_method_assertions<'a>(
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
         let Some((bind, site)) = lookup(method) else { continue };
-        // CR gemini for gemini: [bug/high] `check_method_assertions` verifies `#[pure]`
+        // XCR gemini for gemini: [bug/high] `check_method_assertions` verifies `#[pure]`
         // and `#[sync]` only against the initial `LambdaDef` in `ctx.bind_to_lambda`
         // without checking `!ctx.rebinds(bind)` or `!ctx.var_written(bind)`. Because
         // `Impl::compile` compiles all methods of an `impl` into one `Block` and
@@ -265,6 +265,26 @@ fn check_method_assertions<'a>(
         // `ctx.rebinds(bind)` or `ctx.var_written(bind)` is true. probe:
         // design/review-2026-12-12/repro/c-traits-method-assertion-rebind-bypass.gx
         // (c-traits-08)
+        // 2026-12-13 gemini: Refused trait methods carrying #[pure]/#[sync]
+        // requirements in traits::check_method_assertions whenever ctx.rebinds(bind) or
+        // ctx.var_written(bind) holds; pins:
+        // lang::cr_w2a::{pure_trait_method_rebind_refused,
+        // sync_trait_method_rebind_refused, pure_trait_method_byref_mut_refused}
+        if ctx.rebinds(bind) || ctx.var_written(bind) {
+            let mut reqs = CompactString::const_new("");
+            for (i, r) in method.requires.iter().enumerate() {
+                if i > 0 {
+                    reqs.push(' ');
+                }
+                let _ = write!(reqs, "#[{r}]");
+            }
+            bailat!(
+                site,
+                "method {} of trait {trait_name} requires {reqs} and cannot be rebound \
+                 or mutated via `<-` or `&mut`",
+                method.name
+            );
+        }
         let Some(def) =
             ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
         else {
@@ -363,7 +383,7 @@ pub(crate) fn impl_outside_functions(
     )
 }
 
-// CR gemini for gemini: [bug/high] `receiver_constructor` and `Type::app_split`
+// XCR gemini for gemini: [bug/high] `receiver_constructor` and `Type::app_split`
 // disagree with `--check` on aliased constructor-trait receivers: (1)
 // `receiver_constructor` only matches an outermost `Type::Set` without expanding a
 // `Type::Ref` aliasing a union (`type U = [Array<i64>, Array<string>]`); (2)
@@ -375,25 +395,76 @@ pub(crate) fn impl_outside_functions(
 // `Type::Ref`-to-`Type::Set` unions in `receiver_constructor`, and compare member
 // constructors semantically (via equivalence/holds rather than raw `Type::eq`). probe:
 // design/review-2026-12-12/repro/c-traits-receiver-constructor-alias.gx (c-traits-05)
+// 2026-12-13 gemini: Looped bare Type::Ref expansion with a TypeDefId cycle guard in
+// Type::app_split (also used in contains.rs trait_holds_inner), peeled bare aliases and
+// flattened nested unions in traits::receiver_constructor, and compared member
+// constructors via decided_holds equivalence; pin:
+// lang::cr_w2a::constructor_trait_aliased_union_and_multi_hop_receivers
+/// Peel bare (0-arg) `Type::Ref` aliases (and bound `TVar`s), leaving
+/// applied refs like `Tree<i64>` intact.
+fn peel_bare_aliases(env: &Env, t: &Type) -> Result<Option<Type>> {
+    const MAX_HOPS: usize = 64;
+    let Some(mut cur) = t.deref_cloned() else { return Ok(None) };
+    let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+    for _ in 0..MAX_HOPS {
+        match &cur {
+            Type::Ref(tr) if tr.params.is_empty() => {
+                if let Some(r) = tr.resolve_in(env) {
+                    let key = r.def_key();
+                    if seen.contains(&key) {
+                        return Ok(Some(cur));
+                    }
+                    seen.push(key);
+                }
+                let next = cur.lookup_ref(env)?;
+                if next == cur {
+                    return Ok(Some(cur));
+                }
+                let Some(derefed) = next.deref_cloned() else { return Ok(None) };
+                cur = derefed;
+            }
+            _ => return Ok(Some(cur)),
+        }
+    }
+    Ok(Some(cur))
+}
+
 /// The constructor a constructor trait selects its implementation by,
 /// and the receiver as one application of it. A union's constructor is
 /// the one each member applies, as the check held each member to the
 /// receiver's one constructor, over what the members hold between them.
 fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
-    let Type::Set(ms) = t else {
-        return Ok(Type::app_split(t, env)?.map(|(ctor, _)| (ctor, t.clone())));
+    let Some(cur) = peel_bare_aliases(env, t)? else { return Ok(None) };
+    let Type::Set(ms) = &cur else {
+        return Ok(Type::app_split(&cur, env)?.map(|(ctor, _)| (ctor, cur)));
     };
-    let mut ctor = None;
+    let mut work: LPooled<Vec<Type>> = ms.iter().rev().cloned().collect();
+    let mut ctor: Option<Type> = None;
     let mut held: LPooled<Vec<Type>> = LPooled::take();
-    for m in ms.iter() {
-        match (Type::app_split(m, env)?, &ctor) {
-            (None, _) => return Ok(None),
-            (Some((c, x)), None) => {
-                ctor = Some(c);
-                held.push(x)
+    while let Some(m) = work.pop() {
+        let Some(m) = peel_bare_aliases(env, &m)? else { return Ok(None) };
+        match &m {
+            Type::Bottom => continue,
+            Type::Set(inner) => {
+                work.extend(inner.iter().rev().cloned());
+                continue;
             }
-            (Some((c, x)), Some(seen)) if *seen == c => held.push(x),
-            (Some(_), Some(_)) => return Ok(None),
+            _ => (),
+        }
+        let Some((c, x)) = Type::app_split(&m, env)? else { return Ok(None) };
+        match &ctor {
+            None => {
+                ctor = Some(c);
+                held.push(x);
+            }
+            Some(seen)
+                if *seen == c
+                    || (seen.decided_holds(env, &c)?
+                        && c.decided_holds(env, seen)?) =>
+            {
+                held.push(x);
+            }
+            Some(_) => return Ok(None),
         }
     }
     Ok(ctor.and_then(|c| {
@@ -832,12 +903,6 @@ impl Trait {
             Self::compile_defaults_block(ctx, flags, &spec, scope, t, &def, top_id)?;
         Ok(Self::with(spec, def, defaults, Some(dscope)))
     }
-
-    pub(crate) fn reinstall_sig_glob(&self, env: &mut Env) {
-        if let Some(dscope) = &self.sig_dscope {
-            env.import_glob(dscope, Glob::Module(self.def.path.clone()));
-        }
-    }
 }
 
 impl Trait {
@@ -1009,6 +1074,18 @@ pub(crate) struct Fulfils {
     narrowed: Option<Arc<ImplDef>>,
 }
 
+impl Fulfils {
+    /// Whether this implementation fulfils the interface declaration `sig_decl`,
+    /// comparing structural identity so decoded warm images match and checking
+    /// `narrowed` when runtime methods were omitted.
+    pub(crate) fn matches_declared(&self, sig_decl: &ImplDef) -> bool {
+        match &self.narrowed {
+            Some(orig) => orig.same_definition(sig_decl),
+            None => self.entry.same_definition(sig_decl),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Impl {
     spec: Arc<Expr>,
@@ -1058,7 +1135,7 @@ fn check_hole_overlap(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
-    // CR gemini for gemini: [bug/high] `check_hole_overlap` reads raw
+    // XCR gemini for gemini: [bug/high] `check_hole_overlap` reads raw
     // `env.impls.get(&trait_def.id)` instead of filtering through `env.impls_of`, and
     // `Env::register_impl` and `Env::impl_entry` likewise scan raw `self.impls` without
     // skipping private impls of other dynamic module loads. Because undeclared non-core
@@ -1071,6 +1148,11 @@ fn check_hole_overlap(
     // conflict detection within one package). probe:
     // design/review-2026-12-12/repro/c-traits-dyn-mod-private-hole-conflict.gx
     // (c-traits-04)
+    // 2026-12-13 gemini: Added Env::is_other_dyn_private_impl (im.load.is_some() &&
+    // self.impl_hidden(im)) and skipped such entries in traits::check_hole_overlap,
+    // Env::register_impl, and Env::impl_entry so independent dynamic modules' private
+    // hole impls do not conflict while preserving static-module coherence; pin:
+    // lang::cr_w2a::two_dyn_mods_private_constructor_trait_impl_no_conflict
     let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
     let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
         return Ok(());
@@ -1079,6 +1161,9 @@ fn check_hole_overlap(
         .then(|| env.impl_entry(trait_def.id, target).ok().flatten())
         .flatten();
     for other in list.iter() {
+        if env.is_other_dyn_private_impl(other) {
+            continue;
+        }
         if other.declared
             && !declared
             && Path::dirname(&*other.scope) == Some(&**scope)
@@ -1209,7 +1294,7 @@ pub(crate) fn check_target(
             ),
             _ => (),
         }
-        // CR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
+        // XCR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
         // bypass via type aliases in `check_target`: for constructor traits
         // (`trait_def.hole`), alias expansion resolves `canonical` but `type_scope` is
         // read from the outermost alias `tr.resolve_in(env)`, so any package or dynamic
@@ -1243,6 +1328,12 @@ pub(crate) fn check_target(
         // targets (`Tuple`, `Struct`, `Fn`) as `"/core"` or reject them as constructor-trait
         // targets in `check_target`. probe:
         // design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
+        // 2026-12-13 gemini: Restricted check_target's canonical_scope ownership for constructor
+        // traits to Type::Abstract/Type::Variant/Type::Set (treating structural Tuple/Struct/Fn
+        // aliases as /core for orphan & dynamic-module checks first, then rejecting non-nominal
+        // Tuple/Struct/Fn as constructor-trait targets); pins:
+        // lang::cr_w2a::{orphan_constructor_trait_structural_alias_refused,
+        // local_constructor_trait_structural_alias_refused}
         let type_scope = match &canonical.typ {
             Type::Abstract { id, .. } => match env.abstract_reps.get(id) {
                 Some(rep) => &*rep.scope,
@@ -1250,13 +1341,10 @@ pub(crate) fn check_target(
                     canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
                 }
             },
-            Type::Array(_)
-            | Type::List(_)
-            | Type::Map(_)
-            | Type::Error(_)
-            | Type::ByRef(..)
-            | Type::Primitive(_) => "/core",
-            _ => canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope()),
+            Type::Variant(..) | Type::Set(_) => {
+                canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
+            }
+            _ => "/core",
         };
         if !owns_trait && !owns_type(type_scope) && !sig_declared {
             if load_scope.is_some() {
@@ -1268,6 +1356,13 @@ pub(crate) fn check_target(
                  type's package ({type_pkg}) or the trait's ({trait_pkg})",
                 trait_def.name
             )
+        }
+        if matches!(&canonical.typ, Type::Tuple(_) | Type::Struct(_) | Type::Fn(_)) {
+            bail!(
+                "impl {} for {target}: a structural type is not a constructor-trait \
+                 target; wrap it in `Abstract<..>` or a variant",
+                trait_def.name
+            );
         }
         check_hole_overlap(env, scope, trait_def, target, declared)?;
         return Ok(());
@@ -1754,7 +1849,7 @@ impl Impl {
                 segments: Some(im.head.trait_at.clone()),
             });
         }
-        // CR gemini for gemini: [bug/high] `Impl::compile` calls `impl_head` without
+        // XCR gemini for gemini: [bug/high] `Impl::compile` calls `impl_head` without
         // calling `defer_unresolved_names` or seeding `TypeRef` cells (`seed_refs`) on
         // `target` and `params`. Two bugs follow: (1) a forward-declared trait bound
         // with type arguments (or an undefined name) in `impl<'a: Late<i64>>` passes
@@ -1768,8 +1863,23 @@ impl Impl {
         // `check_pending_names`). probe:
         // design/review-2026-12-12/repro/x-xcr-cast-env-ti29-impl-head-unchecked.sh
         // (x-xcr-cast-env-04)
+        // 2026-12-13 gemini: Seeded target and param TypeRef cells and deferred
+        // written/unresolved names in Impl::compile, then re-seeded and verified param
+        // bounds via Type::check_bound in Impl::typecheck0; pins:
+        // lang::cr_w2a::{impl_head_forward_trait_bound_type_args_refused,
+        // impl_head_trait_default_with_late_bound_agrees}
         let (target, params) =
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
+        target.seed_refs(&ctx.env);
+        for tv in params.iter() {
+            Type::TVar(tv.clone()).seed_refs(&ctx.env);
+        }
+        crate::defer_written_names(ctx, &target, &spec)?;
+        for tv in params.iter() {
+            for c in tv.cell_above().iter() {
+                crate::defer_unresolved_names(ctx, c, &spec)?;
+            }
+        }
         let bscope = scope.append_place("impl", &spec, None);
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
         let head_vars: LPooled<Vec<ArcStr>> =
@@ -1947,28 +2057,39 @@ fn narrow_to_implementation(
     Fulfils { entry, narrowed: Some(declared) }
 }
 
+/// Every supertrait of `trait_def` must have an implementation for
+/// `im.target`, with `im.params` held rigid.
+pub(crate) fn check_supertraits_implemented(
+    env: &Env,
+    trait_def: &TraitDef,
+    im: &ImplDef,
+) -> Result<()> {
+    let _gates: LPooled<Vec<_>> = im.params.iter().map(|tv| tv.open_rigid()).collect();
+    for sup in trait_def.supers.iter() {
+        if !env.type_implements(*sup, &im.target)? {
+            let sup = env.trait_def(*sup).map(|d| d.name.clone());
+            bail!(
+                "impl {} for {}: {} is a supertrait of {}, so the type implements \
+                 it too; write `impl {} for {}`",
+                trait_def.name,
+                im.target,
+                sup.as_deref().unwrap_or("?"),
+                trait_def.name,
+                sup.as_deref().unwrap_or("?"),
+                im.target
+            )
+        }
+    }
+    Ok(())
+}
+
 impl Impl {
     /// An implementation of a trait stands on one of each supertrait for
     /// the same target: what holds the trait is used where a supertrait is
     /// asked for. Judged once every implementation of the block is
     /// registered, so the order they are written in decides nothing.
     fn supertraits_implemented(&self, env: &Env) -> Result<()> {
-        for sup in self.trait_def.supers.iter() {
-            if !env.type_implements(*sup, &self.def.target)? {
-                let sup = env.trait_def(*sup).map(|d| d.name.clone());
-                bail!(
-                    "impl {} for {}: {} is a supertrait of {}, so the type implements \
-                     it too; write `impl {} for {}`",
-                    self.trait_def.name,
-                    self.def.target,
-                    sup.as_deref().unwrap_or("?"),
-                    self.trait_def.name,
-                    sup.as_deref().unwrap_or("?"),
-                    self.def.target
-                )
-            }
-        }
-        Ok(())
+        check_supertraits_implemented(env, &self.trait_def, &self.def)
     }
 
     /// `e` as [`taker_refusal`] says it where it arose at a method's value:
@@ -2162,6 +2283,13 @@ impl Update for Impl {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        self.def.target.seed_refs(&ctx.env);
+        for tv in self.def.params.iter() {
+            Type::TVar(tv.clone()).seed_refs(&ctx.env);
+            for c in tv.cell_above().iter() {
+                c.check_bound(&ctx.env).at(&self.spec)?;
+            }
+        }
         // the head's variables are the impl's declared ones: no method
         // decides them
         let _gates: LPooled<Vec<_>> =

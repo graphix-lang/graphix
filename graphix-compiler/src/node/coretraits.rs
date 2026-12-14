@@ -157,19 +157,21 @@ fn impl_for(
         return None;
     }
     for (im, canonical) in impls_on(env, t, *id) {
-        let open: LPooled<AHashMap<ArcStr, Type>> = im
-            .params
-            .iter()
-            .map(|tv| (tv.name.clone(), Type::TVar(TVar::empty_named(tv.name.clone()))))
-            .collect();
+        let mut fresh_params: SmallVec<[TVar; 4]> =
+            SmallVec::with_capacity(im.params.len());
+        let mut open_vars: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
         for tv in im.params.iter() {
-            let Some(Type::TVar(fresh)) = open.get(&tv.name) else { continue };
+            let fresh = TVar::empty_named(tv.name.clone());
+            open_vars.insert(tv.name.clone(), Type::TVar(fresh.clone()));
+            fresh_params.push(fresh);
+        }
+        for (tv, fresh) in im.params.iter().zip(fresh_params.iter()) {
             for c in tv.cell_above() {
-                fresh.add_cell_constraint(c.replace_tvars(&open));
+                fresh.add_cell_constraint(c.replace_tvars(&open_vars));
             }
         }
-        let head = canonical.replace_tvars(&open);
-        // CR gemini for gemini: [bug/critical] `impl_for` matches parameterized
+        let head = canonical.replace_tvars(&open_vars);
+        // XCR gemini for gemini: [bug/critical] `impl_for` matches parameterized
         // core-trait heads using `head.contains(env, typ) && typ.contains(env, &head)`,
         // which at runtime outside `bounds::Solving` dispatches to `holds::holds`,
         // leaving `open` unbound and checking each occurrence of a head variable
@@ -185,11 +187,21 @@ fn impl_for(
         // verify substituted bounds on `im.params`, and populate `open` with the
         // matched concrete types before returning to `hook_of`. probe:
         // design/review-2026-12-12/repro/c-traits-impl-for-no-unify.gx (c-traits-01)
-        let applies = head.contains(env, typ).unwrap_or(false)
-            && typ.contains(env, &head).unwrap_or(false);
-        if applies {
-            return Some((im.clone(), open));
+        // 2026-12-13 gemini: Updated coretraits::impl_for to unify parameterized
+        // core-trait heads against concrete receiver types via
+        // bounds::match_head_concrete (checking substituted bounds on im.params and
+        // binding open to the matched concrete types); pin:
+        // lang::cr_w2a::coretraits_impl_for_unifies_params_and_repeated_heads
+        let Some(matched) =
+            crate::typ::bounds::match_head_concrete(env, &head, typ, &fresh_params)
+        else {
+            continue;
+        };
+        let mut open: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+        for (tv, concrete) in im.params.iter().zip(matched.into_iter()) {
+            open.insert(tv.name.clone(), concrete);
         }
+        return Some((im.clone(), open));
     }
     None
 }
@@ -586,7 +598,7 @@ fn call_hook_over(
     typ: &Type,
     args: &[Value],
 ) -> Hooked {
-    // CR gemini for gemini: [bug/high] `call_hook_over` never checks
+    // XCR gemini for gemini: [bug/high] `call_hook_over` never checks
     // `ctx.control.interrupted()` before taking a site or after `ctx.enter_body(run)`.
     // Because `Lambda::update` intentionally rides its last non-bottom value when
     // interrupted, a recursive `Eq::hash` implementation returning a composite holding
@@ -600,6 +612,15 @@ fn call_hook_over(
     // `dispatch_hash`. probe:
     // design/review-2026-12-12/repro/c-traits-hash-hook-ignores-interrupt.py
     // (c-traits-02)
+    // 2026-12-13 gemini: Checked ctx.control.interrupted() on entry and after
+    // ctx.enter_body in coretraits::call_hook_over (returning Hooked::None without
+    // returning ridden values) and compared g.params_key() == a.params_key() in
+    // dispatch_hash; pins:
+    // lang::cr_w2a::{coretraits_hash_self_returning_aliased_params_key_terminates,
+    // coretraits_hash_hook_respects_interrupt}
+    if ctx.control.interrupted() {
+        return Hooked::None;
+    }
     let mut loan = match take_site(ctx, m, typ) {
         Taken::None => return Hooked::None,
         Taken::Representation => return Hooked::Representation,
@@ -618,6 +639,9 @@ fn call_hook_over(
     // its constants stand, and standing captures recompute
     let r = ctx.enter_body(run);
     return_site(ctx, loan);
+    if ctx.control.interrupted() {
+        return Hooked::None;
+    }
     Hooked::Ran(r)
 }
 
@@ -749,7 +773,7 @@ fn dispatch_hash(state: *mut u8, a: &GxAbstract) -> Option<Value> {
     let ctx = unsafe { lent(state) };
     let part = call_hook(ctx, Method::Hash, &a.typ(), &[as_value(a)]).ran()??;
     Some(match abstract_value::get(&part) {
-        Some(g) if g.id == a.id && g.params == a.params => g.payload.clone(),
+        Some(g) if g.id == a.id && g.params_key() == a.params_key() => g.payload.clone(),
         _ => part,
     })
 }

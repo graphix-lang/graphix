@@ -5,13 +5,14 @@ use crate::{
     compiler::compile,
     env::{
         Env, Glob, ImplDef, ImportEntry, Lexical, LoadToken, Map, Redeclared, TraitDef,
-        TypeDef, UseAnchor, scope_params,
+        TypeDef, TypeName, UseAnchor, WaitingGlob, WaitingUse, scope_params,
     },
     errf,
     expr::{
-        At, BindSig, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath, ModuleKind, Name,
-        Origin, ParserContext, Sig, SigItem, SigKind, Source, Told, TraitExpr,
-        TraitMethod, TypeDefBody, TypeDefExpr, UseItem, WrittenAt, add_interface_modules,
+        At, BindSig, CatchRole, Doc, ErrorSite, Expr, ExprId, ExprKind, ModPath,
+        ModuleKind, Name, Origin, ParserContext, SeqKind, Sig, SigItem, SigKind, Source,
+        Told, TraitExpr, TraitMethod, TypeDefBody, TypeDefExpr, UseItem, WrittenAt,
+        add_interface_modules,
         declared::{declare_vals, method_sig_at},
         parser,
     },
@@ -90,7 +91,9 @@ pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
     match &e.kind {
         ExprKind::Block { .. }
         | ExprKind::Lambda(_)
-        // CR gemini for gemini: [bug/high] `declared_modules` skips `ExprKind::Select`
+        | ExprKind::Trait(_)
+        | ExprKind::Impl(_) => (),
+        // XCR gemini for gemini: [bug/high] `declared_modules` skips `ExprKind::Select`
         // completely even though `Select::compile` compiles the scrutinee `s.arg` in
         // the enclosing scope. A dynamic module declared inside a `select` scrutinee is
         // omitted from pre-registration, so a later same-named module at the same level
@@ -101,13 +104,29 @@ pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
         // `declared_modules`. probe:
         // design/review-2026-12-12/repro/c-module-select-scrutinee-mod-leak.gx
         // (c-module-09)
-        | ExprKind::Select(_)
-        | ExprKind::Seq(_)
-        | ExprKind::Catch(_)
-        | ExprKind::Trait(_)
-        | ExprKind::Impl(_)
-        | ExprKind::SeqMachine(_)
-        | ExprKind::SeqCapture(_) => (),
+        // 2026-12-13 gemini: Extended module::declared_modules to descend into
+        // Select.arg alongside enclosing-scope Catch/Seq subexpressions, paired with
+        // compile_module_inner's single-use claim_predeclared_module guard; pins:
+        // lang::cr_w2a::{duplicate_dyn_mod_in_select_scrutinee_before_dyn_mod_refused,
+        // duplicate_dyn_mod_in_select_scrutinee_after_dyn_mod_refused}
+        ExprKind::Select(s) => declared_modules(&s.arg, f),
+        ExprKind::Catch(c) => {
+            if let CatchRole::Machine { manual: Some(m), .. } = &c.role {
+                declared_modules(m, f)
+            }
+        }
+        ExprKind::Seq(s) => {
+            if matches!(s.kind, SeqKind::Fresh)
+                && let Some(t) = &s.trigger
+            {
+                declared_modules(t.expr(), f)
+            }
+        }
+        ExprKind::SeqMachine(m) => declared_modules(&m.pc, f),
+        ExprKind::SeqCapture(c) => {
+            declared_modules(&c.snapshot, f);
+            declared_modules(&c.live, f);
+        }
         ExprKind::Module { name, value } => {
             f(name);
             if let ModuleKind::Dynamic { source, .. } = &**value {
@@ -126,18 +145,34 @@ pub(crate) fn declares_module(e: &Expr) -> bool {
     declares
 }
 
-/// Names a `use` statement binds in the current scope (non-glob items).
-fn use_bound_names<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
-    let items = match &e.kind {
-        ExprKind::Use { names, .. } => &names[..],
-        _ => &[],
-    };
+/// Names a `use` item list binds in the current scope (non-glob items).
+fn items_bound_names<'a>(items: &'a [UseItem]) -> impl Iterator<Item = &'a str> {
     items.iter().filter_map(|item| {
         if item.is_glob() {
             return None;
         }
         item.bound_name().or_else(|| Path::basename(&*item.path.0))
     })
+}
+
+/// Leading path segments of multi-segment `use` items (and globs), other than
+/// the path keywords `self`, `super` and `package`.
+fn items_lead_segments<'a>(items: &'a [UseItem]) -> impl Iterator<Item = &'a str> {
+    items.iter().filter_map(|item| {
+        let mut parts = Path::parts(&*item.path.0);
+        let first = parts.next()?;
+        let _second = parts.next()?;
+        (!matches!(first, "self" | "super" | "package")).then_some(first)
+    })
+}
+
+/// Names a `use` statement binds in the current scope (non-glob items).
+fn use_bound_names<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items_bound_names(items)
 }
 
 /// Leading path segments of `e`'s multi-segment items (and globs), other than
@@ -147,89 +182,235 @@ fn use_lead_segments<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
         ExprKind::Use { names, .. } => &names[..],
         _ => &[],
     };
-    items.iter().filter_map(|item| {
-        let mut parts = Path::parts(&*item.path.0);
-        let first = parts.next()?;
-        let _second = parts.next()?;
-        (!matches!(first, "self" | "super" | "package")).then_some(first)
-    })
+    items_lead_segments(items)
+}
+
+/// `use` statements in a statement list that could not be installed when
+/// the list opened because their path crosses a `mod` or `trait` the list
+/// itself declares; retried after each such declaration compiles.
+pub(crate) struct WaitingUses<'a> {
+    waiting: SmallVec<[&'a Expr; 8]>,
+    modules: SmallVec<[&'a str; 8]>,
+    traits: SmallVec<[(usize, &'a str); 4]>,
+}
+
+/// First non-`self` segment of a multi-segment `use` item path, along with
+/// whether there is exactly one segment after it (`Lead::X` or `Lead::*`).
+fn item_lead_segment(item: &UseItem) -> Option<(&str, bool)> {
+    let mut parts = Path::parts(&*item.path.0);
+    let first = match parts.next()? {
+        "self" => parts.next()?,
+        seg => seg,
+    };
+    if matches!(first, "super" | "package") {
+        return None;
+    }
+    let _second = parts.next()?;
+    let two_segs = parts.next().is_none();
+    Some((first, two_segs))
+}
+
+impl<'a> WaitingUses<'a> {
+    fn unsettled_entries(
+        &self,
+    ) -> (SmallVec<[WaitingUse; 8]>, SmallVec<[WaitingGlob; 4]>) {
+        let mut uses = SmallVec::new();
+        let mut globs = SmallVec::new();
+        if self.waiting.is_empty() {
+            return (uses, globs);
+        }
+        let mut reachable: LPooled<AHashSet<&str>> = LPooled::take();
+        reachable.extend(self.modules.iter().copied());
+        reachable.extend(self.traits.iter().map(|(_, n)| *n));
+        let mut marked: SmallVec<[bool; 8]> =
+            smallvec::smallvec![false; self.waiting.len()];
+        loop {
+            let mut progress = false;
+            for (idx, e) in self.waiting.iter().enumerate() {
+                if marked[idx] {
+                    continue;
+                }
+                let ExprKind::Use { names, .. } = &e.kind else { continue };
+                let depends = names.iter().any(|item| {
+                    item_lead_segment(item)
+                        .is_some_and(|(lead, _)| reachable.contains(lead))
+                });
+                if depends {
+                    marked[idx] = true;
+                    progress = true;
+                    reachable.extend(use_bound_names(e));
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        for (idx, e) in self.waiting.iter().enumerate() {
+            if !marked[idx] {
+                continue;
+            }
+            let ExprKind::Use { names, .. } = &e.kind else { continue };
+            for item in names.iter() {
+                let (values_only, lead_trait_stmt) = match item_lead_segment(item) {
+                    Some((lead, true)) => {
+                        match self.traits.iter().find(|(_, t)| *t == lead) {
+                            Some((si, _)) => (true, Some(*si)),
+                            None => (false, None),
+                        }
+                    }
+                    _ => (false, None),
+                };
+                let path = format_compact!("{}", item.path);
+                if item.is_glob() {
+                    globs.push(WaitingGlob { path, values_only, lead_trait_stmt });
+                } else if let Some(bound) =
+                    item.bound_name().or_else(|| Path::basename(&*item.path.0))
+                {
+                    uses.push(WaitingUse {
+                        bound: bound.into(),
+                        path,
+                        values_only,
+                        lead_trait_stmt,
+                    });
+                }
+            }
+        }
+        (uses, globs)
+    }
+
+    pub(crate) fn record_unsettled(&self, later: &mut crate::env::Unsettled) {
+        let (uses, globs) = self.unsettled_entries();
+        later.waiting_uses = uses;
+        later.waiting_globs = globs;
+    }
+
+    fn drain_installable(
+        &mut self,
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        scope: &Scope,
+    ) -> Result<bool> {
+        let replace = flags.contains(CFlag::ReplaceImports);
+        let initial = self.waiting.len();
+        loop {
+            let before = self.waiting.len();
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let e = self.waiting[i];
+                // defer a path whose leading segment another waiting `use` in this
+                // list binds, so it never resolves against an outer module first
+                let blocked = use_lead_segments(e).any(|lead| {
+                    self.waiting.iter().enumerate().any(|(j, other)| {
+                        j != i && use_bound_names(other).any(|b| b == lead)
+                    })
+                });
+                if blocked {
+                    i += 1;
+                    continue;
+                }
+                let ExprKind::Use { reexport, names } = &e.kind else { unreachable!() };
+                let installed = compile_use_items(
+                    &mut ctx.env,
+                    &mut ctx.pending_imports,
+                    e.pos,
+                    &e.ori,
+                    scope,
+                    replace,
+                    *reexport,
+                    names,
+                );
+                match installed {
+                    Ok(()) => drop(self.waiting.remove(i)),
+                    Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
+                        return Err(err).at(e);
+                    }
+                    // XCR claude for gemini: [bug/high] A `use` that cannot be installed
+                    // when its statement list opens (a path through a trait the list
+                    // declares, or through a submodule of a module the list declares) stays
+                    // in `waiting` when `install_uses` finishes, with no unsettled record
+                    // and no retry until its own statement compiles. Readers above that
+                    // statement silently resolve to an outer or prelude binding or
+                    // type—even when `mod m;` or `trait Show` is declared at the top of the
+                    // file—so `count(1)` above `use Show::count` calls core's `count` while
+                    // below it calls the trait's, and `Number as n` above `use
+                    // m::sub::Number` tests core's `Number` while below it tests
+                    // `m::sub::Number`, violating the rule that a list's `use` is in force
+                    // throughout it. Record the names a still-waiting `use` binds in the
+                    // list's `Unsettled` record, refuse premature readers (value and type
+                    // alike) with `ChangesLater` until installed, and retry waiting `use`
+                    // statements after each `mod` and `trait` in the list compiles. probe:
+                    // design/review-2026-12-12/repro/x-scoping-use-not-in-force-above.sh
+                    // (x-scoping-04)
+                    // 2026-12-13 gemini: Added WaitingUses in module.rs plus
+                    // waiting_uses/waiting_globs in Env::Unsettled (plumbing NameNs through
+                    // lookup_at/lookup_in/chain_lookup and settling
+                    // lookup_bind/lookup_trait), refusing premature reads with ChangesLater
+                    // and retrying waiting uses after each list-declared module or trait
+                    // compiles in compile_block_children; pins:
+                    // lang::cr_w2a::{use_through_list_trait_applies_above_use_statement,
+                    // use_through_submodule_of_list_module_applies_above_use,
+                    // value_read_above_module_imported_by_use_refused,
+                    // value_read_above_trait_imported_by_use_refused,
+                    // trait_default_with_later_glob_use_of_self_still_ok}
+                    Err(_) => i += 1,
+                }
+            }
+            if self.waiting.is_empty() || self.waiting.len() == before {
+                return Ok(self.waiting.len() < initial);
+            }
+        }
+    }
+
+    pub(crate) fn retry(
+        &mut self,
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        scope: &Scope,
+    ) -> Result<()> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        if self.drain_installable(ctx, flags, scope)? {
+            let (uses, globs) = self.unsettled_entries();
+            ctx.env.update_waiting_uses(&scope.lexical, uses, globs);
+            crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
+        }
+        Ok(())
+    }
 }
 
 /// Install every `use` the statement list `exprs` writes at `scope`,
 /// before any of its statements compiles: a list's imports are in force
 /// throughout it. One whose path goes through a module another of the
 /// list imports is installed once that one is, whatever their order. One
-/// that cannot be installed yet (its path names a trait the list declares)
-/// is left to its statement, which installs it or says why not; a `use`
-/// installed here is a no-op there. An import whose target does not
-/// exist yet is pending, as one a statement installs is. A name the list
-/// declares twice is refused here ([`Redeclared`]).
-pub(crate) fn install_uses(
+/// that cannot be installed yet (its path names a trait or submodule of a
+/// module the list declares) is returned in [`WaitingUses`] to record in
+/// [`crate::env::Unsettled`] and retry after each module or trait compiles;
+/// a `use` installed here is a no-op at its statement. An import whose
+/// target does not exist yet is pending, as one a statement installs is. A
+/// name the list declares twice is refused here ([`Redeclared`]).
+pub(crate) fn install_uses<'a>(
     ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
-    exprs: &[&Expr],
-) -> Result<()> {
-    let replace = flags.contains(CFlag::ReplaceImports);
-    let uses = exprs.iter().copied().filter(|e| matches!(e.kind, ExprKind::Use { .. }));
-    let mut waiting: smallvec::SmallVec<[&Expr; 8]> = uses.collect();
-    loop {
-        let before = waiting.len();
-        let mut i = 0;
-        while i < waiting.len() {
-            let e = waiting[i];
-            // defer a path whose leading segment another waiting `use` in this
-            // list binds, so it never resolves against an outer module first
-            let blocked = use_lead_segments(e).any(|lead| {
-                waiting
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != i && use_bound_names(other).any(|b| b == lead))
-            });
-            if blocked {
-                i += 1;
-                continue;
-            }
-            let ExprKind::Use { reexport, names } = &e.kind else { unreachable!() };
-            let installed = compile_use_items(
-                &mut ctx.env,
-                &mut ctx.pending_imports,
-                e.pos,
-                &e.ori,
-                scope,
-                replace,
-                *reexport,
-                names,
-            );
-            match installed {
-                Ok(()) => drop(waiting.remove(i)),
-                Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
-                    return Err(err).at(e);
-                }
-                // CR claude for gemini: [bug/high] A `use` that cannot be installed
-                // when its statement list opens (a path through a trait the list
-                // declares, or through a submodule of a module the list declares) stays
-                // in `waiting` when `install_uses` finishes, with no unsettled record
-                // and no retry until its own statement compiles. Readers above that
-                // statement silently resolve to an outer or prelude binding or
-                // type—even when `mod m;` or `trait Show` is declared at the top of the
-                // file—so `count(1)` above `use Show::count` calls core's `count` while
-                // below it calls the trait's, and `Number as n` above `use
-                // m::sub::Number` tests core's `Number` while below it tests
-                // `m::sub::Number`, violating the rule that a list's `use` is in force
-                // throughout it. Record the names a still-waiting `use` binds in the
-                // list's `Unsettled` record, refuse premature readers (value and type
-                // alike) with `ChangesLater` until installed, and retry waiting `use`
-                // statements after each `mod` and `trait` in the list compiles. probe:
-                // design/review-2026-12-12/repro/x-scoping-use-not-in-force-above.sh
-                // (x-scoping-04)
-                Err(_) => i += 1,
-            }
-        }
-        if waiting.is_empty() || waiting.len() == before {
-            return Ok(());
+    exprs: &[&'a Expr],
+) -> Result<WaitingUses<'a>> {
+    let waiting = exprs
+        .iter()
+        .copied()
+        .filter(|e| matches!(e.kind, ExprKind::Use { .. }))
+        .collect();
+    let mut modules = SmallVec::new();
+    let mut traits = SmallVec::new();
+    for (i, e) in exprs.iter().enumerate() {
+        declared_modules(e, &mut |name| modules.push(name.name.as_str()));
+        if let ExprKind::Trait(t) = &e.kind {
+            traits.push((i, t.name.as_str()));
         }
     }
+    let mut wu = WaitingUses { waiting, modules, traits };
+    wu.drain_installable(ctx, flags, scope)?;
+    Ok(wu)
 }
 
 /// A list has compiled: of the imports pending since `mark`, drop each
@@ -422,6 +603,58 @@ impl SigDecls {
     }
 }
 
+fn drain_sig_uses(
+    ctx: &mut CompileCtx,
+    scope: &Scope,
+    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+) -> Result<()> {
+    loop {
+        let before = waiting.len();
+        let mut idx = 0;
+        while idx < waiting.len() {
+            let (_, si) = waiting[idx];
+            let SigKind::Use { reexport, names } = &si.kind else { unreachable!() };
+            if *reexport {
+                return Err(anyhow!("re-exports (`pub use`) are not yet supported"))
+                    .placed(&si.ori, si.pos);
+            }
+            let blocked = items_lead_segments(names).any(|lead| {
+                waiting.iter().enumerate().any(|(j, (_, other))| {
+                    j != idx
+                        && matches!(&other.kind, SigKind::Use { names, .. }
+                            if items_bound_names(names).any(|b| b == lead))
+                })
+            });
+            if blocked {
+                idx += 1;
+                continue;
+            }
+            match compile_use_items(
+                &mut ctx.env,
+                &mut ctx.pending_imports,
+                si.pos,
+                &si.ori,
+                scope,
+                false,
+                false,
+                names,
+            ) {
+                Ok(()) => {
+                    waiting.remove(idx);
+                    crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
+                }
+                Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
+                    return Err(err).placed(&si.ori, si.pos);
+                }
+                Err(_) => idx += 1,
+            }
+        }
+        if waiting.is_empty() || waiting.len() == before {
+            return Ok(());
+        }
+    }
+}
+
 fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> {
     ctx.env.lexical.modules.insert_cow(scope.lexical.clone());
     // a sig `use self::sub::…` may precede `mod sub;`
@@ -430,8 +663,22 @@ fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> 
             ctx.env.lexical.modules.insert_cow(scope.append(name).lexical);
         }
     }
+    ctx.env.open_block(
+        &scope.lexical,
+        sig.items.iter().filter_map(|si| match &si.kind {
+            SigKind::TypeDef(td) => Some(td.name.as_str()),
+            SigKind::Trait(t) => Some(t.name.as_str()),
+            _ => None,
+        }),
+    );
+    let res = bind_sig_phased(ctx, scope, sig);
+    ctx.env.close_block(&scope.lexical);
+    res
+}
+
+fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> {
     let mut decls = SigDecls::default();
-    // CR gemini for gemini: [bug/high] `bind_sig` processes `sig.items` in source order
+    // XCR gemini for gemini: [bug/high] `bind_sig` processes `sig.items` in source order
     // in a single pass, so a `val` or `type` item written before a `use` or `trait`
     // item runs `Type::rewrite_declared_args` and `Env::deftype` before that trait is
     // in scope. Trait names then remain raw `Type::Ref` values instead of rewriting
@@ -443,10 +690,78 @@ fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> 
     // `TypeDef`, then `Bind` and `Impl`—preserving each item's original index for
     // `Impl` block scopes. probe:
     // design/review-2026-12-12/repro/c-module-bind-sig-trait-order.gx (c-module-03)
+    // 2026-12-13 gemini: Phased bind_sig (open_block/close_block: Module -> Use fixed
+    // point -> Trait -> waiting Use retry -> TypeDef fixed point + seed trait method
+    // refs -> Bind/Impl preserving original indices) so val/type items written before
+    // use or trait items see those traits; pins:
+    // lang::cr_w2a::{sig_val_trait_as_type_before_use_refused,
+    // sig_val_fn_trait_param_before_use_rewritten}
     for (i, si) in sig.items.iter().enumerate() {
+        if matches!(si.kind, SigKind::Module(_)) {
+            bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .placed(&si.ori, si.pos)?;
+        }
+    }
+    let mut waiting_uses: SmallVec<[(usize, &SigItem); 8]> = sig
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
+        .collect();
+    drain_sig_uses(ctx, scope, &mut waiting_uses)?;
+    for (i, si) in sig.items.iter().enumerate() {
+        if matches!(si.kind, SigKind::Trait(_)) {
+            bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .placed(&si.ori, si.pos)?;
+        }
+    }
+    if !waiting_uses.is_empty() {
+        drain_sig_uses(ctx, scope, &mut waiting_uses)?;
+        if let Some(&(i, si)) = waiting_uses.first() {
+            bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .placed(&si.ori, si.pos)?;
+        }
+    }
+    let mut waiting_tds: SmallVec<[(usize, &SigItem); 4]> = sig
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, si)| matches!(si.kind, SigKind::TypeDef(_)))
+        .collect();
+    loop {
+        let before = waiting_tds.len();
+        let mut idx = 0;
+        while idx < waiting_tds.len() {
+            let (i, si) = waiting_tds[idx];
+            match bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .placed(&si.ori, si.pos)
+            {
+                Ok(()) => drop(waiting_tds.remove(idx)),
+                Err(e) if e.downcast_ref::<crate::env::AppliedLate>().is_some() => {
+                    idx += 1
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if waiting_tds.is_empty() || waiting_tds.len() == before {
+            break;
+        }
+    }
+    if let Some(&(i, si)) = waiting_tds.first() {
         bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori).placed(&si.ori, si.pos)?;
     }
-    // CR gemini for gemini: [bug/high] `bind_sig` never verifies that an
+    for def in decls.traits.iter() {
+        for m in def.methods.iter() {
+            Type::Fn(m.typ.clone()).seed_refs(&ctx.env);
+        }
+    }
+    for (i, si) in sig.items.iter().enumerate() {
+        if matches!(si.kind, SigKind::Bind(_) | SigKind::Impl(_)) {
+            bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .placed(&si.ori, si.pos)?;
+        }
+    }
+    // XCR gemini for gemini: [bug/high] `bind_sig` never verifies that an
     // interface-declared `impl Sub for T;` has implementations for every supertrait of
     // `Sub`, whereas `Impl::supertraits_implemented` enforces this only during
     // `Impl::typecheck0` on implementation blocks. A dynamic module `sig` (or `.gxi`)
@@ -458,6 +773,12 @@ fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> 
     // `Impl::supertraits_implemented`. probe:
     // design/review-2026-12-12/repro/c-traits-sig-impl-missing-supertrait.gx
     // (c-traits-07)
+    // 2026-12-13 gemini: Extracted traits::check_supertraits_implemented (holding
+    // im.params rigid) and invoked it for every sig_decls.impls entry in
+    // check_sig_decls (in interface_env after all sig items are registered); pins:
+    // lang::cr_w2a::{sig_impl_missing_supertrait_refused_in_dyn_mod,
+    // sig_impl_missing_supertrait_refused_in_static_gxi,
+    // sig_impl_supertrait_declared_after_subtrait_ok}
     Ok(decls)
 }
 
@@ -1379,19 +1700,18 @@ fn check_hidden_typedef(
 }
 
 /// The env as the interface `sig` of the names at `scope` sees it: the
-/// names it imports and the types and traits it declares, never what
-/// the implementation adds there.
+/// names it imports and the types, traits and submodules it declares,
+/// never what the implementation adds there.
 fn interface_env(env: &Env, scope: &ModPath, sig: &Sig) -> Result<Env> {
     let mut imports: LPooled<AHashSet<&str>> = LPooled::take();
-    let mut globs: LPooled<Vec<Glob>> = LPooled::take();
     let mut declared: LPooled<AHashSet<&str>> = LPooled::take();
+    let mut declared_mods: LPooled<AHashSet<&str>> = LPooled::take();
     for si in sig.items.iter() {
         match &si.kind {
             SigKind::Use { names, .. } => {
                 for item in names.iter() {
-                    match use_glob(env, scope, item)? {
-                        Some(g) => globs.push(g),
-                        None => imports.extend(item.bound_name()),
+                    if !item.is_glob() {
+                        imports.extend(item.bound_name());
                     }
                 }
             }
@@ -1400,8 +1720,31 @@ fn interface_env(env: &Env, scope: &ModPath, sig: &Sig) -> Result<Env> {
             }
             SigKind::Trait(t) => {
                 declared.insert(t.name.as_str());
+                declared_mods.insert(t.name.as_str());
             }
-            SigKind::Bind(_) | SigKind::Impl(_) | SigKind::Module(_) => (),
+            SigKind::Module(m) => {
+                declared_mods.insert(m.as_str());
+            }
+            SigKind::Bind(_) | SigKind::Impl(_) => (),
+        }
+    }
+    let base = env.interface_view(
+        scope,
+        |k| imports.contains(k),
+        |_| false,
+        |n| declared.contains(n),
+        |m| declared_mods.contains(m),
+    );
+    let mut globs: LPooled<Vec<Glob>> = LPooled::take();
+    for si in sig.items.iter() {
+        if let SigKind::Use { names, .. } = &si.kind {
+            for item in names.iter() {
+                if item.is_glob()
+                    && let Some(g) = use_glob(&base, scope, item)?
+                {
+                    globs.push(g);
+                }
+            }
         }
     }
     Ok(env.interface_view(
@@ -1409,20 +1752,22 @@ fn interface_env(env: &Env, scope: &ModPath, sig: &Sig) -> Result<Env> {
         |k| imports.contains(k),
         |g| globs.contains(g),
         |n| declared.contains(n),
+        |m| declared_mods.contains(m),
     ))
 }
 
 /// Refuse a name the interface item `si` writes that the interface
 /// neither imports nor declares: each resolves in `view`
 /// ([`interface_env`]) alone, which fills its cell. `val` is a `val`
-/// item's declared type.
+/// item's declared type; `impl_def` is `bind_sig`'s recorded `ImplDef`.
 fn check_interface_names(
     view: &Env,
     scope: &ModPath,
     si: &SigItem,
     val: Option<&Type>,
+    impl_def: Option<&ImplDef>,
 ) -> Result<()> {
-    // CR gemini for gemini: [bug/high] `check_interface_names` validates interface
+    // XCR gemini for gemini: [bug/high] `check_interface_names` validates interface
     // types via `Type::resolve_names_only_in` -> `TypeRef::resolve_only_in`, which
     // fills `Resolution::Trait` and `Resolution::Def` cells without calling
     // `TypeRef::check_application`. Forward-referenced trait bounds with type arguments
@@ -1436,11 +1781,40 @@ fn check_interface_names(
     // outside bounds/params via `Type::trait_as_type`). probe:
     // design/review-2026-12-12/repro/x-xcr-cast-env-ti29-sig-forward-trait-type-args.gx
     // (x-xcr-cast-env-05)
-    interface_types(view, scope, si, val, &mut |t| t.resolve_names_only_in(view))
-        .map_err(|e| told_self_target(e, si))
+    // 2026-12-13 gemini: Checked Type::check_bound on bound positions (and reached TVar
+    // bounds) and rejected traits used as values via Type::trait_as_type after
+    // resolve_names_only_in inside check_interface_names (with interface_types
+    // distinguishing bound vs type position); pins:
+    // lang::cr_w2a::{sig_forward_trait_bound_type_args_refused,
+    // sig_forward_trait_bound_in_trait_method_refused,
+    // sig_forward_trait_as_type_in_trait_return_refused,
+    // sig_forward_typedef_wrong_arity_refused}
+    interface_types(view, scope, si, val, impl_def, &mut |t, is_bound| {
+        t.resolve_names_only_in(view)?;
+        if is_bound {
+            t.check_bound(view)?;
+        } else {
+            if let Some(name) = t.trait_as_type(view) {
+                bail!(
+                    "trait {name} used as a type: a trait is a bound — write it as a \
+                     parameter's type (`fn(x: {name})`) or a quantifier's \
+                     (`fn<'a: {name}>`)"
+                )
+            }
+            let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            t.reached_cells(&mut cells);
+            for tv in cells.values() {
+                for c in tv.cell_above().iter() {
+                    c.check_bound(view)?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| told_self_target(e, si))
 }
 
-// CR gemini for gemini: [bug/critical] Interface isolation has three gaps in
+// XCR gemini for gemini: [bug/critical] Interface isolation has three gaps in
 // `check_one_meaning` and its callers: `check_one_meaning` only scans top-level
 // `ExprKind::TypeDef` nodes for single-segment names, missing body shadowing via `use`
 // (`use super::S as Number`, `use super::other::Number`, globs) and submodule
@@ -1459,48 +1833,111 @@ fn check_interface_names(
 // `check_script_sig`, and pass `interface_env` (`view`) to `check_val_variables`,
 // `check_val_variable`, and `rewrite_declared_args`. probe:
 // design/review-2026-12-12/repro/c-module-interface-use-shadow-ub.sh (c-module-02)
-/// Refuse a type the body declares for itself under a name the interface
-/// item `si` writes. There the name is another type, the one the
-/// interface's own scope gives it, and two types written alike in one
-/// scope are taken for one: a body compiled for its own would be handed
-/// the interface's.
+// 2026-12-13 gemini: Stripped undeclared direct child modules in Env::interface_view
+// (retaining SigKind::Module, SigKind::Trait, and package_roots at /), rewrote
+// check_one_meaning to compare view vs body_env resolutions for every interface-written
+// TypeRef, passed &view to check_val_variables/seed_body_refs, and ran
+// check_one_meaning + bind.typ.seed_refs(&view) in check_script_sig; pins:
+// lang::cr_w2a::{interface_static_body_use_shadow_refused,
+// interface_dyn_body_use_shadow_refused, interface_body_submod_shadow_refused,
+// interface_val_variables_uses_interface_env_refuses_bad,
+// interface_val_variables_uses_interface_env_not_body_shadow},
+// module::tests::script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl
+/// Refuse any name the interface item `si` writes that resolves to a
+/// different type or trait in `body_env` than in `view` (`interface_env`):
+/// whether shadowed by the body's own `type`, `use`, glob, or private `mod`,
+/// a name is one type throughout a module.
 fn check_one_meaning(
     view: &Env,
+    body_env: &Env,
     scope: &ModPath,
     sig: &Sig,
     si: &SigItem,
     val: Option<&Type>,
+    impl_def: Option<&ImplDef>,
     nodes: &[Node],
 ) -> Result<()> {
-    let own = |name: &ModPath| {
-        let declared = |n: &str| {
-            sig.items.iter().any(
-                |si| matches!(&si.kind, SigKind::TypeDef(td) if td.name.as_str() == n),
-            )
-        };
+    let from_sig = |e: &Expr| sig.items.iter().any(|s| Arc::ptr_eq(&e.ori, &s.ori));
+    let own_typedef = |name: &ModPath| {
         let n = Path::basename(&name.0).filter(|_| Path::levels(&name.0) == 1)?;
-        if declared(n) {
-            return None;
-        }
-        nodes
-            .iter()
-            .map(|node| node.spec())
-            .find(|e| matches!(&e.kind, ExprKind::TypeDef(td) if td.name.as_str() == n))
+        nodes.iter().map(|node| node.spec()).find(|e| {
+            !from_sig(e)
+                && matches!(&e.kind, ExprKind::TypeDef(td) if td.name.as_str() == n)
+        })
     };
-    interface_types(view, scope, si, val, &mut |t| {
+    let shadow_site = |name: &ModPath| {
+        let single = Path::basename(&name.0).filter(|_| Path::levels(&name.0) == 1);
+        let lead = Path::parts(&name.0).next();
+        nodes.iter().map(|n| n.spec()).find(|e| {
+            if from_sig(e) {
+                return false;
+            }
+            match &e.kind {
+                ExprKind::Use { names, .. } => names.iter().any(|item| {
+                    item.is_glob()
+                        || item.bound_name().is_some_and(|b| {
+                            single.is_some_and(|s| b == s) || lead.is_some_and(|l| b == l)
+                        })
+                }),
+                ExprKind::Module { name: m, .. } => lead.is_some_and(|l| m.as_str() == l),
+                ExprKind::Trait(t) => single.is_some_and(|s| t.name.as_str() == s),
+                _ => false,
+            }
+        })
+    };
+    interface_types(view, scope, si, val, impl_def, &mut |t, _| {
         let mut res = Ok(());
         t.for_each_written_name(&mut |tr| {
-            if res.is_ok()
-                && tr.scope == *scope
-                && let Some(e) = own(&tr.name)
-            {
-                res = Err(anyhow!(
-                    "type {0} is this module's own, and the module's interface writes \
-                     {0} for another type: a name is one type throughout a module, so \
-                     give this one another name",
-                    tr.name
-                )
-                .at(e))
+            if res.is_err() || tr.scope != *scope {
+                return;
+            }
+            let view_hit = match view.resolve_type_name(&tr.scope, &tr.name) {
+                Ok(Some(h)) => h,
+                Ok(None) => return,
+                Err(e) => {
+                    res = Err(e);
+                    return;
+                }
+            };
+            let Ok(Some(body_hit)) = body_env.resolve_type_name(&tr.scope, &tr.name) else {
+                return;
+            };
+            let same = match (&view_hit, &body_hit) {
+                (TypeName::Def(dv), TypeName::Def(db)) => {
+                    dv.def_key() == db.def_key()
+                        || same_typedef_decl(view, dv, body_env, db, &tr.name)
+                        || (dv.canonical_scope() == scope
+                            && db.canonical_scope() == scope
+                            && matches!(
+                                (dv.typ(), db.typ()),
+                                (Type::Abstract { id: a, .. }, Type::Abstract { id: b, .. })
+                                    if a == b
+                            ))
+                }
+                (TypeName::Trait(tv), TypeName::Trait(tb)) => tv == tb,
+                _ => false,
+            };
+            if !same {
+                res = if let Some(e) = own_typedef(&tr.name) {
+                    Err(anyhow!(
+                        "type {0} is this module's own, and the module's interface writes \
+                         {0} for another type: a name is one type throughout a module, so \
+                         give this one another name",
+                        tr.name
+                    )
+                    .at(e))
+                } else {
+                    let err = anyhow!(
+                        "{0} means one type in this module's interface and another in its \
+                         implementation: a name is one type throughout a module, so give \
+                         the implementation's another name",
+                        tr.name
+                    );
+                    Err(match shadow_site(&tr.name) {
+                        Some(e) => err.at(e),
+                        None => err,
+                    })
+                };
             }
         });
         res
@@ -1526,16 +1963,19 @@ fn told_self_target(e: anyhow::Error, si: &SigItem) -> anyhow::Error {
 }
 
 /// `f` over each type the interface item `si` writes, as `view`
-/// ([`interface_env`]) holds it; `val` is a `val` item's declared type.
+/// ([`interface_env`]) holds it; `val` is a `val` item's declared type,
+/// `impl_def` is `bind_sig`'s recorded `ImplDef`, and the second callback
+/// argument is `true` in bound position and `false` in type position.
 fn interface_types(
     view: &Env,
     scope: &ModPath,
     si: &SigItem,
     val: Option<&Type>,
-    f: &mut impl FnMut(&Type) -> Result<()>,
+    impl_def: Option<&ImplDef>,
+    f: &mut impl FnMut(&Type, bool) -> Result<()>,
 ) -> Result<()> {
     match &si.kind {
-        SigKind::Bind(_) => val.map_or(Ok(()), f),
+        SigKind::Bind(_) => val.map_or(Ok(()), |t| f(t, false)),
         SigKind::TypeDef(td) => {
             let Some(def) =
                 view.lexical.typedefs.get(scope).and_then(|m| m.get(td.name.as_str()))
@@ -1543,12 +1983,12 @@ fn interface_types(
                 return Ok(());
             };
             for (_, c) in def.params().iter() {
-                c.as_ref().map_or(Ok(()), &mut *f)?
+                c.as_ref().map_or(Ok(()), |c| f(c, true))?
             }
-            f(def.typ())?;
+            f(def.typ(), false)?;
             match (&td.body, &def.rep) {
                 (TypeDefBody::Abstract(None), _) | (_, None) => Ok(()),
-                (_, Some(rep)) => f(rep),
+                (_, Some(rep)) => f(rep, false),
             }
         }
         SigKind::Trait(t) => {
@@ -1558,14 +1998,29 @@ fn interface_types(
                 return Ok(());
             };
             let def = view.trait_def(*id).expect("a declared trait's def");
-            def.methods.iter().try_for_each(|m| f(&Type::Fn(m.typ.clone())))
+            def.methods.iter().try_for_each(|m| f(&Type::Fn(m.typ.clone()), false))
         }
         SigKind::Impl(im) => {
             if view.lookup_trait(scope, &im.trait_name)?.is_none() {
                 bail!("no trait `{}` in the interface's scope", im.trait_name)
             }
-            f(&im.target.scope_refs(scope))?;
-            im.constraints.iter().try_for_each(|(_, c)| f(&c.scope_refs(scope)))
+            match impl_def {
+                Some(def) => {
+                    f(&def.target, false)?;
+                    for tv in def.params.iter() {
+                        for c in tv.cell_above().iter() {
+                            f(c, true)?;
+                        }
+                    }
+                    Ok(())
+                }
+                None => {
+                    f(&im.target.scope_refs(scope), false)?;
+                    im.constraints
+                        .iter()
+                        .try_for_each(|(_, c)| f(&c.scope_refs(scope), true))
+                }
+            }
         }
         SigKind::Module(_) | SigKind::Use { .. } => Ok(()),
     }
@@ -1647,11 +2102,15 @@ fn check_sig(
     scope: &Scope,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
+    sig_impls: &[Arc<ImplDef>],
+    body_env: &Env,
     nodes: &[Node],
 ) -> Result<()> {
     let _profile = profile::phase(Phase::ModuleSignature);
     let first_proxy = proxy.len();
-    if let Err(e) = check_sig_items(ctx, proxy, scope, sig, sig_binds, nodes) {
+    if let Err(e) =
+        check_sig_items(ctx, proxy, scope, sig, sig_binds, sig_impls, body_env, nodes)
+    {
         proxy.truncate(first_proxy);
         return Err(e);
     }
@@ -1666,18 +2125,20 @@ fn check_sig(
 /// What the interface `sig` of the names at `scope` states by itself,
 /// whatever implements it: each `val`'s variables stand inside a
 /// function type, each name an item writes is one the interface imports
-/// or declares, and `nodes`, the implementation's statements, redefine
-/// none of its types and traits.
+/// or declares, `nodes` redefine none of its types and traits or shadow
+/// names it writes, and every declared `impl` has implementations for
+/// all of its supertraits.
 fn check_sig_decls(
     env: &Env,
     scope: &ModPath,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
+    sig_impls: &[Arc<ImplDef>],
+    body_env: Option<&Env>,
     nodes: &[Node],
 ) -> Result<()> {
-    // the interface's types and traits first: a val's type names them
     let view = interface_env(env, scope, sig)?;
-    check_val_variables(env, sig, sig_binds)?;
+    let mut impl_idx = 0usize;
     for si in sig.items.iter() {
         let val = match &si.kind {
             SigKind::Bind(BindSig { name, .. }) => sig_binds
@@ -1686,10 +2147,46 @@ fn check_sig_decls(
                 .map(|b| &b.typ),
             _ => None,
         };
+        let impl_def = match &si.kind {
+            SigKind::Impl(_) => {
+                let d = sig_impls.get(impl_idx).map(|a| &**a);
+                impl_idx += 1;
+                d
+            }
+            _ => None,
+        };
         check_redefinition(scope, si, nodes)
-            .and_then(|()| check_interface_names(&view, scope, si, val))
-            .and_then(|()| check_one_meaning(&view, scope, sig, si, val, nodes))
+            .and_then(|()| check_interface_names(&view, scope, si, val, impl_def))
             .placed(&si.ori, si.pos)?;
+    }
+    debug_assert_eq!(impl_idx, sig_impls.len());
+    check_val_variables(&view, sig, sig_binds)?;
+    if let Some(body_env) = body_env {
+        let mut impl_idx = 0usize;
+        for si in sig.items.iter() {
+            let val = match &si.kind {
+                SigKind::Bind(BindSig { name, .. }) => sig_binds
+                    .get(name.name.as_str())
+                    .and_then(|id| env.by_id.get(id))
+                    .map(|b| &b.typ),
+                _ => None,
+            };
+            let impl_def = match &si.kind {
+                SigKind::Impl(_) => {
+                    let d = sig_impls.get(impl_idx).map(|a| &**a);
+                    impl_idx += 1;
+                    d
+                }
+                _ => None,
+            };
+            check_one_meaning(&view, body_env, scope, sig, si, val, impl_def, nodes)
+                .placed(&si.ori, si.pos)?;
+        }
+    }
+    for im in sig_impls.iter() {
+        let trait_def = env.trait_def(im.trait_id).expect("bound by bind_sig");
+        traits::check_supertraits_implemented(env, &trait_def, im)
+            .placed(&im.ori, im.pos)?;
     }
     Ok(())
 }
@@ -1700,9 +2197,19 @@ fn check_sig_items(
     scope: &Scope,
     sig: &Sig,
     sig_binds: &Map<CompactString, BindId>,
+    sig_impls: &[Arc<ImplDef>],
+    body_env: &Env,
     nodes: &[Node],
 ) -> Result<()> {
-    check_sig_decls(&ctx.env, &scope.lexical, sig, sig_binds, nodes)?;
+    check_sig_decls(
+        &ctx.env,
+        &scope.lexical,
+        sig,
+        sig_binds,
+        sig_impls,
+        Some(body_env),
+        nodes,
+    )?;
     let mut has_bind: LPooled<AHashSet<CompactString>> = LPooled::take();
     for (i, id, proxy_id) in implemented_vals(&ctx.env, sig_binds, nodes).drain(..) {
         let n = &nodes[i];
@@ -1730,12 +2237,13 @@ fn check_sig_items(
         }
         has_bind.insert(name);
     }
+    let mut impl_idx = 0usize;
     for si in sig.items.iter() {
         let at = |e: anyhow::Error| e.placed(&si.ori, si.pos);
         let missing = (|| -> Result<bool> { Ok(match &si.kind {
             SigKind::Bind(BindSig { name, .. }) => !has_bind.contains(name.name.as_str()),
             SigKind::Impl(im) => {
-                // CR gemini for gemini: [bug/critical] `check_sig_items` re-resolves
+                // XCR gemini for gemini: [bug/critical] `check_sig_items` re-resolves
                 // `im.trait_name` and `im.target` in `ctx.env` after the module body's
                 // imports and declarations have been compiled, instead of using
                 // `interface_env` or the `(TraitId, Arc<ImplDef>)` entries recorded by
@@ -1753,11 +2261,15 @@ fn check_sig_items(
                 // `ctx.env`. probe:
                 // design/review-2026-12-12/repro/x-panics-module-impl-shadow.sh
                 // (x-panics-01)
-                let trait_id = ctx
-                    .env
-                    .lookup_trait(&scope.lexical, &im.trait_name)?
-                    .expect("bound by bind_sig");
-                // CR gemini for gemini: [bug/high] `check_sig_items` and
+                // 2026-12-13 gemini: Passed sig_decls.impls into check_sig_items and
+                // matched declared impls via Fulfils::matches_declared (using
+                // ImplDef::same_definition) without re-resolving interface trait names
+                // in body ctx.env; pins:
+                // lang::cr_w2a::{interface_impl_body_shadows_glob_trait_valid_static_ok,
+                // interface_impl_body_shadows_glob_trait_dyn_missing_returns_err,
+                // interface_impl_body_shadows_glob_trait_static_missing_refused,
+                // static_module_narrowed_cast_impl_and_instance_ok}
+                // XCR gemini for gemini: [bug/high] `check_sig_items` and
                 // `check_script_sig` pass `im.target.scope_refs(...)` directly to
                 // `Env::impl_entry` without linking repeated head type parameters
                 // through `traits::impl_head` (`check_script_sig` calls
@@ -1772,12 +2284,21 @@ fn check_sig_items(
                 // `check_sig_items` and `check_script_sig`. probe:
                 // design/review-2026-12-12/repro/t-contains-sig-impl-unlinked-tvars.gx
                 // (t-contains-08)
-                let target = im.target.scope_refs(&scope.lexical);
-                let declared =
-                    ctx.env.impl_entry(trait_id, &target)?.expect("bound by bind_sig");
+                // 2026-12-13 gemini: Used recorded sig_decls.impls directly in
+                // check_sig_items and constructed linked (target, params) via
+                // traits::impl_head before Env::impl_entry (in interface_env) in
+                // check_script_sig so repeated head parameters like Pair<'a, 'a> do not
+                // falsely match disjoint impls; pins:
+                // lang::cr_w2a::{sig_impl_repeated_head_tvar_dyn_not_shadowed_by_disjoint_impl,
+                // sig_impl_repeated_head_tvar_static_not_shadowed_by_disjoint_impl},
+                // module::tests::script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl
+                let sig_decl = &sig_impls[impl_idx];
+                impl_idx += 1;
                 let mut fulfilled = nodes.iter().filter_map(|n| {
                     n.downcast_ref::<traits::Impl>().filter(|i| {
-                        i.fulfils.as_ref().is_some_and(|f| Arc::ptr_eq(&f.entry, &declared))
+                        i.fulfils
+                            .as_ref()
+                            .is_some_and(|f| f.matches_declared(sig_decl))
                     })
                 });
                 match (fulfilled.next(), fulfilled.next()) {
@@ -1793,21 +2314,23 @@ fn check_sig_items(
                             )
                         };
                         return Err(anyhow!(
-                            "impl {} for {target} is implemented twice (first at {other})",
+                            "impl {} for {} is implemented twice (first at {other})",
                             im.trait_name,
+                            sig_decl.target,
                         )
                         .at(dup.spec()));
                     }
                     (Some(i), None) => {
+                        let declared = &i.fulfils.as_ref().unwrap().entry;
                         let trait_def = ctx
                             .env
-                            .trait_def(trait_id)
+                            .trait_def(sig_decl.trait_id)
                             .expect("bound by bind_sig");
                         check_impl_head(
                             &ctx.env,
                             &im.trait_name,
-                            &target,
-                            &head_sig(&declared),
+                            &sig_decl.target,
+                            &head_sig(sig_decl),
                             &i.def,
                         )
                         .at(i.spec())?;
@@ -1823,8 +2346,9 @@ fn check_sig_items(
                                     match default {
                                         Some(id) => (id, false),
                                         None => bail!(
-                                            "impl {} for {target} does not implement {name}",
-                                            im.trait_name
+                                            "impl {} for {} does not implement {name}",
+                                            im.trait_name,
+                                            sig_decl.target
                                         ),
                                     }
                                 }
@@ -1846,6 +2370,7 @@ fn check_sig_items(
             return Err(at(anyhow!("sig item {si} is missing an implementation")));
         }
     }
+    debug_assert_eq!(impl_idx, sig_impls.len());
     Ok(())
 }
 
@@ -1893,7 +2418,9 @@ pub fn check_script_sig(
         let at = |e: anyhow::Error| e.placed(&si.ori, si.pos);
         let missing = || at(anyhow!("sig item {si} is missing an implementation"));
         if !matches!(si.kind, SigKind::Bind(_)) {
-            check_interface_names(&view, scope, si, None).map_err(at)?
+            check_interface_names(&view, scope, si, None, None).map_err(at)?;
+            check_one_meaning(&view, &ctx.env, scope, sig, si, None, None, nodes)
+                .map_err(at)?;
         }
         match &si.kind {
             SigKind::Bind(BindSig { name, typ: declared }) => {
@@ -1913,7 +2440,20 @@ pub fn check_script_sig(
                 if let Type::Fn(ft) = &declared {
                     ft.generalize(0)
                 }
-                check_interface_names(&view, scope, si, Some(&declared)).map_err(at)?;
+                check_interface_names(&view, scope, si, Some(&declared), None)
+                    .map_err(at)?;
+                check_one_meaning(
+                    &view,
+                    &ctx.env,
+                    scope,
+                    sig,
+                    si,
+                    Some(&declared),
+                    None,
+                    nodes,
+                )
+                .map_err(at)?;
+                bind.typ.seed_refs(&ctx.env);
                 check_val(ctx, bind.id, name.name.as_str(), &declared, &bind.typ)
                     .context(ParserContext { ori: bind.ori.clone(), pos: bind.pos })?;
                 // the language server sees the val as a module's: a binding
@@ -1941,22 +2481,25 @@ pub fn check_script_sig(
                 }
             }
             SigKind::Impl(im) => {
-                let target = im.target.scope_refs(scope);
-                let tid = match ctx.env.lookup_trait(scope, &im.trait_name) {
+                let tid = match view.lookup_trait(scope, &im.trait_name) {
                     Ok(Some(tid)) => tid,
                     Ok(None) => return Err(missing()),
                     Err(e) => return Err(at(e)),
                 };
-                let Some(entry) = ctx.env.impl_entry(tid, &target).map_err(at)? else {
+                let trait_def = ctx.env.trait_def(tid).expect("a trait's def");
+                let (st, sp) =
+                    traits::impl_head(&view, scope, &trait_def, im, true).map_err(at)?;
+                st.seed_refs(&view);
+                for tv in sp.iter() {
+                    Type::TVar(tv.clone()).seed_refs(&view);
+                }
+                let Some(entry) = ctx.env.impl_entry(tid, &st).map_err(at)? else {
                     return Err(missing());
                 };
-                let trait_def = ctx.env.trait_def(tid).expect("a trait's def");
-                let (st, sp) = traits::impl_head(&ctx.env, scope, &trait_def, im, true)
-                    .map_err(at)?;
                 check_impl_head(
                     &ctx.env,
                     &im.trait_name,
-                    &target,
+                    &st,
                     &impl_sig(&st, &sp),
                     &entry,
                 )
@@ -1997,13 +2540,29 @@ enum Body {
         source: Node,
         sig_env: Lexical,
         sig_traits: Box<[Node]>,
+        /// Host-side import tables owned by `sig` itself and by `sig_traits`
+        /// default method bodies; kept across guest loads/reloads so guest
+        /// `ScopeNames` never leak into `ctx.env.names` and `sig` trait
+        /// default block `use`s are never wiped.
+        sig_names: Map<ModPath, crate::env::ScopeNames>,
         reload_var: BindId,
     },
 }
 
 impl Body {
-    fn dynamic(source: Node, sig_env: Lexical, sig_traits: Box<[Node]>) -> Self {
-        Body::Dynamic { source, sig_env, sig_traits, reload_var: BindId::new() }
+    fn dynamic(
+        source: Node,
+        sig_env: Lexical,
+        sig_traits: Box<[Node]>,
+        sig_names: Map<ModPath, crate::env::ScopeNames>,
+    ) -> Self {
+        Body::Dynamic {
+            source,
+            sig_env,
+            sig_traits,
+            sig_names,
+            reload_var: BindId::new(),
+        }
     }
 }
 
@@ -2071,6 +2630,9 @@ pub struct Module {
     /// Val-supplied annotations collected during `compile_inner` and
     /// scoped onto `CompileCtx` for `check_body` alone.
     declared: Option<Box<DeclaredCheck>>,
+    /// Whether this module slept since its last update, so non-private
+    /// trait-default proxies refresh stale values quietly on wake.
+    slept: super::WakeBit,
 }
 
 /// A module's compiled body: held directly by `Module`, swapped out while
@@ -2150,6 +2712,7 @@ impl Module {
             reraised: false,
             around: None,
             declared: None,
+            slept: super::WakeBit::default(),
         }
     }
 
@@ -2183,12 +2746,13 @@ impl Module {
     ) -> Result<Node, PackError> {
         let spec = image::LazySpec::decode(buf)?;
         let flags = image::flags_decode(buf)?;
-        let body = match u8::decode(buf)? {
+        let mut body = match u8::decode(buf)? {
             0 => Body::Static { task: TaskId::OUTSIDE },
             1 => Body::dynamic(
                 decode_node(ctx, buf)?,
                 image::lexical_decode(buf)?,
                 decode_nodes(ctx, buf)?.into_boxed_slice(),
+                Map::new(),
             ),
             _ => return Err(PackError::UnknownTag),
         };
@@ -2200,6 +2764,9 @@ impl Module {
         };
         let sig = Sig::decode(buf)?;
         let scope = image::scope_decode(buf)?;
+        if let Body::Dynamic { sig_names, .. } = &mut body {
+            *sig_names = ctx.env.existing_names_under(&scope.lexical);
+        }
         let proxy = Vec::<Proxy>::decode(buf)?;
         let nodes = decode_nodes(ctx, buf)?.into_boxed_slice();
         let catches = super::decode_catches(buf, nodes.len())?;
@@ -2238,6 +2805,8 @@ impl Module {
         // the source expression compiles in the enclosing scope; only
         // the loaded text compiles under the module's own scope
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
+        let own = ctx.env.lexical.input.clone();
+        ctx.env.clear_names_under(&scope.lexical, own.as_ref());
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
         let sig_decls =
@@ -2305,10 +2874,12 @@ impl Module {
                 env.grant_trait(tid)
             }
         }
+        let sig_names = ctx.env.existing_names_under(&scope.lexical);
         let body = Body::dynamic(
             source,
             ctx.env.lexical(),
             sig_traits.drain(..).collect::<Vec<_>>().into_boxed_slice(),
+            sig_names,
         );
         Ok(Node::new(Self::with(
             spec,
@@ -2393,7 +2964,7 @@ impl Module {
         // `names` is a global registry: a recompile must scrub the
         // previous source's imports or they accumulate
 
-        // CR gemini for gemini: [bug/high] `Module::compile_source` scrubs every
+        // XCR gemini for gemini: [bug/high] `Module::compile_source` scrubs every
         // `ScopeNames` entry under `self.scope.lexical` matching
         // `self.loaded.env.input` and then restores only each trait's top-level method
         // glob via `Trait::reinstall_sig_glob`. Because `Body::Dynamic::sig_traits`
@@ -2407,16 +2978,19 @@ impl Module {
         // `Module::delete`. probe:
         // design/review-2026-12-12/repro/c-module-sig-trait-default-use-wiped.gx
         // (c-module-06)
+        // 2026-12-13 gemini: Snapshotted sig_names via Env::existing_names_under on
+        // Body::Dynamic (reconstructed in image_decode) and restored sig_traits
+        // ScopeNames subtrees across Env::clear_names_under in Module::compile_source
+        // (removing Trait::reinstall_sig_glob); pins:
+        // lang::cr_w2a::{dyn_mod_sig_trait_default_block_use_survives_load_and_reload,
+        // warm_image_dyn_mod_reconstructs_sig_names}
         ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref());
-        if let Body::Dynamic { sig_traits, .. } = &self.body {
-            let outer =
-                mem::replace(&mut ctx.env.lexical.input, self.loaded.env.input.clone());
-            for n in sig_traits.iter() {
-                if let Some(t) = n.downcast_ref::<traits::Trait>() {
-                    t.reinstall_sig_glob(&mut ctx.env);
+        if let Body::Dynamic { sig_names, .. } = &self.body {
+            for (s, sn) in sig_names.iter() {
+                if s != &self.scope.lexical {
+                    ctx.env.names.insert(s.clone(), sn.clone());
                 }
             }
-            ctx.env.lexical.input = outer;
         }
         let env = self.loaded.env.clone();
         let interface = self.sig.items.iter().filter_map(|si| match &si.kind {
@@ -2499,7 +3073,7 @@ impl Module {
                 }
             });
         } else {
-            // CR gemini for gemini: [bug/high] After snapshotting a loaded dynamic
+            // XCR gemini for gemini: [bug/high] After snapshotting a loaded dynamic
             // module's imports into `LoadToken` via `load.keep_names`,
             // `Module::compile_source` leaves the guest body's private `ScopeNames`
             // entries in global `ctx.env.names` under `self.scope.lexical` (missed by
@@ -2516,7 +3090,17 @@ impl Module {
             // `Module::compile_dynamic` strictly from the `sig`'s own imports. probe:
             // design/review-2026-12-12/repro/c-module-dyn-concurrent-names-poison.gx
             // (c-module-05)
+            // 2026-12-13 gemini: Scrubbed guest ScopeNames under self.scope.lexical
+            // right after load.keep_names in Module::compile_source (restoring
+            // sig_names via Env::restore_names), and cleared stale names before
+            // declare_module_site in Module::compile_dynamic so concurrent function
+            // instances validate only sig's own imports; pin:
+            // lang::cr_w2a::dyn_mod_concurrent_fn_instances_do_not_poison_scope_names
             load.keep_names(ctx.env.names_under(&self.scope.lexical));
+            ctx.env.clear_names_under(&self.scope.lexical, None);
+            if let Body::Dynamic { sig_names, .. } = &self.body {
+                ctx.env.restore_names(sig_names);
+            }
         }
         res
     }
@@ -2753,6 +3337,24 @@ fn seed_body_refs(
     })
 }
 
+fn seed_module_body_refs(
+    body_env: &Env,
+    check_env: &Env,
+    sig_binds: &Map<CompactString, BindId>,
+    nodes: &[Node],
+) {
+    let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    for n in nodes.iter() {
+        seed_body_refs(body_env, check_env, n.typ(), &mut seen_nodes, &mut seen_cells);
+    }
+    for (_, id, _) in implemented_vals(body_env, sig_binds, nodes).drain(..) {
+        if let Some(b) = body_env.by_id.get(&id) {
+            seed_body_refs(body_env, check_env, &b.typ, &mut seen_nodes, &mut seen_cells);
+        }
+    }
+}
+
 impl Module {
     /// Check the body's statements under the module's env, then the body
     /// against the signature.
@@ -2765,11 +3367,20 @@ impl Module {
             scope,
             sig,
             sig_binds,
+            sig_decls,
             declared,
             ..
         } = self;
+        let check_env = match body {
+            Body::Static { .. } => interface_env(&ctx.env, &scope.lexical, sig)?,
+            Body::Dynamic { sig_env, .. } => {
+                let mut e = ctx.env.clone();
+                e.lexical = sig_env.clone();
+                interface_env(&e, &scope.lexical, sig)?
+            }
+        };
         if matches!(body, Body::Static { .. }) {
-            check_val_variables(&ctx.env, sig, sig_binds)?;
+            check_val_variables(&check_env, sig, sig_binds)?;
         }
         join_implemented_vals(ctx, sig_binds, nodes);
         let saved_returns = mem::take(&mut ctx.declared_returns);
@@ -2778,14 +3389,6 @@ impl Module {
             ctx.declared_returns.extend(d.returns.drain(..));
             ctx.declared_vals.extend(d.vals.drain(..).map(|(id, n, t)| (id, (n, t))));
         }
-        let check_env = match body {
-            Body::Static { .. } => ctx.env.clone(),
-            Body::Dynamic { sig_env, .. } => {
-                let mut e = ctx.env.clone();
-                e.lexical = sig_env.clone();
-                e
-            }
-        };
         let checked = ctx.with_restored_mut(env, |ctx| -> Result<()> {
             if let Err(e) = super::typecheck0_statements(ctx, nodes, catches, false) {
                 return Err(
@@ -2798,39 +3401,38 @@ impl Module {
             // the interface is checked outside the body's env, where a
             // type the body declares has no name: fill each closed name and
             // each body-private generic name before leaving the body's env
-            let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
-            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-            for n in nodes.iter() {
-                seed_body_refs(
-                    &ctx.env,
-                    &check_env,
-                    n.typ(),
-                    &mut seen_nodes,
-                    &mut seen_cells,
-                );
-            }
-            for (_, id, _) in implemented_vals(&ctx.env, sig_binds, nodes).drain(..) {
-                if let Some(b) = ctx.env.by_id.get(&id) {
-                    seed_body_refs(
-                        &ctx.env,
-                        &check_env,
-                        &b.typ,
-                        &mut seen_nodes,
-                        &mut seen_cells,
-                    );
-                }
-            }
+            seed_module_body_refs(&ctx.env, &check_env, sig_binds, nodes);
             Ok(())
         });
         ctx.declared_returns = saved_returns;
         ctx.declared_vals = saved_vals;
         checked?;
+        let mut body_env = ctx.env.clone();
+        body_env.lexical = env.clone();
         match body {
-            Body::Static { .. } => {
-                check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes)
-            }
+            Body::Static { .. } => check_sig(
+                ctx,
+                *top_id,
+                proxy,
+                scope,
+                sig,
+                sig_binds,
+                &sig_decls.impls,
+                &body_env,
+                nodes,
+            ),
             Body::Dynamic { sig_env, .. } => ctx.with_restored_mut(sig_env, |ctx| {
-                check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes)
+                check_sig(
+                    ctx,
+                    *top_id,
+                    proxy,
+                    scope,
+                    sig,
+                    sig_binds,
+                    &sig_decls.impls,
+                    &body_env,
+                    nodes,
+                )
             }),
         }
     }
@@ -3008,7 +3610,7 @@ impl Update for Module {
         // the check judged a dynamic module's signature and source: an
         // instance types the source from its rows
         let task = match &mut self.body {
-            // CR gemini for gemini: [bug/high] `Module::typecheck0_instance` returns
+            // XCR gemini for gemini: [bug/high] `Module::typecheck0_instance` returns
             // early for `Body::Dynamic` after checking `source`, omitting the
             // `check_sig_decls` pass that `Module::typecheck0` runs in `sig_env`. The
             // write-once `TypeRef` resolution cells on the instance's `sig_binds` stay
@@ -3022,7 +3624,29 @@ impl Update for Module {
             // `Module::typecheck0_instance`, matching `Module::typecheck0`. probe:
             // design/review-2026-12-12/repro/c-module-dyn-in-fn-unseeded-sig.gx
             // (c-module-07)
-            Body::Dynamic { source, .. } => {
+            // 2026-12-13 gemini: Ran check_sig_decls and
+            // sig_traits.typecheck0_instance under sig_env for Body::Dynamic in
+            // Module::typecheck0_instance so dynamic modules inside function instances
+            // seed write-once TypeRef cells on sig_binds just as top-level
+            // Module::typecheck0 does; pin:
+            // lang::cr_w2a::dyn_module_inside_fn_seeds_sig_typerefs
+            Body::Dynamic { source, sig_env, sig_traits, .. } => {
+                ctx.with_restored_mut(sig_env, |ctx| {
+                    check_sig_decls(
+                        &ctx.env,
+                        &self.scope.lexical,
+                        &self.sig,
+                        &self.sig_binds,
+                        &self.sig_decls.impls,
+                        None,
+                        &self.loaded.nodes,
+                    )?;
+                    for n in sig_traits.iter_mut() {
+                        wrap!(n, n.typecheck0_instance(ctx, types))?;
+                    }
+                    Ok(())
+                })
+                .at(&self.spec)?;
                 return wrap!(source, source.typecheck0_instance(ctx, types));
             }
             Body::Static { task } => *task,
@@ -3034,15 +3658,33 @@ impl Update for Module {
             scope,
             sig,
             sig_binds,
+            sig_decls,
             ..
         } = self;
+        let check_env = interface_env(&ctx.env, &scope.lexical, sig)?;
         join_implemented_vals(ctx, sig_binds, nodes);
-        ctx.with_restored_mut(env, |ctx| {
+        ctx.with_restored_mut(env, |ctx| -> Result<()> {
             super::typecheck_in_order(ctx, nodes, catches, false, |n, ctx| {
                 n.typecheck0_instance(ctx, types)
-            })
+            })?;
+            seed_module_body_refs(&ctx.env, &check_env, sig_binds, nodes);
+            Ok(())
         })
-        .and_then(|()| check_sig(ctx, *top_id, proxy, scope, sig, sig_binds, nodes))
+        .and_then(|()| {
+            let mut body_env = ctx.env.clone();
+            body_env.lexical = env.clone();
+            check_sig(
+                ctx,
+                *top_id,
+                proxy,
+                scope,
+                sig,
+                sig_binds,
+                &sig_decls.impls,
+                &body_env,
+                nodes,
+            )
+        })
         .with_context(|| format_compact!("compiling module {}", scope.lexical))?;
         self.proxy_lambda_defs(ctx);
         Ok(())
@@ -3078,7 +3720,13 @@ impl Update for Module {
         image::flags_encode(self.flags, buf)?;
         match &self.body {
             Body::Static { .. } => 0u8.encode(buf)?,
-            Body::Dynamic { source, sig_env, sig_traits, reload_var: _ } => {
+            Body::Dynamic {
+                source,
+                sig_env,
+                sig_traits,
+                sig_names: _,
+                reload_var: _,
+            } => {
                 1u8.encode(buf)?;
                 source.image_encode(buf)?;
                 image::lexical_encode(sig_env, buf)?;
@@ -3099,6 +3747,7 @@ impl Update for Module {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        let woke = self.slept.take();
         let mut compiled = false;
         let mut primed: LPooled<Vec<BindId>> = LPooled::take();
         let mut src_tag = Tag::FIRED;
@@ -3192,7 +3841,7 @@ impl Update for Module {
                 Some(tv) => tv,
                 // it may have produced long before this load
 
-                // CR gemini for gemini: [bug/high] `Module::update` falls back to
+                // XCR gemini for gemini: [bug/high] `Module::update` falls back to
                 // `ctx.rt.store_value(inner)` for non-private trait-default `Proxy`
                 // entries only when `compiled` is `true`, which holds only on a dynamic
                 // module's load cycle. When a static interface module activates in a
@@ -3205,10 +3854,25 @@ impl Update for Module {
                 // priming on module activation/wake). probe:
                 // design/review-2026-12-12/repro/c-module-static-default-proxy-unprimed.sh
                 // (c-module-10)
-                None if compiled => match ctx.rt.store_value(inner) {
-                    Some(v) => TagValue::fired(v.clone()),
-                    None => continue,
-                },
+                // 2026-12-13 gemini: Added slept: WakeBit on Module and updated
+                // Module::update's non-private proxy relay to prime from
+                // store_value(inner) whenever compiled || store_value(outer).is_none() and
+                // refresh quietly (Tag::MOVED) on wake when inner changed; pin:
+                // lang::cr_w2a::static_interface_non_lambda_trait_default_primed_on_late_select_arm
+                None if compiled || ctx.rt.store_value(outer).is_none() => {
+                    match ctx.rt.store_value(inner) {
+                        Some(v) => TagValue::fired(v.clone()),
+                        None => continue,
+                    }
+                }
+                None if woke => {
+                    match (ctx.rt.store_value(inner), ctx.rt.store_value(outer)) {
+                        (Some(v), Some(cur)) if v != cur => {
+                            TagValue::tagged(v.clone(), Tag::MOVED)
+                        }
+                        _ => continue,
+                    }
+                }
                 None => continue,
             };
             ctx.deliver(*outer, tv, Notify::Roots);
@@ -3318,6 +3982,7 @@ impl Update for Module {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.slept.set();
         if let Body::Dynamic { source, sig_traits, .. } = &mut self.body {
             source.sleep(ctx);
             for n in sig_traits.iter_mut() {
@@ -3349,6 +4014,8 @@ impl Update for Module {
                         &self.scope.lexical,
                         &self.sig,
                         &self.sig_binds,
+                        &self.sig_decls.impls,
+                        None,
                         &self.loaded.nodes,
                     )?;
                     for n in sig_traits.iter_mut() {
@@ -3427,7 +4094,7 @@ impl Update for Module {
         // A dynamic module's loaded body compiles and fuses at run time
         // (`compile_source`); fuse any pre-compiled `sig` trait defaults here.
         let _module = profile::module(&self.scope.lexical);
-        // CR gemini for gemini: [bug/high] `Module::fuse` fuses `sig_traits` and
+        // XCR gemini for gemini: [bug/high] `Module::fuse` fuses `sig_traits` and
         // `self.loaded.nodes` but omits `Body::Dynamic::source`. Fusable expressions
         // inside a dynamic module's `source` expression are never fused, and any valid
         // `#[native]` expression inside `source` fails `check_attribute_census` under
@@ -3437,10 +4104,18 @@ impl Update for Module {
         // `Module::fuse` and call `fusion::fuse(source, ctx)?` alongside `sig_traits`.
         // probe: design/review-2026-12-12/repro/c-module-fuse-skips-dyn-source.gx
         // (c-module-08)
-        if let Body::Dynamic { sig_traits, .. } = &mut self.body {
-            for n in sig_traits.iter_mut() {
-                crate::fusion::fuse(n, ctx)?;
-            }
+        // 2026-12-13 gemini: Fused Body::Dynamic::source in the enclosing env
+        // alongside sig_traits (in sig_env) inside Module::fuse so dynamic module
+        // source expressions fuse and satisfy #[native] census checks; pin:
+        // lang::cr_w2a::dyn_mod_source_native_attr_fuses_under_jit
+        if let Body::Dynamic { source, sig_env, sig_traits, .. } = &mut self.body {
+            crate::fusion::fuse(source, ctx)?;
+            ctx.with_restored_mut(sig_env, |ctx| -> Result<()> {
+                for n in sig_traits.iter_mut() {
+                    crate::fusion::fuse(n, ctx)?;
+                }
+                Ok(())
+            })?;
         }
         for child in self.loaded.nodes.iter_mut() {
             crate::fusion::fuse(child, ctx)?;
@@ -3614,6 +4289,123 @@ mod tests {
             BitFlags::empty(),
             &Scope::root(),
             exprs2[0].clone(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl()
+    -> Result<()> {
+        // c-module-02: script .gx shadowing a glob-imported type written in .gxi via `use`
+        let mut state = crate::rt::GXRt::new_state()?;
+        let base_ori = Origin::new(None, Source::Unspecified, literal!("type Num = i64"));
+        let base_exprs = parser::parse(base_ori)?;
+        let base_mod = Expr::new(
+            ExprKind::Module {
+                name: crate::expr::Name::from(literal!("base")),
+                value: Arc::new(ModuleKind::Resolved {
+                    exprs: base_exprs,
+                    sig: None,
+                    from_interface: false,
+                }),
+            },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        let _ = crate::compile(
+            &mut state.view(),
+            BitFlags::empty(),
+            &Scope::root(),
+            base_mod,
+        )?;
+        state.cx.env.package_roots.insert(literal!("base"));
+        let other_ori =
+            Origin::new(None, Source::Unspecified, literal!("type Num = string"));
+        let other_exprs = parser::parse(other_ori)?;
+        let other_mod = Expr::new(
+            ExprKind::Module {
+                name: crate::expr::Name::from(literal!("other")),
+                value: Arc::new(ModuleKind::Resolved {
+                    exprs: other_exprs,
+                    sig: None,
+                    from_interface: false,
+                }),
+            },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        let _ = crate::compile(
+            &mut state.view(),
+            BitFlags::empty(),
+            &Scope::root(),
+            other_mod,
+        )?;
+        state.cx.env.package_roots.insert(literal!("other"));
+        let sig_ori = Origin::new(
+            None,
+            Source::File("foo.gxi".into()),
+            literal!("use base::*;\nval g: fn(x: Num) -> string;\n"),
+        );
+        let impl_ori = Origin::new(
+            None,
+            Source::File("foo.gx".into()),
+            literal!("use other::Num;\nlet g = |x: Num| x;\n0\n"),
+        );
+        let sig = parser::parse_sig(sig_ori)?;
+        let body = add_interface_modules(parser::parse(impl_ori.clone())?, &sig);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: body.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(impl_ori);
+        let err = crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &body,
+            Some(&sig),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("means one type in this module's interface and another in its implementation"),
+            "expected one-meaning refusal, got: {msg}"
+        );
+
+        // t-contains-08: script .gxi with repeated head param `Pair<'a, 'a>` alongside
+        // earlier disjoint `impl T for Pair<i64, string>`
+        let mut state = crate::rt::GXRt::new_state()?;
+        let sig_ori = Origin::new(
+            None,
+            Source::File("pair.gxi".into()),
+            literal!(
+                "type Pair<'a, 'b> = Abstract<('a, 'b)>;\n\
+                 trait T { val m: fn(self) -> string };\n\
+                 impl<'a> T for Pair<'a, 'a>;\n"
+            ),
+        );
+        let impl_ori = Origin::new(
+            None,
+            Source::File("pair.gx".into()),
+            literal!(
+                "impl T for Pair<i64, string> { let m = |_| \"I64_STR\" };\n\
+                 impl<'a> T for Pair<'a, 'a> { let m = |_| \"SAME\" };\n\
+                 0\n"
+            ),
+        );
+        let sig = parser::parse_sig(sig_ori)?;
+        let body = add_interface_modules(parser::parse(impl_ori.clone())?, &sig);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: body.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(impl_ori);
+        let _node = crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &body,
+            Some(&sig),
         )?;
         Ok(())
     }
