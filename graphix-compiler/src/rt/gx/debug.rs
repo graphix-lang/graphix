@@ -27,11 +27,16 @@ use std::{
     mem,
     path::{Path, PathBuf},
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
+};
 use triomphe::Arc;
 
 /// How deep [`GX::why`] follows reads with no value.
 const WHY_DEPTH: usize = 32;
+/// Maximum total nodes [`GX::why`] visits in a single query.
+const WHY_MAX_NODES: usize = 256;
 /// The cycles the log keeps.
 const LOG_CYCLES: usize = 256;
 /// The deliveries the log keeps of one cycle.
@@ -81,11 +86,18 @@ impl Named {
     }
 }
 
+/// Why a debugger [`Op::Write`] was refused before queuing.
+pub(crate) enum WriteErr {
+    Exited,
+    Missing,
+    Mismatch(Type),
+}
+
 /// What a session asks of the runtime's thread.
 pub(crate) enum Op {
     Attach {
         session: SessionId,
-        events: UnboundedSender<Fired>,
+        events: mpsc::Sender<Fired>,
     },
     Detach {
         session: SessionId,
@@ -113,7 +125,9 @@ pub(crate) enum Op {
         session: SessionId,
         id: BindId,
         v: Value,
+        src_typ: Option<Type>,
         token: u64,
+        res: oneshot::Sender<std::result::Result<(), WriteErr>>,
     },
     /// Send [`Fired::Held`] with `token` once the program is held: at
     /// once if it is.
@@ -223,10 +237,17 @@ pub(crate) enum Paused {
 pub(crate) enum Stop {
     Fires,
     NoValue,
-    Equals(Value),
+    Equals {
+        /// Target value for equality; normalized via `ExecCtx::ref_targets`
+        /// when `out.typ.compares_refs(&env)` held at break installation.
+        want: Value,
+        /// Printed representation captured before normalization so `info`
+        /// never exposes internal reference-target arrays.
+        shown: ArcStr,
+    },
 }
 
-// CR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
+// XCR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
 // `impl Eq` on `Abstract` types. `Stop::met` evaluates `want == v` inside
 // `GX::debug_cycle` (called from `GX::do_cycle` outside `crate::with_control` and
 // without `node::coretraits::with_hooks`). Because `GxAbstract::eq` falls back to
@@ -254,21 +275,40 @@ pub(crate) enum Stop {
 // comparison applies) and normalize `v` with `ExecCtx::ref_targets` using `w.bind.typ`
 // in `Stop::met` before comparing under `with_value_hooks`; probe:
 // design/review-2026-12-12/repro/x-xcr-runtime-rt08-break-ref-eq.sh
+// 2026-12-13 gemini: Normalized Stop::Equals want via ExecCtx::ref_targets while
+// eval_value's CompRes is alive (capturing user-facing shown for Command::Info) and
+// normalized delivered values with w.bind.typ in Stop::met under with_control and
+// with_value_hooks. Pin: graphix-tests shared
+// cr_w2e::debugger_break_equals_resolves_reference_targets.
 impl Stop {
-    fn met(&self, ctx: &mut ExecState, delivered: Option<&Value>) -> bool {
+    fn met(
+        &self,
+        ctx: &mut ExecState,
+        bind_typ: &Type,
+        delivered: Option<&Value>,
+    ) -> bool {
         match (self, delivered) {
             (Stop::Fires, Some(_)) | (Stop::NoValue, None) => true,
-            (Stop::Equals(want), Some(v)) => {
+            (Stop::Equals { want, .. }, Some(v)) => {
                 let control = ctx.control.clone();
                 crate::with_control(&control, || {
+                    let norm = if bind_typ.compares_refs(&ctx.env) {
+                        Some(ctx.view().ref_targets(bind_typ, v))
+                    } else {
+                        None
+                    };
+                    if ctx.control.interrupted() {
+                        return false;
+                    }
+                    let actual = norm.as_ref().unwrap_or(v);
                     crate::node::coretraits::with_value_hooks(&mut ctx.view(), || {
-                        want == v
+                        want == actual
                     })
                 })
             }
-            (Stop::Fires, None) | (Stop::NoValue, Some(_)) | (Stop::Equals(_), None) => {
-                false
-            }
+            (Stop::Fires, None)
+            | (Stop::NoValue, Some(_))
+            | (Stop::Equals { .. }, None) => false,
         }
     }
 }
@@ -347,11 +387,47 @@ struct Watch {
 
 /// One connection: where it is told things, and what it waits on.
 struct Session {
-    events: UnboundedSender<Fired>,
+    events: mpsc::Sender<Fired>,
     /// The tokens of the [`Op::Cycle`]s the next cycle answers.
     awaited: SmallVec<[u64; 2]>,
     /// The tokens of the [`Op::WhenHeld`]s the next hold answers.
     waiting: SmallVec<[u64; 1]>,
+}
+
+fn send_to(events: &mpsc::Sender<Fired>, droppable: bool, fired: Fired) -> bool {
+    match events.try_send(fired) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => droppable,
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Enqueue `fired` on `s` without blocking. Returns `false` when the session
+/// is closed or stalled on a non-droppable control/reply event and should be evicted.
+fn send_event(s: &Session, fired: Fired) -> bool {
+    let droppable = match fired {
+        Fired::Watch { .. } => true,
+        Fired::Value { .. } => s.awaited.is_empty(),
+        Fired::Cycled { .. }
+        | Fired::Paused { .. }
+        | Fired::Held { .. }
+        | Fired::Exited { .. }
+        | Fired::Running => false,
+    };
+    send_to(&s.events, droppable, fired)
+}
+
+fn tell_sessions(
+    by_id: &mut IntMap<SessionId, Session>,
+    except: Option<SessionId>,
+    fired: Fired,
+) {
+    by_id.retain(|id, s| {
+        if Some(*id) == except {
+            return true;
+        }
+        send_event(s, fired.clone())
+    });
 }
 
 /// The debugger's state. It is the program's, not a session's: a hold, a
@@ -418,11 +494,15 @@ impl Sessions {
     /// Fail every pending cycle or hold wait once the program has exited so
     /// attached debugger sessions do not block forever.
     pub(super) fn fail_pending_exited(&mut self) {
-        for s in self.by_id.values_mut() {
-            for token in s.awaited.drain(..).chain(s.waiting.drain(..)) {
-                let _ = s.events.send(Fired::Exited { token });
+        self.by_id.retain(|_, s| {
+            let Session { events, awaited, waiting } = s;
+            for token in awaited.drain(..).chain(waiting.drain(..)) {
+                if !send_to(events, false, Fired::Exited { token }) {
+                    return false;
+                }
             }
-        }
+            true
+        });
     }
 
     /// Take out of `updated` the roots no session compiled: a held
@@ -443,10 +523,8 @@ impl Sessions {
     }
 
     /// Tell every session but `except`.
-    fn tell(&self, except: Option<SessionId>, fired: Fired) {
-        for (_, s) in self.by_id.iter().filter(|(id, _)| Some(**id) != except) {
-            let _ = s.events.send(fired.clone());
-        }
+    fn tell(&mut self, except: Option<SessionId>, fired: Fired) {
+        tell_sessions(&mut self.by_id, except, fired);
     }
 
     /// Hold the program as of `cycle`, telling every session but
@@ -461,11 +539,15 @@ impl Sessions {
         self.held = true;
         self.steps = 0;
         self.tell(except, Fired::Paused { cycle, by, delivered });
-        for s in self.by_id.values_mut() {
-            for token in s.waiting.drain(..) {
-                let _ = s.events.send(Fired::Held { token, cycle });
+        self.by_id.retain(|_, s| {
+            let Session { events, waiting, .. } = s;
+            for token in waiting.drain(..) {
+                if !send_to(events, false, Fired::Held { token, cycle }) {
+                    return false;
+                }
             }
-        }
+            true
+        });
     }
 }
 
@@ -525,35 +607,52 @@ impl GX {
                 }
                 let _ = res.send(cycle);
             }
-            Op::Write { session, id, v, token } => {
+            Op::Write { session, id, v, src_typ, token, res } => {
                 if exited {
-                    if let Some(s) = self.debug.by_id.get_mut(&session) {
-                        let _ = s.events.send(Fired::Exited { token });
-                    }
+                    let _ = res.send(Err(WriteErr::Exited));
                     return;
                 }
-                if self.admits(id, &v) {
-                    let mut one = SETS.take();
-                    one.push((id, v));
-                    sets.push(EmbedderWrite::Set(one))
+                match self.check_admits(id, &v, src_typ.as_ref()) {
+                    Err(None) => {
+                        let _ = res.send(Err(WriteErr::Missing));
+                        return;
+                    }
+                    Err(Some(b)) => {
+                        let _ = res.send(Err(WriteErr::Mismatch(b.typ.snapshot())));
+                        return;
+                    }
+                    Ok(()) => (),
                 }
+                let mut one = SETS.take();
+                one.push((id, v));
+                sets.push(EmbedderWrite::Set(one));
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
                     s.awaited.push(token)
                 }
+                let _ = res.send(Ok(()));
             }
             Op::WhenHeld { session, token } => {
                 if exited {
-                    if let Some(s) = self.debug.by_id.get_mut(&session) {
-                        let _ = s.events.send(Fired::Exited { token });
+                    let keep = self
+                        .debug
+                        .by_id
+                        .get(&session)
+                        .is_some_and(|s| send_event(s, Fired::Exited { token }));
+                    if !keep {
+                        self.debug.by_id.remove(&session);
                     }
                     return;
                 }
                 let (held, cycle) = (self.debug.held(), self.ctx.rt.cycle);
+                let mut evict = false;
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
                     match held {
-                        true => drop(s.events.send(Fired::Held { token, cycle })),
+                        true => evict = !send_event(s, Fired::Held { token, cycle }),
                         false => s.waiting.push(token),
                     }
+                }
+                if evict {
+                    self.debug.by_id.remove(&session);
                 }
             }
             Op::Continue { session } => {
@@ -587,11 +686,15 @@ impl GX {
                 let _ = res.send(r);
             }
             Op::Cycle { session, token } => {
+                let mut evict = false;
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
                     match exited {
-                        true => drop(s.events.send(Fired::Exited { token })),
+                        true => evict = !send_event(s, Fired::Exited { token }),
                         false => s.awaited.push(token),
                     }
+                }
+                if evict {
+                    self.debug.by_id.remove(&session);
                 }
             }
             Op::Watch { ids, stop, res } => {
@@ -614,7 +717,9 @@ impl GX {
             }
             Op::Why { id, res } => {
                 let mut above: LPooled<IntSet<BindId>> = LPooled::take();
-                let _ = res.send(self.why(id, 0, &mut above));
+                let mut visited: LPooled<IntSet<BindId>> = LPooled::take();
+                let mut budget = WHY_MAX_NODES;
+                let _ = res.send(self.why(id, 0, &mut above, &mut visited, &mut budget));
             }
             Op::FusedAt { file, line, column, res } => {
                 let _ = res.send(self.fused_at(&file, line, column));
@@ -653,23 +758,29 @@ impl GX {
         let logged = (!quiet).then(|| self.delivered(cycle)).flatten();
         for e in batch.iter() {
             let GXEvent::Updated(id, v) = e else { continue };
-            let shown = self.debug.exprs.get(id).and_then(|s| self.debug.by_id.get(s));
-            if let Some(s) = shown {
-                let _ = s.events.send(Fired::Value { expr: *id, value: v.clone() });
+            let Some(&sid) = self.debug.exprs.get(id) else { continue };
+            let keep = self.debug.by_id.get(&sid).is_some_and(|s| {
+                send_event(s, Fired::Value { expr: *id, value: v.clone() })
+            });
+            if !keep {
+                self.debug.by_id.remove(&sid);
             }
         }
         batch.retain(|e| !matches!(e, GXEvent::Updated(id, _) if self.debug.owns(id)));
         let mut stop = None;
         {
             let Self { ctx, debug, .. } = self;
-            for w in debug.watches.iter() {
+            let Sessions { by_id, watches, .. } = debug;
+            for w in watches.iter() {
                 let var = ctx.rt.var_of(w.bind.id());
                 let Some((tv, at)) = ctx.rt.store.get(&var.id()) else { continue };
                 if at.delivered_in(cycle) {
                     let value = (!tv.is_bottom()).then(|| tv.value_cloned());
                     if !quiet
                         && stop.is_none()
-                        && w.stop.as_ref().is_some_and(|s| s.met(ctx, value.as_ref()))
+                        && w.stop
+                            .as_ref()
+                            .is_some_and(|s| s.met(ctx, &w.bind.typ, value.as_ref()))
                     {
                         stop = Some(Paused::Break { watch: w.n });
                     }
@@ -678,16 +789,19 @@ impl GX {
                     }
                     let fired =
                         Fired::Watch { watch: w.n, bind: w.bind.clone(), cycle, value };
-                    debug.tell(None, fired)
+                    tell_sessions(by_id, None, fired);
                 }
             }
         }
-        for s in self.debug.by_id.values_mut() {
-            for token in s.awaited.drain(..) {
-                let _ = s.events.send(Fired::Cycled { token, held: quiet });
+        self.debug.by_id.retain(|_, s| {
+            let Session { events, awaited, .. } = s;
+            for token in awaited.drain(..) {
+                if !send_to(events, false, Fired::Cycled { token, held: quiet }) {
+                    return false;
+                }
             }
-        }
-        self.debug.by_id.retain(|_, s| !s.events.is_closed());
+            !events.is_closed()
+        });
         if quiet {
             return;
         }
@@ -840,9 +954,11 @@ impl GX {
         id: BindId,
         depth: usize,
         above: &mut LPooled<IntSet<BindId>>,
+        visited: &mut LPooled<IntSet<BindId>>,
+        budget: &mut usize,
     ) -> Option<Why> {
         let held = held(&self.ctx, self.ctx.env.by_id.get(&id)?)?;
-        // CR gemini for gemini: [bug/high] `GX::why` uses `above` only as a
+        // XCR gemini for gemini: [bug/high] `GX::why` uses `above` only as a
         // cycle-detection stack (`above.remove(&id)` on return) with `WHY_DEPTH = 32`
         // and no global visited set or total node cap. On a diamond DAG of bindings
         // lacking values, `GX::why` visits shared ancestors exponentially (`O(2^d)`),
@@ -853,20 +969,39 @@ impl GX {
         // `Op::Why` traversal (retaining `above` only to distinguish cycles from
         // already-expanded DAG nodes) and cap total expanded nodes; probe:
         // design/review-2026-12-12/repro/c-debug-why-dag-exponential.sh (c-debug-04)
-        if depth > WHY_DEPTH || !above.insert(id) {
+        // 2026-12-13 gemini: Added persistent visited set and WHY_MAX_NODES = 256
+        // budget to GX::why so diamond DAGs expand each binding once in linear time
+        // while retaining above for cycle detection (again: true). Pin: graphix-tests
+        // shared cr_w2e::debugger_why_diamond_dag_is_linear.
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if depth > WHY_DEPTH || above.contains(&id) {
             return Some(Why { held, source: None, reads: Vec::new(), again: true });
         }
-        let source =
-            (depth == 0 || held.value.is_none()).then(|| self.source_of(id)).flatten();
+        let expand = depth == 0 || held.value.is_none();
+        if expand && !visited.insert(id) {
+            return Some(Why { held, source: None, reads: Vec::new(), again: false });
+        }
+        let source = expand.then(|| self.source_of(id)).flatten();
         let mut reads = Vec::new();
         let mut source = source;
         if let Some(s) = source.as_mut() {
+            above.insert(id);
             let mut inlined: LPooled<IntSet<BindId>> = LPooled::take();
             s.because = self.inline_lowered(mem::take(&mut s.because), &mut inlined);
             let mut ids = self.written_reads(&relevant(s, held.value.is_some()));
-            reads.extend(ids.drain(..).filter_map(|r| self.why(r, depth + 1, above)));
+            for r in ids.drain(..) {
+                if *budget == 0 {
+                    break;
+                }
+                if let Some(w) = self.why(r, depth + 1, above, visited, budget) {
+                    reads.push(w);
+                }
+            }
+            above.remove(&id);
         }
-        above.remove(&id);
         Some(Why { held, source, reads, again: false })
     }
 }

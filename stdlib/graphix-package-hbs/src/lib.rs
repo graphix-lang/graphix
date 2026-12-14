@@ -89,6 +89,13 @@ const STACK_BASE: usize = 256 * 1024;
 /// a run of subexpressions, measures.
 const STACK_PER_BRACKET: usize = 4 * 1024;
 
+/// Maximum parser nesting (open handlebars blocks + inline `(`/ `[`/`{`
+/// inside tags) accepted before refusing without growing the stack.
+const MAX_PARSER_NESTING: usize = 512;
+
+/// Hard upper bound on stack growth requested from `stacker::maybe_grow`.
+const MAX_STACK_GROW: usize = 4 * 1024 * 1024;
+
 /// The block helper every block and partial expansion is wrapped in: it
 /// counts the levels in progress and refuses one past
 /// [`MAX_RENDER_DEPTH`].
@@ -110,7 +117,7 @@ fn compile(name: &str, text: &str) -> std::result::Result<Template, String> {
             "blocks and subexpressions nest more than {MAX_BLOCK_DEPTH} deep"
         ));
     }
-    // CR gemini for gemini: [bug/high] `compile` counts every `'{'`, `'['`, and `'('`
+    // XCR gemini for gemini: [bug/high] `compile` counts every `'{'`, `'['`, and `'('`
     // byte across the entire template—including plain literal text outside handlebars
     // tags—and requests `STACK_BASE + brackets * STACK_PER_BRACKET` contiguous stack
     // bytes from `stacker::maybe_grow` with unchecked arithmetic and no cap. A plain 2
@@ -123,8 +130,18 @@ fn compile(name: &str, text: &str) -> std::result::Result<Template, String> {
     // `stacker::maybe_grow` request with saturating/checked arithmetic, and return an
     // `HbsError` if parser nesting exceeds the bound. probe:
     // design/review-2026-12-12/repro/x-panics-hbs-stack-oom.gx (x-panics-05)
-    let brackets = text.bytes().filter(|b| matches!(b, b'{' | b'[' | b'(')).count();
-    let stack = STACK_BASE + brackets * STACK_PER_BRACKET;
+    // 2026-12-13 gemini: Added raw-block and triple-stash support to surely_deeper,
+    // replaced naive literal-byte bracket counting with linear tag_parser_nesting
+    // (MAX_PARSER_NESTING = 512) refusing excessive tag/unclosed nesting before
+    // parser/stacker, and capped stacker::maybe_grow with saturating arithmetic at
+    // MAX_STACK_GROW = 4 MiB. Pins: graphix-package-hbs
+    // test::{two_million_literal_parens_renders_without_stack_oom,unclosed_tag_excessive_nesting_returns_hbs_error,a_deep_text_the_scan_leaves_is_refused_by_the_compile,generated_templates_are_refused_only_where_the_build_is},
+    // graphix-tests
+    // lang::cr_w2e::{hbs_two_million_literal_parens_renders,hbs_unclosed_excessive_nesting_returns_hbs_error}.
+    let nesting = tag_parser_nesting(text)?;
+    let stack = STACK_BASE
+        .saturating_add(nesting.saturating_mul(STACK_PER_BRACKET))
+        .min(MAX_STACK_GROW);
     stacker::maybe_grow(stack, stack, || {
         let t = Template::compile_with_name(text, name.to_owned())
             .map_err(|e| format!("{e}"))?;
@@ -137,15 +154,284 @@ fn compile(name: &str, text: &str) -> std::result::Result<Template, String> {
     })
 }
 
+fn is_hbs_symbol(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-_$:".contains(&c) || c >= 0x80
+}
+
+/// Skip a raw block's `raw_block_text` and `raw_block_end` (`{{{{/~?id~?}}}}`)
+/// starting immediately after `raw_block_start`'s closing `}}}}`. Returns the byte
+/// index right after `raw_block_end` when well-formed.
+fn skip_raw_block_body_and_end(b: &[u8], mut k: usize) -> Option<usize> {
+    let at = |i: usize, s: &[u8]| b.get(i..).is_some_and(|t| t.starts_with(s));
+    while k < b.len() {
+        if b[k] == b'\\' {
+            let run = b[k..].iter().take_while(|c| **c == b'\\').count();
+            if run == 1 && at(k + 1, b"{{") {
+                k += 3 + if at(k + 3, b"{{") { 2 } else { 0 };
+                continue;
+            }
+            k += run;
+            continue;
+        }
+        if at(k, b"{{{{") {
+            break;
+        }
+        k += 1;
+    }
+    if !at(k, b"{{{{") {
+        return None;
+    }
+    k += 4;
+    if at(k, b"~") {
+        k += 1;
+    }
+    while b.get(k).is_some_and(u8::is_ascii_whitespace) {
+        k += 1;
+    }
+    if b.get(k) != Some(&b'/') {
+        return None;
+    }
+    k += 1;
+    while b.get(k).is_some_and(u8::is_ascii_whitespace) {
+        k += 1;
+    }
+    while b.get(k).is_some_and(|c| is_hbs_symbol(*c)) {
+        k += 1;
+    }
+    while b.get(k).is_some_and(u8::is_ascii_whitespace) {
+        k += 1;
+    }
+    if at(k, b"~") {
+        k += 1;
+    }
+    at(k, b"}}}}").then_some(k + 4)
+}
+
+#[derive(Clone, Copy)]
+enum CloseDelim {
+    Double,
+    TripleLegacy,
+    TripleStd,
+    Quad,
+}
+
+/// Scan the closing delimiter of a handlebars tag starting at `k` (with brace depth 0).
+fn match_close_delim(b: &[u8], k: usize, delim: CloseDelim) -> Option<usize> {
+    let at = |i: usize, s: &[u8]| b.get(i..).is_some_and(|t| t.starts_with(s));
+    match delim {
+        CloseDelim::Double => at(k, b"}}").then_some(k + 2),
+        CloseDelim::TripleLegacy => at(k, b"}}}").then_some(k + 3),
+        CloseDelim::Quad => at(k, b"}}}}").then_some(k + 4),
+        CloseDelim::TripleStd => {
+            if b.get(k) != Some(&b'}') {
+                return None;
+            }
+            let mut m = k + 1;
+            while b.get(m).is_some_and(u8::is_ascii_whitespace) {
+                m += 1;
+            }
+            if at(m, b"~") {
+                m += 1;
+                while b.get(m).is_some_and(u8::is_ascii_whitespace) {
+                    m += 1;
+                }
+            }
+            at(m, b"}}").then_some(m + 2)
+        }
+    }
+}
+
+/// Linear scan bounding parser recursion depth inside handlebars tags (blocks +
+/// subexpressions/array/object literals). Plain literal text, comments, escapes,
+/// and raw block bodies contribute 0 nesting; excessive nesting (including
+/// unclosed tags) returns an error before `stacker::maybe_grow` runs.
+fn tag_parser_nesting(text: &str) -> std::result::Result<usize, String> {
+    let b = text.as_bytes();
+    let at = |i: usize, s: &[u8]| b.get(i..).is_some_and(|t| t.starts_with(s));
+    let too_deep =
+        || format!("blocks and subexpressions nest more than {MAX_BLOCK_DEPTH} deep");
+    let mut block_depth = 0usize;
+    let mut max_nesting = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let run = b[i..].iter().take_while(|c| **c == b'\\').count();
+            if !at(i + run, b"{{") {
+                i += run;
+                continue;
+            }
+            if run == 1 {
+                i += 3 + if at(i + 3, b"{{") { 2 } else { 0 };
+                continue;
+            }
+            i += run;
+        }
+        if !at(i, b"{{") {
+            i += 1;
+            continue;
+        }
+        let (delim, is_raw, j) = if at(i, b"{{{{") {
+            let mut j = i + 4;
+            if at(j, b"~") {
+                j += 1;
+            }
+            (CloseDelim::Quad, true, j)
+        } else if at(i, b"{{{") {
+            let mut j = i + 3;
+            if at(j, b"~") {
+                j += 1;
+            }
+            (CloseDelim::TripleLegacy, false, j)
+        } else {
+            let mut j = i + 2;
+            if at(j, b"~") {
+                j += 1;
+            }
+            if at(j, b"!") {
+                let close: &[u8] = if at(j, b"!--") { b"--}}" } else { b"}}" };
+                match b[j..].windows(close.len()).position(|w| w == close) {
+                    Some(end) => {
+                        i = j + end + close.len();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let mut ws = j;
+            while b.get(ws).is_some_and(u8::is_ascii_whitespace) {
+                ws += 1;
+            }
+            if b.get(ws) == Some(&b'{') {
+                (CloseDelim::TripleStd, false, ws + 1)
+            } else {
+                (CloseDelim::Double, false, j)
+            }
+        };
+        let block_delta: isize = if is_raw {
+            0
+        } else {
+            match b.get(j) {
+                Some(b'#') => 1,
+                Some(b'/') => -1,
+                Some(b'^') => {
+                    let rest = b[j + 1..].iter().position(|c| !c.is_ascii_whitespace());
+                    match rest.map(|k| b[j + 1 + k]) {
+                        Some(b'~' | b'}') | None => 0,
+                        Some(_) => 1,
+                    }
+                }
+                Some(_)
+                    if at(j, b"else")
+                        && !b.get(j + 4).is_some_and(|c| is_hbs_symbol(*c)) =>
+                {
+                    let rest = b[j + 4..].iter().position(|c| !c.is_ascii_whitespace());
+                    match rest.map(|k| b[j + 4 + k]) {
+                        Some(b'~' | b'}') | None => 0,
+                        Some(_) => 1,
+                    }
+                }
+                _ => 0,
+            }
+        };
+        if block_delta > 0 {
+            block_depth = block_depth.saturating_add(1);
+            max_nesting = max_nesting.max(block_depth);
+            if max_nesting > MAX_PARSER_NESTING {
+                return Err(too_deep());
+            }
+        }
+        let tag_start = j;
+        let mut inline_depth = 0usize;
+        let mut braces = 0usize;
+        let mut k = j;
+        let end = loop {
+            match b.get(k) {
+                None => break None,
+                Some(b'}') if braces == 0 => {
+                    if let Some(end) = match_close_delim(b, k, delim) {
+                        break Some(end);
+                    }
+                    k += 1;
+                }
+                Some(b'}') => {
+                    braces -= 1;
+                    inline_depth = inline_depth.saturating_sub(1);
+                    k += 1;
+                }
+                Some(q @ (b'"' | b'\'')) => {
+                    k += 1;
+                    while let Some(c) = b.get(k) {
+                        if *c == b'\\' {
+                            k += 2;
+                        } else if c == q {
+                            k += 1;
+                            break;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+                Some(b'[') if k > tag_start && matches!(b[k - 1], b'.' | b'/') => {
+                    match b[k + 1..].iter().position(|&c| c == b']') {
+                        Some(close) => k += close + 2,
+                        None => break None,
+                    }
+                }
+                Some(b'(' | b'[') => {
+                    inline_depth += 1;
+                    max_nesting =
+                        max_nesting.max(block_depth.saturating_add(inline_depth));
+                    if max_nesting > MAX_PARSER_NESTING {
+                        return Err(too_deep());
+                    }
+                    k += 1;
+                }
+                Some(b'{') => {
+                    braces += 1;
+                    inline_depth += 1;
+                    max_nesting =
+                        max_nesting.max(block_depth.saturating_add(inline_depth));
+                    if max_nesting > MAX_PARSER_NESTING {
+                        return Err(too_deep());
+                    }
+                    k += 1;
+                }
+                Some(b')' | b']') => {
+                    inline_depth = inline_depth.saturating_sub(1);
+                    k += 1;
+                }
+                Some(_) => k += 1,
+            }
+        };
+        if block_delta < 0 {
+            block_depth = block_depth.saturating_sub(1);
+        }
+        let Some(end) = end else { break };
+        if is_raw {
+            max_nesting = max_nesting.max(block_depth.saturating_add(1));
+            if max_nesting > MAX_PARSER_NESTING {
+                return Err(too_deep());
+            }
+            match skip_raw_block_body_and_end(b, end) {
+                Some(after) => i = after,
+                None => break,
+            }
+        } else {
+            i = end;
+        }
+    }
+    Ok(max_nesting)
+}
+
 /// Whether `text`'s template, as handlebars would build it, surely nests its
 /// blocks and subexpressions deeper than [`nests_within`] admits for `max`: an
 /// element (a tag, or text that is not blank) or a subexpression stands more
 /// than `max` levels in. The scan reads handlebars' grammar (its
-/// `grammar.pest`: escapes, comments, string literals and path keys in a tag)
-/// and counts only levels the built template has, a block's (`{{#`) and each
-/// `else` chain link's; where it cannot be sure what the grammar reads (a raw
-/// block, a triple-stash tag, `else` run into a name, a quote in a path key)
-/// it answers false, and the compile measures.
+/// `grammar.pest`: escapes, comments, raw blocks, triple-stash tags, string
+/// literals and path keys in a tag) and counts only levels the built template
+/// has, a block's (`{{#`, `{{{{`) and each `else` chain link's; where it cannot
+/// be sure what the grammar reads (`else` run into a name, a quote in a path
+/// key, malformed/unclosed tags) it answers false, and the compile measures.
 fn surely_deeper(text: &str, max: usize) -> bool {
     let b = text.as_bytes();
     let at = |i: usize, s: &[u8]| b.get(i..).is_some_and(|t| t.starts_with(s));
@@ -180,23 +466,102 @@ fn surely_deeper(text: &str, max: usize) -> bool {
             continue;
         }
         if at(i, b"{{{{") {
-            return false;
-        }
-        let mut j = i + 2;
-        if at(j, b"~") {
-            j += 1;
-        }
-        if at(j, b"!") {
-            let close: &[u8] = if at(j, b"!--") { b"--}}" } else { b"}}" };
-            let Some(end) = b[j..].windows(close.len()).position(|w| w == close) else {
-                return false;
+            let mut j = i + 4;
+            if at(j, b"~") {
+                j += 1;
+            }
+            let (mut parens, mut deepest, mut braces) = (0usize, 0usize, 0usize);
+            let mut k = j;
+            let header_end = loop {
+                match b.get(k) {
+                    None => return false,
+                    Some(b'}') if braces == 0 && at(k, b"}}}}") => break k + 4,
+                    Some(b'}') if braces > 0 => {
+                        braces -= 1;
+                        k += 1;
+                    }
+                    Some(b'{') => {
+                        braces += 1;
+                        k += 1;
+                    }
+                    Some(q @ (b'"' | b'\'')) => {
+                        k += 1;
+                        loop {
+                            match b.get(k) {
+                                None => return false,
+                                Some(b'\\') => k += 2,
+                                Some(c) if c == q => break,
+                                Some(_) => k += 1,
+                            }
+                        }
+                        k += 1;
+                    }
+                    Some(b'[') => {
+                        let Some(close) = b[k..].iter().position(|c| *c == b']') else {
+                            return false;
+                        };
+                        if b[k..k + close].iter().any(|c| *c == b'"' || *c == b'\'') {
+                            return false;
+                        }
+                        k += close + 1;
+                    }
+                    Some(b'(') => {
+                        parens += 1;
+                        deepest = deepest.max(parens);
+                        k += 1;
+                    }
+                    Some(b')') => {
+                        parens = parens.saturating_sub(1);
+                        k += 1;
+                    }
+                    Some(_) => k += 1,
+                }
             };
-            if depth > max {
+            if depth + deepest > max {
                 return true;
             }
-            i = j + end + close.len();
+            let Some(after) = skip_raw_block_body_and_end(b, header_end) else {
+                return false;
+            };
+            if depth + 1 > max {
+                return true;
+            }
+            i = after;
             continue;
         }
+        let (delim, j) = if at(i, b"{{{") {
+            let mut j = i + 3;
+            if at(j, b"~") {
+                j += 1;
+            }
+            (CloseDelim::TripleLegacy, j)
+        } else {
+            let mut j = i + 2;
+            if at(j, b"~") {
+                j += 1;
+            }
+            if at(j, b"!") {
+                let close: &[u8] = if at(j, b"!--") { b"--}}" } else { b"}}" };
+                let Some(end) = b[j..].windows(close.len()).position(|w| w == close)
+                else {
+                    return false;
+                };
+                if depth > max {
+                    return true;
+                }
+                i = j + end + close.len();
+                continue;
+            }
+            let mut ws = j;
+            while b.get(ws).is_some_and(u8::is_ascii_whitespace) {
+                ws += 1;
+            }
+            if b.get(ws) == Some(&b'{') {
+                (CloseDelim::TripleStd, ws + 1)
+            } else {
+                (CloseDelim::Double, j)
+            }
+        };
         enum Kind {
             Open,
             Close,
@@ -204,36 +569,54 @@ fn surely_deeper(text: &str, max: usize) -> bool {
             Else,
             Plain,
         }
-        let kind = match b.get(j) {
-            Some(b'{') | None => return false,
-            Some(b'#') => Kind::Open,
-            Some(b'/') => Kind::Close,
-            Some(b'^') => {
-                let rest = b[j + 1..].iter().position(|c| !c.is_ascii_whitespace());
-                match rest.map(|k| b[j + 1 + k]) {
-                    Some(b'~' | b'}') | None => Kind::Else,
-                    Some(_) => Kind::Chain,
-                }
-            }
-            Some(_) if at(j, b"else") => match b.get(j + 4) {
-                Some(c) if symbol(*c) => return false,
-                _ => {
-                    let rest = b[j + 4..].iter().position(|c| !c.is_ascii_whitespace());
-                    match rest.map(|k| b[j + 4 + k]) {
+        let kind = match delim {
+            CloseDelim::TripleLegacy | CloseDelim::TripleStd => Kind::Plain,
+            CloseDelim::Quad => unreachable!(),
+            CloseDelim::Double => match b.get(j) {
+                None => return false,
+                Some(b'#') => Kind::Open,
+                Some(b'/') => Kind::Close,
+                Some(b'^') => {
+                    let rest = b[j + 1..].iter().position(|c| !c.is_ascii_whitespace());
+                    match rest.map(|k| b[j + 1 + k]) {
                         Some(b'~' | b'}') | None => Kind::Else,
                         Some(_) => Kind::Chain,
                     }
                 }
+                Some(_) if at(j, b"else") => match b.get(j + 4) {
+                    Some(c) if symbol(*c) => return false,
+                    _ => {
+                        let rest =
+                            b[j + 4..].iter().position(|c| !c.is_ascii_whitespace());
+                        match rest.map(|k| b[j + 4 + k]) {
+                            Some(b'~' | b'}') | None => Kind::Else,
+                            Some(_) => Kind::Chain,
+                        }
+                    }
+                },
+                Some(_) => Kind::Plain,
             },
-            Some(_) => Kind::Plain,
         };
         // the tag's end, and how deep its subexpressions nest
-        let (mut parens, mut deepest) = (0usize, 0usize);
+        let (mut parens, mut deepest, mut braces) = (0usize, 0usize, 0usize);
         let mut k = j;
         let end = loop {
             match b.get(k) {
                 None => return false,
-                Some(b'}') if at(k, b"}}") => break k + 2,
+                Some(b'}') if braces == 0 => {
+                    if let Some(end) = match_close_delim(b, k, delim) {
+                        break end;
+                    }
+                    k += 1;
+                }
+                Some(b'}') => {
+                    braces -= 1;
+                    k += 1;
+                }
+                Some(b'{') => {
+                    braces += 1;
+                    k += 1;
+                }
                 Some(q @ (b'"' | b'\'')) => {
                     k += 1;
                     loop {
@@ -550,29 +933,65 @@ mod test {
         }
     }
 
-    /// A deep text the scan leaves to the compile (it reads no raw block) is
-    /// refused by it, on a stack grown for it, not overflowed.
+    /// Raw blocks and triple-stash tags no longer disable `surely_deeper`, and
+    /// an unrecognized construct the scan still leaves to `compile` is refused
+    /// cleanly without stack overflow.
     #[test]
     fn a_deep_text_the_scan_leaves_is_refused_by_the_compile() {
         let k = 5000;
-        let text = format!(
+        let raw_deep = format!(
             "{{{{{{{{raw}}}}}}}}{{{{{{{{/raw}}}}}}}}{}x{}",
             "{{#if a}}".repeat(k),
             "{{/if}}".repeat(k)
         );
-        assert!(!surely_deeper(&text, MAX_BLOCK_DEPTH));
-        let refused = compile("t", &text).err();
+        assert!(surely_deeper(&raw_deep, MAX_BLOCK_DEPTH));
+        let triple_deep =
+            format!("{{{{{{x}}}}}}{}x{}", "{{#if a}}".repeat(k), "{{/if}}".repeat(k));
+        assert!(surely_deeper(&triple_deep, MAX_BLOCK_DEPTH));
+
+        // A quoted path key (`{{x.["a"]}}`) triggers the conservative fallback in
+        // `surely_deeper`, leaving depth 80 to `compile` / `nests_within`.
+        let fallback = format!(
+            "{{{{x.[\"a\"]}}}}{}x{}",
+            "{{#if a}}".repeat(80),
+            "{{/if}}".repeat(80)
+        );
+        assert!(!surely_deeper(&fallback, MAX_BLOCK_DEPTH));
+        let refused = compile("t", &fallback).err();
         assert!(
             refused.as_deref().is_some_and(|e| e.contains("nest more than 64 deep")),
             "{refused:?}"
         );
     }
 
+    #[test]
+    fn two_million_literal_parens_renders_without_stack_oom() {
+        let text = "(".repeat(2_000_000);
+        assert_eq!(tag_parser_nesting(&text), Ok(0));
+        let t = compile("t", &text).expect("plain literal text must compile");
+        let mut hbs = Handlebars::new();
+        hbs.register_template("t", t);
+        let out = hbs.render("t", &serde_json::json!({})).expect("render");
+        assert_eq!(out.len(), 2_000_000);
+    }
+
+    #[test]
+    fn unclosed_tag_excessive_nesting_returns_hbs_error() {
+        for bad in [
+            format!("{{{{{}", "(".repeat(2000)),
+            "{".repeat(2_000_000),
+            "{{#if a}}".repeat(600),
+        ] {
+            let err = compile("t", &bad).unwrap_err();
+            assert!(err.contains("nest more than 64 deep"), "unexpected err: {err}");
+        }
+    }
+
     /// A balanced template of `depth` levels at most, from the pieces the
     /// scan reads, drawn by `next`.
     fn template(next: &mut impl FnMut(usize) -> usize, depth: usize, out: &mut String) {
         for _ in 0..next(4) {
-            match next(if depth == 0 { 10 } else { 14 }) {
+            match next(if depth == 0 { 13 } else { 17 }) {
                 0 => out.push('x'),
                 1 => out.push_str(" \n"),
                 2 => out.push_str("{{x}}"),
@@ -590,7 +1009,17 @@ mod test {
                 7 => out.push_str("{{x.[}}{{#if a}}]}}"),
                 8 => out.push_str("\\{{#if a}}"),
                 9 => out.push_str("\\\\{{x}}"),
-                10 | 11 => {
+                10 => out.push_str("{{{x}}}"),
+                11 => {
+                    let k = next(3);
+                    out.push_str(&format!(
+                        "{{{{~{{x {}a{}}}~}}}}",
+                        "(lookup ".repeat(k),
+                        " \"b\")".repeat(k)
+                    ))
+                }
+                12 => out.push_str("{{{{raw}}}}a \\{{{{raw}}}} b{{{{/raw}}}}"),
+                13 | 14 => {
                     out.push_str("{{~#if a}}");
                     template(next, depth - 1, out);
                     for _ in 0..next(3) {
@@ -603,7 +1032,7 @@ mod test {
                     }
                     out.push_str("{{/if}}");
                 }
-                12 => {
+                15 => {
                     out.push_str("{{#> p}}");
                     template(next, depth - 1, out);
                     out.push_str("{{/p}}");

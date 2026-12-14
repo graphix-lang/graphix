@@ -245,7 +245,7 @@ impl SeqMachine {
             Some(None) => *running = false,
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
-                tracked.forget_before(awaits, ctx.rt.cycle().saturating_sub(1))
+                tracked.forget_before(awaits, ctx.rt.last_program_cycle())
             }
             _ => (),
         }

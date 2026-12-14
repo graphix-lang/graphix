@@ -397,6 +397,11 @@ pub struct GXRt {
     pub(super) late: Vec<(BindId, TagValue, Reader)>,
     /// Error-handler pollers passed in this cycle that need a wakeup next cycle.
     pub(super) late_pollers: Vec<(ExprId, BoundaryRef)>,
+    /// True only while executing a non-quiet program cycle (`deliver_pending` + `update_nodes`).
+    pub(super) in_program_cycle: bool,
+    /// Boundaries marked outside a program cycle (e.g. via `with_ctx` or during a
+    /// held quiet debugger cycle), re-marked in `deliver_late` on the next program cycle.
+    pub(super) parked_boundaries: Vec<(ExprId, BoundaryRef)>,
     /// The bindings that are another's variable ([`GXRt::var_aliases`]): the
     /// compile's joins.
     pub(super) aliases: VarAliases,
@@ -456,6 +461,8 @@ impl GXRt {
             produced: Vec::new(),
             late: Vec::new(),
             late_pollers: Vec::new(),
+            in_program_cycle: false,
+            parked_boundaries: Vec::new(),
             aliases: VarAliases::default(),
             alias_reads: IntMap::default(),
             tasks,
@@ -706,16 +713,34 @@ impl GXRt {
         self.ref_paths.remove(cell);
     }
 
-    pub fn notify_set(&mut self, var: Var) {
+    fn notify_inner(&mut self, var: Var, mark: bool) {
         let id = var.id();
+        let cycle = self.cycle;
         if dbg_vars() {
             eprintln!("NOTIFY_SET {id:?} -> {:?}", self.by_ref.get(&id));
         }
         if let Some(refed) = self.by_ref.get(&id) {
             for (r, _) in refed.iter() {
                 self.updated.entry(r.root).or_default();
+                if mark {
+                    r.mark(cycle);
+                }
+                if !self.in_program_cycle
+                    && let Some(b) = &r.boundary
+                {
+                    self.parked_boundaries.push((r.root, b.clone()));
+                }
             }
         }
+    }
+
+    pub fn notify_set(&mut self, var: Var) {
+        self.notify_inner(var, true);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn notify_marked(&mut self, var: Var) {
+        self.notify_inner(var, false);
     }
 
     pub fn late(&mut self, var: Var, tv: TagValue, reader: Reader) {
@@ -846,5 +871,33 @@ mod tests {
         assert!(w.has_at_or_before(later));
         w.take(&mut out);
         assert!(!w.has_at_or_before(later));
+    }
+
+    #[test]
+    fn notify_set_marks_boundary_and_parks_outside_program_cycle() {
+        let mut rt = GXRt::new();
+        rt.cycle = 7;
+        let id = BindId::new();
+        let root = ExprId::new();
+        let boundary = BoundaryRef::new(None);
+        let reader =
+            Reader { root, boundary: Some(boundary.clone()), read: None, late: true };
+        rt.ref_var(id, reader);
+        assert!(!boundary.marked(7));
+
+        // Outside a program cycle (`in_program_cycle == false`): marks immediately AND parks.
+        rt.notify_set(rt.var_of(id));
+        assert!(boundary.marked(7));
+        assert!(rt.updated.contains_key(&root));
+        assert_eq!(rt.parked_boundaries.len(), 1);
+        assert_eq!(rt.parked_boundaries[0].0, root);
+
+        // Inside a program cycle (`in_program_cycle == true`): marks without parking.
+        rt.parked_boundaries.clear();
+        rt.cycle = 8;
+        rt.in_program_cycle = true;
+        rt.notify_set(rt.var_of(id));
+        assert!(boundary.marked(8));
+        assert!(rt.parked_boundaries.is_empty());
     }
 }

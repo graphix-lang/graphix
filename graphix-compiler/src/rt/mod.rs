@@ -43,6 +43,7 @@ use tokio::{
     task::{self, JoinHandle},
 };
 
+mod admit;
 pub mod debug;
 mod gx;
 mod gxrt;
@@ -311,7 +312,7 @@ fn check_args(typ: &FnType, env: &Env, args: &ValArray) -> Result<()> {
         bail!("expected {} args", typ.args.len())
     }
     for (i, (a, v)) in typ.args.iter().zip(args.iter()).enumerate() {
-        if !a.typ.is_a(env, v) {
+        if !admit::admits_type(env, &a.typ, v, None) {
             bail!("type mismatch arg {i} expected {}", a.typ)
         }
     }

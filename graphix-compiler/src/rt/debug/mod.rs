@@ -14,7 +14,7 @@ use crate::rt::{
     CompExp, CompRes, GXHandle, ToGX,
     gx::debug::{
         Fired, Fused, Held, Logged, Named, Op, Paused, State, Stop, Watching, Why,
-        authored, held,
+        WriteErr, authored, held,
     },
 };
 use crate::{
@@ -41,14 +41,12 @@ use std::{
     cmp::Ordering,
     fmt::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::{
-    io::{
-        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
-        Lines,
-    },
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     select,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::mpsc::{self, Receiver, Sender},
 };
 use triomphe::Arc;
 
@@ -58,6 +56,78 @@ atomic_id!(SessionId);
 const LISTED: usize = 512;
 /// The most bindings one watch covers.
 const WATCHED: usize = 64;
+/// Maximum byte length of a single incoming JSON debugger line (including hello).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum queued runtime events per attached debugger session.
+const SESSION_EVENTS_CAP: usize = 2048;
+/// Write timeout for sending a message to a debugger peer before disconnecting it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cancel-safe bounded newline-delimited UTF-8 reader.
+struct BoundedLines<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLines<R> {
+    fn new(rd: R, max: usize) -> Self {
+        Self { reader: BufReader::with_capacity(8192, rd), buf: Vec::new(), max }
+    }
+
+    async fn next_line(&mut self) -> Result<Option<String>> {
+        loop {
+            let avail = self.reader.fill_buf().await?;
+            if avail.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                if self.buf.last() == Some(&b'\r') {
+                    self.buf.pop();
+                }
+                if self.buf.len() > self.max {
+                    self.buf.clear();
+                    bail!("debugger line exceeds maximum length of {} bytes", self.max);
+                }
+                let line = String::from_utf8(std::mem::take(&mut self.buf))
+                    .context("debugger line is not valid UTF-8")?;
+                return Ok(Some(line));
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                let end = if pos > 0 && avail[pos - 1] == b'\r' { pos - 1 } else { pos };
+                let strip_prev_cr = pos == 0 && self.buf.last() == Some(&b'\r');
+                let line_len = self.buf.len() - usize::from(strip_prev_cr) + end;
+                if line_len > self.max {
+                    self.buf.clear();
+                    self.reader.consume(pos + 1);
+                    bail!("debugger line exceeds maximum length of {} bytes", self.max);
+                }
+                if strip_prev_cr {
+                    self.buf.pop();
+                }
+                self.buf.extend_from_slice(&avail[..end]);
+                self.reader.consume(pos + 1);
+                let line = String::from_utf8(std::mem::take(&mut self.buf))
+                    .context("debugger line is not valid UTF-8")?;
+                return Ok(Some(line));
+            }
+            let max_pending = if avail.last() == Some(&b'\r') {
+                self.max.saturating_add(1)
+            } else {
+                self.max
+            };
+            if self.buf.len() + avail.len() > max_pending {
+                self.buf.clear();
+                let n = avail.len();
+                self.reader.consume(n);
+                bail!("debugger line exceeds maximum length of {} bytes", self.max);
+            }
+            self.buf.extend_from_slice(avail);
+            let n = avail.len();
+            self.reader.consume(n);
+        }
+    }
+}
 
 /// How a session shows a type.
 pub type ShowType = fn(&Type) -> CompactString;
@@ -116,7 +186,7 @@ impl Debugger {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (rd, out) = tokio::io::split(stream);
-        // CR gemini for gemini: [bug/high] `Debugger::serve` exposes two unbounded
+        // XCR gemini for gemini: [bug/high] `Debugger::serve` exposes two unbounded
         // memory buffers to any connected socket peer. First,
         // `BufReader::new(rd).lines()` reads incoming lines (including the initial
         // hello) with no byte limit, so streaming bytes without a newline allocates
@@ -129,8 +199,17 @@ impl Debugger {
         // bound each session's event channel with `try_send` (disconnecting slow peers
         // or evicting lagged events), and add a write timeout to `Session::send`;
         // probe: design/review-2026-12-12/repro/c-debug-socket-oom-dos.py (c-debug-03)
-        let mut lines = BufReader::new(rd).lines();
-        let (tx, events) = mpsc::unbounded_channel();
+        // 2026-12-13 gemini: Replaced unbounded Lines with cancel-safe BoundedLines
+        // (MAX_LINE_BYTES = 1 MiB), bounded session event channels to
+        // SESSION_EVENTS_CAP = 2048 via try_send (dropping lagged stream
+        // Watch/non-awaited Value events and evicting sessions stalled on
+        // control/reply events), and added WRITE_TIMEOUT to Session::send. Pins:
+        // graphix-compiler
+        // rt::debug::tests::{bounded_lines_rejects_oversized_and_handles_crlf_chunks,send_times_out_on_stalled_peer},
+        // graphix-tests shared
+        // cr_w2e::debugger_rejects_oversized_line_and_bounds_stalled_client_queue.
+        let mut lines = BoundedLines::new(rd, MAX_LINE_BYTES);
+        let (tx, events) = mpsc::channel(SESSION_EVENTS_CAP);
         let attached = Attached { gx: self.gx.clone(), id: SessionId::new() };
         let cwd = std::env::current_dir().ok();
         let program = proto::Program {
@@ -237,10 +316,10 @@ struct Session<W> {
     attached: Attached,
     /// Where the runtime will tell this session things, until its first
     /// request, which attaches it.
-    joining: Option<UnboundedSender<Fired>>,
+    joining: Option<Sender<Fired>>,
     show: ShowType,
     out: W,
-    events: UnboundedReceiver<Fired>,
+    events: Receiver<Fired>,
     shown: Option<Shown>,
     /// What evals bound and declared ([`Debugger`]'s).
     kept: Arc<Mutex<Vec<CompExp>>>,
@@ -433,15 +512,28 @@ fn source(s: &BindSource) -> proto::Source {
 
 impl<W: AsyncWrite + Unpin> Session<W> {
     async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
-        let mut line = serde_json::to_vec(msg)?;
-        line.push(b'\n');
-        self.out.write_all(&line).await?;
-        Ok(self.out.flush().await?)
+        self.send_within(msg, WRITE_TIMEOUT).await
     }
 
-    async fn run<R: AsyncBufRead + Unpin>(
+    async fn send_within<T: Serialize>(
         &mut self,
-        lines: &mut Lines<R>,
+        msg: &T,
+        limit: Duration,
+    ) -> Result<()> {
+        let mut line = serde_json::to_vec(msg)?;
+        line.push(b'\n');
+        tokio::time::timeout(limit, async {
+            self.out.write_all(&line).await?;
+            self.out.flush().await
+        })
+        .await
+        .context("timed out writing to debugger client")??;
+        Ok(())
+    }
+
+    async fn run<R: AsyncRead + Unpin>(
+        &mut self,
+        lines: &mut BoundedLines<R>,
         program: proto::Program,
     ) -> Result<()> {
         let ours = proto::Hello { graphix_debug: proto::VERSION, program: Some(program) };
@@ -802,17 +894,23 @@ impl<W: AsyncWrite + Unpin> Session<W> {
     }
 
     /// The value of the expression `text`, evaluated once against the
-    /// program as it stands, and how it prints.
-    async fn value_of(&mut self, text: ArcStr) -> Result<(Value, ArcStr)> {
+    /// program as it stands, its static type, how it prints, and the
+    /// live `CompRes` keeping any temporary nodes/references alive.
+    async fn eval_value(
+        &mut self,
+        text: ArcStr,
+    ) -> Result<(Value, Type, ArcStr, CompRes)> {
         let res = self.compile(text).await?;
         let Some(out) = res.exprs.last().filter(|e| e.output) else {
             bail!("a value is an expression")
         };
-        let (Some(v), _) = self.cycled(Some(out.id)).await? else {
+        let out_id = out.id;
+        let out_typ = out.typ.clone();
+        let (Some(v), _) = self.cycled(Some(out_id)).await? else {
             bail!("the expression has no value")
         };
-        let shown = printed(&res.env, &out.typ, &v);
-        Ok((v, shown))
+        let shown = printed(&res.env, &out_typ, &v);
+        Ok((v, out_typ, shown, res))
     }
 
     /// Watch the bindings `target` names; with `stop`, a break.
@@ -925,14 +1023,30 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             }
             Command::Set { target, value } => {
                 let h = self.one(&target).await?;
-                let (v, shown) = self.value_of(value).await?;
-                let (typ, tested) = (h.bind.typ.clone(), v.clone());
-                if !gx.with_ctx(move |ctx| typ.is_a(&ctx.env, &tested)).await? {
-                    let typ = (self.show)(&h.bind.typ);
-                    bail!("{shown} is not a {typ}: {} is not set", h.bind.name())
-                }
+                let (v, src_typ, shown, keep) = self.eval_value(value).await?;
+                drop(keep);
                 let token = self.token();
-                self.attached.op(Op::Write { session, id: h.bind.id(), v, token })?;
+                let res = gx
+                    .exec(|res| {
+                        ToGX::Debug(Op::Write {
+                            session,
+                            id: h.bind.id(),
+                            v,
+                            src_typ: Some(src_typ),
+                            token,
+                            res,
+                        })
+                    })
+                    .await?;
+                match res {
+                    Ok(()) => (),
+                    Err(WriteErr::Exited) => bail!("the program has exited"),
+                    Err(WriteErr::Missing) => bail!("{} is gone", h.bind.name()),
+                    Err(WriteErr::Mismatch(typ)) => {
+                        let typ = (self.show)(&typ);
+                        bail!("{shown} is not a {typ}: {} is not set", h.bind.name())
+                    }
+                }
                 let (_, held) = self.until_cycled(token, None).await?;
                 Ok(Reply::Set { binding: self.binding(&h), value: shown, held })
             }
@@ -941,7 +1055,23 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 let stop = match when {
                     When::Value => Stop::Fires,
                     When::NoValue => Stop::NoValue,
-                    When::Equals { value } => Stop::Equals(self.value_of(value).await?.0),
+                    When::Equals { value } => {
+                        let (v, out_typ, shown, keep) = self.eval_value(value).await?;
+                        let want = gx
+                            .with_ctx(move |ctx| {
+                                if out_typ.compares_refs(&ctx.env) {
+                                    let control = ctx.control.clone();
+                                    crate::with_control(&control, || {
+                                        ctx.view().ref_targets(&out_typ, &v)
+                                    })
+                                } else {
+                                    v
+                                }
+                            })
+                            .await?;
+                        drop(keep);
+                        Stop::Equals { want, shown }
+                    }
                 };
                 self.watch(&target, Some(stop)).await
             }
@@ -1000,8 +1130,8 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                     breaks: w.stop.as_ref().map(|s| match s {
                         Stop::Fires => When::Value,
                         Stop::NoValue => When::NoValue,
-                        Stop::Equals(v) => {
-                            When::Equals { value: printed(&self.env, &w.bind.typ, v) }
+                        Stop::Equals { shown, .. } => {
+                            When::Equals { value: shown.clone() }
                         }
                     }),
                 };
@@ -1020,5 +1150,60 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             }
         };
         reply.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn bounded_lines_rejects_oversized_and_handles_crlf_chunks() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut lines = BoundedLines::new(rx, 8);
+        let writer = tokio::spawn(async move {
+            // Exact max (8 bytes) with \r\n split across chunks
+            tx.write_all(b"12345678\r").await.unwrap();
+            tx.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            tx.write_all(b"\nok\n").await.unwrap();
+            // Oversized (9 bytes) without newline
+            tx.write_all(b"123456789").await.unwrap();
+            tx.flush().await.unwrap();
+        });
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("12345678"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ok"));
+        let err = lines.next_line().await.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds maximum length"), "{err:#}");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_times_out_on_stalled_peer() -> Result<()> {
+        let ctx = crate::rt::GXRt::new_state()?;
+        let (tx, _rx) = mpsc::channel(4);
+        let gx = crate::rt::GXConfig::builder(ctx, tx).build()?.start().await?;
+        let (ours, _never_read) = tokio::io::duplex(16);
+        let (_etx, events) = mpsc::channel(4);
+        let mut session = Session {
+            attached: Attached { gx: gx.clone(), id: SessionId::new() },
+            joining: None,
+            show: show_type,
+            out: ours,
+            events,
+            shown: None,
+            kept: Arc::new(Mutex::new(Vec::new())),
+            made: 0,
+            tokens: 0,
+            waits: SmallVec::new(),
+            env: Env::default(),
+        };
+        let big = "x".repeat(128);
+        let err = session.send_within(&big, Duration::from_millis(50)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("timed out writing"), "{err:#}");
+        drop(session);
+        gx.shutdown().await;
+        Ok(())
     }
 }

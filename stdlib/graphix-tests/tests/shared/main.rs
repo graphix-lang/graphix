@@ -5,6 +5,7 @@
 
 const TEST_REGISTER: &[&dyn graphix_package::Package] = graphix_package::package_refs!();
 
+mod cr_w2e;
 mod debugger;
 mod embedding;
 mod hook_loan;

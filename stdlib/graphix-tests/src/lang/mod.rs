@@ -13,6 +13,7 @@ pub mod cr_compiler_node;
 pub mod cr_compiler_rt;
 pub mod cr_select_cast;
 pub mod cr_types;
+pub mod cr_w2e;
 mod datetime;
 mod delivery;
 mod dense_deltas;

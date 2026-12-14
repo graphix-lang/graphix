@@ -2,6 +2,7 @@ use crate::rt::{JitUnavailable, ProgramImage, RegistrationImage};
 use crate::{
     BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, Late, Node,
     PrintFlag, Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
+    env::Bind,
     expr::{
         self, Expr, ExprId, ExprKind, Load, ModPath, Origin, Probes, ResolverRef,
         Resolvers, RootFile, Sig, Source, join_in_order,
@@ -59,7 +60,7 @@ use triomphe::Arc;
 
 use crate::rt::{
     Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, Ref, Settle,
-    ToGX, TraceEvent, TraceSegment, gxrt::Via,
+    ToGX, TraceEvent, TraceSegment, admit, gxrt::Via,
 };
 
 static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
@@ -731,7 +732,7 @@ impl GX {
         Ok(())
     }
 
-    // CR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
+    // XCR gemini for gemini: [bug/medium] Held (`quiet`) debugger cycles can execute
     // program roots or drop newly queued program wakeups. `GX::do_cycle` parks
     // pre-existing program roots from `ctx.rt.updated` via `Sessions::park`, runs
     // `GX::update_nodes` without filtering by `Sessions::owns`, and then clears
@@ -767,6 +768,14 @@ impl GX {
     // non-debugger boundary wakeups across held cycles through `GXRt::late_pollers`
     // (or record and re-mark parked boundaries in `GX::deliver_late` on resume).
     // Found by reading; not run.
+    // 2026-12-13 gemini: Marked reader boundaries in GXRt::notify_set, recorded
+    // parked_boundaries outside non-quiet program cycles (re-marking them in
+    // GX::deliver_late on resume while pruning debugger-owned entries after quiet
+    // cycles), and routed held non-debugger readers ordered after a debugger root
+    // through rt.late even when !r.late. Pins: graphix-compiler
+    // rt::gxrt::tests::notify_set_marks_boundary_and_parks_outside_program_cycle,
+    // graphix-tests shared
+    // cr_w2e::notify_set_and_held_cycle_preserve_prune_boundary_marks.
     /// One cycle's updates of the scheduled roots; what fired goes into
     /// `batch`.
     fn update_nodes(&mut self, quiet: bool, batch: &mut GPooled<Vec<GXEvent>>) {
@@ -832,7 +841,7 @@ impl GX {
             for (r, _) in readers.iter() {
                 let held_program = quiet && !self.debug.owns(&r.root);
                 match self.nodes.seq(&r.root) {
-                    Some(s) if (s < i || (s > i && held_program)) && r.late => {
+                    Some(s) if (s < i && r.late) || (s > i && held_program) => {
                         rt.late.push((id, tv.clone(), r.clone()))
                     }
                     Some(s) if s > i => {
@@ -852,6 +861,12 @@ impl GX {
         for (root, b) in self.ctx.rt.late_pollers.drain(..) {
             self.ctx.rt.updated.entry(root).or_insert(false);
             b.mark(cycle);
+        }
+        for (root, b) in self.ctx.rt.parked_boundaries.drain(..) {
+            if self.nodes.seq(&root).is_some() {
+                self.ctx.rt.updated.entry(root).or_insert(false);
+                b.mark(cycle);
+            }
         }
         if self.ctx.rt.late.is_empty() {
             return;
@@ -974,6 +989,7 @@ impl GX {
         let mut answering: LPooled<Vec<(ExprId, ExprId)>> = LPooled::take();
         let parked = match quiet {
             false => {
+                self.ctx.rt.in_program_cycle = true;
                 crate::with_control(&control, || {
                     self.deliver_pending(
                         tasks,
@@ -1026,6 +1042,7 @@ impl GX {
                 }
             });
         }
+        self.ctx.rt.in_program_cycle = false;
         if !self.ctx.control.interrupted() && self.debug.used() {
             self.debug_cycle(&mut batch, quiet, stepped)
         }
@@ -1034,6 +1051,7 @@ impl GX {
         self.ctx.event.clear();
         if let Some(mut parked) = parked {
             self.ctx.rt.updated.retain(|id, _| !self.debug.owns(id));
+            self.ctx.rt.parked_boundaries.retain(|(id, _)| !self.debug.owns(id));
             for (id, init) in parked.drain(..) {
                 self.ctx
                     .rt
@@ -1048,7 +1066,7 @@ impl GX {
         if let Some(tr) = self.trace.as_mut() {
             tr.cycle_end(self.ctx.rt.cycle, worked);
         }
-        // CR gemini for gemini: [bug/high] `GX::do_cycle` increments `ctx.rt.cycle`
+        // XCR gemini for gemini: [bug/high] `GX::do_cycle` increments `ctx.rt.cycle`
         // even on quiet debugger cycles (`eval`, `set`, or `break ... == ...` while
         // held). When a `seq` block's trigger and awaited event fire in cycle `C`, its
         // reset queues `pc <- 0` for the next program cycle, where
@@ -1061,6 +1079,14 @@ impl GX {
         // `TrackedFires::forget_before` instead of `ctx.rt.cycle().saturating_sub(1)`;
         // probe: design/review-2026-12-12/repro/x-debugger-quiet-cycle-await.sh
         // (x-debugger-03)
+        // 2026-12-13 gemini: Updated GXRt::last_program_cycle only when stepped is
+        // true in GX::do_cycle and wired SeqMachine::update_serial to pass
+        // ctx.rt.last_program_cycle() to TrackedFires::forget_before so quiet debugger
+        // cycles never drop awaited events. Pin: graphix-tests shared
+        // cr_w2e::quiet_debugger_cycles_do_not_drop_seq_await_events.
+        if stepped {
+            self.ctx.rt.last_program_cycle = self.ctx.rt.cycle;
+        }
         self.ctx.rt.cycle += 1;
         if !interrupted {
             if !batch.is_empty() {
@@ -1114,11 +1140,15 @@ impl GX {
         }
     }
 
-    /// Whether an embedder's write of `v` to `id` fits its binding's type,
-    /// logging one that does not: the nodes and kernels that read `id` were
-    /// compiled for that type.
-    fn admits(&self, id: BindId, v: &Value) -> bool {
-        // CR gemini for gemini: [bug/critical] `GX::admits` and debugger `Command::Set`
+    /// Check that `v` (with optional static `src_typ` from a debugger expression)
+    /// is soundly admitted by every live binding sharing the runtime variable of `id`.
+    pub(super) fn check_admits(
+        &self,
+        id: BindId,
+        v: &Value,
+        src_typ: Option<&Type>,
+    ) -> result::Result<(), Option<Arc<Bind>>> {
+        // XCR gemini for gemini: [bug/critical] `GX::admits` and debugger `Command::Set`
         // check `env.by_id` only for the single target `BindId`, ignoring narrower
         // bindings joined to the same runtime variable via `StaticCallees::join` (such
         // as an implementation `let x: i64` exported under a widened interface `val x:
@@ -1130,8 +1160,16 @@ impl GX {
         // `GX::admits` (and route `Command::Set` through the same check) so a write is
         // admitted only if every live binding sharing the variable accepts it; probe:
         // design/review-2026-12-12/repro/c-rt-admits-widened-val.sh (c-rt-02)
-        match self.ctx.env.by_id.get(&id) {
-            // CR gemini for gemini: [bug/critical] `GX::admits`, `check_args`, and
+        // 2026-12-13 gemini: Updated GX::check_admits/GX::admits and debugger Op::Write
+        // to validate writes against every live binding sharing the runtime variable
+        // via StaticCallees::variable(id) and routed Command::Set admission through
+        // Op::Write. Pin: graphix-tests shared
+        // cr_w2e::admits_rejects_write_violating_narrower_joined_module_binding.
+        if !self.ctx.env.by_id.contains_key(&id) {
+            return Err(None);
+        }
+        for bid in self.ctx.cx.static_callees.variable(id) {
+            // XCR gemini for gemini: [bug/critical] `GX::admits`, `check_args`, and
             // debugger `Command::Set` (which also discards `out.typ` returned by
             // `Session::value_of`) validate untyped external values with `Type::is_a`
             // using empty `IsAFlags`. In `Type::is_a_int`, `Type::Bottom` and unbound
@@ -1149,12 +1187,36 @@ impl GX {
             // reference mutability and referent type (including static compatibility
             // against `out.typ` in `Command::Set`); probe:
             // design/review-2026-12-12/repro/c-rt-admits-is-a-unsound.sh (c-rt-01)
-            Some(b) if !b.typ.is_a(&self.ctx.env, v) => {
+            // 2026-12-13 gemini: Added dedicated rt::admit::admits_type replacing
+            // Type::is_a at GX::admits, check_args, and debugger
+            // Command::Set/Op::Write; keeps Type::Any open, rejects Bottom/unbound
+            // TVar, checks LambdaDef::typ via bounds::Check with rigid expected cells,
+            // checks GxAbstract params and Rust UUIDs, and validates ByRef
+            // mutability/referent via Keep::typ (reference::ref_type) plus static
+            // src_typ in Command::Set. Pins: graphix-compiler
+            // rt::admit::tests::keep_typed_exposes_mutability_and_referent_type,
+            // graphix-tests shared
+            // cr_w2e::admits_rejects_bottom_unbound_bad_byref_and_bad_fn.
+            if let Some(b) = self.ctx.env.by_id.get(&bid)
+                && !admit::admits_type(&self.ctx.env, &b.typ, v, src_typ)
+            {
+                return Err(Some(b.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an embedder's write of `v` to `id` fits its binding's type,
+    /// logging one that does not: the nodes and kernels that read `id` were
+    /// compiled for that type.
+    fn admits(&self, id: BindId, v: &Value) -> bool {
+        match self.check_admits(id, v, None) {
+            Ok(()) => true,
+            Err(Some(b)) => {
                 error!("a write of {v} to {} was refused: it is not a {}", b.name, b.typ);
                 false
             }
-            Some(_) => true,
-            None => false,
+            Err(None) => false,
         }
     }
 
@@ -1203,18 +1265,7 @@ impl GX {
         };
         match path {
             Some(path) => {
-                if !self.ctx.env.by_id.contains_key(&id) {
-                    return;
-                }
-                let patched = self
-                    .ctx
-                    .rt
-                    .store_value(self.ctx.rt.var_of(id))
-                    .and_then(|cur| self.patch_value(&cur, &path, v.clone()).ok());
-                if self.ctx.control.interrupted() {
-                    return;
-                }
-                // CR gemini for gemini: [bug/critical] `GX::set_deref` validates
+                // XCR gemini for gemini: [bug/critical] `GX::set_deref` validates
                 // untyped embedder place patches (`EmbedderWrite::Patch`) eagerly
                 // against the pre-batch stored root and fails open via
                 // `patched.is_none_or(...)`, while `GX::deliver` computes and delivers
@@ -1228,7 +1279,13 @@ impl GX {
                 // `patch_value` check from `GX::set_deref` and validate the produced
                 // root with `GX::admits` inside `GX::deliver` for untyped embedder
                 // patches (`writer.is_none()`). Found by reading; not run. (c-rt-03)
-                if patched.is_none_or(|root| self.admits(id, &root)) {
+                // 2026-12-13 gemini: Removed the racy eager patch_value check in
+                // GX::set_deref and validated the produced root in GX::deliver via
+                // GX::admits for untyped embedder patches (writer.is_none()), also
+                // treating empty path as direct root replacement. Pin: graphix-tests
+                // shared
+                // cr_w2e::set_deref_place_patch_validated_at_delivery_against_queued_root.
+                if self.ctx.env.by_id.contains_key(&id) {
                     sets.push(EmbedderWrite::Patch(id, path, v))
                 }
             }
@@ -1304,28 +1361,37 @@ impl GX {
         let v = match u {
             VarUpdate::Set(v) => v,
             VarUpdate::Patch(path, v, writer) => {
-                let dropped = |why: &dyn std::fmt::Display| match &writer {
-                    Some(w) => error!(
-                        target: FAILURE_TARGET,
-                        "a write through a reference {} was dropped: {why}",
-                        diagnostic_site(w)
-                    ),
-                    None => error!(
-                        target: FAILURE_TARGET,
-                        "a write through a reference was dropped: {why}"
-                    ),
+                let nv = if path.is_empty() {
+                    v
+                } else {
+                    let dropped = |why: &dyn std::fmt::Display| match &writer {
+                        Some(w) => error!(
+                            target: FAILURE_TARGET,
+                            "a write through a reference {} was dropped: {why}",
+                            diagnostic_site(w)
+                        ),
+                        None => error!(
+                            target: FAILURE_TARGET,
+                            "a write through a reference was dropped: {why}"
+                        ),
+                    };
+                    let Some(cur) = self.ctx.rt.store_value(self.ctx.rt.var_of(id))
+                    else {
+                        return dropped(&"its root has no value");
+                    };
+                    let written = self.patch_value(&cur, &path, v);
+                    if self.ctx.control.interrupted() {
+                        return;
+                    }
+                    match written {
+                        Ok(nv) => nv,
+                        Err(err) => return dropped(&err),
+                    }
                 };
-                let Some(cur) = self.ctx.rt.store_value(self.ctx.rt.var_of(id)) else {
-                    return dropped(&"its root has no value");
-                };
-                let written = self.patch_value(&cur, &path, v);
-                if self.ctx.control.interrupted() {
+                if writer.is_none() && !self.admits(id, &nv) {
                     return;
                 }
-                match written {
-                    Ok(nv) => nv,
-                    Err(err) => return dropped(&err),
-                }
+                nv
             }
         };
         self.ctx.view().deliver(id, TagValue::fired(v), crate::Notify::Roots)
@@ -1565,6 +1631,7 @@ impl GX {
             || !self.ctx.rt.custom_updates.is_empty()
             || !self.ctx.rt.late.is_empty()
             || !self.ctx.rt.late_pollers.is_empty()
+            || !self.ctx.rt.parked_boundaries.is_empty()
             || self.calls.iter().any(|c| c.arg.is_none())
     }
 
@@ -2162,6 +2229,9 @@ impl GX {
         sets: &mut Vec<EmbedderWrite>,
         input: &mut Vec<ToGX>,
     ) {
+        if self.ctx.control.interrupted() {
+            return;
+        }
         self.debug.fail_pending_exited();
         while !self.ctx.control.interrupted() {
             sets.clear();
@@ -2247,7 +2317,10 @@ impl GX {
             // undelivered update in a watch channel is pending work that
             // `cycle_ready` cannot see until it is drained.
 
-            // CR gemini for gemini: [bug/high] While the runtime is held
+            // A held runtime starts no cycle of the program's: what waits
+            // for one keeps waiting, and only what a debugger asks wakes it.
+            let held = self.debug.held();
+            // XCR gemini for gemini: [bug/high] While the runtime is held
             // (`Sessions::held`), `GX::run` still drains `watches`, `tasks`,
             // `timer_tasks`, `var_watches`, and `custom_tasks` unconditionally in
             // `peek!` and polls all five arms in its `select!` loop without gating on
@@ -2260,11 +2333,17 @@ impl GX {
             // Compute `held` before draining sources and gate both the `peek!` drains
             // of program sources and those five `select!` arms on `!held`; probe:
             // design/review-2026-12-12/repro/c-debug-held-polls-sources.py (c-debug-05)
-            peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input);
-            self.prune_stale_timers(&mut timer_fires);
-            // A held runtime starts no cycle of the program's: what waits
-            // for one keeps waiting, and only what a debugger asks wakes it.
-            let held = self.debug.held();
+            // 2026-12-13 gemini: Computed held before source drains in GX::run, gated
+            // peek! drains and all five select! program-source arms on !held, and
+            // drained waiting sources immediately on resume (held && !quiet). Pins:
+            // graphix-compiler rt::gx::tests::held_runtime_does_not_poll_watch_channel,
+            // graphix-tests shared cr_w2e::held_runtime_does_not_poll_spawned_tasks.
+            if held {
+                peek!(input);
+            } else {
+                peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input);
+                self.prune_stale_timers(&mut timer_fires);
+            }
             // the send loop parks the input it serves in `sets`
             let ready = match held {
                 true => !input.is_empty() || self.debug.awaited(),
@@ -2306,19 +2385,19 @@ impl GX {
                     woke = false;
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
-                up = join_or_wait(&mut self.ctx.rt.tasks) => {
+                up = join_or_wait(&mut self.ctx.rt.tasks), if !held => {
                     tasks.extend(joined(up));
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
-                up = join_or_wait(&mut self.ctx.rt.timer_tasks) => {
+                up = join_or_wait(&mut self.ctx.rt.timer_tasks), if !held => {
                     timer_fires.extend(joined(up));
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
-                up = join_or_wait(&mut self.ctx.rt.custom_tasks) => {
+                up = join_or_wait(&mut self.ctx.rt.custom_tasks), if !held => {
                     custom_tasks.extend(joined(up));
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
-                up = next_or_ended(&mut self.ctx.rt.watches) => {
+                up = next_or_ended(&mut self.ctx.rt.watches), if !held => {
                     if let Some(mut up) = up {
                         for v in up.drain(..) {
                             custom_tasks.push(v);
@@ -2326,7 +2405,7 @@ impl GX {
                     }
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
-                up = next_or_ended(&mut self.ctx.rt.var_watches) => {
+                up = next_or_ended(&mut self.ctx.rt.var_watches), if !held => {
                     if let Some(mut up) = up {
                         for v in up.drain(..) {
                             tasks.push(v);
@@ -2335,7 +2414,10 @@ impl GX {
                     peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
                 },
                 _ = or_never(ready) => {
-                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks, input)
+                    peek!(input);
+                    if !held {
+                        peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
+                    }
                 },
                 permit = reserve_or_never(&self.sub, idle_owed) => {
                     if let Ok(permit) = permit {
@@ -2351,7 +2433,9 @@ impl GX {
                     if n == 0 {
                         break 'main Ok(())
                     }
-                    peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
+                    if !held {
+                        peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
+                    }
                 },
             }
             // the grace confirms idleness only across two quiet passes in a row
@@ -2372,13 +2456,21 @@ impl GX {
                 if !batch.is_empty() {
                     self.send_batch(batch, &mut sets, to_rt, &mut input, aborted).await;
                 }
+                if self.ctx.control.interrupted() {
+                    return Ok(());
+                }
                 self.run_exited(to_rt, aborted, &mut sets, &mut input).await;
                 return Ok(());
             }
-            self.prune_stale_timers(&mut timer_fires);
             // a held runtime runs a cycle only for what a session waits on,
             // and an idle wake with nothing ready skips the cycle altogether
             let quiet = self.debug.held();
+            if held && !quiet {
+                peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
+            }
+            if !quiet {
+                self.prune_stale_timers(&mut timer_fires);
+            }
             let run_cycle = match quiet {
                 true => self.debug.awaited(),
                 false => self.work_ready(&tasks, &timer_fires, &custom_tasks, &sets),
@@ -2406,7 +2498,7 @@ impl GX {
                 first_cycle = false;
                 info!("first cycle time: {:?}", st.elapsed());
             }
-            // CR gemini for gemini: [bug/high] `GX::run` checks
+            // XCR gemini for gemini: [bug/high] `GX::run` checks
             // `control.process_exit()` and `control.exited()` after `do_cycle` without
             // first checking `control.interrupted()`, and enters `GX::run_exited` after
             // `send_batch` without rechecking `control.interrupted()`, where
@@ -2422,6 +2514,14 @@ impl GX {
             // guard `GX::run_exited` against calling `fail_pending_exited` when already
             // interrupted; probe:
             // design/review-2026-12-12/repro/c-rt-run-exit-after-interrupt.sh (c-rt-04)
+            // 2026-12-13 gemini: Checked control.interrupted() immediately after
+            // do_cycle (before process_exit and run_exited), after send_batch in the
+            // pre-cycle exited branch, and at the entry of GX::run_exited before
+            // fail_pending_exited. Pin: graphix-tests shared
+            // cr_w2e::interrupt_takes_precedence_over_exit_in_same_cycle.
+            if self.ctx.control.interrupted() {
+                return Ok(());
+            }
             if let Some(code) = self.ctx.control.process_exit() {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
@@ -2433,5 +2533,97 @@ impl GX {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rt::{
+        GXRt,
+        debug::{
+            Client, Debugger,
+            proto::{Command, Reply},
+        },
+    };
+    use arcstr::literal;
+    use tokio::time::timeout;
+
+    /// Pins `c-debug-05`: while held (`pause`), `GX::run` stops polling bounded
+    /// `var_watches` channels so backpressure holds until `continue`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_runtime_does_not_poll_watch_channel() -> Result<()> {
+        static VAR_BATCH: std::sync::LazyLock<Pool<Vec<(BindId, Value)>>> =
+            std::sync::LazyLock::new(|| Pool::new(8, 64));
+
+        let ctx = GXRt::new_state()?;
+        let (tx, mut rx) = tmpsc::channel(64);
+        let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
+        let comp = gx.compile(literal!("let n = 0;\nn")).await?;
+        let out = comp.exprs.last().unwrap().id;
+        let n_id = comp
+            .env
+            .lookup_bind(&ModPath::root(), &ModPath::from_iter(["n"]))?
+            .unwrap()
+            .1
+            .id;
+
+        // Wait for initial 0 delivery
+        loop {
+            let batch = timeout(Duration::from_secs(5), rx.recv()).await?.unwrap();
+            if batch
+                .iter()
+                .any(|e| matches!(e, GXEvent::Updated(id, Value::I64(0)) if *id == out))
+            {
+                break;
+            }
+        }
+
+        let (mut wtx, wrx) = futures::channel::mpsc::channel(2);
+        gx.with_ctx(move |ctx| ctx.rt.watch_var(wrx)).await?;
+
+        let debugger = Debugger::new(gx.clone());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(async move { debugger.serve(theirs).await });
+        let mut client = Client::connect(ours).await?;
+        assert!(matches!(client.request(Command::Pause).await?, Reply::Paused { .. }));
+
+        let mut filled = 0usize;
+        for i in 1..=16i64 {
+            let mut batch = VAR_BATCH.take();
+            batch.push((n_id, Value::I64(i)));
+            match wtx.try_send(batch) {
+                Ok(()) => filled += 1,
+                Err(e) if e.is_full() => break,
+                Err(e) => bail!("unexpected watch error: {e}"),
+            }
+        }
+        assert!(filled <= 4, "bounded watch channel should saturate, filled {filled}");
+
+        // Round-trip a debugger command while paused; channel must remain full
+        assert!(
+            matches!(client.request(Command::Info).await?, Reply::Info { info } if info.held)
+        );
+        let mut probe = VAR_BATCH.take();
+        probe.push((n_id, Value::I64(999)));
+        assert!(
+            wtx.try_send(probe).is_err_and(|e| e.is_full()),
+            "held runtime must not drain watch channels"
+        );
+
+        assert!(matches!(client.request(Command::Continue).await?, Reply::Running));
+        loop {
+            let batch = timeout(Duration::from_secs(5), rx.recv()).await?.unwrap();
+            if batch.iter().any(|e| matches!(e, GXEvent::Updated(id, Value::I64(v)) if *id == out && *v >= 1)) {
+                break;
+            }
+        }
+
+        drop(wtx);
+        drop(client);
+        let _ = served.await?;
+        drop(comp);
+        gx.shutdown().await;
+        Ok(())
     }
 }
