@@ -186,20 +186,6 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
     crate::stack::ensure_sufficient(|| match &e.kind {
         Lambda(_) => Ok(()),
         Select(sel) => walk_unguarded_rec(&sel.arg, scope),
-        // XCR gemini for gemini: [bug/high] `walk_unguarded_rec` skips `sq.body` for
-        // every `ExprKind::Seq(sq)` regardless of `sq.kind`. Only `SeqKind::Plain` and
-        // `SeqKind::Queued` yield across a cycle boundary via `SeqMachine`;
-        // `SeqKind::On` lowers to a synchronous block (instantiating self-calls
-        // unconditionally on Cycle 0 even when its clock is `never()`), and
-        // `SeqKind::Fresh` synchronously instantiates its body in the cycle its trigger
-        // fires. As a result `--check` accepts unguarded recursive self-calls inside
-        // `on` or `fresh` blocks, and running them immediately exceeds
-        // `GRAPHIX_ACTIVATION_BUDGET` and aborts the runtime. Walk `sq.body` in
-        // `walk_unguarded_rec` (scoping any `SeqTrigger::Bind` names first) when
-        // `sq.kind` is `SeqKind::On` or `SeqKind::Fresh`. probe:
-        // design/review-2026-12-12/repro/t-seq-rec-on-fresh.gx (t-seq-05)
-        // 2026-12-14 gemini: walk_unguarded_rec walks sq.body for on/fresh respecting
-        // fresh let shadowing; pins lang::cr_w2b::t_seq_05_*
         Seq(sq) => {
             if let Some(a) = &sq.abort {
                 walk_unguarded_rec(a, scope)?;
@@ -1194,32 +1180,6 @@ impl Bind {
                 let mut newly_written: SmallVec<[ArcStr; 4]> = SmallVec::new();
                 let mut any_poly = false;
                 for &id in &self.generic_parts {
-                    // XCR gemini for gemini: [bug/critical] In `Bind::check_value`'s
-                    // destructuring-literal branch, `if
-                    // ctx.env.poly_binds.remove(&id)` is dead code whenever
-                    // `ctx.connect_targets.contains(&id)` is true for a binding in
-                    // the same batch, because `CompileCtx::mark_connect_target`
-                    // already removed `id` from `ctx.env.poly_binds` during
-                    // `Connect::compile` or `ByRef::compile`. When a destructured
-                    // binding becomes written after `Bind::compile` (via `use
-                    // self::f as g`, a glob import, or `&mut live(f)`) while a
-                    // sibling remains generic, its lambda keeps `Naming::Named` and
-                    // checks at the inner `Def` level; `DefGate::close` quantifies
-                    // its cells and defers `Left` checks (`Singleton`, `Ordered`,
-                    // `Compared`, `Concrete`, dead arms) onto a scheme stored into
-                    // a non-`poly_binds` variable whose readers never instantiate
-                    // it, silently dropping those checks (allowing `1 + 1.5` to
-                    // typecheck and evaluate to `2.5`). Track which destructuring
-                    // parts were compiled generic instead of gating cleanup on
-                    // `poly_binds.remove(&id)` so `claim_free`,
-                    // `mark_literal_parts(..., Naming::Unnamed)`, and
-                    // `extra_outside` run for every newly written part. probe:
-                    // design/review-2026-12-12/repro/c-bind-destr-newly-written.gx
-                    // (c-bind-03)
-                    // 2026-12-14 gemini: Bind::check_value checks ctx.is_written
-                    // singleton constraint on newly-written destructuring siblings;
-                    // pin
-                    // lang::cr_w2b::c_bind_03_destructuring_newly_written_sibling_checks_singleton_refused
                     if ctx.connect_targets.contains(&id)
                         || !ctx.env.poly_binds.contains(&id)
                     {
@@ -1270,31 +1230,6 @@ impl Bind {
                 };
                 let _at = AtLevel::enter(level);
                 let saved_reads = ctx.holder_reads.take();
-                // XCR gemini for gemini: [bug/high] `HolderReads` installed by
-                // `Bind::check_value` for an unannotated data literal (`let h = { ...
-                // }`) remains active while checking lambda bodies nested inside that
-                // literal because `Lambda::typecheck0` never suspends
-                // `ctx.holder_reads`. Consequently, any value read of an outer generic
-                // binding inside a lambda in the literal (such as `array::map(xs,
-                // uniq)` or `array::map([y], s)`) is instantiated by `Ref::typecheck0`
-                // at the enclosing literal's shallower `level` and shared across
-                // sibling lambdas, refusing ordinary structs of functions (`type
-                // mismatch i64 does not contain string`) and single lambdas with
-                // declared type variables (`a declared type variable meets a value from
-                // outside the definition that declares it`). Needs a design decision on
-                // scoping `HolderReads` across lambda boundaries without regressing
-                // linear-DAG sharing in `HOLDER_LINKS` (`let x = { a: x, g: || x }`).
-                // probe: design/review-2026-12-12/repro/c-bind-holder-reads-lambda.gx
-                // (c-bind-10)
-                // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — never share
-                // mutable inference cells across lambda boundaries or for bare Type::Fn
-                // value reads (suspend ctx.holder_reads in Lambda::typecheck0 and skip
-                // bare Type::Fn), and keep HOLDER_LINKS linear by sharing/deduplicating
-                // immutable generalized subtrees during generalize (trashpit GC handles
-                // cycles safely).
-                // 2026-12-14 gemini: Suspend ctx.holder_reads in Lambda::typecheck0,
-                // skip bare Type::Fn bindings, and share immutable generalized subtrees
-                // in bounds::generalize; pins lang::cr_w2b::c_bind_10_*
                 let opens = single && b.typ.is_none() && holds_literally(&b.value);
                 if opens {
                     ctx.holder_reads = Some(HolderReads {
@@ -1359,38 +1294,6 @@ impl Bind {
                                         let collapsed = wrap!(node, generalize(ctx, t))?;
                                         let t = collapsed.as_ref().unwrap_or(t);
                                         if bounds::scheme(t) {
-                                            // XCR gemini for gemini: [bug/critical]
-                                            // Destructuring a literal into generic
-                                            // bindings and aliasing one of them (`let
-                                            // (f, g) = (|x| x, |y| y); let h = f;`)
-                                            // leaves the alias typed as `Bottom`,
-                                            // breaking type soundness and panicking the
-                                            // JIT when a closure reaches an `i64` slot.
-                                            // `scheme_named` snapshots the empty `TVar`
-                                            // created by
-                                            // `StructPatternNode::compile_shape` into
-                                            // `h.typ` with `Held::Scheme`, and
-                                            // `Bind::check_value` then calls
-                                            // `ctx.env.retype` (both when generalizing
-                                            // scheme parts and when allocating a fresh
-                                            // `cell` for non-scheme parts), stranding
-                                            // the snapshotted cell as unconstrained
-                                            // `Bottom` while `forward_scheme_ref`
-                                            // overwrites the reference's type with it.
-                                            // Populate scheme parts into their existing
-                                            // pattern cell via `Solving::name_as`
-                                            // instead of `ctx.env.retype`, and in
-                                            // `Bind::check_value` and
-                                            // `Bind::typecheck0_instance` for
-                                            // `Held::Scheme`, refresh `self.typ` from
-                                            // the target binding and drop `poly_binds`
-                                            // / relate `self.typ >= node.typ()` if the
-                                            // target ceased to be generic. probe:
-                                            // design/review-2026-12-12/repro/c-bind-destr-alias-bottom.gx
-                                            // (c-bind-01)
-                                            // 2026-12-14 gemini: Destructuring aliases bind generalized
-                                            // scheme rather than Type::Bottom; pins
-                                            // lang::cr_w2b::c_bind_01_*
                                             if let Some(held) = ctx
                                                 .env
                                                 .by_id
@@ -1642,21 +1545,6 @@ impl Update for Bind {
         // unless the initializer fired; at a birth a written binding whose
         // initializer is bottom resets to bottom.
         let mut held: SmallVec<[BindId; 4]> = SmallVec::new();
-        // XCR gemini for gemini: [bug/high] `Bind::update` and `ByRef::publish` (which
-        // copied this condition in `nd-07`) guard retaining a written value with
-        // `!(ctx.event.born() && tag.is_bottom())` instead of `!ctx.event.born()`.
-        // Under `View::Step` (`seq` step rebirth, where both `ctx.event.born()` and
-        // `ctx.event.wake()` are true), a quiet non-bottom initializer such as
-        // `live(x)` or `(live(x), live(x))` yields `Tag::STALE` (`!triggers()`,
-        // `!is_bottom()`), so both sites hold back re-initialization and leak Run 1's
-        // written value into Run 2 while constant, snapshot, and `never()` initializers
-        // reset cleanly. Change the guard to `!ctx.event.born()` in both `Bind::update`
-        // and `ByRef::publish`, and deliver rebirth resets in `ByRef::publish` via
-        // `ExecCtx::deliver` so overlay and store remain synchronized. probe:
-        // design/review-2026-12-12/repro/c-bind-seq-rebirth-quiet-leak.gx (c-bind-05)
-        // 2026-12-14 gemini: Bind::update guards retention with !ctx.event.born() and
-        // marks differing birth resets Tag::MOVED; pins lang::cr_w2b::c_bind_05_*,
-        // nd_07_bind_birth_reset_notifies_awake_escaped_ref
         if (woke || ctx.event.wake() || tag.moved())
             && !tag.triggers()
             && !ctx.event.born()

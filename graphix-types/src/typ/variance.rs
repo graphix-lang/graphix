@@ -275,24 +275,6 @@ impl<'a> Scan<'a> {
         if bounded {
             return to_opaque(self);
         }
-        // XCR gemini for gemini: [bug/high] `Scan::apply` discards `inner`'s direction
-        // bits by passing `Meets::TO_WALK` on `at.walk()`, `bounded`,
-        // `is_core_errchain`, and recursive `expansion == None` (and `Scan::walk` does
-        // the same for quantified `Type::Fn` and `Type::App`). When another occurrence
-        // of the parameter records `HOLDS`, `Meets::asks` still returns `true` while
-        // `HELD_SWAPPED`/`HELD` is lost; `Solving::unfolded` then takes the
-        // `self.deriving && m.asks()` shortcut during `bounds::instance`, constraining
-        // only `'x <= i64` and fixing `'x` to `_`, so valid programs pass `--check` and
-        // `--expand` and fail at runtime bind when calling returned closures. Propagate
-        // `at.through(*inner)` when `at.walk()` holds (and where `inner` is known), and
-        // add an explicit opaque bit on `Meets` whenever a position's polarity cannot
-        // be determined so `Meets::asks` returns `false` and `Solving::unfolded`
-        // unfolds instead. probe:
-        // design/review-2026-12-12/repro/t-settle-variance-walk-polarity.gx
-        // (t-settle-04)
-        // 2026-12-13 gemini: Added Meets::OPAQUE bit and propagated at.through(*m)
-        // under at.walk() in variance::Scan; pinned in
-        // lang::cr_types::variance_walk_preserves_contravariant_polarity_in_union
         if at.walk() {
             let reached =
                 tr.params.iter().zip(inner.iter()).filter(|(_, m)| **m != Meets::UNUSED);

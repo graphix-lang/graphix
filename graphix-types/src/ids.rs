@@ -151,41 +151,6 @@ impl IdSpans {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `ImageDecoder::new` calls `reserve_above` before
-// decoding the image body, and `IdSpans::valid` admits extents right up to `MINT_LIMIT`
-// and `MINT_BASE`. Moreover `reserve_above` executes `minted.fetch_max(...)` before
-// `reserved.try_update(...)` (and earlier domains mutate before later domains validate).
-// A malformed image with `minted.extent = MINT_LIMIT` lifts global `NEXT` to
-// `MINT_LIMIT` even on failed decode (breaking all future image writes), and
-// `reserved.extent = MINT_BASE - 1` pins global `RESERVED = MINT_BASE`, causing every
-// subsequent non-empty `ImageDecoder::new` in the process to fail forever (permanent
-// process-wide DoS). Validate `reserved` capacity across all domains before mutating
-// `minted` or `reserved`, and bound span counts/extents against plausible sizes
-// relative to `image.len()`. (ti-35)
-// 2026-12-10 gemini: Replaced per-domain reserve_above with atomic-precheck reserve_all
-// across all 5 domains, bounding region extents (MAX_EXTENT_OFFSET) and image-relative
-// span lengths and checking RESERVED headroom before mutating any RESERVED or NEXT
-// counter; regression tests:
-// ids::tests::rejected_reserve_all_leaves_all_counters_unchanged and
-// image::decode_tests::corrupt_id_counts_do_not_poison_global_counters.
-// 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The `ti-35` fix is
-// incomplete: `IdSpans::valid` and `IdSpans::valid_for_image` admit narrow 1-element
-// spans right at `MAX_EXTENT_OFFSET` (`reserved`) and `MINT_BASE + MAX_EXTENT_OFFSET`
-// (`minted`), and `ImageDecoder::new` calls `ids::reserve_all` before decoding the image
-// body with no rollback on failure. A single corrupt image with a 1-element span at
-// `MAX_EXTENT_OFFSET` lifts global `NEXT` to `MINT_BASE + MAX_EXTENT_OFFSET` or
-// `RESERVED` past `MAX_EXTENT_OFFSET` (since `reserve_all` checks `*end <= MINT_BASE`
-// rather than `MAX_EXTENT_OFFSET`) before body decode fails, causing every image
-// subsequently written by that process (including immediate cold-compile fallback
-// images) to exceed `MAX_EXTENT_OFFSET` and fail `IdSpans::valid` with
-// `PackError::InvalidFormat` permanently. Defer lifting global `NEXT` until image decode
-// succeeds, roll back or avoid untrusted `RESERVED` jumps before body decode, and keep
-// `reserve_all`'s ceiling strictly consistent with `IdSpans::valid`; probe:
-// design/review-2026-12-12/repro/c-image-id-counter-poison.py
-// 2026-12-13 gemini: Added Reservation<N> commit/rollback, MAX_EXTENT_OFFSET ceiling,
-// jump-free start_for, and deferred minted fetch_max in graphix-types/src/ids.rs +
-// ImageDecoder::commit/Drop in image/mod.rs and registration.rs. Pin: graphix-types
-// ids::tests::uncommitted_reservation_rolls_back_and_commit_advances_minted.
 /// A pending reservation of blocks below [`MINT_BASE`] across `N` id
 /// domains: [`Self::commit`] advances each domain's `minted` counter once
 /// decoding succeeds, and [`Self::rollback`] reverses unclaimed `reserved`

@@ -236,23 +236,6 @@ impl<'a> Writes<'a> {
         // a glob may provide `n`: the resolver names what this write
         // reaches before the binding's check
 
-        // XCR gemini for gemini: [bug/critical] `Writes::write` skips recording writes
-        // whenever `self.nested_globs > 0 && self.lambdas == 0`, and `Writes::expr` for
-        // `ExprKind::ByRef(Mutability::Mut, inner)` does not unwrap `ExprKind::Live`
-        // (e.g. `&mut live(x)`). Because `written_formal_names` (called by
-        // `DefTable::written` and `GXLambda::new` before body compilation with no
-        // resolver fallback) relies solely on `Writes` with `lambdas == 0`, a function
-        // writing its formal parameter inside a block containing any glob import (`use
-        // mod::*`) or via `&mut live(x)` is treated as unwritten; contravariant
-        // call-site specialization narrows the parameter slot while the body still
-        // writes the wider type, panicking the JIT with slot type confusion or failing
-        // elaboration after `--check` accepted the program. Remove the `nested_globs`
-        // bailout in `Writes::write` (or set `w.lambdas = 1` in `written_formal_names`,
-        // since cross-module writes are disallowed) and unwrap `ExprKind::Live` around
-        // the place root in `Writes::expr`'s `ByRef(Mutability::Mut, _)` arm. probe:
-        // design/review-2026-12-12/repro/c-bind-writes-glob-live.gx (c-bind-02)
-        // 2026-12-14 gemini: Writes::write records writes under nested glob uses and
-        // &mut live(x); pins lang::cr_w2b::c_bind_02_*
         if !top && self.nested_globs > 0 && self.lambdas == 0 {
             return;
         }

@@ -927,24 +927,6 @@ pub(crate) fn emit_string_interpolate_node(
     let mut parts: SmallVec<[InterpPart; 8]> = SmallVec::new();
     let mut part_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
     let mut held_count = 0usize;
-    // XCR gemini for gemini: [bug/high] `emit_string_interpolate_node` evaluates each
-    // interpolation part and immediately calls `graphix_string_buf_push_value` (which
-    // checks only that single part's `is_bottom` bit and dispatches `Display::fmt`
-    // hooks via `TVal`) without checking whether another part of the interpolation is
-    // tainted. By contrast, `StringInterpolate::update` evaluates all parts first and
-    // short-circuits via `dense_gate!` without formatting any part when any part is
-    // bottom. Consequently, when one part is bottom (`never()` or `y$` on `null`) and
-    // another part has a diverging or panicking `Display` impl, the JIT still runs
-    // `Display::fmt` and hangs or hits the activation budget while the interpreter
-    // completes cleanly. Evaluate all parts first (holding owned operands across
-    // sibling emissions), check `any_tainted` across `part_discs`, and skip `StringBuf`
-    // formatting when tainted (dropping owned parts and returning an empty tainted
-    // `ArcStr` with `propagate_flags` over `part_discs`). probe:
-    // design/review-2026-12-12/repro/f-nodes-scalar-interp-tainted-display-hook.gx
-    // (f-nodes-scalar-02)
-    // 2026-12-13 gemini: emit_string_interpolate_node evaluates all parts before
-    // branching on taint, skipping StringBuf/Display and dropping owned parts when
-    // tainted; pin lang::cr_w2d::f_nodes_scalar_02_interp_tainted_skips_display_hook
     for (part, typ) in args.iter().zip(typs.iter()) {
         match cx.node_kind(part.typ()) {
             Some(AbiKind::String) => {
@@ -1897,22 +1879,6 @@ pub(crate) fn emit_map_ref_node(
     source: &Node,
     key: &Node,
 ) -> Result<CompiledExpr> {
-    // XCR gemini for gemini: [bug/high] `emit_map_ref_node` tests
-    // `lowering::is_map(source.typ())` (and `emit_array_ref_node` and
-    // `emit_array_slice_node` test `lowering::is_bytes(source.typ())`) without
-    // expanding `Type::Ref` through `cx.ctx.type_env`, because `lowering::is_map` and
-    // `lowering::is_bytes` only call `Type::with_deref`. Indexing a `Map` or
-    // indexing/slicing `bytes` through a transparent type alias such as `type Dict =
-    // Map<string, i64>` or `type Buf = bytes` therefore fails `emit_clif`, refusing
-    // valid `#[native]` expressions under JIT (`map-ref source of type Dict isn't a
-    // Map`) while `--check`, `--no-fusion`, and direct `Map`/`bytes` types succeed.
-    // Expand typedefs via `resolve_node_typ` or `freeze_node_typ` (or pass `env: &Env`
-    // into `lowering::is_map` and `lowering::is_bytes`) at all three sites. probe:
-    // design/review-2026-12-12/repro/c-data-map-typedef-map-bytes-native.gx
-    // (c-data-map-04)
-    // 2026-12-13 gemini: lowering::is_map and lowering::is_bytes expand transparent
-    // typedefs via freeze_in_env at MapRef/ArrayRef/ArraySlice sites; pin
-    // lang::cr_w2d::c_data_map_04_typedef_map_and_bytes_native
     if !lowering::is_map(source.typ(), cx.ctx.type_env) {
         return Err(anyhow!(
             "emit_clif: map-ref source of type {} isn't a Map",

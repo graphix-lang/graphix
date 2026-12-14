@@ -639,26 +639,6 @@ impl<'e> Holds<'e> {
             },
             (T::Ref(_), _) | (_, T::Ref(_)) => self.expanded(a, b),
             (T::App(..), _) | (_, T::App(..)) => {
-                // XCR gemini for gemini: [bug/critical] `Holds::step` allocates a
-                // temporary `Type` via `Type::app_filled`, passes it into `Holds::go`
-                // (caching its raw `node_addr` in `Holds::idents` and `Holds::memo`),
-                // and drops it without retaining it in `Holds::keep`; `Holds::expand`
-                // when `!self.inst.is_empty()` and `Holds::matching_heads` have the
-                // same address-reuse bug. When the allocator reuses the freed address
-                // for the next sibling allocation in the same walk, a stale
-                // `Holds::idents`/`Holds::memo` hit falsely accepts mismatched types
-                // (such as `(Array<i64>, Array<i64>)` holding `(Array<i64>,
-                // Array<string>)`), causing JIT type confusion and raw heap-pointer
-                // disclosure (`"boom" + 1` prints a heap address). Retain every freshly
-                // allocated `Type` from `Type::app_filled`, uncached `Holds::expand`,
-                // and `Holds::matching_heads` in `Holds::keep` before passing it to
-                // `Holds::go`, `Holds::ident`, or `Holds::attempt`. probe:
-                // design/review-2026-12-12/repro/t-holds-app-filled-addr-reuse.sh
-                // (t-holds-01)
-                // 2026-12-13 gemini: Pinned temporary
-                // app_filled/expand/matching_heads/alternatives_at types into
-                // Holds::keep; pinned in
-                // lang::cr_types::repl_app_filled_temp_not_aliased_and_seq_fn_first_call_succeeds
                 if let T::App(c, x) = a
                     && let Some(filled) = Type::app_filled(c, x)
                 {
@@ -1106,34 +1086,6 @@ impl<'e> Holds<'e> {
                         && r1.hold_bounds_of(self.env, &d1, false)?),
                 };
             }
-            // XCR gemini for gemini: [bug/high] `Holds::expanded` has two soundness/memo
-            // bugs: (1) the equal-params shortcut runs `self.equal(x, y)` without
-            // saving/rolling back `self.trail`/`self.inst`, committing speculative
-            // `own` quantifier bindings if a later param fails before falling back to
-            // expansion (e.g. `type T<'a, 'b> = ['a, 'b]` comparing `T<i64, string>`
-            // against `T<'q, i64>`); (2) `self.names` is keyed only by `(Side, Side)`
-            // without `self.invariant`, so an `invariant = false` hit on `Cell::Made`
-            // makes a subsequent `invariant = true` `&mut A<'m> == &mut B` falsely
-            // return `true`, and an `invariant = true` failure caches `REFUSED` (never
-            // undone by `trail`), poisoning later `invariant = false` branches. Wrap
-            // the equal-params check in trail/inst rollback (as in `Holds::attempt`)
-            // and include `self.invariant` in `self.names`'s key. (ti-23)
-            // 2026-12-10 gemini: Factored Holds::try_with to roll back speculative
-            // inst/trail state on equal-params failure in Holds::expanded, and keyed
-            // Holds::names and Undo::Name by (Side, Side, invariant, inst_ver). Test:
-            // typ::holds::tests::holds_expanded_rolls_back_speculative_inst_and_keys_names_by_invariant.
-            // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/risk] `Holds::expanded` keys
-            // active coinductive assumptions in `self.names` (and likewise `self.cell_pairs` and
-            // `self.open_through`) by the monotonic `self.inst_ver` counter introduced by `ti-23`. When
-            // an inner `Holds::try_with` speculatively binds a quantifier in `self.inst` and rolls back,
-            // it restores `self.inst` but calls `self.bump_inst()`, advancing `self.inst_ver` so
-            // recursive re-entry misses every enclosing active assumption stored at `entry_ver` and
-            // bails at `WALK_PAIRS` on valid recursive polymorphic types. Separate active coinductive
-            // assumptions into an active stack keyed by `(Side, Side, invariant)`—since `Holds::ident`
-            // already follows `decided_inst`—distinct from `inst_ver`-keyed completed memo entries, and
-            // do the same for `self.cell_pairs` and `self.open_through`. Found by reading; not run.
-            // 2026-12-13 gemini: Split Holds::active_names/active_cell_pairs from inst_ver-keyed memos
-            // and cleared inst_ver on open_through; verified across graphix-types and graphix-tests
             let same = self.try_with(|h| {
                 for (x, y) in r0.params.iter().zip(r1.params.iter()) {
                     if !h.equal(x, y)? {
@@ -1258,30 +1210,6 @@ impl<'e> Holds<'e> {
                 Type::TVar(tv) => tv.cell_addr().hash(&mut h),
                 Type::Primitive(p) => p.bits().hash(&mut h),
                 Type::Bound(b) => b.hash(&mut h),
-                // XCR claude for gemini: [bug/critical] `Holds::ident` hashes
-                // `Type::Ref` solely by `(r.scope, r.name)` instead of its resolved
-                // definition (`TypeRef::peek_target`), so two references with the same
-                // written scope and name resolving to different definitions—an
-                // interface's prelude type vs its body's explicit or glob `use` (which
-                // `check_one_meaning` misses), a dynamic module's `sig` vs its body, or
-                // REPL inputs shadowing a prelude type (`type Option`), replacing an
-                // import (`CFlag::ReplaceImports`), or declaring a typedef over an
-                // import—collide in `Holds::go`'s written-twice shortcut and
-                // `Holds::expand`'s cache. Arbitrary mismatched values then pass
-                // typechecking as incompatible types, causing misaligned pointer
-                // dereference UB/SIGABRT, JIT kernel-param panics, raw pointer leaks,
-                // and SIGSEGV when passing an `i64` as an `Array` or `string`. Hash
-                // `r.peek_target(self.env)` in `Holds::ident` (distinguishing
-                // `Peeked::Def` by `def_key`, `Peeked::Trait` by `TraitId`,
-                // `Peeked::Dead` by `Weak::as_ptr`, and `(r.scope, r.name)` only when
-                // `Unresolved`), and audit `TypeRef`'s `PartialEq`/`Hash` and
-                // `check_one_meaning` accordingly. probe:
-                // design/review-2026-12-12/repro/x-scoping-type-name-identity-by-written-name.sh
-                // (x-scoping-01)
-                // 2026-12-13 gemini: Added monotonic TypeDefId on ResolvedRef and hashed
-                // TypeRef::peek_target(env) (Def(TypeDefId) / Trait(TraitId) / Dead(TypeDefId) /
-                // Unresolved) in Holds::ident; pin: graphix-types
-                // typ::holds::tests::holds_ident_distinguishes_same_named_distinct_typedefs.
                 Type::Ref(r) => match r.peek_target(self.env) {
                     super::Peeked::Def(d) => (0u8, d.def_key()).hash(&mut h),
                     super::Peeked::Trait(tid) => (1u8, tid).hash(&mut h),
@@ -1293,25 +1221,6 @@ impl<'e> Holds<'e> {
                 Type::Variant(tag, _, _) => tag.hash(&mut h),
                 Type::ByRef(m, _) => matches!(m, Mutability::Mut).hash(&mut h),
                 Type::Fn(f) => {
-                    // XCR gemini for gemini: [bug/critical] `Holds::ident` appends
-                    // `a.kind.own_default()` into a flat `parts` list for `Type::Fn`
-                    // while hashing only `a.has_default()` (a bool) instead of the
-                    // `DefaultType` variant (`None`, `Param`, `Each`, `Of`). Distinct
-                    // function types whose explicit default shifts across optional
-                    // labels (e.g. `fn(?#a: Any = [i64, string], ?#b: i64) -> i64` vs
-                    // `fn(?#a: Any, ?#b: [i64, string] = i64) -> i64`), as well as
-                    // `DefaultType::Param` vs `DefaultType::Each`, collide to identical
-                    // `Side` hashes and bypass `Holds::function` via `Holds::go`'s fast
-                    // path, allowing unsound coercions that pass `--check` and
-                    // `--expand` and fail at runtime bind. Hash a distinct discriminant
-                    // for each `DefaultType` variant per argument in `Holds::ident`,
-                    // and also hash `node_addr(t)` whenever
-                    // `!f.quantifiers.is_empty()`. probe:
-                    // design/review-2026-12-12/repro/t-holds-fn-default-ident-collision.gx
-                    // (t-holds-03)
-                    // 2026-12-13 gemini: Included DefaultType kind tags and quantifier
-                    // presence in Holds::ident; pinned in
-                    // lang::cr_types::holds_fn_default_ident_distinguishes_param_vs_of
                     for a in f.args.iter() {
                         a.kind.name().hash(&mut h);
                         let def_tag: u8 = match a.kind.default() {
@@ -1391,46 +1300,6 @@ impl<'e> Holds<'e> {
             Bound::Ordered => {
                 t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
             }
-            // XCR gemini for gemini: [bug/high] `Holds::predicate` unconditionally
-            // returns `true` for `Bound::JsonData | Bound::TomlData`, letting invalid
-            // types bypass validation via `Type::implies` (`contains.rs`) and
-            // `holds_sealed` (`bounds/mod.rs`). Repro: `let f = 'a: [i64, string]
-            // |x: 'a| json::write_str(x); 0` and `let f = 'a: i64 |x: 'a|
-            // toml::write_str(x); 0` both pass `--check`. Validate `t.text_refusal(env)`
-            // and `toml_write_refusal` (and rigid-var `JsonData`/`TomlData` bounds when
-            // `self.sealed`), while preserving `json_declared_variable_beside_a_tag_
-            // judged_at_the_call` via `of_declared` in `bounds/mod.rs`. (ti-20)
-            // 2026-12-10 gemini: Validated Bound::JsonData (text_refusal) and
-            // Bound::TomlData (text_refusal + toml_write_refusal) in Holds::predicate
-            // while preserving sealed rigid-var deferral for untagged open TVars. Tests:
-            // typ::holds::tests::holds_checks_json_data_and_toml_data_predicates,
-            // lang::types::{declared_untagged_union_bound_refused_for_json_write,
-            // declared_scalar_bound_refused_for_toml_write}.
-            // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug]
-            // `Holds::predicate` only enforces `TVar::conjunct_implies` on a bare
-            // top-level unbound `Type::TVar`, never peeling transparent aliases (`type
-            // Id<'x> = 'x`) and ignoring rigid/skolem variables inside containers
-            // (`Array<'a>`, `{ x: 'a }`), unions, and `Type::Abstract` because
-            // `data_holds`, `concrete_holds`, `function_holds`, `text_refusal`,
-            // `toml_write_refusal`, and `discernible` treat open cells as benign; in
-            // addition, `text_ok` returns `true` on the first open-TVar
-            // `TextRefusal::Untagged` under `sealed`, masking concrete
-            // `JsonData`/`TomlData` refusals in later fields (narrow `ti-20` fix).
-            // Meanwhile `Solving::relate_in` (`self.sealed`) only runs `compared` for
-            // `Ordered | Discernible`, `compared`/`compared_through_lowers` skip
-            // `Type::Abstract`, and `hold_declared_in`/`generalize` omit `JsonData |
-            // TomlData`, causing trait impls and `.gxi` interfaces to pass `--check` and
-            // fail elaboration (`DIVERGENCE`). Peel aliases and validate every
-            // rigid/skolem variable reached inside composites and abstracts under
-            // `sealed`/`skolems` in `Holds::predicate` (plus unfold `Type::Abstract` in
-            // `compared`/`compared_through_lowers`, align
-            // `Solving::relate_in`/`hold_declared_in`/`generalize`, and avoid
-            // short-circuiting `text_ok` before later concrete refusals). probe:
-            // design/review-2026-12-12/repro/t-tvar-a-predicate-container-divergence.gx
-            // 2026-12-13 gemini: Added RigidCheck/check_fixed_vars and
-            // text_refusal_sealed/has_unsupported_toml_leaf for rigid variables under
-            // containers; pinned in
-            // lang::cr_types::predicate_refuses_rigid_var_inside_container_without_bound
             Bound::JsonData => {
                 t.text_refusal_sealed(env, self.sealed).is_none()
                     && check_fixed_vars(env, p, t, rigid)?
@@ -1443,39 +1312,6 @@ impl<'e> Holds<'e> {
         })
     }
 
-    // XCR gemini for gemini: [bug/high] `Holds::function` never skolemizes
-    // `f0.quantifiers` (and skips collecting them altogether when `f1.quantifiers` is
-    // empty), leaving `f0`'s quantifiers as `Cell::Open` in `Holds::cell` once
-    // `bounds::end` clears `c.solving`. Thus `holds_fn(env, fn<'a: Any>(x: 'a) -> 'a,
-    // fn(x: i64) -> i64)` returns `Ok(true)` (the unit test
-    // `held_function_quantifiers_instantiate_locally` only passes because it manually
-    // calls `hold_rigid(&s)`), breaking `FnType::contains`, `Type::contains`,
-    // `arms_of`, `union_ref_params`, `heads_overlap`, and `Abstract` `is_a`. Track
-    // `f0`'s open quantifiers in a `skolem` set on `Holds` for `function_body`
-    // (bumping `inst_ver`) and return `Cell::Rigid` for them in `Holds::cell`. (ti-18)
-    // 2026-12-10 gemini: Added skolems tracking and Holds::is_rigid; Holds::function
-    // always skolemizes f0 open quantifiers (even when f1.quantifiers is empty,
-    // bumping inst_ver) and FnType::each_quantifier closes through bounds. Test:
-    // typ::holds::tests::holds_fn_skolemizes_outer_quantifiers_without_hold_rigid.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/risk] `Holds::function`
-    // (`ti-18`) tracks `f0`'s open quantifiers only in a private `Holds::skolems`
-    // vector instead of opening `RigidGate`s or tracking quantifier scope depth,
-    // leaving three soundness holes in `holds`/`holds_fn`: (1) `Holds::step` delegates
-    // trait bounds to `Type::implements` -> `Type::trait_holds_inner`, which checks
-    // `tv.is_rigid()` and returns `Ok(true)` for non-rigid skolems; (2) composite
-    // predicate helpers in `Holds::predicate` (`singleton_holds`, `one_number_holds`,
-    // `may_be_error`, `discernible`, `data_holds`, `concrete_holds`, `text_refusal`)
-    // ignore `Holds::skolems` and run with `sealed == false`; (3)
-    // `Holds::bind_quantifier` has no skolem-escape check, and inner `Holds::function`
-    // pops its skolems before outer `function_body` checks outer quantifier bounds,
-    // turning escaped skolems into `Cell::Open`. Open RAII `RigidGate`s for
-    // `added_skolems` across `function_body` (evaluating skolem-bearing predicates
-    // under sealed semantics) and record quantifier scope depth on `inst` and
-    // `skolems` so `Holds::bind_quantifier` rejects targets mentioning a deeper
-    // skolem. Found by reading; not run.
-    // 2026-12-13 gemini: Tracked fn_depth and (addr, depth) skolems with thread-local
-    // open_local_rigid and occurs_or_escapes in Holds::function; pinned in
-    // typ::tests::holds_function_skolemizes_outer_quantifiers_and_checks_escape
     /// A function of type `f1` serves where `f0` is wanted: every call of
     /// `f0`'s shape is one `f1` takes, a label `f0` lets a caller leave out
     /// one `f1` defaults; parameters the other way, defaults, result and

@@ -186,28 +186,6 @@ impl Debugger {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (rd, out) = tokio::io::split(stream);
-        // XCR gemini for gemini: [bug/high] `Debugger::serve` exposes two unbounded
-        // memory buffers to any connected socket peer. First,
-        // `BufReader::new(rd).lines()` reads incoming lines (including the initial
-        // hello) with no byte limit, so streaming bytes without a newline allocates
-        // memory without bound until the host program OOMs. Second, session events
-        // travel through `mpsc::unbounded_channel()` while `Session::send` awaits
-        // `write_all` with no timeout or slow-client eviction, so a stalled or
-        // suspended client blocks its task once the socket buffer fills while
-        // `GX::debug_cycle` and `Sessions::tell` enqueue `Fired` events unboundedly.
-        // Replace `Lines` with a bounded line reader that rejects oversized lines,
-        // bound each session's event channel with `try_send` (disconnecting slow peers
-        // or evicting lagged events), and add a write timeout to `Session::send`;
-        // probe: design/review-2026-12-12/repro/c-debug-socket-oom-dos.py (c-debug-03)
-        // 2026-12-13 gemini: Replaced unbounded Lines with cancel-safe BoundedLines
-        // (MAX_LINE_BYTES = 1 MiB), bounded session event channels to
-        // SESSION_EVENTS_CAP = 2048 via try_send (dropping lagged stream
-        // Watch/non-awaited Value events and evicting sessions stalled on
-        // control/reply events), and added WRITE_TIMEOUT to Session::send. Pins:
-        // graphix-compiler
-        // rt::debug::tests::{bounded_lines_rejects_oversized_and_handles_crlf_chunks,send_times_out_on_stalled_peer},
-        // graphix-tests shared
-        // cr_w2e::debugger_rejects_oversized_line_and_bounds_stalled_client_queue.
         let mut lines = BoundedLines::new(rd, MAX_LINE_BYTES);
         let (tx, events) = mpsc::channel(SESSION_EVENTS_CAP);
         let attached = Attached { gx: self.gx.clone(), id: SessionId::new() };

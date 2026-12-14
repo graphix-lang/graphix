@@ -291,25 +291,6 @@ impl<Q: Reply> Handler<Q> {
 
     /// Take the function's value when its argument fires or changes.
     pub fn set_fn(&mut self, ctx: &mut ExecCtx<'_>, f: Option<Value>, fired: bool) {
-        // XCR gemini for gemini: [bug/high] `Handler::set_fn` only stores `self.pid` and
-        // calls `SlotSite::redecide` when `fired` is true, while `Serve::update` and
-        // `PublishRpc::update` pass `seam_arg`'s `tv.is_fired()` as `fired`. This
-        // breaks two ordinary server lifecycles across `tcp::serve`, `http::serve`, and
-        // `sys::net::publish_rpc`: (1) entering a server inside a `select` arm after
-        // cycle zero with a fired `#addr` and a standing outer `#handler` leaves
-        // `self.pid` absent in the store, so the server accepts connections and hangs
-        // every request in `Handler::pending` forever; (2) waking a slept server arm
-        // after `#handler` changed while asleep delivers `Tag::MOVED` (`fired ==
-        // false`), so the restarted server silently invokes the stale previous handler
-        // and keeps its stale fork verdict. Update `self.pid` whenever `f` is `Some(v)`
-        // and either `fired` is true or `ctx.rt.store_value(&self.pid).as_ref() !=
-        // Some(&v)`, and reset `Handler::fork` whenever the stored function value
-        // changes. probe:
-        // design/review-2026-12-12/repro/c-cost-misc-handler-set-fn-standing-wake.gx
-        // (c-cost-misc-02)
-        // 2026-12-13 gemini: Updated Handler::set_fn to deliver self.pid on fired ||
-        // changed and bump fn_gen + redecide fork whenever function value changes;
-        // pinned in lang::cr_w2c::c_cost_misc_02_handler_set_fn_standing_and_wake.
         if let Some(v) = f {
             let changed = ctx.rt.store_value(&self.pid).as_ref() != Some(&v);
             if fired || changed {
@@ -357,26 +338,6 @@ impl<Q: Reply> Handler<Q> {
                 ctx.apply_deferred();
             }
         }
-        // XCR gemini for gemini: [bug/high] `Handler::set_fn` calls `SlotSite::redecide`
-        // when `#handler` changes while `Handler::running` still holds in-flight
-        // requests bound to the previous handler. `Handler::update` then passes that
-        // slice to `branch::fork_instances`, which immediately re-latches `SlotSite`'s
-        // one-shot `Siblings` verdict from the old (or mixed) requests. Subsequent
-        // requests bound to a dependent new handler (sharing state via `ByRef`/`Deref`
-        // or calling an `Ordered` builtin) then fork in parallel under default `Auto`
-        // mode, silently diverging from serial execution and panicking under
-        // `GRAPHIX_PAR_AUDIT=1`. Tag each `Request` with a handler generation bumped
-        // when the function value changes, run `Handler::running` serially while any
-        // older-generation request remains in flight, and reset `Handler::fork` so
-        // `branch::fork_instances` only decides and forks over homogeneous
-        // current-handler requests (or verify matching `CallSite::bound_def` inside
-        // `branch::fork_instances`). probe:
-        // design/review-2026-12-12/repro/c-cost-misc-handler-stale-fork-verdict.gx
-        // (c-cost-misc-01)
-        // 2026-12-13 gemini: Tagged Handler requests with fn_gen, applied deferred
-        // compile work after Request::new, and ran mixed-generation Handler::running
-        // serially with fork.redecide(); pinned in
-        // lang::cr_w2c::c_cost_misc_01_handler_mixed_gen_no_stale_fork_verdict.
         let homogeneous = self.running.iter().all(|(r, _)| r.fn_gen == self.fn_gen);
         let answers = if homogeneous {
             branch::fork_instances(

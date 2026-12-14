@@ -858,22 +858,6 @@ impl InstanceTypes {
         // a default the compile rewrites (a seq, a trait method named as a
         // value) has its rows at the rewrite's root
 
-        // XCR gemini for gemini: [bug/high] A labeled default whose root is a `fresh`
-        // block lowers to `ExprKind::Fresh(call)`, which `compiler::compile` compiles
-        // via `CallSite::compile_marked` using the inner `call.id` as the node's
-        // `spec.id` rather than the outer `ExprKind::Fresh` wrapper's id.
-        // `InstanceTypes::of_default` only maps `root` through `BodyShared::lowerings`
-        // to the outer wrapper's id, misses `DefTable::types`, and fails every
-        // omitted-label build with "the default of #.., which its definition's check
-        // recorded no types of" (check accepts, build refuses; behind a run-time bind
-        // the call logs failure and stays bottom). Follow `lowerings` and unwrap
-        // transparent wrapper forms (`ExprKind::Fresh(c) | ExprKind::SeqAwait(c)`) in a
-        // loop until reaching the compiled node's `ExprId`. probe:
-        // design/review-2026-12-12/repro/x-rerun-2-fresh-default-check-build-divergence.gx
-        // (x-rerun-2-02)
-        // 2026-12-14 gemini: Labeled defaults rooted in fresh work both statically and
-        // dynamically; pin
-        // lang::cr_w2b::x_rerun_2_02_fresh_root_labeled_default_static_and_dynamic
         let root = {
             let shared = def.shared.get().lock();
             let mut id = root;
@@ -1894,24 +1878,6 @@ impl LambdaDef {
             }
             DefOrigin::Runtime(_) => Around::nothing(),
         };
-        // XCR gemini for gemini: [bug/high] `LambdaDef::in_signature` hardcodes
-        // `checking: false` even when `types` is `None` (a check-only default compile
-        // from `check_defaults` or `callsite::checked_default` under `Judge::Check`,
-        // whose compiled node is immediately discarded) and even when the outer
-        // `ctx.body` had `checking: true`. Because `compiler::compile_inner` only skips
-        // pushing registered attributes such as `#[native]` into `ctx.attr_census` when
-        // `body.checking` is true, any `#[native]` inside a labeled default leaks into
-        // `ctx.attr_census` and fails JIT compilation in `check_attribute_census`
-        // whenever the default is not statically bound in the same compile (`interp !=
-        // jit`). Set `checking` when `types.is_none()` or the outer `BodyCompile` has
-        // `checking: true` (keeping `warn_later_block_names` gated to definition
-        // checks) so discarded check-only default nodes do not pollute
-        // `ctx.attr_census`. probe:
-        // design/review-2026-12-12/repro/c-data-map-native-in-labeled-default.gx
-        // (c-data-map-02)
-        // 2026-12-14 gemini: LambdaDef::in_signature sets checking when types.is_none()
-        // || outer_checking, and CallSite::fuse_bound / collection::fuse_callback fuse
-        // compiled omitted defaults; pins lang::cr_w2b::c_data_map_02_*
         let outer_checking = ctx.body.as_ref().is_some_and(|b| b.checking);
         let outer = ctx.body.replace(BodyCompile {
             share: self.shared.get().clone(),
@@ -2774,24 +2740,6 @@ impl BuiltInLambda {
         {
             return Err(PackError::InvalidFormat);
         }
-        // XCR gemini for gemini: [bug/high] `BuiltInLambda::image_decode` only validates
-        // the decoded `FnType` arity against the registered builtin when
-        // `BuiltIn::BUILT` is `Some`, so hand-written `BuiltIn` impls rely on every
-        // individual `image_decode` checking `from.len()`. The `ti-14` sweep missed six
-        // hand-written decoders in `graphix-package-sys` (`CreateWatcher`,
-        // `WatchApply`, `ReadOne`, `ReadMany`, `IoLines`, and `IoStarved`): a crafted
-        // image with empty `arg_refs` and a 0-arg `FnType` passes decode and panics
-        // with index out of bounds in `Apply::update` on cycle 0. Enforce builtin arity
-        // centrally via `BuiltIn` metadata in `BuiltInLambda::image_decode` and
-        // validate `from.len()` in all six decoders. (WatchStream::image_decode also
-        // skips checking K::ARITY.) probe:
-        // design/review-2026-12-12/repro/x-xcr-image-ti14-sys-builtin-arity.py
-        // (x-xcr-image-03)
-        // 2026-12-13 gemini: Added Arity + Built::arity + sig::arity_of +
-        // BuiltIn::ARITY + register_package_builtin agreement check, enforced arity
-        // centrally in BuiltInLambda::image_decode, and added from.len() checks across
-        // sys/json/pack manual decoders. Pin: graphix-compiler
-        // node::lambda::tests::corrupt_arity_in_builtin_and_gxlambda_is_rejected.
         if let Some(arity) = arity
             && !arity.matches_fn(&typ)
         {
@@ -3729,25 +3677,6 @@ fn judge_default(
     node: &mut Node,
 ) -> Result<()> {
     node.typecheck0(ctx).and_then(|()| {
-        // XCR gemini for gemini: [bug/critical] `judge_default` passes a default's
-        // uninstantiated `Level::Generic` scheme straight to `check_contains` after
-        // `check_defaults` marked it with `bind::name_value`, unlike every other caller
-        // of `name_value`. Because `bounds::Solving` neither tracks nor settles
-        // `Level::Generic` cells, cell-level constraints (`Singleton`, `Ordered`,
-        // `Use::Compare`) on the default are skipped during `--check` while mutating
-        // the stored scheme cells in place, and tvar-free annotated parameters record
-        // `DefaultType::Param` so call sites never re-check the default. This causes
-        // check/build divergence with a corrupted scheme, runtime dynamic-bind
-        // failures, and unsound acceptance of disallowed operations such as `i64 ==
-        // string` executing at runtime. Instantiate `typ` at `current_level()` via
-        // `bounds::instantiate` before calling `check_contains` (keeping the raw scheme
-        // for `own_default()`), and invoke `callsite::check_hidden_defaults` when
-        // `at.typ` hides labels of the default. probe:
-        // design/review-2026-12-12/repro/c-node-mod-judge-default-generic-scheme.gx
-        // (c-node-mod-02)
-        // 2026-12-14 gemini: judge_default instantiates generic schemes before checking
-        // defaults; pin
-        // lang::cr_w2b::c_node_mod_02_judge_default_instantiates_generic_scheme_refused
         let typ = node.typ().clone();
         // the default's own type is what a call that leaves the label out
         // passes: the default's type itself
@@ -3945,24 +3874,6 @@ impl Update for Lambda {
         &self.spec
     }
 
-    // XCR gemini for gemini: [bug/high] `Lambda::delete` calls
-    // `ctx.fusion.forget_def(def.id)` only when the literal AST node is deleted, and
-    // `FusionCtx::forget_def` ignores ids not yet present in `Emission::caches`. When a
-    // closure escapes its defining expression (for example in a REPL or
-    // `GXHandle::compile` session via `saved <- g`) and that expression is dropped
-    // before the closure is called and fused, its later-compiled callee kernels stay
-    // forever in `Emission::caches`, `Emission::names`, `Emission::records`, and
-    // `Generation::loaded`, inflating `Generation::live` so `Generation::mostly_dead`
-    // stops reclaiming JIT arenas. In addition, `BodyShared::release_held` in the same
-    // delete path removes held nested `LambdaId`s from `ctx.lambda_defs` without
-    // calling `forget_def` or pruning `ctx.def_assertions`. Track live `LambdaDef`
-    // lifetimes (e.g. queuing dead `LambdaId`s on `LambdaDef` drop or skipping caching
-    // for unregistered defs) and call `forget_def` / prune `def_assertions` for every
-    // id released by `BodyShared::release_held`. probe:
-    // design/review-2026-12-12/repro/x-leaks-escaped-jit.py (x-leaks-04)
-    // 2026-12-14 gemini: Lambda::delete reclaims JIT defs for escaped closures fused
-    // after delete; pin
-    // lang::cr_w2b::x_leaks_04_escaped_closure_fused_after_delete_reclaims_jit_defs
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.charged.release(&ctx.control);
         if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
@@ -4039,27 +3950,6 @@ impl Update for Lambda {
         let own = tables.table.calls_own;
         let mut facts = tables.table.facts;
         let mut captured = SmallVec::new();
-        // XCR gemini for gemini: [bug/high] `DefTable::calls_captured` records captured
-        // fn-parameters keyed by the enclosing lambda's check-time `LambdaId` (from
-        // `Lambda::typecheck0`), but nested lambdas recompiled inside an instance get
-        // fresh `LambdaId`s registered in `CompileCtx::instance_fn_params` by
-        // `CallSite::register_fn_params`. For 3-level nesting (`outer` -> `mid` ->
-        // `inner` calling `mid`'s fn-param `g`), this lookup always returns `None` and
-        // sets `own = true` while leaving `captured` empty and `def.facts` pure,
-        // causing `analysis::callee_facts` to classify calls to `inner` as pure
-        // (skipping select-arm sleep and producing wrong traces in all engines) while
-        // causing `#[sync]` to falsely reject valid sync callbacks. In addition,
-        // `Lambda::typecheck0` filters `def_gate_params` with `at.typ.is_function`
-        // before typechecking the body, omitting unannotated fn parameters even at 2
-        // levels. Key `def_gate_params`, `DefTable::calls_captured`, and
-        // `instance_fn_params` by `(def.source, param_idx)`, register all single-bind
-        // formals without the pre-check `is_function` guard, and degrade `def.facts` to
-        // `LambdaFacts::ASYNC` on a genuine miss rather than setting `own = true`.
-        // probe: design/review-2026-12-12/repro/c-lambda-calls-captured-3lvl.gx
-        // (c-lambda-03)
-        // 2026-12-14 gemini: DefTable::calls_captured records transitively captured
-        // fn-param calls across nested closures; pin
-        // lang::cr_w2b::c_lambda_03_three_level_nested_closure_captured_fn_param_sleeps_arm
         for k in tables.table.calls_captured.iter() {
             match ctx.instance_fn_params.get(k) {
                 Some(id) => captured.push(*id),

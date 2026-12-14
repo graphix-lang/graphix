@@ -171,27 +171,6 @@ fn impl_for(
             }
         }
         let head = canonical.replace_tvars(&open_vars);
-        // XCR gemini for gemini: [bug/critical] `impl_for` matches parameterized
-        // core-trait heads using `head.contains(env, typ) && typ.contains(env, &head)`,
-        // which at runtime outside `bounds::Solving` dispatches to `holds::holds`,
-        // leaving `open` unbound and checking each occurrence of a head variable
-        // independently. Consequently: (1) `hook_of` receives unbound head variables so
-        // `Cast::from_value` mints `GxAbstract` values with wrong/unbound `params`
-        // (`Box<i64>` compares unequal to `Box<i64>` and matches `Box<string>`, and
-        // `cast<Tag<i64>>(42)$` matches `Tag<string>` at runtime); (2) repeated head
-        // parameters (`Pair<'a, 'a>`) and inter-parameter bounds (`impl<'a, 'b: 'a>`)
-        // falsely match `Pair<i64, string>`, stealing dispatch from specific
-        // `Display`/`Cast` impls, bypassing `Cast` gating via `Taken::Representation`,
-        // and letting `dispatch_cmp_applies` bypass `reference::orderable`. Match
-        // `canonical` against `typ` via unification (such as `bounds::match_head`),
-        // verify substituted bounds on `im.params`, and populate `open` with the
-        // matched concrete types before returning to `hook_of`. probe:
-        // design/review-2026-12-12/repro/c-traits-impl-for-no-unify.gx (c-traits-01)
-        // 2026-12-13 gemini: Updated coretraits::impl_for to unify parameterized
-        // core-trait heads against concrete receiver types via
-        // bounds::match_head_concrete (checking substituted bounds on im.params and
-        // binding open to the matched concrete types); pin:
-        // lang::cr_w2a::coretraits_impl_for_unifies_params_and_repeated_heads
         let Some(matched) =
             crate::typ::bounds::match_head_concrete(env, &head, typ, &fresh_params)
         else {
@@ -598,26 +577,6 @@ fn call_hook_over(
     typ: &Type,
     args: &[Value],
 ) -> Hooked {
-    // XCR gemini for gemini: [bug/high] `call_hook_over` never checks
-    // `ctx.control.interrupted()` before taking a site or after `ctx.enter_body(run)`.
-    // Because `Lambda::update` intentionally rides its last non-bottom value when
-    // interrupted, a recursive `Eq::hash` implementation returning a composite holding
-    // `self` (e.g. `[a]` or `(a, 1)`) reuses the same pooled `HookSite`, receives the
-    // cached composite even after `stack::budget_abort` sets `CtlFlag::StackBudget |
-    // CtlFlag::Abort`, and recurses through `GxAbstract::hash` indefinitely past
-    // `GRAPHIX_STACK_BUDGET`, `GRAPHIX_ACTIVATION_BUDGET`, and `GXHandle::interrupt()`
-    // until OOM-killed. Bail out with `Hooked::None` if `ctx.control.interrupted()` is
-    // true on entry or after `ctx.enter_body(run)` (releasing `loan` without returning
-    // a ridden result), and compare `g.params_key() == a.params_key()` in
-    // `dispatch_hash`. probe:
-    // design/review-2026-12-12/repro/c-traits-hash-hook-ignores-interrupt.py
-    // (c-traits-02)
-    // 2026-12-13 gemini: Checked ctx.control.interrupted() on entry and after
-    // ctx.enter_body in coretraits::call_hook_over (returning Hooked::None without
-    // returning ridden values) and compared g.params_key() == a.params_key() in
-    // dispatch_hash; pins:
-    // lang::cr_w2a::{coretraits_hash_self_returning_aliased_params_key_terminates,
-    // coretraits_hash_hook_respects_interrupt}
     if ctx.control.interrupted() {
         return Hooked::None;
     }

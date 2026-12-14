@@ -734,28 +734,6 @@ impl Type {
     /// where `reaching` admits `Any`: there the test would take a value of
     /// another type with the same runtime form for its own.
     pub fn ref_over_any(&self, env: &Env, reaching: &Type) -> bool {
-        // XCR gemini for gemini: [bug/critical] `Type::ref_over_any` has five soundness
-        // gaps that let `select` type tests match untagged references or parameterized
-        // Rust-backed abstracts through `Any`, bypassing static typing and panicking
-        // the JIT runtime or corrupting typed containers. Its `expand` helper performs
-        // only a single-hop `lookup_ref` (missing two-hop aliases to `Any`), omits
-        // `Type::Primitive` values intersecting `SHARED_PRIMS` (`array`, `error`,
-        // `map`, `Primitive`), omits `Type::App` (such as `'c: Collection` with
-        // `'c<Any>`), exits `false` on unbound rigid `TVar`s via `deref_cloned()`
-        // instead of checking `typed_bounds` (or conservatively treating unbounded
-        // rigid vars as `Any`), and ignores parameterized Rust-backed abstracts
-        // (`!params.is_empty() && !env.abstract_reps.contains_key(id)`, e.g.
-        // `db::Tree<K, V>`) whose runtime representation carries only an id. Chase
-        // heads through `resolved_head`, walk `typed_bounds` (treating unbounded rigid
-        // vars as `Any`) on unbound `TVar`s, handle `Type::App` and `SHARED_PRIMS`
-        // containers (`Array`/`Error`/`Map`), memoize visited pairs, and reject
-        // parameterized Rust-backed abstracts wherever `reaching` admits `Any`. probe:
-        // design/review-2026-12-12/repro/t-cast-ref-over-any-unsound.sh (t-cast-02)
-        // 2026-12-13 gemini: Closed all five Type::ref_over_any gaps (aliases,
-        // primitive containers, rigid/bound TVars, Fn, Rust-backed parameterized
-        // abstracts) and added test_rep_collision/rep_collision_open_only. Pins:
-        // typ::cast::tests::ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts,
-        // lang::cr_select_cast::error_prim_holding_mut_ref_test_refused.
         fn widen_tvars(t: &Type) -> Option<Type> {
             ensure_sufficient(|| match t {
                 Type::TVar(_) => Some(Type::Any),
@@ -1026,30 +1004,6 @@ impl Type {
     /// runs.
     #[doc(hidden)]
     pub fn holds_abstract(&self, env: &Env) -> bool {
-        // XCR gemini for gemini: [bug/high] `Type::Primitive(p)` intersecting
-        // `SHARED_PRIMS | Typ::Abstract` (`array`, `error`, `Primitive`, `NotNull`,
-        // `Typ::Map`) can hold arbitrary `Any` elements—including abstract values with
-        // custom `Eq`/`Ord`/`Display`, references, and functions—yet `holds_abstract`,
-        // `holds_unknown_in`, `reaches_out`, `compared_ref`, and `map_refs` all omit it
-        // (and `fusion::lowering::map_key_holds_abstract` omits `Typ::Map`). As a
-        // result, `Equality::of` (`node::op`) and `fusion::lowering::meets_abstract`
-        // skip value hooks on `array`/`error` values (breaking custom `Eq`/`Ord`,
-        // causing interp/JIT divergence on `Display` and `Map<error, _>`, and allowing
-        // `par_loop::run` and `analysis` fork checks to treat them as
-        // abstract/ref-free). Likewise, aliased place references inside `array`/`error`
-        // compare `false` under `==`, `r == ar` (`ar: [array, &i64] = [r]`) wrongly
-        // evaluates to `true`, moving place refs go unwatched, and `<` or `Map<array,
-        // _>` silently orders references instead of rejecting them. Handle
-        // `Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract)` as `true`
-        // in `holds_abstract`, `holds_unknown_in`, `reaches_out`, and `compared_ref`,
-        // route it through `map_any_refs` in `map_refs`, and return `true` for
-        // `Typ::Map` in `map_key_holds_abstract`. probe:
-        // design/review-2026-12-12/repro/t-cast-prim-array-hooks-refs.sh (t-cast-03)
-        // 2026-12-13 gemini: Included SHARED_PRIMS | Typ::Abstract in holds_abstract,
-        // holds_unknown_in, reaches_out, compared_ref, and map_refs
-        // (map_key_holds_abstract in fusion/lowering.rs is owned by Wave 2-B). Pins:
-        // typ::cast::tests::primitive_shared_prims_report_abstract_unknown_and_strip_marked_abstract,
-        // lang::cr_select_cast::primitive_array_and_error_honor_hooks_and_aliased_place_refs.
         self.holds(env, &mut Verdicts::judging(Judgment::HoldsAbstract), &|t| match t {
             Type::Abstract { .. } | Type::Any => Some(true),
             Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
@@ -1235,23 +1189,6 @@ impl Type {
         g: &abstract_value::GxAbstract,
         v: &Value,
     ) -> Cast {
-        // XCR gemini for gemini: [bug/high] The `abstract_value::MAX_DEPTH` cycle guard
-        // in `Type::cast_out_abstract` lives on the local `CastCx` (reset to 0 on every
-        // re-entrant `cast<T>(..)` call inside a `Cast` hook), and
-        // `Type::cast_abstract` has no depth guard around `abstract_value::from_value`.
-        // A re-entrant `Cast` impl (such as `from_value = |v| cast<Loop>(v)` or
-        // `to_value` calling `cast`) bypasses `MAX_DEPTH`, recursively compiles fresh
-        // `HookSite` node graphs inside a single uninterruptible cycle, hangs past
-        // interrupts, and leaks memory at ~400 MB/s until OOM. Track cast recursion
-        // depth in a thread-local `Cell<usize>` with an RAII restore guard across both
-        // `cast_out_abstract` (wrapping `to_value` and its recursive `cast_int`) and
-        // `cast_abstract` (wrapping `abstract_value::from_value`), returning
-        // `InvalidCast` past `MAX_DEPTH`. probe:
-        // design/review-2026-12-12/repro/t-cast-cast-reentrant-oom.gx (t-cast-08)
-        // 2026-12-13 gemini: Guarded cast_abstract re-entry with thread-local
-        // CAST_ABSTRACT_DEPTH capped at MAX_DEPTH so cyclic Cast::from_value returns
-        // InvalidCast cleanly. Pin:
-        // lang::cr_select_cast::reentrant_cast_returns_invalid_cast_cleanly.
         let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
         if depth >= abstract_value::MAX_DEPTH {
             return Err(self.cast_fail(
@@ -1348,37 +1285,6 @@ impl Type {
                 cx.transparent = false;
                 return Err(self.cast_fail("a constraint", v));
             }
-            // XCR gemini for gemini: [bug/high] Under `CastInput::Marked` (`pack::read`
-            // and `db`), `Type::cast_inner` returns decoded values verbatim for
-            // `Type::Any` (and `Type::Bottom` / unbound `Type::TVar`) without stripping
-            // or rejecting `rep::Kind::Abstract` wire tags (`[AMARK, name, data]`).
-            // Reading packed abstract values into any `Concrete + NoError` container
-            // holding `Any` (such as `Array<Any>`, `{x: Any}`, or `Map<string, Any>`)
-            // leaks raw `Kind::Abstract` arrays into live Graphix, violating the
-            // invariant that live abstracts remain `GxAbstract`: the leaked value
-            // prints as `M(42)` yet fails `== M(42)`, matches no `select` arm other
-            // than `_`, and fails `cast<i64>` despite `impl Cast for M {}`. Similarly,
-            // `abstract_value::to_marked_data` tags nested abstracts returned by a
-            // custom `Cast::to_value` so `pack::read` passes a raw `Kind::Abstract`
-            // into `Outer::from_value(v: Any)`, breaking `cast<i64>(v)` that succeeds
-            // under `json`/`toml`/`sys::net`. Decide whether `Type::Any` on
-            // `CastInput::Marked` should recursively strip `Kind::Abstract` to its
-            // inner data or reject it with `InvalidCast`, and whether nested abstracts
-            // inside custom `from_value` data in `pack`/`db` should match `Form::Data`.
-            // probe: design/review-2026-12-12/repro/t-rep-kind-abstract-leak-any.gx
-            // (t-rep-04)
-            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — recursively strip
-            // rep::Kind::Abstract wire markers to their inner data when casting into
-            // Type::Any (and Bottom/unbound TVar) under CastInput::Marked, and align
-            // abstract_value::to_marked_data with Form::Data for custom
-            // Cast::from_value so nested abstracts are written bare (matching
-            // json/toml/sys::net).
-            // 2026-12-13 gemini: Recursively stripped Kind::Abstract wire markers into
-            // inner data for Type::Any/Bottom/unbound TVar under CastInput::Marked and
-            // aligned custom Cast::to_value/from_value via
-            // ValueHookDispatch::read_as_rep and Forms::KeepBareAbstract. Pins:
-            // typ::cast::tests::primitive_shared_prims_report_abstract_unknown_and_strip_marked_abstract,
-            // lang::cr_select_cast::pack_read_any_strips_abstract_marker_and_custom_cast_sees_bare_nested.
             Type::Bottom | Type::Any => {
                 cx.transparent = false;
                 return Ok(if cx.input == CastInput::Marked {
@@ -1884,23 +1790,6 @@ impl Type {
             // (`Choice`). An infinity a finite value overflows to comes after
             // every group.
             Type::Set(ts) => {
-                // XCR gemini for gemini: [bug/high] The `Type::Set` memoization cache
-                // `cx.read` in `Type::cast_inner` is keyed only by
-                // `(ts.as_ptr().addr(), v_addr, cx.holds)` and omits whether `src` is
-                // present (and the resulting `(array, array_converts)` flags derived
-                // from `src_head`). When an earlier union member drops `src` to `None`
-                // (such as a tuple member reading an unmarked array element), caches a
-                // tuple reading for a nested union `U`, and fails on a later element, a
-                // subsequent union member that preserves `src` (such as `List<U>`) hits
-                // the poisoned cache entry and returns the wrong variant/shape. Include
-                // `src.is_some()` (or the resolved `(array, array_converts)` state from
-                // `src_head`) in the `cx.read` cache key. probe:
-                // design/review-2026-12-12/repro/t-cast-set-memo-src-poison.gx
-                // (t-cast-04)
-                // 2026-12-13 gemini: Included source-type presence in CastCx::read
-                // memoization keys so failed src-constrained members never poison later
-                // List/Set members. Pin:
-                // lang::cr_select_cast::cast_set_memo_does_not_poison_list_after_failed_tuple.
                 let (array, array_converts) = match rep::array_elems(v) {
                     None => (false, false),
                     Some(_) if cx.input == CastInput::Marked => (true, true),
@@ -1986,25 +1875,6 @@ impl Type {
                 )))
             };
             let inner = || rep.instantiate_with(params);
-            // XCR gemini for gemini: [bug/critical] When `wrapped` is true and `self` is
-            // `Transparent`, `Type::cast_abstract` instantiates the inner representation,
-            // strips `Type::Ref` via `rep_head`, and calls `t.cast_abstract` directly
-            // instead of routing back through `Type::cast_int`. This bypasses both
-            // `CastCx::hist` (causing infinite recursion and a stack-overflow abort on
-            // contractive recursive `Transparent` aliases such as `type Loop =
-            // Transparent<Loop>` under `json::read` or `toml::read`, whereas
-            // `cast<Loop>(1)` cleanly returns `InvalidCast`) and `stack::ensure_sufficient`
-            // (letting finite deep `Transparent` chains overflow the stack). Guard
-            // `Type::cast_abstract` with `stack::ensure_sufficient` and preserve
-            // `CastCx::hist` cycle detection across `Transparent` unwrapping so recursive
-            // non-consuming `Transparent` types return `InvalidCast` instead of aborting.
-            // probe: design/review-2026-12-12/repro/x-stack-transparent-cast-loop.gx
-            // (x-stack-01)
-            // 2026-12-13 gemini: Cleared cx.transparent across Transparent::from_value
-            // recursion and guarded cast_abstract with ensure_sufficient so cyclic
-            // Transparent<T> under json::read returns InvalidCast without stack overflow.
-            // Pin:
-            // lang::cr_select_cast::recursive_transparent_json_read_returns_invalid_cast.
             if wrapped && *id == AbstractId::transparent() {
                 let prev = mem::replace(&mut cx.transparent, true);
                 let payload = inner().cast_int(env, cx, None, v);
@@ -2420,36 +2290,6 @@ impl Type {
                 r
             }
             Type::Primitive(t) => rep::kind(v).is_none() && t.contains(Typ::get(&v)),
-            // XCR gemini for gemini: [bug/critical] `IsAFlags::MatchAbstract` (passed by
-            // `PatternNode::shape_matches` and `graphix_inferred_type_matches` for
-            // every inferred select arm predicate) breaks runtime type-checking in both
-            // `Value::Abstract` branches of `Type::is_a_int_inner`. In the `GxAbstract`
-            // branch it skips checking `g.params` against `params`, and because
-            // `Select::update` eagerly evaluates every guarded arm whose
-            // `shape_matches` returns true even when an earlier arm matched, a `W<&mut
-            // string>` or `Box<string>` enters a later guarded arm narrowed to `W<&mut
-            // i64>` or `Box<i64>`, writing wrong types into slots and panicking
-            // `FusedKernel`. In the non-`GxAbstract` branch it bypasses the `a.id()`
-            // UUID check and accepts any `Value::Abstract` (references, lambdas,
-            // markers, or unrelated Rust-backed abstracts like `sys::io::Stdout`) even
-            // for a Graphix-backed abstract or `sys::io::CursorMut`, causing interp/JIT
-            // divergence or panicking Interp. Remove `IsAFlags::MatchAbstract` from the
-            // non-`GxAbstract` arm (requiring `!env.abstract_reps.contains_key(id)` and
-            // matching `a.id()`) and enforce `GxAbstract` parameter checks strictly on
-            // inferred arm predicates too. probe:
-            // design/review-2026-12-12/repro/t-cast-match-abstract-unsound.sh
-            // (t-cast-01)
-            // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 3 —
-            // make select arm guards strictly sequential in Select::update (never bind
-            // or evaluate arm i's guard when an earlier arm 0..i-1 already matched and
-            // passed its guard) and delete IsAFlags::MatchAbstract so runtime is_a
-            // always checks GxAbstract params and Rust abstract UUIDs.
-            // 2026-12-13 gemini: Deleted IsAFlags::MatchAbstract and switched
-            // shape_matches and graphix_inferred_type_matches to plain Type::is_a so
-            // abstract parameter invariants and GxAbstract tags are always verified.
-            // Pins:
-            // typ::cast::tests::is_a_rejects_bottom_and_strictly_checks_abstracts,
-            // lang::cr_select_cast::inferred_abstract_predicate_strictly_checks_params_and_non_gx_abstract.
             Type::Abstract { id, params } => match v {
                 Value::Abstract(a) => {
                     match a.downcast_ref::<crate::abstract_value::GxAbstract>() {
@@ -2573,31 +2413,6 @@ impl Type {
                 Value::Abstract(a) if AbstractTypeRegistry::is_a(a, "lambda") => true,
                 _ => false,
             },
-            // XCR gemini for gemini: [bug/critical] In a non-strict
-            // `Type::is_a_int_inner` walk (select type tests), `Type::Bottom` returns
-            // `true` for every runtime value, matching any value at a `_` position
-            // inside a typedef body such as `type AnyErr = Error<_>`, `type C =
-            // Array<_>`, or recursive `type B = [`Node(B), `Box(Array<_>), `Leaf]`.
-            // Because neither `Solving::tested` nor `Type::blind_bottoms` expands
-            // `Type::Ref`, select narrowing (`Solving::both_in`, and `ti-01`'s
-            // `Solving::has_untestable_form`/`Solving::leaks_form` in
-            // `Solving::paired`) treats the typedef's `Type::Bottom` as uninhabited
-            // rather than an untestable wildcard. This lets an `Error<string>` or
-            // `Array<i64>` pass the runtime test while statically narrowing to `Bottom`
-            // (flowing into `i64` or `Array<string>`), panicking `FusedKernel` or
-            // aborting with UB via a misaligned `ArcStr` pointer dereference (`0x2a`).
-            // Return `false` for `Type::Bottom` in `Type::is_a_int_inner` (syntactic
-            // `_` and unbound test variables are already blinded to `Type::Any` by
-            // `Solving::tested` and `Type::blind_bottoms`), and avoid unwrapping
-            // top-level `Type::Ref` in `PatternNode::compile_int_inner` before blinding
-            // so top-level and nested typedef `_` behave consistently. probe:
-            // design/review-2026-12-12/repro/x-xcr-bounds-ti01-bottom-typedef-ub.gx
-            // (x-xcr-bounds-01)
-            // 2026-12-13 gemini: Made Type::Bottom return false in is_a_int
-            // unconditionally and preserved top-level Type::Ref in PatternNode::compile
-            // so Bottom-containing typedefs never match runtime values. Pins:
-            // typ::cast::tests::is_a_rejects_bottom_and_strictly_checks_abstracts,
-            // lang::cr_select_cast::bottom_inside_typedef_body_never_matches_at_runtime.
             Type::Bottom => false,
             Type::Set(ts) => ts.iter().any(|t| t.is_a_int(env, hist, flags, v)),
         }
@@ -2984,18 +2799,6 @@ fn generic_holder_lower(tv: &TVar) -> Option<Type> {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `shallow_child` and `shallowify` recurse mutually
-// through `Type::cow_children` without `stack::ensure_sufficient` whenever
-// `child_verified` is true (`Type::Variant`, `Type::Tuple`, `Type::Struct`, and
-// `Type::Error`, unlike `Array`/`List`/`Map` which go through guarded `shallow_part`).
-// A flat chain of 10,000 tuple, struct, or variant `let` bindings passes `--check`
-// cleanly and aborts the runtime thread with a stack overflow on the first consult of a
-// `select` over it. Wrap `shallow_child` and `shallowify` in
-// `stack::ensure_sufficient`. probe:
-// design/review-2026-12-12/repro/x-stack-select-deep-composite.sh (x-stack-03)
-// 2026-12-13 gemini: Wrapped shallow_child and shallowify in ensure_sufficient so
-// deeply nested composite discriminants never overflow the stack. Pin:
-// typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
 fn shallow_child(
     env: &Env,
     pp: &Type,
@@ -4162,48 +3965,6 @@ fn rep_collision(
                         (rust_backed && !same)
                             .then(|| Indiscernible::Pair(a.clone(), b.clone()))
                     }
-                    // XCR gemini for gemini: [bug/high] `rep_collision` compares `ByRef`
-                    // referents and `Type::Fn` with `==` (`TVar::eq`, which equates any
-                    // two distinct unbound cells `'a == 'b`), and Rust-backed `Abstract`
-                    // params with `union_identical` (also affected by `(ti-07)`),
-                    // missing runtime-form collisions on distinct unbound/rigid TVars.
-                    // Repro: `let eq = |x: [&'a, &'b], y: [&'a, &'b]| x == y; let a = 1;
-                    // let b = "hi"; let x: [&i64, &string] = &a; let y: [&i64, &string]
-                    // = &b; eq(x, y)` passes `Discernible` via `hold_declared_in` ->
-                    // `holds_sealed` and runs on indiscernible `[&i64, &string]`. Use
-                    // `strictly_identical` (or fixed `union_identical` once `(ti-07)` is
-                    // fixed) instead of `x == y` for `ByRef`/`Fn` and check `Abstract`
-                    // params accordingly. (ti-22)
-                    // 2026-12-10 gemini: Replaced raw Type::eq (TVar::eq) in
-                    // rep_collision for ByRef/Fn and union_identical for Rust-backed
-                    // Abstract params with strictly_identical so distinct unbound/rigid
-                    // TVars report runtime-form collisions, and check individual union
-                    // members before pairwise rep_collision in rep_ambiguity so
-                    // unordered function/reference unions report Unordered rather than
-                    // Pair. Regression tests: graphix-types
-                    // typ::cast::tests::rep_collision_distinguishes_unbound_tvars_in_byref_fn_and_rust_abstract
-                    // and graphix-tests
-                    // lang::cast_trait::{discernible_refuses_distinct_tvar_byref_union,
-                    // discernible_refuses_distinct_tvar_fn_union,
-                    // discernible_refuses_distinct_tvar_rust_abstract_union}.
-                    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] Narrow fix for ti-22:
-                    // `rep_collision` compares `ByRef` referents, `Type::Fn` types, and Rust-backed `Abstract`
-                    // parameters with `setops::strictly_identical`, which runs with `env: None` and `expanding:
-                    // None` (and `Identity::same_inner` also omits `Type::app_filled`). Transparent structural
-                    // type aliases such as `type A = i64` are never expanded, so valid unions mixing an alias
-                    // with its target inside `&T`, `fn(...)`, or parameterized Rust-backed abstracts like
-                    // `db::Tree<K, V>` (e.g. `[(&A, [i64, null]), (&i64, [i64, string])]`) are wrongly refused
-                    // by `Discernible` (`==`, maps, casts) and trait dispatch as runtime-form collisions.
-                    // Replace `strictly_identical` at these three arms of `rep_collision` with an env-aware
-                    // strict identity helper (`Pairing::Strict` with `env: Some(env)`, alias expansion, and
-                    // `Type::app_filled`, setting `seen.env_read = true`) so distinct unbound/rigid `TVar`s
-                    // still collide while transparent aliases do not. probe:
-                    // design/review-2026-12-12/repro/t-setops-rep-collision-alias.gx
-                    // 2026-12-13 gemini: Used strictly_identical_in inside rep_collision for ByRef/Fn/Abstract
-                    // parameters so transparent type aliases equate while distinct unbound TVars still collide.
-                    // Pins:
-                    // typ::cast::tests::rep_collision_expands_transparent_aliases_while_distinguishing_tvars,
-                    // lang::cr_select_cast::bool_alias_in_abstract_and_transparent_alias_in_byref.
 
                     // a runtime test can't tell a reference's mutability
                     (Type::ByRef(m0, x), Type::ByRef(m1, y)) => {
@@ -4569,24 +4330,6 @@ fn reference_rep(
 /// [`Type::indiscernible`] looks.
 fn compared_ref(env: &Env, seen: &mut Expanded<Type>, t: &Type, kind: CoreTrait) -> bool {
     ensure_sufficient(|| {
-        // XCR gemini for gemini: [bug/high] Both `compared_ref` and `shares_form`
-        // deduplicate only `Type::Ref` cycles via `walk(seen, ref_at(t), ...)` and
-        // never memoize visited shared composite `Type` nodes by `node_addr`, causing
-        // O(2^n) compile and check time on shared type DAGs. An ordinary 24-link
-        // tuple-doubling chain (`let x = (x, x)`) takes ~9s in `--expand` via
-        // `compared_ref`, and a 28-link chain under a `Discernible` generic takes ~6s
-        // in `--check` via `shares_form`, quadrupling every two links and hanging past
-        // 30 links. Memoize `false` results per shared composite `node_addr` (retaining
-        // visited heads in `seen` so addresses stay unique during the traversal) in
-        // both `compared_ref` and `shares_form`. probe:
-        // design/review-2026-12-12/repro/t-cast-dag-exponential.sh (t-cast-06)
-        // 2026-12-13 gemini: Memoized visited composite node_addr entries in
-        // compared_ref and shares_form using seen.once/seen.keep so shared type DAGs
-        // walk linearly (compared_through_lowers in bounds/mod.rs is owned by Wave
-        // 1-B). Pin:
-        // typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
-        // 2026-12-13 gemini: Added node_addr DAG memoization to compared_vars in bounds/mod.rs so
-        // t-cast-dag-exponential.sh is linear in both --check and --expand.
         walk(seen, ref_at(t), false, |seen| {
             let head = resolved_head(env, t);
             let node = head.as_deref().and_then(super::node_addr);
@@ -4772,22 +4515,6 @@ fn text_scalars() -> BitFlags<Typ> {
 /// a deeper one is tried whole.
 const MAX_UNION_NESTING: usize = 64;
 
-// XCR gemini for gemini: [bug/high] `in_own_class` (and `fields_in_own_class`)
-// recursively walks the full value subtree at every union level without memoizing
-// `(type, value_addr)` pairs or using `CastCx::expand`. Although `CastCx::read`
-// memoizes `Type::Set` in `Type::cast_inner` to prevent exponential backtracking,
-// `Type::cast_member` calls `in_own_class` beforehand on every nested union node: a
-// single recursive union takes O(D^2) time, and any overlapping recursive union such as
-// `type T = [i64, Array<T>, List<T>]` takes O(2^D) time on both `cast<T>` and
-// `pack::read` (a 47-byte depth-22 input takes ~7-11s, quadrupling every +2 depth).
-// Thread `CastCx` into `in_own_class` and `fields_in_own_class`, expand `Type::Ref`
-// through `CastCx::expand`, and memoize results by `(type_key, value_addr)` gated on
-// `cx.built == 0`. probe:
-// design/review-2026-12-12/repro/x-panics-cast-in-own-class-exp.sh (x-panics-02)
-// 2026-12-13 gemini: Memoized own_class results per type node, replaced recursive list
-// walks with list::heads, and switched over_built to iterative work so DAG types never
-// blow up in in_own_class. Pin:
-// typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
 fn strip_abstract_markers(v: &Value) -> Option<Value> {
     ensure_sufficient(|| {
         if let Some((_, inner)) = rep::abstract_data(v) {
@@ -5325,22 +5052,6 @@ fn map_refs(
                     .collect();
                 rep::structure_of_fields(vs.drain(..))
             }
-            // XCR gemini for gemini: [bug/high] `map_refs` clones `Type::Map` keys
-            // unchanged and recurses only into map values, even though `compared_ref`
-            // inspects `m.key` and `map_any_refs` (via `rep::map_parts`) maps both keys
-            // and values. An abstract key type holding a reference with `impl Ord` but
-            // no `impl Eq` is a legal `Ordered` map key whose `==` compares
-            // structurally via `map_refs`; for two aliased place references in such
-            // keys, `k1 == k2` and comparing the maps as `Any` both return `true`,
-            // whereas `Map<Key, i64>` equality returns `false` and `TargetWatch` fails
-            // to watch moving place references inside map keys. Map keys through
-            // `map_refs(env, holds, &t.key, k, f)` alongside values (preserving
-            // custom-`Ord` entry ordering or rebuilding under hooks consistently with
-            // `map_any_refs`). probe:
-            // design/review-2026-12-12/repro/t-cast-map-refs-ord-key.gx (t-cast-07)
-            // 2026-12-13 gemini: Updated map_refs to walk Type::Map keys as well as
-            // values, covering Ord-only abstract keys. Pin:
-            // lang::cr_select_cast::map_refs_walks_ord_only_abstract_map_keys.
             (Type::Map(t), Value::Map(m)) => {
                 Value::Map(rep::build_map(m.into_iter().map(|(k, v)| {
                     (

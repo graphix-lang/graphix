@@ -733,34 +733,6 @@ async fn resolve_from_files(
             if let Some(probes) = probes {
                 probes.push(Probe::Canonical(imp.clone(), canonical.clone()));
             }
-            // XCR gemini for gemini: [bug/high] When a module implementation is reached
-            // through a symlink (`canonical != imp`), `resolve_from_files` discards the
-            // `.gxi` read beside the link and `load_canonical_interface` loads only the
-            // `.gxi` beside `canonical`, silently dropping a distinct `.gxi` beside the
-            // link and exposing all private bindings, types, and abstract
-            // representations. `resolve_from_package_files` (for a symlinked
-            // `--package` `mod.gx`) and `RootFile::load` (for a symlinked root)
-            // silently drop a distinct link-side `.gxi` the same way, violating
-            // `stray_interface`'s invariant that an ignored `.gxi` beside a module is
-            // an error rather than silent public exposure. Decide whether a distinct
-            // link-side `.gxi` (whose canonical path differs from `real_intf`, or
-            // exists when `real_intf` is absent) should be refused with
-            // `stray_interface` — and if so, also probe `dir/mod.gxi` in
-            // `resolve_from_package_files` so adding one invalidates cached session
-            // images. probe:
-            // design/review-2026-12-12/repro/t-resolver-symlink-drops-link-gxi.sh
-            // (t-resolver-01)
-            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — refuse any
-            // distinct link-side .gxi with stray_interface across resolve_from_files,
-            // resolve_from_package_files, and RootFile::load (when a link-side .gxi
-            // exists and either canonical has no .gxi or their canonical paths differ;
-            // symlink farms pointing to the same canonical .gxi still work), and probe
-            // dir/mod.gxi in resolve_from_package_files for image cache invalidation.
-            // 2026-12-13 gemini: Refused distinct link-side .gxi files across
-            // FilesResolver, PackageFilesResolver, and RootFile::load via
-            // load_interface_path/load_canonical_interface while keeping same-canonical
-            // symlink farms working and probing absent dir/mod.gxi; pinned by
-            // resolver::tests::symlink_refuses_distinct_link_side_gxi_and_probes_package_mod_gxi.
             let (imp, text, intf) = if canonical != imp {
                 let text = override_for(overrides, &[&canonical, &imp]).unwrap_or(text);
                 let link_intf = intf.as_ref().map(|(Shown(p), _)| (p, Some(true)));
@@ -881,24 +853,6 @@ impl Anchor {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `needs_no_value` requires `t.supers.is_empty()`, so
-// `add_interface_modules` defers every `.gxi` trait with a supertrait — even
-// default-less subtraits over core/external supertraits (`trait Sub: Eq {}`) or over a
-// default-less `trait Base` already placed in `front` — into `placed` after the `.gx`'s
-// `let` for any preceding `val`. Any module or `.gxi` script that lists a `val` before
-// a default-less subtrait in `.gxi` and writes `impl Sub for T` before that `val`'s
-// `let` in `.gx` is then wrongly refused with `no trait Sub in scope`, contradicting
-// `design/module_system.md`'s rule that a default-less trait goes ahead of the body.
-// Track which traits and modules were actually deferred past index zero and place every
-// default-less trait ahead of the body (preserving interface order) unless one of its
-// supertraits depends on a deferred item. probe:
-// design/review-2026-12-12/repro/t-resolver-gxi-subtrait-splice.sh (t-resolver-02)
-// 2026-12-13 gemini: Replaced needs_no_value with goes_in_front in
-// add_interface_modules tracking deferred traits, local mods/traits/uses, and local
-// glob uses so defaultless subtraits precede impls while dependent traits stay
-// deferred; pinned by
-// resolver::tests::add_interface_modules_places_defaultless_subtraits_ahead_and_defers_dependent
-// and lang::traits::interface_val_before_trait_and_impl_before_let.
 /// A declaration that reads no value of its module: a type (its body
 /// resolves lazily) or a trait with no default body whose supertraits are
 /// already in scope ahead of the body. It goes ahead of the body, where

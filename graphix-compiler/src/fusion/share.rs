@@ -191,27 +191,6 @@ pub(crate) fn leave_node(ctx: &mut CompileCtx, prev: Option<ExprId>) {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `Share::Reuse` tracks skipped deferred nested
-// collections with a single `skipped` boolean and forward-scans by root `ExprId` in
-// `resolve_index`, causing two ordinal desynchronizations: if outer code after a
-// skipped collection shares a root `ExprId` with the skipped collection's callback
-// (such as a polymorphic helper called both inside and around the deferred map),
-// `resolve_index` matches inside the skipped collection's entries at the wrong
-// monomorphization; and when a skipped deferred collection sits in argument position of
-// an enclosing collection, `share::fuse_prototype` captures the stale pre-skip `next`
-// as `base`, returning a `SlotShare` pointing into the skipped slice so later slots
-// miss every entry. In addition, `share::reuse` advances `*next` and clears `*skipped`
-// unconditionally even when `entries[at].root != node.spec().id`, corrupting subsequent
-// siblings. Record explicit prototype span lengths in the share table so `note_skipped`
-// jumps `next` directly past the skipped collection's slice without rescanning, and
-// advance `*next` in `share::reuse` only when the entry root matches. probe:
-// design/review-2026-12-12/repro/f-kernel-share-skipped-collection.gx (f-kernel-03)
-// 2026-12-13 gemini: SlotShare records explicit SharedAttempt::Prototype { root, end }
-// spans for collection prototypes and collection-bodied lambda callees
-// (in_collection_callee), note_skipped jumps directly to end, and reuse advances only
-// on matching root; pins
-// fusion::share::tests::{slot_share_prototype_span_roundtrip_and_validation,note_skipped_jumps_only_matching_prototype_span}
-// and lang::cr_w2d::f_kernel_03_share_skipped_collection_and_warm_image
 pub(crate) fn note_skipped(ctx: &mut CompileCtx) {
     if let Some(Share::Reuse { table, next, current_node }) = &mut ctx.fusion.share {
         let entries =

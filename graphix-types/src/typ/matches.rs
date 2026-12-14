@@ -290,24 +290,6 @@ impl Type {
         {
             return self.could_match_int(env, hist, &filled);
         }
-        // XCR gemini for gemini: [bug/high] `Type::could_match_inner`'s
-        // `same_definition` fast path returns `Ok(true)` whenever parameter pairs
-        // overlap via `could_match_int`, bypassing the `Type::Abstract`
-        // invariant-parameter check under `hist.shared` (`Type::shares_value`). As a
-        // result, `shares_value` falsely reports overlap for distinct parametric
-        // `Abstract` instances like `(Box<i64>, i64)` vs `(Box<[i64, string]>, i64)`,
-        // causing `Type::dispatch_crossing` to refuse valid trait dispatch even though
-        // adding a transparent alias `type Box2<'a> = Box<'a>` compiles and runs; this
-        // path also calls `hold_bounds_with(..., true)` and `lookup_ref(env)` (`commit:
-        // true`) inside a read-only query and ignores contravariant typedef parameters.
-        // Skip the `same_definition` shortcut when `hist.shared` is set (or expand
-        // definitions holding `Abstract`), use `commit: false` (`hold_bounds_with(...,
-        // false)` and `lookup_ref_with(env, false)`), and respect `variance::meets`.
-        // probe: design/review-2026-12-12/repro/t-holds-shares-value-abstract-ref.gx
-        // (t-holds-06)
-        // 2026-12-13 gemini: Removed unsafe same_definition shortcut for Abstract
-        // invariance under shares_value; pinned in
-        // lang::cr_types::shares_value_respects_abstract_invariance_under_typedef
         if !hist.shared
             && !hist.pass
             && let (Self::Ref(tr0), Self::Ref(tr1)) = (self, t)
@@ -612,21 +594,6 @@ impl Type {
             || t.could_match_int(env, &mut sharing(), self)?)
     }
 
-    // XCR gemini for gemini: [bug/critical] `Type::could_pass` models whether a value of
-    // type `t` may pass the runtime `is_a` test of `self`, but after rewriting positive
-    // `Bottom` to `Any` it delegates to `Type::could_match`, which compares inner types
-    // of `ByRef`, `Fn`, and Rust-backed parameterized `Abstract` even though runtime
-    // `is_a` and `bounds::select` (`both_in` with `test = true`) ignore those
-    // untestable interiors. Consequently, a valid select arm like `Error<&string> as _
-    // => 1` over `[Error<&i64>, i64]` matches in the interpreter while JIT arm pruning
-    // in `fusion/emit/select.rs` gets `could_pass == false` and deletes the live arm
-    // (returning the wrong branch or logging `no arm matches: a coverage hole in the
-    // check`). Erase untestable inner forms (`ByRef` target/mutability, `Fn`
-    // signatures, and Rust-backed `Abstract` params) in `Type::could_pass` so it
-    // matches runtime `is_a`. probe:
-    // design/review-2026-12-12/repro/t-fntyp-could-pass-byref.gx (t-fntyp-03)
-    // 2026-12-13 gemini: Matched runtime ByRef is_a semantics in Type::could_pass;
-    // pinned in lang::cr_types::could_pass_byref_inside_error_matches_runtime_is_a
     /// Whether a value of `t` may pass the run-time test (`is_a`) of the
     /// predicate `self`, where a ⊥ part, a cell nothing decided, passes
     /// any value.
@@ -664,24 +631,6 @@ impl Type {
                                 bottom_as_any(env, c, pos, done, active_refs)
                             })
                             .map(|f| Type::Fn(Gc::new(f))),
-                        // XCR gemini for gemini: [bug/high]
-                        // `Type::could_pass::bottom_as_any` (added for `ti-31`) flips
-                        // polarity only across `Type::Fn` and falls through to
-                        // `cow_children` with the outer polarity on `Type::Ref`. For a
-                        // typedef placing its parameter in contravariant or invariant
-                        // position (such as `type F<'a> = fn(x: 'a) -> i64`),
-                        // `bottom_as_any(F<_>, true)` rewrites `F<_>` to `F<Any>`,
-                        // making `could_match` against `fn(x: _) -> i64` return `false`
-                        // and causing the JIT to skip a live fused select arm (`interp
-                        // != jit`). Handle `Type::Ref` in `bottom_as_any` using
-                        // `variance::meets`, flipping `positive` for contravariant
-                        // parameters and expanding with a cycle guard for invariant or
-                        // walked parameters holding `Bottom`. probe:
-                        // design/review-2026-12-12/repro/x-xcr-relations-ti31-could-pass-ref-variance.gx
-                        // (x-xcr-relations-03)
-                        // 2026-12-13 gemini: Respected Type::Ref parameter variance in
-                        // could_pass::bottom_as_any; pinned in
-                        // lang::cr_types::could_pass_ref_variance_and_cow_polarized_param_default
                         Type::Ref(tr)
                             if !tr.params.is_empty()
                                 && tr.params.iter().any(Type::has_bottom) =>

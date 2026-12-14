@@ -1011,28 +1011,6 @@ pub fn node_composite_source(cx: &BodyCx, node: &Node) -> CompositeSource {
     loop {
         match n.view() {
             NodeView::Ref(r) => {
-                // XCR gemini for gemini: [bug/high] `node_composite_source` classifies
-                // `NodeView::Ref` with raw `kernel_abi::abi_kind` instead of
-                // `BodyCx::node_kind`, whereas `emit_ref_node` uses `BodyCx::node_kind`
-                // (falling back to the env local's `LocalKind` via `read_local_as`) to
-                // decide whether to call `graphix_arcstr_clone`. When a `Ref` carries a
-                // non-canonical union collapsing to `string` (such as `['a, string]`
-                // instantiated with `'a = Bottom`) or an unexpanded string `Type::Ref`,
-                // `emit_ref_node` returns an owned cloned `ArcStr` while
-                // `node_composite_source` returns `CompositeSource::Borrowed`, so
-                // `Value`-slot consumers (`emit_let_node`, `emit_tail_rebind_jump`,
-                // `scaffold::push_field`, `scaffold::emit_fold_loop`) clone the
-                // `ArcStr` a second time and leak one allocation per execution. Pass
-                // `cx: &BodyCx` to `node_composite_source` and classify with
-                // `cx.node_kind(n.typ())` (matching `emit_ref_node`/`read_local_as`'s
-                // local-kind fallback) so producer and consumer ownership always agree.
-                // probe:
-                // design/review-2026-12-12/repro/f-scaffold-body-string-ref-double-clone-leak.py
-                // (f-scaffold-body-01)
-                // 2026-12-13 gemini: node_composite_source classifies normalized/alias string
-                // Ref via cx.node_kind with cx.env.position fallback; pins
-                // fusion::emit::nodes::tests::node_composite_source_classifies_normalized_and_fallback_string_ref_as_owned
-                // and lang::cr_w2d::f_scaffold_body_01_normalized_string_ref_and_typedef
                 let declared = cx.node_kind(n.typ()).and_then(LocalKind::of);
                 let kind = declared.or_else(|| {
                     let idx = cx.env.position(r.id, ref_local_name(n.spec()))?;

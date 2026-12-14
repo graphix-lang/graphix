@@ -253,23 +253,6 @@ fn check_method_assertions<'a>(
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
         let Some((bind, site)) = lookup(method) else { continue };
-        // XCR gemini for gemini: [bug/high] `check_method_assertions` verifies `#[pure]`
-        // and `#[sync]` only against the initial `LambdaDef` in `ctx.bind_to_lambda`
-        // without checking `!ctx.rebinds(bind)` or `!ctx.var_written(bind)`. Because
-        // `Impl::compile` compiles all methods of an `impl` into one `Block` and
-        // `CallSite::resolve_trait_call` now dispatches dynamically whenever
-        // `ctx.rebinds(bind)` is true, a sibling method can rebind a `#[pure]` method
-        // via `<-` (or `&mut`) to an impure closure or a `#[sync]` method to an async
-        // closure, completely bypassing trait purity/sync contracts at runtime. Refuse
-        // any method with non-empty `requires` in `check_method_assertions` when
-        // `ctx.rebinds(bind)` or `ctx.var_written(bind)` is true. probe:
-        // design/review-2026-12-12/repro/c-traits-method-assertion-rebind-bypass.gx
-        // (c-traits-08)
-        // 2026-12-13 gemini: Refused trait methods carrying #[pure]/#[sync]
-        // requirements in traits::check_method_assertions whenever ctx.rebinds(bind) or
-        // ctx.var_written(bind) holds; pins:
-        // lang::cr_w2a::{pure_trait_method_rebind_refused,
-        // sync_trait_method_rebind_refused, pure_trait_method_byref_mut_refused}
         if ctx.rebinds(bind) || ctx.var_written(bind) {
             let mut reqs = CompactString::const_new("");
             for (i, r) in method.requires.iter().enumerate() {
@@ -383,23 +366,6 @@ pub(crate) fn impl_outside_functions(
     )
 }
 
-// XCR gemini for gemini: [bug/high] `receiver_constructor` and `Type::app_split`
-// disagree with `--check` on aliased constructor-trait receivers: (1)
-// `receiver_constructor` only matches an outermost `Type::Set` without expanding a
-// `Type::Ref` aliasing a union (`type U = [Array<i64>, Array<string>]`); (2)
-// `Type::app_split` expands a bare `Type::Ref` only one hop, failing on 2-hop bare
-// aliases (`type A = Array<i64>; type B = A`); and (3) `receiver_constructor` compares
-// union member constructors with raw `*seen == c` (`Type::eq`), failing when members
-// differ by a type alias (`[Map<K, i64>, Map<i64, string>]` or `[M<i64>, Map<i64,
-// string>]`). Loop bare-alias expansion in `Type::app_split` with a cycle guard, expand
-// `Type::Ref`-to-`Type::Set` unions in `receiver_constructor`, and compare member
-// constructors semantically (via equivalence/holds rather than raw `Type::eq`). probe:
-// design/review-2026-12-12/repro/c-traits-receiver-constructor-alias.gx (c-traits-05)
-// 2026-12-13 gemini: Looped bare Type::Ref expansion with a TypeDefId cycle guard in
-// Type::app_split (also used in contains.rs trait_holds_inner), peeled bare aliases and
-// flattened nested unions in traits::receiver_constructor, and compared member
-// constructors via decided_holds equivalence; pin:
-// lang::cr_w2a::constructor_trait_aliased_union_and_multi_hop_receivers
 /// Peel bare (0-arg) `Type::Ref` aliases (and bound `TVar`s), leaving
 /// applied refs like `Tree<i64>` intact.
 fn peel_bare_aliases(env: &Env, t: &Type) -> Result<Option<Type>> {
@@ -1135,24 +1101,6 @@ fn check_hole_overlap(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
-    // XCR gemini for gemini: [bug/high] `check_hole_overlap` reads raw
-    // `env.impls.get(&trait_def.id)` instead of filtering through `env.impls_of`, and
-    // `Env::register_impl` and `Env::impl_entry` likewise scan raw `self.impls` without
-    // skipping private impls of other dynamic module loads. Because undeclared non-core
-    // impls in a dynamic module are private to its load, two independent dynamic
-    // modules that each define a local structural ADT (e.g. `Tree<'a>`) and privately
-    // implement `Collection` for it collide and fail to load the second module with a
-    // spurious conflicting-implementation error. Skip entries where
-    // `other.load.is_some() && env.impl_hidden(other)` in `check_hole_overlap`,
-    // `Env::register_impl`, and `Env::impl_entry` (preserving sibling static-module
-    // conflict detection within one package). probe:
-    // design/review-2026-12-12/repro/c-traits-dyn-mod-private-hole-conflict.gx
-    // (c-traits-04)
-    // 2026-12-13 gemini: Added Env::is_other_dyn_private_impl (im.load.is_some() &&
-    // self.impl_hidden(im)) and skipped such entries in traits::check_hole_overlap,
-    // Env::register_impl, and Env::impl_entry so independent dynamic modules' private
-    // hole impls do not conflict while preserving static-module coherence; pin:
-    // lang::cr_w2a::two_dyn_mods_private_constructor_trait_impl_no_conflict
     let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
     let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
         return Ok(());
@@ -1294,46 +1242,6 @@ pub(crate) fn check_target(
             ),
             _ => (),
         }
-        // XCR gemini for gemini: [bug/high] Orphan-rule and dynamic-module coherence
-        // bypass via type aliases in `check_target`: for constructor traits
-        // (`trait_def.hole`), alias expansion resolves `canonical` but `type_scope` is
-        // read from the outermost alias `tr.resolve_in(env)`, so any package or dynamic
-        // module can write `type MyArr<'a> = Array<'a>; impl OtherPkg::Functor for
-        // MyArr<'_>` (or alias a foreign abstract) to satisfy `owns_type(type_scope)`
-        // and bypass orphan rules and `dyn_refused`. Likewise, for non-hole traits on
-        // Rust-backed abstracts (absent from `env.abstract_reps`), `check_target` falls
-        // back to the outermost alias `tr.resolve_in(env)` (`type LocalFile =
-        // sys::fs::File; impl OtherPkg::MyTrait for LocalFile`). Fix: track the final
-        // canonical `ResolvedRef` across alias expansion (treating built-in constructors
-        // like `Array`/`List`/`Map` as owned by `core`) and derive `type_scope` from
-        // that canonical definition. (nc-03)
-        // 2026-12-10 gemini: Tracked the canonical defining ResolvedRef across alias
-        // expansion in traits::resolve_target and derived check_target's type_scope from
-        // it (treating built-in constructors as /core and Graphix abstracts by
-        // rep.scope); regression tests:
-        // lang::traits::{orphan_constructor_trait_alias_to_builtin_array_in_dyn_mod_refused,
-        // orphan_constructor_trait_alias_to_foreign_abstract_in_dyn_mod_refused,
-        // orphan_non_hole_trait_alias_to_rust_abstract_refused}
-        // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `check_target`
-        // assigns `type_scope = "/core"` for
-        // `Array`/`List`/`Map`/`Error`/`ByRef`/`Primitive` constructor-trait aliases, but
-        // its `_` fallback reads `canonical.resolved.canonical_scope()` for structural
-        // non-abstract aliases (`Type::Tuple`, `Type::Struct`, `Type::Fn`). Any package or
-        // dynamic module can therefore declare `type MyPair<'a> = ('a, 'a); impl Collection
-        // for MyPair<'_> { ... }`, bypassing the orphan rule and dynamic-module coherence;
-        // moreover, `--check` accepts `Collection::fold((1, 2), ...)` via structural
-        // expansion while elaboration refuses it (`(i64, i64) is not a type constructor`).
-        // Only allow `canonical.resolved`'s scope for nominal/variant ADTs (`Type::Variant`
-        // / variant `Type::Set` / `Type::Abstract`), and treat non-nominal structural
-        // targets (`Tuple`, `Struct`, `Fn`) as `"/core"` or reject them as constructor-trait
-        // targets in `check_target`. probe:
-        // design/review-2026-12-12/repro/x-xcr-calls-traits-nc03-structural-alias-orphan-bypass.gx
-        // 2026-12-13 gemini: Restricted check_target's canonical_scope ownership for constructor
-        // traits to Type::Abstract/Type::Variant/Type::Set (treating structural Tuple/Struct/Fn
-        // aliases as /core for orphan & dynamic-module checks first, then rejecting non-nominal
-        // Tuple/Struct/Fn as constructor-trait targets); pins:
-        // lang::cr_w2a::{orphan_constructor_trait_structural_alias_refused,
-        // local_constructor_trait_structural_alias_refused}
         let type_scope = match &canonical.typ {
             Type::Abstract { id, .. } => match env.abstract_reps.get(id) {
                 Some(rep) => &*rep.scope,
@@ -1851,25 +1759,6 @@ impl Impl {
                 segments: Some(im.head.trait_at.clone()),
             });
         }
-        // XCR gemini for gemini: [bug/high] `Impl::compile` calls `impl_head` without
-        // calling `defer_unresolved_names` or seeding `TypeRef` cells (`seed_refs`) on
-        // `target` and `params`. Two bugs follow: (1) a forward-declared trait bound
-        // with type arguments (or an undefined name) in `impl<'a: Late<i64>>` passes
-        // `--check` and runs when methods are binding references or defaults rather
-        // than inline lambdas, bypassing `TypeRef::check_trait_bound_params`; (2) a
-        // valid `impl<'a: Late> A for Array<'a> {}` using a trait default declared
-        // above `Late` passes `--check` but fails elaboration (`graphix-fuzz check`
-        // divergence) because `Late`'s `TypeRef` cell stays `Open` inside the default
-        // method's earlier lexical env. Defer unresolved names on `target` and `params`
-        // in `Impl::compile` and seed `ImplDef`'s `TypeRef` cells (including after
-        // `check_pending_names`). probe:
-        // design/review-2026-12-12/repro/x-xcr-cast-env-ti29-impl-head-unchecked.sh
-        // (x-xcr-cast-env-04)
-        // 2026-12-13 gemini: Seeded target and param TypeRef cells and deferred
-        // written/unresolved names in Impl::compile, then re-seeded and verified param
-        // bounds via Type::check_bound in Impl::typecheck0; pins:
-        // lang::cr_w2a::{impl_head_forward_trait_bound_type_args_refused,
-        // impl_head_trait_default_with_late_bound_agrees}
         let (target, params) =
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
         let mut seen: LPooled<AddrSet> = LPooled::take();

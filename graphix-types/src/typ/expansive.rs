@@ -158,22 +158,6 @@ impl<'a> Flow<'a> {
         i
     }
 
-    // XCR gemini for gemini: [bug/critical] Neither `Flow::scan` nor
-    // `Type::reaches_unguarded` walks typedef parameter bounds (`params`), and
-    // `TypeRef::hold_bounds_of` / `TypeRef::check_application` invoke `check_contains`
-    // / `decided_holds` with a fresh `Holds` and no active-bound cycle guard. Cyclic or
-    // expansive typedef parameter bounds such as `type T<'a: T<i64>> = [`N, `C('a)]`
-    // (even with zero uses) recurse infinitely and crash `graphix --check` and `graphix
-    // lsp` with a stacker OOM panic. Walk parameter bounds in `Flow::scan`, reject
-    // cyclic or unguarded typedef parameter bounds in `Env::typedef_shape`, and guard
-    // re-entrant bound checks in `TypeRef::hold_bounds_of` and
-    // `TypeRef::check_application`. probe:
-    // design/review-2026-12-12/repro/t-settle-recursive-typedef-bound-oom.gx
-    // (t-settle-03)
-    // 2026-12-13 gemini: Walked typedef parameter bounds in Flow::scan with
-    // Expansive::CyclicBound and added ActiveBound cycle guard in
-    // hold_bounds_of/check_application; pinned in
-    // lang::cr_types::cyclic_typedef_parameter_bound_refused
     fn scan(&mut self, d: usize) {
         #[cfg(test)]
         SCANS.with(|n| n.set(n.get() + 1));
@@ -686,21 +670,6 @@ pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
     if flow.unknown || bound_unknown {
         return Expansive::Unknown;
     }
-    // XCR gemini for gemini: [bug/high] `expansive::expansive` permanently sets the
-    // shared `OnceLock` `ResolvedRef::regular` on outer typedefs visited during a
-    // speculative dynamic module load whose compilation later fails and whose
-    // `AbstractRep`s are discarded. When a later load of that dynamic module defines an
-    // expansive cycle through the outer typedef (`type W<'a> = Abstract<Helper<'a>>`
-    // where `Helper<'a>` references `m::W<Array<'a>>`), `Flow::walk` skips `Helper`
-    // because `regular` is already set, accepting the expansive cycle and hanging
-    // infinitely when compiling `==` (showing the `ti-12` fix is narrow). Do not
-    // persist `ResolvedRef::regular` on definitions whose `Flow` crossed any
-    // dynamic-module `AbstractRep` that may roll back or reload. probe:
-    // design/review-2026-12-12/repro/x-xcr-cast-env-ti12-dynamic-reload-poisons-regular.gx
-    // (x-xcr-cast-env-03)
-    // 2026-12-13 gemini: Skipped persisting ResolvedRef::regular when expansive flow
-    // visits Key::Abstract; pinned in
-    // typ::tests::regular_cache_not_persisted_when_expansive_touches_abstract
     if !flow.index.keys().any(|k| matches!(k, Key::Abstract(_))) {
         for d in flow.defs.iter().filter(|d| !grows(d)) {
             if let Some(named) = &d.named {

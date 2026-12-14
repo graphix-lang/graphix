@@ -1250,27 +1250,6 @@ pub fn decode_at<T>(
     ord: u32,
     full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
 ) -> Result<T, PackError> {
-    // XCR gemini for gemini: [bug/high] `shared_decode` falls through to `decode_at`
-    // whenever `built` returns `None`, conflating an unbuilt slot with an
-    // `ImageDecoder::objects` slot already populated by a different `Obj` variant,
-    // while `decode_at` neither rejects occupied `d.objects[ord]` or active
-    // `d.resolving` ordinals nor verifies that `full` consumed all bytes of
-    // `image[at..end]`. When `enter` returns `Ok(false)` on an occupied slot,
-    // `object_decode` falls back to `.unwrap_or(v)` without memoizing (and
-    // `resolved_read` ignores the boolean return of `enter`), allowing corrupt
-    // cross-type ordinal references to silently reinterpret prefix bytes across object
-    // kinds and trigger `O(2^N)` un-memoized decode time and memory blowup from a ~2.5
-    // KB image. Reject `decode_at` if `d.objects[ord].is_some()` or
-    // `d.resolving.contains_key(&ord)`, require `!slice.has_remaining()` after `full`
-    // returns `Ok`, and return `PackError::InvalidFormat` in `object_decode` (and
-    // `resolved_read`) when `enter` returns `Ok(false)` without a matching typed slot;
-    // probe: design/review-2026-12-12/repro/t-image-decode-at-type-confusion-exp.py
-    // (t-image-01)
-    // 2026-12-13 gemini: Hardened decode_at against cycles/re-entry/duplicate
-    // ordinals/trailing bytes/depth overflow and rejected enter()==Ok(false) in
-    // refcell_decode/resolved_read/tvar_decode/cell_decode/dynscope_decode. Pin:
-    // graphix-types
-    // image::test::decode_at_rejects_cycles_trailing_bytes_and_depth_overflow.
     let (ptr, len, at, end, prev, prev_allow, mark) = decoding(|d| {
         if d.depth >= MAX_DECODE_DEPTH {
             return None;
@@ -1509,40 +1488,6 @@ pub(crate) fn object_decode<T: Object>(
     )
 }
 
-// XCR gemini for gemini: [bug/high] `shared_decode` accepts inline `DEF` bytes directly
-// in any stream without a `decode_at` framing or `stack::ensure_sufficient`. Recursive
-// shared decoders that recurse before calling `enter()` (`origin_decode`,
-// `Expr::decode` in `expr/serialize.rs`, `dynscope_decode` in
-// `graphix-compiler/src/image/mod.rs`, `DefTable::image_decode` in `node/lambda.rs`,
-// and `site_leaf_decode` in `fusion/kernel_abi.rs`) overflow the native stack on
-// malformed inline `DEF` chains, and a nested inline `DEF` inside an active `decode_at`
-// calls `enter()` against the enclosing object's `defining` slot, overwriting it with
-// the wrong `Obj` variant. Reject inline `DEF` tags inside `shared_decode` (allowing
-// `DEF` only at `decode_at`'s outer tag) and guard recursive shared decoders with
-// `stack::ensure_sufficient`. (ti-34)
-// 2026-12-10 gemini: Added ImageDecoder::allow_def framing in decode_at/shared_decode
-// to reject inline and nested DEF tags, added depth caps and periodic
-// stack::ensure_sufficient to origin_decode and Expr::syntax_decode, and exported
-// decode_count/capped_capacity/PREALLOC_CAP; regression tests:
-// image::decode_tests::{inline_def_chains_and_nested_defs_are_rejected,
-// deep_origin_ref_chain_is_rejected,
-// decode_count_and_capped_capacity_bound_preallocation} and
-// expr::serialize::test::expr_decode_bounds_nesting_depth_and_grows_stack.
-// 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `decode_at` enforces
-// `allow_def` against inline `DEF` chains (`ti-34`) but places no nesting depth cap on
-// `d.defining.len()` for chains of distinct-ordinal `REF` definitions while wrapping
-// every step in `stack::ensure_sufficient`. Shared recursive types without iterative
-// `Drop` (`BodyRecord`, `SiteLeaf`, `ActivationLayout`, `DefTable`) therefore decode
-// arbitrarily deep `REF` chains cleanly and then overflow the native thread stack and
-// abort (`SIGABRT`) when dropped, including during rollback on a corrupt image. Enforce
-// a nesting depth cap on `d.defining.len()` in `decode_at` before pushing `ord`,
-// returning `PackError::InvalidFormat` above the limit; probe:
-// design/review-2026-12-12/repro/x-xcr-image-ti34-ref-chain-drop-overflow.py
-// 2026-12-13 gemini: Added MAX_DECODE_DEPTH=4096 with_decode_depth guard across
-// decode_at/decode_node/Pat/StructurePattern/StructPatternNode/BodyRecord/SiteLeaf/ActivationLayout/DefTable/BodyShared
-// and iterative Drop for Pat. Pin: graphix-types
-// typ::bounds::image::test::deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit
-// and image::test::decode_at_rejects_cycles_trailing_bytes_and_depth_overflow.
 /// The frame every shared object decodes through: a REF is the object
 /// `built` finds, else its definition decoded again from its offset by
 /// `full`; a DEF is `def`'s, which enters the object; any other tag is

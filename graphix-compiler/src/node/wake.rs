@@ -203,20 +203,6 @@ pub(crate) fn owed(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
 /// from it moved ([`crate::Tag::moved`]).
 #[inline]
 pub(crate) fn resumes(ctx: &ExecCtx<'_>) -> bool {
-    // XCR gemini for gemini: [bug/high] `wake::resumes` returns `true` only for
-    // `View::Wake`, excluding `View::Step`, and `delivered_view` in `node::mod` strips
-    // `Tag::MOVED` under `View::Step`. Because `standing_view` yields plain
-    // `Tag::STALE` under `View::Step`, a re-entering `seq` step or step `select` arm
-    // that recomputes a binding from standing values changed while it slept publishes
-    // the new value with plain `Tag::STALE` instead of `Tag::MOVED`, leaving awake
-    // external readers permanently stale (`101` instead of `111`) and panicking under
-    // `GRAPHIX_QUIET=audit`. Make `wake::resumes` check `ctx.event.wake()` (`View::Wake
-    // | View::Step`) and preserve `Tag::MOVED` under `View::Step` in `delivered_view`.
-    // probe: design/review-2026-12-12/repro/c-prune-wake-step-view-moved.gx
-    // (c-prune-wake-03)
-    // 2026-12-13 gemini: Changed wake::resumes to check ctx.event.wake() (View::Wake |
-    // View::Step) and preserved Tag::MOVED under View::Step in delivered_view; pinned
-    // in lang::cr_w2c::c_prune_wake_03_step_view_preserves_moved.
     ctx.event.wake()
 }
 
@@ -231,20 +217,6 @@ pub(crate) fn stands_since(
     delivered: &TagValue,
 ) -> Option<Stamp> {
     let tag = delivered.tag();
-    // XCR gemini for gemini: [bug/high] `wake::stands_since` returns `None` whenever
-    // `ctx.catch_up` is `None`, so outside a `seq` block a quietly republished outer
-    // binding (such as a waking `let` bound to a `Sample`) hides its earlier standing
-    // stamp in `event.variables` from `VarRead::standing`. A nested waking `select` arm
-    // reading that binding therefore drops `Tag::MOVED` and silently overwrites
-    // downstream bindings in the store with plain `Tag::STALE`, leaving awake external
-    // readers permanently stale (`101` instead of `111`) and panicking under
-    // `GRAPHIX_QUIET=audit`. Remove the `ctx.catch_up.is_none()` guard from
-    // `wake::stands_since` (`wake::owed` already guards on `ctx.catch_up`). probe:
-    // design/review-2026-12-12/repro/c-prune-wake-stands-since-quiet.gx
-    // (c-prune-wake-02)
-    // 2026-12-13 gemini: Removed ctx.catch_up.is_none() guard from wake::stands_since
-    // so nested waking select arms outside seq see standing stamps; pinned in
-    // lang::cr_w2c::c_prune_wake_02_stands_since_nested_wake_preserves_moved.
     if !ctx.event.wake() || tag.triggers() || tag.moved() {
         return None;
     }
@@ -480,25 +452,6 @@ impl TrackedFires {
         inputs.clear();
         consumes.clear();
         let canon = |id: BindId| aliases.map_or(id, |a| a.var(id));
-        // XCR gemini for gemini: [bug/high] `TrackedFires` (`per_arm`, `consumes`,
-        // `all`, `pending`, `carried`, `learned`) and `CatchUp` (`tracked`, `taken`,
-        // `owes`) key by raw `BindId` instead of the canonical variable ID from
-        // `RtView::var_of`, even though `StaticCallees::join` aliases a module binding
-        // and its interface `val` into one runtime variable and `fires()` resolves
-        // `var_of`. When one arm reads the inner binding through a module function and
-        // another reads the interface `val`, observing fires sets pending bits for both
-        // IDs; the active arm consumes only its own ID, leaving the alias pending to
-        // inject phantom fires into the other arm on switch. Canonicalize every
-        // `BindId` via `RtView::var_of` throughout `TrackedFires` and `CatchUp`
-        // (`arm_refs`, `TrackedFires::new`, `deselect`, `evaluated`, `observe_except`,
-        // `observe_late`, `enter`, `deliver`, `forget_before`, `owed`, and
-        // `CatchUp::owes`). probe:
-        // design/review-2026-12-12/repro/c-prune-wake-tracked-fires-alias.gx
-        // (c-prune-wake-04)
-        // 2026-12-13 gemini: Canonicalized all BindIds via ctx.rt.var_of / var_aliases
-        // across TrackedFires and CatchUp (auto-recanonicalizing on first use via
-        // aliases_read_at = u64::MAX and on alias epoch changes); pinned in
-        // lang::cr_w2c::c_prune_wake_04_tracked_fires_canonicalizes_aliases.
         for id in r.refed.difference(&r.bound).copied() {
             match env.pattern_inputs(id) {
                 None => {

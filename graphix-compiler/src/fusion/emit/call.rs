@@ -178,21 +178,6 @@ pub(crate) fn emit_builtin_call_node(
             let bit = cx.b.ins().ishl_imm_u(s64, i as i64);
             raw_stale_mask = cx.b.ins().bor(raw_stale_mask, bit);
         }
-        // XCR gemini for gemini: [bug/critical] `emit_fastcall` zeroes `stale_mask`
-        // whenever `born_flag != 0` and `wake_flag == 0`, ignoring the actual `STALE`
-        // bits on argument discs. Under `View::Birth` (such as a `fresh` block's entry)
-        // or `View::Step`, a fused fastcall (e.g. `str::len`) over a standing
-        // `StaleBottom` input passes `stale_mask = 0` to `fast_dispatch`, promoting
-        // `StaleBottom` to `FreshBottom` (and `Stale` to `Fired`) and causing an
-        // interpreter-vs-JIT divergence where downstream consumers such as `any()` lose
-        // their held value. Remove the `genuine` override on `stale_mask` so
-        // `fast_dispatch` derives its output tag directly from `arg_discs`, matching
-        // `CachedArgs::update_inner` and other fused nodes. probe:
-        // design/review-2026-12-12/repro/x-engine-firing-jit-fastcall-stale-bottom.gx
-        // (x-engine-firing-01)
-        // 2026-12-13 gemini: emit_fastcall preserves stale_mask at birth instead of
-        // clearing it when genuine is set; pin
-        // lang::cr_w2d::x_engine_firing_01_fastcall_preserves_stale_bottom
         match trigger {
             Some(t) => {
                 let others = (u64::MAX >> (64 - args.len())) & !(1u64 << t);
@@ -252,23 +237,6 @@ pub(crate) fn emit_builtin_call_node(
     // a value the call computes moved when an argument it reads did; an
     // `Io` call's result follows its trigger alone
 
-    // XCR gemini for gemini: [bug/high] Both fused `SiteDispatch::Io` (here and where
-    // `stale_mask` forces non-trigger arguments stale) and `PrintCall::update` in
-    // `graphix-package-core` discard `#dest`'s `FIRED` and `MOVED` bits when `#dest`
-    // transitions to or from bottom. Because `PrintCall::update` returns
-    // `self.out.set_bottom_as(msg.tag())` and the JIT forces `#dest` stale and masks
-    // `moved` to `trigger` (`msg`) alone, `let y = dbg(#dest: d, 42)` (in both
-    // node-walk and `#[native]` JIT) emits `STALE_BOTTOM` without `MOVED` when `d` goes
-    // to `never()`, never clearing `rt.store` and staying stuck non-bottom forever
-    // while inline `dbg(#dest: d, 42)` goes bottom. Propagate bottom/recovery
-    // transitions from `#dest` into the output tag's `FIRED`/`MOVED` bits in both
-    // `PrintCall::update` and `SiteDispatch::Io` (`graphix_iocall` / `emit_fastcall`)
-    // while still gating the I/O side effect on `trigger` alone. probe:
-    // design/review-2026-12-12/repro/x-sleep-wake-dbg-dest-bottom.gx (x-sleep-wake-06)
-    // 2026-12-13 gemini: SiteDispatch::Io in fusion/emit/call.rs forces non-trigger
-    // args stale only when untainted and propagates MOVED across bottom transitions and
-    // non-bottom recovery (PrintCall::update half is W2-C x-sleep-wake-08); pin
-    // lang::cr_w2d::x_sleep_wake_06_jit_dbg_dest_bottom_transitions
     const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
     const _: () = assert!((TAINT as u64) >> 2 == MOVED as u64);
     let raw_stale = cx.b.ins().band_imm_u(raw0, STALE);

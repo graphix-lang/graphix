@@ -1173,29 +1173,6 @@ impl Update for Select {
                 if tracked.is_none() {
                     set_arm_dormant(&arms[i], false);
                 }
-                // XCR gemini for gemini: [bug/critical] On same-arm re-entry in
-                // `Select::update`, `arms[i].0.bind_event(ctx, v, arg_prod)` runs
-                // unconditionally even when `arg_prod` is `Tag::STALE` (re-entered
-                // because any guard fired, including an unconsulted guard on a later
-                // arm, or because an outer arm woke). For a pattern bind written by
-                // `<-`, this drops same-cycle `<-` writes in `ctx.event.variables` and
-                // overwrites the stored value back to the stale scrutinee without
-                // `FIRED`/`MOVED`, causing same-cycle split-brain, interp-vs-JIT
-                // divergence, and `GRAPHIX_QUIET=audit` panics; similarly,
-                // `PatternNode::bind_event` overwrites written pattern binds on outer
-                // sleep/wake (`Tag::MOVED`) instead of preserving their stored state
-                // like `Bind::update`. Gate `bind_event` in the same-arm branch on
-                // `arg_prod.triggers() || arg_prod.moved()`, and in
-                // `PatternNode::bind_event` preserve non-bottom stored values of
-                // written bindings (`ctx.var_written`) when `!tag.triggers() &&
-                // !(ctx.event.born() && tag.is_bottom())`. probe:
-                // design/review-2026-12-12/repro/x-xcr-data-nodes-select-same-arm-clobber.gx
-                // (x-xcr-data-nodes-02)
-                // 2026-12-13 gemini: Gated same-arm bind_event in Select::update on
-                // arg_prod.triggers() || arg_prod.moved() and preserved written pattern
-                // binds on quiet wakes in PatternNode::bind_event. Pins:
-                // lang::cr_select_cast::select_same_arm_stale_reentry_preserves_written_bind,
-                // lang::cr_select_cast::pattern_bind_wake_preserves_written_value.
                 if arg_prod.triggers() || arg_prod.moved() {
                     arms[i].0.bind_event(ctx, v, arg_prod);
                 }
@@ -1402,33 +1379,6 @@ impl Update for Select {
         // the check decided what reaches each arm after the patterns were
         // built: they take their places from what the arm tests for now
         for (pat, n) in self.arms.iter_mut() {
-            // XCR gemini for gemini: [bug/critical] `Select::typecheck1` realigns
-            // explicit-predicate arms against
-            // `bounds::written_test(&pat.type_predicate)`, which turns `_` and `Any`
-            // positions into `Type::Any` and discards the narrowed reaching type that
-            // `Select::check_by_bounds` computed and dropped. In
-            // `StructPatternNode::realign_decided`, a `Type::Any` position leaves
-            // partial struct patterns like `(_, i64) as ({b, ..}, n)` or `Array<_> as
-            // [{x, ..}, ..]` at `StructWidth::AtLeast(1)` with field index 0, while a
-            // union mixing a struct and `Type::Any` (such as `[{x: i64}, _] as {x,
-            // ..}`) ignores `Any` and crushes `width` to `StructWidth::Exact(1)`. Valid
-            // structs with omitted fields sorting before the matched field then fail
-            // runtime matching, causing coverage holes, wrong fallback answers, and
-            // interp-vs-JIT divergence (including on declared type variables where `_`
-            // is the only valid syntax). Retain the arm's narrowed reach `TVar` in
-            // `Select::check_by_bounds` (carrying it in `Select::aux_types` and
-            // `Select::typecheck0_rows`) to pass to
-            // `StructPatternNode::realign_decided`, and in `realign_decided` fall back
-            // to `StructWidth::Named` whenever `typ` is or contains `Type::Any` or an
-            // undecided member. probe:
-            // design/review-2026-12-12/repro/c-pattern-explicit-wildcard-realign.gx
-            // (c-pattern-05)
-            // 2026-12-13 gemini: Retained narrowed_reach on PatternNode across
-            // Select::check_by_bounds/aux_types/typecheck0_rows so typecheck1 realigns
-            // explicit-predicate arms against narrowed reach while falling back to
-            // StructWidth::Named on Any/open members. Pins:
-            // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
-            // lang::cr_select_cast::explicit_wildcard_test_realigns_nested_partial_struct.
             let tested = match pat.explicit_type_predicate {
                 true => bounds::written_test(&pat.type_predicate),
                 false => pat.type_predicate.resolve_tvars(),
@@ -1519,30 +1469,6 @@ impl Select {
             // what reaches the arm is what its pattern is run against: an
             // arm with no test of its own tests for it
 
-            // XCR gemini for gemini: [bug/critical] Explicit type-test arms do not
-            // record a narrowed reach variable in `Select::check_by_bounds`, and both
-            // `Select::update` and `fusion::emit::select` gate their guards on the
-            // written `type_predicate` alone rather than the residual surviving earlier
-            // unguarded arms. When an earlier unguarded arm excludes part of the union
-            // (e.g. `string as s` above `[i64, string] as n if n * 2 > 6`), the checker
-            // narrows `n` to `i64`, yet runtime evaluates the guard on `"hello"`,
-            // panicking `FusedKernel` on a slot type mismatch and raising spurious
-            // `arith error` failures under `--no-fusion`. Track the narrowed reach for
-            // explicit-predicate arms and gate guard evaluation in both
-            // `Select::update` and `fusion::emit::select` on the intersection of the
-            // written predicate and the narrowed residual surviving earlier unguarded
-            // arms (matching `ti-06` for inferred predicates). probe:
-            // design/review-2026-12-12/repro/x-xcr-cast-env-written-test-guard-narrowed-bind.gx
-            // (x-xcr-cast-env-01)
-            // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 3 — make
-            // select arm guards strictly sequential in Select::update (never bind or evaluate
-            // arm i's guard when an earlier arm 0..i-1 already matched and passed its guard)
-            // and ensure arm predicates match narrowed reach.
-            // 2026-12-13 gemini: Implemented Simplification 3: sequential arm/guard evaluation
-            // in Select::update (sleeping later guards below a claiming arm or on bottom
-            // scrutinee) and removed the eager guard prologue in fusion::emit::select. Pins:
-            // node::select::tests::sequential_guard_sleeps_below_claiming_arm_and_resumes_on_fallthrough,
-            // lang::cr_select_cast::written_test_guard_below_claiming_arm_does_not_run.
             let reach = TVar::default();
             match pat.explicit_type_predicate {
                 true => pat.narrowed_reach = Some(Type::TVar(reach.clone())),
@@ -1609,32 +1535,6 @@ impl Select {
                 )|
                  -> ArcStr {
                     let text = match compiled.explicit_type_predicate {
-                        // XCR claude for gemini: [bug/critical]
-                        // `Select::check_by_bounds` calls committing `Type::lookup_ref`
-                        // on the arm's raw AST `Pattern::type_predicate`, whose
-                        // parser-created `TypeRef` carries root scope `/`, filling its
-                        // write-once resolution cell with whatever root or `/core`
-                        // prelude typedef shares the name. Every later compile of that
-                        // select (each instance of an enclosing function, each start of
-                        // a `fresh` block) copies the filled cell through
-                        // `TypeRef::with_scope`, so `PatternNode::compile` tests the
-                        // root's type at runtime while the definition's check typed the
-                        // arm's binds and body using the shadowed local or module type.
-                        // A module or block declaring `type T`, `type Pos`, or `type
-                        // Result` and testing `T as n` in a function then hits runtime
-                        // type confusion (`FusedKernel` slot-mismatch panic in JIT,
-                        // coverage holes or swapped arms in node-walk, abstract-type
-                        // engine divergence) or check-vs-build disagreement (`Result
-                        // expects 2 type parameters`). Name each arm from its
-                        // already-scoped compiled predicate in `self.arms` and print
-                        // the written name without calling a committing lookup on raw
-                        // AST types. probe:
-                        // design/review-2026-12-12/repro/x-check-build-type-test-root-name.gx
-                        // (x-check-build-01)
-                        // 2026-12-13 gemini: Named written arm predicates from scoped
-                        // self.arms using non-committing lookup_ref_peek instead of
-                        // committing lookup_ref on raw AST predicates. Pin:
-                        // lang::cr_select_cast::shadowed_local_type_test_inside_function_uses_local_typedef.
                         true => match &compiled.type_predicate {
                             t @ Type::Ref(_) => match t.lookup_ref_peek(&ctx.env) {
                                 Ok(a @ Type::Abstract { .. }) => format_compact!("{a}"),

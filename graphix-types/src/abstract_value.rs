@@ -143,25 +143,6 @@ pub fn params_key_for(params: &[Type]) -> ParamsKey {
     Arc::new(ParamsKeyData { key, _defs: defs.drain().map(|(_, d)| d).collect() })
 }
 
-// XCR gemini for gemini: [bug/critical] `GxAbstract` holds `params: GcSlice<Type>`
-// without retaining strong `Arc<ResolvedRef>` owners for referenced typedefs, and
-// `Hole::fill`, `as_value` in `node::coretraits`, `Type::cast_abstract`, and
-// `GxAbstract::decode` construct values via `abstract_value::wrap` or `GxAbstract::new`
-// instead of preserving `params_key`. Once a dynamic module defining a parameter
-// typedef reloads or retires, the weak `TypeRef` cell expires (`CellState::Dead`),
-// causing `Type::is_a` to reject values at their own static type,
-// `coretraits::impl_for` to silently drop `Display`/`Eq`/`Ord`/`Cast` impls,
-// `Hole::Payload` place writes to break `==`, and node-walk to diverge from JIT
-// (because `ConstructSite` retains `KernelType._defs` while `Construct` does not).
-// Retain strong `ResolvedRef` owners collected by `Type::named_defs` alongside the
-// cached `ParamsKey` on `GxAbstract` (precomputed in `GxAbstract::new` and
-// `Type::cast_abstract`) and use `GxAbstract::with_payload` in `Hole::fill` and
-// `as_value`; probe: design/review-2026-12-12/repro/t-rep-abstract-expired-typeref.gx
-// (t-rep-01)
-// 2026-12-13 gemini: Retained strong Arc<ResolvedRef> owners alongside eagerly computed
-// ParamsKeyData on GxAbstract, seeded refs in Type::cast_abstract, and used
-// GxAbstract::with_payload in Hole::fill and coretraits::as_value; pin: graphix-tests
-// lang::modules::abstract_value_retains_param_typedef_and_key_after_dynamic_reload.
 #[derive(Clone)]
 pub struct GxAbstract {
     #[doc(hidden)]

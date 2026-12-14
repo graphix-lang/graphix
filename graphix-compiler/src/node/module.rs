@@ -93,22 +93,6 @@ pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
         | ExprKind::Lambda(_)
         | ExprKind::Trait(_)
         | ExprKind::Impl(_) => (),
-        // XCR gemini for gemini: [bug/high] `declared_modules` skips `ExprKind::Select`
-        // completely even though `Select::compile` compiles the scrutinee `s.arg` in
-        // the enclosing scope. A dynamic module declared inside a `select` scrutinee is
-        // omitted from pre-registration, so a later same-named module at the same level
-        // bypasses the duplicate-module check and both compile at the same
-        // `scope.lexical`, letting the second dynamic module's `imported_view` inherit
-        // the first module's `sig` imports from `ctx.env.names` and leak ungranted
-        // capabilities. Recurse into `s.arg` for `ExprKind::Select(s)` in
-        // `declared_modules`. probe:
-        // design/review-2026-12-12/repro/c-module-select-scrutinee-mod-leak.gx
-        // (c-module-09)
-        // 2026-12-13 gemini: Extended module::declared_modules to descend into
-        // Select.arg alongside enclosing-scope Catch/Seq subexpressions, paired with
-        // compile_module_inner's single-use claim_predeclared_module guard; pins:
-        // lang::cr_w2a::{duplicate_dyn_mod_in_select_scrutinee_before_dyn_mod_refused,
-        // duplicate_dyn_mod_in_select_scrutinee_after_dyn_mod_refused}
         ExprKind::Select(s) => declared_modules(&s.arg, f),
         ExprKind::Catch(c) => {
             if let CatchRole::Machine { manual: Some(m), .. } = &c.role {
@@ -324,34 +308,6 @@ impl<'a> WaitingUses<'a> {
                     Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
                         return Err(err).at(e);
                     }
-                    // XCR claude for gemini: [bug/high] A `use` that cannot be installed
-                    // when its statement list opens (a path through a trait the list
-                    // declares, or through a submodule of a module the list declares) stays
-                    // in `waiting` when `install_uses` finishes, with no unsettled record
-                    // and no retry until its own statement compiles. Readers above that
-                    // statement silently resolve to an outer or prelude binding or
-                    // type—even when `mod m;` or `trait Show` is declared at the top of the
-                    // file—so `count(1)` above `use Show::count` calls core's `count` while
-                    // below it calls the trait's, and `Number as n` above `use
-                    // m::sub::Number` tests core's `Number` while below it tests
-                    // `m::sub::Number`, violating the rule that a list's `use` is in force
-                    // throughout it. Record the names a still-waiting `use` binds in the
-                    // list's `Unsettled` record, refuse premature readers (value and type
-                    // alike) with `ChangesLater` until installed, and retry waiting `use`
-                    // statements after each `mod` and `trait` in the list compiles. probe:
-                    // design/review-2026-12-12/repro/x-scoping-use-not-in-force-above.sh
-                    // (x-scoping-04)
-                    // 2026-12-13 gemini: Added WaitingUses in module.rs plus
-                    // waiting_uses/waiting_globs in Env::Unsettled (plumbing NameNs through
-                    // lookup_at/lookup_in/chain_lookup and settling
-                    // lookup_bind/lookup_trait), refusing premature reads with ChangesLater
-                    // and retrying waiting uses after each list-declared module or trait
-                    // compiles in compile_block_children; pins:
-                    // lang::cr_w2a::{use_through_list_trait_applies_above_use_statement,
-                    // use_through_submodule_of_list_module_applies_above_use,
-                    // value_read_above_module_imported_by_use_refused,
-                    // value_read_above_trait_imported_by_use_refused,
-                    // trait_default_with_later_glob_use_of_self_still_ok}
                     Err(_) => i += 1,
                 }
             }
@@ -678,24 +634,6 @@ fn bind_sig(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> 
 
 fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> {
     let mut decls = SigDecls::default();
-    // XCR gemini for gemini: [bug/high] `bind_sig` processes `sig.items` in source order
-    // in a single pass, so a `val` or `type` item written before a `use` or `trait`
-    // item runs `Type::rewrite_declared_args` and `Env::deftype` before that trait is
-    // in scope. Trait names then remain raw `Type::Ref` values instead of rewriting
-    // parameter positions to constrained quantifiers or rejecting traits in
-    // value/typedef positions, while the later `use` or `trait` makes
-    // `check_interface_names` succeed; `--check` accepts the program and elaboration
-    // then fails with `no implementation of Show for Show`. Process `sig.items` in
-    // dependency phases—`Module`, then `Use` to a fixed point, then `Trait` and
-    // `TypeDef`, then `Bind` and `Impl`—preserving each item's original index for
-    // `Impl` block scopes. probe:
-    // design/review-2026-12-12/repro/c-module-bind-sig-trait-order.gx (c-module-03)
-    // 2026-12-13 gemini: Phased bind_sig (open_block/close_block: Module -> Use fixed
-    // point -> Trait -> waiting Use retry -> TypeDef fixed point + seed trait method
-    // refs -> Bind/Impl preserving original indices) so val/type items written before
-    // use or trait items see those traits; pins:
-    // lang::cr_w2a::{sig_val_trait_as_type_before_use_refused,
-    // sig_val_fn_trait_param_before_use_rewritten}
     for (i, si) in sig.items.iter().enumerate() {
         if matches!(si.kind, SigKind::Module(_)) {
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
@@ -761,24 +699,6 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
                 .placed(&si.ori, si.pos)?;
         }
     }
-    // XCR gemini for gemini: [bug/high] `bind_sig` never verifies that an
-    // interface-declared `impl Sub for T;` has implementations for every supertrait of
-    // `Sub`, whereas `Impl::supertraits_implemented` enforces this only during
-    // `Impl::typecheck0` on implementation blocks. A dynamic module `sig` (or `.gxi`)
-    // declaring `impl Sub for W;` without `impl Base for W;` therefore passes `--check`
-    // along with callers using `Sub` where `Base` is required, then fails elaboration
-    // in `CallSite::resolve_trait_call` with `no implementation of Base for W`. After
-    // all `sig.items` are registered in `bind_sig`, check supertraits for every entry
-    // in `decls.impls` (with `im.params` held rigid), sharing the helper with
-    // `Impl::supertraits_implemented`. probe:
-    // design/review-2026-12-12/repro/c-traits-sig-impl-missing-supertrait.gx
-    // (c-traits-07)
-    // 2026-12-13 gemini: Extracted traits::check_supertraits_implemented (holding
-    // im.params rigid) and invoked it for every sig_decls.impls entry in
-    // check_sig_decls (in interface_env after all sig items are registered); pins:
-    // lang::cr_w2a::{sig_impl_missing_supertrait_refused_in_dyn_mod,
-    // sig_impl_missing_supertrait_refused_in_static_gxi,
-    // sig_impl_supertrait_declared_after_subtrait_ok}
     Ok(decls)
 }
 
@@ -1767,28 +1687,6 @@ fn check_interface_names(
     val: Option<&Type>,
     impl_def: Option<&ImplDef>,
 ) -> Result<()> {
-    // XCR gemini for gemini: [bug/high] `check_interface_names` validates interface
-    // types via `Type::resolve_names_only_in` -> `TypeRef::resolve_only_in`, which
-    // fills `Resolution::Trait` and `Resolution::Def` cells without calling
-    // `TypeRef::check_application`. Forward-referenced trait bounds with type arguments
-    // (`val f: fn<'a: Late<i64>>(x: 'a) -> i64` above `trait Late`, or `trait A`
-    // referencing `B<i64>` above `trait B`) and forward typedef applications with wrong
-    // arity (`type P = Q<i64, string>` above `type Q<'a>`) therefore bypass
-    // `TypeRef::check_trait_bound_params` and arity checking in both `.gxi` and dynamic
-    // `sig`, passing `--check` and running while silently discarding `<i64>`. Call
-    // `TypeRef::check_application` after `TypeRef::resolve_only_in` in
-    // `check_interface_names` / `Type::resolve_names_only_in` (and reject traits used
-    // outside bounds/params via `Type::trait_as_type`). probe:
-    // design/review-2026-12-12/repro/x-xcr-cast-env-ti29-sig-forward-trait-type-args.gx
-    // (x-xcr-cast-env-05)
-    // 2026-12-13 gemini: Checked Type::check_bound on bound positions (and reached TVar
-    // bounds) and rejected traits used as values via Type::trait_as_type after
-    // resolve_names_only_in inside check_interface_names (with interface_types
-    // distinguishing bound vs type position); pins:
-    // lang::cr_w2a::{sig_forward_trait_bound_type_args_refused,
-    // sig_forward_trait_bound_in_trait_method_refused,
-    // sig_forward_trait_as_type_in_trait_return_refused,
-    // sig_forward_typedef_wrong_arity_refused}
     interface_types(view, scope, si, val, impl_def, &mut |t, is_bound| {
         t.resolve_names_only_in(view)?;
         if is_bound {
@@ -1814,35 +1712,6 @@ fn check_interface_names(
     .map_err(|e| told_self_target(e, si))
 }
 
-// XCR gemini for gemini: [bug/critical] Interface isolation has three gaps in
-// `check_one_meaning` and its callers: `check_one_meaning` only scans top-level
-// `ExprKind::TypeDef` nodes for single-segment names, missing body shadowing via `use`
-// (`use super::S as Number`, `use super::other::Number`, globs) and submodule
-// declarations (`mod a;` shadowing `use super::a;` for `a::T`); `check_script_sig`
-// omits `check_one_meaning` altogether and passes `&ctx.env` instead of `&view` to
-// `Type::rewrite_declared_args` and `check_val_variable`; and `check_sig_decls` and
-// `Module::check_body` pass `&ctx.env` instead of `interface_env` to
-// `check_val_variables`. Because `check_val` compares open `(scope, name)` `TypeRef`
-// pairs, a body compiled for `string` under an interface expecting `Number` or `a::T =
-// i64` passes `--check` and causes JIT `SIGSEGV`/`SIGABRT` (misaligned pointer
-// dereference `0x2a`) in static modules and a `fusion::kernel` slot-mismatch panic in
-// dynamic modules, while `check_val_variables` accepts forbidden `val x: Array<'a>` and
-// refuses valid `val x: fn(x: 'a) -> 'a`. Rewrite `check_one_meaning` to compare each
-// interface-written `TypeRef`'s resolution in `interface_env` against the body env,
-// seed interface vs body `TypeRef`s before `check_val`, call `check_one_meaning` from
-// `check_script_sig`, and pass `interface_env` (`view`) to `check_val_variables`,
-// `check_val_variable`, and `rewrite_declared_args`. probe:
-// design/review-2026-12-12/repro/c-module-interface-use-shadow-ub.sh (c-module-02)
-// 2026-12-13 gemini: Stripped undeclared direct child modules in Env::interface_view
-// (retaining SigKind::Module, SigKind::Trait, and package_roots at /), rewrote
-// check_one_meaning to compare view vs body_env resolutions for every interface-written
-// TypeRef, passed &view to check_val_variables/seed_body_refs, and ran
-// check_one_meaning + bind.typ.seed_refs(&view) in check_script_sig; pins:
-// lang::cr_w2a::{interface_static_body_use_shadow_refused,
-// interface_dyn_body_use_shadow_refused, interface_body_submod_shadow_refused,
-// interface_val_variables_uses_interface_env_refuses_bad,
-// interface_val_variables_uses_interface_env_not_body_shadow},
-// module::tests::script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl
 /// Refuse any name the interface item `si` writes that resolves to a
 /// different type or trait in `body_env` than in `view` (`interface_env`):
 /// whether shadowed by the body's own `type`, `use`, glob, or private `mod`,
@@ -2243,55 +2112,6 @@ fn check_sig_items(
         let missing = (|| -> Result<bool> { Ok(match &si.kind {
             SigKind::Bind(BindSig { name, .. }) => !has_bind.contains(name.name.as_str()),
             SigKind::Impl(im) => {
-                // XCR gemini for gemini: [bug/critical] `check_sig_items` re-resolves
-                // `im.trait_name` and `im.target` in `ctx.env` after the module body's
-                // imports and declarations have been compiled, instead of using
-                // `interface_env` or the `(TraitId, Arc<ImplDef>)` entries recorded by
-                // `bind_sig`. When a body shadows a trait glob-imported by its
-                // interface (`use super::a::*; impl Foo for A;` in `.gxi` with `use
-                // super::b::Foo;` in `.gx`), `lookup_trait` resolves the body's trait:
-                // if that trait has no declared impl for `target`,
-                // `impl_entry(...).expect("bound by bind_sig")` panics
-                // `graphix-runtime` on valid static modules and untrusted dynamic
-                // module loads; if it also has a declared impl, `check_sig_items`
-                // checks the wrong trait twice and silently accepts a module that never
-                // implemented `a::Foo`. Pass `bind_sig`'s recorded `(TraitId,
-                // Arc<ImplDef>)` entries (or `interface_env` from `check_sig_decls`)
-                // into `check_sig_items` instead of re-resolving interface impls in
-                // `ctx.env`. probe:
-                // design/review-2026-12-12/repro/x-panics-module-impl-shadow.sh
-                // (x-panics-01)
-                // 2026-12-13 gemini: Passed sig_decls.impls into check_sig_items and
-                // matched declared impls via Fulfils::matches_declared (using
-                // ImplDef::same_definition) without re-resolving interface trait names
-                // in body ctx.env; pins:
-                // lang::cr_w2a::{interface_impl_body_shadows_glob_trait_valid_static_ok,
-                // interface_impl_body_shadows_glob_trait_dyn_missing_returns_err,
-                // interface_impl_body_shadows_glob_trait_static_missing_refused,
-                // static_module_narrowed_cast_impl_and_instance_ok}
-                // XCR gemini for gemini: [bug/high] `check_sig_items` and
-                // `check_script_sig` pass `im.target.scope_refs(...)` directly to
-                // `Env::impl_entry` without linking repeated head type parameters
-                // through `traits::impl_head` (`check_script_sig` calls
-                // `traits::impl_head` only after `impl_entry`). Repeated type variables
-                // such as `'a` in `impl<'a> T for Pair<'a, 'a>;` remain distinct
-                // unlinked cells (`Pair<'a_1, 'a_2>`), so `Env::heads_overlap` falsely
-                // matches an earlier disjoint impl like `impl T for Pair<i64, string>`,
-                // returning the wrong `ImplDef` and rejecting valid static `.gxi`,
-                // script `.gxi`, and dynamic `sig` modules with `sig item ... is
-                // missing an implementation`. Construct the linked `(target, params)`
-                // via `traits::impl_head` before calling `Env::impl_entry` in both
-                // `check_sig_items` and `check_script_sig`. probe:
-                // design/review-2026-12-12/repro/t-contains-sig-impl-unlinked-tvars.gx
-                // (t-contains-08)
-                // 2026-12-13 gemini: Used recorded sig_decls.impls directly in
-                // check_sig_items and constructed linked (target, params) via
-                // traits::impl_head before Env::impl_entry (in interface_env) in
-                // check_script_sig so repeated head parameters like Pair<'a, 'a> do not
-                // falsely match disjoint impls; pins:
-                // lang::cr_w2a::{sig_impl_repeated_head_tvar_dyn_not_shadowed_by_disjoint_impl,
-                // sig_impl_repeated_head_tvar_static_not_shadowed_by_disjoint_impl},
-                // module::tests::script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl
                 let sig_decl = &sig_impls[impl_idx];
                 impl_idx += 1;
                 let mut fulfilled = nodes.iter().filter_map(|n| {
@@ -2965,26 +2785,6 @@ impl Module {
         // `names` is a global registry: a recompile must scrub the
         // previous source's imports or they accumulate
 
-        // XCR gemini for gemini: [bug/high] `Module::compile_source` scrubs every
-        // `ScopeNames` entry under `self.scope.lexical` matching
-        // `self.loaded.env.input` and then restores only each trait's top-level method
-        // glob via `Trait::reinstall_sig_glob`. Because `Body::Dynamic::sig_traits`
-        // compiles trait default methods into child scopes under `self.scope.lexical`
-        // tagged with that same `InputHold`, any block-scoped `use` inside a `sig`
-        // trait default method body is permanently deleted on the first load (and every
-        // reload); `--check` accepts the program while loading or calling the default
-        // method fails with `<name> not defined`. Preserve or snapshot and restore all
-        // `ScopeNames` subtrees belonging to `sig_traits` default bodies across
-        // `Env::clear_names_under` in `Module::compile_source`, clearing them only in
-        // `Module::delete`. probe:
-        // design/review-2026-12-12/repro/c-module-sig-trait-default-use-wiped.gx
-        // (c-module-06)
-        // 2026-12-13 gemini: Snapshotted sig_names via Env::existing_names_under on
-        // Body::Dynamic (reconstructed in image_decode) and restored sig_traits
-        // ScopeNames subtrees across Env::clear_names_under in Module::compile_source
-        // (removing Trait::reinstall_sig_glob); pins:
-        // lang::cr_w2a::{dyn_mod_sig_trait_default_block_use_survives_load_and_reload,
-        // warm_image_dyn_mod_reconstructs_sig_names}
         ctx.env.clear_names_under(&self.scope.lexical, self.loaded.env.input.as_ref());
         if let Body::Dynamic { sig_names, .. } = &self.body {
             for (s, sn) in sig_names.iter() {
@@ -3074,29 +2874,6 @@ impl Module {
                 }
             });
         } else {
-            // XCR gemini for gemini: [bug/high] After snapshotting a loaded dynamic
-            // module's imports into `LoadToken` via `load.keep_names`,
-            // `Module::compile_source` leaves the guest body's private `ScopeNames`
-            // entries in global `ctx.env.names` under `self.scope.lexical` (missed by
-            // `nc-09`, which assumed `compile_source` was already clean). When another
-            // instance of the enclosing function later runs `Module::compile_dynamic`
-            // at the same `scope.lexical` (for example via `array::map` growing or a
-            // dynamic function call), it validates `ctx.env.names` at `scope.lexical`
-            // as if those entries were `sig` imports and fails at runtime with `the sig
-            // imports ..., which nothing above this module declares` or leaks them into
-            // `imported_view`. Scrub guest `ScopeNames` under `&self.scope.lexical` in
-            // `ctx.env.names` right after `load.keep_names` (preserving `sig_traits`
-            // scopes, since loaded lookups already read `load.names_at`), and build
-            // `imported_view` and the `import_target_declared` check in
-            // `Module::compile_dynamic` strictly from the `sig`'s own imports. probe:
-            // design/review-2026-12-12/repro/c-module-dyn-concurrent-names-poison.gx
-            // (c-module-05)
-            // 2026-12-13 gemini: Scrubbed guest ScopeNames under self.scope.lexical
-            // right after load.keep_names in Module::compile_source (restoring
-            // sig_names via Env::restore_names), and cleared stale names before
-            // declare_module_site in Module::compile_dynamic so concurrent function
-            // instances validate only sig's own imports; pin:
-            // lang::cr_w2a::dyn_mod_concurrent_fn_instances_do_not_poison_scope_names
             load.keep_names(ctx.env.names_under(&self.scope.lexical));
             ctx.env.clear_names_under(&self.scope.lexical, None);
             if let Body::Dynamic { sig_names, .. } = &self.body {
@@ -3633,26 +3410,6 @@ impl Update for Module {
         // the check judged a dynamic module's signature and source: an
         // instance types the source from its rows
         let task = match &mut self.body {
-            // XCR gemini for gemini: [bug/high] `Module::typecheck0_instance` returns
-            // early for `Body::Dynamic` after checking `source`, omitting the
-            // `check_sig_decls` pass that `Module::typecheck0` runs in `sig_env`. The
-            // write-once `TypeRef` resolution cells on the instance's `sig_binds` stay
-            // open, so when `Module::compile_source` -> `declare_vals` later copies
-            // those types onto guest bindings, any prelude or outer type such as
-            // `Number` resolves inside the guest's `imported_view` (which has no
-            // prelude) and fails to load with `undefined type`, whereas the identical
-            // dynamic module at top level loads cleanly. Restore `sig_env` and run
-            // `check_sig_decls` (or seed interface `TypeRef`s via
-            // `check_interface_names`) for `Body::Dynamic` in
-            // `Module::typecheck0_instance`, matching `Module::typecheck0`. probe:
-            // design/review-2026-12-12/repro/c-module-dyn-in-fn-unseeded-sig.gx
-            // (c-module-07)
-            // 2026-12-13 gemini: Ran check_sig_decls and
-            // sig_traits.typecheck0_instance under sig_env for Body::Dynamic in
-            // Module::typecheck0_instance so dynamic modules inside function instances
-            // seed write-once TypeRef cells on sig_binds just as top-level
-            // Module::typecheck0 does; pin:
-            // lang::cr_w2a::dyn_module_inside_fn_seeds_sig_typerefs
             Body::Dynamic { source, sig_env, sig_traits, .. } => {
                 ctx.with_restored_mut(sig_env, |ctx| {
                     check_sig_decls(
@@ -3868,25 +3625,6 @@ impl Update for Module {
             let tv = match ctx.event.variables.get(inner).cloned() {
                 Some(tv) => tv,
                 // it may have produced long before this load
-
-                // XCR gemini for gemini: [bug/high] `Module::update` falls back to
-                // `ctx.rt.store_value(inner)` for non-private trait-default `Proxy`
-                // entries only when `compiled` is `true`, which holds only on a dynamic
-                // module's load cycle. When a static interface module activates in a
-                // cycle after a non-lambda trait default method already produced its
-                // value (for example inside a `select` arm entered on cycle 2),
-                // `ctx.event.variables.get(inner)` is `None`, so `outer` is never
-                // primed and trait calls on firing arguments remain bottom forever.
-                // Fall back to `ctx.rt.store_value(inner)` for non-private proxies
-                // whenever `compiled || ctx.rt.store_value(outer).is_none()` (or track
-                // priming on module activation/wake). probe:
-                // design/review-2026-12-12/repro/c-module-static-default-proxy-unprimed.sh
-                // (c-module-10)
-                // 2026-12-13 gemini: Added slept: WakeBit on Module and updated
-                // Module::update's non-private proxy relay to prime from
-                // store_value(inner) whenever compiled || store_value(outer).is_none() and
-                // refresh quietly (Tag::MOVED) on wake when inner changed; pin:
-                // lang::cr_w2a::static_interface_non_lambda_trait_default_primed_on_late_select_arm
                 None if woke && !ctx.event.born() => {
                     match (ctx.rt.store_value(inner), ctx.rt.store_value(outer)) {
                         (Some(v), Some(cur)) if v != cur => {
@@ -3929,24 +3667,6 @@ impl Update for Module {
                 Some(*reload_var)
             }
         };
-        // XCR gemini for gemini: [bug/high] `Module::delete` guards `ctx.keep_trait`
-        // with `if reload_var.is_none()`, skipping kept-trait registration for dynamic
-        // modules' `sig` traits. Because a dynamic module's `sig` lives in the
-        // enclosing host scope rather than inside the dynamic load, live host functions
-        // calling `m::T::m(x)` with a host `impl m::T` are not retired when `mod m
-        // dynamic` is deleted; `sig_decls.unregister` removes `m::T` from `trait_defs`,
-        // so later calls pass `typecheck0` and fail `typecheck1` elaboration with
-        // `trait method call through an unknown trait`, whereas deleting an equivalent
-        // static module works. Gate `ctx.keep_trait` on
-        // `ctx.env.lexical.load.own.is_none()` instead, and for `Body::Dynamic` clear
-        // compiled/retired dynamic impls before calling `ctx.keep_trait` for each `sig`
-        // trait with empty splice bindings. probe:
-        // design/review-2026-12-12/repro/t-env-b-dyn-mod-delete-skips-keep-trait.sh
-        // (t-env-b-06)
-        // 2026-12-13 gemini: Gated Module::delete's ctx.keep_trait on
-        // ctx.env.lexical.load.own.is_none() and kept Body::Dynamic sig traits after
-        // clear_compiled with empty splice bindings; pin: graphix-tests
-        // lang::modules::deleted_dynamic_module_keeps_sig_trait_for_host_closure.
         let keep_sig_traits = ctx.env.lexical.load.own.is_none();
         if reload_var.is_none() && keep_sig_traits {
             for def in self.sig_decls.traits.iter() {
@@ -4136,20 +3856,6 @@ impl Update for Module {
         // A dynamic module's loaded body compiles and fuses at run time
         // (`compile_source`); fuse any pre-compiled `sig` trait defaults here.
         let _module = profile::module(&self.scope.lexical);
-        // XCR gemini for gemini: [bug/high] `Module::fuse` fuses `sig_traits` and
-        // `self.loaded.nodes` but omits `Body::Dynamic::source`. Fusable expressions
-        // inside a dynamic module's `source` expression are never fused, and any valid
-        // `#[native]` expression inside `source` fails `check_attribute_census` under
-        // JIT (`attribute in a position the fusion pass cannot check`) while `--check`
-        // and `--no-fusion` accept and run it cleanly, causing an `interp != jit`
-        // divergence. Match `Body::Dynamic { source, sig_traits, .. }` in
-        // `Module::fuse` and call `fusion::fuse(source, ctx)?` alongside `sig_traits`.
-        // probe: design/review-2026-12-12/repro/c-module-fuse-skips-dyn-source.gx
-        // (c-module-08)
-        // 2026-12-13 gemini: Fused Body::Dynamic::source in the enclosing env
-        // alongside sig_traits (in sig_env) inside Module::fuse so dynamic module
-        // source expressions fuse and satisfy #[native] census checks; pin:
-        // lang::cr_w2a::dyn_mod_source_native_attr_fuses_under_jit
         if let Body::Dynamic { source, sig_env, sig_traits, .. } = &mut self.body {
             crate::fusion::fuse(source, ctx)?;
             ctx.with_restored_mut(sig_env, |ctx| -> Result<()> {

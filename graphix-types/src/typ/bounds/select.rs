@@ -845,23 +845,6 @@ struct RouteMemo {
     /// is never reused for the duration of the call, so this is O(1) and safe
     /// even when `Type` contains unbound `TVar`s.
     by_addr: LPooled<AHashMap<(usize, u8, usize), (Type, Routed)>>,
-    // XCR gemini for gemini: [bug/critical] `RouteMemo::by_closed` and
-    // `has_errchain::refs_closed` key directly by `Type` whenever `small_kind` returns
-    // `SmallKind::Closed`, which classifies TVar-free `Type::Ref` values as closed even
-    // though `TypeRef`'s `PartialEq` and `Hash` ignore the resolved definition cell.
-    // Under replaced imports in the REPL (`m1::T = null` then `m2::T = string`),
-    // routing `(_, null)` over `[(`A, m1::T), (`B, m2::T)]` gets a false cache hit for
-    // `m2::T` against `m1::T`, accepting non-exhaustive `select v { (_, null) => 1 }`
-    // (which fails at runtime with a coverage hole) and falsely refusing a reachable `_
-    // => 2` arm as dead. Classify `Type::Ref` as `SmallKind::Open` in `small_kind` so
-    // `RouteMemo` and `has_errchain` compare refs via `strictly_identical` (which
-    // checks resolved definition identity). probe:
-    // design/review-2026-12-12/repro/t-bounds-select-a-routememo-typeref-collision.sh
-    // (t-bounds-select-a-02)
-    // 2026-12-13 gemini: Classified Type::Ref as SmallKind::Open in small_kind (still
-    // accounting for params budget) and removed dead refs_closed in has_errchain so
-    // RouteMemo compares refs via strictly_identical; pin: graphix-types
-    // typ::bounds::select::tests::route_memo_distinguishes_same_named_distinct_typedefs.
     /// Structural hits for small `TVar`-free types (catching distinct `Arc`s
     /// of the same `Type::Ref` or small union).
     by_closed: LPooled<AHashMap<(usize, u8, Type), Routed>>,
@@ -1565,26 +1548,6 @@ fn same_params(env: &Env, id: &AbstractId, ps: &[Type], qs: &[Type]) -> Option<b
         match super::cells_in(p).is_empty() && super::cells_in(q).is_empty() {
             false => known = false,
             true => {
-                // XCR gemini for gemini: [bug/high] `same_params` and
-                // `Solving::leaks_form` call `Type::contains` / `holds` directly on
-                // `split`-transformed types without calling `unsplit` first. Because
-                // `split` rewrites `Type::Primitive(Typ::Bool)` into `[#true, #false]`
-                // inside `Abstract` parameters, `ByRef`, and `Fn` while leaving type
-                // aliases (`type B = bool`) as `Type::Ref(B)`, `contains` expands `B`
-                // to `bool` and compares it against `[#true, #false]`, returning
-                // `false`. This falsely rejects valid selects over `W<B>` tested with
-                // `W<bool>`, falsely rejects `Solving::meetable` on `W<B>` vs `W<bool>`
-                // even without `select`, and misclassifies `&B` against `&bool` in
-                // `leaks_form`. Apply `unsplit` before calling `contains`/`holds` in
-                // `same_params` and `Solving::leaks_form`, or avoid splitting `bool`
-                // inside `Abstract` params, `ByRef`, and `Fn`. probe:
-                // design/review-2026-12-12/repro/t-bounds-select-a-same-params-bool-alias.gx
-                // (t-bounds-select-a-07)
-                // 2026-12-13 gemini: Applied unsplit before Type::contains/holds in
-                // same_params and Solving::leaks_form so bool aliases match split bool
-                // inside Abstract/ByRef/Fn. Pins:
-                // typ::bounds::select::tests::same_params_bool_alias_and_leaks_form_siblings_and_array_prim,
-                // lang::cr_select_cast::bool_alias_in_abstract_and_transparent_alias_in_byref.
                 let (up, uq) = (unsplit(p), unsplit(q));
                 let holds = |a: &Type, b: &Type| a.contains(env, b).unwrap_or(false);
                 if !holds(&up, &uq) || !holds(&uq, &up) {
@@ -1654,28 +1617,6 @@ fn of_another_tag(pat: &Pat, t: &Type) -> bool {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `looked` recurses structurally only for `Pat::Tuple`
-// and `Pat::Variant`, falling through to `undecided(t, out)` for `Pat::Struct`,
-// `Pat::Abs`, and slice patterns (`Pat::Elems`/`ElemsPrefix`/`ElemsSuffix`), so
-// destructuring a struct, abstract, or slice holding an undecided cell waits on that
-// cell even where the pattern binds it with a name or wildcard (`let p =
-// str::parse("42")$; let {a, b} = {a: 1, b: p}; b + 1` fails while tuple destructuring
-// passes). Separately, `empty` and `Solving::route_in`'s `Pat::Abs` arm do not treat a
-// Graphix-defined `Abstract` with an empty payload (such as `W<Bottom>` from
-// `W(never())`) as empty, falsely refusing valid irrefutable selects like `select
-// W(never()) { W(b) => 1 }` (`missing match cases: nothing matches W<_>`). Add
-// `Struct`, `Abs` (via `rep`), and slice-pattern arms to `looked`, and handle
-// empty-representation `Abstract` types consistently with `Tuple`/`Variant`/`Struct` in
-// `empty` and `route_in`. probe:
-// design/review-2026-12-12/repro/t-bounds-select-a-looked-struct-abstract-empty.sh
-// (t-bounds-select-a-10)
-// 2026-12-13 gemini: Added Struct, Abs (via rep), and slice-pattern recursion to
-// looked, treated empty-rep Graphix abstracts as empty in empty/route_in, and formatted
-// dead_arms seen types via deep(t). Pin:
-// lang::cr_select_cast::looked_struct_abstract_and_empty_abstract_destructure.
-// 2026-12-13 gemini: Correction: kept Struct and Abs in looked(); slice patterns
-// intentionally fall through to undecided() because Array<Bottom>/List<Bottom> can only
-// have length 0 so slice patterns inspect element inhabitation.
 /// The cells of `t`, undecided, that `pat` looks into: a name or a
 /// wildcard takes whatever is there, decided or not, and a member of
 /// another tag is not the pattern's, whatever it holds.
@@ -1751,25 +1692,6 @@ impl Solving {
             _ => whole,
         };
         self.constrain(env, &Type::TVar(whole.clone()), &t)?;
-        // XCR gemini for gemini: [bug/high] `Solving::tested` constrains `whole <= t` to
-        // enforce runtime-form collision checks (`by_form`), then discards `whole` by
-        // skipping `Pat::Whole(whole, Box::new(inner))` whenever `own.is_empty()` and
-        // `inner` is not a bare `Pat::Any(Some(_))`. Because `by_test` admits colliding
-        // runtime forms into the arm's matched part, nothing flows into `whole` for
-        // `_`, composite patterns, or guarded arms: `(&i64, i64) as (p, n) => *p` over
-        // `[(&string, i64), i64]` compiles and returns `"hello"`, `&i64 as _ =>
-        // "int_ref"` over `[&i64, &string]` compiles as exhaustive and matches
-        // `&string`, and `&i64 as _` over `[&i64, &string, null]` silently matches
-        // `&"s"` when the catch-all stays live. Always wrap non-`Pat::Any(Some(_))`
-        // inner patterns in `Pat::Whole(whole, Box::new(inner))` regardless of
-        // `own.is_empty()` so `r.part` is always constrained against the written test
-        // `t`. probe:
-        // design/review-2026-12-12/repro/t-bounds-select-a-tested-drops-pat-whole.gx
-        // (t-bounds-select-a-06)
-        // 2026-12-13 gemini: Always wrapped non-Pat::Any(Some(_)) inner patterns in
-        // Pat::Whole in Solving::tested so runtime-form collision checks always fire.
-        // Pin:
-        // lang::cr_select_cast::tested_drops_no_pat_whole_for_wildcard_ref_collision_refused.
         Ok(match &inner {
             Pat::Any(Some(_)) => Pat::Test(test, Box::new(inner)),
             _ => Pat::Test(test, Box::new(Pat::Whole(whole, Box::new(inner)))),
@@ -2174,59 +2096,6 @@ impl Solving {
         go(self, env, a, b, &mut seen, &mut seen_nodes, &mut seen_tvars)
     }
 
-    // XCR gemini for gemini: [bug/critical] Type soundness break in `Solving::paired`
-    // under `Walk::Both(true)`: `all()` returns `b.clone()`, and when an inner
-    // recursive pair `(A2, B2)` pops while outer `(A, B)` is still open (`rests &&
-    // !nothing(&left)`), `paired` replaces `left` (which kept runtime-colliding
-    // `&string` via `both_in`) with `B2` (`&mut i64`), hiding `&string`. Repro:
-    // `type A = [`Node(A2), `Leaf]; type A2 = [`Node(A), `Ref(&string)];
-    // type B = [`Node(B2), `Leaf]; type B2 = [`Node(B), `Ref(&mut i64)];
-    // let s = "hello"; let x: (A, i64) = (`Node(`Ref(&s)), 0);
-    // select x { (B, i64) as (v, _) => select v { `Node(`Ref(r)) =>
-    // { *r <- r ~ 42; *r + 1 }, _ => 0 } }; str::len(s)` writes `I64(42)` into
-    // read-only `string` `s` and panics JIT in `FusedKernel` (`kernel.rs`). Never
-    // replace a `Walk::Both(true)` recursive pair's result with `b.clone()` when `a`
-    // has runtime-form collisions with `b`; check `rep_collision` across recursive
-    // typedefs independently of `both` and keep `a` or refuse the indiscernible
-    // collision. (ti-01)
-    // 2026-12-10 gemini: Added leaks_form / has_untestable_form check in
-    // Solving::paired so Walk::Both(true) keeps a instead of replacing with b when
-    // untestable ByRef/Fn/Rust-Abstract forms collide across recursive typedefs,
-    // while preserving clean recursive narrowing; regression tests
-    // typ::bounds::select::tests::paired_keeps_untestable_form_across_recursive_typedefs
-    // and
-    // lang::select::{recursive_typedef_test_keeps_readonly_ref_collision_refused,
-    // directly_recursive_typedef_test_keeps_fn_collision_refused}.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug]
-    // `Solving::has_untestable_form` and both `Type::TVar` arms of `Solving::leaks_form`
-    // filter `v.cell_above()` only by `!matches!(t, Type::Bound(_))`, omitting the
-    // `!t.is_trait_ref(env)` filter that `Solving::bound_of` applies. For a
-    // trait-bounded variable `'a: T`, `bounds` is non-empty (`[Type::Ref(T)]`), `expand`
-    // leaves the trait ref unchanged, and `leaks_form` returns `false` even when an
-    // `impl T for &string` supplies a reference that passes a recursive `&mut i64` test.
-    // `Solving::paired` then short-circuits `both_in` to the test type `B`, bypassing
-    // `ti-01`, writing `I64(42)` into read-only `string` `s`, and panicking
-    // `FusedKernel`. Filter out trait refs with `!t.is_trait_ref(env)` in
-    // `has_untestable_form` and `leaks_form` so trait-bounded variables fall back to the
-    // unbounded case. probe:
-    // design/review-2026-12-12/repro/t-bounds-select-a-leaks-form-trait-bound.gx Also:
-    // [high/bug] In `Solving::leaks_form`, the `Tuple`, `Variant`, and `Struct` arms
-    // return `true` whenever `.any(...)` field pair leaks an untestable form without
-    // checking whether a sibling field pair is disjoint and separates the shapes at
-    // runtime (unlike `parts_collision` under `test_collision`). On valid recursive
-    // typedefs whose references sit beside discriminating fields (such as `` `P(&string,
-    // string) `` vs `` `P(&i64, i64) ``), `leaks_form` falsely reports a leak, causing
-    // `Solving::paired` to leave the narrowed bind at `A` and refuse a valid `B as v`
-    // test whose non-recursive twin checks cleanly. Gate the product arms in
-    // `Solving::leaks_form` on every sibling field pair being able to overlap at
-    // runtime, and use `test_collision` rather than raw `rep_collision` in `by_form`.
-    // probe: design/review-2026-12-12/repro/x-xcr-bounds-ti01-told-apart-refused.gx
-    // 2026-12-13 gemini: Filtered out trait refs via !is_trait_ref in
-    // has_untestable_form/leaks_form, gated product leaks_form on sibling runtime
-    // overlap via may_pass_test, and used test_rep_collision in by_form/dead_arms. Pins:
-    // typ::bounds::select::tests::same_params_bool_alias_and_leaks_form_siblings_and_array_prim,
-    // lang::cr_select_cast::{recursive_typedef_leaks_form_trait_bound_refused,
-    // recursive_typedef_leaks_form_told_apart_siblings_accepted}.
     /// The walk `f` of `a` and `b`, once for a pair holding a typedef's
     /// name ([`Walks`]).
     fn paired(
@@ -2531,30 +2400,6 @@ impl Solving {
         };
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => a,
-            // XCR gemini for gemini: [bug/critical] `Solving::both_in` narrows
-            // untestable forms (`ByRef`, `Fn`, and Rust-backed parameterized
-            // `Abstract`) directly out of `Any`, `Primitive(Error/Array/Map)`,
-            // `Type::App`, and `TVar` when `test` is true, while `Type::ref_over_any`
-            // only checks `Type::Any` against `holds_ref` and
-            // `Solving::select_route_at` inspects only the first `rep_collision_open`
-            // pair (ignoring it when neither side is an open cell). As a result,
-            // `Error<&mut i64>` over `error`, `Array<&mut i64>` over `array` or
-            // `'c<Any>`/`'c<'a>`, `Map<string, &mut i64>` over `Primitive`, `(&i64,
-            // &mut i64)` over `(&mut i64, 'a)`, and Rust-backed `db::Tree<string, i64>`
-            // over `Any` all pass `--check`, letting programs overwrite a read-only
-            // `string` with `I64(42)` and panic `FusedKernel`. Handle untestable forms
-            // uniformly across `Any`, `Primitive(Error/Array/Map)`, `Type::App`,
-            // `TVar`, and Rust-backed parameterized `Abstract` in `Type::ref_over_any`
-            // and `Solving::both_in` (recursing via `both(Any, ...)` for primitive
-            // containers), and check all colliding positions in `select_route_at`
-            // rather than stopping at the first non-open collision. probe:
-            // design/review-2026-12-12/repro/t-bounds-select-a-both-in-untestable-forms.gx
-            // (t-bounds-select-a-03)
-            // 2026-12-13 gemini: Stopped Solving::both_in from narrowing untestable
-            // ByRef/Fn/Rust-Abstract forms out of Any/Primitive/App/TVar, kept bound_of on
-            // test = false, and checked rep_collision_open_only across all positions
-            // before ref_over_any in select_route_at. Pin:
-            // lang::cr_select_cast::error_prim_holding_mut_ref_test_refused.
             (t, Type::Any) => t.clone(),
             (Type::Any, t) if !test || !self.has_untestable_form(env, t) => t.clone(),
             (Type::Any, t) => self.both_any_test(env, t),
@@ -2715,55 +2560,6 @@ impl Solving {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] Residual markers (`#lengths`, `#elems`,
-    // `#payload`) are dropped or left unnarrowed in four places in `select.rs`,
-    // causing false type errors and false non-exhaustiveness: (1) `by_test` returns
-    // `marked(m)` unnarrowed whenever `!nothing(&some)` (`|x: Array<[i64, string]>|
-    // select x { [] => 0, Array<i64> as a => a[0]$ + 1, _ => 0 }` fails with `i64 does
-    // not contain [i64, string]`, and `Array<Bottom>` is not treated as empty when
-    // length 0 is taken); (2) `Solving::route_in` strips `#lengths` on any non-slice
-    // arm (`|x: [Array<i64>, { a: i64 }]| select x { [] => 0, { a } => a,
-    // [h, ..] => h }` falsely reports missing match cases); (3) `Pat::Lit` and
-    // `Pat::LitVal` call `less_in` -> `plain()`, stripping `#lengths`/`#elems`/
-    // `#payload` (`|x: [Array<i64>, null]| select x { [] => 0, null => 1,
-    // [h, ..] => h }`); (4) `gone` in `route_in` misses `run.is_some() && from <= 64`
-    // when every bit in `n..from` is set in `taken`. Re-wrap narrowed `some` inside
-    // its marker in `by_test` (dropping `Array<Bottom>` when `taken & 1 == 1`), stop
-    // stripping `#lengths` in `route_in`, preserve markers on non-matching members in
-    // `Pat::Lit`/`LitVal`, and check `taken` over `n..from` in `gone`. (ti-17)
-    // 2026-12-10 gemini: Narrowed and re-wrapped #lengths/#elems/#payload/#within
-    // markers in by_test, dropped empty Array<Bottom>/List<Bottom> in left when length
-    // 0 is taken, removed the #lengths-stripping fallback arm in route_in, routed
-    // Pat::Lit/LitVal through by_test, and fixed gone for run.is_some() && from <= 64
-    // when all bits in n..from are taken; regression tests
-    // typ::bounds::select::tests::by_test_narrows_elems_marker_and_drops_empty_lengths
-    // and
-    // lang::select::{lengths_marker_narrows_and_preserves_across_non_slice_and_lit_arms,
-    // lengths_marker_empty_array_test_after_empty_arm_is_dead,
-    // lengths_marker_run_arm_covered_by_taken_and_from_is_dead}.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `ti-17` handled
-    // residual markers (`#lengths`, `#elems`, `#payload`, `#within`) only at the top
-    // level of `Solving::by_test`, leaving three gaps that still refuse valid exhaustive
-    // selects: (1) when a marker sits inside a `Tuple`, `Variant`, `Struct`, or `Error`,
-    // `by_test` delegates to `Solving::both_in` and `Solving::less_in`, whose
-    // `plain(...)` calls strip every nested marker and falsely report `missing match
-    // cases` (while adding the covered case is refused as dead); (2) `by_test`'s
-    // `payload_left` arm re-wraps the old unnarrowed `payload` when `narrow(&whole)`
-    // narrows `W<'b>` to `W<i64>`, failing `'b: [i64, string, null] |x: W<'b>|` on
-    // `W<i64> as W(n) => n + 1`; and (3) `Solving::less_in` replaces `(Type::TVar(v),
-    // _)` with `bound_of(v)` without honoring `Bound::NoError` or `#within`, turning
-    // `'a` in `(Result<'a, `E>, i64)` minus `(error, i64)` into `Any`. Preserve and
-    // narrow residual markers recursively inside composites in
-    // `by_test`/`both_in`/`less_in`, intersect `payload` with `split(&rep(...))` in
-    // `payload_left`, and preserve `Bound::NoError` and `#within` for rigid `TVar`s in
-    // `less_in`. probe:
-    // design/review-2026-12-12/repro/t-bounds-select-b-nested-marker-strip.gx
-    // 2026-12-13 gemini: Preserved and narrowed residual
-    // #lengths/#elems/#payload/#within markers recursively in by_test/both_in/less_in,
-    // intersected payload with split(rep), and kept Bound::NoError rigid TVars in
-    // less_in. Pins:
-    // typ::bounds::select::tests::nested_markers_preserved_in_both_and_less_with_noerror_tvar,
-    // lang::cr_select_cast::nested_markers_and_noerror_tvar_exhaustiveness.
     /// What of `t` passes the type test `test` (`passes`), or fails it. A
     /// part of `t` the arms before left as a marker (arrays of some lengths,
     /// what is left of a payload) is narrowed inside its marker so subsequent
@@ -3124,33 +2920,6 @@ impl Solving {
         // a pattern that looks into it sees each, and takes nothing from
         // what is left, since another implementor may come
 
-        // XCR gemini for gemini: [bug/critical] `Solving::route_in` types structural
-        // patterns over a rigid constructor-trait application (`'c<arg>`) by unioning
-        // only the current snapshot of `env.impls_of(id)`, freezing arm predicates and
-        // bind types to implementors defined before the function is checked. Because
-        // unsealed constructor traits (including `/core`'s `Collection` and user
-        // constructor traits) are open-world and generic bodies are not re-checked per
-        // instance, a downstream `impl` in a dynamic module, package, or later REPL
-        // input whose shape shares a tag or tuple arity with an earlier implementor
-        // passes the frozen predicate via reference-form collision, writes `I64(42)`
-        // into read-only `s: string`, and panics `FusedKernel` (while benign new
-        // implementors silently misroute). Decide whether to restrict `env.impls_of`
-        // enumeration to `#[sealed]` constructor traits (`CoreCollection`) and disallow
-        // or treat as `Type::Any` structural patterns over unsealed `'c<arg>` (and
-        // intersect rather than union multiple constructor bounds `'c: T1 + T2`).
-        // probe:
-        // design/review-2026-12-12/repro/x-typecheck-patterns-ctor-trait-closed-world-select.gx
-        // (x-typecheck-patterns-02)
-        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — restrict env.impls_of
-        // enumeration in Solving::route_in to #[sealed] constructor traits (intersecting
-        // multiple constructor bounds rather than unioning), and treat unsealed
-        // constructor-trait applications 'c<'a> as Type::Any (matching ordinary trait-bounded
-        // TVars).
-        // 2026-12-13 gemini: Restricted env.impls_of enumeration in Solving::route_in to
-        // #[sealed] constructor traits (intersecting multiple bounds) and routed unsealed
-        // constructor-trait applications as Type::Any. Pins:
-        // lang::cr_select_cast::{sealed_core_collection_map_test_does_not_leak_impl_tvar,
-        // unsealed_collection_ctor_trait_routes_as_any}.
         if let Type::App(head, arg) = &t
             && let Type::TVar(c) = &**head
             && c.is_rigid()
@@ -3177,25 +2946,6 @@ impl Solving {
                     narrowed = Some(Type::Bottom);
                     break;
                 };
-                // XCR gemini for gemini: [bug/high] In `Solving::route_in` on
-                // `Type::App`, `im.target.fill_hole(arg)` injects the raw `TVar`
-                // cells stored in `env.impls_of` (such as `'k` in `impl<'k:
-                // Ordered> Collection for Map<'k, '_>` and `CoreCollection`)
-                // straight into `route_memo` and pattern bindings without
-                // instantiating or widening them. Selecting `Map<Any, Any> as m =>
-                // map::len(m)` over `'c: Collection` or `#[sealed]` `'c:
-                // CoreCollection` then fails `--check` with `this input would
-                // decide a type of an earlier input: annotate fold` in `/core`, and
-                // on a same-input user trait mutates the shared `'k` cell inside
-                // `env.impls_of`. Substitute any non-hole quantifier `TVar`s in
-                // `im.target` with their widened upper bounds (or fresh arm-scoped
-                // rigid existentials) before calling `fill_hole`. probe:
-                // design/review-2026-12-12/repro/t-bounds-select-b-ctor-impl-tvar-leak.gx
-                // (t-bounds-select-b-06)
-                // 2026-12-13 gemini: Widened non-hole quantifier TVars in
-                // constructor-trait impl targets before fill_hole in Solving::route_in so
-                // shared env.impls_of cells are never mutated or leaked. Pin:
-                // lang::cr_select_cast::sealed_core_collection_map_test_does_not_leak_impl_tvar.
                 let members: SmallVec<[Type; 4]> = list
                     .iter()
                     .filter_map(|im| {
@@ -3260,25 +3010,6 @@ impl Solving {
         };
         // the products that fail in a first component
 
-        // XCR gemini for gemini: [bug/high] `product_rests` in `Solving::route_in`
-        // splits a product across every failing component even when a component's
-        // `r.rest` is identical to `xs[i]` (such as non-null literals like `` `Lit(0)
-        // ``), producing redundant branches whose union equals the unsplit product and
-        // building a depth-`d` DAG with exponential tree paths that `union_of`
-        // (`Type::flatten_set_tracked`) traverses via unmemoized `Type::cmp`/`Type::eq`
-        // (and even with whole-removing literals like `null`, nested recursive products
-        // hit the same exponential `Type::cmp` blowup). A depth-13 select over `type
-        // Expr = [`Add(Expr, Expr), `Lit(i64)]` (even with 1 or 2 arms and zero slices)
-        // exceeds 8s in `--check` and is killed. Short-circuit `product_rests` to
-        // `wrap(xs)` whenever any component leaves `xs[i]` unchanged, skip computing
-        // `rest` on guarded arms, and avoid unmemoized tree-order `Type::cmp`
-        // traversals over shared DAGs in `union_of`. probe:
-        // design/review-2026-12-12/repro/t-bounds-select-b-nested-rest-blowup.gx
-        // (t-bounds-select-b-10)
-        // 2026-12-13 gemini: Preserved orig_ref on unchanged components in
-        // route_in/product_rests to short-circuit redundant splits, skipped rest on
-        // guarded arms, and avoided exponential DAG rest growth. Pin:
-        // typ::bounds::select::tests::product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs.
         let product_rests =
             |rs: &[Routed], xs: &[Type], wrap: &dyn Fn(Vec<Type>) -> Type| {
                 if !opts.need_rest {
@@ -3381,56 +3112,7 @@ impl Solving {
             // every instance's fits, and no name takes the whole of a type
             // no one instance holds
             (Pat::Abs(all, id, p), Type::Any) => match env.abstract_reps.get(id) {
-                // XCR gemini for gemini: [bug/critical] When a captured blind abstract
-                // pattern (`v@ W(_)`, where `W` holds a parameter invariantly such as
-                // `Abstract<&mut 'a>`) meets `Type::Any`, `Solving::route_in` returns
-                // `none()` relying on `Solving::dead_arms` to refuse the arm. Whenever
-                // `Type::Any` sits beside a concrete `W<i64>` member in a union, the
-                // concrete member reaches the arm so `dead_arms` never fires, the `Any`
-                // member is silently discarded, and `v` is typed as `W<i64>` alone even
-                // though runtime `StructPatternNode` checks only the outer `W` tag;
-                // writing through `v.0` then corrupts `s: string` to `I64(999)` and
-                // aborts the JIT in `FusedKernel`. Propagate an explicit refusal error
-                // whenever `blind` triggers in `Solving::route_in` rather than
-                // returning `none()`. probe:
-                // design/review-2026-12-12/repro/t-parser-b-blind-abstract-any-soundness.gx
-                // (t-parser-b-03)
-                // 2026-12-13 gemini: Made Solving::route_in fallible (Result<Routed>) and
-                // propagated explicit refusals on blind abstract whole-captures over Any
-                // instead of returning none(). Pins:
-                // typ::bounds::select::tests::blind_parameterized_abstract_and_partial_struct_refused_order_independently,
-                // lang::cr_select_cast::blind_abstract_capture_beside_concrete_member_refused.
                 Some(made) => {
-                    // XCR gemini for gemini: [bug/critical] In `Solving::route_in`,
-                    // matching `Pat::Abs` against `Type::Any` synthesizes `whole =
-                    // Type::Abstract { id, params: made.widest() }` (e.g. `W<Any>`)
-                    // whenever `blind` allows it (`AbstractRep::widest_holds_each`),
-                    // and returns `whole` as both `part` and the `@`-capture bind type.
-                    // Because parameterized `Type::Abstract` is invariant in subtyping
-                    // and runtime `Type::is_a_int`, `W<Any>` does not match a runtime
-                    // `W<i64>`: capturing `w@ W(_)` over `Any` then selecting `W<Any>
-                    // as W(v) => 1` (or union trait dispatch over `[W<Any>, i64]`)
-                    // passes `--check` as exhaustive and fails at runtime with a
-                    // coverage hole, while `Solving::tested` also feeds `part`
-                    // (`W<Any>`) into `Pat::Whole` (bypassing `blind` even for
-                    // `Abstract<&mut 'a>`), making `'q as W(r)` silently miss `W(5)` at
-                    // runtime. Decide whether to forbid whole-captures for all
-                    // parameterized abstracts over `Any` (`!made.params.is_empty()` in
-                    // `blind`) or make covariant abstract parameters covariant in
-                    // subtyping and `Type::is_a_int`, and keep `Solving::tested` from
-                    // binding `'q` to an unmatchable fabricated `W<Any>`. probe:
-                    // design/review-2026-12-12/repro/t-bounds-select-b-abstract-widest-hole.gx
-                    // (t-bounds-select-b-04)
-                    // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — keep
-                    // parameterized abstracts invariant; forbid whole-captures (w@ W(_)) over
-                    // Any for all parameterized abstracts (!made.params.is_empty() in blind,
-                    // while allowing W(x)/W(_)/W<T> as w), and stop Solving::tested from
-                    // binding 'q to a fabricated W<widest>.
-                    // 2026-12-13 gemini: Forbade whole-captures over Any for all parameterized
-                    // abstracts (!made.params.is_empty() in blind) and kept part = Type::Any
-                    // for uncaptured W(x) over Any so Solving::tested never binds to
-                    // fabricated W<widest>. Pin:
-                    // typ::bounds::select::tests::blind_parameterized_abstract_and_partial_struct_refused_order_independently.
                     let r = self.route_memo(
                         env,
                         p,
@@ -3474,24 +3156,6 @@ impl Solving {
                 if let Some((whole, payload)) =
                     payload_left(&t).or_else(|| match &t {
                         Type::Abstract { id: have, params } => {
-                            // XCR gemini for gemini: [bug/high] In `Solving::route_in`,
-                            // the `Pat::Abs` arm over a concrete `Type::Abstract`
-                            // passes `rep(env, have, params)?` to `route_memo` without
-                            // calling `split`, unlike the `Type::Any` arm and
-                            // `Solving::expand`. Any `bool` inside an abstract type's
-                            // representation (such as `type Flag = Abstract<bool>` or
-                            // `type W<'a> = Abstract<('a, bool)>`) stays
-                            // `Type::Primitive(Typ::Bool)` instead of `[#true,
-                            // #false]`, so `Flag(true)` and `Flag(false)` never match
-                            // and valid exhaustive selects are refused with `missing
-                            // match cases`. Wrap the payload in `split(&rep(env, have,
-                            // params)?)`. probe:
-                            // design/review-2026-12-12/repro/t-bounds-select-b-abstract-bool-unsplit.gx
-                            // (t-bounds-select-b-08)
-                            // 2026-12-13 gemini: Wrapped concrete Pat::Abs payload in split(&rep(...))
-                            // in Solving::route_in so bools inside abstract representations split
-                            // cleanly. Pin:
-                            // lang::cr_select_cast::abstract_holding_bool_matches_true_and_false_exhaustively.
                             Some((t.clone(), split(&rep(env, have, params)?)))
                         }
                         _ => None,
@@ -3544,31 +3208,6 @@ impl Solving {
             // the arrays of one length the arms before left: a pattern
             // of that length, or a shorter one with a run, takes them as
             // the tuple of their elements
-
-            // XCR gemini for gemini: [bug/critical] `Solving::route_in` matches slice
-            // patterns against `Type::Array`, `Type::List`, and `Type::Any`, but falls
-            // through to `none()` for `Type::Primitive(p)` containing `Typ::Array`
-            // (`array`), and `StructurePattern::complete_slice` and
-            // `StructurePattern::parts_over` have the same omission. At runtime
-            // `StructPatternNode` matches any `Value::Array`, so when `(array, i64)`
-            // sits beside `(Array<&mut i64>, [i64, string])`, `route_in` silently
-            // discards `array` and types `h: &mut i64`, overwriting `s: string` with
-            // `I64(999)` and aborting the JIT in `FusedKernel`; standalone selects like
-            // `select a { [] => 0, [h, ..] => 1 }` on `a: array` are also falsely
-            // refused with `missing match cases: nothing matches array`. Route
-            // `Type::Primitive(p)` with `!list && p.contains(Typ::Array)` as
-            // `Type::Array(Any)` (keeping `p - Typ::Array` in `rest`) in
-            // `Solving::route_in`, and add the same `Typ::Array` case to
-            // `StructurePattern::complete_slice` and `StructurePattern::parts_over`.
-            // probe:
-            // design/review-2026-12-12/repro/t-parser-b-array-prim-slice-soundness.gx
-            // (t-parser-b-01)
-            // 2026-12-13 gemini: Routed Type::Primitive(p) containing Typ::Array as
-            // Array<Any> in Solving::route_in, StructurePattern::{complete_slice,
-            // parts_over}, and StructPatternNode::child_types. Pins:
-            // typ::bounds::select::tests::same_params_bool_alias_and_leaks_form_siblings_and_array_prim,
-            // lang::cr_select_cast::{array_primitive_slice_soundness_and_exhaustiveness,
-            // array_primitive_beside_typed_ref_array_refused}.
             (pat, _)
                 if let Some((all, list, ps, run, suffix)) = pat.elems_parts()
                     && let Some((array, n, tuples)) = elems_left(&t) =>
@@ -3682,43 +3321,6 @@ impl Solving {
                     // the arrays of this length it does not take are
                     // kept as the tuples of their elements, for the arms
                     // after to take
-                    // XCR gemini for claude: [bug/high] Exponential O(2^d) recursion in
-                    // `Solving::route_in` on nested slice patterns (`[[[...x...]]]`).
-                    // `rs` above already routes each element pattern against `e`, then
-                    // this branch allocates a fresh `Pat::Tuple(None, elems.to_vec())`
-                    // and calls `Solving::route_memo` with `None` (no memo), re-routing
-                    // depth `d - 1` a second time at every nesting level. Repro:
-                    // `GRAPHIX_DEEP_SHAPE=slicepat GRAPHIX_DEEP_DEPTH=331 GRAPHIX_DEEP_MODE=check`
-                    // with `deep_nesting_does_not_overflow --exact --include-ignored`
-                    // hangs >4m at 99.9% CPU (`gdb` SIGXCPU stack loops through
-                    // `Solving::route_in` -> `Solving::route_memo` -> `elems`), blocking
-                    // the `slow-tests` release gate across all 5 non-`fmt` modes.
-                    // Compute the tuple remainder directly from the already-computed `rs`
-                    // (`r.part` / `r.rest`) instead of re-routing `elems` through a
-                    // synthetic `Pat::Tuple`. (select-slicepat-01)
-                    // 2026-12-10 gemini: Computed the length-n tuple remainder directly from
-                    // already-routed rs via shared product_rests in Solving::route_in instead of
-                    // constructing a synthetic Pat::Tuple and re-routing unmemoized, restoring
-                    // linear scaling on nested slice patterns (deep_nesting_does_not_overflow
-                    // slicepat@331 passes in 0.06s-4.94s across all modes); regression test
-                    // typ::bounds::select::tests::nested_slice_pattern_routing_is_linear.
-                    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The
-                    // `elems_left` branch of `Solving::route_in` clones the slice subpatterns `ps`
-                    // into a fresh `Pat::Tuple(None, padded)` and calls `self.route_memo(...,
-                    // None)`, discarding the active `RouteMemo` and breaking pattern-pointer
-                    // stability (the exact pattern `select-slicepat-01` fixed for the
-                    // `Type::Array` arm below). On a 222-byte 2-arm depth-14 nested 2-element
-                    // slice pattern over `type A = [Array<A>, i64]`, `--check` blows up
-                    // exponentially (`d=8` 0.14s, `d=10` 0.29s, `d=12` 1.84s, `d=14` >10s killed),
-                    // and also scales exponentially with whole-removing `null`/`bool` leaves where
-                    // `product_rests` cannot short-circuit. Route each tuple member of `tuples`
-                    // directly through `product` over borrowed `&Pat` slices (using a static
-                    // `Pat::Any(None)` for padding) while forwarding `memo`. probe:
-                    // design/review-2026-12-12/repro/t-bounds-select-a-elems-left-exponential.sh
-                    // 2026-12-13 gemini: Routed elems_left directly through product over borrowed
-                    // SmallVec<&Pat> slices forwarding memo (removing synthetic Pat::Tuple
-                    // clones). Pin:
-                    // typ::bounds::select::tests::nested_slice_pattern_routing_is_linear.
                     (false, None) if n < 64 && opts.need_rest => {
                         let each: SmallVec<[Type; 4]> =
                             (0..n).map(|_| (*e).clone()).collect();
@@ -3830,40 +3432,6 @@ impl Solving {
             }
             // a pattern naming every field takes the structs of those
             // fields, whatever their types
-
-            // XCR gemini for gemini: [bug/critical] `Solving::route_in` routes
-            // `(Pat::Struct(all, fs, true), Type::Any)` but falls through to `none()`
-            // for partial struct patterns (`exhaustive == false`, `{a, ..}`) over
-            // `Type::Any` and unbounded rigid type variables `'t`, silently discarding
-            // that member whenever a sibling concrete struct reaches the arm (which
-            // also shows the `{a, ..}`-beside-`Any` rule in `select.md` is unsound).
-            // Over `[{a: i64, b: i64}, 't]` instantiated with `{a: "evil", b: 2}`, the
-            // scrutinee normalizes to `{a: [i64, string], b: i64}`, where
-            // `fusion::emit::select` (`emit_type_test` / `SelectScrut::Composite`)
-            // omits inferred predicate checks and unboxes `"evil"`'s raw ASLR `ArcStr`
-            // pointer as an `i64` (`DIVERGENCE`: interp `0` vs JIT `ptr + 1`); over
-            // `[(Any, i64), ({a: &mut i64, b: string}, [i64, string])]`, even the
-            // interpreter's shape test matches `{a: &mut s, b: "ok"}`, mutating `s:
-            // string` to `I64(999)` and aborting the JIT in `FusedKernel`. Decide
-            // whether to route `(Pat::Struct(_, _, false), Type::Any)` with `Type::Any`
-            // fields or explicitly refuse any arm where `Type::Any` or an unbounded
-            // `'t` reaches a partial struct, and ensure `fusion::emit::select` checks
-            // inferred predicates on `SelectScrut::Composite` whenever
-            // `pat.type_predicate` does not hold `scrut_typ`. probe:
-            // design/review-2026-12-12/repro/c-pattern-partial-struct-tvar-jit-confusion.gx
-            // (c-pattern-01)
-            // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — explicitly refuse any
-            // arm where Type::Any or an unbounded rigid 't reaches a partial struct pattern
-            // {a, ..} (propagating a real refusal error from Solving::route_in instead of
-            // returning none() which gets swallowed inside unions), and also fix
-            // fusion::emit::select to check inferred predicates on SelectScrut::Composite
-            // whenever pat.type_predicate does not hold scrut_typ.
-            // 2026-12-13 gemini: Propagated explicit refusal when Type::Any or an unbounded
-            // rigid TVar reaches a partial struct pattern in Solving::route_in (with
-            // order-independent product routing) and enabled inferred predicate checks for
-            // SelectScrut::Composite in fusion::emit::select. Pins:
-            // typ::bounds::select::tests::blind_parameterized_abstract_and_partial_struct_refused_order_independently,
-            // lang::cr_select_cast::partial_struct_with_unbounded_tvar_in_union_refused.
             (Pat::Struct(_, _, false), Type::Any) if !opts.under_open_cell => {
                 bail!(
                     "a partial struct pattern (`..`) cannot match Any or an unbounded \
@@ -3976,25 +3544,6 @@ impl Solving {
             }
         }
 
-        // XCR gemini for gemini: [bug/critical] `check_top`, `check_test`, and
-        // `check_pat` in `Solving::select_chain_waits` (and `chain_status` in
-        // `typ/bounds/mod.rs`) track visited typedefs in `AHashSet<Type>` /
-        // `AHashSet<(Type, Type)>`, whose `PartialEq`/`Hash` equates any two distinct
-        // unbound `TVar`s (and ignores `TypeRef` resolution cells). Visiting a safe
-        // `R<'a>` (`'a: i64`) inserts `R<'a>` into `seen` and causes a sibling `R<'b>`
-        // (`'b: Any`) holding an ambiguous `ErrChain<'b>` to collide and be skipped,
-        // accepting programs that unpack a flattened runtime error chain at the wrong
-        // static type and panic `FusedKernel` (while logging a coverage hole in
-        // `--no-fusion`). Split closed vs open refs and compare open/ref types with
-        // `strictly_identical` (mirroring `has_errchain`, alongside fixing `small_kind`
-        // for `Type::Ref`) in `check_top`, `check_test`, `check_pat`, and
-        // `chain_status`. probe:
-        // design/review-2026-12-12/repro/t-bounds-select-b-errchain-seen-collision.gx
-        // (t-bounds-select-b-03)
-        // 2026-12-13 gemini: Keyed select_chain_waits seen sets with cell-identity
-        // SeenTypes/SeenPairs so distinct unbound TVars never collapse (chain_status
-        // half in bounds/mod.rs is owned by Wave 1-B). Pin:
-        // lang::cr_select_cast::errchain_seen_distinguishes_distinct_tvars_refused.
         struct SeenTypes {
             nodes: LPooled<AHashSet<usize>>,
             refs: LPooled<Vec<Type>>,
@@ -4452,26 +4001,6 @@ impl Solving {
                     };
                     let unknown =
                         |t: &Type| matches!(t, Type::TVar(v) if v.open_cell().is_some());
-                    // XCR gemini for gemini: [bug/critical] In
-                    // `Solving::select_route_at`, `holds_its_form` checks
-                    // `t.contains(env, &t.cow_children(|_| Some(Type::Any)))`, which
-                    // preserves `mutable = true` on `Type::ByRef(true, _)` and
-                    // invariant params on Rust-backed `Type::Abstract`, so both `&mut
-                    // Any` and `db::Tree<Any, Any>` pass even though neither holds all
-                    // values of its runtime form. Over an unbounded declared type
-                    // variable `'a`, `&mut Any as r` bypasses the open collision
-                    // refusal, matches a read-only `&i64` at runtime, writes `"boom"`
-                    // into `n: i64`, and panics `FusedKernel` on a slot type mismatch.
-                    // Return `false` in `holds_its_form` for `Type::ByRef(true, _)`,
-                    // `Type::Fn(_)`, and parameterized Rust-backed `Type::Abstract`,
-                    // allowing only `Type::ByRef(false, inner)` whose referent holds
-                    // `Type::Any`. probe:
-                    // design/review-2026-12-12/repro/t-bounds-select-b-mut-any-tvar.gx
-                    // (t-bounds-select-b-01)
-                    // 2026-12-13 gemini: Tightened holds_its_form so &mut Any, Fn, and
-                    // parameterized Rust abstracts never bypass collision checks
-                    // against open/rigid TVars. Pin:
-                    // lang::cr_select_cast::mut_any_over_rigid_tvar_and_untestable_prim_containers_refused.
                     let holds_its_form = |t: &Type| {
                         let t = unsplit(&self.expand(env, t));
                         match &t {
@@ -4627,22 +4156,6 @@ impl Solving {
         if t.has_free() {
             return t.clone();
         }
-        // XCR gemini for gemini: [bug/high] Routing a `select` over a flat multi-field
-        // struct or tuple with `n` independent 2-field arms (`{f00: null, f01: null,
-        // ..} => ...`) splits the residual union `2x` per arm in `product_rests` into
-        // `2^n` genuinely distinct struct members, and `Solving::absorbed` then
-        // compares every member pairwise via `self.attempt` in `O(M^2) = O(4^n)` time.
-        // A 784-byte program with a 20-field struct of `[i64, null]` fields and 10 arms
-        // takes ~7.3s in `--check`, quadrupling per added arm while also inflating the
-        // catch-all arm's inferred `type_predicate`. Cap or coarsen residual union
-        // splitting in `product_rests` past a member budget and avoid `O(M^2)` pairwise
-        // `self.attempt` loops in `Solving::absorbed`. probe:
-        // design/review-2026-12-12/repro/x-typecheck-patterns-select-product-rests-blowup.gx
-        // (x-typecheck-patterns-07)
-        // 2026-12-13 gemini: Added coarsening cap on large product_rests branches and
-        // bucketed/capped Solving::absorbed to prevent O(2^n) blowup on wide flat structs.
-        // Pin:
-        // typ::bounds::select::tests::product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs.
         let mut seen_addrs: LPooled<AHashSet<usize>> = LPooled::take();
         let mut deduped: LPooled<Vec<Type>> = LPooled::take();
         for m in ms.iter() {

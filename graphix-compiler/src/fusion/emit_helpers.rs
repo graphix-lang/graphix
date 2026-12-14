@@ -1436,21 +1436,6 @@ impl Walked {
             }
             held => Source::List { splits: LPooled::take(), held },
         };
-        // XCR gemini for gemini: [risk/high] `Walked::new` stores a self-referential raw
-        // pointer into `Box<Walked>` (`splits[0] = &walked.source.held`, derived from
-        // `&mut *walked`) and then returns `Box<Walked>` by value into
-        // `Box::into_raw(walked)` in `graphix_walk`. Moving `Box<Walked>` across
-        // function boundaries asserts unique/`noalias` ownership over the heap
-        // allocation under Rust's aliasing model, invalidating `splits[0]`, which
-        // `Walked::cursor` reads and `Cursor::step` dereferences via `unsafe { &**cell
-        // }` on every non-empty fused `list::*` loop. Mirror `Source::Map` by only
-        // pushing split points past slot 0 (`*len != 0 && *len % SPLIT == 0`) and
-        // starting `lo / SPLIT == 0` cursors directly from `held` (or convert to raw
-        // via `Box::into_raw` before taking interior pointers). Found by reading; not
-        // run. (f-helpers-04)
-        // 2026-12-13 gemini: Walked::new omits self-referential split at len==0 and
-        // Walked::cursor starts lo < SPLIT from &self.held; pin
-        // fusion::emit_helpers::tests::walked_list_cursor_handles_all_split_boundaries
         let mut walked =
             Box::new(Self { len: 0, source, rows: LPooled::take(), reseated: false });
         let Self { len, source, .. } = &mut *walked;
@@ -2160,25 +2145,6 @@ thread_local! {
     pub(crate) static SELF_BLOCK_MADE: Cell<u64> = const { Cell::new(0) };
 }
 
-// XCR gemini for gemini: [bug/high] `reclaim_self_block_tree` and `reclaim_slot_chain`
-// free every activation block whose generation stamp differs from the current
-// invocation's generation, even when the enclosing non-recursive call site slept (e.g.
-// an inactive `select` arm, a bottom scrutinee, or a paused loop slot under a bottom
-// source). In the node-walk (`CallSite::sleep`), sleeping a non-recursive call to a
-// recursive function preserves its activation tree; freeing it here zeroes
-// per-activation state (such as inner loop `prev_len` words) on wake and causes
-// spurious re-fires/raises and interp-vs-JIT divergence. Stamp each recursive callee's
-// top-level call-site block on entry so `reclaim_self_block_tree` and
-// `reclaim_slot_chain` only reclaim subtrees whose enclosing call site ran in this
-// generation, and update `FusedKernel::update`'s `tree_size` as `live - freed` instead
-// of `reached`. probe:
-// design/review-2026-12-12/repro/f-helpers-sleep-reclaim-self-blocks.gx (f-helpers-01)
-// 2026-12-13 gemini: non-tail-loop recursive callees stamp entry word 0
-// (graphix_site_stamp), SelfBlock/SiteAnchor carry validated stamp: Option<u32>,
-// reclaim_self_block_tree/reclaim_slot_chain reclaim only reached sites, and
-// SELF_BLOCK_REACHED increments once per block; pins
-// fusion::emit::jit::tests::wrapped_kernel_decode_rejects_corrupt_kind_caps_and_layout_bounds
-// and lang::cr_w2d::f_helpers_01_sleep_preserves_recursive_self_blocks
 /// Free the subtrees of the per-activation block tree at `root` not
 /// stamped with `generation`, nulling each freed subtree's root word;
 /// the trees nested in a kept block are reclaimed the same way.

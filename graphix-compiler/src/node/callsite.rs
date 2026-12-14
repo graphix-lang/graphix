@@ -373,22 +373,6 @@ fn checked_default(
     judge: Judge,
     join: Option<&mut Join<'_>>,
 ) -> Result<Node> {
-    // XCR gemini for gemini: [bug/critical] `checked_default` initializes
-    // `default_flags` from the call site's `flags` and only overrides `BindBuiltins |
-    // NoBuiltins` from `f.origin`, leaking call-site context flags (`SeqStep`, `InArm`,
-    // `RunEvent`, `Dispatch`, `ReplaceImports`) into the callee's labeled default
-    // expression. When a function whose default contains a `select` is called inside a
-    // `seq` step, the default's `Select` is compiled as seq-world (`View::Birth` on
-    // first arm entry plus `TrackedFires`), violating lexical seq boundaries and
-    // diverging between the interpreter and the JIT (which fuses the un-lowered default
-    // as bind-driven). Derive `default_flags` from `def_flags` (preserving only
-    // session/pass flags like `CheckOnly`, `FusionDisabled`, `ExpandSeq` and stripping
-    // `WarnUnhandled`), and strip `SeqStep | InArm | RunEvent | Dispatch` in the
-    // fallback path. probe:
-    // design/review-2026-12-12/repro/c-callsite-default-seqstep-div.gx (c-callsite-02)
-    // 2026-12-14 gemini: checked_default compiles defaults under f.env lexical
-    // semantics without inheriting caller seq step view; pin
-    // lang::cr_w2b::c_callsite_02_default_select_inside_seq_step_keeps_lexical_semantics
     let pass = CFlag::CheckOnly
         | CFlag::FusionDisabled
         | CFlag::ExpandSeq
@@ -402,25 +386,6 @@ fn checked_default(
     };
     default_flags.remove(CFlag::WarnUnhandled);
     let restored = f.restore_captures(&mut ctx.env);
-    // XCR gemini for gemini: [bug/high] `checked_default` restores bare `f.env.clone()`
-    // with `local_scope.load = f.env.load.clone()`, and
-    // `CallSite::typecheck_static_defaults` likewise restores bare `def.env.clone()`,
-    // omitting both `f.env.called_in(&scope.load)` and kept impls (`name_kept_impls` /
-    // `KeptView::name_in`) that `LambdaDef::instantiate` applies. When a dynamic module
-    // calls a host function with an omitted labeled default, closures or trait calls
-    // compiled from the default fail to see the caller load's private trait impls
-    // (failing elaboration via `InstanceTypes::of_default`'s `.unwrap_or_default()` or
-    // failing runtime bind with `binding the callee failed`, while an identical body
-    // closure succeeds) and fail to inherit the caller's `LoadToken` (surviving dynamic
-    // module reload instead of retiring). Construct `env =
-    // f.env.called_in(&scope.load)`, propagate kept impls into `env`, and set
-    // `local_scope.load = env.load.clone()` in both `checked_default` and
-    // `CallSite::typecheck_static_defaults`. probe:
-    // design/review-2026-12-12/repro/t-env-b-default-with-restored-load.sh
-    // (c-callsite-08)
-    // 2026-12-14 gemini: checked_default restores f.env.called_in(&scope.load) for
-    // load-private impl visibility and dynamic reload retirement; pins
-    // lang::cr_w2b::c_callsite_08_*
     let mut env = f.env.called_in(&scope.load);
     kept.apply(ctx, &mut env);
     let local_scope = Scope {
@@ -2945,26 +2910,6 @@ impl CallSite {
                     return;
                 }
                 match n.view() {
-                    // XCR gemini for gemini: [bug/high] `CallSite::can_defer_collection`
-                    // checks direct `NodeView::Ref` hits against `transient_bind` and
-                    // one level of `captured_ids` on inline `NodeView::Lambda`
-                    // literals, missing `NodeView::Ref` bindings to local `LambdaDef`s
-                    // in `ctx.bind_to_lambda` and transitive captures across nested
-                    // lambdas. When a run-time-bound HOF passes a local helper such as
-                    // `let h = |x| g(x)` to `array::map(arr, h)`,
-                    // `can_defer_collection` falsely defers the collection past
-                    // `unregister_fn_params` (and `pop_resolving`), so `g` loses static
-                    // resolution when `resolve_deferred_collection` later runs during
-                    // `fuse_bound`, failing `#[native]` under JIT (`interp != jit`)
-                    // while static calls succeed. Transitively walk
-                    // `LambdaDef::captured_ids` (with a visited `LambdaId` set) for
-                    // both `NodeView::Lambda` and non-rebound `NodeView::Ref` entries
-                    // present in `ctx.bind_to_lambda`. probe:
-                    // design/review-2026-12-12/repro/c-callsite-can-defer-collection-capture.gx
-                    // (c-callsite-04)
-                    // 2026-12-14 gemini: CallSite::can_defer_collection transitively walks
-                    // LambdaDef::captured_ids for Lambda and non-rebound Ref bindings; pin
-                    // lang::cr_w2b::c_callsite_04_deferred_collection_checks_ref_captured_fn_param
                     NodeView::Ref(r) => {
                         if transient_bind(r.id) {
                             *depends = true;
@@ -3043,22 +2988,6 @@ impl CallSite {
         let names = ctx.pending_names.len();
         let _task = InTask::enter(new_task());
         let _level = AtLevel::enter(Level::TOP);
-        // XCR gemini for gemini: [bug/high] `CallSite::resolve_deferred_collection` is
-        // invoked from `materialize_deferred_collections` during `fuse_bound` after
-        // `elaborate_bound` has already run `analysis::analyze_bound_callee`, and it
-        // never analyzes the `GXLambda` (`MapQ`/`FoldQ` and its prototype callback)
-        // that `resolve_static` just built. Because `mark_recursion`, `infer_effects`,
-        // `check_def_assertions`, `plan_machines`, and `plan_forks` never run on the
-        // materialized collection, any `let rec` inside the callback lacks `self_call`
-        // and fails `#[native]` fusion under JIT (`interp != jit`), and
-        // `#[tail_recursive]` violations inside the callback go unchecked under JIT on
-        // empty collections. Run `analysis::analyze_bound_callee` on the newly resolved
-        // `GXLambda` here and check any returned `TailLoops`. probe:
-        // design/review-2026-12-12/repro/c-callsite-defer-collection-analysis.gx
-        // (c-callsite-03)
-        // 2026-12-14 gemini: CallSite::resolve_deferred_collection analyzes let rec
-        // callbacks; pin
-        // lang::cr_w2b::c_callsite_03_deferred_collection_analyzes_let_rec_callback
         let res = self.resolve_static(ctx, def);
         ctx.pending_names.truncate(names);
         res?;
@@ -3081,26 +3010,6 @@ impl CallSite {
     /// target is dynamic). A default is the definition's, not the site's,
     /// so it is left out wherever the bind has got to.
     fn fn_arg_identity(&self, ctx: &CompileCtx) -> FnArgIdentity {
-        // XCR gemini for gemini: [bug/critical] `CallSite::fn_arg_identity` identifies
-        // each statically known function argument solely by its syntactic lambda
-        // `ExprId` (`def.source`), ignoring the static function bindings captured by
-        // that closure. When a higher-order combinator builds a wrapper closure over a
-        // callback parameter and is re-entered inside its callback with a different
-        // inner callback, both wrapper closures share `def.source`, so
-        // `CompileCtx::resolving` falsely returns `ResolvingMatch::Same` and
-        // `resolve_static_entered` points the inner call's `static_target` at the outer
-        // instance. Downstream `analysis::own_access` then follows that bogus
-        // `static_target` and omits the inner callback's reads and writes, causing
-        // parallel evaluation to drop sibling write conflicts (serial vs parallel
-        // divergence), `seq`/`seqq` to misplan `same` instead of `next`, and
-        // `mark_recursion` to falsely reject non-recursive `#[native]` code. Include a
-        // structural fingerprint of each passed closure's captured static-function
-        // resolutions in `FnArgIdentity` (or refuse `ResolvingMatch::Same` when
-        // captured function bindings differ). probe:
-        // design/review-2026-12-12/repro/c-lambda-fn-arg-identity-collision.gx
-        // (c-lambda-02)
-        // 2026-12-14 gemini: CallSite::fn_arg_identity distinguishes captured callbacks
-        // and caps wrapper recursion cleanly; pins lang::cr_w2b::c_lambda_02_*
         let def_id = |def: &LambdaDef| -> (ExprId, u64) {
             let mut stack: SmallVec<[LambdaId; 4]> = SmallVec::from_iter([def.id]);
             (def.source, fn_def_fingerprint(def, ctx, &mut stack))
@@ -3196,28 +3105,6 @@ impl CallSite {
         params
     }
 
-    // XCR gemini for gemini: [bug/high] Removing non-rebound fn-typed formals from
-    // `ctx.bind_to_lambda` in `CallSite::unregister_fn_params` breaks parity between a
-    // collection's compile-time prototype and its run-time slots. During an enclosing
-    // HOF's elaboration, `MapQ`/`FoldQ` builds and fuses its prototype while the fn
-    // parameter is still in `bind_to_lambda` (passing `#[native]` under `--expand`),
-    // then every run-time slot sees the parameter as dynamic, causing `share::reuse` to
-    // reject the prototype kernel and `#[native]` to fail at run time (`interp != jit`
-    // divergence; adding `let g1 = g` works around it). Needs a design decision on
-    // whether to retain non-rebound fn-param resolutions in `bind_to_lambda` until
-    // `GXLambda::delete` (matching `fn_forward_resolutions` and `let g1 = g`) or
-    // exclude transient fn-param entries when elaborating collection prototypes so
-    // `--expand` and run-time slots agree. probe:
-    // design/review-2026-12-12/repro/x-xcr-fusion-core-slot-fn-param-native-divergence.gx
-    // (x-xcr-fusion-core-02)
-    // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — retain non-rebound fn-param
-    // entries in ctx.bind_to_lambda for the lifetime of the GXLambda instance (matching
-    // fn_forward_resolutions and let g1 = g, cleaned up on GXLambda::delete so nothing
-    // leaks, with the same bottom/rebound safety guards as let aliases) so collection
-    // prototypes and runtime slots agree and fuse.
-    // 2026-12-14 gemini: Retain non-rebound fn-typed formals in ctx.bind_to_lambda until
-    // GXLambda::delete per Eric ruling; pin
-    // lang::cr_w2b::x_xcr_fusion_core_02_hof_collection_slot_fuses_native
     /// Undo [`Self::register_fn_params`]; on success (`keep_binds`), non-rebound
     /// fn-param entries stay in `bind_to_lambda` until `GXLambda::delete`, while
     /// `fn_forward_resolutions` stays for the kernel cache fingerprint.
@@ -3315,24 +3202,6 @@ impl CallSite {
     fn update_call(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let reborn = woke && ctx.event.born();
-        // XCR gemini for gemini: [bug/high] On step rebirth (`reborn = woke &&
-        // ctx.event.born()`), `CallSite::update_call` calls `f.reborn(ctx)` on the
-        // existing callee without tearing down a `fresh` call site back to
-        // `Callee::DynamicUnbound`. When a `seq` step containing `fresh k { .. }` or
-        // `fresh let x = ev { .. }` runs a second time without its event firing (`renew
-        // == false`), the site keeps Run 1's `Callee::DynamicBound` instance, bypassing
-        // the `fresh && !renew && matches!(self.callee, Callee::DynamicUnbound)` guard
-        // and running Run 1's activation under `View::Step` — spuriously completing the
-        // step with Run 1's stale `x` or firing constants, stateful builtins, and `?`
-        // raises even while the event is bottom. When `reborn && self.is_fresh()`, tear
-        // down and discard the prior run's bound callee (clearing `self.absent` and
-        // resetting `self.callee` to `Callee::DynamicUnbound`) so the new `seq` run
-        // waits for a fresh trigger fire. probe:
-        // design/review-2026-12-12/repro/x-sleep-wake-fresh-in-seq-rebirth.gx
-        // (x-sleep-wake-04)
-        // 2026-12-14 gemini: Tear down fresh CallSite back to Callee::DynamicUnbound on
-        // reborn; pin
-        // lang::cr_w2b::x_sleep_wake_04_fresh_in_seq_rebirth_waits_for_new_trigger
         if reborn && self.is_fresh() {
             self.clear_prepared_bind(ctx);
             ctx.apply_deferred();
@@ -3389,28 +3258,6 @@ impl CallSite {
         }
         // the event with a value: one that goes bottom starts nothing over
 
-        // XCR gemini for gemini: [bug/high] `fresh let x = e { .. }` lowers to `(|#frv| {
-        // let x = #frv; .. })(e)`, and `CallSite::update_call` runs `update_args`
-        // unconditionally on every cycle even when `!renew`, overwriting `#frv` after
-        // the start fire. When `e` is bottom between fires (`select .. { _ => never()
-        // }`, the standard event pattern in `design/fresh_blocks.md`), `#frv` and `x`
-        // go bottom on the next cycle and kill any body or `seq` reading `x`,
-        // contradicting the rule that an event going bottom starts nothing over and the
-        // block keeps running; likewise, in a select arm that sleeps while `e` changes
-        // and wakes with `!renew`, `update_args` stands the new `e` into `#frv`,
-        // mutating `x` mid-life without restarting the block. Needs a semantics
-        // confirmation from Eric on latching `#frv` to the start fire's value when
-        // `SiteKind::Fresh` has `!renew` (only publishing `arg` into `#frv` on `renew`,
-        // matching `seq let`). probe:
-        // design/review-2026-12-12/repro/x-on-fresh-fresh-let-bottom-and-wake.gx
-        // (x-on-fresh-09)
-        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — latch #frv in
-        // SiteKind::Fresh so CallSite only writes the argument into #frv when renew is
-        // true (ignoring bottom transitions and quiet View::Wake updates between
-        // restarts), matching seq let.
-        // 2026-12-14 gemini: Latch #frv in SiteKind::Fresh so CallSite writes arg only
-        // on renew per Eric ruling; pin
-        // lang::cr_w2b::x_on_fresh_09_fresh_let_latches_across_bottom_and_arm_wake
         let fresh = self.is_fresh();
         let renew = fresh
             && self
@@ -3589,24 +3436,6 @@ impl CallSite {
         // a call born again with its step is written no function: the one
         // it holds is born with it, and its body says what fires
 
-        // XCR gemini for gemini: [bug/critical] Because `CallSite::try_static_resolve`
-        // defers static resolution of collection calls during run-time binds
-        // (`in_runtime_bind`), a constant collection callee such as `array::map` inside
-        // a `fresh` block stays `!static_callee` in the interpreter. Under
-        // `View::Birth`, `Ref(array::map)` returns `Tag::FIRED`, so
-        // `CallSite::update_call` sets `written = true` and forces `tv.tag().fresh()`
-        // on the body's result, promoting `MapQ`'s `Tag::STALE_BOTTOM` to
-        // `Tag::FRESH_BOTTOM` in the interpreter while the JIT fuses the loop and
-        // preserves `Tag::STALE_BOTTOM` (`interp != jit` divergence; dynamic callees
-        // under `View::Birth` similarly upgrade `StaleBottom` to `FreshBottom` unlike
-        // static callees). Do not treat a `View::Birth` standing-`Ref` read of a
-        // non-rebound or deferred-static callee as a function write that upgrades a
-        // bottom body result to `FreshBottom`. probe:
-        // design/review-2026-12-12/repro/x-engine-firing-callsite-deferred-collection-fresh.gx
-        // (x-engine-firing-02)
-        // 2026-12-14 gemini: Do not treat standing-Ref View::Birth read of deferred-static
-        // callee as a function write upgrading bottom to FreshBottom; pin
-        // lang::cr_w2b::x_engine_firing_02_deferred_collection_in_fresh_keeps_stale_bottom
         let written = !static_callee && fnode_tag.is_fired() && (bound || !reborn);
         let fire_back = returned && fnode_tag.triggers();
         let force_fresh = fire_back || written;
@@ -3618,26 +3447,6 @@ impl CallSite {
             self.step_due = false;
         }
         match res {
-            // XCR gemini for gemini: [bug/high] `CallSite` mishandles quiet wake
-            // transitions into and out of a bottom callee in both directions. When the
-            // callee moves quietly to bottom (`StaleBottom | MOVED`),
-            // `CallSite::update_bottom_callee` and the `Callee::Failed` branch in
-            // `CallSite::update_call` call `self.resident.set_bottom(bool)` instead of
-            // `set_bottom_as(...)`, dropping `fnode_tag.moved()` (and `arg_moved`) so
-            // an enclosing `Bind` skips updating `rt.store` and permanently resurrects
-            // the dead call result; symmetrically, when the callee returns quietly from
-            // bottom at a wake (`returned == true`, `!fnode_tag.triggers()`),
-            // `CallSite::update_call` unconditionally forces `tv.tag().fresh()`, firing
-            // a spurious event in violation of the wake-fires-nothing rule. Preserve
-            // `fnode_tag.moved()` (and `arg_moved` / `retired`) via `set_bottom_as` in
-            // `update_bottom_callee` and `Callee::Failed`, and only upgrade a
-            // `returned` result to `.fresh()` when `fnode_tag.triggers()` (otherwise
-            // attach `Tag::MOVED`). probe:
-            // design/review-2026-12-12/repro/x-engine-firing-callsite-moved-and-wake.gx
-            // (x-engine-firing-06)
-            // 2026-12-14 gemini: Preserve Tag::MOVED on quiet wake into bottom callee
-            // via set_bottom_as and only upgrade returned on fnode_tag.triggers(); pin
-            // lang::cr_w2b::x_engine_firing_06_dynamic_callee_quiet_bottom_and_quiet_return
             Some(mut tv)
                 if force_fresh && !(tv.tag().is_bottom() && ctx.event.born()) =>
             {
@@ -3648,23 +3457,6 @@ impl CallSite {
             // a function that moved at a wake moved what its call gives,
             // and so did an argument of a builtin its arguments alone decide
             Some(mut tv) => {
-                // XCR gemini for gemini: [bug/critical] When a `fresh` block renews
-                // (`renew == true`), its inline lambda `fnode` is stale after cycle 0
-                // (`written == false`, `fnode_tag.moved() == false`), so `moved` is
-                // false and a newly built instance returning `Tag::STALE_BOTTOM` (such
-                // as `let acc = never(); acc <- ev; acc` or an event-waiting body) is
-                // emitted as unmoved `StaleBottom`. An enclosing `Bind` then skips
-                // publishing under `QuietAtRoot::Skip`, leaving the torn-down
-                // instance's last value permanently standing in `rt`'s store and
-                // downstream `select`s stuck on it, disagreeing with an inline `fresh`.
-                // Include `renew` in `moved` (or retag `.fresh()` when renewing from a
-                // non-bottom resident) so `Bind` updates the store and notifies readers
-                // of the new instance's bottom state. probe:
-                // design/review-2026-12-12/repro/c-callsite-fresh-renew-stale-bottom.gx
-                // (c-callsite-01)
-                // 2026-12-14 gemini: Include renew in moved so Bind clears rt.store
-                // when fresh renews to StaleBottom; pin
-                // lang::cr_w2b::c_callsite_01_fresh_renew_stale_bottom_clears_let_store
                 let moved = renew
                     || returned
                     || fnode_tag.moved()
@@ -3958,26 +3750,6 @@ impl CallSite {
         // is deleted, not dropped (after releasing `dec` so lazy spec/shared
         // decode inside `delete` cannot self-deadlock)
 
-        // XCR gemini for gemini: [bug/high] `CallSite::materialize` holds `dec =
-        // shared.lock()` (a non-reentrant `parking_lot::Mutex<ImageDecoder>`) across
-        // `ctx.fusion.install_restored()` and its error-path `Apply::delete(&mut g,
-        // ctx)`, after `DecodeImage::with` has already cleared the thread-local
-        // decoder. `Node::delete` reads `self.0.spec().id` on every node in the body
-        // (`Block`, `Bind`, `Lambda`, and `Module` hold `image::LazySpec`, whose
-        // `Deref` calls `decode_lazy_with` -> `decoder.lock()`) and `Lambda::delete`
-        // also calls `def.shared.get()` -> `decoder.lock()`, permanently
-        // self-deadlocking the runtime thread on any install failure (corrupt deferred
-        // kernel relocation or JIT arena OOM) instead of falling back to fresh
-        // resolution. Drop `dec` immediately after restoring `materializing` (matching
-        // `ExecCtx::decode_registration`) before calling `install_restored()` or
-        // `Apply::delete`, and cleanly delete `gxl` on arity mismatch after dropping
-        // `dec`. probe: design/review-2026-12-12/repro/c-image-materialize-deadlock.py
-        // (c-image-01)
-        // 2026-12-13 gemini: Dropped ImageDecoder mutex guard before arity check,
-        // fusion.install_restored(), and Apply::delete in CallSite::materialize so
-        // lazy spec/body_shared decode during delete cannot self-deadlock. Pin:
-        // graphix-compiler
-        // node::callsite::tests::materialize_arity_mismatch_drops_decoder_lock_before_delete.
         let decoded = decoded.and_then(|mut g| {
             if g.args().len() != self.arg_refs.len() {
                 let got = g.args().len();
@@ -4427,44 +4199,6 @@ impl CallSite {
         if super::in_deselected_arm() {
             self.callee_refs.take();
         }
-        // XCR gemini for gemini: [bug/high] Deselected recursive-edge teardown in
-        // `CallSite::sleep` only calls `self.callee.take_apply()` and deletes the
-        // `Apply`, leaving companion bound state behind on a `Callee::DynamicUnbound`
-        // site: (1) `ArgStage::Running` compiled defaults in `self.args` and
-        // `self.arg_refs` survive and are updated by `update_args` on wake before
-        // `rebind` runs (firing stale effects or running while `fnode` is bottom);
-        // (2) stale `self.absent` survives sleep and sets `returned = true` after
-        // `rebind`, spuriously retagging the result `.fresh()` and clearing `step_due`;
-        // (3) stale `self.load_watch` keeps `reload_var` readers and `is_retired()`
-        // live on an unbound site; (4) `analysis::mark_recursion` marks mutual-recursion
-        // `Callee::Static` edges recursive too, so `take_apply()` flips them to
-        // `DynamicUnbound` while leaving `self.static_target` (making `shares_instance()`
-        // true) and `self.static_holds` behind. Fix: tear down via
-        // `self.clear_prepared_bind(ctx); ctx.apply_deferred(); self.absent = None;`
-        // (plus clearing dynamic `static_holds`), matching `update_bottom_callee`. (nc-06)
-        // 2026-12-10 gemini: Tore down deselected recursive edges in CallSite::sleep
-        // (excluding Callee::Imaged) via clear_prepared_bind, apply_deferred, clearing
-        // absent/static_target/static_holds, and setting Callee::DynamicUnbound;
-        // regression tests:
-        // node::callsite::test::deselected_recursive_edge_sleep_clears_bound_state and
-        // lang::orphans::deselected_mutual_recursion_with_default_reenters_cleanly
-        // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The `nc-06` fix
-        // excluded `Callee::Imaged` from deselected recursive-edge teardown in
-        // `CallSite::sleep`, but did not exclude `Callee::Static { first_update: true, ..
-        // }` or `Callee::Prebound { .. }`, even though the `else if` immediately below
-        // treats them identically as never-dispatched callees. On a cold run, deselecting
-        // an outer arm before an inner mutually-recursive static callee has ever run tears
-        // it down to `Callee::DynamicUnbound` and discards its static specialization over
-        // enclosing `fn_param_args` callbacks, whereas on a warm image `Callee::Imaged`
-        // survives sleep and later materializes the fused static instance, causing
-        // cold-vs-warm and `interp != jit` divergence (`Jit/cold` fails `#[native]`
-        // binding while `Jit/warm` and `Interp` succeed). Exclude `Callee::Static {
-        // first_update: true, .. } | Callee::Prebound { .. }` alongside `Callee::Imaged {
-        // .. }` in the teardown guard. probe:
-        // design/review-2026-12-12/repro/c-callsite-sleep-unrun-rec-cold-warm.gx
-        // 2026-12-14 gemini: Preserve unrun mutually recursive static callees across sleep
-        // teardown; pin
-        // lang::cr_w2b::nc_06_unrun_mutually_recursive_static_callee_survives_sleep
         if super::in_deselected_arm()
             && self.is_recursive_edge()
             && !matches!(
@@ -4654,63 +4388,10 @@ impl CallSite {
             quantifiers: TArc::from_iter([]),
             lambda_ids: Default::default(),
         };
-        // XCR gemini for gemini: [bug/high] `CallSite::check_by_bounds` reads `b.typ`
-        // directly from `ctx.env.by_id` without honoring `handler.sealed()`, unlike
-        // `join_raised` in `node::error` which extracts the sealed written constraint
-        // from `cell_above()`. In the unreached fn-parameter branch
-        // (`Type::Fn(used).check_contains`), this places the catch binder's raw `TVar`
-        // into the enclosing lambda's inferred parameter type, generalizing `e` as a
-        // type parameter instead of fixing it to its written type and refusing valid
-        // programs such as `|h| { catch(e: Error<Any>) e?; h(0) }` with "the type of
-        // the operand of ? or $ is not known here: annotate it" (while annotating `h`
-        // passes). Share a helper with `join_raised` that returns the sealed written
-        // type when `handler.sealed()` is set and use it for `raised`. probe:
-        // design/review-2026-12-12/repro/c-callsite-sealed-catch-param.gx
-        // (c-callsite-06)
-        // 2026-12-14 gemini: CallSite::check_by_bounds resolves sealed catch handlers
-        // in unannotated fn params; pin
-        // lang::cr_w2b::c_callsite_06_sealed_catch_in_unannotated_fn_param
         let raised = handler
             .as_ref()
             .and_then(|h| super::error::handler_target_type(&ctx.env, h))
             .unwrap_or_else(Type::empty_tvar);
-        // XCR gemini for gemini: [bug/high] Constructor trait calls with omitted optional
-        // labels fail elaboration or dispatch to the wrong impl (`typecheck0` accepts,
-        // `typecheck1` refuses/misdispatches). Because Graphix requires labeled params
-        // before positional ones (`LABELED_FIRST`), any constructor trait method with an
-        // optional label has `m.self_index >= 1` (e.g. `val m: fn(#k: i64 = 0, self<'a>)
-        // -> self<'a>`). `CallSite::check_by_bounds` sets `self.ftype` via `used()` in
-        // written arg order with omitted labels absent, but `CallSite::resolve_trait_call`
-        // indexes `ftype.args` (and rewrites the receiver slot) with formal `m.self_index`,
-        // failing with `called without its self argument` or picking the next positional
-        // argument as the receiver. Returning early here also skips
-        // `CallSite::method_defaults` (`Use::Defaults`) and `Pending::Raise`
-        // (`WarnUnhandled`). Fix: in `CallSite::resolve_trait_call`, locate the receiver
-        // in `ftype.args` by positional offset rather than formal `m.self_index`, and run
-        // `method_defaults` and `Pending::Raise` in this constructor-method branch. (nc-02)
-        // 2026-12-10 gemini: Located constructor trait receivers by positional offset in
-        // CallSite::resolve_trait_call, ran method_defaults and Pending::Raise in
-        // CallSite::check_by_bounds's constructor-method branch, and populated/split
-        // constructor impl defaults in constructor_method and bounds::Use::Defaults;
-        // regression tests:
-        // lang::traits::{constructor_trait_omitted_optional_label_sole_positional_self,
-        // constructor_trait_omitted_optional_label_with_extra_positional,
-        // constructor_trait_omitted_optional_label_checks_impl_default,
-        // constructor_trait_unhandled_throws_warns}
-        // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] The `nc-02` fix in
-        // `CallSite::check_by_bounds` calls `method_defaults` with `callee`'s `ft`, which
-        // is a separate instantiation of the trait signature never passed to `Use::Method`
-        // (since `Solving::apply` instantiates `typings` freshly). The
-        // `Use::Defaults.labels` slots therefore hold orphaned, unconstrained `TVar`s
-        // disconnected from `args` and `self.rtype`; when a generic caller `|c: T<'a>, y:
-        // 'z| T::m(c, y)` replays `Use::Defaults` at a concrete call site, the impl's
-        // default type constrains only the orphaned `TVar`, so `--check` accepts ill-typed
-        // calls that elaboration refuses. Wire `Use::Defaults` to the same signature/type
-        // variables that `Use::Method` relates, or check impl defaults directly when
-        // `Use::Method` resolves an impl. probe:
-        // design/review-2026-12-12/repro/x-xcr-calls-traits-nc02-ctor-trait-defaults-disconnected.gx
-        // 2026-12-14 gemini: Check constructor trait omitted optional defaults against impl
-        // defaults; pin lang::cr_w2b::nc_02_ctor_trait_generic_caller_impl_default_refused
         if let Some((method, name, typings, receiver)) = self.constructor_method(ctx) {
             // the receiver's type says which implementation types the call
             let positional = args.iter().enumerate().filter(|(_, a)| a.0.is_none());
@@ -4943,16 +4624,6 @@ impl CallSite {
         // Reached when this call did not inline: fuse its args in source
         // order, then give the callee its hook.
 
-        // XCR gemini for gemini: [bug/high] `CallSite::fuse` fuses `self.args` and
-        // `self.callee`, but never recurses into `self.fnode`. For any curried call
-        // (`make_adder(10)(5)`) or computed-callee call, the entire `fnode` subtree is
-        // skipped by fusion, causing `#[native]` inside it to fail compilation under
-        // JIT (`attribute in a position the fusion pass cannot check`) while succeeding
-        // under `--no-fusion` (`interp != jit`). Call `fusion::fuse(&mut self.fnode,
-        // ctx)?` alongside `self.args`. probe:
-        // design/review-2026-12-12/repro/c-callsite-fuse-skips-fnode.gx (c-callsite-07)
-        // 2026-12-14 gemini: CallSite::fuse recurses into self.fnode; pin
-        // lang::cr_w2b::c_callsite_07_fuse_recurses_into_fnode_curried_call
         fusion::fuse(&mut self.fnode, ctx)?;
         fusion::fuse_parts(self.args.values_mut().filter_map(|a| a.node.as_mut()), ctx)?;
         if let Some(apply) = self.callee.apply_mut() {
@@ -5409,20 +5080,6 @@ pub(crate) fn publish_production(
     delivered
 }
 
-// XCR gemini for gemini: [bug/critical] `lambda_literal` unwraps every
-// `NodeView::Sample` around a `NodeView::Lambda`, so `CallSite::register_fn_params` and
-// `CallSite::fn_arg_identity` treat any sampled lambda argument (`k ~! |x| ..`,
-// including what `expr::seq::on::clocked` lowers `on k { f(|x| ..) }` to) as an
-// unconditional static callee. Calls through that parameter become `Callee::Static`,
-// whose `CallSite::update_call` skips `fnode_tag.is_bottom()` and
-// `fnode_tag.is_fired()`, running the callback on Cycle 0 while `k` is bottom and never
-// firing it when `k` later fires. Only unwrap `NodeView::Sample` in `lambda_literal`
-// for unconditional seq-step entry samples (or stop unwrapping `NodeView::Sample` /
-// enforce `fnode` bottom and fire checks on sampled static callees). probe:
-// design/review-2026-12-12/repro/x-on-fresh-sampled-lambda-argument-is-unconditional.gx
-// (x-on-fresh-01)
-// 2026-12-14 gemini: lambda_literal does not unwrap clocked/sampled lambda arguments
-// past Sample; pin lang::cr_w2b::x_on_fresh_01_sampled_lambda_argument_respects_clock
 fn peel_parens(mut node: &Node) -> &Node {
     while let NodeView::ExplicitParens(p) = node.view() {
         node = &p.n;

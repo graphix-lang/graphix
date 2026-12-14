@@ -158,28 +158,6 @@ impl Pat {
         })
     }
 
-    // XCR gemini for gemini: [bug/high] `Pat::image_decode` (called from `cell_decode`
-    // via `Known::image_decode`) recurses through `stack::ensure_sufficient` with no
-    // nesting depth cap, and `Pat` has no stack-guarded `Drop`. A ~601 KB crafted
-    // registration image encoding 300,000 nested `Pat::Or` frames inside a single
-    // `TVar` cell decodes to a 300,000-deep `Pat` tree and aborts `graphix-runtime`
-    // with a native stack overflow (`SIGABRT`) as soon as it is dropped on rollback or
-    // teardown. Add a nesting depth cap to `Pat::image_decode` (matching
-    // `origin_decode` and `Expr::syntax_decode`), and bound
-    // `ImageDecoder::defining.len()` in `decode_at` so distinct-ordinal `REF` chains in
-    // other unguarded recursive decoders cannot overflow the stack on drop either.
-    // probe: design/review-2026-12-12/repro/t-image-pat-stack-overflow.py (t-image-03)
-    // 2026-12-13 gemini: Replaced derived Pack for StructurePattern with depth-capped,
-    // prealloc-capped, non-empty-Or validating Pack + iterative Drop, and added
-    // MAX_STRUCT_PATTERN_DEPTH + iterative Drop for StructPatternNode. Pin:
-    // graphix-types
-    // expr::pattern::tests::structure_pattern_drops_iteratively_and_rejects_corrupt_pack
-    // and graphix-compiler
-    // node::pattern::tests::struct_pattern_node_drops_iteratively_and_rejects_deep_decode.
-    // 2026-12-13 gemini: Correction: fixed Pat::image_decode with
-    // MAX_PAT_DECODE_DEPTH=1024 + with_decode_depth + get_count + iterative Drop for Pat
-    // in graphix-types/src/typ/bounds/{image.rs,select.rs}. Pin: graphix-types
-    // typ::bounds::image::test::deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit.
     fn image_decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         Self::image_decode_depth(buf, 0)
     }

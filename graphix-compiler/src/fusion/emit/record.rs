@@ -636,31 +636,6 @@ impl Pack for KernelConst {
                     values: Default::default(),
                 }))
             }
-            // XCR gemini for gemini: [bug/high] `KernelConst::decode` validates
-            // `FAST_FN` and `TYPED_FN` against the runtime registry, but four decoded
-            // fused-kernel image fields remain unvalidated on corrupt session images:
-            // `tag::IO_SITE` accepts any builtin name without verifying it is a
-            // registered `Effect::Io` builtin (hitting `unreachable!` in
-            // `FusedKernel::update` on cycle 0); `tag::CONSTRUCT_SITE` accepts any
-            // `Type` without requiring `Type::Abstract` (panicking in
-            // `graphix_abstract_wrap`); `validate_site_leaf` checks `leaf.stride == 0`
-            // but omits a `MAX_STATE_WORDS` upper bound (permitting multiplication
-            // overflow/OOM in `graphix_slot_state_blocks`); and `kernel_sig_decode`
-            // leaves `site_block_words` uncapped (permitting `words + 1` overflow/OOM
-            // in `graphix_site_child_block`). Validate `IO_SITE` against registered
-            // `Effect::Io` builtins on `image::Restored`, require `Type::Abstract` for
-            // `CONSTRUCT_SITE`, and cap both `SiteLeaf::stride` and
-            // `KernelSig::site_block_words` at `MAX_STATE_WORDS`. probe:
-            // design/review-2026-12-12/repro/x-panics-jit-iosite-image-panic.py
-            // (x-panics-08)
-            // 2026-12-13 gemini: Validated IO_SITE against Restored::io_builtins
-            // (Effect::Io(Some(_))), required Type::Abstract on CONSTRUCT_SITE,
-            // tightened ExecCtx::builtin_perform to Effect::Io(Some(_)), and capped
-            // SiteLeaf::stride, ActivationLayout::words, and
-            // KernelSig::site_block_words at MAX_STATE_WORDS. Pin: graphix-compiler
-            // fusion::emit::record::tests::corrupt_io_and_construct_sites_are_rejected_and_deep_records_drop_iteratively
-            // and
-            // fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
             tag::IO_SITE => {
                 let builtin = ArcStr::decode(buf)?;
                 if !is_io_builtin(&builtin) {
@@ -767,27 +742,6 @@ fn record_encode_inner(
     )
 }
 
-// XCR gemini for gemini: [bug/high] `record_decode` guards recursion with
-// `stack::ensure_sufficient` and enforces no nesting depth limit, so a corrupt
-// registration image with a 150,000-deep callees-first `BodyRecord` chain decodes
-// without overflowing, but `BodyRecord` has no iterative `Drop`. When a subsequent
-// decode failure drops `ImageDecoder::objects` in ordinal order, dropping the final
-// ordinal recursively drops all 150,000 `Arc<BodyRecord>` nodes on the native stack and
-// aborts the process with a fatal stack overflow instead of falling back to cold start;
-// the same unbounded decode plus recursive default `Drop` pattern exists on
-// `SiteLeaf`/`ActivationLayout` (`fusion::kernel_abi`), `BodyShared` (`image::defs`),
-// and `DefTable` (`node::lambda`). Give `BodyRecord` (and those sibling image objects)
-// an iterative `Drop` using `Arc::try_unwrap` on a worklist (matching `DynNode::drop`)
-// and enforce a nesting depth bound during decode. probe:
-// design/review-2026-12-12/repro/c-image-bodyrecord-drop-overflow.py (c-image-03)
-// 2026-12-13 gemini: Added iterative Drop for BodyRecord, SiteLeaf, ActivationLayout,
-// DefTable, and BodyShared, iterative SiteAnchor::roots_trees, and with_decode_depth
-// nesting bounds across
-// record_decode/site_leaf_decode/activation_layout_decode/DefTable::image_decode/body_share_decode.
-// Pin: graphix-compiler
-// fusion::emit::record::tests::corrupt_io_and_construct_sites_are_rejected_and_deep_records_drop_iteratively
-// and
-// fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
 pub(crate) fn record_decode(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError> {
     graphix_types::image::with_decode_depth(|| {
         crate::stack::ensure_sufficient(|| record_decode_inner(buf))
@@ -814,26 +768,6 @@ fn record_decode_inner(buf: &mut impl Buf) -> Result<Arc<BodyRecord>, PackError>
             }
             let mut callees = Vec::with_capacity(n.min(64));
             for _ in 0..n {
-                // XCR gemini for gemini: [bug/critical] `record_decode_inner` validates
-                // `RecordKind` on `thunk` and `chunks`, and
-                // `WrappedKernel::image_decode` validates `RecordKind::Wrapper`, but
-                // decoded `callees` elements are never checked to be
-                // `RecordKind::Kernel` (nor are non-empty `callees` rejected on
-                // `RecordKind::Thunk`). Redirecting a `Wrapper` record's `callees[0]`
-                // to an existing unmodified `RecordKind::Thunk` passes all `ti-13`
-                // validation, declares the thunk with `trampoline_signature` in
-                // `Generation::declare_record`, and invokes it from the wrapper under
-                // the parent-kernel ABI, causing immediate calling-convention UB and
-                // `SIGSEGV`. Reject any callee whose kind is not `RecordKind::Kernel`
-                // and reject non-empty `callees` on `RecordKind::Thunk` in
-                // `record_decode_inner` and `validate_wrapped_layout`. probe:
-                // design/review-2026-12-12/repro/x-xcr-image-ti13-callee-kind-ub.py
-                // (x-xcr-image-01)
-                // 2026-12-13 gemini: Rejected non-empty callees on RecordKind::Thunk
-                // and non-Kernel callees, non-Thunk thunks, and non-Chunk chunks in
-                // record_decode_inner and validate_record_leaves. Pin:
-                // graphix-compiler
-                // fusion::emit::jit::tests::corrupt_record_hierarchy_and_large_layouts_are_rejected.
                 let c = record_decode(buf)?;
                 if !matches!(c.kind, RecordKind::Kernel { .. }) {
                     return Err(PackError::InvalidFormat);

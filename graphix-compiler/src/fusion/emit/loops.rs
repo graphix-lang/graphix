@@ -313,23 +313,6 @@ impl Flavor {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `Flavor::CMap` in `Flavor::emit_elements` and
-    // `Flavor::emit_result` invokes `graphix_valarray_into_cmap_entries` and
-    // `graphix_valarray_into_cmap` unconditionally without checking whether the source
-    // or `SlotFlags` accumulated `TAINT`, whereas the node-walk (`MapQ::finish`) skips
-    // `pairs_to_map` and `entries_to_map` whenever any slot is bottom. On a tainted map
-    // HOF (`map::map_kv`, `map::filter_map_kv`, `map::filter`, `map::flat_map`), the
-    // JIT finalizes partial and bottom-placeholder buffers, executing user `Ord::cmp`
-    // hooks on untainted keys (hanging indefinitely or exhausting the activation budget
-    // where the interpreter finishes cleanly) and logging spurious malformed-pair and
-    // unorderable-key `FAILURE_TARGET` errors. Gate `Flavor::CMap` finalization on the
-    // loop's combined source and slot taint, dropping the finalized `ValArray` via
-    // `graphix_valarray_drop` and returning a tainted `Value::Null` placeholder when
-    // tainted. probe: design/review-2026-12-12/repro/f-helpers-cmap-hof-tainted.gx
-    // (f-helpers-02)
-    // 2026-12-13 gemini: Flavor::CMap emit_elements/emit_result guard
-    // graphix_valarray_into_cmap* with emit_unless_tainted and drop ValArray on taint;
-    // pin lang::cr_w2d::f_helpers_02_cmap_hof_tainted_skips_ord
     /// The exit boundary of a loop that gathers the collection's own
     /// elements, a filter's kept ones or a flat_map's results': its
     /// finalized ValArray of them (a map's as keys and values,
@@ -951,23 +934,6 @@ pub(crate) fn emit_flat_map_kind(
     // A List or Map callback's return is an opaque Value, which the
     // extend helper walks.
     let output_kind = cx.node_kind(body.typ());
-    // XCR gemini for gemini: [bug/high] `emit_flat_map_kind` only admits
-    // `(Flavor::Array, Some(AbiKind::Array))`, rejecting `AbiKind::Value` even though
-    // the standard filter-and-expand callback `select x > 1 { true => [x, x + 1], false
-    // => [] }` freezes to `[Array<i64>, Array<Bottom>]` (and heterogeneous array unions
-    // also classify as `AbiKind::Value`). As a result, `#[native]` rejects ordinary
-    // pure `array::flat_map` programs with a misleading `lambda call site ... not
-    // discovered` compile error (causing interp-vs-JIT divergence while
-    // `list::flat_map`, `map::flat_map_kv`, `array::map`, and `array::fold` all fuse
-    // cleanly), and non-`#[native]` code silently de-fuses enclosing regions. Accept
-    // `(Flavor::Array, Some(AbiKind::Array | AbiKind::Value))` and emit the callback
-    // body through `emit_into_slot(cx, body, LocalKind::Composite)` before
-    // `ensure_owned_composite_src`. probe:
-    // design/review-2026-12-12/repro/f-call-flow-flat-map-empty-array-union.gx
-    // (f-call-flow-03)
-    // 2026-12-13 gemini: emit_flat_map_kind uses cx.node_kind and admits Value-shaped
-    // Array/List/Map unions via emit_into_slot / emit_owned_value_operand_node; pin
-    // lang::cr_w2d::f_call_flow_03_array_flat_map_value_union
     let extend = match (flavor, output_kind) {
         (Flavor::Array, Some(AbiKind::Array | AbiKind::Value)) => {
             scaffold::FlatMapExtend::Array
@@ -1085,22 +1051,6 @@ fn unpackable_acc(
     }
     let id = acc.id?;
     let (mut reads, mut field_reads, mut captured) = (0usize, 0usize, false);
-    // XCR gemini for gemini: [bug/high] `unpackable_acc` scans `body` with
-    // `fusion::for_each_emitted_node`, which does not inspect non-inline lambda callees
-    // or their capture lists. When a scalar-tuple fold body defines and calls a local
-    // lambda that captures `acc`, `reads == field_reads` still holds, so
-    // `emit_fold_kind` chooses `scaffold::emit_fold_fields_loop` (which unpacks only
-    // field locals into `JitEnv::unpacked` without binding `acc`'s `BindId` in
-    // `JitEnv::locals`), and `call::marshal_args` fails with `capture 'acc' not in the
-    // calling kernel's env`, refusing valid `#[native]` folds that `FoldAcc::Composite`
-    // fuses cleanly. Also match `NodeView::CallSite(cs)` in this walk and disqualify
-    // unpacking whenever `cx.called_kernel(cs)` has any capture with `c.bind_id == id`.
-    // probe:
-    // design/review-2026-12-12/repro/f-call-flow-unpackable-acc-callee-capture.gx
-    // (f-call-flow-02)
-    // 2026-12-13 gemini: unpackable_acc rejects unpacking when any CallSite in body
-    // targets a kernel capturing acc; pin
-    // lang::cr_w2d::f_call_flow_02_unpackable_acc_callee_capture
     fusion::for_each_emitted_node(body, &mut |n| match n.view() {
         NodeView::Ref(r) if r.id == id => reads += 1,
         NodeView::TupleRef(f)
@@ -1138,43 +1088,6 @@ pub(crate) fn emit_fold_kind(
     };
     // A Bottom-typed body unifies with any acc type but emits a
     // shapeless placeholder that violates the owned-acc discipline.
-    // XCR gemini for gemini: [bug/critical] `emit_fold_kind` gates `node_is_bottom(body)`
-    // but omits `node_is_bottom(init)` for `unpackable_acc` and `LocalKind::Scalar` /
-    // `LocalKind::String` accumulators (`FoldAcc::Value` and `LocalKind::Composite`
-    // already handle `AbiKind::Unit`). Passing `never()` as `init` emits
-    // `(NULL|TAINT|STALE, I64(0))` with `CompositeSource::Owned`: (1) scalar-tuple
-    // `unpackable_acc` passes `0` to `graphix_valarray_drop` in
-    // `scaffold::emit_fold_fields_loop` (NULL deref / UB); (2) `string` acc loads `0`
-    // into owned `acc_vv`, hitting `graphix_arcstr_drop(0)` in `scaffold::emit_fold_loop`
-    // (NULL deref / UB); (3) non-i64 scalar accs (`f64`, `f32`, `i8`/`i16`/`i32`, `bool`)
-    // pass `I64(0)` to `def_var` on `acc_vv.payload` (Cranelift IR verifier panic).
-    // Gate `emit::node_is_bottom(init)` alongside `emit::node_is_bottom(body)` (or route
-    // `init` through `emit_into_slot` in both `unpackable_acc` and `Scalar`/`String`
-    // arms). (fe-02)
-    // 2026-12-10 gemini: Gated emit::node_is_bottom(init) and AbiKind::Unit on init and
-    // body in emit_fold_kind so bottom-typed fold initializers de-fuse cleanly for all
-    // accumulator shapes. Regression tests: graphix-compiler
-    // fusion::emit::loops::tests::emit_fold_kind_rejects_bottom_init and graphix-tests
-    // lang::fusion_review::fold_with_bottom_init_all_acc_shapes.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug] The fix for
-    // `fe-02` only gated `node_is_bottom(init)` and `AbiKind::Unit`, leaving the
-    // `unpackable_acc` branch emitting `init.emit_clif(cx)` directly with
-    // `node_composite_source(init)` instead of routing through `emit_into_slot(cx, init,
-    // LocalKind::Composite)` like `FoldAcc::Composite` does. When `init` is an
-    // uncollapsed union of incomparable tuple subtypes such as `[(Bottom, i64), (i64,
-    // Bottom)]`, `abi_kind` classifies it as `AbiKind::Value`, so a tainted evaluation
-    // produces `(NULL | TAINT | STALE, 0)` with `CompositeSource::Owned` and
-    // `scaffold::emit_fold_fields_loop` passes payload `0` to `graphix_valarray_drop`,
-    // aborting the runtime (`zero ValArray bits`) on plain Graphix programs without
-    // `#[native]`. Route `init` through `emit_into_slot(cx, init, LocalKind::Composite)`
-    // and pass the slotted `(cv, source)` pair into `scaffold::emit_fold_fields_loop`
-    // (and similarly route `LocalKind::Scalar(_) | LocalKind::String` in `emit_fold_kind`
-    // through `emit_into_slot`). probe:
-    // design/review-2026-12-12/repro/f-call-flow-fold-fields-init-crash.gx
-    // 2026-12-13 gemini: emit_fold_kind and emit_fold_fields_loop gate node_fits_slot and
-    // route init/body through emit_into_slot; pins
-    // fusion::emit::loops::tests::emit_fold_kind_rejects_mismatched_init_slot and
-    // lang::cr_w2d::fe_02_fold_value_shaped_init_{union,live_union}
     if emit::node_is_bottom(body)
         || emit::node_is_bottom(init)
         || cx.node_kind(body.typ()) == Some(AbiKind::Unit)

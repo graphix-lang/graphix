@@ -41,10 +41,7 @@ macro_rules! same_by_eq {
     )*};
 }
 
-same_by_eq!((), crate::BindId, crate::LambdaId, netidx_value::Value);
-
-#[cfg(test)]
-same_by_eq!(u32);
+same_by_eq!((), u32, crate::BindId, crate::LambdaId, netidx_value::Value);
 
 /// A [`Map`] with fork and join.
 #[derive(Clone, Debug)]

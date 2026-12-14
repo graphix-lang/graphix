@@ -247,39 +247,6 @@ pub(crate) enum Stop {
     },
 }
 
-// XCR gemini for gemini: [bug/medium] Debugger `break <var> == <expr>` bypasses custom
-// `impl Eq` on `Abstract` types. `Stop::met` evaluates `want == v` inside
-// `GX::debug_cycle` (called from `GX::do_cycle` outside `crate::with_control` and
-// without `node::coretraits::with_hooks`). Because `GxAbstract::eq` falls back to
-// structural payload equality whenever `VALUE_HOOKS` is null, `Stop::Equals` silently
-// misses breakpoints on semantically equal values or breaks falsely on unequal ones.
-// Evaluate `Stop::Equals` inside `crate::with_control` and `coretraits::with_hooks`
-// (cloning the `Stop` value before borrowing `self.ctx` mutably). (rt-08)
-// 2026-12-10 gemini: Evaluated Stop::Equals inside crate::with_control and
-// node::coretraits::with_value_hooks in Stop::met, short-circuiting GX::debug_cycle
-// and GX::do_cycle if a budget abort or interrupt fires during the comparison.
-// Regression test: graphix-tests
-// lang::cr_compiler_rt::debugger_break_equals_uses_custom_eq_and_respects_budget.
-// 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `Stop::met` compares
-// `want == v` directly without resolving reference targets through
-// `ExecCtx::ref_targets`, leaving `rt-08` incomplete for Graphix reference equality on
-// `&T`, `&mut T`, composites holding references, and `Abstract` payloads without
-// custom `Eq`. Because `Reference::eq` compares raw cell `BindId`s and
-// `Command::Break` immediately drops `Session::value_of`'s temporary `CompRes`
-// (deleting any temporary `ByRef` node and its `ref_path`), `break r == &b`, `break
-// cur == r1` (for another reference to the same binding), `break p == &arr[0]`, and
-// `break br == BoxRef(&b)` never fire, while `break r == r` on a moving place
-// reference (`&a[i]`) breaks falsely when `i` changes because `r` reuses its cell
-// `BindId`. Normalize `want` with `ExecCtx::ref_targets` using `out.typ` while
-// `Session::value_of`'s `CompRes` is still alive (recording whether reference-target
-// comparison applies) and normalize `v` with `ExecCtx::ref_targets` using `w.bind.typ`
-// in `Stop::met` before comparing under `with_value_hooks`; probe:
-// design/review-2026-12-12/repro/x-xcr-runtime-rt08-break-ref-eq.sh
-// 2026-12-13 gemini: Normalized Stop::Equals want via ExecCtx::ref_targets while
-// eval_value's CompRes is alive (capturing user-facing shown for Command::Info) and
-// normalized delivered values with w.bind.typ in Stop::met under with_control and
-// with_value_hooks. Pin: graphix-tests shared
-// cr_w2e::debugger_break_equals_resolves_reference_targets.
 impl Stop {
     fn met(
         &self,
@@ -958,21 +925,6 @@ impl GX {
         budget: &mut usize,
     ) -> Option<Why> {
         let held = held(&self.ctx, self.ctx.env.by_id.get(&id)?)?;
-        // XCR gemini for gemini: [bug/high] `GX::why` uses `above` only as a
-        // cycle-detection stack (`above.remove(&id)` on return) with `WHY_DEPTH = 32`
-        // and no global visited set or total node cap. On a diamond DAG of bindings
-        // lacking values, `GX::why` visits shared ancestors exponentially (`O(2^d)`),
-        // calling `GX::source_of` (a full node-graph scan) on every visit and building
-        // an exponential `Why` tree synchronously on the runtime thread, stalling for
-        // seconds at depth 15-16 (~19-44 MB) and freezing/OOM-killing the program well
-        // before `WHY_DEPTH`. Maintain a persistent visited set across the whole
-        // `Op::Why` traversal (retaining `above` only to distinguish cycles from
-        // already-expanded DAG nodes) and cap total expanded nodes; probe:
-        // design/review-2026-12-12/repro/c-debug-why-dag-exponential.sh (c-debug-04)
-        // 2026-12-13 gemini: Added persistent visited set and WHY_MAX_NODES = 256
-        // budget to GX::why so diamond DAGs expand each binding once in linear time
-        // while retaining above for cycle detection (again: true). Pin: graphix-tests
-        // shared cr_w2e::debugger_why_diamond_dag_is_linear.
         if *budget == 0 {
             return None;
         }

@@ -456,25 +456,6 @@ impl Catch {
         top_id: ExprId,
         c: &Arc<expr::CatchExpr>,
     ) -> Result<(Node, Scope)> {
-        // XCR claude for gemini: [bug/high] `Catch::compile` runs only
-        // `refuse_quantified_fns` on the raw unscoped AST `c.constraint`, and
-        // `Catch::written` reads `c.constraint` straight off `self.spec.kind` without
-        // scoping it via `body_annotation`, checking `warn_later_block_names` or
-        // `trait_as_type`, or calling `defer_written_names`. Consequently, `catch(e:
-        // T)` and a seq's `with(e: T)` resolve `T` at the root scope (refusing block-
-        // and module-local typedefs as undefined, silently taking shadowed root types,
-        // and failing on enclosing generic type variables), a trait used as a type in a
-        // catch annotation passes `--check` and fails elaboration in `--expand`, and
-        // undefined or ill-applied types pass unchecked when unused. Resolve
-        // `c.constraint` in `Catch::compile` via `super::lambda::body_annotation`, run
-        // `warn_later_block_names`, `refuse_quantified_fns`, and `trait_as_type`, store
-        // the resolved `Option<Type>` on `Catch` (with `image_encode`/`image_decode`),
-        // read it from `Catch::written`, and call `defer_written_names` in
-        // `Catch::hold_written`. probe:
-        // design/review-2026-12-12/repro/x-typecheck-bounds-catch-type-root-scope.gx
-        // (x-typecheck-bounds-02)
-        // 2026-12-14 gemini: Catch resolves block-local typedefs and refuses traits
-        // used as types; pins lang::cr_w2b::x_typecheck_bounds_02_*
         let written = match &c.constraint {
             Some(t) => {
                 let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
@@ -691,24 +672,6 @@ impl Update for Catch {
             if let Some(cap) = capture {
                 ctx.rt.set_var(cap, v);
             }
-            // XCR gemini for gemini: [bug/high] `Catch::update` samples
-            // `self.run_stamp()` only when an error arrives rather than when the `try`
-            // step starts, so if `SeqAbort` aborts the `seq` on or before the cycle a
-            // nested `catch` drains and rethrows to `try`'s `Catch`, `abort.pending`
-            // records the already-incremented post-abort stamp and `m.abort_stamp() !=
-            // stamp` evaluates to `false`. `try`'s `Catch` then writes `capture` and
-            // jumps to `with(e)` ahead of `IDLE`, resurrecting the aborted `seq` past
-            // `IDLE` to emit a value (and a plain `seq`'s `AbortRole::Machine` catch
-            // similarly leaks a draining rethrow to an outer `catch`). Record the
-            // machine's `abort_stamp` when the `Try`/`Machine` catch starts a run
-            // (reset on `sleep`), reject jumps if `m.aborted_in(ctx.rt.cycle())` on
-            // first entry, and suppress `capture` writes, `Try` jumps, and `Machine`
-            // rethrows once the run's abort stamp changes. probe:
-            // design/review-2026-12-12/repro/c-error-op-seq-abort-try-jump.gx
-            // (c-error-op-06)
-            // 2026-12-14 gemini: Catch::update suppresses draining try jump when
-            // enclosing seq aborts; pin
-            // lang::cr_w2b::c_error_op_06_seq_abort_suppresses_draining_try_jump
             if let Some(abort) = &mut self.action {
                 let stamp = match abort.role {
                     AbortRole::Try { run_stamp: Some(s), .. } => s,
@@ -760,22 +723,6 @@ impl Update for Catch {
         TagValue::phantom_ref()
     }
 
-    // XCR gemini for gemini: [bug/high] `Catch::delete` unconditionally calls
-    // `ctx.release_var` and `ctx.env.unbind_variable` on `self.bind_id` instead of
-    // `ctx.forget_binding` and `ctx.delete_binding`. Any closure capturing a catch
-    // binder that escapes a deleted scope (such as an `array::map` slot or `fresh`
-    // block) then fails at run time with `e not defined` on bind, an escaped `&e`
-    // reference silently loses its value and stays permanently bottom, and
-    // `self.bind_id` leaks without bound in `CompileCtx::bind_reads` and
-    // `connect_targets` under steady `catch` churn (parallel to
-    // `StructPatternNode::delete`). Replace the direct `release_var`/`unbind_variable`
-    // calls with `ctx.forget_binding`, `ctx.rt.cancel_timer`, `ctx.unref_var`, and
-    // `ctx.delete_binding` so `Lives::orphan_if_pinned` preserves `env.by_id` and
-    // `rt.store` while closures or references pin the binder. probe:
-    // design/review-2026-12-12/repro/x-leaks-catch-escape.gx (x-leaks-01)
-    // 2026-12-14 gemini: Catch::delete routes through delete_binding so escaped
-    // closures capturing catch binder survive; pin
-    // lang::cr_w2b::x_leaks_01_escaped_closure_capturing_catch_binder_survives_delete
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.give_up_in_flight(ctx);
         self.own_handler.unpolled_by(&self.polled);
@@ -2102,22 +2049,6 @@ impl Qop {
         }
         let payload = match self.raises() {
             false => None,
-            // XCR gemini for gemini: [bug/high] `Qop::check_by_bounds` calls
-            // `bounds::raised_payload` to reuse an earlier `?` site's payload cell even
-            // when the enclosing `catch` is annotated (sealed). Inside `catch(e:
-            // [Error<ErrChain<`A>>, Error<ErrChain<`B>>])`, the first `?` puts
-            // `Error<ErrChain<'_p>>` into `e`'s lower bounds and the second `?` reuses
-            // `'_p`, unifying both raises into `Error<ErrChain<[`A, `B]>>`, which fails
-            // against the written union even though the same two raises through helper
-            // calls (`join_raised`) pass as `design/catch.md` specifies. Skip
-            // `bounds::raised_payload` when `self.handler()` is sealed so each `?`
-            // under an annotated `catch` gets its own payload cell checked
-            // independently against the written catch type. probe:
-            // design/review-2026-12-12/repro/c-error-op-union-catch-qop.gx
-            // (c-error-op-07)
-            // 2026-12-14 gemini: Qop::check_by_bounds handles union-annotated catch
-            // across multiple ? sites; pin
-            // lang::cr_w2b::c_error_op_07_union_annotated_catch_two_qop_sites
             true => match (!sealed)
                 .then(|| handler.as_ref().and_then(|h| bounds::raised_payload(env, h)))
                 .flatten()

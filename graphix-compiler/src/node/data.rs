@@ -876,23 +876,6 @@ pub(crate) fn struct_field_types(
 /// `source` to be ([`struct_field_types`]). `None` too where the check
 /// decided nothing of it: no value reaches what reads it.
 fn field_place(ctx: &CompileCtx, source: &Type, name: &ArcStr) -> Result<Option<usize>> {
-    // XCR gemini for gemini: [bug/high] `field_place` short-circuits only on a literal
-    // top-level `Type::Bottom`, not a `Type::Ref` whose expansion is `Type::Bottom`
-    // (such as `type Bot = _` or `type Id<'a> = 'a` instantiated at `never()`). The
-    // checker's `Use::Field` and `Use::With` expand `Type::Ref` before matching
-    // `Type::Bottom` and accept the program, whereas `StructRef::typecheck1` and
-    // `StructWith::typecheck1` fall through into `struct_field_types`'s `deref_typ!`,
-    // which expands the `Type::Ref` to `Type::Bottom` and fails elaboration with
-    // `expected struct not _`, causing a check/build divergence. Unfold `Type::Ref`
-    // chains via `lookup_ref` in `field_place` before checking for `Type::Bottom`, or
-    // handle `Some(Type::Bottom)` in `struct_field_types` (matching `union_of`). probe:
-    // design/review-2026-12-12/repro/c-data-map-field-place-bottom-typedef.gx
-    // (c-data-map-03)
-    // 2026-12-13 gemini: Handled Some(Type::Bottom) => Ok((None, LPooled::take()))
-    // directly inside struct_field_types's deref_typ! expansion and delegated
-    // field_place to it so typedefs expanding to _ match the checker's
-    // Use::Field/Use::With behavior; pin:
-    // lang::cr_w2a::struct_ref_and_with_on_bottom_expanding_typedef
     Ok(struct_field_types(ctx, source, name)?.0)
 }
 

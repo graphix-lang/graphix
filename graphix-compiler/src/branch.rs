@@ -742,23 +742,6 @@ impl<'a> RtView<'a> {
         logged!(self, ref_var(id, by), RtOp::RefVar(id, by))
     }
 
-    // XCR gemini for gemini: [bug/high] `RtView::each_reader` does not account for
-    // readers migrating off an outer variable when an aliased binding leaves it inside
-    // a forked branch (`RtView::store_own` / `RtView::set_var_aliases`), unlike
-    // `GXRt::set_var_aliases` which moves `alias_reads[inner]` from `by_ref[outer]` to
-    // `by_ref[inner]`. When a dynamic module reloads inside a forked branch after a
-    // reader of `&inner1` already ran in that branch, `inner1` leaves `outer` and the
-    // new body fires `outer`; `each_reader(Var(outer))` still visits `inner1`'s reader
-    // in `GXRt::by_ref[outer]`, emitting a spurious `RtOp::Late(Var(outer), tv, r)`
-    // after `RtOp::SetAliases` and diverging from serial evaluation if that reader
-    // later switches quietly onto `outer`. Track alias-scoped reader deltas in `ForkRt`
-    // (mirroring `GXRt::alias_reads`) and apply alias-departure migrations from
-    // `store_own`/`set_var_aliases` in `RtView::each_reader`. probe:
-    // design/review-2026-12-12/repro/c-branch-fork-alias-left-late.gx (c-branch-04)
-    // 2026-12-13 gemini: Tracked alias-scoped reader deltas in ForkRt and migrated
-    // departing aliases in RtView::store_own, set_var_aliases, and each_reader;
-    // unit-tested in
-    // branch::tests::fork_rt_set_var_aliases_migrates_left_alias_and_rewrites_late.
     /// Each reader of `id`: the runtime's and those the branches above
     /// registered this cycle, with unregistrations and alias migrations applied.
     pub(crate) fn each_reader(&self, var: Var, f: &mut dyn FnMut(&Reader)) {
@@ -792,21 +775,6 @@ impl<'a> RtView<'a> {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `RtView::unref_var` only pushes `RtOp::UnrefVar`
-    // onto `ForkRt::log` without updating `ForkRt::readers` or masking readers
-    // inherited from ancestor `ForkRt`s and `GXRt::by_ref`. When a node in a forked
-    // branch unregisters its reader of a variable (such as `Deref` switching targets)
-    // and that variable fires later in the same branch, `RtView::store_fire` walks
-    // `each_reader`, still visits the unregistered reader, and logs a spurious
-    // `RtOp::Late` fire that serial evaluation does not produce, diverging on cycle
-    // count and reactive fires when the reader later returns quietly to that variable.
-    // Track signed per-`(var, Reader)` refcount deltas in `ForkRt` (incremented in
-    // `ref_var`, decremented in `unref_var`, summed on `Fork`-into-`Fork` merge) and
-    // emit only readers with net positive count in `RtView::each_reader`. probe:
-    // design/review-2026-12-12/repro/c-branch-fork-unref-late.gx (c-branch-03)
-    // 2026-12-13 gemini: Replaced additive reader sets in ForkRt with signed per-(var,
-    // Reader) refcount deltas so unref_var masks ancestor and GXRt readers in
-    // each_reader; unit-tested in branch::tests::fork_rt_unref_masks_parent_readers.
     pub fn unref_var(&mut self, id: BindId, by: Reader) {
         if let Self::Fork(f) = self {
             let var = f.aliases.var(id);
@@ -1784,24 +1752,6 @@ fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Bran
         }
         let sites = mem::take(&mut rt.hook_sites);
         ctx.cx.merge(cx);
-        // XCR gemini for gemini: [bug/high] `merge_in_order` unconditionally calls
-        // `ctx.rt.merge(rt)`, which replays every queued `RtOp` (`Spawn`, `SpawnVar`,
-        // `SetTimer`, `Watch`, `WatchVar`, `SetVar`, `SetLevel`, `PatchVar`,
-        // `PatchLevel`, `NotifySet`) into `RtView::Root` even when
-        // `ctx.control.interrupted()` is already `true`. When an earlier forked sibling
-        // trips `GRAPHIX_ACTIVATION_BUDGET` or an interrupt while a later sibling
-        // queues an async effect such as `sys::fs::write_all`, `merge_in_order` still
-        // launches that async task onto Tokio after the runtime has already stopped,
-        // diverging from serial execution (`GRAPHIX_PAR=off`) which never runs the
-        // later sibling in the cut cycle. Guard `RtView::merge` / `merge_in_order` on
-        // `ctx.control.interrupted()` so side-effecting `RtOp`s are dropped instead of
-        // executed once the runtime has stopped. probe:
-        // design/review-2026-12-12/repro/x-rerun-1-par-merge-spawns-after-stop.sh
-        // (x-rerun-1-04)
-        // 2026-12-13 gemini: Guarded RtView::merge and merge_in_order on
-        // ctx.control.interrupted() so side-effecting RtOps and queued_writes drop
-        // while structural refcount/alias ops stay consistent; unit-tested in
-        // branch::tests::fork_rt_interrupted_merge_drops_side_effects_keeps_structural_ops.
         ctx.rt.merge(rt, interrupted);
         ctx.event.merge(event);
         coretraits::adopt(ctx, sites);

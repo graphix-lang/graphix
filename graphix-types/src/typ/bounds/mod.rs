@@ -212,24 +212,6 @@ impl Drop for Build {
 /// own that keeps nothing. The solver marks every open cell it meets as a
 /// check's, so the open cells of `pairs` are copies no one else holds.
 pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
-    // XCR gemini for gemini: [bug/high] `bounds::unifies` runs `Solving::equal` inside
-    // `Solving::trying(false, ...)` without ever calling `Solving::finish`. Because
-    // `Solving::relate_in` defers predicate bounds other than `Function` and `Data`
-    // (including `Ordered`, `Discernible`, `Singleton`, `NoError`, `OneNumber`, and
-    // `Concrete`) until `Solving::finish`, and `attempts > 0` inside `trying` causes
-    // `Solving::below_union` to push multi-member union checks into `held` and return
-    // `Ok(())`, `Env::find_impl` accepts trait impls whose parameter bounds or union
-    // heads are unsatisfied. This causes check-vs-build divergence when an impl body
-    // relies on its declared bound and lets marker traits gated by
-    // `NoError`/`Ordered`/`Singleton` pass both check and build on invalid types. Run
-    // `bounds::unifies` on isolated/rigidified copies at `attempts == 0` and call
-    // `Solving::finish` so held union choices and predicate bounds are checked before
-    // returning `true`. probe:
-    // design/review-2026-12-12/repro/t-bounds-a-unifies-predicates.gx (t-bounds-a-03)
-    // 2026-12-13 gemini: Isolated bounds::unifies copies at attempts==0 and called
-    // Solving::finish so predicate bounds and held unions are enforced; pinned in
-    // typ::bounds::tests::unifies_checks_predicate_bounds_and_held_unions and
-    // lang::cr_types::bounds_unifies_enforces_ordered_impl_bound_refused.
     let _at = AtLevel::enter(Level::TOP);
     let mut reached: LPooled<AHashMap<usize, TVar>> = LPooled::take();
     for (a, b) in pairs {
@@ -1712,25 +1694,6 @@ fn depth(t: &Type) -> u32 {
 
 /// What tells two members of a union apart without looking inside them.
 fn alike(a: &Type, b: &Type) -> bool {
-    // XCR gemini for gemini: [bug/high] `alike` only matches `(Type::App(..),
-    // Type::App(..))` and returns `false` for `(Type::App(..), Array | List | Map |
-    // parameterized Abstract)`. Consequently, `Solving::below_union` and
-    // `Solving::relate_in` (`Set <= Set`) refuse concrete collection arguments against
-    // any union or `Result` holding a higher-kinded parameter (`['c<i64>, null]`,
-    // `Result<'c<i64>, `E>`), and `Set <= Set` routes `Array<i64>` into an unrelated
-    // open cell `'b` instead of `'c<i64>`. In addition, `Solving::relate_in` skips
-    // `Solving::unfolded` for `Type::Ref` whenever the other side is `Type::App(..)`,
-    // so returning `'c<i64>` into a parameterized alias like `Maybe<'c<i64>>` splits
-    // the alias via `Type::app_split` and refuses it. Treat `(Type::App(..), other)`
-    // symmetrically in `alike` whenever `other` is `Type::App(..)` or
-    // `other.decompose().is_some()`, and unfold non-abstract `Type::Ref` aliases
-    // against `Type::App(..)` in `Solving::relate_in`. probe:
-    // design/review-2026-12-12/repro/x-rerun-2-app-in-union-and-alias-refused.gx
-    // (x-rerun-2-04)
-    // 2026-12-13 gemini: Treated (Type::App(..), other) symmetrically in alike when
-    // other.decompose().is_some() and classified non-abstract Type::Ref against
-    // Type::App via flat in Solving::relate_in; pinned in
-    // lang::cr_types::bounds_type_app_in_union_and_alias_accepted.
     match (a, b) {
         (Type::Primitive(p), Type::Primitive(q)) => p.intersects(*q),
         (Type::Array(_), Type::Array(_))
@@ -2014,24 +1977,6 @@ impl Solving {
             }
         }
         self.pending_defaults.extend(pending_defaults);
-        // XCR gemini for gemini: [bug/high] `Solving::absorb` replays buffered
-        // `Kept::Upper` via `drop(self.record(&v, &t, false))` and `Kept::Use` via
-        // `self.write(&v, k)` without running `Solving::demanded` (and without taking
-        // `Env`). Meanwhile `Solving::watch` buffers `Kept::Use` into `kept` when
-        // watching an outer cell before looping `self.demanded(env, &v, &b)`, which
-        // reads `uses(v)` and therefore never sees the newly buffered use.
-        // Consequently, a static interface module reading a field, tuple element,
-        // struct update, or mutable reference on an outer upper-bounded value (such as
-        // `json::read(...)$`) is falsely refused whenever the upper-bound annotation
-        // appears before `mod a;` or in a sibling `mod b;`, while placing it after `mod
-        // a;` succeeds. Apply `Solving::demanded` to buffered `Kept::Use` entries in
-        // `Solving::watch` and run `Solving::demanded` across absorbed `Kept::Upper`
-        // and `Kept::Use` entries in `Solving::absorb`. probe:
-        // design/review-2026-12-12/repro/t-bounds-a-absorb-demanded.sh (t-bounds-a-07)
-        // 2026-12-13 gemini: Recorded pending_demanded for buffered
-        // Kept::Use/Kept::Upper in Solving::watch and replayed them through
-        // Solving::demanded in Solving::absorb and Solving::finish; pinned in
-        // typ::bounds::tests::absorb_replays_demanded_on_buffered_upper_and_use.
         for (v, k) in kept {
             let needs_demanded = matches!(k, Kept::Upper(_) | Kept::Use(..));
             match k {
@@ -2132,31 +2077,6 @@ impl Solving {
         self.attempts += 1;
         let fits = f(self).is_ok();
         self.attempts -= 1;
-        // XCR gemini for gemini: [bug/critical] `Solving::trying` fails to roll back
-        // `Kept::Met`, `Kept::Use`, `Kept::Made`, `Kept::Demanded`, and `selects`
-        // hit/routing mutations because `Kept::added` returns `None` for those variants
-        // and `selects` is untracked. During a failed speculative probe (such as in
-        // `Solving::below_union`), `Solving::arrive` or `Solving::demanded` can
-        // permanently set `uses[i].1 = true` via `Kept::Met(i)` on an outer cell while
-        // rolling back the lower bound pushed to `out`; when the cell's real upper
-        // bound later arrives, `Solving::demanded` skips the already-met `Use::Field`,
-        // leaving `out` unconstrained and panicking `FusedKernel` at runtime on a
-        // `String` in an `I64` slot (and failed probes into `Use::Select` permanently
-        // suppress dead-arm errors). Record and restore `Met` flips,
-        // `Use`/`Made`/`Demanded` writes, and `selects` state on rollback in
-        // `Solving::trying`, or suppress permanent `Met` and select-hit recording while
-        // `self.attempts > 0`. probe:
-        // design/review-2026-12-12/repro/t-bounds-a-trying-met-rollback.gx
-        // (t-bounds-a-02)
-        // 2026-12-13 gemini: Landed Kept::{Met, Use, Made, Demanded} rollback in
-        // Solving::trying (pinned in
-        // typ::bounds::tests::trying_rolls_back_met_use_made_demanded and
-        // lang::cr_types::bounds_trying_rolls_back_met_field_use_refused); remaining
-        // SelectUndo rollback for bounds/select.rs wires right after Wave 1-C merges.
-        // 2026-12-13 gemini: Wired SelectUndo rollback between bounds/mod.rs
-        // (Solving::trying) and bounds/select.rs (select_route_at, select_scrutinee,
-        // select_wait); pinned in
-        // typ::bounds::select::tests::trying_rolls_back_select_hits_and_waiting.
         if !(fits && keep) {
             self.kept.truncate(kept);
             self.pending_replay.truncate(pending_replay);
@@ -2537,37 +2457,6 @@ impl Solving {
             }
         }
         match (&a, &b) {
-            // XCR gemini for gemini: [bug/medium] In `Solving::relate_in` (`Set <= Set`),
-            // `decided(x)` checks only `alike(m, &stood(x))`, which misses `Error<E>`,
-            // `Array<T>`, and `Map<K, V>` against `Primitive(Error | Array | Map)` and
-            // rigid `TVar`s, pushing already-covered members into the single open cell
-            // `'b`. Also `Solving::below_union` handles `Typ::Error` and `Typ::Array`
-            // but omits `Typ::Map`. Repro: `let f = |x: [error, 'b], y: 'b| -> 'b y;
-            // let v: [Error<`E>, i64] = 1; f(v, 2) + 1` falsely fails typecheck. Match
-            // `Error`/`Array`/`Map` against `Primitive` bits and probe decided members
-            // in `Set <= Set`, and add `Typ::Map` to `below_union`. (ti-40)
-            // 2026-12-10 gemini: Flattened decided Ref/Set shapes and matched
-            // Error/Array/Map against Primitive bits plus holds against decided members
-            // for !has_free() types (including rigid TVars) in Solving::relate_in (Set
-            // <= Set), and added Typ::Map and decided-member holds check to
-            // Solving::below_union; regression tests
-            // typ::bounds::tests::below_union_and_set_below_set_match_primitive_map and
-            // lang::select_undecided::set_below_set_and_below_union_match_error_array_map_primitives_and_rigid.
-            // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] Incomplete fix for `ti-40`: the `Set
-            // <= Set` guard counts open members on unexpanded `ys` before the `Type::Ref`/`Type::Set` unfolding
-            // loop runs, and `flat` only expands single-hop `Type::Ref` aliases whose immediate body is
-            // `Type::Set` or `Type::Primitive`. For a 2-hop union alias (`type Opt<'a> = ['a, null]; type
-            // Opt2<'a> = Opt<'a>;`) or an identity alias (`type Id<'a> = 'a;`) in `[Opt2<'a>, 'b]`, the guard
-            // sees only one bare open cell (`'b`) and enters the single-open-member shortcut, where unfolding
-            // pushes the second open cell `'a` into `shapes` (`alike` returns `false` for `'a`) and forces all
-            // unmatched `xs` into `'b`, falsely rejecting valid calls. Unfold `ys` first (as
-            // `Solving::below_union` does) before counting open members, or teach `flat` to chase multi-hop
-            // `Type::Ref` chains and `Type::TVar` bodies so all open members are exposed before this arm runs.
-            // probe: design/review-2026-12-12/repro/t-bounds-a-set-alias-open.gx
-            // 2026-12-13 gemini: Unfolded Type::Ref and Type::Set aliases before counting open members in
-            // Solving::relate_in (Set <= Set) so 2-hop union and identity aliases are exposed; pinned in
-            // lang::cr_types::bounds_set_below_set_unfolds_nested_union_alias.
-
             // what no decided member of `b` takes goes to its open member
             // as one type
             (Type::Set(xs), Type::Set(ys))
@@ -3010,28 +2899,6 @@ impl Solving {
             return Ok(());
         }
         demands.push(b);
-        // XCR gemini for gemini: [bug/high] `Solving::meets_demands` (and
-        // `Solving::check_unmade_empty`) validates upper-bound compatibility using
-        // `Solving::meet`, which delegates to `Solving::both` with `test = false`
-        // (constructive intersection). Because `both_in(..., false, ...)` returns
-        // `Type::Bottom` for any two incomparable `Type::Fn` or
-        // `Type::ByRef(Mutability::Shared, _)` types, valid unannotated higher-order
-        // parameters and shared-reference combinators (such as `fn(x: i64) -> i64` and
-        // `fn(x: string) -> i64`, optional-label `fn(#a: i64, x: i64) -> i64` and
-        // `fn(x: i64) -> i64`, or `&[i64, string]` and `&[i64, bool]`) are falsely
-        // refused as having no common value, and gating `meets_demands` on
-        // `cell_lower().is_empty()` also makes verdicts order-dependent. Use
-        // compatibility testing (`Solving::both` with `test = true`, matching
-        // `Solving::meetable`) in `Solving::meets_demands` and
-        // `Solving::check_unmade_empty`, or compute the structural meet of covariant
-        // shared references and compatible `FnType`s in `both_in`. probe:
-        // design/review-2026-12-12/repro/t-bounds-a-meets-demands-fn-ref.gx
-        // (t-bounds-a-05)
-        // 2026-12-13 gemini: Tried Solving::meet then Solving::meet_compatible
-        // (excluding Bottom/Any) in Solving::meets_demands and
-        // Solving::check_unmade_empty, removing order-dependent cell_lower gating;
-        // pinned in
-        // lang::cr_types::bounds_meets_demands_accepts_compatible_fn_and_shared_ref_upper_bounds.
         self.meet(env, &demands)
             .or_else(|_| self.meet_compatible(env, &demands))
             .map(|_| ())
@@ -3252,65 +3119,11 @@ impl Solving {
         }
     }
 
-    // XCR gemini for gemini: [bug/critical] `Solving::extrude` only flips polarity on
-    // `Type::Fn` and falls through covariantly via `cow_children` on `ByRef(Mut, _)`,
-    // `Abstract`, `App`, and contravariant/invariant `Type::Ref` parameters, linking
-    // escaping `&mut` or rigid `'a` one-way without invariance or `escapes()`. Repro:
-    // `let outer = never(); let f = |z: 'a| { let x = z; outer <- &mut x; x };
-    // let got = f(10); *outer <- "WRONG"; got + 1` writes a `String` into an `i64`
-    // slot and panics JIT in `FusedKernel` (`kernel.rs`); the same holds for
-    // `Abstract<&mut 'a>`, plain `&mut x`, and contravariant
-    // `type Consumer<'a> = fn('a) -> i64`. Extrude `ByRef(Mut, _)`, `Abstract`, `App`,
-    // and invariant `Ref` params invariantly (linking `v <= n` and `n <= v`, refusing
-    // escaping rigid vars via `escapes()`), and flip polarity for contravariant `Ref`
-    // params (mirroring `negative_cells`). (ti-03)
-    // 2026-12-10 gemini: Replaced pos: bool with Polarity::{Pos, Neg, Inv} in
-    // Solving::extrude (and twins/type_asked), extruding ByRef(Mut, _), Abstract, App,
-    // DefaultType::Param, and invariant/non-covariant-walked Ref params invariantly
-    // (linking v <= n and n <= v with record_shallow_flow and letting escapes() refuse
-    // escaping rigid vars), flipping polarity for contravariant Ref params via
-    // variance::meets/covariant_in, and recording record_shallow_flow on
-    // Polarity::Neg; regression tests
-    // typ::bounds::tests::extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance
-    // and lang::select_undecided::{extrude_mut_ref_out_of_polymorphic_lambda_refused,
-    // extrude_direct_rigid_mut_ref_out_of_lambda_refused,
-    // extrude_contravariant_typedef_out_of_lambda_refused,
-    // extrude_abstract_mut_ref_out_of_lambda_refused,
-    // dec10b_ryouko_default_param_extrudes_invariantly}.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug] Incomplete fix for `ti-03`:
-    // when `Solving::extrude` twins an open cell `v` to a shallower twin `n` at level `at`,
-    // `link_upper` and `link_lower` extrude `v`'s `lower` and `above` bounds directly into `n`'s
-    // cell while returning `Type::TVar(n)` at depth `at`. Any rigid variable left unextruded by
-    // `(true, Polarity::Neg | Polarity::Inv)` inside `v`'s bounds (such as `&mut 'a`,
-    // `Abstract<'a>`, or `fn('a) -> i64`) is hidden from `Solving::escapes`, because
-    // `effective_depth_of` does not walk into open cells' `lower`/`above`, and `Solving::outlived`
-    // only checks `cell_above` on shallower cells. This lets rigid `'a` escape through an
-    // intermediate local binding and re-instantiate freshly on later uses, causing type confusion
-    // and panicking `FusedKernel` on a `String` in a `Scalar(I64)` slot. Have `Solving::extrude`
-    // return an escape error directly whenever `(true, Polarity::Neg | Polarity::Inv)` hits a rigid
-    // variable deeper than `at` (including inside `link_upper` and `link_lower`), and inspect
-    // `cell_lower` on shallower cells in `Solving::outlived`. probe:
-    // design/review-2026-12-12/repro/t-bounds-a-extrude-twin-escape.gx
-    // 2026-12-13 gemini: Checked escapes on extruded lower/upper bounds inside Solving::extrude
-    // link_upper/link_lower and fix_cell open_below, and checked cell_lower on shallower cells in
-    // Solving::outlived; pinned in lang::cr_types::bounds_extrude_twin_blocks_rigid_escape_refused.
     /// A copy of `t` no deeper than `at`: each deeper cell gets a twin at
     /// `at` per polarity, joined to it by a bound, and has that one twin
     /// there however often it is copied out. A declared variable has a
     /// twin only where its values flow out.
     fn extrude(&mut self, env: &Env, t: &Type, pol: Polarity, at: Level) -> Result<Type> {
-        // XCR gemini for gemini: [bug/high] `Solving::extrude` recurses on every cell's
-        // lower/upper bounds, `Type::Fn` parts, `Type::ByRef`, `Type::Abstract`,
-        // `Type::App`, `Type::Ref` parameters, and `Type::cow_children` without
-        // `stack::ensure_sufficient`. A flat chain of 8,000 `let` bindings inside a
-        // function written to an outer binding builds a deep type and bound chain
-        // without hitting the parser nesting cap and aborts `graphix --check` with a
-        // native stack overflow (`SIGABRT`). Wrap `Solving::extrude`'s body in
-        // `stack::ensure_sufficient`. probe:
-        // design/review-2026-12-12/repro/x-stack-extrude-deep-chain.sh (x-stack-02)
-        // 2026-12-13 gemini: Wrapped Solving::extrude in stack::ensure_sufficient;
-        // pinned in
-        // typ::bounds::tests::iterative_reach_and_extrude_handle_deep_chains.
         ensure_sufficient(|| {
             if self.effective_depth(t) <= at.depth() {
                 return Ok(t.clone());
@@ -3661,24 +3474,6 @@ impl Solving {
                 // a member written in the value's shape takes it before a
                 // bare variable does
 
-                // XCR gemini for gemini: [bug/high] In `Solving::below_union`, the
-                // `!self.resolving` path filters `takers` through `self.probe(env, a,
-                // m)` to eliminate members whose open cells have incompatible upper
-                // bounds, whereas the `self.resolving` path matches raw `loose` without
-                // filtering by `self.probe`. When a union constraint `[Array<'a>,
-                // Array<'b>]` is held before `'a` and `'b` are bounded, later
-                // resolution with `'a <= string` and `'b <= i64` leaves both members in
-                // `loose`, pushes the constraint back onto `held`, and fails once `'b`
-                // fixes to `Bottom` — making the check accept or refuse depending
-                // solely on parameter order. Filter `loose` with `self.probe(env, a,
-                // m)` under `self.resolving` (matching the `!self.resolving` branch)
-                // before matching `[m]` / `[]` / `_`. probe:
-                // design/review-2026-12-12/repro/t-bounds-a-below-union-loose-order.gx
-                // (t-bounds-a-06)
-                // 2026-12-13 gemini: Filtered loose through self.probe under
-                // self.resolving when attempts==0 and loose.len()>1, committing only
-                // when held does not grow; pinned in
-                // lang::cr_types::bounds_below_union_resolving_filters_loose_by_probe.
                 let loose_probed = self.attempts == 0 && loose.len() > 1;
                 let able: SmallVec<[&Type; 2]> = if loose_probed {
                     let prev = std::mem::replace(&mut self.resolving, false);
@@ -4112,22 +3907,6 @@ fn strip_inner(
     // a raise extends a chain rather than nesting it: an error that is a
     // chain already is raised as what the chain is over
 
-    // XCR gemini for gemini: [bug/critical] `strip_inner` evaluates `chain_status` and
-    // `Type::chain_error_type` on each `Error` member independently instead of on the
-    // union of all raised payloads, whereas runtime `SiteValues::wrap_error`
-    // (`node::error::raised_chain` / `raised_payload`) extends a chain only when the
-    // combined payload union is all chains and wraps whole otherwise. On a `?` operand
-    // mixing `Error<ErrChain<T>>` with a non-chain `Error<U>`, the checker collapses
-    // `ErrChain<T>` to `T` while runtime wraps the `ErrChain` struct whole, causing a
-    // runtime `TypeViolation`, exhaustive-select coverage hole, or wrong JIT
-    // computation. Judge `chain_status` and `Type::chain_error_type` on `union_of` all
-    // raised `payloads` together (collapsing only when the combined union is all
-    // chains, and deferring via `hold_strip` if `chain_status` is `Undecided`). probe:
-    // design/review-2026-12-12/repro/c-error-op-mixed-chain-qop.gx (c-error-op-01)
-    // 2026-12-13 gemini: Evaluated chain_status and Type::chain_error_type on union_of
-    // all raised payloads together in strip_inner so mixed chain/non-chain ? operands
-    // wrap whole; pinned in
-    // lang::cr_types::bounds_strip_mixed_chain_and_non_chain_qop.
     if raises && !payloads.is_empty() {
         let combined = deep(&union_of(payloads.iter().cloned()));
         match chain_status(env, &combined)? {
@@ -4192,27 +3971,6 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
         out: &mut SmallVec<[Type; 4]>,
         seen: &mut TypeSeen,
     ) -> Result<()> {
-        // XCR gemini for gemini: [bug/critical] `members_of` does not expand filled
-        // `Type::App(c, x)` via `Type::app_filled` (unlike `Solving::stripped`,
-        // `chain_status`, and `Type::chain_error_type`). After `Solving::stripped`
-        // strips an error constructor returned as a filled `Type::App` (such as `'c: Id
-        // |x: 'c<`A>| Id::id(x)` with `type ErrBox<'e> = Error<'e>`) and types `r?` or
-        // `r$` as `Bottom`, `Qop::typecheck1` calls `Strip::by_bounds` on the
-        // unexpanded operand type, where `members_of` returns `[Type::App(..)]`,
-        // `strips_errors` returns `false`, and `self.strip` is overwritten to
-        // `Strip::Null`. At runtime `?` and `$` pass `Value::Error` straight through
-        // unstripped as the success value, crashing `FusedKernel` on a `Scalar(I64)`
-        // slot mismatch. Expand filled `Type::App(c, x)` via `Type::app_filled` in
-        // `members_of`, and add the same `Type::App` arm to
-        // `node::error::raised_payload` and `typ::contains::flatten_members`. probe:
-        // design/review-2026-12-12/repro/c-error-op-app-qop-strip.gx (c-error-op-03)
-        // 2026-12-13 gemini: Landed filled Type::App expansion in bounds::members_of
-        // and contains::flatten_members (pinned in
-        // lang::cr_types::bounds_qop_strips_filled_type_app_error_constructor);
-        // remaining Type::App arm in node::error::raised_payload lands in Wave 2-B.
-        // 2026-12-14 gemini: Added filled Type::App arm in node::error::raised_payload
-        // completing bounds::members_of and contains::flatten_members fix; pin
-        // lang::cr_w2b::c_error_op_03_filled_type_app_error_constructor_stripped
         ensure_sufficient(|| {
             let s = shallow(t);
             match &s {
@@ -4317,26 +4075,6 @@ fn compared_vars(
                         )
                     }
                 }
-                // XCR gemini for gemini: [bug/high] `compared` and `compared_through_lowers`
-                // both skip `Type::Abstract { .. }` unconditionally on the stale assumption
-                // that abstract types compare by identity. Abstract types without an `Ord` (for
-                // `Ordered`) or `Eq` (for `Discernible`) impl actually compare by their
-                // representation (`cast::compared_rep`), and `holds_sealed` relies on
-                // `compared` and `compared_through_lowers` to verify rigid type variables
-                // reached by comparison. As a result, comparing `Wrap<'a>` (`type Wrap<'a> =
-                // Abstract<'a>`) inside a generic definition or trait impl passes `--check`
-                // without requiring `'a: Ordered` or `'a: Discernible`, causing check-vs-build
-                // divergence when instantiated with a non-comparable type such as a function.
-                // Pass `ordered: bool` into `compared` and `compared_through_lowers` and, for
-                // `Type::Abstract`, look up `cast::compared_rep` for
-                // `CoreTrait::Ord`/`CoreTrait::Eq` and recurse into the representation while
-                // tracking visited types in `seen`. probe:
-                // design/review-2026-12-12/repro/t-bounds-a-abstract-compared-ord.gx
-                // (t-bounds-a-04)
-                // 2026-12-13 gemini: Threaded ordered: bool into
-                // compared/compared_through_lowers and recursed into cast::compared_rep for
-                // Type::Abstract with seen cycle guard; pinned in
-                // lang::cr_types::bounds_compared_checks_abstract_representation_refused.
                 Type::Abstract { id, params } => match bound {
                     Bound::Ordered | Bound::Discernible => {
                         let kind = match bound {
@@ -4886,28 +4624,6 @@ pub fn fits(
         let sealed = std::mem::replace(&mut s.sealed, true);
         let outside = std::mem::replace(&mut s.shared, shared);
         let prev_method = std::mem::replace(&mut s.method, shared);
-        // XCR gemini for gemini: [bug/critical] `bounds::fits` restores
-        // `s.sealed`/`s.shared` and clobbers `s.method` to `false` before calling
-        // `s.generalize(env, Type::BOTTOM, outer.depth(), mark)`, and never checks
-        // `s.asked`, `s.judged`, `s.compared`, `s.compared_kinds`, or `s.outlived`
-        // while `_held` still holds `constants` rigid. Once `fits` returns, `_held`
-        // drops so `constants` become open cells that `Solving::finish`
-        // (`hold`/`judge`) vacuously accepts, and in the `isolated()` path `judge`
-        // never runs at all. This allows a trait method or `.gxi` `val` to omit
-        // `Concrete`/`Ordered`/`Discernible`/`Data`/`JsonData`/`TomlData` or compare
-        // against outer open cells, causing `str::parse("42")` under `Result<'a, ...>`
-        // to elaborate as `I64(42)` into a `String` slot and abort with a misaligned
-        // pointer dereference at `0x2a` in `ArcStr`. Keep `sealed`/`shared`/`method`
-        // active across `s.generalize` (passing `&held` rather than `Type::BOTTOM`, and
-        // saving/restoring `s.method`), and validate `asked`, `judged`, `compared`,
-        // `compared_kinds`, and `outlived` against `constants` before `_held` drops.
-        // probe: design/review-2026-12-12/repro/t-bounds-b-fits-rigid-unchecked.gx
-        // (t-bounds-b-01)
-        // 2026-12-13 gemini: Kept sealed/shared/method active across s.generalize in
-        // bounds::fits (passing &held and restoring s.method) and checked
-        // asked/judged/compared/compared_kinds/outlived while constants remain rigid;
-        // pinned in
-        // lang::cr_types::bounds_fits_enforces_predicates_while_declared_vars_rigid_refused.
         let res = (|| -> Result<()> {
             s.constrain(env, &one, &held)?;
             // the instance is decided here, where the declaration's
@@ -5102,22 +4818,6 @@ fn within_no_error(env: &Env, t: Type, bounds: &[Type]) -> Result<Type> {
     }
     let mut kept: SmallVec<[Type; 4]> = SmallVec::new();
     for m in members.iter() {
-        // XCR gemini for gemini: [bug/high] `within_no_error` tests `m.has_unbound()`
-        // before checking whether `m` is an `Error<...>` type, so any `Error` member
-        // whose payload mentions an unbound or rigid type variable (such as
-        // `Result<i64, ['e, `ParseError(string)]>`) is kept instead of stripped,
-        // contradicting its own specification. As a result, ordinary valid polymorphic
-        // functions combining a type-directed read (`str::parse`, `json::read`,
-        // `toml::read`) with a generic error parameter `'e` fix the read's target cell
-        // to `[i64, Error<['e, `ParseError(string)]>]` and are refused. Check whether
-        // `stands_for(env, m)` is `Type::Error(_)` (or a `Primitive` holding only
-        // `Typ::Error`) and drop it before applying the `m.has_unbound()` fallback.
-        // probe:
-        // design/review-2026-12-12/repro/t-bounds-b-within-no-error-unbound-err.gx
-        // (t-bounds-b-07)
-        // 2026-12-13 gemini: Dropped Error<...> and Primitive(Error) via stands_for
-        // before the m.has_unbound() fallback in within_no_error; pinned in
-        // lang::cr_types::bounds_within_no_error_strips_unbound_error_payload.
         let s = stands_for(env, m)?;
         if matches!(s, Type::Error(_))
             || matches!(s, Type::Primitive(p) if p.contains(Typ::Error))
@@ -5296,20 +4996,6 @@ fn collect_error_payloads(members: &[Type]) -> SmallVec<[Type; 2]> {
 fn strip_members(members: SmallVec<[Type; 4]>) -> (Type, SmallVec<[Type; 2]>) {
     let errors = holds_errors(&members);
     let gone = if errors { Typ::Error } else { Typ::Null };
-    // XCR gemini for gemini: [bug/critical] `strip_members` strips `Typ::Error` from
-    // `Type::Primitive(p)` members (matching `holds_errors`), but its payload collector
-    // matches only `Type::Error(p)` and drops `Type::Primitive(p)` carrying
-    // `Typ::Error`. Raising `[T, error]?`, `error?`, or `Primitive?` therefore adds no
-    // lower bound to the enclosing `catch` binder's payload variable, so the checker
-    // accepts passing `e.0.error` to an `i64` consumer while runtime delivers an
-    // arbitrary value such as `String("boom")` and panics `FusedKernel` on a
-    // `Scalar(I64)` slot mismatch. Emit `Some(Type::Any)` for `Type::Primitive(p) if
-    // p.contains(Typ::Error)` in `strip_members`, matching
-    // `node::error::raised_payload` and `Error<Any>`. probe:
-    // design/review-2026-12-12/repro/c-error-op-prim-error-qop.gx (c-error-op-02)
-    // 2026-12-13 gemini: Emitted Some(Type::Any) payload for Type::Primitive(p)
-    // containing Typ::Error in strip_members; pinned in
-    // lang::cr_types::bounds_strip_members_primitive_error_yields_any_payload_refused.
     let payloads = collect_error_payloads(&members);
     let left = union_of(members.into_iter().filter_map(|m| match m {
         Type::Error(_) if errors => None,
@@ -5825,24 +5511,6 @@ fn may_be_chain(env: &Env, v: &TVar) -> Result<bool> {
         if matches!(c, Type::Bound(_)) || c.is_trait_ref(env) {
             continue;
         }
-        // XCR gemini for gemini: [bug/critical] For concrete upper bounds
-        // (`!c.has_unbound()`), `may_be_chain` tests `c.decided_holds(env,
-        // &Type::err_chain(Type::Bottom))` — asking whether `c` is a supertype of
-        // all `ErrChain<Bottom>` rather than whether `c` intersects
-        // `ErrChain<Any>`. Any structural subtype of `ErrChain<T>` with narrowed
-        // fields (such as `{ cause: null, error: string, ori: Ori, pos: Pos }`)
-        // fails `decided_holds` and is misclassified as `ChainStatus::NeverVar`, so
-        // `?` types `e.0.error` as `'a` while `Type::chain_error_type` /
-        // `SiteValues::wrap_error` extends the chain at runtime and delivers the
-        // inner error value, crashing `FusedKernel` on a `String` in a `Struct`
-        // slot (or hitting an exhaustive-select coverage hole and Interp/JIT
-        // divergence). Drop the `decided_holds` branch and test
-        // `any_chain.could_match(env, c)?` for concrete upper bounds as well.
-        // probe: design/review-2026-12-12/repro/t-bounds-b-may-be-chain.gx
-        // (t-bounds-b-04)
-        // 2026-12-13 gemini: Replaced decided_holds in may_be_chain with
-        // any_chain.could_match(env, c)? for concrete upper bounds; pinned in
-        // lang::cr_types::bounds_may_be_chain_detects_narrowed_chain_subtype_refused.
         if !any_chain.could_match(env, c)? {
             return Ok(false);
         }
@@ -6414,21 +6082,6 @@ pub fn standing(t: &Type) -> Type {
 /// [`standing`] through the parts of `t` too: every open cell is the
 /// values it holds so far, one met again inside its own bounds left open.
 pub fn standing_whole(t: &Type) -> Type {
-    // XCR gemini for gemini: [bug/high] `bounds::standing_whole` removes each cell from
-    // `within` on return and never memoizes completed cells or shared composite nodes,
-    // allocating a fresh `2^n`-node tree via `Type::cow_children` whenever a DAG passes
-    // through open `TVar`s. Worse, `Select::check_by_bounds` computes
-    // `bounds::standing_whole(&scrut)` eagerly before `check_contains` even runs,
-    // solely for a `by_form` error closure that is never called on valid programs,
-    // causing O(2^n) check time on DAG-shaped tuple selects. Memoize completed cells
-    // and composite `node_addr` entries in `bounds::standing_whole` (returning `None`
-    // from `cow_children` when unchanged) and compute it lazily inside
-    // `Select::check_by_bounds`'s `by_form` error closure. probe:
-    // design/review-2026-12-12/repro/t-typ-mod-standing-whole-select-exponential.sh
-    // (t-typ-mod-08)
-    // 2026-12-13 gemini: Memoized completed cells and composite nodes with cycle-escape
-    // tracking in bounds::standing_whole; pinned in
-    // typ::bounds::tests::standing_whole_memoizes_deep_dag.
     struct Walk {
         within: LPooled<AHashMap<usize, usize>>,
         cell_memo: LPooled<AHashMap<usize, Type>>,
@@ -6740,18 +6393,6 @@ impl Solving {
     /// variable inside its definition is a constant: it is not one, and
     /// nothing is reached through it.
     fn reach(&self, t: &Type, seen: &mut Cells) {
-        // XCR gemini for gemini: [bug/high] `Solving::reach` and `Solving::reach_above`
-        // recurse once per cell along the bound graph without
-        // `stack::ensure_sufficient`. A flat chain of `let` bindings builds a cell
-        // graph as deep as the binding count without hitting the parser nesting cap,
-        // overflowing the runtime stack (`SIGABRT`) during `--check` in both
-        // `Solving::generalize` (`reach_above`) and `Solving::instantiate_into` /
-        // `Solving::fix_round` (`reach`). Make both walks iterative with an explicit
-        // worklist or wrap each in `stack::ensure_sufficient`. probe:
-        // design/review-2026-12-12/repro/x-stack-reach-cell-chain.sh (x-stack-05)
-        // 2026-12-13 gemini: Rewrote Solving::reach, Solving::reach_above, and
-        // Solving::flowing iteratively with explicit worklists; pinned in
-        // typ::bounds::tests::iterative_reach_and_extrude_handle_deep_chains.
         self.reach_filtered(t, seen, |_| true)
     }
 
@@ -7660,27 +7301,6 @@ impl Solving {
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
 
-        // XCR gemini for gemini: [bug/high] When a demanded cell `v` carrying
-        // `Bound::Function`, `Bound::JsonData`, `Bound::TomlData`, or `Bound::NoError`
-        // fixes to a rigid declared variable `'a` via `within_no_error` (from an upper
-        // bound like `Result<'a, `E>`), `Solving::fixed` bypasses its
-        // `undeclared_needs` check because `variables` is empty, and
-        // `Solving::generalize` (as well as `check_scheme_own`) only filters
-        // `self.judged` for `Ordered | Discernible | Data | Concrete`. As a result, a
-        // function returning `Result<'a, `E>` without declaring `Function` on `'a`
-        // passes `--check` (even when called, because `'a` fixes to `Bottom`), then
-        // fails `--expand`/build during elaboration (`queuefn: third argument must be a
-        // function`), and uncalled `json::read`/`toml::read` wrappers pass `--check`
-        // without `JsonData`/`TomlData`. Check `undeclared_needs` in `Solving::fixed`
-        // whenever the resolved demand `t` is a rigid `TVar` (after `within_no_error`),
-        // and check all `Bound` predicates in `Solving::generalize` and
-        // `check_scheme_own`. probe:
-        // design/review-2026-12-12/repro/t-bounds-b-fixed-rigid-within-no-error.gx
-        // (t-bounds-b-06)
-        // 2026-12-13 gemini: Checked undeclared_needs in Solving::fixed when resolved
-        // demand is a rigid TVar after within_no_error, and checked all Bound
-        // predicates in Solving::generalize and check_scheme_own; pinned in
-        // lang::cr_types::bounds_fixed_checks_undeclared_function_bound_via_within_no_error_refused.
         if !declared.is_empty() && !self.sealed {
             for v in self.judged.iter() {
                 let Some(t) = v.binding() else { continue };
@@ -7701,26 +7321,6 @@ impl Solving {
         // a predicate of a type a variable of the scheme is part of is
         // each instance's to judge
 
-        // XCR gemini for gemini: [bug/high] `DefGate::close` calls `Solving::generalize`
-        // while the definition's `declared` variables are still rigid and before
-        // calling `Solving::own` to mark them `quantified` and `Level::GENERIC`.
-        // Because `Solving::generalize` partitions `self.judged` using `scheme(&t)`
-        // (which checks `quantified`) and `self.compared` using `holds_unowned` (which
-        // checks `level().is_generic()`), neither `Left::Asked` nor `Left::Compared` is
-        // attached to `declared` variables (even though `Solving::leave` already
-        // handles rigid variables). On any polymorphic lambda not re-generalized by an
-        // enclosing `let`, call-site predicate and comparison checks are dropped while
-        // `Solving::finish` sees the now-open generic cell, unsoundly allowing
-        // `Box<fn(i64) -> i64>` as `Map` keys and invalid comparisons while falsely
-        // refusing valid anonymous calls over tagged JSON unions. Include `declared`
-        // cells alongside `quantified`/`Level::GENERIC` cells when partitioning
-        // `self.judged` and `self.compared` in `Solving::generalize`. probe:
-        // design/review-2026-12-12/repro/t-bounds-b-generalize-declared-left.gx
-        // (t-bounds-b-05)
-        // 2026-12-13 gemini: Included declared cells alongside
-        // quantified/Level::GENERIC cells when partitioning judged and compared in
-        // Solving::generalize; pinned in
-        // lang::cr_types::bounds_generalize_attaches_left_asked_for_declared_vars_refused.
         let sealed = self.sealed;
         let own_declared = |t: &Type| !sealed && has_declared(t, &declared);
         let (left, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.judged)
@@ -8303,28 +7903,6 @@ impl Solving {
         }
         let variable = |u: &TVar| declared.has(u);
         for v in self.cells[mark..].iter().filter(|v| fixes(v, 0)) {
-            // XCR gemini for gemini: [bug/critical] `Solving::given_late` (via
-            // `reach_above` and `reaches_kept_below`, which exclude rigid variables)
-            // claims a local cell `z` down to an outer depth `<= depth` when an outer
-            // cell feeds it, even if `z.cell_lower()` holds a rigid declared variable
-            // `'a` of the closing definition. `Solving::outlived` then checks only
-            // `v.cell_above()` — not `v.cell_lower()` — when `v.level().depth() <=
-            // depth`, and its lower-bound check inspects only `v.cell_lower()` for
-            // outer open cells, missing `feeders(v)` (such as an outer field read
-            // `outer.a`) and `v` itself being at `<= depth`. Thus `z` escapes at `Top`
-            // holding `'a` in `lower`, and after `'a` generalizes, a deferred strip
-            // `z$` instantiates `'a` to a fresh empty cell and forges any type,
-            // panicking `FusedKernel` on an `I64(42)` in a `String` slot. Refuse any
-            // rigid `declared` variable in `v.cell_lower()` when `v.level().depth() <=
-            // depth` or when `feeders(v)` reaches an outer open cell, and stop
-            // `Solving::given_late` from claiming cells that hold rigid variables of
-            // the closing definition. probe:
-            // design/review-2026-12-12/repro/t-bounds-b-outlived-given-late.gx
-            // (t-bounds-b-03)
-            // 2026-12-13 gemini: Tracked cells claimed by Solving::given_late and
-            // quantify_in so Solving::outlived checks cell_lower, cell_above, feeders,
-            // and uses for escaping rigid declared variables; pinned in
-            // lang::cr_types::bounds_outlived_rejects_rigid_in_lower_via_outer_feeder_refused.
             if v.level().depth() <= depth {
                 let mut upper = SmallVec::new();
                 v.cell_above().iter().for_each(|u| cells_of(u, true, &mut upper));
@@ -8685,26 +8263,6 @@ impl Solving {
         let mut inputs: SmallVec<[TVar; 8]> = SmallVec::new();
         negative_cells(t, true, &mut inputs);
         let mut named: SmallVec<[TVar; 4]> = SmallVec::new();
-        // XCR gemini for gemini: [bug/high] `Solving::copy_frozen` adds every open cell
-        // inside any composite lower bound (`v.cell_lower()`) to `named`/`barred`, and
-        // the fixpoint loop then evicts every enclosing cell whose `sources` reaches a
-        // barred cell. As a result, `Solving::copy_frozen` never settles any
-        // unannotated function whose return type is a composite (`{a: s}`, `(s1, s2)`,
-        // `[s]`) holding a call or operator result cell, even though `frozen` already
-        // substitutes settled cells inside composite lower bounds via `map_cells`.
-        // Every call copies the entire unfrozen cell graph again, causing exponential
-        // O(2^n) compile time on a 17-function monomorphic helper chain (`fn(x: i64) ->
-        // {a: i64}`) and cubic time on linear chains. Only bar cells appearing in
-        // negative/invariant positions of lower bounds (`negative_cells`) rather than
-        // all covariant children of `v.cell_lower()`, so closed cells inside covariant
-        // return composites settle cleanly. probe:
-        // design/review-2026-12-12/repro/t-tvar-b-copy-frozen-exponential.gx
-        // (t-tvar-b-04)
-        // 2026-12-13 gemini: Restricted copy_frozen lower-bound barring to
-        // negative_cells, allowed already-met read-only Field/Index/Element uses in
-        // held_back/copy_frozen, and admitted copied and Left::Single cells into set;
-        // pinned in
-        // lang::cr_types::bounds_copy_frozen_handles_deep_struct_helper_chain.
         let inside = |l: &Type, named: &mut SmallVec<[TVar; 4]>| {
             if !matches!(deep(l), Type::TVar(_)) {
                 cells_of(l, true, named)
@@ -8975,27 +8533,6 @@ impl Solving {
             let (told, upper): (SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) =
                 upper.into_iter().partition(settled);
             let orig_lower = lower;
-            // XCR gemini for gemini: [bug/critical] In `Solving::copy_in`, gating
-            // `replay` on `!self.scheming && !at.is_generic()` causes
-            // `bounds::specialize` (which copies a nested lambda's scheme with
-            // `self.scheming = true` and `at = Level::GENERIC`) to dereference
-            // already-bound outer cells directly into `n.lower` as concrete types and
-            // drop bound outer feeders from `feeds`. When that specialized lambda is
-            // later instantiated with `replay = true`, `has_bound_outer_cell` sees no
-            // outer `TVar` and the feeder is gone, so widened outer types are never
-            // pushed to `pending_replay` and never routed into `Use::Routed` selects,
-            // causing runtime coverage holes and Interp/JIT divergence (and both-engine
-            // coverage holes on partial structs). Preserve bound outer cells in
-            // `orig_lower` and bound outer feeders in `feeds` while `self.scheming ||
-            // at.is_generic()` (or record replay markers) so subsequent concrete
-            // instantiation still replays them through `pending_replay`. probe:
-            // design/review-2026-12-12/repro/t-bounds-c-specialize-outer-replay.gx
-            // (t-bounds-c-06)
-            // 2026-12-13 gemini: Preserved bound outer cells in orig_lower and bound
-            // outer feeders in feeds in Solving::copy_in while self.scheming ||
-            // at.is_generic() so later instantiation replays widened outer types into
-            // selects; pinned in
-            // lang::cr_types::bounds_specialize_preserves_outer_cell_replay_into_select.
             let replay = !self.scheming && !at.is_generic() && !self.no_replay;
             let needs_replay = !used.is_empty() || !upper.is_empty();
             let mut lower: SmallVec<[Type; 1]> =
@@ -9145,21 +8682,6 @@ impl Solving {
                     }
                     u => u.map(&mut |t| self.copy(t, above, at, copies)),
                 };
-                // XCR gemini for gemini: [bug/high] In `Solving::copy_in`, `Use::Method`
-                // has its `level` updated to the instantiation level `at`, but
-                // `Use::Defaults` is passed through unchanged with its stale
-                // definition-site `level`. When a generic wrapper calls a trait method
-                // with an optional defaulted label and is later invoked inside a deeper
-                // generic definition declaring a rigid type variable `'a`, applying
-                // `Use::Defaults` instantiates the default's type at the shallower
-                // wrapper level, causing a spurious rigid-variable escape refusal on
-                // valid programs. Rewrite `Use::Defaults::level` to `at` alongside
-                // `Use::Method` in `Solving::copy_in`. probe:
-                // design/review-2026-12-12/repro/t-bounds-c-copy-defaults-level.gx
-                // (t-bounds-c-10)
-                // 2026-12-13 gemini: Rewrote Use::Defaults::level to at and reset met
-                // on instantiation in Solving::copy_in; pinned in
-                // lang::cr_types::bounds_copy_in_updates_use_defaults_level.
                 let u = match u {
                     Use::Method {
                         method,
@@ -9966,24 +9488,6 @@ impl Solving {
         if !matches!(r, Type::Bottom) {
             for i in 0..uses(v).len() {
                 let (u, met, made) = uses(v)[i].clone();
-                // XCR gemini for gemini: [bug/critical] `Solving::fix_cell` replays only
-                // unmet `Use::Call` when binding a demand-fixed cell to a non-`Bottom`
-                // type `r`, silently skipping unmet `Use::Element`, `Use::Method`,
-                // `Use::Defaults`, `Use::Field`, `Use::Index`, `Use::With`, and
-                // `Use::Write`. For `Use::Element` on `bytes`, the element cell never
-                // receives `u8`, letting `let r: string = x[0]$` pass both check and
-                // build and panic `FusedKernel` at runtime with a `U8` in a `String`
-                // slot; for `Use::Method` and `Use::Defaults` it causes check-vs-build
-                // elaboration failures (e.g. `Collection::map(z, ...)` on
-                // `json::read`), and for struct-union `Use::Field` or `Abstract`
-                // `Use::Index` it falsely refuses valid programs. Replay all unmet
-                // non-`Select`/non-`Routed` uses against `r` in `Solving::fix_cell`
-                // instead of filtering to `Use::Call` alone. probe:
-                // design/review-2026-12-12/repro/t-fntyp-fix-cell-skips-uses.gx
-                // (t-fntyp-01)
-                // 2026-12-13 gemini: Replayed all unmet non-Select/non-Routed uses
-                // against r in Solving::fix_cell; pinned in
-                // lang::cr_types::bounds_fix_cell_replays_unmet_element_use_refused.
                 if !met
                     && !matches!(u, Use::Select(_) | Use::Routed(..))
                     && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
@@ -10329,27 +9833,6 @@ impl Solving {
             _ => false,
         };
         for p in bounds.iter() {
-            // XCR gemini for gemini: [bug/high] `Solving::hold` gates trait-bound
-            // checking on `union && p.is_trait_ref(env)`, skipping trait verification
-            // for every non-union demand-fixed cell because single types never arrived
-            // via `Solving::arrive`. Separately, `Solving::fixed` (when resolving to a
-            // rigid variable) and `Solving::generalize` (`Left::Asked`) filter
-            // predicates with `matches!(c, Type::Bound(_))` and omit trait refs. As a
-            // result, calling `Collection::len(z)` on a `str::parse` cell fixed to
-            // `string` passes `--check` and fails `--expand`, and calling a
-            // trait-bounded function that does not invoke a method passes both
-            // `--check` and `--expand` on a non-implementing type. Remove the `union
-            // &&` guard in `Solving::hold` so trait refs are checked on all decided
-            // types, and include `c.is_trait_ref(env)` in the predicate filters of
-            // `Solving::fixed` and `Solving::generalize`. probe:
-            // design/review-2026-12-12/repro/t-bounds-c-trait-bound-dropped.gx
-            // (t-bounds-c-07)
-            // 2026-12-13 gemini: Checked trait bounds in Solving::hold_inner on
-            // non-union demand-fixed cells (and ran Module::compile_inner check.end
-            // under self.loaded.env) and included is_trait_ref in Solving::fixed and
-            // Solving::generalize; pinned in
-            // lang::cr_types::{bounds_hold_checks_trait_bound_on_non_union_demand_fixed_cell_refused,
-            // bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused}.
             match p {
                 Type::Ref(_) if p.is_trait_ref(env) && (union || check_single_trait) => {
                     if union
@@ -10632,27 +10115,6 @@ impl Solving {
                         }
                     }
                 }
-                // XCR gemini for gemini: [bug/critical] In `Solving::fixed`, both
-                // error-recovery arms of `match self.meet(env, &demands)` silently
-                // discard unsatisfiable upper bounds on demand-fixed cells: the `Err(_)
-                // => self.meet(env, &written)` arm drops cell-derived (`held`) upper
-                // bounds when they conflict with directly written demands, and the
-                // `Err(_) if copied(v) => Type::Bottom` arm turns conflicting upper
-                // bounds on a copied cell into `Bottom`, which is then ignored when
-                // fixing its upstream `made_at` feeder. This makes checking
-                // order-dependent and unsound, letting an `i64` from `str::parse` flow
-                // into a `string` or `f64` slot and aborting the JIT runtime
-                // (`graphix_arcstr_clone: null ArcStr`) or causing Interp/JIT value
-                // divergence. Propagate `Solving::meet` errors instead of dropping
-                // conflicting `held` demands or returning `Type::Bottom` for
-                // `copied(v)` on `made_at` cells (or re-verify `t <= u` against all
-                // upper bounds including `held` cells). probe:
-                // design/review-2026-12-12/repro/t-bounds-c-fixed-meet-fallback-unsound.gx
-                // (t-bounds-c-05)
-                // 2026-12-13 gemini: Propagated Solving::meet errors in Solving::fixed
-                // instead of dropping conflicting held demands or turning conflicting
-                // copied demands into Bottom; pinned in
-                // lang::cr_types::bounds_fixed_propagates_conflicting_held_meet_error_refused.
                 let t = match self.meet(env, &demands) {
                     Ok(t) => t,
                     Err(e) => {
@@ -10690,25 +10152,6 @@ impl Solving {
                     }
                     _ => false,
                 };
-                // XCR gemini for gemini: [bug/critical] In `Solving::fixed`, rigid and
-                // quantified upper bounds are collected into `variables` while concrete
-                // demands go into `demands`, and when `demands` meets to a non-`Bottom`
-                // type `t` that is not implied by a single rigid variable's own bound
-                // (or when multiple variables are present), the final `false => t` arm
-                // returns `t` and silently discards every constraint `v <= w` in
-                // `variables`. A `made_at` cell such as `str::parse("1")$` with both
-                // `let _: i64 = z` and return type `'a` therefore fixes to `i64`
-                // without checking `i64 <= 'a`, giving an arbitrary type coercion that
-                // passes `--check` and `--expand` and panics `FusedKernel` at runtime
-                // with an `I64(1)` in a `String` slot. Whenever `Solving::fixed`
-                // resolves a cell to a non-`Bottom` type `t`, verify `t <= w` via
-                // `Solving::constrain` for every `w` in `variables` rather than
-                // discarding `variables`. probe:
-                // design/review-2026-12-12/repro/t-bounds-c-fixed-drops-rigid-var.gx
-                // (t-bounds-c-04)
-                // 2026-12-13 gemini: Verified t <= w via Solving::constrain for every
-                // rigid/quantified w in variables in Solving::fixed; pinned in
-                // lang::cr_types::bounds_fixed_verifies_rigid_upper_bounds_refused.
                 let t = match takes(&t, v) {
                     true => Type::Bottom,
                     // demanded as one variable of a definition and as
@@ -11147,24 +10590,6 @@ impl Solving {
         // the members of a union that every other bound holds meet them all
         for t in stood.iter() {
             let Type::Set(ms) = t else { continue };
-            // XCR gemini for gemini: [bug/high] In `Solving::fixed`, open cells inside
-            // upper bounds are fixed before `Solving::meet` runs, so a demand like
-            // `['b, null]` (from `opt::is_some`) or `[bytes, Array<'_e>]` (from
-            // indexing `z[0]$`) has its open cell prematurely fixed to `Bottom`.
-            // `Solving::meet`'s union loop then keeps every member `m` where `m <= o`
-            // for all demands without excluding `Bottom` (or containers holding
-            // `Bottom`), so `Bottom <= i64` and `Array<Bottom> <= Array<i64>` succeed
-            // trivially and `meet` returns `Bottom` or `Array<_>` instead of `i64` or
-            // `Array<i64>`, falsely refusing ordinary valid programs like `let p =
-            // str::parse("1")$; let a: i64 = p; (a, opt::is_some(p))`. Skip `Bottom`
-            // (and members containing `Bottom`-bound cells when another demand is fully
-            // decided) in `Solving::meet`'s union filter, and avoid prematurely fixing
-            // open cells inside polymorphic upper bounds to `Bottom` before fixing `v`.
-            // probe: design/review-2026-12-12/repro/t-bounds-c-meet-bottom-member.gx
-            // (t-bounds-c-09)
-            // 2026-12-13 gemini: Skipped Bottom and bottom-bound members in
-            // Solving::meet union filter when another demand is decided; pinned in
-            // lang::cr_types::bounds_meet_skips_bottom_member_in_polymorphic_upper_bound.
             let kept: SmallVec<[Type; 4]> = ms
                 .iter()
                 .filter(|m| {
@@ -11605,27 +11030,6 @@ impl Solving {
                 self.sent(p, &v)
             }
             let site = self.site();
-            // XCR gemini for gemini: [bug/critical] `Solving::watch` attaches `u` to an
-            // outer open cell `v` without extruding `u`'s input/output types to `v.level()`
-            // or checking whether they contain a rigid declared variable of a deeper
-            // closing definition, and `Solving::outlived` never inspects `uses(v)`. When
-            // the inner definition closes and generalizes `'a` to `Level::GENERIC`, a later
-            // write to `v` applies `u` with `'a@Generic`, which instantiates as a fresh
-            // empty cell disconnected from calls to the definition. This lets `*outer_ref
-            // <- x`, `{ outer_s with k: x }`, `&mut outer_s.k`, and labeled `outer_fn(#a:
-            // x)` smuggle arbitrary values into mismatched types and panic `FusedKernel` at
-            // runtime on a `String` in a `Scalar(I64)` slot. Reject rigid declared
-            // variables deeper than `v.level()` in `Solving::watch` (or extrude `u`'s types
-            // to `v.level()` with appropriate polarity while checking
-            // `escapes`/`sinks_sealed`), and inspect `uses(v)` in `Solving::outlived`.
-            // probe: design/review-2026-12-12/repro/t-bounds-b-watch-rigid-escape.gx
-            // (t-bounds-b-02)
-            // 2026-12-13 gemini: Normalized Use types to v.level() via
-            // normalize_use_for_cell/extrude_use_type in Solving::watch with
-            // polarity-appropriate extrusion and escapes/sinks_sealed checks, and inspected
-            // uses(v) in Solving::outlived; pinned in
-            // lang::cr_types::{bounds_watch_rejects_rigid_escape_through_outer_ref_write_refused,
-            // bounds_watch_rejects_contravariant_rigid_escape_through_outer_ref_refused}.
             let outcome = self.write(&v, Kept::Use(u.clone(), met, site.clone()));
             self.track(&v);
             // where nothing has flowed in, a shape demanded of the cell
@@ -11673,27 +11077,6 @@ impl Solving {
             Type::App(c, x) => Type::app_filled(c, x).unwrap_or(t),
             _ => t,
         };
-        // XCR gemini for gemini: [bug/high] Incomplete fix for `nc-02`: `Solving::watch`
-        // attaches uses only when `t` is a bare open `TVar`, returning early via
-        // `Solving::apply` for `Type::App(c, elem)`. For a constructor-trait receiver
-        // typed as a generic application such as `|c: C<string>| -> string C::m(c)`
-        // (where `c` has type `Type::App(#c, string)`), `CallSite::check_by_bounds`
-        // watches `Use::Defaults` on `Type::App(#c, string)`; `watch` drops it
-        // immediately because `open(&t)` is `None` and `Type::app_split` returns `None`
-        // on an unresolved constructor variable, so `--check` accepts incompatible impl
-        // defaults that `typecheck1` refuses (`ELAB-AUDIT`). When watching
-        // `Use::Defaults` on `Type::App(c, _)`, attach the use to the constructor cell
-        // `c` (including rigid constructor parameters, updating `Use::Defaults::level`
-        // and resetting `met` on instantiation in `Solving::copy_in`). probe:
-        // design/review-2026-12-12/repro/t-fntyp-defaults-ctor-app.gx (t-fntyp-05)
-        // 2026-12-13 gemini: Landed Use::Defaults attachment on Type::App(c, _) in
-        // Solving::apply and level/met update in Solving::copy_in (pinned in
-        // typ::bounds::tests::defaults_on_type_app_attaches_to_ctor_cell_and_replays);
-        // end-to-end t-fntyp-defaults-ctor-app.gx awaits Wave 2-B nc-02 fix in
-        // node/callsite.rs.
-        // 2026-12-14 gemini: Completed with Wave 2-B nc-02 constructor-trait default
-        // checking in CallSite; pin
-        // lang::cr_w2b::t_fntyp_05_ctor_trait_app_receiver_impl_default_refused
         if let Some(v) = open(&t) {
             if matches!(&u, Use::Method { .. }) {
                 return self.watch_method_open(env, &t, u);
@@ -11733,26 +11116,6 @@ impl Solving {
             }
             return Ok(());
         }
-        // XCR gemini for gemini: [bug/critical] `Solving::demanded` applies
-        // `Use::Field`, `Use::Index`, and `Use::With` eagerly to the first non-open
-        // upper bound arriving on an open cell and records `Kept::Met`, so
-        // subsequent narrower upper bounds never re-check the use. For a
-        // demand-fixed cell with a writable place projection (`write: true`) and
-        // both a wide upper bound like `([i64, string], i64)` and a narrower one
-        // like `(i64, i64)`, the reference is typed at the wider bound while the
-        // cell fixes to the narrower meet, allowing unsound writes that produce
-        // runtime arithmetic errors and Interp/JIT divergence; for read-only field
-        // projections it also makes the checker order-dependent. Never commit
-        // `Use::Field`, `Use::Index`, or `Use::With` (especially `write: true`
-        // projections) via `Kept::Met` on a tentative upper bound in
-        // `Solving::demanded`; instead apply unmet uses against the cell's final
-        // fixed meet in `Solving::fix_cell`. probe:
-        // design/review-2026-12-12/repro/t-bounds-c-demanded-write-place.gx
-        // (t-bounds-c-03)
-        // 2026-12-13 gemini: Stopped committing Kept::Met on
-        // Use::Field/Use::Index/Use::With in Solving::demanded so they validate
-        // against the final fixed meet in Solving::fix_cell; pinned in
-        // lang::cr_types::bounds_demanded_rechecks_writable_place_at_final_meet_refused.
         match (u, b) {
             (Use::Field { field, .. }, Type::Struct(fs)) => {
                 if !fs.iter().any(|(n, ..)| n == field) {
@@ -11886,39 +11249,6 @@ impl Solving {
             Type::App(c, x) => Type::app_filled(c, x).unwrap_or(a),
             _ => a,
         };
-        // XCR claude for gemini: [bug/high] `Solving::watch` and `Solving::apply` type a
-        // constructor-trait `Use::Method` call independently for each lower bound
-        // reaching its receiver (and per union member when no typing takes a union
-        // whole), while elaboration in `CallSite::resolve_trait_call` resolves one impl
-        // via `receiver_constructor` as a single constructor applied to the union of
-        // its members' elements (and rejects differing constructors). Consequently,
-        // `Collection::filter` over an inferred `[Array<i64>, Array<null>]` receiver
-        // passes `--check` with return type `[Array<i64>, Array<null>]` and is refused
-        // by the build (`Array<[i64, null]>`), a two-constructor inferred receiver
-        // (`[Array<i64>, List<i64>]`) passes `--check` and fails build (`is not a type
-        // constructor`), and through a runtime function value (`fs[0]$(u)`) both check
-        // and build accept while the call silently fails to bind at runtime. Hold
-        // everything reaching a `Use::Method` receiver to one constructor application
-        // (`'c<'e>`) typed once against that constructor's impl, and make
-        // `trait_contains` and `CallSite::resolve_trait_call` agree on two-constructor
-        // unions for constructor traits without extra `self` occurrences.
-        // (Type::trait_holds_inner also skips the !d.hole gate on Type::Set; decide
-        // whether constructor traits dispatch over multi-constructor unions via
-        // lower_trait_union or refuse them in check.) probe:
-        // design/review-2026-12-12/repro/x-traits-abstract-ctor-trait-union-receiver.gx
-        // (x-traits-abstract-01)
-        // 2026-12-13 gemini: Eric ruled (2026-12-13): Option 1 — constructor traits
-        // require a single constructor in both check and build: collapse
-        // same-constructor unions (e.g. [Array<i64>, Array<null>] -> Array<[i64,
-        // null]>) in the checker to match receiver_constructor, and refuse
-        // multi-constructor unions in both Use::Method and Type::trait_holds_inner.
-        // 2026-12-13 gemini: Per Eric's Option 1 ruling, collapsed same-constructor
-        // unions into one constructor application and refused multi-constructor unions
-        // in Use::Method (bounds/mod.rs) and Type::trait_holds_inner (contains.rs);
-        // pinned in
-        // lang::cr_types::{bounds_ctor_trait_collapses_same_constructor_union_receiver,
-        // bounds_ctor_trait_refuses_multi_constructor_union_receiver,
-        // bounds_ctor_trait_refuses_runtime_fn_over_multi_constructor_union}.
         if let Use::Method {
             method,
             name,
@@ -12027,23 +11357,6 @@ impl Solving {
                 }
                 Ok(false)
             }
-            // XCR gemini for gemini: [bug/critical] In `Solving::apply`, the rigid
-            // `TVar` arm forwards every use — including writable place projections
-            // (`Use::Field` and `Use::Index` with `write: true`) — to the variable's
-            // covariant upper bounds in `cell_above`. A rigid parameter bounded by a
-            // supertype such as `'a: {x: [i64, string]}` can be instantiated with a
-            // narrower subtype `{x: i64}`, so typing `&mut s.x` as `&mut [i64, string]`
-            // lets the function write a `string` into a `{x: i64}` struct and return it
-            // as `'a`, causing runtime type violations and Interp/JIT divergence (and
-            // likewise for tuple and `Error` payload writes via `Use::Index`). Refuse
-            // writable `Use::Field` and `Use::Index` projections on rigid `TVar`s
-            // because an upper bound is covariant and cannot justify an invariant
-            // mutable borrow of a part. probe:
-            // design/review-2026-12-12/repro/t-bounds-c-rigid-write-place.gx
-            // (t-bounds-c-02)
-            // 2026-12-13 gemini: Refused writable Use::Field and Use::Index projections
-            // on rigid TVars in Solving::apply; pinned in
-            // lang::cr_types::bounds_apply_refuses_writable_place_on_rigid_tvar.
             (
                 Type::TVar(v),
                 Use::Field { write: true, .. } | Use::Index { write: true, .. },
@@ -12059,26 +11372,6 @@ impl Solving {
                 let mut any = false;
                 let mut has_trait = false;
                 for b in v.cell_above() {
-                    // XCR gemini for gemini: [bug/high] In `Solving::apply`, the
-                    // `(Type::TVar(v), _) if v.is_rigid()` arm skips trait bounds
-                    // (`!b.is_trait_ref(env)`) and immediately bails when no non-trait
-                    // bound handles the use, rejecting `Use::Defaults` on every
-                    // non-constructor trait-bounded generic parameter (`|v: Tr|` or
-                    // `'t: Tr |v: 't|`). Any generic function calling a trait method
-                    // while omitting an optional labeled argument is therefore falsely
-                    // refused with `calling a method needs its type known here`, even
-                    // though passing the label explicitly or leaving the parameter
-                    // unannotated succeeds. In `Solving::watch` and `Solving::apply`,
-                    // attach `Use::Defaults` to a rigid trait-bounded `TVar` (updating
-                    // `level` and resetting `met` in `Solving::copy_in`) instead of
-                    // bailing or dropping it so each concrete call site still checks
-                    // its impl's default. probe:
-                    // design/review-2026-12-12/repro/t-fntyp-defaults-rigid-trait.gx
-                    // (t-fntyp-06)
-                    // 2026-12-13 gemini: Attached Use::Defaults to rigid trait-bounded
-                    // TVars in Solving::apply (updating level and resetting met in
-                    // Solving::copy_in); pinned in
-                    // lang::cr_types::bounds_apply_attaches_use_defaults_on_rigid_trait_tvar.
                     if b.is_trait_ref(env) {
                         has_trait = true;
                     } else if !matches!(b, Type::Bound(_)) {
@@ -12098,27 +11391,6 @@ impl Solving {
                     }
                 }
             }
-            // XCR gemini for gemini: [bug/critical] `Solving::apply` recurses into
-            // `self.apply` (not `Solving::watch`) on `Type::Set` and `Type::Ref`, and
-            // then silently drops non-rigid open `TVar`s at `(Type::TVar(_), _) =>
-            // Ok(false)` instead of watching them. Any `Use` (`Write`, `Call`, `Field`,
-            // `Index`, `With`, `Method`) applied to a union or alias holding an open
-            // cell skips checking what flows into that cell, enabling arbitrary type
-            // confusion (`*r <- 42` into `string` panicking `FusedKernel`, calling a
-            // `string` as a function panicking `CallSite::update_call`), check/build
-            // divergence on struct reads, and false refusal of identity aliases like
-            // `type Wrap<'a> = 'a`; similarly, the `Use::Method` fast path greedily
-            // attempts whole-type matching on unions containing open cells. Register
-            // `u` on any open non-rigid `Type::TVar` encountered in `Solving::apply`
-            // via `Solving::watch` (guarding cycles, and skipping the `Use::Method`
-            // whole-type attempt when a union contains an open cell) so lower bounds
-            // already present and arriving later are enforced. probe:
-            // design/review-2026-12-12/repro/c-node-mod-watch-set-tvar-unsound.gx
-            // (c-node-mod-01)
-            // 2026-12-13 gemini: Watched open non-rigid TVars encountered in
-            // Solving::apply via watch_inner with cycle guard, and skipped whole-type
-            // Use::Method matching on unions containing open cells; pinned in
-            // lang::cr_types::bounds_apply_watches_open_tvar_inside_set_refused.
             (Type::TVar(v), _) if v.is_open() && !quantified(v) => {
                 self.watch_inner(env, v, u.clone())
             }
@@ -12191,27 +11463,6 @@ impl Solving {
                     },
                     false => t.clone(),
                 };
-                // XCR gemini for gemini: [bug/high] `Solving::apply` only splits
-                // top-level `Type::Set` before `Use::Defaults`, so multi-primitive
-                // unions (`[i64, string]`, `[i64, f64]`, `Number`) and folded
-                // composites (``[`L(i64), `L(string)]``, normalized to `` `L([i64,
-                // string]) ``) reach `Env::find_impl` directly, get `None`, and
-                // silently drop every member impl's default-argument constraints during
-                // `--check`. Elaboration then dispatches by member and applies each
-                // impl's defaults, causing check-vs-build divergence (`ELAB-AUDIT`).
-                // When `!hole && Type::trait_dispatches_by_member(env, method.trait_id,
-                // t)?`, wait while `t.has_free()` and otherwise iterate
-                // `Type::dispatch_members_of(env, method.trait_id, t)?` to apply every
-                // member impl's defaults. probe:
-                // design/review-2026-12-12/repro/t-contains-use-defaults-folded-union.gx
-                // (t-contains-07)
-                // 2026-12-13 gemini: Deferred open-cell non-hole Use::Defaults to
-                // pending_defaults (blocking use_outs in fix_round until widened) and
-                // dispatched folded-composite/multi-primitive unions via
-                // Type::dispatch_members_of; pinned in
-                // lang::cr_types::{bounds_use_defaults_dispatches_folded_composite_union_by_member,
-                // bounds_use_defaults_folded_union_widens_return_type_refused,
-                // bounds_use_defaults_defers_open_cell_receiver_until_widened_refused}.
                 if !hole && t.has_free() {
                     self.pending_defaults.push((t.clone(), u.clone(), self.site()));
                     return Ok(false);

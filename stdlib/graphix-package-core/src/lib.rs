@@ -995,24 +995,6 @@ fn untyped_shape(env: &Env, v: &Value, form: Form) -> Result<Shape> {
     })
 }
 
-// XCR gemini for gemini: [bug/high] `bottom_of`, `Resident::set_bottom`, `Uniq::update`,
-// `CachedVals::update` (`Invocation::Bottom`), and `WrapperApply::update` in `queuefn`
-// collapse bottom input tags to a single boolean (`triggers()`), discarding
-// `Tag::MOVED`. Whenever an input transitions quietly to bottom on wake
-// (`Tag::STALE_BOTTOM | Tag::MOVED`), every raw-`Apply` builtin built on these helpers
-// (`uniq`, `count`, `take`, `skip`, `filter`, `filter_err`, `queue`, `iter`, `iterq`,
-// `throttle`, `once`, `range`, `CachedArgsAsync`, and `queuefn` wrappers) returns bare
-// `Tag::STALE_BOTTOM` without `MOVED`, so `Bind::update` skips publishing bottom and
-// every `let`-bound consumer resurrects its stale non-bottom value forever in both
-// Interp and JIT. Preserve `Tag::MOVED` across `bottom_of`, `Resident::set_bottom_as`,
-// `Uniq::update`, `CachedVals::update` (`Invocation::Bottom`), and
-// `WrapperApply::update`. probe:
-// design/review-2026-12-12/repro/x-sleep-wake-core-bottom-of-moved.gx (x-sleep-wake-08)
-// 2026-12-13 gemini: Preserved Tag::MOVED across bottom_of,
-// Resident::set_bottom_as/eclipse/ride_or, Invocation::Bottom(Tag), CachedVals::update,
-// CachedArgsAsync, Uniq, Range, WrapperApply, and PrintCall::update (matching W2-D
-// x-sleep-wake-06 JIT SiteDispatch::Io); pinned in lang::cr_w2c::x_sleep_wake_08_* and
-// x_sleep_wake_06_*.
 /// The production of a raw builtin whose consumed values are `tags`
 /// (a trigger's fire is not a value), when any of them is bottom: a
 /// bottom (a fresh one if any bottom fired), which the builtin returns
@@ -2973,25 +2955,6 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
         self.t.typecheck1(ctx, from, resolved)
     }
 
-    // XCR claude for gemini: [bug/high] `CachedArgsAsync::delete` runs `release` ->
-    // `drop_calls`, which drops `self.abort` and aborts calls in flight even when the
-    // eval is not `EvalCachedAsync::CANCEL_SAFE` (`self.kept.is_some()`), because every
-    // spawned task selects on `aborted`. Unlike `CachedArgsAsync::sleep` (which leaves
-    // `self.abort` intact so the future finishes and `KeptReplies::reclaim_all` returns
-    // unread bytes to the stream), deleting a site—such as restarting a `fresh` block,
-    // removing a collection slot, or replacing a callee—drops a `Read::read_exact` or
-    // `Read::read_all` future mid-way and permanently loses bytes already taken from
-    // the stream (or cuts `Write::write_exact` mid-write), violating
-    // `design/async_sleep_outputs.md`. Spawn calls for sites with `self.kept.is_some()`
-    // without selecting on `self.abort` (nothing else cancels them, as `Calls::Latest`
-    // requires `CANCEL_SAFE` and `renew` is only for cancel-safe sleep) so
-    // `KeptReplies::reclaim_all` in `drop_calls` reclaims their replies cleanly. probe:
-    // design/review-2026-12-12/repro/x-node-contract-delete-aborts-read-exact.gx
-    // (x-node-contract-01)
-    // 2026-12-13 gemini: Skipped abort select when self.kept.is_some() (!CANCEL_SAFE)
-    // in CachedArgsAsync so delete lets in-flight futures finish and
-    // KeptReplies::reclaim_all returns unread bytes cleanly; pinned in
-    // lang::cr_w2c::x_node_contract_01_fresh_delete_reclaims_read_exact_bytes.
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
         self.cached.clear();
@@ -3355,22 +3318,6 @@ impl EvalCached for AllEv {
         from: &[Node],
         _top_id: ExprId,
     ) -> Self {
-        // XCR gemini for gemini: [bug/high] `AllEv::init` inspects only the first
-        // argument's type (`from.get(a::a)`) and `AllEv::eval` passes that single
-        // `Type` to `ExecCtx::ref_targets` for every variadic argument. When the first
-        // argument is `r: &i64` and a later argument is `x: [&i64, Array<&i64>] = [r]`
-        // (or `Any`), `ref_targets` normalizes `[r]` under `&i64` instead of its own
-        // type, causing `all(r, x)` to falsely equate `r == [r]` and emit `r` while
-        // `all(x, r)` returns bottom. Store per-argument types whenever any argument
-        // satisfies `compares_refs`, pass each argument's own type to
-        // `ExecCtx::ref_targets` in `AllEv::eval`, and update `AllEv`'s `ImageState`
-        // encode/decode accordingly. probe:
-        // design/review-2026-12-12/repro/x-xcr-data-nodes-all-asymmetric-ref-eq.gx
-        // (x-xcr-data-nodes-09)
-        // 2026-12-13 gemini: Stored per-argument types Box<[Type]> in AllEv (with
-        // updated ImageState codec and with_value_hooks) so each variadic argument
-        // normalizes under its own type; pinned in
-        // lang::cr_w2c::x_xcr_data_nodes_09_all_asymmetric_ref_eq.
         Self { refs: Self::ref_types(&ctx.env, from) }
     }
 
@@ -3576,22 +3523,6 @@ impl Apply for Filter {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_filter::index as a;
-        // XCR gemini for gemini: [bug/high] `Filter::update` (and `Group::update` in
-        // `graphix-package-array`) silently ignore `from[a::f]` transitioning to
-        // bottom: both only update `self.pred` inside `if let Some(tv) =
-        // seam_value(...)` and omit `f`'s tag from `self.out.eclipse` / `bottom_of`.
-        // When the predicate `f` becomes `never()`, `filter(x, f)` (and `array::group`)
-        // neither goes bottom nor stops filtering—it keeps firing events using the dead
-        // previous predicate indefinitely, violating `design/representable_bottom.md`.
-        // Capture `f`'s tag, include it in `self.out.eclipse` / `bottom_of` (preserving
-        // `Tag::MOVED`), and stop running `self.pred` with the stale function while `f`
-        // is bottom in both `Filter::update` and `Group::update`. probe:
-        // design/review-2026-12-12/repro/x-sleep-wake-filter-group-fn-bottom.gx
-        // (x-sleep-wake-11)
-        // 2026-12-13 gemini: Tracked predicate f's bottom tag in Filter::update and
-        // array::Group::update (moving GroupInFlight::Sent -> Resend on f bottom) so
-        // both go bottom with MOVED and stop using dead predicates; pinned in
-        // lang::cr_w2c::x_sleep_wake_11_filter_and_group_predicate_bottom.
         let f = from[a::f].update(ctx);
         let f_tag = f.tag();
         if let Some(tv) = seam_value(f) {
@@ -4111,24 +4042,6 @@ impl Apply for Throttle {
         let x = from[a::v].update(ctx);
         let x_tag = x.tag();
         let mut up1 = false;
-        // XCR gemini for gemini: [bug/high] `Throttle::update` and `AfterIdle::update`
-        // in `graphix-package-sys` overwrite `self.last_v` on every non-bottom
-        // `seam_value` even when `tv.is_fired()` is false, so a value that changed
-        // while the arm slept (`Tag::MOVED` / standing on wake) silently replaces the
-        // held pre-sleep event. In addition, `Throttle::update` runs `maybe_schedule!`
-        // on `Run::Held` during the wake cycle, synchronously emitting
-        // `TagValue::fired` on wake when the window elapsed while asleep—violating both
-        // `design/bind_driven_bodies.md` and `design/async_sleep_outputs.md`. Guard
-        // `self.last_v` updates with `if tv.is_fired()` in both `Throttle::update` and
-        // `AfterIdle::update`, and in `Throttle::update`'s `Run::Held` branch arm a
-        // timer rather than emitting synchronously on wake. probe:
-        // design/review-2026-12-12/repro/x-sleep-wake-throttle-after-idle-wake.gx
-        // (x-sleep-wake-10)
-        // 2026-12-13 gemini: Guarded last_v updates with seam_tick in Throttle::update
-        // and AfterIdle::update (keeping initial timeout_up fallback), and armed a
-        // timer on Run::Held wake in Throttle::update instead of emitting
-        // synchronously; pinned in
-        // lang::cr_w2c::x_sleep_wake_10_throttle_and_after_idle_preserve_held_on_wake.
         if let Some(tv) = seam_tick(x) {
             up1 = true;
             self.last_v = Some(tv.value_cloned());

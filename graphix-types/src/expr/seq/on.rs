@@ -202,28 +202,6 @@ fn hoistable(e: &Expr) -> bool {
     })
 }
 
-// XCR gemini for gemini: [bug/high] `names_declared` checks `ExprKind::Construct`,
-// `ExprKind::Trait`, `ExprKind::Impl`, and `Expr::map_written_types`, but omits
-// `StructurePattern::Abstract` in lambda parameters, `Bind`, `Select`, and
-// `SeqTrigger::Bind` patterns. When a nested block inside an `on` block declares a
-// local abstract `type W = Abstract<i64>` and constructs a constant containing a lambda
-// with an abstract pattern and no variable `Ref` (such as `{ check: |W(_)| 1 }`),
-// `Clock::fired` hoists that constant into `#onc_N` above the inner block, either
-// refusing valid code inside the inner block (`unknown type W`) or silently resolving
-// `W(_)` to an outer shadowed nominal `W` and accepting an ill-typed match. Walk
-// `StructurePattern` trees via `StructurePattern::for_each_sub` in `names_declared` and
-// return `true` when any `StructurePattern::Abstract` is present. probe:
-// design/review-2026-12-12/repro/t-expr-core-on-hoist-abstract-pattern.gx
-// (t-expr-core-03)
-// 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 — declarations
-// (use, mod, type, trait, impl) are forbidden inside on bodies (outside lambdas).
-// 2026-12-13 gemini: Forbidden declarations (use, mod, type, trait, impl) outside
-// lambdas in on::refuse per Simplification 2, deleting
-// Clock::declares_below/names_declared/has_type_ref and blessing finding
-// 06_on_block_nested_typedef_not_hoisted; pinned by
-// on::test::on_refuses_all_declarations_outside_lambdas and
-// lang::on_blocks::{on_block_nested_typedef_in_block_wrapped_cast_refused,
-// on_block_typedef_inside_lambda_is_allowed}.
 fn refuse(e: &Expr) -> Result<()> {
     let dynamic = |x: &Expr| {
         matches!(&x.kind, ExprKind::Module { value, .. }
@@ -265,26 +243,6 @@ fn at(clock: &str, v: Expr) -> Expr {
     .to_expr(pos)
 }
 
-// XCR gemini for gemini: [bug/critical] `on` blocks leave named functions (both outer
-// bindings and local `let` inline lambdas), lambda literals in `root`, `&place`
-// references, and containers holding only those unclocked, and read written
-// function-typed variables live between events. `on::desugar` excludes every outer
-// binding where `is_function` holds from `#ons` sampling even in value position (`saved
-// <- strategy` tracks writes between events), `fires` returns `true` for unsampled
-// function refs, local `standing` lambda bindings, and `ExprKind::ByRef` place roots
-// (so `cb <- settings`, `cur <- &b`, `bump(inc)`, and `bump(local_inc)` fire at Cycle 0
-// before the event, never on the event, and never execute in select arms), and
-// `standing` skips `inline_lambda` in `root` (leaving `lit <- |x| ...` unclocked too).
-// Sample outer function bindings in value position (leaving only `callee_ref`
-// unsampled), track non-firing function bindings and exclude `ByRef` place roots in
-// `fires`, and clock `Lambda` values in `root`. probe:
-// design/review-2026-12-12/repro/x-on-fresh-fn-and-ref-values-not-clocked.gx
-// (x-on-fresh-03)
-// 2026-12-13 gemini: Sampled outer function bindings in value position in on::desugar,
-// tracked standing_fns in Clock, added place_fires, and removed the inline_lambda
-// exemption in root so functions, lambdas, and &place values are clocked in on blocks;
-// pinned by on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
-// lang::on_blocks::on_clocks_function_and_ref_values.
 /// Whether anything in a place expression fires on the clock: a `Ref` place
 /// root is the variable's address (does not fire); an inner `Deref` pointer,
 /// array index, or map key fires when its expression does.
@@ -406,25 +364,6 @@ fn hoistable_deref_operand(e: &Expr, sampled: &AHashSet<ArcStr>) -> bool {
     })
 }
 
-// XCR claude for gemini: [bug/critical] `on::through` and `on::clocked` descend into
-// `ExprKind::ByRef` place chains and rewrite `ExprKind::Deref` roots (`&mut (*r)[0]`,
-// `&mut (*r).f`, `&mut *r`) into synthetic value copies (`#ond_r` for sampled outer
-// refs, `#onk ~! *lr` for local refs). Writes through the resulting reference silently
-// mutate the temporary copy and never reach the real referent, and because the copy is
-// a fresh unannotated local binding, `--check` unsoundly accepts wrong-typed writes
-// (`*s <- "kiwi"` over `Array<i64>`) and `&mut` places taken through read-only `&`
-// references. Handle `ExprKind::ByRef` over places in both `through` and `clocked`
-// matching `seq::rewrite_place`, keeping `Deref` place roots untouched and sampling
-// only inner pointer/index/key subexpressions. probe:
-// design/review-2026-12-12/repro/x-check-build-on-place-through-deref.gx
-// (x-check-build-02)
-// 2026-12-13 gemini: Added map_place in on.rs and routed ExprKind::ByRef places
-// through it in through, clocked, and clocked_derefs so &mut (*r)[0]/(*r).f/*r mutate
-// the real referent rather than a sampled value; pinned by
-// on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
-// lang::on_blocks::{on_place_through_deref_mutates_real_referent,
-// on_place_through_deref_refuses_ill_typed_write,
-// on_place_through_deref_refuses_mut_through_readonly}.
 /// `e` with each pure read through a sampled reference hoisted bottom-up to
 /// its own `#ond` cell ahead of the body (preserving `ByRef` place roots):
 /// the target's value at the event wherever the read stands, in an arm that
@@ -739,26 +678,6 @@ fn clocked_derefs(e: &Expr, clock: &str, locals: &mut LPooled<Vec<ArcStr>>) -> E
 /// a `live` reads are their own.
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
-        // XCR gemini for gemini: [bug/high] `on::through` rewrites `ExprKind::Deref`
-        // only when its operand is an unparenthesized `simple_ref_name` in `targets`,
-        // missing parenthesized `*(r)`, double derefs `**rr`, struct/tuple field derefs
-        // `*(s.r)` / `*s.p`, and local refs `let loc = &v; *loc`; `on::clocked` then
-        // returns immediately on `ExprKind::Lambda(_)`. Consequently, any non-trivial
-        // deref inside a lambda written in an `on` block is left completely unclocked
-        // and reads its target live between events, violating `design/on_blocks.md`,
-        // while outside lambdas those derefs stay inline `#onk ~! *...` instead of
-        // hoisting to `#ond` cells and yield bottom in a `select live(..)` arm woken
-        // between events. Unwrap parentheses and hoist pure deref expressions over
-        // sampled cells into `#ond` cells in `through` (preserving `ExprKind::ByRef`
-        // place roots), and clock remaining non-live derefs inside lambdas in
-        // `clocked`. probe:
-        // design/review-2026-12-12/repro/x-on-fresh-on-deref-compound-and-lambda.gx
-        // (x-on-fresh-07)
-        // 2026-12-13 gemini: Hoisted pure compound derefs over #ons/#ond cells
-        // bottom-up in through, added clocked_derefs for lambdas in clocked, and ran
-        // strip_live/names_read across both body and fired cells plus reverse
-        // transitive used walk over hoisted derefs; pinned by
-        // lang::on_blocks::on_compound_and_lambda_derefs_are_clocked.
         ExprKind::Lambda(_) => {
             let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
             clocked_derefs(e, clock.name, &mut locals)
@@ -853,20 +772,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let exprs = clocked_stmts(exprs, clock);
             renewed(e, ExprKind::Block { exprs })
         }
-        // XCR gemini for gemini: [bug/high] `on::clocked` has no arm for `ExprKind::Any`
-        // and falls through to `map_children` without clocking its constant arguments.
-        // Because `any` is non-strict and `fires(any(#ons_late, 0))` returns `true`,
-        // constant arms in `on k { out <- any(late, 0) }` or `on k { any(v, 999) }`
-        // stay unclocked: they fire at Cycle 0 before `k` ever fires and remain stale
-        // on subsequent `k` events when the other arm is bottom, so the fallback never
-        // fires on `k`. Handle `ExprKind::Any { args }` explicitly in `clocked` by
-        // applying `root(clocked(arg, clock), clock)` to each arm. probe:
-        // design/review-2026-12-12/repro/x-on-fresh-on-any-constant-not-clocked.gx
-        // (x-on-fresh-04)
-        // 2026-12-13 gemini: Added explicit ExprKind::Any arm in on::clocked rooting
-        // each arm so constant arms in any(...) inside on blocks fire on the clock;
-        // pinned by on::test::on_clocks_any_fn_ref_and_preserves_byref_places and
-        // lang::on_blocks::on_any_constant_arms_are_clocked.
         ExprKind::Any { args } => {
             let args = Arc::from_iter(args.iter().map(|a| {
                 let a = clocked(a, clock);
@@ -903,27 +808,6 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
 
 /// Every name a `let` or a select arm of `body` binds outside lambdas.
 fn bound_in(body: &[Expr]) -> LPooled<AHashSet<ArcStr>> {
-    // XCR gemini for gemini: [bug/high] `on::bound_in` omits `ExprKind::Trait` and
-    // `ExprKind::Impl` from `declares` and excludes top-level declarations via
-    // `!std::ptr::eq(x, stmt)`, even though `on::desugar` emits all hoisted `#onc`
-    // cells ahead of `body` (above top-level `mod` and `trait` declarations, which are
-    // statement-ordered). Valid `on` blocks declaring a top-level `mod` or `trait` or a
-    // nested `trait` (e.g. inside a select arm) hoist pure composite-wrapped lambdas
-    // ahead of the declaration, failing compilation with `m::v not defined`, `trait Foo
-    // used as a type above its declaration`, or `Foo::g not defined`, or silently
-    // dispatching to an outer shadowed `trait Foo` and computing the wrong result.
-    // Include `ExprKind::Trait` and `ExprKind::Impl` in `bound_in`'s declaration check
-    // and block hoisting above top-level order-sensitive declarations (`mod`, `trait`,
-    // `impl`) as well as nested declarations. probe:
-    // design/review-2026-12-12/repro/t-seq-on-hoist-above-decl.sh (t-seq-10)
-    // 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 2 —
-    // declarations (use, mod, type, trait, impl) are forbidden inside on bodies
-    // (outside lambdas), eliminating hoisting past local traits/impls.
-    // 2026-12-13 gemini: Forbidden declarations outside lambdas in on::refuse per
-    // Simplification 2 and simplified bound_in with fold_outside_lambdas so hoisted
-    // #onc cells can never cross local mod/trait/impl declarations; pinned by
-    // on::test::on_refuses_all_declarations_outside_lambdas and
-    // lang::on_blocks::on_block_nested_typedef_in_block_wrapped_cast_refused.
     let mut bound: LPooled<AHashSet<ArcStr>> = LPooled::take();
     for stmt in body {
         fold_outside_lambdas(stmt, (), &mut |(), x| {

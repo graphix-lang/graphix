@@ -738,19 +738,6 @@ fn connect_target(i: &mut Input) -> R<ModPath> {
     })?;
     i.spstring("<-")?;
     let arrow = i.pos();
-    // XCR gemini for gemini: [bug/high] `connect_target` rejects bare `self` via
-    // `is_reserved_binding` even though `lambda_arg` binds `self` and `valpath`
-    // explicitly permits bare `self` as a value expression. This prevents valid trait
-    // implementations on writable references (`impl Inc for &mut i64`) from writing
-    // `*self <- expr` (and rejects `self <- expr`), forcing authors to alias `let r =
-    // self; *r <- expr` (which checks and runs). Allow bare `self` in `connect_target`
-    // when `root` is empty and `segs` is the single segment `"self"` (matching
-    // `valpath`) before running the `is_reserved_binding` check. probe:
-    // design/review-2026-12-12/repro/t-parser-a-self-connect.gx (t-parser-a-04)
-    // 2026-12-13 gemini: Permitted bare self in connect_target while keeping qualified
-    // self::x refused; pinned by
-    // parser::test::connect_target_permits_bare_self_and_refuses_qualified_self and
-    // lang::traits::trait_method_self_connect_target.
     let bare_self = root.is_empty() && matches!(segs.as_slice(), [(_, "self")]);
     if !bare_self
         && let Some((pos, s)) = segs.iter().find(|(_, s)| is_reserved_binding(s))
@@ -1360,26 +1347,6 @@ fn struct_head(i: &mut Input) -> R<bool> {
     match sep {
         ':' => {
             i.not_followed_by(|i| i.token(':'))?;
-            // XCR gemini for gemini: [bug/high] Under `Input::printed_data`
-            // (`parse_literal_value` / `str::parse`), `struct_head` probes only
-            // `value_parser::value` to decide whether `{ ident:...` could be a typed
-            // literal rather than a struct field, missing `printed_nonfinite`
-            // (`f32:inf`, `f32:-inf`, `f32:NaN`, `f64:inf`, `f64:-inf`, `f64:NaN`).
-            // Because `value_parser::value` fails on non-finite floats, `struct_head`
-            // returns `committed = true`, `brace` commits to `structure` without
-            // backtracking, and parsing fails at `=>`, breaking `str::parse` round-trip
-            // of any printed `Map<f32, V>` whose first key is `-inf` (which sorts first
-            // in any `Map<f32, V>` containing it), `inf`, or `NaN`. When
-            // `i.printed_data` is set and `value_parser::value` fails, also probe
-            // `printed_nonfinite` when computing `maybe_typed_lit` in `struct_head`.
-            // probe:
-            // design/review-2026-12-12/repro/t-parser-a-printed-f32-nonfinite-map.gx
-            // (t-parser-a-05)
-            // 2026-12-13 gemini: Added printed_nonfinite_len lookahead in struct_head
-            // under printed_data so { -inf => .. } / { inf => .. } / { NaN => .. }
-            // parse as maps; pinned by
-            // parser::test::printed_nonfinite_float_map_keys_parse and
-            // lib_tests::str_tests::str_parse_nonfinite_float_map_keys.
             let used = match value_parser::value(rest_from_name) {
                 Ok((_, used)) => Some(used),
                 Err(_) if i.printed_data => printed_nonfinite_len(rest_from_name),
@@ -1470,24 +1437,6 @@ fn brace(i: &mut Input) -> R<Expr> {
         i,
         |i| {
             let committed = i.attempt(|i| i.look_ahead(struct_head))?;
-            // XCR gemini for gemini: [bug/high] When `struct_head` returns `false` (a
-            // brace starting with a typed-literal prefix followed by an operator or
-            // delimiter such as `+`, `;`, or `=>`), `brace` runs `structure` inside
-            // `Input::attempt` without `Input::speculate`. Because `speculating` stays
-            // zero, `Input::remembered` does not memoize nested expressions parsed
-            // during `structure`; when `structure` backtracks at `;`, `=>`, or `with`,
-            // `brace`'s second arm re-parses the entire nested subtree, giving exact
-            // `O(2^N)` parse time on N nested valid blocks or maps (275 bytes at N=18
-            // takes ~2.4 s; N=30 hangs for hours) and an untrusted-input DoS through
-            // `str::parse` (`parse_literal_value`). Run the uncommitted `structure`
-            // attempt under `Input::speculate` so `Input::remembered` caches nested
-            // `expr` parses and restores `O(N)` complexity. probe:
-            // design/review-2026-12-12/repro/t-parser-a-brace-exponential.sh
-            // (t-parser-a-01)
-            // 2026-12-13 gemini: Wrapped uncommitted structure attempt in brace with
-            // Input::speculate so nested typed-literal/braced expressions parse in
-            // linear time; pinned by
-            // parser::test::nested_typed_literal_braces_parse_in_linear_time.
             if committed { structure(i) } else { i.attempt(|i| i.speculate(structure)) }
         },
         |i| {

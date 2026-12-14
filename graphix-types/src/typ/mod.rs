@@ -1192,6 +1192,15 @@ impl TraitId {
         TraitId(lo)
     }
 
+    pub fn of_gen(scope: &ModPath, name: &str, epoch: u32) -> Self {
+        if epoch == 0 {
+            return Self::of(scope, name);
+        }
+        let path = format_compact!("{scope}::{name}#{epoch}");
+        let (_, lo) = uuid::Uuid::new_v5(&TRAIT_NAMESPACE, path.as_bytes()).as_u64_pair();
+        TraitId(lo)
+    }
+
     pub fn inner(&self) -> u64 {
         self.0
     }
@@ -2195,30 +2204,6 @@ impl TypeRef {
             return Ok(());
         };
         let known = def.bindings(&self.params).expect("arity checked");
-        // XCR gemini for gemini: [bug/critical]
-        // `TypeRef::check_application` unconditionally calls
-        // `TVar::add_cell_constraint` when a type argument resolves to
-        // an open cell, mutating enclosing rigid declared variables
-        // during `defer_written_names` (e.g. `let _: Array<AsInt<'a>> =
-        // []` silently narrows a `fn(x: 'a) -> i64` body mid-stream)
-        // and mutating already-closed scheme variables when
-        // `check_pending_names` runs at block end. This violates exact
-        // written signatures, allows cyclic declared bounds bypassing
-        // `check_bounds_acyclic`, and causes check-vs-build divergence
-        // (`ELAB-AUDIT`) when a deferred typedef tightens a closed
-        // trait impl parameter after `bounds::fits` and call sites
-        // already checked. Do not mutate rigid or already-closed cells
-        // in `TypeRef::check_application` (verify existing bounds
-        // already imply `bound`, or refuse with `undeclared_bound`),
-        // check added bounds for cycles, and guard
-        // `TVar::add_body_bound` against mutating cells where
-        // `TVar::is_rigid()` is true even outside `Declaring`. probe:
-        // design/review-2026-12-12/repro/t-typ-mod-check-application-mutates-closed-tvar.gx
-        // (t-typ-mod-01)
-        // 2026-12-13 gemini: Guarded add_body_bound against rigid/closed cells, ran
-        // check_application in rewrite_declared_args before generalize, and added cycle
-        // checks; pinned in
-        // lang::cr_types::check_application_refuses_mutating_closed_scheme_var
         let add_bound = |tv: &TVar, bound: &Type| -> Result<()> {
             if matches!(bound, Type::TVar(u) if u.same_cell(tv)) {
                 return Ok(());
@@ -3706,20 +3691,6 @@ impl Ord for Type {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `Hash` for `Type` and `TypeRef` hashes composite
-// children and `TypeRef::params` recursively as trees with no DAG memoization, while
-// `bounds::chain_status`, `bounds::members_of`, `select_chain_waits::check_top`, and
-// similar walkers insert `deep()`-resolved `Type::Ref` DAGs directly into
-// `AHashSet<Type>`. On a 28-step chain with `type P<'a, 'b> = ('a, 'b)` and
-// `error(x_n)?`, `--check` blows up O(2^n) (~3s at n=28, quadrupling every +2 steps)
-// while the plain-tuple equivalent stays flat (~0.13s). Key type-reference cycle sets
-// by DAG-safe identifiers (`node_addr` / `RefKey` / memoized fingerprints) rather than
-// `AHashSet<Type>`, or make `Type::hash` DAG-aware and audit `PartialEq`/`Ord` on
-// shared DAGs. probe:
-// design/review-2026-12-12/repro/t-typ-mod-type-hash-dag-exponential.sh (t-typ-mod-05)
-// 2026-12-13 gemini: Added lazy HashMemo and CmpMemo DAG memoization to
-// Type/TypeRef/FnType/TVar Eq/Ord/Hash; pinned in
-// typ::tests::type_hash_eq_ord_and_named_defs_scale_linearly_on_shared_dags
 impl Hash for Type {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.hash_with(state, LexicalRef)
@@ -4273,22 +4244,6 @@ impl Type {
                     }
                 }
             }
-            // XCR gemini for gemini: [bug/high] `Type::named_defs` and
-            // `Type::named_traits` match `Type::Ref(tr)` before the `node_addr`
-            // deduplication arm, so `self.for_each_child` walks shared parameterized
-            // `Type::Ref` DAGs as trees in O(2^n) time even though `node_addr`
-            // explicitly assigns an address to non-empty `Type::Ref::params`. When
-            // `DefTable::imaged` specializes a nested lambda over a resolved
-            // `Type::Ref` DAG (during session imaging or LSP type recording),
-            // `DefTable::own_typedefs` blows up exponentially (~18s at n=22 while the
-            // identical plain-tuple DAG stays flat at ~0.30s). Check `node_addr(self)`
-            // in `cells` before recursing into `tr.params` in both `Type::named_defs`
-            // and `Type::named_traits`. probe:
-            // design/review-2026-12-12/repro/t-typ-mod-named-defs-typeref-dag-exponential.sh
-            // (t-typ-mod-04)
-            // 2026-12-13 gemini: Deduplicated Type::Ref by node_addr in named_defs and
-            // named_traits; pinned in
-            // typ::tests::type_hash_eq_ord_and_named_defs_scale_linearly_on_shared_dags
             t if node_addr(t).is_some_and(|n| !cells.insert(n)) => (),
             Type::Ref(tr) => {
                 if let Some(id) = tr.trait_id()
@@ -5304,20 +5259,6 @@ impl Type {
         )))
     }
 
-    // XCR gemini for gemini: [bug/high] `Type::chain_error_type` recurses across
-    // `Type::TVar`, `Type::Ref`, `Type::App`, and `Type::Set` without
-    // `stack::ensure_sufficient` and searches `JUDGING` linearly via `Vec::contains`
-    // (invoking `Type::eq` on every entry). On a flat `ErrChain` typedef chain,
-    // unguarded recursion drives the stack into `stack::RED_ZONE`, after which every
-    // `Type::eq` inside `JUDGING.contains` triggers `stacker::_grow` (`mmap`/`munmap`
-    // thrashing), causing a sudden cliff into a hang (>30s at depth 22,000 vs 8s at
-    // depth 20,600) and eventual stack overflow. Wrap `Type::chain_error_type` in
-    // `stack::ensure_sufficient` and replace the linear `Vec<Type>` scan in `JUDGING`
-    // with an O(1) visited set. probe:
-    // design/review-2026-12-12/repro/x-stack-chain-error-type-deep.sh (x-stack-07)
-    // 2026-12-13 gemini: Added ensure_sufficient and AHashSet JUDGING to
-    // Type::chain_error_type; pinned in
-    // typ::tests::chain_error_type_handles_deep_errchain_alias_chain
     /// `E` when every value of this type is a link of an error chain,
     /// which a raise extends: core's `ErrChain<E>`, a struct of its field
     /// names that `ErrChain<E>` contains (`E` its `error` field), or a
@@ -5629,20 +5570,6 @@ impl Type {
             Type::TVar(_) => None,
             Type::Fn(ft) => {
                 let FnType { args, vargs, rtype, throws, .. } = &**ft;
-                // XCR gemini for gemini: [bug/high] `Type::trait_as_type` checks
-                // `FnType` parameter, `vargs`, `rtype`, and `throws` types but omits
-                // `FnArgKind::own_default` (`DefaultType::Of`). A trait named above its
-                // declaration as an optional label's default type (such as `fn(?#d: 'a
-                // = Tr, x: i64) -> 'a`) therefore escapes `defer_written_names` and
-                // `Pending::Written`, passing `--check` as a first-class type until
-                // elaboration fails in `typecheck1` (`ELAB-AUDIT`). Chain
-                // `args.iter().filter_map(|a| a.kind.own_default())` into the `FnType`
-                // parts checked by `Type::trait_as_type`. probe:
-                // design/review-2026-12-12/repro/t-fntyp-trait-as-type-own-default.gx
-                // (t-fntyp-07)
-                // 2026-12-13 gemini: Chained own_default into Type::trait_as_type
-                // FnType parts; pinned in
-                // lang::cr_types::trait_as_type_in_optional_label_default_refused
                 let parts = args
                     .iter()
                     .map(|a| &a.typ)

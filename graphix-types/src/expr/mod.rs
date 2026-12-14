@@ -992,30 +992,6 @@ impl ExprKind {
             NoOp | Constant(_) | Use { .. } | Ref { .. } | TypeDef(_) | Builtin(_) => (),
             Module { value, .. } => match &**value {
                 ModuleKind::Resolved { exprs, .. } => exprs.iter().for_each(|e| f(e)),
-                // XCR gemini for gemini: [bug/high] `ExprKind::for_each_child` and
-                // `Expr::map_children` visit only `source` for `ModuleKind::Dynamic`
-                // and omit `TraitMethod::default` expressions inside `sig`'s
-                // `SigKind::Trait` items (unlike `ModuleKind::Resolved`, whose
-                // interface traits are spliced into `exprs`). Because `for_each_child`
-                // and `map_children` are the single AST child enumeration,
-                // `expr::resolver` never resolves external `mod` statements inside a
-                // dynamic module's `sig` trait defaults (failing with `external modules
-                // are not allowed in this context` where an identical top-level trait
-                // passes), and `seek::covering`, `graphix-lsp`'s `file_mods`,
-                // `format::merge_uses_within`, and `Expr::same_tree` all miss those
-                // sub-expressions. Visit and map `ModuleKind::Dynamic.sig`'s
-                // `SigKind::Trait` method defaults in both `for_each_child` and
-                // `map_children`, updating `ornament::Collector` and
-                // `traits::{self_as_target, default_module_sigs}` not to double-visit
-                // or substitute an outer `self` into nested `sig` traits. probe:
-                // design/review-2026-12-12/repro/t-expr-core-dynmod-sig-for-each-child.sh
-                // (t-expr-core-06)
-                // 2026-12-13 gemini: Visited and mapped ModuleKind::Dynamic sig trait
-                // defaults in ExprKind::for_each_child and Expr::map_children while
-                // keeping Ornament::sig_inner, seq::captured, default_module_sigs, and
-                // self_as_target on source/sig without double-visiting; pinned by
-                // expr::test::dynamic_module_sig_trait_defaults_are_children and
-                // lang::modules::dynamic_module_sig_trait_default_resolves_submodule.
                 ModuleKind::Dynamic { sig, source } => {
                     for si in sig.items.iter() {
                         if let SigKind::Trait(t) = &si.kind {

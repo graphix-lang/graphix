@@ -197,28 +197,6 @@ impl<V> Default for Applied<V> {
 }
 
 impl<V: Copy> Applied<V> {
-    // XCR gemini for gemini: [bug/critical] `TypeFp::fp_ref` hashes only `(scope, name,
-    // params)`, and its memoized table callers — `Applied::get`/`set`/`remove` and
-    // `Freeze::find` in `fusion::kernel_abi` plus `ResolveCx::intern` in
-    // `fusion::lowering` — compare `TypeRef` via `TypeRef::eq`, omitting
-    // `TypeRef::def_key()` (and `ParamKind` derives `PartialEq` over `Type`, inheriting
-    // the same omission). When a single union or composite holds two distinct typedefs
-    // sharing a lexical scope and name (e.g. under REPL `CFlag::ReplaceImports`),
-    // `prim_bits` folds distinct primitives into one (dereferencing an `i64` as an
-    // `ArcStr` pointer -> `SIGABRT` misaligned pointer dereference, or leaking a
-    // `ValArray` pointer as `i64`), `Freeze::find` miscompiles select patterns, and
-    // `ResolveCx::intern` collapses `[Pos, Mode]` to `Struct Pos` and panics the
-    // runtime in `FusedKernel::stage`. Include `TypeRef::def_key()` in `TypeFp::fp_ref`
-    // and use definition-aware structural `Type`/`TypeRef` equality (comparing
-    // `def_key()` recursively through parameters) in `Applied`, `Freeze::find`,
-    // `ResolveCx::intern`, and `ParamKind`. probe:
-    // design/review-2026-12-12/repro/f-kernel-applied-typeref-defkey-abort.sh
-    // (f-kernel-01)
-    // 2026-12-13 gemini: Hashed TypeRef::peek_target_id in TypeFp::fp_ref_in and
-    // switched Applied, Freeze::find, ResolveCx::intern, and ParamKind to
-    // definition-aware TypeDefId equality (slice_eq_with_defs / eq_with_defs_in); pin:
-    // graphix-compiler
-    // fusion::kernel_abi::tests::same_named_distinct_typedefs_do_not_collide_in_abi_caches.
     fn get(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>) -> Option<V> {
         self.map.as_ref()?;
         let key = (def, self.fp.fp_slice(params).0);

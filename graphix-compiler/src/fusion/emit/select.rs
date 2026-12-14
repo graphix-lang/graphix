@@ -1097,25 +1097,6 @@ fn emit_value_leaf_cond(
                     emit_composite_pattern_cond(cx, ptr, &member, alt, true, &mut binds)?;
                 Some(cx.b.ins().band(test, c))
             }
-            // XCR gemini for gemini: [bug/critical] `emit_value_leaf_cond` forwards
-            // `exact` for composite alternatives, but for non-composite alternatives it
-            // passes `scrut_typ = typ` into `emit_structure_cond`, discarding `exact =
-            // false`. For a nested variant or list alternative inside a non-binding
-            // or-pattern at an inexact leaf (such as a shared-tag variant payload),
-            // `emit_variant_cond` (`unique_variant_payloads`) and
-            // `emit_list_pattern_cond` (`list_pattern_type`) treat `typ` as the value's
-            // exact runtime type and skip `graphix_inferred_type_matches`, letting
-            // typed scalar reads falsely match values of another union member (e.g.
-            // `null` matching `false`). Thread `exact` into `emit_structure_cond` (or
-            // handle variant and list alternatives in `emit_value_leaf_cond` with
-            // `exact.then_some(typ)` and `exact`) so `exact = false` is never upgraded
-            // to `true`. probe:
-            // design/review-2026-12-12/repro/f-select-nonbinding-or-exact-loss.gx
-            // (f-select-01)
-            // 2026-12-13 gemini: threaded exact: bool through
-            // emit_structure_cond/emit_member_cond so non-binding or-branches preserve
-            // exact=false across composite, variant, and list leaves; pin
-            // lang::cr_w2d::f_select_01_nonbinding_or_inexact_leaf
             false => {
                 emit_structure_cond(cx, alt, typ, false, scrut, typ, exact, &mut binds)?
             }
@@ -1879,31 +1860,6 @@ fn install_arm_binds(
                     LocalKind::Scalar(p) => {
                         let call = cx.call_helper("graphix_list_head_borrowed", &args)?;
                         let (hdisc, raw) = (call[0], call[1]);
-                        // XCR gemini for gemini: [bug/critical] `install_arm_binds`
-                        // calls `cast_u64_to_prim` for `PrimType::Bool` without
-                        // checking `clean_disc == value_disc::BOOL` in both
-                        // `SelectArmBind::ListHead` (on `graphix_list_head_borrowed`'s
-                        // result) and `SelectArmBind::Value` (on
-                        // `sdisc`/`value_payload`). In a guard prologue over a narrowed
-                        // union with an or-pattern binding `v` as `Bool` in a list-head
-                        // alternative and another type in a sibling alternative,
-                        // `emit_or_chain` reduces an arbitrary non-bool byte (e.g. `42`
-                        // from `List<i64>`), tags it with `value_disc::BOOL | TAINT |
-                        // STALE`, spills it into a `LocalKind::Value` slot, and drops
-                        // it via `graphix_value_drop` -> `TagValue::drop`, transmuting
-                        // `[0x4000, 42]` into `Value::Bool` (immediate Rust UB, the
-                        // same class `fe-03` fixed in `emit_qop_node` and
-                        // `read_local_as`). When `p == PrimType::Bool`, zero the
-                        // payload unless `clean_disc(cx.b, disc) == value_disc::BOOL`
-                        // in both `SelectArmBind::ListHead` and `SelectArmBind::Value`.
-                        // probe:
-                        // design/review-2026-12-12/repro/f-select-list-head-bool-ub.sh
-                        // (f-select-02)
-                        // 2026-12-13 gemini: install_arm_binds uses
-                        // cast_u64_to_prim_checked checking clean_disc ==
-                        // value_disc::BOOL before materializing PrimType::Bool in
-                        // SelectArmBind::Value/ListHead; pin
-                        // lang::cr_w2d::f_select_02_or_bind_list_head_nonbool
                         (
                             scalar_disc(cx.b, p),
                             cast_u64_to_prim_checked(cx.b, hdisc, raw, p),
@@ -1953,22 +1909,6 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
-                // XCR gemini for gemini: [bug/high] `SelectArmBind::Or` in
-                // `install_arm_binds` masks `sdisc` with `STALE` instead of `STALE |
-                // MOVED` when constructing `NoMatch::Placeholders` (unlike
-                // `emit_select_node`, which preserves `STALE | MOVED`). When an
-                // irrefutable destructuring `let` (`emit_let_binds`) or loop pattern
-                // (`emit_composite_binds`) containing a nested binding or-pattern
-                // receives a quiet moved bottom (`TAINT | STALE | MOVED`), no
-                // alternative matches and the placeholder drops `MOVED`, causing
-                // downstream nodes in the JIT to keep riding their previous resident
-                // value instead of clearing to bottom. Mask `sdisc` with `STALE |
-                // MOVED`. probe:
-                // design/review-2026-12-12/repro/f-select-nested-or-drops-moved.gx
-                // (f-select-03)
-                // 2026-12-13 gemini: SelectArmBind::Or and emit_arm_condition
-                // placeholder masks preserve STALE|MOVED on tainted scrutinees; pin
-                // lang::cr_w2d::f_select_03_nested_or_bind_propagates_moved_bottom
                 let stale = cx.b.ins().band_imm_u(sdisc, STALE | MOVED);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());

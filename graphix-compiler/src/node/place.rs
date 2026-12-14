@@ -677,25 +677,6 @@ impl Place {
                     }
                     et
                 }
-                // XCR gemini for gemini: [bug/high] `Place::elem_type` for
-                // `PlaceStep::Key` neither constrains the map key type with
-                // `Bound::Ordered` when `writable` nor checks
-                // `bounds::lookup_key_compared` when read-only. For a writable map
-                // place `&mut m{k}` on an inferred map, `cur.check_contains(&ctx.env,
-                // &mt)` widens `m`'s key type to accept unorderable values (functions,
-                // references, abstract types without `Ord`), inserting them into the
-                // `Map` ordered by nondeterministic internal IDs; for a read-only place
-                // `&m{k}`, `kt.check_contains(&ctx.env, k.typ())` widens `kt` instead
-                // of checking comparability, accepting incompatible keys like
-                // `&ro{"oops"}` on `Map<i64, string>`. Constrain `kt` with
-                // `Bound::Ordered` (matching `Map::typecheck0_with`) when `writable`,
-                // and call `bounds::lookup_key_compared(&ctx.env, &cur, k.typ())`
-                // (matching `MapRef::typecheck0_with`) when read-only. probe:
-                // design/review-2026-12-12/repro/c-bind-map-place-key.gx (c-bind-04)
-                // 2026-12-13 gemini: Constrained PlaceStep::Key key type with
-                // Bound::Ordered when writable and checked bounds::lookup_key_compared
-                // when read-only in Place::elem_type; pinned in
-                // lang::cr_w2c::c_bind_04_*.
                 PlaceStep::Key(k, _) => {
                     let (kt, vt) = (Type::empty_tvar(), Type::empty_tvar());
                     let mt = Type::map(kt.clone(), vt.clone());
@@ -907,43 +888,6 @@ impl ByRef {
         })
     }
 
-    // XCR gemini for gemini: [bug/medium] `ByRef::publish` leaks the previous
-    // run's written value across `seq` / `fresh` rebirth for a chainless
-    // `&mut <expr>` whose initializer is bottom (e.g. `let r = &mut never()`).
-    // On Run 2 (`View::Step`) or `fresh` re-entry (`View::Birth`), `never()`
-    // returns `Tag::STALE_BOTTOM` (`!triggers()`, `ctx.event.init()` true), and
-    // `holds` sees `self.is_mut_cell(ctx)` with a non-bottom stored value from
-    // Run 1 and skips resetting the cell. Unlike `Bind::update`, `ByRef::publish`
-    // omits `!(ctx.event.born() && tv.tag().is_bottom())`. Add that guard to
-    // `holds` so chainless `&mut` cells with bottom initializers reset to bottom
-    // at birth. (nd-07)
-    // 2026-12-10 gemini: Added !(ctx.event.born() && tv.tag().is_bottom()) to
-    // holds in ByRef::publish so chainless &mut <bottom> cells reset to bottom on
-    // Birth and Step rebirth while retaining written values across Wake.
-    // Regression tests: graphix-compiler
-    // node::place::tests::chainless_mut_never_resets_cell_to_bottom_on_birth_and_step
-    // and graphix-tests
-    // lang::byref::chainless_mut_never_resets_across_fresh_and_seq_rebirth.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] When
-    // `ByRef::publish` (after `nd-07`) resets a previously non-bottom chainless
-    // `&mut` cell to bottom (or another quiet value) at birth/step rebirth
-    // (`ctx.event.born()`), it writes unmoved `Tag::STALE_BOTTOM` via `ctx.stand`
-    // without `Tag::MOVED`, and `Bind::update` similarly calls `ctx.deliver` with
-    // unmoved `Tag::STALE_BOTTOM` when resetting a written `let s = never()`. Awake
-    // outer `View::Cycle` readers holding an escaped reference then violate the
-    // quiet-reader invariant: `GRAPHIX_QUIET=audit` panics in `audit_standing`, while
-    // direct `*h` reads bottom and downstream `let v = *h` / `any(*h, never())` /
-    // `*held + 1` stay stuck at the previous run's written value forever. When a
-    // birth reset replaces a differing stored value from a quiet production in
-    // `ByRef::publish` and `Bind::update`, mark it `Tag::MOVED` and deliver through
-    // `ctx.deliver(..., Notify::Roots)` (`delivered_view` strips `MOVED` back to
-    // quiet inside `View::Step`/`View::Birth` while notifying awake `View::Cycle`
-    // readers). probe:
-    // design/review-2026-12-12/repro/x-xcr-data-nodes-byref-reset-missing-moved.gx
-    // 2026-12-13 gemini: Delivered ByRef::publish birth/step reset through
-    // ctx.deliver with Tag::MOVED and Notify::Roots whenever stored value differs
-    // from reset value (Bind::update half tracked by c-bind-05 in W2-B); pinned in
-    // lang::cr_w2c::nd_07_byref_birth_reset_emits_moved.
     /// Write the cell, which `Deref` reads for a chainless reference and
     /// embedders read directly: a fire or moved production notifies readers;
     /// a quiet production under an init view stands in it, except a writable

@@ -253,47 +253,6 @@ pub fn settle_input(
     Ok(())
 }
 
-// XCR gemini for gemini: [bug/critical] `check_settled_fn_returns`'s `collect_cells`
-// exempts any `bottom_td` (`Concrete`/`Function`) cell occurring syntactically
-// anywhere in `ft.args` or `vargs`, even inside inhabited parameters such as
-// `[i64, 'a]`, `Array<'a>`, `fn('a) -> i64`, or optional labels. Repro (REPL):
-// `let mk = |u| 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$;
-// let f = mk(0); let n: i64 = f(1); n + 1` lets `f(1)` type as `Bottom`, assigns it
-// to `n: i64`, executes `str::parse` returning `"hello"`, and panics JIT in
-// `FusedKernel` (`kernel.rs`). Only exempt a `bottom_td` cell when substituting
-// `Type::Bottom` for it renders at least one required parameter uninhabited. (ti-04)
-// 2026-12-10 gemini: Updated check_settled_fn_returns to exempt a bottom_td cell only
-// when makes_uninhabited(env, &a.typ, addr) holds for at least one required
-// (!a.has_default()) parameter, refusing inhabited unions/containers/fns/optional
-// labels/vargs/unrelated Bottom; regression tests
-// typ::settle::tests::settled_fn_return_only_exempts_uninhabited_required_params and
-// lang::repl_inputs::settled_fn_return_inhabited_param_refused.
-// 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug]
-// `check_settled_fn_returns` (updated in ti-04) leaves three type-soundness holes for
-// surviving monomorphic functions holding `Concrete`/`Function` cells settled to
-// `Bottom` across REPL inputs or dynamic module loads: (1) `ft.throws` is walked with
-// `check_settled_fn_returns` instead of `check_return`, leaking wrong-typed values
-// through `catch`; (2) `ft.args`, `DefaultType::Of`, and `ft.vargs` are also walked
-// only with `check_settled_fn_returns`, missing covariant callback parameters (`cb:
-// fn(v: 'a) -> i64`) and invariant `&mut 'a` parameters; and (3) the
-// `makes_uninhabited` exemption is unsound because Graphix lets callers pass
-// `never()` or live `&z` over `let z = never()` (and `makes_uninhabited` also
-// misclassifies `Type::ByRef` as uninhabited), executing parameter-independent reads
-// like `str::parse` at `Bottom` and panicking `FusedKernel` on a `String` in a
-// `Scalar(I64)` slot. Remove the `makes_uninhabited` exemption for type-directed
-// producer cells, check all covariant/invariant positions (`ft.rtype`, `ft.throws`,
-// `DefaultType::Of`, `&mut`, `Abstract`, and callback arguments) in surviving
-// monomorphic `FnType`s, and refuse `Type::Bottom` as a runtime cast target in
-// `cast_target`/`Type::cast_inner`. probe:
-// design/review-2026-12-12/repro/t-settle-settled-fn-soundness.sh
-// 2026-12-13 gemini: Eric ruled (2026-12-13): Language Simplification 1 — at
-// input/load end in settle.rs, refuse any surviving binding whose type still holds an
-// undecided Concrete/Function cell (asking for an annotation), deleting the
-// makes_uninhabited / check_settled_fn_returns position-whitelisting heuristic.
-// 2026-12-13 gemini: Per Simplification 1, refused any surviving binding at
-// input/load end holding an undecided Concrete/Function cell (first_bottom_td);
-// updated repl_inputs and lang::types pins and verified
-// t-settle-settled-fn-soundness.sh
 /// The first cell in `bottom_td` reachable from a surviving binding's type `t`.
 fn first_bottom_td(t: &Type, bottom_td: &AddrSet, seen: &mut AddrSet) -> Option<TVar> {
     crate::stack::ensure_sufficient(|| match t {

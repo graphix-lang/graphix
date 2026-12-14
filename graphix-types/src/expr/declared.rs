@@ -139,28 +139,6 @@ fn annotate_lambda_expr(
     Some(e)
 }
 
-// XCR gemini for gemini: [bug/high] `annotate_lambda` (used by
-// `Trait::compile_defaults_block` and `Impl::compile`) calls `annotate_lambda_expr`
-// with `fill = |_| true` and `fill_constraints = false` and descends only through
-// `ExplicitParens`, unlike `annotate_val_lambda` for interface `val`s. For Graphix
-// trait impl methods and defaults this breaks four valid shapes that succeed under
-// `.gxi` `val`s: partially annotated methods naming their own type variable (`|s, x:
-// 'b| x`) get the trait's own `-> 'a` injected and fail; partially annotated methods
-// widening a reused variable name (`'a: [Number, string] |s, x: 'a| ...`) have their
-// bound silently narrowed by the injected `-> 'a` (making valid select arms dead);
-// unannotated methods naming a quantifier declared only in another quantifier's bound
-// fail because `fill_constraints` is false; and block-tail method lambdas (`{ let k =
-// 1; |s, x| ... }`) are skipped. Mirror `annotate_val_lambda`'s partial-annotation,
-// `fill_constraints`, and `ExprKind::Block`-tail rules for `LambdaBody::Expr` trait
-// methods (keeping full annotation for `LambdaBody::Builtin` and updating
-// `Impl::compile` to use `has_lambda_tail`). probe:
-// design/review-2026-12-12/repro/t-expr-core-declared-annotate-lambda.gx
-// (t-expr-core-04)
-// 2026-12-13 gemini: Updated annotate_lambda for LambdaBody::Expr to descend through
-// Block tails, preserve partial/head-var annotations, and fill declared constraints
-// when unannotated (and head-var constraints when partial), updating Impl::compile to
-// use has_lambda_tail; pinned by
-// lang::traits::trait_impl_and_default_lambda_shapes_check.
 /// Fill a method lambda's missing parameter, return, and throws annotations
 /// from the declared signature (positional by position, labeled by name),
 /// through parentheses and block tails. Builtin lambdas take the full
@@ -350,27 +328,6 @@ pub fn has_lambda_tail(mut value: &Expr) -> bool {
     }
 }
 
-// XCR gemini for gemini: [bug/high] `declared::fn_sig` and
-// `graphix_compiler::script_may_be_trait` compare a bare `Name` (`td.name.as_str()`)
-// against `&**tr.name`, which is a `ModPath` whose string always begins with `'/'`. All
-// three comparisons are unconditionally false: in standalone `.gx`+`.gxi` scripts
-// (`compile_script`, where `sig` is not yet bound into `env` before `declare_vals`),
-// `fn_sig` never expands local function type aliases (breaking `let f = |x| x$` under
-// `val f: NullFn` and alias expansion in `graphix-ast-pack`), and `script_may_be_trait`
-// fails to recognize local traits (causing `is_monomorphic_val` to emit an illegal
-// `let` annotation for `val f: fn(x: Sh) -> string` implemented by `let f = g`).
-// Compare single-segment `ModPath`s via `*tr.name == [td.name.as_str()]` in both
-// `fn_sig` and `script_may_be_trait`, and pre-bind script `.gxi`
-// typedefs/traits/imports before `declare_vals` (matching `Module::compile_inner`) so
-// parameterized and imported aliases also work in scripts. probe:
-// design/review-2026-12-12/repro/t-expr-core-declared-modpath-compare.sh
-// (t-expr-core-05)
-// 2026-12-13 gemini: Fixed ModPath comparison in declared::fn_sig and
-// script_may_be_trait, added parameterized alias expansion and probe-only env lookup in
-// fn_sig, and pre-populated script_scratch_env before declare_vals in compile_script;
-// pinned by
-// declared::tests::fn_sig_expands_unparameterized_and_parameterized_sig_aliases and
-// script_interface::script_interface_fn_aliases_and_trait_params.
 /// Expand `t` through resolved type aliases, an optional lookup `env`
 /// (without committing resolution cells), or aliases in `sig` itself to
 /// its underlying function signature, if it is one.

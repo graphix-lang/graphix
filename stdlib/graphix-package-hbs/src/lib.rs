@@ -117,27 +117,6 @@ fn compile(name: &str, text: &str) -> std::result::Result<Template, String> {
             "blocks and subexpressions nest more than {MAX_BLOCK_DEPTH} deep"
         ));
     }
-    // XCR gemini for gemini: [bug/high] `compile` counts every `'{'`, `'['`, and `'('`
-    // byte across the entire template—including plain literal text outside handlebars
-    // tags—and requests `STACK_BASE + brackets * STACK_PER_BRACKET` contiguous stack
-    // bytes from `stacker::maybe_grow` with unchecked arithmetic and no cap. A plain 2
-    // MB template containing two million `'('` bytes asks `stacker` to mmap ~8 GiB of
-    // contiguous stack, panicking `graphix-runtime` inside `stacker`'s
-    // `mmap_stack_restore_guard` assertion instead of rendering or returning a
-    // catchable `HbsError`; `surely_deeper` also returns `false` on triple-stash or raw
-    // blocks before the quadratic parser runs. Count only actual handlebars
-    // tag/subexpression nesting (not literal text brackets), cap the
-    // `stacker::maybe_grow` request with saturating/checked arithmetic, and return an
-    // `HbsError` if parser nesting exceeds the bound. probe:
-    // design/review-2026-12-12/repro/x-panics-hbs-stack-oom.gx (x-panics-05)
-    // 2026-12-13 gemini: Added raw-block and triple-stash support to surely_deeper,
-    // replaced naive literal-byte bracket counting with linear tag_parser_nesting
-    // (MAX_PARSER_NESTING = 512) refusing excessive tag/unclosed nesting before
-    // parser/stacker, and capped stacker::maybe_grow with saturating arithmetic at
-    // MAX_STACK_GROW = 4 MiB. Pins: graphix-package-hbs
-    // test::{two_million_literal_parens_renders_without_stack_oom,unclosed_tag_excessive_nesting_returns_hbs_error,a_deep_text_the_scan_leaves_is_refused_by_the_compile,generated_templates_are_refused_only_where_the_build_is},
-    // graphix-tests
-    // lang::cr_w2e::{hbs_two_million_literal_parens_renders,hbs_unclosed_excessive_nesting_returns_hbs_error}.
     let nesting = tag_parser_nesting(text)?;
     let stack = STACK_BASE
         .saturating_add(nesting.saturating_mul(STACK_PER_BRACKET))

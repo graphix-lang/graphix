@@ -626,23 +626,6 @@ pub(crate) fn emit_qop_node(
             return emit_owned_node(cx, inner);
         }
         if !type_always(&inner_typ, marker) {
-            // XCR gemini for gemini: [bug/high] When `TypeMemo::frozen` declines a large
-            // DAG type exceeding `FUSION_SIZE_CAP`, `emit_qop_node` (and sibling
-            // `emit_clif` bailouts in `emit_select_node`, `classify_select_scrutinee`,
-            // `emit_select_value_arm`, `emit_structure_cond`, and
-            // `emit_builtin_call_node`) formats the full `Type` without `Brief(...)`
-            // into an `anyhow` error string that fusion immediately discards. This
-            // defeats `FUSION_SIZE_CAP` and causes an O(2^n) compile-time and memory
-            // blowup during `--expand` and normal runs on small valid programs without
-            // `#[native]` while `--check` stays flat. Wrap all `Type` format arguments
-            // in fusion `emit_clif` bailouts with `Brief(...)`, matching
-            // `frozen_or_blocked` in `fusion::lowering`. probe:
-            // design/review-2026-12-12/repro/t-typ-mod-emit-qop-unbounded-type-format.sh
-            // (t-typ-mod-09)
-            // 2026-12-13 gemini: wrapped Type format arguments in fusion bailout
-            // messages (flow.rs, select.rs, call.rs, nodes.rs, scaffold.rs, jit.rs) with
-            // Brief(...); pin
-            // lang::cr_w2d::t_typ_mod_09_qop_huge_dag_type_compiles_bounded
             return Err(anyhow!(
                 "emit_clif: `?`/`$` inner type {} can be {marker:?} \
                  but is not a two member union — node-walk handles it",

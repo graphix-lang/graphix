@@ -1024,19 +1024,6 @@ impl FnType {
     pub fn written_tvars(&self) -> LPooled<Vec<(ArcStr, TVar)>> {
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         let mut seen = TVarsSeen::take();
-        // XCR gemini for gemini: [bug/high] `FnType::written_tvars` runs
-        // `collect_tvars_seen` outside `self.in_name_scope`, unlike
-        // `close_through_bounds` and the other variable-collection walks. When a
-        // quantified inner lambda's signature mentions an outer bounded quantifier
-        // whose bound names a shadowed variable (such as outer `'w: Array<'d>, 'd:
-        // Number`) before the inner lambda's own `'d: string`, `TVarsSeen::passes`
-        // walks `'w`'s bound and records the outer `'d` cell in `known["d"]` first,
-        // poisoning `Around::declared` for the inner body and refusing valid body
-        // annotations. Wrap the `for_each_type` walk in `FnType::written_tvars` with
-        // `self.in_name_scope(&mut seen, |seen| ...)`. probe:
-        // design/review-2026-12-12/repro/t-fntyp-written-tvars-shadow.gx (t-fntyp-08)
-        // 2026-12-13 gemini: Scoped FnType::written_tvars with in_name_scope; pinned
-        // in lang::cr_types::inner_declared_quantifier_shadows_outer_bound_var
         self.in_name_scope(&mut seen, |seen| {
             self.for_each_type(&mut |t| t.collect_tvars_seen(&mut known, seen))
         });
@@ -2003,36 +1990,6 @@ impl FnType {
         hist: &mut MatchHist,
         t: &Self,
     ) -> Result<bool> {
-        // XCR gemini for gemini: [bug/high] `FnType::could_match_int` checks parameter
-        // and `vargs` types covariantly (`a.typ.could_match_int(..., &b.typ)`) instead
-        // of contravariantly (as `Holds::function_body` does). Because `could_match_int`
-        // is asymmetric on `Type::Bottom` (`(Bottom, _) => false`) and higher-order
-        // `FnType::align` (defaulted labels), `self.could_match(env, t)` returns `false`
-        // when `self.decided_holds(env, t)` is `true` (e.g. `fn(x: _) -> i64` vs
-        // `fn(x: i64) -> i64`, or `fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64` vs
-        // `fn(cb: fn(x: i64) -> i64) -> i64`), causing `narrow_pattern_inner`,
-        // `arms_of`, and JIT `may_admit` to drop valid union members or select arms.
-        // Swap argument order to `b.typ.could_match_int(env, hist, &a.typ)` and
-        // `b.could_match_int(env, hist, a)`. (ti-31)
-        // 2026-12-10 gemini: Routed FnType::could_match_int through FnType::try_relate
-        // (contravariant params/vargs, covariant defaults/rtype/throws, omitted optional
-        // labeled defaults) and made Type::could_pass::bottom_as_any polarity-aware via
-        // FnType::cow_polarized. Tests:
-        // typ::fntyp::tests::fn_could_match_is_contravariant_in_args_and_vargs_and_handles_defaults,
-        // typ::matches::tests::could_pass_preserves_contravariant_bottom_in_fn.
-        // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] In `FnType::cow_polarized`
-        // (added for `ti-31`), a `DefaultType::Param` argument whose contravariant parameter type is
-        // rewritten (`typ.is_some()`) while its covariant default is unchanged (`default.is_none()`)
-        // keeps `DefaultType::Param` alongside the new `typ`, silently mutating the covariant
-        // default to the new type. In `Type::could_pass::bottom_as_any`, this rewrites types such as
-        // `fn(cb: fn(?#opt: _) -> i64) -> i64` or `fn(?#d: fn(x: _) -> i64 throws `E) -> i64` so the
-        // type fails `could_pass` against itself, causing the JIT to skip live select arms (`interp
-        // != jit`, wrong answer or coverage-hole failure). When `DefaultType::Param` sees
-        // `default.is_none()` and `typ.is_some()`, emit `Some(DefaultType::Of(a.typ.clone()))` to
-        // keep the original covariant default. probe:
-        // design/review-2026-12-12/repro/x-xcr-relations-ti31-cow-polarized-param-default.gx
-        // 2026-12-13 gemini: Fixed cow_polarized DefaultType::Param invariance when only param
-        // changes; pinned in lang::cr_types::could_pass_ref_variance_and_cow_polarized_param_default
         self.try_relate(t, |sup, sub| sup.could_match_int(env, hist, sub))
     }
 

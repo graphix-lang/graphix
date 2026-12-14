@@ -4561,15 +4561,39 @@ async fn deleted_dynamic_module_keeps_sig_trait_for_host_closure(
         .rt
         .compile(literal!(
             r#"impl m::T for i64 { let m = |s| s + 100 };
-               let host_fn = |x: i64| m::T::m(x)"#
+               let host_mono = |x: i64| m::T::m(x);
+               let host_poly = |x| m::T::m(x)"#
         ))
         .await?;
-    // Delete the dynamic module while the host closure survives.
+    // Delete the dynamic module while the host closures survive.
     drop(mod_res);
     ctx.rt.wait_idle().await?;
-    let call = ctx.rt.compile(literal!("host_fn(42)")).await?;
-    let v = next_update(&ctx.rt, &mut rx, call.exprs[0].id).await?;
+    let call_mono = ctx.rt.compile(literal!("host_mono(42)")).await?;
+    let v = next_update(&ctx.rt, &mut rx, call_mono.exprs[0].id).await?;
     assert_eq!(v, Value::I64(142), "{mode:?}");
+    let call_poly = ctx.rt.compile(literal!("host_poly(42)")).await?;
+    let v = next_update(&ctx.rt, &mut rx, call_poly.exprs[0].id).await?;
+    assert_eq!(v, Value::I64(142), "{mode:?}");
+
+    // Redeclaring m::T with a different signature isolates old host_poly from
+    // the new trait's impls at typecheck0 (no ELAB-AUDIT).
+    let mod_res2 = ctx
+        .rt
+        .compile(literal!(
+            r#"mod m dynamic { sig { trait T { val m: fn(self) -> string } }; source "let _ = 0" }"#
+        ))
+        .await?;
+    let _ = next_update(&ctx.rt, &mut rx, mod_res2.exprs[0].id).await?;
+    let _impl2 =
+        ctx.rt.compile(literal!(r#"impl m::T for string { let m = |s| s }"#)).await?;
+    let bad = ctx.rt.compile(literal!(r#"host_poly("hi")"#)).await;
+    assert!(bad.is_err(), "{mode:?}: old host_poly must refuse redeclared trait's impl");
+    let call_poly2 = ctx.rt.compile(literal!("host_poly(42)")).await?;
+    let v = next_update(&ctx.rt, &mut rx, call_poly2.exprs[0].id).await?;
+    assert_eq!(v, Value::I64(142), "{mode:?}");
+    let call_new = ctx.rt.compile(literal!(r#"m::T::m("hi")"#)).await?;
+    let v = next_update(&ctx.rt, &mut rx, call_new.exprs[0].id).await?;
+    assert_eq!(v, Value::String(literal!("hi")), "{mode:?}");
     ctx.shutdown().await;
     Ok(())
 }

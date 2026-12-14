@@ -859,20 +859,6 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
-// XCR gemini for gemini: [bug/high] `var_varies` only treats `ctx.var_written`
-// (`connect_targets`) and bindings marked `impure`/`refs` in `ctx.bind_reads` as
-// time-varying; dynamic module `sig` value exports (`Module::sig_binds`) are neither,
-// even though reloads update them at run time. As a result, `#[pure]` accepts functions
-// and core-trait `Eq`/`Ord`/`Display`/`Cast` methods that read a dynamic module `val`
-// directly or through a derived `let`, causing `interp != jit` divergence when a fused
-// comparison re-runs on an unrelated fire and silent map corruption if an `Ord` impl
-// flips order on reload. Mark every dynamic module's `sig_binds` as `impure = true` in
-// `CompileCtx::bind_reads` (in `Module::compile_dynamic` or `record_bind_reads`) so
-// `var_varies` and session images track them transitively. probe:
-// design/review-2026-12-12/repro/x-rerun-1-pure-dynmod-val-divergence.gx (x-rerun-1-03)
-// 2026-12-13 gemini: Marked dynamic module sig_binds as impure+dyn_export in bind_reads
-// (including codec bit 3) so var_varies and #[pure] treat reloads as time-varying;
-// pinned in lang::cr_w2c::x_rerun_1_03_pure_refuses_dynmod_val_export.
 fn var_varies(
     id: BindId,
     bind_reads: &TrackedMap<BindId, BindReads>,
@@ -1125,28 +1111,6 @@ pub(crate) fn def_body_facts(
     let facts = walk_body(g, ctx, &bind_reads, &mut |cs| match cs.fnode().view() {
         NodeView::Ref(r) if param(r.id, &mut calls) => LambdaFacts::PURE,
         // a trait method resolves by its receiver at typecheck1
-
-        // XCR gemini for gemini: [bug/high] `def_body_facts` unconditionally returns
-        // `LambdaFacts::PURE` for calls to trait methods, assuming instance-level
-        // `infer_effects` will later re-infer the resolved call. Two paths trust
-        // `def_facts` directly without instantiating the lambda in `infer_effects`:
-        // `callback_facts` for callbacks passed to Rust builtins (so `#[sync]` accepts
-        // `core::filter(x, cb)` when `cb` calls an async trait method), and
-        // `check_method_assertions`/`check_def_assertions` for uncalled non-core trait
-        // impls requiring `#[pure]` or `#[sync]` (since `Impl::build_prototypes` only
-        // builds prototypes for `CoreTrait`s, contradicting the rule that trait
-        // `#[pure]`/`#[sync]` holds on uncalled impls). Track unresolved trait calls on
-        // `LambdaDef` (or resolve monomorphic trait calls in
-        // `def_body_facts`/`callback_facts` instead of assuming `PURE`) and extend
-        // `Impl::build_prototypes` to cover all trait impl methods carrying `#[pure]`
-        // or `#[sync]` assertions. probe:
-        // design/review-2026-12-12/repro/c-analysis-def-body-facts-trait-pure.gx
-        // (c-analysis-07)
-        // 2026-12-13 gemini: Tracked unresolved trait calls per LambdaDef (with image
-        // registration codec), checked them in def_body_facts/callback_facts/of_def,
-        // and extended Impl::build_prototypes to non-core trait methods with
-        // #[pure]/#[sync] (skipping fn-param methods so callback effects stay
-        // parametric); pinned in lang::cr_w2c::c_analysis_07_*.
         NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
             if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
                 let entry = (tm, trait_call_receiver_type(cs, tm, &ctx.env));
@@ -1341,24 +1305,6 @@ fn node_facts(
             OwnTargets::Bound(_) | OwnTargets::All => LambdaFacts::PURE,
         },
         NodeView::Deref(_) => LambdaFacts::READS_WRITTEN,
-        // XCR gemini for gemini: [bug/high] `node_facts` marks `Eq` and `Ne` over
-        // reference-bearing types as `LambdaFacts::READS_WRITTEN` so `#[pure]` rejects
-        // comparing mutable moving reference places, but neither `node_facts` nor
-        // `callee_own_facts` checks builtins with `builtin_eq_arg` (`core::all`), whose
-        // `Effect::Stateless` still evaluates `Value::eq` across reference places via
-        // `AllEv::eval`. A `#[pure]` core-trait impl such as `impl Eq for
-        // Abstract<&i64>` can therefore call `all(x.0, y.0)` on moving places
-        // (`&arr[i]`), pass `#[pure]`, and diverge between node-walk caching (`true`)
-        // and fused JIT recomputation (`false`). Check `ctx.builtin_eq_arg` in
-        // `node_facts` / `callee_own_facts` (mirroring `fusion::lowering`) and join
-        // `LambdaFacts::READS_WRITTEN` whenever any compared argument type satisfies
-        // `compares_refs(&ctx.env)`. probe:
-        // design/review-2026-12-12/repro/c-analysis-core-all-pure-jit-divergence.gx
-        // (c-analysis-03)
-        // 2026-12-13 gemini: Checked ctx.builtin_eq_arg in node_facts/callee_own_facts
-        // so builtins like core::all comparing ref-bearing types join
-        // LambdaFacts::READS_WRITTEN; pinned in
-        // lang::cr_w2c::c_analysis_03_pure_refuses_core_all_on_refs.
         NodeView::Eq(_) | NodeView::Ne(_) if compares_places(n, &ctx.env) => {
             LambdaFacts::READS_WRITTEN
         }
@@ -2371,27 +2317,6 @@ fn callback_facts(
     cs.args
         .iter()
         .filter_map(|(key, a)| a.node.as_ref().map(|n| (key, n)))
-        // XCR gemini for gemini: [bug/critical] `callback_facts` filters callback
-        // arguments with `n.typ().with_deref(|t| matches!(t, Some(Type::Fn(_))))`,
-        // which dereferences `TVar`s but does not expand `Type::Ref` typedef aliases or
-        // inspect `Type::Set` function unions (and `Type::is_function` used in
-        // `def_body_facts` also misses function unions). Any callback typed via a
-        // `type` alias (`type Cb = fn(..) -> ..`) or function union passed to a
-        // collection HOF, builtin (`core::filter`, `array::group`), or higher-order
-        // function is silently skipped and classified as `LambdaFacts::PURE`:
-        // `arm_sleeps_on_deselect` skips sleep on deselect (producing wrong runtime
-        // traces across all engines and leaving timers uncanceled), `#[sync]` and
-        // `#[pure]` accept async/impure callbacks, and `region_facts` misses `raises`
-        // and `io`. Replace the filter in `callback_facts` (and update
-        // `def_body_facts`) with a `may_be_function(&ctx.env)` helper that expands
-        // `Type::Ref` aliases and handles `Type::Fn`, `Type::Set` containing functions,
-        // `Type::Any`, and unbound `TVar`s. probe:
-        // design/review-2026-12-12/repro/c-lambda-typedef-callback-facts.gx
-        // (c-lambda-04)
-        // 2026-12-13 gemini: Replaced fn-type check in callback_facts and
-        // def_body_facts with may_be_function(&ctx.env) expanding Type::Ref aliases,
-        // Type::Set unions, Type::Any, and unbound TVars; pinned in
-        // lang::cr_w2c::c_lambda_04_typedef_and_union_callback_facts.
         .filter(|(key, n)| match formal_ft {
             Some(ft) => formal_type_of_key(ft, key)
                 .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
@@ -2809,24 +2734,6 @@ impl Summary {
     }
 }
 
-// XCR gemini for gemini: [bug/critical] `runs_hooks` omits `NodeView::TypeCast`,
-// `NodeView::MapQ`, `NodeView::FoldQ`, `NodeView::ByRef` with abstract map-key steps,
-// and `CallSite` return types on builtins (`json::read`, `toml::read`, `pack::read`,
-// etc.); `own_access` also returns early on `NodeView::ByRef` and checks only
-// `cs.arg_nodes()` on `ApplyView::BuiltIn`, while `DefWalker` and `summarize_def` omit
-// `saw_hook_op` on `TypeCast`, builtin return types, and
-// `CollectionIntrinsic::Fold(Flavor::CMap)`. Because `#[pure]` core-trait impls
-// (`Cast`, `Eq`, `Ord`, `Display`) may read unwritten sibling bindings published
-// earlier in the same block, omitting `hook_reads()` lets `plan_runs` fork the
-// publisher and hook caller in parallel, causing silent wrong results (`interp !=
-// interp/par`), `GRAPHIX_PAR_AUDIT=1` panics, and missing `RegionFacts::hooks`. Cover
-// all five node forms and builtin return types in `runs_hooks`, `own_access`,
-// `DefWalker`, and `summarize_def`. probe:
-// design/review-2026-12-12/repro/c-analysis-runs-hooks-par-divergence.gx
-// (c-analysis-01)
-// 2026-12-13 gemini: Covered TypeCast, MapQ, FoldQ, ByRef abstract map keys, and
-// builtin return types in runs_hooks, own_access, DefWalker, and summarize_def; pinned
-// in lang::cr_w2c::c_analysis_01_cast_hook_serializes_under_par.
 /// Whether `n` itself may run a core-trait impl (`Eq`, `Ord`,
 /// `Display`): a comparison or a print of a value that can hold an
 /// abstract one, a map literal or lookup keyed by one, a builtin handed
@@ -3497,23 +3404,6 @@ fn publishes(n: &Node, published: &mut Vars) {
     });
 }
 
-// XCR gemini for gemini: [bug/critical] `escaping` only inspects `ByRef` and `Lambda`
-// nodes inside the current block's `children`, missing bindings exported by a module
-// (`Block { module: true }` or `NodeView::Module`) that outside code references via
-// `&m::z` or captures in a closure, as well as outer bindings imported via `use
-// super::z` into a dynamic module (`NodeView::Module` is ignored). Likewise,
-// `hands_out_callee_binds` returns false for `NodeView::Module` even when
-// `is_dynamic_module` holds, both in `makes_handles` and in the top-level walk. When an
-// earlier sibling reads through `*r` or an opaque call and a later sibling publishes
-// such a binding, `read_before` misses the backward dependency and forks both siblings
-// in one run, diverging from serial evaluation (`interp != interp/par`) and panicking
-// `GRAPHIX_PAR_AUDIT=1`. Mark all bindings of module blocks as escaping (`esc.all =
-// true`), set `esc.all = true` in `escaping` on dynamic `NodeView::Module`, and return
-// true for dynamic modules in `hands_out_callee_binds`. probe:
-// design/review-2026-12-12/repro/c-analysis-escaping-par-divergence.gx (c-analysis-02)
-// 2026-12-13 gemini: Marked module blocks and dynamic NodeView::Module as esc.all=true
-// in escaping and dynamic modules true in hands_out_callee_binds; pinned in
-// lang::cr_w2c::c_analysis_02_module_escaping_serializes_under_par.
 /// What a read through a reference or an unresolved call may reach of
 /// what `children` publish: each variable a reference names, each
 /// reference's cell, and each variable a lambda captures; any other `let`
@@ -4107,22 +3997,6 @@ fn mark_impure_binds(
     changed
 }
 
-// XCR gemini for gemini: [bug/critical] `record_bind_reads` only records `BindReads` for
-// `let` bindings, `select` pattern binds, and `catch` binders, omitting function formal
-// parameters (bound to call-site arguments and defaults across `StaticEdge`s) and
-// collection callback parameters (bound to `MapQ`/`FoldQ` sources and accumulators).
-// Consequently, `close_reads` cannot follow a formal parameter back to a written
-// variable passed into the function, so `plan_machines` schedules a `seq` step reading
-// that formal in the same cycle as an earlier write to the argument (reading stale `0`
-// instead of `42`), leaves `seqq` captures of the formal non-live, and `var_varies`
-// lets a `#[pure]` closure capture a varying enclosing formal parameter (`1, 2, 3, 4`
-// across cycles). Record argument-to-formal `BindReads` for each `StaticEdge` and
-// collection callback parameter (marking untraced/dynamic callee formals impure) in
-// `record_bind_reads`. probe:
-// design/review-2026-12-12/repro/c-analysis-formal-bind-reads-seq.gx (c-analysis-05)
-// 2026-12-13 gemini: Recorded argument-to-formal BindReads across StaticEdges and
-// MapQ/FoldQ callback parameters (marking dynamic/untraced callees impure); pinned in
-// lang::cr_w2c::c_analysis_05_formal_bind_reads_in_seq.
 /// Record the direct reads and initializer purity of every unwritten binding
 /// met in `graph` (`let`, `select` pattern binds, `catch` binders; static
 /// callees included, excluding `seq` step binds' reads whose steps sleep once
@@ -4658,26 +4532,6 @@ fn collect_lambda_writes(
         def_env.lexical = def.env.clone();
         locals.clear();
         let mut unresolved = false;
-        // XCR gemini for gemini: [bug/high] All lambda parameter defaults evaluate in
-        // the enclosing scope without seeing earlier parameters (fixed in
-        // `Writes::expr`), yet `collect_lambda_writes`, `walk_lambda_writes`,
-        // `DefWalker`, `check_unguarded_rec_value`, and `check_core_method_body` still
-        // bind each parameter's names inside the default loop instead of after walking
-        // every default. An earlier parameter such as `#a = 1` therefore shadows outer
-        // references and writes in a later default `#b = { a <- 99; 0 }`: `seqq` misses
-        // dynamic writes and silently returns stale captures (`[0, 0]` instead of `[99,
-        // 99]`), `let rec f = |#f = 0, #b = f(0), z: i64| ...` bypasses the
-        // unguarded-recursion check and passes `--expand`, and `impl Eq` with shadowed
-        // self-recursion bypasses `check_core_method_body` and hits the activation
-        // budget. Split the parameter loop into two passes across all five walkers:
-        // walk every `arg.kind.default()` first, then bind/remove every `arg.pattern`'s
-        // names before walking the body. probe:
-        // design/review-2026-12-12/repro/x-xcr-data-nodes-lambda-default-shadowing.gx
-        // (x-xcr-data-nodes-06)
-        // 2026-12-13 gemini: Split lambda parameter loops into defaults-first then
-        // bind/remove names across collect_lambda_writes, walk_lambda_writes,
-        // DefWalker, check_unguarded_rec_value, and check_core_method_body; pinned in
-        // lang::cr_w2c::x_xcr_data_nodes_06_*.
         for arg in def.argspec.iter() {
             if let Some(d) = arg.kind.default() {
                 walk_lambda_writes(
@@ -4795,26 +4649,6 @@ fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
                 effective_ids.extend(written.ids.iter().copied());
-                // XCR gemini for gemini: [bug/high] When a `seqq` step makes an untraced
-                // call (`written.dynamic` without `written.all`), `plan_machines`
-                // narrows capture liveness by scanning only bindings already in
-                // `ctx.connect_targets` and lambdas already in `ctx.lambda_defs`.
-                // Because a dynamic module's body has not compiled yet when an
-                // enclosing `seqq` is planned, its `sig` `val` exports (`m::x`) are
-                // absent from `ctx.connect_targets` and its setters (`m::set`) are
-                // absent from `ctx.lambda_defs`, leaving `m::x`'s `SeqCapture`
-                // permanently non-live so `seqq go { m::set(42); m::x }` returns stale
-                // `0` instead of `42` (whereas `seq` returns `42`). Track
-                // dynamic-module `val` exports (and scopes whose lambdas may load at
-                // run time) so `plan_machines` marks any `SeqCapture` whose
-                // `close_reads` closure reaches a dynamic-module `val` export as live
-                // whenever `written.dynamic` is set. probe:
-                // design/review-2026-12-12/repro/c-analysis-seqq-dynmod-capture-live.gx
-                // (c-analysis-06)
-                // 2026-12-13 gemini: Tracked dyn_export bit on BindReads so
-                // plan_machines marks SeqCaptures reaching dynamic module val exports
-                // live whenever written.dynamic is set; pinned in
-                // lang::cr_w2c::c_analysis_06_seqq_dynmod_capture_live.
                 if written.dynamic {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
                     let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);

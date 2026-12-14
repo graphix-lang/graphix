@@ -221,28 +221,6 @@ impl Lives {
         let (dirty_sweep, seeds): (bool, LPooled<Vec<BindId>>) = {
             let mut st = self.0.lock();
             let st = &mut *st;
-            // XCR claude for gemini: [bug/high] A reference cycle rooted in a deleted
-            // `ByRef` cell's own stored value is never collected, leaking memory
-            // without bound. `Lives::collect` returns immediately when `st.orphaned` is
-            // empty and only seeds collection from orphaned bindings, while
-            // `Lives::keep` never pins `cell` itself and `ByRef::delete` leaves a cell
-            // with a live `Keep` unregistered when deleting the `&`. Two shapes leak
-            // permanently: a chainless `&mut <expr>` cell holding a reference to itself
-            // (`*r <- {next: r}`), and the mirror cell of `&x` (or `&a[i]`) over an
-            // outliving outer binding `x` that temporarily held `{me: &x, ...}` and was
-            // later overwritten. Pin `cell` in `Lives::keep` (unpinning in `Keep::drop`
-            // and accounting for it in `Graph::keep`) and register `self.id` via
-            // `Lives::orphan_if_pinned` in `ByRef::delete` after dropping `self.keep`
-            // and `self.resident` so deleted cells become collection roots just like
-            // orphaned bindings; probe:
-            // design/review-2026-12-12/repro/t-rep-byref-cell-cycle-leak.py (x-refs-02)
-            // 2026-12-13 gemini: Pinned cell in Lives::keep (unpinning in Keep::drop
-            // and counting in Graph::keep), registered self.id via orphan_if_pinned in
-            // ByRef::delete, and reset sweep backoff when a full sweep releases dead
-            // orphans. Pin: graphix-types
-            // reference::test::{deleted_chainless_cell_self_cycle_is_collected,deleted_mirror_cell_self_cycle_over_live_target_is_collected}
-            // and graphix-tests
-            // lang::orphans::{chainless_mut_cell_cycles_in_deleted_slots_are_collected,mirror_cell_cycles_over_live_binding_are_collected}.
             if st.orphaned.is_empty() {
                 return;
             }
@@ -581,28 +559,6 @@ impl fmt::Debug for Keep {
 impl Drop for Keep {
     fn drop(&mut self) {
         let mut st = self.lives.0.lock();
-        // XCR claude for gemini: [bug/high] `Keep::drop` unconditionally pushes
-        // `self.cell` to `st.released` without checking `st.pins` (and the `g.cells`
-        // release loop in `Lives::collect` has the same omission). When a chainless
-        // `&<expr>` or `&mut <expr>` cell is deleted (e.g., by `fresh` restart or a
-        // deleted collection slot) while a subplace reference derived from it (`&mut
-        // (*r).x`, `&(*r).x`, `&*r`) has escaped and pins `r.id` via `RefPath::At` and
-        // `LivesState::name`, `ExecCtx::release_references` frees the cell's
-        // `env.by_id` and `rt.store` entries while the subplace reference is still
-        // live. Subsequent writes through the escaped place reference are dropped ("its
-        // root has no value"), reads return bottom or stay stuck on the stale value,
-        // and debugger runs diverge from standalone runs because the debugger log keeps
-        // `r`'s `Keep` alive. Unpin `st.targets.remove(&self.cell)` first, push
-        // `self.cell` to `st.released` only when `!st.pins.contains_key(&self.cell)`
-        // (otherwise insert it into `st.orphaned` and `st.dirty`), and apply the same
-        // pin guard to `g.cells` in `Lives::collect`; probe:
-        // design/review-2026-12-12/repro/x-refs-place-in-cell-released.gx (x-refs-01)
-        // 2026-12-13 gemini: Guarded cell release in Keep::drop and Lives::collect
-        // g.cells on remaining pins so a deleted chainless cell stays orphaned while
-        // derived subplace references still pin it. Pin: graphix-types
-        // reference::test::keep_drop_orphans_cell_while_derived_subplace_pins_it and
-        // graphix-tests
-        // lang::byref::escaped_subplace_of_deleted_chainless_mut_cell_stays_live.
         let target = st.targets.remove(&self.cell);
         if target == Some(self.cell) {
             st.unpin(self.cell);

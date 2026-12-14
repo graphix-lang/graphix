@@ -622,39 +622,6 @@ pub(crate) fn const_map(entries: &[Node]) -> Option<Value> {
     Some(Value::Map(map))
 }
 
-// XCR gemini for gemini: [bug/high] `meets_abstract` checks only the output type
-// `map_key_holds_abstract(x.typ(), env)` for `NodeView::MapQ` (omitting input
-// `m.source.typ()`) and omits `NodeView::FoldQ` completely. For `map::find`,
-// `map::find_map`, key-remapped `map::map`/`map::flat_map`, and `map::fold` over
-// `Map<AbstractKey, V>` with custom `Eq`/`Ord` (where the callback does not compare
-// keys directly), `FusedKernel::update` runs without `with_display_hooks`, causing
-// `graphix_walk_keyed` to corrupt merge-join key state and allowing `par_loop::run`
-// (`!value_hooks_loaned()`) to fork `Walked::cursor` (`held.range`) using structural
-// `Ord` on a custom-`Ord` B-tree. Also, `map_key_holds_abstract` inserts
-// `(tr.scope, tr.name)` into `seen` without `tr.params` or pop-on-unwind, so a union
-// `[MyMap<i64>, MyMap<AbstractKey>]` skips the second instantiation. Check
-// `m.source.typ()` in `NodeView::MapQ`, handle `NodeView::FoldQ(f)` via
-// `f.source.typ()`, and track active typedef expansions (including params, or pop on
-// return) in `map_key_holds_abstract`. (fc-04)
-// 2026-12-10 gemini: Checked map_key_holds_abstract(m.source.typ(), env) in MapQ and
-// handled FoldQ in meets_abstract; keyed map_key_holds_abstract cycle set by (scope,
-// name, resolved params) with pop-on-unwind; regression tests:
-// lang::cr_compiler_fusion::fused_map_ops_with_abstract_keys_install_hooks,
-// fusion::lowering::tests::map_key_holds_abstract_checks_distinct_typedef_instantiations.
-// 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] Removing `key` from `seen`
-// on unwind (added by `fc-04`) turns `map_key_holds_abstract` into an exponential
-// O(phi^n) tree walk over union-typedef DAGs, hanging fusion (`--expand` and normal runs)
-// on small valid programs without `#[native]` while `--check` completes in ~0.15s.
-// Because `key` already includes `(scope, name, resolved_params)` and the walk is
-// existential reachability (`any`), keeping visited keys permanently in `seen` handles
-// both distinct parametric instantiations and cycles exactly in linear time. Delete
-// `seen.remove(&key)` and pass `key` directly to `seen.insert(key)`. probe:
-// design/review-2026-12-12/repro/x-xcr-fusion-core-fc04-map-key-abstract-blowup.gx
-// 2026-12-13 gemini: map_key_holds_abstract memoizes visited typedef instantiations
-// permanently and deduplicates Type::Set DAG nodes via seen_sets; pins
-// fusion::lowering::tests::map_key_holds_abstract_is_linear_on_typedef_dag and
-// lang::cr_w2d::fc_04_map_key_abstract_typedef_dag_bounded
-
 /// Whether a kernel built from `n`, its callees included, has any node
 /// that can dispatch through a core-trait value hook (equality, ordering,
 /// map key hashing/ordering, print, cast, or a builtin call) over a type
@@ -1374,25 +1341,6 @@ pub(crate) fn body_own_fingerprint<'a>(
     let mut res = FnResolutions::new();
     let mut callees: SmallVec<[&'a GXLambda; 4]> = SmallVec::new();
     fusion::for_each_emitted_node(body, &mut |n| match n.view() {
-        // XCR gemini for gemini: [bug/critical] `body_own_fingerprint` records only
-        // `q.handler().map(|h| h.id())` (`(handler_bind, handler_top)`) in
-        // `QopCoverage` and omits `own_top` (`q.raise_site()`), even though
-        // `Qop::emit_clif` bakes `QopSite { handler, own_top, .. }` into
-        // `KernelConst::QopSite` and `FusedKernel::update` matches `self.redirects` by
-        // both `handler` and `own_top`. Across multi-input compilations sharing an
-        // outer `catch` (such as REPL inputs or embedder `compile()` calls), a cached
-        // callee compiled under `(H1, T1)` is reused by a dynamically bound wrapper
-        // prototype at `(H1, T2)` while `RegionPrint` records `(H1, T2)`; when a later
-        // slot binds that wrapper under inner `catch` `(H2, T3)`, `share::reuse`'s
-        // redirect `((H1, T2), (H2, T3))` misses `site.own_top == T1` and silently
-        // delivers `T3`'s error to the wrong handler `H1` instead of `H2`. Match
-        // `q.raise_site()` in `body_own_fingerprint` and include `own_top.inner()`
-        // alongside `(bind.inner(), handler_top.inner())` in `QopCoverage`. probe:
-        // design/review-2026-12-12/repro/f-jit-qop-own-top-redirect.sh (f-jit-02)
-        // 2026-12-13 gemini: QopCover::Handled records own_top in body_own_fingerprint
-        // and BoundQopCoverage; pins
-        // fusion::lowering::tests::body_print_distinguishes_own_top_and_visits_handlers
-        // and lang::cr_w2d::f_jit_02_qop_own_top_redirect
         NodeView::Qop(q) if q.raises() => match q.raise_site() {
             Some((h, own_top)) => {
                 let (handler, handler_top) = h.id();
@@ -1728,28 +1676,6 @@ pub(crate) fn build_lambda_kernel(
         region_inputs,
         region_id,
     );
-    // XCR gemini for gemini: [bug/critical] `build_lambda_kernel` keys `KernelCacheKey`
-    // by `site_ftype.resolve_tvars()`, leaving `Type::Ref` unexpanded while
-    // `TypeRef::Eq`/`Ord`/`Hash` deliberately ignore `TypeRef::resolved` and compare
-    // only `(scope, name, params)`; `BoundKey::of`, `def_enclosing`,
-    // `body_fingerprint_bound`, `RegionPrint::of` (`CalleePrint`), and
-    // `instance_agrees` share the same unexpanded `Type::Ref` equality/ordering flaw.
-    // When a dynamic module reloads at the same `ModPath` redefining a local alias
-    // `type T` (e.g. `string` then `i64`), or when REPL `CFlag::ReplaceImports` rebinds
-    // an alias (`use core::Pos as T` then `use core::Number as T`), a later call to a
-    // persistent polymorphic function collides in `Emission::caches.kernels` before
-    // `formal_slots` and invokes the old ABI's compiled code on the new type, causing
-    // immediate `SIGABRT` misaligned pointer dereference, `SIGSEGV`, or silent value
-    // corruption. Key fusion caches and compare `instance_agrees` on expanded/frozen
-    // types (or assign a monotonic `atomic_id!` `TypeDefId` to `ResolvedRef` with
-    // eviction, since pointer-based `def_key()` can be reused after dynamic retirement)
-    // so distinct definitions never collide. probe:
-    // design/review-2026-12-12/repro/f-jit-typeref-abi-segfault.gx (f-jit-01)
-    // 2026-12-13 gemini: Introduced monotonic TypeDefId, definition-aware RefCmp
-    // comparison, and DefType/DefFnType/DefSlice wrappers across KernelCacheKey,
-    // BoundKey, BoundResolution, def_enclosing, callee_enclosing, CalleePrint,
-    // TypeMemo, and instance_agrees; pin: graphix-tests
-    // lang::modules::dynamic_reload_redefining_type_does_not_collide_in_jit_kernel_cache.
     let resolved_typ =
         triomphe::Arc::new(crate::typ::DefFnType::resolve(site_ftype, &ec.env));
     let print = ec.fusion.fingerprint(g, ec);
@@ -2261,27 +2187,6 @@ fn site_memory(
             NodeView::CallSite(cs) if is_self(cs) => {
                 (!tail_calls.contains(&n.spec().id)).then_some(NoLoop::Memory)
             }
-            // XCR gemini for gemini: [bug/critical] `lowering::site_memory` checks only
-            // materialized `MapQ`/`FoldQ` nodes and `CallSite::resolved_apply()`,
-            // ignoring `CallSite::deferred_collection(ctx)` created during runtime
-            // binds. Because `analysis::analyze` invokes `tail_loop_blocker` ->
-            // `site_memory` before `prepare_for_try_fuse` materializes deferred
-            // collections, a runtime-bound tail-recursive function containing
-            // `array::map`/`fold` is wrongly marked `tail_loop = true` (also falsely
-            // passing `#[tail_recursive]`) and compiled into a native tail loop that
-            // shares one `prev_len` state word, slot table, and `SelfBlock` root across
-            // all tail passes instead of per-activation state, causing interp-vs-JIT
-            // divergence (and letting `graphix_site_child_block` double-count
-            // `SELF_BLOCK_REACHED` so `FusedKernel::update` skips reclamation). Pass
-            // `ctx: &CompileCtx` into `site_memory` and return `Some(NoLoop::Memory)`
-            // whenever `cs.deferred_collection(ctx).is_some()`, and only increment
-            // `SELF_BLOCK_REACHED` in `graphix_site_child_block` when `v[words] !=
-            // gen`. probe:
-            // design/review-2026-12-12/repro/f-kernel-rt-tail-deferred-collection.gx
-            // (f-kernel-02)
-            // 2026-12-13 gemini: lowering::site_memory returns NoLoop::Memory when
-            // cs.deferred_collection(ec).is_some(); pins
-            // lang::cr_w2d::f_kernel_02_{rt_tail_deferred_collection,tail_recursive_refuses_deferred_collection}
             NodeView::CallSite(cs) if cs.deferred_collection(ec).is_some() => {
                 Some(NoLoop::Memory)
             }

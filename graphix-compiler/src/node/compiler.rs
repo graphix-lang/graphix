@@ -501,35 +501,6 @@ fn compile_kind(
         // produces a real `[error, null]` value, so it is an expression.
         ExprKind::Module { name, value } => match &**value {
             ModuleKind::Dynamic { .. } => {
-                // XCR gemini for gemini: [bug/high] `predeclared` asks whether any
-                // statement in the enclosing list declared `name`, while
-                // `module::declared_modules` skips `ExprKind::Select`,
-                // `ExprKind::Catch`, and `ExprKind::Seq` without visiting
-                // subexpressions that compile in the enclosing lexical scope (select
-                // scrutinee and guards, catch handler, seq/on/fresh trigger). A second
-                // `mod <name> dynamic` in any of those positions bypasses both
-                // `compile_block_children`'s duplicate check and
-                // `compile_module_inner`'s duplicate guard, compiling a second module
-                // at the exact same `scope.lexical` as an existing static or dynamic
-                // module; this allows mutating the first module's read-only `val`
-                // bindings via `<-` and injecting orphan trait impls such as `impl Eq`
-                // for its opaque abstract types. Teach `module::declared_modules` to
-                // visit enclosing-scope subexpressions of `Select`, `Catch`, and `Seq`,
-                // and consume or track compiled module paths so `compile_module_inner`
-                // unconditionally refuses any second module compiled at the same
-                // `scope.lexical`. probe:
-                // design/review-2026-12-12/repro/c-data-map-duplicate-dynmod-bypass.gx
-                // (c-data-map-01)
-                // 2026-12-13 gemini: Added Env::claim_predeclared_module to consume
-                // predeclarations once in compile_module_inner, unconditionally
-                // registering scope.lexical and refusing duplicate module definitions,
-                // and extended module::declared_modules to descend into Select.arg,
-                // CatchRole::Machine.manual, SeqKind::Fresh trigger, SeqMachine.pc, and
-                // SeqCapture; pins:
-                // lang::cr_w2a::{duplicate_dyn_mod_in_select_scrutinee_after_dyn_mod_refused,
-                // duplicate_dyn_mod_in_fresh_trigger_refused,
-                // duplicate_dyn_mod_in_own_source_refused,
-                // duplicate_dyn_mod_same_name_in_distinct_select_arms_ok}
                 let predeclared = ctx.env.list_declares_module(&scope.lexical, name);
                 compile_module(
                     ctx,

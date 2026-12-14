@@ -1175,28 +1175,6 @@ impl StructPatternNode {
                         .collect(),
                 )
             }
-            // XCR gemini for gemini: [bug/critical] `StructPatternNode::child_types`
-            // returns `Some([rep.clone()])` for `Self::Abstract` when `typ` is
-            // `Type::Set(_)`, short-circuiting `StructPatternNode::decided_children`
-            // before it can distribute across `typ.union_members` and join each
-            // matching member's `member_rep`. When `realign_decided` runs over a union
-            // of abstract types such as `[W<{a: i64, b: i64}>, W<{a: i64, b: i64, c:
-            // i64}>]` (with or without `null` or non-abstract alternatives), any nested
-            // partial struct pattern `{b, ..}` is realigned against an unbound
-            // placeholder `TVar` instead of the union of payload reps and keeps
-            // `AtLeast(1)` with field index `0`, causing runtime coverage holes (`no
-            // arm matches ...: a coverage hole in the check`) and silent bottom results
-            // in `select`, `let`, and lambda destructuring in both engines. Return
-            // `None` from `child_types` for `Self::Abstract` on `Some(Type::Set(_))`
-            // (keeping `rep.clone()` only for unbound `None`) so `decided_children`
-            // distributes over union members and joins payload reps. probe:
-            // design/review-2026-12-12/repro/c-pattern-abstract-union-realign.gx
-            // (c-pattern-04)
-            // 2026-12-13 gemini: Returned None from StructPatternNode::child_types for
-            // Self::Abstract on Some(Type::Set(_)) so decided_children distributes over
-            // abstract union members. Pins:
-            // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
-            // lang::cr_select_cast::abstract_union_realigns_nested_partial_struct.
             Self::Abstract { rep, .. } => {
                 let rep = match typ.deref_cloned() {
                     None => rep.clone(),
@@ -1621,52 +1599,6 @@ impl StructPatternNode {
         self.may_admit_memo(env, typ, &mut memo)
     }
 
-    // XCR gemini for gemini: [bug/critical] `StructPatternNode::may_admit_memo`
-    // and `StructPatternNode::part` (backing `matched_part`) ignore
-    // `StructWidth::Named`, causing JIT to silently delete matching `select`
-    // arms. When a partial struct pattern (`{ b, .. }`) is nested in a tuple,
-    // variant, or-pattern, struct, or array over a union of struct layouts
-    // (bypassing `Solving::one_layout`, which only checks top-level
-    // `Pat::Struct`), `StructPatternNode::realign_decided` sets
-    // `StructWidth::Named` and leaves `binds[k].1` at its initial index `0`.
-    // Repro: `let s: [{a: i64, b: i64}, {a: i64, b: i64, c: i64}] = {a: 1, b: 42};
-    // select (s, 0) { ({ b, .. }, _) => b, _ => 0 }`. The interpreter reads `"b"`
-    // by name and returns `42`, whereas `read_at` checks `binds[k].1 == at`
-    // (`0 == 1`, false for both members), so `may_admit` returns `false` and
-    // `emit_select_arms` drops arm 0 before `emit_composite_pattern_cond` can
-    // bail on `StructWidth::Named`, returning `0`. In `may_admit_memo`, return
-    // `true` from `read_at` when `matches!(width, StructWidth::Named(_))`; in
-    // `part`, check `fs.iter().any(|(f, _, _)| f == n)` for `StructWidth::Named`
-    // as `covers_inner` already does. (nd-01)
-    // 2026-12-10 gemini: Added StructWidth::admits_field and handled
-    // StructWidth::Named in StructPatternNode::may_admit_memo, part, and
-    // covers_inner so named-width struct patterns are not dropped by JIT.
-    // Regression tests: graphix-compiler
-    // node::pattern::tests::named_width_struct_pattern_admits_and_matches_parts
-    // and graphix-tests
-    // lang::cr_compiler_node::nested_partial_struct_named_width_matches_in_jit.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug] The
-    // single-struct fast path in `StructPatternNode::realign_decided`
-    // unconditionally overwrites `*width` with `StructWidth::Exact(fields.len())`
-    // without checking `width.admits(fields.len())` and bails when a field is
-    // absent instead of returning `Ok(())`, unlike the `union_members` + `taken`
-    // path directly below it. When an or-pattern mixing struct shapes is
-    // specialized to a single concrete struct (such as `{ a: x } | { a: _, b: x }`
-    // on `{ a: "oops", b: 42 }`), it widens `Exact(1)` to `Exact(2)` so the dead
-    // alternative matches and binds `x: i64` to a string — crashing the
-    // interpreter with a parse error while the fused JIT reads the raw `ArcStr`
-    // pointer as `i64` (ASLR heap address disclosure), producing wrong answers in
-    // both engines for compatible field types, or failing elaboration with `no
-    // such struct field` on programs `--check` accepted. Delete this fast path (or
-    // guard it with `width.admits(fields.len())` and field presence, returning
-    // `Ok(())` when not admitted) so single structs follow the same `taken` filter
-    // as unions. probe:
-    // design/review-2026-12-12/repro/x-xcr-data-nodes-realign-exact-width-jit.gx
-    // 2026-12-13 gemini: Deleted the single-struct fast path in
-    // StructPatternNode::realign_decided so single structs respect width.admits
-    // and field presence through the shared taken filter. Pins:
-    // node::pattern::tests::realign_decided_abstract_union_exact_width_and_any_named,
-    // lang::cr_select_cast::or_pattern_exact_struct_width_does_not_widen_to_two.
     fn may_admit_memo(&self, env: &Env, typ: &Type, memo: &mut PatMemo) -> bool {
         ensure_sufficient(|| {
             if self.holds_abstract() {
@@ -2974,25 +2906,6 @@ impl StructPatternNode {
         }
     }
 
-    // XCR claude for gemini: [bug/high] `StructPatternNode::delete` deletes select-arm
-    // pattern binds and `GXLambda` formals with `ctx.delete_binding` alone, omitting
-    // `ctx.forget_binding`, so their entries in `CompileCtx::bind_reads`,
-    // `connect_targets`, `batch_connect_targets`, and `static_callees` remain for the
-    // life of the program (`Catch::delete` has the same omission). Because
-    // `analysis::record_bind_reads` inserts select-pattern binds at every run-time bind
-    // (`analyze_bound_callee`) and `mark_connect_target` inserts every `<-`-written
-    // formal or pattern bind, steady recursion, collection-slot, or `fresh` churn leaks
-    // memory linearly without bound, and `Saved::take` cloning the grown `bind_reads`
-    // slows REPL and embedder compilation quadratically. Fold the metadata cleanup from
-    // `CompileCtx::forget_binding` into `CompileCtx::delete_binding` (or call
-    // `ctx.forget_binding(id)` alongside `ctx.delete_binding(id)` in
-    // `StructPatternNode::delete` and `Catch::delete`). probe:
-    // design/review-2026-12-12/repro/x-engine-collections-bind-reads-leak.py
-    // (x-engine-collections-01)
-    // 2026-12-13 gemini: Called ctx.forget_binding(id) alongside ctx.delete_binding(id)
-    // in StructPatternNode::delete so pattern and formal metadata do not leak across
-    // churn (Catch::delete half is in Wave 2-B). Pin:
-    // node::pattern::tests::struct_pattern_delete_forgets_binding_metadata.
     pub fn delete(&self, ctx: &mut ExecCtx<'_>) {
         self.ids(&mut |id| {
             ctx.delete_binding(id);
@@ -3166,25 +3079,6 @@ impl PatternNode {
     /// [`Self::bind_tentative`], whenever it runs.
     pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: Tag) {
         let took = self.guard_boundary();
-        // XCR gemini for gemini: [bug/high] `PatternNode::bind_event` unconditionally
-        // delivers quiet wake refreshes to select pattern binds via
-        // `ExecCtx::deliver_took` without checking `ctx.var_written`, and
-        // `callsite::publish_production` likewise omits a `ctx.var_written` check when
-        // standing quiet wake refreshes onto lambda formals. Unlike `Bind::update` and
-        // `ByRef::publish`, written select pattern binds and written lambda formals
-        // therefore lose their written value when an enclosing arm wakes, and
-        // `PatternNode::bind_event` even overwrites `ctx.event.variables` to silently
-        // drop a live same-cycle write (such as `*rx <- 99` arriving on the wake
-        // cycle). When `!tag.triggers() && !ctx.event.born()`, hold back quiet
-        // refreshes for any binding where `ctx.var_written(id)` and `rt.store` holds a
-        // non-bottom value (or `ctx.event.variables` already has a delivery), matching
-        // `Bind::update`. probe:
-        // design/review-2026-12-12/repro/c-node-mod-pattern-bind-wake-clobber.gx
-        // (c-node-mod-04)
-        // 2026-12-13 gemini: Preserved non-bottom stored values and live deliveries
-        // for ctx.var_written pattern binds on quiet wake refreshes in
-        // PatternNode::bind_event (callsite::publish_production half is in Wave 2-B).
-        // Pin: lang::cr_select_cast::pattern_bind_wake_preserves_written_value.
         let hold_written = !tag.triggers() && !ctx.event.born();
         self.structure_predicate.bind(v, &mut |id, v| {
             if hold_written
@@ -3421,25 +3315,6 @@ impl Pack for StructPatternNode {
         ensure_sufficient(|| self.encode_inner(buf))
     }
 
-    // XCR gemini for gemini: [bug/high] `StructPatternNode::decode` runs under
-    // `stack::ensure_sufficient` without any nesting depth cap, while
-    // `StructPatternNode` relies on the compiler-generated recursive `Drop` (and
-    // unguarded recursive walkers). Although `ti-33` rejected empty `Or` patterns, a
-    // crafted image with 400,000 nested 1-alt `Or` wrappers (~800 KB) decodes cleanly
-    // via `ensure_sufficient` and immediately aborts the runtime thread with a fatal
-    // stack overflow on `Drop` (including during failed-image rollback). Cap nesting
-    // depth in `StructPatternNode::decode_inner` (returning `PackError::InvalidFormat`
-    // above a bounded limit) and/or implement an iterative `Drop` for
-    // `StructPatternNode`. probe:
-    // design/review-2026-12-12/repro/x-xcr-image-ti33-pattern-drop-overflow.py
-    // (x-xcr-image-05)
-    // 2026-12-13 gemini: Replaced unwrap_or(v) fallback in object_decode with
-    // ok_or(PackError::InvalidFormat) so out-of-range ordinals fail decode cleanly.
-    // Pin: graphix-types image::test::out_of_range_object_ordinal_is_rejected.
-    // 2026-12-13 gemini: Correction: added MAX_STRUCT_PATTERN_DEPTH=1024 decode cap
-    // and iterative Drop for StructPatternNode in
-    // graphix-compiler/src/node/pattern.rs. Pin: graphix-compiler
-    // node::pattern::tests::struct_pattern_node_drops_iteratively_and_rejects_deep_decode.
     fn decode(buf: &mut impl bytes::Buf) -> Result<Self, PackError> {
         Self::decode_depth(buf, 0)
     }

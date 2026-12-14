@@ -2008,27 +2008,6 @@ impl Emission {
         by_kernel.len() + kernels.len() + self.names.funcs.len() + records
     }
 
-    // XCR gemini for gemini: [bug/high] `Emission::forget` evicts `caches.kernels`,
-    // `caches.by_kernel`, `records`, and `names.funcs` only when `dead` contains an
-    // entry's own `LambdaId` or a `LambdaId` in `BodyPrint::resolutions`, never
-    // evicting entries on a persistent function keyed by transient `QopCoverage`
-    // handler ids, retired `AbstractId`s (`id.name().is_none()`), or per-region
-    // `RegionLayout::Scoped` ids (which can never hit again after their region emits).
-    // Under steady dynamic-module reloads or repeated REPL/embedder compiles calling a
-    // persistent function through any of these keys, `Emission` retains every compiled
-    // `BodyRecord`, `CachedKernel`, `CachedBody`, and symbol name without bound,
-    // keeping `Arc::count(rec) > 1` so `Generation::sweep` cannot reclaim them and
-    // `Generation::mostly_dead` relocation is blocked. Drop `RegionLayout::Scoped`
-    // entries once their region emits (like parent records in `install_compiled`), and
-    // evict cached entries referencing retired `AbstractId`s or deleted `QopCoverage`
-    // handler `BindId`s during `Emission::forget` and reload cleanup. probe:
-    // design/review-2026-12-12/repro/f-jit-emission-cache-leak.py (f-jit-03)
-    // 2026-12-13 gemini: Emission::forget evicts RegionLayout::Scoped, retired
-    // AbstractId (aid.name().is_none()), and dead QopCover::Handled handlers/tops;
-    // pins
-    // fusion::emit::jit::tests::emission_forget_evicts_scoped_retired_abstract_and_dead_handlers_and_rolls_back_attempts
-    // and
-    // lang::cr_w2d::f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded
     /// Forget the kernels of the definitions in `dead`, kernels whose
     /// resolutions name one, their bodies and their records. A cached body
     /// that calls one keeps its code in its record tree.

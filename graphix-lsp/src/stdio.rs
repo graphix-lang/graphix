@@ -111,21 +111,6 @@ fn read_frame(
         }
     }
     let len = len.ok_or_else(|| invalid(&"a frame without a Content-Length"))?;
-    // XCR gemini for gemini: [bug/high] `read_frame` parses the client's
-    // `Content-Length` header into an unbounded `usize` and immediately calls
-    // `body.resize(len, 0)` with no maximum frame size check, and reads header lines
-    // via `r.read_line` with no line-length bound. A single malformed LSP header with
-    // `Content-Length: 9999999999999999999` panics the `lsp reader` thread with a
-    // `raw_vec` capacity overflow, while `Content-Length: 100000000000` immediately
-    // aborts `graphix lsp` with OOM `SIGABRT` before any body bytes arrive. Enforce a
-    // maximum frame length (returning `ErrorKind::InvalidData` before resizing `body`)
-    // and bound header line reads; probe:
-    // design/review-2026-12-12/repro/x-panics-lsp-content-length.sh (x-panics-06)
-    // 2026-12-13 gemini: Bounded LSP stdio header lines (MAX_HEADER_LINE = 8 KiB),
-    // header count (MAX_HEADERS = 64), and Content-Length (MAX_FRAME_BYTES = 64 MiB),
-    // and replaced eager body.resize with bounded incremental take().read_to_end()
-    // capped at INITIAL_BODY_RESERVE = 64 KiB. Pins: graphix-lsp
-    // stdio::tests::{rejects_oversized_content_length,rejects_oversized_header_line,rejects_too_many_headers,truncated_large_content_length_returns_eof_without_huge_alloc,reads_valid_frame}.
     if len > MAX_FRAME_BYTES {
         return Err(invalid(&format!(
             "frame Content-Length {len} exceeds maximum of {MAX_FRAME_BYTES} bytes"

@@ -183,23 +183,6 @@ impl EphemeralAbstract {
         eph
     }
 
-    // XCR claude for gemini: [bug/high] `EphemeralAbstract::add_owner` linearly scans
-    // and appends every `AbstractOwner` without pruning entries whose `def:
-    // Weak<ResolvedRef>` is dead, and `AbstractOwner::alive` remains true as long as
-    // the program's `InputHold` lives. When a block-scoped `Abstract` typedef is
-    // rebuilt repeatedly in a `fresh` block, collection slot, or rebound function body,
-    // `BlockTypes::declare` allocates a new `ResolvedRef` while each dead `Weak` pins
-    // its `ArcInner`, leaking memory without bound (~1.5 MB/s in `fresh`, +18 MB from
-    // 40k to 160k rebinds where a struct control stays flat) and degrading each compile
-    // to O(N^2) time. Prune dead `def` entries sharing an already-recorded `input` (or
-    // track live inputs separately from `Weak<ResolvedRef>` defs) in
-    // `EphemeralAbstract::add_owner` so `owners` stays bounded by live instances.
-    // probe: design/review-2026-12-12/repro/x-recursion-abstract-owner-growth.sh
-    // (x-recursion-02)
-    // 2026-12-13 gemini: Split EphemeralAbstract owners into EphemeralOwners { defs,
-    // inputs } and pruned dead Weak<ResolvedRef>/Weak<InputTables> in add_owner and
-    // alive; pin: graphix-types
-    // env::test::ephemeral_abstract_prunes_dead_defs_and_dedups_inputs.
     fn add_owner(&self, def: Weak<ResolvedRef>, input: Weak<InputTables>) {
         let mut owners = self.owners.write();
         owners.defs.retain(|w| w.strong_count() > 0);
@@ -271,29 +254,6 @@ impl AbstractRep {
         self.rep.replace_tvars(&self.formals(params))
     }
 
-    // XCR gemini for gemini: [bug/critical] `AbstractRep::widest` substitutes
-    // `Type::Any` into each formal's bound via `Type::replace_tvars` regardless of
-    // variance—turning `&mut 'b` into `&mut Any`, invariant `Box<'a>` into `Box<Any>`,
-    // and `fn('b) -> R` into `fn(Any) -> R`—and returns trait `Type::Ref` and
-    // `Type::Bound` constraints verbatim as value types, while
-    // `AbstractRep::widest_holds_each` checks `variance::covariant_in` only on
-    // `self.rep` and ignores formal bounds. Matching `Box(p)` or `b@ Box(_)` against
-    // `Any` therefore types `p` as `&mut Any`, letting `*p <- 42` or `*r <- "boom"`
-    // overwrite a typed `string` or `i64` variable and panic the JIT in
-    // `fusion::kernel`, while a trait bound like `type Box<'a: Sh> = Abstract<'a>`
-    // causes check-vs-build divergence (`no implementation of Sh for Sh`). Pass `env:
-    // &Env` to `AbstractRep::widest`, widen concrete bounds via
-    // `variance::held_at_every` while mapping `Type::Bound` and trait `Type::Ref`
-    // bounds to `Type::Any`, and require every formal bound in
-    // `AbstractRep::widest_holds_each` to be covariant in `formals` and satisfied by
-    // the widened parameters. probe:
-    // design/review-2026-12-12/repro/t-settle-abstract-widest-mut.gx (t-env-a-01)
-    // 2026-12-13 gemini: Passed env to AbstractRep::widest, widened concrete formal
-    // bounds iteratively via variance::held_at_every while mapping predicate/trait
-    // bounds to Type::Any, and required formal bounds in widest_holds_each to be
-    // covariant and satisfied by widened params; pins: graphix-types
-    // env::test::abstract_rep_widest_respects_variance_and_predicate_bounds and
-    // graphix-tests lang::modules::abstract_widest_forbids_mut_ref_write_through_any.
     /// The parameters of the widest instance: each formal's concrete bound
     /// widened by variance, or `Any` for predicate/trait bounds and unbounded
     /// formals. Every instance's parameters are inside them.
@@ -790,24 +750,6 @@ impl Pack for ScopeNames {
         self.site.encode(buf)
     }
 
-    // XCR gemini for gemini: [bug/high] `ScopeNames::decode` and
-    // `image::env::lexical_decode` restore session-image import tables and lexical
-    // views with `input: None`, omitting the `InputHold` identity that `nc-09`'s
-    // `Module::delete` -> `Env::clear_names_under` and `Env::displace_foreign` rely on.
-    // On a warm run loaded from a session image, deleting a static module sees
-    // `sn.input == None`, skips `Env::displace_foreign`, and permanently deletes the
-    // module's `ScopeNames`; any surviving sibling instance or escaped closure sharing
-    // that `scope.lexical` then fails at runtime bind with `<name> not defined` while
-    // cold runs succeed. Give each `ImageDecoder` a shared `InputHold` attached to
-    // decoded `Lexical` views and non-root `ScopeNames` so warm runs displace and sweep
-    // restored import tables identically to cold runs. probe:
-    // design/review-2026-12-12/repro/c-module-warm-image-delete-names.sh (t-env-a-05)
-    // 2026-12-13 gemini: Added a shared InputHold to ImageDecoder attached to decoded
-    // Lexical views and non-root ScopeNames (with root snapshot on '/') while leaving
-    // top-level Env::lexical.input None; pins: graphix-types
-    // image::env::tests::env_decode_attaches_shared_input_hold_for_displace_and_root
-    // and graphix-tests
-    // lang::image::warm_image_static_module_delete_preserves_scope_names.
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let imports = crate::shared_map::map_decode(buf, &mut |buf| {
             Ok((CompactString::decode(buf)?, ImportEntry::decode(buf)?))
@@ -878,22 +820,6 @@ impl TraitDef {
                 .any(|(i, a)| Some(i) != m.self_index && a.typ.mentions_self())
                 || m.typ.vargs.as_ref().is_some_and(|t| t.mentions_self())
                 || m.typ.bound_mentions_self()
-                // XCR gemini for gemini: [bug/high] `TraitDef::self_beyond_receiver`
-                // checks `m.typ.rtype.mentions_self_taken_in(env)` but omits
-                // `m.typ.throws.mentions_self_taken_in(env)`, even though
-                // `Type::self_taken_in` already inspects `throws` on nested function
-                // types. Calling a trait method whose `throws` type uses `self` in
-                // contravariant or invariant position (such as `Error<ErrChain<fn(self)
-                // -> i64>>`) on a union receiver therefore passes `--check` and fails
-                // during elaboration with a `throws` type mismatch. Add `||
-                // m.typ.throws.mentions_self_taken_in(env)` to
-                // `TraitDef::self_beyond_receiver`. probe:
-                // design/review-2026-12-12/repro/t-typ-mod-self-beyond-receiver-throws-divergence.gx
-                // (t-typ-mod-03)
-                // 2026-12-13 gemini: Added m.typ.throws.mentions_self_taken_in(env) to
-                // TraitDef::self_beyond_receiver; pins: graphix-types
-                // env::test::self_beyond_receiver_checks_throws and graphix-tests
-                // lang::modules::trait_self_in_throws_refused_on_union_receiver.
                 || m.typ.rtype.mentions_self_taken_in(env)
                 || m.typ.throws.mentions_self_taken_in(env)
         })
@@ -1712,8 +1638,6 @@ impl LoadToken {
 pub struct KeptTrait {
     /// The record, with the defaults its implementation compiled.
     def: Arc<TraitDef>,
-    /// An interface's, and the ones its splice into the body minted.
-    dispatchers: SmallVec<[BindId; 4]>,
     /// The impl entries the registry held for the record.
     impls: SmallVec<[Arc<ImplDef>; 2]>,
     /// The typedefs the signatures and the heads name, which a
@@ -1722,11 +1646,7 @@ pub struct KeptTrait {
 }
 
 impl KeptTrait {
-    fn new(
-        def: Arc<TraitDef>,
-        dispatchers: &[BindId],
-        impls: SmallVec<[Arc<ImplDef>; 2]>,
-    ) -> Self {
+    fn new(def: Arc<TraitDef>, impls: SmallVec<[Arc<ImplDef>; 2]>) -> Self {
         let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
@@ -1740,7 +1660,7 @@ impl KeptTrait {
             }
         }
         let _named = defs.drain().map(|(_, d)| d).collect();
-        Self { def, dispatchers: SmallVec::from_slice(dispatchers), impls, _named }
+        Self { def, impls, _named }
     }
 
     /// The bindings a call through one of the dispatchers reaches: the
@@ -1836,6 +1756,10 @@ pub struct Env {
     pub abstract_reps: TrackedMap<AbstractId, Arc<AbstractRep>>,
     /// Every trait's definition by identity; global.
     pub trait_defs: TrackedMap<TraitId, Arc<TraitDef>>,
+    /// Redeclaration generation per `(scope, name)` base `TraitId`; incremented
+    /// when a declaration is unrecorded so a redeclared trait never shares an id
+    /// with a deleted `KeptTrait`.
+    pub trait_gens: TrackedMap<TraitId, u32>,
     /// Dispatcher binding → the trait method it names; global.
     pub trait_methods: TrackedMap<BindId, TraitMethodRef>,
     /// Anchor binding → the trait it anchors (interface, spliced, or local); global.
@@ -1922,6 +1846,7 @@ impl Env {
             names: self.names.fork(),
             abstract_reps: self.abstract_reps.fork(),
             trait_defs: self.trait_defs.fork(),
+            trait_gens: self.trait_gens.fork(),
             trait_methods: self.trait_methods.fork(),
             trait_anchors: self.trait_anchors.fork(),
             impls: self.impls.fork(),
@@ -1950,6 +1875,7 @@ impl Env {
             names,
             abstract_reps,
             trait_defs,
+            trait_gens,
             trait_methods,
             trait_anchors,
             impls,
@@ -1973,6 +1899,7 @@ impl Env {
         self.names.join(names);
         self.abstract_reps.join(abstract_reps);
         self.trait_defs.join(trait_defs);
+        self.trait_gens.join(trait_gens);
         self.trait_methods.join(trait_methods);
         self.trait_anchors.join(trait_anchors);
         self.impls.join(impls);
@@ -3050,7 +2977,13 @@ impl Env {
         if self.lexical.typedefs.get(scope).and_then(|m| m.get(name.as_str())).is_some() {
             bail!("{name} is already defined as a type {}", in_scope(scope))
         }
-        let id = TraitId::of(scope, name);
+        let base = TraitId::of(scope, name);
+        let id = if CoreTrait::of_id(base).is_some() {
+            base
+        } else {
+            let epoch = self.trait_gens.get(&base).copied().unwrap_or(0);
+            TraitId::of_gen(scope, name, epoch)
+        };
         let path = ModPath(scope.append(name));
         if self.lexical.modules.contains(&path) {
             bail!("{name} is already defined as a module {}", in_scope(scope))
@@ -3144,24 +3077,6 @@ impl Env {
         Ok(def)
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::trait_extends` recurses through
-    // `TraitDef::supers` with no visited set and no `stack::ensure_sufficient`, relying
-    // on supertrait edges being acyclic. Because `TraitId::of` is deterministic and
-    // `Env::deftrait` only checks that each supertrait currently exists, declaring
-    // `d::A`, declaring `trait B: d::A {}`, dropping `d::A`, and redeclaring `trait A:
-    // B {}` at the same path builds a cycle `d::A -> B -> d::A` whose first
-    // `trait_extends` query overflows the stack and aborts `graphix-runtime`; even
-    // without cycles, a depth-`d` diamond takes O(2^d) time. Reject cyclic supertraits
-    // in `Env::deftrait` when `*sup == id || self.trait_extends(*sup, id)`, and
-    // traverse `supers` iteratively with a pooled `IntSet` visited set in
-    // `Env::trait_extends`. probe:
-    // design/review-2026-12-12/repro/t-env-a-trait-extends-cycle-overflow.sh
-    // (t-env-a-02)
-    // 2026-12-13 gemini: Rejected supertrait cycles in Env::deftrait (*sup == id ||
-    // self.trait_extends(*sup, id)) before mutating lexical.modules and rewrote
-    // Env::trait_extends iteratively with pooled IntSet<TraitId> visited set; pin:
-    // graphix-types
-    // env::test::deftrait_rejects_supertrait_cycle_and_trait_extends_handles_diamond.
     /// Whether a type that implements `sub` implements `sup`: they are
     /// one trait, or `sup` is a supertrait of `sub` at some depth.
     pub fn trait_extends(&self, sub: TraitId, sup: TraitId) -> bool {
@@ -3223,30 +3138,18 @@ impl Env {
         self.unrecord_trait(def)
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::unrecord_trait` removes `def.id` from
-    // `self.trait_defs` without clearing `self.impls[def.id]`. Because `TraitId::of` is
-    // deterministic, deleting a trait whose external `impl`s remain live and
-    // redeclaring a new trait at the same `(scope, name)` causes the redeclared trait
-    // to inherit the deleted trait's stale `ImplDef`s—producing silent dispatch to the
-    // old impl or a phantom default on unimplemented types, spurious `conflicting
-    // implementation` refusals when the new trait declares its own impl, and
-    // check-vs-elaboration mismatches (`has no method` or `ELAB-AUDIT
-    // instance-signature`) when method signatures differ. Clear
-    // `self.impls.remove(&def.id)` inside `Env::unrecord_trait` whenever
-    // `d.same_definition(def)` matches (`Env::keep_trait` already snapshots
-    // `self.impls` beforehand and `Saved::rollback` restores it on failed reloads).
-    // probe: design/review-2026-12-12/repro/t-env-b-unrecord-trait-leaks-impls.sh
-    // (t-env-b-02)
-    // 2026-12-13 gemini: Removed self.impls[def.id] inside Env::unrecord_trait when def
-    // matches trait_defs[def.id] so redeclared traits never inherit deleted traits'
-    // impls; pin: graphix-types
-    // env::test::unrecord_trait_clears_impls_for_redeclared_trait.
     /// Give the definition of record back where `def` is it, so another
     /// declaration of the trait registers as the first did.
     pub fn unrecord_trait(&mut self, def: &Arc<TraitDef>) {
         if self.trait_defs.get(&def.id).is_some_and(|d| d.same_definition(def)) {
             self.trait_defs.remove(&def.id);
             self.impls.remove(&def.id);
+            let base = TraitId::of(&def.scope, &def.name);
+            if CoreTrait::of_id(base).is_none() {
+                let next =
+                    self.trait_gens.get(&base).copied().unwrap_or(0).wrapping_add(1);
+                self.trait_gens.insert(base, next);
+            }
         }
     }
 
@@ -3258,25 +3161,6 @@ impl Env {
             .or_else(|| self.trait_defs.get(&id).cloned())
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::bound_dispatchers` always emits
-    // `def.anchor` from `Env::trait_defs`, and `Env::trait_of_binding` only scans
-    // `Env::trait_defs` for `TraitDef::ANCHOR`. In a static interface module (`.gxi` +
-    // `.gx`), `bind_sig` mints the interface anchor stored in `trait_defs` while
-    // compiling `.gx` splices the `trait` declaration under a fresh anchor stored in
-    // the body's lexical binds; `capture_id` rejects the mismatched interface anchor
-    // and `capture_impls` misses impls of the trait, so `Module::delete` ->
-    // `keep_trait` drops the trait and its impls while an escaped closure still needs
-    // them, breaking later run-time binds. Emit the active lexical view's binding at
-    // `(def.path, TraitDef::ANCHOR)` first in `Env::bound_dispatchers` (falling back to
-    // `def.anchor`), and record every anchor minted by `Env::deftrait` in a `BindId ->
-    // TraitId` table cleaned on release so `Env::trait_of_binding` recognizes
-    // interface, spliced, and kept anchors. probe:
-    // design/review-2026-12-12/repro/t-env-a-interface-trait-anchor-drop.sh
-    // (t-env-a-04)
-    // 2026-12-13 gemini: Tracked all minted trait anchors in Env::trait_anchors
-    // (relocated in images and cleaned on release/unbind) and emitted the active
-    // lexical anchor first in Env::bound_dispatchers; pin: graphix-types
-    // env::test::bound_dispatchers_and_trait_of_binding_handle_spliced_anchors.
     /// The dispatchers of the traits the signature `ft` names as a
     /// bound ([`Type::named_traits`]): a function whose types name a
     /// trait names them, and a declaration deleted while one does is kept
@@ -3293,6 +3177,7 @@ impl Env {
                     .get(&def.path)
                     .and_then(|b| b.get(TraitDef::ANCHOR))
                     .copied()
+                    .filter(|a| self.trait_anchors.get(a) == Some(&id))
                     .unwrap_or(def.anchor);
                 f(anchor)
             }
@@ -3345,34 +3230,23 @@ impl Env {
         }
     }
 
-    /// The deleted declaration of the trait `id` this view names: the
-    /// one whose dispatchers its bindings at the trait's path are.
+    /// The deleted declaration of the trait `id`, when function values still
+    /// keep it alive. Each redeclaration gets its own `TraitId`, so `id` names
+    /// that declaration uniquely from any caller's view.
     fn kept_trait(&self, id: TraitId) -> Option<&Arc<KeptTrait>> {
         if self.kept_traits.len() == 0 {
             return None;
         }
-        let named = |k: &KeptTrait| {
-            let binds = self.lexical.binds.get(&k.def.path);
-            let own = binds.and_then(|b| b.get(TraitDef::ANCHOR));
-            own.is_some_and(|id| k.dispatchers.contains(id))
-        };
-        let mut kept = self.kept_traits.iter().map(|(_, k)| k);
-        kept.find(|k| k.def.id == id && named(k))
+        self.kept_traits.iter().map(|(_, k)| k).find(|k| k.def.id == id)
     }
 
     /// The declaration `def` is about to be deleted and function values
-    /// name `named` among its `dispatchers`: each of those keeps the
+    /// name `named` among its dispatchers: each of those keeps the
     /// record and the impl entries the registry holds for it, and holds
     /// the bindings a call through it reaches ([`Lives::hold`]), until
     /// [`Self::release_dispatcher`]. An interface's splice into its body
     /// is kept with the interface's.
-    pub fn keep_trait(
-        &mut self,
-        lives: &Lives,
-        def: &Arc<TraitDef>,
-        dispatchers: &[BindId],
-        named: &[BindId],
-    ) {
+    pub fn keep_trait(&mut self, lives: &Lives, def: &Arc<TraitDef>, named: &[BindId]) {
         if named.is_empty() {
             return;
         }
@@ -3385,7 +3259,7 @@ impl Env {
                 };
                 let registered = self.impls.get(&def.id);
                 let impls = registered.iter().flat_map(|l| l.iter()).cloned().collect();
-                Arc::new(KeptTrait::new(record.clone(), dispatchers, impls))
+                Arc::new(KeptTrait::new(record.clone(), impls))
             }
         };
         for id in named {
@@ -3424,24 +3298,6 @@ impl Env {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::kept_impls_named` filters
-    // `self.kept_impls` solely by deterministic `k.im.trait_id == trait_id` without
-    // checking which `TraitDef` declaration (`TraitDef::anchor`) each `ImplDef`
-    // belonged to, leaving a gap in `ti-27`'s `Env::impls_all` isolation. Even when
-    // `self.impls` is empty, if a surviving closure `holder` keeps a deleted impl of
-    // deleted trait `T1` and calls a callback `g` defined under redeclared trait `T2`
-    // at the same `(scope, name)`, `Env::name_kept_impls` propagates `T1`'s kept impl
-    // into `g`'s view and `Env::impls_all` places it ahead of `T2`'s impl (and
-    // symmetrically leaks a deleted `T2` `KeptImpl` into `KeptTrait(T1)`), silently
-    // overriding `T2`'s impl or crashing `g` at runtime on signature mismatch. Record
-    // the owning `TraitDef::anchor` on `ImplDef` and filter `Env::kept_impls_named` to
-    // entries matching `self.trait_def(trait_id)`'s `anchor`. probe:
-    // design/review-2026-12-12/repro/t-env-b-kept-impls-cross-trait-leak.sh
-    // (t-env-b-03)
-    // 2026-12-13 gemini: Recorded ImplDef::trait_anchor (including in image codec and
-    // same_definition) and filtered Env::kept_impls_named / Env::impls_all to entries
-    // matching the active or kept trait's anchor; pin: graphix-types
-    // env::test::kept_impls_isolated_by_trait_anchor_across_redeclaration.
     /// The entries kept for `trait_id` (declaration `anchor`) this view names.
     fn kept_impls_named(
         &self,
@@ -3657,23 +3513,6 @@ impl Env {
         self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::head_abstract` and
-    // `Type::resolved_abstract` still expand at most one `Type::Ref` hop, a site missed
-    // by `nc-04`. Because an abstract type itself is already one `Type::Ref` hop, any
-    // alias `type Alias<'a> = Box<'a>; impl<'a> Cast for Alias<'a> {}` requires two
-    // hops and returns `None`, causing `Env::implements_type`, `Env::casts_type`,
-    // `Env::implements`, and `Env::register_impl` to return `false` whenever `params`
-    // holds an open or rigid variable—wrongly refusing valid `json::write_str`, `cast`,
-    // `Ord`, and `Eq` uses and causing `Impl::give_back` and `Module::delete` to
-    // misclassify remaining impls in `coretraits::drop_sites`. Loop through `Type::Ref`
-    // chains with a cycle guard in both `Type::resolved_abstract` and
-    // `Env::head_abstract`. probe:
-    // design/review-2026-12-12/repro/c-traits-head-abstract-alias.gx (c-traits-03)
-    // 2026-12-13 gemini: Looped through multi-hop Type::Ref chains and bound TVars with
-    // (TypeDefId, params) cycle guard and hop cap in Type::resolved_abstract and
-    // Env::head_abstract; pins: graphix-types
-    // env::test::resolved_and_head_abstract_follow_alias_chains_with_cycle_guard and
-    // graphix-tests lang::modules::cast_impl_on_multi_hop_abstract_alias_works.
     /// The abstract type an impl head names, through its typedef chain: two
     /// heads of different abstract types never overlap.
     fn head_abstract(&self, t: &Type) -> Option<AbstractId> {
@@ -3738,43 +3577,6 @@ impl Env {
         Some(Arc::new(list.iter().filter(|im| !self.impl_hidden(im)).cloned().collect()))
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::impls_all` leaks a redeclared trait's
-    // impls into a deleted `KeptTrait` and duplicates non-abstract `kept_impls`.
-    // Because `TraitId::of(scope, name)` is deterministic, deleting `trait T` (`T1`)
-    // captured in `kept_traits` and redeclaring `trait T` (`T2`) with impls in
-    // `self.impls[id]` causes `impls_all` under `T1`'s view to return `registered` when
-    // `own.is_empty()` or merge all non-abstract/distinct-abstract `T2` impls via
-    // `stands_for` (which only suppresses matching `head_abstract`), pairing `T1` with
-    // `T2`'s incompatible `ImplDef`s in `find_impl`; on live traits with `kept_impls`,
-    // `stands_for` also leaves duplicate overlapping non-abstract impls. When
-    // `let Some(k) = kept`, return `Some(Arc::new(k.impls.to_vec()))` without merging
-    // `self.impls`; for `kept_impls` on a live trait, suppress any `registered` entry
-    // overlapping an entry in `own`, not only `head_abstract`. (ti-27)
-    // 2026-12-10 gemini: Kept Env::impls_all isolated from self.impls when a view names
-    // a deleted KeptTrait, and suppressed any base impl overlapping an entry in
-    // kept_impls via Env::impl_overlaps (not only matching head_abstract); regression
-    // test: graphix-types
-    // env::test::impls_all_isolates_kept_trait_and_dedups_non_abstract_kept_impls.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [high/bug] `Env::heads_overlap`
-    // calls `Type::contains`, whose semantics change depending on ambient
-    // `bounds::with`: inside `bounds::with` it runs `Solving::attempt` (unifying shared
-    // cells across invariant positions), while outside `bounds::with` it falls back to
-    // `holds::holds`, which treats each occurrence of `Cell::Open` independently.
-    // During `typecheck1` elaboration and runtime (`bounds::with == None`),
-    // `Env::impls_all`'s `stands_for` filter (from `ti-27`) therefore evaluates
-    // `heads_overlap(Pair<'a, 'a>, Pair<i64, string>)` as `true` whenever a kept
-    // `impl<'a> T for Pair<'a, 'a>` is in `kept_impls`, suppressing a disjoint live
-    // `impl T for Pair<i64, string>` and causing `ELAB-AUDIT typecheck1 ... no
-    // implementation of T for Pair<i64, string>` after `typecheck0` accepted the call
-    // (confirmed via `graphix --no-cache debug --run /dev/null` with a live `impl T for
-    // Pair<i64, string>` and a kept `impl<'a> T for Pair<'a, 'a>`). Run the overlap
-    // check inside a local `bounds` solver whenever no ambient solver is active so
-    // `Env::heads_overlap` unifies shared cells consistently across check, elaboration,
-    // and runtime.
-    // 2026-12-13 gemini: Ran Env::heads_overlap through a local bounds::Solving::probe
-    // so shared variables across invariant positions unify consistently outside ambient
-    // bounds::with; pin: graphix-types
-    // env::test::heads_overlap_unifies_shared_vars_outside_bounds_solver.
     /// Every impl of `trait_id`, hidden ones included (see
     /// [`Self::impl_hidden`]). Kept impls of a deleted declaration the
     /// view names come before the registered ones of their heads.
@@ -4253,23 +4055,6 @@ impl Env {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::load_key` and `Env::declare_module_site`
-    // key `BlockRegistry::module_loads` and `module_load_owners` by
-    // `Env::module_load_place`, which calls `declaration_place` and embeds `ori.load`.
-    // Every reload of an outer dynamic module increments `ori.load` and mints a fresh
-    // key for each nested dynamic module; neither `Module::retire` nor `Module::delete`
-    // removes those keys, non-body-crossing nested dynamic modules never even register
-    // an owner in `module_load_owners`, and body-crossing ones attach to the enclosing
-    // program's live `InputHold`, leaking memory without bound (+16 MB in 15s under
-    // `--no-fusion`). Track `module_load_place` keys created under a dynamic load on
-    // `LoadToken` (or remove retired `place` keys from `BlockRegistry::module_loads`
-    // and `module_load_owners` in `Module::retire`/`Module::delete`) so retired loads
-    // reclaim their entries. probe:
-    // design/review-2026-12-12/repro/x-leaks-nested-dyn-module-loads.gx (x-leaks-07)
-    // 2026-12-13 gemini: Tracked nested dynamic module_load_places (suffixed by outer
-    // load.key) on LoadToken, called load_key with restored enclosing lexical env, and
-    // reclaimed retired places in Module::retire for all Retire variants; pin:
-    // graphix-types env::test::load_token_retire_reclaims_nested_module_load_places.
     /// A unique key for the next load of the dynamic module at `scope`,
     /// declared at `pos` in `ori`: no two loads share it, and a run makes
     /// each one again cold or warm.
@@ -4350,25 +4135,6 @@ impl Env {
         names.remove(scope);
     }
 
-    // XCR claude for gemini: [bug/critical] `Env::names_mut` and `Env::displace_names`
-    // exempt root scope `/` from per-input import tables, so `Env::import` (under
-    // `CFlag::ReplaceImports`) and `Env::import_glob` mutate global `Env::names["/"]`
-    // in place across REPL inputs and debugger commands. Because `LambdaDef` only
-    // snapshots `Lexical`, every later instance of an earlier function or `fresh` block
-    // recompiles its body against the mutated root imports while substituting the
-    // definition's original checked types—producing JIT raw-pointer arithmetic
-    // (`ArcStr` address + 1 returned as `i64`), `SIGABRT` in `graphix_shape_mismatch`,
-    // `fusion::kernel` slot-mismatch panics on `cast<T>`, silent wrong dispatch, glob
-    // ambiguity errors, and debugger `use` commands breaking the running program they
-    // watch. Give root scope `/` per-input displaced tables like every other scope (so
-    // earlier snapshots keep the root imports they were checked with), or have
-    // instances reuse their definition's resolved bindings. probe:
-    // design/review-2026-12-12/repro/x-scoping-later-use-rebinds-earlier-function.sh
-    // (x-scoping-02)
-    // 2026-12-13 gemini: Added per-input root scope '/' snapshots on InputTables
-    // (snapshotted at Env::enter_input, mirrored on root import/import_glob, read in
-    // displaced_at/lookup_in/completion_levels and preserved in interface_view); pin:
-    // graphix-types env::test::root_imports_snapshot_per_input_isolates_earlier_views.
     /// The table at `scope` to write, made where there is none: one at any
     /// scope but the root is the input's being compiled.
     fn names_mut(&mut self, scope: &ModPath) -> &mut ScopeNames {
@@ -4907,24 +4673,6 @@ impl Env {
         }
     }
 
-    // XCR gemini for gemini: [bug/high] `Env::rep_unchanged` compares only each formal's
-    // `TVar` and `rep` in its shape tuple, completely ignoring each formal's
-    // `Option<Type>` parameter bound. When an abstract type at the same `(scope, name)`
-    // is redeclared with different parameter bounds (for example in the REPL after
-    // shadowing via `use`, or in `debug` after deleting and redeclaring `mod m
-    // dynamic`), `Env::deftype_inner` accepts the redeclaration while keeping
-    // `old.params` in `self.abstract_reps`, allowing `type Box<'a: i64> = Abstract<'a>`
-    // to construct ill-bounded `Box("oops"): Box<string>` when `old` was unbound, or
-    // falsely refusing valid `Box("hello")` under `type Box<'a: string> = Abstract<'a>`
-    // with `i64 does not contain string` from the old definition. Include parameter
-    // bounds in `Env::rep_unchanged` so a bound change is refused just like a
-    // representation change. probe:
-    // design/review-2026-12-12/repro/t-env-b-rep-unchanged-ignores-bounds.sh
-    // (t-env-b-07)
-    // 2026-12-13 gemini: Included formal parameter bounds (and presence parity) in
-    // Env::rep_unchanged and checked unresolved_names across formal bounds in
-    // Env::check_abstract_rep; pin: graphix-types
-    // env::test::rep_unchanged_rejects_changed_parameter_bounds.
     /// Whether `params` and `rep` declare what `old` does: the formals by
     /// position, their bounds, then the body.
     fn rep_unchanged(
@@ -5297,6 +5045,7 @@ impl Env {
             names,
             abstract_reps,
             trait_defs,
+            trait_gens: _,
             trait_methods,
             trait_anchors,
             impls,
@@ -6585,7 +6334,7 @@ mod test {
             .unwrap();
         let view_t1_lexical = env.lexical();
         let disp1: Vec<BindId> = t1.dispatchers().collect();
-        env.keep_trait(&lives, &t1, &disp1, &disp1);
+        env.keep_trait(&lives, &t1, &disp1);
         env.undeftrait(&t1);
 
         let t2 = env
@@ -6600,7 +6349,7 @@ mod test {
                 ori.clone(),
             )
             .unwrap();
-        assert_eq!(t1.id, t2.id);
+        assert_ne!(t1.id, t2.id);
         let mk_impl = |env: &mut Env, scope_name: &str, target: Type| {
             let s = ModPath::from([scope_name]);
             let b = env.bind_variable(&s, "m", i64_ty.clone(), pos, ori.clone()).id;
@@ -6968,7 +6717,7 @@ mod test {
                 ori.clone(),
             )
             .unwrap();
-        assert_eq!(t1.id, t2.id);
+        assert_ne!(t1.id, t2.id);
         assert_ne!(t1.anchor, t2.anchor);
         assert!(
             env.find_impl(t2.id, &Type::Primitive(Typ::I64.into())).unwrap().is_none()
@@ -7341,11 +7090,29 @@ mod test {
         env.lexical.traits.get_mut_cow(&d).map(|m| m.remove_cow("A"));
         env.lexical.modules.remove_cow(&a.path);
 
-        let err = env
+        let a2 = env
             .deftrait(
                 &d,
                 &arcstr::literal!("A"),
                 &[b.id],
+                false,
+                iter::empty(),
+                None,
+                pos,
+                ori.clone(),
+            )
+            .unwrap();
+        assert_ne!(a.id, a2.id);
+        assert!(env.trait_extends(a2.id, b.id));
+        assert!(env.trait_extends(a2.id, a.id));
+        assert!(!env.trait_extends(b.id, a2.id));
+
+        let self_id = TraitId::of(&d, "SelfCycle");
+        let err = env
+            .deftrait(
+                &d,
+                &arcstr::literal!("SelfCycle"),
+                &[self_id],
                 false,
                 iter::empty(),
                 None,

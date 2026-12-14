@@ -292,21 +292,6 @@ fn def_is_recursive(env: &Env, def: &super::ResolvedRef) -> bool {
     go(env, def.def_key(), def.typ(), &mut LPooled::take(), &mut LPooled::take())
 }
 
-// XCR gemini for gemini: [bug/high] `Unfoldings::again` caps every typedef definition
-// pair `(def(t0), def(t1))` at `UNFOLDINGS = 1` active nesting even for non-recursive
-// parameterized typedefs (`type E<'a> = Error<'a>`). In `Type::diff_inner`, subtracting
-// `Error<E<E<`A>>>` and `Error<E<E<`B>>>` from `Error<E<E<[`A, `B]>>>` cuts off the
-// inner `(E, E)` and leaves the covered arm unsubtracted, so `Type::dispatch_arms_of`
-// emits a dead arm that `--check` accepts and elaboration refuses (`DIVERGENCE`); in
-// `Type::could_match_inner`, differently written paths to the same non-recursive
-// typedef miss the `tr0.name == tr1.name` shortcut and hit `Unfoldings::again`,
-// conservatively returning `Ok(true)`. Do not apply the `Unfoldings` cycle cutoff to
-// non-recursive typedefs (relying on `WALK_PAIRS` for non-recursive depth bounds), and
-// key `Type::could_match_inner`'s shortcut on `same_definition` rather than raw written
-// name equality. probe: design/review-2026-12-12/repro/t-setops-unfoldings-nonrec.gx
-// (t-setops-05)
-// 2026-12-13 gemini: Restricted Unfoldings::def_pair to recursive typedefs; pinned in
-// lang::cr_types::unfoldings_does_not_cut_nonrecursive_nested_typedefs
 /// How many unfoldings of one pair of definitions a walk's path may
 /// hold; the next is the pair met again. Types a walk builds as it goes (a
 /// union less each member in turn, parameters that grow) are new keys at
@@ -557,24 +542,6 @@ pub(super) fn renames(env: &Env, t0: &Type, t1: &Type) -> bool {
 }
 
 impl Type {
-    // XCR gemini for gemini: [bug/high] `Type::same_up_to_renaming` (used by
-    // `check_impl_head` and `Env::rep_unchanged`) fails on two valid equivalences: (1)
-    // `Identity::cells` compares `a.cell_above()` and `b.cell_above()` positionally via
-    // `self.all(&ca, &cb)` even though `Above` preserves written conjunct order,
-    // falsely rejecting `.gxi`/`.gx` impls with reordered bounds (`Number + Ordered` vs
-    // `Ordered + Number`) with a self-contradictory error; (2) `Identity::same_inner`
-    // matches `(Type::TVar(a), t)` and `(t, Type::TVar(a))` before `(Type::Ref(_), _) |
-    // (_, Type::Ref(_)) if self.expanding.is_some()`, never expanding transparent
-    // aliases like `type Id<'x> = 'x` against `'a` and falsely rejecting valid
-    // `.gxi`/`.gx` impls and dynamic abstract reloads. Compare `cell_above()`
-    // order-independently in `Identity::cells`, and expand `Type::Ref` when
-    // `self.expanding.is_some()` before returning `false` on an unbound `Type::TVar` in
-    // `Identity::same_inner`. probe:
-    // design/review-2026-12-12/repro/t-setops-same-renaming-bounds-alias.sh
-    // (t-setops-06)
-    // 2026-12-13 gemini: Added backtracking same_unordered for cell_above and Ref
-    // expansion against open TVar in same_up_to_renaming; verified
-    // t-setops-same-renaming-bounds-alias.sh
     /// Whether `self` and `other` are one type but for the names of their
     /// variables: each open cell of one pairs with one of the other
     /// throughout, under the same bounds, and a name means what its
@@ -899,22 +866,6 @@ impl<'a> Identity<'a> {
             t => Some(t.clone()),
         };
         let (Some(d0), Some(d1)) = (def(t0), def(t1)) else { return false };
-        // XCR gemini for gemini: [bug/critical] `Identity::expansions` keys cycle
-        // detection only on typedef definition pointers `(d0, d1)` (using `0` for
-        // non-`Ref` types) and returns `true` on any repeat, ignoring type parameters.
-        // For any nested parameterized typedef (`type Box<'a> = `B('a)`),
-        // `Type::same_up_to_renaming` hits `(def(Box), 0)` on the inner `Box` and
-        // falsely equates `Box<Box<string>>` with `` `B(`B(i64)) ``, letting mismatched
-        // `.gxi`/dynamic-`sig` impl bounds pass `check_impl_head` (and changed dynamic
-        // abstract representations pass `Env::rep_unchanged`), passing `--check` and
-        // `--expand` before failing at runtime bind. Key `Identity::expanding` on both
-        // definition pointers and parameter lists compared under active `self.pairs`,
-        // returning `false` on budget overflow rather than assuming equality. probe:
-        // design/review-2026-12-12/repro/t-setops-expansions-unsound.gx (t-setops-01)
-        // 2026-12-13 gemini: Keyed Identity::expanding by both typedef definition ids
-        // and parameter lists matched under active Pairing::Strict with MAX_EXPANSIONS
-        // cap returning false; pin: graphix-types
-        // typ::setops::tests::same_up_to_renaming_distinguishes_nested_parameterized_typedefs.
         if let Some(met) = &self.expanding {
             let mut found = NodePairs::default();
             let seen = met.iter().any(|m| {
@@ -1154,45 +1105,6 @@ impl<'a> Identity<'a> {
         backtrack(self, a, b, 0, &mut used)
     }
 
-    // XCR gemini for gemini: [bug/critical] Entering `(Type::Fn(f0), Type::Fn(f1))` in
-    // `Identity::same_inner` enables `self.pairs = Some(...)` without restricting
-    // `Identity::cells` to `f0`/`f1`'s own bound quantifiers. Under
-    // `Pairing::ByPosition` (`union_identical`, hit by `join_flows`, `TVar::add_lower`,
-    // and `diff_inner`), distinct rigid enclosing `Level::Def` variables `'a`, `'b`
-    // both have `is_generic() == false` and alpha-pair, silently dropping `fn() -> 'b`
-    // (and `Pairing::Collapsing` still pairs distinct outer `Generic`/`Written` cells).
-    // Repro: `let bad = 'a: Any, 'b: Any |f: fn() -> 'a, g: fn() -> 'b| { let xs =
-    // [f, g]; select xs { [_, h] => h(), _ => f() } }; let s: string = bad(|| "hi",
-    // || 42)` passes `--check` and `--expand` then fails at runtime bind (`fn() ->
-    // string` vs `fn() -> i64`). Restrict `(Type::Fn, Type::Fn)` alpha-pairing to
-    // cells quantified by `f0`/`f1` themselves; never pair distinct `is_rigid()`,
-    // `Level::Def`, `Level::Top`, or `Level::Written` cells. (ti-07)
-    // 2026-12-10 gemini: Split Pairing::Renaming for same_up_to_renaming; in
-    // Identity::cells for ByPosition/Collapsing, never pair distinct rigid, Level::Top,
-    // Level::Def, or Level::Written cells, and check outer FnType quantifier membership
-    // parity. Tests:
-    // typ::setops::tests::fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells,
-    // lang::types::{enclosing_rigid_fn_vars_do_not_collapse_in_union,
-    // top_level_fn_vars_do_not_collapse_in_union}.
-    // 2026-12-12 gemini: Reopened in 2026-12-12 review: [critical/bug] Incomplete fix for
-    // `ti-07`: `Identity::same_inner` skips setting `self.fn_quants` whenever
-    // `f0.quantifiers.is_empty()` (every nested/monomorphic `Type::Fn`), and `Identity::cells`
-    // checks membership parity (`q0.contains(&a.name) != q1.contains(&b.name)`) instead of
-    // requiring both cells to be quantified by `f0`/`f1`. Non-rigid `Level::Generic` variables
-    // from an enclosing function or signature therefore still alpha-pair under
-    // `Pairing::ByPosition` and `Pairing::Collapsing`: `Solving::finish` (`join_flows` ->
-    // `union_identical`) collapses `[fn() -> 'a, fn() -> 'b]` into `fn() -> 'a` so valid
-    // programs fail at runtime bind, and `Above::add_declared`/`new_conjuncts` drop `fn(x: 'b)
-    // -> i64` conjuncts so valid calls are refused while invalid calls violating the dropped
-    // bound pass `--check`. Always populate `self.fn_quants` (tracking quantified cell
-    // addresses) on `(Type::Fn, Type::Fn)`, require both cells to belong to `f0`/`f1`'s own
-    // quantifiers in `Identity::cells`, and use `strictly_identical` in
-    // `Above::add_declared`/`new_conjuncts`. probe:
-    // design/review-2026-12-12/repro/x-xcr-relations-ti07-outer-generic-fn-collapse.gx
-    // 2026-12-13 gemini: Tracked quantified cell addresses in Identity::fn_quants, required
-    // both cells to be fn-quantified in Identity::cells, and used strictly_identical in
-    // Above::add_declared/new_conjuncts; pinned in
-    // lang::cr_types::outer_generic_fn_vars_do_not_collapse_in_union
     fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
         let (x, y) = (a.cell_addr(), b.cell_addr());
         let Some(pairs) = &mut self.pairs else {
@@ -2318,23 +2230,6 @@ impl Type {
         Ok((!widened).then_some(d))
     }
 
-    // XCR gemini for gemini: [bug/high] `Type::diff_one_part` only subtracts a single
-    // differing coordinate whose type is a union (`union_parts` is `Some`) with
-    // verbatim residual members (`each_member_of`) and bails out when multiple
-    // coordinates differ; `Held::of_inner` also omits `Error`, `Array`, `List`, `Map`,
-    // `ByRef`, `Bottom`, and `App`, and `Type::diff_inner` checks `Type::Primitive(p)
-    // if p.is_empty()` instead of `is_empty_ty` for `Map`/`Array`/`List`/`Error`.
-    // Covered product members involving `Error` payloads (`(Error<[`A, `B]>, i64)`),
-    // nested products, or multi-axis products are left unsubtracted by
-    // `Type::dispatch_arms_of` during `--check` while elaboration (`bounds::select`)
-    // subtracts them accurately, producing check-vs-build `DIVERGENCE`. Generalize
-    // `Type::diff_one_part` to recurse into `Error`/product coordinates and multi-axis
-    // products (or share `bounds::select`'s subtraction with `Type::dispatch_arms_of`),
-    // use `is_empty_ty` in `diff_inner`, and extend `Held::of_inner`. probe:
-    // design/review-2026-12-12/repro/t-setops-diff-product-elab-audit.gx (t-setops-04)
-    // 2026-12-13 gemini: Generalized diff_one_part to Error/nested/multi-axis products,
-    // used is_empty_ty in diff_inner, and extended Held::of_inner; pinned in
-    // lang::cr_types::diff_product_subtracts_error_payloads_and_nested_products
     /// The tuple, struct or variant `self` less `t`, a product of its
     /// shape, where every position but one is held by `t`'s
     /// ([`held_by_shape`]) and a union there loses whole members to `t`'s
@@ -2556,21 +2451,6 @@ impl Held<'_> {
             {
                 self.of(t0, &filled)
             }
-            // XCR gemini for gemini: [bug/high] `Held::of_inner` unfolds `t0 @
-            // Type::Ref(_)` via `lookup_ref_with` without charging
-            // `self.hist.pairs.unfold()` (unlike `Held::read_through` for `t1`), and
-            // `Held::memo` keys only on raw `Gc` pointer `(NodeKey, NodeKey)`. Because
-            // `lookup_ref_with` allocates fresh `Gc<TypeRef>` nodes when substituting
-            // parameterized typedefs, `Held::memo` misses on every revisit and a
-            // depth-N parameterized typedef DAG triggers O(2^N) unfoldings with no
-            // budget cap, hanging `--expand`/build. Charge `self.hist.pairs.unfold()`
-            // before expanding `t0 @ Type::Ref` in `Held::of_inner` (mirroring
-            // `Held::read_through`) and key `Held::memo` structurally (e.g. via
-            // `RefHist::ref_id`). probe:
-            // design/review-2026-12-12/repro/t-setops-held-exponential.gx (t-setops-03)
-            // 2026-12-13 gemini: Charged pairs.unfold() before unfolding t0 @ Type::Ref
-            // in Held::of_inner and keyed Held::memo structurally via HeldKey; verified
-            // t-setops-held-exponential.gx
             (Some(t0 @ Type::Ref(_)), Some(t1)) => {
                 if !product(&t1) && identical_normal(&t0, &t1) {
                     return true;

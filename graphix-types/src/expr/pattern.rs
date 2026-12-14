@@ -22,26 +22,6 @@ use smallvec::{SmallVec, smallvec};
 use std::{cell::Cell, fmt};
 use triomphe::Arc;
 
-// XCR gemini for gemini: [bug/high] `StructurePattern` derives `Pack` with no nesting
-// depth cap and no `stack::ensure_sufficient`, and lacks a stack-guarded `Drop`.
-// Because `ExprKind::decode` decodes `StructurePattern` directly inside
-// `Expr::syntax_decode`, deeply nested pattern wrappers (e.g. `StructurePattern::Or` at
-// 2 bytes per level) bypass `ExprDepthGuard` and abort `graphix` with a native stack
-// overflow (`SIGABRT`) on a ~120 KB crafted session image instead of returning
-// `PackError::InvalidFormat` and falling back to cold compile. Hand-implement `Pack`
-// for `StructurePattern` with a nesting depth cap and periodic
-// `stack::ensure_sufficient` matching `Expr::syntax_decode`, and add a stack-guarded
-// `Drop` matching `Expr::drop`. probe:
-// design/review-2026-12-12/repro/t-expr-core-pattern-decode-stack-overflow.py
-// (t-expr-core-01)
-// 2026-12-13 gemini: Added iterative Drop for Origin walking parent Arc chain in
-// graphix-types/src/expr/mod.rs. Pin: graphix-types
-// expr::origin_drop_tests::deep_origin_drops_iteratively.
-// 2026-12-13 gemini: Correction: hand-implemented Pack for StructurePattern with
-// MAX_PATTERN_DECODE_DEPTH=1024 + with_decode_depth + prealloc cap + non-empty Or +
-// iterative Drop in graphix-types/src/expr/pattern.rs (and iterative Drop for Origin in
-// expr/mod.rs). Pin: graphix-types
-// expr::pattern::tests::structure_pattern_drops_iteratively_and_rejects_corrupt_pack.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StructurePattern {
     Ignore,
