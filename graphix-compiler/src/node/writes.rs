@@ -405,52 +405,103 @@ impl<'a> Writes<'a> {
             }
             ExprKind::SeqMachine(m) => {
                 self.expr(&m.pc);
+                let nscopes = m.scopes.len().max(1);
                 let mut m_bounds: SmallVec<[LPooled<Vec<CompactString>>; 2]> =
-                    SmallVec::with_capacity(m.scopes.len().max(1));
-                for _ in 0..m.scopes.len().max(1) {
+                    SmallVec::with_capacity(nscopes);
+                let mut m_globs: SmallVec<[usize; 2]> = SmallVec::from_elem(0, nscopes);
+                for _ in 0..nscopes {
                     m_bounds.push(LPooled::take());
                 }
+                let mut active: SmallVec<[usize; 8]> = SmallVec::from_iter([0usize]);
+                let mut cur_scope = 0usize;
+                let saved_globs = self.nested_globs;
+                let saved_shadowed = self.shadowed.len();
+                let enter_scope = |w: &mut Self,
+                                   s: usize,
+                                   m_bounds: &[LPooled<Vec<CompactString>>],
+                                   m_globs: &[usize]| {
+                    for n in m_bounds[s].iter() {
+                        *w.shadow.entry(n.clone()).or_insert(0) += 1;
+                    }
+                    w.nested_globs += m_globs[s];
+                };
+                let exit_scope = |w: &mut Self,
+                                  s: usize,
+                                  m_bounds: &[LPooled<Vec<CompactString>>],
+                                  m_globs: &[usize]| {
+                    for n in m_bounds[s].iter() {
+                        if let Some(c) = w.shadow.get_mut(n) {
+                            *c -= 1;
+                        }
+                    }
+                    w.nested_globs -= m_globs[s];
+                };
                 for step in m.steps.iter() {
-                    self.scoped(|w| {
-                        let mut s = step.scope as usize;
+                    let target = step.scope as usize;
+                    if target != cur_scope {
+                        let mut path: SmallVec<[usize; 8]> = SmallVec::new();
+                        let mut s = target;
                         loop {
-                            for n in m_bounds[s].iter() {
-                                w.nearer(n.clone());
-                            }
+                            path.push(s);
                             if s == 0 {
                                 break;
                             }
                             s = m.scopes[s] as usize;
                         }
-                        let dst = &mut m_bounds[step.scope as usize];
-                        for e in step.items.iter() {
-                            writes_step();
-                            match &e.kind {
-                                ExprKind::Use { names, .. } => {
-                                    for item in names.iter() {
-                                        match item.bound_name() {
-                                            None => w.nested_globs += 1,
-                                            Some(local) => {
-                                                let local: CompactString = local.into();
-                                                dst.push(local.clone());
-                                                w.nearer(local);
-                                            }
+                        path.reverse();
+                        let common = active
+                            .iter()
+                            .zip(path.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        while active.len() > common {
+                            let popped = active.pop().unwrap();
+                            exit_scope(self, popped, &m_bounds, &m_globs);
+                        }
+                        for &pushed in &path[common..] {
+                            enter_scope(self, pushed, &m_bounds, &m_globs);
+                            active.push(pushed);
+                        }
+                        cur_scope = target;
+                    }
+                    for e in step.items.iter() {
+                        writes_step();
+                        match &e.kind {
+                            ExprKind::Use { names, .. } => {
+                                for item in names.iter() {
+                                    match item.bound_name() {
+                                        None => {
+                                            self.nested_globs += 1;
+                                            m_globs[cur_scope] += 1;
+                                        }
+                                        Some(local) => {
+                                            let local: CompactString = local.into();
+                                            *self
+                                                .shadow
+                                                .entry(local.clone())
+                                                .or_insert(0) += 1;
+                                            m_bounds[cur_scope].push(local);
                                         }
                                     }
                                 }
-                                ExprKind::Bind(b) => {
-                                    w.expr(e);
-                                    b.pattern.with_names(&mut |n| {
-                                        let n: CompactString = n.as_str().into();
-                                        dst.push(n.clone());
-                                        w.nearer(n);
-                                    });
-                                }
-                                _ => w.expr(e),
                             }
+                            ExprKind::Bind(b) => {
+                                self.expr(e);
+                                b.pattern.with_names(&mut |n| {
+                                    let n: CompactString = n.as_str().into();
+                                    *self.shadow.entry(n.clone()).or_insert(0) += 1;
+                                    m_bounds[cur_scope].push(n);
+                                });
+                            }
+                            _ => self.expr(e),
                         }
-                    });
+                    }
                 }
+                while let Some(popped) = active.pop() {
+                    exit_scope(self, popped, &m_bounds, &m_globs);
+                }
+                debug_assert_eq!(self.nested_globs, saved_globs);
+                debug_assert_eq!(self.shadowed.len(), saved_shadowed);
             }
             ExprKind::Module { value, .. } => {
                 if let ModuleKind::Dynamic { source, .. } = &**value {

@@ -68,7 +68,7 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
         assert!(mode.node_walk() || ctx.rt.control().invocations().1 > 0);
         ctx.shutdown().await;
     }
-    let cases: [(&str, &[i64], (usize, usize), (usize, usize)); 3] = [
+    let cases: [(&str, &[i64], (usize, usize), (usize, usize)); 4] = [
         (
             r#"{
             let step = 0;
@@ -81,6 +81,21 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
             #[native] f(0, step - step)
         }"#,
             &[0],
+            (0, 0),
+            (0, 0),
+        ),
+        (
+            r#"{
+            let step = 0;
+            step <- select step { s if s < 3 => s + 1, _ => never() };
+            let f = |x: i64, d: i64| select x {
+                0 => 0,
+                _ if { (10 /? (d - d))$; false } => 1,
+                _ => d
+            };
+            #[native] f(1, step)
+        }"#,
+            &[0, 1, 2, 3],
             (0, 4),
             (0, 4),
         ),

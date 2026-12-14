@@ -167,7 +167,7 @@ run!(
 // A union receiver is not a constructor.
 run!(
     collection_union_receiver_rejected,
-    refused("null has no implementation of Collection::map"),
+    refused("[null, Array<i64>] has no implementation of Collection::map: a constructor trait requires one type constructor"),
     "/test.gx" => r#"
         use Collection::*;
         let x: [Array<i64>, null] = [1, 2];
@@ -930,7 +930,7 @@ run!(
 
 run!(
     zero_is_a_number,
-    refused("the type 'a must be known here"),
+    refused("a value here is used as Number and as string, and no value is both"),
     "/test.gx" => r#"
         let z: string = math::zero();
         let result = z

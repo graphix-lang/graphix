@@ -381,6 +381,9 @@ pub struct Known {
     /// from, a cell whose use produces into it (a select's scrutinee for
     /// its binds). What could ever reach a cell is read here alone.
     pub(crate) from: SmallVec<[TVar; 1]>,
+    /// Populated once `from` grows past 15 entries so membership checks stay O(1).
+    #[trace(ignore)]
+    from_addrs: Option<Box<AHashSet<usize>>>,
     /// A scheme's variable: each use of the scheme takes a copy, and
     /// nothing fixes it.
     pub(crate) quantified: bool,
@@ -408,6 +411,33 @@ pub struct Known {
 }
 
 impl Known {
+    fn has_from(&self, addr: usize) -> bool {
+        match &self.from_addrs {
+            Some(set) => set.contains(&addr),
+            None => self.from.iter().any(|u| u.cell_addr() == addr),
+        }
+    }
+
+    fn push_from(&mut self, u: TVar) {
+        if let Some(set) = &mut self.from_addrs {
+            set.insert(u.cell_addr());
+        } else if self.from.len() >= 15 {
+            let mut set: AHashSet<usize> =
+                self.from.iter().map(|x| x.cell_addr()).collect();
+            set.insert(u.cell_addr());
+            self.from_addrs = Some(Box::new(set));
+        }
+        self.from.push(u);
+    }
+
+    fn pop_from(&mut self) {
+        if let Some(u) = self.from.pop()
+            && let Some(set) = &mut self.from_addrs
+        {
+            set.remove(&u.cell_addr());
+        }
+    }
+
     /// Whether this records nothing but the cells flowing in: a cell the
     /// solver only saw a flow reach, no cell of a check's.
     fn only_from(&self) -> bool {
@@ -415,6 +445,7 @@ impl Known {
             feeders,
             sinks,
             from: _,
+            from_addrs: _,
             quantified,
             demanded,
             made,
@@ -868,6 +899,8 @@ pub struct Solving {
     /// own solver (`places`): one that asks a question of two types
     /// stands at no expression.
     made_at: Vec<Option<Made>>,
+    /// Cells that have had at least one `Use` recorded on them.
+    with_uses: Vec<TVar>,
     /// Signatures called in `call_at` while any type-directed cell exists,
     /// consulted only on a ⊥ type-directed refusal so the error names the
     /// result or parameter to annotate.
@@ -885,6 +918,8 @@ pub struct Solving {
     /// copy.
     singles: Vec<TVar>,
     selects: Vec<select::Select>,
+    /// Undo log for mutations to existing `selects` entries during speculative `trying`.
+    select_undo: Vec<select::SelectUndo>,
     /// Indices into `selects` that may still have open unquantified cells
     /// deeper than depth 0 for `given_late`.
     late_selects: Vec<usize>,
@@ -892,6 +927,7 @@ pub struct Solving {
     /// (both subtyping flows and `Use` outputs), keeping `from` so outer-fed
     /// quantification and `waiting` propagation can start from it directly.
     shallow_to_deep: AHashMap<usize, (TVar, SmallVec<[TVar; 2]>)>,
+    shallow_to_deep_edges: AHashSet<(usize, usize)>,
     /// Minimum cell depth owned by the currently executing `fix_scope`.
     fixing_min: u32,
     /// Cells newly quantified by the currently closing `generalize` call,
@@ -903,7 +939,8 @@ pub struct Solving {
     /// `from` so `from.upper` omits `to`; and those recorded during an attempt
     /// for rollback.
     shallow_flow: AHashMap<usize, SmallVec<[TVar; 2]>>,
-    shallow_flowed: Vec<usize>,
+    shallow_flow_edges: AHashSet<(usize, usize)>,
+    shallow_flowed: Vec<(usize, usize)>,
     /// Outer-to-copy edges wired during instantiation whose outer source
     /// already holds arrivals to replay into the copy on the next solve step.
     pending_replay: SmallVec<[(Type, TVar); 4]>,
@@ -1060,7 +1097,7 @@ impl Kept {
                 Some(Added::Sink)
             }
             Kept::From(u) => {
-                c.solving.get_or_insert_default().from.push(u);
+                c.solving.get_or_insert_default().push_from(u);
                 Some(Added::From)
             }
             Kept::Use(u, met, made) => {
@@ -1582,8 +1619,13 @@ impl Solving {
             }
             return WriteOutcome::Skipped;
         }
+        let first_use = matches!(&k, Kept::Use(..))
+            && c.solving.as_ref().is_none_or(|s| s.uses.is_empty());
         let added = k.make(&mut c);
         drop(c);
+        if first_use {
+            self.with_uses.push(v.clone());
+        }
         if let Some(what) = added {
             self.note(v, what)
         }
@@ -1604,6 +1646,7 @@ impl Solving {
             held,
             cells,
             made_at,
+            with_uses,
             called,
             has_type_directed,
             places: _,
@@ -1611,12 +1654,15 @@ impl Solving {
             deferred: _,
             singles,
             selects,
+            select_undo: _,
             late_selects,
             shallow_to_deep,
+            shallow_to_deep_edges: _,
             fixing_min: _,
             closing: _,
             closing_touched: _,
             shallow_flow,
+            shallow_flow_edges: _,
             shallow_flowed: _,
             pending_replay,
             draining_replay: _,
@@ -1681,6 +1727,7 @@ impl Solving {
         self.held.extend(held);
         self.cells.extend(cells);
         self.made_at.extend(made_at);
+        self.with_uses.extend(with_uses);
         self.called.extend(called);
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
@@ -1689,7 +1736,7 @@ impl Solving {
             let e =
                 self.shallow_to_deep.entry(k).or_insert_with(|| (from, SmallVec::new()));
             for v in vs {
-                if !e.1.iter().any(|w| w.same_cell(&v)) {
+                if self.shallow_to_deep_edges.insert((k, v.cell_addr())) {
                     e.1.push(v);
                 }
             }
@@ -1697,7 +1744,7 @@ impl Solving {
         for (k, vs) in shallow_flow {
             let e = self.shallow_flow.entry(k).or_default();
             for v in vs {
-                if !e.iter().any(|w| w.same_cell(&v)) {
+                if self.shallow_flow_edges.insert((k, v.cell_addr())) {
                     e.push(v);
                 }
             }
@@ -1817,10 +1864,12 @@ impl Solving {
         let shallow_flowed = self.shallow_flowed.len();
         let pending_replay = self.pending_replay.len();
         let kept = self.kept.len();
-        let (cells_mark, made_at_mark) = (self.cells.len(), self.made_at.len());
+        let (cells_mark, made_at_mark, with_uses_mark) =
+            (self.cells.len(), self.made_at.len(), self.with_uses.len());
         let (called_mark, singles_mark) = (self.called.len(), self.singles.len());
         let (selects_mark, late_selects_mark) =
             (self.selects.len(), self.late_selects.len());
+        let select_undo_mark = self.select_undo.len();
         let (compared_mark, compared_kinds_mark) =
             (self.compared.len(), self.compared_kinds.len());
         let (asked_mark, judged_mark, strips_mark) =
@@ -1832,7 +1881,7 @@ impl Solving {
         self.attempts += 1;
         let fits = f(self).is_ok();
         self.attempts -= 1;
-        // CR gemini for gemini: [bug/critical] `Solving::trying` fails to roll back
+        // XCR gemini for gemini: [bug/critical] `Solving::trying` fails to roll back
         // `Kept::Met`, `Kept::Use`, `Kept::Made`, `Kept::Demanded`, and `selects`
         // hit/routing mutations because `Kept::added` returns `None` for those variants
         // and `selects` is untracked. During a failed speculative probe (such as in
@@ -1853,6 +1902,10 @@ impl Solving {
         // typ::bounds::tests::trying_rolls_back_met_use_made_demanded and
         // lang::cr_types::bounds_trying_rolls_back_met_field_use_refused); remaining
         // SelectUndo rollback for bounds/select.rs wires right after Wave 1-C merges.
+        // 2026-12-13 gemini: Wired SelectUndo rollback between bounds/mod.rs
+        // (Solving::trying) and bounds/select.rs (select_route_at, select_scrutinee,
+        // select_wait); pinned in
+        // typ::bounds::select::tests::trying_rolls_back_select_hits_and_waiting.
         if !(fits && keep) {
             self.kept.truncate(kept);
             self.pending_replay.truncate(pending_replay);
@@ -1863,10 +1916,16 @@ impl Solving {
             self.unfolded.truncate(unfolded);
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
+            self.with_uses.truncate(with_uses_mark);
             self.called.truncate(called_mark);
             self.singles.truncate(singles_mark);
             self.selects.truncate(selects_mark);
             self.late_selects.truncate(late_selects_mark);
+            let undone: SmallVec<[select::SelectUndo; 4]> =
+                self.select_undo.drain(select_undo_mark..).rev().collect();
+            for u in undone {
+                self.rollback_select_undo(u);
+            }
             self.compared.truncate(compared_mark);
             self.compared_kinds.truncate(compared_kinds_mark);
             self.asked.truncate(asked_mark);
@@ -1877,7 +1936,8 @@ impl Solving {
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
             }
-            for addr in self.shallow_flowed.drain(shallow_flowed..).rev() {
+            for (addr, to_addr) in self.shallow_flowed.drain(shallow_flowed..).rev() {
+                self.shallow_flow_edges.remove(&(addr, to_addr));
                 if let Some(vs) = self.shallow_flow.get_mut(&addr) {
                     vs.pop();
                     if vs.is_empty() {
@@ -1893,7 +1953,7 @@ impl Solving {
                     (Added::Upper, _) => c.above.pop_upper(),
                     (Added::Feeder, Some(k)) => drop(k.feeders.pop()),
                     (Added::Sink, Some(k)) => drop(k.sinks.pop()),
-                    (Added::From, Some(k)) => drop(k.from.pop()),
+                    (Added::From, Some(k)) => k.pop_from(),
                     (Added::Use, Some(k)) => drop(k.uses.pop()),
                     (Added::Met(i), Some(k)) => {
                         if let Some(u) = k.uses.get_mut(i) {
@@ -1911,6 +1971,7 @@ impl Solving {
             self.added.clear();
             self.twinned.clear();
             self.shallow_flowed.clear();
+            self.select_undo.clear();
         }
         fits
     }
@@ -1928,12 +1989,13 @@ impl Solving {
         }
         let tl = to.level();
         if !tl.is_generic() && tl.depth() > from.level().depth() {
-            let e = self
-                .shallow_to_deep
-                .entry(from.cell_addr())
-                .or_insert_with(|| (from.clone(), SmallVec::new()));
-            if !e.1.iter().any(|w| w.same_cell(to)) {
-                e.1.push(to.clone());
+            let from_addr = from.cell_addr();
+            if self.shallow_to_deep_edges.insert((from_addr, to.cell_addr())) {
+                self.shallow_to_deep
+                    .entry(from_addr)
+                    .or_insert_with(|| (from.clone(), SmallVec::new()))
+                    .1
+                    .push(to.clone());
             }
         }
     }
@@ -1947,12 +2009,12 @@ impl Solving {
         }
         let tl = to.level();
         if !tl.is_generic() && tl.depth() > from.level().depth() {
-            let addr = from.cell_addr();
-            let e = self.shallow_flow.entry(addr).or_default();
-            if !e.iter().any(|w| w.same_cell(to)) {
-                e.push(to.clone());
+            let from_addr = from.cell_addr();
+            let to_addr = to.cell_addr();
+            if self.shallow_flow_edges.insert((from_addr, to_addr)) {
+                self.shallow_flow.entry(from_addr).or_default().push(to.clone());
                 if self.attempts > 0 {
-                    self.shallow_flowed.push(addr);
+                    self.shallow_flowed.push((from_addr, to_addr));
                 }
             }
         }
@@ -2037,7 +2099,8 @@ impl Solving {
             return;
         }
         self.record_shallow_to_deep(from, to);
-        if !known(to, |k| k.from.iter().any(|u| u.same_cell(from))) {
+        let from_addr = from.cell_addr();
+        if !known(to, |k| k.has_from(from_addr)) {
             self.write(to, Kept::From(from.clone()));
         }
     }
@@ -2103,16 +2166,7 @@ impl Solving {
                 ) = &b
                 {
                     let mut reached = SmallVec::new();
-                    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                    compared_vars(
-                        env,
-                        &a,
-                        *bound,
-                        false,
-                        &mut reached,
-                        &mut SmallVec::new(),
-                        &mut seen_cells,
-                    );
+                    compared_vars(env, &a, *bound, false, &mut reached);
                     for v in reached.iter() {
                         if !v.conjunct_implies(env, &b)? {
                             let name =
@@ -2379,38 +2433,11 @@ impl Solving {
                     }
                     None => mismatch(env, &b, &a),
                 };
-                if matches!(body, Type::Abstract { .. }) {
-                    split(self)
-                } else {
-                    let fb = flat(env, body)?;
-                    let set_may_app = match &fb {
-                        Type::Set(ms) => ms.iter().any(|m| {
-                            !matches!(
-                                m,
-                                Type::Primitive(p)
-                                    if !p.intersects(Typ::Array | Typ::Map | Typ::Error)
-                            )
-                        }),
-                        _ => false,
-                    };
-                    if set_may_app || matches!(fb, Type::TVar(_)) {
-                        self.unfolded(env, &a, &b)
-                    } else {
-                        let unfoldable = matches!(
-                            fb,
-                            Type::App(..)
-                                | Type::Array(_)
-                                | Type::List(_)
-                                | Type::Map(_)
-                                | Type::Error(_)
-                        ) || matches!(
-                            fb,
-                            Type::Primitive(p)
-                                if p.intersects(Typ::Array | Typ::Map | Typ::Error)
-                        );
-                        if !unfoldable {
-                            split(self)
-                        } else if self.attempting(split) {
+                match ref_app_dispatch(env, body)? {
+                    RefAppDispatch::SplitOnly => split(self),
+                    RefAppDispatch::UnfoldOnly => self.unfolded(env, &a, &b),
+                    RefAppDispatch::SplitThenUnfold => {
+                        if self.attempting(split) {
                             Ok(())
                         } else {
                             self.unfolded(env, &a, &b)
@@ -2430,38 +2457,11 @@ impl Solving {
                     }
                     None => mismatch(env, &b, &a),
                 };
-                if matches!(body, Type::Abstract { .. }) {
-                    split(self)
-                } else {
-                    let fb = flat(env, body)?;
-                    let set_may_app = match &fb {
-                        Type::Set(ms) => ms.iter().any(|m| {
-                            !matches!(
-                                m,
-                                Type::Primitive(p)
-                                    if !p.intersects(Typ::Array | Typ::Map | Typ::Error)
-                            )
-                        }),
-                        _ => false,
-                    };
-                    if set_may_app || matches!(fb, Type::TVar(_)) {
-                        self.unfolded(env, &a, &b)
-                    } else {
-                        let unfoldable = matches!(
-                            fb,
-                            Type::App(..)
-                                | Type::Array(_)
-                                | Type::List(_)
-                                | Type::Map(_)
-                                | Type::Error(_)
-                        ) || matches!(
-                            fb,
-                            Type::Primitive(p)
-                                if p.intersects(Typ::Array | Typ::Map | Typ::Error)
-                        );
-                        if !unfoldable {
-                            split(self)
-                        } else if self.attempting(split) {
+                match ref_app_dispatch(env, body)? {
+                    RefAppDispatch::SplitOnly => split(self),
+                    RefAppDispatch::UnfoldOnly => self.unfolded(env, &a, &b),
+                    RefAppDispatch::SplitThenUnfold => {
+                        if self.attempting(split) {
                             Ok(())
                         } else {
                             self.unfolded(env, &a, &b)
@@ -4000,120 +4000,134 @@ fn compared_vars(
     bound: Bound,
     follow_lowers: bool,
     out: &mut SmallVec<[TVar; 4]>,
-    seen: &mut SmallVec<[Type; 4]>,
-    seen_cells: &mut AHashSet<usize>,
 ) {
-    ensure_sufficient(|| {
-        let s = shallow(t);
-        match &s {
-            Type::TVar(v) if v.is_rigid() => {
-                if !out.iter().any(|u| u.same_cell(v)) {
-                    out.push(v.clone())
+    fn go(
+        env: &Env,
+        t: &Type,
+        bound: Bound,
+        follow_lowers: bool,
+        out: &mut SmallVec<[TVar; 4]>,
+        seen: &mut SmallVec<[Type; 4]>,
+        seen_addrs: &mut AHashSet<usize>,
+        keep: &mut Vec<Type>,
+    ) {
+        ensure_sufficient(|| {
+            let s = shallow(t);
+            if let Some(addr) = node_addr(&s) {
+                if !seen_addrs.insert(addr) {
+                    return;
                 }
+                keep.push(s.clone());
             }
-            Type::TVar(v) if follow_lowers => {
-                if seen_cells.insert(v.cell_addr()) {
-                    for l in v.cell_lower().iter() {
-                        compared_vars(env, l, bound, follow_lowers, out, seen, seen_cells)
+            match &s {
+                Type::TVar(v) if v.is_rigid() => {
+                    if !out.iter().any(|u| u.same_cell(v)) {
+                        out.push(v.clone())
                     }
                 }
-            }
-            Type::TVar(_) | Type::Fn(_) | Type::ByRef(..) => (),
-            Type::App(c, x) => {
-                if let Some(filled) = Type::app_filled(c, x) {
-                    compared_vars(
-                        env,
-                        &filled,
-                        bound,
-                        follow_lowers,
-                        out,
-                        seen,
-                        seen_cells,
-                    )
+                Type::TVar(v) if follow_lowers => {
+                    if seen_addrs.insert(v.cell_addr()) {
+                        for l in v.cell_lower().iter() {
+                            go(env, l, bound, follow_lowers, out, seen, seen_addrs, keep)
+                        }
+                    }
                 }
-            }
-            // XCR gemini for gemini: [bug/high] `compared` and `compared_through_lowers`
-            // both skip `Type::Abstract { .. }` unconditionally on the stale assumption
-            // that abstract types compare by identity. Abstract types without an `Ord` (for
-            // `Ordered`) or `Eq` (for `Discernible`) impl actually compare by their
-            // representation (`cast::compared_rep`), and `holds_sealed` relies on
-            // `compared` and `compared_through_lowers` to verify rigid type variables
-            // reached by comparison. As a result, comparing `Wrap<'a>` (`type Wrap<'a> =
-            // Abstract<'a>`) inside a generic definition or trait impl passes `--check`
-            // without requiring `'a: Ordered` or `'a: Discernible`, causing check-vs-build
-            // divergence when instantiated with a non-comparable type such as a function.
-            // Pass `ordered: bool` into `compared` and `compared_through_lowers` and, for
-            // `Type::Abstract`, look up `cast::compared_rep` for
-            // `CoreTrait::Ord`/`CoreTrait::Eq` and recurse into the representation while
-            // tracking visited types in `seen`. probe:
-            // design/review-2026-12-12/repro/t-bounds-a-abstract-compared-ord.gx
-            // (t-bounds-a-04)
-            // 2026-12-13 gemini: Threaded ordered: bool into
-            // compared/compared_through_lowers and recursed into cast::compared_rep for
-            // Type::Abstract with seen cycle guard; pinned in
-            // lang::cr_types::bounds_compared_checks_abstract_representation_refused.
-            Type::Abstract { id, params } => match bound {
-                Bound::Ordered | Bound::Discernible => {
-                    let kind = match bound {
-                        Bound::Ordered => CoreTrait::Ord,
-                        _ => CoreTrait::Eq,
-                    };
-                    if !env.implements_type(kind, *id, params)
-                        && !seen.iter().any(|x| strictly_identical(x, &s))
-                        && let Some(made) = env.abstract_reps.get(id)
-                    {
-                        seen.push(s.clone());
-                        let rep = made.instantiate_with(params);
-                        compared_vars(
+                Type::TVar(_) | Type::Fn(_) | Type::ByRef(..) => (),
+                Type::App(c, x) => {
+                    if let Some(filled) = Type::app_filled(c, x) {
+                        go(
                             env,
-                            &rep,
+                            &filled,
                             bound,
                             follow_lowers,
                             out,
                             seen,
-                            seen_cells,
-                        );
-                    }
-                }
-                Bound::Data | Bound::Concrete => {
-                    for p in params.iter() {
-                        compared_vars(
-                            env,
-                            p,
-                            bound,
-                            follow_lowers,
-                            out,
-                            seen,
-                            seen_cells,
-                        );
-                    }
-                }
-                _ => (),
-            },
-            named @ Type::Ref(_) => {
-                if !seen.iter().any(|x| strictly_identical(x, named)) {
-                    seen.push(named.clone());
-                    if let Ok(body) = named.lookup_ref(env) {
-                        compared_vars(
-                            env,
-                            &body,
-                            bound,
-                            follow_lowers,
-                            out,
-                            seen,
-                            seen_cells,
+                            seen_addrs,
+                            keep,
                         )
                     }
                 }
+                // XCR gemini for gemini: [bug/high] `compared` and `compared_through_lowers`
+                // both skip `Type::Abstract { .. }` unconditionally on the stale assumption
+                // that abstract types compare by identity. Abstract types without an `Ord` (for
+                // `Ordered`) or `Eq` (for `Discernible`) impl actually compare by their
+                // representation (`cast::compared_rep`), and `holds_sealed` relies on
+                // `compared` and `compared_through_lowers` to verify rigid type variables
+                // reached by comparison. As a result, comparing `Wrap<'a>` (`type Wrap<'a> =
+                // Abstract<'a>`) inside a generic definition or trait impl passes `--check`
+                // without requiring `'a: Ordered` or `'a: Discernible`, causing check-vs-build
+                // divergence when instantiated with a non-comparable type such as a function.
+                // Pass `ordered: bool` into `compared` and `compared_through_lowers` and, for
+                // `Type::Abstract`, look up `cast::compared_rep` for
+                // `CoreTrait::Ord`/`CoreTrait::Eq` and recurse into the representation while
+                // tracking visited types in `seen`. probe:
+                // design/review-2026-12-12/repro/t-bounds-a-abstract-compared-ord.gx
+                // (t-bounds-a-04)
+                // 2026-12-13 gemini: Threaded ordered: bool into
+                // compared/compared_through_lowers and recursed into cast::compared_rep for
+                // Type::Abstract with seen cycle guard; pinned in
+                // lang::cr_types::bounds_compared_checks_abstract_representation_refused.
+                Type::Abstract { id, params } => match bound {
+                    Bound::Ordered | Bound::Discernible => {
+                        let kind = match bound {
+                            Bound::Ordered => CoreTrait::Ord,
+                            _ => CoreTrait::Eq,
+                        };
+                        if !env.implements_type(kind, *id, params)
+                            && !seen.iter().any(|x| strictly_identical(x, &s))
+                            && let Some(made) = env.abstract_reps.get(id)
+                        {
+                            seen.push(s.clone());
+                            let rep = made.instantiate_with(params);
+                            go(
+                                env,
+                                &rep,
+                                bound,
+                                follow_lowers,
+                                out,
+                                seen,
+                                seen_addrs,
+                                keep,
+                            );
+                        }
+                    }
+                    Bound::Data | Bound::Concrete => {
+                        for p in params.iter() {
+                            go(env, p, bound, follow_lowers, out, seen, seen_addrs, keep);
+                        }
+                    }
+                    _ => (),
+                },
+                named @ Type::Ref(_) => {
+                    if !seen.iter().any(|x| strictly_identical(x, named)) {
+                        seen.push(named.clone());
+                        if let Ok(body) = named.lookup_ref(env) {
+                            go(
+                                env,
+                                &body,
+                                bound,
+                                follow_lowers,
+                                out,
+                                seen,
+                                seen_addrs,
+                                keep,
+                            )
+                        }
+                    }
+                }
+                t => {
+                    let _ = t.try_for_each_child::<()>(&mut |c| {
+                        go(env, c, bound, follow_lowers, out, seen, seen_addrs, keep);
+                        ControlFlow::Continue(())
+                    });
+                }
             }
-            t => {
-                let _ = t.try_for_each_child::<()>(&mut |c| {
-                    compared_vars(env, c, bound, follow_lowers, out, seen, seen_cells);
-                    ControlFlow::Continue(())
-                });
-            }
-        }
-    })
+        })
+    }
+    let mut seen = SmallVec::new();
+    let mut seen_addrs: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut keep: LPooled<Vec<Type>> = LPooled::take();
+    go(env, t, bound, follow_lowers, out, &mut seen, &mut seen_addrs, &mut keep);
 }
 
 /// Whether an operation reads the type `v` stands for to know what to do:
@@ -4644,7 +4658,7 @@ pub fn fits(
                         if !dt.has_free() {
                             s.constrain(env, dt, p)?;
                         } else {
-                            s.hold_declared_in(env, dt, p, Some(&constants.met))?;
+                            s.hold_declared_in(env, dt, p, Some(&constants))?;
                         }
                     }
                     Ok(())
@@ -4878,7 +4892,9 @@ fn flat(env: &Env, t: Type) -> Result<Type> {
                     Some(filled) => cur = shallow(&filled),
                     None => return Ok(None),
                 },
-                named @ Type::Ref(_) if !named.is_trait_ref(env) => {
+                named @ Type::Ref(r)
+                    if r.params.is_empty() && !named.is_trait_ref(env) =>
+                {
                     if !seen.insert(named.clone()) {
                         return Ok(None);
                     }
@@ -6353,14 +6369,59 @@ fn decided(v: &TVar) -> bool {
     false
 }
 
+enum RefAppDispatch {
+    SplitOnly,
+    UnfoldOnly,
+    SplitThenUnfold,
+}
+
+fn ref_app_dispatch(env: &Env, body: Type) -> Result<RefAppDispatch> {
+    if matches!(body, Type::Abstract { .. }) {
+        return Ok(RefAppDispatch::SplitOnly);
+    }
+    let fb = flat(env, body)?;
+    let member_may_app = |m: &Type| match &shallow(m) {
+        Type::App(..)
+        | Type::Array(_)
+        | Type::List(_)
+        | Type::Map(_)
+        | Type::Error(_)
+        | Type::TVar(_)
+        | Type::Any => true,
+        Type::Ref(r) => !r.params.is_empty(),
+        Type::Abstract { params, .. } => !params.is_empty(),
+        Type::Primitive(p) => p.intersects(Typ::Array | Typ::Map | Typ::Error),
+        _ => false,
+    };
+    let set_may_app = match &fb {
+        Type::Set(ms) => ms.iter().any(member_may_app),
+        _ => false,
+    };
+    if set_may_app || matches!(fb, Type::TVar(_)) {
+        return Ok(RefAppDispatch::UnfoldOnly);
+    }
+    let unfoldable = matches!(
+        fb,
+        Type::App(..) | Type::Array(_) | Type::List(_) | Type::Map(_) | Type::Error(_)
+    ) || matches!(
+        fb,
+        Type::Primitive(p) if p.intersects(Typ::Array | Typ::Map | Typ::Error)
+    );
+    Ok(if unfoldable {
+        RefAppDispatch::SplitThenUnfold
+    } else {
+        RefAppDispatch::SplitOnly
+    })
+}
+
 /// Whether `t` mentions any variable in `declared`.
-fn has_declared(t: &Type, declared: &[TVar]) -> bool {
+fn has_declared(t: &Type, declared: &Cells) -> bool {
     if declared.is_empty() {
         return false;
     }
     let mut cells: SmallVec<[TVar; 4]> = SmallVec::new();
     cells_of(t, true, &mut cells);
-    cells.iter().any(|u| declared.iter().any(|d| d.same_cell(u)))
+    cells.iter().any(|u| declared.has(u))
 }
 
 impl Solving {
@@ -6659,9 +6720,12 @@ impl Solving {
                 if self.attempts == 0
                     && let Some(tos) = self.shallow_flow.get_mut(&w.cell_addr())
                 {
+                    let wa = w.cell_addr();
+                    let ta = to.cell_addr();
+                    self.shallow_flow_edges.remove(&(wa, ta));
                     tos.retain(|t| !t.same_cell(&to));
                     if tos.is_empty() {
-                        self.shallow_flow.remove(&w.cell_addr());
+                        self.shallow_flow.remove(&wa);
                     }
                 }
             }
@@ -6758,7 +6822,7 @@ impl Solving {
                 }
             }
         }
-        for w in &self.cells {
+        for w in &self.with_uses {
             if !w.is_open()
                 || quantified(w)
                 || w.level().is_generic()
@@ -7034,7 +7098,7 @@ impl Solving {
         &mut self,
         env: &Env,
         v: &TVar,
-        declared: &[TVar],
+        declared: &Cells,
         depth: u32,
     ) -> Result<()> {
         if !singleton(v) {
@@ -7052,7 +7116,7 @@ impl Solving {
                 !quantified(c)
                     && !c.level().is_generic()
                     && c.level().depth() <= depth
-                    && !declared.iter().any(|d| d.same_cell(c))
+                    && !declared.has(c)
             });
             if !outer_only {
                 continue;
@@ -7100,7 +7164,7 @@ impl Solving {
         env: &Env,
         own: &[TVar],
         newly: &AHashSet<usize>,
-        declared: &[TVar],
+        declared: &Cells,
         depth: u32,
     ) -> Result<()> {
         finite_all(own.iter())?;
@@ -7155,14 +7219,16 @@ impl Solving {
         depth: u32,
         mark: usize,
     ) -> Result<()> {
-        let mut declared: SmallVec<[TVar; 4]> = SmallVec::new();
-        cells_of(t, true, &mut declared);
-        declared.retain(|v| {
-            v.is_rigid() && v.level().depth() > depth && !v.level().is_generic()
-        });
-        let mut next = 0;
+        let mut declared = Cells::new();
         let mut extra: SmallVec<[TVar; 4]> = SmallVec::new();
-        while let Some(v) = declared.get(next).cloned() {
+        cells_of(t, true, &mut extra);
+        for v in extra.drain(..) {
+            if v.is_rigid() && v.level().depth() > depth && !v.level().is_generic() {
+                declared.insert(&v);
+            }
+        }
+        let mut next = 0;
+        while let Some(v) = declared.met.get(next).cloned() {
             for bound in v.cell_above().iter() {
                 extra.clear();
                 cells_of(bound, true, &mut extra);
@@ -7170,9 +7236,8 @@ impl Solving {
                     if u.is_rigid()
                         && u.level().depth() > depth
                         && !u.level().is_generic()
-                        && !declared.iter().any(|d| d.same_cell(&u))
                     {
-                        declared.push(u);
+                        declared.insert(&u);
                     }
                 }
             }
@@ -7218,16 +7283,21 @@ impl Solving {
                     Some(&mut after_newly),
                 );
             }
+            let own_addrs: LPooled<AHashSet<usize>> =
+                own.iter().map(|o| o.cell_addr()).collect();
             let after_own: SmallVec<[TVar; 8]> = after_kept
                 .iter()
                 .filter(|v| {
                     v.level().depth() > depth
                         && !v.is_bound()
-                        && !own.iter().any(|o| o.same_cell(v))
+                        && !own_addrs.contains(&v.cell_addr())
                 })
                 .cloned()
                 .collect();
             self.check_scheme_own(env, &after_own, &after_newly, &declared, depth)?;
+        }
+        if !declared.is_empty() {
+            self.normalize_claimed_uses(env, &declared, depth)?;
         }
         self.outlived(env, &declared, depth, mark)?;
         // Cells bound by waiting selects whose waiting values depend on the
@@ -7462,7 +7532,7 @@ impl Solving {
                 if cells.iter().any(|c| {
                     quantified(c)
                         || scheme_vars.has(c)
-                        || (!self.sealed && declared.iter().any(|d| d.same_cell(c)))
+                        || (!self.sealed && declared.has(c))
                         || (open_own(c, depth) && self.reaches_variable(c, &scheme_vars))
                 }) {
                     left_here = true;
@@ -7533,20 +7603,128 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
+    /// Re-normalize `Use` entries on cells that were lowered to `<= depth`
+    /// after the `Use` was attached, so covariant rigid declared variables
+    /// extrude to sinks at the cell's new level while contravariant/invariant
+    /// escapes are refused.
+    fn normalize_claimed_uses(
+        &mut self,
+        env: &Env,
+        declared: &Cells,
+        depth: u32,
+    ) -> Result<()> {
+        let mut targets: SmallVec<[TVar; 4]> = SmallVec::new();
+        for v in &self.with_uses {
+            if fixes(v, 0) && v.level().depth() <= depth {
+                let mut used_cells: SmallVec<[TVar; 4]> = SmallVec::new();
+                for (u, _, _) in uses(v).iter() {
+                    u.each(&mut |t| cells_of(t, true, &mut used_cells));
+                }
+                if used_cells.iter().any(|u| declared.has(u)) {
+                    targets.push(v.clone());
+                }
+            }
+        }
+        for v in targets {
+            let current = uses(&v);
+            let mut normalized: SmallVec<[(Use, bool, Option<Made>); 1]> =
+                SmallVec::with_capacity(current.len());
+            for (u, met, made) in current {
+                let nu = self.normalize_use_for_cell(env, &v, u)?;
+                normalized.push((nu, met, made));
+            }
+            let cell = v.cell();
+            if let Some(k) = cell.write().solving.as_mut() {
+                k.uses = normalized;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an unfixed cell `v` deeper than `depth` with a single composite
+    /// lower bound is an inert wrapper (no outer feeders/sources, no unmet uses,
+    /// no predicates or open upper bounds, and not referenced by any pending
+    /// constraint or other cell).
+    fn is_inert_wrapper(&self, env: &Env, v: &TVar, depth: u32, mark: usize) -> bool {
+        if v.level().depth() <= depth {
+            return false;
+        }
+        let lowers = v.cell_lower();
+        if lowers.len() != 1
+            || open(&shallow(&lowers[0])).is_some()
+            || matches!(shallow(&lowers[0]), Type::Set(_))
+        {
+            return false;
+        }
+        if feeders(v)
+            .into_iter()
+            .chain(known(v, |k| k.from.clone()))
+            .any(|u| u.is_open() && u.level().depth() <= depth)
+        {
+            return false;
+        }
+        if !uses(v).iter().all(|(_, met, _)| *met) {
+            return false;
+        }
+        if v.cell_above().iter().any(|u| {
+            matches!(u, Type::Bound(_))
+                || u.is_trait_ref(env)
+                || open(&shallow(u)).is_some()
+        }) {
+            return false;
+        }
+        let mentions_v = |t: &Type| {
+            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+            cells_of(t, true, &mut cs);
+            cs.iter().any(|u| u.same_cell(v))
+        };
+        if self.strips.iter().any(|(op, out, r, _)| {
+            mentions_v(op) || mentions_v(out) || r.as_ref().is_some_and(&mentions_v)
+        }) || self.chains.iter().any(|(c, _)| match c {
+            Chained::Read(u, t) => {
+                let mut hit = mentions_v(t);
+                u.each(&mut |x| hit |= mentions_v(x));
+                hit
+            }
+            Chained::Relation(a, b) => mentions_v(a) || mentions_v(b),
+        }) || self.selects.iter().enumerate().any(|(id, s)| {
+            (!s.waiting.is_empty() || !(s.routed || s.instance))
+                && (s.waiting.iter().any(&mentions_v)
+                    || self.select_cells(id).iter().any(|c| c.same_cell(v)))
+        }) || self.held.iter().any(|(a, b, _)| mentions_v(a) || mentions_v(b))
+            || self.compared.iter().any(|c| mentions_v(&c.a) || mentions_v(&c.b))
+            || self.compared_kinds.iter().any(|c| mentions_v(&c.a) || mentions_v(&c.b))
+            || self.judged.iter().any(|c| c.same_cell(v))
+            || self.asked.iter().any(|a| mentions_v(&a.0))
+            || self.pending_defaults.iter().any(|(t, u, _)| {
+                let mut hit = mentions_v(t);
+                u.each(&mut |x| hit |= mentions_v(x));
+                hit
+            })
+        {
+            return false;
+        }
+        !self.cells[mark..].iter().any(|w| {
+            !w.same_cell(v)
+                && (w.cell_lower().iter().any(&mentions_v)
+                    || w.cell_above().iter().any(&mentions_v))
+        })
+    }
+
     /// A cell of the definition closing at `depth` that an open cell outside
     /// it flows into is decided outside, where the variables the definition
     /// `declared` stand for nothing: none of them may flow into it too.
     fn outlived(
         &self,
         env: &Env,
-        declared: &[TVar],
+        declared: &Cells,
         depth: u32,
         mark: usize,
     ) -> Result<()> {
         if declared.is_empty() {
             return Ok(());
         }
-        let variable = |u: &TVar| declared.iter().any(|w| w.same_cell(u));
+        let variable = |u: &TVar| declared.has(u);
         for v in self.cells[mark..].iter().filter(|v| fixes(v, 0)) {
             // XCR gemini for gemini: [bug/critical] `Solving::given_late` (via
             // `reach_above` and `reaches_kept_below`, which exclude rigid variables)
@@ -7645,7 +7823,7 @@ impl Solving {
                     outside.push(u.cell_addr());
                 }
             }
-            if outside.is_empty() {
+            if outside.is_empty() || self.is_inert_wrapper(env, v, depth, mark) {
                 continue;
             }
             let name = var.declared_name().unwrap_or_else(|| var.name.clone());
@@ -7974,6 +8152,9 @@ impl Solving {
             .filter(|v| quantified(v) && !v.is_bound() && !open(v))
             .map(|v| (v.cell_addr(), v.clone()))
             .collect();
+        if set.is_empty() {
+            return;
+        }
         // a flow may be kept by either end, so a variable joined to
         // anything outside the set, either way, could take its values
         let sources = |v: &TVar| -> SmallVec<[TVar; 4]> {
@@ -7993,18 +8174,41 @@ impl Solving {
             }
             out
         };
-        loop {
-            let out: SmallVec<[usize; 4]> = set
-                .iter()
-                .filter(|(_, v)| {
-                    sources(v).iter().any(|u| !set.contains_key(&u.cell_addr()))
-                })
-                .map(|(a, _)| *a)
-                .collect();
-            if out.is_empty() {
-                break;
+        // A flow may be kept by either end (including an upper bound from a
+        // barred input cell onto a copied declared variable): any cell in `set`
+        // joined in either direction to a cell outside `set` is evicted.
+        let mut adj: LPooled<AHashMap<usize, SmallVec<[usize; 4]>>> = LPooled::take();
+        let mut evict: LPooled<Vec<usize>> = LPooled::take();
+        for v in reached.iter() {
+            let va = v.cell_addr();
+            let v_in = set.contains_key(&va);
+            for u in sources(v) {
+                let ua = u.cell_addr();
+                if ua == va {
+                    continue;
+                }
+                let u_in = set.contains_key(&ua);
+                match (v_in, u_in) {
+                    (true, true) => {
+                        adj.entry(va).or_default().push(ua);
+                        adj.entry(ua).or_default().push(va);
+                    }
+                    (true, false) => evict.push(va),
+                    (false, true) => evict.push(ua),
+                    (false, false) => (),
+                }
             }
-            out.iter().for_each(|a| drop(set.remove(a)))
+        }
+        while let Some(a) = evict.pop() {
+            if set.remove(&a).is_some()
+                && let Some(ns) = adj.get(&a)
+            {
+                for &u in ns {
+                    if set.contains_key(&u) {
+                        evict.push(u);
+                    }
+                }
+            }
         }
         // what flows into a feeder is already among the cell's lower bounds
         let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
@@ -8381,7 +8585,14 @@ impl Solving {
                             | Use::Defaults { .. }
                     );
                 let made = self.site().or_else(|| orig_made.clone());
-                known_mut(&n, |k| k.uses.push((u, met, made)))
+                let mut added_use = false;
+                known_mut(&n, |k| {
+                    added_use = k.uses.is_empty();
+                    k.uses.push((u, met, made));
+                });
+                if added_use {
+                    self.with_uses.push(n.clone());
+                }
             }
             if !self.scheming {
                 self.track(&n);
@@ -9382,11 +9593,11 @@ impl Solving {
         env: &Env,
         t: &Type,
         b: &Type,
-        only: Option<&[TVar]>,
+        only: Option<&Cells>,
     ) -> Result<()> {
         let check_var = |v: &TVar| -> Result<()> {
             if let Some(declared) = only
-                && !declared.iter().any(|d| d.same_cell(v))
+                && !declared.has(v)
             {
                 return Ok(());
             }
@@ -9411,16 +9622,7 @@ impl Solving {
         ) = b
         {
             let mut reached = SmallVec::new();
-            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-            compared_vars(
-                env,
-                t,
-                *bound,
-                true,
-                &mut reached,
-                &mut SmallVec::new(),
-                &mut seen_cells,
-            );
+            compared_vars(env, t, *bound, true, &mut reached);
             for v in reached.iter() {
                 check_var(v)?;
             }
@@ -10517,7 +10719,9 @@ fn collapse_constructor(env: &Env, t: &Type) -> Result<CtorCollapse> {
                     Some(filled) => collect(env, &filled, seen, out),
                     None => Ok(out.push(s)),
                 },
-                named @ Type::Ref(_) if !named.is_trait_ref(env) => {
+                named @ Type::Ref(r)
+                    if r.params.is_empty() && !named.is_trait_ref(env) =>
+                {
                     if !seen.insert(named.clone()) {
                         return Ok(());
                     }
@@ -12766,5 +12970,28 @@ mod tests {
             let res = s.constrain(&env, &inst, &call).and_then(|()| s.finish(&env));
             assert_eq!(res.is_ok(), expect_ok, "elem={elem}, res={res:?}");
         }
+    }
+
+    #[test]
+    fn copy_frozen_keeps_copied_var_fed_by_negative_upper_edge() {
+        use super::known_mut;
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let mark = s.mark();
+        let (x, tx) = var_at("_x", 1);
+        let (a, ta) = var_at("a", 1);
+        s.track(&x);
+        s.track(&a);
+        // Simulate a copied declared variable `a` reached only via `x <= a`
+        // (an upper bound on negative parameter `x`, with empty `a.lower`).
+        known_mut(&a, |k| k.copied = true);
+        x.cell().write().above.push_upper(ta.clone());
+        let inner = over(&env, "fn(x: 'x) -> 'a", &[("x", &tx), ("a", &ta)]);
+        let outer = over(&env, "fn(k: i64) -> 'r", &[("r", &inner)]);
+        s.generalize(&env, &outer, 0, mark).unwrap();
+        let inst = s.instantiate(&outer, 0, Level::TOP);
+        let call = parsed(&env, "fn(k: i64) -> fn(x: string) -> string");
+        s.constrain(&env, &inst, &call).unwrap();
+        s.finish(&env).unwrap();
     }
 }

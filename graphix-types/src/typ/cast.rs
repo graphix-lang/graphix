@@ -4585,6 +4585,8 @@ fn compared_ref(env: &Env, seen: &mut Expanded<Type>, t: &Type, kind: CoreTrait)
         // walk linearly (compared_through_lowers in bounds/mod.rs is owned by Wave
         // 1-B). Pin:
         // typ::cast::tests::compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites.
+        // 2026-12-13 gemini: Added node_addr DAG memoization to compared_vars in bounds/mod.rs so
+        // t-cast-dag-exponential.sh is linear in both --check and --expand.
         walk(seen, ref_at(t), false, |seen| {
             let head = resolved_head(env, t);
             let node = head.as_deref().and_then(super::node_addr);

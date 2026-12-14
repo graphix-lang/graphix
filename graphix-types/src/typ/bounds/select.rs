@@ -4390,6 +4390,9 @@ impl Solving {
         let whole = deep(t);
         if !self.looked(env, id, &whole).is_empty() {
             self.selects[id].waiting.push(t.clone());
+            if self.attempts > 0 {
+                self.select_undo.push(SelectUndo::Waiting(id));
+            }
             return Ok(());
         }
         if self.select_chain_waits(env, id, &whole)? {
@@ -4524,20 +4527,41 @@ impl Solving {
                 open.retain(|v| whole_open.iter().any(|w| w.same_cell(v)));
             }
             if !open.is_empty() {
+                let record = self.attempts > 0;
                 let s = &mut self.selects[id];
+                let mut added_residue = 0usize;
                 for v in open {
                     if !s.residue_cells.iter().any(|r| r.same_cell(&v)) {
                         s.residue_cells.push(v);
+                        added_residue += 1;
                     }
                 }
                 s.waiting.push(t.clone());
+                if record {
+                    for _ in 0..added_residue {
+                        self.select_undo.push(SelectUndo::Residue(id));
+                    }
+                    self.select_undo.push(SelectUndo::Waiting(id));
+                }
                 return Ok(());
             }
             return Err(template.missing_case(&unsplit(&rem)));
         }
-        self.selects[id].routed = true;
+        let record = self.attempts > 0;
+        let was_routed = std::mem::replace(&mut self.selects[id].routed, true);
         self.selects[id].seen.push(reached.clone());
-        hits.drain(..).for_each(|i| self.selects[id].hit[i] = true);
+        if record {
+            if !was_routed {
+                self.select_undo.push(SelectUndo::Routed(id));
+            }
+            self.select_undo.push(SelectUndo::Seen(id));
+        }
+        for i in hits.drain(..) {
+            let was_hit = std::mem::replace(&mut self.selects[id].hit[i], true);
+            if record && !was_hit {
+                self.select_undo.push(SelectUndo::Hit(id, i));
+            }
+        }
         // a name takes every part routed to it, as one type; a refusal of it
         // is the first arm's that binds it
         let mut name_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
@@ -4912,15 +4936,70 @@ impl Solving {
         Ok(())
     }
 
+    pub(super) fn rollback_select_undo(&mut self, u: SelectUndo) {
+        match u {
+            SelectUndo::Waiting(id) => {
+                if let Some(s) = self.selects.get_mut(id) {
+                    s.waiting.pop();
+                }
+            }
+            SelectUndo::Residue(id) => {
+                if let Some(s) = self.selects.get_mut(id) {
+                    s.residue_cells.pop();
+                }
+            }
+            SelectUndo::Routed(id) => {
+                if let Some(s) = self.selects.get_mut(id) {
+                    s.routed = false;
+                }
+            }
+            SelectUndo::Seen(id) => {
+                if let Some(s) = self.selects.get_mut(id) {
+                    s.seen.pop();
+                }
+            }
+            SelectUndo::Hit(id, arm) => {
+                if let Some(s) = self.selects.get_mut(id)
+                    && let Some(h) = s.hit.get_mut(arm)
+                {
+                    *h = false;
+                }
+            }
+            SelectUndo::Scrutinee(id) => {
+                if let Some(s) = self.selects.get_mut(id) {
+                    s.scrutinees.pop();
+                }
+            }
+        }
+    }
+
     /// Have the select `id` know its scrutinee `t`.
     pub(super) fn select_scrutinee(&mut self, id: usize, t: Type) {
-        self.selects[id].scrutinees.push(t)
+        self.selects[id].scrutinees.push(t);
+        if self.attempts > 0 {
+            self.select_undo.push(SelectUndo::Scrutinee(id));
+        }
     }
 
     /// Have the select `id` wait on `t`.
     pub(super) fn select_wait(&mut self, id: usize, t: Type) {
-        self.selects[id].waiting.push(t)
+        self.selects[id].waiting.push(t);
+        if self.attempts > 0 {
+            self.select_undo.push(SelectUndo::Waiting(id));
+        }
     }
+}
+
+/// Undo entry for a mutation to an existing [`Select`] recorded while
+/// `Solving::attempts > 0` so failed speculative probes roll back cleanly.
+#[derive(Clone, Copy)]
+pub(super) enum SelectUndo {
+    Waiting(usize),
+    Residue(usize),
+    Routed(usize),
+    Seen(usize),
+    Hit(usize, usize),
+    Scrutinee(usize),
 }
 
 #[cfg(test)]
@@ -6150,5 +6229,41 @@ mod tests {
             .unwrap();
         assert!(!nothing(&r.part));
         assert!(r.binds.iter().any(|(v, t)| v.same_cell(&h_var) && *t == Type::Any));
+    }
+
+    #[test]
+    fn trying_rolls_back_select_hits_and_waiting() {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (x, tx) = var("x");
+        s.track(&x);
+        let id = s.select(
+            vec![
+                Arm {
+                    pat: Pat::Test(parsed(&env, "i64"), Box::new(Pat::Any(None))),
+                    guarded: false,
+                },
+                Arm {
+                    pat: Pat::Test(parsed(&env, "string"), Box::new(Pat::Any(None))),
+                    guarded: false,
+                },
+            ],
+            arcstr::ArcStr::from("here"),
+        );
+        s.watch(&env, &tx, Use::Select(id)).unwrap();
+        s.constrain(&env, &parsed(&env, "i64"), &tx).unwrap();
+
+        // A failed speculative probe pushing `string` must roll back `hit[1]`,
+        // `seen`, and `waiting` so dead-arm checking still rejects the dead arm.
+        let ok = s.trying(false, |s| {
+            s.constrain(&env, &parsed(&env, "string"), &tx)?;
+            assert!(s.selects[id].hit[1]);
+            anyhow::bail!("abort probe")
+        });
+        assert!(!ok);
+        assert!(!s.selects[id].hit[1]);
+        assert!(s.selects[id].hit[0]);
+        let err = s.finish(&env).unwrap_err().to_string();
+        assert!(err.contains("will never match"), "unexpected error: {err}");
     }
 }

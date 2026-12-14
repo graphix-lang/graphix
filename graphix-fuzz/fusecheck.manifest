@@ -520,8 +520,8 @@
 1	soak-dec04d-dec2026/04_image_roundtrip_select_over_variant_callee.gx
 0	soak-dec04d-dec2026/05_coinductive_holds_self_applied_never.gx
 1	soak-dec04d-dec2026/06_coinductive_holds_cyclic_struct_with.gx
-0	soak-dec04d-dec2026/07_rigid_quantifier_escape_via_helper_refused.gx
-0	soak-dec04d-dec2026/08_rigid_quantifier_escape_in_default_refused.gx
+2	soak-dec04d-dec2026/07_rigid_quantifier_escape_via_helper_refused.gx
+4	soak-dec04d-dec2026/08_rigid_quantifier_escape_in_default_refused.gx
 1	soak-dec04d-dec2026/09_closure_heavy_recursion_activation_budget.gx
 5	soak-dec04d-dec2026/10_pure_runner_select_arm_capture_wake.gx
 6	soak-dec04d-dec2026/11_pure_runner_list_filter_select_wake.gx

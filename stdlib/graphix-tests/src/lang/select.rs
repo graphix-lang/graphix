@@ -6727,7 +6727,7 @@ run!(coverage_all_bind_part_is_a_union, r#"{
     let g = |p: [(i64, string), (string, i64)]| select p { q@ (_, _) => q.0 };
     let r: i64 = g(("s", 1));
     r
-}"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
+}"#, refused("type mismatch i64 does not contain [i64, string]"); FuseExpect::None);
 
 run!(coverage_slice_bind_covers_every_member, r#"{
     let f = |p: [Array<i64>, Array<string>]| select p { [x] => "one", _ => "other" };
@@ -13810,7 +13810,7 @@ run!(
   let k = |z: [(i64, 'a), (string, 'a)]| select z { (i64, _) as p => { let q: string = p.1; q }, _ => "no" };
   k((1, 5))
 }"#,
-    refused("type mismatch string does not contain Any");
+    refused("type mismatch string does not contain 'a: unbound: the body needs 'a within string, which the signature does not declare: write 'a: string");
     FuseExpect::None
 );
 

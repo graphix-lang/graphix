@@ -1907,9 +1907,9 @@ pub fn check_script_sig(
                 let Some(bind) = bind else { return Err(missing()) };
                 let declared = declared
                     .scope_refs(scope)
-                    .rewrite_declared_args(&ctx.env)
+                    .rewrite_declared_args(&view)
                     .map_err(at)?;
-                check_val_variable(&ctx.env, &name.name, &declared).map_err(at)?;
+                check_val_variable(&view, &name.name, &declared).map_err(at)?;
                 if let Type::Fn(ft) = &declared {
                     ft.generalize(0)
                 }

@@ -8092,7 +8092,7 @@ const PAYLOAD_CYCLE_THROUGH_A_TYPEDEF_NAMED_TWICE: &str = r#"
 run!(
     payload_cycle_through_a_typedef_named_twice,
     PAYLOAD_CYCLE_THROUGH_A_TYPEDEF_NAMED_TWICE,
-    refused("infinite type: a variable holds itself in [null, Q<i64>, Q<'a>]");
+    refused("infinite type: a variable holds itself in [null, P<'a>]");
     FuseExpect::None
 );
 

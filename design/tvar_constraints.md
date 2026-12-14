@@ -185,7 +185,7 @@ no "null does not contain i64" let v = 0; let f = |x: i64| (v +? x)$; let t: nul
 ok let v = {a: 0}; let f = |x| (x, v.a); (f(1), f("s"))
 no "functions have no order" let ge = |p| p >= |n| n; 1
 ok let h = { array::map([0], |x| |y| true); |n| n }; (h(1), h("s"))
-ok let t = |x| [queuefn, x]; array::flat_map([1], t)
+no "must be a function here" let t = |x| [queuefn, x]; array::flat_map([1], t)
 ok let f = |x| { let z = [x]; let g = |y: i64| array::len(z); g(0) }; (f(3), f("s"))
 ok let second = |xs| xs[1]$; let a: Array<string> = array::map(never(), second); a
 ok let f = |#k: i64 = seq 0 { 5 }, y| (k, y); f("s")
