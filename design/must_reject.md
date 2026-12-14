@@ -483,6 +483,22 @@ representations before rejecting functions/references ("its representation
 holds a function or a reference"). Right site: the inserted `cast` or
 `impl Cast`. Built (`abstract-cast`).
 
+**20. Parameterized abstract whole-capture over `Any`.** Site: any top-level
+`let` or `type` statement. Mutation: insert `type Tm__B<'a> = Abstract<'a>` and
+a `select` matching `Any` with a whole-capture abstract pattern
+`b@ Tm__B(_) => b` (without a `Tm__B<T> as ..` type test). Rule: no single
+type holds every instance of a parameterized abstract, so whole-capture over an
+untyped `Any` scrutinee is refused ("needs its instance"). Right site: the
+inserted `let` holding the `select`. Built (`abstract-whole-capture`).
+
+**21. Partial struct pattern over `Any` or an unbounded rigid variable.** Site:
+any top-level `let` statement. Mutation: insert `let tm__ps = |x: Any| select x
+{ {a, ..} => a, _ => i64:0 }` or `let tm__ps = |x: 't| -> i64 select x { {a,
+..} => a, _ => i64:0 }`. Rule: a partial struct pattern (`..`) needs a struct
+shape from its scrutinee or a type test and cannot match `Any` or an unbounded
+type variable ("a partial struct pattern"). Right site: the inserted `let`.
+Built (`partial-struct-any`).
+
 **Choice points.** Not generated. A type two undecided members of a
 union could take goes to neither (`AmbiguousMember`,
 `design/tvar_constraints.md`; a call's argument is refused so unless the

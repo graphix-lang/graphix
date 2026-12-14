@@ -6840,6 +6840,9 @@ fn child_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(child_exe());
     // a select no arm matches is a hole in the check: a crash, a finding
     cmd.env("GRAPHIX_ABORT_ON_NO_MATCH", "1");
+    if std::env::var_os("GRAPHIX_QUIET").is_none() {
+        cmd.env("GRAPHIX_QUIET", "audit");
+    }
     if std::env::var_os("GRAPHIX_EVAL_THREADS").is_none() {
         cmd.env("GRAPHIX_EVAL_THREADS", CHILD_EVAL_THREADS.to_string());
     }

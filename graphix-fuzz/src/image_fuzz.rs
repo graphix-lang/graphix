@@ -17,9 +17,10 @@ use compact_str::CompactString;
 use graphix_compiler::{
     BindId, LambdaId, LambdaInstanceId, MINT_BASE,
     env::Env,
-    expr::ExprId,
+    expr::{Expr, ExprId, Pattern, StructurePattern},
     image::{DEF, DecodeImage, IdCounts, ImageDecoder, REF, seal, sealed},
     rt::GXRt,
+    typ::Type,
 };
 use netidx_core::pack::{Pack, PackError, encode_varint};
 use std::{
@@ -31,6 +32,7 @@ use std::{
 const MAGIC: &[u8; 4] = b"GXIM";
 const SEAL_AT: usize = 5;
 const MINT_LIMIT: u64 = 1 << 63;
+const MAX_EXTENT_OFFSET: u64 = 1 << 40;
 
 /// Programs compiled in JIT mode to harvest real fused program images covering
 /// kernels, loops, patterns, `seq`/`seqq`, closures, abstracts, traits, and
@@ -165,11 +167,12 @@ pub enum MutationKind {
     VarintBomb,
     TrailerCorrupt,
     CraftedIdCounts,
+    KernelAndBuiltinCorrupt,
     DirectDecoder,
 }
 
 impl MutationKind {
-    pub const ALL: [MutationKind; 9] = [
+    pub const ALL: [MutationKind; 10] = [
         MutationKind::Truncate,
         MutationKind::HeaderCorrupt,
         MutationKind::BodyBitFlip,
@@ -178,6 +181,7 @@ impl MutationKind {
         MutationKind::VarintBomb,
         MutationKind::TrailerCorrupt,
         MutationKind::CraftedIdCounts,
+        MutationKind::KernelAndBuiltinCorrupt,
         MutationKind::DirectDecoder,
     ];
 }
@@ -193,6 +197,7 @@ impl fmt::Display for MutationKind {
             MutationKind::VarintBomb => "varint-bomb",
             MutationKind::TrailerCorrupt => "trailer-corrupt",
             MutationKind::CraftedIdCounts => "crafted-id-counts",
+            MutationKind::KernelAndBuiltinCorrupt => "kernel-and-builtin-corrupt",
             MutationKind::DirectDecoder => "direct-decoder",
         })
     }
@@ -488,6 +493,36 @@ pub fn mutate_image(
             reseal(&mut buf);
             (Bytes::from(buf), true)
         }
+        MutationKind::KernelAndBuiltinCorrupt => {
+            // Target encoded builtin lambda names (`array_`, `map_`, `str_`) and
+            // JIT wrapper/kernel records (`_wrap`), corrupting adjacent arity
+            // varints, `KernelConst` tags, or record payload bytes, then re-seal.
+            const NEEDLES: [&[u8]; 4] = [b"_wrap", b"array_", b"map_", b"str_"];
+            let lo = s.body_at;
+            let hi = s.table_at.min(buf.len());
+            let mut hit = false;
+            if lo < hi {
+                let needle = *rng.pick(&NEEDLES);
+                let hay = &buf[lo..hi];
+                if let Some(pos) = hay.windows(needle.len()).position(|w| w == needle) {
+                    let abs = lo + pos;
+                    let delta = (rng.below(24) as isize) - 12;
+                    let target = (abs as isize + delta)
+                        .clamp(lo as isize, (hi - 1) as isize)
+                        as usize;
+                    buf[target] = *rng.pick(&[0x00, 0x05, 0x07, 0x0f, 0x7f, 0xfe, 0xff]);
+                    if target + 1 < hi && rng.below(2) == 0 {
+                        buf[target + 1] = *rng.pick(&[0x00, 0x40, 0x80, 0xff]);
+                    }
+                    hit = true;
+                }
+            }
+            if !hit {
+                flip_range(&mut buf, lo, hi, 2 + rng.below(4), rng);
+            }
+            reseal(&mut buf);
+            (Bytes::from(buf), false)
+        }
         MutationKind::DirectDecoder => {
             // Handled directly by `fuzz_direct_decoder`; still return resealed bytes.
             flip_range(&mut buf, s.body_at, s.table_at, 2, rng);
@@ -524,7 +559,7 @@ fn craft_bad_id_counts(rng: &mut mutate::Rng) -> (Vec<u8>, bool) {
         encode_varint(me, b);
     };
     let put_empty = |b: &mut BytesMut| put_span(b, u64::MAX, 0, u64::MAX, 0);
-    let must_reject_decoder = match rng.below(6) {
+    let must_reject_decoder = match rng.below(9) {
         // 0: minted.extent = MINT_LIMIT (would lift global NEXT on failed decode)
         0 => {
             put_span(&mut b, u64::MAX, 0, MINT_BASE, MINT_LIMIT);
@@ -565,7 +600,31 @@ fn craft_bad_id_counts(rng: &mut mutate::Rng) -> (Vec<u8>, bool) {
             }
             true
         }
-        // 5: valid IdCounts + trailing garbage bytes (read_registration must reject)
+        // 5: MAX_EXTENT_OFFSET boundary poison on reserved span (+1 past limit)
+        5 => {
+            put_span(&mut b, 0, MAX_EXTENT_OFFSET + 1, u64::MAX, 0);
+            for _ in 0..4 {
+                put_empty(&mut b);
+            }
+            true
+        }
+        // 6: MAX_EXTENT_OFFSET boundary poison on minted span (+1 past limit)
+        6 => {
+            put_span(&mut b, u64::MAX, 0, MINT_BASE, MINT_BASE + MAX_EXTENT_OFFSET + 1);
+            for _ in 0..4 {
+                put_empty(&mut b);
+            }
+            true
+        }
+        // 7: combined reserved + minted span exceeding max_span(image_len)
+        7 => {
+            put_span(&mut b, 0, 1 << 28, MINT_BASE, MINT_BASE + (1 << 28));
+            for _ in 0..4 {
+                put_empty(&mut b);
+            }
+            true
+        }
+        // 8: valid IdCounts + trailing garbage bytes (read_registration must reject)
         _ => {
             let _ = IdCounts::default().encode(&mut b);
             b.put_slice(&[0xde, 0xad, 0xbe, 0xef]);
@@ -594,7 +653,7 @@ fn fuzz_direct_decoder(
 ) -> Result<MutationOutcome, String> {
     let before = IdSnapshot::take()?;
     let res = catch_unwind(AssertUnwindSafe(|| {
-        match rng.below(4) {
+        match rng.below(7) {
             // 0: crafted IdCounts through ImageDecoder::new directly
             0 => {
                 let (raw, must_reject) = craft_bad_id_counts(rng);
@@ -646,7 +705,91 @@ fn fuzz_direct_decoder(
                 }
                 (false, false)
             }
-            // 3: random mutated bytes decoded as Env under empty IdCounts
+            // 3: deep StructurePattern / Pattern nesting (tag 6 = Tuple, tag 3 = Slice, tag 10 = Or)
+            3 => {
+                let depth = 180 + rng.below(400);
+                let mut payload = BytesMut::new();
+                let mode = rng.below(3);
+                for _ in 0..depth {
+                    match mode {
+                        // Tuple { all: None (0), binds: len 1 }
+                        0 => {
+                            payload.put_u8(6);
+                            payload.put_u8(0);
+                            encode_varint(1, &mut payload);
+                        }
+                        // Slice { list: false (0), all: None (0), binds: len 1 }
+                        1 => {
+                            payload.put_u8(3);
+                            payload.put_u8(0);
+                            payload.put_u8(0);
+                            encode_varint(1, &mut payload);
+                        }
+                        // Or(alts: len 1)
+                        _ => {
+                            payload.put_u8(10);
+                            encode_varint(1, &mut payload);
+                        }
+                    }
+                }
+                payload.put_u8(0); // Ignore leaf
+                let bytes = payload.freeze();
+                if let Ok(mut dec) =
+                    ImageDecoder::new(IdCounts::default(), bytes.clone(), Vec::new())
+                {
+                    let _ = DecodeImage::with(&mut dec, || {
+                        let mut b = &bytes[..];
+                        let _ = StructurePattern::decode(&mut b);
+                        let mut pb = BytesMut::new();
+                        pb.put_u8(0); // type_predicate: None
+                        pb.put_slice(&bytes);
+                        let pbytes = pb.freeze();
+                        let mut ps = &pbytes[..];
+                        let _ = Pattern::decode(&mut ps);
+                    });
+                }
+                (false, false)
+            }
+            // 4: deep Type / Expr decode chains (stack-overflow guard check)
+            4 => {
+                let depth = 180 + rng.below(400);
+                let mut payload = BytesMut::new();
+                for _ in 0..depth {
+                    // Type::Array tag = 7 (or DEF + tag)
+                    payload.put_u8(7);
+                }
+                payload.put_u8(0);
+                let bytes = payload.freeze();
+                if let Ok(mut dec) =
+                    ImageDecoder::new(IdCounts::default(), bytes.clone(), Vec::new())
+                {
+                    let _ = DecodeImage::with(&mut dec, || {
+                        let mut b = &bytes[..];
+                        let _ = Type::decode(&mut b);
+                        let mut eb = &bytes[..];
+                        let _ = Expr::decode(&mut eb);
+                    });
+                }
+                (false, false)
+            }
+            // 5: BodyRecord / KernelConst invalid tag injection inside heap/body slice
+            5 => {
+                let mut raw =
+                    seed.bytes[seed.sections.body_at..seed.sections.table_at].to_vec();
+                let len = raw.len();
+                flip_range(&mut raw, 0, len, 8, rng);
+                let bytes = Bytes::from(raw);
+                if let Ok(mut dec) =
+                    ImageDecoder::new(IdCounts::default(), bytes.clone(), vec![(0, 1)])
+                {
+                    let _ = DecodeImage::with(&mut dec, || {
+                        let mut b = &bytes[..];
+                        let _ = Expr::decode(&mut b);
+                    });
+                }
+                (false, false)
+            }
+            // 6: random mutated bytes decoded as Env under empty IdCounts
             _ => {
                 let mut raw =
                     seed.bytes[seed.sections.body_at..seed.sections.heap_at].to_vec();
@@ -718,7 +861,7 @@ fn check_strict_ids(before: &IdSnapshot, after: &IdSnapshot) -> Option<String> {
                 NAMES[d], before.next[d], after.next[d]
             ));
         }
-        if after.reserved[d] != before.reserved[d] + 1 {
+        if after.reserved[d] != before.reserved[d] {
             return Some(format!(
                 "global {}::RESERVED mutated on Err: before={}, after={}",
                 NAMES[d], before.reserved[d], after.reserved[d]
@@ -747,7 +890,7 @@ fn check_bounded_ids(
                 NAMES[d], before.next[d], after.next[d]
             ));
         }
-        let res_delta = after.reserved[d].saturating_sub(before.reserved[d] + 1);
+        let res_delta = after.reserved[d].saturating_sub(before.reserved[d]);
         let max_allowed = if strict_exact {
             max_res[d].saturating_add(1024)
         } else {
@@ -987,6 +1130,7 @@ mod tests {
                     | MutationKind::VarintBomb
                     | MutationKind::TrailerCorrupt
                     | MutationKind::CraftedIdCounts
+                    | MutationKind::KernelAndBuiltinCorrupt
             ) {
                 assert!(
                     sealed(&mutated, SEAL_AT),

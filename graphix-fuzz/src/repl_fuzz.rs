@@ -266,19 +266,62 @@ pub fn curated_sessions() -> Vec<ReplSession> {
                 "n + 1",
             ],
         ),
+        // Dynamic module reload, failed-reload rollback, and polymorphic host trait closure
+        ReplSession::new(
+            "dynamic-module-reload-rollback-and-trait",
+            &[
+                r#"let src: string = "let k = 10";
+                   let st = mod d dynamic { sig { trait T { val m: fn(self) -> i64 }; val k: i64 }; source src }"#,
+                "impl d::T for i64 { let m = |s| s + 100 }; let host_fn = |x| d::T::m(x); (d::k, host_fn(42))",
+                r#"src <- "let k = \"bad\"""#,
+                r#"src <- "let k = 25""#,
+                "(d::k, host_fn(5))",
+            ],
+        ),
+        // Dynamic module sig/body type-alias shadowing rejected consistently across check & build
+        ReplSession::new(
+            "dynamic-sig-body-alias-shadow",
+            &[
+                r#"let st = mod d dynamic { sig { type A = i64; val v: A }; source "type A = string; let v = 1" }; st"#,
+                "d::v + 1",
+            ],
+        ),
+        // Simplification 1: settled undecided Concrete & Function bounds at input boundary
+        ReplSession::new(
+            "settled-undecided-concrete-and-function",
+            &[
+                r#"let mk_c = |u| 'a: Concrete + NoError |x: 'a| -> 'a str::parse("\"ok\"")$"#,
+                "let fc = mk_c(0)",
+                "let mk_f = |u| 'a: Function |x: 'a| x",
+                "let ff = mk_f(0)",
+                "let ok_f = 'a: Function |x: 'a| x; ok_f(|n: i64| n + 1)(41)",
+            ],
+        ),
+        // Redeclared trait isolation across delete/redeclare in REPL
+        ReplSession::new(
+            "redeclared-trait-isolation",
+            &[
+                r#"let st1 = mod m dynamic { sig { trait T { val m: fn(self) -> i64 } }; source "let _ = 0" }"#,
+                "impl m::T for i64 { let m = |s| s + 100 }; let host_fn = |x| m::T::m(x); host_fn(42)",
+                "host_fn(7)",
+            ],
+        ),
     ]
 }
 
 /// Generate a seeded 2–3 input REPL session targeting cross-input settling,
 /// `ReplaceImports` parallel shadowing, reactive fusion, typedef/trait
-/// evolution, and split generated programs.
+/// evolution, dynamic module reloads, settled `Concrete`/`Function` bounds,
+/// and split generated programs.
 pub fn gen_repl_session(rng: &mut mutate::Rng) -> ReplSession {
     let tag = rng.next_u64() & 0xffff;
-    match rng.below(5) {
+    match rng.below(7) {
         0 => gen_settling_session(rng, tag),
         1 => gen_replace_imports_session(rng, tag),
         2 => gen_reactive_repl_session(rng, tag),
         3 => gen_type_trait_repl_session(rng, tag),
+        4 => gen_dyn_mod_repl_session(rng, tag),
+        5 => gen_settled_bound_repl_session(rng, tag),
         _ => gen_split_program_session(rng, tag)
             .unwrap_or_else(|| gen_reactive_repl_session(rng, tag)),
     }
@@ -552,6 +595,119 @@ fn gen_type_trait_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
                     ArcStr::from("let ok: F<i64> = |#x: i64 = 1| x + 1")
                 },
                 format_compact!("let r = {k} + 1; r").as_str().into(),
+            ],
+        },
+    }
+}
+
+fn gen_dyn_mod_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
+    let name = format_compact!("repl-dynmod-{tag:04x}");
+    let k = (rng.below(20) as i64) + 1;
+    match rng.below(3) {
+        // Dynamic module reload + bad reload rollback + recovery reload
+        0 => ReplSession {
+            name,
+            inputs: vec![
+                format_compact!(
+                    r#"let src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ val v: i64 }}; source src }}"#
+                )
+                .as_str()
+                .into(),
+                ArcStr::from(r#"src <- "let v = \"bad\"""#),
+                format_compact!(r#"src <- "let v = {}"; d::v + 1"#, k + 10)
+                    .as_str()
+                    .into(),
+            ],
+        },
+        // Sig/body type alias shadowing
+        1 => {
+            let shadow = if rng.below(2) == 0 {
+                format_compact!(r#""type A = string; let v = {k}""#)
+            } else {
+                format_compact!(r#""let v: A = {k}""#)
+            };
+            ReplSession {
+                name,
+                inputs: vec![
+                    format_compact!(
+                        r#"let st = mod d dynamic {{ sig {{ type A = i64; val v: A }}; source {shadow} }}; st"#
+                    )
+                    .as_str()
+                    .into(),
+                    ArcStr::from("d::v + 1"),
+                ],
+            }
+        }
+        // Host trait impl on dynamic sig trait + polymorphic host closure across reload
+        _ => ReplSession {
+            name,
+            inputs: vec![
+                format_compact!(
+                    r#"let src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ trait T {{ val m: fn(self) -> i64 }}; val v: i64 }}; source src }}"#
+                )
+                .as_str()
+                .into(),
+                format_compact!(
+                    "impl d::T for i64 {{ let m = |s| s + {k} }}; let f = |x| d::T::m(x); f(10)"
+                )
+                .as_str()
+                .into(),
+                format_compact!(r#"src <- "let v = {}"; (d::v, f(20))"#, k + 5)
+                    .as_str()
+                    .into(),
+            ],
+        },
+    }
+}
+
+fn gen_settled_bound_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
+    let name = format_compact!("repl-settled-bound-{tag:04x}");
+    let k = (rng.below(25) as i64) + 1;
+    match rng.below(3) {
+        // Undecided Function-bounded cell settled at input boundary
+        0 => ReplSession {
+            name,
+            inputs: vec![
+                ArcStr::from("let mk = |u| 'a: Function |x: 'a| x"),
+                ArcStr::from("let h = mk(0)"),
+                format_compact!(
+                    "let id = 'a: Function |x: 'a| x; id(|n: i64| n + {k})(1)"
+                )
+                .as_str()
+                .into(),
+            ],
+        },
+        // Undecided Concrete-bounded cell via json::read / str::parse
+        1 => {
+            let expr = if rng.below(2) == 0 {
+                r#"json::read("1")$"#
+            } else {
+                r#"str::parse("1")$"#
+            };
+            ReplSession {
+                name,
+                inputs: vec![
+                    format_compact!(
+                        "let mk = |u| 'a: Concrete + NoError |x: 'a| -> 'a {expr}"
+                    )
+                    .as_str()
+                    .into(),
+                    ArcStr::from("let h = mk(0)"),
+                    format_compact!("h({k})").as_str().into(),
+                ],
+            }
+        }
+        // Concrete/Function binding decided in input 1 then reused in input 2
+        _ => ReplSession {
+            name,
+            inputs: vec![
+                format_compact!(
+                    "let f = 'a: Function |g: 'a| g; let g1 = f(|x: i64| x + {k})"
+                )
+                .as_str()
+                .into(),
+                format_compact!("g1({k})").as_str().into(),
+                ArcStr::from("g1(\"bad\")"),
             ],
         },
     }

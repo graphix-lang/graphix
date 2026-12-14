@@ -787,7 +787,7 @@ fn fresh_block(
         }
     };
     let v = ctx.fresh();
-    let reliable = match rng.below(10) {
+    let reliable = match rng.below(12) {
         0..=5 => {
             stmts.push(format!("let {v} = fresh {input} {{ {body} }}"));
             !matches!(body.as_str(), b if b.starts_with("uniq") || b.starts_with("let"))
@@ -795,6 +795,20 @@ fn fresh_block(
         6 | 7 => {
             let p = ctx.fresh();
             stmts.push(format!("let {v} = fresh let {p} = {input} {{ {body} }}"));
+            false
+        }
+        8 | 9 => {
+            // `fresh let` latching across bottom triggers and select-arm sleep/wake.
+            let p = ctx.fresh();
+            let trig = ctx.fresh();
+            let gate = ctx.fresh();
+            stmts.push(format!(
+                "let {trig} = select count({input}) % i64:3 {{ i64:0 => never(), _ => count({input}) }}"
+            ));
+            stmts.push(format!("let {gate} = uniq(count({input}) % i64:2)"));
+            stmts.push(format!(
+                "let {v} = select {gate} {{ i64:0 => fresh let {p} = {trig} {{ {p} + {{ {body} }} }}, _ => i64:0 }}"
+            ));
             false
         }
         _ => {
@@ -836,12 +850,26 @@ fn guarded_bind_write(
         ));
     }
     let guard = if rng.below(2) == 0 { flag.clone() } else { "x > i64:0".to_string() };
-    stmts.push(format!(
-        "let {out} = select {s} {{ \
-           x if {guard} => {{ x <- {src}; x + i64:1 }}, \
-           _ => i64:-999 \
-         }}"
-    ));
+    if rng.below(3) == 0 {
+        // Sequential guard writes: multiple guarded arms writing to a shared target
+        // in guard blocks before matching.
+        let glog = ctx.fresh();
+        stmts.push(format!("let {glog} = i64:0"));
+        stmts.push(format!(
+            "let {out} = select {s} {{ \
+               x if {{ {glog} <- x + i64:1; x > i64:15 }} => {{ x <- {src}; x + {glog} }}, \
+               x if {{ {glog} <- x + i64:2; {guard} }} => {{ x <- {src}; x + {glog} + i64:1 }}, \
+               _ => i64:-999 \
+             }}"
+        ));
+    } else {
+        stmts.push(format!(
+            "let {out} = select {s} {{ \
+               x if {guard} => {{ x <- {src}; x + i64:1 }}, \
+               _ => i64:-999 \
+             }}"
+        ));
+    }
     stmts.push(format!("let {acc} = i64:0"));
     stmts.push(format!("{acc} <- {out} ~ ({acc} * i64:31 + {out})"));
     ctx.push(acc, I64);
@@ -861,32 +889,63 @@ fn rebirth_seq(
     let kw = if chance(rng, 0.5) { "seq" } else { "seqq" };
     let (ep, m, cnt, last) = (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
     stmts.push(format!("let {ep} = count({input})"));
-    if rng.below(2) == 0 {
-        let (xs, init0) = (ctx.fresh(), ctx.fresh());
-        stmts.push(format!("let {xs} = [i64:10, i64:20]"));
-        stmts.push(format!("let {init0} = i64:0"));
-        stmts.push(format!(
-            "let {m} = {kw} {input} {{ \
-               let a = (array::map(live({xs}), |_| i64:42), array::fold(live({xs}), live({init0}), |_, _| i64:99)); \
-               let b = array::map(live({xs}), |_| {{ \
-                 let s = i64:0; \
-                 s <- select live({ep}) {{ i64:999 => i64:1, _ => never() }}; \
-                 i64:42 \
-               }}); \
-               array::len(a.0) + a.1 + array::len(b) \
-             }}"
-        ));
-    } else {
-        stmts.push(format!(
-            "let {m} = {kw} {input} {{ \
-               let r: &mut i64 = &mut never(); \
-               let w = select live({ep}) {{ \
-                 i64:1 => {{ *r <- i64:88; i64:1 }}, \
-                 _ => i64:1 \
-               }}; \
-               any(w ~ *r, w ~ i64:-1) \
-             }}"
-        ));
+    match rng.below(4) {
+        0 => {
+            let (xs, init0) = (ctx.fresh(), ctx.fresh());
+            stmts.push(format!("let {xs} = [i64:10, i64:20]"));
+            stmts.push(format!("let {init0} = i64:0"));
+            stmts.push(format!(
+                "let {m} = {kw} {input} {{ \
+                   let a = (array::map(live({xs}), |_| i64:42), array::fold(live({xs}), live({init0}), |_, _| i64:99)); \
+                   let b = array::map(live({xs}), |_| {{ \
+                     let s = i64:0; \
+                     s <- select live({ep}) {{ i64:999 => i64:1, _ => never() }}; \
+                     i64:42 \
+                   }}); \
+                   array::len(a.0) + a.1 + array::len(b) \
+                 }}"
+            ));
+        }
+        1 => {
+            stmts.push(format!(
+                "let {m} = {kw} {input} {{ \
+                   let r: &mut i64 = &mut never(); \
+                   let w = select live({ep}) {{ \
+                     i64:1 => {{ *r <- i64:88; i64:1 }}, \
+                     _ => i64:1 \
+                   }}; \
+                   any(w ~ *r, w ~ i64:-1) \
+                 }}"
+            ));
+        }
+        2 => {
+            // `fresh` nested inside `seq`/`seqq` rebirth.
+            stmts.push(format!(
+                "let {m} = {kw} {input} {{ \
+                   let q = fresh live({ep}) {{ count({ep}) + {ep} }}; \
+                   q + i64:1 \
+                 }}"
+            ));
+        }
+        _ => {
+            // `Bind` rebirth with quiet `live(x)` and escaped `&s` reader (exercises
+            // `GRAPHIX_QUIET=audit` across `seq`/`seqq` rebirth).
+            let held = ctx.fresh();
+            stmts.push(format!("let {held}: [&i64, null] = null"));
+            stmts.push(format!(
+                "let {m} = {kw} {input} {{ \
+                   let s: i64 = never(); \
+                   {held} <- &s; \
+                   select live({ep}) {{ i64:1 => {{ s <- i64:77; i64:1 }}, _ => i64:0 }}; \
+                   any(live({ep}) ~ live(s), live({ep}) ~ i64:-2) \
+                 }}"
+            ));
+            let peek = ctx.fresh();
+            stmts.push(format!(
+                "let {peek} = select {held} {{ null as _ => i64:0, r => any(*r, i64:-3) }}"
+            ));
+            ctx.push(peek, I64);
+        }
     }
     stmts.push(format!("let {cnt} = count({m})"));
     stmts.push(format!("let {last} = i64:0"));

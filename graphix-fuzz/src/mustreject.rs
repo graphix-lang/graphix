@@ -59,10 +59,12 @@ pub enum Family {
     AliasOrphan,
     NonContractive,
     AbstractCast,
+    AbstractWholeCapture,
+    PartialStructAny,
 }
 
 impl Family {
-    pub const ALL: [Family; 22] = [
+    pub const ALL: [Family; 24] = [
         Family::MonoReuse,
         Family::RigidVar,
         Family::SharedVar,
@@ -85,6 +87,8 @@ impl Family {
         Family::AliasOrphan,
         Family::NonContractive,
         Family::AbstractCast,
+        Family::AbstractWholeCapture,
+        Family::PartialStructAny,
     ];
 }
 
@@ -158,6 +162,8 @@ impl Family {
                 "has no Cast implementation",
                 "its representation holds a function or a reference",
             ],
+            Family::AbstractWholeCapture => &["needs its instance"],
+            Family::PartialStructAny => &["a partial struct pattern"],
         };
         says.iter().any(|s| head.contains(s))
     }
@@ -188,6 +194,8 @@ impl std::fmt::Display for Family {
             Family::AliasOrphan => "alias-orphan",
             Family::NonContractive => "non-contractive",
             Family::AbstractCast => "abstract-cast",
+            Family::AbstractWholeCapture => "abstract-whole-capture",
+            Family::PartialStructAny => "partial-struct-any",
         })
     }
 }
@@ -461,6 +469,8 @@ pub fn probes(
     alias_orphan(&root, cap, &mut out);
     non_contractive(&root, &pre, cap, &mut out);
     abstract_cast(&root, &pre, types, cap, &mut out);
+    abstract_whole_capture(&root, cap, &mut out);
+    partial_struct_any(&root, cap, &mut out);
     // at most `cap` of each family's, each id its own
     let mut kept: Vec<RejectProbe> = Vec::with_capacity(out.len());
     for mut p in out {
@@ -3251,6 +3261,81 @@ fn abstract_cast(
             Family::AbstractCast,
             si,
             &[si + 1 + expect_offset],
+            out,
+        );
+        taken += 1;
+    }
+}
+
+/// Family 20. Whole-capture (`b@ Tm__0(_)`) over a parameterized `Abstract`
+/// matched against `Any` has no single type holding every instance and must be
+/// refused at the select pattern.
+fn abstract_whole_capture(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
+    let ExprKind::Block { exprs: block } = &root.kind else { return };
+    let mut taken = 0usize;
+    for si in spread(block.len()) {
+        if taken >= cap {
+            break;
+        }
+        if si + 1 >= block.len() {
+            continue;
+        }
+        if !matches!(block[si].kind, ExprKind::Bind(_) | ExprKind::TypeDef(_)) {
+            continue;
+        }
+        let src = match taken % 2 {
+            0 => {
+                "type Tm__B<'a> = Abstract<'a>; \
+                 let tm__f = |x: Any| select x { b@ Tm__B(_) => b, _ => Tm__B(i64:0) }"
+            }
+            _ => {
+                "type Tm__B<'a> = Abstract<'a>; \
+                 let tm__x: Any = Tm__B(i64:1); \
+                 let tm__r = select tm__x { b@ Tm__B(_) => b, _ => Tm__B(i64:0) }"
+            }
+        };
+        let expect_offset = if taken % 2 == 0 { 1 } else { 2 };
+        let Some(stmts_in) = parse_stmts(src) else { continue };
+        insert_block_probe(
+            block,
+            si + 1,
+            stmts_in,
+            Family::AbstractWholeCapture,
+            si,
+            &[si + 1 + expect_offset],
+            out,
+        );
+        taken += 1;
+    }
+}
+
+/// Family 21. Partial struct pattern (`{a, ..}`) matching `Any` or an unbounded
+/// rigid type variable `'t` must be refused at the select pattern.
+fn partial_struct_any(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
+    let ExprKind::Block { exprs: block } = &root.kind else { return };
+    let mut taken = 0usize;
+    for si in spread(block.len()) {
+        if taken >= cap {
+            break;
+        }
+        if si + 1 >= block.len() {
+            continue;
+        }
+        if !matches!(block[si].kind, ExprKind::Bind(_)) {
+            continue;
+        }
+        let src = match taken % 2 {
+            0 => "let tm__ps = |x: Any| select x { {a, ..} => a, _ => i64:0 }",
+            _ => "let tm__ps = |x: 't| -> i64 select x { {a, ..} => a, _ => i64:0 }",
+        };
+        let Some(stmts_in) = parse_stmts(src) else { continue };
+        insert_block_probe(
+            block,
+            si + 1,
+            stmts_in,
+            Family::PartialStructAny,
+            si,
+            &[si + 1],
             out,
         );
         taken += 1;

@@ -1251,7 +1251,10 @@ fn gen_param_abstract_map_cast(
     let suf = ctx.fresh();
     let bx = format_compact!("Bx{suf}");
     let vlt = format_compact!("Vl{suf}");
-    let (m, m2, fsum, fkv, found, a, same, cross, ucast, blocked, r) = (
+    let (m, m2, fsum, fkv, found, a, same, cross, ucast, blocked, jrt, prt, strip, r) = (
+        ctx.fresh(),
+        ctx.fresh(),
+        ctx.fresh(),
         ctx.fresh(),
         ctx.fresh(),
         ctx.fresh(),
@@ -1300,10 +1303,36 @@ fn gen_param_abstract_map_cast(
             "let {blocked} = {{ let va: Any = {vlt}({n}); \
              select cast<{vlt}<string>>(va) {{ error as _ => i64:1, _ => i64:0 }} }}"
         ),
-        format!(
-            "let {r} = {fsum} + {fkv} + {found} + {same} + {cross} + {ucast} + {blocked}"
-        ),
     ];
+    let mut stmts = stmts;
+    if ctx.codecs {
+        stmts.push(format!(
+            "let {jrt}: i64 = {{ \
+               let s = json::write_str({bx}({n}))$; \
+               let back: {bx}<i64> = json::read(s)$; \
+               back.0 }}"
+        ));
+        stmts.push(format!(
+            "let {prt}: i64 = {{ \
+               let bs = pack::write_bytes({bx}(\"ok\"))$; \
+               let back: {bx}<string> = pack::read(bs)$; \
+               str::len(back.0) }}"
+        ));
+        stmts.push(format!(
+            "let {strip}: i64 = {{ \
+               let bs = pack::write_bytes([{bx}({n})])$; \
+               let arr: Array<Any> = pack::read(bs)$; \
+               let elem = arr[i64:0]$; \
+               select elem {{ i64 as k => k, _ => i64:-1 }} }}"
+        ));
+        stmts.push(format!(
+            "let {r} = {fsum} + {fkv} + {found} + {same} + {cross} + {ucast} + {blocked} + {jrt} + {prt} + {strip}"
+        ));
+    } else {
+        stmts.push(format!(
+            "let {r} = {fsum} + {fkv} + {found} + {same} + {cross} + {ucast} + {blocked}"
+        ));
+    }
     ctx.push(r, I64);
     stmts
 }
@@ -1381,11 +1410,13 @@ fn gen_ctor_labeled_trait(
     let bag1 = format_compact!("BagA{suf}");
     let bag2 = format_compact!("BagB{suf}");
     let r = ctx.fresh();
+    let disp = ctx.fresh();
     let by = 1 + rng.below(7);
     let sc = 1 + rng.below(4);
+    let seal = if rng.below(2) == 0 { "#[sealed]\n" } else { "" };
     let stmts = vec![
         format!(
-            "trait {tr} {{ \
+            "{seal}trait {tr} {{ \
                val step: fn(?#by: i64, ?#scale: i64, self<'a>, extra: i64) -> i64; \
                val at_second: fn(?#off: i64, k: i64, self<'a>) -> i64 \
              }}"
@@ -1411,13 +1442,17 @@ fn gen_ctor_labeled_trait(
                let at_second = |#off = i64:3, k, b| array::len(b.0) + k + off \
              }}"
         ),
+        format!("let {disp} = |c: {tr}, k: i64| {tr}::step(c, k)"),
         format!(
             "let {r} = {tr}::step([{n}, i64:1], i64:3) \
              + {tr}::step(#by: i64:{by}, [{n}], i64:2) \
              + {tr}::step(#scale: i64:{sc}, #by: i64:{by}, [<{n}, i64:4>], i64:1) \
              + {tr}::step(#scale: i64:{sc}, {bag}([{n}, i64:2]), i64:5) \
              + {tr}::at_second({n}, [{n}]) \
-             + {tr}::at_second(#off: i64:{by}, {n}, [<{n}>])"
+             + {tr}::at_second(#off: i64:{by}, {n}, [<{n}>]) \
+             + {disp}([{n}], i64:2) \
+             + {disp}([<{n}, i64:3>], i64:4) \
+             + {disp}({bag}([{n}]), i64:6)"
         ),
     ];
     ctx.push(r, I64);
