@@ -2572,6 +2572,26 @@ impl Solving {
         }
     }
 
+    fn push_held(&mut self, a: Type, b: Type, scheme: bool) {
+        self.track_open_non_generic(&a);
+        self.track_open_non_generic(&b);
+        self.held.push((a, b, scheme));
+    }
+
+    fn push_chain(&mut self, c: Chained, made: Option<Made>) {
+        match &c {
+            Chained::Read(u, chain) => {
+                u.each(&mut |ut| self.track_open_non_generic(ut));
+                self.track_open_non_generic(chain);
+            }
+            Chained::Relation(a, b) => {
+                self.track_open_non_generic(a);
+                self.track_open_non_generic(b);
+            }
+        }
+        self.chains.push((c, made));
+    }
+
     fn relate(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
         ensure_sufficient(|| self.relate_in(env, a, b))
             .map_err(|e| settled_told(env, b, e))
@@ -2679,21 +2699,28 @@ impl Solving {
             (_, Type::Bound(Bound::Function))
                 if matches!(a, Type::Fn(_)) || !a.has_free() =>
             {
+                self.track_open_non_generic(&a);
                 return self.hold(env, &UNNAMED, std::slice::from_ref(&b), &a);
             }
             (_, Type::Bound(Bound::Data)) if !a.has_unbound() => {
                 return self.hold(env, &UNNAMED, std::slice::from_ref(&b), &a);
             }
             (_, Type::Bound(_)) if self.of_declared(&a) => {
+                self.track_open_non_generic(&a);
                 return self.hold_declared(env, &a, &b);
             }
-            (_, Type::Bound(_)) => return Ok(()),
+            (_, Type::Bound(_)) => {
+                self.track_open_non_generic(&a);
+                return Ok(());
+            }
             (Type::TVar(v), Type::TVar(w)) if v.same_cell(w) => return Ok(()),
             (Type::TVar(v), Type::Set(ms))
                 if ms
                     .iter()
                     .any(|m| matches!(&shallow(m), Type::TVar(w) if w.same_cell(v))) =>
             {
+                self.track_open_non_generic(&a);
+                self.track_open_non_generic(&b);
                 return Ok(());
             }
             // with no cell on either side, open or declared, this is the
@@ -2725,6 +2752,8 @@ impl Solving {
             if let (Some(p), Some(q)) = (&pa, &pb) {
                 let (ps, qs) = (shallow(p), shallow(q));
                 if strictly_identical(&ps, &qs) || matches!(qs, Type::Any) {
+                    self.track_open_non_generic(&ps);
+                    self.track_open_non_generic(&qs);
                     return Ok(());
                 }
                 if open(&qs).is_some()
@@ -2749,9 +2778,7 @@ impl Solving {
             };
             if waits(&pa)? || waits(&pb)? {
                 let made = self.site();
-                return Ok(self
-                    .chains
-                    .push((Chained::Relation(a.clone(), b.clone()), made)));
+                return Ok(self.push_chain(Chained::Relation(a.clone(), b.clone()), made));
             }
         }
         match (&a, &b) {
@@ -2765,8 +2792,14 @@ impl Solving {
                 for m in &ys {
                     ys_seen.insert(m.clone());
                 }
-                let xs_rem: SmallVec<[Type; 4]> =
-                    xs.iter().map(shallow).filter(|x| !ys_seen.contains(x)).collect();
+                let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
+                for x in xs.iter().map(shallow) {
+                    if ys_seen.contains(&x) {
+                        self.track_open_non_generic(&x);
+                    } else {
+                        xs_rem.push(x);
+                    }
+                }
                 if xs_rem.is_empty() {
                     return Ok(());
                 }
@@ -2857,6 +2890,7 @@ impl Solving {
                                 && ((is_ref && seen.contains(x))
                                     || shapes.contains(&shallow(&sx)))
                             {
+                                self.track_open_non_generic(x);
                                 continue;
                             }
                             if decided(&sx) {
@@ -2881,7 +2915,7 @@ impl Solving {
             // type, once it is decided; a declared variable in it is a
             // constant to the question
             (_, Type::Ref(_)) if b.is_trait_ref(env) => match a.has_free() {
-                true => Ok(self.held.push((a.clone(), b.clone(), false))),
+                true => Ok(self.push_held(a.clone(), b.clone(), false)),
                 false => match b.contains(env, &a)? {
                     true => Ok(()),
                     false => {
@@ -2906,8 +2940,14 @@ impl Solving {
                 for m in ys.iter() {
                     ys_seen.insert(shallow(m));
                 }
-                let xs_rem: SmallVec<[Type; 4]> =
-                    xs.iter().map(shallow).filter(|x| !ys_seen.contains(x)).collect();
+                let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
+                for x in xs.iter().map(shallow) {
+                    if ys_seen.contains(&x) {
+                        self.track_open_non_generic(&x);
+                    } else {
+                        xs_rem.push(x);
+                    }
+                }
                 if xs_rem.is_empty() {
                     return Ok(());
                 }
@@ -2943,7 +2983,9 @@ impl Solving {
                         Type::Ref(_) => false,
                         other => expanded.contains(other),
                     };
-                    if !direct {
+                    if direct {
+                        self.track_open_non_generic(&x);
+                    } else {
                         self.constrain(env, &x, &b)?;
                     }
                 }
@@ -3085,19 +3127,31 @@ impl Solving {
                 if alike(&a, &b) && xs.len() == ys.len() =>
             {
                 let below = |i: usize, x: &Type| bottom_below(env, id, i, x);
-                xs.iter()
-                    .zip(ys.iter())
-                    .enumerate()
-                    .filter(|(i, (x, _))| !below(*i, x))
-                    .try_for_each(|(_, (x, y))| self.equal(env, x, y))
+                for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
+                    if below(i, x) {
+                        self.track_open_non_generic(y);
+                    } else {
+                        self.equal(env, x, y)?;
+                    }
+                }
+                Ok(())
             }
             (Type::Fn(f), Type::Fn(g)) => self.fn_below(env, f, g),
             (Type::Primitive(p), Type::Primitive(q)) if q.contains(*p) => Ok(()),
             // the primitive `error`, `array`, and `map` hold every value of
             // that constructor, whatever its type parameters
-            (Type::Error(_), Type::Primitive(p)) if p.contains(Typ::Error) => Ok(()),
-            (Type::Array(_), Type::Primitive(p)) if p.contains(Typ::Array) => Ok(()),
-            (Type::Map(_), Type::Primitive(p)) if p.contains(Typ::Map) => Ok(()),
+            (Type::Error(_), Type::Primitive(p)) if p.contains(Typ::Error) => {
+                self.track_open_non_generic(&a);
+                Ok(())
+            }
+            (Type::Array(_), Type::Primitive(p)) if p.contains(Typ::Array) => {
+                self.track_open_non_generic(&a);
+                Ok(())
+            }
+            (Type::Map(_), Type::Primitive(p)) if p.contains(Typ::Map) => {
+                self.track_open_non_generic(&a);
+                Ok(())
+            }
             (Type::Primitive(p), Type::Array(e)) if *p == Typ::Array => {
                 self.constrain(env, &Type::Any, e)
             }
@@ -3197,10 +3251,12 @@ impl Solving {
                 self.meets_demands(env, v, b)?;
                 let Some(lower) = self.record(v, b, false) else { return Ok(()) };
                 self.track(v);
-                if let Some(w) = vb
-                    && !w.level().is_generic()
-                {
-                    self.track(w);
+                if let Some(w) = vb {
+                    if !w.level().is_generic() {
+                        self.track(w);
+                    }
+                } else {
+                    self.track_open_non_generic(b);
                 }
                 if matches!(b, Type::Bound(Bound::Singleton)) {}
                 if let Type::TVar(w) = b
@@ -3311,6 +3367,8 @@ impl Solving {
                 self.record(&u, &Type::Bound(Bound::Singleton), false);
                 self.propagate_singleton(&u);
             }
+        } else {
+            self.track_open_non_generic(a);
         }
         // a use of `w` meets the bound; where the bound is a cell, what
         // that cell holds
@@ -3754,7 +3812,7 @@ impl Solving {
         match &admit[..] {
             [m] => self.constrain(env, a, m),
             [] => mismatch(env, b, a),
-            _ => Ok(self.held.push((a.clone(), b.clone(), false))),
+            _ => Ok(self.push_held(a.clone(), b.clone(), false)),
         }
     }
 
@@ -3789,6 +3847,8 @@ impl Solving {
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))
             || (matches!(a, Type::Map(_)) && primitive(Typ::Map))
         {
+            self.track_open_non_generic(a);
+            self.track_open_non_generic(b);
             return Ok(());
         }
         // two decided types: the relation over them says, a value's parts
@@ -3814,7 +3874,7 @@ impl Solving {
                 (false, _) if self.resolving => {
                     self.among(env, &Type::Primitive(rest), b, &cells)
                 }
-                (false, _) => Ok(self.held.push((a.clone(), b.clone(), false))),
+                (false, _) => Ok(self.push_held(a.clone(), b.clone(), false)),
             };
         }
         let takers: SmallVec<[&Type; 2]> =
@@ -3867,20 +3927,20 @@ impl Solving {
                         match resolved {
                             true => Ok(()),
                             false if loose_probed => {
-                                Ok(self.held.push((a.clone(), b.clone(), false)))
+                                Ok(self.push_held(a.clone(), b.clone(), false))
                             }
                             false => self.among(env, a, b, &cells),
                         }
                     }
                     [] => self.among(env, a, b, &cells),
-                    _ => Ok(self.held.push((a.clone(), b.clone(), false))),
+                    _ => Ok(self.push_held(a.clone(), b.clone(), false)),
                 }
             }
             // a member that cannot take `a` as its cells are bounded never
             // will: a bound only narrows. A question asks it of no member,
             // or one inside another would walk every path through a
             // recursive definition
-            _ if self.attempts > 0 => Ok(self.held.push((a.clone(), b.clone(), false))),
+            _ if self.attempts > 0 => Ok(self.push_held(a.clone(), b.clone(), false)),
             _ => {
                 let able: SmallVec<[&Type; 2]> =
                     takers.iter().copied().filter(|m| self.probe(env, a, m)).collect();
@@ -3889,7 +3949,7 @@ impl Solving {
                         mismatch(env, b, a)
                     }
                     ([m], []) | ([], [m]) => self.constrain(env, a, m),
-                    _ => Ok(self.held.push((a.clone(), b.clone(), false))),
+                    _ => Ok(self.push_held(a.clone(), b.clone(), false)),
                 }
             }
         }
@@ -3912,6 +3972,8 @@ impl Solving {
             || strictly_identical(&pd, &qd)
             || matches!(qd, Type::Any)
         {
+            self.track_open_non_generic(&pd);
+            self.track_open_non_generic(&qd);
             return Ok(());
         }
         let mut ambig: Option<anyhow::Error> = None;
@@ -3925,7 +3987,7 @@ impl Solving {
                 }
                 ChainStatus::Undecided if defer => {
                     let made = self.site();
-                    self.chains.push((Chained::Relation(a.clone(), b.clone()), made));
+                    self.push_chain(Chained::Relation(a.clone(), b.clone()), made);
                     return Ok(());
                 }
                 ChainStatus::Undecided
@@ -3956,7 +4018,7 @@ impl Solving {
                 ChainStatus::AmbiguousStruct => return Err(chain_struct_ambiguous()),
                 ChainStatus::Undecided => {
                     let made = self.site();
-                    self.chains.push((Chained::Relation(a.clone(), b.clone()), made));
+                    self.push_chain(Chained::Relation(a.clone(), b.clone()), made);
                     return Ok(());
                 }
                 ChainStatus::Always
@@ -9350,13 +9412,12 @@ impl Solving {
                     Left::Held(pair) => {
                         let a = self.copy(&pair.0, above, at, copies);
                         let b = self.copy(&pair.1, above, at, copies);
-                        self.held.push((a, b, false))
+                        self.push_held(a, b, false)
                     }
                     Left::Compared(pair) => {
                         let a = self.copy(&pair.0, above, at, copies);
                         let b = self.copy(&pair.1, above, at, copies);
-                        let (ordered, made) = (pair.2, self.site());
-                        self.compared.push(Comparison { a, b, ordered, made })
+                        self.compare(a, b, pair.2)
                     }
                     Left::Asked(asked) => {
                         let t = self.copy(&asked.0, above, at, copies);
@@ -10475,7 +10536,7 @@ impl Solving {
             ChainStatus::AmbiguousStruct => Err(chain_struct_ambiguous()),
             ChainStatus::Undecided => {
                 let made = self.site();
-                self.chains.push((Chained::Read(u.clone(), chain.clone()), made));
+                self.push_chain(Chained::Read(u.clone(), chain.clone()), made);
                 Ok(true)
             }
             ChainStatus::Always
@@ -10488,6 +10549,11 @@ impl Solving {
     /// what it leaves of the operand once that is, and `raised` the
     /// payloads of the errors a `?` takes off.
     pub fn hold_strip(&mut self, operand: Type, out: Type, raised: Option<Type>) {
+        self.track_open_non_generic(&operand);
+        self.track_open_non_generic(&out);
+        if let Some(r) = &raised {
+            self.track_open_non_generic(r);
+        }
         self.strips.push((operand, out, raised, self.site()))
     }
 
@@ -11109,6 +11175,8 @@ impl Solving {
     /// for an ordering, both are numbers; judged once both are decided, by
     /// each instance where a generic definition's variables decide them.
     pub fn compare(&mut self, a: Type, b: Type, ordered: bool) {
+        self.track_open_non_generic(&a);
+        self.track_open_non_generic(&b);
         let made = self.site();
         self.compared.push(Comparison { a, b, ordered, made })
     }
@@ -12177,6 +12245,7 @@ impl Solving {
                 self.sent(p, &v);
             }
             let site = self.site();
+            u.each(&mut |ut| self.track_open_non_generic(ut));
             self.write(&v, Kept::Use(u, false, site));
             self.track(&v);
             Ok(false)
@@ -12250,6 +12319,7 @@ impl Solving {
                 self.sent(p, &v)
             }
             let site = self.site();
+            u.each(&mut |ut| self.track_open_non_generic(ut));
             let outcome = self.write(&v, Kept::Use(u.clone(), met, site.clone()));
             self.track(&v);
             // where nothing has flowed in, a shape demanded of the cell
@@ -12696,6 +12766,8 @@ impl Solving {
                     false => t.clone(),
                 };
                 if !hole && t.has_free() {
+                    self.track_open_non_generic(t);
+                    u.each(&mut |ut| self.track_open_non_generic(ut));
                     self.pending_defaults.push((t.clone(), u.clone(), self.site()));
                     return Ok(false);
                 }

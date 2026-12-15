@@ -4033,6 +4033,7 @@ impl Solving {
     ) -> Result<()> {
         let whole = deep(t);
         if !self.looked(env, id, &whole).is_empty() {
+            self.track_open_non_generic(t);
             self.selects[id].waiting.push(t.clone());
             if self.attempts > 0 {
                 self.select_undo.push(SelectUndo::Waiting(id));
@@ -4041,7 +4042,7 @@ impl Solving {
         }
         if self.select_chain_waits(env, id, &whole)? {
             let made = self.site();
-            self.chains.push((Chained::Read(Use::Select(id), t.clone()), made));
+            self.push_chain(Chained::Read(Use::Select(id), t.clone()), made);
             return Ok(());
         }
         self.select_shape(env, id, &whole)?;

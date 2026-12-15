@@ -1,0 +1,2 @@
+// Empty array element cell inside a union flowing into `seq` (`core::filter`) in a lambda default is tracked and fixed when the lambda closes.
+{ let tm_f = |#tm_d = ({ let b = 0; let step = 0; let go = select step { 3 => 1, _ => [] }; seq go { filter; let s = b; s } }), tm_x: i64| 0; tm_f(0) }

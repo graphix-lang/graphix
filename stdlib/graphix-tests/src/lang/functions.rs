@@ -8076,3 +8076,48 @@ run!(
     refused("the body needs 'a within Function, which the signature does not declare");
     FuseExpect::None
 );
+
+run!(
+    nested_open_cells_in_default_seq_empty_array,
+    r#"{
+        let a = 0;
+        let r = 0;
+        let f = |#d = seq [] { a <- 1; a <- 2; r <- a }, x: i64| x;
+        f(42)
+    }"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::I64(42)))
+);
+
+run!(
+    nested_open_cells_in_filter_empty_collections,
+    r#"{
+        let f = |x: i64| {
+            let _ = filter([], |_| true);
+            let _ = filter([<>], |_| true);
+            let _ = filter({}, |_| true);
+            let u = select x { 0 => 1, _ => [] };
+            let _ = filter(u, |_| true);
+            x + 1
+        };
+        f(41)
+    }"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::I64(42)))
+);
+
+run!(
+    nested_open_cells_in_poly_return_stay_polymorphic,
+    r#"{
+        let mk = |_: i64| [];
+        (array::push(mk(0), 1), array::push(mk(0), "a"))
+    }"#,
+    |v: Result<&Value>| match v {
+        Ok(Value::Array(pair)) if pair.len() == 2 => match (&pair[0], &pair[1]) {
+            (Value::Array(a), Value::Array(b)) => {
+                a.as_ref() == [Value::I64(1)]
+                    && b.as_ref() == [Value::String(arcstr::literal!("a"))]
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+);

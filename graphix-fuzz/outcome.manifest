@@ -604,6 +604,9 @@ unsure	soak-dec14a/08_branching_closure_recursion_reentry_cap.gx
 trace	soak-dec14a/09_holds_union_containing_unfilled_type_app.gx
 excluded	soak-dec14a/10_routed_select_late_outer_arrival.gx
 trace	soak-dec14a/11_collapse_untouched_no_cross_scheme_defer.gx
+trace	soak-dec15b/00_default_seq_empty_array_union_tracks_nested_cell.gx
+trace	soak-dec15b/01_default_seq_empty_array_tracks_nested_cell.gx
+trace	soak-dec15b/02_select_arm_lambda_seq_empty_array_tracks_nested_cell.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx
