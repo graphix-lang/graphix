@@ -296,7 +296,10 @@ impl Type {
                     }
                 }
             }
-            if self.is_predicate() || (c.is_predicate() && self.holds_unknown(env)) {
+            if self.is_predicate()
+                || matches!(c, Type::Bound(Bound::Concrete))
+                || (c.is_predicate() && self.holds_unknown(env))
+            {
                 return Ok(false);
             }
             // the bound holds whatever types the declaring side's variables take

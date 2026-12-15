@@ -83,7 +83,7 @@ use std::{
     mem, slice,
     sync::{
         self, LazyLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::time::Instant;
@@ -1586,6 +1586,7 @@ pub(crate) struct Resolving(Option<Arc<ResolvingFrame>>);
 struct ResolvingFrame {
     def: LambdaId,
     r: ResolvingLambda,
+    total: Arc<AtomicUsize>,
     next: Resolving,
 }
 
@@ -1595,24 +1596,33 @@ impl Resolving {
     }
 
     fn push(&mut self, def: LambdaId, r: ResolvingLambda) {
+        let total = match self.iter().find(|f| f.def == def) {
+            Some(existing) => {
+                existing.total.fetch_add(1, Ordering::Relaxed);
+                existing.total.clone()
+            }
+            None => Arc::new(AtomicUsize::new(1)),
+        };
         let next = mem::take(self);
-        self.0 = Some(Arc::new(ResolvingFrame { def, r, next }));
+        self.0 = Some(Arc::new(ResolvingFrame { def, r, total, next }));
     }
 
     /// Remove the innermost frame of `def` for `instance`.
     fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
-        let mut above: SmallVec<[(LambdaId, ResolvingLambda); 4]> = SmallVec::new();
+        let mut above: SmallVec<[(LambdaId, ResolvingLambda, Arc<AtomicUsize>); 4]> =
+            SmallVec::new();
         let mut at = self.clone();
         while let Some(f) = at.0.clone() {
             if f.def == def && f.r.instance == instance {
                 at = f.next.clone();
-                for (d, r) in above.drain(..).rev() {
-                    at.push(d, r);
+                for (d, r, total) in above.drain(..).rev() {
+                    let next = mem::take(&mut at);
+                    at.0 = Some(Arc::new(ResolvingFrame { def: d, r, total, next }));
                 }
                 *self = at;
                 return;
             }
-            above.push((f.def, f.r.clone()));
+            above.push((f.def, f.r.clone(), f.total.clone()));
             at = f.next.clone();
         }
     }
@@ -1622,9 +1632,11 @@ impl Resolving {
     }
 }
 
-/// Maximum number of nested static instantiations of the same `(def, identity)`
-/// at distinct parameter types before falling back to a lazy dynamic edge.
+/// Maximum number of nested static instantiations of the same `def`
+/// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
+/// Maximum total static instantiations of `def` within one resolution tree.
+const MAX_REENTRY_TOTAL: usize = 32;
 
 /// Outcome of looking up `(def, identity, site_ftype)` on the active
 /// instantiation stack.
@@ -1665,6 +1677,7 @@ impl CompileCtx {
     ) -> ResolvingMatch {
         let stack = self.resolving_lambdas.lock();
         let mut depth = 0usize;
+        let mut total = 0usize;
         for f in stack.iter() {
             if f.def == def {
                 if f.r.identity == *identity
@@ -1672,10 +1685,13 @@ impl CompileCtx {
                 {
                     return ResolvingMatch::Same(f.r.clone());
                 }
+                if depth == 0 {
+                    total = f.total.load(Ordering::Relaxed);
+                }
                 depth += 1;
             }
         }
-        if depth >= MAX_REENTRY_DEPTH {
+        if depth >= MAX_REENTRY_DEPTH || total >= MAX_REENTRY_TOTAL {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -4906,6 +4922,7 @@ fn compile_top(
 /// made.
 pub(crate) struct Input {
     since: BindId,
+    since_lambda: LambdaId,
     writes: typ::tvar::OwnWrites,
     _abstracts: env::InAbstracts,
     _task: typ::tvar::InTask,
@@ -4920,7 +4937,14 @@ impl Input {
         let _task = InTask::enter(task);
         let writes = OwnWrites::enter_input(task);
         let _abstracts = env::InAbstracts::enter(env::EphemeralKeep::new());
-        Self { since: BindId::new(), writes, _abstracts, _task, _level }
+        Self {
+            since: BindId::new(),
+            since_lambda: LambdaId::new(),
+            writes,
+            _abstracts,
+            _task,
+            _level,
+        }
     }
 
     /// The end of the input, once its checks pass: what it leaves open
@@ -4934,7 +4958,7 @@ impl Input {
         named: &env::Lexical,
         typ: Option<&Type>,
     ) -> Result<()> {
-        settle_input(ctx, named, self.since, typ)?;
+        settle_input(ctx, named, self.since, self.since_lambda, typ)?;
         match self.earlier_decision(ctx) {
             None => Ok(()),
             Some(m) => bail!("{m}"),
@@ -5048,6 +5072,7 @@ fn settle_input(
     ctx: &CompileCtx,
     named: &env::Lexical,
     since: BindId,
+    since_lambda: LambdaId,
     typ: Option<&Type>,
 ) -> Result<()> {
     let mut made: LPooled<Vec<&Arc<env::Bind>>> = ctx
@@ -5082,7 +5107,17 @@ fn settle_input(
             ),
         ),
         None => e,
-    })
+    })?;
+    typ::settle::mark_decided_settled(|visit| {
+        for (id, v) in ctx.lambda_defs.iter() {
+            if *id >= since_lambda
+                && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()
+            {
+                def.for_each_table_type(visit);
+            }
+        }
+    });
+    Ok(())
 }
 
 pub(crate) fn check_attribute_targets(node: &Node, ctx: &CompileCtx) -> Result<()> {

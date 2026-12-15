@@ -1,0 +1,3 @@
+// expect: reject
+// A builtin bound with an incompatible signature arity is refused at compile time identically in cold and warm runs.
+{ let x = 0; { let f = |@args: fn(x: i64) -> i64| -> Any 'core_all; f(|y| { let tm_f = |tm_x: i64| ({ let tm_f = |#tm_d = (y), tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_x); tm_g(0) }; tm_f(0) }; tm_f(0) }); tm_f(0) }, |y| y); x } }

@@ -3286,8 +3286,20 @@ impl CallSite {
         };
         let root = if woke { QuietAtRoot::Stand } else { QuietAtRoot::Skip };
         let pass = Pass { keep, root, latch: self.is_fresh() };
-        let ArgsOut { fired: arg_fired, moved: arg_moved, prods, mut set } =
-            update_args(ctx, self.args.as_mut_slice(), &mut self.fork, pass);
+        // Written arguments run before `fnode`; omitted defaults live in the
+        // callee's captured scope and run after `fnode` so writes inside
+        // `fnode` reach them in the same cycle.
+        let n_given = self.args.values().take_while(|a| !a.stage.is_default()).count();
+        debug_assert!(
+            self.args.values().skip(n_given).all(|a| a.stage.is_default()),
+            "written arguments must precede omitted defaults"
+        );
+        let ArgsOut { mut fired, mut moved, mut prods, mut set } = update_args(
+            ctx,
+            &mut self.args.as_mut_slice()[..n_given],
+            &mut self.fork,
+            pass,
+        );
         // `fnode.update` runs every cycle for its effects; a `Static`
         // callee discards the value.
         let static_callee = matches!(self.callee, Callee::Static { .. });
@@ -3301,9 +3313,19 @@ impl CallSite {
             (tag, (!static_callee && !tag.is_bottom()).then(|| tv.value_cloned()))
         };
         if fnode_tag.is_bottom() && !static_callee {
-            return self.update_bottom_callee(
-                ctx, fnode_tag, arg_fired, arg_moved, reborn, &mut set,
-            );
+            if !self.is_retired() && n_given < self.args.len() {
+                let d = update_args_in_order(
+                    ctx,
+                    &mut self.args.as_mut_slice()[n_given..],
+                    None,
+                    pass,
+                );
+                fired |= d.fired;
+                moved |= d.moved;
+                set.extend(d.set);
+            }
+            return self
+                .update_bottom_callee(ctx, fnode_tag, fired, moved, reborn, &mut set);
         }
         // the event with a value: one that goes bottom starts nothing over
 
@@ -3325,6 +3347,19 @@ impl CallSite {
         } else {
             fnode_value.is_some_and(|v| self.rebind(ctx, v, &mut set, renew))
         };
+        if (static_callee || !bound) && n_given < self.args.len() {
+            let d = update_args_in_order(
+                ctx,
+                &mut self.args.as_mut_slice()[n_given..],
+                None,
+                pass,
+            );
+            fired |= d.fired;
+            moved |= d.moved;
+            prods.extend(d.prods);
+            set.extend(d.set);
+        }
+        let (arg_fired, arg_moved) = (fired, moved);
         // a fresh bind's quiet arguments stand: a formal fires when its
         // argument does, and an omitted default is a constant; when re-issuing
         // a pending seq step on a replacement instance, given arguments fire
@@ -4412,10 +4447,6 @@ impl CallSite {
                 args.iter().map(|(_, t)| t.clone()).collect();
             check(&ctx.env, &types).map_err(|e| e.at(&*self.spec))?
         }
-        // a callee written in place (a lambda, a block that gives one) is
-        // its definition's scheme: the call is one use of it, as a call by
-        // name is, and takes what the definition left to its instances
-        let callee = bounds::instantiate(self.fnode.typ(), current_level());
         let handler = self.scope.dynamic.handler();
         // what the site uses its callee as: a function of the arguments
         // written. Where the callee's own type is not decided here it is
@@ -4476,6 +4507,10 @@ impl CallSite {
             }
             return Ok(());
         }
+        // a callee written in place (a lambda, a block that gives one) is
+        // its definition's scheme: the call is one use of it, as a call by
+        // name is, and takes what the definition left to its instances
+        let callee = bounds::instantiate(self.fnode.typ(), current_level());
         match &callee.with_deref(|t| t.cloned()) {
             Some(Type::Fn(ft)) => {
                 if self.ftype.is_none() {
@@ -4544,10 +4579,13 @@ impl CallSite {
         // checked as a program's are, in a check of its own
         let check = bounds::Check::begin();
         self.note_kept_view(ctx);
-        if let Some(r) = self.fnode.downcast_mut::<super::bind::Ref>() {
-            self.copies = wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(share_copies);
+        if self.constructor_method(ctx).is_none() {
+            if let Some(r) = self.fnode.downcast_mut::<super::bind::Ref>() {
+                self.copies =
+                    wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(share_copies);
+            }
+            wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
         }
-        wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
         self.check_by_bounds(ctx, !check.began())?;
         check.end(&ctx.env)
     }

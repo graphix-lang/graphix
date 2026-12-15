@@ -476,6 +476,18 @@ impl<'e> Holds<'e> {
 
     fn step(&mut self, a: &Type, b: &Type) -> Result<bool> {
         use Type as T;
+        if let T::App(c, x) = a
+            && let Some(filled) = Type::app_filled(c, x)
+        {
+            let filled = self.pin(filled);
+            return self.go(&filled, b);
+        }
+        if let T::App(c, x) = b
+            && let Some(filled) = Type::app_filled(c, x)
+        {
+            let filled = self.pin(filled);
+            return self.go(a, &filled);
+        }
         // a trait in type position is a predicate
         if let T::Ref(tr) = a
             && let Some(tid) = self.env.trait_of_ref(tr)
@@ -645,26 +657,6 @@ impl<'e> Holds<'e> {
                 },
             },
             (T::Ref(_), _) | (_, T::Ref(_)) => self.expanded(a, b),
-            (T::App(..), _) | (_, T::App(..)) => {
-                if let T::App(c, x) = a
-                    && let Some(filled) = Type::app_filled(c, x)
-                {
-                    let filled = self.pin(filled);
-                    return self.go(&filled, b);
-                }
-                if let T::App(c, x) = b
-                    && let Some(filled) = Type::app_filled(c, x)
-                {
-                    let filled = self.pin(filled);
-                    return self.go(a, &filled);
-                }
-                match (a, b) {
-                    (T::App(c0, x0), T::App(c1, x1)) => {
-                        Ok(self.equal(c0, c1)? && self.equal(x0, x1)?)
-                    }
-                    _ => Ok(false),
-                }
-            }
             (T::Bottom, T::Set(ms)) => self.all(a, ms),
             (T::Bottom, _) => Ok(false),
             (T::Any, _) => Ok(true),
@@ -672,6 +664,9 @@ impl<'e> Holds<'e> {
             (_, T::Any) => Ok(false),
             (_, T::Set(ms)) => self.all(a, ms),
             (T::Set(ms), b) => self.member_holds(a, ms, b),
+            (T::App(c0, x0), T::App(c1, x1)) => {
+                Ok(self.equal(c0, c1)? && self.equal(x0, x1)?)
+            }
             (T::Primitive(p0), T::Primitive(p1)) => Ok(p0.contains(*p1)),
             (T::Primitive(p), T::Array(_)) => Ok(p.contains(Typ::Array)),
             (T::Primitive(p), T::Map(_)) => Ok(p.contains(Typ::Map)),
@@ -2075,5 +2070,21 @@ mod tests {
         assert!(!holds(&env, &t_i64, &t_str).unwrap());
         assert!(holds(&env, &t_i64, &t_i64).unwrap());
         assert!(holds(&env, &t_str, &t_str).unwrap());
+    }
+
+    #[test]
+    fn union_containing_unfilled_app_holds_itself() {
+        let env = Env::default();
+        let app =
+            Type::App(Gc::new(Type::Bottom), Gc::new(Type::Primitive(Typ::I64.into())));
+        let u = Type::Set(GcSlice::from_iter([
+            Type::Primitive(Typ::String.into()),
+            app.clone(),
+        ]));
+        assert!(holds(&env, &u, &app).unwrap());
+        assert!(holds(&env, &u, &u).unwrap());
+        assert!(holds(&env, &Type::Any, &app).unwrap());
+        assert!(holds(&env, &app, &Type::Bottom).unwrap());
+        assert!(!holds(&env, &Type::Bottom, &app).unwrap());
     }
 }

@@ -31,8 +31,8 @@ let contains = |m, x| Collection::contains(m, x);
 let all = |m, f| Collection::all(m, f);
 let exists = |m, f| Collection::exists(m, f);
 let count = |m, f| Collection::count(m, f);
-let sum = |m| Collection::sum(m);
-let product = |m| Collection::product(m);
+let sum = 'k: Ordered, 'v: Concrete + Number + Singleton |m: Map<'k, 'v>| Collection::sum(m);
+let product = 'k: Ordered, 'v: Concrete + Number + Singleton |m: Map<'k, 'v>| Collection::product(m);
 let min = |m| Collection::min(m);
 let max = |m| Collection::max(m);
 

@@ -253,6 +253,48 @@ pub fn settle_input(
     Ok(())
 }
 
+/// Mark every already-bound non-generic cell from this task reached from
+/// the types visited by `walk` (outside function-type quantifiers and
+/// function `throws` cells) as [`CellFact::Settled`].
+pub fn mark_decided_settled(walk: impl FnOnce(&mut dyn FnMut(&Type))) {
+    let mut seen: LPooled<AddrSet> = LPooled::take();
+    let mut nodes: LPooled<AddrSet> = LPooled::take();
+    let mut reached: LPooled<Vec<(usize, TVar)>> = LPooled::take();
+    let mut walked: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut quantifiers: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+    walk(&mut |t| {
+        walk_reached_inner(t, &mut nodes, false, &mut |tv| {
+            let new = seen.insert(tv.cell_addr());
+            if new {
+                reached.push((0, tv.clone()));
+            }
+            new
+        });
+        let mut added: LPooled<Vec<TVar>> = LPooled::take();
+        t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
+            if let Some(open) = tv.open_cell()
+                && quantifiers.insert(open.cell_addr(), open.clone()).is_none()
+            {
+                added.push(open);
+            }
+        });
+        for tv in added.iter() {
+            for c in tv.cell_above().iter() {
+                reached_cells(c, &mut quantifiers)
+            }
+        }
+    });
+    for (_, tv) in reached.iter() {
+        if !tv.level().is_generic()
+            && tv.is_bound()
+            && !tv.earlier_task()
+            && !quantifiers.contains_key(&tv.cell_addr())
+        {
+            tv.mark_settled();
+        }
+    }
+}
+
 /// The first cell in `bottom_td` reachable from a surviving binding's type `t`.
 fn first_bottom_td(t: &Type, bottom_td: &AddrSet, seen: &mut AddrSet) -> Option<TVar> {
     crate::stack::ensure_sufficient(|| match t {
@@ -301,6 +343,15 @@ fn first_bottom_td(t: &Type, bottom_td: &AddrSet, seen: &mut AddrSet) -> Option<
 /// bounds, entering a cell only when `first` says it is met for the first
 /// time; `nodes` holds the shared nodes already walked.
 fn walk_reached(t: &Type, nodes: &mut AddrSet, first: &mut dyn FnMut(&TVar) -> bool) {
+    walk_reached_inner(t, nodes, true, first)
+}
+
+fn walk_reached_inner(
+    t: &Type,
+    nodes: &mut AddrSet,
+    include_throws: bool,
+    first: &mut dyn FnMut(&TVar) -> bool,
+) {
     crate::stack::ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if first(tv) {
@@ -314,13 +365,29 @@ fn walk_reached(t: &Type, nodes: &mut AddrSet, first: &mut dyn FnMut(&TVar) -> b
                     )
                 };
                 for t in bound.iter().chain(cons.iter()).chain(below.iter()) {
-                    walk_reached(t, nodes, first)
+                    walk_reached_inner(t, nodes, include_throws, first)
                 }
             }
         }
         t if t.shared_identity().is_some_and(|n| !nodes.insert(n)) => (),
-        Type::Fn(ft) => ft.for_each_type(&mut |t| walk_reached(t, nodes, first)),
-        t => t.for_each_child(&mut |c| walk_reached(c, nodes, first)),
+        Type::Fn(ft) if include_throws => {
+            ft.for_each_type(&mut |t| walk_reached_inner(t, nodes, true, first))
+        }
+        Type::Fn(ft) => {
+            for a in ft.args.iter() {
+                walk_reached_inner(&a.typ, nodes, false, first);
+                if let Some(d) = a.kind.own_default() {
+                    walk_reached_inner(d, nodes, false, first);
+                }
+            }
+            if let Some(v) = &ft.vargs {
+                walk_reached_inner(v, nodes, false, first);
+            }
+            walk_reached_inner(&ft.rtype, nodes, false, first);
+        }
+        t => {
+            t.for_each_child(&mut |c| walk_reached_inner(c, nodes, include_throws, first))
+        }
     })
 }
 

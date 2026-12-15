@@ -2572,10 +2572,31 @@ impl Solving {
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[&a, &b])));
         // one type fits itself, whatever it holds
         if one_node(&a, &b) {
+            for v in open_cells(&a) {
+                if !v.level().is_generic() && !quantified(&v) {
+                    self.track(&v);
+                }
+            }
             return Ok(());
         }
         match (&a, &b) {
-            (Type::Bottom, _) | (_, Type::Any) | (Type::Hole, Type::Hole) => {
+            (Type::Bottom, _) => {
+                for v in open_cells(&b) {
+                    if !v.level().is_generic() && !quantified(&v) {
+                        self.track(&v);
+                    }
+                }
+                return Ok(());
+            }
+            (_, Type::Any) => {
+                for v in open_cells(&a) {
+                    if !v.level().is_generic() && !quantified(&v) {
+                        self.track(&v);
+                    }
+                }
+                return Ok(());
+            }
+            (Type::Hole, Type::Hole) => {
                 return Ok(());
             }
             // a declared variable holds the predicates its signature says
@@ -3239,7 +3260,7 @@ impl Solving {
             return Ok(());
         }
         demands.push(b);
-        self.meet(env, &demands)
+        self.meet_in(env, &demands, false)
             .or_else(|_| self.meet_compatible(env, &demands))
             .map(|_| ())
     }
@@ -3850,6 +3871,9 @@ impl Solving {
                 let able: SmallVec<[&Type; 2]> =
                     takers.iter().copied().filter(|m| self.probe(env, a, m)).collect();
                 match (&able[..], &cells[..]) {
+                    ([], []) if !b.has_free() && !super::holds::holds(env, b, a)? => {
+                        mismatch(env, b, a)
+                    }
                     ([m], []) | ([], [m]) => self.constrain(env, a, m),
                     _ => Ok(self.held.push((a.clone(), b.clone(), false))),
                 }
@@ -5471,15 +5495,17 @@ pub fn written_test(t: &Type) -> Type {
 }
 
 fn map_cells(t: &Type, f: &mut impl FnMut(&TVar) -> Option<Type>) -> Type {
-    map_cells_in(t, f, &mut LPooled::take())
+    map_cells_in(t, f, &mut LPooled::take(), false)
 }
 
 /// [`map_cells`] with the parts mapped so far, by address, which calls
-/// with one `f` share.
+/// with one `f` share. When `keep_settled_bottom` is true, cells settled to ⊥
+/// stay undereferenced so later refusals can still name the settled binding.
 fn map_cells_in(
     t: &Type,
     f: &mut impl FnMut(&TVar) -> Option<Type>,
     mapped: &mut AHashMap<usize, Option<Type>>,
+    keep_settled_bottom: bool,
 ) -> Type {
     // a part many places share is mapped once, and one nothing changes
     // in stays shared: `f` gives a cell the same answer wherever it is
@@ -5487,15 +5513,17 @@ fn map_cells_in(
         t: &Type,
         f: &mut impl FnMut(&TVar) -> Option<Type>,
         mapped: &mut AHashMap<usize, Option<Type>>,
+        keep_settled_bottom: bool,
     ) -> Option<Type> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
+                Some(_) if keep_settled_bottom && tv.settled_bottom() => None,
                 Some(b) => {
                     let addr = tv.cell_addr();
                     if let Some(r) = mapped.get(&addr) {
                         return r.clone();
                     }
-                    let r = Some(go(&b, f, mapped).unwrap_or(b));
+                    let r = Some(go(&b, f, mapped, keep_settled_bottom).unwrap_or(b));
                     mapped.insert(addr, r.clone());
                     r
                 }
@@ -5506,7 +5534,7 @@ fn map_cells_in(
                 if let Some(r) = addr.and_then(|a| mapped.get(&a)) {
                     return r.clone();
                 }
-                let r = t.cow_children(&mut |c| go(c, f, mapped));
+                let r = t.cow_children(&mut |c| go(c, f, mapped, keep_settled_bottom));
                 if let Some(a) = addr {
                     mapped.insert(a, r.clone());
                 }
@@ -5514,7 +5542,7 @@ fn map_cells_in(
             }
         })
     }
-    go(t, f, mapped).unwrap_or_else(|| t.clone())
+    go(t, f, mapped, keep_settled_bottom).unwrap_or_else(|| t.clone())
 }
 
 /// The unbound cells of `t`, each once, bound cells looked through;
@@ -6089,14 +6117,27 @@ fn kinds_apart(env: &Env, a: &Type, b: &Type) -> Result<bool> {
     })
 }
 
-/// The open cells produced by a projection use (`Field`, `Index`, `Element`).
-fn projection_outs(u: &Use) -> SmallVec<[TVar; 4]> {
+/// The open cells produced by a use's output positions.
+fn produced_outs(u: &Use) -> SmallVec<[TVar; 4]> {
     let mut outs = SmallVec::new();
     match u {
-        Use::Field { out, .. } | Use::Index { out, .. } | Use::Element { out } => {
+        Use::Field { out, .. }
+        | Use::Index { out, .. }
+        | Use::Element { out }
+        | Use::With { out, .. } => {
             cells_of(out, false, &mut outs);
         }
-        _ => (),
+        Use::Call { out, throws, .. } | Use::Method { out, throws, .. } => {
+            cells_of(out, false, &mut outs);
+            cells_of(throws, false, &mut outs);
+        }
+        Use::Defaults { labels, .. } => {
+            for (_, t) in labels.iter() {
+                cells_of(t, false, &mut outs);
+            }
+        }
+        Use::Routed(_, of) => of.cells(&mut outs),
+        Use::Write { .. } | Use::Select(_) => (),
     }
     outs.retain(|v: &mut TVar| !v.is_bound());
     outs
@@ -6166,6 +6207,28 @@ fn claim_level_for(p: &TVar, w: &TVar, depth: u32) -> Level {
     target
 }
 
+/// Whether `u` is an already-bound cell outside the scheme being copied
+/// (`<= above`, non-generic, not mapped by `copies`) whose resolved binding
+/// reaches no unbound cell mapped by `copies` or deeper than `above`.
+fn is_bound_outer_cell(u: &TVar, above: u32, copies: &AHashMap<usize, TVar>) -> bool {
+    if u.level().depth() > above
+        || u.level().is_generic()
+        || copies.contains_key(&u.cell_addr())
+    {
+        return false;
+    }
+    let Some(b) = u.binding() else {
+        return false;
+    };
+    let s = shallow(&b);
+    if open(&s).is_some() || matches!(s, Type::Bottom) {
+        return false;
+    }
+    let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+    cells_of(&b, true, &mut cs);
+    !cs.iter().any(|c| copies.contains_key(&c.cell_addr()) || c.level().depth() > above)
+}
+
 /// Whether `t` reaches a bound cell outside the scheme being copied (at or
 /// above `above`, not copied into `copies`): its binding may hold arrivals
 /// added after the definition check that the copy's uses have not seen.
@@ -6185,13 +6248,7 @@ fn has_bound_outer_cell(t: &Type, above: u32, copies: &AHashMap<usize, TVar>) ->
                 let Some(b) = u.binding() else {
                     return ControlFlow::Continue(());
                 };
-                let s = shallow(&b);
-                if u.level().depth() <= above
-                    && !u.level().is_generic()
-                    && !copies.contains_key(&addr)
-                    && open(&s).is_none()
-                    && !matches!(s, Type::Bottom)
-                {
+                if is_bound_outer_cell(u, above, copies) {
                     return ControlFlow::Break(());
                 }
                 go(&b, above, copies, seen)
@@ -6229,7 +6286,7 @@ fn produced_from_outside(v: &TVar, depth: u32) -> Option<TVar> {
         } else if !w.level().is_generic()
             && uses(&w)
                 .iter()
-                .any(|(u, _, _)| projection_outs(u).iter().any(|p| p.same_cell(v)))
+                .any(|(u, _, _)| produced_outs(u).iter().any(|p| p.same_cell(v)))
             && seen.insert(w.cell_addr())
         {
             work.push(w);
@@ -7320,14 +7377,11 @@ impl Solving {
                 self.late_selects.swap_remove(i);
                 continue;
             }
-            let s = &self.selects[id];
-            if !s.waiting.is_empty() || !(s.routed || s.instance) {
-                outs.retain(|v| v.level().depth() > depth);
-                if !outs.is_empty() {
-                    let ins = self.select_ins(id);
-                    if !ins.is_empty() {
-                        held.push((ins, outs));
-                    }
+            outs.retain(|v| v.level().depth() > depth);
+            if !outs.is_empty() {
+                let ins = self.select_ins(id);
+                if !ins.is_empty() {
+                    held.push((ins, outs));
                 }
             }
             i += 1;
@@ -8584,8 +8638,7 @@ impl Solving {
             self.instantiated.drain(first..).collect();
         let mut pending: LPooled<AHashSet<usize>> = LPooled::take();
         self.collect_pending_cells(&mut pending);
-        let mut groups: LPooled<AHashMap<usize, SmallVec<[(usize, Instantiated); 2]>>> =
-            LPooled::take();
+        let mut untouched_entries: SmallVec<[(usize, Instantiated); 4]> = SmallVec::new();
         for inst in entries {
             let Some(addr) = node_addr(&inst.copy) else { continue };
             let untouched = inst.cells.iter().all(|snap| {
@@ -8594,10 +8647,59 @@ impl Solving {
                     && snap.unchanged()
             });
             if untouched {
-                let g = groups.entry(inst.scheme_addr).or_default();
-                if g.iter().all(|(a, _)| *a != addr) {
-                    g.push((addr, inst));
+                untouched_entries.push((addr, inst));
+            }
+        }
+        if untouched_entries.is_empty() {
+            return None;
+        }
+        let mut reachable: LPooled<AHashSet<usize>> = LPooled::take();
+        {
+            let mut work: LPooled<Vec<Type>> = LPooled::take();
+            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+            work.push(t.clone());
+            while let Some(cur) = work.pop() {
+                if let Some(addr) = node_addr(&cur)
+                    && !reachable.insert(addr)
+                {
+                    continue;
                 }
+                match &cur {
+                    Type::TVar(u) => {
+                        if seen_cells.insert(u.cell_addr()) {
+                            if let Some(b) = u.binding() {
+                                work.push(b);
+                            }
+                            for l in u.cell_lower() {
+                                work.push(l);
+                            }
+                            for d in u.cell_declared() {
+                                work.push(d);
+                            }
+                            for ub in u.cell_upper() {
+                                work.push(ub);
+                            }
+                            for f in feeders(u) {
+                                work.push(Type::TVar(f));
+                            }
+                            for (us, _, _) in uses(u) {
+                                us.each(&mut |ut| work.push(ut.clone()));
+                            }
+                        }
+                    }
+                    _ => cur.for_each_child(&mut |ch| work.push(ch.clone())),
+                }
+            }
+        }
+        let mut groups: LPooled<AHashMap<usize, SmallVec<[(usize, Instantiated); 2]>>> =
+            LPooled::take();
+        for (addr, inst) in untouched_entries {
+            if !reachable.contains(&addr) {
+                continue;
+            }
+            let g = groups.entry(inst.scheme_addr).or_default();
+            if g.iter().all(|(a, _)| *a != addr) {
+                g.push((addr, inst));
             }
         }
         let mut defer: SmallVec<[Instantiated; 4]> = SmallVec::new();
@@ -8906,7 +9008,7 @@ impl Solving {
             }
             Chained::Relation(a, b) => mentions_v(a) || mentions_v(b),
         }) || self.selects.iter().enumerate().any(|(id, s)| {
-            (!s.waiting.is_empty() || !(s.routed || s.instance))
+            (!s.waiting.is_empty() || !self.select_ins(id).is_empty())
                 && (s.waiting.iter().any(&mentions_v)
                     || self.select_cells(id).iter().any(|c| c.same_cell(v)))
         }) || self.held.iter().any(|(a, b, _)| mentions_v(a) || mentions_v(b))
@@ -9478,7 +9580,7 @@ impl Solving {
                 if let Some(c) = copies.get(&u.cell_addr()) {
                     return Type::TVar(c.clone());
                 }
-                if u.is_bound() && u.level().depth() <= above && !u.level().is_generic() {
+                if is_bound_outer_cell(u, above, copies) {
                     return Type::TVar(u.clone());
                 }
                 self.copy(t, above, at, copies)
@@ -9543,6 +9645,7 @@ impl Solving {
                 Some(Type::TVar(n))
             },
             mapped,
+            true,
         );
         self.copy_saw_non_generic |= saw_non_generic;
         self.copied_parts = parts;
@@ -9626,10 +9729,7 @@ impl Solving {
                         feeds.push(c.clone());
                         continue;
                     }
-                    if u.is_bound()
-                        && u.level().depth() <= above
-                        && !u.level().is_generic()
-                    {
+                    if is_bound_outer_cell(u, above, copies) {
                         feeds.push(u.clone());
                         continue;
                     }
@@ -9721,6 +9821,7 @@ impl Solving {
                         let new = self.select_copy(of, &mut |s, v| {
                             s.copy_cell(v, above, at, copies)
                         });
+                        self.select_scrutinee(new, Type::TVar(n.clone()));
                         Use::Routed(new, self.selects[new].template.clone())
                     }
                     u => u.map(&mut |t| self.copy(t, above, at, copies)),
@@ -11394,7 +11495,7 @@ impl Solving {
             cells.iter().any(quantified)
         };
         let w = match self
-            .meet(env, &written)
+            .meet_in(env, &written, false)
             .or_else(|_| self.meet_compatible(env, &written))
         {
             Ok(t) => t,
@@ -11409,7 +11510,8 @@ impl Solving {
                 if asked.len() == written.len() {
                     return Err(e);
                 }
-                self.meet(env, &asked).or_else(|_| self.meet_compatible(env, &asked))?
+                self.meet_in(env, &asked, false)
+                    .or_else(|_| self.meet_compatible(env, &asked))?
             }
         };
         drop(q_gates);
@@ -11621,6 +11723,10 @@ impl Solving {
 
     /// The one of `ts` every other holds; nothing demanded is bottom.
     fn meet(&mut self, env: &Env, ts: &[Type]) -> Result<Type> {
+        self.meet_in(env, ts, true)
+    }
+
+    fn meet_in(&mut self, env: &Env, ts: &[Type], keep: bool) -> Result<Type> {
         if ts.is_empty() {
             return Ok(Type::Bottom);
         }
@@ -11653,7 +11759,7 @@ impl Solving {
         // Try fully-decided candidates first so e.g. `i64` matches `['b, null]`
         // and decides `'b := i64` rather than letting `['b, null]` fail first.
         for t in ts.iter().filter(|t| !t.has_free()) {
-            if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
+            if self.trying(keep, |s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
                 return Ok(t.clone());
             }
         }
@@ -11677,7 +11783,8 @@ impl Solving {
                 continue;
             }
             let u = union_of(kept);
-            if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, &u, o))) {
+            if self.trying(keep, |s| ts.iter().try_for_each(|o| s.constrain(env, &u, o)))
+            {
                 return Ok(u);
             }
         }
@@ -11690,7 +11797,7 @@ impl Solving {
             Some(Some(p)) if !p.is_empty() => Ok(Type::Primitive(p)),
             _ => {
                 for t in ts.iter().filter(|t| t.has_free()) {
-                    if self.attempting(|s| {
+                    if self.trying(keep, |s| {
                         ts.iter().try_for_each(|o| s.constrain(env, t, o))
                     }) {
                         return Ok(t.clone());
@@ -11706,7 +11813,7 @@ impl Solving {
                 if let Some(u) = inter {
                     let u = select::unsplit(&u);
                     if !matches!(u, Type::Bottom)
-                        && self.attempting(|s| {
+                        && self.trying(keep, |s| {
                             ts.iter().try_for_each(|o| s.constrain(env, &u, o))
                         })
                     {
@@ -11768,7 +11875,7 @@ pub(crate) fn meet_types(env: &Env, ts: &[Type]) -> Option<Type> {
         return None;
     }
     let mut s = isolated();
-    s.meet(env, ts).ok().filter(|t| !matches!(t, Type::Bottom))
+    s.meet_in(env, ts, false).ok().filter(|t| !matches!(t, Type::Bottom))
 }
 
 fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
@@ -12272,15 +12379,27 @@ impl Solving {
         level: Level,
     ) -> Result<bool> {
         for typed in typings.iter() {
-            let typed = self.instantiate(typed, 0, level);
-            let Type::Fn(ft) = &typed else { continue };
-            let positional =
-                ft.args.iter().filter(|a| matches!(a.kind, FnArgKind::Positional { .. }));
-            let Some(formal) = positional.clone().nth(receiver) else { continue };
-            if self.attempt(env, recv, &formal.typ) {
+            let mut matched = None;
+            let ok = self.attempting(|s| {
+                let typed = s.instantiate(typed, 0, level);
+                let Type::Fn(ft) = &typed else {
+                    bail!("method typing is not a function")
+                };
+                let positional = ft
+                    .args
+                    .iter()
+                    .filter(|a| matches!(a.kind, FnArgKind::Positional { .. }));
+                let Some(formal) = positional.clone().nth(receiver) else {
+                    bail!("method typing missing receiver")
+                };
+                s.constrain(env, recv, &formal.typ)?;
+                matched = Some(ft.clone());
+                Ok(())
+            });
+            if ok && let Some(ft) = matched {
                 let mut args: SmallVec<[Arg; 4]> = args.iter().cloned().collect();
                 args[at].1 = recv.clone();
-                self.call(env, ft, &args, out)?;
+                self.call(env, &ft, &args, out)?;
                 self.constrain(env, &ft.throws, throws)?;
                 if let Some(mname) = env
                     .trait_def(method.trait_id)

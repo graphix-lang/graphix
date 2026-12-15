@@ -1,0 +1,2 @@
+// Branching closure-allocating recursion is bounded in total compile-time re-entry and contained by the runtime activation budget.
+{ let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64 select n { 0 => select n { 0 => g(0), _ => f(n - 1, |y| g(y + 1)) }, _ => f(n, |y| g(y)) }; f(3, |x| x) }

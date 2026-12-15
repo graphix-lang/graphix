@@ -1285,7 +1285,11 @@ impl Type {
                 cx.transparent = false;
                 return Err(self.cast_fail("a constraint", v));
             }
-            Type::Bottom | Type::Any => {
+            Type::Bottom => {
+                cx.transparent = false;
+                return Err(self.cast_fail("can't cast a value to bottom", v));
+            }
+            Type::Any => {
                 cx.transparent = false;
                 return Ok(if cx.input == CastInput::Marked {
                     strip_abstract_markers(v)

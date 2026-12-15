@@ -1820,6 +1820,19 @@ impl LambdaDef {
         }
     }
 
+    /// Visit every type stored in this definition's `DefTable` and nested
+    /// lambdas' `DefTable`s so `settle_input` can mark decided cells settled.
+    pub(crate) fn for_each_table_type(&self, f: &mut dyn FnMut(&Type)) {
+        let Some(tables) = self.table.get() else { return };
+        let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
+        while let Some(table) = work.pop() {
+            table.for_each_type(&mut |t, _| f(t));
+            for inner in table.lambdas.values() {
+                work.push(inner);
+            }
+        }
+    }
+
     /// Record every expression's written span and type snapshot from this
     /// definition's check (`DefTable`), including defaults and nested lambdas.
     pub(crate) fn record_expr_types(&self, out: &mut Vec<ExprTypeSite>) {
@@ -3335,6 +3348,19 @@ impl Lambda {
             ft.check_quantifiers_held()?;
             ft
         };
+        if let Some(builtin) = builtin
+            && let Some(entry) = ctx.registry.builtins.get(builtin.as_str())
+            && entry.built.is_none()
+            && let Some(arity) = entry.arity
+            && !arity.matches_fn(&typ)
+        {
+            let plural = if arity.params == 1 { "" } else { "s" };
+            let var = if arity.variadic { " and variadic arguments" } else { "" };
+            bail!(
+                "builtin function {builtin} expects {} parameter{plural}{var}",
+                arity.params
+            )
+        }
         typ.lambda_ids.set_id(id);
         typ.claim(level);
         let table = SArc::new(DefTables::default());

@@ -905,9 +905,9 @@ run!(
     zero_and_one_are_the_type_they_are_used_as,
     prints("[f64:0., u8:1, i64:1, i64:6, f64:4., f64:0., f64:1., u8:6]"),
     "/test.gx" => r#"
-        let sum = 'a: Number + Singleton |c: Array<'a>| -> 'a
+        let sum = 'a: Concrete + Number + Singleton |c: Array<'a>| -> 'a
             array::fold(c, math::zero(), |acc, x| acc + x);
-        let prod = 'a: Number + Singleton |c: Array<'a>| -> 'a
+        let prod = 'a: Concrete + Number + Singleton |c: Array<'a>| -> 'a
             array::fold(c, math::one(), |acc, x| acc * x);
         let z: f64 = math::zero();
         let o: u8 = math::one();
@@ -987,7 +987,7 @@ run!(
     a_call_with_no_argument_is_a_constant_of_its_kernel,
     prints("[f64:0., i64:6, f64:4., u8:5, i64:6, f64:4.]"),
     "/test.gx" => r#"
-        let total = 'a: Number + Singleton |c: Array<'a>| -> 'a
+        let total = 'a: Concrete + Number + Singleton |c: Array<'a>| -> 'a
             #[native] array::fold(c, math::zero(), |acc, x| acc + x);
         let z: f64 = #[native] math::zero();
         let result = (
@@ -1608,4 +1608,36 @@ run!(
         (map([1, 2], f), map([1, 2], g))
     }"#,
     prints("[[i64:2, i64:3], [\"s1\", \"s2\"]]")
+);
+
+run!(
+    array_sum_and_product_require_concrete_element_type,
+    refused("the type 'a must be known here, an operation reads it to know what to make"),
+    "/test.gx" => r#"
+        let result = array::product([])
+    "#
+);
+
+run!(
+    abstract_union_rejects_mismatched_abstract_arg,
+    refused("does not contain Box<fn(n: i64) -> i64>"),
+    "/test.gx" => r#"
+        let rec f = |n: i64| -> i64 {
+            type Box<'a> = Abstract<'a>;
+            let x: [Box<i64>, Box<string>] = Box(f);
+            select x { Box<i64> as _ => 1, Box<string> as _ => 2 }
+        };
+        let result = f(0)
+    "#
+);
+
+run!(
+    omitted_default_capturing_fnode_local_delivers_updates,
+    r#"{
+        let mk = |k: i64| |#d = k, x: i64| d + x;
+        let a = 0;
+        a <- select a { n if n < 3 => n + 1, _ => never() };
+        array::group(mk({ let y = a; y * 10 })(1), |n, _| n == 4)
+    }"#,
+    prints("[i64:1, i64:11, i64:21, i64:31]")
 );

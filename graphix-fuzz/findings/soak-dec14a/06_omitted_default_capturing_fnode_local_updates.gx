@@ -1,0 +1,2 @@
+// An omitted default argument capturing a binding updated inside `fnode` updates after `fnode` and never drops reactive updates.
+{ let mk = |k: Result<i64, 'e>| |#d = k?, x: i64| d; let r: [null, string] = null; { 0; mk({ let a = 0; let h = |z: i64| z; let mk = || { let y = a; (a + 1) }; let add = |p: i64, q: i64| p; let out = mk(); a <- a + 1; out })(7) } }

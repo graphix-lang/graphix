@@ -1,0 +1,2 @@
+// An outer bound cell whose binding references a mapped or deeper scheme variable must be substituted during specialization rather than kept undereferenced.
+{ let m = |a, f: fn(x: 'a) -> 'b| -> Array<'b> a; let n = |a, f: fn(x: 'a) -> 'b| -> Array<'b> { let g = f; { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| array::map(a, |v| g(v)); tm_g(0) }; tm_f(0) } }; n(["a"], |s| "[s]!") }

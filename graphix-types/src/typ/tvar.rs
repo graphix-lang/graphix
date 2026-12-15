@@ -5760,6 +5760,7 @@ impl Type {
     ) -> Option<Type> {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => match tv.binding() {
+                Some(_) if tv.settled_bottom() => None,
                 Some(t) => Some(tv.forwarded_as(match memo.built.get(&tv.cell_addr()) {
                     Some(r) => r.clone().unwrap_or(t),
                     None => {

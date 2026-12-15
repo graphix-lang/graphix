@@ -5340,8 +5340,8 @@ run!(builtin_bound_without_its_default, BUILTIN_BOUND_WITHOUT_ITS_DEFAULT, print
 // parameter in a function type there is refused as it is elsewhere.
 const BUILTIN_VARIADIC_TRAIT: &str = r#"
 {
-    let f = |@args: fn(x: Eq) -> i64| -> Any 'core_all;
-    let r = f(|x| 1, |x| 2);
+    let f = |a: i64, @args: fn(x: Eq) -> i64| -> Any 'core_all;
+    let r = f(0, |x| 1, |x| 2);
     0
 }
 "#;
@@ -5357,7 +5357,7 @@ run!(
 // and the binding is entered once.
 const BUILTIN_BOUND_IN_FORKED_SLOTS: &str = r#"
 array::map([1, 2], |x: i64| {
-    let f = |@args: fn(x: i64) -> i64| -> Any 'core_all;
+    let f = |a: fn(x: i64) -> i64, @args: fn(x: i64) -> i64| -> Any 'core_all;
     let r = f(|y| y, |y| y);
     x
 })

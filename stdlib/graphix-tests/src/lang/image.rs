@@ -1749,7 +1749,7 @@ async fn program_image_preserves_bind_name_position() -> Result<()> {
     let ((_, cold), (_, warm)) = cold_and_warm(prog).await?;
     assert_eq!(cold, warm);
     let last = format!("{}", cold.last().expect("program produced error string"));
-    assert!(last.contains("annotate `y`"), "{last}");
+    assert!(last.contains("type of `y`"), "{last}");
     assert!(last.contains("column 17"), "expected `y` column 17, got: {last}");
     Ok(())
 }

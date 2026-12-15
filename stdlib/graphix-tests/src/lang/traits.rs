@@ -3200,13 +3200,13 @@ run!(
 // A trait as a variadic's type is a bounded quantifier, as it is for a
 // positional parameter: one type across the arguments.
 run!(variadic_trait_param, r#"{
-    let f = |@args: Eq| -> Any 'core_all;
-    f(1, 1)
+    let f = |a: i64, @args: Eq| -> Any 'core_all;
+    f(1, 1, 1)
 }"#, is(Value::I64(1)); FuseExpect::None);
 
 run!(variadic_trait_param_is_one_type, r#"{
-    let f = |@args: Eq| -> Any 'core_all;
-    f(1, "s")
+    let f = |a: i64, @args: Eq| -> Any 'core_all;
+    f(1, 1, "s")
 }"#, refused("a Eq call over [i64, string] narrows only its self argument, and Eq::eq takes `self` beyond it"); FuseExpect::None);
 
 // A method's variable named like the impl target's is a variable of its
