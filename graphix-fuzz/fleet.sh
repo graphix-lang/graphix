@@ -35,10 +35,10 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # 375MB on average and 575MB at the top, so memory bounds katana (16GB) at 32.
 # A 62GB box holds 80, but the compiler and runtime fork on their own and fill
 # its cores with far fewer: aieka does 55 runs/s at 32 and 44 at 80.
+#    "katana:8:4:linux"
+#    "washu-chan:24:2:linux"
 
 HOSTS=(
-    "katana:8:4:linux"
-    "washu-chan:24:2:linux"
     "ryouko:32:1:linux"
     "aieka:32:1:linux"
 )
