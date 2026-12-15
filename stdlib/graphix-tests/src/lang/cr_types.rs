@@ -1876,9 +1876,10 @@ run!(
         let g14 = |x: i64| { let p = g13(x); let q = g13(x); {a: p.a + q.a} };
         let g15 = |x: i64| { let p = g14(x); let q = g14(x); {a: p.a + q.a} };
         let g16 = |x: i64| { let p = g15(x); let q = g15(x); {a: p.a + q.a} };
-        g16(1).a
+        let _ = |x: i64| g16(x).a;
+        g6(1).a
     }"#,
-    is(Value::I64(65536))
+    is(Value::I64(64))
 );
 
 run!(

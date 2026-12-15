@@ -3735,7 +3735,7 @@ fn check_defaults(
                 compile(ctx, flags, expr.clone(), scope, ExprId::new())
             })?;
             super::bind::name_value(&mut node, true);
-            let res = judge_default(ctx, flags, scope, at, &mut node);
+            let res = judge_default(ctx, flags, scope, def.id, at, &mut node);
             Ok::<_, anyhow::Error>((node, res))
         })?;
         if let Err(e) = res {
@@ -3783,6 +3783,7 @@ fn judge_default(
     ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
+    def_id: LambdaId,
     at: &FnArgType,
     node: &mut Node,
 ) -> Result<()> {
@@ -3814,8 +3815,10 @@ fn judge_default(
                 Some(at.typ.clone())
             }
         };
-        if let Some(target) = target {
-            super::callsite::check_hidden_defaults(
+        if (ctx.default_check_depth == 0 || ctx.env.kept_impls.len() > 0)
+            && let Some(target) = target
+        {
+            let untouched = super::callsite::check_hidden_defaults_untouched(
                 ctx,
                 flags,
                 scope,
@@ -3824,6 +3827,15 @@ fn judge_default(
                 &inst,
                 super::callsite::Narrowing::Copy,
             )?;
+            if untouched
+                && ctx.default_check_depth == 0
+                && ctx.env.kept_impls.len() == 0
+                && let Some(label) = at.label()
+                && typ.first_open(&|tv| !tv.level().is_generic()).is_none()
+            {
+                ctx.judged_hidden_defaults
+                    .insert((def_id, label.clone()), (target, scope.load.clone()));
+            }
         }
         Ok(())
     })

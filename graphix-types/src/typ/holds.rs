@@ -124,6 +124,12 @@ struct Holds<'e> {
     /// Expansions performed per `(def_a, def_b)` key pair; each pair is capped
     /// at `WALK_PAIRS`.
     steps: LPooled<AHashMap<(Option<super::TypeDefId>, Option<super::TypeDefId>), usize>>,
+    /// Lazy index for large `Type::Set`s (`ms.len() > 8`): `(ms_ptr, inst_ver)`
+    /// sets already indexed and `(ms_ptr, inst_ver, member_ident) -> index`.
+    set_index: Option<(
+        LPooled<AHashSet<(usize, usize)>>,
+        LPooled<AHashMap<(usize, usize, Side), usize>>,
+    )>,
 }
 
 /// `t` with the bindings of its top cells followed.
@@ -219,6 +225,7 @@ impl<'e> Holds<'e> {
             idents: LPooled::take(),
             keep: LPooled::take(),
             steps: LPooled::take(),
+            set_index: None,
         }
     }
 
@@ -661,10 +668,10 @@ impl<'e> Holds<'e> {
             (T::Bottom, T::Set(ms)) => self.all(a, ms),
             (T::Bottom, _) => Ok(false),
             (T::Any, _) => Ok(true),
-            (T::Set(ms), T::Any) => self.member_holds(ms, b),
+            (T::Set(ms), T::Any) => self.member_holds(a, ms, b),
             (_, T::Any) => Ok(false),
             (_, T::Set(ms)) => self.all(a, ms),
-            (T::Set(ms), b) => self.member_holds(ms, b),
+            (T::Set(ms), b) => self.member_holds(a, ms, b),
             (T::Primitive(p0), T::Primitive(p1)) => Ok(p0.contains(*p1)),
             (T::Primitive(p), T::Array(_)) => Ok(p.contains(Typ::Array)),
             (T::Primitive(p), T::Map(_)) => Ok(p.contains(Typ::Map)),
@@ -717,7 +724,51 @@ impl<'e> Holds<'e> {
 
     /// A union holds a type that one of its members holds; a primitive
     /// type of several primitives, each by a member.
-    fn member_holds(&mut self, ms: &[Type], b: &Type) -> Result<bool> {
+    fn member_holds(&mut self, set: &Type, ms: &[Type], b: &Type) -> Result<bool> {
+        if ms.len() > 8 && self.inst.is_empty() {
+            let ptr = ms.as_ptr() as usize;
+            let key = (ptr, self.inst_ver);
+            let need_index = self
+                .set_index
+                .get_or_insert_with(|| (LPooled::take(), LPooled::take()))
+                .0
+                .insert(key);
+            if need_index {
+                self.keep.push(set.clone());
+                for (i, m) in ms.iter().enumerate() {
+                    let id = self.ident(m);
+                    self.set_index
+                        .as_mut()
+                        .unwrap()
+                        .1
+                        .entry((ptr, key.1, id))
+                        .or_insert(i);
+                    if let Type::Ref(r) = m
+                        && r.params.is_empty()
+                        && self.env.trait_of_ref(r).is_none()
+                        && let Ok(Some(exp)) = self.expand(m)
+                    {
+                        let eid = self.ident(&exp);
+                        self.set_index
+                            .as_mut()
+                            .unwrap()
+                            .1
+                            .entry((ptr, key.1, eid))
+                            .or_insert(i);
+                    }
+                }
+            }
+            let bid = self.ident(b);
+            let hit = self
+                .set_index
+                .as_ref()
+                .and_then(|(_, members)| members.get(&(ptr, key.1, bid)).copied());
+            if let Some(idx) = hit
+                && self.attempt(&ms[idx], b)?
+            {
+                return Ok(true);
+            }
+        }
         for m in ms.iter() {
             if self.attempt(m, b)? {
                 return Ok(true);
@@ -728,7 +779,7 @@ impl<'e> Holds<'e> {
         {
             for bit in p.iter() {
                 let one = Type::Primitive(bit.into());
-                if !self.member_holds(ms, &one)? {
+                if !self.member_holds(set, ms, &one)? {
                     return Ok(false);
                 }
             }
@@ -858,7 +909,7 @@ impl<'e> Holds<'e> {
     ) -> Result<(SmallVec<[SmallVec<[Type; 8]>; 8]>, bool)> {
         let mut heads: SmallVec<[SmallVec<[Type; 8]>; 8]> = SmallVec::new();
         let mut has_other = false;
-        let mut seen_refs: SmallVec<[Side; 4]> = SmallVec::new();
+        let mut seen_refs: LPooled<AHashSet<Side>> = LPooled::take();
         let mut stack: SmallVec<[Type; 8]> = ms.iter().rev().cloned().collect();
         while let Some(m) = stack.pop() {
             let m = self.decided_inst(&m).into_owned();
@@ -874,11 +925,10 @@ impl<'e> Holds<'e> {
                 }
                 Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
                     let id = self.ident(&m);
-                    if !seen_refs.contains(&id) {
-                        seen_refs.push(id);
-                        if let Some(exp) = self.expand(&m)? {
-                            stack.push(exp);
-                        }
+                    if seen_refs.insert(id)
+                        && let Some(exp) = self.expand(&m)?
+                    {
+                        stack.push(exp);
                     }
                 }
                 Type::Bound(_) | Type::Ref(_) => has_other = true,

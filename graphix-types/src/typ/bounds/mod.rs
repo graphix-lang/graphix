@@ -19,7 +19,7 @@ use crate::{
         variance,
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, AHasher};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -29,6 +29,7 @@ use smallvec::SmallVec;
 use std::{
     cell::RefCell,
     fmt::{self, Write},
+    hash::{Hash, Hasher},
     ops::ControlFlow,
     sync::LazyLock,
 };
@@ -1461,25 +1462,95 @@ impl Chained {
     }
 }
 
+fn strict_bucket(t: &Type) -> Option<u64> {
+    let mut h = AHasher::default();
+    let t = shallow(t);
+    match &t {
+        Type::TVar(tv) => (0u8, tv.cell_addr()).hash(&mut h),
+        Type::Ref(tr) => match tr.target() {
+            super::RefTarget::Def(d) => (1u8, 0u8, d, tr.params.len()).hash(&mut h),
+            super::RefTarget::Trait(d) => (1u8, 1u8, d, tr.params.len()).hash(&mut h),
+            super::RefTarget::Open => return None,
+        },
+        Type::Variant(tag, args, _) => (2u8, tag, args.len()).hash(&mut h),
+        Type::Primitive(p) => (3u8, p.bits()).hash(&mut h),
+        Type::Abstract { id, params } => (4u8, id, params.len()).hash(&mut h),
+        Type::Struct(fs) => (5u8, fs.len(), fs.first().map(|(n, ..)| n)).hash(&mut h),
+        Type::Tuple(ts) => (6u8, ts.len()).hash(&mut h),
+        Type::Fn(f) => (7u8, f.args.len(), f.vargs.is_some()).hash(&mut h),
+        Type::Set(ms) => (8u8, ms.len()).hash(&mut h),
+        Type::ByRef(m, _) => (9u8, m.tag()).hash(&mut h),
+        other => (10u8, std::mem::discriminant(other)).hash(&mut h),
+    }
+    Some(h.finish())
+}
+
 /// Visited-type set compared by [`strictly_identical`] so distinct open `TVar`s
-/// are never equated (unlike `Type::PartialEq`).
-struct TypeSeen(SmallVec<[Type; 4]>);
+/// are never equated (unlike `Type::PartialEq`). Uses an inline linear scan for
+/// small sets and upgrades to a pooled hash index past 8 entries.
+struct TypeSeen {
+    items: SmallVec<[Type; 4]>,
+    index: Option<LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>>,
+    open_refs: SmallVec<[usize; 2]>,
+}
 
 impl TypeSeen {
+    const HASH_THRESHOLD: usize = 8;
+
     fn new() -> Self {
-        TypeSeen(SmallVec::new())
+        TypeSeen { items: SmallVec::new(), index: None, open_refs: SmallVec::new() }
+    }
+
+    fn as_slice(&self) -> &[Type] {
+        &self.items
+    }
+
+    fn build_index(&mut self) {
+        let mut map: LPooled<AHashMap<u64, SmallVec<[usize; 2]>>> = LPooled::take();
+        self.open_refs.clear();
+        for (i, item) in self.items.iter().enumerate() {
+            match strict_bucket(item) {
+                Some(h) => map.entry(h).or_default().push(i),
+                None => self.open_refs.push(i),
+            }
+        }
+        self.index = Some(map);
     }
 
     fn insert(&mut self, t: Type) -> bool {
-        if self.0.iter().any(|s| strictly_identical(s, &t)) {
+        if self.contains(&t) {
             return false;
         }
-        self.0.push(t);
+        let idx = self.items.len();
+        if self.index.is_none() && idx >= Self::HASH_THRESHOLD {
+            self.build_index();
+        }
+        if let Some(map) = &mut self.index {
+            match strict_bucket(&t) {
+                Some(h) => map.entry(h).or_default().push(idx),
+                None => self.open_refs.push(idx),
+            }
+        }
+        self.items.push(t);
         true
     }
 
     fn contains(&self, t: &Type) -> bool {
-        self.0.iter().any(|s| strictly_identical(s, t))
+        let Some(map) = &self.index else {
+            return self.items.iter().any(|s| strictly_identical(s, t));
+        };
+        match strict_bucket(t) {
+            Some(h) => {
+                map.get(&h).is_some_and(|bucket| {
+                    bucket.iter().any(|&i| strictly_identical(&self.items[i], t))
+                }) || (matches!(shallow(t), Type::Ref(_))
+                    && self
+                        .open_refs
+                        .iter()
+                        .any(|&i| strictly_identical(&self.items[i], t)))
+            }
+            None => self.open_refs.iter().any(|&i| strictly_identical(&self.items[i], t)),
+        }
     }
 }
 
@@ -1517,30 +1588,175 @@ pub fn union_of(ts: impl IntoIterator<Item = Type>) -> Type {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JoinHead {
+    Variant(ArcStr, usize),
+    Tuple(usize),
+    Struct(u64, usize),
+    Abstract(AbstractId, usize),
+    List,
+    Fn,
+    ByRef,
+    Broad,
+}
+
+fn join_head(env: &Env, t: &Type) -> JoinHead {
+    let mut cur = shallow(t);
+    for _ in 0..16 {
+        match &cur {
+            Type::Ref(r) if r.params.is_empty() && !cur.is_trait_ref(env) => {
+                match cur.lookup_ref(env) {
+                    Ok(body) => cur = shallow(&body),
+                    Err(_) => return JoinHead::Broad,
+                }
+            }
+            Type::Variant(tag, args, _) => {
+                return JoinHead::Variant(tag.clone(), args.len());
+            }
+            Type::Tuple(ts) => return JoinHead::Tuple(ts.len()),
+            Type::Struct(fs) => {
+                let mut h = AHasher::default();
+                for (n, _, _) in fs.iter() {
+                    n.hash(&mut h);
+                }
+                return JoinHead::Struct(h.finish(), fs.len());
+            }
+            Type::Abstract { id, params } => {
+                return JoinHead::Abstract(*id, params.len());
+            }
+            Type::List(_) => return JoinHead::List,
+            Type::Fn(_) => return JoinHead::Fn,
+            Type::ByRef(..) => return JoinHead::ByRef,
+            _ => return JoinHead::Broad,
+        }
+    }
+    JoinHead::Broad
+}
+
 /// The union of the decided types `ts`, less each one another holds: a
 /// name and what it stands for are one type.
 fn join(env: &Env, ts: &[Type]) -> Result<Type> {
-    // each member, and whether it reaches a free cell
-    let mut kept: SmallVec<[(&Type, bool); 4]> = SmallVec::new();
+    if ts.len() <= 8 {
+        // each member, and whether it reaches a free cell
+        let mut kept: SmallVec<[(&Type, bool); 4]> = SmallVec::new();
+        for t in ts.iter() {
+            let free = t.has_free();
+            let mut held = false;
+            if !free {
+                for (k, _) in kept.iter().filter(|(_, kf)| !kf) {
+                    if k.contains(env, t)? {
+                        held = true;
+                        break;
+                    }
+                }
+            }
+            if !held {
+                let mut holds: SmallVec<[bool; 4]> = SmallVec::new();
+                for (k, kf) in kept.iter() {
+                    holds.push(!kf && !free && t.contains(env, k)?)
+                }
+                let mut holds = holds.into_iter();
+                kept.retain(|_| !holds.next().unwrap_or(false));
+                kept.push((t, free))
+            }
+        }
+        return Ok(union_of(kept.into_iter().map(|(t, _)| t.clone())));
+    }
+    let mut kept: LPooled<Vec<Option<(&Type, bool)>>> = LPooled::take();
+    let mut by_head: LPooled<AHashMap<JoinHead, SmallVec<[usize; 2]>>> = LPooled::take();
+    let mut broad: LPooled<Vec<usize>> = LPooled::take();
+    let mut all_decided: LPooled<Vec<usize>> = LPooled::take();
     for t in ts.iter() {
         let free = t.has_free();
+        if free {
+            kept.push(Some((t, true)));
+            continue;
+        }
+        let head = join_head(env, t);
         let mut held = false;
-        if !free {
-            for (k, _) in kept.iter().filter(|(_, kf)| !kf) {
-                held |= k.contains(env, t)?
+        if head == JoinHead::Broad {
+            for &i in all_decided.iter() {
+                if let Some((k, false)) = kept[i]
+                    && k.contains(env, t)?
+                {
+                    held = true;
+                    break;
+                }
+            }
+        } else {
+            if let Some(bucket) = by_head.get(&head) {
+                for &i in bucket.iter() {
+                    if let Some((k, false)) = kept[i]
+                        && k.contains(env, t)?
+                    {
+                        held = true;
+                        break;
+                    }
+                }
+            }
+            if !held {
+                for &i in broad.iter() {
+                    if let Some((k, false)) = kept[i]
+                        && k.contains(env, t)?
+                    {
+                        held = true;
+                        break;
+                    }
+                }
             }
         }
-        if !held {
-            let mut holds: SmallVec<[bool; 4]> = SmallVec::new();
-            for (k, kf) in kept.iter() {
-                holds.push(!kf && !free && t.contains(env, k)?)
+        if held {
+            continue;
+        }
+        let mut evicted = false;
+        if head == JoinHead::Broad {
+            for &i in all_decided.iter() {
+                if let Some((k, false)) = kept[i]
+                    && t.contains(env, k)?
+                {
+                    kept[i] = None;
+                    evicted = true;
+                }
             }
-            let mut holds = holds.into_iter();
-            kept.retain(|_| !holds.next().unwrap_or(false));
-            kept.push((t, free))
+        } else {
+            if let Some(bucket) = by_head.get(&head) {
+                for &i in bucket.iter() {
+                    if let Some((k, false)) = kept[i]
+                        && t.contains(env, k)?
+                    {
+                        kept[i] = None;
+                        evicted = true;
+                    }
+                }
+            }
+            for &i in broad.iter() {
+                if let Some((k, false)) = kept[i]
+                    && t.contains(env, k)?
+                {
+                    kept[i] = None;
+                    evicted = true;
+                }
+            }
+        }
+        if evicted {
+            all_decided.retain(|&i| kept[i].is_some());
+            broad.retain(|&i| kept[i].is_some());
+            if head != JoinHead::Broad
+                && let Some(bucket) = by_head.get_mut(&head)
+            {
+                bucket.retain(|i| kept[*i].is_some());
+            }
+        }
+        let idx = kept.len();
+        kept.push(Some((t, false)));
+        all_decided.push(idx);
+        if head == JoinHead::Broad {
+            broad.push(idx);
+        } else {
+            by_head.entry(head).or_default().push(idx);
         }
     }
-    Ok(union_of(kept.into_iter().map(|(t, _)| t.clone())))
+    Ok(union_of(kept.drain(..).flatten().map(|(t, _)| t.clone())))
 }
 
 /// A refusal of a value to a cell an earlier input's end settled to ⊥
@@ -2510,12 +2726,21 @@ impl Solving {
                 if ys.iter().filter(|m| open(&shallow(m)).is_some()).count() == 1 =>
             {
                 let ys: SmallVec<[Type; 4]> = ys.iter().map(shallow).collect();
+                let mut ys_seen = TypeSeen::new();
+                for m in &ys {
+                    ys_seen.insert(m.clone());
+                }
+                let xs_rem: SmallVec<[Type; 4]> =
+                    xs.iter().map(shallow).filter(|x| !ys_seen.contains(x)).collect();
+                if xs_rem.is_empty() {
+                    return Ok(());
+                }
                 // a typedef's name is met as what it stands for
                 let stood = |t: &Type| match t {
                     Type::Ref(_) => t.lookup_ref(env).unwrap_or_else(|_| t.clone()),
                     t => t.clone(),
                 };
-                let mut shapes: SmallVec<[Type; 4]> = SmallVec::new();
+                let mut shapes = TypeSeen::new();
                 let mut stack: SmallVec<[Type; 4]> =
                     ys.iter().filter(|m| open(m).is_none()).rev().cloned().collect();
                 let mut seen = TypeSeen::new();
@@ -2527,14 +2752,13 @@ impl Solving {
                         Type::App(ref c, ref x) => match Type::app_filled(c, x) {
                             Some(filled) => stack.push(filled),
                             None => {
-                                if !shapes.iter().any(|x| strictly_identical(x, &sm)) {
-                                    shapes.push(sm);
-                                }
+                                shapes.insert(sm);
                             }
                         },
                         named @ Type::Ref(_) => {
-                            if seen.insert(named.clone()) {
-                                stack.push(stood(&named));
+                            let body = stood(&named);
+                            if seen.insert(named) {
+                                stack.push(body);
                             }
                         }
                         t if open(&t).is_some() => {
@@ -2542,49 +2766,70 @@ impl Solving {
                             break;
                         }
                         t => {
-                            if !shapes.iter().any(|x| strictly_identical(x, &t)) {
-                                shapes.push(t);
-                            }
+                            shapes.insert(t);
                         }
                     }
                 }
                 if extra_open {
-                    return xs.iter().try_for_each(|m| self.constrain(env, m, &b));
+                    return xs_rem.iter().try_for_each(|m| self.constrain(env, m, &b));
                 }
                 let primitive = |bit: Typ| {
                     shapes
+                        .as_slice()
                         .iter()
                         .any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
                 };
-                let fixed: SmallVec<[Type; 4]> =
-                    shapes.iter().filter(|m| !m.has_free()).cloned().collect();
-                let fixed_union = (!fixed.is_empty()).then(|| union_of(fixed));
-                let decided = |x: &Type| {
-                    let sx = stood(x);
-                    shapes.iter().any(|m| alike(m, &sx))
-                        || (matches!(&sx, Type::Error(_)) && primitive(Typ::Error))
-                        || (matches!(&sx, Type::Array(_)) && primitive(Typ::Array))
-                        || (matches!(&sx, Type::Map(_)) && primitive(Typ::Map))
-                        || fixed_union.as_ref().is_some_and(|u| {
-                            !sx.has_free()
-                                && super::holds::holds(env, u, &sx).unwrap_or(false)
-                        })
+                let mut fixed_union: Option<Option<Type>> = None;
+                let mut decided = |sx: &Type| {
+                    shapes.as_slice().iter().any(|m| alike(m, sx))
+                        || (matches!(sx, Type::Error(_)) && primitive(Typ::Error))
+                        || (matches!(sx, Type::Array(_)) && primitive(Typ::Array))
+                        || (matches!(sx, Type::Map(_)) && primitive(Typ::Map))
+                        || (!sx.has_free()
+                            && fixed_union
+                                .get_or_insert_with(|| {
+                                    let fixed: SmallVec<[Type; 4]> = shapes
+                                        .as_slice()
+                                        .iter()
+                                        .filter(|m| !m.has_free())
+                                        .cloned()
+                                        .collect();
+                                    (!fixed.is_empty()).then(|| union_of(fixed))
+                                })
+                                .as_ref()
+                                .is_some_and(|u| {
+                                    super::holds::holds(env, u, sx).unwrap_or(false)
+                                }))
                 };
                 let mut rest: SmallVec<[Type; 4]> = SmallVec::new();
-                for x in xs.iter().map(shallow) {
+                for x in xs_rem {
                     match &x {
                         Type::Primitive(p) => {
-                            let left = shapes.iter().fold(*p, |left, m| match m {
-                                Type::Primitive(q) => left & !*q,
-                                _ => left,
-                            });
+                            let left =
+                                shapes.as_slice().iter().fold(*p, |left, m| match m {
+                                    Type::Primitive(q) => left & !*q,
+                                    _ => left,
+                                });
                             if !left.is_empty() {
                                 rest.push(Type::Primitive(left))
                             }
                         }
-                        x if ys.iter().any(|m| strictly_identical(m, x)) => (),
-                        x if decided(x) => self.constrain(env, x, &b)?,
-                        x => rest.push(x.clone()),
+                        x => {
+                            let is_ref = matches!(x, Type::Ref(_));
+                            let sx = stood(x);
+                            let safe_direct = !is_ref || chain_payload(env, x).is_none();
+                            if safe_direct
+                                && ((is_ref && seen.contains(x))
+                                    || shapes.contains(&shallow(&sx)))
+                            {
+                                continue;
+                            }
+                            if decided(&sx) {
+                                self.constrain(env, x, &b)?;
+                            } else {
+                                rest.push(x.clone());
+                            }
+                        }
                     }
                 }
                 let to = ys.iter().find(|m| open(m).is_some()).unwrap();
@@ -2621,6 +2866,54 @@ impl Solving {
                     }
                 },
             },
+            (Type::Set(xs), Type::Set(ys)) => {
+                let mut ys_seen = TypeSeen::new();
+                for m in ys.iter() {
+                    ys_seen.insert(shallow(m));
+                }
+                let xs_rem: SmallVec<[Type; 4]> =
+                    xs.iter().map(shallow).filter(|x| !ys_seen.contains(x)).collect();
+                if xs_rem.is_empty() {
+                    return Ok(());
+                }
+                if xs_rem.len() == 1 {
+                    return self.constrain(env, &xs_rem[0], &b);
+                }
+                let mut seen_refs = TypeSeen::new();
+                let mut expanded = TypeSeen::new();
+                let mut stack: SmallVec<[Type; 4]> = ys.iter().rev().cloned().collect();
+                while let Some(m) = stack.pop() {
+                    match shallow(&m) {
+                        Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
+                        named @ Type::Ref(_) => {
+                            if let Ok(body) = named.lookup_ref(env)
+                                && seen_refs.insert(named)
+                            {
+                                stack.push(body);
+                            }
+                        }
+                        t => {
+                            expanded.insert(t);
+                        }
+                    }
+                }
+                for x in xs_rem {
+                    let direct = match &x {
+                        Type::Ref(_) if chain_payload(env, &x).is_none() => {
+                            seen_refs.contains(&x)
+                                || x.lookup_ref(env).ok().is_some_and(|body| {
+                                    expanded.contains(&shallow(&body))
+                                })
+                        }
+                        Type::Ref(_) => false,
+                        other => expanded.contains(other),
+                    };
+                    if !direct {
+                        self.constrain(env, &x, &b)?;
+                    }
+                }
+                Ok(())
+            }
             (Type::Set(ms), _) => ms.iter().try_for_each(|m| self.constrain(env, m, &b)),
             // a name against an application is split by its own parameters,
             // except union/identity/transparent aliases that unfold to meet it
@@ -3434,28 +3727,29 @@ impl Solving {
     /// `b`, whose members are `ms`.
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> Result<()> {
         // a member that is a typedef's name or a nested union is met as its members
-        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+        let mut members_set = TypeSeen::new();
         let mut seen = TypeSeen::new();
         let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
         while let Some(m) = stack.pop() {
             match shallow(&m) {
                 Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
                 named @ Type::Ref(_) => {
-                    if seen.insert(named.clone()) {
-                        stack.push(named.lookup_ref(env)?);
+                    let body = named.lookup_ref(env)?;
+                    if seen.insert(named) {
+                        stack.push(body);
                     }
                 }
                 t => {
-                    if !members.iter().any(|x| strictly_identical(x, &t)) {
-                        members.push(t)
-                    }
+                    members_set.insert(t);
                 }
             }
         }
+        let members = members_set.as_slice();
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
         };
-        if members.iter().any(|m| matches!(m, Type::Any) || strictly_identical(m, a))
+        if members_set.contains(a)
+            || members.iter().any(|m| matches!(m, Type::Any))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))
             || (matches!(a, Type::Map(_)) && primitive(Typ::Map))
@@ -4022,18 +4316,23 @@ fn members_of(env: &Env, t: &Type, out: &mut SmallVec<[Type; 4]>) -> Result<()> 
                     Some(filled) => go(env, &filled, out, seen),
                     None => Ok(out.push(s)),
                 },
-                named @ Type::Ref(_) if !seen.insert(named.clone()) => Ok(()),
-                named @ Type::Ref(_) => match named.lookup_ref(env)? {
-                    body @ (Type::Set(_)
-                    | Type::Ref(_)
-                    | Type::TVar(_)
-                    | Type::App(..)) => go(env, &body, out, seen),
-                    body @ (Type::Error(_)
-                    | Type::Primitive(_)
-                    | Type::Any
-                    | Type::Bottom) => Ok(out.push(body)),
-                    _ => Ok(out.push(named.clone())),
-                },
+                named @ Type::Ref(_) => {
+                    let body = named.lookup_ref(env)?;
+                    if !seen.insert(named.clone()) {
+                        return Ok(());
+                    }
+                    match body {
+                        body @ (Type::Set(_)
+                        | Type::Ref(_)
+                        | Type::TVar(_)
+                        | Type::App(..)) => go(env, &body, out, seen),
+                        body @ (Type::Error(_)
+                        | Type::Primitive(_)
+                        | Type::Any
+                        | Type::Bottom) => Ok(out.push(body)),
+                        _ => Ok(out.push(named.clone())),
+                    }
+                }
                 _ => Ok(out.push(s)),
             }
         })
@@ -4412,6 +4711,21 @@ pub fn lookup_key_compared(env: &Env, map: &Type, key: &Type) -> Result<()> {
     Type::map(keys.clone(), Type::empty_tvar()).check_contains(env, map)?;
     with(|s| s.compare(keys, key.clone(), false));
     Ok(())
+}
+
+/// Whether `v` is an open cell with no bounds, no uses, and no feeders/sinks.
+pub fn untouched_cell(v: &TVar) -> bool {
+    v.peek(|c| {
+        c.binding.is_none()
+            && c.lower.is_empty()
+            && c.above.is_empty()
+            && c.solving.as_ref().is_none_or(|k| {
+                k.uses.is_empty()
+                    && k.feeders.is_empty()
+                    && k.from.is_empty()
+                    && k.sinks.is_empty()
+            })
+    })
 }
 
 /// The cells `t` holds that nothing has decided, declared variables
@@ -4862,9 +5176,38 @@ pub fn method_typing(sig: &Type, target: &Type) -> Type {
 /// Join multiple settled flow types, collapsing structurally identical members.
 fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-    for t in many.iter().map(shallow) {
-        if !members.iter().any(|m| one_node(m, &t) || union_identical(m, &t)) {
-            members.push(t)
+    if many.len() <= 8 {
+        for t in many.iter().map(shallow) {
+            if !members.iter().any(|m| one_node(m, &t) || union_identical(m, &t)) {
+                members.push(t)
+            }
+        }
+    } else {
+        let simple = |t: &Type| {
+            matches!(t, Type::Primitive(_))
+                || matches!(t, Type::Variant(_, args, _) if args.is_empty())
+                || matches!(t, Type::Ref(r) if r.params.is_empty())
+        };
+        let mut seen = TypeSeen::new();
+        let mut complex: SmallVec<[usize; 4]> = SmallVec::new();
+        for t in many.iter().map(shallow) {
+            if seen.contains(&t) {
+                continue;
+            }
+            let is_simple = simple(&t);
+            if !is_simple
+                && complex.iter().any(|&i| {
+                    one_node(&members[i], &t) || union_identical(&members[i], &t)
+                })
+            {
+                continue;
+            }
+            let idx = members.len();
+            seen.insert(t.clone());
+            members.push(t);
+            if !is_simple {
+                complex.push(idx);
+            }
         }
     }
     match &mut members[..] {
@@ -4949,10 +5292,10 @@ fn flat(env: &Env, t: Type) -> Result<Type> {
                 named @ Type::Ref(r)
                     if r.params.is_empty() && !named.is_trait_ref(env) =>
                 {
+                    let body = shallow(&named.lookup_ref(env)?);
                     if !seen.insert(named.clone()) {
                         return Ok(None);
                     }
-                    let body = shallow(&named.lookup_ref(env)?);
                     match &body {
                         Type::Set(_) | Type::Primitive(_) | Type::TVar(_) => {
                             return Ok(Some(body));
@@ -11489,10 +11832,10 @@ fn collapse_constructor(env: &Env, t: &Type) -> Result<CtorCollapse> {
                 named @ Type::Ref(r)
                     if r.params.is_empty() && !named.is_trait_ref(env) =>
                 {
+                    let body = shallow(&named.lookup_ref(env)?);
                     if !seen.insert(named.clone()) {
                         return Ok(());
                     }
-                    let body = shallow(&named.lookup_ref(env)?);
                     match &body {
                         Type::Set(_) | Type::TVar(_) | Type::Ref(_) | Type::App(..) => {
                             collect(env, &body, seen, out)

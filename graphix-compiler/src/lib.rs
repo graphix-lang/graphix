@@ -1903,6 +1903,14 @@ pub struct CompileCtx {
     /// innermost last: a site its own omitted default's elaboration
     /// reaches stays dynamic.
     pub(crate) defaults_in_check: SmallVec<[(LambdaId, ArcStr); 4]>,
+    /// Nesting depth of `checked_default(..., Judge::Check(_))` compiles;
+    /// `judge_default` skips redundant `check_hidden_defaults` walks while
+    /// an outer hidden-default check is already walking them.
+    pub(crate) default_check_depth: usize,
+    /// `(def_id, label)` hidden-default targets already checked cleanly by
+    /// `judge_default` during this compile pass (with no mutated open cells).
+    pub(crate) judged_hidden_defaults:
+        AHashMap<(LambdaId, ArcStr), (Type, env::ActiveLoads)>,
     /// Per-instance fn-formal BindId → the `LambdaId` forwarded to it:
     /// the persistent record the kernel cache fingerprint reads after
     /// the re-drive's `bind_to_lambda` entry is gone.
@@ -2096,6 +2104,8 @@ impl CompileCtx {
             def_gate_depth: self.def_gate_depth,
             resolving_lambdas: Mutex::new(self.resolving_lambdas.lock().clone()),
             defaults_in_check: self.defaults_in_check.clone(),
+            default_check_depth: self.default_check_depth,
+            judged_hidden_defaults: AHashMap::default(),
             fn_forward_resolutions: self.fn_forward_resolutions.fork(),
             body: self.body.clone(),
             pending_imports: Vec::new(),
@@ -2165,6 +2175,8 @@ impl CompileCtx {
             def_gate_depth: _,
             resolving_lambdas: _,
             defaults_in_check: _,
+            default_check_depth: _,
+            judged_hidden_defaults: _,
             fn_forward_resolutions,
             body: _,
             pending_imports,
@@ -2526,6 +2538,8 @@ impl ExecState {
                 def_gate_depth: 0,
                 resolving_lambdas: Mutex::new(Resolving::default()),
                 defaults_in_check: SmallVec::new(),
+                default_check_depth: 0,
+                judged_hidden_defaults: AHashMap::default(),
                 fn_forward_resolutions: TrackedMap::default(),
                 body: None,
                 pending_imports: Vec::new(),
@@ -3219,6 +3233,7 @@ impl<'a> ExecCtx<'a> {
             && self.block_typedefs.is_empty()
             && self.resolving_lambdas.lock().0.is_none()
             && self.defaults_in_check.is_empty()
+            && self.default_check_depth == 0
             && self.body.is_none()
     }
 
@@ -3234,6 +3249,8 @@ impl<'a> ExecCtx<'a> {
         self.block_typedefs.clear();
         *self.resolving_lambdas.lock() = Resolving::default();
         self.defaults_in_check.clear();
+        self.default_check_depth = 0;
+        self.judged_hidden_defaults.clear();
         self.body = None;
     }
     env_restore_methods!();
@@ -4737,6 +4754,8 @@ impl Saved {
             def_gate_depth: _,
             resolving_lambdas: _,
             defaults_in_check: _,
+            default_check_depth: _,
+            judged_hidden_defaults: _,
             fn_forward_resolutions,
             body: _,
             pending_imports: _,
@@ -4846,6 +4865,7 @@ fn compile_top(
             let e = input.refused(ctx, e);
             ctx.declared_returns.clear();
             ctx.declared_vals.clear();
+            ctx.judged_hidden_defaults.clear();
             ctx.drop_deferred();
             if ctx.env.ide.is_lsp() {
                 ctx.partial_env = Some(ctx.env.clone());
@@ -4865,6 +4885,7 @@ fn compile_top(
     }
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
+    ctx.judged_hidden_defaults.clear();
     ctx.apply_deferred();
     if fusion_on(flags)
         && !flags.contains(CFlag::CheckOnly)
@@ -5146,6 +5167,7 @@ fn abandon_stmt(
 ) -> anyhow::Error {
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
+    ctx.judged_hidden_defaults.clear();
     if ctx.env.ide.is_lsp() {
         ctx.partial_env = Some(ctx.env.clone());
     }

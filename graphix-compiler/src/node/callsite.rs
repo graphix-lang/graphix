@@ -400,6 +400,10 @@ fn checked_default(
         lexical: f.scope.lexical.clone(),
         load: env.load.clone(),
     };
+    let checking = matches!(judge, Judge::Check(_));
+    if checking {
+        ctx.default_check_depth += 1;
+    }
     let compiled = ctx.with_restored(env, |ctx| {
         let types = match judge {
             Judge::Bind => Some(InstanceTypes::of_default(ctx, f, name, expr.id, site)?),
@@ -420,6 +424,9 @@ fn checked_default(
         };
         Ok::<_, anyhow::Error>((node, res))
     });
+    if checking {
+        ctx.default_check_depth -= 1;
+    }
     if let Some(restored) = restored {
         restored.forget(&mut ctx.env)
     }
@@ -486,9 +493,26 @@ fn checked_default(
             let inst = callee_instance(ctx, f, name, site, &mut gates);
             let own = label(&inst);
             let held = value.and_then(|sig| label(sig));
+            let already_judged = |ctx: &CompileCtx, t: &Type| {
+                ctx.env.kept_impls.len() == 0
+                    && ctx.judged_hidden_defaults.get(&(f.id, name.clone())).is_some_and(
+                        |(prev, load)| {
+                            load.same_snapshot(&scope.load)
+                                && ((!prev.has_unbound()
+                                    && !t.has_unbound()
+                                    && prev == t)
+                                    || (t
+                                        .first_open(&|tv| !bounds::untouched_cell(tv))
+                                        .is_none()
+                                        && prev.one_constraint(&ctx.env, t)))
+                        },
+                    )
+            };
             if let Some(t) = &own {
                 t.check_contains(&ctx.env, typ)?;
-                hidden(ctx, t)?;
+                if !already_judged(ctx, t) {
+                    hidden(ctx, t)?;
+                }
             }
             match &held {
                 None => Ok(()),
@@ -499,6 +523,7 @@ fn checked_default(
                     match &own {
                         Some(own) if !own.has_unbound() && own == t => Ok(()),
                         Some(own) if own.one_constraint(&ctx.env, t) => Ok(()),
+                        Some(_) | None if already_judged(ctx, t) => Ok(()),
                         Some(_) | None => hidden(ctx, t),
                     }
                 }
@@ -667,10 +692,25 @@ pub(crate) fn check_hidden_defaults(
     value: &Type,
     narrowing: Narrowing,
 ) -> Result<()> {
+    check_hidden_defaults_untouched(ctx, flags, scope, top_id, declared, value, narrowing)
+        .map(|_| ())
+}
+
+/// [`check_hidden_defaults`], returning whether every open cell of `declared`
+/// (including any copies made under [`Narrowing::Copy`]) remained untouched.
+pub(crate) fn check_hidden_defaults_untouched(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    scope: &Scope,
+    top_id: ExprId,
+    declared: &Type,
+    value: &Type,
+    narrowing: Narrowing,
+) -> Result<bool> {
     if !may_hold_fn(declared, &mut LPooled::take())
         || !holds_defaulted(ctx, value, &mut LPooled::take())
     {
-        return Ok(());
+        return Ok(declared.first_open(&|tv| !bounds::untouched_cell(tv)).is_none());
     }
     let walk = &mut HiddenWalk {
         narrowing,
@@ -679,7 +719,9 @@ pub(crate) fn check_hidden_defaults(
         copies: LPooled::take(),
         ends: StandingEnds::default(),
     };
-    hidden_defaults_at(ctx, flags, scope, top_id, declared, value, walk)
+    hidden_defaults_at(ctx, flags, scope, top_id, declared, value, walk)?;
+    Ok(walk.copies.values().all(bounds::untouched_cell)
+        && declared.first_open(&|tv| !bounds::untouched_cell(tv)).is_none())
 }
 
 /// Whether a reader of `formal` finds every definition `value` may be:

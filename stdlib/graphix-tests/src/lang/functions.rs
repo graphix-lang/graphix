@@ -4955,6 +4955,22 @@ run!(
     FuseExpect::Jit
 );
 
+run!(
+    hidden_default_constraining_open_return_cell_at_call_refused,
+    r#"{
+        let f0 = |#e: 'a = 1, x: i64| -> 'a never();
+        let f1 = |#d: fn(x: i64) -> [string, 'r] = f0, y: 'r| y;
+        let caller = |y| {
+            let r = f1(y);
+            let _: bool = r;
+            r
+        };
+        caller(true)
+    }"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
 // A default that holds its own function reaches its own judgment, which
 // is the one it gets.
 run!(default_holding_its_own_fn, r#"
