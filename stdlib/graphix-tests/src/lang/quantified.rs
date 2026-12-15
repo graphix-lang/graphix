@@ -2184,3 +2184,40 @@ run!(
     is(Value::I64(21));
     FuseExpect::Jit
 );
+
+run!(
+    holder_extruded_negative_twin_fixes_for_discernible,
+    r#"{
+    let g = |b: i64| {
+        let t = (
+            |x: i64| x,
+            array::map(
+                [(1, 10), (array::group, { let f = |y: i64| y; 20 })],
+                |(k, v)| k == 2
+            )
+        );
+        t.1
+    };
+    g(0)
+}"#,
+    prints("[false, false]");
+    FuseExpect::None
+);
+
+run!(
+    extruded_unconstrained_negative_twin_fixes_at_enclosing_lambda,
+    r#"{
+    let g = |b: i64| {
+        let x = 1;
+        let h = |_: i64| {
+            x <- array::group;
+            x <- array::group;
+            0
+        };
+        x == 2
+    };
+    g(0)
+}"#,
+    is(Value::Bool(false));
+    FuseExpect::None
+);

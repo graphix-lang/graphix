@@ -3215,6 +3215,7 @@ impl Solving {
                             let n = twin(v);
                             keep(self, &n);
                             self.track(v);
+                            self.track(&n);
                             let (lower, upper) = (v.cell_lower(), v.cell_above());
                             let cell = v.cell();
                             let link_upper = |s: &mut Self| -> Result<()> {
@@ -3226,9 +3227,6 @@ impl Solving {
                                     let el = s.extrude(env, l, Polarity::Pos, at)?;
                                     s.escapes(&el, at)?;
                                     extruded.push(el);
-                                }
-                                if !extruded.is_empty() {
-                                    s.track(&n);
                                 }
                                 n.cell().write().lower = extruded;
                                 Ok(())
@@ -3263,9 +3261,6 @@ impl Solving {
                                         s.sent(u, &n)
                                     }
                                 }
-                                if !extruded.is_empty() {
-                                    s.track(&n);
-                                }
                                 n.cell().write().above.set([], extruded);
                                 Ok(())
                             };
@@ -3273,7 +3268,6 @@ impl Solving {
                                 Polarity::Pos => link_upper(self)?,
                                 Polarity::Neg => link_lower(self)?,
                                 Polarity::Inv => {
-                                    self.track(&n);
                                     link_upper(self)?;
                                     link_lower(self)?;
                                 }
@@ -13715,5 +13709,33 @@ mod tests {
             err.contains("nothing can be passed for it"),
             "expected meetable refusal, got: {err}"
         );
+    }
+
+    #[test]
+    fn extrude_tracks_unconstrained_negative_twins_for_inner_scope_close() {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let m_outer = s.mark();
+        let (x, tx) = var_at("_x", 1);
+        let (join, tjoin) = var_at("_join", 1);
+        s.constrain(&env, &parsed(&env, "i64"), &tx).unwrap();
+
+        let m_inner = s.mark();
+        let (_, ta1) = var_at("a1", 2);
+        let (_, ta2) = var_at("a2", 2);
+        let f1 = over(&env, "fn(v: 'a) -> 'a", &[("a", &ta1)]);
+        let f2 = over(&env, "fn(v: 'a) -> 'a", &[("a", &ta2)]);
+        s.constrain(&env, &f1, &tx).unwrap();
+        s.constrain(&env, &f2, &tx).unwrap();
+        let h = parsed(&env, "fn(z: i64) -> i64");
+        s.generalize(&env, &h, 1, m_inner).unwrap();
+
+        s.constrain(&env, &tx, &tjoin).unwrap();
+        s.constrain(&env, &parsed(&env, "i64"), &tjoin).unwrap();
+        s.declare(&join, Type::Bound(Bound::Discernible));
+        let g = parsed(&env, "fn(b: i64) -> bool");
+        s.generalize(&env, &g, 0, m_outer).unwrap();
+        assert!(x.is_bound());
+        s.finish(&env).unwrap();
     }
 }

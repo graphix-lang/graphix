@@ -1,0 +1,7 @@
+// A typeflip (soak dec12a, hz0, block-wrap): wrapping the body of `tm_g` in
+// `let tm__0 = ...; tm__0` opened `holder_reads` at `tm__0`'s level, so
+// `array::group`'s unconstrained `'a`/`'e` were extruded to `tm_g`'s level.
+// `Solving::extrude` did not track unconstrained negative-polarity twins,
+// leaving them unbound at `tm_g`'s `fix_scope` and causing a spurious
+// `Discernible` union collision.
+{ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| { let tm__0 = ((cast<[i64, datetime]>("3.0")$, { let tm_f = |#tm_d = (cast<[i64, datetime]>(3.0)$), tm_x: i64| tm_d; tm_f(0) }, str::len, { let tm_f = |#tm_d = 1, tm_x| tm_x; array::filter_map([(1, 10), (array::group, { let tm_f = |#tm_d = (20), tm_x: i64| tm_d; 20 })], |(k, v)| select k == 2 { true => `Keep(v), false => null }) }, cast<[i64, duration]>("3.5")$, cast<[i64, duration]>(array::len)$)); tm__0 }; tm_g(0) }; tm_f(0) }
