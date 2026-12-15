@@ -406,7 +406,7 @@ pub fn expr_at(ord: u32) -> Result<Expr, PackError> {
 /// Hard nesting depth limit shared across all recursive decoders in an
 /// image session (`decode_at`, `decode_node`, `Pat`, `StructurePattern`,
 /// `StructPatternNode`, etc.).
-pub const MAX_DECODE_DEPTH: u32 = 4096;
+pub const MAX_DECODE_DEPTH: u32 = 32_768;
 
 /// The objects an image session has built, each in the slot of its
 /// ordinal, and the image itself, so a reference to an object not built
@@ -2957,7 +2957,9 @@ mod decode_tests {
         let mut dec =
             ImageDecoder::new(IdCounts::default(), Bytes::new(), Vec::new()).unwrap();
         fn recurse(left: u32) -> Result<(), PackError> {
-            with_decode_depth(|| if left == 0 { Ok(()) } else { recurse(left - 1) })
+            crate::stack::ensure_sufficient(|| {
+                with_decode_depth(|| if left == 0 { Ok(()) } else { recurse(left - 1) })
+            })
         }
         DecodeImage::with(&mut dec, || {
             assert!(matches!(

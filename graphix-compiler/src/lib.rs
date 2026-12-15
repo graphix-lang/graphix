@@ -2939,7 +2939,10 @@ impl<'a> ExecCtx<'a> {
                 break;
             }
         }
-        lives.dead_lambdas(|id| self.cx.fusion.forget_def(id));
+        lives.dead_lambdas(|id| {
+            self.cx.fusion.forget_def(id);
+            self.cx.unresolved_trait_calls.lock().remove(&id);
+        });
     }
 
     /// The same view, borrowed for a shorter time, over `event`.
@@ -5316,6 +5319,17 @@ mod late_fires_tests {
         assert!(!state.cx.bind_reads.lock().contains_key(&id));
         assert!(!state.cx.connect_targets.contains(&id));
         assert_eq!(state.cx.static_callees.aliases_after(0).unwrap().var(id), id);
+        let lid = LambdaId::new();
+        state.cx.unresolved_trait_calls.lock().insert(lid, Default::default());
+        {
+            let _cap = reference::Lives::capture_lambda(
+                state.cx.control.lives(),
+                lid,
+                std::iter::empty(),
+            );
+        }
+        state.view().release_references();
+        assert!(!state.cx.unresolved_trait_calls.lock().contains_key(&lid));
     }
 
     #[test]

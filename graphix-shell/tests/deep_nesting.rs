@@ -154,6 +154,9 @@ fn source(shape: &str, d: usize, mode: &str) -> String {
                     "{types}let twin = |z| {{\n{};\n{name}\n}};\n{call}",
                     body.join("\n")
                 ),
+                None if body.len() == 1 => {
+                    format!("{types}let twin = |z| {};\n{call}", body[0])
+                }
                 None => {
                     format!("{types}let twin = |z| {{\n{}\n}};\n{call}", body.join("\n"))
                 }
@@ -280,9 +283,9 @@ fn program(shape: &str, d: usize) -> String {
             ")".repeat(d)
         ),
         "await" => format!(
-            "let x = seq {{ let r = {}1{}; r }}",
-            "await(".repeat(d),
-            ")".repeat(d)
+            "let s = 1;\nlet x = {}1{}",
+            "seq { let r = await(s); ".repeat(d),
+            " }".repeat(d)
         ),
         "never" => format!("let x: i64 = {}1{}", "never<i64>(".repeat(d), ")".repeat(d)),
         "any" => format!("let x = {}1{}", "any(".repeat(d), ")".repeat(d)),

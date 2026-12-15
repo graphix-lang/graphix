@@ -73,11 +73,18 @@ use std::{
     hash::{BuildHasher, Hash, Hasher},
     mem,
     sync::{
-        OnceLock,
+        LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
 use triomphe::Arc as TArc;
+
+static EMPTY_COPIES: LazyLock<TArc<AHashMap<usize, TVar>>> =
+    LazyLock::new(|| TArc::new(AHashMap::default()));
+
+fn share_copies(m: AHashMap<usize, TVar>) -> TArc<AHashMap<usize, TVar>> {
+    if m.is_empty() { EMPTY_COPIES.clone() } else { TArc::new(m) }
+}
 
 /// Reject a direct call to a sync variadic builtin with no positional
 /// arguments (`str::concat()`, `and()`): the node has no data inputs and
@@ -4496,7 +4503,7 @@ impl CallSite {
         let check = bounds::Check::begin();
         self.note_kept_view(ctx);
         if let Some(r) = self.fnode.downcast_mut::<super::bind::Ref>() {
-            self.copies = wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(TArc::new);
+            self.copies = wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(share_copies);
         }
         wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
         self.check_by_bounds(ctx, !check.began())?;
@@ -4509,7 +4516,7 @@ impl CallSite {
         types: &mut InstanceTypes,
     ) -> Result<()> {
         self.note_kept_view(ctx);
-        self.copies = types.call_copies(self.spec.id).map(TArc::new);
+        self.copies = types.call_copies(self.spec.id).map(share_copies);
         let ftype = match self.ftype.is_none() {
             true => types.ftype(self.spec.id),
             false => None,
@@ -4544,7 +4551,7 @@ impl CallSite {
         if !types.settle(ctx, &self.spec, &self.rtype)? {
             wrap!(self.fnode, self.rtype.check_contains(&ctx.env, &ftype.rtype))?;
         }
-        self.ftype = Some(Gc::new(ftype));
+        self.ftype = Some(ftype);
         Ok(())
     }
 

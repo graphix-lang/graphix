@@ -1350,8 +1350,12 @@ impl FnType {
 
     /// See [`Type::resolve_tvars`].
     pub fn resolve_tvars(&self) -> Self {
+        self.resolve_tvars_opt().unwrap_or_else(|| self.clone())
+    }
+
+    /// Like [`Self::resolve_tvars`], returning `None` when nothing changed.
+    pub fn resolve_tvars_opt(&self) -> Option<Self> {
         self.resolve_tvars_seen_int(&mut super::normalize::ResolveTvarsCx::take())
-            .unwrap_or_else(|| self.clone())
     }
 
     /// `None` when no TVar is beneath.

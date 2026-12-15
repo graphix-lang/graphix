@@ -232,115 +232,186 @@ impl Pat {
     }
 
     fn takes_all(&self) -> bool {
-        match self {
-            Pat::Any(_) => true,
-            Pat::Whole(_, p) => p.takes_all(),
-            _ => false,
-        }
+        matches!(self.strip_whole(), Pat::Any(_))
     }
 
     /// The pattern with each cell it binds through `f`.
     pub(super) fn map_cells(&self, f: &mut dyn FnMut(&TVar) -> TVar) -> Pat {
-        let named =
-            |v: &Option<TVar>, f: &mut dyn FnMut(&TVar) -> TVar| v.as_ref().map(f);
-        let all = |ps: &[Pat], f: &mut dyn FnMut(&TVar) -> TVar| -> Vec<Pat> {
-            ps.iter().map(|p| p.map_cells(f)).collect()
-        };
-        match self {
-            Pat::Any(v) => Pat::Any(named(v, f)),
-            Pat::Test(t, p) => Pat::Test(t.clone(), Box::new(p.map_cells(f))),
-            Pat::Lit(t, whole) => Pat::Lit(t.clone(), *whole),
-            Pat::LitVal(t, v) => Pat::LitVal(t.clone(), v.clone()),
-            Pat::Tuple(v, ps) => {
-                let v = named(v, f);
-                Pat::Tuple(v, all(ps, f))
+        ensure_sufficient(|| {
+            let named =
+                |v: &Option<TVar>, f: &mut dyn FnMut(&TVar) -> TVar| v.as_ref().map(f);
+            let all = |ps: &[Pat], f: &mut dyn FnMut(&TVar) -> TVar| -> Vec<Pat> {
+                ps.iter().map(|p| p.map_cells(f)).collect()
+            };
+            match self {
+                Pat::Any(v) => Pat::Any(named(v, f)),
+                Pat::Test(t, p) => Pat::Test(t.clone(), Box::new(p.map_cells(f))),
+                Pat::Lit(t, whole) => Pat::Lit(t.clone(), *whole),
+                Pat::LitVal(t, v) => Pat::LitVal(t.clone(), v.clone()),
+                Pat::Tuple(v, ps) => {
+                    let v = named(v, f);
+                    Pat::Tuple(v, all(ps, f))
+                }
+                Pat::Variant(v, tag, ps) => {
+                    let v = named(v, f);
+                    Pat::Variant(v, tag.clone(), all(ps, f))
+                }
+                Pat::Struct(v, fs, exhaustive) => {
+                    let v = named(v, f);
+                    let fs =
+                        fs.iter().map(|(n, p)| (n.clone(), p.map_cells(f))).collect();
+                    Pat::Struct(v, fs, *exhaustive)
+                }
+                Pat::Elems { all: v, list, elems, open } => {
+                    let v = named(v, f);
+                    let elems = all(elems, f);
+                    let open = open.as_ref().map(|o| named(o, f));
+                    Pat::Elems { all: v, list: *list, elems, open }
+                }
+                Pat::ElemsPrefix { all: v, list, elems, tail } => {
+                    let v = named(v, f);
+                    let elems = all(elems, f);
+                    let tail = named(tail, f);
+                    Pat::ElemsPrefix { all: v, list: *list, elems, tail }
+                }
+                Pat::ElemsSuffix { all: v, list, head, elems } => {
+                    let v = named(v, f);
+                    let head = named(head, f);
+                    let elems = all(elems, f);
+                    Pat::ElemsSuffix { all: v, list: *list, head, elems }
+                }
+                Pat::Or(ps) => Pat::Or(all(ps, f)),
+                Pat::Abs(v, id, p) => {
+                    let v = named(v, f);
+                    Pat::Abs(v, *id, Box::new(p.map_cells(f)))
+                }
+                Pat::Whole(v, p) => {
+                    let v = f(v);
+                    Pat::Whole(v, Box::new(p.map_cells(f)))
+                }
             }
-            Pat::Variant(v, tag, ps) => {
-                let v = named(v, f);
-                Pat::Variant(v, tag.clone(), all(ps, f))
-            }
-            Pat::Struct(v, fs, exhaustive) => {
-                let v = named(v, f);
-                let fs = fs.iter().map(|(n, p)| (n.clone(), p.map_cells(f))).collect();
-                Pat::Struct(v, fs, *exhaustive)
-            }
-            Pat::Elems { all: v, list, elems, open } => {
-                let v = named(v, f);
-                let elems = all(elems, f);
-                let open = open.as_ref().map(|o| named(o, f));
-                Pat::Elems { all: v, list: *list, elems, open }
-            }
-            Pat::ElemsPrefix { all: v, list, elems, tail } => {
-                let v = named(v, f);
-                let elems = all(elems, f);
-                let tail = named(tail, f);
-                Pat::ElemsPrefix { all: v, list: *list, elems, tail }
-            }
-            Pat::ElemsSuffix { all: v, list, head, elems } => {
-                let v = named(v, f);
-                let head = named(head, f);
-                let elems = all(elems, f);
-                Pat::ElemsSuffix { all: v, list: *list, head, elems }
-            }
-            Pat::Or(ps) => Pat::Or(all(ps, f)),
-            Pat::Abs(v, id, p) => {
-                let v = named(v, f);
-                Pat::Abs(v, *id, Box::new(p.map_cells(f)))
-            }
-            Pat::Whole(v, p) => {
-                let v = f(v);
-                Pat::Whole(v, Box::new(p.map_cells(f)))
-            }
-        }
+        })
     }
 
     /// The widest type the pattern admits, the bound a test puts on a
     /// scrutinee nothing has decided; none where it admits anything.
     pub fn admits(&self) -> Option<Type> {
-        let all = |ps: &[Pat]| -> GcSlice<Type> {
-            GcSlice::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
-        };
-        match self {
-            Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
-            Pat::Test(t, _) | Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
-            Pat::Tuple(_, ps) => Some(Type::Tuple(all(ps))),
-            Pat::Variant(_, tag, ps) => {
-                Some(Type::Variant(tag.clone(), all(ps), WrittenAt::default()))
+        ensure_sufficient(|| {
+            let all = |ps: &[Pat]| -> GcSlice<Type> {
+                GcSlice::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
+            };
+            match self {
+                Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
+                Pat::Test(t, _) | Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
+                Pat::Tuple(_, ps) => Some(Type::Tuple(all(ps))),
+                Pat::Variant(_, tag, ps) => {
+                    Some(Type::Variant(tag.clone(), all(ps), WrittenAt::default()))
+                }
+                Pat::Struct(_, fs, true) => {
+                    Some(Type::Struct(GcSlice::from_iter(fs.iter().map(|(n, p)| {
+                        (n.clone(), p.admits().unwrap_or(Type::Any), WrittenAt::default())
+                    }))))
+                }
+                Pat::Elems { list: false, .. }
+                | Pat::ElemsPrefix { list: false, .. }
+                | Pat::ElemsSuffix { list: false, .. } => {
+                    Some(Type::Array(Gc::new(Type::Any)))
+                }
+                Pat::Elems { list: true, .. }
+                | Pat::ElemsPrefix { list: true, .. }
+                | Pat::ElemsSuffix { list: true, .. } => {
+                    Some(Type::List(Gc::new(Type::Any)))
+                }
+                Pat::Or(ps) => {
+                    let ts: Option<SmallVec<[Type; 4]>> =
+                        ps.iter().map(|p| p.admits()).collect();
+                    ts.map(union_of)
+                }
+                Pat::Whole(_, p) => p.admits(),
             }
-            Pat::Struct(_, fs, true) => {
-                Some(Type::Struct(GcSlice::from_iter(fs.iter().map(|(n, p)| {
-                    (n.clone(), p.admits().unwrap_or(Type::Any), WrittenAt::default())
-                }))))
-            }
-            Pat::Elems { list: false, .. }
-            | Pat::ElemsPrefix { list: false, .. }
-            | Pat::ElemsSuffix { list: false, .. } => {
-                Some(Type::Array(Gc::new(Type::Any)))
-            }
-            Pat::Elems { list: true, .. }
-            | Pat::ElemsPrefix { list: true, .. }
-            | Pat::ElemsSuffix { list: true, .. } => Some(Type::List(Gc::new(Type::Any))),
-            Pat::Or(ps) => {
-                let ts: Option<SmallVec<[Type; 4]>> =
-                    ps.iter().map(|p| p.admits()).collect();
-                ts.map(union_of)
-            }
-            Pat::Whole(_, p) => p.admits(),
-        }
+        })
     }
 
     fn cells(&self, out: &mut SmallVec<[TVar; 4]>) {
-        self.map_cells(&mut |v| {
-            out.push(v.clone());
-            v.clone()
-        });
+        ensure_sufficient(|| match self {
+            Pat::Any(v) => {
+                if let Some(v) = v {
+                    out.push(v.clone());
+                }
+            }
+            Pat::Lit(..) | Pat::LitVal(..) => {}
+            Pat::Test(_, p) => p.cells(out),
+            Pat::Tuple(v, ps) | Pat::Variant(v, _, ps) => {
+                if let Some(v) = v {
+                    out.push(v.clone());
+                }
+                for p in ps {
+                    p.cells(out);
+                }
+            }
+            Pat::Struct(v, fs, _) => {
+                if let Some(v) = v {
+                    out.push(v.clone());
+                }
+                for (_, p) in fs {
+                    p.cells(out);
+                }
+            }
+            Pat::Elems { all, elems, open, .. } => {
+                if let Some(v) = all {
+                    out.push(v.clone());
+                }
+                for p in elems {
+                    p.cells(out);
+                }
+                if let Some(Some(v)) = open {
+                    out.push(v.clone());
+                }
+            }
+            Pat::ElemsPrefix { all, elems, tail, .. } => {
+                if let Some(v) = all {
+                    out.push(v.clone());
+                }
+                for p in elems {
+                    p.cells(out);
+                }
+                if let Some(v) = tail {
+                    out.push(v.clone());
+                }
+            }
+            Pat::ElemsSuffix { all, head, elems, .. } => {
+                if let Some(v) = all {
+                    out.push(v.clone());
+                }
+                if let Some(v) = head {
+                    out.push(v.clone());
+                }
+                for p in elems {
+                    p.cells(out);
+                }
+            }
+            Pat::Or(ps) => {
+                for p in ps {
+                    p.cells(out);
+                }
+            }
+            Pat::Abs(v, _, p) => {
+                if let Some(v) = v {
+                    out.push(v.clone());
+                }
+                p.cells(out);
+            }
+            Pat::Whole(v, p) => {
+                out.push(v.clone());
+                p.cells(out);
+            }
+        })
     }
 
     /// The type a test written at the top of this pattern names.
     fn written_test(&self) -> Option<&Type> {
-        match self {
+        match self.strip_whole() {
             Pat::Test(t, _) => Some(t),
-            Pat::Whole(_, p) => p.written_test(),
             _ => None,
         }
     }
@@ -369,23 +440,27 @@ impl Pat {
     /// value whose instance is not known ([`blind`]), `captured` where a
     /// capture stands over this pattern.
     fn blind(&self, env: &Env, captured: bool) -> Option<ArcStr> {
-        let captured = captured || self.captures();
-        match self {
-            Pat::Any(_) | Pat::Lit(..) | Pat::LitVal(..) => None,
-            Pat::Abs(_, id, p) => {
-                blind(env, id, captured).or_else(|| p.blind(env, captured))
+        ensure_sufficient(|| {
+            let captured = captured || self.captures();
+            match self {
+                Pat::Any(_) | Pat::Lit(..) | Pat::LitVal(..) => None,
+                Pat::Abs(_, id, p) => {
+                    blind(env, id, captured).or_else(|| p.blind(env, captured))
+                }
+                Pat::Test(_, p) | Pat::Whole(_, p) => p.blind(env, captured),
+                Pat::Tuple(_, ps) | Pat::Variant(_, _, ps) | Pat::Or(ps) => {
+                    ps.iter().find_map(|p| p.blind(env, captured))
+                }
+                Pat::Elems { elems, .. }
+                | Pat::ElemsPrefix { elems, .. }
+                | Pat::ElemsSuffix { elems, .. } => {
+                    elems.iter().find_map(|p| p.blind(env, captured))
+                }
+                Pat::Struct(_, fs, _) => {
+                    fs.iter().find_map(|(_, p)| p.blind(env, captured))
+                }
             }
-            Pat::Test(_, p) | Pat::Whole(_, p) => p.blind(env, captured),
-            Pat::Tuple(_, ps) | Pat::Variant(_, _, ps) | Pat::Or(ps) => {
-                ps.iter().find_map(|p| p.blind(env, captured))
-            }
-            Pat::Elems { elems, .. }
-            | Pat::ElemsPrefix { elems, .. }
-            | Pat::ElemsSuffix { elems, .. } => {
-                elems.iter().find_map(|p| p.blind(env, captured))
-            }
-            Pat::Struct(_, fs, _) => fs.iter().find_map(|(_, p)| p.blind(env, captured)),
-        }
+        })
     }
 }
 

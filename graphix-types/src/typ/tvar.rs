@@ -2504,8 +2504,18 @@ impl TVar {
         let cell = self.cell();
         let mut c = cell.write();
         if c.binding.is_some() && c.ground != epoch {
-            let below = OpenBelow { epoch, cells: cells.into() };
-            c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)))
+            if cells.is_empty()
+                && c.above.all().is_empty()
+                && c.lower.is_empty()
+                && ground_epoch() == epoch
+            {
+                c.ground = epoch;
+                c.kept = Kept::default();
+                c.of_binding = None;
+            } else {
+                let below = OpenBelow { epoch, cells: cells.into() };
+                c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)))
+            }
         }
     }
 

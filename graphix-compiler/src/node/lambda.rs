@@ -64,6 +64,15 @@ use std::{
 };
 use triomphe::Arc;
 
+/// Cached ground substitution of a [`DefTable`] for its last concrete
+/// top-level instance signature (zero open cells, no trait bounds in `def`).
+#[derive(Debug)]
+struct GroundInstance {
+    signature: Gc<FnType>,
+    own: AHashMap<usize, TVar>,
+    ftypes: AHashMap<ExprId, Gc<FnType>>,
+}
+
 /// What a definition's check settled, by the expression id of each node
 /// of its body: an instance takes its types from here instead of checking
 /// again. An id two nodes share has no row.
@@ -71,8 +80,9 @@ use triomphe::Arc;
 pub struct DefTable {
     /// Only closed rows may share discriminants across substitutions.
     discriminants: Mutex<AHashMap<ExprId, Option<Arc<ArmDiscriminants>>>>,
+    ground: Mutex<Option<SArc<GroundInstance>>>,
     types: AHashMap<ExprId, Type>,
-    ftypes: AHashMap<ExprId, FnType>,
+    ftypes: AHashMap<ExprId, Gc<FnType>>,
     /// What a node derives beside its own type, in the order the node
     /// lists it: a select's arm predicates and pattern binds, a catch's
     /// error binds, what a `?` or `$` strips.
@@ -203,7 +213,7 @@ fn for_taken_apart(formals: &[StructPatternNode], f: &mut impl FnMut(BindId)) {
 impl DefTable {
     fn with(
         types: AHashMap<ExprId, Type>,
-        ftypes: AHashMap<ExprId, FnType>,
+        ftypes: AHashMap<ExprId, Gc<FnType>>,
         aux: AHashMap<ExprId, Box<[Type]>>,
         formals: Box<[Type]>,
         lambdas: AHashMap<ExprId, SArc<DefTable>>,
@@ -215,6 +225,7 @@ impl DefTable {
     ) -> Self {
         Self {
             discriminants: Mutex::default(),
+            ground: Mutex::default(),
             types,
             ftypes,
             aux,
@@ -375,7 +386,7 @@ impl DefTable {
                 }
                 NodeView::CallSite(cs) => {
                     if let Some(ft) = cs.ftype.as_ref() {
-                        self.ftypes.insert(id, (**ft).clone());
+                        self.ftypes.insert(id, ft.clone());
                     }
                     if let Some(copies) = cs.copies() {
                         let pairs = copies.iter().map(|(a, v)| (*a, v.clone()));
@@ -445,10 +456,10 @@ impl DefTable {
                     t.rename_with(known)
                 }
             };
-            let spec_ft = |ft: &FnType, known: &mut AHashMap<usize, TVar>| {
-                let t = Type::Fn(Gc::new(ft.clone()));
+            let spec_ft = |ft: &Gc<FnType>, known: &mut AHashMap<usize, TVar>| {
+                let t = Type::Fn(ft.clone());
                 match &spec_t(&t, known) {
-                    Type::Fn(ft) => (**ft).clone(),
+                    Type::Fn(ft) => ft.clone(),
                     _ => unreachable!("specializing a function type"),
                 }
             };
@@ -491,7 +502,10 @@ impl DefTable {
         ensure_sufficient(|| {
             let mut table = DefTable::with(
                 self.types.iter().map(|(id, t)| (*id, t.rename_with(known))).collect(),
-                self.ftypes.iter().map(|(id, ft)| (*id, ft.rename_with(known))).collect(),
+                self.ftypes
+                    .iter()
+                    .map(|(id, ft)| (*id, Gc::new(ft.rename_with(known))))
+                    .collect(),
                 self.aux
                     .iter()
                     .map(|(id, ts)| {
@@ -509,8 +523,7 @@ impl DefTable {
                 self.calls_captured.clone(),
                 self.captures.clone(),
             );
-            let rename =
-                |v: &TVar| known.get(&v.cell_addr()).cloned().unwrap_or(v.clone());
+            let rename = |v: &TVar| rename_tvar(known, v);
             table.copies = self
                 .copies
                 .iter()
@@ -585,7 +598,7 @@ impl DefTable {
                 encode_varint(table.ftypes.len() as u64, buf);
                 for (id, ft) in table.ftypes.iter() {
                     id.encode(buf)?;
-                    ft.encode(buf)?;
+                    (**ft).encode(buf)?;
                 }
                 encode_varint(table.aux.len() as u64, buf);
                 for (id, ts) in table.aux.iter() {
@@ -638,7 +651,10 @@ impl DefTable {
                         let n = image::count_decode(sub)?;
                         let mut ftypes = AHashMap::with_capacity(image::prealloc(n));
                         for _ in 0..n {
-                            ftypes.insert(ExprId::decode(sub)?, FnType::decode(sub)?);
+                            ftypes.insert(
+                                ExprId::decode(sub)?,
+                                Gc::new(FnType::decode(sub)?),
+                            );
                         }
                         let n = image::count_decode(sub)?;
                         let mut aux = AHashMap::with_capacity(image::prealloc(n));
@@ -806,6 +822,7 @@ impl DefTables {
 pub struct InstanceTypes {
     tables: Tables,
     known: Known,
+    ground: Option<SArc<GroundInstance>>,
 }
 
 /// The copy the instance at `instance` holds of each open cell of its
@@ -815,18 +832,33 @@ pub struct InstanceTypes {
 /// when the instance's signature does not hold the definition's.
 fn instance_cells(
     ctx: &CompileCtx,
-    def: &FnType,
-    instance: &FnType,
+    def: &Gc<FnType>,
+    instance: &Gc<FnType>,
     leaves: &[ArcStr],
 ) -> Option<AHashMap<usize, TVar>> {
-    let def = Type::Fn(Gc::new(def.clone()));
-    let at = Type::Fn(Gc::new(instance.clone()));
+    let def = Type::Fn(def.clone());
+    let at = Type::Fn(instance.clone());
     let fit = match bounds::scheme(&def) {
         true => bounds::instance(&ctx.env, &def, &at, leaves),
         false => bounds::instance_of_owned(&ctx.env, &def, &at, leaves),
     };
     fit.inspect_err(|e| bounds::debug(|| format!("instance of {def} at {at}: {e:#}")))
         .ok()
+}
+
+/// Resolve `v` through `known`, following `TVar` binding chains (e.g.
+/// contracted pass-through cells) so each hop checks `known`.
+fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {
+    let mut cur = v.clone();
+    loop {
+        if let Some(hit) = known.get(&cur.cell_addr()) {
+            return hit.clone();
+        }
+        match &cur.binding() {
+            Some(Type::TVar(next)) if !next.same_cell(&cur) => cur = next.clone(),
+            _ => return cur,
+        }
+    }
 }
 
 /// Compose an enclosing instance's cell map `outer` with this instance's
@@ -841,6 +873,19 @@ fn compose_known(outer: Option<&Known>, mut own: AHashMap<usize, TVar>) -> Known
         }
     }
     SArc::new(Mutex::new(own))
+}
+
+/// Whether a concrete top-level signature is safe to memoize across
+/// activations: ground, with no nested function provenance (`lambda_ids`) or
+/// abstract types whose core-trait impls can change across dynamic loads.
+fn cacheable_ground_signature(env: &Env, ft: &FnType) -> bool {
+    !ft.has_unbound()
+        && ft.args.iter().all(|a| !a.typ.holds_fn(env) && !a.typ.holds_abstract(env))
+        && ft.vargs.as_ref().is_none_or(|v| !v.holds_fn(env) && !v.holds_abstract(env))
+        && !ft.rtype.holds_fn(env)
+        && !ft.rtype.holds_abstract(env)
+        && !ft.throws.holds_fn(env)
+        && !ft.throws.holds_abstract(env)
 }
 
 impl InstanceTypes {
@@ -878,11 +923,12 @@ impl InstanceTypes {
             Some(tables) if tables.table.types.contains_key(&root) => {
                 let own = site
                     .and_then(|site| {
-                        instance_cells(ctx, &def.typ, site, std::slice::from_ref(name))
+                        let site = Gc::new(site.clone());
+                        instance_cells(ctx, &def.typ, &site, std::slice::from_ref(name))
                     })
                     .unwrap_or_default();
                 let known = compose_known(tables.outer.as_ref(), own);
-                Ok(Self { tables: tables.clone(), known })
+                Ok(Self { tables: tables.clone(), known, ground: None })
             }
             _ => bail!(
                 "the default of #{name}, which its definition's check recorded no types of"
@@ -895,12 +941,70 @@ impl InstanceTypes {
     fn new(
         ctx: &CompileCtx,
         tables: Tables,
-        def: &FnType,
-        instance: &FnType,
+        def: &Gc<FnType>,
+        instance: &Gc<FnType>,
     ) -> Option<Self> {
+        if tables.outer.is_none() && cacheable_ground_signature(&ctx.env, instance) {
+            let hit = tables
+                .table
+                .ground
+                .lock()
+                .as_ref()
+                .filter(|g| {
+                    g.signature.explicit_throws == instance.explicit_throws
+                        && g.signature.eq_with_defs_in(instance, &ctx.env)
+                })
+                .cloned();
+            if let Some(ground) = hit {
+                let known = compose_known(None, ground.own.clone());
+                return Some(Self { tables, known, ground: Some(ground) });
+            }
+            let own = instance_cells(ctx, def, instance, &[])?;
+            let ground = (!own.is_empty()
+                && own.values().all(|v| !Type::TVar(v.clone()).has_unbound())
+                && {
+                    let mut cells: LPooled<AddrSet> = LPooled::take();
+                    let mut traits = SmallVec::new();
+                    Type::Fn(def.clone()).named_traits(&mut cells, &mut traits);
+                    traits.is_empty()
+                })
+            .then(|| {
+                let mut ftypes = AHashMap::with_capacity(tables.table.ftypes.len());
+                for (&id, ft) in tables.table.ftypes.iter() {
+                    let t = Type::Fn(ft.clone());
+                    let all_in_own = bounds::cells_in(&t)
+                        .iter()
+                        .all(|c| own.contains_key(&c.cell_addr()));
+                    if !all_in_own {
+                        continue;
+                    }
+                    let mut tmp = own.clone();
+                    if let Type::Fn(ref inst) =
+                        bounds::instantiate_through(&t, current_level(), &mut tmp)
+                    {
+                        let resolved = match inst.resolve_tvars_opt() {
+                            Some(r) => Gc::new(r),
+                            None => inst.clone(),
+                        };
+                        if !resolved.has_unbound() {
+                            ftypes.insert(id, resolved);
+                        }
+                    }
+                }
+                let g = SArc::new(GroundInstance {
+                    signature: instance.clone(),
+                    own: own.clone(),
+                    ftypes,
+                });
+                *tables.table.ground.lock() = Some(g.clone());
+                g
+            });
+            let known = compose_known(None, own);
+            return Some(Self { tables, known, ground });
+        }
         let own = instance_cells(ctx, def, instance, &[])?;
         let known = compose_known(tables.outer.as_ref(), own);
-        Some(Self { tables, known })
+        Some(Self { tables, known, ground: None })
     }
 
     /// The types of an instance a call builds through a read of a generic
@@ -923,7 +1027,7 @@ impl InstanceTypes {
             return None;
         }
         let known = compose_known(tables.outer.as_ref(), copies.clone());
-        Some(Self { tables: tables.clone(), known })
+        Some(Self { tables: tables.clone(), known, ground: None })
     }
 
     /// A row read from this definition's check, instantiated through this
@@ -1000,7 +1104,7 @@ impl InstanceTypes {
             let _ = self.instance_of(&Type::TVar(d.clone()));
             let known = self.known.lock();
             let key = known.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
-            let v = known.get(&d.cell_addr()).cloned().unwrap_or_else(|| d.clone());
+            let v = rename_tvar(&known, d);
             // a copy this instance has not settled is no instance's types
             if !bounds::cells_in(&Type::TVar(v.clone())).is_empty() {
                 return None;
@@ -1057,11 +1161,17 @@ impl InstanceTypes {
     }
 
     /// The signature the definition's check settled for the call at `id`.
-    pub(crate) fn ftype(&mut self, id: ExprId) -> Option<FnType> {
-        let ft = self.tables.table.ftypes.get(&id)?.clone();
-        let t = Type::Fn(Gc::new(ft));
+    pub(crate) fn ftype(&mut self, id: ExprId) -> Option<Gc<FnType>> {
+        if let Some(ft) = self.ground.as_ref().and_then(|g| g.ftypes.get(&id)) {
+            return Some(ft.clone());
+        }
+        let ft = self.tables.table.ftypes.get(&id)?;
+        let t = Type::Fn(ft.clone());
         match &bounds::instantiate_through(&t, current_level(), &mut self.known.lock()) {
-            Type::Fn(ft) => Some((**ft).clone()),
+            Type::Fn(ft) => Some(match ft.resolve_tvars_opt() {
+                Some(r) => Gc::new(r),
+                None => ft.clone(),
+            }),
             t => unreachable!("a signature's instance is {t}"),
         }
     }
@@ -2171,7 +2281,7 @@ impl Typing {
         &mut self,
         ctx: &CompileCtx,
         id: LambdaId,
-        typ: &FnType,
+        typ: &Gc<FnType>,
     ) -> Result<Option<InstanceTypes>> {
         if matches!(self, Typing::Prepared(_)) {
             let Typing::Prepared(b) = mem::replace(self, Typing::Definition) else {
@@ -2188,7 +2298,7 @@ impl Typing {
         &self,
         ctx: &CompileCtx,
         id: LambdaId,
-        typ: &FnType,
+        typ: &Gc<FnType>,
     ) -> Result<Option<InstanceTypes>> {
         let (table, def) = match self {
             Typing::Definition => return Ok(None),
@@ -3897,6 +4007,9 @@ impl Update for Lambda {
                 .lock()
                 .retain(|a| a.id != def.id && !released.contains(&a.id));
             ctx.fusion.forget_def(def.id);
+            if def.captures.get().is_none() {
+                ctx.unresolved_trait_calls.lock().remove(&def.id);
+            }
             for id in released {
                 ctx.fusion.forget_def(id);
             }
@@ -4028,6 +4141,7 @@ mod settle_tests {
         InstanceTypes {
             tables: Tables { table: SArc::new(table), outer: None },
             known: Known::default(),
+            ground: None,
         }
     }
 
