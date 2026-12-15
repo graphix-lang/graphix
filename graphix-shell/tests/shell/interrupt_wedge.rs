@@ -10,10 +10,26 @@
 use super::common;
 use std::{
     fs,
+    path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+struct WedgeChild {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Drop for WedgeChild {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
 
 /// A pure infinite tail recursion that wedges on the FIRST cycle,
 /// inside the shell's env load, before the input loop exists.
@@ -96,7 +112,11 @@ fn signal_frees_process(
     let path = dir.join("wedge.gx");
     fs::write(&path, program).expect("write program");
     let out = dir.join("out");
-    let mut child = spawn(&path, fs::File::create(&out).expect("output file"), no_fusion);
+    let mut guard = WedgeChild {
+        child: spawn(&path, fs::File::create(&out).expect("output file"), no_fusion),
+        dir,
+    };
+    let child = &mut guard.child;
     // a later-cycle wedge starts after its one print, however long the
     // start took: count from it
     if program != FIRST_CYCLE_WEDGE {
@@ -107,7 +127,7 @@ fn signal_frees_process(
         }
     }
     let deadline = Instant::now() + wedged_after;
-    while Instant::now() < deadline && !rss(&child).is_some_and(|r| r >= GROWN) {
+    while Instant::now() < deadline && !rss(child).is_some_and(|r| r >= GROWN) {
         thread::sleep(Duration::from_millis(100));
     }
     // If it has already exited it is not wedging and the test proves nothing.
@@ -129,16 +149,12 @@ fn signal_frees_process(
         printed,
         "{label}: the program is still printing, so it is not wedged"
     );
-    if let Some(r) = rss(&child) {
+    if let Some(r) = rss(child) {
         assert!(r < 2 * GROWN, "{label}: grew to {} MB before the signal", r >> 20);
     }
-    signal(&child, sig);
-    let status = exited_within(&mut child, Duration::from_secs(30));
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let _ = fs::remove_dir_all(&dir);
+    signal(child, sig);
+    let status = exited_within(child, Duration::from_secs(30));
+    drop(guard);
     let status = status.unwrap_or_else(|| {
         panic!("{label}: wedged shell survived signal {sig}: only SIGKILL frees it")
     });

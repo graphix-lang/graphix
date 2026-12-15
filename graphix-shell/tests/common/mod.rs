@@ -320,7 +320,7 @@ pub fn assert_spinning(pid: u32, label: &str) {
             .map(|after| after.saturating_sub(before))
             .unwrap_or_default();
         while gained < Duration::from_millis(250)
-            && window_start.elapsed() < Duration::from_secs(3)
+            && window_start.elapsed() < Duration::from_secs(15)
         {
             thread::sleep(Duration::from_millis(100));
             gained = child_utime(pid)

@@ -1420,9 +1420,9 @@ impl GX {
                 }
                 ToGX::SetDeref { cell, v } => self.set_deref(cell, v, sets),
                 ToGX::EnvStats { res } => {
+                    self.ctx.view().release_references();
+                    self.ctx.env.sweep_names();
                     if deleted {
-                        self.ctx.view().release_references();
-                        self.ctx.env.sweep_names();
                         self.scrub_dead_writes(sets);
                         deleted = false;
                     }

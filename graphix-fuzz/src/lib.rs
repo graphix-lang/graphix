@@ -1831,6 +1831,7 @@ struct PersistentRt {
     sink: graphix_package_core::PrintSink,
     exit: oneshot::Receiver<i32>,
     drainer: tokio::task::JoinHandle<()>,
+    flush_drainer: mpsc::Sender<oneshot::Sender<()>>,
     last_held: Held,
 }
 
@@ -1842,6 +1843,7 @@ impl PersistentRt {
         timeout: Duration,
     ) -> Result<Self, Outcome> {
         let (tx, mut rx) = mpsc::channel(64);
+        let (flush_drainer, mut flush_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
         let sink = graphix_package_core::PrintSink::default();
         let (exit_req, exit) = graphix_package_core::ExitRequest::new();
         let seeded = sink.clone();
@@ -1851,7 +1853,23 @@ impl PersistentRt {
             ctx.libstate.set(seeded);
             ctx.libstate.set(exit_req);
         });
-        let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let drainer = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = rx.recv() => {
+                        if ev.is_none() {
+                            break;
+                        }
+                    }
+                    ack = flush_rx.recv() => {
+                        let Some(ack) = ack else { break };
+                        while rx.try_recv().is_ok() {}
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
         let init = async move { TestCtx::start(cfg?).await };
         let ctx = match tokio::time::timeout(timeout, init).await {
             Ok(Ok(ctx)) => ctx,
@@ -1893,7 +1911,24 @@ impl PersistentRt {
         };
         let check_cleanup =
             cleanup_enabled() && !watched && matches!(mode, Mode::Interp | Mode::Jit);
-        Ok(Self { watched, check_cleanup, ctx, sink, exit, drainer, last_held })
+        Ok(Self {
+            watched,
+            check_cleanup,
+            ctx,
+            sink,
+            exit,
+            drainer,
+            flush_drainer,
+            last_held,
+        })
+    }
+
+    async fn drain_events(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.flush_drainer.send(tx).await.is_err() {
+            return false;
+        }
+        tokio::time::timeout(Duration::from_secs(2), rx).await.is_ok()
     }
 
     async fn shutdown(self) {
@@ -2036,6 +2071,10 @@ impl PersistentRt {
             self.ctx.rt.abort();
             return (None, false);
         }
+        if !self.drain_events().await {
+            self.ctx.rt.abort();
+            return (None, false);
+        }
         self.sink.take();
         // Only plain `Interp` and `Jit` slots run full `Held` leak checks
         // (matching `Pair::Cleanup` in `judged()`). Watched runtimes keep a
@@ -2068,6 +2107,10 @@ impl PersistentRt {
                 .await
                 .is_err()
             {
+                self.ctx.rt.abort();
+                return (None, false);
+            }
+            if !self.drain_events().await {
                 self.ctx.rt.abort();
                 return (None, false);
             }

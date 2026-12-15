@@ -297,7 +297,7 @@ impl Type {
                 }
             }
             if self.is_predicate()
-                || matches!(c, Type::Bound(Bound::Concrete))
+                || matches!(c, Type::Bound(Bound::Concrete | Bound::Function))
                 || (c.is_predicate() && self.holds_unknown(env))
             {
                 return Ok(false);

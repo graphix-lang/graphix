@@ -2504,18 +2504,8 @@ impl TVar {
         let cell = self.cell();
         let mut c = cell.write();
         if c.binding.is_some() && c.ground != epoch {
-            if cells.is_empty()
-                && c.above.all().is_empty()
-                && c.lower.is_empty()
-                && ground_epoch() == epoch
-            {
-                c.ground = epoch;
-                c.kept = Kept::default();
-                c.of_binding = None;
-            } else {
-                let below = OpenBelow { epoch, cells: cells.into() };
-                c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)))
-            }
+            let below = OpenBelow { epoch, cells: cells.into() };
+            c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)));
         }
     }
 
@@ -7095,6 +7085,23 @@ mod tests {
         assert!(t2.narrow_pattern(&env2, &pred2).unwrap());
         let steps2 = NARROW_STEPS.with(|n| n.get());
         assert!(steps2 <= 20 * depth, "{steps2} steps for depth {depth}");
+    }
+
+    #[test]
+    fn keep_open_below_does_not_forge_ground_over_lower_bound() {
+        let x = TVar::empty_named(literal!("x"));
+        let y = TVar::empty_named(literal!("y"));
+        y.cell().write().lower.push(Type::TVar(x.clone()));
+        y.bind(Type::Primitive(netidx_value::Typ::I64.into()));
+        let z = TVar::empty_named(literal!("z"));
+        z.bind(Type::Array(Gc::new(Type::TVar(y))));
+
+        let epoch = ground_epoch();
+        z.keep_open_below(epoch, &[]);
+        assert!(
+            would_cycle_open(&x.cell(), &Type::TVar(z)),
+            "keep_open_below must not mark z ground when a transitive bound cell reaches x via lower"
+        );
     }
 
     #[test]

@@ -2546,6 +2546,32 @@ impl Solving {
         }
     }
 
+    fn track_open_non_generic(&mut self, t: &Type) {
+        match t {
+            Type::Primitive(_)
+            | Type::Bottom
+            | Type::Any
+            | Type::Hole
+            | Type::Bound(_) => return,
+            Type::TVar(v) => match v.peek(|c| (c.binding.is_some(), c.rigid_gates > 0)) {
+                (false, false) => {
+                    if !v.level().is_generic() && !quantified(v) {
+                        self.track(v);
+                    }
+                    return;
+                }
+                (false, true) => return,
+                (true, _) => (),
+            },
+            _ => (),
+        }
+        for v in open_cells(t) {
+            if !v.level().is_generic() && !quantified(&v) {
+                self.track(&v);
+            }
+        }
+    }
+
     fn relate(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
         ensure_sufficient(|| self.relate_in(env, a, b))
             .map_err(|e| settled_told(env, b, e))
@@ -2572,28 +2598,16 @@ impl Solving {
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[&a, &b])));
         // one type fits itself, whatever it holds
         if one_node(&a, &b) {
-            for v in open_cells(&a) {
-                if !v.level().is_generic() && !quantified(&v) {
-                    self.track(&v);
-                }
-            }
+            self.track_open_non_generic(&a);
             return Ok(());
         }
         match (&a, &b) {
             (Type::Bottom, _) => {
-                for v in open_cells(&b) {
-                    if !v.level().is_generic() && !quantified(&v) {
-                        self.track(&v);
-                    }
-                }
+                self.track_open_non_generic(&b);
                 return Ok(());
             }
             (_, Type::Any) => {
-                for v in open_cells(&a) {
-                    if !v.level().is_generic() && !quantified(&v) {
-                        self.track(&v);
-                    }
-                }
+                self.track_open_non_generic(&a);
                 return Ok(());
             }
             (Type::Hole, Type::Hole) => {
@@ -8751,6 +8765,9 @@ impl Solving {
             for u in v.cell_upper() {
                 work.push(u);
             }
+            for f in feeders(v) {
+                work.push(Type::TVar(f));
+            }
             for (u, _, _) in uses(v) {
                 u.each(&mut |ut| work.push(ut.clone()));
             }
@@ -9575,6 +9592,18 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
     ) -> Type {
+        let mut memo: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        self.copy_keeping_bound_outer_in(t, above, at, copies, &mut memo)
+    }
+
+    fn copy_keeping_bound_outer_in(
+        &mut self,
+        t: &Type,
+        above: u32,
+        at: Level,
+        copies: &mut AHashMap<usize, TVar>,
+        memo: &mut AHashMap<usize, Type>,
+    ) -> Type {
         ensure_sufficient(|| match t {
             Type::TVar(u) => {
                 if let Some(c) = copies.get(&u.cell_addr()) {
@@ -9585,11 +9614,21 @@ impl Solving {
                 }
                 self.copy(t, above, at, copies)
             }
-            other => other
-                .cow_children(&mut |c| {
-                    Some(self.copy_keeping_bound_outer(c, above, at, copies))
-                })
-                .unwrap_or_else(|| other.clone()),
+            other => {
+                let addr = node_addr(other);
+                if let Some(cached) = addr.and_then(|a| memo.get(&a)) {
+                    return cached.clone();
+                }
+                let built = other
+                    .cow_children(&mut |c| {
+                        Some(self.copy_keeping_bound_outer_in(c, above, at, copies, memo))
+                    })
+                    .unwrap_or_else(|| other.clone());
+                if let Some(a) = addr {
+                    memo.insert(a, built.clone());
+                }
+                built
+            }
         })
     }
 

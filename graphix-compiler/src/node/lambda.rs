@@ -1826,7 +1826,12 @@ impl LambdaDef {
         let Some(tables) = self.table.get() else { return };
         let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
         while let Some(table) = work.pop() {
-            table.for_each_type(&mut |t, _| f(t));
+            for t in table.rows() {
+                f(t);
+            }
+            for ft in table.ftypes.values() {
+                f(&Type::Fn(ft.clone()));
+            }
             for inner in table.lambdas.values() {
                 work.push(inner);
             }

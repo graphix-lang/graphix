@@ -8055,3 +8055,24 @@ run!(
     };
     FuseExpect::None
 );
+
+run!(
+    function_bound_not_implied_by_fn_type_with_bottom,
+    r#"{
+        let wrap = 'a: fn(x: i64) -> i64 |c: Array<'a>| -> 'a queuefn(#clock: 1, never());
+        wrap([])
+    }"#,
+    refused("the body needs 'a within Function, which the signature does not declare");
+    FuseExpect::None
+);
+
+run!(
+    function_bound_not_implied_by_fn_type_with_defaulted_arg,
+    r#"{
+        let wrap = 'a: fn(x: i64) -> i64 |f: 'a| -> 'a queuefn(#clock: 1, f);
+        let g: fn(x: i64) -> i64 = |#d: i64 = 1, x: i64| d + x;
+        wrap(g)
+    }"#,
+    refused("the body needs 'a within Function, which the signature does not declare");
+    FuseExpect::None
+);
