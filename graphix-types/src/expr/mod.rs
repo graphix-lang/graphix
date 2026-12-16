@@ -2448,19 +2448,3 @@ impl Sig {
         Some(Sig { items, toplevel: self.toplevel, below: self.below.clone() })
     }
 }
-
-#[cfg(test)]
-mod origin_drop_tests {
-    use super::{Origin, Source};
-    use arcstr::literal;
-    use triomphe::Arc;
-
-    #[test]
-    fn deep_origin_drops_iteratively() {
-        let mut ori = Arc::new(Origin::new(None, Source::Unspecified, literal!("")));
-        for _ in 0..50_000 {
-            ori = Arc::new(Origin::new(Some(ori), Source::Unspecified, literal!("")));
-        }
-        drop(ori);
-    }
-}

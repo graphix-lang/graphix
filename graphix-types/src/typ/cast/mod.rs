@@ -1,0 +1,1795 @@
+mod check;
+mod convert;
+mod shape;
+#[cfg(test)]
+#[path = "test.rs"]
+pub(crate) mod tests;
+
+use convert::{
+    carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
+    holds_rounded, in_own_class, map_from_entries, members_by_class, merge_primitives,
+    overflowed, own_class, parsed_scalar, refusal, strip_abstract_markers, takes_scalar,
+    text_scalars, unwrapped,
+};
+use shape::rep_head;
+
+pub use shape::{Indiscernible, Open, ShallowScrutinee};
+
+use crate::{
+    AbstractTypeRegistry, CAST_ERR_TAG, Gc, GcSlice,
+    abstract_value::{self, CastHook},
+    env::Env,
+    errf, list, rep,
+    stack::ensure_sufficient,
+    typ::{
+        AbstractId, MapType, RefKey, Type, TypeRef,
+        tval::{NakedPrefix, has_form},
+    },
+};
+use ahash::{AHashMap, AHashSet};
+use anyhow::Result;
+use arcstr::ArcStr;
+use enumflags2::{BitFlags, bitflags};
+use netidx_value::{Typ, ValArray, Value};
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{borrow::Cow, cell::Cell, collections::hash_map::Entry, fmt, mem};
+
+#[derive(Debug, Clone, Copy)]
+#[bitflags]
+#[repr(u8)]
+pub enum IsAFlags {
+    /// The type-blind leaves (`Any`, `⊥`, an unbound tvar) match
+    /// nothing instead of everything: "does this type describe v"
+    /// rather than "could v inhabit it".
+    Strict,
+}
+
+thread_local! {
+    static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A step from a value to one it holds, as a refusal's path names it.
+#[derive(Debug, Clone)]
+enum Step {
+    Field(ArcStr),
+    /// An element of a tuple or of a variant's payload.
+    Part(usize),
+    Index(usize),
+    Key(Value),
+}
+
+/// A failed cast. Formatting is deferred to the report: a union tries
+/// its members and keeps the refusal raised deepest in the value.
+#[derive(Debug, Clone)]
+struct CastFail {
+    why: Cow<'static, str>,
+    to: Type,
+    v: Value,
+    /// The steps from the cast's value down to `v`, innermost first.
+    path: Option<LPooled<Vec<Step>>>,
+    /// Whether `why` is what the type's own `Cast` implementation said.
+    told: bool,
+}
+
+impl CastFail {
+    /// This refusal, raised in the part of a value `step` reaches.
+    fn under(mut self, step: Step) -> Self {
+        self.path.get_or_insert_with(LPooled::take).push(step);
+        self
+    }
+
+    /// How far below the value a union read this refusal was raised: a
+    /// union reports its member's refusal only where that says more than
+    /// that no member admits the value.
+    fn depth(&self) -> usize {
+        self.path.as_ref().map_or(0, |p| p.len()) + self.told as usize
+    }
+}
+
+impl fmt::Display for CastFail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(path) = &self.path {
+            for (i, step) in path.iter().rev().enumerate() {
+                match step {
+                    Step::Field(n) if i == 0 => write!(f, "{n}")?,
+                    Step::Field(n) => write!(f, ".{n}")?,
+                    Step::Part(n) => write!(f, ".{n}")?,
+                    Step::Index(n) => write!(f, "[{n}]")?,
+                    Step::Key(k) => write!(f, "{{{}}}", NakedPrefix(k))?,
+                }
+            }
+            write!(f, ": ")?
+        }
+        write!(f, "can't cast {} to {}: {}", NakedPrefix(&self.v), self.to, self.why)
+    }
+}
+
+/// A cast level's result: `None` when the value already has the type.
+type Cast = std::result::Result<Option<Value>, CastFail>;
+
+/// Keep in `kept` the refusal raised deepest in the value, the first of
+/// those raised as deep.
+fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
+    if let Some(e) = e
+        && kept.as_ref().is_none_or(|k| e.depth() > k.depth())
+    {
+        *kept = Some(e)
+    }
+}
+
+/// The static source type of `v` at a cast position, with names, cells
+/// and applications looked through; `None` when unknown. Of a union,
+/// the member whose outer form `v` has, or the kind of collection all
+/// such members are; `None` when they differ.
+fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option<Type> {
+    let mut cur = src?.clone();
+    loop {
+        cur = match &cur {
+            Type::TVar(_) => cur.deref_cloned()?,
+            Type::App(c, a) => Type::app_filled(c, a)?,
+            Type::Ref(tr) => cx.expand(env, &cur, tr)?,
+            Type::Set(ms) => {
+                let mut heads: SmallVec<[Type; 4]> = SmallVec::new();
+                for m in ms.iter() {
+                    let h = src_head(cx, Some(m), env, v)?;
+                    if has_form(&h, v) {
+                        heads.push(h)
+                    }
+                }
+                return match &heads[..] {
+                    [one] => Some(one.clone()),
+                    [_, ..] if heads.iter().all(|h| matches!(h, Type::Array(_))) => {
+                        Some(Type::Array(Gc::new(Type::Any)))
+                    }
+                    [_, ..] if heads.iter().all(|h| matches!(h, Type::List(_))) => {
+                        Some(Type::List(Gc::new(Type::Any)))
+                    }
+                    _ => None,
+                };
+            }
+            Type::Any | Type::Bottom | Type::Hole => return None,
+            _ => return Some(cur),
+        };
+    }
+}
+
+/// `f` over the values of `elts`, rebuilt only if some value changed; a
+/// refusal is under the step `at` names its element by.
+fn cast_elts<T>(
+    elts: &[T],
+    get: impl Fn(&T) -> &Value,
+    at: impl Fn(usize, &T) -> Step,
+    mut f: impl FnMut(usize, &Value) -> Cast,
+) -> std::result::Result<Option<LPooled<Vec<Value>>>, CastFail> {
+    let mut out: Option<LPooled<Vec<Value>>> = None;
+    for (i, e) in elts.iter().enumerate() {
+        let v = get(e);
+        match f(i, v).map_err(|fail| fail.under(at(i, e)))? {
+            Some(c) => out
+                .get_or_insert_with(|| elts[..i].iter().map(|e| get(e).clone()).collect())
+                .push(c),
+            None => {
+                if let Some(o) = out.as_mut() {
+                    o.push(v.clone())
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The data a cast reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CastInput {
+    Data,
+    /// JSON or TOML: an abstract value is an object of one entry keyed by
+    /// its type's name, except under `Transparent`; with `exact_floats`
+    /// a decimal stands for a float read exactly.
+    Text {
+        exact_floats: bool,
+    },
+    Marked,
+}
+
+/// What a cast does with a field of the data that its struct target does
+/// not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unnamed {
+    Refused,
+    /// The target reads the fields it names: a document with more reads.
+    Dropped,
+}
+
+/// A cast in progress: the refs expanded on the way to each value.
+struct CastCx {
+    hist: LPooled<AHashSet<(RefKey, usize)>>,
+    /// Each reference's expansion, by definition and params allocation,
+    /// with the params held so the allocation stays theirs.
+    expanded: LPooled<AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Type)>>,
+    /// Each union's reading of a value inside another union's, by the
+    /// union's members, the value's address and `holds`, with the union
+    /// held so the members stay its: a union tries several members over
+    /// one value, so without it a failing read is exponential in the
+    /// data's depth.
+    read: LPooled<AHashMap<(usize, usize, Holds, u8), (Type, Cast, NumReads)>>,
+    own_class: LPooled<AHashMap<(usize, usize), (Type, bool)>>,
+    own_class_active: LPooled<AHashSet<(RefKey, usize)>>,
+    /// Whether the walk is inside a union's reading.
+    in_union: bool,
+    /// How many values on the path are built by the walk, not held by
+    /// the cast's value: their addresses are reused, so no reading of a
+    /// value under one is remembered.
+    built: usize,
+    /// How many times the walk refused a type that recursed without
+    /// consuming the value, which depends on the path: no reading that
+    /// met one is remembered.
+    cuts: usize,
+    /// Whether the immediate inner abstract under `CastInput::Text` is
+    /// unwrapped by an enclosing `Transparent`.
+    transparent: bool,
+    /// How much of a value a conversion may lose: a union tries its
+    /// members at each in turn, the least first.
+    holds: Holds,
+    /// Whether the cast turned a conversion down as an overflow
+    /// (`overflowed`): only then can the last pass read anything.
+    overflow_refused: bool,
+    /// How the reading so far took the numbers it met.
+    nums: NumReads,
+    /// The last text the walk parsed and the scalar it parses as, the
+    /// text held so its address names it.
+    text: Option<(ArcStr, Option<Value>)>,
+    input: CastInput,
+    check_keys: bool,
+    unnamed: Unnamed,
+}
+
+/// How much of a value a reading keeps, the most first: all of it, all of
+/// it rounded to a real member's precision (an f64 into an f32, a decimal
+/// or a long integer into an f64), less (a fraction an integer drops), or
+/// none: a finite number read as an infinity, tried after every member
+/// failed at the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Holds {
+    Exactly,
+    Rounded,
+    Partly,
+    Overflowed,
+}
+
+impl Holds {
+    const KEEPING: [Holds; 3] = [Holds::Exactly, Holds::Rounded, Holds::Partly];
+}
+
+/// Which side of the line between integers and reals a number is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumKind {
+    Integer,
+    Real,
+}
+
+impl NumKind {
+    fn of(t: Typ) -> Option<NumKind> {
+        match (t.is_integer(), t.is_real()) {
+            (true, _) => Some(NumKind::Integer),
+            (_, true) => Some(NumKind::Real),
+            _ => None,
+        }
+    }
+}
+
+/// How a reading took the numbers it met, values or text that reads as
+/// one: how many it read across the line between integers and reals, and
+/// how many as no number.
+#[derive(Debug, Clone, Copy, Default)]
+struct NumReads {
+    crossed: usize,
+    as_other: usize,
+}
+
+impl NumReads {
+    /// Count a value of the kind `kind` says read as `c`.
+    fn read(&mut self, c: &Value, kind: impl FnOnce() -> Option<NumKind>) {
+        let to = NumKind::of(Typ::get(c));
+        match (kind(), to) {
+            (None, _) => (),
+            (Some(k), Some(to)) if k == to => (),
+            (Some(_), Some(_)) => self.crossed += 1,
+            (Some(_), None) => self.as_other += 1,
+        }
+    }
+
+    fn add(&mut self, d: NumReads) {
+        self.crossed += d.crossed;
+        self.as_other += d.as_other;
+    }
+
+    fn since(self, base: NumReads) -> NumReads {
+        NumReads {
+            crossed: self.crossed - base.crossed,
+            as_other: self.as_other - base.as_other,
+        }
+    }
+
+    /// Whether every number kept its kind.
+    fn kept(self) -> bool {
+        self.crossed == 0 && self.as_other == 0
+    }
+}
+
+/// A union's reading of a value among those its members offer, in its
+/// order: the first, except that in a round that drops no part one reading
+/// a number across the line between integers and reals gives way to a
+/// later one keeping every number its kind.
+struct Choice {
+    whole: bool,
+    got: Option<(Value, NumReads)>,
+}
+
+impl Choice {
+    fn new(cx: &CastCx) -> Self {
+        Choice { whole: cx.holds < Holds::Partly, got: None }
+    }
+
+    fn offer(&mut self, c: Value, d: NumReads) {
+        let replaces = match &self.got {
+            None => true,
+            Some((_, g)) => self.whole && g.crossed > 0 && d.kept(),
+        };
+        if replaces {
+            self.got = Some((c, d))
+        }
+    }
+
+    /// Whether no later reading would replace the one held.
+    fn settled(&self) -> bool {
+        self.got.as_ref().is_some_and(|(_, g)| !self.whole || g.crossed == 0)
+    }
+
+    /// The reading chosen, its count added to `cx`'s.
+    fn take(self, cx: &mut CastCx) -> Option<Value> {
+        self.got.map(|(c, d)| {
+            cx.nums.add(d);
+            c
+        })
+    }
+}
+
+impl CastCx {
+    fn new(input: CastInput, check_keys: bool, unnamed: Unnamed) -> Self {
+        CastCx {
+            hist: LPooled::take(),
+            expanded: LPooled::take(),
+            read: LPooled::take(),
+            own_class: LPooled::take(),
+            own_class_active: LPooled::take(),
+            in_union: false,
+            built: 0,
+            cuts: 0,
+            transparent: false,
+            holds: Holds::Overflowed,
+            overflow_refused: false,
+            nums: NumReads::default(),
+            text: None,
+            input,
+            check_keys,
+            unnamed,
+        }
+    }
+
+    /// The scalar the text `v` parses as ([`parsed_scalar`]), parsed once
+    /// however many members of a union read it; `None` for a value that
+    /// is no text.
+    fn scalar(&mut self, v: &Value) -> Option<Value> {
+        let Value::String(s) = v else { return None };
+        if let Some((t, p)) = &self.text
+            && ArcStr::ptr_eq(t, s)
+        {
+            return p.clone();
+        }
+        let p = parsed_scalar(s);
+        self.text = Some((s.clone(), p.clone()));
+        p
+    }
+
+    /// `t`'s reading of `v` and how it took the numbers it met, the count
+    /// left as it was: a union adds only its chosen reading's.
+    fn trial(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        src: Option<&Type>,
+        v: &Value,
+    ) -> (Cast, NumReads) {
+        let base = self.nums;
+        let r = t.cast_int(env, self, src, v);
+        let d = self.nums.since(base);
+        self.nums = base;
+        (r, d)
+    }
+
+    /// The expansion of the reference `t`, made once a cast.
+    fn expand(&mut self, env: &Env, t: &Type, tr: &TypeRef) -> Option<Type> {
+        let Some(def) = tr.def_key() else { return t.lookup_ref(env).ok() };
+        let ek = (def, tr.params.as_ptr().addr());
+        if let Some((_, t)) = self.expanded.get(&ek) {
+            return Some(t.clone());
+        }
+        let x = t.lookup_ref(env).ok()?;
+        self.expanded.insert(ek, (tr.params.clone(), x.clone()));
+        Some(x)
+    }
+
+    /// `f` over a value the walk built.
+    fn over_built<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.built += 1;
+        let r = f(self);
+        self.built -= 1;
+        r
+    }
+
+    /// `v` as the f64 a float position reads, when it is a decimal that
+    /// stands for a float.
+    fn float_of(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Decimal(_)
+                if self.input == (CastInput::Text { exact_floats: true }) =>
+            {
+                convert(v.clone(), Typ::F64)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// An `is_a` walk's state: each reference with each value it met, on
+/// the walk's path or decided, once a walk; each reference's expansion,
+/// made once a walk; `cuts` counts the path repeats, a verdict reached
+/// past one kept for that path alone. Within a walk a reference is its
+/// definition and its params' allocation, and the expansions held keep
+/// those allocations alive; every value a walk meets is borrowed from its
+/// root, so an address is one value.
+#[derive(Default)]
+struct IsAHist {
+    met: AHashMap<((super::TypeDefId, usize), usize), Met>,
+    expanded: AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Option<Type>)>,
+    cuts: usize,
+}
+
+/// A reference met at a value: being decided on the path, or decided.
+#[derive(Clone, Copy)]
+enum Met {
+    OnPath,
+    Decided(bool),
+}
+
+fn ref_key(tr: &TypeRef) -> Option<RefKey> {
+    tr.def_key().map(|k| (k, tr.params.clone()))
+}
+
+impl Type {
+    fn cast_int(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        src: Option<&Type>,
+        v: &Value,
+    ) -> Cast {
+        ensure_sufficient(|| self.cast_inner(env, cx, src, v))
+    }
+
+    fn cast_out_abstract(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        g: &abstract_value::GxAbstract,
+        v: &Value,
+    ) -> Cast {
+        let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
+        if depth >= abstract_value::MAX_DEPTH {
+            return Err(self.cast_fail(
+                format!(
+                    "{} is written as data more than {} abstract values deep",
+                    g.name,
+                    abstract_value::MAX_DEPTH
+                ),
+                v,
+            ));
+        }
+        let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
+        let data = match g.to_value() {
+            None => return Err(self.cast_fail("it has no Cast implementation", v)),
+            Some(CastHook::Representation) => g.payload.clone(),
+            Some(CastHook::Ran(None)) => {
+                return Err(self.cast_fail("its Cast implementation produced nothing", v));
+            }
+            Some(CastHook::Ran(Some(d))) => d,
+        };
+        let r = cx.over_built(|cx| self.cast_int(env, cx, None, &data));
+        r.map(|c| Some(c.unwrap_or(data)))
+    }
+
+    fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
+        CastFail {
+            why: why.into(),
+            to: self.clone(),
+            v: v.clone(),
+            path: None,
+            told: false,
+        }
+    }
+
+    fn cast_inner(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        src: Option<&Type>,
+        v: &Value,
+    ) -> Cast {
+        match self {
+            Type::App(c, a) => {
+                return match Type::app_filled(c, a) {
+                    Some(t) => t.cast_int(env, cx, src, v),
+                    None => {
+                        cx.transparent = false;
+                        Ok(if cx.input == CastInput::Marked {
+                            strip_abstract_markers(v)
+                        } else {
+                            None
+                        })
+                    }
+                };
+            }
+            Type::TVar(tv) => {
+                return match tv.binding() {
+                    Some(t) => t.cast_int(env, cx, src, v),
+                    None => {
+                        cx.transparent = false;
+                        Ok(if cx.input == CastInput::Marked {
+                            strip_abstract_markers(v)
+                        } else {
+                            cx.float_of(v)
+                        })
+                    }
+                };
+            }
+            // `cx` is the current path, not a visited set: a name met
+            // again on the same value expands without consuming it.
+            Type::Ref(tr) => {
+                let Some(key) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
+                else {
+                    return Err(self.cast_fail("undefined type", v));
+                };
+                let Some(t) = cx.expand(env, self, tr) else {
+                    return Err(self.cast_fail("undefined type", v));
+                };
+                if !cx.hist.insert(key.clone()) {
+                    cx.cuts += 1;
+                    return Err(
+                        self.cast_fail("the type recurses without consuming it", v)
+                    );
+                }
+                let r = t.cast_int(env, cx, src, v);
+                cx.hist.remove(&key);
+                return r;
+            }
+            Type::Hole => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a type constructor", v));
+            }
+            Type::Bound(_) => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a constraint", v));
+            }
+            Type::Bottom => {
+                cx.transparent = false;
+                return Err(self.cast_fail("can't cast a value to bottom", v));
+            }
+            Type::Any => {
+                cx.transparent = false;
+                return Ok(if cx.input == CastInput::Marked {
+                    strip_abstract_markers(v)
+                } else {
+                    cx.float_of(v)
+                });
+            }
+            Type::ByRef(..) => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a reference can't be read from data", v));
+            }
+            Type::Abstract { id, .. } => {
+                let tr = mem::replace(&mut cx.transparent, false);
+                let wrapped = matches!(cx.input, CastInput::Text { .. })
+                    && (!tr || *id == AbstractId::transparent());
+                return self.cast_abstract(env, cx, v, wrapped);
+            }
+            Type::Set(_) => {
+                cx.transparent = false;
+                if let Some(g) = abstract_value::get(v) {
+                    return match self.is_a(env, v) {
+                        true => Ok(None),
+                        false => self.cast_out_abstract(env, cx, g, v),
+                    };
+                }
+            }
+            _ => {
+                cx.transparent = false;
+                if let Some(g) = abstract_value::get(v) {
+                    return self.cast_out_abstract(env, cx, g, v);
+                }
+            }
+        }
+        match self {
+            Type::App(..)
+            | Type::TVar(_)
+            | Type::Ref(_)
+            | Type::Hole
+            | Type::Bound(_)
+            | Type::Bottom
+            | Type::Any
+            | Type::ByRef(..)
+            | Type::Abstract { .. } => unreachable!("handled above"),
+            Type::Fn(_) => match v {
+                Value::Abstract(a) if AbstractTypeRegistry::is_a(a, "lambda") => Ok(None),
+                _ => Err(self.cast_fail("not a function", v)),
+            },
+            Type::Primitive(s) => {
+                if !s.intersects(Typ::integer() | Typ::Decimal | Typ::Duration)
+                    && let Some(f) = cx.float_of(v)
+                {
+                    let c = self.cast_inner(env, cx, src, &f)?;
+                    return Ok(Some(c.unwrap_or(f)));
+                }
+                // a tuple, struct, variant or list is no primitive; a bare
+                // variant reads as a string by its tag
+                if rep::kind(v).is_some() {
+                    return match rep::variant(v) {
+                        Some((tag, [])) if s.contains(Typ::String) => {
+                            Ok(Some(Value::String(tag.clone())))
+                        }
+                        _ => Err(self.cast_fail("no primitive holds it", v)),
+                    };
+                }
+                if s.contains(Typ::get(v)) {
+                    if cx.input == CastInput::Marked
+                        && matches!(v, Value::Array(_) | Value::Map(_) | Value::Error(_))
+                    {
+                        return Ok(strip_abstract_markers(v));
+                    }
+                    return Ok(None);
+                }
+                if let Value::Error(_) = v {
+                    return Err(self.cast_fail("an error is not data", v));
+                }
+                if let Value::Abstract(_) = v {
+                    return Err(
+                        self.cast_fail("an abstract value has no primitive form", v)
+                    );
+                }
+                // the value's class, then the class of the scalar text parses
+                // as, then the rest; a real value, or text that parses as one,
+                // tries the reals of each first
+                let parsed = match s.intersects(text_scalars()) {
+                    true => cx.scalar(v),
+                    false => None,
+                };
+                let like = parsed.as_ref().unwrap_or(v);
+                let own = own_class(v);
+                let as_parsed =
+                    parsed.as_ref().map_or(BitFlags::empty(), own_class) & !own;
+                let reals = match Typ::get(like).is_real() {
+                    true => Typ::real(),
+                    false => BitFlags::empty(),
+                };
+                let kind = || NumKind::of(Typ::get(like));
+                let to = |t| convert_text(v.clone(), t, |_| parsed.clone());
+                let mut refused = false;
+                let read = [own, as_parsed, !own & !as_parsed]
+                    .into_iter()
+                    .find_map(|class| {
+                        let tier = *s & class;
+                        let members = (tier & reals).iter().chain((tier & !reals).iter());
+                        let mut exact = members.clone().filter_map(|t| {
+                            to(t).filter(|c| holds_exactly(v, parsed.as_ref(), c))
+                        });
+                        exact
+                            .next()
+                            .or_else(|| {
+                                (cx.holds >= Holds::Rounded)
+                                    .then(|| {
+                                        members.clone().filter(|t| t.is_real()).find_map(
+                                            |t| {
+                                                to(t).filter(|c| {
+                                                    holds_rounded(v, parsed.as_ref(), c)
+                                                })
+                                            },
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                (cx.holds >= Holds::Partly)
+                                    .then(|| {
+                                        members.clone().find_map(|t| {
+                                            to(t).filter(|c| {
+                                                let o = overflowed(v, parsed.as_ref(), c);
+                                                refused |= o;
+                                                !o
+                                            })
+                                        })
+                                    })
+                                    .flatten()
+                            })
+                    })
+                    .or_else(|| {
+                        (refused && cx.holds == Holds::Overflowed)
+                            .then(|| {
+                                [own, as_parsed, !own & !as_parsed].into_iter().find_map(
+                                    |class| {
+                                        let tier = *s & class;
+                                        (tier & reals)
+                                            .iter()
+                                            .chain((tier & !reals).iter())
+                                            .find_map(to)
+                                    },
+                                )
+                            })
+                            .flatten()
+                    });
+                cx.overflow_refused |= refused;
+                match read {
+                    Some(c) => {
+                        if cx.in_union {
+                            cx.nums.read(&c, kind)
+                        }
+                        Ok(Some(c))
+                    }
+                    None => Err(self.cast_fail("no primitive conversion", v)),
+                }
+            }
+            Type::Error(e) => {
+                let src = src_head(cx, src, env, v);
+                let src = match &src {
+                    Some(Type::Error(s)) => Some(&**s),
+                    _ => None,
+                };
+                match v {
+                    Value::Error(inner) => Ok(e
+                        .cast_int(env, cx, src, inner)?
+                        .map(|c| Value::Error(c.into()))),
+                    // data is never read into an error
+                    v => Err(self.cast_fail("not an error", v)),
+                }
+            }
+            // a list reads as the array of its elements, a map as the
+            // array of its (key, value) pairs
+            Type::Array(et) => {
+                let src = src_head(cx, src, env, v);
+                let src = match &src {
+                    Some(Type::Array(s) | Type::List(s)) => Some(&**s),
+                    _ => None,
+                };
+                match v {
+                    v if list::is_list(v) => {
+                        let mut out: LPooled<Vec<Value>> = LPooled::take();
+                        for (i, el) in list::heads(v).enumerate() {
+                            let c = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
+                            out.push(c.unwrap_or_else(|| el.clone()));
+                        }
+                        Ok(Some(Value::Array(ValArray::from_iter_exact(out.drain(..)))))
+                    }
+                    v if let Some(elts) = rep::array_elems(v) => Ok(cast_elts(
+                        &elts[..],
+                        |v| v,
+                        |i, _| Step::Index(i),
+                        |_, el| et.cast_int(env, cx, src, el),
+                    )?
+                    .map(|mut a| Value::Array(ValArray::from_iter_exact(a.drain(..))))),
+                    Value::Map(m) => {
+                        let mut out: LPooled<Vec<Value>> = LPooled::take();
+                        for (k, val) in m.into_iter() {
+                            let pair = rep::tuple([k.clone(), val.clone()]);
+                            let c = cx
+                                .over_built(|cx| et.cast_int(env, cx, None, &pair))
+                                .map_err(|e| e.under(Step::Key(k.clone())))?;
+                            out.push(c.unwrap_or(pair));
+                        }
+                        Ok(Some(Value::Array(ValArray::from_iter_exact(out.drain(..)))))
+                    }
+                    v => Err(self.cast_fail("not an array", v)),
+                }
+            }
+            Type::List(et) => {
+                let src = src_head(cx, src, env, v);
+                let src = match &src {
+                    Some(Type::Array(s) | Type::List(s)) => Some(&**s),
+                    _ => None,
+                };
+                match v {
+                    v if list::is_list(v) => {
+                        let mut out: LPooled<Vec<Value>> = LPooled::take();
+                        let mut changed = false;
+                        for (i, el) in list::heads(v).enumerate() {
+                            let read = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
+                            match read {
+                                Some(c) => {
+                                    changed = true;
+                                    out.push(c)
+                                }
+                                None => out.push(el.clone()),
+                            }
+                        }
+                        Ok(changed.then(|| list::from_iter(out.drain(..))))
+                    }
+                    v if let Some(elts) = rep::array_elems(v) => {
+                        let mut out: LPooled<Vec<Value>> = LPooled::take();
+                        for (i, el) in elts.iter().enumerate() {
+                            let c = et
+                                .cast_int(env, cx, src, el)
+                                .map_err(|e| e.under(Step::Index(i)))?;
+                            out.push(c.unwrap_or_else(|| el.clone()));
+                        }
+                        Ok(Some(list::from_iter(out.drain(..))))
+                    }
+                    v => Err(self.cast_fail("not a list", v)),
+                }
+            }
+            Type::Map(m) => {
+                let MapType { key, value } = &**m;
+                let src = src_head(cx, src, env, v);
+                let (ks, vs) = match &src {
+                    Some(Type::Map(s)) => (Some(&s.key), Some(&s.value)),
+                    _ => (None, None),
+                };
+                let check_keys = cx.check_keys && key.orders_refs(env);
+                let mut entry = |k: &Value,
+                                 v: &Value|
+                 -> std::result::Result<_, CastFail> {
+                    let under = |e: CastFail| e.under(Step::Key(k.clone()));
+                    let ck = key.cast_int(env, cx, ks, k).map_err(under)?;
+                    if check_keys
+                        && !crate::reference::orderable(ck.as_ref().unwrap_or(k))
+                    {
+                        return Err(self.cast_fail(
+                            "references have no order, including under Any",
+                            k,
+                        ));
+                    }
+                    let cv = value.cast_int(env, cx, vs, v).map_err(under)?;
+                    Ok((ck.is_some() || cv.is_some()).then(|| {
+                        (ck.unwrap_or_else(|| k.clone()), cv.unwrap_or_else(|| v.clone()))
+                    }))
+                };
+                match v {
+                    Value::Map(m) => {
+                        let mut out: LPooled<Vec<(Value, Value)>> = LPooled::take();
+                        let mut changed = false;
+                        for (k, v) in m.into_iter() {
+                            match entry(k, v)? {
+                                Some(kv) => {
+                                    changed = true;
+                                    out.push(kv)
+                                }
+                                None => out.push((k.clone(), v.clone())),
+                            }
+                        }
+                        if !changed {
+                            return Ok(None);
+                        }
+                        let n = out.len();
+                        let map = map_from_entries(out.drain(..));
+                        match map.len() == n {
+                            true => Ok(Some(Value::Map(map))),
+                            false => Err(self.cast_fail("two keys cast to one key", v)),
+                        }
+                    }
+                    v if let Some(a) = rep::array_elems(v) => {
+                        let mut out: LPooled<Vec<(Value, Value)>> = LPooled::take();
+                        for p in a.iter() {
+                            match rep::read_tuple(p).map(|p| p.elems()) {
+                                Some(p @ [_, _]) => {
+                                    let kv = entry(&p[0], &p[1])?;
+                                    out.push(
+                                        kv.unwrap_or_else(|| {
+                                            (p[0].clone(), p[1].clone())
+                                        }),
+                                    )
+                                }
+                                _ => {
+                                    return Err(
+                                        self.cast_fail("expected an array of pairs", v)
+                                    );
+                                }
+                            }
+                        }
+                        let n = out.len();
+                        let map = map_from_entries(out.drain(..));
+                        match map.len() == n {
+                            true => Ok(Some(Value::Map(map))),
+                            false => Err(self.cast_fail("two keys cast to one key", v)),
+                        }
+                    }
+                    _ => Err(self.cast_fail("not a map", v)),
+                }
+            }
+            Type::Tuple(ts) => {
+                let src = src_head(cx, src, env, v);
+                let ss = match &src {
+                    Some(Type::Tuple(ss)) if ss.len() == ts.len() => Some(ss),
+                    _ => None,
+                };
+                match rep::read_tuple(v) {
+                    Some(parts) if parts.elems().len() == ts.len() => {
+                        let elts = parts.elems();
+                        let cast = cast_elts(
+                            elts,
+                            |v| v,
+                            |i, _| Step::Part(i),
+                            |i, el| ts[i].cast_int(env, cx, ss.map(|ss| &ss[i]), el),
+                        )?;
+                        Ok(match (cast, parts.held()) {
+                            (None, true) => None,
+                            (None, false) => Some(rep::tuple(elts.iter().cloned())),
+                            (Some(mut a), _) => Some(rep::tuple(a.drain(..))),
+                        })
+                    }
+                    Some(_) => Err(self.cast_fail("tuple size mismatch", v)),
+                    None => Err(self.cast_fail("not a tuple", v)),
+                }
+            }
+            Type::Struct(ts) => {
+                let Some(parts) = rep::read_struct(v) else {
+                    return Err(self.cast_fail("not a struct", v));
+                };
+                let elts = parts.elems();
+                let mut fields: SmallVec<[(&ArcStr, &Value); 8]> =
+                    match elts.iter().map(rep::field).collect::<Option<_>>() {
+                        Some(f) => f,
+                        None => {
+                            return Err(self.cast_fail("expected an array of pairs", v));
+                        }
+                    };
+                let mut sorted = fields.is_sorted_by_key(|(n, _)| *n);
+                if !sorted {
+                    fields.sort_by_key(|(n, _)| *n);
+                }
+                // a field the data omits reads as null where its type admits
+                // null (an optional field, a key a document leaves out); one
+                // the type does not name is dropped where the cast reads the
+                // fields it names, which keeps part of the value
+                static NULL: Value = Value::Null;
+                let mut omitted: SmallVec<[(usize, Option<Value>); 2]> = SmallVec::new();
+                let as_named = fields.len() == ts.len()
+                    && ts.iter().zip(fields.iter()).all(|((n, _, _), (f, _))| n == *f);
+                if !as_named {
+                    let drops =
+                        cx.unnamed == Unnamed::Dropped && cx.holds >= Holds::Partly;
+                    let unnamed = |n: &ArcStr, last: Option<&ArcStr>| match last {
+                        Some(l) if l == n => {
+                            Err(self
+                                .cast_fail(format!("the field {n} is given twice"), v))
+                        }
+                        _ if drops => Ok(()),
+                        _ => {
+                            Err(self.cast_fail(format!("the type names no field {n}"), v))
+                        }
+                    };
+                    let mut filled: SmallVec<[(&ArcStr, &Value); 8]> = SmallVec::new();
+                    let mut have = fields.iter().copied().peekable();
+                    for (i, (fname, ftyp, _)) in ts.iter().enumerate() {
+                        while let Some((n, _)) = have.next_if(|(n, _)| *n < fname) {
+                            unnamed(n, filled.last().map(|(l, _)| *l))?
+                        }
+                        match have.next_if(|(n, _)| *n == fname) {
+                            Some(field) => filled.push(field),
+                            None => match ftyp.cast_int(env, cx, None, &NULL) {
+                                Ok(read) => {
+                                    omitted.push((i, read));
+                                    filled.push((fname, &NULL))
+                                }
+                                Err(_) => {
+                                    let why = format!("the field {fname} is missing");
+                                    return Err(self.cast_fail(why, v));
+                                }
+                            },
+                        }
+                    }
+                    for (n, _) in have {
+                        unnamed(n, filled.last().map(|(l, _)| *l))?
+                    }
+                    fields = filled;
+                    sorted = false;
+                }
+                let src = src_head(cx, src, env, v);
+                let ss = match &src {
+                    Some(Type::Struct(ss)) if ss.len() == ts.len() => Some(ss),
+                    _ => None,
+                };
+                let cast = cast_elts(
+                    &fields[..],
+                    |(_, fv)| *fv,
+                    |_, (n, _)| Step::Field((*n).clone()),
+                    |i, fv| match omitted.iter_mut().find(|(j, _)| *j == i) {
+                        Some((_, read)) => Ok(read.take()),
+                        None => ts[i].1.cast_int(env, cx, ss.map(|ss| &ss[i].1), fv),
+                    },
+                )?;
+                if sorted && cast.is_none() && parts.held() {
+                    return Ok(None);
+                }
+                let mut out: LPooled<Vec<Value>> = LPooled::take();
+                for (i, (n, fv)) in fields.iter().enumerate() {
+                    let fv = match &cast {
+                        Some(c) => c[i].clone(),
+                        None => (*fv).clone(),
+                    };
+                    out.push(rep::make_field((*n).clone(), fv));
+                }
+                Ok(Some(rep::structure_of_fields(out.drain(..))))
+            }
+            Type::Variant(tag, ts, _) if ts.is_empty() => match rep::read_variant(v) {
+                Some((t, parts)) if t == tag && parts.elems().is_empty() => {
+                    Ok((!parts.held()).then(|| rep::make_variant(tag.clone(), [])))
+                }
+                _ => Err(self.cast_fail("variant tag mismatch", v)),
+            },
+            Type::Variant(tag, ts, _) => {
+                let src = src_head(cx, src, env, v);
+                let ss = match &src {
+                    Some(Type::Variant(stag, ss, _))
+                        if stag == tag && ss.len() == ts.len() =>
+                    {
+                        Some(ss)
+                    }
+                    _ => None,
+                };
+                let payload = |i: usize| ss.map(|ss| &ss[i]);
+                let read = rep::read_variant(v);
+                match (read, rep::array_elems(v)) {
+                    (Some((t, parts)), _) if parts.elems().len() == ts.len() => {
+                        if t != tag {
+                            return Err(self.cast_fail("variant tag mismatch", v));
+                        }
+                        let elts = parts.elems();
+                        let cast = cast_elts(
+                            elts,
+                            |v| v,
+                            |i, _| Step::Part(i),
+                            |i, el| ts[i].cast_int(env, cx, payload(i), el),
+                        )?;
+                        Ok(match (cast, parts.held()) {
+                            (None, true) => None,
+                            (None, false) => {
+                                Some(rep::make_variant(tag.clone(), elts.iter().cloned()))
+                            }
+                            (Some(mut a), _) => {
+                                Some(rep::make_variant(tag.clone(), a.drain(..)))
+                            }
+                        })
+                    }
+                    (Some((t, _)), _) if t != tag => {
+                        Err(self.cast_fail("variant tag mismatch", v))
+                    }
+                    (Some(_), _) => Err(self.cast_fail("variant length mismatch", v)),
+                    _ => Err(self.cast_fail("not a variant", v)),
+                }
+            }
+            // The members of the value's class come first: one it already
+            // inhabits, a tuple or a struct its unmarked data reads back as,
+            // then the rest of the class; then, for text, the members of the
+            // class of the scalar it parses as; then the rest. Within each, a
+            // member that holds the value exactly comes before one that holds
+            // it rounded to a real's precision, and that before one that
+            // would drop part of it (a fraction, a sub-second part)
+            // (`Holds`); short of a dropped part, one keeping every number an
+            // integer or a real as it was before one reading one across
+            // (`Choice`). An infinity a finite value overflows to comes after
+            // every group.
+            Type::Set(ts) => {
+                let (array, array_converts) = match rep::array_elems(v) {
+                    None => (false, false),
+                    Some(_) if cx.input == CastInput::Marked => (true, true),
+                    Some(_) => match src_head(cx, src, env, v) {
+                        Some(Type::Array(ref elem)) => (
+                            true,
+                            !matches!(
+                                rep_head(env, elem).as_deref(),
+                                None | Some(Type::Any)
+                            ),
+                        ),
+                        _ => (false, false),
+                    },
+                };
+                let src_bits = (src.is_some() as u8)
+                    | ((array as u8) << 1)
+                    | ((array_converts as u8) << 2);
+                let key = (cx.in_union && cx.built == 0).then(|| {
+                    (ts.as_ptr().addr(), (v as *const Value).addr(), cx.holds, src_bits)
+                });
+                if let Some(k) = &key
+                    && let Some((_, r, d)) = cx.read.get(k)
+                {
+                    let (r, d) = (r.clone(), *d);
+                    cx.nums.add(d);
+                    return r;
+                }
+                let base = cx.nums;
+                let (in_union, cuts) = (mem::replace(&mut cx.in_union, true), cx.cuts);
+                let r = self.cast_member(env, cx, src, v, ts, array, array_converts);
+                cx.in_union = in_union;
+                if let Some(k) = key
+                    && cx.cuts == cuts
+                {
+                    cx.read.insert(k, (self.clone(), r.clone(), cx.nums.since(base)));
+                }
+                r
+            }
+        }
+    }
+
+    /// The abstract type `self`'s reading of `v`. Text (`wrapped`) holds
+    /// it as an object of one entry keyed by the type's name, the data
+    /// inside; `Transparent<T>` holds what `T` holds there without the
+    /// object. A written `from_value` reads the data inside as a cast of
+    /// data does, nested abstract values bare, as the writer writes them.
+    fn cast_abstract(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        v: &Value,
+        wrapped: bool,
+    ) -> Cast {
+        ensure_sufficient(|| {
+            let Type::Abstract { id, params } = self else {
+                unreachable!("an abstract type")
+            };
+            let Some(rep) = env.abstract_reps.get(id) else {
+                // a Rust-backed abstract is Rust's: only its own values
+                return match self.is_a(env, v) {
+                    true => Ok(None),
+                    false => match abstract_value::get(v) {
+                        Some(g) => self.cast_out_abstract(env, cx, g, v),
+                        None => Err(self.cast_fail("not this abstract type", v)),
+                    },
+                };
+            };
+            if self.is_a(env, v) {
+                return Ok(None);
+            }
+            if !wrapped && let Some(g) = abstract_value::get(v) {
+                return self.cast_out_abstract(env, cx, g, v);
+            }
+            let wrap = |payload: Option<Value>, data: &Value| {
+                for p in params.iter() {
+                    p.seed_refs(env);
+                }
+                Ok(Some(abstract_value::wrap(
+                    *id,
+                    rep.name.clone(),
+                    params.clone(),
+                    payload.unwrap_or_else(|| data.clone()),
+                )))
+            };
+            let inner = || rep.instantiate_with(params);
+            if wrapped && *id == AbstractId::transparent() {
+                let prev = mem::replace(&mut cx.transparent, true);
+                let payload = inner().cast_int(env, cx, None, v);
+                cx.transparent = prev;
+                return wrap(payload?, v);
+            }
+            let v = match wrapped {
+                false => match rep::abstract_data(v) {
+                    Some((name, inside)) if *name == rep.name => inside,
+                    Some((name, _)) => {
+                        return Err(self
+                            .cast_fail(format!("expected {}, got {name}", rep.name), v));
+                    }
+                    None => v,
+                },
+                true => match unwrapped(&rep.name, v) {
+                    Some(inside) => inside,
+                    None => {
+                        return Err(self.cast_fail(
+                            format!("expected an object whose one key is {}", rep.name),
+                            v,
+                        ));
+                    }
+                },
+            };
+            let stripped;
+            let v = if cx.input == CastInput::Marked
+                && !env.read_as_representation_type(*id, params)
+            {
+                if let Some(s) = strip_abstract_markers(v) {
+                    stripped = s;
+                    &stripped
+                } else {
+                    v
+                }
+            } else {
+                v
+            };
+            let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
+            if depth >= abstract_value::MAX_DEPTH {
+                return Err(self.cast_fail(
+                    format!(
+                        "{} is read from data more than {} abstract values deep",
+                        rep.name,
+                        abstract_value::MAX_DEPTH
+                    ),
+                    v,
+                ));
+            }
+            let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
+            match abstract_value::from_value(self, v) {
+                None => Err(self.cast_fail("it has no Cast implementation", v)),
+                Some(CastHook::Ran(None)) => {
+                    Err(self.cast_fail("its Cast implementation produced nothing", v))
+                }
+                Some(CastHook::Ran(Some(Value::Error(e)))) => {
+                    Err(CastFail { told: true, ..self.cast_fail(refusal(&e), v) })
+                }
+                Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
+                Some(CastHook::Representation) => {
+                    wrap(inner().cast_int(env, cx, None, v)?, v)
+                }
+            }
+        })
+    }
+
+    /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
+    /// members past every union in them ([`members_by_class`]): when `v`
+    /// is statically an array (`array`), an array member it inhabits; else
+    /// a member whose tag it carries; else the members of `v`'s class (for
+    /// unmarked data a tuple of its length and then a struct first), then
+    /// for text the members of the class of the scalar it parses as, then
+    /// the rest, each group as [`Self::tier`] reads it.
+    #[allow(clippy::too_many_arguments)]
+    fn cast_member(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        src: Option<&Type>,
+        v: &Value,
+        ts: &[Type],
+        array: bool,
+        converts: bool,
+    ) -> Cast {
+        #[cfg(test)]
+        CAST_MEMBERS.with(|n| n.set(n.get() + 1));
+        let own = match rep::kind(v) {
+            None => own_class(v),
+            Some(_) => BitFlags::empty(),
+        };
+        let mut members: SmallVec<[Cow<Type>; 8]> = SmallVec::new();
+        let by_class = |classes, out: &mut SmallVec<_>| {
+            let mut named: LPooled<Vec<RefKey>> = LPooled::take();
+            for t in ts.iter() {
+                members_by_class(env, Cow::Borrowed(t), out, &mut named, 0)
+            }
+            merge_primitives(classes, out)
+        };
+        by_class([own, BitFlags::empty()], &mut members);
+        // text parses only where a member may read the scalar it parses as
+        let parsed = match v {
+            Value::String(_) if members.iter().any(|t| takes_scalar(env, t)) => {
+                cx.scalar(v)
+            }
+            _ => None,
+        };
+        let as_parsed = parsed.as_ref().map_or(BitFlags::empty(), own_class) & !own;
+        if !as_parsed.is_empty() {
+            members.clear();
+            by_class([own, as_parsed], &mut members);
+        }
+        let ts = || members.iter().map(|t| &**t);
+        let marked = cx.input == CastInput::Marked;
+        let arrays: SmallVec<[&Type; 4]> = match array {
+            false => SmallVec::new(),
+            true => ts()
+                .filter(|t| match rep_head(env, t).as_deref() {
+                    Some(Type::Array(_)) => true,
+                    Some(Type::Primitive(p)) => p.contains(Typ::Array),
+                    _ => false,
+                })
+                .collect(),
+        };
+        let (own_arrays, rest_arrays): (SmallVec<[&Type; 4]>, SmallVec<[&Type; 4]>) =
+            match marked || converts {
+                false => (SmallVec::new(), SmallVec::new()),
+                true => arrays.iter().copied().partition(|t| in_own_class(env, cx, t, v)),
+            };
+        let mut refused = None;
+        if marked {
+            match self.tier(
+                env,
+                cx,
+                src,
+                v,
+                &[&own_arrays, &rest_arrays],
+                true,
+                &Holds::KEEPING,
+            ) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+        } else {
+            match self.tier(env, cx, src, v, &[&arrays], false, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+            if converts {
+                match self.tier(env, cx, src, v, &[&own_arrays], true, &Holds::KEEPING) {
+                    Ok(r) => return Ok(r),
+                    Err(e) => deepest(&mut refused, e),
+                }
+            }
+        }
+        // a member whose tag the value carries is tried first; on refusal
+        // fall through so a member the value already inhabits can still read it
+        let tagged: SmallVec<[&Type; 4]> =
+            ts().filter(|t| carries_tag(env, t, v)).collect();
+        let mut tagged_refused = None;
+        if !tagged.is_empty() {
+            match self.tier(env, cx, src, v, &[&tagged], true, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if e.as_ref().is_some_and(|e| e.depth() == 0) {
+                        tagged_refused = e;
+                    } else {
+                        deepest(&mut refused, e);
+                    }
+                }
+            }
+        }
+        // a writer wrote the tuple or the struct the data reads back as
+        let rank = |cx: &mut CastCx, t: &Type| match (v, rep_head(env, t).as_deref()) {
+            (Value::Array(a), Some(Type::Tuple(es)))
+                if rep::kind(v).is_none()
+                    && es.len() == a.len()
+                    && es
+                        .iter()
+                        .zip(a.iter())
+                        .all(|(e, x)| in_own_class(env, cx, e, x)) =>
+            {
+                Some(0)
+            }
+            (Value::Array(a), Some(Type::Struct(fs)))
+                if rep::kind(v).is_none() && fields_in_own_class(env, cx, fs, a) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        };
+        let mut groups: [SmallVec<[&Type; 4]>; 5] = Default::default();
+        for t in ts() {
+            if tagged.iter().any(|u| std::ptr::eq(*u, t))
+                || (!marked
+                    && converts
+                    && rest_arrays.iter().any(|u| std::ptr::eq(*u, t)))
+            {
+                continue;
+            }
+            let g = match rank(cx, t) {
+                Some(r) => r,
+                None if in_own_class(env, cx, t, v) => 2,
+                None if parsed
+                    .as_ref()
+                    .is_some_and(|p| cx.over_built(|cx| in_own_class(env, cx, t, p))) =>
+                {
+                    3
+                }
+                None => 4,
+            };
+            groups[g].push(t)
+        }
+        let [tuples, structs, own, as_parsed, rest] = groups;
+        let rest_tier: &[&SmallVec<[&Type; 4]>] = match !marked && converts {
+            true => &[&rest_arrays, &rest],
+            false => &[&rest],
+        };
+        for tier in [&[&tuples, &structs, &own][..], &[&as_parsed], rest_tier] {
+            match self.tier(env, cx, src, v, tier, true, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+        }
+        let none = SmallVec::new();
+        let (last_own_arr, last_rest_arr) = match marked || converts {
+            true => (&own_arrays, &rest_arrays),
+            false => (&none, &none),
+        };
+        let last = [
+            &tagged,
+            last_own_arr,
+            &tuples,
+            &structs,
+            &own,
+            &as_parsed,
+            last_rest_arr,
+            &rest,
+        ];
+        if cx.overflow_refused {
+            match self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed]) {
+                Ok(r) => return Ok(r),
+                Err(e) => deepest(&mut refused, e),
+            }
+        }
+        match refused {
+            Some(e) if e.depth() > 0 => Err(e),
+            _ => match tagged_refused {
+                Some(e) => Err(e),
+                None => Err(self.cast_fail("no member admits it", v)),
+            },
+        }
+    }
+
+    /// The reading of `v` by the members `groups` hold, each of `rounds`
+    /// up to `cx.holds` in turn: a member that holds `v` as it is, else what the
+    /// round's [`Choice`] took, offered each member's conversion (only
+    /// where `converts`) in order, a group at a time, the next group only
+    /// where the choice may still change. `Err` when no round read it,
+    /// with the refusal raised deepest in `v` when a member was tried.
+    fn tier(
+        &self,
+        env: &Env,
+        cx: &mut CastCx,
+        src: Option<&Type>,
+        v: &Value,
+        groups: &[&SmallVec<[&Type; 4]>],
+        converts: bool,
+        rounds: &[Holds],
+    ) -> std::result::Result<Option<Value>, Option<CastFail>> {
+        if groups.iter().all(|g| g.is_empty()) {
+            return Err(None);
+        }
+        let outer = cx.holds;
+        let mut refused = None;
+        for &holds in rounds {
+            if holds > outer {
+                break;
+            }
+            cx.holds = holds;
+            let mut choice = Choice::new(cx);
+            for group in groups.iter() {
+                for t in group.iter() {
+                    match cx.trial(env, t, src, v) {
+                        (Ok(None), d) => {
+                            cx.holds = outer;
+                            cx.nums.add(d);
+                            return Ok(None);
+                        }
+                        (Ok(Some(c)), d) if converts => choice.offer(c, d),
+                        (Ok(Some(_)), _) => (),
+                        (Err(e), _) => deepest(&mut refused, Some(e)),
+                    }
+                }
+                if choice.settled() {
+                    break;
+                }
+            }
+            cx.holds = outer;
+            if let Some(c) = choice.take(cx) {
+                return Ok(Some(c));
+            }
+        }
+        Err(refused)
+    }
+
+    /// Cast `v` of unknown static type to this type; a failure is the
+    /// `InvalidCast` error value. An unmarked array reads as a writer's
+    /// data: a union reads it as a tagged variant, a tuple or a struct
+    /// before an array.
+    pub fn cast_value(&self, env: &Env, v: Value) -> Value {
+        self.cast_with(env, None, v, CastInput::Data, true, Unnamed::Refused)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// Read binary data whose composite kinds are preserved: an unmarked
+    /// array is an array, including at nested union positions.
+    pub fn cast_marked_value(&self, env: &Env, v: Value) -> Value {
+        self.cast_with(env, None, v, CastInput::Marked, true, Unnamed::Refused)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// [`Self::cast_value`] with its refusal apart from a cast value that
+    /// is an error: `Err` is the `InvalidCast` error value.
+    pub fn try_cast_value(&self, env: &Env, v: Value) -> Result<Value, Value> {
+        self.cast_with(env, None, v, CastInput::Data, true, Unnamed::Refused)
+    }
+
+    /// A cast with its input format and static map-key check decision.
+    /// `check_keys` may be false only when the target contains neither Any
+    /// nor an abstract type whose representation a cast can enter. A
+    /// static source `src` decides whether an unmarked array is an array or
+    /// a writer's data: a union reads an array as an array member it
+    /// inhabits first.
+    pub fn cast_with(
+        &self,
+        env: &Env,
+        src: Option<&Type>,
+        v: Value,
+        input: CastInput,
+        check_keys: bool,
+        unnamed: Unnamed,
+    ) -> Result<Value, Value> {
+        let mut cx = CastCx::new(input, check_keys, unnamed);
+        match self.cast_int(env, &mut cx, src, &v) {
+            Ok(None) => Ok(v),
+            Ok(Some(v)) => Ok(v),
+            Err(e) => Err(errf!(CAST_ERR_TAG, "{e}")),
+        }
+    }
+
+    fn is_a_int(
+        &self,
+        env: &Env,
+        hist: &mut IsAHist,
+        flags: BitFlags<IsAFlags>,
+        v: &Value,
+    ) -> bool {
+        ensure_sufficient(|| self.is_a_int_inner(env, hist, flags, v))
+    }
+
+    fn is_a_int_inner(
+        &self,
+        env: &Env,
+        hist: &mut IsAHist,
+        flags: BitFlags<IsAFlags>,
+        v: &Value,
+    ) -> bool {
+        match self {
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(t) => t.is_a_int(env, hist, flags, v),
+                None => !flags.contains(IsAFlags::Strict),
+            },
+            Type::Hole | Type::Bound(_) => false,
+            // `hist` is the current path, not a visited set: a repeat
+            // on the path is a name expanding without consuming value
+            // structure; a repeat off the path is union backtracking.
+            // a test commits nothing, and expands each ref once a walk
+            Type::Ref(tr) => {
+                let def =
+                    tr.def_key().or_else(|| tr.resolve_in(env).map(|r| r.def_key()));
+                let Some(def) = def else { return false };
+                let rk = (def, (*tr.params).as_ptr().addr());
+                let t = match hist.expanded.get(&rk) {
+                    Some((_, t)) => t.clone(),
+                    None => {
+                        let t = self.lookup_ref_with(env, false).ok().flatten();
+                        hist.expanded.insert(rk, (tr.params.clone(), t.clone()));
+                        t
+                    }
+                };
+                let Some(t) = t else { return false };
+                let key = (rk, (v as *const Value).addr());
+                match hist.met.entry(key) {
+                    Entry::Occupied(e) => match *e.get() {
+                        Met::Decided(r) => return r,
+                        Met::OnPath => {
+                            hist.cuts += 1;
+                            return false;
+                        }
+                    },
+                    Entry::Vacant(e) => {
+                        e.insert(Met::OnPath);
+                    }
+                }
+                #[cfg(test)]
+                IS_A_NAMES.with(|n| n.set(n.get() + 1));
+                let cuts = hist.cuts;
+                let r = t.is_a_int(env, hist, flags, v);
+                match hist.cuts == cuts {
+                    true => hist.met.insert(key, Met::Decided(r)),
+                    false => hist.met.remove(&key),
+                };
+                r
+            }
+            Type::Primitive(t) => rep::kind(v).is_none() && t.contains(Typ::get(&v)),
+            Type::Abstract { id, params } => match v {
+                Value::Abstract(a) => {
+                    match a.downcast_ref::<crate::abstract_value::GxAbstract>() {
+                        Some(g) => {
+                            g.id == *id
+                                && g.params.len() == params.len()
+                                // parameters are invariant: each one equal,
+                                // but a ⊥ the representation only reads is
+                                // below every type, as the check reads it
+                                && params.iter().zip(g.params.iter()).enumerate().all(
+                                    |(i, (p, gp))| {
+                                        let holds = |a: &Type, b: &Type| {
+                                            a.decided_holds(env, b).unwrap_or(false)
+                                        };
+                                        super::bounds::bottom_below(env, id, i, gp)
+                                            || (holds(p, gp) && holds(gp, p))
+                                    },
+                                )
+                        }
+                        None => {
+                            !env.abstract_reps.contains_key(id)
+                                && a.id().as_u64_pair().1 == id.inner()
+                        }
+                    }
+                }
+                _ => false,
+            },
+            Type::Any => !flags.contains(IsAFlags::Strict),
+            // `Any` elements: test the runtime class without walking.
+            Type::Array(et)
+                if matches!(&**et, Type::Any) && !flags.contains(IsAFlags::Strict) =>
+            {
+                rep::array_elems(v).is_some()
+            }
+            Type::Array(et) => match rep::array_elems(v) {
+                Some(a) => a.iter().all(|v| et.is_a_int(env, hist, flags, v)),
+                None => false,
+            },
+            Type::List(et)
+                if matches!(&**et, Type::Any) && !flags.contains(IsAFlags::Strict) =>
+            {
+                list::is_list(v)
+            }
+            // Walk the spine iteratively (heads recurse).
+            Type::List(et) => {
+                let mut cur = v;
+                loop {
+                    if list::is_nil(cur) {
+                        break true;
+                    }
+                    match list::split(cur) {
+                        Some((h, t)) => {
+                            if !et.is_a_int(env, hist, flags, h) {
+                                break false;
+                            }
+                            cur = t;
+                        }
+                        None => break false,
+                    }
+                }
+            }
+            Type::Map(m)
+                if matches!(m.key, Type::Any)
+                    && matches!(m.value, Type::Any)
+                    && !flags.contains(IsAFlags::Strict) =>
+            {
+                matches!(v, Value::Map(_))
+            }
+            Type::Map(t) => match v {
+                Value::Map(m) => m.into_iter().all(|(k, v)| {
+                    t.key.is_a_int(env, hist, flags, k)
+                        && t.value.is_a_int(env, hist, flags, v)
+                }),
+                _ => false,
+            },
+            Type::Error(e) => match v {
+                Value::Error(v) => e.is_a_int(env, hist, flags, v),
+                _ => false,
+            },
+            Type::ByRef(..) => crate::reference::cell(v).is_some(),
+            Type::Tuple(ts) => match rep::tuple_elems(v) {
+                Some(elts) => {
+                    elts.len() == ts.len()
+                        && ts
+                            .iter()
+                            .zip(elts.iter())
+                            .all(|(t, v)| t.is_a_int(env, hist, flags, v))
+                }
+                _ => false,
+            },
+            Type::Struct(ts) => match rep::struct_fields(v) {
+                Some(elts) => {
+                    elts.len() == ts.len()
+                        && ts.iter().zip(elts.iter()).all(|((n, t, _), v)| {
+                            match rep::field(v) {
+                                Some((key, v)) => {
+                                    n == key && t.is_a_int(env, hist, flags, v)
+                                }
+                                None => false,
+                            }
+                        })
+                }
+                _ => false,
+            },
+            Type::Variant(tag, ts, _) => match rep::variant(v) {
+                Some((t, payload)) => {
+                    t == tag
+                        && payload.len() == ts.len()
+                        && ts
+                            .iter()
+                            .zip(payload)
+                            .all(|(t, v)| t.is_a_int(env, hist, flags, v))
+                }
+                None => false,
+            },
+            Type::TVar(tv) => match tv.binding() {
+                None => !flags.contains(IsAFlags::Strict),
+                Some(t) => t.is_a_int(env, hist, flags, v),
+            },
+            Type::Fn(_) => match v {
+                Value::Abstract(a) if AbstractTypeRegistry::is_a(a, "lambda") => true,
+                _ => false,
+            },
+            Type::Bottom => false,
+            Type::Set(ts) => ts.iter().any(|t| t.is_a_int(env, hist, flags, v)),
+        }
+    }
+
+    /// `self`, a written test, with every ⊥ outside a function type, a
+    /// cell bound to it included, as `Any`; `None` where none holds one.
+    /// A test passes every value at either, but a union keeps `Any` where
+    /// it drops ⊥: `['b, null]`, `'b` the test's own variable left at ⊥,
+    /// would read as `null` alone, under a name (`Opt<'b>` over `type
+    /// Opt<'x> = ['x, null]`) in the node-walk's test and anywhere in a
+    /// fused arm's layout of what it binds.
+    pub fn blind_bottoms(&self) -> Option<Type> {
+        /// The shared nodes holding nothing to change, those of 16 nodes
+        /// or more: a small test takes no table.
+        struct Clean {
+            nodes: super::Lazy<AHashSet<usize>>,
+            steps: u32,
+        }
+        fn go(t: &Type, clean: &mut Clean) -> Option<Type> {
+            clean.steps += 1;
+            ensure_sufficient(|| match t {
+                Type::Bottom => Some(Type::Any),
+                Type::TVar(tv) => go(&tv.binding()?, clean),
+                Type::Fn(_) => None,
+                t => {
+                    let node = super::node_addr(t);
+                    if let Some(n) = &node
+                        && clean.nodes.get().is_some_and(|c| c.contains(n))
+                    {
+                        return None;
+                    }
+                    let from = clean.steps;
+                    let blind = t.cow_children(&mut |c| go(c, clean));
+                    if blind.is_none()
+                        && clean.steps - from >= 16
+                        && let Some(n) = node
+                    {
+                        clean.nodes.get_mut().insert(n);
+                    }
+                    blind
+                }
+            })
+        }
+        go(self, &mut Clean { nodes: super::Lazy::new(), steps: 0 })
+    }
+
+    /// True if v is structurally compatible with the type.
+    pub fn is_a(&self, env: &Env, v: &Value) -> bool {
+        self.is_a_int(env, &mut IsAHist::default(), BitFlags::empty(), v)
+    }
+
+    /// [`Self::is_a`] with flags.
+    pub fn is_a_with(&self, env: &Env, flags: BitFlags<IsAFlags>, v: &Value) -> bool {
+        self.is_a_int(env, &mut IsAHist::default(), flags, v)
+    }
+
+    /// The shallow discriminator for a select arm's INFERRED type
+    /// predicate: `self` with every payload position replaced by `Any`,
+    /// when the outermost shape alone tells `self`'s values apart from
+    /// the other members of `scrutinee`. `None` keeps the full walk
+    /// (members not enumerable, two share a shape, a union below the top
+    /// whose members share one, which a nested structure test cannot tell
+    /// apart, or no payload, or the one member of a shape is one `self`
+    /// cannot match). Sound only for inferred predicates, which typecheck
+    /// unified against their member; explicit `x as T` stays strict.
+    pub fn shallow_discriminant(&self, env: &Env, scrutinee: &Type) -> Option<Type> {
+        ShallowScrutinee::new(scrutinee.clone()).discriminant(env, self)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LITERALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IS_A_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHAPE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOLDS_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITTEN_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAST_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}

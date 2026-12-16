@@ -3619,3 +3619,18 @@ fn dynamic_module_sig_trait_defaults_are_children() {
     });
     assert!(saw_42, "map_children must rewrite sig trait default");
 }
+
+mod origin_drop_tests {
+    use super::super::{Origin, Source};
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    #[test]
+    fn deep_origin_drops_iteratively() {
+        let mut ori = Arc::new(Origin::new(None, Source::Unspecified, literal!("")));
+        for _ in 0..50_000 {
+            ori = Arc::new(Origin::new(Some(ori), Source::Unspecified, literal!("")));
+        }
+        drop(ori);
+    }
+}

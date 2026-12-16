@@ -1,0 +1,866 @@
+use super::{
+    ShortName, TVar, generated,
+    task::{ChainEnds, CopyMemo, Forwards, Lowered},
+};
+use crate::{
+    Gc,
+    env::Env,
+    stack::ensure_sufficient,
+    typ::{FnType, PRINT_FLAGS, PrintFlag, Type, node_addr},
+};
+use ahash::{AHashMap, AHashSet};
+use arcstr::ArcStr;
+use compact_str::{CompactString, format_compact};
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{
+    cell::{Cell, RefCell},
+    fmt, mem,
+    ops::ControlFlow,
+};
+use triomphe::Arc;
+
+/// A by-name substitution: the map, every name its types hold, read once,
+/// when a quantified function type first asks, and the copy of each shared
+/// composite, made once.
+pub(in crate::typ) struct Subst<'a> {
+    pub(super) known: &'a AHashMap<ArcStr, Type>,
+    held: Option<LPooled<AHashSet<ArcStr>>>,
+    ends: ChainEnds,
+    pub(super) built: Option<LPooled<AHashMap<usize, Option<Type>>>>,
+    pub(super) bindings: u32,
+    lowered: Option<Lowered>,
+}
+
+impl Forwards for Subst<'_> {
+    fn ends(&mut self) -> &mut ChainEnds {
+        &mut self.ends
+    }
+
+    fn lowered(&mut self) -> &mut Lowered {
+        self.lowered.get_or_insert_with(LPooled::take)
+    }
+
+    fn in_binding(&mut self, entered: bool) {
+        match entered {
+            true => self.bindings += 1,
+            false => self.bindings -= 1,
+        }
+    }
+}
+
+impl<'a> Subst<'a> {
+    pub(in crate::typ) fn new(known: &'a AHashMap<ArcStr, Type>) -> Self {
+        Self {
+            known,
+            held: None,
+            ends: ChainEnds::default(),
+            built: None,
+            bindings: 0,
+            lowered: None,
+        }
+    }
+
+    fn held(&mut self) -> &AHashSet<ArcStr> {
+        let known = self.known;
+        self.held.get_or_insert_with(|| {
+            let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            for t in known.values() {
+                t.names_held(&mut held, &mut seen)
+            }
+            held
+        })
+    }
+}
+
+/// The cells of `ft`'s quantifiers `names`, where a position names them
+/// (a nested function type quantifying a name hides it), else as
+/// [`FnType::each_quantifier`] finds them.
+fn quantifier_cells(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, TVar>) {
+    fn go(
+        t: &Type,
+        names: &[ArcStr],
+        hidden: &mut SmallVec<[ArcStr; 4]>,
+        out: &mut AHashMap<ArcStr, TVar>,
+        seen: &mut AHashSet<usize>,
+    ) -> ControlFlow<()> {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if names.contains(&tv.name) && !hidden.contains(&tv.name) {
+                    out.entry(tv.name.clone()).or_insert_with(|| tv.clone());
+                }
+                match out.len() == names.len() {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            }
+            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
+                ControlFlow::Continue(())
+            }
+            Type::Fn(ft) => {
+                let depth = hidden.len();
+                hidden.extend(ft.quantifiers.iter().cloned());
+                let r = ft.try_for_each_type(&mut |c| go(c, names, hidden, out, seen));
+                hidden.truncate(depth);
+                r
+            }
+            t => t.try_for_each_child(&mut |c| go(c, names, hidden, out, seen)),
+        })
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let _ =
+        ft.try_for_each_type(&mut |t| go(t, names, &mut SmallVec::new(), out, &mut seen));
+    if out.len() < names.len() {
+        ft.each_quantifier(|q, tv| {
+            if names.contains(q) {
+                out.entry(q.clone()).or_insert_with(|| tv.clone());
+            }
+        })
+    }
+}
+
+/// A by-name substitution `s` as it reads under the function type `ft`:
+/// `ft`'s quantifiers shadow the names it gives, and each one a type
+/// substituted under `ft` holds is renamed, to a name nothing there holds,
+/// through a copy of its cell that `fresh` and the map give; with the
+/// renames, `(old, new)`. `None` when `s` reads as it is.
+pub(super) fn under_quantifiers(
+    ft: &FnType,
+    s: &mut Subst,
+    fresh: &mut AHashMap<usize, TVar>,
+) -> Option<(LPooled<AHashMap<ArcStr, Type>>, SmallVec<[(ArcStr, ArcStr); 2]>)> {
+    let known = s.known;
+    if ft.quantifiers.is_empty() || known.is_empty() {
+        return None;
+    }
+    let bound = |n: &ArcStr| ft.quantifiers.contains(n);
+    let shadowed = ft.quantifiers.iter().any(|q| known.contains_key(q));
+    if !shadowed && !ft.quantifiers.iter().any(|q| s.held().contains(q)) {
+        return None;
+    }
+    let mut avoid: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    avoid.extend(ft.quantifiers.iter().cloned());
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    ft.for_each_type(&mut |t| t.names_held(&mut avoid, &mut seen));
+    let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    seen.clear();
+    for (n, t) in known.iter() {
+        if avoid.contains(n) && !bound(n) {
+            t.names_held(&mut held, &mut seen)
+        }
+    }
+    let captured: SmallVec<[ArcStr; 2]> =
+        ft.quantifiers.iter().filter(|q| held.contains(*q)).cloned().collect();
+    if captured.is_empty() && !shadowed {
+        return None;
+    }
+    let mut inner: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+    inner.extend(
+        known.iter().filter(|(n, _)| !bound(n)).map(|(n, t)| (n.clone(), t.clone())),
+    );
+    avoid.extend(held.drain());
+    let mut cells: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    quantifier_cells(ft, &captured, &mut cells);
+    let mut renames: SmallVec<[(ArcStr, ArcStr); 2]> = SmallVec::new();
+    let mut copies: SmallVec<[(TVar, TVar); 2]> = SmallVec::new();
+    for q in captured {
+        let name = name_apart(&q, |n| avoid.contains(n));
+        avoid.insert(name.clone());
+        if let Some(tv) = cells.get(&q) {
+            let copy = match fresh.get(&tv.cell_addr()) {
+                Some(f) => f.renamed(name.clone()),
+                None => {
+                    let f = tv.fresh_copy().renamed(name.clone());
+                    fresh.insert(tv.cell_addr(), f.clone());
+                    copies.push((tv.clone(), f.clone()));
+                    f
+                }
+            };
+            inner.insert(q.clone(), Type::TVar(copy));
+        }
+        renames.push((q, name));
+    }
+    let mut scoped = Subst::new(&inner);
+    for (tv, copy) in copies {
+        tv.copy_into(&copy, fresh, &mut scoped, |t, f, s| t.replace_tvars_int(s, f));
+    }
+    Some((inner, renames))
+}
+
+/// `q` numbered to a name not `taken`.
+fn name_apart(q: &str, taken: impl Fn(&ArcStr) -> bool) -> ArcStr {
+    (1u64..)
+        .map(|i| ArcStr::from(format_compact!("{q}{i}").as_str()))
+        .find(|n| !taken(n))
+        .unwrap()
+}
+
+/// `copy`, a walk's image of `ft` that inlined bindings, with each of
+/// `ft`'s quantifiers renamed apart where a cell of its name that an
+/// inlined binding brought would stand for it by name, as
+/// [`under_quantifiers`] renames one a substituted type holds; where the
+/// quantifier's image stands in no position (it is held through a bound),
+/// the cells that would stand for it are renamed instead. `image` is the
+/// walk's image of a cell of `ft`, `None` where it keeps the cell.
+pub(in crate::typ) fn keep_quantifiers(
+    ft: &FnType,
+    mut copy: FnType,
+    mut image: impl FnMut(&TVar) -> Option<Type>,
+) -> FnType {
+    if ft.quantifiers.is_empty() {
+        return copy;
+    }
+    let mut own: SmallVec<[(ArcStr, TVar); 2]> = SmallVec::new();
+    ft.each_quantifier(|q, tv| own.push((q.clone(), tv.clone())));
+    let mut picked: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    copy.collect_tvars(&mut picked);
+    for (q, tv) in own {
+        let addr = match &image(&tv) {
+            None => tv.cell_addr(),
+            Some(Type::TVar(img)) => img.cell_addr(),
+            Some(_) => continue,
+        };
+        if picked.get(&q).is_none_or(|p| p.cell_addr() == addr) {
+            continue;
+        }
+        let mut avoid: LPooled<AHashSet<ArcStr>> = LPooled::take();
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        copy.for_each_type(&mut |t| t.names_held(&mut avoid, &mut seen));
+        avoid.extend(copy.quantifiers.iter().cloned());
+        let name = name_apart(&q, |n| avoid.contains(n));
+        let rename = |copy: &FnType, pick: &dyn Fn(&TVar) -> bool| {
+            let mut memo = CopyMemo::default();
+            copy.cow_walk(|t| t.renamed_cells(pick, &name, &mut memo))
+        };
+        copy = match rename(&copy, &|c| c.cell_addr() == addr) {
+            Some(mut renamed) => {
+                renamed.quantifiers = Arc::from_iter(
+                    copy.quantifiers
+                        .iter()
+                        .map(|n| if *n == q { name.clone() } else { n.clone() }),
+                );
+                renamed
+            }
+            None => {
+                rename(&copy, &|c| c.name == q && c.cell_addr() != addr).unwrap_or(copy)
+            }
+        };
+    }
+    copy
+}
+
+thread_local! {
+    static PRINT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static MESSAGE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static SHOWN: RefCell<Shown> = RefCell::new(Shown::default());
+    /// The cells of the [`HeldQuantifiers`] being printed.
+    pub(super) static HELD: RefCell<SmallVec<[usize; 4]>> = RefCell::new(SmallVec::new());
+    /// The variables of the definitions whose bodies this thread checks.
+    pub(super) static DECLARED: RefCell<Declared> = RefCell::new(Declared::default());
+}
+
+/// The variables the definitions whose bodies a thread checks declare,
+/// innermost first, each holding its cell rigid meanwhile: a cell merged
+/// into one (a call's result, an inferred argument) is that variable,
+/// whatever handle a message reaches it by, and prints under its name
+/// ([`printed_name`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Declared(pub(super) Option<Arc<DeclaredFrame>>);
+
+#[derive(Debug)]
+pub(super) struct DeclaredFrame {
+    vars: SmallVec<[TVar; 2]>,
+    outer: Declared,
+}
+
+impl Declared {
+    /// The variables of the definitions whose bodies this thread checks.
+    pub(crate) fn current() -> Self {
+        DECLARED.with_borrow(Self::clone)
+    }
+
+    /// `f`, naming the cells these variables declare by their names.
+    pub(crate) fn printing<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _declared = Declaring::replace(self.clone());
+        f()
+    }
+
+    /// Each variable of these whose cell is the open cell `tv` stands for,
+    /// until `f` answers true; whether it did.
+    pub(super) fn each_of(&self, tv: &TVar, mut f: impl FnMut(&TVar) -> bool) -> bool {
+        let Some(mut frame) = self.0.as_deref() else { return false };
+        let Some(end) = tv.open_cell() else { return false };
+        loop {
+            for v in frame.vars.iter() {
+                if v.open_cell().is_some_and(|c| c.same_cell(&end)) && f(v) {
+                    return true;
+                }
+            }
+            match frame.outer.0.as_deref() {
+                Some(outer) => frame = outer,
+                None => return false,
+            }
+        }
+    }
+
+    /// Each variable of these, innermost frame first.
+    fn for_each(&self, mut f: impl FnMut(&TVar)) {
+        let Some(mut frame) = self.0.as_deref() else { return };
+        loop {
+            for v in frame.vars.iter() {
+                f(v)
+            }
+            match frame.outer.0.as_deref() {
+                Some(outer) => frame = outer,
+                None => return,
+            }
+        }
+    }
+
+    /// The name a variable of these declares the open cell `tv` stands for
+    /// by, the least where two do.
+    pub(super) fn name_of(&self, tv: &TVar) -> Option<ArcStr> {
+        let mut found: Option<ArcStr> = None;
+        self.each_of(tv, |v| {
+            if found.as_ref().is_none_or(|f| v.name < *f) {
+                found = Some(v.name.clone())
+            }
+            false
+        });
+        found
+    }
+}
+
+/// The variables a definition whose body this thread checks declares
+/// ([`Declared`]) until this drops, which restores the enclosing ones.
+#[must_use]
+#[doc(hidden)]
+pub struct Declaring(Declared);
+
+impl Declaring {
+    #[doc(hidden)]
+    pub fn enter(vars: impl IntoIterator<Item = TVar>) -> Self {
+        let vars: SmallVec<[TVar; 2]> = vars.into_iter().collect();
+        let outer = Declared::current();
+        match vars.is_empty() {
+            true => Self(outer),
+            false => {
+                Self::replace(Declared(Some(Arc::new(DeclaredFrame { vars, outer }))))
+            }
+        }
+    }
+
+    fn replace(declared: Declared) -> Self {
+        Self(DECLARED.replace(declared))
+    }
+}
+
+impl Drop for Declaring {
+    fn drop(&mut self) {
+        DECLARED.set(mem::take(&mut self.0))
+    }
+}
+
+/// What a refusal formatted after its check prints by as it stood when the
+/// refusal was made: the quantifiers of its types no call picked (a
+/// definition's own, read in its body, a `let rec`'s self-read, and one
+/// instance's), which print where they occur though the definition's close
+/// generalizes them, and the variables of the definitions being checked
+/// ([`Declared`]), whose gates have closed by then. A type a tool shows
+/// after the check holds the quantifiers of the definitions whose text it
+/// is shown in ([`Self::resolving`]).
+#[derive(Debug)]
+pub struct HeldQuantifiers {
+    held: SmallVec<[TVar; 2]>,
+    declared: Declared,
+}
+
+impl HeldQuantifiers {
+    pub(crate) fn of(types: [&Type; 2]) -> Self {
+        let mut held = SmallVec::new();
+        for t in types {
+            t.each_quantifier(&mut |_, tv| {
+                if let Some(c) = tv.open_cell()
+                    && !c.level().is_generic()
+                {
+                    held.push(c)
+                }
+            })
+        }
+        Self { held, declared: Declared::current() }
+    }
+
+    /// `typ` resolved ([`Type::resolve_tvars`]), and what it prints by: the
+    /// copies of the open cells of `held` it holds, each named by the name
+    /// its handle in `held` carries when that is a declared name.
+    pub fn resolving(typ: &Type, held: &[TVar]) -> (Type, Self) {
+        let (typ, held) = typ.resolve_tvars_copying(held);
+        let vars: SmallVec<[TVar; 2]> =
+            held.iter().filter(|c| !c.name.starts_with('_')).cloned().collect();
+        let declared = match vars.is_empty() {
+            true => Declared::default(),
+            false => Declared(Some(Arc::new(DeclaredFrame {
+                vars,
+                outer: Declared::default(),
+            }))),
+        };
+        (typ, Self { held, declared })
+    }
+
+    /// The copies of the held cells the resolved type holds.
+    pub fn cells(&self) -> &[TVar] {
+        &self.held
+    }
+
+    /// `f`, printing as the types stood where they were made.
+    pub fn printing<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Truncate(usize);
+        impl Drop for Truncate {
+            fn drop(&mut self) {
+                HELD.with_borrow_mut(|h| h.truncate(self.0))
+            }
+        }
+        self.declared.printing(|| {
+            if self.held.is_empty() {
+                return f();
+            }
+            let _truncate = Truncate(HELD.with_borrow_mut(|h| {
+                let len = h.len();
+                h.extend(self.held.iter().map(TVar::cell_addr));
+                len
+            }));
+            f()
+        })
+    }
+}
+
+/// The names one message gave its named cells where cells print as they
+/// stand ([`crate::print_standing`]), from its outermost
+/// [`crate::format_with_flags`] to that one's end ([`Message`]): a cell a
+/// printing signature's header lists until that signature ends
+/// ([`quantifiers_apart`]), any other until the message does
+/// ([`printed_name`]).
+#[derive(Default)]
+struct Shown {
+    names: AHashMap<usize, ArcStr>,
+    /// The cells the message printed as what they hold ([`prints_held`]).
+    held: AHashSet<usize>,
+    /// The names of `names`, each one cell's.
+    taken: AHashSet<ArcStr>,
+    /// The name a declared variable's open cell printed under, by the
+    /// cell's end: each handle a copy made of it prints under that one.
+    declared: AHashMap<usize, ArcStr>,
+    /// Every name the message showed a cell under, and every name a type
+    /// it printed holds once `unwalked` is walked: a name numbered apart
+    /// is none of them.
+    used: AHashSet<ArcStr>,
+    /// The types the message printed whose names `used` lacks.
+    unwalked: SmallVec<[Type; 2]>,
+    /// Whether the active [`Declared`] variables have reserved their names
+    /// for their own cells in this message.
+    reserved: bool,
+    /// Counter for per-message numbering of generated cells (`_1`, `_2`, ...).
+    gen_next: u32,
+}
+
+impl Shown {
+    /// The capacity the tables keep from one message to the next.
+    const KEPT: usize = 64;
+
+    fn show(&mut self, addr: usize, name: ArcStr) {
+        self.taken.insert(name.clone());
+        self.used.insert(name.clone());
+        self.names.insert(addr, name);
+    }
+
+    /// Reserve the names of [`Declared::current()`] for their own cells so
+    /// a callee's copy numbers apart rather than the program's own variable.
+    /// Under `StandingHeaders` alone (hover), only variables actually reached
+    /// by `top` reserve their names so unrelated generic types keep theirs.
+    fn reserve_declared(&mut self, top: &Type) {
+        if self.reserved {
+            return;
+        }
+        let deref = PRINT_FLAGS.get().contains(PrintFlag::DerefTVars);
+        DECLARED.with_borrow(|d| {
+            if d.0.is_none() {
+                return;
+            }
+            self.reserved = true;
+            let mut vars: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+            d.for_each(|v| {
+                if v.unwritten() || v.generated() {
+                    return;
+                }
+                let Some(open) = v.open_cell() else { return };
+                let end = open.cell_addr();
+                if deref || top.reaches_cell(end) {
+                    vars.push((v.clone(), end));
+                }
+            });
+            for (v, _) in &vars {
+                self.used.insert(v.name.clone());
+            }
+            for (v, end) in vars {
+                let name = match self.declared.get(&end) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let raw = d.name_of(&v).unwrap_or_else(|| v.name.clone());
+                        let name = self.free_name(&raw);
+                        self.declared.insert(end, name.clone());
+                        self.show(end, name.clone());
+                        name
+                    }
+                };
+                self.show(v.cell_addr(), name);
+            }
+        });
+    }
+
+    fn hide(&mut self, addr: usize) {
+        if let Some(name) = self.names.remove(&addr) {
+            self.taken.remove(&name);
+        }
+    }
+
+    /// Next per-message generated name (`_1`, `_2`, ...), skipping any taken.
+    fn next_generated(&mut self) -> ArcStr {
+        loop {
+            self.gen_next += 1;
+            let name = ArcStr::from(format_compact!("_{}", self.gen_next).as_str());
+            if !self.taken.contains(&name) && !self.used.contains(&name) {
+                return name;
+            }
+        }
+    }
+
+    /// `name` unless a cell prints under it, then numbered apart.
+    fn free_name(&mut self, name: &ArcStr) -> ArcStr {
+        match self.taken.contains(name) {
+            false => name.clone(),
+            true => self.numbered_apart(name),
+        }
+    }
+
+    /// `name` numbered apart from every name the message uses; a
+    /// generated name as its short form, `_` and a number, which no
+    /// generated name prints as.
+    fn numbered_apart(&mut self, name: &ArcStr) -> ArcStr {
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        for t in self.unwalked.drain(..) {
+            t.names_held(&mut self.used, &mut seen)
+        }
+        let taken = |n: &ArcStr| self.used.contains(n);
+        match generated(name) {
+            false => name_apart(name, taken),
+            true => name_apart(&format_compact!("{}_", ShortName(name)), taken),
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.names.capacity() > Self::KEPT
+            || self.held.capacity() > Self::KEPT
+            || self.used.capacity() > Self::KEPT
+            || self.declared.capacity() > Self::KEPT
+            || self.unwalked.capacity() > Self::KEPT
+        {
+            *self = Self::default()
+        } else {
+            self.names.clear();
+            self.held.clear();
+            self.taken.clear();
+            self.declared.clear();
+            self.used.clear();
+            self.unwalked.clear();
+            self.reserved = false;
+            self.gen_next = 0;
+        }
+    }
+}
+
+/// A message being formatted ([`crate::format_with_flags`]). Until the
+/// outermost one ends, each named cell its types show that no header
+/// lists keeps one name ([`printed_name`]).
+pub(crate) struct Message;
+
+impl Message {
+    pub(crate) fn enter() -> Self {
+        MESSAGE_DEPTH.set(MESSAGE_DEPTH.get() + 1);
+        Message
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        let depth = MESSAGE_DEPTH.get() - 1;
+        MESSAGE_DEPTH.set(depth);
+        if depth == 0 {
+            SHOWN.with_borrow_mut(|s| s.clear())
+        }
+    }
+}
+
+/// A type being printed as its cells stand ([`crate::print_standing`]).
+pub(in crate::typ) struct Printing;
+
+impl Printing {
+    /// `top` is the type being printed where no print encloses this one,
+    /// walked for the names it holds only when a name numbers apart.
+    pub(in crate::typ) fn enter(top: impl FnOnce() -> Type) -> Option<Self> {
+        if !crate::print_standing() {
+            return None;
+        }
+        let depth = PRINT_DEPTH.get();
+        if depth == 0 {
+            let top = top();
+            SHOWN.with_borrow_mut(|s| {
+                s.reserve_declared(&top);
+                s.unwalked.push(top);
+            })
+        }
+        PRINT_DEPTH.set(depth + 1);
+        Some(Printing)
+    }
+}
+
+impl Drop for Printing {
+    fn drop(&mut self) {
+        PRINT_DEPTH.set(PRINT_DEPTH.get() - 1)
+    }
+}
+
+/// The refusal note of a definition's declared variable needing bounds its
+/// signature does not declare, formatted lazily inside the enclosing
+/// refusal's message so cell names agree across the whole message.
+pub(in crate::typ) struct UndeclaredBound {
+    var: TVar,
+    own: SmallVec<[Type; 2]>,
+    needs: SmallVec<[Type; 2]>,
+}
+
+impl UndeclaredBound {
+    pub(in crate::typ) fn new(var: &TVar, env: &Env, needs: &[&Type]) -> Self {
+        let own: SmallVec<[Type; 2]> = var
+            .cell_above()
+            .into_iter()
+            .filter(|own| {
+                !matches!(own, Type::Any)
+                    && !needs.iter().any(|c| c.implies(env, own).unwrap_or(false))
+            })
+            .collect();
+        let needs = needs.iter().map(|c| (*c).clone()).collect();
+        Self { var: var.clone(), own, needs }
+    }
+}
+
+impl fmt::Display for UndeclaredBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let raw_name = self.var.declared_name().unwrap_or_else(|| self.var.name.clone());
+        let mut written_part = |t: &Type| {
+            t.written_form(&mut |tv| {
+                let n = tv.declared_name()?;
+                (!crate::is_lowered(&n)).then(|| Type::TVar(TVar::empty_named(n)))
+            })
+        };
+        let own_written: SmallVec<[Option<Type>; 2]> =
+            self.own.iter().map(&mut written_part).collect();
+        let needs_written: SmallVec<[Option<Type>; 2]> =
+            self.needs.iter().map(&mut written_part).collect();
+        let writable = own_written.iter().chain(&needs_written).all(Option::is_some);
+        let fmt_written = |t: &Type| {
+            let _flags =
+                crate::Restore::replace(&PRINT_FLAGS, PrintFlag::ReplacePrims.into());
+            format_compact!("{t}")
+        };
+        let fmt_fallback = |t: &Type| {
+            crate::format_with_flags(
+                PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
+                || format_compact!("{t}"),
+            )
+        };
+        let mut within = CompactString::default();
+        for (i, (orig, w)) in self.needs.iter().zip(&needs_written).enumerate() {
+            if i > 0 {
+                within.push_str(" + ");
+            }
+            let part = match w {
+                Some(w) => fmt_written(w),
+                None => fmt_fallback(orig),
+            };
+            within.push_str(&part);
+        }
+        let mut bound = CompactString::default();
+        if writable {
+            for w in own_written.iter().flatten() {
+                bound.push_str(&fmt_written(w));
+                bound.push_str(" + ");
+            }
+            bound.push_str(&within);
+        }
+        if crate::is_lowered(&raw_name) {
+            let param = raw_name.strip_prefix('#').unwrap_or(&raw_name);
+            write!(
+                f,
+                "the body needs `{param}` within {within}, which the signature does not \
+                 declare"
+            )?;
+            if writable {
+                let mut avoid: LPooled<AHashSet<ArcStr>> = LPooled::take();
+                DECLARED.with_borrow(|d| {
+                    d.for_each(|v| {
+                        if !v.unwritten() {
+                            avoid.insert(v.name.clone());
+                        }
+                    })
+                });
+                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+                for t in own_written.iter().chain(&needs_written).flatten() {
+                    t.names_held(&mut avoid, &mut seen);
+                }
+                let a = arcstr::literal!("a");
+                let var = match avoid.contains(&a) {
+                    false => a,
+                    true => name_apart("a", |n| avoid.contains(n)),
+                };
+                write!(f, ": write '{var}: {bound} |{param}: '{var}|")?;
+            }
+            return Ok(());
+        }
+        let shown = match crate::print_standing() {
+            true => {
+                let _printing = Printing::enter(|| Type::TVar(self.var.clone()));
+                printed_name(&self.var)
+            }
+            false => raw_name,
+        };
+        write!(
+            f,
+            "the body needs '{} within {within}, which the signature does not declare",
+            ShortName(&shown)
+        )?;
+        if writable {
+            write!(f, ": write '{}: {bound}", ShortName(&shown))?;
+        }
+        Ok(())
+    }
+}
+
+/// The name `tv` prints under where cells print as they stand
+/// ([`crate::print_standing`]), else its own: the one a printing signature
+/// gave the cell its header lists ([`quantifiers_apart`]), and for any
+/// other named cell, the one a definition being checked declares it by
+/// ([`TVar::declared_name`]), else its own, unless the message being
+/// printed showed another cell under it, then numbered apart, so two
+/// instances' cells of one declared or inferred variable read as two. The
+/// handles of one declared variable's open cell share its name.
+pub(in crate::typ) fn printed_name(tv: &TVar) -> ArcStr {
+    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
+        return tv.name.clone();
+    }
+    let addr = tv.cell_addr();
+    SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
+        Some(name) => name.clone(),
+        None if tv.unwritten() => tv.name.clone(),
+        None => {
+            let declared = tv.declared_name();
+            let end = declared.as_ref().map(|_| tv.stands_for());
+            let name = match end.and_then(|e| s.declared.get(&e)) {
+                Some(name) => name.clone(),
+                None => {
+                    let name = match &declared {
+                        None if tv.generated() => s.next_generated(),
+                        _ => s.free_name(&declared.unwrap_or_else(|| tv.name.clone())),
+                    };
+                    if let Some(end) = end {
+                        s.declared.insert(end, name.clone());
+                    }
+                    name
+                }
+            };
+            s.show(addr, name.clone());
+            name
+        }
+    })
+}
+
+/// Whether `tv`, whose cell holds a binding or lower bounds, prints as
+/// what it holds rather than under a name: a generated variable does.
+/// Where cells print as they stand ([`crate::print_standing`]) the first
+/// handle of a cell the message prints decides for every other, so a
+/// cell that a copy named after a callee's variable ([`TVar::named_as`])
+/// never prints both bare and under that name.
+pub(super) fn prints_held(tv: &TVar) -> bool {
+    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
+        return tv.generated();
+    }
+    let addr = tv.cell_addr();
+    SHOWN.with_borrow_mut(|s| {
+        if s.held.contains(&addr) {
+            return true;
+        }
+        if s.names.contains_key(&addr) {
+            return false;
+        }
+        let held = tv.generated();
+        if held {
+            s.held.insert(addr);
+        }
+        held
+    })
+}
+
+/// The cells a printing signature's header lists, hidden as it ends.
+struct Listed(LPooled<Vec<usize>>);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        SHOWN.with_borrow_mut(|s| self.0.drain(..).for_each(|addr| s.hide(addr)))
+    }
+}
+
+/// `f`, printing `ft`, with each quantifier `ft`'s header lists
+/// ([`TVar::heads_a_printed_signature`]) printing under a name apart from
+/// the other cells of its name `ft` holds and from every name the message
+/// being printed shows another cell under, where cells print as they
+/// stand ([`crate::print_standing`]).
+pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -> R {
+    let Some(_printing) = Printing::enter(|| Type::Fn(Gc::new(ft.clone()))) else {
+        return f();
+    };
+    if ft.quantifiers.is_empty() {
+        return f();
+    }
+    let mut own: SmallVec<[(ArcStr, TVar); 2]> = SmallVec::new();
+    ft.each_quantifier(|q, tv| {
+        if tv.heads_a_printed_signature() {
+            own.push((q.clone(), tv.clone()))
+        }
+    });
+    if own.is_empty() {
+        return f();
+    }
+    let mut listed = Listed(LPooled::take());
+    for (q, tv) in own {
+        let addr = tv.cell_addr();
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let alone = ft
+            .try_for_each_type(&mut |t| t.holds_other_cell(&q, addr, &mut seen))
+            .is_continue();
+        SHOWN.with_borrow_mut(|s| {
+            if s.names.contains_key(&addr) {
+                return;
+            }
+            let name = match alone && !s.taken.contains(&q) {
+                true => q,
+                false => s.numbered_apart(&q),
+            };
+            s.show(addr, name);
+            listed.0.push(addr)
+        })
+    }
+    f()
+}
