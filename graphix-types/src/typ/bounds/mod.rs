@@ -7905,7 +7905,20 @@ impl Solving {
         depth: u32,
         mark: usize,
     ) -> Result<()> {
-        self.generalize_rewriting(env, t, depth, mark).map(|_| ())
+        self.generalize_in(env, t, depth, mark, None).map(|_| ())
+    }
+
+    /// [`Self::generalize`], recording every cell transitioned to
+    /// `Level::GENERIC` by this close in `generalized`.
+    pub fn generalize_collecting(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        depth: u32,
+        mark: usize,
+        generalized: &mut Vec<TVar>,
+    ) -> Result<()> {
+        self.generalize_in(env, t, depth, mark, Some(generalized)).map(|_| ())
     }
 
     pub fn generalize_rewriting(
@@ -7914,6 +7927,17 @@ impl Solving {
         t: &Type,
         depth: u32,
         mark: usize,
+    ) -> Result<Option<Type>> {
+        self.generalize_in(env, t, depth, mark, None)
+    }
+
+    fn generalize_in(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        depth: u32,
+        mark: usize,
+        mut generalized: Option<&mut Vec<TVar>>,
     ) -> Result<Option<Type>> {
         let mut declared = Cells::new();
         let mut extra: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -8045,7 +8069,7 @@ impl Solving {
             pending_singles.push(v.clone());
             self.singles.push(v.clone());
             // each instance whose variables it reaches checks a copy
-            let reached = self.instances_own(v, depth);
+            let reached = self.instances_own(v, depth, generalized.as_deref_mut());
             for u in reached.iter().filter(|u| !u.same_cell(v)) {
                 self.leave(&Type::TVar(u.clone()), |ls| {
                     let same = |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
@@ -8159,7 +8183,7 @@ impl Solving {
             };
             // the variables a waiting cell reaches carry it to each copy
             for c in waiting.iter() {
-                for u in self.instances_own(c, depth).iter() {
+                for u in self.instances_own(c, depth, generalized.as_deref_mut()).iter() {
                     self.leave(&Type::TVar(u.clone()), &judges)
                 }
             }
@@ -8198,7 +8222,9 @@ impl Solving {
                 for c in cells.iter().filter(|c| {
                     open_own(c, depth) && self.reaches_variable(c, &scheme_vars)
                 }) {
-                    for u in self.instances_own(c, depth).iter() {
+                    for u in
+                        self.instances_own(c, depth, generalized.as_deref_mut()).iter()
+                    {
                         self.leave(&Type::TVar(u.clone()), &waits)
                     }
                 }
@@ -8229,8 +8255,12 @@ impl Solving {
                     for u in std::iter::once(&cell)
                         .chain(reached.iter().filter(|u| quantifiable(u)))
                     {
+                        let was_generic = u.level().is_generic();
                         known_mut(u, |k| k.quantified = true);
                         u.generalize();
+                        if !was_generic && let Some(out) = generalized.as_deref_mut() {
+                            out.push(u.clone());
+                        }
                     }
                 }
             }
@@ -8243,6 +8273,13 @@ impl Solving {
             depth,
             mark,
         );
+        if let Some(out) = generalized {
+            for v in own.iter() {
+                if newly.contains(&v.cell_addr()) && !v.is_bound() {
+                    out.push(v.clone());
+                }
+            }
+        }
         Ok(collapsed)
     }
 
@@ -9274,12 +9311,24 @@ impl Solving {
     /// Make the closing definition's cell `v` each instance's, with what
     /// stands between it and the scheme's variables it reaches, so a copy
     /// reads no cell of the definition; the cells it reaches.
-    fn instances_own(&self, v: &TVar, depth: u32) -> Cells {
+    fn instances_own(
+        &self,
+        v: &TVar,
+        depth: u32,
+        mut generalized: Option<&mut Vec<TVar>>,
+    ) -> Cells {
+        let was_generic = v.level().is_generic();
         v.generalize();
+        if !was_generic && let Some(out) = generalized.as_deref_mut() {
+            out.push(v.clone());
+        }
         let mut reached = Cells::new();
         self.reach(&Type::TVar(v.clone()), &mut reached);
         for u in reached.iter().filter(|u| open_own(u, depth)) {
-            u.generalize()
+            u.generalize();
+            if let Some(out) = generalized.as_deref_mut() {
+                out.push(u.clone());
+            }
         }
         reached
     }
@@ -9349,17 +9398,28 @@ impl Solving {
     }
 
     /// The scheme `t` is used once, by the instance whose cells are
-    /// `copies` ([`Self::instantiate_into`]): each of its variables is that
-    /// instance's cell from here on. A type built around the definition
-    /// before its check (a literal holding a lambda) holds the scheme's
-    /// own variables, and reads them as the instance's.
-    pub fn stand_as(&mut self, t: &Type, copies: &AHashMap<usize, TVar>) {
-        for v in cells_in(t) {
-            if let Some(c) = copies.get(&v.cell_addr())
+    /// `copies` ([`Self::instantiate_into`]): each of its variables (both those
+    /// in `t` and every internal cell `generalized` by its close) is that
+    /// instance's cell from here on.
+    pub fn stand_as(
+        &mut self,
+        t: &Type,
+        generalized: &[TVar],
+        copies: &AHashMap<usize, TVar>,
+    ) {
+        let forward = |v: &TVar| {
+            if !v.is_bound()
+                && let Some(c) = copies.get(&v.cell_addr())
                 && !v.same_cell(c)
             {
                 v.cell().write().set_binding(Some(Type::TVar(c.clone())))
             }
+        };
+        for v in cells_in(t) {
+            forward(&v);
+        }
+        for v in generalized {
+            forward(v);
         }
     }
 
@@ -11285,7 +11345,7 @@ impl Solving {
         let t = match &flows[..] {
             [] if single && !self.is_made(v) => Type::Bottom,
             [] if !self.is_made(v) => {
-                if around.is_none() {
+                if around.is_none() && !self.deriving {
                     let w = self.check_unmade_empty(env, v)?;
                     if !matches!(w, Type::Bottom) {
                         *unmade_meet = Some(w);
@@ -11527,8 +11587,8 @@ impl Solving {
     }
 
     /// Validate that an unmade empty cell's written upper bounds have a
-    /// non-empty compatible meet and (outside instance derivation) that at
-    /// least one member of that meet satisfies its predicates.
+    /// non-empty compatible meet and that at least one member of that meet
+    /// satisfies its predicates.
     fn check_unmade_empty(&mut self, env: &Env, v: &TVar) -> Result<Type> {
         let va = v.cell_addr();
         if self.empty_above.as_ref().is_some_and(|ea| ea.contains(&va)) {
@@ -11622,7 +11682,7 @@ impl Solving {
             }
         };
         drop(q_gates);
-        if self.deriving || matches!(w, Type::Bottom) {
+        if matches!(w, Type::Bottom) {
             return Ok(w);
         }
         let is_copied = copied(v);
@@ -12389,6 +12449,9 @@ impl Solving {
         made: &Option<Made>,
         b: &Type,
     ) -> Result<()> {
+        if self.deriving && !self.is_made(v) {
+            return Ok(());
+        }
         if let (Use::Call { args, .. }, Type::Fn(ft)) = (u, b) {
             let given = args.iter().filter(|(l, _)| l.is_none()).count();
             let expected = ft.args.iter().filter(|a| a.is_positional()).count();

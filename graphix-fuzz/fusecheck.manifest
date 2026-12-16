@@ -607,6 +607,9 @@
 7	soak-dec15b/00_default_seq_empty_array_union_tracks_nested_cell.gx
 4	soak-dec15b/01_default_seq_empty_array_tracks_nested_cell.gx
 5	soak-dec15b/02_select_arm_lambda_seq_empty_array_tracks_nested_cell.gx
+11	soak-dec15c/00_deriving_unmade_empty_sibling_upper_bound.gx
+2	soak-dec15c/01_unnamed_poly_lambda_stand_as_internal_cells.gx
+2	soak-dec15c/02_unnamed_poly_lambda_stand_as_unannotated_wrapper.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

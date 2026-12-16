@@ -8121,3 +8121,111 @@ run!(
         _ => false,
     }
 );
+
+run!(
+    deriving_unmade_empty_sibling_bool_upper_bound,
+    r#"{
+        let outer = |_: i64| {
+            let mid = |#d = {
+                let x = { let mk = |_: i64| never(); mk(0) };
+                select 0 {
+                    0 => select { let inner = |a| x.baz; inner(0) } { error as _ => true, _ => false },
+                    _ => x
+                }
+            }, z| z;
+            mid(0)
+        };
+        outer(0)
+    }"#,
+    is(Value::I64(0));
+    FuseExpect::None
+);
+
+run!(
+    deriving_unmade_empty_sibling_struct_upper_bound,
+    r#"{
+        let outer = |_: i64| {
+            let mid = |#d = {
+                let x = { let mk = |_: i64| never(); mk(0) };
+                select 0 {
+                    0 => { let _ = { let inner = |a| x.baz; inner(0) }; { a: 1 } },
+                    _ => x
+                }
+            }, z| z;
+            mid(0)
+        };
+        outer(0)
+    }"#,
+    is(Value::I64(0))
+);
+
+run!(
+    unnamed_poly_lambda_stand_as_forwards_internal_cells,
+    r#"{
+        use Collection::*;
+        let f = {
+            let wrap = |_: i64| (|c: Collection, y| map(c, |x| {
+                let tm_f = {
+                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
+                    h(0)
+                };
+                tm_f(0)
+            }));
+            wrap(0)
+        };
+        let v = 5;
+        array::map(f([1, -100], &v), |r| *r)
+    }"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(Value::Array(a)) if a.as_ref() == [Value::I64(5), Value::I64(5)]
+    );
+    FuseExpect::None
+);
+
+run!(
+    unnamed_poly_lambda_stand_as_cast_hides_collection_return,
+    r#"{
+        use Collection::*;
+        let f = {
+            let wrap = |_: i64| (|c: Collection, y| cast<Array<Any>>(map(c, |x| {
+                let tm_f = {
+                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
+                    h(0)
+                };
+                tm_f(0)
+            })));
+            wrap(0)
+        };
+        let v = 5;
+        f([1, -100], &v)
+    }"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(Value::Error(e)) if format!("{e}").contains("can't cast a reference")
+    );
+    FuseExpect::None
+);
+
+run!(
+    unnamed_poly_lambda_stand_as_cast_hides_collection_return_value,
+    r#"{
+        use Collection::*;
+        let f = {
+            let wrap = |_: i64| (|c: Collection, y| cast<Array<Any>>(map(c, |x| {
+                let tm_f = {
+                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
+                    h(0)
+                };
+                tm_f(0)
+            })));
+            wrap(0)
+        };
+        f([1, -100], 5)
+    }"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(Value::Array(a)) if a.as_ref() == [Value::I64(5), Value::I64(5)]
+    );
+    FuseExpect::None
+);

@@ -607,6 +607,9 @@ trace	soak-dec14a/11_collapse_untouched_no_cross_scheme_defer.gx
 trace	soak-dec15b/00_default_seq_empty_array_union_tracks_nested_cell.gx
 trace	soak-dec15b/01_default_seq_empty_array_tracks_nested_cell.gx
 trace	soak-dec15b/02_select_arm_lambda_seq_empty_array_tracks_nested_cell.gx
+trace	soak-dec15c/00_deriving_unmade_empty_sibling_upper_bound.gx
+trace	soak-dec15c/01_unnamed_poly_lambda_stand_as_internal_cells.gx
+trace	soak-dec15c/02_unnamed_poly_lambda_stand_as_unannotated_wrapper.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

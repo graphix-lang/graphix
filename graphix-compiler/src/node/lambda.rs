@@ -3568,11 +3568,24 @@ impl DefGate {
                     ctx.env.with_ide(|ide| self.tell_held(ide, spec))
                 }
                 let sig = Type::Fn(self.sig.clone());
-                closed = solving(|s| s.generalize(&ctx.env, &sig, self.depth - 1, mark))
-                    .at(spec);
+                let mut generalized: LPooled<Vec<TVar>> = LPooled::take();
+                closed = solving(|s| match named {
+                    true => s.generalize(&ctx.env, &sig, self.depth - 1, mark),
+                    false => s.generalize_collecting(
+                        &ctx.env,
+                        &sig,
+                        self.depth - 1,
+                        mark,
+                        &mut generalized,
+                    ),
+                })
+                .at(spec);
                 self.rigid.clear();
                 for tv in self.declared.iter() {
-                    solving(|s| s.own(tv))
+                    solving(|s| s.own(tv));
+                    if !named {
+                        generalized.push(tv.clone());
+                    }
                 }
                 if !named && closed.is_ok() {
                     let mut copies = AHashMap::default();
@@ -3583,7 +3596,7 @@ impl DefGate {
                             self.outer,
                             &mut copies,
                         );
-                        s.stand_as(&sig, &copies);
+                        s.stand_as(&sig, &generalized, &copies);
                         one
                     });
                     stands = Some((one, copies))
