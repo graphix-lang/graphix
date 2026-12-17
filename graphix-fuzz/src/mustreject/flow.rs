@@ -1,494 +1,30 @@
-//! Must-reject mutation (`design/must_reject.md`): take a program the
-//! checker accepts and its checked types, apply ONE mutation a rule says
-//! the checker must refuse, and require the refusal where the mutation
-//! or its rigid consumer is. Families 1 (monomorphic reuse), 2 (rigid
-//! variables), 3 (a bounded variable at a call), 4 (widening into a rigid
-//! consumer), 5 (variant widening), 6 (retyping a let), 7 (labels), 8
-//! (a function bound), 9 (writable references), 10 (one runtime form),
-//! 11 (an abstract type's parameter), 13 (escaping `&mut`/contravariant
-//! param), 14 (contravariant/invariant typedef subtyping), 15 (`?` over
-//! unguarded rigid variables without `NoError`), 16 (trait-bound type
-//! arguments), 17 (alias orphan/coherence bypass), 18 (non-contractive
-//! and expansive forward typedefs), and 19 (abstract `Cast` violations).
-
+use super::{
+    Family, RejectProbe, TypeMap, concrete, disjoint_literal, finish, first_param,
+    held_constraints, holds, names, nth_stmt, opaque, primitive, primitive_class, span,
+    spread, widen,
+};
 use crate::{mutate, typemorph};
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use arcstr::ArcStr;
-use compact_str::{CompactString, format_compact};
+use compact_str::CompactString;
 use graphix_compiler::{
-    Gc, GcSlice, SourcePosition,
-    env::Env,
+    Gc,
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Expr, ExprKind, ImplExpr, ImplHead,
-        LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, Origin, Pattern, SelectExpr,
-        Sig, SigItem, Source, StructurePattern, TraitExpr, TypeDefBody, TypeDefExpr,
-        WrittenAt, parser,
+        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
+        ModPath, Name, Pattern, SelectExpr, StructurePattern, WrittenAt, parser,
     },
-    ide::ExprTypeSite,
-    typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, TVar, Type, TypeRef,
-    },
+    typ::{Bound, FnArgType, FnType, Mutability, Type},
 };
 use netidx_core::path::Path;
-use netidx_value::Typ;
-use poolshark::local::LPooled;
+use netidx_value::{Typ, Value};
 use triomphe::Arc;
-
-/// A must-reject family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    MonoReuse,
-    RigidVar,
-    SharedVar,
-    WidenConsumer,
-    WidenHop,
-    VariantWiden,
-    Retype,
-    LabelUnknown,
-    LabelMissing,
-    LabelDefault,
-    FunctionBound,
-    RefWrite,
-    RefWiden,
-    SameForm,
-    AbstractParam,
-    EscapeMut,
-    VarianceCoerce,
-    QopNoError,
-    TraitBoundArgs,
-    AliasOrphan,
-    NonContractive,
-    AbstractCast,
-    AbstractWholeCapture,
-    PartialStructAny,
-}
-
-impl Family {
-    pub const ALL: [Family; 24] = [
-        Family::MonoReuse,
-        Family::RigidVar,
-        Family::SharedVar,
-        Family::LabelUnknown,
-        Family::LabelMissing,
-        Family::LabelDefault,
-        Family::WidenConsumer,
-        Family::WidenHop,
-        Family::VariantWiden,
-        Family::Retype,
-        Family::FunctionBound,
-        Family::RefWrite,
-        Family::RefWiden,
-        Family::SameForm,
-        Family::AbstractParam,
-        Family::EscapeMut,
-        Family::VarianceCoerce,
-        Family::QopNoError,
-        Family::TraitBoundArgs,
-        Family::AliasOrphan,
-        Family::NonContractive,
-        Family::AbstractCast,
-        Family::AbstractWholeCapture,
-        Family::PartialStructAny,
-    ];
-}
-
-impl Family {
-    /// Whether `head`, a refusal's message, is one this family's rule
-    /// gives: a refusal at the right site for another reason (a dead arm
-    /// the mutation added) would hide the rule's regression.
-    pub fn refuses_with(self, head: &str) -> bool {
-        let says: &[&str] = match self {
-            Family::MonoReuse => &["does not contain", "and no value is both"],
-            Family::RigidVar => &[
-                "unbound",
-                "which the signature does not declare",
-                "but the declared variable",
-            ],
-            // a variable a select tests takes what the select's arms do
-            Family::SharedVar => &["does not contain", "missing match cases"],
-            Family::AbstractParam => &["does not contain"],
-            // a call of a function value the check types says "no argument"
-            Family::LabelUnknown => &["unknown labeled argument", "no argument #"],
-            Family::LabelMissing => &["missing required argument"],
-            Family::LabelDefault => {
-                &["missing required argument", "does not contain fn(", "is required"]
-            }
-            Family::WidenConsumer | Family::WidenHop => &[
-                "does not contain",
-                "missing match cases",
-                "cannot hold",
-                "cannot compute",
-                "cannot compare",
-                "cannot order",
-                "expected struct not",
-                "is not a struct",
-                "must be one type",
-                "has no field",
-                "the members' fields differ",
-                "not decided at this select",
-                "not decided at this let",
-                "not decided at this parameter",
-                "matches more than one member",
-            ],
-            Family::VariantWiden => &["missing match cases"],
-            Family::Retype => &[
-                "missing match cases",
-                "cannot hold",
-                "cannot compute",
-                "cannot compare",
-                "cannot order",
-                "does not contain",
-                "will never match",
-                "refuses",
-                "the same runtime form",
-            ],
-            Family::FunctionBound => &["must be Function here"],
-            Family::RefWrite => &["read-only reference", "does not contain &"],
-            Family::RefWiden => &["does not contain", "missing match cases"],
-            Family::SameForm => &["the same runtime form"],
-            Family::EscapeMut => &["declared type variable meets a value from outside"],
-            Family::VarianceCoerce => &["does not contain"],
-            Family::QopNoError => &["NoError"],
-            Family::TraitBoundArgs => &["takes no type arguments"],
-            Family::AliasOrphan => &[
-                "a union is never an implementation target",
-                "not an implementation target",
-                "a trait is not an implementation target",
-                "must live in the type's package",
-                "a dynamic module may only implement",
-            ],
-            Family::NonContractive => &["refers back to itself", "grows its parameter"],
-            Family::AbstractCast => &[
-                "has no Cast implementation",
-                "its representation holds a function or a reference",
-            ],
-            Family::AbstractWholeCapture => &["needs its instance"],
-            Family::PartialStructAny => &["a partial struct pattern"],
-        };
-        says.iter().any(|s| head.contains(s))
-    }
-}
-
-impl std::fmt::Display for Family {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Family::MonoReuse => "mono-reuse",
-            Family::RigidVar => "rigid-var",
-            Family::SharedVar => "shared-var",
-            Family::LabelUnknown => "label-unknown",
-            Family::LabelMissing => "label-missing",
-            Family::LabelDefault => "label-default",
-            Family::WidenConsumer => "widen-consumer",
-            Family::WidenHop => "widen-hop",
-            Family::VariantWiden => "variant-widen",
-            Family::Retype => "retype",
-            Family::FunctionBound => "function-bound",
-            Family::RefWrite => "ref-write",
-            Family::RefWiden => "ref-widen",
-            Family::SameForm => "same-form",
-            Family::AbstractParam => "abstract-param",
-            Family::EscapeMut => "escape-mut",
-            Family::VarianceCoerce => "variance-coerce",
-            Family::QopNoError => "qop-no-error",
-            Family::TraitBoundArgs => "trait-bound-args",
-            Family::AliasOrphan => "alias-orphan",
-            Family::NonContractive => "non-contractive",
-            Family::AbstractCast => "abstract-cast",
-            Family::AbstractWholeCapture => "abstract-whole-capture",
-            Family::PartialStructAny => "partial-struct-any",
-        })
-    }
-}
-
-/// A span of the body, `[start, end)`.
-pub type Span = (SourcePosition, SourcePosition);
-
-/// One mutant: its body, and the spans a right refusal falls in (the
-/// mutation or its rigid consumer).
-pub struct RejectProbe {
-    pub family: Family,
-    pub site: usize,
-    pub body: String,
-    pub expect: Vec<Span>,
-    /// The expected sites' shapes ([`shape`]): what an accepted mutant
-    /// slipped past, so one family's leaks split by what they reached.
-    pub reached: String,
-    /// The mutant's ordinal among its family's at its site.
-    pub nth: usize,
-}
-
-impl RejectProbe {
-    pub fn id(&self) -> String {
-        match self.nth {
-            0 => format!("{}#{}", self.family, self.site),
-            n => format!("{}#{}.{n}", self.family, self.site),
-        }
-    }
-
-    /// Whether a refusal at `pos` (body coordinates) is where the
-    /// mutation's argument says it must be.
-    pub fn right_site(&self, pos: SourcePosition) -> bool {
-        let key = |p: SourcePosition| (p.line, p.column);
-        self.expect.iter().any(|(s, e)| key(*s) <= key(pos) && key(pos) < key(*e))
-    }
-}
-
-/// The base's checked types by body span; nodes sharing a span share an
-/// entry.
-pub struct TypeMap(AHashMap<(i32, i32, i32, i32), Entry>);
-
-#[derive(Default)]
-struct Entry {
-    types: Vec<Type>,
-    /// A node here had a type its uses decided (`ExprTypeSite::cell`).
-    cell: bool,
-    /// A reference here names a function whose declared type leaves part
-    /// of its result to its uses ([`open_return`]).
-    open_return: bool,
-    /// The declared type of the binding a reference here names: a
-    /// generic function's signature, where `types` holds the instance.
-    declared: Option<Type>,
-}
-
-impl TypeMap {
-    /// From a check's sites in the subject's module `module`, and the
-    /// check's `env`, which holds each reference's binding.
-    pub fn new(sites: &[ExprTypeSite], env: &Env, module: &str) -> Self {
-        let mut map: AHashMap<(i32, i32, i32, i32), Entry> = AHashMap::new();
-        for s in sites.iter().filter(|s| in_module(&s.ori, module)) {
-            let Some(end) = s.end else { continue };
-            let (a, b) = (to_body(s.pos), to_body(end));
-            let e = map.entry((a.line, a.column, b.line, b.column)).or_default();
-            e.types.push(s.typ.clone());
-            e.cell |= s.cell;
-            let bound = s.bind.and_then(|id| env.by_id.get(&id));
-            e.open_return |= bound.is_some_and(|b| open_return(&b.typ));
-            if e.declared.is_none() {
-                e.declared = bound.map(|b| b.typ.clone())
-            }
-        }
-        TypeMap(map)
-    }
-
-    fn entry(&self, e: &Expr) -> Option<&Entry> {
-        let end = e.end.get()?;
-        self.0.get(&(e.pos.line, e.pos.column, end.line, end.column))
-    }
-
-    pub(crate) fn of(&self, e: &Expr) -> &[Type] {
-        self.entry(e).map_or(&[], |x| &x.types[..])
-    }
-
-    fn cell(&self, e: &Expr) -> bool {
-        self.entry(e).is_some_and(|x| x.cell)
-    }
-
-    fn open_return(&self, f: &Expr) -> bool {
-        self.entry(typemorph::unparen(f)).is_some_and(|x| x.open_return)
-    }
-
-    /// The declared function type of the binding the callee `f` names.
-    fn declared(&self, f: &Expr) -> Option<graphix_compiler::Gc<FnType>> {
-        let t = self.entry(typemorph::unparen(f))?.declared.as_ref()?;
-        t.with_deref(|d| match d {
-            Some(Type::Fn(ft)) => Some(ft.clone()),
-            _ => None,
-        })
-    }
-}
-
-/// Whether `t` is a function type whose return holds an open cell that no
-/// parameter holds, nor the bound of one a parameter holds, nor anything
-/// bounds from below (an abstract's parameter, which its payload does):
-/// no argument decides it, so a call's uses do (`list::nil`'s element, a
-/// type-directed read's `'b: Concrete` target).
-fn open_return(t: &Type) -> bool {
-    t.with_deref(|d| match d {
-        Some(Type::Fn(ft)) => {
-            let mut held: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-            for p in ft.args.iter().map(|a| &a.typ).chain(&ft.vargs) {
-                open_cells(p, true, &mut held)
-            }
-            let mut ret: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-            open_cells(&ft.rtype, false, &mut ret);
-            ret.iter().any(|(c, tv)| !held.contains_key(c) && tv.cell_lower().is_empty())
-        }
-        _ => false,
-    })
-}
-
-/// The open cells `t` holds, by identity, bindings followed; with
-/// `bounds`, those each one's bound holds too.
-fn open_cells(t: &Type, bounds: bool, out: &mut AHashMap<usize, TVar>) {
-    match t {
-        Type::TVar(tv) => match tv.open_cell() {
-            Some(c) => {
-                if out.insert(c.cell_addr(), c.clone()).is_none() && bounds {
-                    for b in c.cell_above() {
-                        open_cells(&b, bounds, out)
-                    }
-                }
-            }
-            None => {
-                if let Some(b) = tv.binding() {
-                    open_cells(&b, bounds, out)
-                }
-            }
-        },
-        t => t.for_each_child(&mut |c| open_cells(c, bounds, out)),
-    }
-}
-
-/// Whether `ori` is the VFS module named `module` (its origin is the
-/// module's path).
-pub fn in_module(ori: &Origin, module: &str) -> bool {
-    matches!(&ori.source, Source::Vfs(m) if netidx_core::path::Path::basename(m) == Some(module))
-}
-
-/// A module-file position as a body position: the body starts on the
-/// module's second line.
-pub fn to_body(p: SourcePosition) -> SourcePosition {
-    SourcePosition { line: p.line - 1, column: p.column }
-}
-
-/// Where each expression of the module `module` that the refusal `e`
-/// passed through starts, read off the frames as they print (an error's
-/// chain gives a frame's text, not the frame).
-pub fn passed(e: &anyhow::Error, module: &str) -> Vec<SourcePosition> {
-    let frame = |text: String| -> Option<SourcePosition> {
-        let (line, rest) = text.strip_prefix("at: line: ")?.split_once(", column: ")?;
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        let (column, rest) = rest.split_at(digits);
-        let rest = rest.strip_prefix(" in module ")?;
-        let path = rest.split_once(',').map_or(rest, |(path, _)| path);
-        (netidx_core::path::Path::basename(path) == Some(module)).then_some(
-            SourcePosition { line: line.parse().ok()?, column: column.parse().ok()? },
-        )
-    };
-    e.chain().filter_map(|c| frame(c.to_string())).collect()
-}
-
-fn span(e: &Expr) -> Option<Span> {
-    e.end.get().map(|end| (e.pos, end))
-}
-
-/// A single primitive type, the only kind whose disjointness is taken on
-/// sight (two different ones never contain each other).
-fn primitive(t: &Type) -> Option<Typ> {
-    t.with_deref(|d| match d {
-        Some(Type::Primitive(p)) if p.len() == 1 => p.iter().next(),
-        _ => None,
-    })
-}
-
-/// A function type's first positional parameter, the one a call's first
-/// positional argument types.
-fn first_param(t: &Type) -> Option<Type> {
-    t.with_deref(|d| match d {
-        Some(Type::Fn(ft)) => {
-            ft.args.iter().find(|a| a.is_positional()).map(|a| a.typ.clone())
-        }
-        _ => None,
-    })
-}
-
-/// The probe for mutant `cand`, its expected spans read off the mutant as
-/// printed and reparsed (the spans the checker reports), or `None` when
-/// the print does not read back as the mutant.
-fn finish(
-    family: Family,
-    site: usize,
-    cand: &Expr,
-    expect: impl FnOnce(&Expr, &[Expr]) -> Vec<Option<Span>>,
-) -> Option<RejectProbe> {
-    let body = cand.to_string();
-    let back = mutate::parse(&body).filter(|b| b == cand)?;
-    let pre = mutate::preorder(&back);
-    let expect: Vec<Span> = expect(&back, &pre).into_iter().flatten().collect();
-    let mut shapes: Vec<&str> = expect
-        .iter()
-        .filter_map(|sp| pre.iter().find(|e| span(e) == Some(*sp)).map(shape))
-        .collect();
-    shapes.dedup();
-    let reached = shapes.join(", ");
-    Some(RejectProbe { family, site, body, expect, reached, nth: 0 })
-}
-
-/// An expected site by its kind: the operator, or what it is.
-fn shape(e: &Expr) -> &'static str {
-    match &e.kind {
-        ExprKind::BinOp { op, .. } => op.token(),
-        ExprKind::Apply(_) => "call",
-        ExprKind::StructRef { .. } => "field read",
-        ExprKind::Select(_) => "select",
-        ExprKind::Bind(_) => "let",
-        ExprKind::Connect { .. } => "write",
-        ExprKind::Lambda(_) => "lambda",
-        _ => "expression",
-    }
-}
-
-/// Statement `i` of a block.
-fn nth_stmt(root: &Expr, i: usize) -> Option<&Expr> {
-    match &root.kind {
-        ExprKind::Block { exprs } => exprs.get(i),
-        _ => None,
-    }
-}
-
-/// Every mutant of `body` the families take, up to `cap` per family.
-/// `modules` names the subject's own file modules.
-pub fn probes(
-    body: &str,
-    types: &TypeMap,
-    modules: &[&str],
-    cap: usize,
-) -> Vec<RejectProbe> {
-    if typemorph::holds_synthetic(body) {
-        return Vec::new();
-    }
-    let Some(root) = mutate::parse_body(body) else { return Vec::new() };
-    let pre = mutate::preorder(&root);
-    let mut out = Vec::new();
-    mono_reuse(&root, &pre, types, cap, &mut out);
-    rigid_var(&root, cap, &mut out);
-    shared_var(&root, &pre, types, cap, &mut out);
-    labels(&root, &pre, types, cap, &mut out);
-    widen_consumer(&root, &pre, types, modules, cap, &mut out);
-    widen_through_let(&root, &pre, types, cap, &mut out);
-    variant_widen(&root, &pre, types, cap, &mut out);
-    retype(&root, &pre, types, cap, &mut out);
-    function_bound(&root, &pre, types, cap, &mut out);
-    references(&root, types, cap, &mut out);
-    same_form(&root, &pre, types, cap, &mut out);
-    abstract_param(&root, &pre, types, cap, &mut out);
-    escape_mut(&root, cap, &mut out);
-    variance_coerce(&root, types, cap, &mut out);
-    qop_no_error(&root, &pre, cap, &mut out);
-    trait_bound_args(&root, &pre, cap, &mut out);
-    alias_orphan(&root, cap, &mut out);
-    non_contractive(&root, &pre, cap, &mut out);
-    abstract_cast(&root, &pre, types, cap, &mut out);
-    abstract_whole_capture(&root, cap, &mut out);
-    partial_struct_any(&root, cap, &mut out);
-    // at most `cap` of each family's, each id its own
-    let mut kept: Vec<RejectProbe> = Vec::with_capacity(out.len());
-    for mut p in out {
-        let family = kept.iter().filter(|k| k.family == p.family);
-        if family.clone().count() < cap {
-            p.nth = family.filter(|k| k.site == p.site).count();
-            kept.push(p);
-        }
-    }
-    kept
-}
 
 /// Family 10. A select over a concrete scrutinee `s` of type `T` becomes
 /// `select <&s or &u> { &T as r => select *r { arms }, _ => never() }`,
 /// `u` a literal of a type disjoint from `T`: two references have one
 /// runtime form, so no arm may tell them apart. Right site: the outer
 /// select.
-fn same_form(
+pub(super) fn same_form(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -522,7 +58,7 @@ fn same_form(
         let test = Pattern {
             type_predicate: Some(Type::ByRef(
                 Mutability::Shared,
-                graphix_compiler::Gc::new(t.resolve_tvars()),
+                Gc::new(t.resolve_tvars()),
             )),
             structure_predicate: StructurePattern::Bind(Name::from(R)),
             guard: None,
@@ -560,7 +96,12 @@ fn same_form(
 /// invariant, so `x` is `Any`, which arithmetic refuses. Right site: the
 /// let, a statement that uses `r`, or one from `x`'s own let on that reads
 /// `x` or a binding built from it: `x` is an `Any` from where it is bound.
-fn references(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProbe>) {
+pub(super) fn references(
+    root: &Expr,
+    types: &TypeMap,
+    cap: usize,
+    out: &mut Vec<RejectProbe>,
+) {
     let ExprKind::Block { exprs: stmts } = &root.kind else { return };
     let (mut writes, mut widens) = (0usize, 0usize);
     for (si, stmt) in stmts.iter().enumerate() {
@@ -618,7 +159,7 @@ fn references(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProb
         }
         // a referent whose uses decide its type: the annotation would decide it
         if pinned && computes && !open_init(types, stmts, si, x) && widens < cap {
-            let any = Type::ByRef(Mutability::Mut, graphix_compiler::Gc::new(Type::Any));
+            let any = Type::ByRef(Mutability::Mut, Gc::new(Type::Any));
             let cand = rebind(Some(any), b.value.clone());
             // the reference is a `&mut Any` to whatever takes it, too
             let bound = earlier_let(stmts, si, x).map_or(si, |(j, _)| j);
@@ -646,7 +187,7 @@ fn references(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProb
 /// reads and every statement that reads that binding (one decided after
 /// this let meets the annotation where its own value arrives, or where a
 /// later use asks another type of it or of the annotated name).
-fn abstract_param(
+pub(super) fn abstract_param(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -722,116 +263,6 @@ fn abstract_param(
         }));
         n += 1;
     }
-}
-
-/// `e` widened by `u`: `select (i64:1 == i64:1) { true => e, false => u }`,
-/// typed the union of the two whatever the scrutinee's value.
-fn widen(e: &Expr, u: Expr) -> Expr {
-    let one =
-        || Arc::new(ExprKind::Constant(netidx_value::Value::I64(1)).to_expr_nopos());
-    ExprKind::Select(SelectExpr {
-        arg: Arc::new(
-            ExprKind::BinOp { op: BinOp::Eq, lhs: one(), rhs: one() }.to_expr_nopos(),
-        ),
-        arms: Arc::from_iter([(bool_arm(true), e.clone()), (bool_arm(false), u)]),
-    })
-    .to_expr_nopos()
-}
-
-/// A literal whose type `t` neither contains nor is contained by: a
-/// primitive `t` lacks, or a string beside anything that is not a
-/// primitive. `None` for a type that could hold anything.
-fn disjoint_literal(t: &Type) -> Option<Expr> {
-    use netidx_value::Value;
-    let prim = t.with_deref(|d| match d {
-        Some(Type::Primitive(p)) => Some(Some(*p)),
-        Some(Type::Struct(_) | Type::Tuple(_) | Type::Array(_) | Type::Map { .. }) => {
-            Some(None)
-        }
-        _ => None,
-    })?;
-    let v = match prim {
-        None => Value::String(ArcStr::from("tm")),
-        Some(p) => {
-            [
-                (Typ::String, Value::String(ArcStr::from("tm"))),
-                (Typ::Bool, Value::Bool(true)),
-                (Typ::I64, Value::I64(7)),
-            ]
-            .into_iter()
-            .find(|(k, _)| !p.contains(*k))?
-            .1
-        }
-    };
-    Some(ExprKind::Constant(v).to_expr_nopos())
-}
-
-/// Whether `t` is a set of primitives or names a class of them (`Number`,
-/// `Int`, ..): a bound only those primitives meet.
-fn primitive_class(t: &Type) -> bool {
-    const CLASSES: [&str; 6] = ["Number", "Real", "Float", "Int", "Uint", "Sint"];
-    match t {
-        Type::Primitive(_) => true,
-        Type::Ref(r) => {
-            r.params.is_empty()
-                && netidx_core::path::Path::basename(&r.name.0)
-                    .is_some_and(|n| CLASSES.contains(&n))
-        }
-        _ => false,
-    }
-}
-
-fn concrete(t: &Type) -> bool {
-    t.resolve_tvars().tvar_free()
-}
-
-/// Whether `t` holds `Any`, an abstract type or a type name anywhere: a
-/// part whose runtime form the map does not show.
-fn opaque(t: &Type) -> bool {
-    holds(t, &|d| matches!(d, Type::Any | Type::Abstract { .. } | Type::Ref(_)))
-}
-
-/// Whether the written type `t` names the variable `name`.
-fn names(t: &Type, name: &str) -> bool {
-    let mut found = matches!(t, Type::TVar(tv) if &*tv.name == name);
-    t.for_each_child(&mut |c| found |= names(c, name));
-    found
-}
-
-/// The variables `l` declares that its signature holds: one a parameter,
-/// the return or the throws names, or the bound of one held.
-fn held_constraints(l: &LambdaExpr) -> Arc<[(TVar, Type)]> {
-    let written = || {
-        let args = l.args.iter().filter_map(|a| a.constraint.as_ref());
-        args.chain(l.vargs.iter().flatten()).chain(&l.rtype).chain(&l.throws)
-    };
-    let name = |i: usize| &*l.constraints[i].0.name;
-    let mut held: Vec<bool> =
-        (0..l.constraints.len()).map(|i| written().any(|t| names(t, name(i)))).collect();
-    while let Some(i) = (0..held.len()).find(|i| {
-        let bounds = l.constraints.iter().zip(&held).filter(|(_, h)| **h);
-        !held[*i] && bounds.map(|((_, b), _)| b).any(|b| names(b, name(*i)))
-    }) {
-        held[i] = true;
-    }
-    l.constraints.iter().zip(held).filter(|(_, h)| *h).map(|(c, _)| c.clone()).collect()
-}
-
-/// Whether `t` or a part of it satisfies `p`; a function's parts are not
-/// walked.
-fn holds(t: &Type, p: &impl Fn(&Type) -> bool) -> bool {
-    t.with_deref(|d| match d {
-        None => false,
-        Some(d) if p(d) => true,
-        Some(Type::Set(ts) | Type::Tuple(ts)) => ts.iter().any(|t| holds(t, p)),
-        Some(Type::Struct(fs)) => fs.iter().any(|(_, t, _)| holds(t, p)),
-        Some(Type::Variant(_, ts, _)) => ts.iter().any(|t| holds(t, p)),
-        Some(Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t)) => {
-            holds(t, p)
-        }
-        Some(Type::Map(m)) => holds(&m.key, p) || holds(&m.value, p),
-        Some(_) => false,
-    })
 }
 
 enum OpenScope<'a> {
@@ -1019,7 +450,7 @@ fn open_body(types: &TypeMap, d: &BindExpr, b: &Expr) -> bool {
 /// parameter from below, so the uses decide the result's type.
 fn payload_read(f: &Expr) -> bool {
     matches!(&typemorph::unparen(f).kind, ExprKind::Ref { name }
-        if netidx_core::path::Path::basename(&name.0) == Some("unb"))
+        if Path::basename(&name.0) == Some("unb"))
 }
 
 /// Whether `x?` or `x$` over a value of `t` may produce: they take off
@@ -1177,23 +608,8 @@ fn paired<'a, 'b>(
         .collect()
 }
 
-/// `0..n` in an order that spreads its first picks over the range (the
-/// bit-reversal permutation): a family takes its first `cap` sites, and
-/// in preorder they cluster at a long subject's start.
-fn spread(n: usize) -> impl Iterator<Item = usize> {
-    let bits = usize::BITS - n.saturating_sub(1).leading_zeros();
-    (0..(1usize << bits))
-        .map(
-            move |k| if bits == 0 { k } else { k.reverse_bits() >> (usize::BITS - bits) },
-        )
-        .filter(move |k| *k < n)
-}
-
 /// A call's callee type, when the map shows a function.
-fn callee_type(
-    types: &TypeMap,
-    ap: &graphix_compiler::expr::ApplyExpr,
-) -> Option<graphix_compiler::Gc<FnType>> {
+fn callee_type(types: &TypeMap, ap: &ApplyExpr) -> Option<Gc<FnType>> {
     types.of(&ap.function).first().and_then(|t| {
         t.with_deref(|d| match d {
             Some(Type::Fn(ft)) => Some(ft.clone()),
@@ -1213,7 +629,7 @@ fn call(function: Arc<Expr>, args: Vec<(Option<ArcStr>, Expr)>) -> Expr {
 /// predicate that does not say `Number`; `f(1)` for a parameter `f:
 /// fn(x: 'a) -> ..` whose `'a` is not its own quantifier.
 fn rigid_probe(l: &LambdaExpr, mode: RigidProbe) -> Option<(Expr, Option<Type>)> {
-    let one = || ExprKind::Constant(netidx_value::Value::I64(1)).to_expr_nopos();
+    let one = || ExprKind::Constant(Value::I64(1)).to_expr_nopos();
     let name_ref = |x: &Name| {
         Arc::new(ExprKind::Ref { name: ModPath::from([x.name.as_str()]) }.to_expr_nopos())
     };
@@ -1278,7 +694,7 @@ enum RigidProbe {
 /// in turn): a def's declared variables are rigid in its body, so `'a`
 /// can become neither, and its body adds no bound to it. Right site: the
 /// definition.
-fn rigid_var(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
+pub(super) fn rigid_var(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
     with_first_statement(root, cap, Family::RigidVar, out, |l, taken| {
         rigid_probe(
             l,
@@ -1347,7 +763,7 @@ fn with_first_statement(
 /// are of one such variable the second is replaced, the first then giving
 /// the variable a type. A call where another argument of the variable has
 /// a type its uses decide (`open_init`) is skipped. Right site: the call.
-fn shared_var(
+pub(super) fn shared_var(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -1425,8 +841,7 @@ fn shared_var(
                 Some(u) => u,
                 None => continue,
             },
-            _ => ExprKind::Constant(netidx_value::Value::String(ArcStr::from("tm")))
-                .to_expr_nopos(),
+            _ => ExprKind::Constant(Value::String(ArcStr::from("tm"))).to_expr_nopos(),
         };
         let at = arg_indices(i, &sizes, ap.args.len())[replaced];
         let cand = mutate::replace(root, at, &u);
@@ -1452,7 +867,7 @@ fn never_made(types: &TypeMap, ap: &ApplyExpr) -> bool {
 /// defaulted label: the bound admits only a function type a generated call
 /// passes every argument of (`Type::function_holds`). Right site: the call,
 /// one that is made ([`never_made`]).
-fn function_bound(
+pub(super) fn function_bound(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -1482,7 +897,7 @@ fn function_bound(
             !typemorph::leaks_binds(arg) && param.is_some_and(|p| bounded(&p.typ))
         });
         let Some((at, _, _)) = found else { continue };
-        let lit = ExprKind::Constant(netidx_value::Value::I64(1)).to_expr_nopos();
+        let lit = ExprKind::Constant(Value::I64(1)).to_expr_nopos();
         let defaulted = parser::parse_one("|#d: i64 = 0| d").expect("a lambda");
         for arg in [lit, defaulted] {
             let cand = mutate::replace(root, at, &arg);
@@ -1504,7 +919,7 @@ fn function_bound(
 /// takes the argument's own type and expects nothing of it. Right site:
 /// the call, or for the default, the definition and every statement
 /// using the lambda.
-fn labels(
+pub(super) fn labels(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -1522,7 +937,7 @@ fn labels(
         }
         if unknown < cap {
             let mut args = ap.args.to_vec();
-            let lit = ExprKind::Constant(netidx_value::Value::I64(1)).to_expr_nopos();
+            let lit = ExprKind::Constant(Value::I64(1)).to_expr_nopos();
             args.insert(0, (Some(ArcStr::from("tm__0")), lit));
             let cand = mutate::replace(root, i, &call(ap.function.clone(), args));
             out.extend(finish(Family::LabelUnknown, i, &cand, |_, pre| {
@@ -1636,7 +1051,7 @@ fn labels_default(
 /// containing the other), a field read's source (a union with a non-struct is refused), or an
 /// argument whose parameter is concretely typed (containment) and not
 /// inferred, by a literal outside the parameter's type.
-fn widen_consumer(
+pub(super) fn widen_consumer(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -1754,7 +1169,7 @@ fn widen_consumer(
 /// use is arithmetic it gets a writer of such a type too: the write
 /// widens `v` to hold both, and arithmetic takes one numeric type (a
 /// comparison takes the wider `v`).
-fn retype(
+pub(super) fn retype(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -1955,7 +1370,7 @@ fn written_readers(block: &[Expr], e: &Expr) -> Vec<usize> {
 /// An unannotated `let` takes its initializer's type, so `w` carries the
 /// union to the consumer. Right site: the let and every statement `w`'s
 /// new type meets.
-fn widen_through_let(
+pub(super) fn widen_through_let(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -2021,7 +1436,7 @@ fn widen_through_let(
 /// tm__1 = &mut tm__0; tm__0 }`: a written binding is one instance, which
 /// `f` forwards, so the two uses meet in it and cannot both hold; an alias
 /// `let g = f` forwards the binding, and its value uses are among them.
-fn mono_reuse(
+pub(super) fn mono_reuse(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -2207,7 +1622,7 @@ fn uses_reached(
 /// Family 5. A select over a set of variants with no catch-all and no
 /// type-test arm gets a scrutinee widened by a tag it never names: the
 /// new member is not covered.
-fn variant_widen(
+pub(super) fn variant_widen(
     root: &Expr,
     pre: &[Expr],
     types: &TypeMap,
@@ -2265,1079 +1680,4 @@ fn only_variants(t: &Type) -> bool {
         Some(Type::Set(ts)) => !ts.is_empty() && ts.iter().all(variant),
         _ => false,
     })
-}
-
-fn bool_arm(b: bool) -> Pattern {
-    plain_arm(StructurePattern::literal(netidx_value::Value::Bool(b)))
-}
-
-/// An arm's pattern of `structure_predicate` alone.
-fn plain_arm(structure_predicate: StructurePattern) -> Pattern {
-    Pattern {
-        type_predicate: None,
-        structure_predicate,
-        guard: None,
-        pos: WrittenAt::NOWHERE,
-        end: WrittenAt::NOWHERE,
-    }
-}
-
-/// Parse one or more semicolon-separated statements into canonical AST nodes.
-fn parse_stmts(src: &str) -> Option<Vec<Expr>> {
-    let wrapped = format_compact!("{{ {src}; 0 }}");
-    let e = parser::parse_one(&wrapped).ok()?;
-    match &e.kind {
-        ExprKind::Block { exprs } if exprs.len() >= 2 => {
-            Some(exprs[..exprs.len() - 1].to_vec())
-        }
-        _ => None,
-    }
-}
-
-/// Parse one or more `sig` items into canonical `SigItem`s via a dummy dynamic module.
-fn parse_sig_items(src: &str) -> Option<Vec<SigItem>> {
-    let wrapped =
-        format_compact!("mod tm__m dynamic {{ sig {{ {src} }}; source \"0\" }}");
-    let e = parser::parse_one(&wrapped).ok()?;
-    match &e.kind {
-        ExprKind::Module { value, .. } => match &**value {
-            ModuleKind::Dynamic { sig, .. } => Some(sig.items.to_vec()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A primitive type `t` neither contains nor is contained by (matching
-/// [`disjoint_literal`]).
-fn disjoint_prim(t: &Type) -> Option<Typ> {
-    let prim = t.with_deref(|d| match d {
-        Some(Type::Primitive(p)) => Some(Some(*p)),
-        Some(Type::Struct(_) | Type::Tuple(_) | Type::Array(_) | Type::Map { .. }) => {
-            Some(None)
-        }
-        _ => None,
-    })?;
-    match prim {
-        None => Some(Typ::String),
-        Some(p) => {
-            [Typ::String, Typ::Bool, Typ::I64].into_iter().find(|k| !p.contains(*k))
-        }
-    }
-}
-
-/// The first positional parameter `x: 'a` of `l` typed directly by a type
-/// variable.
-fn top_tvar_param(l: &LambdaExpr) -> Option<(&Name, &TVar)> {
-    l.args.iter().filter(|a| !a.kind.is_labeled()).find_map(|a| {
-        let StructurePattern::Bind(x) = &a.pattern else { return None };
-        let Some(Type::TVar(tv)) = a.constraint.as_ref() else { return None };
-        Some((x, tv))
-    })
-}
-
-/// Whether `name` appears inside any typedef application (`Type::Ref`) in `t`.
-fn tvar_in_ref(t: &Type, name: &str) -> bool {
-    match t {
-        Type::Ref(tr) => tr.params.iter().any(|p| names(p, name)),
-        _ => {
-            let mut found = false;
-            t.for_each_child(&mut |c| found |= tvar_in_ref(c, name));
-            found
-        }
-    }
-}
-
-/// Build a candidate block with `stmts_in` inserted at `at` and emit a probe
-/// whose right sites are `expect_stmts`.
-fn insert_block_probe(
-    block: &[Expr],
-    at: usize,
-    stmts_in: Vec<Expr>,
-    family: Family,
-    site: usize,
-    expect_stmts: &[usize],
-    out: &mut Vec<RejectProbe>,
-) {
-    let mut v: LPooled<Vec<Expr>> = LPooled::take();
-    v.reserve(block.len() + stmts_in.len());
-    v.extend_from_slice(&block[..at]);
-    v.extend(stmts_in);
-    v.extend_from_slice(&block[at..]);
-    let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-    out.extend(finish(family, site, &cand, |back, _| {
-        expect_stmts.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
-    }));
-}
-
-/// Family 13. A top-level generic lambda `let f = |.., x: 'a, ..| body`
-/// gets an outer open cell `let tm__0 = never()` before it and a write inside
-/// `f`'s body escaping rigid `'a` in an invariant (`&mut x`) or contravariant
-/// typedef (`type Tm__0<'p> = fn('p) -> i64`) position: `Solving::extrude`
-/// preserves invariance/contravariance and refuses the escaping declared
-/// variable. Right site: `let tm__0` and the mutated `let f`.
-fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut taken = 0usize;
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(fname), None, false) = (&b.pattern, &b.typ, b.rec)
-        else {
-            continue;
-        };
-        if writes(block, &fname.name) {
-            continue;
-        }
-        let ExprKind::Lambda(l) = &b.value.kind else { continue };
-        let LambdaBody::Expr(body) = &l.body else { continue };
-        let Some((x, tv)) = top_tvar_param(l) else { continue };
-        let (prefix_src, body_prefix_src) = match taken % 2 {
-            0 => ("let tm__0 = never()".to_string(), format!("tm__0 <- &mut {}", x.name)),
-            _ => (
-                "type Tm__0<'p> = fn('p) -> i64; let tm__0 = never()".to_string(),
-                format!("let tm__1: Tm__0<'{}> = |tm__2| 0; tm__0 <- tm__1", tv.name),
-            ),
-        };
-        let Some(prefix) = parse_stmts(&prefix_src) else { continue };
-        let Some(mut inner) = parse_stmts(&body_prefix_src) else { continue };
-        inner.push(body.clone());
-        let new_body = ExprKind::Block { exprs: Arc::from_iter(inner) }.to_expr_nopos();
-        let lambda = ExprKind::Lambda(Arc::new(LambdaExpr {
-            body: LambdaBody::Expr(new_body),
-            ..(**l).clone()
-        }))
-        .to_expr_nopos();
-        let new_bind =
-            ExprKind::Bind(Arc::new(BindExpr { value: lambda, ..(**b).clone() }))
-                .to_expr(block[si].pos);
-        let shift = prefix.len();
-        let mut v: LPooled<Vec<Expr>> = LPooled::take();
-        v.extend_from_slice(&block[..si]);
-        v.extend(prefix);
-        v.push(new_bind);
-        v.extend_from_slice(&block[si + 1..]);
-        let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-        let sites: Vec<usize> = (si..=si + shift).collect();
-        out.extend(finish(Family::EscapeMut, si, &cand, |back, _| {
-            sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
-        }));
-        taken += 1;
-    }
-}
-
-/// Family 14. Contravariant and invariant parametric typedef subtyping:
-/// (a) an existing 1-parameter alias `type Foo<'a> = ...` whose body uses `'a`
-/// in an optional-label param (`DefaultType::Param`, invariant), explicit
-/// default (`DefaultType::Of`, covariant), contravariant fn param, or `&mut 'a`
-/// (invariant) gets an ill-typed coercion right after it; (b) a top-level
-/// concrete non-opaque `let` of type `T` with disjoint primitive `U` gets a
-/// synthetic typedef and coercion exercising `DefaultType::Param` invariance,
-/// `DefaultType::Of` covariance, and `fn('a) -> i64` contravariance over `T`
-/// and `U`. Right site: the coercion lambda.
-fn variance_coerce(root: &Expr, types: &TypeMap, cap: usize, out: &mut Vec<RejectProbe>) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut taken = 0usize;
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::TypeDef(td) = &block[si].kind else { continue };
-        if td.params.len() != 1 || td.params[0].1.is_some() {
-            continue;
-        }
-        let TypeDefBody::Alias(body) = &td.body else { continue };
-        let pname = &*td.params[0].0.name;
-        let coerce = match body {
-            Type::Fn(ft) if ft.quantifiers.is_empty() => {
-                let in_opt_param = ft.args.iter().any(|a| {
-                    matches!(
-                        &a.kind,
-                        FnArgKind::Labeled { default: Some(DefaultType::Param), .. }
-                    ) && names(&a.typ, pname)
-                });
-                let in_default_of = ft.args.iter().any(|a| {
-                    matches!(
-                        &a.kind,
-                        FnArgKind::Labeled { default: Some(DefaultType::Of(d)), .. }
-                            if names(d, pname)
-                    )
-                });
-                let in_pos_or_req =
-                    ft.args.iter().any(|a| !a.has_default() && names(&a.typ, pname));
-                let in_out = names(&ft.rtype, pname) || names(&ft.throws, pname);
-                let in_any_arg_typ = ft.args.iter().any(|a| names(&a.typ, pname));
-                if in_opt_param && !in_default_of {
-                    Some(format!(
-                        "let tm__0 = |tm__1: {}<[i64, string]>| -> {}<i64> tm__1",
-                        td.name, td.name
-                    ))
-                } else if in_default_of && !in_any_arg_typ && !in_out {
-                    Some(format!(
-                        "let tm__0 = |tm__1: {}<string>| -> {}<i64> tm__1",
-                        td.name, td.name
-                    ))
-                } else if in_pos_or_req && !in_out && !in_default_of && !in_opt_param {
-                    Some(format!(
-                        "let tm__0 = |tm__1: {}<i64>| -> {}<[i64, string]> tm__1",
-                        td.name, td.name
-                    ))
-                } else {
-                    None
-                }
-            }
-            Type::ByRef(Mutability::Mut, inner) if names(inner, pname) => Some(format!(
-                "let tm__0 = |tm__1: {}<[i64, string]>| -> {}<i64> tm__1",
-                td.name, td.name
-            )),
-            _ => None,
-        };
-        let Some(src) = coerce else { continue };
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        if si + 1 < block.len() {
-            insert_block_probe(
-                block,
-                si + 1,
-                stmts_in,
-                Family::VarianceCoerce,
-                si,
-                &[si + 1],
-                out,
-            );
-            taken += 1;
-        }
-    }
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let Some(t) = types.of(&b.value).first() else { continue };
-        let forbidden = holds(t, &|d| {
-            matches!(d, Type::Bottom | Type::Fn(_) | Type::Error(_) | Type::ByRef(..))
-        });
-        if !concrete(t) || opaque(t) || forbidden {
-            continue;
-        }
-        let Some(u) = disjoint_prim(t) else { continue };
-        let t_str = t.resolve_tvars().to_string();
-        let u_str = Type::Primitive(u.into()).to_string();
-        let src = match taken % 3 {
-            0 => format!(
-                "type Tm__0<'a> = fn(?#x: 'a) -> i64; \
-                 let tm__0 = |tm__1: Tm__0<[{t_str}, {u_str}]>| -> Tm__0<{t_str}> tm__1"
-            ),
-            1 => format!(
-                "type Tm__0<'a> = fn(?#x: [{t_str}, {u_str}] = 'a) -> i64; \
-                 let tm__0 = |tm__1: Tm__0<{u_str}>| -> Tm__0<{t_str}> tm__1"
-            ),
-            _ => format!(
-                "type Tm__0<'a> = fn('a) -> i64; \
-                 let tm__0 = |tm__1: Tm__0<{t_str}>| -> Tm__0<[{t_str}, {u_str}]> tm__1"
-            ),
-        };
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        insert_block_probe(
-            block,
-            si,
-            stmts_in,
-            Family::VarianceCoerce,
-            si,
-            &[si, si + 1],
-            out,
-        );
-        taken += 1;
-    }
-}
-
-/// Family 15. A top-level generic lambda `let f = |.., x: 'a, ..| body`
-/// whose declared variable `'a` is unguarded (no bound other than `Any`, and not
-/// given a bound via a typedef application in `l`'s signature) gets a `?` strip
-/// over an error union holding `'a` inside a local `catch(tm__e) 0` block —
-/// cycling across (0) deferred open cell (`let tm__1 = never(); tm__1 <-
-/// error(`Tm__0); tm__1 <- x; tm__1?`), (1) direct union (`let tm__1: ['a,
-/// Error<`Tm__0>] = x; tm__1?`), and (2) deferred alias (`type Tm__0<'p> = 'p`).
-/// `bounds::strip` refuses every mode unless `'a: NoError` is declared.
-fn qop_no_error(root: &Expr, pre: &[Expr], cap: usize, out: &mut Vec<RejectProbe>) {
-    const ERROR_ADMITTING_TRAITS: [&str; 3] = ["Eq", "Ord", "Display"];
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let allows_error = |bound: &Type| match bound {
-        Type::Any | Type::Bound(Bound::Discernible | Bound::Ordered) => true,
-        Type::Ref(tr) => {
-            tr.params.is_empty()
-                && Path::basename(&tr.name.0)
-                    .is_some_and(|n| ERROR_ADMITTING_TRAITS.contains(&n))
-        }
-        _ => false,
-    };
-    let mut taken = 0usize;
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(fname), None, false) = (&b.pattern, &b.typ, b.rec)
-        else {
-            continue;
-        };
-        if writes(block, &fname.name) {
-            continue;
-        }
-        let ExprKind::Lambda(l) = &b.value.kind else { continue };
-        let LambdaBody::Expr(body) = &l.body else { continue };
-        let Some((x, tv)) = top_tvar_param(l) else { continue };
-        let unguarded = l
-            .constraints
-            .iter()
-            .filter(|(c, _)| c.name == tv.name)
-            .all(|(_, bound)| allows_error(bound));
-        let in_typedef = l
-            .args
-            .iter()
-            .filter_map(|a| a.constraint.as_ref())
-            .chain(&l.rtype)
-            .chain(&l.throws)
-            .any(|t| tvar_in_ref(t, &tv.name));
-        if !unguarded || in_typedef {
-            continue;
-        }
-        let (outer_prefix, probe_src) = match taken % 3 {
-            0 => (
-                None,
-                format!(
-                    "let tm__0 = {{ catch(tm__e) 0; let tm__1 = never(); \
-                     tm__1 <- error(`Tm__0); tm__1 <- {}; tm__1? }}",
-                    x.name
-                ),
-            ),
-            1 => (
-                None,
-                format!(
-                    "let tm__0 = {{ catch(tm__e) 0; let tm__1: ['{}, Error<`Tm__0>] = {}; \
-                     tm__1? }}",
-                    tv.name, x.name
-                ),
-            ),
-            _ => (
-                Some("type Tm__0<'p> = 'p"),
-                format!(
-                    "let tm__0 = {{ catch(tm__e) 0; let tm__1: Tm__0<'{}> = {}; \
-                     let tm__2 = never(); tm__2 <- error(`Tm__0); tm__2 <- tm__1; \
-                     tm__2? }}",
-                    tv.name, x.name
-                ),
-            ),
-        };
-        let Some(mut inner) = parse_stmts(&probe_src) else { continue };
-        inner.push(body.clone());
-        let new_body = ExprKind::Block { exprs: Arc::from_iter(inner) }.to_expr_nopos();
-        let lambda = ExprKind::Lambda(Arc::new(LambdaExpr {
-            body: LambdaBody::Expr(new_body),
-            ..(**l).clone()
-        }))
-        .to_expr_nopos();
-        let new_bind =
-            ExprKind::Bind(Arc::new(BindExpr { value: lambda, ..(**b).clone() }))
-                .to_expr(block[si].pos);
-        let prefix = match outer_prefix {
-            Some(s) => match parse_stmts(s) {
-                Some(p) => p,
-                None => continue,
-            },
-            None => Vec::new(),
-        };
-        let shift = prefix.len();
-        let mut v: LPooled<Vec<Expr>> = LPooled::take();
-        v.extend_from_slice(&block[..si]);
-        v.extend(prefix);
-        v.push(new_bind);
-        v.extend_from_slice(&block[si + 1..]);
-        let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-        out.extend(finish(Family::QopNoError, si, &cand, |back, _| {
-            vec![nth_stmt(back, si + shift).and_then(span)]
-        }));
-        taken += 1;
-    }
-    // Also exercise `?` over unguarded rigid unions on subjects that use `?`/`catch`
-    if taken < cap
-        && pre.iter().any(|e| matches!(e.kind, ExprKind::Qop { .. } | ExprKind::Catch(_)))
-    {
-        for si in spread(block.len()) {
-            if taken >= cap {
-                break;
-            }
-            let (src, expect_offset) = match taken % 3 {
-                0 => (
-                    "let tm__0 = |tm__x: 'a| { catch(tm__e) 0; let tm__1 = never(); \
-                     tm__1 <- error(`Tm__0); tm__1 <- tm__x; tm__1? }",
-                    0,
-                ),
-                1 => (
-                    "let tm__0 = |tm__x: ['a, Error<`Tm__0>]| { catch(tm__e) 0; tm__x? }",
-                    0,
-                ),
-                _ => (
-                    "type Tm__0<'p> = 'p; \
-                     let tm__0 = |tm__x: Tm__0<'a>| { catch(tm__e) 0; let tm__1 = never(); \
-                     tm__1 <- error(`Tm__0); tm__1 <- tm__x; tm__1? }",
-                    1,
-                ),
-            };
-            let Some(stmts_in) = parse_stmts(src) else { continue };
-            insert_block_probe(
-                block,
-                si,
-                stmts_in,
-                Family::QopNoError,
-                si,
-                &[si + expect_offset],
-                out,
-            );
-            taken += 1;
-        }
-    }
-}
-
-/// Family 16. Adding unexpected type arguments (`<i64>` or `<'_>`) to
-/// a trait bound (`TypeRef::check_trait_bound_params` via `Type::check_bound`
-/// and `TypeRef::check_application`): (a) mutates any existing trait bound in a
-/// lambda, typedef parameter, or impl header; (b) inserts a bounded lambda after
-/// any local `trait T` declaration; (c) adds `core::Eq<i64>` or
-/// `core::Collection<i64>` to a top-level generic lambda's constraints.
-fn trait_bound_args(root: &Expr, pre: &[Expr], cap: usize, out: &mut Vec<RejectProbe>) {
-    const BUILTIN_TRAITS: [&str; 12] = [
-        "Eq",
-        "Ord",
-        "Display",
-        "Cast",
-        "Collection",
-        "CoreCollection",
-        "Read",
-        "Write",
-        "Lines",
-        "Close",
-        "Seek",
-        "Socket",
-    ];
-    let mut local_traits: LPooled<AHashSet<&str>> = LPooled::take();
-    let mut local_types: LPooled<AHashSet<&str>> = LPooled::take();
-    for e in pre {
-        match &e.kind {
-            ExprKind::Trait(t) => {
-                local_traits.insert(t.name.as_str());
-            }
-            ExprKind::TypeDef(td) => {
-                local_types.insert(td.name.as_str());
-            }
-            _ => (),
-        }
-    }
-    let is_trait_ref = |tr: &TypeRef| {
-        tr.params.is_empty()
-            && Path::basename(&tr.name.0).is_some_and(|n| {
-                local_traits.contains(n)
-                    || (BUILTIN_TRAITS.contains(&n) && !local_types.contains(n))
-            })
-    };
-    let add_arg = |tr: &TypeRef, hole: bool| {
-        let arg = if hole { Type::Hole } else { Type::Primitive(Typ::I64.into()) };
-        Type::Ref(Gc::new(TypeRef::synthetic(
-            tr.scope.clone(),
-            tr.name.clone(),
-            GcSlice::from_iter([arg]),
-        )))
-    };
-    let mut taken = 0usize;
-    // (a) mutate existing trait bounds in lambdas, typedefs, and impl headers
-    for i in spread(pre.len()) {
-        if taken >= cap {
-            break;
-        }
-        let repl =
-            match &pre[i].kind {
-                ExprKind::Lambda(l) => {
-                    let pos = l.constraints.iter().position(
-                        |(_, tc)| matches!(tc, Type::Ref(tr) if is_trait_ref(tr)),
-                    );
-                    pos.map(|k| {
-                        let mut cs = l.constraints.to_vec();
-                        if let Type::Ref(tr) = &cs[k].1 {
-                            cs[k].1 = add_arg(tr, taken % 2 == 1);
-                        }
-                        ExprKind::Lambda(Arc::new(LambdaExpr {
-                            constraints: Arc::from_iter(cs),
-                            ..(**l).clone()
-                        }))
-                        .to_expr(pre[i].pos)
-                    })
-                }
-                ExprKind::TypeDef(td) => {
-                    let pos = td.params.iter().position(
-                        |(_, tc)| matches!(tc, Some(Type::Ref(tr)) if is_trait_ref(tr)),
-                    );
-                    pos.map(|k| {
-                        let mut ps = td.params.to_vec();
-                        if let Some(Type::Ref(tr)) = &ps[k].1 {
-                            ps[k].1 = Some(add_arg(tr, false));
-                        }
-                        ExprKind::TypeDef(Arc::new(TypeDefExpr {
-                            params: Arc::from_iter(ps),
-                            ..(**td).clone()
-                        }))
-                        .to_expr(pre[i].pos)
-                    })
-                }
-                ExprKind::Impl(im) => {
-                    let pos = im.head.constraints.iter().position(
-                        |(_, tc)| matches!(tc, Type::Ref(tr) if is_trait_ref(tr)),
-                    );
-                    pos.map(|k| {
-                        let mut cs = im.head.constraints.to_vec();
-                        if let Type::Ref(tr) = &cs[k].1 {
-                            cs[k].1 = add_arg(tr, false);
-                        }
-                        ExprKind::Impl(Arc::new(ImplExpr {
-                            head: ImplHead {
-                                constraints: Arc::from_iter(cs),
-                                ..im.head.clone()
-                            },
-                            ..(**im).clone()
-                        }))
-                        .to_expr(pre[i].pos)
-                    })
-                }
-                _ => None,
-            };
-        let Some(repl) = repl else { continue };
-        let cand = mutate::replace(root, i, &repl);
-        out.extend(finish(Family::TraitBoundArgs, i, &cand, |_, pre| {
-            vec![pre.get(i).and_then(span)]
-        }));
-        taken += 1;
-    }
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    // (b) bounded lambda after any local `trait T`
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Trait(t) = &block[si].kind else { continue };
-        if si + 1 >= block.len() {
-            continue;
-        }
-        let src = format!("let tm__0 = 'tm__a: {}<i64> |tm__x: 'tm__a| -> i64 0", t.name);
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::TraitBoundArgs,
-            si,
-            &[si + 1],
-            out,
-        );
-        taken += 1;
-    }
-    // (c) add `core::Eq<i64>` or `core::Collection<i64>` to a top-level generic lambda
-    let sizes = mutate::sizes(root);
-    let stmts = mutate::top_statements(root, &sizes);
-    for k in spread(stmts.len()) {
-        if taken >= cap {
-            break;
-        }
-        let (si, at, stmt) = stmts[k];
-        let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(_), None, false) = (&b.pattern, &b.typ, b.rec) else {
-            continue;
-        };
-        let ExprKind::Lambda(l) = &b.value.kind else { continue };
-        let Some((_, tv)) = top_tvar_param(l) else { continue };
-        let bad = match taken % 2 {
-            0 => parser::parse_type("core::Eq<i64>").ok(),
-            _ => parser::parse_type("core::Collection<i64>").ok(),
-        };
-        let Some(bad) = bad else { continue };
-        let mut cs = l.constraints.to_vec();
-        cs.push((tv.clone(), bad));
-        let lambda = ExprKind::Lambda(Arc::new(LambdaExpr {
-            constraints: Arc::from_iter(cs),
-            ..(**l).clone()
-        }))
-        .to_expr_nopos();
-        let cand = mutate::replace(root, at + 1, &lambda);
-        out.extend(finish(Family::TraitBoundArgs, at, &cand, |back, _| {
-            vec![nth_stmt(back, si).and_then(span)]
-        }));
-        taken += 1;
-    }
-}
-
-/// Whether `t` is a constructor trait (a method signature applies `self<..>`).
-fn is_hole_trait(t: &TraitExpr) -> bool {
-    fn has_self_app(ty: &Type) -> bool {
-        match ty {
-            Type::App(c, _) => matches!(&**c, Type::TVar(tv) if &*tv.name == "self"),
-            _ => {
-                let mut found = false;
-                ty.for_each_child(&mut |c| found |= has_self_app(c));
-                found
-            }
-        }
-    }
-    t.methods.iter().any(|m| {
-        m.typ.args.iter().any(|a| has_self_app(&a.typ))
-            || has_self_app(&m.typ.rtype)
-            || has_self_app(&m.typ.throws)
-    })
-}
-
-/// Family 17. Implementing a trait through a 2-hop alias to
-/// a forbidden or foreign target (`traits::resolve_target` + `check_target`):
-/// (a) mutates an existing local-trait `impl` target to a 2-hop alias to a
-/// union, `Any`, or the trait itself; (b) appends a 2-hop union `impl` after a
-/// local `trait`; (c) inserts a foreign orphan 2-hop alias impl (`core::Collection`
-/// for `Array<'_>` or `sys::io::Close` for `sys::process::Proc`) beside a
-/// top-level `type` or `mod`.
-fn alias_orphan(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut local_traits: LPooled<AHashSet<&str>> = LPooled::take();
-    for s in block.iter() {
-        if let ExprKind::Trait(t) = &s.kind
-            && !t.sealed
-        {
-            local_traits.insert(t.name.as_str());
-        }
-    }
-    let mut taken = 0usize;
-    // (a) mutate existing local-trait impl target to 2-hop forbidden alias
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Impl(im) = &block[si].kind else { continue };
-        if !im.head.params.is_empty() || !im.head.constraints.is_empty() {
-            continue;
-        }
-        let tname = im.head.trait_name.to_string();
-        if !local_traits.contains(tname.as_str()) {
-            continue;
-        }
-        let holes = im.head.target.holes();
-        let (alias_src, target_src) = match holes {
-            0 => match taken % 3 {
-                0 => (
-                    "type Tm__0 = [i64, string]; type Tm__1 = Tm__0".to_string(),
-                    "Tm__1",
-                ),
-                1 => ("type Tm__0 = Any; type Tm__1 = Tm__0".to_string(), "Tm__1"),
-                _ => (format!("type Tm__0 = {tname}; type Tm__1 = Tm__0"), "Tm__1"),
-            },
-            1 => (
-                "type Tm__0<'a> = [i64, 'a]; type Tm__1<'a> = Tm__0<'a>".to_string(),
-                "Tm__1<'_>",
-            ),
-            _ => continue,
-        };
-        let Some(aliases) = parse_stmts(&alias_src) else { continue };
-        let Ok(target) = parser::parse_type(target_src) else { continue };
-        let shift = aliases.len();
-        let new_impl = ExprKind::Impl(Arc::new(ImplExpr {
-            head: ImplHead { target, ..im.head.clone() },
-            ..(**im).clone()
-        }))
-        .to_expr(block[si].pos);
-        let mut v: LPooled<Vec<Expr>> = LPooled::take();
-        v.extend_from_slice(&block[..si]);
-        v.extend(aliases);
-        v.push(new_impl);
-        v.extend_from_slice(&block[si + 1..]);
-        let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-        let sites: Vec<usize> = (si..=si + shift).collect();
-        out.extend(finish(Family::AliasOrphan, si, &cand, |back, _| {
-            sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
-        }));
-        taken += 1;
-    }
-    // (b) 2-hop forbidden-target impl right after any local `trait T`
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Trait(t) = &block[si].kind else { continue };
-        if t.sealed || !t.supers.is_empty() || si + 1 >= block.len() {
-            continue;
-        }
-        let src = match is_hole_trait(t) {
-            true => format!(
-                "type Tm__0<'a> = [i64, 'a]; type Tm__1<'a> = Tm__0<'a>; \
-                 impl {} for Tm__1<'_> {{}}",
-                t.name
-            ),
-            false => format!(
-                "type Tm__0 = [i64, string]; type Tm__1 = Tm__0; \
-                 impl {} for Tm__1 {{}}",
-                t.name
-            ),
-        };
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::AliasOrphan,
-            si,
-            &[si + 3],
-            out,
-        );
-        taken += 1;
-    }
-    // (c) foreign orphan 2-hop alias impl beside a top-level `type` or `mod`
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let is_site =
-            matches!(block[si].kind, ExprKind::TypeDef(_) | ExprKind::Module { .. })
-                || matches!(&block[si].kind, ExprKind::Bind(b)
-                if matches!(b.value.kind, ExprKind::Module { .. }));
-        if !is_site {
-            continue;
-        }
-        let src = match taken % 2 {
-            0 => {
-                "type Tm__0<'a> = Array<'a>; type Tm__1<'a> = Tm__0<'a>; \
-                  impl core::Collection for Tm__1<'_> {}"
-            }
-            _ => {
-                "type Tm__0 = sys::process::Proc; type Tm__1 = Tm__0; \
-                  impl sys::io::Close for Tm__1 {}"
-            }
-        };
-        let Some(stmts_in) = parse_stmts(src) else { continue };
-        insert_block_probe(block, si, stmts_in, Family::AliasOrphan, si, &[si + 2], out);
-        taken += 1;
-    }
-}
-
-/// Rewrite one recursive `Type::Ref` to `tname` inside `ty` so a parameter
-/// passed as its own formal `'a` is wrapped in `Array<'a>` (expansive recursion).
-fn make_expansive(ty: &Type, tname: &str, params: &[ArcStr], done: &mut bool) -> Type {
-    if *done {
-        return ty.clone();
-    }
-    if let Type::Ref(tr) = ty
-        && Path::basename(&tr.name.0) == Some(tname)
-        && tr.params.len() == params.len()
-        && let Some(k) =
-            tr.params.iter().enumerate().position(
-                |(j, arg)| matches!(arg, Type::TVar(tv) if tv.name == params[j]),
-            )
-    {
-        *done = true;
-        let mut new_params: LPooled<Vec<Type>> = tr.params.iter().cloned().collect();
-        new_params[k] = Type::Array(Gc::new(new_params[k].clone()));
-        return Type::Ref(Gc::new(TypeRef::synthetic(
-            tr.scope.clone(),
-            tr.name.clone(),
-            GcSlice::from_iter(new_params.drain(..)),
-        )));
-    }
-    ty.cow_children(&mut |c| {
-        if *done {
-            return None;
-        }
-        let next = make_expansive(c, tname, params, done);
-        (*done).then_some(next)
-    })
-    .unwrap_or_else(|| ty.clone())
-}
-
-/// Family 18. Non-contractive and expansive forward typedef
-/// cycles (`Type::reaches_unguarded`, `typ::expansive`, `bind_sig_item`):
-/// (a) wraps a recursive parameter argument in `Array<'a>` on an existing
-/// recursive parametric typedef; (b) appends forward non-contractive or
-/// expansive typedef pairs into an existing dynamic module's `sig`; (c) inserts
-/// forward 2-hop alias non-contractive or expansive typedefs beside any
-/// top-level `type`.
-fn non_contractive(root: &Expr, pre: &[Expr], cap: usize, out: &mut Vec<RejectProbe>) {
-    let mut taken = 0usize;
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    // (a) make an existing recursive parametric typedef expansive
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::TypeDef(td) = &block[si].kind else { continue };
-        if td.params.is_empty() || td.params.iter().any(|(_, c)| c.is_some()) {
-            continue;
-        }
-        let TypeDefBody::Alias(body) = &td.body else { continue };
-        let pnames: Vec<ArcStr> =
-            td.params.iter().map(|(tv, _)| tv.name.clone()).collect();
-        let mut done = false;
-        let grown = make_expansive(body, td.name.as_str(), &pnames, &mut done);
-        if !done {
-            continue;
-        }
-        let mut v: LPooled<Vec<Expr>> = block.iter().cloned().collect();
-        v[si] = ExprKind::TypeDef(Arc::new(TypeDefExpr {
-            body: TypeDefBody::Alias(grown),
-            ..(**td).clone()
-        }))
-        .to_expr(block[si].pos);
-        let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-        out.extend(finish(Family::NonContractive, si, &cand, |back, _| {
-            vec![nth_stmt(back, si).and_then(span)]
-        }));
-        taken += 1;
-    }
-    // (b) inject forward non-contractive / expansive typedefs into an existing
-    // dynamic module's `sig`
-    for i in spread(pre.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::Module { name, value } = &pre[i].kind else { continue };
-        let ModuleKind::Dynamic { sig, source } = &**value else { continue };
-        let src = match taken % 2 {
-            0 => "type Tm__0 = Tm__1<[i64, Tm__0]>; type Tm__1<'a> = 'a",
-            _ => {
-                "type Tm__0<'a> = [`Tm__N, `Tm__C(Tm__1<Array<'a>>)]; type Tm__1<'b> = Tm__0<'b>"
-            }
-        };
-        let Some(extra) = parse_sig_items(src) else { continue };
-        let mut items = sig.items.to_vec();
-        items.extend(extra);
-        let repl = ExprKind::Module {
-            name: name.clone(),
-            value: Arc::new(ModuleKind::Dynamic {
-                sig: Sig { items: Arc::from_iter(items), ..sig.clone() },
-                source: source.clone(),
-            }),
-        }
-        .to_expr(pre[i].pos);
-        let cand = mutate::replace(root, i, &repl);
-        out.extend(finish(Family::NonContractive, i, &cand, |_, pre| {
-            vec![pre.get(i).and_then(span)]
-        }));
-        taken += 1;
-    }
-    // (c) forward 2-hop alias non-contractive / expansive cycle beside any `type`
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        if !matches!(block[si].kind, ExprKind::TypeDef(_)) {
-            continue;
-        }
-        let src = match taken % 2 {
-            0 => "type Tm__0 = Tm__1<[i64, Tm__0]>; type Tm__1<'a> = 'a",
-            _ => {
-                "type Tm__0<'a> = [`Tm__N, `Tm__C(Tm__1<Array<'a>>)]; type Tm__1<'b> = Tm__0<'b>"
-            }
-        };
-        let Some(stmts_in) = parse_stmts(src) else { continue };
-        insert_block_probe(
-            block,
-            si,
-            stmts_in,
-            Family::NonContractive,
-            si,
-            &[si, si + 1],
-            out,
-        );
-        taken += 1;
-    }
-}
-
-/// Family 19. Abstract `Cast` soundness:
-/// (a) an existing top-level 1-param `type Foo<'a> = Abstract<rep>` whose `rep`
-/// mentions `'a` gets `impl Cast for Foo<fn(i64) -> i64> {}` (rep holds a
-/// function after instantiation); (b) in a subject using `cast<..>` or
-/// `Abstract<..>`, a concrete primitive `let v = e` (unwritten, unannotated) of
-/// type `T` with disjoint primitive `U` gets a parameterized `type Tm__0<'a> =
-/// Abstract<'a>` implementing `Cast` ONLY for `Tm__0<U>`, then casts `Tm__0<T>`
-/// to `Tm__0<U>` or `[Tm__0<U>, null]` (`target_admits_abstract` +
-/// `uncastable_source`), or attempts `impl Cast for Tm__0<fn(T) -> U> {}`.
-fn abstract_cast(
-    root: &Expr,
-    pre: &[Expr],
-    types: &TypeMap,
-    cap: usize,
-    out: &mut Vec<RejectProbe>,
-) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut taken = 0usize;
-    // (a) existing parameterized abstract type + fn rep in Cast impl
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        let ExprKind::TypeDef(td) = &block[si].kind else { continue };
-        if td.params.len() != 1 || td.params[0].1.is_some() || si + 1 >= block.len() {
-            continue;
-        }
-        let TypeDefBody::Abstract(Some(rep)) = &td.body else { continue };
-        if !names(rep, &td.params[0].0.name) {
-            continue;
-        }
-        let src = format!("impl Cast for {}<fn(i64) -> i64> {{}}", td.name);
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::AbstractCast,
-            si,
-            &[si + 1],
-            out,
-        );
-        taken += 1;
-    }
-    // (b) cross-instantiation cast on subjects exercising `cast<..>` or `Abstract`
-    let has_cast_or_abs = pre.iter().any(|e| match &e.kind {
-        ExprKind::TypeCast { .. } => true,
-        ExprKind::TypeDef(td) => matches!(td.body, TypeDefBody::Abstract(_)),
-        _ => false,
-    });
-    if !has_cast_or_abs {
-        return;
-    }
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        if si + 1 >= block.len() {
-            continue;
-        }
-        let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(v), None, false) = (&b.pattern, &b.typ, b.rec) else {
-            continue;
-        };
-        if open_init(types, block, si, &b.value) || writes(&block[si + 1..], &v.name) {
-            continue;
-        }
-        let Some(t) = types.of(&b.value).first() else { continue };
-        let Some(prim) = primitive(t) else { continue };
-        let Some(u) = disjoint_prim(t) else { continue };
-        let t_str = Type::Primitive(prim.into()).to_string();
-        let u_str = Type::Primitive(u.into()).to_string();
-        let (src, expect_offset) = match taken % 3 {
-            0 => (
-                format!(
-                    "type Tm__0<'a> = Abstract<'a>; \
-                     impl Cast for Tm__0<{u_str}> {{}}; \
-                     let tm__0: Tm__0<{t_str}> = Tm__0({}); \
-                     let tm__1 = cast<Tm__0<{u_str}>>(tm__0)",
-                    v.name
-                ),
-                3,
-            ),
-            1 => (
-                format!(
-                    "type Tm__0<'a> = Abstract<'a>; \
-                     impl Cast for Tm__0<{u_str}> {{}}; \
-                     let tm__0: Tm__0<{t_str}> = Tm__0({}); \
-                     let tm__1 = cast<[Tm__0<{u_str}>, null]>(tm__0)",
-                    v.name
-                ),
-                3,
-            ),
-            _ => (
-                format!(
-                    "type Tm__0<'a> = Abstract<'a>; \
-                     impl Cast for Tm__0<fn({t_str}) -> {u_str}> {{}}"
-                ),
-                1,
-            ),
-        };
-        let Some(stmts_in) = parse_stmts(&src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::AbstractCast,
-            si,
-            &[si + 1 + expect_offset],
-            out,
-        );
-        taken += 1;
-    }
-}
-
-/// Family 20. Whole-capture (`b@ Tm__0(_)`) over a parameterized `Abstract`
-/// matched against `Any` has no single type holding every instance and must be
-/// refused at the select pattern.
-fn abstract_whole_capture(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut taken = 0usize;
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        if si + 1 >= block.len() {
-            continue;
-        }
-        if !matches!(block[si].kind, ExprKind::Bind(_) | ExprKind::TypeDef(_)) {
-            continue;
-        }
-        let src = match taken % 2 {
-            0 => {
-                "type Tm__B<'a> = Abstract<'a>; \
-                 let tm__f = |x: Any| select x { b@ Tm__B(_) => b, _ => Tm__B(i64:0) }"
-            }
-            _ => {
-                "type Tm__B<'a> = Abstract<'a>; \
-                 let tm__x: Any = Tm__B(i64:1); \
-                 let tm__r = select tm__x { b@ Tm__B(_) => b, _ => Tm__B(i64:0) }"
-            }
-        };
-        let expect_offset = if taken % 2 == 0 { 1 } else { 2 };
-        let Some(stmts_in) = parse_stmts(src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::AbstractWholeCapture,
-            si,
-            &[si + 1 + expect_offset],
-            out,
-        );
-        taken += 1;
-    }
-}
-
-/// Family 21. Partial struct pattern (`{a, ..}`) matching `Any` or an unbounded
-/// rigid type variable `'t` must be refused at the select pattern.
-fn partial_struct_any(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
-    let ExprKind::Block { exprs: block } = &root.kind else { return };
-    let mut taken = 0usize;
-    for si in spread(block.len()) {
-        if taken >= cap {
-            break;
-        }
-        if si + 1 >= block.len() {
-            continue;
-        }
-        if !matches!(block[si].kind, ExprKind::Bind(_)) {
-            continue;
-        }
-        let src = match taken % 2 {
-            0 => "let tm__ps = |x: Any| select x { {a, ..} => a, _ => i64:0 }",
-            _ => "let tm__ps = |x: 't| -> i64 select x { {a, ..} => a, _ => i64:0 }",
-        };
-        let Some(stmts_in) = parse_stmts(src) else { continue };
-        insert_block_probe(
-            block,
-            si + 1,
-            stmts_in,
-            Family::PartialStructAny,
-            si,
-            &[si + 1],
-            out,
-        );
-        taken += 1;
-    }
 }
