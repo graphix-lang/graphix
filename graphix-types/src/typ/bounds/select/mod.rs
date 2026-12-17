@@ -771,6 +771,18 @@ impl Template {
         Self { arms, at, let_pattern }
     }
 
+    // CR claude for claude: [bug/low] The missing-case message names more than is
+    // missing: the remainder is printed with its internal markers erased. `graphix
+    // --no-cache --check` at de62fb262:
+    //    |x: [`A(bool)]| select x { `A(true) => 0 }
+    // says 'nothing matches `A(bool)' where only `A(false) is unmatched;
+    //    |x: (bool, bool)| select x { (true, _) => 0, (false, true) => 1 }
+    // says (bool, bool) for (false, false);
+    //    |x: Array<i64>| select x { [] => 0, [a] => 1 }
+    // says Array<i64> for the arrays of two elements or more. An author reads it as 'no
+    // arm matches this type' and looks for a fault in arms that are right. Fix: print
+    // what is left as the patterns that would take it (`A(false), (false, false), [_,
+    // _, ..]), or say 'part of'. (paper-10)
     fn missing_case(&self, what: &impl std::fmt::Display) -> anyhow::Error {
         match &self.let_pattern {
             Some(written) => {

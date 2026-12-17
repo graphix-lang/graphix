@@ -180,6 +180,20 @@ own typed print (`f64:3.`) is untouched.
 HOF destructure leaves and the tuple fold accumulator index from
 `TUPLE_BASE`.
 
+<!-- CR claude for claude: [doc-drift/medium] This paragraph, down to 'Seq machines',
+and the lines of 'The rules in brief' that repeat it describe the rule through machinery
+the check by bounds replaced: `PendingSettle::Told`, `PendingSettle::Discernible`,
+`Type::rep_collision_tested`, `Type::rep_collision_written` and `Open::Unknown` 'judged
+at the statement's settle' are in no source file at de62fb262 (grep). The rule as built
+is in typ/cast/shape.rs (`Type::rep_collision`, `test_rep_collision`,
+`rep_collision_open`, `rep_collision_open_only`), `Type::ref_over_any` in
+typ/cast/check.rs, and in how a select's routing models a test
+(typ/bounds/select/narrow.rs: a reference passes a test for any reference type with the
+type it had, and the written type bounds the name). Rewrite these paragraphs against
+that code, or cut them down to a pointer at design/tvar_constraints.md, Select. The
+'Types' paragraph above cites `typ/cast.rs`, which is now the directory typ/cast/.
+(paper-14) -->
+
 **Open members** (x-typecheck-patterns-04/05, Eric 10-18: refuse at the
 definition). A select arm's type test against what else reaches it is
 judged again at the statement's settle with open cells read as any type

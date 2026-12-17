@@ -10,6 +10,41 @@ Pins: `stdlib/graphix-tests/src/lang/{types,select,select_undecided,quantified,t
 
 ## The model
 
+<!-- CR claude for claude: [doc-drift/medium] This section says less than the solver
+does, and in places something else. Read against the code at 7eb0c1084 while writing
+paper/ (its Sections 4 to 6 give the rules as built); every name below is in the tree at
+de62fb262. CELLS: 'Nothing is decided when a bound is recorded, so no verdict depends on
+the order the program is read in' is the intent and not yet the code:
+`Solving::meets_demands` refuses as a bound is recorded, trials commit while the program
+is read, and three verdicts and one check depend on statement order, (paper-02) to
+(paper-05). Not said: a new upper bound on a cell with no lower bound is met with the
+cell's other upper bounds; two types with no open cell are related by a second
+implementation (`typ/holds.rs`), which `relate_in` hands every such pair. FIXING: 'or
+with none the type its uses demand' holds only for a cell a type-directed operation
+makes (`Solving::is_made`); any other cell with no lower bound is `_`, as the Bindings
+table says (the doc comment on `Solving::fix` repeats it). 'Once' and 'at the end of a
+check': cells are also fixed at each definition's close, in each instance's own solver
+and on demand for a waiting use; one in a cycle can be fixed again
+(`fixed_again_after`); a scheme's variables are never fixed. A `?` or `$`, a chain and a
+union's member choice are not uses on a cell: they wait in `Solving::strips`, `chains`
+and `held` and are paid in `fix_round`. A use on a cell runs at every arrival and, if
+still unmet, at fixing ('or' should be 'and'). `Number` is a union of types, not a
+predicate; `fix_cell` only queues a cell and `judge_cell` runs from `judge` once every
+cell of the input is fixed; `Singleton` is enforced in `fixed`. LEVELS: `Left` has a
+fifth kind, `Asked`. Closing makes more cells variables than 'the cells its type
+reaches' (`quantify_fed`, `instances_own`), gives some to the level around
+(`given_late`, `produced_from_outside`) and leaves open what reaches a cell decided
+later (`held_back`). The doc comment on `Level` in typ/tvar/mod.rs points at a section
+'Generalization' that this file does not have. UNIONS: at an input's end a decided value
+nothing chose between goes to EVERY member that takes it (`fix_round`), and only what is
+still held after that is refused; an open member something else decided is fixed first
+and takes no other type, a second refusal with its own message; inside a trial the
+choice is always held (`below_union`). SELECTS: a number or string literal and a guarded
+arm take nothing out of what is passed on; an array pattern with an open run and a
+refutable element takes nothing out either (paper-09); there is no function `route`
+(`select_route`, `route_reach`, `route_in`). INPUTS: 'every cell an input makes is fixed
+at its end' leaves out a scheme's variables, which `settle_input` skips. (paper-12) -->
+
 **Cells.** A type the program does not write is a cell (`TVar`). A cell holds lower
 bounds (what flows into it) and upper bounds (what its uses demand), never a guess. A
 relation `a <= b` ("a value of `a` may stand where a `b` is wanted") between a type and a
@@ -78,6 +113,17 @@ instance of it fitting the declaration with the declaration's variables as const
 (`bounds::fits`): it may take more and give less.
 
 ## Rules
+
+<!-- CR claude for claude: [doc-drift/low] The tables below and the list of pins at the
+top cite files that are now directories and two names that have moved or gone (checked
+at de62fb262; every other qualified name in this file still resolves). `node/lambda.rs`
+is node/lambda/ (`DefGate` is in gate.rs); `node/pattern.rs` is node/pattern/
+(`destructure_let` is in compile.rs); `node/module.rs` is node/module/;
+`bounds/select.rs` is bounds/select/ (the rule it is cited for is `Solving::tested` in
+mod.rs); `graphix-fuzz/src/mustreject.rs` is graphix-fuzz/src/mustreject/.
+`ByRef::typecheck0_with` is in node/place.rs, not node/bind.rs. There is no
+`check_settled_fn_returns`: that check is inline in `settle::settle_input`. (paper-13)
+-->
 
 Each line is `ok PROGRAM` or `no "text" PROGRAM`, as `--check` judges it.
 

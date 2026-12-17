@@ -692,6 +692,31 @@ impl Solving {
     /// or shallower that decides it. What such a cell gives in turn is given
     /// as late, except where it flows directly into a bare variable of the
     /// scheme (`kept`) or a cell fed by one, which stays at its own depth.
+    // CR claude for claude: [perf/high] The check is superlinear, near cubic, in the
+    // number of generic definitions that leave a use to their instances. This runs at
+    // every definition's close and walks `self.with_uses`, every cell of the whole
+    // check that ever had a use (the list shrinks only when a trial is undone), so a
+    // close collects an entry for every use the definitions before it left open, and
+    // `push_late` dedups each by a linear `find` over what it has collected. Repro: N
+    // copies of
+    //    let fN = |r| r.id; let rN = fN({id: 1});
+    // (paper/tools/cost.py writes them), `graphix --no-cache --check`, user-mode
+    // instructions. Quick build at 7eb0c1084: 4,855 M at N=200 and 28,471 M at N=400,
+    // of which 878 M is the empty program; the build of 12-01 takes 853 M and 973 M.
+    // Debug build at de62fb262: 2,297 M, 6,993 M and 40,217 M at N=100, 200 and 400
+    // over 1,363 M for the empty program, six to seven times more for each doubling. A
+    // 1,201-line file of ordinary definitions (200 blocks from the same script) checks
+    // in 29.6 s, against 0.25 s on 12-01. Bisected (paper/tools/bisect.sh) to two
+    // commits of 12-05: c240f06bc takes N=400 from 1.2 to 13.2 billion, c6d1cc3a3 from
+    // 13.2 to 26.0. perf at N=400 has 92% of the samples under this function, 85% in
+    // `TVar::cell_addr` called from `push_late` (paper/data/profile-400-copies.txt).
+    // Nothing in the gate measures the check's cost against a program with many
+    // top-level definitions, so no test noticed; the book's examples cost 8% more than
+    // on 12-01. Fix: make a close's cost depend on the definition it closes (for
+    // example record, as a use is added, the outer cells whose uses give into each open
+    // level), dedup with a set, and pin the cost: the instructions at N and at 2N
+    // within a linear ratio, beside the nesting pins in
+    // graphix-shell/tests/deep_nesting.rs. (paper-01)
     fn given_late(&mut self, depth: u32, kept: &Cells) -> SmallVec<[(TVar, TVar); 4]> {
         let mut late: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
         let push_late = |late: &mut SmallVec<[(TVar, TVar); 4]>, c: TVar, w: &TVar| {

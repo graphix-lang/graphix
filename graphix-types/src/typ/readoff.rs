@@ -676,6 +676,28 @@ impl Type {
     /// This type with its open cells read by the bounds they hold
     /// ([the module](self)); `held` are the cells of the definition the
     /// type is shown in, which stand for themselves.
+    // CR claude for claude: [bug/medium] The type shown for an inferred function can be
+    // one the check does not honour: the parts of a parameter that a select pattern
+    // binds are shown as `Any`, and the result loses the variable that ties it to them.
+    // REPL at de62fb262 (the `-:` line; the language server's hover prints through the
+    // same `display_type`):
+    //    let k = |s| select s { `A(w) => w + 1, `B(v) => v }
+    // is shown as fn(s: [`A(Any), `B(Any)]) -> i64, yet k(`A("s")) is refused (i64 does
+    // not contain string) and k(`B("s")) is a string: `let x: i64 = k(`B("s"))` is
+    // refused.
+    //    let t = |s| select s { (a, b) => a }     shown fn(s: (Any, Any)) -> _
+    //    let i = |s| select s { `B(v) => v }      shown fn(s: `B(Any)) -> _
+    // give a result of `_`, the type with no values, to functions that return a part of
+    // their argument.
+    //    let area = |s| select s { `Circle(r) => 3.14 * r * r, `Rect(w, h) => w * h }
+    // is shown with `-> f64`, while area(`Rect(2, 3)) is [i64, f64]: `let x: f64 =
+    // area(`Rect(2, 3))` is refused. Without the select the same body reads right: `|w,
+    // h| w * h` is fn<'a: Number + Singleton>(w: 'a, h: 'a) -> 'a. Also `|x| x(x)` is
+    // shown as fn(x: fn('a) -> 'b) -> 'b, and f(|y| y) is refused as an infinite type.
+    // Not traced to a line: the cells a select's pattern binds in an unannotated
+    // parameter are where the reading goes wrong. Fix: a variable that stands on both
+    // sides of the arrow is kept and named, and a part read as a bound shows the bound
+    // the check enforces; pin the four as REPL transcripts. (paper-08)
     pub fn read_off(&self, held: &[TVar]) -> Type {
         let mut reading = Reading {
             graph: Graph::default(),

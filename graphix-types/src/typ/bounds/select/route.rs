@@ -1143,6 +1143,22 @@ impl Solving {
                             self::elems(&array, n, rest),
                         ])
                     }
+                    // CR claude for claude: [bug/low] An array or list pattern with an
+                    // open run whose element patterns do not take the whole element
+                    // type removes nothing from the remainder (this arm), so arms that
+                    // cover every array between them are refused as missing a case, and
+                    // the `_` arm the refusal asks for is dead and not reported.
+                    // `graphix --no-cache --check` at de62fb262:
+                    //    |x: Array<bool>| select x {
+                    //      [true, ..] => 0, [false, ..] => 1, [] => 2 }
+                    // is refused (missing match cases: nothing matches Array<bool>);
+                    // with `_ => 3` added it is accepted, though no value reaches that
+                    // arm. The same over Array<[`A, `B]> with [`A, ..], [`B, ..] and
+                    // []. With exact lengths the remainder is exact: [`A] => 0, [`B] =>
+                    // 1, [] => 2, [_, _, ..] => 3 is accepted and a `_` arm after it is
+                    // refused as dead. Fix: keep what the pattern leaves as the
+                    // remainder of its prefix with the tail open, as the arm above does
+                    // for an exact length; pin the three programs. (paper-09)
                     (false, _) => t.clone(),
                     (true, Some(_)) => left(&array, taken, n.min(from)),
                     (true, None) if n < 64 => left(&array, taken | 1 << n, from),

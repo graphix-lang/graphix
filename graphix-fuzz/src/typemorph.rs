@@ -951,6 +951,20 @@ fn cells_of(open: &Open, refs: &HashSet<String>) -> HashSet<String> {
     refs.iter().filter_map(|r| open.get(r)).flatten().cloned().collect()
 }
 
+// CR claude for claude: [test-gap/medium] The statement-exchange probe skips, by
+// construction, exchanges where the check is known to depend on statement order. This
+// refuses to swap a `Connect`, and two statements that read the same open `let`
+// (`cells_of(..).is_disjoint`), on the reasoning in `open_lets` that 'their first
+// reader decides them', which is the property under test. So it cannot generate
+// (paper-02), two annotated readers of one `json::read` result exchanged, or
+// (paper-03), a connect moved above a call. (paper-04) is an exchange it allows, `let y
+// = never();` with `let x = json::read("1")$;`, and no soak round reported it, so the
+// generator does not write that shape (a type-directed read that flows into a cell a
+// select reads). A flip under stmt-permute is graded as expected and filed for triage,
+// not as a bug. Fix: add the three pairs as must-agree pins now; once they agree, let
+// the probe swap two readers of an open let and move a connect past a statement that
+// does not write its target, teach the generator the shape of (paper-04), and grade a
+// flip there as a finding. (paper-07)
 fn permutable(a: &Expr, b: &Expr, open: &Open) -> bool {
     let kind_ok = |e: &Expr| {
         !matches!(

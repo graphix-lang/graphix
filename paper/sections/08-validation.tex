@@ -183,7 +183,10 @@ Whether that tail is the price of non-erased types, or of a schedule we have not
 got right, is the question we would most like someone to answer; the three programs
 of Section~\ref{sec:fixing-order} suggest that at least part of it is the second.
 Those three programs were found by reading, not by the fuzzer. It has a probe that
-exchanges statements, but the probe leaves alone two statements that read the same
-undecided binding and never moves a write, on the reasoning that the first reader of
-such a binding decides it. That is exactly where the three pairs differ: the probe
-was built around the order dependence it might have found.
+exchanges two adjacent statements, but the probe leaves alone two statements that read
+the same undecided binding and never moves a write, on the reasoning that the first
+reader of such a binding decides it. That is exactly where the first two pairs
+differ: the probe was built around the order dependence it might have found. The
+third pair comes down to an exchange the probe does make, of the \gx{let} of
+\gx{y} with the \gx{let} of \gx{x}; no soak round reported it, so the generator
+does not write a type-directed read that flows into a binding a select reads.

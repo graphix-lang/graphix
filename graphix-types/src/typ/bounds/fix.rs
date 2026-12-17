@@ -676,6 +676,16 @@ impl Solving {
 
     /// One round of [`Self::fix_scope`]; true if it fixed a cell. With
     /// `force`, what is left is fixed whatever still waits.
+    // CR claude for claude: [risk/low] Under `Order::Free` the pending uses that feed
+    // each other are paid in list order (held choices, strips and chains by position,
+    // selects by id; `swap_remove` moves entries), and a cell a paid use fixes refuses
+    // a later value that does not fit, so a verdict could depend on the order the uses
+    // were registered in. Not shown: I found no program whose verdict changes with it
+    // and did not search hard. Three other dependences on statement order are shown,
+    // (paper-02), (paper-03) and (paper-04). Either show that `Free` cannot change a
+    // verdict, or give it a canonical order (source position), and say which in
+    // design/tvar_constraints.md, whose rule row records 'in whatever order is left'.
+    // (paper-06)
     fn fix_round(
         &mut self,
         env: &Env,
@@ -1297,6 +1307,25 @@ impl Solving {
         ensure_sufficient(|| self.fix_cell(env, v)).map_err(|e| self.placed_at(v, e))
     }
 
+    // CR claude for claude: [bug/medium] What a cell is fixed to depends on which of
+    // two cells a fixing pass starts first, so a verdict depends on the order of two
+    // `let`s. A type-directed cell `x` (a json::read result) flows into a plain cell
+    // `y`. `y` counts as made through its feeder, so `fix_round` puts both in
+    // `made_other` and starts them in `self.cells` order. `y` first: `x` is undecided
+    // and says nothing, `y` has no flows, and the made case of the match on `flows`
+    // gives it the meet of what is asked of it. `x` first: it is fixed from its own
+    // demand and `y` takes that as a flow. `graphix --no-cache --check` at de62fb262:
+    //    let y = never(); let x = json::read("1")$;
+    //    let r = select y { i64 as n => 0, string as s => 1 };
+    //    let a: i64 = x; y <- x; r
+    // is accepted, though only an i64 flows into `y` and the string arm is dead. With
+    // the first two lets exchanged it is refused (pattern string will never match:
+    // nothing reaches it; the value is i64), the verdict a plain writer gets (the `x <-
+    // 1` case under Select in design/tvar_constraints.md). The builds of the merge and
+    // of 12-01 accept both orders. Fix: order the two by the flow between them
+    // (`settled` fixes a decided feeder first; an undecided type-directed feeder should
+    // go first too, or `y` wait as `deferred` makes a join cell wait), and pin both
+    // orders. See (paper-02). (paper-04)
     fn fix_cell(&mut self, env: &Env, v: &TVar) -> Result<()> {
         if v.is_bound()
             || v.is_rigid()
@@ -2114,6 +2143,21 @@ impl Solving {
     /// Validate that an unmade empty cell's written upper bounds have a
     /// non-empty compatible meet and that at least one member of that meet
     /// satisfies its predicates.
+    // CR claude for claude: [bug/medium] This check is not monotone in the program's
+    // writes: it sees what is asked through a cell above only while that cell is
+    // unbound or bottom, and whether it is depends on the pass of `fix_round` that
+    // fixed it. `graphix --no-cache --check` at de62fb262:
+    //    let v = never(); let c = never(); c <- v;
+    //    let p: i64 = c; let q: string = v; 0
+    // is refused (a value here is used as string and as i64, and no value is both).
+    // With `c <- 1;` added after `c <- v;` it is accepted, though `v` is still asked to
+    // be an i64, through `c`, and a string. With `c <- json::read("1")$;` added as well
+    // it is refused again. In the second program `c` has a decided flow and is fixed to
+    // i64 in the `ready_flowing` pass before `v` is checked; in the third `c` waits
+    // behind the undecided read and `v` is checked first. Fix: judge `v` against what
+    // is asked of the cells it flows into whether or not they are fixed yet (a fixed
+    // cell's type asks as much as its upper bounds did), and pin the three programs.
+    // See (paper-02). (paper-05)
     fn check_unmade_empty(&mut self, env: &Env, v: &TVar) -> Result<Type> {
         let va = v.cell_addr();
         if self.empty_above.as_ref().is_some_and(|ea| ea.contains(&va)) {
