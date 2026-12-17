@@ -1,0 +1,1158 @@
+use super::{
+    def::{BodyShare, LambdaDef},
+    gate::capture_names,
+};
+use crate::{
+    AddrSet, BindId, CompileCtx, Gc, Node, NodeView,
+    effects::LambdaFacts,
+    env::{Env, Lexical},
+    expr::{Arg, At, Expr, ExprId, ExprKind, LambdaBody, ModPath},
+    fusion,
+    ide::ExprTypeSite,
+    image::{self, ImageDecoder},
+    node::{pattern::StructPatternNode, select::ArmDiscriminants},
+    stack::ensure_sufficient,
+    typ::{FnType, ResolvedRef, TVar, Type, bounds, tvar::current_level},
+};
+use ahash::{AHashMap, AHashSet};
+use anyhow::{Result, bail};
+use arcstr::ArcStr;
+use bytes::{Buf, BufMut};
+use compact_str::CompactString;
+use netidx_core::{
+    pack::{Pack, PackError, encode_varint},
+    path::Path,
+};
+use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::sync::{Arc as SArc, OnceLock, Weak};
+use triomphe::Arc;
+
+/// Cached ground substitution of a [`DefTable`] for its last concrete
+/// top-level instance signature (zero open cells, no trait bounds in `def`).
+#[derive(Debug)]
+pub(super) struct GroundInstance {
+    signature: Gc<FnType>,
+    own: AHashMap<usize, TVar>,
+    ftypes: AHashMap<ExprId, Gc<FnType>>,
+}
+
+/// What a definition's check settled, by the expression id of each node
+/// of its body: an instance takes its types from here instead of checking
+/// again. An id two nodes share has no row.
+#[derive(Debug, Default)]
+pub struct DefTable {
+    /// Only closed rows may share discriminants across substitutions.
+    discriminants: Mutex<AHashMap<ExprId, Option<Arc<ArmDiscriminants>>>>,
+    ground: Mutex<Option<SArc<GroundInstance>>>,
+    pub(super) types: AHashMap<ExprId, Type>,
+    pub(super) ftypes: AHashMap<ExprId, Gc<FnType>>,
+    /// What a node derives beside its own type, in the order the node
+    /// lists it: a select's arm predicates and pattern binds, a catch's
+    /// error binds, what a `?` or `$` strips.
+    aux: AHashMap<ExprId, Box<[Type]>>,
+    /// The types the check gave the names of the formals taken apart, in
+    /// the formals' order, each in [`StructPatternNode::ids`] order.
+    formals: Box<[Type]>,
+    /// The table of each lambda literal of the body, by its id.
+    pub(super) lambdas: AHashMap<ExprId, SArc<DefTable>>,
+    /// The typedefs the rows name, owned here: a block's is in the env
+    /// only while the block compiles, and the registry of block types
+    /// holds it weakly.
+    typedefs: Vec<SArc<ResolvedRef>>,
+    /// The body's own effect facts (`analysis::def_body_facts`), which
+    /// every definition this table types starts from.
+    pub(super) facts: LambdaFacts,
+    /// The body's calls through its own parameters, and the enclosing
+    /// definitions' parameters it calls, by definition and position, which
+    /// an instance resolves to its own formals (`ParamCalls`).
+    pub(super) calls_own: bool,
+    pub(super) calls_captured: Box<[(ExprId, u32)]>,
+    pub(super) captures: Box<[Captured]>,
+    /// The rows of the labeled defaults' nodes, which `settle_open` leaves
+    /// open: a call's bind narrows them by its own view of the label. Only
+    /// the definition's check reads it.
+    defaults: AHashSet<ExprId>,
+    /// Under a check by bounds, the copy of a generic binding's scheme
+    /// each call site through a read of it took, by the address of the
+    /// scheme's cell each copies: an instance's call is an instance of
+    /// that copy as the instance has it. Not imaged: a restored
+    /// definition's calls find their instances' types again.
+    copies: AHashMap<ExprId, Box<[(usize, TVar)]>>,
+    /// Which parameters the body's text writes, by position
+    /// ([`Self::written`]): read off the body by its first instance.
+    written: OnceLock<Box<[bool]>>,
+    /// The binding each `Ref` in the definition's check names, recorded
+    /// only under `CFlag::CheckOnly` for `record_expr_types`. Not imaged.
+    ref_binds: AHashMap<ExprId, BindId>,
+}
+
+impl Drop for DefTable {
+    fn drop(&mut self) {
+        if self.lambdas.is_empty() {
+            return;
+        }
+        let mut work: LPooled<Vec<SArc<DefTable>>> = LPooled::take();
+        work.extend(self.lambdas.drain().map(|(_, t)| t));
+        while let Some(t) = work.pop() {
+            if let Ok(mut inner) = SArc::try_unwrap(t) {
+                work.extend(inner.lambdas.drain().map(|(_, child)| child));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, netidx_derive::Pack)]
+pub(super) struct Captured {
+    up: u32,
+    path: ModPath,
+    name: CompactString,
+}
+
+impl Captured {
+    pub(super) fn new(scope: &ModPath, binding: ModPath, name: CompactString) -> Self {
+        let common = Path::parts(&scope.0)
+            .zip(Path::parts(&binding.0))
+            .take_while(|(a, b)| a == b)
+            .count();
+        Self {
+            up: (Path::levels(&scope.0) - common) as u32,
+            path: ModPath::from_iter(Path::parts(&binding.0).skip(common)),
+            name,
+        }
+    }
+
+    pub(super) fn id(&self, env: &Lexical, scope: &ModPath) -> Option<BindId> {
+        let base = Path::dirnames(&scope.0).rev().nth(self.up as usize)?;
+        let mut path: LPooled<String> = LPooled::take();
+        let scope = if &*self.path.0 == "/" {
+            base
+        } else {
+            path.push_str(base.trim_end_matches('/'));
+            path.push_str(&self.path.0);
+            path.as_str()
+        };
+        env.binds.get(scope).and_then(|bs| bs.get(&self.name)).copied()
+    }
+}
+
+/// One instance's cell map, shared with the lambdas its body defines:
+/// their own instances read the enclosing body's cells through it.
+pub(super) type Known = SArc<Mutex<AHashMap<usize, TVar>>>;
+
+/// What a definition's instances substitute: its table and, for a lambda
+/// defined in an instance, the enclosing instance's map, through which
+/// the table's cells of the enclosing definition are renamed first.
+#[derive(Debug, Clone)]
+pub struct Tables {
+    pub(super) table: SArc<DefTable>,
+    pub(super) outer: Option<Known>,
+}
+
+/// Which rows of a [`DefTable`] a walk takes.
+enum RowsOf<'a> {
+    /// Every row, the formals' included.
+    All,
+    /// The rows of these nodes.
+    Nodes(&'a AHashSet<ExprId>),
+}
+
+impl RowsOf<'_> {
+    fn has(&self, id: &ExprId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nodes(ids) => ids.contains(id),
+        }
+    }
+}
+
+/// Each name the formals taken apart bind, in [`DefTable::formals`] order:
+/// a formal that is one name is the signature's, and has no row.
+fn for_taken_apart(formals: &[StructPatternNode], f: &mut impl FnMut(BindId)) {
+    for p in formals.iter().filter(|p| p.single_bind_id().is_none()) {
+        p.ids(&mut |id| f(id))
+    }
+}
+
+impl DefTable {
+    fn with(
+        types: AHashMap<ExprId, Type>,
+        ftypes: AHashMap<ExprId, Gc<FnType>>,
+        aux: AHashMap<ExprId, Box<[Type]>>,
+        formals: Box<[Type]>,
+        lambdas: AHashMap<ExprId, SArc<DefTable>>,
+        typedefs: Vec<SArc<ResolvedRef>>,
+        facts: LambdaFacts,
+        calls_own: bool,
+        calls_captured: Box<[(ExprId, u32)]>,
+        captures: Box<[Captured]>,
+    ) -> Self {
+        Self {
+            discriminants: Mutex::default(),
+            ground: Mutex::default(),
+            types,
+            ftypes,
+            aux,
+            formals,
+            lambdas,
+            typedefs,
+            facts,
+            calls_own,
+            calls_captured,
+            captures,
+            defaults: AHashSet::default(),
+            copies: AHashMap::default(),
+            written: OnceLock::new(),
+            ref_binds: AHashMap::default(),
+        }
+    }
+
+    /// Which of `argspec`'s parameters `body` writes via `<-` or `&mut`.
+    pub(super) fn written(&self, argspec: &[Arg], body: &Expr) -> &[bool] {
+        self.written.get_or_init(|| {
+            let written = crate::node::writes::written_formal_names(argspec, body);
+            argspec
+                .iter()
+                .map(|a| {
+                    let mut hit = false;
+                    a.pattern.with_names(&mut |n| hit |= written.contains(n.as_str()));
+                    hit
+                })
+                .collect()
+        })
+    }
+
+    /// Every type the table's rows hold but the signatures'.
+    pub(super) fn rows(&self) -> impl Iterator<Item = &Type> {
+        let aux = self.aux.values().flat_map(|ts| ts.iter());
+        self.types.values().chain(aux).chain(self.formals.iter())
+    }
+
+    /// Every type the table holds: its rows, then each function type's
+    /// parts, with whether the part is a constraint.
+    fn for_each_type(&self, f: &mut impl FnMut(&Type, bool)) {
+        for t in self.rows() {
+            f(t, false)
+        }
+        for ft in self.ftypes.values() {
+            ft.for_each_part(&mut |t, constraint| f(t, constraint));
+        }
+    }
+
+    /// The check of `body`, whose typedefs are in `env`: every type
+    /// reference a row holds is resolved there now, so no instance looks
+    /// a name up by a scope only this check had (an image relocates the
+    /// ids a block's scope is named by, never the names). The body's own
+    /// binds are in `checked`, the check's environment.
+    pub(super) fn record(
+        body: &Node,
+        formals: &[StructPatternNode],
+        def_env: &Lexical,
+        checked: &Env,
+        facts: LambdaFacts,
+        calls_own: bool,
+        calls_captured: Box<[(ExprId, u32)]>,
+        captures: &mut AHashSet<(ModPath, CompactString)>,
+        record_binds: bool,
+    ) -> Self {
+        let mut table = Self::default();
+        table.facts = facts;
+        table.calls_own = calls_own;
+        table.calls_captured = calls_captured;
+        table.add_rows(body, checked, record_binds, &mut |n| {
+            capture_names(n, def_env, checked, captures)
+        });
+        let mut taken: LPooled<Vec<Type>> = LPooled::take();
+        for_taken_apart(formals, &mut |id| {
+            taken.push(checked.by_id.get(&id).map_or(Type::Bottom, |b| b.typ.clone()))
+        });
+        table.formals = Box::from_iter(taken.drain(..));
+        table.seed_and_own(def_env, checked, RowsOf::All);
+        table
+    }
+
+    /// Fill every name the rows `of` hold, in the definition's environment
+    /// (a block's own types through the registry of block types), and own
+    /// what they name.
+    fn seed_and_own(&mut self, def_env: &Lexical, checked: &Env, of: RowsOf) {
+        let mut env = checked.clone();
+        env.lexical = def_env.clone();
+        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut defs: LPooled<AHashMap<usize, SArc<ResolvedRef>>> = LPooled::take();
+        for r in self.typedefs.drain(..) {
+            defs.insert(SArc::as_ptr(&r) as usize, r);
+        }
+        self.for_each_row(&of, &mut |t| {
+            t.seed_refs_seen(&env, &mut seen);
+            t.named_defs(&mut cells, &mut defs)
+        });
+        self.typedefs.extend(defs.drain().map(|(_, r)| r));
+    }
+
+    /// Every type the rows `of` hold, signatures' parts included.
+    fn for_each_row(&self, of: &RowsOf, f: &mut impl FnMut(&Type)) {
+        for (_, t) in self.types.iter().filter(|(id, _)| of.has(id)) {
+            f(t)
+        }
+        for (_, ts) in self.aux.iter().filter(|(id, _)| of.has(id)) {
+            ts.iter().for_each(&mut *f)
+        }
+        for (_, ft) in self.ftypes.iter().filter(|(id, _)| of.has(id)) {
+            ft.for_each_part(&mut |t, _| f(t))
+        }
+        if let RowsOf::All = of {
+            self.formals.iter().for_each(&mut *f)
+        }
+    }
+
+    /// The rows of the definition's labeled defaults as its check
+    /// compiled them: a call's bind types its default from them, as an
+    /// instance types its body.
+    pub(super) fn record_defaults(
+        &mut self,
+        defaults: &[Node],
+        def_env: &Lexical,
+        checked: &Env,
+        record_binds: bool,
+    ) {
+        let mut ids: LPooled<AHashSet<ExprId>> = LPooled::take();
+        for n in defaults {
+            self.add_rows(n, checked, record_binds, &mut |n| {
+                ids.insert(n.spec().id);
+            });
+        }
+        if !ids.is_empty() {
+            self.seed_and_own(def_env, checked, RowsOf::Nodes(&ids));
+            self.defaults.extend(ids.drain());
+        }
+    }
+
+    /// A row for each node of the tree at `root`, `visit`ing each; an id
+    /// two nodes share has none.
+    fn add_rows(
+        &mut self,
+        root: &Node,
+        checked: &Env,
+        record_binds: bool,
+        visit: &mut impl FnMut(&Node),
+    ) {
+        let mut shared: LPooled<AHashSet<ExprId>> = LPooled::take();
+        fusion::for_each_node(root, &mut |n| {
+            visit(n);
+            let id = n.spec().id;
+            if self.types.insert(id, n.typ().clone()).is_some() {
+                shared.insert(id);
+            }
+            match n.view() {
+                NodeView::Ref(r) if record_binds => {
+                    self.ref_binds.insert(id, r.id);
+                }
+                NodeView::CallSite(cs) => {
+                    if let Some(ft) = cs.ftype.as_ref() {
+                        self.ftypes.insert(id, ft.clone());
+                    }
+                    if let Some(copies) = cs.copies() {
+                        let pairs = copies.iter().map(|(a, v)| (*a, v.clone()));
+                        self.copies.insert(id, pairs.collect());
+                    }
+                }
+                NodeView::Lambda(l) => {
+                    let def = l.def_value().downcast_ref::<LambdaDef>();
+                    if let Some(t) = def.and_then(|d| d.table.get()) {
+                        self.lambdas.insert(id, t.table.clone());
+                    }
+                }
+                NodeView::Select(s) => {
+                    self.aux.insert(id, s.aux_types(checked));
+                }
+                NodeView::Catch(c) => {
+                    self.aux.insert(id, c.aux_types(checked));
+                }
+                NodeView::Bind(b) if b.pattern.single_bind_id().is_none() => {
+                    self.aux.insert(id, b.aux_types(checked));
+                }
+                NodeView::Qop(q) => {
+                    self.aux.insert(id, Box::new([q.strip.removed()]));
+                }
+                _ => (),
+            }
+        });
+        for id in shared.drain() {
+            self.types.remove(&id);
+            self.ftypes.remove(&id);
+            self.lambdas.remove(&id);
+            self.aux.remove(&id);
+            self.copies.remove(&id);
+            self.ref_binds.remove(&id);
+        }
+    }
+
+    fn own_typedefs(&mut self) {
+        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut defs: LPooled<AHashMap<usize, SArc<ResolvedRef>>> = LPooled::take();
+        for r in self.typedefs.drain(..) {
+            defs.insert(SArc::as_ptr(&r) as usize, r);
+        }
+        self.for_each_type(&mut |t, _| t.named_defs(&mut cells, &mut defs));
+        self.typedefs.extend(defs.drain().map(|(_, r)| r));
+    }
+
+    /// The table an image carries for `tables`: a lambda an instance
+    /// defined has its rows specialized through the enclosing instance's map
+    /// already, as its instances read them.
+    pub(super) fn imaged(tables: &Tables) -> SArc<DefTable> {
+        match &tables.outer {
+            None => tables.table.clone(),
+            Some(outer) => {
+                let mut map = outer.lock().clone();
+                SArc::new(tables.table.specialized(&mut map))
+            }
+        }
+    }
+
+    fn specialized(&self, known: &mut AHashMap<usize, TVar>) -> DefTable {
+        ensure_sufficient(|| {
+            let spec_t = |t: &Type, known: &mut AHashMap<usize, TVar>| {
+                if bounds::scheme(t) {
+                    bounds::specialize(t, known)
+                } else {
+                    t.rename_with(known)
+                }
+            };
+            let spec_ft = |ft: &Gc<FnType>, known: &mut AHashMap<usize, TVar>| {
+                let t = Type::Fn(ft.clone());
+                match &spec_t(&t, known) {
+                    Type::Fn(ft) => ft.clone(),
+                    _ => unreachable!("specializing a function type"),
+                }
+            };
+            let types =
+                self.types.iter().map(|(id, t)| (*id, spec_t(t, known))).collect();
+            let ftypes =
+                self.ftypes.iter().map(|(id, ft)| (*id, spec_ft(ft, known))).collect();
+            let aux = self
+                .aux
+                .iter()
+                .map(|(id, ts)| (*id, ts.iter().map(|t| spec_t(t, known)).collect()))
+                .collect();
+            let formals = self.formals.iter().map(|t| spec_t(t, known)).collect();
+            let lambdas = self
+                .lambdas
+                .iter()
+                .map(|(id, t)| (*id, SArc::new(t.specialized(known))))
+                .collect();
+            let mut table = DefTable::with(
+                types,
+                ftypes,
+                aux,
+                formals,
+                lambdas,
+                self.typedefs.clone(),
+                self.facts,
+                self.calls_own,
+                self.calls_captured.clone(),
+                self.captures.clone(),
+            );
+            table.ref_binds = self.ref_binds.clone();
+            table.own_typedefs();
+            table
+        })
+    }
+
+    /// This table with an enclosing definition's cells renamed through
+    /// `known`, its lambdas' tables included, which name them too.
+    pub(super) fn renamed(&self, known: &AHashMap<usize, TVar>) -> DefTable {
+        ensure_sufficient(|| {
+            let mut table = DefTable::with(
+                self.types.iter().map(|(id, t)| (*id, t.rename_with(known))).collect(),
+                self.ftypes
+                    .iter()
+                    .map(|(id, ft)| (*id, Gc::new(ft.rename_with(known))))
+                    .collect(),
+                self.aux
+                    .iter()
+                    .map(|(id, ts)| {
+                        (*id, ts.iter().map(|t| t.rename_with(known)).collect())
+                    })
+                    .collect(),
+                self.formals.iter().map(|t| t.rename_with(known)).collect(),
+                self.lambdas
+                    .iter()
+                    .map(|(id, t)| (*id, SArc::new(t.renamed(known))))
+                    .collect(),
+                self.typedefs.clone(),
+                self.facts,
+                self.calls_own,
+                self.calls_captured.clone(),
+                self.captures.clone(),
+            );
+            let rename = |v: &TVar| rename_tvar(known, v);
+            table.copies = self
+                .copies
+                .iter()
+                .map(|(id, cs)| (*id, cs.iter().map(|(a, v)| (*a, rename(v))).collect()))
+                .collect();
+            table.ref_binds = self.ref_binds.clone();
+            table.own_typedefs();
+            table
+        })
+    }
+
+    pub(super) fn record_expr(
+        &self,
+        e: &Expr,
+        share: Option<&BodyShare>,
+        seen: &mut AHashSet<ExprId>,
+        out: &mut Vec<ExprTypeSite>,
+    ) {
+        ensure_sufficient(|| {
+            if let Some(t) = self.types.get(&e.id) {
+                out.push(ExprTypeSite {
+                    ori: e.ori.clone(),
+                    pos: e.pos,
+                    end: e.end.get(),
+                    typ: t.snapshot(),
+                    cell: matches!(t, Type::TVar(_)),
+                    bind: self.ref_binds.get(&e.id).copied(),
+                });
+            }
+            if let ExprKind::Lambda(lam) = &e.kind {
+                if let Some(inner_table) = self.lambdas.get(&e.id) {
+                    let inner_share =
+                        share.and_then(|s| s.lock().literals.get(&e.id).cloned());
+                    for a in lam.args.iter() {
+                        if let Some(d) = a.kind.default() {
+                            inner_table.record_expr(d, inner_share.as_ref(), seen, out);
+                        }
+                    }
+                    if let LambdaBody::Expr(body) = &lam.body {
+                        inner_table.record_expr(body, inner_share.as_ref(), seen, out);
+                    }
+                }
+                return;
+            }
+            if let Some(lowered) =
+                share.and_then(|s| s.lock().lowerings.get(&e.id).cloned())
+                && seen.insert(e.id)
+            {
+                self.record_expr(&lowered, share, seen, out);
+                return;
+            }
+            e.for_each_child(&mut |c| self.record_expr(c, share, seen, out));
+        })
+    }
+
+    fn image_encode(
+        table: &SArc<DefTable>,
+        buf: &mut impl BufMut,
+    ) -> Result<(), PackError> {
+        let key = SArc::as_ptr(table) as usize;
+        image::object_encode(
+            &key,
+            |k| (*k, table.clone()),
+            |e| &mut e.ext::<image::Compiled>().def_tables,
+            buf,
+            |buf| {
+                encode_varint(table.types.len() as u64, buf);
+                for (id, t) in table.types.iter() {
+                    id.encode(buf)?;
+                    t.encode(buf)?;
+                }
+                encode_varint(table.ftypes.len() as u64, buf);
+                for (id, ft) in table.ftypes.iter() {
+                    id.encode(buf)?;
+                    (**ft).encode(buf)?;
+                }
+                encode_varint(table.aux.len() as u64, buf);
+                for (id, ts) in table.aux.iter() {
+                    id.encode(buf)?;
+                    encode_varint(ts.len() as u64, buf);
+                    for t in ts.iter() {
+                        t.encode(buf)?;
+                    }
+                }
+                encode_varint(table.formals.len() as u64, buf);
+                for t in table.formals.iter() {
+                    t.encode(buf)?;
+                }
+                encode_varint(table.lambdas.len() as u64, buf);
+                for (id, l) in table.lambdas.iter() {
+                    id.encode(buf)?;
+                    Self::image_encode(l, buf)?;
+                }
+                encode_varint(table.typedefs.len() as u64, buf);
+                for r in table.typedefs.iter() {
+                    image::resolved_encode(r, buf)?;
+                }
+                encode_varint(table.captures.len() as u64, buf);
+                for capture in &table.captures {
+                    capture.encode(buf)?;
+                }
+                table.facts.encode(buf)?;
+                table.calls_own.encode(buf)?;
+                encode_varint(table.calls_captured.len() as u64, buf);
+                for (source, i) in table.calls_captured.iter() {
+                    source.encode(buf)?;
+                    i.encode(buf)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn image_decode(buf: &mut impl Buf) -> Result<SArc<DefTable>, PackError> {
+        graphix_types::image::with_decode_depth(|| {
+            ensure_sufficient(|| {
+                image::foreign_decode(
+                    buf,
+                    |sub| {
+                        let n = image::count_decode(sub)?;
+                        let mut types = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            types.insert(ExprId::decode(sub)?, Type::decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut ftypes = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            ftypes.insert(
+                                ExprId::decode(sub)?,
+                                Gc::new(FnType::decode(sub)?),
+                            );
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut aux = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            let id = ExprId::decode(sub)?;
+                            let m = image::count_decode(sub)?;
+                            let mut ts = Vec::with_capacity(image::prealloc(m));
+                            for _ in 0..m {
+                                ts.push(Type::decode(sub)?);
+                            }
+                            aux.insert(id, ts.into_boxed_slice());
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut formals = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            formals.push(Type::decode(sub)?);
+                        }
+                        let formals = formals.into_boxed_slice();
+                        let n = image::count_decode(sub)?;
+                        let mut lambdas = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            lambdas
+                                .insert(ExprId::decode(sub)?, Self::image_decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut typedefs = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            typedefs.push(image::resolved_decode(sub)?);
+                        }
+                        let n = image::count_decode(sub)?;
+                        let mut captures = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            captures.push(Pack::decode(sub)?);
+                        }
+                        let captures = captures.into_boxed_slice();
+                        let facts = LambdaFacts::decode(sub)?;
+                        let calls_own = bool::decode(sub)?;
+                        let n = image::count_decode(sub)?;
+                        let mut calls_captured = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            calls_captured
+                                .push((ExprId::decode(sub)?, u32::decode(sub)?));
+                        }
+                        let calls_captured = calls_captured.into_boxed_slice();
+                        Ok(SArc::new(DefTable::with(
+                            types,
+                            ftypes,
+                            aux,
+                            formals,
+                            lambdas,
+                            typedefs,
+                            facts,
+                            calls_own,
+                            calls_captured,
+                            captures,
+                        )))
+                    },
+                    |b| Self::image_decode(b),
+                )
+            })
+        })
+    }
+}
+
+/// A definition's check tables as an image writes them, `None` for a
+/// definition with none. Captures are written eagerly beside the lazy
+/// table reference so cycle-0 `Lambda::update` does not force uncalled
+/// definitions to decode their `DefTable`.
+pub(crate) fn tables_encode(
+    tables: Option<&Tables>,
+    buf: &mut impl BufMut,
+) -> Result<(), PackError> {
+    match tables {
+        None => Ok(buf.put_u8(0)),
+        Some(t) => {
+            buf.put_u8(1);
+            encode_varint(t.table.captures.len() as u64, buf);
+            for capture in &t.table.captures {
+                capture.encode(buf)?;
+            }
+            DefTable::image_encode(&DefTable::imaged(t), buf)
+        }
+    }
+}
+
+/// A restored definition's tables are read from the image by its first
+/// instance; its captures are read eagerly for cycle-0 `Lambda::update`.
+pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> {
+    if !buf.has_remaining() {
+        return Err(PackError::BufferShort);
+    }
+    match buf.get_u8() {
+        0 => Ok(DefTables::default()),
+        1 => {
+            let n = image::count_decode(buf)?;
+            let mut captures = Vec::with_capacity(image::prealloc(n));
+            for _ in 0..n {
+                captures.push(Pack::decode(buf)?);
+            }
+            let ord = image::object_ref(buf)?;
+            let decoder =
+                image::decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
+            Ok(DefTables {
+                tables: OnceLock::new(),
+                imaged: Some((decoder, ord)),
+                imaged_captures: Some(captures.into_boxed_slice()),
+            })
+        }
+        _ => Err(PackError::UnknownTag),
+    }
+}
+
+pub(super) fn decode_lazy<T: Clone + Send + Sync + 'static>(
+    imaged: &(Weak<Mutex<ImageDecoder>>, u32),
+    full: impl FnOnce(&mut &[u8]) -> Result<T, PackError>,
+) -> Result<Option<T>, PackError> {
+    let (decoder, ord) = imaged;
+    image::decode_lazy_with(decoder, || image::foreign_at(*ord, full))
+}
+
+/// A definition's check tables: set by its check, or, for a definition
+/// restored from an image, read from it when an instance first asks.
+#[derive(Debug, Default)]
+pub struct DefTables {
+    tables: OnceLock<Tables>,
+    imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
+    imaged_captures: Option<Box<[Captured]>>,
+}
+
+impl DefTables {
+    pub(crate) fn get(&self) -> Option<&Tables> {
+        if let Some(t) = self.tables.get() {
+            return Some(t);
+        }
+        let imaged = self.imaged.as_ref()?;
+        match decode_lazy(imaged, |b| DefTable::image_decode(b)) {
+            Ok(Some(table)) => self.set(Tables { table, outer: None }),
+            Ok(None) => (),
+            Err(e) => log::error!("a restored definition's tables did not decode: {e:?}"),
+        }
+        self.tables.get()
+    }
+
+    pub(super) fn captures(&self) -> Option<&[Captured]> {
+        if let Some(c) = self.imaged_captures.as_deref() {
+            return Some(c);
+        }
+        self.tables.get().map(|t| &*t.table.captures)
+    }
+
+    pub(crate) fn set(&self, tables: Tables) {
+        let _ = self.tables.set(tables);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.tables.get().is_some()
+    }
+}
+
+/// An instance's view of its definition's [`DefTable`]: each row
+/// instantiated through one cell map, which starts from the definition's
+/// signature unified with the instance's.
+#[derive(Debug, Clone)]
+pub struct InstanceTypes {
+    pub(super) tables: Tables,
+    pub(super) known: Known,
+    pub(super) ground: Option<SArc<GroundInstance>>,
+}
+
+/// The copy the instance at `instance` holds of each open cell of its
+/// definition's signature `def`, by the cell's address, fixed by the
+/// instance's type: a scheme's cells, or where no check made `def` generic
+/// the cells a definition owns ([`bounds::instance_of_owned`]). `None`
+/// when the instance's signature does not hold the definition's.
+fn instance_cells(
+    ctx: &CompileCtx,
+    def: &Gc<FnType>,
+    instance: &Gc<FnType>,
+    leaves: &[ArcStr],
+) -> Option<AHashMap<usize, TVar>> {
+    let def = Type::Fn(def.clone());
+    let at = Type::Fn(instance.clone());
+    let fit = match bounds::scheme(&def) {
+        true => bounds::instance(&ctx.env, &def, &at, leaves),
+        false => bounds::instance_of_owned(&ctx.env, &def, &at, leaves),
+    };
+    fit.inspect_err(|e| bounds::debug(|| format!("instance of {def} at {at}: {e:#}")))
+        .ok()
+}
+
+/// Resolve `v` through `known`, following `TVar` binding chains (e.g.
+/// contracted pass-through cells) so each hop checks `known`.
+fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {
+    let mut cur = v.clone();
+    loop {
+        if let Some(hit) = known.get(&cur.cell_addr()) {
+            return hit.clone();
+        }
+        match &cur.binding() {
+            Some(Type::TVar(next)) if !next.same_cell(&cur) => cur = next.clone(),
+            _ => return cur,
+        }
+    }
+}
+
+/// Compose an enclosing instance's cell map `outer` with this instance's
+/// `own` map so every nested lookup and `specialize` sees both without
+/// mutating `outer`.
+fn compose_known(outer: Option<&Known>, mut own: AHashMap<usize, TVar>) -> Known {
+    if let Some(outer) = outer {
+        let outer = outer.lock();
+        for (&addr, tv) in outer.iter() {
+            let target = own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
+            own.entry(addr).or_insert(target);
+        }
+    }
+    SArc::new(Mutex::new(own))
+}
+
+/// Whether a concrete top-level signature is safe to memoize across
+/// activations: ground, with no nested function provenance (`lambda_ids`) or
+/// abstract types whose core-trait impls can change across dynamic loads.
+fn cacheable_ground_signature(env: &Env, ft: &FnType) -> bool {
+    !ft.has_unbound()
+        && ft.args.iter().all(|a| !a.typ.holds_fn(env) && !a.typ.holds_abstract(env))
+        && ft.vargs.as_ref().is_none_or(|v| !v.holds_fn(env) && !v.holds_abstract(env))
+        && !ft.rtype.holds_fn(env)
+        && !ft.rtype.holds_abstract(env)
+        && !ft.throws.holds_fn(env)
+        && !ft.throws.holds_abstract(env)
+}
+
+impl InstanceTypes {
+    /// The types of `def`'s default of the label `name`, at `root`, as its
+    /// check recorded them, each open cell its definition owns copied.
+    /// Where the check was by bounds they are the scheme's, and the
+    /// default's are those of the instance `site` calls.
+    pub(crate) fn of_default(
+        ctx: &CompileCtx,
+        def: &LambdaDef,
+        name: &ArcStr,
+        root: ExprId,
+        site: Option<&FnType>,
+    ) -> Result<Self> {
+        // a default the compile rewrites (a seq, a trait method named as a
+        // value) has its rows at the rewrite's root
+
+        let root = {
+            let shared = def.shared.get().lock();
+            let mut id = root;
+            for _ in 0..64 {
+                let Some(e) = shared.lowerings.get(&id) else { break };
+                let mut cur = e;
+                while let ExprKind::Fresh(c) | ExprKind::SeqAwait(c) = &cur.kind {
+                    cur = c;
+                }
+                if cur.id == id {
+                    break;
+                }
+                id = cur.id;
+            }
+            id
+        };
+        match def.table.get() {
+            Some(tables) if tables.table.types.contains_key(&root) => {
+                let own = site
+                    .and_then(|site| {
+                        let site = Gc::new(site.clone());
+                        instance_cells(ctx, &def.typ, &site, std::slice::from_ref(name))
+                    })
+                    .unwrap_or_default();
+                let known = compose_known(tables.outer.as_ref(), own);
+                Ok(Self { tables: tables.clone(), known, ground: None })
+            }
+            _ => bail!(
+                "the default of #{name}, which its definition's check recorded no types of"
+            ),
+        }
+    }
+
+    /// `None` when the instance's signature does not hold the
+    /// definition's: a type-system bug, which `instance_types` refuses.
+    pub(super) fn new(
+        ctx: &CompileCtx,
+        tables: Tables,
+        def: &Gc<FnType>,
+        instance: &Gc<FnType>,
+    ) -> Option<Self> {
+        if tables.outer.is_none() && cacheable_ground_signature(&ctx.env, instance) {
+            let hit = tables
+                .table
+                .ground
+                .lock()
+                .as_ref()
+                .filter(|g| {
+                    g.signature.explicit_throws == instance.explicit_throws
+                        && g.signature.eq_with_defs_in(instance, &ctx.env)
+                })
+                .cloned();
+            if let Some(ground) = hit {
+                let known = compose_known(None, ground.own.clone());
+                return Some(Self { tables, known, ground: Some(ground) });
+            }
+            let own = instance_cells(ctx, def, instance, &[])?;
+            let ground = (!own.is_empty()
+                && own.values().all(|v| !Type::TVar(v.clone()).has_unbound())
+                && {
+                    let mut cells: LPooled<AddrSet> = LPooled::take();
+                    let mut traits = SmallVec::new();
+                    Type::Fn(def.clone()).named_traits(&mut cells, &mut traits);
+                    traits.is_empty()
+                })
+            .then(|| {
+                let mut ftypes = AHashMap::with_capacity(tables.table.ftypes.len());
+                for (&id, ft) in tables.table.ftypes.iter() {
+                    let t = Type::Fn(ft.clone());
+                    let all_in_own = bounds::cells_in(&t)
+                        .iter()
+                        .all(|c| own.contains_key(&c.cell_addr()));
+                    if !all_in_own {
+                        continue;
+                    }
+                    let mut tmp = own.clone();
+                    if let Type::Fn(ref inst) =
+                        bounds::instantiate_through(&t, current_level(), &mut tmp)
+                    {
+                        let resolved = match inst.resolve_tvars_opt() {
+                            Some(r) => Gc::new(r),
+                            None => inst.clone(),
+                        };
+                        if !resolved.has_unbound() {
+                            ftypes.insert(id, resolved);
+                        }
+                    }
+                }
+                let g = SArc::new(GroundInstance {
+                    signature: instance.clone(),
+                    own: own.clone(),
+                    ftypes,
+                });
+                *tables.table.ground.lock() = Some(g.clone());
+                g
+            });
+            let known = compose_known(None, own);
+            return Some(Self { tables, known, ground });
+        }
+        let own = instance_cells(ctx, def, instance, &[])?;
+        let known = compose_known(tables.outer.as_ref(), own);
+        Some(Self { tables, known, ground: None })
+    }
+
+    /// The types of an instance a call builds through a read of a generic
+    /// binding, at the copy of the scheme the read took, which the check
+    /// fixed: no second solve need find them again. `None` where the
+    /// read's scheme is not the definition's own (a val's declaration is
+    /// another).
+    pub(super) fn copied(
+        table: &SArc<DefTables>,
+        def: &Gc<FnType>,
+        copies: &AHashMap<usize, TVar>,
+    ) -> Option<Self> {
+        let tables = table.get()?;
+        let sig = Type::Fn(def.clone());
+        if !bounds::cells_in(&sig).iter().all(|c| copies.contains_key(&c.cell_addr())) {
+            return None;
+        }
+        // a copy the check left open is no instance's types
+        if copies.values().any(|v| !bounds::cells_in(&Type::TVar(v.clone())).is_empty()) {
+            return None;
+        }
+        let known = compose_known(tables.outer.as_ref(), copies.clone());
+        Some(Self { tables: tables.clone(), known, ground: None })
+    }
+
+    /// A row read from this definition's check, instantiated through this
+    /// instance's composed cell map.
+    pub(super) fn instance_of(&self, t: &Type) -> Type {
+        // a row a check by bounds made holds scheme cells: the instance's
+        // own, or those of a generic definition inside it
+        if bounds::scheme(t) {
+            return bounds::specialize(t, &mut self.known.lock());
+        }
+        bounds::instantiate_through(t, current_level(), &mut self.known.lock())
+    }
+
+    /// The type of the node at `id` as its definition's check left it,
+    /// over the definition's own variables.
+    pub(crate) fn definitions(&self, id: ExprId) -> Option<&Type> {
+        self.tables.table.types.get(&id)
+    }
+
+    /// The type the definition's check settled for the node at `id`.
+    pub(crate) fn typ(&mut self, id: ExprId) -> Option<Type> {
+        let t = self.tables.table.types.get(&id)?;
+        Some(self.instance_of(t))
+    }
+
+    /// Bind `typ`, a node's own type, to the row for `id`
+    /// ([`Type::take_row`]); false when there is none, or when an open
+    /// cell of `typ` found no part of it, and the caller derives the
+    /// type. A node of an instance can be born knowing a type its
+    /// definition's check widened (`d.domain` born `string` where the
+    /// check unified it with a formal's `[Array<i64>, string]`): the
+    /// instance's knowledge stands where either holds the other, and the
+    /// instance is refused where a closed born type and a closed row are
+    /// disjoint.
+    pub(crate) fn settle(
+        &mut self,
+        ctx: &CompileCtx,
+        spec: &Expr,
+        typ: &Type,
+    ) -> Result<bool> {
+        self.settle_in(&ctx.env, spec.id, typ).at(spec)
+    }
+
+    pub(super) fn settle_in(
+        &mut self,
+        env: &Env,
+        id: ExprId,
+        typ: &Type,
+    ) -> Result<bool> {
+        let Some(row) = self.typ(id) else { return Ok(false) };
+        let born_closed = !typ.has_unbound();
+        if !typ.take_row(&row) {
+            return Ok(false);
+        }
+        if born_closed
+            && !row.has_unbound()
+            && !row.contains(env, typ)?
+            && !typ.contains(env, &row)?
+        {
+            return crate::format_with_flags(crate::PrintFlag::DerefTVars, || {
+                bail!(
+                    "a node of an instance is {typ} where its definition's check settled {row}"
+                )
+            });
+        }
+        Ok(true)
+    }
+
+    /// What the node at `id` derived beside its own type, in its order
+    /// ([`DefTable::aux`]).
+    /// The copy of a generic binding's scheme the definition's call site
+    /// at `id` took, as this instance has it: each cell, the scheme's and
+    /// the copy's, through the enclosing instance's map, then this one's
+    /// (a scheme the body defines is the instance's own copy of it).
+    pub(crate) fn call_copies(&mut self, id: ExprId) -> Option<AHashMap<usize, TVar>> {
+        let pairs = self.tables.table.copies.get(&id)?.clone();
+        let mut out = AHashMap::default();
+        for (addr, d) in pairs.iter() {
+            let _ = self.instance_of(&Type::TVar(d.clone()));
+            let known = self.known.lock();
+            let key = known.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
+            let v = rename_tvar(&known, d);
+            // a copy this instance has not settled is no instance's types
+            if !bounds::cells_in(&Type::TVar(v.clone())).is_empty() {
+                return None;
+            }
+            out.insert(key, v);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn aux(&mut self, id: ExprId) -> Option<SmallVec<[Type; 8]>> {
+        let ts = self.tables.table.aux.get(&id)?;
+        Some(ts.iter().map(|t| self.instance_of(t)).collect())
+    }
+
+    /// Give each name the instance's formals taken apart bind its row
+    /// ([`DefTable::formals`]).
+    pub(super) fn take_formals(
+        &self,
+        env: &Env,
+        formals: &[StructPatternNode],
+    ) -> Result<()> {
+        let mut rows = self.tables.table.formals.iter();
+        let mut short = false;
+        for_taken_apart(formals, &mut |id| match rows.next() {
+            None => short = true,
+            Some(row) => {
+                if let Some(b) = env.by_id.get(&id) {
+                    b.typ.take_row(&self.instance_of(row));
+                }
+            }
+        });
+        if short || rows.next().is_some() {
+            bail!("BUG: an instance's formals and its definition's rows differ")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arm_discriminants(
+        &self,
+        id: ExprId,
+        arg: ExprId,
+        arms: usize,
+    ) -> Option<Arc<ArmDiscriminants>> {
+        let table = &self.tables.table;
+        table
+            .discriminants
+            .lock()
+            .entry(id)
+            .or_insert_with(|| {
+                let scrutinee = table.types.get(&arg)?;
+                let predicates = table.aux.get(&id)?;
+                if scrutinee.has_unbound() || predicates.iter().any(Type::has_unbound) {
+                    return None;
+                }
+                Some(Arc::new(ArmDiscriminants::new(scrutinee.clone(), arms)))
+            })
+            .clone()
+    }
+
+    /// The signature the definition's check settled for the call at `id`.
+    pub(crate) fn ftype(&mut self, id: ExprId) -> Option<Gc<FnType>> {
+        if let Some(ft) = self.ground.as_ref().and_then(|g| g.ftypes.get(&id)) {
+            return Some(ft.clone());
+        }
+        let ft = self.tables.table.ftypes.get(&id)?;
+        let t = Type::Fn(ft.clone());
+        match &bounds::instantiate_through(&t, current_level(), &mut self.known.lock()) {
+            Type::Fn(ft) => Some(match ft.resolve_tvars_opt() {
+                Some(r) => Gc::new(r),
+                None => ft.clone(),
+            }),
+            t => unreachable!("a signature's instance is {t}"),
+        }
+    }
+
+    /// The tables of the lambda literal at `id` of this instance's body.
+    pub(crate) fn lambda(&self, id: ExprId) -> Option<Tables> {
+        let table = self.tables.table.lambdas.get(&id)?.clone();
+        Some(Tables { table, outer: Some(self.known.clone()) })
+    }
+}

@@ -1,0 +1,1319 @@
+use super::{
+    Arg, ArgKey, ArgMap, ArgStage, CallSite, Callee, StaticCallTarget,
+    defaults::{Join, Judge, KeptImpls, checked_default},
+    lambda_literal, static_builtin,
+};
+use crate::{
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, FnArgIdentity, Gc, GcSlice,
+    LambdaId, Node, NodeView, ResolvingLambda, Scope, analysis, bailat, dbgenv,
+    effects::RecursionKind,
+    env::TraitMethodRef,
+    expr::{At, Expr, ExprId},
+    fusion,
+    node::{
+        NOP, Nop,
+        bind::Ref,
+        collection::CollectionIntrinsic,
+        error::join_raised,
+        lambda::{DefKind, DefOrigin, InstanceTypes, LambdaDef, same_parameters},
+        solving,
+    },
+    profile::{self, Phase},
+    stack::ensure_sufficient,
+    typ::{
+        FnArgKind, FnArgType, FnType, TVar, Type,
+        bounds::{self, Use},
+        tvar::{AtLevel, InTask, Level, current_level, new_task},
+    },
+    wrap,
+};
+use ahash::AHashMap;
+use anyhow::{Context, Result, bail};
+use arcstr::ArcStr;
+use compact_str::format_compact;
+use enumflags2::BitFlags;
+use indexmap::map::Entry as ArgEntry;
+use netidx_value::Value;
+use nohash::IntSet;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{
+    cell::RefCell,
+    hash::{BuildHasher, Hash, Hasher},
+    mem,
+    sync::LazyLock,
+};
+use triomphe::Arc as TArc;
+
+static EMPTY_COPIES: LazyLock<TArc<AHashMap<usize, TVar>>> =
+    LazyLock::new(|| TArc::new(AHashMap::default()));
+
+fn share_copies(m: AHashMap<usize, TVar>) -> TArc<AHashMap<usize, TVar>> {
+    if m.is_empty() { EMPTY_COPIES.clone() } else { TArc::new(m) }
+}
+
+/// What an instance registers for its body's check: its fn-typed formals
+/// bound to the lambdas its arguments are, and keyed by definition and
+/// position (`CompileCtx::instance_fn_params`), with what each key held.
+#[derive(Default)]
+pub(super) struct FnParams {
+    binds: LPooled<Vec<BindId>>,
+    formals: SmallVec<[((ExprId, u32), Option<BindId>); 4]>,
+    args: SmallVec<[BindId; 4]>,
+    /// The arguments' bindings the instance binds statically, which the
+    /// site holds ([`CallSite::hold_static`]).
+    pub(super) held: SmallVec<[BindId; 2]>,
+}
+
+thread_local! {
+    static DEFERRED_TAIL_LOOPS: RefCell<Vec<SmallVec<[analysis::TailLoops; 2]>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct DeferredTailLoopsFrame;
+
+impl DeferredTailLoopsFrame {
+    pub(super) fn enter() -> Self {
+        DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().push(SmallVec::new()));
+        Self
+    }
+
+    pub(super) fn finish(self) -> SmallVec<[analysis::TailLoops; 2]> {
+        let out = DEFERRED_TAIL_LOOPS.with(|s| s.borrow_mut().pop().unwrap_or_default());
+        mem::forget(self);
+        out
+    }
+}
+
+impl Drop for DeferredTailLoopsFrame {
+    fn drop(&mut self) {
+        DEFERRED_TAIL_LOOPS.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+
+fn record_deferred_tail_loops(due: analysis::TailLoops) {
+    DEFERRED_TAIL_LOOPS.with(|s| {
+        if let Some(frame) = s.borrow_mut().last_mut() {
+            frame.push(due);
+        }
+    });
+}
+
+fn fn_def_fingerprint(
+    def: &LambdaDef,
+    ctx: &CompileCtx,
+    stack: &mut SmallVec<[LambdaId; 4]>,
+) -> u64 {
+    ensure_sufficient(|| {
+        let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
+        def.source.hash(&mut h);
+        def.captured_ids(&mut |id| {
+            let mut hash_def = |cap_def: &LambdaDef| {
+                if let Some(pos) = stack.iter().position(|x| *x == cap_def.id) {
+                    1u8.hash(&mut h);
+                    pos.hash(&mut h);
+                } else {
+                    stack.push(cap_def.id);
+                    let sub = fn_def_fingerprint(cap_def, ctx, stack);
+                    stack.pop();
+                    2u8.hash(&mut h);
+                    sub.hash(&mut h);
+                }
+            };
+            if !ctx.rebinds(id)
+                && let Some(cap_def) = ctx
+                    .bind_to_lambda
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+            {
+                hash_def(cap_def);
+            } else if let Some(lid) = ctx.fn_forward_resolutions.get(&id).copied() {
+                if let Some(cap_def) =
+                    ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>())
+                {
+                    hash_def(cap_def);
+                } else {
+                    3u8.hash(&mut h);
+                    lid.hash(&mut h);
+                }
+            } else if ctx.env.by_id.get(&id).is_some_and(|b| b.typ.is_function(&ctx.env))
+            {
+                4u8.hash(&mut h);
+                id.hash(&mut h);
+            }
+        });
+        h.finish()
+    })
+}
+
+/// Fit a site's arguments to its signature: a placeholder for each
+/// defaulted label it omits; a missing or unknown label, or a wrong
+/// positional count, is refused.
+fn fill_omitted(args: &mut ArgMap, ftype: &FnType) -> Result<()> {
+    for arg in ftype.args.iter() {
+        if let FnArgKind::Labeled { name, default } = &arg.kind {
+            match args.entry(ArgKey::Named(name.clone())) {
+                ArgEntry::Occupied(_) => (),
+                ArgEntry::Vacant(e) if default.is_some() => {
+                    let nop = Nop::new(arg.typ.clone());
+                    e.insert(Arg::new(
+                        BindId::new(),
+                        Some(nop),
+                        ArgStage::Placeholder,
+                        NOP.clone(),
+                    ));
+                }
+                ArgEntry::Vacant(_) => {
+                    bail!("missing required argument {name}: the function is {ftype}")
+                }
+            }
+        }
+    }
+    for key in args.keys() {
+        if let ArgKey::Named(name) = key
+            && !ftype.args.iter().any(|a| a.label() == Some(name))
+        {
+            bail!("unknown labeled argument {name}: the function is {ftype}")
+        }
+    }
+    let required = ftype.args.iter().filter(|a| a.is_positional()).count();
+    let provided = args.keys().filter(|k| matches!(k, ArgKey::Positional(_))).count();
+    if provided < required {
+        bail!(
+            "missing required argument: expected {required} positional, received \
+             {provided}: the function is {ftype}"
+        )
+    }
+    if provided > required && ftype.vargs.is_none() {
+        bail!(
+            "too many positional arguments, expected {required}, received {provided}: \
+             the function is {ftype}"
+        )
+    }
+    Ok(())
+}
+
+/// A `Ref` to `arg`'s id, typed and placed by its node, else by `typ`.
+fn arg_ref(ctx: &mut CompileCtx, top_id: ExprId, arg: &Arg, typ: &Type) -> Node {
+    let (typ, spec) = match &arg.node {
+        Some(n) => (n.typ().clone(), arg.spec.clone()),
+        None => (typ.clone(), NOP.clone()),
+    };
+    Ref::new(ctx, arg.id, typ, top_id, spec)
+}
+
+impl CallSite {
+    /// Build the site's argument references for `f`, compiling the
+    /// defaults it omits.
+    pub(super) fn prepare_bind(
+        &mut self,
+        ctx: &mut CompileCtx,
+        scope: &Scope,
+        flags: BitFlags<CFlag>,
+        f: &LambdaDef,
+        kept: KeptImpls<'_>,
+    ) -> Result<()> {
+        let mut flags = flags;
+        flags.remove(CFlag::WarnUnhandled);
+        self.clear_prepared_bind(ctx);
+        let formals = f.typ.args.iter().zip(f.argspec.iter());
+        for ((farg, argspec), key) in formals.zip(ArgKey::of_formals(&f.typ.args)) {
+            if let Some(arg) = self.args.get(&key) {
+                let r = arg_ref(ctx, self.top_id, arg, &farg.typ);
+                self.arg_refs.push(r);
+                continue;
+            }
+            let ArgKey::Named(name) = &key else { bail!("missing required {key}") };
+            if !farg.kind.has_default() {
+                bail!("BUG: in bind missing required argument {name}")
+            }
+            let Some(expr) = argspec.kind.default() else {
+                bail!("expected default value")
+            };
+            let default_node = self.checked_default(
+                ctx,
+                flags,
+                scope,
+                f,
+                name,
+                expr,
+                self.ftype.as_deref(),
+                kept,
+                Judge::Bind,
+                None,
+            )?;
+            let typ = default_node.typ().clone();
+            let id = BindId::new();
+            let spec = TArc::new(default_node.spec().clone());
+            self.arg_refs.push(Ref::new(ctx, id, typ, self.top_id, spec.clone()));
+            self.args
+                .insert(key, Arg::new(id, Some(default_node), ArgStage::Compiled, spec));
+        }
+        if f.typ.vargs.is_some() {
+            let positional = f.typ.args.iter().filter(|a| a.is_positional()).count();
+            for key in ArgKey::variadic(positional) {
+                let Some(arg) = self.args.get(&key) else { break };
+                let r = arg_ref(ctx, self.top_id, arg, &Type::Bottom);
+                self.arg_refs.push(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// `f`'s default for the labeled argument `name` as this site sees
+    /// it: compiled in `f`'s environment under the site's handlers, and
+    /// checked against the site's view of the parameter, else, where the
+    /// site's fn type hides the label, `f`'s own parameter as that type
+    /// instantiates it; `join` meets it with the site's view of the
+    /// parameter, else it is checked against it.
+    #[allow(clippy::too_many_arguments)]
+    fn checked_default(
+        &self,
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        scope: &Scope,
+        f: &LambdaDef,
+        name: &ArcStr,
+        expr: &Expr,
+        site: Option<&FnType>,
+        kept: KeptImpls<'_>,
+        judge: Judge,
+        join: Option<&mut Join<'_>>,
+    ) -> Result<Node> {
+        let entered = ctx.enter_default(f.id, name);
+        let node = checked_default(
+            ctx,
+            flags,
+            scope,
+            self.top_id,
+            f,
+            name,
+            expr,
+            site,
+            None,
+            kept,
+            judge,
+            join,
+        );
+        if entered {
+            ctx.leave_default(f.id, name)
+        }
+        node
+    }
+
+    /// The signature this site's instance of `f` runs with where the
+    /// site's `view` lists other parameters than `f`'s (`None`: the view):
+    /// a call's copy of `f`'s fitted to it, each label the view hides
+    /// holding the default this site compiled for it and the defaults of
+    /// the functions that default holds.
+    pub(super) fn instance_signature(
+        &self,
+        ctx: &mut CompileCtx,
+        view: &FnType,
+        f: &LambdaDef,
+    ) -> Result<Option<FnType>> {
+        // an argument that is no value says nothing of its parameter: the
+        // definition's own type for it stands, which a collection's
+        // callback is built from
+        let silent = view.args.iter().any(|a| matches!(a.typ, Type::Bottom));
+        if same_parameters(view, &f.typ) && !silent {
+            return Ok(None);
+        }
+        let fitted = crate::node::lambda::fit_callee(ctx, view, &f.typ)?;
+        let mut flags = self.flags;
+        flags.remove(CFlag::WarnUnhandled);
+        for farg in fitted.args.iter() {
+            let Some(name) = farg.label() else { continue };
+            if view.args.iter().any(|a| a.label() == Some(name)) {
+                continue;
+            }
+            if let Some(node) = self
+                .args
+                .get(&ArgKey::Named(name.clone()))
+                .filter(|a| a.stage.is_default())
+                .and_then(|a| a.node.as_ref())
+            {
+                wrap!(node, farg.typ.check_contains(&ctx.env, node.typ()))?;
+            }
+        }
+        Ok(Some(fitted))
+    }
+
+    fn init_prepared_bind(
+        &mut self,
+        ctx: &mut CompileCtx,
+        scope: &Scope,
+        f: &LambdaDef,
+        mode: BindMode<'_>,
+    ) -> Result<Box<dyn Apply>> {
+        f.instantiate(scope, ctx, &mut self.arg_refs, mode, self.top_id)
+    }
+
+    /// Elaborate the omitted defaults in `env`, their definition's.
+    pub(super) fn typecheck_static_defaults(
+        &mut self,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
+        kept: KeptImpls<'_>,
+    ) -> Result<()> {
+        let mut env = def.env.called_in(&self.scope.load);
+        kept.apply(ctx, &mut env);
+        ctx.with_restored(env, |ctx| {
+            for (key, arg) in self.args.iter_mut() {
+                if arg.stage.is_default()
+                    && let Some(node) = arg.node.as_mut()
+                {
+                    let label = match key {
+                        ArgKey::Named(name) => Some(name),
+                        _ => None,
+                    };
+                    let entered = label.filter(|l| ctx.enter_default(def.id, l));
+                    let res = wrap!(node, node.typecheck1(ctx));
+                    if let Some(l) = entered {
+                        ctx.leave_default(def.id, l)
+                    }
+                    res?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn instance_ftype(&self) -> Option<FnType> {
+        self.callee.apply().map(|apply| apply.typ().resolve_tvars())
+    }
+
+    /// Re-read the bound instance's resolved ftype into `static_target`.
+    /// `None` when no apply is bound.
+    fn refresh_static_ftype(&mut self) -> Option<FnType> {
+        let ftype = self.instance_ftype()?;
+        if let Some(target) = &mut self.static_target {
+            target.ftype = Gc::new(ftype.clone());
+        }
+        Some(ftype)
+    }
+
+    /// The resolution half of `typecheck1`, run under the caller's cell
+    /// protection so it unwinds on every error path.
+    fn typecheck1_resolve(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
+        if let Some(lowered) = self.try_static_resolve(ctx)? {
+            return Ok(Some(lowered));
+        }
+        self.refresh_static_ftype();
+        Ok(None)
+    }
+
+    fn setup_static_bind(
+        &mut self,
+        ctx: &mut CompileCtx,
+        scope: &Scope,
+        flags: BitFlags<CFlag>,
+        f: &LambdaDef,
+    ) -> Result<(Box<dyn Apply>, FnType)> {
+        let _profile = profile::phase(Phase::StaticBind);
+        self.prepare_bind(ctx, scope, flags, f, KeptImpls::Current)?;
+        if self.ftype.is_none() {
+            bail!("statically resolving an untyped call site: {}", self.spec)
+        }
+        let site_ftype = self.ftype.as_ref().unwrap().resolve_tvars();
+        let (instance_ftype, fitted) =
+            match self.instance_signature(ctx, &site_ftype, f)? {
+                Some(fitted) => (fitted.resolve_tvars(), true),
+                None => (site_ftype, false),
+            };
+        // a call through a read of a generic binding is an instance of the
+        // copy the read took, as the check fixed it
+        let copies = self.copies.clone().filter(|_| !fitted);
+        let apply = self.init_prepared_bind(
+            ctx,
+            scope,
+            f,
+            BindMode::Static { instance: &instance_ftype, copies: copies.as_ref() },
+        )?;
+        let instance_ftype = apply.typ().as_ref().clone();
+
+        Ok((apply, instance_ftype))
+    }
+
+    /// Pre-bind this CallSite to a statically known `LambdaDef` at compile
+    /// time, replacing the lazy bind `update()` would run. Idempotent.
+    pub fn resolve_static(
+        &mut self,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
+    ) -> Result<()> {
+        if matches!(self.callee, Callee::Static { .. }) || self.static_target.is_some() {
+            return Ok(());
+        }
+        // a site its own omitted default's elaboration reaches stays
+        // dynamic: elaborating it would elaborate that default again
+        let labels = self.omitted_labels(def);
+        if labels.iter().any(|l| ctx.default_in_check(def.id, l)) {
+            return Ok(());
+        }
+        self.resolve_static_entered(ctx, def)
+    }
+
+    /// [`Self::resolve_static`] outside the checks of its omitted
+    /// defaults.
+    fn resolve_static_entered(
+        &mut self,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
+    ) -> Result<()> {
+        // A site reached while an instantiation with the same fn-arg
+        // identity and parameter types is resolving is a self-call and
+        // shares that instance; distinct parameter types bind statically up
+        // to the reentry depth cap, falling back to a lazy dynamic edge past
+        // the cap.
+        let identity = self.fn_arg_identity(ctx);
+        match ctx.resolving(def.id, &identity, self.ftype.as_deref()) {
+            crate::ResolvingMatch::Same(active) => {
+                let scope = self.scope.clone();
+                self.prepare_bind(ctx, &scope, self.flags, def, KeptImpls::Current)?;
+                self.typecheck_static_defaults(ctx, def, KeptImpls::Current)?;
+                if self.ftype.is_none() {
+                    bail!("statically resolving an untyped call site: {}", self.spec)
+                }
+                self.static_target = Some(StaticCallTarget {
+                    definition: def.id,
+                    instance: active.instance,
+                    ftype: Gc::new(active.ftype.resolve_tvars()),
+                });
+                return Ok(());
+            }
+            crate::ResolvingMatch::DepthCap => return Ok(()),
+            crate::ResolvingMatch::None => (),
+        }
+        let p = profile::phase(Phase::TaskFork);
+        let mut task = ctx.fork();
+        drop(p);
+        let res = self.bind_instance(&mut task, def, identity);
+        let _p = profile::phase(Phase::TaskJoin);
+        ctx.join(task);
+        res
+    }
+
+    /// The labels of `def` with a default this site does not pass.
+    pub(crate) fn omitted_labels(&self, def: &LambdaDef) -> SmallVec<[ArcStr; 2]> {
+        def.typ
+            .args
+            .iter()
+            .zip(def.argspec.iter())
+            .filter_map(|(farg, spec)| {
+                let name = farg.label()?;
+                spec.kind.default()?;
+                match self.args.get(&ArgKey::Named(name.clone())) {
+                    Some(a) if !a.stage.is_default() => None,
+                    _ => Some(name.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Build and check this site's instance of `def`, whose fn-arg
+    /// identity is `identity`, in the compile task `ctx`.
+    fn bind_instance(
+        &mut self,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
+        identity: FnArgIdentity,
+    ) -> Result<()> {
+        let scope = self.scope.clone();
+        let context =
+            |spec: &Expr| format_compact!("in the instance of {spec} at this call site");
+        let (apply, instance_ftype) = self
+            .setup_static_bind(ctx, &scope, self.flags, def)
+            .with_context(|| context(&self.spec))?;
+        let instance = match apply.view() {
+            ApplyView::Lambda(g) => Some(g.instance_id()),
+            ApplyView::BuiltIn(_) | ApplyView::Opaque => None,
+        };
+        if let Some(instance) = instance {
+            self.static_target = Some(StaticCallTarget {
+                definition: def.id,
+                instance,
+                ftype: Gc::new(instance_ftype.clone()),
+            });
+        }
+        self.set_callee(Callee::to_static(apply, true));
+        // a static bind's defaults run from its first update
+        for arg in self.args.values_mut() {
+            if arg.stage == ArgStage::Compiled {
+                arg.stage = ArgStage::Running;
+            }
+        }
+        // Fn-typed args are registered under the instance's param
+        // BindIds for the whole body typecheck (`register_fn_params`).
+        let param_binds = {
+            let apply = self.callee.apply().expect("static callee must have an apply");
+            self.register_fn_params(ctx, apply, &instance_ftype, def.source)
+        };
+        param_binds.held.iter().for_each(|id| self.hold_static(ctx, *id));
+        if let Some(instance) = instance {
+            ctx.push_resolving(
+                def.id,
+                ResolvingLambda {
+                    instance,
+                    ftype: instance_ftype.clone(),
+                    identity: identity.clone(),
+                },
+            );
+        }
+        let typecheck0 = {
+            let (callee, arg_refs) = (&mut self.callee, &mut self.arg_refs);
+            callee
+                .apply_mut()
+                .expect("static callee must have an apply")
+                .typecheck0(ctx, arg_refs)
+        }
+        .with_context(|| context(&self.spec));
+        let resolved_ftype =
+            self.refresh_static_ftype().expect("static callee must have an apply");
+        let res = typecheck0
+            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current))
+            .and_then(|()| {
+                self.callee
+                    .apply_mut()
+                    .expect("static callee must have an apply")
+                    .typecheck1(ctx, &mut [], &resolved_ftype)
+                    .with_context(|| {
+                        format!("in the instance of {} at this call site", self.spec)
+                    })
+            });
+        self.refresh_static_ftype().expect("static callee must have an apply");
+        if res.is_ok() {
+            if let Callee::Static { apply, .. } = &self.callee {
+                if let ApplyView::Lambda(g) = apply.view() {
+                    profile::instance_signature(g.instance_id(), g.typ(), || {
+                        Some(
+                            ahash::RandomState::with_seeds(0, 0, 0, 0)
+                                .hash_one(&identity),
+                        )
+                    });
+                }
+            }
+        }
+        Self::unregister_fn_params(ctx, param_binds, res.is_ok());
+        if let Some(instance) = instance {
+            ctx.pop_resolving(def.id, instance);
+        }
+        res
+    }
+
+    /// Pre-bind this site when its function expression resolves to one
+    /// known `LambdaDef` (a `Ref` to a non-`<-`-target lambda binding, or a
+    /// lambda literal), or dispatch a trait method by its self type.
+    /// No-op for dynamic call sites.
+    fn try_static_resolve(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
+        if self.is_fresh() || matches!(self.callee, Callee::Static { .. }) {
+            return Ok(None);
+        }
+        let (target, static_ref_id): (Option<Value>, Option<BindId>) =
+            match self.fnode.view() {
+                NodeView::Ref(r) => {
+                    if dbgenv::gxdbg_resolve() {
+                        eprintln!(
+                            "RESOLVE {} id={:?} unstable={} b2l={}",
+                            self.spec,
+                            r.id,
+                            ctx.rebinds(r.id),
+                            ctx.bind_to_lambda.contains_key(&r.id),
+                        );
+                    }
+                    if ctx.rebinds(r.id) {
+                        (None, None)
+                    } else {
+                        let id = r.id;
+                        (ctx.bind_to_lambda.get(&id).cloned(), Some(id))
+                    }
+                }
+                NodeView::Lambda(l) => (Some(l.def_value().clone()), None),
+                // an embedder's callable calls the lambda value it was given
+                NodeView::Constant(c) => (Some(c.value.clone()), None),
+                _ => (None, None),
+            };
+        let fv = match target {
+            Some(fv) => fv,
+            None => {
+                if let NodeView::Ref(r) = self.fnode.view()
+                    && let Some(tm) = ctx.env.trait_methods.get(&r.id).copied()
+                {
+                    return self.resolve_trait_call(ctx, tm);
+                }
+                return Ok(None);
+            }
+        };
+        let Some(def) = fv.downcast_ref::<LambdaDef>() else {
+            return Ok(None);
+        };
+        if def.is_collection()
+            && crate::node::in_runtime_bind()
+            && self.can_defer_collection(ctx)
+        {
+            return Ok(None);
+        }
+        if let Some(id) = static_ref_id {
+            self.hold_static(ctx, id);
+        }
+        self.resolve_static(ctx, def).map(|()| None)
+    }
+
+    /// Whether this static collection call is independent of the enclosing
+    /// bind's transient resolution state (`fn_param_args` and
+    /// `resolving_lambdas`), so leaving it unbound until fusion or first
+    /// dispatch produces the same static resolution if fusion later needs it.
+    fn can_defer_collection(&self, ctx: &CompileCtx) -> bool {
+        let transient_bind = |id: BindId| {
+            ctx.fn_param_args.contains_key(&id)
+                || ctx
+                    .bind_to_lambda
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .is_some_and(|d| {
+                        ctx.is_resolving_def(d.id)
+                            || *d.recursion.lock() != RecursionKind::NotRecursive
+                    })
+        };
+        fn check_def(
+            ctx: &CompileCtx,
+            def: &LambdaDef,
+            transient_bind: &impl Fn(BindId) -> bool,
+            seen_defs: &mut IntSet<LambdaId>,
+            depends: &mut bool,
+        ) {
+            if *depends || !seen_defs.insert(def.id) {
+                return;
+            }
+            ensure_sufficient(|| {
+                def.captured_ids(&mut |id| {
+                    if *depends {
+                        return;
+                    }
+                    if transient_bind(id) {
+                        *depends = true;
+                    } else if !ctx.rebinds(id)
+                        && let Some(cap_def) = ctx
+                            .bind_to_lambda
+                            .get(&id)
+                            .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    {
+                        check_def(ctx, cap_def, transient_bind, seen_defs, depends);
+                    }
+                });
+            });
+        }
+        let mut depends = false;
+        let mut seen_defs: LPooled<IntSet<LambdaId>> = LPooled::take();
+        let mut check = |node: &Node, depends: &mut bool| {
+            fusion::for_each_node(node, &mut |n| {
+                if *depends {
+                    return;
+                }
+                match n.view() {
+                    NodeView::Ref(r) => {
+                        if transient_bind(r.id) {
+                            *depends = true;
+                        } else if !ctx.rebinds(r.id)
+                            && let Some(d) = ctx
+                                .bind_to_lambda
+                                .get(&r.id)
+                                .and_then(|v| v.downcast_ref::<LambdaDef>())
+                        {
+                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
+                        }
+                    }
+                    NodeView::Lambda(l) => {
+                        if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
+                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
+                        }
+                    }
+                    _ => (),
+                }
+            });
+        };
+        check(&self.fnode, &mut depends);
+        if !depends {
+            for arg in self.args.values() {
+                if let Some(n) = &arg.node {
+                    check(n, &mut depends);
+                    if depends {
+                        break;
+                    }
+                }
+            }
+        }
+        !depends
+    }
+
+    /// The `LambdaDef` value of a collection call that
+    /// [`Self::try_static_resolve`] deferred during a run-time bind, if this
+    /// site is still unbound and its function resolves to one.
+    pub(crate) fn deferred_collection(&self, ctx: &CompileCtx) -> Option<Value> {
+        if self.is_fresh() || !matches!(self.callee, Callee::DynamicUnbound) {
+            return None;
+        }
+        let fv = match self.fnode.view() {
+            NodeView::Ref(r) if !ctx.rebinds(r.id) => {
+                ctx.bind_to_lambda.get(&r.id)?.clone()
+            }
+            NodeView::Lambda(l) => l.def_value().clone(),
+            NodeView::Constant(c) => c.value.clone(),
+            _ => return None,
+        };
+        fv.downcast_ref::<LambdaDef>().is_some_and(LambdaDef::is_collection).then_some(fv)
+    }
+
+    /// Statically resolve a deferred collection call so fusion can inspect
+    /// and inline its loop.
+    pub(crate) fn resolve_deferred_collection(
+        &mut self,
+        ctx: &mut CompileCtx,
+    ) -> Result<()> {
+        let Some(fv) = self.deferred_collection(ctx) else {
+            return Ok(());
+        };
+        let Some(def) = fv.downcast_ref::<LambdaDef>() else {
+            return Ok(());
+        };
+        if let NodeView::Ref(r) = self.fnode.view() {
+            let id = r.id;
+            self.hold_static(ctx, id);
+        }
+        let names = ctx.pending_names.len();
+        let _task = InTask::enter(new_task());
+        let _level = AtLevel::enter(Level::TOP);
+        let res = self.resolve_static(ctx, def);
+        ctx.pending_names.truncate(names);
+        res?;
+        if let Some(ApplyView::Lambda(g)) = self.resolved_apply() {
+            let self_bind = match self.fnode.view() {
+                NodeView::Ref(r) => Some(r.id),
+                _ => None,
+            };
+            let due = analysis::analyze_bound_callee(g, self_bind, ctx);
+            if due.checking() {
+                record_deferred_tail_loops(due);
+            }
+        }
+        Ok(())
+    }
+
+    /// This site's instantiation identity ([`FnArgIdentity`]): per
+    /// written argument, the source lambda it resolves to (a literal is
+    /// its own source; a `Ref` goes through `bind_to_lambda`; a `<-`
+    /// target is dynamic). A default is the definition's, not the site's,
+    /// so it is left out wherever the bind has got to.
+    pub(super) fn fn_arg_identity(&self, ctx: &CompileCtx) -> FnArgIdentity {
+        let def_id = |def: &LambdaDef| -> (ExprId, u64) {
+            let mut stack: SmallVec<[LambdaId; 4]> = SmallVec::from_iter([def.id]);
+            (def.source, fn_def_fingerprint(def, ctx, &mut stack))
+        };
+        let mut identity: FnArgIdentity = self
+            .args
+            .iter()
+            .filter(|(_, arg)| !arg.stage.is_default())
+            .filter_map(|(key, arg)| {
+                let source = arg.node.as_ref().and_then(|node| match node.view() {
+                    _ if let Some(l) = lambda_literal(node) => {
+                        l.def_value().downcast_ref::<LambdaDef>().map(def_id)
+                    }
+                    NodeView::Ref(r) if !ctx.rebinds(r.id) => ctx
+                        .bind_to_lambda
+                        .get(&r.id)
+                        .and_then(|fv| fv.downcast_ref::<LambdaDef>())
+                        .map(def_id),
+                    _ => None,
+                });
+                source.map(|s| (key.clone(), Some(s)))
+            })
+            .collect();
+        identity.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        identity
+    }
+
+    /// Register this site's statically known fn-typed args under the
+    /// param BindIds of `apply`, its instance of `source`. Held for the whole
+    /// body typecheck so calls to and captures of a fn parameter resolve
+    /// in one pass. An arg that is an enclosing instance's formal, whose
+    /// check has ended, passes on only the definition forwarded to it
+    /// (`fn_forward_resolutions`, which the instance's delete drops): the
+    /// analysis judges the calls through it by that definition, and they
+    /// stay dynamic.
+    pub(super) fn register_fn_params(
+        &self,
+        ctx: &mut CompileCtx,
+        apply: &dyn Apply,
+        ftype: &FnType,
+        source: ExprId,
+    ) -> FnParams {
+        let mut params = FnParams::default();
+        let ApplyView::Lambda(g) = apply.view() else {
+            return params;
+        };
+        let formals =
+            ftype.args.iter().zip(g.args()).zip(ArgKey::of_formals(&ftype.args));
+        for (i, ((farg, pat), key)) in formals.enumerate() {
+            let Some(id) = pat.single_bind_id() else { continue };
+            let k = (source, i as u32);
+            params.formals.push((k, ctx.instance_fn_params.insert(k, id)));
+            if !farg.typ.is_function(&ctx.env) {
+                continue;
+            }
+            if ctx.rebinds(id) {
+                continue;
+            }
+            let param_binds = &mut params.binds;
+            let Some(arg) = self.args.get(&key) else { continue };
+            ctx.fn_param_args.insert(id, arg.spec.clone());
+            params.args.push(id);
+            let Some(arg_node) = self.arg(&key) else { continue };
+            match arg_node.view() {
+                _ if let Some(l) = lambda_literal(arg_node) => {
+                    let fv = l.def_value().clone();
+                    if let Some(def) = fv.downcast_ref::<LambdaDef>() {
+                        ctx.fn_forward_resolutions.insert(id, def.id);
+                    }
+                    ctx.bind_to_lambda.insert(id, fv);
+                    param_binds.push(id);
+                }
+                NodeView::Ref(r) => {
+                    if ctx.rebinds(r.id) {
+                        continue;
+                    }
+                    if let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned() {
+                        params.held.push(r.id);
+                        if let Some(def) = fv.downcast_ref::<LambdaDef>() {
+                            ctx.fn_forward_resolutions.insert(id, def.id);
+                        }
+                        ctx.bind_to_lambda.insert(id, fv);
+                        param_binds.push(id);
+                    } else if let Some(lid) =
+                        ctx.fn_forward_resolutions.get(&r.id).copied()
+                    {
+                        ctx.fn_forward_resolutions.insert(id, lid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        params
+    }
+
+    /// Undo [`Self::register_fn_params`]; on success (`keep_binds`), non-rebound
+    /// fn-param entries stay in `bind_to_lambda` until `GXLambda::delete`, while
+    /// `fn_forward_resolutions` stays for the kernel cache fingerprint.
+    pub(super) fn unregister_fn_params(
+        ctx: &mut CompileCtx,
+        mut params: FnParams,
+        keep_binds: bool,
+    ) {
+        if !keep_binds {
+            for id in params.binds.drain(..) {
+                ctx.bind_to_lambda.remove(&id);
+            }
+        } else {
+            params.binds.clear();
+        }
+        for id in params.args.drain(..) {
+            ctx.fn_param_args.remove(&id);
+        }
+        for (k, prev) in params.formals.drain(..).rev() {
+            match prev {
+                Some(id) => ctx.instance_fn_params.insert(k, id),
+                None => ctx.instance_fn_params.remove(&k),
+            };
+        }
+    }
+
+    /// Where the callee is a method of a trait whose `self` is a
+    /// constructor (`self<'a>`): its name, the method as each
+    /// implementation types it, and which positional argument is the
+    /// receiver.
+    fn constructor_method(
+        &self,
+        ctx: &CompileCtx,
+    ) -> Option<(TraitMethodRef, ArcStr, GcSlice<Type>, usize)> {
+        let NodeView::Ref(r) = self.fnode.view() else { return None };
+        let method = *ctx.env.trait_methods.get(&r.id)?;
+        let def = ctx.env.trait_def(method.trait_id).filter(|d| d.hole)?;
+        let m = def.methods.get(method.index)?;
+        let sig = Type::Fn(m.typ.clone());
+        let impls = ctx.env.impls_of(def.id);
+        let typings = impls
+            .iter()
+            .flat_map(|l| l.iter())
+            .map(|im| bounds::method_typing(&sig, &im.target));
+        // last, as the trait declares it: a receiver whose constructor is
+        // a variable held to the trait is any implementor's
+        let typings = typings.chain(std::iter::once(sig.clone()));
+        let before = &m.typ.args[..m.self_index.unwrap_or(0)];
+        let receiver = before.iter().filter(|a| a.is_positional()).count();
+        let name = format_compact!("{}::{}", def.name, m.name);
+        Some((method, name.as_str().into(), typings.collect(), receiver))
+    }
+
+    /// The copy of a generic binding's scheme this site's function read
+    /// took, which the check fixed ([`CallSite::copies`]).
+    pub(crate) fn copies(&self) -> Option<&AHashMap<usize, TVar>> {
+        self.copies.as_deref()
+    }
+
+    /// A call of a trait method that leaves out labels the trait gives
+    /// defaults: the receiver's implementation passes its own, as its
+    /// parameter's type ([`Use::Defaults`]), on the receiver's type.
+    fn method_defaults(
+        &self,
+        ctx: &CompileCtx,
+        ft: &FnType,
+        args: &[bounds::Arg],
+    ) -> Option<(Type, Use)> {
+        let NodeView::Ref(r) = self.fnode.view() else { return None };
+        let method = *ctx.env.trait_methods.get(&r.id)?;
+        let def = ctx.env.trait_def(method.trait_id)?;
+        let m = def.methods.get(method.index)?;
+        let before = &m.typ.args[..m.self_index?];
+        let receiver = before.iter().filter(|a| a.is_positional()).count();
+        let of = args.iter().filter(|(l, _)| l.is_none()).nth(receiver)?.1.clone();
+        let left = ft.args.iter().filter_map(|a| match &a.kind {
+            FnArgKind::Labeled { name, default: Some(_) }
+                if !args.iter().any(|(l, _)| l.as_ref() == Some(name)) =>
+            {
+                Some((name.clone(), a.typ.clone()))
+            }
+            _ => None,
+        });
+        let labels: SmallVec<[(ArcStr, Type); 1]> = left.collect();
+        if labels.is_empty() {
+            return None;
+        }
+        let name = m.name.clone();
+        Some((of, Use::Defaults { method, name, labels, level: current_level() }))
+    }
+
+    /// The positional index of the slot callback when this call targets a
+    /// collection intrinsic directly (`Map` -> 1, `Fold` -> 2).
+    fn collection_callback_pos(&self, ctx: &CompileCtx) -> Option<usize> {
+        let NodeView::Ref(r) = self.fnode.view() else { return None };
+        if ctx.var_written(r.id) {
+            return None;
+        }
+        let def = ctx.bind_to_lambda.get(&r.id)?.downcast_ref::<LambdaDef>()?;
+        match &def.origin {
+            DefOrigin::Source { kind: DefKind::Collection(intrinsic), .. } => {
+                match intrinsic {
+                    CollectionIntrinsic::Map(_, _) => Some(1),
+                    CollectionIntrinsic::Fold(_) => Some(2),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The check by bounds: each written argument is checked in the order
+    /// written, then fits its parameter where the callee's type is decided
+    /// here; a callee that is not is used as a function of these
+    /// arguments, or waits as a call for the type that reaches it.
+    /// `in_program`: the call is the program's, not one the build makes,
+    /// which no catch it could be warned of covers.
+    fn check_by_bounds(&mut self, ctx: &mut CompileCtx, in_program: bool) -> Result<()> {
+        let cb_pos = self.collection_callback_pos(ctx);
+        let mut source_non_const = false;
+        let mut args: SmallVec<[bounds::Arg; 4]> = SmallVec::new();
+        for (key, arg) in self.args.iter_mut() {
+            let (ArgStage::Given, Some(n)) = (arg.stage, arg.node.as_mut()) else {
+                continue;
+            };
+            let checked = if source_non_const
+                && cb_pos.is_some_and(|p| *key == ArgKey::Positional(p))
+                && let Some(id) = lambda_expr_id(n)
+            {
+                crate::node::select::with_slot_callback(id, || n.typecheck0(ctx))
+            } else {
+                n.typecheck0(ctx)
+            };
+            wrap!(n, checked)?;
+            if cb_pos.is_some() && *key == ArgKey::Positional(0) {
+                source_non_const = !source_is_constant(ctx, n);
+            }
+            let label = match key {
+                ArgKey::Named(name) => Some(name.clone()),
+                ArgKey::Positional(_) => None,
+            };
+            args.push((label, n.typ().clone()))
+        }
+        // a builtin may ask more of its arguments than its signature says
+        if let Some(check) = static_builtin(ctx, self).and_then(|n| ctx.builtin_check(n))
+        {
+            let types: SmallVec<[Type; 4]> =
+                args.iter().map(|(_, t)| t.clone()).collect();
+            check(&ctx.env, &types).map_err(|e| e.at(&*self.spec))?
+        }
+        let handler = self.scope.dynamic.handler();
+        // what the site uses its callee as: a function of the arguments
+        // written. Where the callee's own type is not decided here it is
+        // the site's signature, which the bind fits the callee to.
+        let used = |throws: Type| FnType {
+            args: GcSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
+                kind: match label {
+                    Some(name) => {
+                        FnArgKind::Labeled { name: name.clone(), default: None }
+                    }
+                    None => FnArgKind::Positional { name: None },
+                },
+                typ: typ.clone(),
+            })),
+            vargs: None,
+            rtype: self.rtype.clone(),
+            throws,
+            explicit_throws: false,
+            quantifiers: TArc::from_iter([]),
+            lambda_ids: Default::default(),
+        };
+        let raised = handler
+            .as_ref()
+            .and_then(|h| crate::node::error::handler_target_type(&ctx.env, h))
+            .unwrap_or_else(Type::empty_tvar);
+        if let Some((method, name, typings, receiver)) = self.constructor_method(ctx) {
+            // the receiver's type says which implementation types the call
+            let positional = args.iter().enumerate().filter(|(_, a)| a.0.is_none());
+            let Some((at, of)) = positional.map(|(i, a)| (i, a.1.clone())).nth(receiver)
+            else {
+                bailat!(self.spec, "{name} is called without its receiver")
+            };
+            if self.ftype.is_none() {
+                self.ftype = Some(Gc::new(used(raised.clone())))
+            }
+            let call = Use::Method {
+                method,
+                name,
+                typings,
+                receiver,
+                at,
+                args: args.clone(),
+                out: self.rtype.clone(),
+                throws: raised.clone(),
+                level: current_level(),
+            };
+            wrap!(self, solving(|s| s.watch(&ctx.env, &of, call)))?;
+            if handler.is_none()
+                && in_program
+                && self.flags.contains(CFlag::WarnUnhandled)
+            {
+                ctx.pending_names.push(crate::Pending::Raise {
+                    raised,
+                    at: (*self.spec).clone(),
+                    callee: Some(self.fnode.spec().clone()),
+                    flags: self.flags,
+                })
+            }
+            return Ok(());
+        }
+        // a callee written in place (a lambda, a block that gives one) is
+        // its definition's scheme: the call is one use of it, as a call by
+        // name is, and takes what the definition left to its instances
+        let callee = bounds::instantiate(self.fnode.typ(), current_level());
+        match &callee.with_deref(|t| t.cloned()) {
+            Some(Type::Fn(ft)) => {
+                if self.ftype.is_none() {
+                    fill_omitted(&mut self.args, ft)?;
+                    self.ftype = Some(ft.clone())
+                }
+                // a refused argument is placed at what the call passed
+                let given: SmallVec<[&Expr; 4]> = self
+                    .args
+                    .iter()
+                    .filter_map(|(_, a)| match (a.stage, a.node.as_ref()) {
+                        (ArgStage::Given, Some(n)) => Some(n.spec()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut at = |i: usize, e: anyhow::Error| match given.get(i) {
+                    Some(spec) => e.at(spec),
+                    None => e,
+                };
+                wrap!(
+                    self,
+                    solving(|s| s.call_at(&ctx.env, ft, &args, &self.rtype, &mut at))
+                )?;
+                if let Some((of, defaults)) = self.method_defaults(ctx, ft, &args) {
+                    wrap!(self, solving(|s| s.watch(&ctx.env, &of, defaults)))?
+                }
+                match handler {
+                    Some(h) => wrap!(self, join_raised(&ctx.env, &h, &ft.throws)),
+                    None => {
+                        if in_program && self.flags.contains(CFlag::WarnUnhandled) {
+                            ctx.pending_names.push(crate::Pending::Raise {
+                                raised: ft.throws.clone(),
+                                at: (*self.spec).clone(),
+                                callee: Some(self.fnode.spec().clone()),
+                                flags: self.flags,
+                            })
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            // a callee nothing has reached (a parameter) takes its type from
+            // the call, where a function type can say it
+            None if args.iter().all(|(label, _)| label.is_none())
+                && !bounds::reached(&callee) =>
+            {
+                let used = Gc::new(used(raised));
+                if self.ftype.is_none() {
+                    self.ftype = Some(used.clone())
+                }
+                wrap!(self, Type::Fn(used).check_contains(&ctx.env, &callee))
+            }
+            // every function that reaches the callee is called as written
+            _ => {
+                if self.ftype.is_none() {
+                    self.ftype = Some(Gc::new(used(raised.clone())))
+                }
+                let call = Use::Call { args, out: self.rtype.clone(), throws: raised };
+                wrap!(self, solving(|s| s.watch(&ctx.env, &callee, call)))
+            }
+        }
+    }
+
+    pub(crate) fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        // a call the build makes (a collection's callback, a lowering) is
+        // checked as a program's are, in a check of its own
+        let check = bounds::Check::begin();
+        self.note_kept_view(ctx);
+        if self.constructor_method(ctx).is_none() {
+            if let Some(r) = self.fnode.downcast_mut::<Ref>() {
+                self.copies =
+                    wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(share_copies);
+            }
+            wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
+        }
+        self.check_by_bounds(ctx, !check.began())?;
+        check.end(&ctx.env)
+    }
+
+    pub(crate) fn typecheck0_instance(
+        &mut self,
+        ctx: &mut CompileCtx,
+        types: &mut InstanceTypes,
+    ) -> Result<()> {
+        self.note_kept_view(ctx);
+        self.copies = types.call_copies(self.spec.id).map(share_copies);
+        let ftype = match self.ftype.is_none() {
+            true => types.ftype(self.spec.id),
+            false => None,
+        };
+        let Some(ftype) = ftype else {
+            if self.ftype.is_none() {
+                crate::node::lambda::elab_audit::fallback(&self.spec);
+            }
+            return self.typecheck0(ctx);
+        };
+        wrap!(self.fnode, self.fnode.typecheck0_instance(ctx, types))?;
+        fill_omitted(&mut self.args, &ftype)?;
+        for (farg, key) in ftype.args.iter().zip(ArgKey::of_formals(&ftype.args)) {
+            if let Some(n) = self.args.get_mut(&key).and_then(|a| a.node.as_mut()) {
+                wrap!(n, n.typecheck0_instance(ctx, types))?;
+                // a callback formal's other cells (its return) are decided
+                // here, in the instance's task, not by its elaboration
+                if farg.typ.is_function(&ctx.env) {
+                    wrap!(n, farg.typ.check_contains(&ctx.env, n.typ()))?;
+                }
+            }
+        }
+        if ftype.vargs.is_some() {
+            let positional = ftype.args.iter().filter(|a| a.is_positional()).count();
+            for key in ArgKey::variadic(positional) {
+                let Some(arg) = self.args.get_mut(&key) else { break };
+                if let Some(n) = arg.node.as_mut() {
+                    wrap!(n, n.typecheck0_instance(ctx, types))?;
+                }
+            }
+        }
+        if !types.settle(ctx, &self.spec, &self.rtype)? {
+            wrap!(self.fnode, self.rtype.check_contains(&ctx.env, &ftype.rtype))?;
+        }
+        self.ftype = Some(ftype);
+        Ok(())
+    }
+
+    /// Second pass: after the subtrees, drive `Apply::typecheck1` for every
+    /// lambda dispatchable here (the callee and each fn-typed callback). A
+    /// trait call it resolves may lower to another node, which then
+    /// stands for the call.
+    pub(crate) fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
+        wrap!(self.fnode, self.fnode.typecheck1(ctx))?;
+        for arg in self.args.values_mut() {
+            if let Some(n) = arg.node.as_mut() {
+                wrap!(n, n.typecheck1(ctx))?;
+            }
+        }
+        if self.ftype.is_none() {
+            return Ok(None);
+        }
+        self.typecheck1_resolve(ctx)
+    }
+}
+
+/// If `n` (peeling explicit parentheses) is a lambda literal, its expression id.
+fn lambda_expr_id(mut n: &Node) -> Option<ExprId> {
+    loop {
+        match n.view() {
+            NodeView::ExplicitParens(p) => n = &p.n,
+            NodeView::Lambda(_) => return Some(n.spec().id),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `n` is a constant collection source whose slots are all born with
+/// the collection (reads no non-lambda binding and makes no stateful, async,
+/// or unresolved call).
+fn source_is_constant(ctx: &CompileCtx, n: &Node) -> bool {
+    ensure_sufficient(|| match n.view() {
+        NodeView::Ref(r) => {
+            !ctx.var_written(r.id) && ctx.bind_to_lambda.contains_key(&r.id)
+        }
+        NodeView::Lambda(l) => l
+            .def_value()
+            .downcast_ref::<LambdaDef>()
+            .is_some_and(|d| d.facts.lock().is_pure_function()),
+        NodeView::CallSite(cs) => {
+            let pure_callee = if let Some(b) = static_builtin(ctx, cs) {
+                matches!(ctx.builtin_effect(b), crate::Effect::Stateless(_))
+            } else if let NodeView::Ref(r) = cs.fnode().view()
+                && !ctx.var_written(r.id)
+                && let Some(def) = ctx
+                    .bind_to_lambda
+                    .get(&r.id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+            {
+                match &def.origin {
+                    DefOrigin::Source { kind: DefKind::Collection(_), .. } => true,
+                    _ => def.facts.lock().is_pure_function(),
+                }
+            } else {
+                false
+            };
+            pure_callee && cs.arg_nodes().all(|a| source_is_constant(ctx, a))
+        }
+        NodeView::Select(_)
+        | NodeView::SeqMachine(_)
+        | NodeView::Connect(_)
+        | NodeView::ConnectDeref(_)
+        | NodeView::Deref(_)
+        | NodeView::Qop(_)
+        | NodeView::Catch(_)
+        | NodeView::Never(_)
+        | NodeView::Module(_)
+        | NodeView::Sample(_)
+        | NodeView::Any(_) => false,
+        _ => {
+            let mut ok = true;
+            n.for_each_child(&mut |c| ok = ok && source_is_constant(ctx, c));
+            ok
+        }
+    })
+}

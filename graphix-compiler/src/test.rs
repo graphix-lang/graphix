@@ -1,0 +1,275 @@
+mod handler_tests {
+    use super::super::*;
+
+    fn under(scope: &DynScope, kind: HandlerKind) -> DynScope {
+        scope.with_catch((BindId::new(), ExprId::new()), kind)
+    }
+
+    #[test]
+    fn nested_errors_count_only_where_a_step_waits() {
+        let machine = under(&DynScope::root(), HandlerKind::Machine);
+        let outer = under(&machine, HandlerKind::Catch);
+        let try_ = under(&outer, HandlerKind::Try);
+        let inner = under(&under(&try_, HandlerKind::Catch), HandlerKind::Catch);
+        let [machine, outer, try_, inner] =
+            [machine, outer, try_, inner].map(|s| s.handler().unwrap());
+        assert!(inner.machine().unwrap().same(&machine));
+        assert!(try_.machine().unwrap().same(&machine));
+        let mut state = rt::GXRt::new_state().unwrap();
+        let mut ctx = state.view();
+        inner.raise(&mut ctx);
+        assert!(try_.has_nested_errors() && machine.has_nested_errors());
+        assert!(!outer.has_nested_errors());
+        inner.handled(&mut ctx);
+        assert!(!try_.has_nested_errors() && !machine.has_nested_errors());
+    }
+
+    #[test]
+    fn deep_machine_handler_chain_drops_iteratively() {
+        let mut scope = DynScope::root();
+        for _ in 0..50_000 {
+            scope = under(&scope, HandlerKind::Machine);
+        }
+        assert_eq!(scope.depth(), 50_000);
+        drop(scope);
+    }
+}
+
+mod static_callees_tests {
+    use super::super::*;
+
+    #[test]
+    fn a_join_reaches_every_view_that_has_not_read_it() {
+        let index = StaticCallees::default();
+        let (a, b, x, y) = (BindId::new(), BindId::new(), BindId::new(), BindId::new());
+        assert!(index.aliases_after(0).is_none());
+        index.join(a, x);
+        let sibling = index.aliases_after(0).expect("the sibling's view");
+        let joiner = index.aliases_after(0).expect("the joining view");
+        assert_eq!((sibling.var(a), joiner.var(a)), (x, x));
+        assert!(index.aliases_after(joiner.read_at()).is_none());
+        index.join(b, y);
+        index.unjoin(a, x);
+        let later = index.aliases_after(joiner.read_at()).expect("the changes since");
+        assert_eq!((later.var(a), later.var(b)), (a, y));
+        assert!(later.read_at() > joiner.read_at());
+        index.forget(b);
+        let last = index.aliases_after(later.read_at()).expect("the forgotten join");
+        assert_eq!(last.var(b), b);
+    }
+
+    #[test]
+    fn a_view_takes_in_only_what_changed_since_its_table() {
+        for n in [64, 4096] {
+            let index = StaticCallees::default();
+            let pairs: Vec<_> = (0..n).map(|_| (BindId::new(), BindId::new())).collect();
+            for (inner, outer) in pairs.iter() {
+                index.join(*inner, *outer)
+            }
+            let old = index.aliases_after(0).expect("the joins");
+            let (gone, outer) = pairs[0];
+            let joined = BindId::new();
+            index.unjoin(gone, outer);
+            index.join(joined, outer);
+            let later = index.aliases_after(old.read_at()).expect("the changes since");
+            let mut visited = 0;
+            old.maybe_lacked(&later, |_, _| visited += 1);
+            assert_eq!(visited, 1);
+            let mut left = vec![];
+            old.each_left(&later, |inner, outer| left.push((inner, outer)));
+            assert_eq!(left, [(gone, outer)]);
+            assert_eq!(
+                (later.var(gone), later.var(joined), later.len()),
+                (gone, outer, n)
+            );
+        }
+    }
+}
+
+mod late_fires_tests {
+    use super::super::*;
+    use crate::{
+        ctx::same_param_types,
+        event::FEW_LATE,
+        prune::{BoundaryRef, ReadStamp, Reader},
+        scope::PollerWake,
+        typ::{FnType, Type},
+    };
+    use netidx_value::Value;
+    use std::sync::atomic::AtomicU8;
+    use triomphe::Arc;
+
+    fn reader(
+        root: ExprId,
+        boundary: Option<BoundaryRef>,
+        read: Option<ReadStamp>,
+    ) -> Reader {
+        Reader { root, boundary, late: true, read }
+    }
+
+    #[test]
+    fn dedupes_first_wins_and_promotes_to_map() {
+        let root = ExprId::new();
+        let other = ExprId::new();
+        let mut fires = LateFires::default();
+        let mut seen = 0usize;
+        let readers: Vec<Reader> = (0..64)
+            .map(|i| {
+                let b = Some(BoundaryRef::new(None));
+                let stamp = (i % 2 == 0).then(ReadStamp::default);
+                reader(root, b, stamp)
+            })
+            .collect();
+
+        for (i, r) in readers.iter().enumerate() {
+            fires.insert_new(r.clone(), TagValue::fired(Value::I64(i as i64)), |_| {
+                seen += 1;
+            });
+            fires.insert_new(
+                r.clone(),
+                TagValue::fired(Value::I64((i + 1000) as i64)),
+                |_| seen += 1,
+            );
+            if i + 1 == FEW_LATE {
+                assert!(matches!(fires, LateFires::Few(_)));
+            } else if i + 1 == FEW_LATE + 1 {
+                assert!(matches!(fires, LateFires::Many(_)));
+            }
+        }
+        assert_eq!(seen, readers.len());
+        for (i, r) in readers.iter().enumerate() {
+            let got = fires
+                .get(r.root, r.boundary.as_ref(), r.read.as_ref())
+                .expect("queued fire");
+            assert_eq!(got.clone().value(), Value::I64(i as i64));
+        }
+        assert!(fires.get(other, None, None).is_none());
+        assert_eq!(fires.iter().count(), readers.len());
+    }
+
+    #[test]
+    fn delete_binding_cleans_analysis_maps() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let id = BindId::new();
+        let target = BindId::new();
+        state.cx.bind_reads.lock().insert(id, analysis::BindReads::default());
+        state.cx.connect_targets.insert(id);
+        state.cx.static_callees.join(id, target);
+        state.view().delete_binding(id);
+        assert!(!state.cx.bind_reads.lock().contains_key(&id));
+        assert!(!state.cx.connect_targets.contains(&id));
+        assert_eq!(state.cx.static_callees.aliases_after(0).unwrap().var(id), id);
+        let lid = LambdaId::new();
+        state.cx.unresolved_trait_calls.lock().insert(lid, Default::default());
+        {
+            let _cap = reference::Lives::capture_lambda(
+                state.cx.control.lives(),
+                lid,
+                std::iter::empty(),
+            );
+        }
+        state.view().release_references();
+        assert!(!state.cx.unresolved_trait_calls.lock().contains_key(&lid));
+    }
+
+    #[test]
+    fn same_param_types_distinguishes_rtype_and_throws() {
+        let i64_t = Type::Primitive(netidx_value::Typ::I64.into());
+        let f64_t = Type::Primitive(netidx_value::Typ::F64.into());
+        let mk = |rtype: Type, throws: Type| FnType {
+            args: GcSlice::from_iter([typ::FnArgType {
+                kind: typ::FnArgKind::Positional { name: None },
+                typ: i64_t.clone(),
+            }]),
+            rtype,
+            throws,
+            ..Default::default()
+        };
+        let a = mk(i64_t.clone(), Type::Bottom);
+        let b = mk(f64_t, Type::Bottom);
+        let c = mk(i64_t.clone(), Type::Error(Gc::new(i64_t.clone())));
+        assert!(same_param_types(&a, &a));
+        assert!(!same_param_types(&a, &b));
+        assert!(!same_param_types(&a, &c));
+    }
+
+    #[test]
+    fn saved_restore_isolates_bind_reads_and_def_assertions() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let bid = BindId::new();
+        let lid = LambdaId::new();
+        let spec = node::NOP.as_ref().clone();
+        state.cx.bind_reads.lock().insert(bid, analysis::BindReads::default());
+        state.cx.push_def_assertion(DefAssertion {
+            id: lid,
+            kind: DefAssertionKind::Async,
+            spec,
+            flags: BitFlags::empty(),
+            said: false,
+        });
+        let saved = Saved::take(&mut state.cx);
+        state.cx.bind_reads.lock().remove(&bid);
+        state.cx.remove_def_assertions_for(lid);
+        assert!(state.cx.bind_reads.lock().is_empty());
+        assert!(state.cx.def_assertions.lock().is_empty());
+
+        saved.restore(&mut state.cx);
+        assert!(state.cx.bind_reads.lock().contains_key(&bid));
+        assert_eq!(state.cx.def_assertions.lock().iter().count(), 1);
+    }
+
+    #[test]
+    fn error_handler_mark_pollers_checks_poller_root_and_read_stamp() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let catch_root = ExprId::new();
+        let poller_root = ExprId::new();
+        let other_root = ExprId::new();
+        let handler = DynScope::root()
+            .with_catch((BindId::new(), catch_root), HandlerKind::Machine)
+            .handler()
+            .expect("handler")
+            .clone();
+        let boundary = prune::BoundaryRef::new(None);
+        let guard_state = Arc::new(AtomicU8::new(PollerState::Owed as u8));
+        let stamp = prune::ReadStamp::default();
+        handler.polled_by_guard_at(
+            poller_root,
+            &Some(boundary.clone()),
+            &guard_state,
+            Some(&stamp),
+        );
+
+        let cycle = state.rt.cycle();
+        let mut ctx = state.view();
+        ctx.event.root = Some(poller_root);
+        ctx.boundary = Some(boundary.clone());
+        let ((), audit1) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(boundary.marked(cycle));
+        assert!(!audit1.effects.iter().any(|e| *e == "late_poller"));
+
+        // Same boundary, but guard already ran and stamped `ReadStamp` this cycle.
+        stamp.read(cycle);
+        let ((), audit2) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(audit2.effects.iter().any(|e| *e == "late_poller"));
+
+        // Unstamped, but current walk is on a different top-level statement root.
+        let fresh_stamp = prune::ReadStamp::default();
+        let b2 = prune::BoundaryRef::new(None);
+        handler.polled_by_guard_at(
+            poller_root,
+            &Some(b2.clone()),
+            &guard_state,
+            Some(&fresh_stamp),
+        );
+        ctx.event.root = Some(other_root);
+        ctx.boundary = Some(b2);
+        let ((), audit3) = branch::alone_audited(&mut ctx, |ctx| {
+            handler.mark_pollers(ctx, PollerWake::Drained);
+        });
+        assert!(audit3.effects.iter().any(|e| *e == "late_poller"));
+    }
+}

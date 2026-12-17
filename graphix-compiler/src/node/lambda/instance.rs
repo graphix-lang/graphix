@@ -1,0 +1,1035 @@
+use super::{
+    def::{Around, LambdaDef, written_tvars},
+    elab_audit,
+    gate::{method_value, picked_return},
+    table::{DefTables, InstanceTypes},
+};
+use crate::{
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, Gc, GcSlice,
+    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, dbgenv,
+    env::Lexical,
+    explain::{Because, Explain},
+    expr::{self, Arg, At, Expr, ExprId, Origin},
+    fusion::{
+        self,
+        emit::{BodyCx, CompiledExpr, adapt_call_result},
+    },
+    image::{self, ImageBuf, lexical_decode, lexical_encode, nodes::decode_node},
+    node::{
+        WakeBit,
+        callsite::{CallSite, Feeds, QuietAtRoot, publish_production},
+        collection::CollectionIntrinsic,
+        compiler::compile_sink,
+        pattern::{Holder, StructPatternNode, rigid_refusal},
+    },
+    profile::{self, Phase},
+    prune::BoundaryRef,
+    typ::{FnArgType, FnType, Type, bounds, tvar::current_level},
+    wrap,
+};
+use anyhow::{Result, bail};
+use arcstr::ArcStr;
+use enumflags2::BitFlags;
+use netidx_core::pack::{Pack, PackError};
+use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{mem, num::NonZeroUsize, sync::Arc as SArc};
+use triomphe::Arc;
+
+/// One runtime activation-budget charge (`stack::activation_born`), released
+/// on `delete` or if dropped while that runtime's cycle is still active.
+#[derive(Debug)]
+pub(super) struct ActivationCharge(Option<NonZeroUsize>);
+
+impl ActivationCharge {
+    pub(super) fn born() -> Self {
+        Self(crate::stack::activation_born().and_then(NonZeroUsize::new))
+    }
+
+    pub(super) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn release(&mut self, control: &Arc<crate::Control>) {
+        if self.0.take().map(NonZeroUsize::get) == Some(Arc::as_ptr(control) as usize) {
+            control.activation_died();
+        }
+    }
+}
+
+impl Drop for ActivationCharge {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            crate::stack::with_current_control(|c| {
+                if let Some(c) = c
+                    && (c as *const crate::Control as usize) == p.get()
+                {
+                    c.activation_died();
+                }
+            });
+        }
+    }
+}
+
+/// A call-site instance of a Graphix lambda, produced by
+/// [`LambdaDef::init`] when a `CallSite` resolves to it (lazily at
+/// runtime or statically in `typecheck1`). Fusion reaches the body
+/// through [`ApplyView::Lambda`].
+#[derive(Debug)]
+pub struct GXLambda {
+    slept: WakeBit,
+    id: LambdaId,
+    instance_id: LambdaInstanceId,
+    args: Box<[StructPatternNode]>,
+    pub(super) body: Node,
+    typ: Gc<FnType>,
+    /// How the body calls itself ([`SelfCall`]), when it does.
+    self_call: Mutex<Option<SelfCall>>,
+    /// The dispatch's return slot, lent to the owning `CallSite`.
+    resident: TagValue,
+    /// `true` until the first dispatch, which seeds the fresh formal
+    /// ids' value channel from the args' quiet productions; true in an
+    /// image, which is written before any cycle.
+    first_dispatch: bool,
+    /// The def-side lexical env the body was compiled under. The body
+    /// typechecks under it too: the caller's env, which drives the
+    /// checks, may lack the defining module's private typedefs.
+    pub(super) env: Lexical,
+    typing: Typing,
+    /// The runtime this activation counts against, when a cycle bound it
+    /// (`stack::activation_born`).
+    charged: ActivationCharge,
+}
+
+impl GXLambda {
+    /// The index of the parameter whose pattern binds an id `sought`
+    /// holds for.
+    pub(crate) fn param(&self, sought: impl Fn(BindId) -> bool) -> Option<usize> {
+        self.args.iter().position(|pat| {
+            let mut binds = false;
+            pat.ids(&mut |id| binds |= sought(id));
+            binds
+        })
+    }
+
+    /// Why the body has no value. Its parameters are the call's to
+    /// account for.
+    pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {
+        for pat in self.args.iter() {
+            pat.ids(&mut |id| cx.param(id))
+        }
+        cx.explain(&self.body, out)
+    }
+}
+
+/// `site`, the signature an instance is built at, with each parameter its
+/// body writes at the type its definition's check settled, as the names a
+/// parameter's pattern binds are. A site may pass less than the parameter
+/// takes, and a parameter nothing writes holds only what its site passes;
+/// one the body writes holds what is written too.
+fn written_formals(
+    ctx: &CompileCtx,
+    site: Gc<FnType>,
+    def: &FnType,
+    types: &InstanceTypes,
+    argspec: &[Arg],
+    body: &Expr,
+) -> Gc<FnType> {
+    if site.args.len() != def.args.len() || site.args.len() != argspec.len() {
+        return site;
+    }
+    let mut args: Option<LPooled<Vec<FnArgType>>> = None;
+    let written = types.tables.table.written(argspec, body);
+    for (i, _) in written.iter().enumerate().filter(|(_, written)| **written) {
+        let settled = types.instance_of(&def.args[i].typ);
+        // a site whose type holds the definition's passes all of it
+        if site.args[i].typ.contains(&ctx.env, &settled).unwrap_or(false) {
+            continue;
+        }
+        let args = args.get_or_insert_with(|| site.args.iter().cloned().collect());
+        args[i].typ = settled
+    }
+    match args {
+        None => site,
+        Some(mut args) => Gc::new(FnType {
+            args: GcSlice::from_iter(args.drain(..)),
+            ..(*site).clone()
+        }),
+    }
+}
+
+/// How an instance's check types its body.
+#[derive(Debug)]
+pub(crate) enum Typing {
+    /// It is its definition's check, which checks the body.
+    Definition,
+    /// From the definition's check, substituted by the instance's
+    /// signature: the definition's tables and signature.
+    Substituted(SArc<DefTables>, Gc<FnType>),
+    /// Like [`Self::Substituted`], carrying the construction's substitution
+    /// map consumed by the first check.
+    Prepared(Box<(SArc<DefTables>, Gc<FnType>, InstanceTypes)>),
+    /// Restored from an image, written after its check.
+    Restored,
+}
+
+/// The callback instance whose body the collection loop at `node` (a
+/// collection-bodied lambda's body) runs, which a fused loop emits inline.
+pub(crate) fn loop_callback(node: &Node) -> Option<&GXLambda> {
+    match node.view() {
+        NodeView::MapQ(map) => map.callback(),
+        NodeView::FoldQ(fold) => fold.callback(),
+        _ => None,
+    }
+}
+
+impl GXLambda {
+    /// The definition's id, shared by every instance of it.
+    pub fn id(&self) -> LambdaId {
+        self.id
+    }
+
+    pub fn instance_id(&self) -> LambdaInstanceId {
+        self.instance_id
+    }
+
+    /// The compiled body.
+    pub fn body(&self) -> &Node {
+        &self.body
+    }
+
+    pub(crate) fn body_mut(&mut self) -> &mut Node {
+        &mut self.body
+    }
+
+    /// The walk-pruning boundary around the body.
+    pub(crate) fn body_boundary(&self) -> Option<&BoundaryRef> {
+        self.body.as_prune().map(|p| p.boundary_ref())
+    }
+
+    /// The callback instance of a collection-bodied lambda, whose body a
+    /// fused loop emits inline.
+    pub(crate) fn inline_callback(&self) -> Option<&GXLambda> {
+        loop_callback(&self.body)
+    }
+
+    /// Argument-binding patterns, parallel to `self.typ().args`.
+    pub fn args(&self) -> &[StructPatternNode] {
+        &self.args
+    }
+
+    /// This instance's resolved `FnType` (same as `Apply::typ()`).
+    pub fn typ(&self) -> &Gc<FnType> {
+        &self.typ
+    }
+
+    /// The tail-loop gate (see the `self_call` field).
+    pub fn tail_loop(&self) -> bool {
+        self.self_call.lock().is_some_and(|s| s.tail_loop)
+    }
+
+    /// The binding the body calls itself through.
+    pub fn self_bind(&self) -> Option<BindId> {
+        self.self_call.lock().map(|s| s.bind)
+    }
+
+    /// Set how the body calls itself; `&self` so analysis can mark
+    /// through a shared `&Node`.
+    pub fn set_self_call(&self, call: Option<SelfCall>) {
+        *self.self_call.lock() = call;
+    }
+}
+
+/// How an instance's body calls itself: through `bind`, and as one native
+/// loop when `tail_loop` (its self-calls are tails over loop-able
+/// formals; set by `analysis::analyze`, the JIT emits the loop and the
+/// node-walk dispatches every call).
+#[derive(Debug, Clone, Copy, netidx_derive::Pack)]
+pub struct SelfCall {
+    pub bind: BindId,
+    pub tail_loop: bool,
+}
+
+impl GXLambda {
+    /// The types an instance takes from its definition's check; `None`
+    /// for the definition's own check, which checks the body. An
+    /// instance its definition's check cannot type is a compiler bug.
+    fn instance_types(&mut self, ctx: &CompileCtx) -> Result<Option<InstanceTypes>> {
+        self.typing.take_instance_types(ctx, self.id, &self.typ)
+    }
+}
+
+impl Typing {
+    fn take_instance_types(
+        &mut self,
+        ctx: &CompileCtx,
+        id: LambdaId,
+        typ: &Gc<FnType>,
+    ) -> Result<Option<InstanceTypes>> {
+        if matches!(self, Typing::Prepared(_)) {
+            let Typing::Prepared(b) = mem::replace(self, Typing::Definition) else {
+                unreachable!()
+            };
+            let (table, def, types) = *b;
+            *self = Typing::Substituted(table, def);
+            return Ok(Some(types));
+        }
+        self.instance_types(ctx, id, typ)
+    }
+
+    fn instance_types(
+        &self,
+        ctx: &CompileCtx,
+        id: LambdaId,
+        typ: &Gc<FnType>,
+    ) -> Result<Option<InstanceTypes>> {
+        let (table, def) = match self {
+            Typing::Definition => return Ok(None),
+            Typing::Restored => {
+                bail!("a restored instance of {:?} is checked again", id)
+            }
+            Typing::Prepared(b) => return Ok(Some(b.2.clone())),
+            Typing::Substituted(table, def) => (table, def),
+        };
+        let Some(tables) = table.get() else {
+            bail!("an instance of {:?}, whose definition's check recorded no types", id)
+        };
+        match InstanceTypes::new(ctx, tables.clone(), def, typ) {
+            Some(types) => Ok(Some(types)),
+            None => crate::format_with_flags(crate::PrintFlag::DerefTVars, || {
+                bail!("an instance at {} of a definition typed {def}", typ)
+            }),
+        }
+    }
+}
+
+impl Apply for GXLambda {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.id.encode(buf)?;
+        self.instance_id.encode(buf)?;
+        image::slice_encode(&self.args, buf)?;
+        self.typ.encode(buf)?;
+        self.body.image_encode(buf)?;
+        self.self_call.lock().encode(buf)?;
+        lexical_encode(&self.env, buf)
+    }
+
+    fn view(&self) -> ApplyView<'_> {
+        ApplyView::Lambda(self)
+    }
+
+    fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
+        f(&mut self.body)
+    }
+
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        let woke = self.slept.take();
+        let first = mem::replace(&mut self.first_dispatch, false);
+        // the formals' value channel seeds from a quiet arg production on
+        // the first dispatch and after a wake
+        let root = if first || woke || ctx.event.born() {
+            QuietAtRoot::Stand
+        } else {
+            QuietAtRoot::Skip
+        };
+        for (arg, pat) in from.iter_mut().zip(&self.args) {
+            let tv = arg.update(ctx);
+            publish_production(ctx, Feeds::Pattern(pat), tv, root);
+        }
+        // an interrupted dispatch is not a bottom: it rides its last result
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
+        // a collection intrinsic is part of its call site
+        let flags = match self.body.view() {
+            NodeView::MapQ(_) | NodeView::FoldQ(_) => ctx.fork,
+            _ => ctx.fork.body(),
+        };
+        let res = ctx.with_fork_flags(flags, |ctx| self.body.update(ctx).clone());
+        self.resident.set(res)
+    }
+
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, args: &mut [Node]) -> Result<()> {
+        let mut p = profile::phase(Phase::InstanceCheck);
+        profile::instance(&mut p, self.instance_id, self.id, self.body.spec());
+        elab_audit::enter();
+        let res = (|| {
+            // an instance's formals and return are its site's, which the
+            // definition's check covers
+            let types = self.instance_types(ctx)?;
+            for (arg, FnArgType { typ, .. }) in args.iter_mut().zip(self.typ.args.iter())
+            {
+                wrap!(arg, arg.typecheck0(ctx))?;
+                if types.is_none() {
+                    wrap!(arg, typ.check_contains(&ctx.env, &arg.typ()))?;
+                }
+            }
+            let env = self.env.clone();
+            ctx.with_restored(env, |ctx| match types {
+                Some(mut types) => {
+                    types.take_formals(&ctx.env, &self.args)?;
+                    wrap!(self.body, self.body.typecheck0_instance(ctx, &mut types))
+                }
+                None => {
+                    wrap!(self.body, self.body.typecheck0(ctx))?;
+                    let body = self.body.typ().clone();
+                    let rtype = &self.typ.rtype;
+                    let contain = rtype.check_contains(&ctx.env, &body).map_err(|e| {
+                        let declared_return = ctx
+                            .lambda_defs
+                            .get(&self.id)
+                            .and_then(|d| d.downcast_ref::<LambdaDef>())
+                            .is_some_and(|d| {
+                                method_value(&d.scope)
+                                    || ctx.declared_returns.contains(&d.source)
+                            });
+                        match declared_return {
+                            true => e,
+                            false => picked_return(&ctx.env, rtype, &body, e),
+                        }
+                    });
+                    wrap!(self.body, contain)?;
+                    let top = self.body.spec().id;
+                    wrap!(
+                        self.body,
+                        crate::node::callsite::check_hidden_defaults(
+                            ctx,
+                            BitFlags::empty(),
+                            &Scope::root(),
+                            top,
+                            &self.typ.rtype,
+                            &body,
+                            crate::node::callsite::Narrowing::Copy
+                        )
+                    )
+                }
+            })
+        })();
+        elab_audit::leave(ctx.def_gate_depth, "typecheck0", self.body.spec(), &res);
+        res?;
+        profile::instance_signature(self.instance_id, &self.typ, || None);
+        Ok(())
+    }
+
+    /// Drives the body's `typecheck1`; the driving `CallSite::typecheck1`
+    /// already walked the args.
+    fn typecheck1(
+        &mut self,
+        ctx: &mut CompileCtx,
+        _from: &mut [Node],
+        _resolved: &FnType,
+    ) -> Result<()> {
+        let _elaboration = profile::elaboration(self.instance_id);
+        // a formal taken apart was compiled by its own shape: it takes its
+        // places from the signature now that is decided
+        for (pat, at) in self.args.iter_mut().zip(self.typ.args.iter()) {
+            if pat.single_bind_id().is_none() {
+                pat.realign_decided(&ctx.env, &at.typ.resolve_tvars())?
+            }
+        }
+        elab_audit::enter();
+        let env = self.env.clone();
+        let body = &mut self.body;
+        let res = ctx.with_restored(env, |ctx| wrap!(body, body.typecheck1(ctx)));
+        elab_audit::leave(ctx.def_gate_depth, "typecheck1", self.body.spec(), &res);
+        res
+    }
+
+    fn emit_clif(
+        &self,
+        callsite: &CallSite,
+        cx: &mut BodyCx,
+    ) -> Result<Option<CompiledExpr>> {
+        let recursion =
+            callsite.recursion_callback().or_else(|| callsite.shared_loop_callback(self));
+        let res = match self.body.view() {
+            NodeView::MapQ(map) => map.emit_clif_call(callsite, recursion, cx)?,
+            NodeView::FoldQ(fold) => fold.emit_clif_call(callsite, recursion, cx)?,
+            _ => None,
+        };
+        match res {
+            Some(cv) => {
+                Ok(Some(adapt_call_result(cx, callsite.typ(), &self.typ.rtype, cv)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        if dbgenv::gxdbg_instance_fusion() {
+            let before = ctx.fusion.stats.failed.len();
+            let fused_before = ctx.fusion.stats.fused;
+            let r = fusion::fuse_instance_body(self, ctx);
+            eprintln!(
+                "INSTANCE-FUSION GXLambda::fuse id={:?} fused_delta={} new_failures:",
+                self.id,
+                ctx.fusion.stats.fused - fused_before
+            );
+            for failure in &ctx.fusion.stats.failed[before..] {
+                eprintln!("  INSTANCE-FUSION-FAIL {:?}: {}", failure.id, failure.reason);
+            }
+            return r;
+        }
+        fusion::fuse_instance_body(self, ctx)
+    }
+
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        for pat in &self.args {
+            pat.ids(&mut |id| {
+                refs.bound.insert(id);
+            })
+        }
+        self.body.refs(refs)
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.charged.release(&ctx.control);
+        self.body.delete(ctx);
+        for n in &self.args {
+            n.ids(&mut |id| {
+                ctx.fn_forward_resolutions.remove(&id);
+            });
+            n.delete(ctx)
+        }
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.slept.set();
+        // a recursion shrinking one level does not shrink the external
+        // calls it made
+        crate::node::deselecting_arm(false, || self.body.sleep(ctx));
+    }
+}
+
+impl GXLambda {
+    #[allow(clippy::too_many_arguments)]
+    fn with(
+        id: LambdaId,
+        instance_id: LambdaInstanceId,
+        args: Box<[StructPatternNode]>,
+        body: Node,
+        typ: Gc<FnType>,
+        self_call: Option<SelfCall>,
+        env: Lexical,
+        typing: Typing,
+        charged: ActivationCharge,
+    ) -> Self {
+        Self {
+            slept: WakeBit::default(),
+            id,
+            instance_id,
+            args,
+            body,
+            typ,
+            self_call: Mutex::new(self_call),
+            resident: TagValue::phantom(),
+            first_dispatch: true,
+            env,
+            typing,
+            charged,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::node) fn new(
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        id: LambdaId,
+        typ: Gc<FnType>,
+        typing: Typing,
+        argspec: Arc<[Arg]>,
+        args: &[Node],
+        scope: &Scope,
+        tid: ExprId,
+        body: Expr,
+    ) -> Result<Self> {
+        let origin = body.ori.clone();
+        let instance_id = LambdaInstanceId::new();
+        let (typing, types) = match typing {
+            Typing::Prepared(b) => {
+                let (table, def, types) = *b;
+                (Typing::Substituted(table, def), Some(types))
+            }
+            typing => {
+                let mut p = profile::phase(Phase::InstanceCheck);
+                profile::instance(&mut p, instance_id, id, &body);
+                elab_audit::enter();
+                let res = typing.instance_types(ctx, id, &typ);
+                elab_audit::leave(ctx.def_gate_depth, "instance-signature", &body, &res);
+                (typing, res?)
+            }
+        };
+        let typ = match (&types, &typing) {
+            (Some(types), Typing::Substituted(_, def)) => {
+                written_formals(ctx, typ, def, types, &argspec, &body)
+            }
+            (_, _) => typ,
+        };
+        // what a type the body writes names: the instance's variables,
+        // under the definition's names
+        let written = match (&types, &typing) {
+            (Some(types), Typing::Substituted(_, def)) => {
+                written_tvars(def, Some(&types.known.lock()))
+            }
+            _ => written_tvars(&typ, None),
+        };
+        let own = typ.clone();
+        let written_params = crate::node::writes::written_formal_names(&argspec, &body);
+        let build = |ctx: &mut CompileCtx, argpats: &[StructPatternNode]| {
+            if !written_params.is_empty() {
+                for pat in argpats {
+                    let mut targets: SmallVec<[BindId; 4]> = SmallVec::new();
+                    pat.ids(&mut |id| {
+                        if ctx
+                            .env
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|b| written_params.contains(&b.name))
+                        {
+                            targets.push(id);
+                        }
+                    });
+                    for id in targets {
+                        ctx.mark_connect_target(id).at(&body)?;
+                    }
+                }
+            }
+            let outer = ctx.body.as_mut().map(|b| {
+                let around = &b.around;
+                let declared = match written.is_empty() {
+                    true => around.declared.clone(),
+                    false => {
+                        around.declared.iter().chain(written.iter()).cloned().collect()
+                    }
+                };
+                let instances = around.instances.iter().chain([&own]).cloned().collect();
+                (
+                    mem::replace(&mut b.types, types.clone()),
+                    mem::replace(&mut b.around, Around { declared, instances }),
+                )
+            });
+            let body = compile_sink(ctx, flags, body, scope, tid);
+            if let Some((types, around)) = outer {
+                let b = ctx.body.as_mut().expect("compiling body");
+                b.types = types;
+                b.around = around;
+            }
+            body
+        };
+        let mut instance = Self::new_with_body(
+            ctx,
+            id,
+            instance_id,
+            typ,
+            typing,
+            argspec,
+            args.len(),
+            scope,
+            origin,
+            build,
+        )?;
+        if let Some(types) = types
+            && matches!(instance.typing, Typing::Substituted(..))
+        {
+            let Typing::Substituted(table, def) =
+                mem::replace(&mut instance.typing, Typing::Definition)
+            else {
+                unreachable!()
+            };
+            instance.typing = Typing::Prepared(Box::new((table, def, types)));
+        }
+        Ok(instance)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::node) fn new_collection(
+        ctx: &mut CompileCtx,
+        id: LambdaId,
+        typ: Gc<FnType>,
+        typing: Typing,
+        argspec: Arc<[Arg]>,
+        arg_count: usize,
+        scope: &Scope,
+        tid: ExprId,
+        spec: Arc<Expr>,
+        intrinsic: CollectionIntrinsic,
+        prototype: ExprId,
+    ) -> Result<Self> {
+        let origin = spec.ori.clone();
+        Self::new_with_body(
+            ctx,
+            id,
+            LambdaInstanceId::new(),
+            typ.clone(),
+            typing,
+            argspec,
+            arg_count,
+            scope,
+            origin,
+            |ctx, argpats| {
+                intrinsic.build(ctx, spec, scope, tid, &typ, argpats, prototype)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_body(
+        ctx: &mut CompileCtx,
+        id: LambdaId,
+        instance_id: LambdaInstanceId,
+        typ: Gc<FnType>,
+        typing: Typing,
+        argspec: Arc<[Arg]>,
+        arg_count: usize,
+        scope: &Scope,
+        origin: Arc<Origin>,
+        build_body: impl FnOnce(&mut CompileCtx, &[StructPatternNode]) -> Result<Node>,
+    ) -> Result<Self> {
+        if arg_count != argspec.len() {
+            bail!("arity mismatch, expected {} arguments", argspec.len())
+        }
+        // a narrower `typ` would truncate the zip below and silently drop
+        // parameters
+        if argspec.len() != typ.args.len() {
+            bail!(
+                "instance signature has {} parameters, the definition has {}",
+                typ.args.len(),
+                argspec.len()
+            )
+        }
+        // the instance's env is read for type names alone: the binds from
+        // before the formals are the definition's, shared by every instance
+        let binds = ctx.env.lexical.binds.clone();
+        let mut argpats: LPooled<Vec<StructPatternNode>> = LPooled::take();
+        for (a, atyp) in argspec.iter().zip(typ.args.iter()) {
+            {
+                let ids = expr::StructurePattern::abstracts_at(&ctx.env, &scope.lexical);
+                if let Some(tv) = a.pattern.meets_rigid(&ctx.env, &ids, &atyp.typ)? {
+                    let (pat, typ) = (&a.pattern, &atyp.typ);
+                    let e = rigid_refusal(&ctx.env, &ids, pat, typ, &tv, Holder::Formal);
+                    return Err(e);
+                }
+            }
+            // a parameter taken apart is a select of one arm over it in its
+            // definition's check; an instance's takes its names' types from
+            // that check ([`DefTable::formals`])
+            if a.pattern.single_bind().is_none()
+                && !matches!(a.pattern, expr::StructurePattern::Ignore)
+            {
+                let checked = matches!(typing, Typing::Definition);
+                if checked && a.constraint.is_some() {
+                    StructPatternNode::named_before(ctx, &atyp.typ)?
+                }
+                let pattern = StructPatternNode::compile_shape(
+                    ctx,
+                    &a.pattern,
+                    Holder::Formal,
+                    scope,
+                    a.pos.0,
+                    origin.clone(),
+                )?;
+                if checked {
+                    let parts = pattern.by_bounds(ctx)?;
+                    crate::node::pattern::destructure(ctx, parts, &atyp.typ, a.pos.0)?;
+                }
+                argpats.push(pattern);
+                continue;
+            }
+            let pattern = StructPatternNode::compile(
+                ctx,
+                &atyp.typ,
+                &a.pattern,
+                Holder::Formal,
+                scope,
+                a.pos.0,
+                origin.clone(),
+            )?;
+            argpats.push(pattern);
+        }
+        let mut p = profile::phase(Phase::InstanceGraph);
+        let body =
+            crate::node::prune::Prune::compile(ctx, |ctx| build_body(ctx, &argpats))?;
+        profile::instance(&mut p, instance_id, id, body.spec());
+        drop(p);
+        Ok(Self::with(
+            id,
+            instance_id,
+            Box::from_iter(argpats.drain(..)),
+            body,
+            typ,
+            None,
+            Lexical { binds, ..ctx.env.lexical() },
+            typing,
+            ActivationCharge::born(),
+        ))
+    }
+
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
+        buf: &mut &[u8],
+    ) -> Result<Self, PackError> {
+        let id = LambdaId::decode(buf)?;
+        let instance_id = LambdaInstanceId::decode(buf)?;
+        let args = Vec::<StructPatternNode>::decode(buf)?.into_boxed_slice();
+        let typ: Gc<FnType> = Pack::decode(buf)?;
+        if args.len() != typ.args.len() {
+            return Err(PackError::InvalidFormat);
+        }
+        let body = decode_node(ctx, buf)?;
+        let self_call = Option::<SelfCall>::decode(buf)?;
+        let env = lexical_decode(buf)?;
+        // an image holds compile-time instances, which no cycle charged
+        Ok(Self::with(
+            id,
+            instance_id,
+            args,
+            body,
+            typ,
+            self_call,
+            env,
+            Typing::Restored,
+            ActivationCharge::none(),
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BuiltInLambda {
+    typ: Gc<FnType>,
+    name: ArcStr,
+    apply: Box<dyn Apply + Send + Sync + 'static>,
+}
+
+impl BuiltInLambda {
+    pub(super) fn with(
+        typ: Gc<FnType>,
+        name: ArcStr,
+        apply: Box<dyn Apply + Send + Sync + 'static>,
+    ) -> Self {
+        Self { typ, name, apply }
+    }
+
+    pub(crate) fn image_decode(
+        ctx: &mut ExecCtx<'_>,
+        from: &[Node],
+        buf: &mut &[u8],
+    ) -> Result<Self, PackError> {
+        let typ = Gc::new(FnType::decode(buf)?);
+        let name = ArcStr::decode(buf)?;
+        let (decode, arity) = ctx
+            .registry
+            .builtins
+            .get(name.as_str())
+            .map(|b| (b.decode, b.arity))
+            .ok_or_else(|| {
+                log::warn!("the image names an unregistered builtin {name}");
+                PackError::InvalidFormat
+            })?;
+        if from.len() < typ.args.len()
+            || (from.len() > typ.args.len() && typ.vargs.is_none())
+        {
+            return Err(PackError::InvalidFormat);
+        }
+        if let Some(arity) = arity
+            && !arity.matches_fn(&typ)
+        {
+            return Err(PackError::InvalidFormat);
+        }
+        let apply = decode(ctx, from, buf)?;
+        Ok(Self::with(typ, name, apply))
+    }
+}
+
+/// Stands in for a builtin this binary does not have, under an IDE
+/// check: a package under development declares builtins only its own
+/// build registers. Like any builtin it is typed by its declared
+/// signature alone; it never produces, and the check never runs it.
+#[derive(Debug)]
+pub(super) struct UnknownBuiltIn(TagValue);
+
+impl UnknownBuiltIn {
+    pub(super) fn init(
+        _: &mut CompileCtx,
+        _: &FnType,
+        _: Option<&FnType>,
+        _: &Scope,
+        _: &[Node],
+        _: ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(Self(TagValue::phantom())))
+    }
+}
+
+impl Apply for UnknownBuiltIn {
+    fn update(&mut self, _: &mut ExecCtx<'_>, _: &mut [Node]) -> &TagValue {
+        &self.0
+    }
+
+    fn image_encode(&self, _: &mut ImageBuf) -> Result<(), PackError> {
+        Err(PackError::Application(crate::image::NOT_IMAGED))
+    }
+
+    fn sleep(&mut self, _: &mut ExecCtx<'_>) {}
+}
+
+impl Apply for BuiltInLambda {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        self.typ.encode(buf)?;
+        self.name.encode(buf)?;
+        self.apply.image_encode(buf)
+    }
+
+    /// Fusion sees the wrapped builtin's own view, named.
+    fn view(&self) -> ApplyView<'_> {
+        match self.apply.view() {
+            ApplyView::BuiltIn(_) | ApplyView::Opaque => ApplyView::BuiltIn(&self.name),
+            v => v,
+        }
+    }
+
+    fn emit_clif(
+        &self,
+        callsite: &CallSite,
+        cx: &mut BodyCx,
+    ) -> Result<Option<CompiledExpr>> {
+        // the trait default's `Ok(None)` would silently de-fuse every builtin
+        self.apply.emit_clif(callsite, cx)
+    }
+
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        self.apply.fuse(ctx)
+    }
+
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        self.apply.update(ctx, from)
+    }
+
+    fn typecheck0(&mut self, ctx: &mut CompileCtx, args: &mut [Node]) -> Result<()> {
+        if args.len() < self.typ.args.len()
+            || (args.len() > self.typ.args.len() && self.typ.vargs.is_none())
+        {
+            let vargs = if self.typ.vargs.is_some() { "at least " } else { "" };
+            bail!(
+                "expected {}{} arguments got {}",
+                vargs,
+                self.typ.args.len(),
+                args.len()
+            )
+        }
+        for i in 0..args.len() {
+            wrap!(args[i], args[i].typecheck0(ctx))?;
+            let atyp = if i < self.typ.args.len() {
+                &self.typ.args[i].typ
+            } else {
+                self.typ.vargs.as_ref().unwrap()
+            };
+            wrap!(args[i], atyp.check_contains(&ctx.env, &args[i].typ()))?
+        }
+        self.apply.typecheck0(ctx, args)
+    }
+
+    fn typecheck1(
+        &mut self,
+        ctx: &mut CompileCtx,
+        args: &mut [Node],
+        resolved: &FnType,
+    ) -> Result<()> {
+        self.apply.typecheck1(ctx, args, resolved)
+    }
+
+    fn typ(&self) -> Gc<FnType> {
+        self.typ.clone()
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        self.apply.refs(refs)
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.apply.delete(ctx)
+    }
+
+    fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.apply.sleep(ctx);
+    }
+
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.apply.reborn(ctx);
+    }
+}
+
+/// Do `a` and `b` list the same parameters, kind for kind?
+pub(crate) fn same_parameters(a: &FnType, b: &FnType) -> bool {
+    a.args.len() == b.args.len()
+        && a.args.iter().zip(b.args.iter()).all(|(a, b)| a.kind.same_shape(&b.kind))
+}
+
+/// Build an instance at the signature `mode` names ([`instance_type`]).
+pub(super) fn instantiate(
+    ctx: &mut CompileCtx,
+    mode: BindMode<'_>,
+    def_typ: &Gc<FnType>,
+    table: &SArc<DefTables>,
+    build: impl FnOnce(&mut CompileCtx, Gc<FnType>, Typing) -> Result<GXLambda>,
+) -> Result<Box<dyn Apply>> {
+    let typing = match mode {
+        BindMode::Definition => Typing::Definition,
+        BindMode::Static { copies: Some(copies), .. }
+            if let Some(types) = InstanceTypes::copied(table, def_typ, copies) =>
+        {
+            Typing::Prepared(Box::new((table.clone(), def_typ.clone(), types)))
+        }
+        BindMode::Static { .. } | BindMode::Dynamic(..) => {
+            Typing::Substituted(table.clone(), def_typ.clone())
+        }
+    };
+    let typ = instance_type(ctx, mode, def_typ)?;
+    Ok(Box::new(build(ctx, typ, typing)?))
+}
+
+/// The signature an instance is built at: the site's, unless a dynamic
+/// bind's runtime callee lists other parameters than the site's view (a
+/// label the site omits, defaulted): then a call's copy of the
+/// definition's, fitted to the site's view as a call fits it.
+pub(super) fn instance_type(
+    ctx: &mut CompileCtx,
+    mode: BindMode<'_>,
+    def_typ: &Gc<FnType>,
+) -> Result<Gc<FnType>> {
+    Ok(match mode {
+        BindMode::Static { instance, .. } => Gc::new(instance.clone()),
+        BindMode::Dynamic(r, _) if same_parameters(r, def_typ) => Gc::new(r.clone()),
+        BindMode::Dynamic(r, _) => Gc::new(fit_callee(ctx, r, def_typ)?),
+        BindMode::Definition => def_typ.clone(),
+    })
+}
+
+/// A call's copy of the definition's signature `def_typ`, fitted to the
+/// site's view `site` of it as a call fits it: the one rule a static and
+/// a dynamic bind both take when the views list other parameters.
+pub(crate) fn fit_callee(
+    ctx: &CompileCtx,
+    site: &FnType,
+    def_typ: &FnType,
+) -> Result<FnType> {
+    // a definition the check made generic: the instance the site's view
+    // decides, with its types; one it decided whole is held to the view by
+    // the same relation
+    let scheme = Type::Fn(Gc::new(def_typ.clone()));
+    if bounds::scheme(&scheme) || !scheme.has_unbound() {
+        let view = Type::Fn(Gc::new(site.clone()));
+        let mut known = bounds::instance(&ctx.env, &scheme, &view, &[])?;
+        return match &bounds::specialize(&scheme, &mut known) {
+            Type::Fn(ft) => Ok((**ft).clone()),
+            _ => bail!("BUG: a function type's instance is no function type"),
+        };
+    }
+    let copy = def_typ.instantiate(current_level());
+    site.check_contains(&ctx.env, &copy)?;
+    Ok(copy)
+}

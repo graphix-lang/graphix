@@ -1,0 +1,517 @@
+use crate::{
+    CFlag, CompileCtx, Node, PendingImport, Scope,
+    env::{Env, Glob, ImportEntry, Redeclared, UseAnchor, WaitingGlob, WaitingUse},
+    expr::{
+        At, CatchRole, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, SeqKind,
+        UseItem,
+    },
+    ide::ModuleRefSite,
+    node::Nop,
+    stack::ensure_sufficient,
+    typ::Type,
+};
+use ahash::AHashSet;
+use anyhow::{Result, bail};
+use arcstr::ArcStr;
+use compact_str::{CompactString, format_compact};
+use enumflags2::BitFlags;
+use netidx_core::path::Path;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use triomphe::Arc;
+
+/// What one item of a `use` installs.
+enum UseInstall {
+    Glob(Glob),
+    Import {
+        key: CompactString,
+        entry: ImportEntry,
+    },
+    /// Nothing: the prelude provides it, or this site was compiled
+    /// here already (a `.gxi` use is registered by the signature and
+    /// again where it is spliced into the body).
+    Nothing,
+}
+
+/// The glob the `use` item `item` installs at `scope`; `None` when it
+/// is no glob.
+pub(super) fn use_glob(
+    env: &Env,
+    scope: &ModPath,
+    item: &UseItem,
+) -> Result<Option<Glob>> {
+    if !item.is_glob() {
+        return Ok(None);
+    }
+    let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
+    let Some((_, prefix)) = parts.split_last() else { bail!("use: empty path") };
+    Ok(Some(match env.use_anchor(scope, prefix)? {
+        None => bail!("a glob needs a path prefix"),
+        Some(UseAnchor::Chain(a)) => Glob::Chain(ModPath(Path::from(ArcStr::from(a)))),
+        Some(UseAnchor::Module(m)) => Glob::Module(m),
+    }))
+}
+
+/// Each module `e` declares at the level of the list it is a statement of:
+/// the statement itself when it is a `mod`, and a dynamic module written
+/// where a value is (`let st = mod foo dynamic { .. }`, a call's argument,
+/// a dynamic module's source). What opens a scope of its own declares at
+/// that scope's level, and is not entered.
+pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
+    match &e.kind {
+        ExprKind::Block { .. }
+        | ExprKind::Lambda(_)
+        | ExprKind::Trait(_)
+        | ExprKind::Impl(_) => (),
+        ExprKind::Select(s) => declared_modules(&s.arg, f),
+        ExprKind::Catch(c) => {
+            if let CatchRole::Machine { manual: Some(m), .. } = &c.role {
+                declared_modules(m, f)
+            }
+        }
+        ExprKind::Seq(s) => {
+            if matches!(s.kind, SeqKind::Fresh)
+                && let Some(t) = &s.trigger
+            {
+                declared_modules(t.expr(), f)
+            }
+        }
+        ExprKind::SeqMachine(m) => declared_modules(&m.pc, f),
+        ExprKind::SeqCapture(c) => {
+            declared_modules(&c.snapshot, f);
+            declared_modules(&c.live, f);
+        }
+        ExprKind::Module { name, value } => {
+            f(name);
+            if let ModuleKind::Dynamic { source, .. } = &**value {
+                declared_modules(source, f)
+            }
+        }
+        _ => ensure_sufficient(|| e.for_each_child(&mut |c| declared_modules(c, f))),
+    }
+}
+
+/// Whether statement `e` of a list declares a module there: what
+/// [`Unsettled`] records of it is no longer to come once it begins.
+pub(crate) fn declares_module(e: &Expr) -> bool {
+    let mut declares = false;
+    declared_modules(e, &mut |_| declares = true);
+    declares
+}
+
+/// Names a `use` item list binds in the current scope (non-glob items).
+pub(super) fn items_bound_names<'a>(
+    items: &'a [UseItem],
+) -> impl Iterator<Item = &'a str> {
+    items.iter().filter_map(|item| {
+        if item.is_glob() {
+            return None;
+        }
+        item.bound_name().or_else(|| Path::basename(&*item.path.0))
+    })
+}
+
+/// Leading path segments of multi-segment `use` items (and globs), other than
+/// the path keywords `self`, `super` and `package`.
+pub(super) fn items_lead_segments<'a>(
+    items: &'a [UseItem],
+) -> impl Iterator<Item = &'a str> {
+    items.iter().filter_map(|item| {
+        let mut parts = Path::parts(&*item.path.0);
+        let first = parts.next()?;
+        let _second = parts.next()?;
+        (!matches!(first, "self" | "super" | "package")).then_some(first)
+    })
+}
+
+/// Names a `use` statement binds in the current scope (non-glob items).
+fn use_bound_names<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items_bound_names(items)
+}
+
+/// Leading path segments of `e`'s multi-segment items (and globs), other than
+/// the path keywords `self`, `super` and `package`.
+fn use_lead_segments<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items_lead_segments(items)
+}
+
+/// `use` statements in a statement list that could not be installed when
+/// the list opened because their path crosses a `mod` or `trait` the list
+/// itself declares; retried after each such declaration compiles.
+pub(crate) struct WaitingUses<'a> {
+    waiting: SmallVec<[&'a Expr; 8]>,
+    modules: SmallVec<[&'a str; 8]>,
+    traits: SmallVec<[(usize, &'a str); 4]>,
+}
+
+/// First non-`self` segment of a multi-segment `use` item path, along with
+/// whether there is exactly one segment after it (`Lead::X` or `Lead::*`).
+fn item_lead_segment(item: &UseItem) -> Option<(&str, bool)> {
+    let mut parts = Path::parts(&*item.path.0);
+    let first = match parts.next()? {
+        "self" => parts.next()?,
+        seg => seg,
+    };
+    if matches!(first, "super" | "package") {
+        return None;
+    }
+    let _second = parts.next()?;
+    let two_segs = parts.next().is_none();
+    Some((first, two_segs))
+}
+
+impl<'a> WaitingUses<'a> {
+    fn unsettled_entries(
+        &self,
+    ) -> (SmallVec<[WaitingUse; 8]>, SmallVec<[WaitingGlob; 4]>) {
+        let mut uses = SmallVec::new();
+        let mut globs = SmallVec::new();
+        if self.waiting.is_empty() {
+            return (uses, globs);
+        }
+        let mut reachable: LPooled<AHashSet<&str>> = LPooled::take();
+        reachable.extend(self.modules.iter().copied());
+        reachable.extend(self.traits.iter().map(|(_, n)| *n));
+        let mut marked: SmallVec<[bool; 8]> =
+            smallvec::smallvec![false; self.waiting.len()];
+        loop {
+            let mut progress = false;
+            for (idx, e) in self.waiting.iter().enumerate() {
+                if marked[idx] {
+                    continue;
+                }
+                let ExprKind::Use { names, .. } = &e.kind else { continue };
+                let depends = names.iter().any(|item| {
+                    item_lead_segment(item)
+                        .is_some_and(|(lead, _)| reachable.contains(lead))
+                });
+                if depends {
+                    marked[idx] = true;
+                    progress = true;
+                    reachable.extend(use_bound_names(e));
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        for (idx, e) in self.waiting.iter().enumerate() {
+            if !marked[idx] {
+                continue;
+            }
+            let ExprKind::Use { names, .. } = &e.kind else { continue };
+            for item in names.iter() {
+                let (values_only, lead_trait_stmt) = match item_lead_segment(item) {
+                    Some((lead, true)) => {
+                        match self.traits.iter().find(|(_, t)| *t == lead) {
+                            Some((si, _)) => (true, Some(*si)),
+                            None => (false, None),
+                        }
+                    }
+                    _ => (false, None),
+                };
+                let path = format_compact!("{}", item.path);
+                if item.is_glob() {
+                    globs.push(WaitingGlob { path, values_only, lead_trait_stmt });
+                } else if let Some(bound) =
+                    item.bound_name().or_else(|| Path::basename(&*item.path.0))
+                {
+                    uses.push(WaitingUse {
+                        bound: bound.into(),
+                        path,
+                        values_only,
+                        lead_trait_stmt,
+                    });
+                }
+            }
+        }
+        (uses, globs)
+    }
+
+    pub(crate) fn record_unsettled(&self, later: &mut crate::env::Unsettled) {
+        let (uses, globs) = self.unsettled_entries();
+        later.waiting_uses = uses;
+        later.waiting_globs = globs;
+    }
+
+    fn drain_installable(
+        &mut self,
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        scope: &Scope,
+    ) -> Result<bool> {
+        let replace = flags.contains(CFlag::ReplaceImports);
+        let initial = self.waiting.len();
+        loop {
+            let before = self.waiting.len();
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let e = self.waiting[i];
+                // defer a path whose leading segment another waiting `use` in this
+                // list binds, so it never resolves against an outer module first
+                let blocked = use_lead_segments(e).any(|lead| {
+                    self.waiting.iter().enumerate().any(|(j, other)| {
+                        j != i && use_bound_names(other).any(|b| b == lead)
+                    })
+                });
+                if blocked {
+                    i += 1;
+                    continue;
+                }
+                let ExprKind::Use { reexport, names } = &e.kind else { unreachable!() };
+                let installed = compile_use_items(
+                    &mut ctx.env,
+                    &mut ctx.pending_imports,
+                    e.pos,
+                    &e.ori,
+                    scope,
+                    replace,
+                    *reexport,
+                    names,
+                );
+                match installed {
+                    Ok(()) => drop(self.waiting.remove(i)),
+                    Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
+                        return Err(err).at(e);
+                    }
+                    Err(_) => i += 1,
+                }
+            }
+            if self.waiting.is_empty() || self.waiting.len() == before {
+                return Ok(self.waiting.len() < initial);
+            }
+        }
+    }
+
+    pub(crate) fn retry(
+        &mut self,
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        scope: &Scope,
+    ) -> Result<()> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        if self.drain_installable(ctx, flags, scope)? {
+            let (uses, globs) = self.unsettled_entries();
+            ctx.env.update_waiting_uses(&scope.lexical, uses, globs);
+            crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
+        }
+        Ok(())
+    }
+}
+
+/// Install every `use` the statement list `exprs` writes at `scope`,
+/// before any of its statements compiles: a list's imports are in force
+/// throughout it. One whose path goes through a module another of the
+/// list imports is installed once that one is, whatever their order. One
+/// that cannot be installed yet (its path names a trait or submodule of a
+/// module the list declares) is returned in [`WaitingUses`] to record in
+/// [`crate::env::Unsettled`] and retry after each module or trait compiles;
+/// a `use` installed here is a no-op at its statement. An import whose
+/// target does not exist yet is pending, as one a statement installs is. A
+/// name the list declares twice is refused here ([`Redeclared`]).
+pub(crate) fn install_uses<'a>(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    scope: &Scope,
+    exprs: &[&'a Expr],
+) -> Result<WaitingUses<'a>> {
+    let waiting = exprs
+        .iter()
+        .copied()
+        .filter(|e| matches!(e.kind, ExprKind::Use { .. }))
+        .collect();
+    let mut modules = SmallVec::new();
+    let mut traits = SmallVec::new();
+    for (i, e) in exprs.iter().enumerate() {
+        declared_modules(e, &mut |name| modules.push(name.name.as_str()));
+        if let ExprKind::Trait(t) = &e.kind {
+            traits.push((i, t.name.as_str()));
+        }
+    }
+    let mut wu = WaitingUses { waiting, modules, traits };
+    wu.drain_installable(ctx, flags, scope)?;
+    Ok(wu)
+}
+
+/// A list has compiled: of the imports pending since `mark`, drop each
+/// whose target exists now. The view at a list's end sees what the list
+/// declares, a module of its own included, which the check at the end of
+/// the top-level statement does not.
+pub(crate) fn settle_list_imports(ctx: &mut CompileCtx, mark: usize) {
+    let mut i = mark;
+    while i < ctx.pending_imports.len() {
+        let p = &ctx.pending_imports[i];
+        let e = ctx
+            .env
+            .names
+            .get(&p.scope)
+            .and_then(|sn| sn.imports.get(&p.key))
+            .unwrap_or(&p.entry);
+        match ctx.env.import_target_exists(e) {
+            true => drop(ctx.pending_imports.remove(i)),
+            false => i += 1,
+        }
+    }
+}
+
+/// If `item` is a bare, unrenamed package import (`use sys;`), its
+/// package name. The prelude already binds every package name at `/`, so
+/// `resolve_use_item` installs no entry for one and `compile_dynamic`
+/// passes it to `Env::imported_view` as a package grant.
+pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a str> {
+    if item.rename.is_some() {
+        return None;
+    }
+    let mut parts = Path::parts(&*item.path.0);
+    match (parts.next(), parts.next()) {
+        (Some(pkg), None) if env.package_roots.contains(pkg) => Some(pkg),
+        _ => None,
+    }
+}
+
+/// Resolve one item of a `use` against the namespace table
+/// ([`crate::env::Env::names`]): its module prefix, then a glob source
+/// or an explicit [`ImportEntry`].
+fn resolve_use_item(
+    env: &mut Env,
+    pos: crate::SourcePosition,
+    ori: &Arc<Origin>,
+    scope: &Scope,
+    item: &UseItem,
+) -> Result<UseInstall> {
+    let modpath = |p: &str| ModPath(Path::from(ArcStr::from(p)));
+    let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
+    let Some((&base, prefix)) = parts.split_last() else { bail!("use: empty path") };
+    let key: &str = item.bound_name().unwrap_or(base);
+    let compiled_here = env
+        .names
+        .get(&scope.lexical)
+        .and_then(|sn| sn.imports.get(key))
+        .is_some_and(|e| e.pos == pos && *e.ori == **ori);
+    if compiled_here {
+        return Ok(UseInstall::Nothing);
+    }
+    if let Some(g) = use_glob(env, &scope.lexical, item)? {
+        return Ok(UseInstall::Glob(g));
+    }
+    let anchor = env.use_anchor(&scope.lexical, prefix)?;
+    let (target, keyword_anchored) = match anchor {
+        Some(UseAnchor::Chain(a)) => (modpath(a), true),
+        Some(UseAnchor::Module(m)) => (m, false),
+        None => {
+            // `use m;` — a single segment names a module; importing
+            // it means importing the name from its parent
+            let p = ModPath(Path::from_iter([base]));
+            match env.canonical_modpath(&scope.lexical, &p)? {
+                Some(m) => (modpath(Path::dirname(&*m).unwrap_or("/")), false),
+                None => bail!("use: no module `{base}` in scope"),
+            }
+        }
+    };
+    let name_at = match &item.rename {
+        Some(n) => n.pos_or(pos),
+        None => item.at.0.last().copied().unwrap_or(pos),
+    };
+    let entry = ImportEntry {
+        scope: target,
+        name: base.into(),
+        keyword_anchored,
+        pos,
+        ori: ori.clone(),
+        name_at,
+        used: Default::default(),
+    };
+    // the prelude already provides every package name as a path root
+    if &**entry.scope == "/" && bare_package_use(env, item).is_some() {
+        return Ok(UseInstall::Nothing);
+    }
+    if env.ide.is_lsp() {
+        let canonical = ModPath(entry.scope.append(&entry.name));
+        env.push_module_reference(ModuleRefSite {
+            pos,
+            ori: ori.clone(),
+            name: item.path.clone(),
+            canonical,
+            def_ori: None,
+            segments: Some(item.at.clone()),
+        });
+    }
+    Ok(UseInstall::Import { key: key.into(), entry })
+}
+
+/// Compile the items of a `use` statement, or of a signature's `use`,
+/// into the namespace table. Every item's prefix resolves against the
+/// scope as it stood before the statement: an item never sees a name
+/// its sibling installs.
+pub(crate) fn compile_use_items(
+    env: &mut Env,
+    pending: &mut Vec<PendingImport>,
+    pos: crate::SourcePosition,
+    ori: &Arc<Origin>,
+    scope: &Scope,
+    replace: bool,
+    reexport: bool,
+    items: &[UseItem],
+) -> Result<()> {
+    if reexport {
+        bail!("re-exports (`pub use`) are not yet supported")
+    }
+    let installs = items
+        .iter()
+        .map(|item| resolve_use_item(env, pos, ori, scope, item))
+        .collect::<Result<LPooled<Vec<_>>>>()?;
+    for install in installs.iter() {
+        match install {
+            UseInstall::Nothing => (),
+            UseInstall::Glob(g) => env.import_glob(&scope.lexical, g.clone()),
+            UseInstall::Import { key, entry } => {
+                if !env.import_target_exists(entry) {
+                    pending.push(PendingImport {
+                        scope: scope.lexical.clone(),
+                        key: key.clone(),
+                        entry: entry.clone(),
+                        pos,
+                        ori: ori.clone(),
+                    });
+                }
+                env.import(&scope.lexical, key, entry.clone(), replace)?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compile a `use` statement: every item registers in the namespace
+/// table; the graph gets a [`Nop`].
+pub(crate) fn compile_use(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    spec: Arc<Expr>,
+    scope: &Scope,
+    reexport: bool,
+    items: &Arc<[UseItem]>,
+) -> Result<Node> {
+    compile_use_items(
+        &mut ctx.env,
+        &mut ctx.pending_imports,
+        spec.pos,
+        &spec.ori,
+        scope,
+        flags.contains(CFlag::ReplaceImports),
+        reexport,
+        items,
+    )
+    .at(&spec)?;
+    crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
+    Ok(Nop::new(Type::Bottom))
+}

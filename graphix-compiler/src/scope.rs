@@ -1,0 +1,453 @@
+use crate::{
+    BindId, ExecCtx, block_component,
+    env::{self, ActiveLoads, Lexical},
+    expr::{self, Expr, ExprId, ModPath},
+    place_component, prune,
+};
+use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{
+    fmt::Debug,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+};
+use triomphe::Arc;
+
+/// A deferred import-existence check; see [`CompileCtx::pending_imports`].
+#[derive(Debug)]
+pub(crate) struct PendingImport {
+    pub(crate) scope: ModPath,
+    pub(crate) key: compact_str::CompactString,
+    pub(crate) entry: env::ImportEntry,
+    pub(crate) pos: crate::SourcePosition,
+    pub(crate) ori: triomphe::Arc<expr::Origin>,
+}
+
+/// The lexical scope (module and block nesting path) and dynamic scope
+/// (the error handlers visible to a `?`, following the call chain) of
+/// a point in a program, and the load it is in.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub lexical: ModPath,
+    pub dynamic: DynScope,
+    /// The active dynamic module loads at this point, the [`Lexical::load`]
+    /// of the view it compiled under. A call made here, in whatever cycle,
+    /// is a call in them ([`Lexical::called_in`]).
+    pub load: ActiveLoads,
+}
+
+impl Scope {
+    pub fn append<S: AsRef<str> + ?Sized>(&self, s: &S) -> Self {
+        Self { lexical: ModPath(self.lexical.append(s)), ..self.clone() }
+    }
+
+    /// This scope for what compiles under `view`.
+    pub fn in_view(&self, view: &Lexical) -> Self {
+        Self { load: view.load.clone(), ..self.clone() }
+    }
+
+    /// Append a generated block-scope component a scope Rust builds at
+    /// run time names by a fresh id.
+    pub fn append_block(&self, kind: &str, id: u64) -> Self {
+        self.append(block_component(kind, id).as_str())
+    }
+
+    /// Append the component of the scope `spec` opens (do/fn/sel/ca
+    /// level), named by where it is written; `ordinal` tells apart the
+    /// scopes one expression opens.
+    pub fn append_place(&self, kind: &str, spec: &Expr, ordinal: Option<usize>) -> Self {
+        self.append(place_component(kind, &spec.ori, spec.pos, ordinal).as_str())
+    }
+
+    /// The scope covered by a handler of `kind` installed here.
+    pub fn with_catch(&self, catch: (BindId, ExprId), kind: HandlerKind) -> Self {
+        Self { dynamic: self.dynamic.with_catch(catch, kind), ..self.clone() }
+    }
+
+    pub fn root() -> Self {
+        Self {
+            lexical: ModPath::root(),
+            dynamic: DynScope::root(),
+            load: ActiveLoads::default(),
+        }
+    }
+}
+
+/// The chain of installed error handlers visible at a point, innermost
+/// first, one node per install. Each node names the handler's
+/// error-variable bind and the top it lives under.
+#[derive(Clone, Default)]
+pub struct DynScope(Option<ErrorHandler>);
+
+/// What installed a handler. A seq machine's and a `try`'s count the
+/// errors raised to the handlers under them, which their steps wait on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlerKind {
+    Catch,
+    Try,
+    Machine,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollerState {
+    Idle = 0,
+    Running = 1,
+    Owed = 2,
+}
+
+#[derive(Clone)]
+struct Poller {
+    root: ExprId,
+    boundary: prune::BoundaryRef,
+    /// Shared activity state of a `SeqGuard` poller (`None` for a `Catch`).
+    state: Option<Arc<AtomicU8>>,
+    /// Shared read stamp of a `SeqGuard` poller (`None` for a `Catch`).
+    read: Option<prune::ReadStamp>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PollerWake {
+    Generation,
+    Drained,
+    None,
+}
+
+struct DynNode {
+    catch: (BindId, ExprId),
+    kind: HandlerKind,
+    /// The innermost seq machine's handler above this one.
+    machine: Option<ErrorHandler>,
+    /// The innermost `Try` or `Machine` handler above this one.
+    counter: Option<ErrorHandler>,
+    /// One past the cycle of the last `abort(..)`; zero before any.
+    aborted: AtomicU64,
+    /// Raises to this handler.
+    raised: AtomicU64,
+    /// `abort(..)`s of this (seq machine's) handler.
+    aborts: AtomicU64,
+    /// Raised to descendant handlers and not yet processed by them.
+    nested: AtomicU64,
+    /// The boundaries of the nodes that poll this handler's state, which a
+    /// raise, a handling or an abort marks (`design/walk_pruning.md`).
+    pollers: Mutex<SmallVec<[Poller; 2]>>,
+    /// The handler that reads the error was checked: a raise compiled
+    /// later must fit the type it was checked at.
+    sealed: AtomicBool,
+    parent: DynScope,
+}
+
+#[derive(Clone)]
+pub(crate) struct ErrorHandler(Arc<DynNode>);
+
+impl ErrorHandler {
+    pub(crate) fn id(&self) -> (BindId, ExprId) {
+        self.0.catch
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn raise(&self, ctx: &mut ExecCtx<'_>) {
+        self.0.raised.fetch_add(1, Ordering::Relaxed);
+        self.mark_pollers(ctx, PollerWake::Generation);
+        let mut counter = self.0.counter.as_ref();
+        while let Some(handler) = counter {
+            handler.0.nested.fetch_add(1, Ordering::Relaxed);
+            handler.mark_pollers(ctx, PollerWake::None);
+            counter = handler.0.counter.as_ref();
+        }
+    }
+
+    pub(crate) fn handled(&self, ctx: &mut ExecCtx<'_>) {
+        let mut counter = self.0.counter.as_ref();
+        while let Some(handler) = counter {
+            let pending = handler.0.nested.fetch_sub(1, Ordering::Relaxed);
+            debug_assert!(pending > 0, "unraised nested error");
+            let wake = if pending == 1 { PollerWake::Drained } else { PollerWake::None };
+            handler.mark_pollers(ctx, wake);
+            counter = handler.0.counter.as_ref();
+        }
+    }
+
+    /// A seq's `abort(..)` fired: the run fails with no error in flight.
+    pub(crate) fn abort(&self, ctx: &mut ExecCtx<'_>) {
+        let cycle = ctx.rt.cycle();
+        self.0.aborts.fetch_add(1, Ordering::Relaxed);
+        self.0.aborted.store(cycle.wrapping_add(1), Ordering::Relaxed);
+        self.mark_pollers(ctx, PollerWake::Generation);
+    }
+
+    /// A node inside `boundary` polls this handler's state.
+    pub(crate) fn poll_from(&self, boundary: &Option<prune::BoundaryRef>) {
+        if let Some(b) = boundary {
+            self.0.pollers.lock().push(Poller {
+                root: self.0.catch.1,
+                boundary: b.clone(),
+                state: None,
+                read: None,
+            })
+        }
+    }
+
+    /// Undo one [`Self::poll_from`].
+    pub(crate) fn unpoll(&self, boundary: &Option<prune::BoundaryRef>) {
+        if let Some(b) = boundary {
+            let mut pollers = self.0.pollers.lock();
+            if let Some(i) =
+                pollers.iter().position(|p| p.state.is_none() && p.boundary == *b)
+            {
+                pollers.swap_remove(i);
+            }
+        }
+    }
+
+    /// A node inside `boundary` polls this handler and the machine
+    /// covering it.
+    pub(crate) fn polled_by(&self, boundary: &Option<prune::BoundaryRef>) {
+        self.poll_from(boundary);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.poll_from(boundary)
+        }
+    }
+
+    /// Undo one [`Self::polled_by`].
+    pub(crate) fn unpolled_by(&self, boundary: &Option<prune::BoundaryRef>) {
+        self.unpoll(boundary);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.unpoll(boundary)
+        }
+    }
+
+    fn poll_guard_on(
+        &self,
+        root: ExprId,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+        read: Option<&prune::ReadStamp>,
+    ) {
+        if let Some(b) = boundary {
+            self.0.pollers.lock().push(Poller {
+                root,
+                boundary: b.clone(),
+                state: Some(state.clone()),
+                read: read.cloned(),
+            })
+        }
+    }
+
+    fn unpoll_guard_on(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        if boundary.is_some() {
+            let mut pollers = self.0.pollers.lock();
+            if let Some(i) = pollers
+                .iter()
+                .position(|p| p.state.as_ref().is_some_and(|s| Arc::ptr_eq(s, state)))
+            {
+                pollers.swap_remove(i);
+            }
+        }
+    }
+
+    /// A `SeqGuard` at `root` inside `boundary` with live `state` and read
+    /// stamp `read` polls this handler and the machine covering it.
+    pub(crate) fn polled_by_guard_at(
+        &self,
+        root: ExprId,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+        read: Option<&prune::ReadStamp>,
+    ) {
+        self.poll_guard_on(root, boundary, state, read);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.poll_guard_on(root, boundary, state, read)
+        }
+    }
+
+    /// Undo one [`Self::polled_by_guard_at`].
+    pub(crate) fn unpolled_by_guard(
+        &self,
+        boundary: &Option<prune::BoundaryRef>,
+        state: &Arc<AtomicU8>,
+    ) {
+        self.unpoll_guard_on(boundary, state);
+        if let Some(m) = self.machine().filter(|m| !m.same(self)) {
+            m.unpoll_guard_on(boundary, state)
+        }
+    }
+
+    pub(crate) fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
+        let cycle = ctx.rt.cycle();
+        let pollers: SmallVec<[Poller; 2]> = self.0.pollers.lock().clone();
+        for p in pollers {
+            let passed = ctx.event.root != Some(p.root)
+                || p.read.as_ref().is_some_and(|r| r.read_in(cycle))
+                || p.boundary
+                    .innermost_visited(cycle)
+                    .is_some_and(|x| !x.holds(ctx.boundary.as_ref()));
+            if !passed {
+                p.boundary.mark(cycle);
+            } else if let Some(state) = &p.state {
+                let s = state.load(Ordering::Relaxed);
+                let needs_wake = match wake {
+                    PollerWake::Generation => s >= PollerState::Running as u8,
+                    PollerWake::Drained => s == PollerState::Owed as u8,
+                    PollerWake::None => false,
+                };
+                if needs_wake {
+                    ctx.rt.late_poller(p.root, p.boundary);
+                }
+            }
+        }
+    }
+
+    /// Whether an `abort(..)` fired in `cycle`: a step entered in that
+    /// cycle is entered into a failed run.
+    pub(crate) fn aborted_in(&self, cycle: u64) -> bool {
+        self.0.aborted.load(Ordering::Relaxed) == cycle.wrapping_add(1)
+    }
+
+    /// Changes at every `abort(..)`: a run that began under one stamp
+    /// and sees another was aborted.
+    pub(crate) fn abort_stamp(&self) -> u64 {
+        self.0.aborted.load(Ordering::Relaxed)
+    }
+
+    /// Changes at every raise and every `abort(..)`: a run that began
+    /// under one generation and sees another failed.
+    pub(crate) fn generation(&self) -> u64 {
+        self.raised().wrapping_add(self.0.aborts.load(Ordering::Relaxed))
+    }
+
+    /// The raises to this handler.
+    pub(crate) fn raised(&self) -> u64 {
+        self.0.raised.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn kind(&self) -> HandlerKind {
+        self.0.kind
+    }
+
+    /// The handler of the innermost seq machine covering this one,
+    /// itself included.
+    pub(crate) fn machine(&self) -> Option<ErrorHandler> {
+        match self.0.kind {
+            HandlerKind::Machine => Some(self.clone()),
+            HandlerKind::Catch | HandlerKind::Try => self.0.machine.clone(),
+        }
+    }
+
+    /// The handler's allocation address: equal for every scope under
+    /// one catch.
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const () as usize
+    }
+
+    pub(crate) fn parent(&self) -> DynScope {
+        self.0.parent.clone()
+    }
+
+    pub(crate) fn seal(&self) {
+        self.0.sealed.store(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn sealed(&self) -> bool {
+        self.0.sealed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_nested_errors(&self) -> bool {
+        self.0.nested.load(Ordering::Relaxed) != 0
+    }
+}
+
+impl Debug for ErrorHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.id().fmt(f)
+    }
+}
+
+impl DynScope {
+    pub fn root() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn from_handler(h: ErrorHandler) -> Self {
+        Self(Some(h))
+    }
+
+    pub fn with_catch(&self, catch: (BindId, ExprId), kind: HandlerKind) -> Self {
+        let parent = self.0.as_ref();
+        Self(Some(ErrorHandler(Arc::new(DynNode {
+            catch,
+            kind,
+            machine: parent.and_then(ErrorHandler::machine),
+            counter: parent.and_then(|p| match p.0.kind {
+                HandlerKind::Catch => p.0.counter.clone(),
+                HandlerKind::Try | HandlerKind::Machine => Some(p.clone()),
+            }),
+            aborted: AtomicU64::new(0),
+            raised: AtomicU64::new(0),
+            aborts: AtomicU64::new(0),
+            nested: AtomicU64::new(0),
+            pollers: Mutex::new(SmallVec::new()),
+            sealed: AtomicBool::new(false),
+            parent: self.clone(),
+        }))))
+    }
+
+    /// The innermost visible handler, if any.
+    pub fn catch(&self) -> Option<(BindId, ExprId)> {
+        self.0.as_ref().map(ErrorHandler::id)
+    }
+
+    pub(crate) fn handler(&self) -> Option<ErrorHandler> {
+        self.0.clone()
+    }
+
+    /// The number of handlers visible from here.
+    pub fn depth(&self) -> usize {
+        let mut n = 0;
+        let mut cur = self.0.as_ref();
+        while let Some(node) = cur {
+            n += 1;
+            cur = node.0.parent.0.as_ref();
+        }
+        n
+    }
+}
+
+impl std::fmt::Debug for DynScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DynScope(depth: {}, catch: {:?})", self.depth(), self.catch())
+    }
+}
+
+/// The chain can be as deep as a recursion, so the drop drains `machine`,
+/// `counter`, and `parent` iteratively instead of recursing through `Arc`
+/// drops.
+impl Drop for DynNode {
+    fn drop(&mut self) {
+        let mut work: LPooled<Vec<ErrorHandler>> = LPooled::take();
+        let push = |work: &mut Vec<ErrorHandler>, node: &mut DynNode| {
+            if let Some(m) = node.machine.take() {
+                work.push(m);
+            }
+            if let Some(c) = node.counter.take() {
+                work.push(c);
+            }
+            if let Some(p) = node.parent.0.take() {
+                work.push(p);
+            }
+        };
+        push(&mut work, self);
+        while let Some(handler) = work.pop() {
+            if let Ok(mut node) = Arc::try_unwrap(handler.0) {
+                push(&mut work, &mut node);
+            }
+        }
+    }
+}

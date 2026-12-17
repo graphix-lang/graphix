@@ -1,0 +1,1936 @@
+use crate::{
+    AbstractTypeRegistry, Apply, Attribute, AttributeCheckFn, AttributeTargetFn, BindId,
+    BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
+    BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
+    Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
+    StaticHold, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    env::{self, Env, ImplDef, Lexical, TraitDef},
+    expr::{self, Expr, ExprId, ModPath},
+    fusion, holds_generic, image,
+    node::{self, lambda::LambdaDef},
+    profile, prune, reference, rt,
+    tracked::{TrackedMap, TrackedSet},
+    typ::{FnType, Type},
+};
+use ahash::{AHashMap, AHashSet};
+use anyhow::{Result, bail};
+use arcstr::ArcStr;
+use bytes::{Buf, BufMut};
+use netidx_core::pack::{Pack, PackError};
+use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
+use nohash::IntSet;
+use parking_lot::Mutex;
+use poolshark::local::LPooled;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::{
+    collections::hash_map::Entry,
+    mem,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use triomphe::Arc;
+
+/// A definition assertion (`#[tail_recursive]` / `#[sync]` /
+/// `#[async]` / `#[pure]`), verified at the tail of `analysis::analyze` once the
+/// definition is reached; until then it stays pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, netidx_derive::Pack)]
+pub enum DefAssertionKind {
+    Sync,
+    Async,
+    TailRecursive,
+    Pure,
+    /// A `#[tail_recursive]` whose definition passed its check: each
+    /// instance built after it still owes its loop.
+    TailLoop,
+}
+
+impl DefAssertionKind {
+    const ALL: [Self; 4] = [Self::Sync, Self::Async, Self::TailRecursive, Self::Pure];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Async => "async",
+            Self::TailRecursive | Self::TailLoop => "tail_recursive",
+            Self::Pure => "pure",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, netidx_derive::Pack)]
+#[pack(unwrapped)]
+pub(crate) struct DefAssertion {
+    pub(crate) id: LambdaId,
+    pub(crate) kind: DefAssertionKind,
+    /// The decorated statement, for error positions.
+    pub(crate) spec: Expr,
+    /// The compile's flags, for a warning the check makes.
+    pub(crate) flags: BitFlags<CFlag>,
+    /// It gave the diagnostic it gives once: a `#[pure]` that holds only
+    /// diagnostic output warned of it, a `TailLoop` reported an instance a
+    /// run-time bind built without its loop.
+    pub(crate) said: bool,
+}
+
+impl graphix_types::tracked::SameValue for DefAssertion {
+    fn same_value(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.said == other.said
+            && self.flags == other.flags
+            && self.spec == other.spec
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct UnresolvedTraitCalls(
+    pub(crate) SmallVec<[(crate::env::TraitMethodRef, Option<Type>); 2]>,
+);
+
+impl graphix_types::tracked::SameValue for UnresolvedTraitCalls {
+    fn same_value(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl UnresolvedTraitCalls {
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        let mut out = self.0.clone();
+        for item in other.0.iter() {
+            if !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        Self(out)
+    }
+}
+
+impl Pack for UnresolvedTraitCalls {
+    fn encoded_len(&self) -> usize {
+        use netidx_core::pack::varint_len;
+        varint_len(self.0.len() as u64)
+            + self
+                .0
+                .iter()
+                .map(|(tm, t)| tm.encoded_len() + t.encoded_len())
+                .sum::<usize>()
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        netidx_core::pack::encode_varint(self.0.len() as u64, buf);
+        for (tm, t) in self.0.iter() {
+            tm.encode(buf)?;
+            t.encode(buf)?;
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        let n = netidx_core::pack::decode_varint(buf)? as usize;
+        let mut out = SmallVec::with_capacity(crate::image::prealloc(n));
+        for _ in 0..n {
+            let tm = crate::env::TraitMethodRef::decode(buf)?;
+            let t = Option::<Type>::decode(buf)?;
+            out.push((tm, t));
+        }
+        Ok(Self(out))
+    }
+}
+
+netidx_core::atomic_id!(DefAssertionId);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DefAssertions(TrackedMap<DefAssertionId, DefAssertion>);
+
+impl DefAssertions {
+    pub(crate) fn push(&mut self, a: DefAssertion) {
+        self.0.insert(DefAssertionId::new(), a);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&DefAssertion) -> bool) {
+        self.0.retain(|_, a| keep(a));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &DefAssertion> {
+        self.0.iter().map(|(_, a)| a)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = DefAssertion>) {
+        for a in iter {
+            self.push(a);
+        }
+    }
+
+    pub(crate) fn find_key(
+        &self,
+        mut pred: impl FnMut(&DefAssertion) -> bool,
+    ) -> Option<DefAssertionId> {
+        self.0.iter().find(|(_, a)| pred(a)).map(|(k, _)| *k)
+    }
+
+    pub(crate) fn keys_sorted(&self) -> LPooled<Vec<DefAssertionId>> {
+        let mut ks: LPooled<Vec<DefAssertionId>> =
+            self.0.iter().map(|(k, _)| *k).collect();
+        ks.sort_unstable();
+        ks
+    }
+
+    pub(crate) fn to_vec_sorted(&self) -> Vec<DefAssertion> {
+        let mut pairs: LPooled<Vec<(DefAssertionId, DefAssertion)>> =
+            self.0.iter().map(|(k, a)| (*k, a.clone())).collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        pairs.drain(..).map(|(_, a)| a).collect()
+    }
+
+    pub(crate) fn get(&self, id: &DefAssertionId) -> Option<&DefAssertion> {
+        self.0.get(id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &DefAssertionId) -> Option<&mut DefAssertion> {
+        self.0.get_mut(id)
+    }
+
+    pub(crate) fn remove(&mut self, id: &DefAssertionId) -> Option<DefAssertion> {
+        self.0.remove(id)
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self(self.0.fork())
+    }
+
+    pub(crate) fn join(&mut self, fork: Self) {
+        self.0.join_with(fork.0, |mine, theirs| match (mine, theirs) {
+            (Some(a), Some(b)) => Some(DefAssertion {
+                kind: if a.kind == DefAssertionKind::TailLoop
+                    || b.kind == DefAssertionKind::TailLoop
+                {
+                    DefAssertionKind::TailLoop
+                } else {
+                    a.kind
+                },
+                said: a.said || b.said,
+                ..a.clone()
+            }),
+            _ => None,
+        });
+    }
+}
+
+/// A call site's instantiation identity: per argument, sorted by its
+/// key, the source lambda ([`node::lambda::LambdaDef::source`]) it
+/// statically resolves to, or `None`. Two sites reaching one def with the same identity are
+/// one instantiation (a self-call); different identities are distinct
+/// even while the def is resolving. Source identity, not `LambdaId`,
+/// because a literal in an instance body is re-minted per compile.
+pub(crate) type FnArgIdentity =
+    SmallVec<[(node::callsite::ArgKey, Option<(ExprId, u64)>); 4]>;
+
+#[derive(Clone)]
+pub(crate) struct ResolvingLambda {
+    pub instance: LambdaInstanceId,
+    pub ftype: FnType,
+    pub identity: FnArgIdentity,
+}
+
+/// The active instantiations of every def, innermost first: a site
+/// inside `h(k)` may reach a still-resolving `h(g)`. Persistent, so a
+/// compile task's fork shares its parent's in O(1).
+#[derive(Clone, Default)]
+pub(crate) struct Resolving(Option<Arc<ResolvingFrame>>);
+
+struct ResolvingFrame {
+    def: LambdaId,
+    r: ResolvingLambda,
+    total: Arc<AtomicUsize>,
+    next: Resolving,
+}
+
+impl Resolving {
+    fn iter(&self) -> impl Iterator<Item = &ResolvingFrame> {
+        std::iter::successors(self.0.as_deref(), |f| f.next.0.as_deref())
+    }
+
+    fn push(&mut self, def: LambdaId, r: ResolvingLambda) {
+        let total = match self.iter().find(|f| f.def == def) {
+            Some(existing) => {
+                existing.total.fetch_add(1, Ordering::Relaxed);
+                existing.total.clone()
+            }
+            None => Arc::new(AtomicUsize::new(1)),
+        };
+        let next = mem::take(self);
+        self.0 = Some(Arc::new(ResolvingFrame { def, r, total, next }));
+    }
+
+    /// Remove the innermost frame of `def` for `instance`.
+    fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
+        let mut above: SmallVec<[(LambdaId, ResolvingLambda, Arc<AtomicUsize>); 4]> =
+            SmallVec::new();
+        let mut at = self.clone();
+        while let Some(f) = at.0.clone() {
+            if f.def == def && f.r.instance == instance {
+                at = f.next.clone();
+                for (d, r, total) in above.drain(..).rev() {
+                    let next = mem::take(&mut at);
+                    at.0 = Some(Arc::new(ResolvingFrame { def: d, r, total, next }));
+                }
+                *self = at;
+                return;
+            }
+            above.push((f.def, f.r.clone(), f.total.clone()));
+            at = f.next.clone();
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// Maximum number of nested static instantiations of the same `def`
+/// at distinct identities or parameter types before falling back to a lazy dynamic edge.
+const MAX_REENTRY_DEPTH: usize = 16;
+/// Maximum total static instantiations of `def` within one resolution tree.
+const MAX_REENTRY_TOTAL: usize = 32;
+
+/// Outcome of looking up `(def, identity, site_ftype)` on the active
+/// instantiation stack.
+pub(crate) enum ResolvingMatch {
+    None,
+    Same(ResolvingLambda),
+    DepthCap,
+}
+
+pub(crate) fn same_param_types(a: &FnType, b: &FnType) -> bool {
+    a.args.len() == b.args.len()
+        && a.args
+            .iter()
+            .zip(b.args.iter())
+            .all(|(x, y)| x.typ.resolve_tvars() == y.typ.resolve_tvars())
+        && match (&a.vargs, &b.vargs) {
+            (Some(x), Some(y)) => x.resolve_tvars() == y.resolve_tvars(),
+            (None, None) => true,
+            _ => false,
+        }
+        && a.rtype.resolve_tvars() == b.rtype.resolve_tvars()
+        && a.throws.resolve_tvars() == b.throws.resolve_tvars()
+}
+
+impl CompileCtx {
+    pub(crate) fn instance_node_type(&mut self, id: ExprId) -> Option<Type> {
+        self.body.as_mut()?.types.as_mut()?.typ(id)
+    }
+
+    /// The active instantiation of `def` with this identity and parameter types,
+    /// or `DepthCap` once nested instantiations at distinct parameter types
+    /// reach [`MAX_REENTRY_DEPTH`].
+    pub(crate) fn resolving(
+        &self,
+        def: LambdaId,
+        identity: &FnArgIdentity,
+        site_ftype: Option<&FnType>,
+    ) -> ResolvingMatch {
+        let stack = self.resolving_lambdas.lock();
+        let mut depth = 0usize;
+        let mut total = 0usize;
+        for f in stack.iter() {
+            if f.def == def {
+                if f.r.identity == *identity
+                    && site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype))
+                {
+                    return ResolvingMatch::Same(f.r.clone());
+                }
+                if depth == 0 {
+                    total = f.total.load(Ordering::Relaxed);
+                }
+                depth += 1;
+            }
+        }
+        if depth >= MAX_REENTRY_DEPTH || total >= MAX_REENTRY_TOTAL {
+            ResolvingMatch::DepthCap
+        } else {
+            ResolvingMatch::None
+        }
+    }
+
+    /// Enter the check of `id`'s default for `label`; false when it is
+    /// already in progress.
+    pub(crate) fn enter_default(&mut self, id: LambdaId, label: &ArcStr) -> bool {
+        if self.defaults_in_check.iter().any(|(i, l)| *i == id && l == label) {
+            return false;
+        }
+        self.defaults_in_check.push((id, label.clone()));
+        true
+    }
+
+    /// Whether the check of `id`'s default for `label` is in progress.
+    pub(crate) fn default_in_check(&self, id: LambdaId, label: &ArcStr) -> bool {
+        self.defaults_in_check.iter().any(|(i, l)| *i == id && l == label)
+    }
+
+    /// Leave the check [`Self::enter_default`] entered.
+    pub(crate) fn leave_default(&mut self, id: LambdaId, label: &ArcStr) {
+        if let Some(i) =
+            self.defaults_in_check.iter().rposition(|(i, l)| *i == id && l == label)
+        {
+            self.defaults_in_check.remove(i);
+        }
+    }
+
+    pub(crate) fn push_resolving(&self, def: LambdaId, r: ResolvingLambda) {
+        self.resolving_lambdas.lock().push(def, r)
+    }
+
+    /// Retire the innermost entry `push_resolving` made for `instance`.
+    pub(crate) fn pop_resolving(&self, def: LambdaId, instance: LambdaInstanceId) {
+        self.resolving_lambdas.lock().remove(def, instance)
+    }
+
+    /// Whether any instantiation of `def` is currently resolving.
+    pub(crate) fn is_resolving_def(&self, def: LambdaId) -> bool {
+        self.resolving_lambdas.lock().iter().any(|f| f.def == def)
+    }
+}
+
+/// A registered builtin: how its application is built, how an image
+/// restores it, and its classification.
+pub(crate) struct BuiltinEntry {
+    pub(crate) init: BuiltInInitFn,
+    pub(crate) decode: BuiltInDecodeFn,
+    pub(crate) perform: BuiltInPerformFn,
+    pub(crate) check: BuiltInCheckFn,
+    pub(crate) effect: Effect,
+    pub(crate) ordered: bool,
+    pub(crate) order_arg: Option<usize>,
+    pub(crate) eq_arg: Option<usize>,
+    pub(crate) built: Option<arg::Built>,
+    pub(crate) arity: Option<arg::Arity>,
+}
+
+macro_rules! env_restore_methods {
+    () => {
+        /// Run `f` with the lexical environment restored to `env`, then put
+        /// the current one back. Bindings `f` creates are retained.
+        pub fn with_restored<T, F: FnOnce(&mut Self) -> T>(
+            &mut self,
+            mut env: Lexical,
+            f: F,
+        ) -> T {
+            self.with_restored_mut(&mut env, f)
+        }
+
+        /// [`Self::with_restored`] leaving the lexical environment `f`
+        /// built in `env`, so two envs keep continuity across invocations.
+        pub fn with_restored_mut<T, F: FnOnce(&mut Self) -> T>(
+            &mut self,
+            env: &mut Lexical,
+            f: F,
+        ) -> T {
+            self.env.swap_lexical(env);
+            let r = f(self);
+            self.env.swap_lexical(env);
+            r
+        }
+
+        /// The reader a node at `top_id` inside the current boundary is.
+        pub fn reader(&self, top_id: ExprId) -> prune::Reader {
+            prune::Reader {
+                root: top_id,
+                boundary: self.boundary.clone(),
+                late: false,
+                read: None,
+            }
+        }
+
+        /// [`Self::reader`] for a node that reads [`Event::late`].
+        pub fn late_reader(&self, top_id: ExprId) -> prune::Reader {
+            self.stamped_reader(top_id, None)
+        }
+
+        /// [`Self::late_reader`] keeping the read stamp `read`.
+        pub(crate) fn stamped_reader(
+            &self,
+            top_id: ExprId,
+            read: Option<&prune::ReadStamp>,
+        ) -> prune::Reader {
+            prune::Reader {
+                root: top_id,
+                boundary: self.boundary.clone(),
+                late: true,
+                read: read.cloned(),
+            }
+        }
+
+        /// Run `f` inside `boundary`.
+        pub fn in_boundary<T>(
+            &mut self,
+            boundary: Option<&prune::BoundaryRef>,
+            f: impl FnOnce(&mut Self) -> T,
+        ) -> T {
+            let outer = mem::replace(&mut self.boundary, boundary.cloned());
+            let r = f(self);
+            self.boundary = outer;
+            r
+        }
+    };
+}
+
+/// What registration fills and compiling only reads, shared by every
+/// compile task.
+pub(crate) struct Registry {
+    pub(crate) lambdawrap: AbstractWrapper<LambdaDef>,
+    pub(crate) builtins: AHashMap<&'static str, BuiltinEntry>,
+    pub(crate) attributes: AHashMap<&'static str, (AttributeCheckFn, AttributeTargetFn)>,
+}
+
+/// Everything compiling and typechecking read and write: the builtin
+/// and attribute registry, the program's state, and the scratch of the
+/// compile in progress. The runtime half is [`ExecCtx`].
+pub struct CompileCtx {
+    pub(crate) registry: Arc<Registry>,
+    /// Stop control, shared with the runtime handle, and the
+    /// runtime's evaluation pool, which its compile tasks fork onto too.
+    /// See [`Control`].
+    pub control: Arc<Control>,
+    pub(crate) tags: TrackedSet<ArcStr>,
+    /// The language environment: typedefs, binds, lambdas.
+    pub env: Env,
+    /// LambdaDefs by LambdaId.
+    pub lambda_defs: TrackedMap<LambdaId, Value>,
+    /// `BindId → LambdaDef Value` for every lambda binding, filled in
+    /// `typecheck0` so `typecheck1`'s static resolution sees it
+    /// complete. Persistent across batches (`Bind::delete` removes
+    /// its ids); the `batch_connect_targets` guard excludes `<-` targets
+    /// at read time.
+    pub bind_to_lambda: TrackedMap<BindId, Value>,
+    /// The `<-` targets of the current compile batch, recorded by
+    /// [`node::Connect::compile`]; a `<-` target rebinds at runtime and
+    /// must not be statically resolved.
+    pub batch_connect_targets: TrackedSet<BindId>,
+    /// Every `<-` target for the program's lifetime (`batch_connect_targets`
+    /// is per batch): `Bind::update` must not reseed a woken target that
+    /// holds a value. Both bindings of an interface pair are one where
+    /// either is ([`Self::join_interface_pair`]). `Bind::delete` removes
+    /// its ids.
+    pub connect_targets: TrackedSet<BindId>,
+    /// The bindings a live call bound statically: that call keeps the
+    /// definition it bound, so a later compile's `<-` to the binding is
+    /// refused ([`Self::mark_connect_target`]). Its holders keep their
+    /// holds ([`StaticHold`]); `Bind::delete` forgets its ids.
+    pub(crate) static_callees: Arc<StaticCallees>,
+    /// Direct reads of unwritten `let` initializers (static callees included),
+    /// recorded by analysis so `seq`/`seqq` planning closes reads transitively
+    /// across compile batches and dynamic closures. `delete_binding` removes
+    /// deleted ids.
+    pub(crate) bind_reads: Mutex<TrackedMap<BindId, analysis::BindReads>>,
+    /// Trait method calls left unresolved by `def_body_facts`, by definition,
+    /// so `callback_facts` and uncalled `assertion_failure` resolve them once
+    /// impls are registered instead of treating them as `PURE`.
+    pub(crate) unresolved_trait_calls: Mutex<TrackedMap<LambdaId, UnresolvedTraitCalls>>,
+    /// Lexical scopes of dynamic modules compiled in this session, including
+    /// those nested inside lambdas, so `settle_input` keeps enclosing block
+    /// bindings surviving across dynamic loads.
+    pub(crate) dyn_module_scopes: TrackedSet<ModPath>,
+    /// The lets each block being compiled writes, by statement and name.
+    pub(crate) written: node::BlockWrites,
+    /// Per block being compiled that declares types, innermost last: its
+    /// scope and the names its type definitions declare
+    /// ([`node::later_typedef`]).
+    pub(crate) block_typedefs: Vec<(ModPath, SmallVec<[ArcStr; 4]>)>,
+    /// Lambdas whose return annotation was filled from an interface `val`
+    /// rather than written on the lambda itself, scoped to the current
+    /// module/script check.
+    pub(crate) declared_returns: AHashSet<ExprId>,
+    /// Bind statements whose annotations came from an interface `val`,
+    /// scoped to the current module/script check for `Told` context on refusal.
+    pub(crate) declared_vals: AHashMap<ExprId, (ArcStr, Type)>,
+    /// Builtin metadata for `let foo = |...| 'builtin_name` bindings, and
+    /// a `let` naming one, by binding: a sig's `val` takes its impl's
+    /// entry where the module proxies it ([`node::module`]).
+    pub builtin_bindings: TrackedMap<BindId, BuiltinBindInfo>,
+    /// `LambdaId`s whose def-time body typecheck is in progress: a
+    /// self-call inside such a body unifies against the def's own
+    /// ftype cells (monomorphic recursion), not a freshening.
+    pub(crate) rec_defs: nohash::IntSet<LambdaId>,
+    /// The copies the value reads of a holder's literal being checked
+    /// share, one per generic binding ([`node::bind::HolderReads`]).
+    pub(crate) holder_reads: Option<node::bind::HolderReads>,
+    /// The parameter BindIds of the defs being body-checked, with their
+    /// definition source and position: a call through one unifies against
+    /// the param's own declared cells, so `f(v)` types as the def's rigid 'b.
+    pub(crate) def_gate_params: nohash::IntMap<BindId, (ExprId, u32)>,
+    /// The formals of the instances whose bodies are being checked, by
+    /// definition source and position: what an instance-defined literal's
+    /// recorded parameter calls name (`DefTable`).
+    pub(crate) instance_fn_params: AHashMap<(ExprId, u32), BindId>,
+    /// The argument each of those formals was bound to at its call, by
+    /// formal: where a collection callback's slots say they are.
+    pub(crate) fn_param_args: nohash::IntMap<BindId, triomphe::Arc<Expr>>,
+    /// Def-gate nesting depth; a nested gate's cells are still
+    /// entangled with the enclosing inference.
+    pub(crate) def_gate_depth: usize,
+    pub(crate) resolving_lambdas: Mutex<Resolving>,
+    /// The (definition, label) defaults being checked or elaborated,
+    /// innermost last: a site its own omitted default's elaboration
+    /// reaches stays dynamic.
+    pub(crate) defaults_in_check: SmallVec<[(LambdaId, ArcStr); 4]>,
+    /// Nesting depth of `checked_default(..., Judge::Check(_))` compiles;
+    /// `judge_default` skips redundant `check_hidden_defaults` walks while
+    /// an outer hidden-default check is already walking them.
+    pub(crate) default_check_depth: usize,
+    /// `(def_id, label)` hidden-default targets already checked cleanly by
+    /// `judge_default` during this compile pass (with no mutated open cells).
+    pub(crate) judged_hidden_defaults:
+        AHashMap<(LambdaId, ArcStr), (Type, env::ActiveLoads)>,
+    /// Per-instance fn-formal BindId → the `LambdaId` forwarded to it:
+    /// the persistent record the kernel cache fingerprint reads after
+    /// the re-drive's `bind_to_lambda` entry is gone.
+    pub fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
+    /// What the definition whose body is compiling shares
+    /// (`LambdaDef::shared`): each expression it rewrites lowers once, so
+    /// every compile of the body has its check's expression ids. A seq
+    /// outside every definition compiles once and is lowered where it
+    /// stands.
+    pub(crate) body: Option<node::lambda::BodyCompile>,
+    /// Imports whose terminal name did not exist when the `use`
+    /// compiled (`use self::sub::x` may precede `mod sub;`); re-checked
+    /// by `check_pending_imports`, from `compile_top` and a module's load.
+    pub(crate) pending_imports: Vec<PendingImport>,
+    /// What a check could not decide until it ends
+    /// ([`check_pending_names`]).
+    pub(crate) pending_names: Vec<Pending>,
+    /// Pending definition assertions; see [`DefAssertion`].
+    pub(crate) def_assertions: Mutex<DefAssertions>,
+    /// Registry attributes recorded this `compile_stmt`; each must be
+    /// dispatched or absorbed by the fusion walk, or the statement errors.
+    pub(crate) attr_census: Mutex<Vec<Expr>>,
+    pub(crate) attr_dispatched: Mutex<IntSet<ExprId>>,
+    pub(crate) attr_absorbed: Mutex<IntSet<ExprId>>,
+    /// References compiled but not yet registered with the runtime, by
+    /// variable and top expression: compiling reaches no runtime, and
+    /// [`ExecCtx::apply_deferred`] registers them.
+    pub(crate) pending_refs: AHashMap<(BindId, prune::Reader), usize>,
+    /// Interface `(inner, outer)` pairs decoded from an image, joined in
+    /// [`ExecCtx::apply_deferred`] so a failed restore leaves [`StaticCallees`]
+    /// untouched.
+    pub(crate) pending_joins: Vec<(BindId, BindId)>,
+    /// What compiling abandoned, for the runtime to delete, each with the
+    /// boundary it was compiled in.
+    pub(crate) discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
+    /// The boundary the compile is inside (`design/walk_pruning.md`).
+    pub(crate) boundary: Option<prune::BoundaryRef>,
+    /// This task's share of the compile's profile ([`profile::Task`]).
+    pub(crate) profile: profile::Task,
+    /// Environment snapshot taken just before unwinding a failed LSP check,
+    /// paired with the partial IDE sink in [`rt::CheckFailure`].
+    pub(crate) partial_env: Option<Env>,
+    /// The fusion subsystem's state; see [`fusion::FusionCtx`].
+    pub fusion: fusion::FusionCtx,
+}
+
+pub(crate) enum Discarded {
+    Node(Node),
+    Apply(Box<dyn Apply>),
+    Stored(BindId),
+    Reader(BindId, prune::Reader),
+}
+
+/// The compile context, the runtime and the cycle's event: what an
+/// embedder owns. Nodes see it through an [`ExecCtx`].
+pub struct ExecState {
+    pub cx: CompileCtx,
+    /// The tables of the image this session was restored from, for
+    /// anything decoded later.
+    pub(crate) image_decoder: std::sync::OnceLock<image::SharedDecoder>,
+    /// Library state for builtins.
+    pub libstate: LibState,
+    /// The runtime.
+    pub rt: rt::GXRt,
+    /// The call sites through which `Value` comparison and printing
+    /// reach core-trait implementations, built on first use.
+    pub(crate) core_hook_sites: Mutex<node::coretraits::CoreHookSites>,
+    /// The cycle's event.
+    pub event: Event,
+}
+
+impl std::ops::Deref for ExecState {
+    type Target = CompileCtx;
+
+    fn deref(&self) -> &CompileCtx {
+        &self.cx
+    }
+}
+
+impl std::ops::DerefMut for ExecState {
+    fn deref_mut(&mut self) -> &mut CompileCtx {
+        &mut self.cx
+    }
+}
+
+/// What a node's update, delete and sleep read and write: a view of an
+/// [`ExecState`].
+pub struct ExecCtx<'a> {
+    pub cx: branch::CxView<'a>,
+    pub(crate) image_decoder: &'a std::sync::OnceLock<image::SharedDecoder>,
+    pub libstate: &'a LibState,
+    pub rt: branch::RtView<'a>,
+    pub(crate) core_hook_sites: &'a Mutex<node::coretraits::CoreHookSites>,
+    pub event: &'a mut Event,
+    /// How many forks this branch is below the cycle's root.
+    pub(crate) fork_depth: u8,
+    /// The runtime's parallel mode when the view was made.
+    pub(crate) par: graphix_types::stack::ParMode,
+    /// What the code around the node being updated says about forking.
+    pub(crate) fork: branch::ForkFlags,
+    /// The boundary the walk is inside (`design/walk_pruning.md`); the
+    /// compile view takes it whenever the walk compiles.
+    pub(crate) boundary: Option<prune::BoundaryRef>,
+    /// The runtime's prune mode when the view was made.
+    pub(crate) prune: PruneMode,
+    /// What the arm being caught up owes the inputs it learns as it runs
+    /// (`node::wake::CatchUp`).
+    pub(crate) catch_up: Option<triomphe::Arc<node::wake::CatchUp>>,
+}
+
+impl<'a> std::ops::Deref for ExecCtx<'a> {
+    type Target = CompileCtx;
+
+    #[inline]
+    fn deref(&self) -> &CompileCtx {
+        &self.cx
+    }
+}
+
+impl<'a> std::ops::DerefMut for ExecCtx<'a> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut CompileCtx {
+        let cx = &mut *self.cx;
+        if cx.boundary != self.boundary {
+            cx.boundary = self.boundary.clone();
+        }
+        cx
+    }
+}
+
+impl CompileCtx {
+    /// `spec` in an `Arc` a node holds: an instance's node takes the one
+    /// its definition's check (or first post-restore compile) made of the
+    /// same expression, so instances share their specs.
+    pub(crate) fn shared_spec(&self, spec: Expr) -> Arc<Expr> {
+        let Some(body) = &self.body else { return Arc::new(spec) };
+        let mut share = body.share.lock();
+        match share.specs.get(&spec.id) {
+            Some(held) if **held == spec && held.dec == spec.dec => held.clone(),
+            _ => {
+                let spec = Arc::new(spec);
+                if body.seed_specs {
+                    share.specs.insert(spec.id, spec.clone());
+                }
+                spec
+            }
+        }
+    }
+
+    /// The lowerings the live definitions keep.
+    pub fn lowerings_len(&self) -> usize {
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut n = 0;
+        for (_, v) in self.lambda_defs.iter() {
+            if let Some(d) = v.downcast_ref::<LambdaDef>() {
+                node::lambda::BodyShared::visit(d.shared.get(), &mut seen, &mut |l| {
+                    n += l.lowerings.len()
+                })
+            }
+        }
+        n
+    }
+
+    /// A context for a compile task: it shares the registry, starts from
+    /// this program's state, recording what it writes, and inherits the
+    /// resolution in progress; its scratch outputs start empty.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            control: self.control.clone(),
+            tags: self.tags.fork(),
+            env: self.env.fork(),
+            lambda_defs: self.lambda_defs.fork(),
+            bind_to_lambda: self.bind_to_lambda.fork(),
+            batch_connect_targets: self.batch_connect_targets.fork(),
+            connect_targets: self.connect_targets.fork(),
+            static_callees: self.static_callees.clone(),
+            bind_reads: Mutex::new(self.bind_reads.lock().fork()),
+            unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
+            dyn_module_scopes: self.dyn_module_scopes.fork(),
+            written: self.written.fork(),
+            block_typedefs: self.block_typedefs.clone(),
+            declared_returns: AHashSet::new(),
+            declared_vals: AHashMap::new(),
+            builtin_bindings: self.builtin_bindings.fork(),
+            rec_defs: self.rec_defs.clone(),
+            holder_reads: None,
+            def_gate_params: self.def_gate_params.clone(),
+            instance_fn_params: self.instance_fn_params.clone(),
+            fn_param_args: self.fn_param_args.clone(),
+            def_gate_depth: self.def_gate_depth,
+            resolving_lambdas: Mutex::new(self.resolving_lambdas.lock().clone()),
+            defaults_in_check: self.defaults_in_check.clone(),
+            default_check_depth: self.default_check_depth,
+            judged_hidden_defaults: AHashMap::default(),
+            fn_forward_resolutions: self.fn_forward_resolutions.fork(),
+            body: self.body.clone(),
+            pending_imports: Vec::new(),
+            pending_names: Vec::new(),
+            def_assertions: Mutex::new(self.def_assertions.lock().fork()),
+            attr_census: Mutex::new(Vec::new()),
+            attr_dispatched: Mutex::new(IntSet::default()),
+            attr_absorbed: Mutex::new(IntSet::default()),
+            pending_refs: AHashMap::default(),
+            pending_joins: Vec::new(),
+            discarded: Vec::new(),
+            boundary: self.boundary.clone(),
+            profile: profile::Task::fork(),
+            partial_env: None,
+            fusion: self.fusion.fork(),
+        }
+    }
+
+    pub(crate) fn push_def_assertion(&self, a: DefAssertion) {
+        let mut pending = self.def_assertions.lock();
+        if !pending.iter().any(|p| p.id == a.id && p.kind == a.kind) {
+            pending.push(a);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_def_assertions_for(&self, id: LambdaId) {
+        self.def_assertions.lock().retain(|a| a.id != id);
+    }
+
+    /// Run `f`, a forked task's work, on this thread under the profile
+    /// it forked with.
+    pub(crate) fn run_task<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let mut profile = mem::take(&mut self.profile);
+        let r = profile.run(|| f(self));
+        self.profile = profile;
+        r
+    }
+
+    /// Take back what the task `fork` produced: its writes to the
+    /// program's state and everything it deferred. The resolution scratch
+    /// it inherited is balanced by the time it ends and stays this one's.
+    pub(crate) fn join(&mut self, fork: Self) {
+        let Self {
+            registry: _,
+            control: _,
+            tags,
+            env,
+            lambda_defs,
+            bind_to_lambda,
+            batch_connect_targets,
+            connect_targets,
+            static_callees: _,
+            bind_reads,
+            unresolved_trait_calls,
+            dyn_module_scopes,
+            written: _,
+            block_typedefs: _,
+            declared_returns: _,
+            declared_vals: _,
+            builtin_bindings,
+            rec_defs: _,
+            holder_reads: _,
+            def_gate_params: _,
+            instance_fn_params: _,
+            fn_param_args: _,
+            def_gate_depth: _,
+            resolving_lambdas: _,
+            defaults_in_check: _,
+            default_check_depth: _,
+            judged_hidden_defaults: _,
+            fn_forward_resolutions,
+            body: _,
+            pending_imports,
+            pending_names,
+            def_assertions,
+            attr_census,
+            attr_dispatched,
+            attr_absorbed,
+            pending_refs,
+            pending_joins,
+            discarded,
+            boundary: _,
+            profile,
+            partial_env: _,
+            fusion,
+        } = fork;
+        self.tags.join(tags);
+        self.env.join(env);
+        self.lambda_defs.join(lambda_defs);
+        self.bind_to_lambda.join(bind_to_lambda);
+        self.batch_connect_targets.join(batch_connect_targets);
+        self.connect_targets.join(connect_targets);
+        self.bind_reads.lock().join_with(bind_reads.into_inner(), |mine, theirs| match (
+            mine, theirs,
+        ) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            _ => None,
+        });
+        self.unresolved_trait_calls.lock().join_with(
+            unresolved_trait_calls.into_inner(),
+            |mine, theirs| match (mine, theirs) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                _ => None,
+            },
+        );
+        self.dyn_module_scopes.join(dyn_module_scopes);
+        self.builtin_bindings.join(builtin_bindings);
+        self.fn_forward_resolutions.join(fn_forward_resolutions);
+        self.pending_imports.extend(pending_imports);
+        self.pending_names.extend(pending_names);
+        self.def_assertions.lock().join(def_assertions.into_inner());
+        self.attr_census.lock().extend(attr_census.into_inner());
+        self.attr_dispatched.lock().extend(attr_dispatched.into_inner());
+        self.attr_absorbed.lock().extend(attr_absorbed.into_inner());
+        // neither order matters: the larger side is kept and the smaller
+        // merged in, so nested forks copy each entry a bounded number of times
+        let (mut pending_refs, mut discarded) = (pending_refs, discarded);
+        if pending_refs.len() > self.pending_refs.len() {
+            mem::swap(&mut pending_refs, &mut self.pending_refs);
+        }
+        for (k, n) in pending_refs {
+            *self.pending_refs.entry(k).or_default() += n;
+        }
+        if discarded.len() > self.discarded.len() {
+            mem::swap(&mut discarded, &mut self.discarded);
+        }
+        self.discarded.extend(discarded);
+        self.pending_joins.extend(pending_joins);
+        profile.join();
+        self.fusion.join(fusion);
+    }
+
+    /// Record that `top_id` reads `id`: the runtime is told at the next
+    /// [`ExecCtx::apply_deferred`].
+    pub fn record_ref(&mut self, id: BindId, top_id: ExprId) {
+        let reader = self.reader(top_id);
+        self.record_reader(id, reader)
+    }
+
+    /// [`Self::record_ref`] for a reader taken earlier.
+    pub(crate) fn record_reader(&mut self, id: BindId, reader: prune::Reader) {
+        *self.pending_refs.entry((id, reader)).or_default() += 1;
+    }
+
+    /// [`Self::join_interface_pair`] deferred until [`ExecCtx::apply_deferred`].
+    pub(crate) fn record_interface_join(&mut self, inner: BindId, outer: BindId) {
+        self.pending_joins.push((inner, outer));
+    }
+
+    /// Abandon a node compiling built: it is deleted, with the runtime,
+    /// at the next [`ExecCtx::apply_deferred`].
+    pub fn discard(&mut self, node: Node) {
+        self.discarded.push((Discarded::Node(node), self.boundary.clone()));
+    }
+
+    /// [`Self::discard`] for an application.
+    pub fn discard_apply(&mut self, apply: Box<dyn Apply>) {
+        self.discarded.push((Discarded::Apply(apply), self.boundary.clone()));
+    }
+
+    /// Forget the value the runtime stores for `id`, at the next
+    /// [`ExecCtx::apply_deferred`].
+    pub fn discard_stored(&mut self, id: BindId) {
+        self.discarded.push((Discarded::Stored(id), self.boundary.clone()));
+    }
+
+    /// Unregister a previously recorded reader at the next
+    /// [`ExecCtx::apply_deferred`].
+    pub(crate) fn discard_reader(&mut self, id: BindId, reader: prune::Reader) {
+        self.discarded.push((Discarded::Reader(id, reader), self.boundary.clone()));
+    }
+
+    env_restore_methods!();
+
+    /// Record `id` as a `<-` target, of this batch and for good. A
+    /// binding something writes is never generalized: its uses share one
+    /// type, which every value written takes (the value restriction): one
+    /// not yet checked takes one instance at its check (`Bind::typecheck0`).
+    /// One already generalized stays so, its uses having relied on it, and
+    /// a write is held to its type (`Connect::typecheck0_with`).
+    /// The bindings `id` is one variable with ([`StaticCallees::join`]),
+    /// each a target with it.
+    pub(crate) fn mark_connect_target(&mut self, id: BindId) -> Result<()> {
+        let ids = self.static_callees.variable(id);
+        if let Some(call) = ids.iter().find_map(|id| self.static_callees.held(*id)) {
+            let name =
+                self.env.by_id.get(&id).map(|b| b.name.clone()).unwrap_or_default();
+            bail!(
+                "{name} cannot be written: an earlier compile calls it as a fixed \
+                 function at {}: {call}",
+                call.pos
+            )
+        }
+        for written in ids.iter() {
+            self.builtin_bindings.remove(written);
+        }
+        self.batch_connect_targets.insert(id);
+        self.connect_targets.insert(id);
+        if self.env.poly_binds.contains(&id) && !self.generalized_earlier(id) {
+            self.env.poly_binds.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Whether a call through `id` dispatches at run time: this batch
+    /// writes it, or it is one variable with another binding and this
+    /// batch or an earlier one writes any of them. A mark stays with the
+    /// binding its write names, so it goes when that binding does.
+    pub(crate) fn rebinds(&self, id: BindId) -> bool {
+        if self.batch_connect_targets.contains(&id) {
+            return true;
+        }
+        let names = self.static_callees.variable(id);
+        names.len() > 1
+            && names.iter().any(|n| {
+                self.batch_connect_targets.contains(n) || self.connect_targets.contains(n)
+            })
+    }
+
+    /// What the builtin binding `id` names is, where a call through it
+    /// runs that builtin: nothing writes it ([`Self::rebinds`]).
+    pub(crate) fn builtin_binding(&self, id: BindId) -> Option<&BuiltinBindInfo> {
+        self.builtin_bindings.get(&id).filter(|_| !self.rebinds(id))
+    }
+
+    /// Whether anything writes the variable `id` names: a `<-` to it or
+    /// to a binding it is one variable with.
+    pub(crate) fn var_written(&self, id: BindId) -> bool {
+        self.connect_targets.contains(&id)
+            || self
+                .static_callees
+                .variable(id)
+                .iter()
+                .any(|n| self.connect_targets.contains(n))
+    }
+
+    /// Join `inner`, a body's binding implementing an interface `val`, with
+    /// `outer`, the `val`'s ([`StaticCallees::join`]): from here on they
+    /// are one variable, the val's at run time. A `<-` marks the binding
+    /// it names; whether the variable is written reads every name
+    /// ([`Self::rebinds`], [`Self::var_written`]). The typing stays the
+    /// written binding's.
+    pub(crate) fn join_interface_pair(&mut self, inner: BindId, outer: BindId) {
+        self.static_callees.join(inner, outer)
+    }
+
+    /// Hold `id`, a binding the call `call` binds statically.
+    pub(crate) fn hold_static(&self, id: BindId, call: &Arc<expr::Expr>) -> StaticHold {
+        StaticCallees::hold(&self.static_callees, id, call)
+    }
+
+    /// Whether `id` is a binding generalized before the write being
+    /// compiled: its check already made variables of a function it holds
+    /// generic.
+    pub(crate) fn generalized_earlier(&self, id: BindId) -> bool {
+        self.env.by_id.get(&id).is_some_and(|b| holds_generic(&b.typ))
+    }
+
+    pub fn register_builtin<T: BuiltIn>(&mut self) -> Result<()> {
+        self.register_builtin_with_arity::<T>(None)
+    }
+
+    #[doc(hidden)]
+    pub fn register_package_builtin<T: BuiltIn>(
+        &mut self,
+        sig_arity: Option<arg::Arity>,
+    ) -> Result<()> {
+        self.register_builtin_with_arity::<T>(sig_arity)
+    }
+
+    fn register_builtin_with_arity<T: BuiltIn>(
+        &mut self,
+        sig_arity: Option<arg::Arity>,
+    ) -> Result<()> {
+        if node::collection::CollectionIntrinsic::from_name(T::NAME).is_some() {
+            bail!("{} is a collection intrinsic reserved by the compiler", T::NAME)
+        }
+        let declared = T::BUILT.map(|b| b.arity()).or(T::ARITY);
+        if let (Some(a), Some(b)) = (declared, sig_arity)
+            && a != b
+        {
+            bail!(
+                "builtin {} declared arity {:?} disagrees with package signature {:?}",
+                T::NAME,
+                a,
+                b
+            );
+        }
+        let arity = declared.or(sig_arity);
+        let registry =
+            Arc::get_mut(&mut self.registry).expect("registration precedes every fork");
+        match registry.builtins.entry(T::NAME) {
+            Entry::Vacant(e) => {
+                e.insert(BuiltinEntry {
+                    init: T::init,
+                    decode: T::image_decode,
+                    perform: T::perform,
+                    check: T::check,
+                    effect: T::EFFECT,
+                    ordered: T::ORDERED,
+                    order_arg: T::ORDER_ARG,
+                    eq_arg: T::EQ_ARG,
+                    built: T::BUILT,
+                    arity,
+                });
+            }
+            Entry::Occupied(_) => bail!("builtin {} is already registered", T::NAME),
+        }
+        Ok(())
+    }
+
+    /// The check a registered builtin holds a call's argument types to
+    /// ([`BuiltIn::check`]).
+    pub(crate) fn builtin_check(&self, name: &str) -> Option<BuiltInCheckFn> {
+        self.registry.builtins.get(name).map(|b| b.check)
+    }
+
+    /// The image decoder of a registered builtin.
+    pub fn builtin_decoder(&self, name: &str) -> Option<BuiltInDecodeFn> {
+        self.registry.builtins.get(name).map(|b| b.decode)
+    }
+
+    pub fn register_attribute<T: Attribute>(&mut self) -> Result<()> {
+        let registry =
+            Arc::get_mut(&mut self.registry).expect("registration precedes every fork");
+        match registry.attributes.entry(T::NAME) {
+            Entry::Vacant(e) => {
+                e.insert((T::check, T::check_target));
+            }
+            Entry::Occupied(_) => {
+                bail!("attribute {} is already registered", T::NAME)
+            }
+        }
+        Ok(())
+    }
+
+    /// The check fn for a registered attribute.
+    pub fn lookup_attribute(&self, name: &str) -> Option<AttributeCheckFn> {
+        self.registry.attributes.get(name).map(|(check, _)| *check)
+    }
+
+    /// The target check for a registered attribute.
+    pub fn lookup_attribute_target(&self, name: &str) -> Option<AttributeTargetFn> {
+        self.registry.attributes.get(name).map(|(_, target)| *target)
+    }
+
+    /// A registered builtin's [`Effect`]; `Async` for unknown names.
+    pub fn builtin_effect(&self, name: &str) -> Effect {
+        self.registry.builtins.get(name).map(|b| b.effect).unwrap_or_default()
+    }
+
+    /// A registered [`Effect::Io`] builtin's [`BuiltIn::perform`].
+    pub fn builtin_perform(&self, name: &str) -> Option<BuiltInPerformFn> {
+        self.registry
+            .builtins
+            .get(name)
+            .filter(|b| matches!(b.effect, Effect::Io(Some(_))))
+            .map(|b| b.perform)
+    }
+
+    /// Whether a registered builtin is [`BuiltIn::ORDERED`].
+    pub fn builtin_ordered(&self, name: &str) -> bool {
+        self.registry.builtins.get(name).is_some_and(|b| b.ordered)
+    }
+
+    pub(crate) fn builtin_order_arg(&self, name: &str) -> Option<usize> {
+        self.registry.builtins.get(name).and_then(|b| b.order_arg)
+    }
+
+    pub(crate) fn builtin_eq_arg(&self, name: &str) -> Option<usize> {
+        self.registry.builtins.get(name).and_then(|b| b.eq_arg)
+    }
+
+    /// Wrap a `LambdaDef` into a first-class function `Value` and
+    /// register it in `lambda_defs`.
+    pub fn wrap_lambda(&mut self, def: LambdaDef) -> Value {
+        let id = def.id;
+        let v = self.registry.lambdawrap.wrap(def);
+        self.lambda_defs.insert(id, v.clone());
+        v
+    }
+
+    pub(crate) fn tag(&mut self, s: &ArcStr) -> ArcStr {
+        match self.tags.get(s) {
+            Some(s) => s.clone(),
+            None => {
+                self.tags.insert(s.clone());
+                s.clone()
+            }
+        }
+    }
+}
+
+impl ExecState {
+    /// Build a new execution state over the runtime `rt`.
+    pub fn new(rt: rt::GXRt) -> Result<Self> {
+        graphix_types::abstract_value::register();
+        reference::register();
+        crate::rep::register();
+        let id = AbstractTypeRegistry::uuid::<LambdaDef>("lambda");
+        let mut this = Self {
+            cx: CompileCtx {
+                registry: Arc::new(Registry {
+                    lambdawrap: Abstract::register(id)?,
+                    builtins: AHashMap::default(),
+                    attributes: AHashMap::default(),
+                }),
+                control: Arc::new(Control::new()),
+                tags: TrackedSet::default(),
+                env: Env::default(),
+                lambda_defs: TrackedMap::default(),
+                bind_to_lambda: TrackedMap::default(),
+                batch_connect_targets: TrackedSet::default(),
+                connect_targets: TrackedSet::default(),
+                static_callees: Arc::new(StaticCallees::default()),
+                bind_reads: Mutex::new(TrackedMap::default()),
+                unresolved_trait_calls: Mutex::new(TrackedMap::default()),
+                dyn_module_scopes: TrackedSet::default(),
+                written: node::BlockWrites::default(),
+                block_typedefs: Vec::new(),
+                declared_returns: AHashSet::new(),
+                declared_vals: AHashMap::new(),
+                builtin_bindings: TrackedMap::default(),
+                rec_defs: nohash::IntSet::default(),
+                holder_reads: None,
+                def_gate_params: nohash::IntMap::default(),
+                instance_fn_params: AHashMap::default(),
+                fn_param_args: nohash::IntMap::default(),
+                def_gate_depth: 0,
+                resolving_lambdas: Mutex::new(Resolving::default()),
+                defaults_in_check: SmallVec::new(),
+                default_check_depth: 0,
+                judged_hidden_defaults: AHashMap::default(),
+                fn_forward_resolutions: TrackedMap::default(),
+                body: None,
+                pending_imports: Vec::new(),
+                pending_names: Vec::new(),
+                def_assertions: Mutex::new(DefAssertions::default()),
+                attr_census: Mutex::new(Vec::new()),
+                attr_dispatched: Mutex::new(IntSet::default()),
+                attr_absorbed: Mutex::new(IntSet::default()),
+                pending_refs: AHashMap::default(),
+                pending_joins: Vec::new(),
+                discarded: Vec::new(),
+                boundary: None,
+                profile: profile::Task::default(),
+                partial_env: None,
+                fusion: fusion::FusionCtx::new(),
+            },
+            image_decoder: std::sync::OnceLock::new(),
+            libstate: LibState::default(),
+            rt,
+            core_hook_sites: Mutex::new(node::coretraits::CoreHookSites::default()),
+            event: Event::new(),
+        };
+        this.register_attribute::<Native>()?;
+        Ok(this)
+    }
+
+    /// The view nodes run under.
+    pub fn view(&mut self) -> ExecCtx<'_> {
+        let Self { cx, image_decoder, libstate, rt, core_hook_sites, event } = self;
+        let (par, prune) = (cx.control.par_mode(), cx.control.prune_mode());
+        let rt = branch::RtView::Root(rt);
+        let cx = branch::CxView::Root(cx);
+        ExecCtx {
+            cx,
+            image_decoder,
+            libstate,
+            rt,
+            core_hook_sites,
+            event,
+            fork_depth: 0,
+            par,
+            fork: branch::ForkFlags::default(),
+            boundary: None,
+            prune,
+            catch_up: None,
+        }
+    }
+}
+
+impl<'a> ExecCtx<'a> {
+    /// `f` under `view` joined with the view already in force
+    /// ([`View::join`]): a birth inside a wake is a step.
+    #[inline]
+    pub fn under<T>(&mut self, view: View, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.event.view;
+        self.event.view = prev.join(view);
+        let r = f(self);
+        self.event.view = prev;
+        r
+    }
+
+    /// Run `f` as a birth whatever view it is run from: a `fresh` block
+    /// starting over reads what stands as delivered, in a waking arm too.
+    pub fn born<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = mem::replace(&mut self.event.view, View::Birth);
+        let r = f(self);
+        self.event.view = prev;
+        r
+    }
+
+    /// Run `f`, the entry of a body (a select arm, a collection slot, a
+    /// callee): nothing in it is born. It reads what stands stale and its
+    /// constants stand; only its binds and the captures delivered this
+    /// cycle fire. A body entered inside a birth (the program's first
+    /// cycle, a seq step's entry) is part of that birth.
+    pub fn enter_body<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.event.view;
+        self.event.view = match prev {
+            View::Birth | View::Step => prev,
+            View::Cycle | View::Wake => View::Wake,
+        };
+        let r = f(self);
+        self.event.view = prev;
+        r
+    }
+
+    /// What the reference `cell` names: its registered place (a root and
+    /// a path), else the binding at the end of its byref chain, else the
+    /// cell itself; the path is empty but for a place.
+    pub fn ref_target(&self, cell: BindId) -> (BindId, &node::place::Path) {
+        node::bind::ref_target(self, cell)
+    }
+
+    /// Where a write through the reference cell `cell` lands: its
+    /// registered place, else what [`Self::ref_target`] names; nowhere
+    /// while it is a place whose address is bottom.
+    pub fn write_target(&self, cell: BindId) -> Option<WriteTarget> {
+        match self.rt.ref_path(&cell) {
+            Some(node::place::RefPath::At(root, path)) if path.is_empty() => {
+                Some(WriteTarget::Bind(*root))
+            }
+            Some(node::place::RefPath::At(root, path)) => {
+                Some(WriteTarget::Place(*root, path.clone()))
+            }
+            Some(node::place::RefPath::Nowhere) => None,
+            None => Some(WriteTarget::Bind(self.ref_target(cell).0)),
+        }
+    }
+
+    /// `v`, a value of `t`, with each reference a comparison meets
+    /// replaced by what it names, `[&root, step..]` (a reference's value
+    /// is its own cell): equal results mean equal values, references
+    /// equal when they name one place.
+    pub fn ref_targets(&mut self, t: &Type, v: &Value) -> Value {
+        self.ref_targets_with(t, v, None)
+    }
+
+    /// [`Self::ref_targets`], also recording every moving place reference
+    /// cell encountered into `cells` (deduplicated).
+    pub(crate) fn ref_targets_collecting(
+        &mut self,
+        t: &Type,
+        v: &Value,
+        cells: &mut SmallVec<[BindId; 4]>,
+    ) -> Value {
+        self.ref_targets_with(t, v, Some(cells))
+    }
+
+    fn resolve_ref_cell(&self, cell: BindId) -> Value {
+        use node::place::Step;
+        let (root, path) = node::bind::ref_target(self, cell);
+        let root = self.rt.var_of(root).id();
+        let steps = path.iter().map(|s| match s {
+            Step::Index(i) => Value::I64(*i),
+            Step::Field(f) => Value::String(f.clone()),
+            Step::Key(k, _) => k.clone(),
+        });
+        // the root as a reference, which no data carries: the form
+        // equals no array of numbers
+        let target = std::iter::once(reference::reference(root, None)).chain(steps);
+        Value::Array(ValArray::from_iter(target))
+    }
+
+    fn ref_targets_with(
+        &mut self,
+        t: &Type,
+        v: &Value,
+        mut cells: Option<&mut SmallVec<[BindId; 4]>>,
+    ) -> Value {
+        if !node::coretraits::value_hooks_live(&self.env) {
+            return t.map_refs(&self.env, v, &mut |r| match node::bind::ref_cell(r) {
+                Some(cell) => {
+                    if let Some(out) = cells.as_deref_mut()
+                        && self.rt.ref_path(&cell).is_some()
+                        && !out.contains(&cell)
+                    {
+                        out.push(cell);
+                    }
+                    self.resolve_ref_cell(cell)
+                }
+                None => r.clone(),
+            });
+        }
+        // Pre-resolve every reference cell reachable in `v` before loaning
+        // `self` to user `Ord` hooks so map rebuilds never alias `self`.
+        let mut resolved: LPooled<nohash::IntMap<BindId, (Value, bool)>> =
+            LPooled::take();
+        let mut stack: LPooled<Vec<Value>> = LPooled::take();
+        stack.push(v.clone());
+        while let Some(cur) = stack.pop() {
+            if let Some(cell) = node::bind::ref_cell(&cur) {
+                if !resolved.contains_key(&cell) {
+                    let target = self.resolve_ref_cell(cell);
+                    let moving = self.rt.ref_path(&cell).is_some();
+                    resolved.insert(cell, (target, moving));
+                }
+                continue;
+            }
+            if let Some(g) = abstract_value::get(&cur) {
+                stack.push(g.payload.clone());
+                continue;
+            }
+            match &cur {
+                Value::Array(a) => stack.extend(a.iter().cloned()),
+                Value::Map(m) => {
+                    for (k, val) in m.into_iter() {
+                        stack.push(k.clone());
+                        stack.push(val.clone());
+                    }
+                }
+                Value::Error(e) => stack.push((**e).clone()),
+                _ => {
+                    if let Some((head, tail)) = graphix_types::list::split(&cur) {
+                        stack.push(head.clone());
+                        stack.push(tail.clone());
+                    }
+                }
+            }
+        }
+        node::coretraits::with_value_display_hooks(self, |env| {
+            t.map_refs(env, v, &mut |r| match node::bind::ref_cell(r) {
+                Some(cell) => match resolved.get(&cell) {
+                    Some((target, moving)) => {
+                        if *moving
+                            && let Some(out) = cells.as_deref_mut()
+                            && !out.contains(&cell)
+                        {
+                            out.push(cell);
+                        }
+                        target.clone()
+                    }
+                    None => r.clone(),
+                },
+                None => r.clone(),
+            })
+        })
+    }
+
+    /// How this view may fork: `Off` past the depth limit, inside a seq
+    /// machine or under `#[serial]`; `Force` under `#[parallel]`.
+    #[inline]
+    pub(crate) fn fork_mode(&self) -> ParMode {
+        let f = self.fork;
+        if f.seq || f.inhibit || self.fork_depth >= branch::MAX_FORK_DEPTH {
+            ParMode::Off
+        } else if f.forced.is_some() && self.par != ParMode::Off {
+            ParMode::Force
+        } else {
+            self.par
+        }
+    }
+
+    /// Run `f` under the fork flags `flags`.
+    #[inline]
+    pub(crate) fn with_fork_flags<T>(
+        &mut self,
+        flags: branch::ForkFlags,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = std::mem::replace(&mut self.fork, flags);
+        let r = f(self);
+        self.fork = saved;
+        r
+    }
+
+    /// Give this view of the runtime the bindings that are another's
+    /// variable, where a module's join or retirement changed them since
+    /// the view's table was read ([`StaticCallees::aliases_after`]).
+    pub(crate) fn sync_var_aliases(&mut self) {
+        let read_at = self.rt.var_aliases().read_at();
+        if let Some(aliases) = self.static_callees.aliases_after(read_at) {
+            self.rt.set_var_aliases(aliases);
+            let aliases = self.rt.var_aliases().clone();
+            self.event.variables.set_aliases(aliases)
+        }
+    }
+
+    /// Drop the records of what function `id` is, which a call site built
+    /// later reads to bind its callee statically.
+    fn forget_function_records(&mut self, id: BindId) {
+        self.bind_to_lambda.remove(&id);
+        self.builtin_bindings.remove(&id);
+    }
+
+    /// `inner` and the val `outer` it implements, which
+    /// [`StaticCallees::keep`] held through the deletion of `inner`, stay
+    /// one variable where a reference or a function value names each;
+    /// else `inner` leaves, with what the variable holds where one names
+    /// it alone.
+    pub(crate) fn part_deleted_pair(&mut self, inner: BindId, outer: BindId) {
+        let lives = self.control.lives();
+        let named = lives.pinned(inner);
+        if named && lives.pinned(outer) {
+            return;
+        }
+        if named {
+            self.rt.store_own(inner)
+        }
+        self.static_callees.part(inner, outer)
+    }
+
+    /// `id`, released, leaves the pair [`StaticCallees::keep`] held it in:
+    /// a binding it was the variable of that is still named takes what it
+    /// holds.
+    fn release_kept(&mut self, id: BindId) {
+        let Some(inners) = self.static_callees.release_kept(id) else { return };
+        for inner in inners {
+            if self.control.lives().pinned(inner) {
+                self.rt.store_own(inner)
+            }
+        }
+        self.sync_var_aliases()
+    }
+
+    /// Delete the binding `id`: its name goes, and with it its value,
+    /// indexes, and type record, unless a reference or a function value still
+    /// names it, when those go with the last of them
+    /// ([`Self::release_references`]).
+    pub fn delete_binding(&mut self, id: BindId) {
+        let pinned = self.control.lives().orphan_if_pinned(id);
+        if pinned && self.rt.var(id) != id && !self.static_callees.kept(id) {
+            self.rt.store_own(id)
+        }
+        self.static_callees.forget(id);
+        self.bind_reads.lock().remove(&id);
+        self.connect_targets.remove(&id);
+        self.batch_connect_targets.remove(&id);
+        if pinned {
+            self.env.unbind_name(id)
+        } else {
+            self.forget_function_records(id);
+            self.rt.store_release(&id);
+            self.env.unbind_variable(id)
+        }
+    }
+
+    /// Delete the dispatcher `id` of a trait declaration that is gone, as
+    /// [`Self::delete_binding`] deletes a binding: a function value made
+    /// under the declaration names it, and resolves a call through it
+    /// when the function is first called.
+    pub(crate) fn delete_dispatcher(&mut self, id: BindId) {
+        if self.control.lives().orphan_if_pinned(id) {
+            self.env.unbind_name(id)
+        } else {
+            self.env.release_dispatcher(id);
+            self.env.unbind_variable(id)
+        }
+    }
+
+    /// The trait declaration `def` is about to be deleted: the
+    /// dispatchers a function value names keep its record, the impl
+    /// entries the registry holds and the bindings those reach. `splice`
+    /// are the dispatchers an interface declaration's splice into the body
+    /// minted.
+    pub(crate) fn keep_trait(
+        &mut self,
+        def: &Arc<TraitDef>,
+        splice: impl Iterator<Item = BindId>,
+    ) {
+        let lives = self.control.lives().clone();
+        let named: SmallVec<[BindId; 4]> =
+            def.dispatchers().chain(splice).filter(|id| lives.pinned(*id)).collect();
+        self.env.keep_trait(&lives, def, &named)
+    }
+
+    /// The implementation `im` is about to be given back: the method
+    /// bindings a function value names keep its entry.
+    pub(crate) fn keep_impl(&mut self, im: &Arc<ImplDef>) {
+        let lives = self.control.lives();
+        let named: SmallVec<[BindId; 4]> = im
+            .methods
+            .into_iter()
+            .map(|(_, id)| *id)
+            .filter(|id| lives.pinned(*id))
+            .collect();
+        self.env.keep_impl(im, &named)
+    }
+
+    /// Let go of what the references released since the last cycle kept:
+    /// a cell's place, chain link and value, and a binding deleted while a
+    /// reference named it. Must never run while a [`Saved`] snapshot is live:
+    /// CoW mutations of `bind_to_lambda` would keep extra `Arc` clones of
+    /// orphaned function values inside the snapshot, and rolling the snapshot
+    /// back would restore env entries whose runtime state was already released.
+    pub fn release_references(&mut self) {
+        debug_assert!(
+            !self.control.in_saved(),
+            "release_references called while a Saved snapshot is live"
+        );
+        if self.control.in_saved() {
+            return;
+        }
+        let lives = self.control.lives().clone();
+        let release_one = |this: &mut Self, id: BindId| {
+            this.cx.env.byref_chain.remove(&id);
+            this.cx.env.by_id.remove(&id);
+            this.cx.env.poly_binds.remove(&id);
+            this.cx.env.release_dispatcher(id);
+            this.rt.clear_ref_path(&id);
+            this.release_kept(id);
+            this.forget_function_records(id);
+            this.rt.store_release(&id);
+        };
+        loop {
+            lives.released(|id| release_one(self, id));
+            let rt = &self.rt;
+            let functions = &self.cx.bind_to_lambda;
+            lives.collect(
+                // a binding that is another's variable holds no value of its
+                // own: the variable's is walked once, as the val's. The record
+                // of what function it is holds the function value too.
+                |id, f| {
+                    if rt.var(id) == id
+                        && let Some((tv, _)) = rt.store_get(&id)
+                        && !tv.tag().is_bottom()
+                    {
+                        tv.with_value(|v| f(v))
+                    }
+                    if let Some(v) = functions.get(&id) {
+                        f(v)
+                    }
+                },
+                |a| a.downcast_ref::<LambdaDef>().and_then(|d| d.captures.get()),
+            );
+            let mut any = false;
+            lives.released(|id| {
+                any = true;
+                release_one(self, id);
+            });
+            if !any {
+                break;
+            }
+        }
+        lives.dead_lambdas(|id| {
+            self.cx.fusion.forget_def(id);
+            self.cx.unresolved_trait_calls.lock().remove(&id);
+        });
+    }
+
+    /// The same view, borrowed for a shorter time, over `event`.
+    pub fn with_event<'b>(&'b mut self, event: &'b mut Event) -> ExecCtx<'b> {
+        event.variables.set_aliases(self.event.variables.aliases().clone());
+        ExecCtx {
+            cx: self.cx.reborrow(),
+            image_decoder: self.image_decoder,
+            libstate: self.libstate,
+            rt: self.rt.reborrow(),
+            core_hook_sites: self.core_hook_sites,
+            event,
+            fork_depth: self.fork_depth,
+            par: self.par,
+            fork: self.fork,
+            boundary: self.boundary.clone(),
+            prune: self.prune,
+            catch_up: self.catch_up.clone(),
+        }
+    }
+
+    /// Release an id this node minted for its own deliveries: unregister
+    /// it, stop a timer set on it, and forget the value the store holds
+    /// for it and the writes waiting for it, which nothing will read.
+    pub fn release_var(&mut self, id: BindId, top_id: ExprId) {
+        self.rt.cancel_timer(id);
+        self.unref_var(id, top_id);
+        self.rt.store_release(&id);
+    }
+
+    /// Deliver `tv` to the binding `id` this cycle, into the event. A fire
+    /// is stored as the event holds it, stamped this cycle, and schedules
+    /// what `notify` says; a quiet production stands in the store with the
+    /// stamp of the binding's last fire.
+    #[inline]
+    pub fn deliver(&mut self, id: BindId, tv: TagValue, notify: Notify) {
+        self.deliver_took(id, tv, notify, None)
+    }
+
+    /// [`Self::deliver`] of a production every reader inside `took` read
+    /// this cycle already: the walk passed none of them.
+    pub(crate) fn deliver_took(
+        &mut self,
+        id: BindId,
+        tv: TagValue,
+        notify: Notify,
+        took: Option<&prune::BoundaryRef>,
+    ) {
+        let var = self.rt.var_of(id);
+        let tag = tv.tag();
+        let stored = match tag.is_bottom() {
+            true => TagValue::tagged(Value::Null, tag),
+            false => tv.clone(),
+        };
+        if tag.triggers() || tag.moved() {
+            self.deliver_fire(var, stored, notify, took)
+        } else {
+            self.rt.store_insert_standing_var(var, stored)
+        }
+        self.event.variables.insert(id, tv);
+    }
+
+    /// Stand the quiet production `tv` in `id`'s store entry: no delivery,
+    /// unless a wake recomputed it ([`Tag::moved`]), which every reader
+    /// recomputes from.
+    pub fn stand(&mut self, id: BindId, tv: TagValue) {
+        let var = self.rt.var_of(id);
+        if self.event.variables.get_var(var).is_some() {
+            return;
+        }
+        match tv.tag().moved() {
+            true => self.deliver(id, tv, Notify::Walk),
+            false => self.rt.store_insert_standing_var(var, tv),
+        }
+    }
+
+    /// [`Self::stand`] of the unmoved production every reader that can
+    /// read `id` before the entry is next replaced took at its last walk:
+    /// no reader is marked.
+    pub(crate) fn restand(&mut self, id: BindId, tv: TagValue) {
+        let var = self.rt.var_of(id);
+        self.rt.store_restand_var(var, tv.clone());
+        self.event.variables.insert(id, tv);
+    }
+
+    /// Store a fired or moved production stamped this cycle, marking every
+    /// reader's boundary and queuing readers the walk has already passed
+    /// for next cycle.
+    #[inline]
+    fn deliver_fire(
+        &mut self,
+        var: branch::Var,
+        tv: TagValue,
+        notify: Notify,
+        took: Option<&prune::BoundaryRef>,
+    ) {
+        match self.event.root {
+            None => self.rt.store_insert_var(var, tv),
+            Some(root) => {
+                let mut passed = None;
+                let elsewhere = self.rt.store_fire(
+                    var,
+                    tv.clone(),
+                    root,
+                    self.boundary.as_ref(),
+                    took,
+                    &mut passed,
+                );
+                if let Some(passed) = passed {
+                    for r in passed {
+                        self.rt.late_var(var, tv.clone(), r)
+                    }
+                }
+                if elsewhere {
+                    self.rt.produced_var(var)
+                }
+            }
+        }
+        if notify == Notify::Roots && !self.event.local_only {
+            self.rt.notify_marked_var(var)
+        }
+    }
+
+    /// Drop a reference `top_id` holds to `id`: one not replayed yet is
+    /// cancelled, any other unregistered.
+    pub fn unref_var(&mut self, id: BindId, top_id: ExprId) {
+        let reader = self.reader(top_id);
+        self.unref_reader(id, reader)
+    }
+
+    /// [`Self::unref_var`] for a reader taken earlier.
+    pub(crate) fn unref_reader(&mut self, id: BindId, reader: prune::Reader) {
+        self.event.learned = true;
+        let key = (id, reader);
+        // read through the view first: a branch that compiled nothing
+        // must not fork its compile view to find nothing pending
+        if !self.cx.pending_refs.contains_key(&key) {
+            return self.rt.unref_var(id, key.1);
+        }
+        let n = self.cx.pending_refs.get_mut(&key).expect("checked above");
+        *n -= 1;
+        if *n == 0 {
+            self.cx.pending_refs.remove(&key);
+        }
+    }
+
+    /// Register now that the node at `top_id` reads `id`: a read the walk
+    /// learns at run time.
+    pub fn ref_var(&mut self, id: BindId, top_id: ExprId) {
+        let reader = self.reader(top_id);
+        self.rt.ref_var(id, reader)
+    }
+
+    /// [`Self::ref_var`] for a reader taken earlier.
+    pub(crate) fn ref_reader(&mut self, id: BindId, reader: prune::Reader) {
+        self.rt.ref_var(id, reader)
+    }
+
+    /// Deliver `tv` to `id` this cycle in the event alone (its store entry
+    /// stands as it is), marking its readers' boundaries.
+    pub fn publish(&mut self, id: BindId, tv: TagValue) {
+        self.event.variables.insert(id, tv);
+        self.rt.mark_readers(id)
+    }
+
+    /// [`Self::publish`] unless `id` was delivered this cycle already, when
+    /// `tv` comes back.
+    pub fn try_publish(&mut self, id: BindId, tv: TagValue) -> Result<(), TagValue> {
+        self.event.variables.try_insert(id, tv)?;
+        self.rt.mark_readers(id);
+        Ok(())
+    }
+
+    /// Apply to the runtime what compiling deferred: register every
+    /// reference it recorded, then delete what it discarded, so each
+    /// discard's unrefs reach the runtime.
+    pub fn apply_deferred(&mut self) {
+        if !self.cx.pending_joins.is_empty() {
+            let cx = &mut *self.cx;
+            for (inner, outer) in cx.pending_joins.drain(..) {
+                cx.static_callees.join(inner, outer);
+            }
+        }
+        // the registrations below are of the variables the joins name
+        self.sync_var_aliases();
+        // through `Deref`: a branch view forks no compile for nothing
+        if !self.deferred_pending() {
+            return;
+        }
+        self.control.rebuilt();
+        // registered first, so each discard's delete reaches the runtime,
+        // whether it was registered before this batch or in it
+        for ((id, reader), n) in self.cx.pending_refs.drain() {
+            for _ in 0..n {
+                self.rt.ref_var(id, reader.clone());
+            }
+        }
+        self.shrink_pending_refs();
+        self.delete_discarded();
+    }
+
+    /// A drain or clear walks the table's whole capacity, so one large
+    /// batch (a collection's first slots) must not make every later
+    /// small one pay for it.
+    fn shrink_pending_refs(&mut self) {
+        const KEPT: usize = 64;
+        if self.cx.pending_refs.capacity() > KEPT {
+            self.cx.pending_refs.shrink_to(KEPT)
+        }
+    }
+
+    /// Undo what a failed compile deferred: delete what it discarded and
+    /// forget the references it recorded.
+    pub fn drop_deferred(&mut self) {
+        if !self.deferred_pending() {
+            return;
+        }
+        self.cx.pending_joins.clear();
+        self.delete_discarded();
+        self.cx.pending_refs.clear();
+        self.shrink_pending_refs();
+    }
+
+    fn delete_discarded(&mut self) {
+        for (d, boundary) in mem::take(&mut self.cx.discarded) {
+            self.in_boundary(boundary.as_ref(), |ctx| match d {
+                Discarded::Node(mut n) => n.delete(ctx),
+                Discarded::Apply(mut a) => a.delete(ctx),
+                Discarded::Stored(id) => ctx.rt.store_release(&id),
+                Discarded::Reader(id, reader) => ctx.unref_reader(id, reader),
+            })
+        }
+    }
+
+    /// Whether a compile deferred something no
+    /// [`Self::apply_deferred`] applied.
+    pub fn deferred_pending(&self) -> bool {
+        !self.cx.pending_refs.is_empty()
+            || !self.cx.discarded.is_empty()
+            || !self.cx.pending_joins.is_empty()
+    }
+
+    /// True once the runtime is stopping (an interrupt, a budget or a
+    /// shutdown); loops poll this at their head.
+    pub fn interrupted(&self) -> bool {
+        self.control.interrupted()
+    }
+
+    /// Open the compile frame of a top-level node, a statement's or one
+    /// built at runtime outside any statement, before [`check_and_fuse`]:
+    /// the previous compile's scratch is dropped.
+    pub fn open_compile_frame(&mut self, top_id: ExprId) {
+        debug_assert!(
+            self.resolution_scratch_is_empty(),
+            "a top-level compile opened over another's resolution scratch"
+        );
+        self.attr_census.lock().clear();
+        self.attr_dispatched.lock().clear();
+        self.attr_absorbed.lock().clear();
+        self.pending_imports.clear();
+        self.pending_names.clear();
+        self.fusion.top_id = Some(top_id);
+    }
+
+    /// The scratch a definition's check pushes and pops: empty between
+    /// top-level compiles.
+    fn resolution_scratch_is_empty(&self) -> bool {
+        self.def_gate_depth == 0
+            && self.rec_defs.is_empty()
+            && self.def_gate_params.is_empty()
+            && self.instance_fn_params.is_empty()
+            && self.fn_param_args.is_empty()
+            && self.written.is_empty()
+            && self.block_typedefs.is_empty()
+            && self.resolving_lambdas.lock().0.is_none()
+            && self.defaults_in_check.is_empty()
+            && self.default_check_depth == 0
+            && self.body.is_none()
+    }
+
+    /// Empty what a compile a panic unwound left in the resolution
+    /// scratch.
+    pub fn clear_resolution_scratch(&mut self) {
+        self.def_gate_depth = 0;
+        self.rec_defs.clear();
+        self.def_gate_params.clear();
+        self.instance_fn_params.clear();
+        self.fn_param_args.clear();
+        self.written.clear();
+        self.block_typedefs.clear();
+        *self.resolving_lambdas.lock() = Resolving::default();
+        self.defaults_in_check.clear();
+        self.default_check_depth = 0;
+        self.judged_hidden_defaults.clear();
+        self.body = None;
+    }
+    env_restore_methods!();
+}

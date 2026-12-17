@@ -1,0 +1,188 @@
+use super::*;
+use netidx_value::ValArray;
+
+#[test]
+fn key_type_check_does_not_change_place_identity() {
+    assert_eq!(Step::Key(Value::I64(1), false), Step::Key(Value::I64(1), true));
+}
+
+#[test]
+fn map_paths_refuse_reference_keys() {
+    let key = crate::reference::reference(BindId::new(), None);
+    let root = Value::Map(netidx_value::Map::new());
+    let path = [Step::Key(key, true)];
+    assert!(
+        read_path(&root, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("references have no order")
+    );
+    assert!(
+        write_path(&root, &path, Value::I64(1))
+            .unwrap_err()
+            .to_string()
+            .contains("references have no order")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_path_prefixes_use_linear_memory() {
+    const CHILD: &str = "GRAPHIX_PATH_MEMORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "node::place::test::retained_path_prefixes_use_linear_memory",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let rss = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let before = rss();
+    let mut paths: LPooled<Vec<Path>> = LPooled::take();
+    let mut path = Path::new();
+    for _ in 0..3_000 {
+        path.push(Step::Index(0));
+        paths.push(path.clone());
+    }
+    let used = rss().saturating_sub(before);
+    assert!(used < 32 * 1024, "3000 retained prefixes used {used} KiB");
+    assert_eq!(paths.last().unwrap().len(), 3_000);
+}
+
+#[test]
+fn unchanged_path_reuses_its_link_and_pack_order() {
+    let mut prefix = Path::new();
+    prefix.push(Step::Index(2));
+    let suffix = [Step::Field(arcstr::literal!("a")), Step::Index(-1)];
+    let mut path = Path::new();
+    path.set(&prefix, &suffix);
+    let previous = path.clone();
+    path.set(&prefix, &suffix);
+    assert!(path.same_link(&previous));
+    let flat: Path =
+        [Step::Index(2), Step::Field(arcstr::literal!("a")), Step::Index(-1)]
+            .as_slice()
+            .into();
+    assert_eq!(path, flat);
+    let mut encoded = bytes::BytesMut::new();
+    path.encode(&mut encoded).unwrap();
+    assert_eq!(encoded.len(), path.encoded_len());
+    let mut expected = bytes::BytesMut::new();
+    flat.encode(&mut expected).unwrap();
+    assert_eq!(encoded, expected);
+    assert_eq!(Path::decode(&mut encoded.freeze()).unwrap(), path);
+}
+
+#[test]
+fn deep_shared_path_drops_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut path = Path::new();
+            for _ in 0..50_000 {
+                path.push(Step::Index(0));
+            }
+            assert_eq!(path.iter().count(), 50_000);
+            drop(path);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A path is as long as a chain of place references, so a write
+/// along it must not take a frame per step.
+#[test]
+fn deep_write_keeps_a_flat_stack() {
+    const DEPTH: usize = 50_000;
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut root = Value::Array(ValArray::from_iter_exact(std::iter::empty()));
+            for _ in 0..DEPTH {
+                root = Value::Array(ValArray::from_iter_exact(std::iter::once(root)));
+            }
+            let path: Path = vec![Step::Index(0); DEPTH].as_slice().into();
+            let written = write_path(&root, &path, Value::I64(7)).unwrap();
+            assert_eq!(read_path(&written, &path).unwrap(), Value::I64(7));
+        })
+        .expect("spawn")
+        .join()
+        .expect("the write panicked");
+}
+
+#[test]
+fn chainless_mut_never_resets_cell_to_bottom_on_birth_and_step() -> Result<()> {
+    let mut state = crate::rt::GXRt::new_state()?;
+    let scope = Scope::root();
+    let e = crate::expr::parser::parse_one("&mut never()")?;
+    let mut node = crate::node::compiler::compile(
+        &mut state.cx,
+        BitFlags::empty(),
+        e,
+        &scope,
+        ExprId::new(),
+    )?;
+    let cell = match node.view() {
+        NodeView::ByRef(br) => br.id,
+        _ => panic!("expected ByRef"),
+    };
+    let mut ctx = state.view();
+    ctx.apply_deferred();
+
+    // Run 1: birth stands bottom, then a write through `*r <- 88` stores 88.
+    ctx.under(crate::View::Birth, |ctx| {
+        let _ = node.update(ctx);
+    });
+    ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+    assert_eq!(
+        ctx.rt.store_get(&cell).map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+        Some((false, Value::I64(88)))
+    );
+
+    // Wake (non-birth) keeps the written value.
+    ctx.under(crate::View::Wake, |ctx| {
+        let _ = node.update(ctx);
+    });
+    assert_eq!(
+        ctx.rt.store_get(&cell).map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+        Some((false, Value::I64(88)))
+    );
+
+    // Rebirth (`View::Birth` and `View::Step`) resets chainless `&mut never()` to bottom.
+    for view in [crate::View::Birth, crate::View::Step] {
+        ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+        ctx.under(view, |ctx| {
+            let _ = node.update(ctx);
+        });
+        let (tv, _) = ctx.rt.store_get(&cell).expect("cell stored");
+        assert!(
+            tv.tag().is_bottom(),
+            "chainless &mut never() leaked {:?} across {view:?}",
+            tv.value_cloned()
+        );
+    }
+    Ok(())
+}
