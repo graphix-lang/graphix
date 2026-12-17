@@ -1221,3 +1221,68 @@ fn extrude_tracks_unconstrained_negative_twins_for_inner_scope_close() {
     assert!(x.is_bound());
     s.finish(&env).unwrap();
 }
+
+#[test]
+fn watch_registers_use_before_applying_to_existing_lower_bounds() {
+    use super::{Arm, Pat};
+    let (env, _) = typed(&[], "null");
+
+    // Re-entrant lower bound produced while applying a select to an existing
+    // lower bound must be routed by that select (and rejected if uncovered).
+    let mut s = Solving::default();
+    let (a, ta) = var("a");
+    let (x, tx) = var("x");
+    s.track(&a);
+    s.track(&x);
+    s.constrain(&env, &parsed(&env, "Array<i64>"), &ta).unwrap();
+    s.constrain(&env, &tx, &ta).unwrap();
+    let id = s.select(
+        vec![
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(Some(x.clone()))],
+                    open: Some(None),
+                },
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Elems { all: None, list: false, elems: vec![], open: None },
+                guarded: false,
+            },
+        ],
+        ArcStr::from("here"),
+    );
+    let err = s.watch(&env, &ta, Use::Select(id)).unwrap_err().to_string();
+    assert!(err.contains("nothing matches i64"), "expected uncovered i64, got: {err}");
+
+    // With a fallback arm, the re-entrant i64 is routed to the fallback binder.
+    let mut s = Solving::default();
+    let (a, ta) = var("a");
+    let (x, tx) = var("x");
+    let (rest, _) = var("rest");
+    s.track(&a);
+    s.track(&x);
+    s.track(&rest);
+    s.constrain(&env, &parsed(&env, "Array<i64>"), &ta).unwrap();
+    s.constrain(&env, &tx, &ta).unwrap();
+    let id = s.select(
+        vec![
+            Arm {
+                pat: Pat::Elems {
+                    all: None,
+                    list: false,
+                    elems: vec![Pat::Any(Some(x.clone()))],
+                    open: Some(None),
+                },
+                guarded: false,
+            },
+            Arm { pat: Pat::Any(Some(rest.clone())), guarded: false },
+        ],
+        ArcStr::from("here"),
+    );
+    s.watch(&env, &ta, Use::Select(id)).unwrap();
+    s.finish(&env).unwrap();
+    assert_eq!(fixed(&rest), "[i64, Array<i64>]");
+}

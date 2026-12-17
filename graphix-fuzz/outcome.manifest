@@ -600,7 +600,7 @@ trace	soak-dec14a/04_seqq_never_tracks_bottom_target_cell.gx
 reject	N: builtin function core_all expects N parameter and variadic arguments	soak-dec14a/05_builtin_arity_mismatch_rejected_cold_and_warm.gx
 trace	soak-dec14a/06_omitted_default_capturing_fnode_local_updates.gx
 reject	N: type mismatch [Box<iN>, Box<string>] does not contain Box<fn(n: iN) -> iN>	soak-dec14a/07_abstract_union_below_union_soundness.gx
-unsure	soak-dec14a/08_branching_closure_recursion_reentry_cap.gx
+contained	ActivationBudget/ActivationBudget	soak-dec14a/08_branching_closure_recursion_reentry_cap.gx
 trace	soak-dec14a/09_holds_union_containing_unfilled_type_app.gx
 excluded	soak-dec14a/10_routed_select_late_outer_arrival.gx
 trace	soak-dec14a/11_collapse_untouched_no_cross_scheme_defer.gx
@@ -610,6 +610,12 @@ trace	soak-dec15b/02_select_arm_lambda_seq_empty_array_tracks_nested_cell.gx
 trace	soak-dec15c/00_deriving_unmade_empty_sibling_upper_bound.gx
 trace	soak-dec15c/01_unnamed_poly_lambda_stand_as_internal_cells.gx
 trace	soak-dec15c/02_unnamed_poly_lambda_stand_as_unannotated_wrapper.gx
+trace	soak-dec16a/00_watch_inner_cyclic_select_coverage.gx
+reject	N: missing match cases: nothing matches iN (N:N)	soak-dec16a/01_watch_inner_cyclic_select_uncovered_refused.gx
+trace	soak-dec16a/02_holds_shared_byref_union.gx
+trace	soak-dec16a/03_holds_shared_byref_tuple_union.gx
+trace	soak-dec16a/04_place_held_unmade_contravariant_param.gx
+trace	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

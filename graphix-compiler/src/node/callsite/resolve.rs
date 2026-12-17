@@ -469,7 +469,7 @@ impl CallSite {
         // to the reentry depth cap, falling back to a lazy dynamic edge past
         // the cap.
         let identity = self.fn_arg_identity(ctx);
-        match ctx.resolving(def.id, &identity, self.ftype.as_deref()) {
+        match ctx.resolving(def.id, def.source, &identity, self.ftype.as_deref()) {
             crate::ResolvingMatch::Same(active) => {
                 let scope = self.scope.clone();
                 self.prepare_bind(ctx, &scope, self.flags, def, KeptImpls::Current)?;
@@ -555,6 +555,7 @@ impl CallSite {
         if let Some(instance) = instance {
             ctx.push_resolving(
                 def.id,
+                def.source,
                 ResolvingLambda {
                     instance,
                     ftype: instance_ftype.clone(),

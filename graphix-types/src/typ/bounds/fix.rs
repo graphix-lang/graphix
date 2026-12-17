@@ -1194,15 +1194,20 @@ impl Solving {
         fixed: &[TVar],
     ) -> Result<bool> {
         let avs = open_cells(a);
-        let said = |v: &TVar| {
-            decided(v)
-                || v.cell_above().iter().any(|u| {
-                    let u = deep(u);
-                    !matches!(u, Type::TVar(_) | Type::Bound(_)) && !u.is_trait_ref(env)
-                })
-        };
+        let is_said: SmallVec<[bool; 8]> = avs
+            .iter()
+            .map(|v| {
+                decided(v)
+                    || (self.is_made(v)
+                        && v.cell_above().iter().any(|u| {
+                            let u = deep(u);
+                            !matches!(u, Type::TVar(_) | Type::Bound(_))
+                                && !u.is_trait_ref(env)
+                        }))
+            })
+            .collect();
         let mut waiting = Cells::new();
-        for u in avs.iter().filter(|v| !said(v)) {
+        for (u, _) in avs.iter().zip(is_said.iter()).filter(|(_, s)| !**s) {
             for (use_, met, _) in uses(u) {
                 if !met {
                     for o in use_outs(&use_).iter() {
@@ -1219,7 +1224,9 @@ impl Solving {
             }
             self.reach(&Type::TVar(u.clone()), &mut waiting);
         }
-        for v in avs.iter().filter(|v| said(v) && !waiting.has(v)) {
+        for (v, _) in
+            avs.iter().zip(is_said.iter()).filter(|(v, s)| **s && !waiting.has(v))
+        {
             self.fix(env, v)?
         }
         let (a, union) = (deep(a), deep(b));

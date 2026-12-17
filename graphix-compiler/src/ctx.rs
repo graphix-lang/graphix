@@ -248,6 +248,7 @@ pub(crate) struct Resolving(Option<Arc<ResolvingFrame>>);
 
 struct ResolvingFrame {
     def: LambdaId,
+    source: ExprId,
     r: ResolvingLambda,
     total: Arc<AtomicUsize>,
     next: Resolving,
@@ -258,8 +259,8 @@ impl Resolving {
         std::iter::successors(self.0.as_deref(), |f| f.next.0.as_deref())
     }
 
-    fn push(&mut self, def: LambdaId, r: ResolvingLambda) {
-        let total = match self.iter().find(|f| f.def == def) {
+    fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) {
+        let total = match self.iter().find(|f| f.source == source) {
             Some(existing) => {
                 existing.total.fetch_add(1, Ordering::Relaxed);
                 existing.total.clone()
@@ -267,25 +268,27 @@ impl Resolving {
             None => Arc::new(AtomicUsize::new(1)),
         };
         let next = mem::take(self);
-        self.0 = Some(Arc::new(ResolvingFrame { def, r, total, next }));
+        self.0 = Some(Arc::new(ResolvingFrame { def, source, r, total, next }));
     }
 
     /// Remove the innermost frame of `def` for `instance`.
     fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
-        let mut above: SmallVec<[(LambdaId, ResolvingLambda, Arc<AtomicUsize>); 4]> =
-            SmallVec::new();
+        let mut above: SmallVec<
+            [(LambdaId, ExprId, ResolvingLambda, Arc<AtomicUsize>); 4],
+        > = SmallVec::new();
         let mut at = self.clone();
         while let Some(f) = at.0.clone() {
             if f.def == def && f.r.instance == instance {
                 at = f.next.clone();
-                for (d, r, total) in above.drain(..).rev() {
+                for (d, source, r, total) in above.drain(..).rev() {
                     let next = mem::take(&mut at);
-                    at.0 = Some(Arc::new(ResolvingFrame { def: d, r, total, next }));
+                    at.0 =
+                        Some(Arc::new(ResolvingFrame { def: d, source, r, total, next }));
                 }
                 *self = at;
                 return;
             }
-            above.push((f.def, f.r.clone(), f.total.clone()));
+            above.push((f.def, f.source, f.r.clone(), f.total.clone()));
             at = f.next.clone();
         }
     }
@@ -330,11 +333,13 @@ impl CompileCtx {
     }
 
     /// The active instantiation of `def` with this identity and parameter types,
-    /// or `DepthCap` once nested instantiations at distinct parameter types
-    /// reach [`MAX_REENTRY_DEPTH`].
+    /// or `DepthCap` once nested instantiations of `source` at distinct
+    /// identities or parameter types reach [`MAX_REENTRY_DEPTH`] or
+    /// [`MAX_REENTRY_TOTAL`].
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
+        source: ExprId,
         identity: &FnArgIdentity,
         site_ftype: Option<&FnType>,
     ) -> ResolvingMatch {
@@ -342,12 +347,13 @@ impl CompileCtx {
         let mut depth = 0usize;
         let mut total = 0usize;
         for f in stack.iter() {
-            if f.def == def {
-                if f.r.identity == *identity
-                    && site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype))
-                {
-                    return ResolvingMatch::Same(f.r.clone());
-                }
+            if f.def == def
+                && f.r.identity == *identity
+                && site_ftype.is_none_or(|ft| same_param_types(ft, &f.r.ftype))
+            {
+                return ResolvingMatch::Same(f.r.clone());
+            }
+            if f.source == source {
                 if depth == 0 {
                     total = f.total.load(Ordering::Relaxed);
                 }
@@ -385,8 +391,13 @@ impl CompileCtx {
         }
     }
 
-    pub(crate) fn push_resolving(&self, def: LambdaId, r: ResolvingLambda) {
-        self.resolving_lambdas.lock().push(def, r)
+    pub(crate) fn push_resolving(
+        &self,
+        def: LambdaId,
+        source: ExprId,
+        r: ResolvingLambda,
+    ) {
+        self.resolving_lambdas.lock().push(def, source, r)
     }
 
     /// Retire the innermost entry `push_resolving` made for `instance`.

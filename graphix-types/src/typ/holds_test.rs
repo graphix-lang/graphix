@@ -384,3 +384,34 @@ fn union_containing_unfilled_app_holds_itself() {
     assert!(holds(&env, &app, &Type::Bottom).unwrap());
     assert!(!holds(&env, &Type::Bottom, &app).unwrap());
 }
+
+#[test]
+fn shared_byref_distributes_over_unions_while_mut_stays_invariant() {
+    let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+    for (sup, sub, want) in [
+        ("[&i64, &null]", "&[i64, null]", true),
+        ("[(&string, i64), (&bool, i64)]", "(&[bool, string], i64)", true),
+        ("[&i64, &null]", "&mut [i64, null]", true),
+        ("[(&string, i64), (&bool, i64)]", "(&mut [bool, string], i64)", true),
+        ("[&mut i64, &mut null]", "&mut [i64, null]", false),
+        ("[&mut i64, &mut null]", "&[i64, null]", false),
+        ("[&mut i64, &mut null, Number]", "&mut [i64, null]", false),
+        ("[&i64, &mut null]", "&[i64, null]", false),
+        ("[&i64, &mut null]", "&mut [i64, null]", false),
+        (
+            "[(&mut [i64, string], i64), (&mut [i64, string], bool)]",
+            "(&mut [i64, string], [i64, bool])",
+            true,
+        ),
+        (
+            "[(&mut [i64, string], (&mut [bool, null], i64)), \
+              (&mut [i64, string], (&mut [bool, null], string))]",
+            "(&mut [i64, string], (&mut [bool, null], [i64, string]))",
+            true,
+        ),
+    ] {
+        let a = parsed(&env, sup);
+        let b = parsed(&env, sub);
+        assert_eq!(holds(&env, &a, &b).unwrap(), want, "holds({sup}, {sub})");
+    }
+}

@@ -706,6 +706,70 @@ fn collapse_constructor(env: &Env, t: &Type) -> Result<CtorCollapse> {
     Ok(CtorCollapse::One { whole })
 }
 
+fn same_use(a: &Use, b: &Use) -> bool {
+    match (a, b) {
+        (
+            Use::Field { field: f0, out: o0, write: w0 },
+            Use::Field { field: f1, out: o1, write: w1 },
+        ) => f0 == f1 && w0 == w1 && strictly_identical(o0, o1),
+        (
+            Use::Index { i: i0, out: o0, write: w0, from: m0 },
+            Use::Index { i: i1, out: o1, write: w1, from: m1 },
+        ) => i0 == i1 && w0 == w1 && m0 == m1 && strictly_identical(o0, o1),
+        (Use::Element { out: o0 }, Use::Element { out: o1 }) => {
+            strictly_identical(o0, o1)
+        }
+        (
+            Use::Call { args: a0, out: o0, throws: t0 },
+            Use::Call { args: a1, out: o1, throws: t1 },
+        ) => {
+            strictly_identical(o0, o1)
+                && strictly_identical(t0, t1)
+                && a0.len() == a1.len()
+                && a0
+                    .iter()
+                    .zip(a1.iter())
+                    .all(|((l0, x0), (l1, x1))| l0 == l1 && strictly_identical(x0, x1))
+        }
+        (Use::With { fields: f0, out: o0 }, Use::With { fields: f1, out: o1 }) => {
+            strictly_identical(o0, o1)
+                && f0.len() == f1.len()
+                && f0
+                    .iter()
+                    .zip(f1.iter())
+                    .all(|((n0, x0), (n1, x1))| n0 == n1 && strictly_identical(x0, x1))
+        }
+        (Use::Write { value: v0 }, Use::Write { value: v1 }) => {
+            strictly_identical(v0, v1)
+        }
+        (
+            Use::Defaults { method: m0, labels: l0, level: lv0, .. },
+            Use::Defaults { method: m1, labels: l1, level: lv1, .. },
+        ) => {
+            m0 == m1
+                && lv0 == lv1
+                && l0.len() == l1.len()
+                && l0
+                    .iter()
+                    .zip(l1.iter())
+                    .all(|((n0, x0), (n1, x1))| n0 == n1 && strictly_identical(x0, x1))
+        }
+        (Use::Select(i0), Use::Select(i1)) | (Use::Routed(i0, _), Use::Routed(i1, _)) => {
+            i0 == i1
+        }
+        (
+            Use::Method { method: m0, at: at0, out: o0, throws: t0, .. },
+            Use::Method { method: m1, at: at1, out: o1, throws: t1, .. },
+        ) => {
+            m0 == m1
+                && at0 == at1
+                && strictly_identical(o0, o1)
+                && strictly_identical(t0, t1)
+        }
+        _ => false,
+    }
+}
+
 impl Solving {
     /// The read `u` of the error the chain `chain` over `payload` holds. A
     /// payload that is a chain is extended by the raise, so the read waits
@@ -959,24 +1023,46 @@ impl Solving {
 
     fn watch_inner(&mut self, env: &Env, v: &TVar, u: Use) -> Result<bool> {
         let addr = v.cell_addr();
-        if self.watching.contains(&addr) {
+        if self.watching.iter().any(|(a, w)| *a == addr && same_use(w, &u)) {
             return Ok(false);
         }
-        self.watching.push(addr);
+        let u = self.normalize_use_for_cell(env, v, u)?;
+        if self.watching.iter().any(|(a, w)| *a == addr && same_use(w, &u)) {
+            return Ok(false);
+        }
+        self.watching.push((addr, u.clone()));
         let res = (|| -> Result<bool> {
-            let u = self.normalize_use_for_cell(env, v, u)?;
-            let mut met = false;
-            for l in flowing(v, &mut SmallVec::new()) {
-                met |= self.apply(env, &u, &l)?
-            }
+            let existing = flowing(v, &mut SmallVec::new());
             let v = v.clone();
             for p in use_outs(&u).iter() {
                 self.sent(p, &v)
             }
             let site = self.site();
             u.each(&mut |ut| self.track_open_non_generic(ut));
-            let outcome = self.write(&v, Kept::Use(u.clone(), met, site.clone()));
+            let idx = uses(&v).len();
+            let kept_idx = self.kept.len();
+            let outcome = self.write(&v, Kept::Use(u.clone(), false, site.clone()));
             self.track(&v);
+            let mut met = false;
+            for l in existing {
+                if self.apply(env, &u, &l)? {
+                    met = true;
+                    if matches!(outcome, WriteOutcome::Applied) {
+                        self.write(&v, Kept::Met(idx));
+                    }
+                }
+            }
+            match outcome {
+                WriteOutcome::Applied => {
+                    met |= uses(&v).get(idx).is_some_and(|(_, m, _)| *m);
+                }
+                WriteOutcome::Kept if met => {
+                    if let Some((_, Kept::Use(_, m, _))) = self.kept.get_mut(kept_idx) {
+                        *m = true;
+                    }
+                }
+                WriteOutcome::Kept | WriteOutcome::Skipped => (),
+            }
             // where nothing has flowed in, a shape demanded of the cell
             // serves, since nothing wider can
             match outcome {

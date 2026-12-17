@@ -150,7 +150,9 @@ fn decided(t: &Type) -> Cow<'_, Type> {
 fn container_parts(t: &Type) -> Option<SmallVec<[Type; 8]>> {
     match t {
         Type::Tuple(ts) | Type::Variant(_, ts, _) => Some(ts.iter().cloned().collect()),
-        Type::Error(t) => Some(smallvec::smallvec![(**t).clone()]),
+        Type::Error(t) | Type::ByRef(Mutability::Shared, t) => {
+            Some(smallvec::smallvec![(**t).clone()])
+        }
         Type::Struct(fs) => Some(fs.iter().map(|(_, t, _)| t.clone()).collect()),
         _ => None,
     }
@@ -163,6 +165,9 @@ fn rebuild_container(template: &Type, mut fields: SmallVec<[Type; 8]>) -> Type {
             Type::Variant(tag.clone(), GcSlice::from_iter(fields), *at)
         }
         Type::Error(_) => Type::Error(Gc::new(fields.swap_remove(0))),
+        Type::ByRef(Mutability::Shared, _) => {
+            Type::ByRef(Mutability::Shared, Gc::new(fields.swap_remove(0)))
+        }
         Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
             fs.iter().zip(fields).map(|((n, _, at), t)| (n.clone(), t, *at)),
         )),
@@ -180,7 +185,10 @@ fn same_head_parts(template: &Type, candidate: &Type) -> Option<SmallVec<[Type; 
         {
             Some(ys.iter().cloned().collect())
         }
-        (Type::Error(_), Type::Error(y)) => Some(smallvec::smallvec![(**y).clone()]),
+        (Type::Error(_), Type::Error(y))
+        | (Type::ByRef(Mutability::Shared, _), Type::ByRef(Mutability::Shared, y)) => {
+            Some(smallvec::smallvec![(**y).clone()])
+        }
         (Type::Struct(xs), Type::Struct(ys))
             if xs.len() == ys.len()
                 && xs.iter().zip(ys.iter()).all(|(f, g)| f.0 == g.0) =>
@@ -780,7 +788,14 @@ impl<'e> Holds<'e> {
             }
             return Ok(true);
         }
-        self.distributed(ms, b)
+        if self.distributed(ms, b)? {
+            return Ok(true);
+        }
+        if let Type::ByRef(Mutability::Mut, inner) = b {
+            let shared = self.pin(Type::ByRef(Mutability::Shared, inner.clone()));
+            return self.distributed(ms, &shared);
+        }
+        Ok(false)
     }
 
     /// A union holds a tuple, struct, error or variant whose parts are

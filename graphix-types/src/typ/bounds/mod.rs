@@ -997,8 +997,8 @@ pub struct Solving {
     /// Deferred `Use::Defaults` member-dispatch applications waiting on open
     /// cells inside a folded composite or union receiver.
     pending_defaults: SmallVec<[(Type, Use, Option<Made>); 2]>,
-    /// Cell addresses currently being watched (cycle guard for [`Self::apply`]).
-    watching: SmallVec<[usize; 4]>,
+    /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
+    watching: SmallVec<[(usize, Use); 4]>,
     /// Which of its writes this solver keeps for the check around it.
     keeps: Keeps,
     /// The writes it kept ([`Kept`]), in order.

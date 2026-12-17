@@ -1,0 +1,2 @@
+// ResolvingFrame caps static reentry depth and total by source ExprId so freshly minted nested continuation closures do not blow up exponentially.
+{ let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64 select n { 0 => g(0), _ => f(n - 1, |y| g(y + { let tm_f = |#tm_d = ({ let tm_f = |tm_x: i64| (1); tm_f(0) }), tm_x: i64| tm_d; g(0) })) }; f(3, |x| x) }

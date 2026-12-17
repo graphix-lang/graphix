@@ -366,3 +366,109 @@ async fn unread_select_and_bottom_default_inference() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cyclic_select_shared_ref_union_place_held_and_source_reentry_cap() -> Result<()>
+{
+    // Uncovered re-entrant lower bound into a select scrutinee must be refused.
+    let uncovered = r#"{
+        let a = { let f = |#d = [1, 2], z: i64| d; f(0) };
+        select a { [x, ..] => { a <- x; x }, [] => 0 }
+    }"#;
+    let err = eval_modes(uncovered, crate::TEST_REGISTER)
+        .await?
+        .expect_err("uncovered re-entrant i64 must be refused");
+    assert!(err.contains("nothing matches i64"), "unexpected error: {err}");
+
+    let cases: &[(&str, Value)] = &[
+        // Covered re-entrant lower bound into a select scrutinee runs cleanly.
+        (
+            r#"{
+                let a = { let f = |#d = [1, 2], z: i64| d; f(0) };
+                select a { [x, y, tl..] => { a <- x; x + y }, _ => never() }
+            }"#,
+            Value::I64(3),
+        ),
+        // Shared reference unions distribute over `&[A, B]` in instance checks.
+        (
+            r#"{
+                let f = |_: i64| {
+                    let g = |_: i64| {
+                        let x = 1;
+                        let y = null;
+                        let r = select true { false => &x, true => &y };
+                        let h = |_: i64| *({ let k = |_: i64| r; k(0) });
+                        h(0)
+                    };
+                    g(0)
+                };
+                f(0)
+            }"#,
+            Value::Null,
+        ),
+        (
+            r#"{
+                let f = |_: i64| {
+                    let b = "s";
+                    let v = 0;
+                    let _ = {
+                        let g = |_: i64| {
+                            let h = |_: i64| {
+                                let k = |_| select v {
+                                    0 => (&list::is_empty(list::nil(null)), 1),
+                                    _ => (&b, 2)
+                                };
+                                k(0)
+                            };
+                            h(0)
+                        };
+                        g(0)
+                    };
+                    b
+                };
+                f(0)
+            }"#,
+            Value::from("s"),
+        ),
+        // Un-made contravariant parameter with an upper bound waits for union placement.
+        (
+            r#"{
+                let wrap = |_: i64| {
+                    let f = |#foo: i64 = 0, #bar: i64 = 1, baz| (foo - bar) + baz;
+                    let g = |#bar: i64 = 4, #foo: i64 = 0, baz| (foo - bar) + baz;
+                    let h = |#bar: i64 = 3, #zam = 55, #foo: i64 = 0, baz| {
+                        let k = |#d = (never() + baz), x: i64| x;
+                        k(0)
+                    } + zam;
+                    let fs = [f, g, h];
+                    let w = |_: i64| fs;
+                    let cur = never();
+                    cur <- array::iter(w(0));
+                    array::group(cur(1), |n, _| n == 3)
+                };
+                wrap(0)
+            }"#,
+            Value::Array(
+                [Value::I64(0), Value::I64(-3), Value::I64(55)].into_iter().collect(),
+            ),
+        ),
+        // Nested continuation closures share one source ExprId cap in static resolution.
+        (
+            r#"{
+                let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64
+                    select n {
+                        0 => g(0),
+                        _ => f(n - 1, |y| g(y + { let h = |#d = 1, _: i64| d; h(0); g(0) }))
+                    };
+                f(3, |x| x)
+            }"#,
+            Value::I64(0),
+        ),
+    ];
+    for (src, expected) in cases {
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(&v, expected, "{src}");
+    }
+    Ok(())
+}

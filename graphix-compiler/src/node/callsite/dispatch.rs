@@ -355,11 +355,12 @@ impl CallSite {
             // A recursive lazy bind: its body stays lazy once the same
             // `(def, identity, param types)` is active or past the reentry cap.
             let already_active = !matches!(
-                ctx.resolving(f.id, &identity, Some(instance_ftype.as_ref())),
+                ctx.resolving(f.id, f.source, &identity, Some(instance_ftype.as_ref())),
                 crate::ResolvingMatch::None
             );
             ctx.push_resolving(
                 f.id,
+                f.source,
                 ResolvingLambda {
                     instance,
                     ftype: instance_ftype.as_ref().clone(),

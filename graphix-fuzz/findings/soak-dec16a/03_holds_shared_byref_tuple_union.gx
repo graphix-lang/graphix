@@ -1,0 +1,2 @@
+// holds distributes shared references nested inside tuple unions so `[(&string, i64), (&bool, i64)]` holds `(&[bool, string], i64)`.
+{ let tm_f = |tm_x: i64| { let b = "s"; let v = 0; { let tm_f = |tm_x: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b| (select v { 0 => (&list::is_empty(list::nil(null)), 1), _ => (&b, 2) }); tm_g(0) }; tm_f(0) }); tm_f(0) }; b }; tm_f(0) }
