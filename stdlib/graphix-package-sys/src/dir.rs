@@ -1,6 +1,6 @@
 use crate::{
     IoError, IoKind, convert_path, io_error, io_failed, ioerr,
-    metadata::{FileKind, convert_filetype},
+    metadata::{FileKind, convert_walkdir_filetype},
 };
 use anyhow::Result;
 use arcstr::ArcStr;
@@ -92,7 +92,7 @@ pub(crate) async fn sys_fs_readdir(
         Value::from(Fields {
             depth: ent.depth() as i64,
             file_name: ArcStr::from(&*ent.file_name().to_string_lossy()),
-            kind: convert_filetype(ent.file_type()),
+            kind: convert_walkdir_filetype(ent.file_type()),
             path: convert_path(ent.path()),
         })
     });

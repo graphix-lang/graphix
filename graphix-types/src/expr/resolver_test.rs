@@ -94,7 +94,7 @@ fn modpath_unescapes_the_separator() {
     let r = parse_modpath(&factories, &mut libstate, None, r"file:/a\,b,file:C:\gx\lib")
         .unwrap();
     assert_eq!(r.len(), 2);
-    assert!(format!("{:?}", r[0]).contains(r#""/a,b""#), "{:?}", r[0]);
+    assert!(format!("{:?}", r[0]).contains(r#"/a,b""#), "{:?}", r[0]);
     assert!(format!("{:?}", r[1]).contains(r#"C:\\gx\\lib"#), "{:?}", r[1]);
 }
 
@@ -269,7 +269,7 @@ async fn a_module_with_a_shebang_parses_and_preserves_lines() {
 #[tokio::test]
 async fn a_symlinked_module_pairs_interface_and_submodules_beside_real_file() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
     let shared = root.join("shared");
     let shared_sub = shared.join("common");
     let proj = root.join("proj");
@@ -306,7 +306,7 @@ async fn a_symlinked_module_pairs_interface_and_submodules_beside_real_file() {
 #[tokio::test]
 async fn root_file_load_follows_symlink_even_with_buffer_overrides() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
     let shared = root.join("shared");
     let proj = root.join("proj");
     std::fs::create_dir_all(&shared).unwrap();
@@ -330,7 +330,7 @@ async fn root_file_load_follows_symlink_even_with_buffer_overrides() {
 #[tokio::test]
 async fn package_files_resolver_honors_link_keyed_interface_override() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
     let real_pkg = root.join("real_pkg");
     let link_pkg = root.join("link_pkg");
     std::fs::create_dir_all(&real_pkg).unwrap();
@@ -457,7 +457,7 @@ async fn root_file_load_netidx_fetches_interface_strips_shebang_and_errors() {
 #[test]
 fn modpath_dirs_resolves_relative_entries_against_cwd() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
     let a = root.join("a");
     let b = root.join("b");
     std::fs::create_dir_all(a.join("mods")).unwrap();
@@ -481,7 +481,7 @@ fn modpath_dirs_resolves_relative_entries_against_cwd() {
 async fn symlink_refuses_distinct_link_side_gxi_and_probes_package_mod_gxi() {
     // t-resolver-01
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
 
     // 1) FilesResolver: symlinked m.gx + distinct link-side m.gxi refused
     let shared = root.join("shared");

@@ -642,7 +642,8 @@ async fn a_deep_widget_tree_compiles_and_walks() -> Result<()> {
                 w.idle();
                 w.take_ops(&mut Vec::new());
                 w.before_view();
-                drop(w.view());
+                let el = w.view();
+                graphix_types::stack::ensure_sufficient(|| drop(el));
                 Ok(())
             })?
             .join()

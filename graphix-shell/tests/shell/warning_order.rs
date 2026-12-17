@@ -23,7 +23,7 @@ fn module_warnings_print_in_program_order() {
             .stderr
             .lines()
             .filter(|l| l.starts_with("WARNING at line: 1, column: 9 in file "))
-            .filter_map(|l| l.rsplit('/').next())
+            .filter_map(|l| l.rsplit(['/', '\\']).next())
             .collect();
         assert_eq!(
             order,

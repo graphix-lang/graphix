@@ -19,12 +19,9 @@ use graphix_compiler::{
 };
 use graphix_package::MainThreadHandle;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
-use poolshark::local::LPooled;
 use std::{
     collections::{BTreeMap, HashMap},
-    env,
-    fmt::Write,
-    fs,
+    env, fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -36,7 +33,8 @@ mod common;
 #[cfg(target_os = "linux")]
 use {
     common::Instructions,
-    std::{process::Output, time::Duration},
+    poolshark::local::LPooled,
+    std::{fmt::Write, process::Output, time::Duration},
 };
 
 const STACK: usize = 512 * 1024;
@@ -681,6 +679,7 @@ const SHAPES: &[&str] = &[
 
 /// What a child may map: a runaway case dies alone, by a signal. A runtime
 /// maps about 3 GB, the image mode's two in one process more.
+#[cfg(unix)]
 const CHILD_MEMORY: u64 = 8 << 30;
 
 /// The child half: check, run or format one shape on a small-stack
@@ -825,7 +824,12 @@ fn cache_entries() -> BTreeMap<PathBuf, SystemTime> {
         }
     }
     let mut out = BTreeMap::new();
-    walk(&dirs::cache_dir().expect("a cache dir").join("graphix"), &mut out);
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .expect("a cache dir");
+    walk(&base.join("graphix"), &mut out);
     out
 }
 
@@ -2192,12 +2196,12 @@ fn deep_nesting_does_not_overflow() {
     }
     for shape in FLAT_AT_REJECTED {
         let (code, err) = &results[&(*shape, REJECTED, "check")];
-        if code.is_none() {
+        if code.is_none_or(|c| c < 0) {
             let tail = err.trim();
             if tail.is_empty() {
-                failed.push(format!("{shape}@{REJECTED}: killed by a signal"));
+                failed.push(format!("{shape}@{REJECTED}: crashed ({code:?})"));
             } else {
-                failed.push(format!("{shape}@{REJECTED}: killed by a signal\n{tail}"));
+                failed.push(format!("{shape}@{REJECTED}: crashed ({code:?})\n{tail}"));
             }
         }
     }

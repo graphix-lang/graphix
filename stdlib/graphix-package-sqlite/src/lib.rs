@@ -86,20 +86,18 @@ fn sqlite_to_value(
 struct Param<'a>(&'a Value);
 
 impl rusqlite::types::ToSql for Param<'_> {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput::Borrowed, ValueRef};
-        Ok(Borrowed(match self.0 {
-            Value::I64(i) => ValueRef::Integer(*i),
-            Value::F64(f) => ValueRef::Real(*f),
-            Value::String(s) => ValueRef::Text(s.as_bytes()),
-            Value::Bytes(b) => ValueRef::Blob(b),
-            Value::Null => ValueRef::Null,
-            v => {
-                return Err(rusqlite::Error::ToSqlConversionFailure(
-                    format!("{v} is not an SqlVal").into(),
-                ));
-            }
-        }))
+    fn to_sql(&self, a: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        match self.0 {
+            Value::I64(i) => ValueRef::Integer(*i).to_sql(a),
+            Value::F64(f) => ValueRef::Real(*f).to_sql(a),
+            Value::String(s) => ValueRef::Text(s.as_bytes()).to_sql(a),
+            Value::Bytes(b) => ValueRef::Blob(b).to_sql(a),
+            Value::Null => ValueRef::Null.to_sql(a),
+            v => Err(rusqlite::Error::ToSqlConversionFailure(
+                format!("{v} is not an SqlVal").into(),
+            )),
+        }
     }
 }
 

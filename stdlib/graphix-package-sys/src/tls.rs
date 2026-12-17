@@ -13,7 +13,7 @@ use netidx_core::pack::PackError;
 use netidx_value::Value;
 use std::{
     ptr,
-    sync::{Arc, Weak},
+    sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -127,6 +127,14 @@ pub(crate) struct TlsConnectEv {
     config: Built<Option<Bytes>, rustls::ClientConfig>,
 }
 
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static DEFAULT: LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+        LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(&DEFAULT))
+}
+
 /// A client config trusting `ca_cert`'s certificates, else the operating
 /// system's certificate store.
 fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value> {
@@ -147,7 +155,9 @@ fn client_config(ca_cert: &Option<Bytes>) -> Result<rustls::ClientConfig, Value>
                     "invalid ca_cert PEM: no certificate in it"
                 ));
             }
-            Ok(rustls::ClientConfig::builder()
+            Ok(rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| errf!("TLSError", "TLS config error: {e}"))?
                 .with_root_certificates(root_store)
                 .with_no_client_auth())
         }
@@ -236,7 +246,9 @@ fn server_config(
         Ok(None) => return Err(errf!("TLSError", "no private key found in key PEM")),
         Err(e) => return Err(errf!("TLSError", "invalid key PEM: {e}")),
     };
-    rustls::ServerConfig::builder()
+    rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| errf!("TLSError", "TLS config error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| errf!("TLSError", "TLS config error: {e}"))

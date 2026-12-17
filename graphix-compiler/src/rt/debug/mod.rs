@@ -189,7 +189,8 @@ impl Debugger {
         let mut lines = BoundedLines::new(rd, MAX_LINE_BYTES);
         let (tx, events) = mpsc::channel(SESSION_EVENTS_CAP);
         let attached = Attached { gx: self.gx.clone(), id: SessionId::new() };
-        let cwd = std::env::current_dir().ok();
+        let cwd =
+            std::env::current_dir().ok().map(|d| dunce::canonicalize(&d).unwrap_or(d));
         let program = proto::Program {
             pid: std::process::id(),
             cwd: cwd.map(|d| format_compact!("{}", d.display()).as_str().into()),

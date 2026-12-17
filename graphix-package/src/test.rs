@@ -356,7 +356,8 @@ fn reduced_feature_build_drops_packages() {
         .status()
         .expect("spawn cargo build");
     assert!(status.success(), "reduced-feature shell build failed");
-    let bin = target.join("debug").join("graphix");
+    let bin =
+        target.join("debug").join(format!("graphix{}", std::env::consts::EXE_SUFFIX));
     assert!(bin.is_file(), "binary not found at {}", bin.display());
     let check = |src: &str| -> bool {
         let f = tmp.path().join("prog.gx");
@@ -415,7 +416,7 @@ fn is_vendored_workspace_crate(name: &str) -> bool {
 fn clear_vendored_target_crates(ws: &Path) {
     let Some(target) = target_dir(ws) else { return };
     let vendor_dir = ws.join("vendor");
-    let vendor_dir = vendor_dir.canonicalize().unwrap_or(vendor_dir);
+    let vendor_dir = dunce::canonicalize(&vendor_dir).unwrap_or(vendor_dir);
     let Some(vendor_prefix) = vendor_dir.to_str() else { return };
     for profile in std::fs::read_dir(&target).ok().into_iter().flatten().flatten() {
         let p = profile.path();
@@ -486,7 +487,8 @@ fn vendor(ws: &Path) {
     VENDOR_ONCE.call_once(|| {
         let _lock = build_lock();
         clear_vendored_target_crates(ws);
-        let status = std::process::Command::new("python3")
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let status = std::process::Command::new(python)
             .arg(ws.join("vendor.py"))
             .current_dir(ws)
             .status()
@@ -725,7 +727,7 @@ println(select entries { 2 => \"GRAPHIX_STANDALONE_OK var=[v] ex=[ex] args=[a]\"
         captured_stderr
     );
     // every argument is the program's, after the binary's own path
-    let bin = bin_path.display();
+    let bin = bin_path.to_string_lossy().replace('\\', "\\\\");
     assert!(
         line.contains(&format!(r#"args=["{bin}", "input.csv", "--verbose"]"#)),
         "the program's arguments: {line:?}"
@@ -1458,7 +1460,7 @@ mod source_package {
         let direct = tmp.path().join("my-lib");
         fs::create_dir(&direct).unwrap();
         fs::write(direct.join("mod.gx"), "let x = 1\n").unwrap();
-        let canon = direct.canonicalize().unwrap();
+        let canon = dunce::canonicalize(&direct).unwrap();
 
         let sp = SourcePackage::parse(&format!("custom={}", direct.display())).unwrap();
         assert_eq!(sp.name, "custom");
@@ -1473,7 +1475,7 @@ mod source_package {
         let gx_dir = crate_dir.join("src").join("graphix");
         fs::create_dir_all(&gx_dir).unwrap();
         fs::write(gx_dir.join("mod.gx"), "let y = 2\n").unwrap();
-        let canon_gx = gx_dir.canonicalize().unwrap();
+        let canon_gx = dunce::canonicalize(&gx_dir).unwrap();
 
         let sp = SourcePackage::parse(&crate_dir.display().to_string()).unwrap();
         assert_eq!(sp.name, "foo_bar");
@@ -1492,12 +1494,12 @@ mod source_package {
 
         let sp = SourcePackage::parse(&wt_dir.display().to_string()).unwrap();
         assert_eq!(sp.name, "netidx_admin");
-        assert_eq!(sp.dir, wt_gx.canonicalize().unwrap());
+        assert_eq!(sp.dir, dunce::canonicalize(&wt_gx).unwrap());
 
         // Explicit NAME=DIR overrides Cargo.toml
         let sp = SourcePackage::parse(&format!("aliased={}", wt_dir.display())).unwrap();
         assert_eq!(sp.name, "aliased");
-        assert_eq!(sp.dir, wt_gx.canonicalize().unwrap());
+        assert_eq!(sp.dir, dunce::canonicalize(&wt_gx).unwrap());
 
         // scope_for_root matches only <dir>/mod.gx
         let list = [sp];

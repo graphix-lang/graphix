@@ -504,7 +504,7 @@ impl<N> Roots<N> {
 pub(crate) mod debug;
 
 pub(super) struct GX {
-    ctx: ExecState,
+    ctx: Box<ExecState>,
     nodes: Roots<Node>,
     callables: IntMap<CallableId, CallableInt>,
     /// Calls whose arguments have not landed, oldest first: a call is

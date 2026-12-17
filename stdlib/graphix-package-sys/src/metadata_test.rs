@@ -51,16 +51,19 @@ async fn filesystem_errors_include_paths_and_display_text() {
 #[tokio::test]
 async fn a_time_chrono_cannot_hold_is_null() {
     use std::time::Duration;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("far");
-    let file = std::fs::File::create(&path).unwrap();
-    let far = UNIX_EPOCH + Duration::from_secs(99_999_999_999_999);
-    file.set_times(std::fs::FileTimes::new().set_accessed(far).set_modified(far))
-        .unwrap();
-    drop(file);
-    let md = sys_fs_metadata(true, convert_path(&path)).await.unwrap();
-    assert_eq!(md.accessed, None);
-    assert_eq!(md.modified, None);
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("far");
+        let file = std::fs::File::create(&path).unwrap();
+        let far = UNIX_EPOCH + Duration::from_secs(99_999_999_999_999);
+        file.set_times(std::fs::FileTimes::new().set_accessed(far).set_modified(far))
+            .unwrap();
+        drop(file);
+        let md = sys_fs_metadata(true, convert_path(&path)).await.unwrap();
+        assert_eq!(md.accessed, None);
+        assert_eq!(md.modified, None);
+    }
     let before = UNIX_EPOCH - Duration::from_millis(1500);
     assert_eq!(utc(before).unwrap().timestamp_millis(), -1500);
     assert_eq!(utc(SystemTime::UNIX_EPOCH).unwrap().timestamp(), 0);

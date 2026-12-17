@@ -643,10 +643,14 @@ fn build_tls_acceptor(
     let key = rustls_pemfile::private_key(&mut &*key_pem)
         .map_err(|e| http_err(format_args!("invalid key PEM: {e}")))?
         .ok_or_else(|| http_err("no private key found in key PEM"))?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| http_err(format_args!("TLS config error: {e}")))?;
+    let config = rustls::ServerConfig::builder_with_provider(
+        graphix_package_sys::tls_crypto_provider(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| http_err(format_args!("TLS config error: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| http_err(format_args!("TLS config error: {e}")))?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -722,6 +726,10 @@ impl AsyncWrite for ConnIo {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        // Bound each write to `CHUNK`: on Windows Winsock/AFD accepts a single
+        // arbitrarily large buffer into non-paged kernel memory when the send
+        // queue starts empty, which would bypass `send_timeout` for whole bodies.
+        let buf = &buf[..buf.len().min(CHUNK)];
         let res = match &mut this.io {
             MaybeTls::Plain(s) => Pin::new(s).poll_write(cx, buf),
             MaybeTls::Tls(s) => Pin::new(s).poll_write(cx, buf),

@@ -17,10 +17,11 @@ fn a_db_write_before_sys_exit_reaches_the_disk() {
     for i in 0..TRIES {
         // a database of its own, so a run reads what only its own write
         // could have put there
+        let db_path =
+            root.path().join(format!("db{i}")).to_string_lossy().replace('\\', "\\\\");
         let open = format!(
-            "let db = db::open(\"{}\")$;\n\
-             let t: db::Tree<string, i64> = db::tree(db, \"t\")$;\n",
-            root.path().join(format!("db{i}")).display()
+            "let db = db::open(\"{db_path}\")$;\n\
+             let t: db::Tree<string, i64> = db::tree(db, \"t\")$;\n"
         );
         let writer =
             format!("{open}let r = db::insert(t, \"k\", 42)$;\nsys::exit(r ~ 0);\nr\n");

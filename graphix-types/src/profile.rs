@@ -198,7 +198,7 @@ pub fn phase(phase: Phase) -> Option<Span> {
 #[derive(Default)]
 pub struct Task {
     fork: Option<(Phase, Option<ModPath>, Option<LambdaInstanceId>, bool)>,
-    done: Option<TaskCosts>,
+    done: Option<Box<TaskCosts>>,
 }
 
 struct TaskCosts {
@@ -272,33 +272,34 @@ impl Task {
                 c.callbacks.drain().collect(),
             )
         });
-        self.done = Some(TaskCosts {
+        self.done = Some(Box::new(TaskCosts {
             metrics: ran.metrics,
             tasks: ran.tasks,
             modules: std::mem::take(&mut ran.modules),
             census,
-        });
+        }));
         r
     }
 
     /// Merge what the task `self` cost into this thread's task costs.
     pub fn join(self) {
         let Some(t) = self.done else { return };
+        let TaskCosts { metrics, tasks, modules, census } = *t;
         PROFILE.with_borrow_mut(|p| {
             if p.current.is_none() {
                 return;
             }
-            for (m, (tm, tt)) in p.tasks.iter_mut().zip(t.metrics.iter().zip(&t.tasks)) {
+            for (m, (tm, tt)) in p.tasks.iter_mut().zip(metrics.iter().zip(&tasks)) {
                 m.merge(tm);
                 m.merge(tt);
             }
-            for (path, costs) in t.modules {
+            for (path, costs) in modules {
                 match p.modules.iter_mut().find(|(m, _)| *m == path) {
                     Some((_, c)) => c.iter_mut().zip(costs).for_each(|(a, b)| *a += b),
                     None => p.modules.push((path, costs)),
                 }
             }
-            if let (Some(c), Some((rows, sigs, cbs))) = (p.census.as_mut(), t.census) {
+            if let (Some(c), Some((rows, sigs, cbs))) = (p.census.as_mut(), census) {
                 let mut sig: IntMap<usize, usize> = IntMap::default();
                 for (typ, i) in sigs {
                     let next = c.signatures.len() + 1;

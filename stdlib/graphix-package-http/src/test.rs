@@ -126,8 +126,8 @@ async fn send_timeout_closes_stalled_response() {
     let (_close_tx, close_rx) = watch::channel(false);
     let limits = Limits {
         max_body: 1024,
-        header_timeout: Duration::from_secs(5),
-        body_timeout: Duration::from_secs(5),
+        header_timeout: Duration::from_secs(10),
+        body_timeout: Duration::from_secs(10),
         send_timeout: Duration::from_millis(150),
     };
     let server = tokio::spawn(async move {

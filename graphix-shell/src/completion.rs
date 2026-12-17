@@ -5,7 +5,7 @@ use graphix_lsp::{display_type, text};
 use log::debug;
 use lsp_types::Position;
 use netidx::path::Path;
-use reedline::{Completer, Span, Suggestion};
+use reedline::{Completer, CompletionResult, Span, Suggestion};
 
 #[derive(Debug)]
 enum CompletionContext {
@@ -33,7 +33,7 @@ impl CompletionContext {
 pub(super) struct BComplete(pub Env);
 
 impl Completer for BComplete {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         debug!("{line}: {pos}");
         let mut res = vec![];
         let s = line.get(0..pos);
@@ -115,7 +115,7 @@ impl Completer for BComplete {
                 }
             }
         }
-        res
+        CompletionResult::fresh(res)
     }
 }
 

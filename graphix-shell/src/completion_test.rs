@@ -56,9 +56,10 @@ async fn a_completion_describes_a_binding_as_a_hover_does() -> anyhow::Result<()
     let mut described = |line: &str, name: &str| {
         let found = c.complete(line, line.len());
         found
-            .into_iter()
+            .suggestions()
+            .iter()
             .find(|s| s.value == name)
-            .and_then(|s| s.description)
+            .and_then(|s| s.description.clone())
             .unwrap_or_else(|| panic!("no completion of {name} after {line}"))
     };
     assert_eq!(described("decided", "decided"), "fn(q: i64) -> i64 ");

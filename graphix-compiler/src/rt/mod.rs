@@ -1191,7 +1191,7 @@ pub fn search_path(
         Err(_) => vec![],
     };
     if let Some(dd) = data_dir() {
-        let dd = std::fs::canonicalize(&dd).unwrap_or(dd);
+        let dd = dunce::canonicalize(&dd).unwrap_or(dd);
         res.push(crate::expr::FilesResolver::new(dd, overrides.cloned()));
     }
     Ok(res)
@@ -1200,6 +1200,14 @@ pub fn search_path(
 /// Graphix's directory for the user's modules (`init`) and the package
 /// manager's files: the platform's local data directory.
 pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d).join("graphix"));
+    }
+    #[cfg(windows)]
+    if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d).join("graphix"));
+    }
     dirs::data_local_dir().map(|d| d.join("graphix"))
 }
 
@@ -1209,7 +1217,7 @@ pub fn data_dir() -> Option<PathBuf> {
 pub fn search_dirs() -> Vec<PathBuf> {
     let mp = std::env::var("GRAPHIX_MODPATH").unwrap_or_default();
     let mut res: Vec<PathBuf> = crate::expr::modpath_dirs(&mp).collect();
-    res.extend(data_dir().map(|d| std::fs::canonicalize(&d).unwrap_or(d)));
+    res.extend(data_dir().map(|d| dunce::canonicalize(&d).unwrap_or(d)));
     res
 }
 
@@ -1262,7 +1270,8 @@ pub struct GXConfig {
     #[builder(setter(strip_option), default)]
     trace: Option<(usize, u64)>,
     /// The execution context with any builtins already registered
-    ctx: ExecState,
+    #[builder(setter(into))]
+    ctx: Box<ExecState>,
     /// The text of the root module
     #[builder(setter(strip_option), default)]
     root: Option<ArcStr>,

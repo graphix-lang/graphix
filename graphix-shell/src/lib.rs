@@ -549,7 +549,7 @@ impl Mode {
             Mode::Repl => None,
             Mode::Script(load) | Mode::Check(load) => match load {
                 Load::File(file) => {
-                    let real = std::fs::canonicalize(file);
+                    let real = dunce::canonicalize(file);
                     let real = real.as_deref().unwrap_or(file);
                     Some(arcstr::format!("{}", real.display()))
                 }
@@ -717,7 +717,7 @@ impl Shell {
         sub: mpsc::Sender<GPooled<Vec<GXEvent>>>,
     ) -> Result<(GXConfig, oneshot::Receiver<i32>, Option<PendingImages>)> {
         if let Mode::Script(Load::File(p)) | Mode::Check(Load::File(p)) = &mut self.mode {
-            *p = p.canonicalize().with_context(|| p.display().to_string())?;
+            *p = dunce::canonicalize(&*p).with_context(|| p.display().to_string())?;
         }
         let mut ctx = GXRt::new_state().context("creating graphix context")?;
         if let Some(setup) = &mut self.setup_context {

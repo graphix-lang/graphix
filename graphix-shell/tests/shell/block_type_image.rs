@@ -129,7 +129,7 @@ fn relative_modpath_invalidates_cache_across_cwds() {
     use std::process::Command;
 
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
     let cache = root.join("cache");
     let data = root.join("data");
     let dir_a = root.join("dir_a");

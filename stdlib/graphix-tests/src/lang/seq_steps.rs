@@ -5,10 +5,10 @@
 
 use super::dense_deltas::run_delta;
 use anyhow::Result;
-use graphix_package_core::{
-    run,
-    testing::{FuseExpect, Mode, as_i64s},
-};
+use graphix_package_core::testing::{Mode, as_i64s};
+#[cfg(unix)]
+use graphix_package_core::{run, testing::FuseExpect};
+#[cfg(unix)]
 use netidx::publisher::Value;
 
 async fn run(code: &str, mode: Mode) -> Result<Vec<i64>> {

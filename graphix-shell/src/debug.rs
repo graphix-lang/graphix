@@ -549,7 +549,7 @@ async fn find(target: Option<&str>) -> Result<Client<Stream>, Missed> {
         let stream = stream.with_context(|| format!("connecting to {}", path.display()));
         Client::connect(stream.map_err(Missed::NotYet)?).await.map_err(Missed::Never)
     };
-    let real = |path: &Path| path.canonicalize().ok();
+    let real = |path: &Path| dunce::canonicalize(path).ok();
     let at = match target {
         None => None,
         Some(t) => match (t.parse::<u32>(), real(Path::new(t))) {
@@ -1104,7 +1104,7 @@ fn typed(
                         break;
                     }
                 }
-                Ok(Signal::CtrlC) => (),
+                Ok(Signal::CtrlC(_)) => (),
                 Ok(_) | Err(_) => break,
             }
         }
@@ -1117,7 +1117,8 @@ async fn at_terminal(
     how: How,
     printer: ExternalPrinter<String>,
 ) -> Result<()> {
-    let mut lines = typed(printer.clone());
+    let sender = printer.sender();
+    let mut lines = typed(printer);
     let ended = loop {
         select! {
             line = lines.recv() => match line {
@@ -1145,7 +1146,7 @@ async fn at_terminal(
                         true => out.push_str(&serde_json::to_string(&e)?),
                         false => show_event(&mut out, &e),
                     }
-                    let _ = printer.print(out);
+                    let _ = sender.send(out);
                 }
             },
         }
@@ -1346,8 +1347,8 @@ pub fn run(args: Args) -> Result<()> {
         let say: Arc<dyn Fn(String) + Send + Sync> = match script {
             true => Arc::new(|line| drop(writeln!(io::stdout(), "{line}"))),
             false => {
-                let printer = printer.clone();
-                Arc::new(move |line| drop(printer.print(line)))
+                let sender = printer.sender();
+                Arc::new(move |line| drop(sender.send(line)))
             }
         };
         let (started, path) = match &args.run {

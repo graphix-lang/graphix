@@ -69,43 +69,61 @@ pub(crate) struct Metadata {
     pub(crate) permissions: Permissions,
 }
 
+macro_rules! convert_filetype_body {
+    ($typ:expr, $unix_ext:path, $win_ext:path) => {{
+        #[cfg(unix)]
+        {
+            use $unix_ext;
+            if $typ.is_dir() {
+                Some(FileKind::Dir)
+            } else if $typ.is_file() {
+                Some(FileKind::File)
+            } else if $typ.is_symlink() {
+                Some(FileKind::Symlink)
+            } else if $typ.is_block_device() {
+                Some(FileKind::BlockDev)
+            } else if $typ.is_char_device() {
+                Some(FileKind::CharDev)
+            } else if $typ.is_fifo() {
+                Some(FileKind::Fifo)
+            } else if $typ.is_socket() {
+                Some(FileKind::Socket)
+            } else {
+                None
+            }
+        }
+        #[cfg(windows)]
+        {
+            use $win_ext;
+            if $typ.is_dir() {
+                Some(FileKind::Dir)
+            } else if $typ.is_file() {
+                Some(FileKind::File)
+            } else if $typ.is_symlink_file() {
+                Some(FileKind::Symlink)
+            } else if $typ.is_symlink_dir() {
+                Some(FileKind::SymlinkDir)
+            } else {
+                None
+            }
+        }
+    }};
+}
+
 pub(crate) fn convert_filetype(typ: FileType) -> Option<FileKind> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        if typ.is_dir() {
-            Some(FileKind::Dir)
-        } else if typ.is_file() {
-            Some(FileKind::File)
-        } else if typ.is_symlink() {
-            Some(FileKind::Symlink)
-        } else if typ.is_block_device() {
-            Some(FileKind::BlockDev)
-        } else if typ.is_char_device() {
-            Some(FileKind::CharDev)
-        } else if typ.is_fifo() {
-            Some(FileKind::Fifo)
-        } else if typ.is_socket() {
-            Some(FileKind::Socket)
-        } else {
-            None
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if typ.is_dir() {
-            Some(FileKind::Dir)
-        } else if typ.is_file() {
-            Some(FileKind::File)
-        } else if typ.is_symlink_file() {
-            Some(FileKind::Symlink)
-        } else if typ.is_symlink_dir() {
-            Some(FileKind::SymlinkDir)
-        } else {
-            None
-        }
-    }
+    convert_filetype_body!(
+        typ,
+        std::os::unix::fs::FileTypeExt,
+        std::os::windows::fs::FileTypeExt
+    )
+}
+
+pub(crate) fn convert_walkdir_filetype(typ: walkdir::FileType) -> Option<FileKind> {
+    convert_filetype_body!(
+        typ,
+        walkdir::os::unix::FileTypeExt,
+        walkdir::os::windows::FileTypeExt
+    )
 }
 
 fn utc(t: SystemTime) -> Option<DateTime<Utc>> {

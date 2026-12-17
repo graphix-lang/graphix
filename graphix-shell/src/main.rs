@@ -540,8 +540,7 @@ fn tokio_main(
                 #[cfg(not(feature = "sys"))]
                 Some(_) => bail!("netidx: sources require the sys feature"),
                 None => {
-                    let path = PathBuf::from(&**f)
-                        .canonicalize()
+                    let path = dunce::canonicalize(PathBuf::from(&**f))
                         .with_context(|| format!("{f}"))?;
                     let path = if path.is_dir() { path.join("main.gx") } else { path };
                     Load::File(path)

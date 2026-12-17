@@ -307,7 +307,7 @@ fn resolve_modpath_dir(path: PathBuf, cwd: Option<&std::path::Path>) -> PathBuf 
         (true, Some(cwd)) => cwd.join(path),
         _ => path,
     };
-    std::fs::canonicalize(&abs).unwrap_or(abs)
+    dunce::canonicalize(&abs).unwrap_or(abs)
 }
 
 fn resolve_modpath_entry(entry: String, cwd: Option<&std::path::Path>) -> PathBuf {
@@ -543,7 +543,10 @@ fn override_for(
 }
 
 async fn canonicalize_or_keep(path: &PathBuf) -> PathBuf {
-    tokio::fs::canonicalize(path).await.unwrap_or_else(|_| path.clone())
+    tokio::fs::canonicalize(path)
+        .await
+        .map(|p| dunce::simplified(&p).to_path_buf())
+        .unwrap_or_else(|_| path.clone())
 }
 
 async fn read_file_probed_aliased(
@@ -1145,7 +1148,7 @@ impl RootFile {
             };
             if !optional {
                 let canonical = match tokio::fs::canonicalize(&path).await {
-                    Ok(p) => p,
+                    Ok(p) => dunce::simplified(&p).to_path_buf(),
                     Err(_) if overrides.is_some() => path.clone(),
                     Err(e) => {
                         return Err(e).with_context(|| format!("{}", path.display()));
@@ -1521,7 +1524,7 @@ struct LoadChain {
 fn chain_source(source: &Source) -> Source {
     match source {
         Source::File(p) => {
-            Source::File(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            Source::File(dunce::canonicalize(p).unwrap_or_else(|_| p.clone()))
         }
         s => s.clone(),
     }

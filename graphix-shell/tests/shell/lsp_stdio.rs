@@ -15,7 +15,7 @@ fn a_burst_of_edits_is_checked_once() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.gx");
     std::fs::write(&file, "let x = 1;\nx\n").unwrap();
-    let uri = format!("file://{}", file.display());
+    let uri = graphix_lsp::uri::path_to_uri(&file).unwrap().to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_graphix"))
         .arg("lsp")
         .stdin(Stdio::piped())

@@ -542,7 +542,8 @@ fn raster_icon(img: ::image::RgbaImage) -> Result<Option<winit::window::Icon>> {
 }
 
 fn decode_svg_icon(data: &[u8]) -> Result<Option<winit::window::Icon>> {
-    let tree = resvg::usvg::Tree::from_data(data, &Default::default())?;
+    let tree =
+        resvg::usvg::Tree::from_data(data, &Default::default(), &Default::default())?;
     let size = 32;
     let svg_size = tree.size();
     let sx = size as f32 / svg_size.width();

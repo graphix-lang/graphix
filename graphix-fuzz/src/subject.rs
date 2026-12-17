@@ -439,9 +439,10 @@ async fn drive(
     route: Route,
     timeout: Duration,
     sink: &graphix_package_core::PrintSink,
-) -> Outcome {
-    let outcome = drive_inner(ctx, Some(rx), subj, route, timeout, sink, None).await;
-    finish_drive(ctx, exit, outcome)
+) -> (Outcome, Option<u64>) {
+    let (outcome, cycles_at_deadline) =
+        drive_inner(ctx, Some(rx), subj, route, timeout, sink, None).await;
+    (finish_drive(ctx, exit, outcome), cycles_at_deadline)
 }
 
 pub(crate) async fn drive_loaded(
@@ -453,7 +454,7 @@ pub(crate) async fn drive_loaded(
     sink: &graphix_package_core::PrintSink,
     compiled: CompRes,
 ) -> Outcome {
-    let outcome =
+    let (outcome, _) =
         drive_inner(ctx, None, subj, route, timeout, sink, Some(compiled)).await;
     finish_drive(ctx, exit, outcome)
 }
@@ -497,7 +498,7 @@ async fn drive_inner(
     timeout: Duration,
     sink: &graphix_package_core::PrintSink,
     preloaded: Option<CompRes>,
-) -> Outcome {
+) -> (Outcome, Option<u64>) {
     let Subject { sched, spec, tier, .. } = subj;
     let (spec, tier) = (spec.as_ref(), *tier);
     // one wall-clock deadline for the whole drive (a backstop for a
@@ -530,10 +531,11 @@ async fn drive_inner(
                 r = &mut f => match r { $on_ok => $ok, $on_err => $err },
                 _ = &mut drain => unreachable!(),
                 _ = &mut deadline => {
+                    let cycles = ctx.rt.control().cycles();
                     ctx.rt.interrupt();
                     let _ =
                         tokio::time::timeout(Duration::from_millis(750), &mut f).await;
-                    return Outcome::Timeout(Containment::Deadline);
+                    return (Outcome::Timeout(Containment::Deadline), Some(cycles));
                 }
             }
         }};
@@ -552,7 +554,7 @@ async fn drive_inner(
             let mut seg = step_or_timeout!(
                 ctx.rt.trace_wait_idle(),
                 Ok(s) => s,
-                Err(e) => return Outcome::RuntimeErr(format!("trace_wait_idle: {e}"))
+                Err(e) => return (Outcome::RuntimeErr(format!("trace_wait_idle: {e}")), None)
             );
             if tier == OracleTier::FinalValues {
                 let now = tokio::time::Instant::now();
@@ -571,7 +573,10 @@ async fn drive_inner(
                         Ok(r) => match r {
                             Ok(()) => false,
                             Err(e) => {
-                                return Outcome::RuntimeErr(format!("wait_replies: {e}"));
+                                return (
+                                    Outcome::RuntimeErr(format!("wait_replies: {e}")),
+                                    None,
+                                );
                             }
                         },
                         Err(_) => true
@@ -589,7 +594,10 @@ async fn drive_inner(
                         ctx.rt.trace_wait_idle(),
                         Ok(s) => s,
                         Err(e) => {
-                            return Outcome::RuntimeErr(format!("trace_wait_idle: {e}"))
+                            return (
+                                Outcome::RuntimeErr(format!("trace_wait_idle: {e}")),
+                                None,
+                            )
                         }
                     );
                     seg.end_cycle = more.end_cycle;
@@ -613,7 +621,7 @@ async fn drive_inner(
         None => step_or_timeout!(
             program_result(ctx),
             Ok(c) => c,
-            Err(e) => return Outcome::CompileErr(format!("{e:?}"))
+            Err(e) => return (Outcome::CompileErr(format!("{e:?}")), None)
         ),
     };
     // dropping it deletes the program's node
@@ -638,7 +646,7 @@ async fn drive_inner(
         let r = step_or_timeout!(
             ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
             Ok(r) => r,
-            Err(e) => return Outcome::RuntimeErr(format!("{kind} {name}: {e}"))
+            Err(e) => return (Outcome::RuntimeErr(format!("{kind} {name}: {e}")), None)
         );
         refs.insert(name, r);
     }
@@ -648,7 +656,7 @@ async fn drive_inner(
         let sets: Vec<(graphix_compiler::BindId, Value)> =
             ep.iter().map(|(name, v)| (refs[name.as_str()].bid, v.value())).collect();
         if let Err(e) = ctx.rt.set_many(sets) {
-            return Outcome::RuntimeErr(format!("set_many: {e}"));
+            return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
         }
         segs.push(wait_settled!());
     }
@@ -663,23 +671,23 @@ async fn drive_inner(
             ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
             Ok(r) => r,
             Err(e) => {
-                return Outcome::RuntimeErr(format!("handler {}: {e}", c.handler));
+                return (Outcome::RuntimeErr(format!("handler {}: {e}", c.handler)), None);
             }
         );
         let lambda = match r.last.clone() {
             Some(v) => v,
             None => {
-                return Outcome::RuntimeErr(format!(
-                    "handler {} has no value",
-                    c.handler
-                ));
+                return (
+                    Outcome::RuntimeErr(format!("handler {} has no value", c.handler)),
+                    None,
+                );
             }
         };
         let cb = step_or_timeout!(
             ctx.rt.compile_callable(lambda),
             Ok(cb) => cb,
             Err(e) => {
-                return Outcome::RuntimeErr(format!("compile_callable: {e}"));
+                return (Outcome::RuntimeErr(format!("compile_callable: {e}")), None);
             }
         );
         // The embedder timeline has cycles between building the
@@ -692,7 +700,7 @@ async fn drive_inner(
                 ctx.rt.compile(ArcStr::from("i64:0")),
                 Ok(_) => (),
                 Err(e) => {
-                    return Outcome::RuntimeErr(format!("gap compile: {e}"));
+                    return (Outcome::RuntimeErr(format!("gap compile: {e}")), None);
                 }
             );
         }
@@ -704,14 +712,14 @@ async fn drive_inner(
                 cb.call(args),
                 Ok(()) => (),
                 Err(e) => {
-                    return Outcome::RuntimeErr(format!("dispatch: {e}"));
+                    return (Outcome::RuntimeErr(format!("dispatch: {e}")), None);
                 }
             );
             segs.push(wait_settled!());
         }
     }
     if let Some(err) = check_traced_types(&segs, eid, &last.typ, &compiled.env) {
-        return Outcome::TypeViolation(err);
+        return (Outcome::TypeViolation(err), None);
     }
     let mut run_ids = trace::RunIds::default();
     let mut trace = trace::Trace::from_segments_with_ids(&segs, eid, &mut run_ids);
@@ -743,7 +751,7 @@ async fn drive_inner(
         lines.sort_unstable();
         trace.stdout = lines;
     }
-    Outcome::Trace(trace)
+    (Outcome::Trace(trace), None)
 }
 
 /// Check every raw traced value of `eid` against its static type `typ`
@@ -866,7 +874,7 @@ pub(crate) struct SubjectRun {
     /// when the runtime did not answer.
     pub(crate) stats: Option<FusionStats>,
     /// It timed out inside one cycle: none started from the middle of its
-    /// budget to its last twentieth ([`RunOpts::watch_progress`]).
+    /// budget through the deadline ([`RunOpts::watch_progress`]).
     pub(crate) stalled: bool,
 }
 
@@ -953,22 +961,19 @@ pub(crate) async fn run_subject(
     };
     let drive = drive(&ctx, &mut rx, &mut exit, &subj, route, timeout, &sink);
     let (outcome, still) = match watch_progress {
-        false => (drive.await, false),
+        false => (drive.await.0, false),
         true => {
-            // sampled before the deadline: its interrupt lets the runtime
-            // start cycles again
-            let mut still = false;
+            let mut half = None;
             let watch = async {
                 tokio::time::sleep(timeout / 2).await;
-                let half = ctx.rt.control().cycles();
-                tokio::time::sleep(timeout / 2 - timeout / 20).await;
-                still = half == ctx.rt.control().cycles();
+                half = Some(ctx.rt.control().cycles());
                 future::pending::<()>().await
             };
-            let o = tokio::select! {
+            let (o, end) = tokio::select! {
                 o = drive => o,
                 _ = watch => unreachable!(),
             };
+            let still = matches!((half, end), (Some(h), Some(e)) if h == e);
             (o, still)
         }
     };
@@ -1018,7 +1023,7 @@ pub(crate) struct RunOpts {
     /// the process's budget.
     pub(crate) activations: Option<u64>,
     /// Note whether a run that timed out started no cycle over the second
-    /// half of its budget, its last twentieth aside ([`SubjectRun::stalled`]).
+    /// half of its budget ([`SubjectRun::stalled`]).
     pub(crate) watch_progress: bool,
     /// Attach a debugger session that watches every binding the program
     /// wrote ([`Session::Watched`]).

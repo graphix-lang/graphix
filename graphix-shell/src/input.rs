@@ -119,7 +119,9 @@ impl InputReader {
                     Some(ed) => ed
                         .read_line(&prompt)
                         .map(|sig| match sig {
-                            Signal::CtrlC if interrupt.swap(false, Ordering::Relaxed) => {
+                            Signal::CtrlC(_)
+                                if interrupt.swap(false, Ordering::Relaxed) =>
+                            {
                                 Read::Key(Key::Interrupt)
                             }
                             sig => Read::Signal(sig),

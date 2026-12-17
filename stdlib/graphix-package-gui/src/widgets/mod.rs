@@ -9,6 +9,7 @@ use poolshark::local::LPooled;
 use serde_derive::{Deserialize, Serialize};
 use std::{
     future::Future,
+    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     pin::Pin,
 };
@@ -207,11 +208,11 @@ pub(crate) fn ask_idle(gx: &GXHandle) {
 
 /// A widget in a tree as deep as the program builds it: every walk into
 /// one runs with a guaranteed stack.
-pub struct GuiW(Box<dyn GuiWidget>);
+pub struct GuiW(ManuallyDrop<Box<dyn GuiWidget>>);
 
 impl GuiW {
     pub(crate) fn new(w: impl GuiWidget) -> Self {
-        Self(Box::new(w))
+        Self(ManuallyDrop::new(Box::new(w)))
     }
 
     pub(crate) fn handle_update(
@@ -244,17 +245,24 @@ impl GuiW {
     }
 }
 
+impl Drop for GuiW {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is dropped once, here, and never read again.
+        ensure_sufficient(|| unsafe { ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
 impl Deref for GuiW {
     type Target = dyn GuiWidget;
 
     fn deref(&self) -> &Self::Target {
-        &*self.0
+        &**self.0
     }
 }
 
 impl DerefMut for GuiW {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.0
+        &mut **self.0
     }
 }
 

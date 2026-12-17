@@ -488,7 +488,7 @@ fn last_cycle(run: &Running) -> String {
 #[test]
 fn programs_in_different_directories_are_told_apart() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let dir = dir.path().canonicalize().expect("the real tempdir");
+    let dir = dunce::canonicalize(dir.path()).expect("the real tempdir");
     fs::create_dir_all(dir.join("run")).expect("make the runtime dir");
     let start = |name: &str, x: i64| {
         let home = dir.join(name);

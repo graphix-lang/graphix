@@ -150,22 +150,23 @@ struct OdsRow {
 /// The attributes calamine reads a self-closing cell's value or formula
 /// from: a cell carrying any of them holds a value (a value type alone
 /// makes an empty string).
-const ODS_VALUE_ATTRIBUTES: [&[u8]; 7] = [
-    b"office:value",
-    b"office:string-value",
-    b"office:date-value",
-    b"office:time-value",
-    b"office:boolean-value",
-    b"office:value-type",
-    b"table:formula",
+const ODS_VALUE_ATTRIBUTES: [&str; 7] = [
+    "office:value",
+    "office:string-value",
+    "office:date-value",
+    "office:time-value",
+    "office:boolean-value",
+    "office:value-type",
+    "table:formula",
 ];
 
-fn ods_count(e: &BytesStart, name: &[u8]) -> Result<u64, String> {
+fn ods_count(e: &BytesStart, name: &str) -> Result<u64, String> {
     match e.try_get_attribute(name).map_err(|e| e.to_string())? {
         None => Ok(1),
-        Some(a) => std::str::from_utf8(&a.value)
+        Some(a) => a
+            .value
+            .parse()
             .ok()
-            .and_then(|s| s.parse().ok())
             .ok_or_else(|| "malformed repeat count in an ods table".into()),
     }
 }
@@ -188,7 +189,7 @@ fn check_ods<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(), String> {
             Event::Eof => return Ok(()),
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
-            Event::End(e) if e.name().as_ref() == b"table:table-row" => {
+            Event::End(e) if e.name().as_ref() == "table:table-row" => {
                 if let Some(t) = &mut table {
                     t.end_row(row.take());
                     if done.saturating_add(t.cells()) > MAX_CELLS as u64 {
@@ -200,7 +201,7 @@ fn check_ods<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(), String> {
                 buf.clear();
                 continue;
             }
-            Event::End(e) if e.name().as_ref() == b"table:table" => {
+            Event::End(e) if e.name().as_ref() == "table:table" => {
                 if let Some(t) = table.take() {
                     done = done.saturating_add(t.cells());
                 }
@@ -213,12 +214,12 @@ fn check_ods<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(), String> {
             }
         };
         match e.name().as_ref() {
-            b"table:table" if !empty && table.is_none() => {
+            "table:table" if !empty && table.is_none() => {
                 table = Some(OdsTable::default())
             }
-            b"table:table-row" if let Some(t) = &mut table => {
+            "table:table-row" if let Some(t) = &mut table => {
                 let r = OdsRow {
-                    repeats: ods_count(e, b"table:number-rows-repeated")?,
+                    repeats: ods_count(e, "table:number-rows-repeated")?,
                     col: 0,
                     first: None,
                     end: 0,
@@ -229,11 +230,11 @@ fn check_ods<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(), String> {
                     row = Some(r);
                 }
             }
-            b"table:table-cell" | b"table:covered-table-cell" => {
+            "table:table-cell" | "table:covered-table-cell" => {
                 if let Some(r) = &mut row {
-                    let repeats = ods_count(e, b"table:number-columns-repeated")?;
+                    let repeats = ods_count(e, "table:number-columns-repeated")?;
                     let valued = !empty
-                        || ODS_VALUE_ATTRIBUTES.iter().any(|name| {
+                        || ODS_VALUE_ATTRIBUTES.iter().any(|&name| {
                             e.try_get_attribute(name).ok().flatten().is_some()
                         });
                     if valued {
@@ -296,8 +297,8 @@ fn is_zip_path(name: &str, path: &str) -> bool {
 fn sst_unique_count(e: &BytesStart) -> Option<u64> {
     for a in e.attributes() {
         let a = a.ok()?;
-        if a.key.as_ref() == b"uniqueCount" {
-            return std::str::from_utf8(&a.value).ok()?.parse().ok();
+        if a.key.as_ref() == "uniqueCount" {
+            return a.value.parse().ok();
         }
     }
     None
@@ -314,7 +315,8 @@ fn sst_unique_count(e: &BytesStart) -> Option<u64> {
 fn check_shared_strings<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(), String> {
     'parts: for i in 0..zip.len() {
         let Ok(part) = zip.by_index(i) else { continue };
-        if !is_zip_path(part.name(), "xl/sharedStrings.xml") {
+        let Ok(name) = part.name() else { continue };
+        if !is_zip_path(&name, "xl/sharedStrings.xml") {
             continue;
         }
         let mut reader = quick_xml::Reader::from_reader(BufReader::new(part));
@@ -324,7 +326,7 @@ fn check_shared_strings<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(),
         let mut buf: LPooled<Vec<u8>> = LPooled::take();
         let declared = loop {
             match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"sst" => {
+                Ok(Event::Start(e)) if e.local_name().as_ref() == "sst" => {
                     break sst_unique_count(&e);
                 }
                 Ok(Event::Eof) | Err(_) => continue 'parts,
@@ -335,7 +337,7 @@ fn check_shared_strings<RS: Read + Seek>(zip: &mut ZipArchive<RS>) -> Result<(),
         loop {
             buf.clear();
             match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"si" => {
+                Ok(Event::Start(e)) if e.local_name().as_ref() == "si" => {
                     held += 1;
                     if held > MAX_CELLS as u64 {
                         return Err(format!(

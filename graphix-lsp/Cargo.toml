@@ -19,6 +19,7 @@ crossbeam-channel = { workspace = true }
 anyhow = { workspace = true }
 arcstr = { workspace = true }
 compact_str = { workspace = true }
+dunce = { workspace = true }
 ahash = { workspace = true }
 log = { workspace = true }
 netidx-core = { workspace = true }

@@ -8,10 +8,10 @@ use common::{CACHE_LOG, graphix, program_image};
 fn warm_writes_the_entry_and_runs_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out.txt");
+    let out_escaped = out.to_string_lossy().replace('\\', "\\\\");
     let program = format!(
         "println(\"SIDE EFFECT\");\n\
-         sys::fs::write_all(#path: \"{}\", \"written\")\n",
-        out.display()
+         sys::fs::write_all(#path: \"{out_escaped}\", \"written\")\n"
     );
     let warm = graphix(dir.path(), &program, &["--warm"], &[CACHE_LOG]);
     assert!(warm.status.success(), "{}", warm.stderr);

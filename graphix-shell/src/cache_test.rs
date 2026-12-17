@@ -297,6 +297,7 @@ fn record_of(main: &FsPath, search: &[PathBuf]) -> Vec<u8> {
     })
 }
 
+#[cfg(unix)]
 fn record_contains(record: &[u8], needle: &[u8]) -> bool {
     record.windows(needle.len()).any(|w| w == needle)
 }

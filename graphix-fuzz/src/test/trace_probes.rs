@@ -333,9 +333,9 @@ async fn settle_rounds_capture_late_prints() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.txt");
     std::fs::write(&path, format!("{}\n", "x".repeat(99)).repeat(200_000)).unwrap();
+    let escaped = path.to_string_lossy().replace('\\', "\\\\");
     let prog = format!(
-        "{{ let n = str::len(sys::fs::read_all(\"{}\")$); println(\"got [n]\"); n }}",
-        path.display()
+        "{{ let n = str::len(sys::fs::read_all(\"{escaped}\")$); println(\"got [n]\"); n }}"
     );
     assert_eq!(oracle_tier(&prog), OracleTier::FinalValues);
     let Outcome::Trace(t) =

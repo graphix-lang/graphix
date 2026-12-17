@@ -75,7 +75,7 @@ fn has_hard_links(meta: &fs::Metadata) -> bool {
 /// intact, else replace atomically through a sibling temporary file
 /// (keeping symlinks intact via canonicalization).
 fn write_formatted(path: &Path, bytes: &[u8]) -> Result<()> {
-    let file = fs::canonicalize(path)?;
+    let file = dunce::canonicalize(path)?;
     let mut existing = fs::OpenOptions::new().write(true).open(&file)?;
     let meta = existing.metadata()?;
     if has_hard_links(&meta) {

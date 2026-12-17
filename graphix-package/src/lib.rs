@@ -269,8 +269,7 @@ impl SourcePackage {
         if raw_dir.is_empty() {
             bail!("--package `{spec}`: missing directory path")
         }
-        let dir = PathBuf::from(raw_dir)
-            .canonicalize()
+        let dir = dunce::canonicalize(PathBuf::from(raw_dir))
             .with_context(|| format!("--package `{spec}`: {raw_dir}"))?;
         if !dir.is_dir() {
             bail!("--package `{spec}`: {} is not a directory", dir.display())
@@ -326,7 +325,7 @@ impl SourcePackage {
 
     /// The package scope when `file` is the `mod.gx` root of one of `packages`.
     pub fn scope_for_root(packages: &[Self], file: &Path) -> Option<ArcStr> {
-        let canon = std::fs::canonicalize(file).ok();
+        let canon = dunce::canonicalize(file).ok();
         let target = canon.as_deref().unwrap_or(file);
         packages
             .iter()
@@ -1533,10 +1532,14 @@ async fn download_source(
             .error_for_status()?
             .bytes()
             .await?;
-    let hex = format_compact!(
-        "{:x}",
-        <sha2::Sha256 as sha2::Digest>::digest(&crate_data_tar_gz)
-    );
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&crate_data_tar_gz);
+    let mut hex_buf = [0u8; 64];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, b) in digest.into_iter().enumerate() {
+        hex_buf[2 * i] = HEX[(b >> 4) as usize];
+        hex_buf[2 * i + 1] = HEX[(b & 0xf) as usize];
+    }
+    let hex = std::str::from_utf8(&hex_buf).expect("ascii hex");
     if hex != cr_version.checksum {
         bail!(
             "graphix-shell {version} from crates.io has sha256 {hex}, the index says {}",
@@ -2132,7 +2135,8 @@ impl GraphixPM {
 
     fn check_rebuild_exe(&self) -> Result<()> {
         let exe = self.exe_path()?;
-        let exe = exe.canonicalize().context("resolving the running executable")?;
+        let exe =
+            dunce::canonicalize(&exe).context("resolving the running executable")?;
         for dir in exe.ancestors().skip(1) {
             for marker in [".rustc_info.json", ".cargo-lock"] {
                 if dir.join(marker).try_exists().with_context(|| {
@@ -2379,8 +2383,7 @@ impl GraphixPM {
             }
             validate_package_name(name, false)?;
             let entry = if let Some(path) = pkg.path() {
-                let path = path
-                    .canonicalize()
+                let path = dunce::canonicalize(path)
                     .with_context(|| format!("resolving path {}", path.display()))?;
                 match Self::read_package_version(&path, &pkg.crate_name()).await? {
                     Some(v) => {
@@ -2579,8 +2582,7 @@ impl GraphixPM {
         package_dir: &Path,
         source_override: Option<&Path>,
     ) -> Result<()> {
-        let package_dir = package_dir
-            .canonicalize()
+        let package_dir = dunce::canonicalize(package_dir)
             .with_context(|| format!("resolving {}", package_dir.display()))?;
         // Read the package name from Cargo.toml
         let cargo_toml_path = package_dir.join("Cargo.toml");
@@ -2608,8 +2610,7 @@ impl GraphixPM {
         let mut lock = lock_file_in(&self.data_dir)?;
         let _guard = Self::hold(&mut lock)?;
         let source_dir = match source_override {
-            Some(dir) => dir
-                .canonicalize()
+            Some(dir) => dunce::canonicalize(dir)
                 .with_context(|| format!("resolving {}", dir.display()))?,
             None => self.prepare_source(&self.version).await?,
         };
@@ -2712,7 +2713,7 @@ impl GraphixPM {
         self.apply_update(&latest, &external_latest, &mut packages, choice).await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn update_with(
         &self,
         latest: &str,
@@ -2778,7 +2779,7 @@ impl GraphixPM {
                 Outcome::Apply(Selection::all(&plan))
             }
             UpdateChoice::Interactive { .. } => prompt_y_e_n(&items).await?,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             UpdateChoice::Fixed(choose) => choose(&plan),
         };
         let sel = match outcome {
@@ -2809,7 +2810,7 @@ enum UpdateChoice {
     Interactive {
         is_terminal: bool,
     },
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Fixed(Box<dyn FnOnce(&UpdatePlan) -> Outcome + Send>),
 }
 
@@ -2818,7 +2819,7 @@ impl UpdateChoice {
         match self {
             Self::AssumeYes => true,
             Self::Interactive { is_terminal } => *is_terminal,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Fixed(_) => true,
         }
     }

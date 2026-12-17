@@ -69,15 +69,15 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
 /// every existing file by its real path. For an unsaved path not yet on disk,
 /// canonicalize its parent directory when present.
 pub(crate) fn canonical_path(path: &Path) -> PathBuf {
-    if let Ok(p) = std::fs::canonicalize(path) {
+    if let Ok(p) = dunce::canonicalize(path) {
         return p;
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        && let Ok(canon_parent) = dunce::canonicalize(parent)
     {
         return canon_parent.join(name);
     }
-    path.to_path_buf()
+    dunce::simplified(path).to_path_buf()
 }
 
 /// Decode `uri` to a filesystem path and canonicalize it via [`canonical_path`].
@@ -130,7 +130,15 @@ mod windows {
 
     /// The `file://` URI of the absolute path `path`.
     pub(super) fn uri_of(path: &str) -> Option<String> {
+        use std::borrow::Cow;
         let path = path.replace('\\', "/");
+        let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            Cow::Owned(format!("//{unc}"))
+        } else if let Some(drive) = path.strip_prefix("//?/").filter(|p| is_drive(p)) {
+            Cow::Borrowed(drive)
+        } else {
+            Cow::Borrowed(path.as_str())
+        };
         let (host, path) = match path.strip_prefix("//") {
             Some(unc) => unc.split_at(unc.find('/')?),
             None if is_drive(&path) => ("", &*format!("/{path}")),

@@ -34,7 +34,7 @@ fn checked_float_arith_calls_no_helper() {
     for name in ["add", "sub", "mul", "div"] {
         let calls: Vec<_> = kernel(&ran.stderr, name)
             .into_iter()
-            .filter(|l| l.contains("call "))
+            .filter(|l| l.split_whitespace().any(|w| w == "call" || w == "call_indirect"))
             .collect();
         assert!(calls.is_empty(), "`{name}` calls helpers: {calls:#?}");
     }

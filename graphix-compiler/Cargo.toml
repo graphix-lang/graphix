@@ -24,6 +24,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 derive_builder = { workspace = true }
 dirs = { workspace = true }
+dunce = { workspace = true }
 dashmap = { workspace = true }
 compact_str = { workspace = true }
 cranelift-codegen = { workspace = true }

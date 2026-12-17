@@ -94,19 +94,24 @@ impl Client {
     /// not what two threads raced to.
     pub fn queued(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("proj [x] (copy) a:b*");
+        #[cfg(unix)]
+        let name = "proj [x] (copy) a:b*";
+        #[cfg(not(unix))]
+        let name = "proj [x] (copy) a!$&'+,;=@";
+        let root = dir.path().join(name);
         for (name, text) in files {
             let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
+        let root = dunce::canonicalize(&root).unwrap_or(root);
         Self::connected(root, Some(dir))
     }
 
     /// Start a server on a directory of this repository.
     pub fn start_in_repo(dir: &str) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(dir);
-        let mut t = Self::connected(root.canonicalize().unwrap(), None);
+        let mut t = Self::connected(dunce::canonicalize(&root).unwrap(), None);
         t.initialize();
         t
     }
@@ -181,8 +186,24 @@ impl Client {
 
     fn file_of(&self, uri: &Uri) -> String {
         let path = uri_to_path(uri).unwrap();
+        #[cfg(windows)]
+        let path = {
+            let s = dunce::simplified(&path).to_string_lossy();
+            let mut chars = s.chars();
+            if let (Some(d), Some(':')) = (chars.next(), chars.next())
+                && d.is_ascii_lowercase()
+            {
+                let mut fixed = String::with_capacity(s.len());
+                fixed.push(d.to_ascii_uppercase());
+                fixed.push(':');
+                fixed.push_str(chars.as_str());
+                PathBuf::from(fixed)
+            } else {
+                dunce::simplified(&path).to_path_buf()
+            }
+        };
         match path.strip_prefix(&self.root) {
-            Ok(p) => p.to_str().unwrap().to_string(),
+            Ok(p) => p.to_str().unwrap().replace('\\', "/"),
             Err(_) => path.to_str().unwrap().to_string(),
         }
     }
@@ -288,11 +309,10 @@ impl Client {
 
     /// The answer to a request queued by one of the `queue_*` methods.
     pub fn response<R: req::Request>(&mut self, id: RequestId) -> R::Result {
-        let r = self.await_response(id);
-        if let Some(e) = r.error {
-            panic!("{} failed: {}", R::METHOD, e.message)
+        match self.await_response(id).response_result {
+            Ok(v) => serde_json::from_value(v).unwrap(),
+            Err(e) => panic!("{} failed: {}", R::METHOD, e.message),
         }
-        serde_json::from_value(r.result.unwrap_or(serde_json::Value::Null)).unwrap()
     }
 
     /// A request with arbitrary params: the error message, if refused.
@@ -302,7 +322,7 @@ impl Client {
         params: serde_json::Value,
     ) -> Option<String> {
         let id = self.send_raw_request(method, params);
-        self.await_response(id).error.map(|e| e.message)
+        self.await_response(id).response_result.err().map(|e| e.message)
     }
 
     pub fn open(&mut self, file: &str) {
@@ -619,10 +639,28 @@ fn offset(text: &str, p: Position) -> usize {
 }
 
 /// `path` as VS Code spells a file URI: every byte but `A-Za-z0-9-._~/`
-/// percent-encoded.
+/// percent-encoded (with `/` separators and lowercase drive letter on Windows).
 fn client_uri(path: &Path) -> Uri {
     let mut s = String::from("file://");
-    for b in path.as_os_str().as_encoded_bytes() {
+    #[cfg(windows)]
+    let raw: Vec<u8> = {
+        let path = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//") {
+            unc.as_bytes().to_vec()
+        } else {
+            let mut out = String::with_capacity(path.len() + 1);
+            out.push('/');
+            let mut chars = path.chars();
+            if let Some(drive) = chars.next() {
+                out.push(drive.to_ascii_lowercase());
+                out.push_str(chars.as_str());
+            }
+            out.into_bytes()
+        }
+    };
+    #[cfg(not(windows))]
+    let raw = path.as_os_str().as_encoded_bytes();
+    for b in raw.iter().copied() {
         match b {
             b'A'..=b'Z'
             | b'a'..=b'z'
@@ -631,7 +669,7 @@ fn client_uri(path: &Path) -> Uri {
             | b'.'
             | b'_'
             | b'~'
-            | b'/' => s.push(*b as char),
+            | b'/' => s.push(b as char),
             _ => s.push_str(&format!("%{b:02X}")),
         }
     }

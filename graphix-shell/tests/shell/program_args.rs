@@ -23,7 +23,8 @@ fn arguments_after_the_script_are_the_scripts() {
         .expect("run graphix");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let quoted = rest.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ");
-    let script = path.canonicalize().expect("canonicalize");
-    let expected = format!("[\"{}\", {quoted}]\n", script.display());
+    let script = dunce::canonicalize(&path).expect("canonicalize");
+    let escaped = script.to_string_lossy().replace('\\', "\\\\");
+    let expected = format!("[\"{escaped}\", {quoted}]\n");
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }

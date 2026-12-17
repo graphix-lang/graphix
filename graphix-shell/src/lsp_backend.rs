@@ -132,7 +132,7 @@ impl ShellLspBackend {
     /// symlink on `file`, as `RootFile::load` does).
     fn resolvers_for(&self, file: &Path) -> Vec<ResolverRef> {
         let mut resolvers = self.base_resolvers.clone();
-        let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let real = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
         if let Some(parent) = real.parent() {
             resolvers.push(FilesResolver::new(
                 parent.to_path_buf(),

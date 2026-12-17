@@ -449,18 +449,52 @@ pub(crate) fn child_command() -> tokio::process::Command {
 /// scheduler's currency. A slot is not a core, and the CPU a slot draws
 /// differs per source, so CPU shares are allocated on measured burn.
 pub fn self_cpu() -> Duration {
-    // SAFETY: zeroed is a valid rusage; getrusage cannot fail for RUSAGE_SELF.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
-        return Duration::ZERO;
+    #[cfg(unix)]
+    {
+        // SAFETY: zeroed is a valid rusage; getrusage cannot fail for RUSAGE_SELF.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+            return Duration::ZERO;
+        }
+        let tv = |t: libc::timeval| {
+            Duration::new(
+                t.tv_sec.max(0) as u64,
+                (t.tv_usec.max(0) as u32).min(999_999) * 1000,
+            )
+        };
+        tv(ru.ru_utime) + tv(ru.ru_stime)
     }
-    let tv = |t: libc::timeval| {
-        Duration::new(
-            t.tv_sec.max(0) as u64,
-            (t.tv_usec.max(0) as u32).min(999_999) * 1000,
-        )
-    };
-    tv(ru.ru_utime) + tv(ru.ru_stime)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentProcess, GetProcessTimes},
+        };
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: GetProcessTimes writes into the four FILETIME out-pointers.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if ok == 0 {
+            return Duration::ZERO;
+        }
+        let ft = |t: FILETIME| {
+            let ticks = (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32)
+        };
+        ft(user) + ft(kernel)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Duration::ZERO
+    }
 }
 
 /// The file a worker child drops its own [`self_cpu`] in, beside its

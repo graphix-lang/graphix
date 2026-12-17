@@ -91,7 +91,12 @@ fn walk_findings(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
             if let Ok(src) = fs::read_to_string(&p) {
                 let prog = strip_header(&src);
                 if !prog.trim().is_empty() {
-                    let name = p.strip_prefix(base).unwrap_or(&p).display().to_string();
+                    let name = p
+                        .strip_prefix(base)
+                        .unwrap_or(&p)
+                        .display()
+                        .to_string()
+                        .replace('\\', "/");
                     out.push((name, prog));
                 }
             }

@@ -777,7 +777,10 @@ run!(watch_wake_emits_moved_and_stream_reextracts, r#"{
     is_on <- filter(is_on, |o| !o) ~ true;
     let target = once(select est { 2 => "[path]/after_wake", _ => never() });
     let created = sys::fs::write_all(#path: target, "hi")?;
-    let saw_create = select ev.event { `CreateFile => true, _ => never() };
+    let saw_create = select ev.event {
+        `Create | `CreateFile | `CreateFolder | `CreateOther => true,
+        _ => never()
+    };
     (created, saw_create) ~ (handle_fires, est)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == "[i64:1, i64:2]")

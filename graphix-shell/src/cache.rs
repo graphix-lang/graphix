@@ -450,7 +450,7 @@ fn sources_unchanged(mut record: &[u8]) -> bool {
             b'=' => {
                 let Some(link) = decode_path(&mut record) else { return false };
                 let Some(target) = decode_path(&mut record) else { return false };
-                if !fs::canonicalize(link.as_ref())
+                if !dunce::canonicalize(link.as_ref())
                     .is_ok_and(|actual| actual.as_path() == target.as_ref())
                 {
                     return false;
@@ -512,6 +512,18 @@ fn cache_keys(
     (registration, program)
 }
 
+fn cache_base() -> Option<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    #[cfg(windows)]
+    if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    dirs::cache_dir()
+}
+
 impl RegistrationCache {
     /// The cache entries for this root and, when it is one a later start
     /// can find again, the program; an error when there is no cache
@@ -522,7 +534,7 @@ impl RegistrationCache {
         flags: u64,
         source_packages: &[SourcePackage],
     ) -> Result<Self> {
-        let root_dir = dirs::cache_dir()
+        let root_dir = cache_base()
             .ok_or_else(|| anyhow!("no cache directory"))?
             .join("graphix")
             .join("registration");
@@ -693,6 +705,7 @@ impl RegistrationCache {
                 f.write_all(part)?;
             }
             f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &path)
         })();
         if let Err(e) = written {

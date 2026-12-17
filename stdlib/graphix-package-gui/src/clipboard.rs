@@ -57,7 +57,7 @@ impl<Op: ClipboardOp> ImageState for ClipboardBuiltin<Op> {
 /// selection to the clipboard manager when the last instance drops;
 /// holding one here keeps written content alive across per-operation
 /// instances until [`release`] runs at shutdown.
-static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = parking_lot::const_mutex(None);
+static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
 pub(crate) fn with_keep_alive<C, E, T>(
     keep_alive: &Mutex<Option<C>>,

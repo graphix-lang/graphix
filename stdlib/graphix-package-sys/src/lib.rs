@@ -55,6 +55,7 @@ pub mod serve;
 pub(crate) mod tcp;
 pub(crate) mod time;
 pub(crate) mod tls;
+pub use tls::crypto_provider as tls_crypto_provider;
 pub mod typed;
 pub(crate) mod watch;
 
@@ -631,7 +632,7 @@ pub(crate) struct WriteStream {
 }
 
 impl WriteStream {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn from_halves(stream: Arc<Halves>) -> Self {
         let turn = stream.write_turn();
         Self { stream, turn }

@@ -431,7 +431,7 @@ impl Tty {
 
     /// How many times the line editor has drawn its prompt.
     fn prompts(&self) -> usize {
-        self.shown().matches('〉').count()
+        self.shown().matches(reedline::DEFAULT_PROMPT_INDICATOR).count()
     }
 
     /// Type `junk` at the prompt, then `key`, which ends the line, and
@@ -439,7 +439,7 @@ impl Tty {
     fn abandon_line(&self, junk: &str, key: &[u8]) {
         self.wait_raw(true);
         self.keys(junk.as_bytes());
-        self.wait_for(&format!("〉{junk}"));
+        self.wait_for(&format!("{}{junk}", reedline::DEFAULT_PROMPT_INDICATOR));
         thread::sleep(Duration::from_millis(200));
         let prompts = self.prompts();
         self.keys(key);
@@ -562,7 +562,9 @@ fn tui_displays_ending_at_once_give_the_prompt_back() {
         tty.keys(b"{ tui::exit(null); tui::text::text(&\"bye\") }\r");
         tty.wait_until("prompted after the display", || {
             let seen = plain(&tty.out.lock()[from..]);
-            seen.split_once("-: ").is_some_and(|(_, after)| after.contains('〉'))
+            seen.split_once("-: ").is_some_and(|(_, after)| {
+                after.contains(reedline::DEFAULT_PROMPT_INDICATOR)
+            })
         });
     }
     let shown = tty.line("40 + 2", &["42", "error"]);

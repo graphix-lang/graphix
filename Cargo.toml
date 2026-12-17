@@ -22,7 +22,7 @@ opt-level = "s"
 debug = false
 
 [workspace.dependencies]
-syn = "2"
+syn = "3"
 quote = "1"
 proc-macro2 = "1"
 anyhow = "1"
@@ -32,12 +32,12 @@ bytes = { version = "1", features = ["serde"] }
 chrono = { version = "^0.4.24", features = ["serde"] }
 clap = { version = "4", features = ["derive", "string"] }
 cp_r = "0.5"
-compact_str = { version = "0.9", features = ["serde"] }
+compact_str = { version = "0.10", features = ["serde"] }
 crc32fast = "1.5.0"
 crossterm = "0.29"
 crates_io_api = "0.12"
 derive_builder = "0.20"
-dirs = "6"
+dirs = "7"
 trashpit = { version = "0.2.1", features = ["arcstr", "compact_str", "bytes", "smallvec"] }
 dunce = "1.0.5"
 env_logger = "0.11"
@@ -45,7 +45,7 @@ enumflags2 = "0.7"
 escaping = "0.2.2"
 extended-notify = "0.1.0"
 flate2 = "1"
-flexi_logger = "0.31"
+flexi_logger = "0.32"
 futures = "0.3.32"
 fd-lock = "4"
 nohash = "0.2"
@@ -57,7 +57,7 @@ imhm = "0.1.0"
 indexmap = "2"
 log = "0.4"
 memmap2 = "0.9"
-lsp-server = "0.7"
+lsp-server = "0.10"
 crossbeam-channel = "0.5"
 crossbeam-deque = "0.8"
 lsp-types = "0.97"
@@ -68,7 +68,7 @@ netidx-derive = { version = "0.32.0", path = "../netidx/netidx-derive" }
 netidx-protocols = { version = "0.32.0", path = "../netidx/netidx-protocols" }
 netidx-value = { version = "0.32.0", path = "../netidx/netidx-value" }
 netidx = { version = "0.32.0", default-features = false, path = "../netidx/netidx" }
-parking_lot = "0.12.1"
+parking_lot = "0.13"
 percent-encoding = "2"
 plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "point_series", "candlestick", "errorbar", "datetime", "histogram", "surface_series"] }
 plotters-backend = "0.3"
@@ -76,11 +76,11 @@ poolshark = { version = "0.2.12" }
 proptest = "1"
 rand = "0.10"
 ratatui = { version = "0.30.2", features = ["widget-calendar", "unstable-rendered-line-info"] }
-reedline = "0.47"
+reedline = "0.53"
 regex = "1"
 reqwest = { version = "0.13", features = ["stream"] }
-resvg = "0.47"
-rusqlite = { version = "0.39", features = ["bundled"] }
+resvg = "0.51"
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = "0.23"
 rustls-pemfile = "2.2"
 rustls-platform-verifier = "0.7"
@@ -100,7 +100,7 @@ serde = { version = "1", features = ["rc"] }
 sled = { version = "0.34" }
 smallvec = { version = "1", features = ["const_generics", "const_new", "union"] }
 semver = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 stacker = "0.1"
 tar = "0.4"
 tempfile = "3"
@@ -118,30 +118,30 @@ tokio = { version = "1", features = [
     "io-std",
 ] }
 toml = { version = "1" }
-calamine = { version = "0.34", features = ["dates"] }
-quick-xml = "0.39"
-zip = { version = "7.0", default-features = false, features = ["deflate"] }
-rust_xlsxwriter = "0.94"
+calamine = { version = "0.40", features = ["dates"] }
+quick-xml = "0.42"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+rust_xlsxwriter = "0.106"
 toml_edit = { version = "0.25" }
 triomphe = { version = "0.1" }
-unicode-truncate = "2.0.1"
+unicode-truncate = "3"
 uuid = { version = "1", features = ["v5"] }
-walkdir = "2.5"
+walkdir = "3"
 which = "8"
 arboard = { version = "3", features = ["wayland-data-control"] }
 winit = { version = "0.30", features = ["rwh_06"] }
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-language = "0.1"
 tree-sitter-graphix = { version = "0.9.0", path = "ide/tree-sitter-graphix" }
 cc = "1"
-cranelift-codegen = "0.137"
-cranelift-frontend = "0.137"
-cranelift-jit = "0.137"
-cranelift-module = "0.137"
-cranelift-native = "0.137"
-region = "3.0.2"
-wasmtime-internal-jit-icache-coherence = "50"
-windows-sys = "0.61"
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+region = "4"
+wasmtime-internal-jit-icache-coherence = "51"
+windows-sys = "0.101"
 dashmap = "6"
 
 # iced GUI framework (sub-crates used directly for low-level control)

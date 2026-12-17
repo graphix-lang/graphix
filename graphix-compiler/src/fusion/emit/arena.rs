@@ -409,16 +409,9 @@ mod os {
     // SAFETY: the mapping belongs to no thread.
     unsafe impl Send for Reservation {}
 
-    fn region_io(e: region::Error) -> io::Error {
-        match e {
-            region::Error::SystemCall(io) => io,
-            other => io::Error::other(other),
-        }
-    }
-
     impl Reservation {
         pub(super) fn new(len: usize) -> io::Result<Self> {
-            region::alloc(len, Protection::NONE).map(Self).map_err(region_io)
+            region::alloc(len, Protection::NONE).map(Self).map_err(io::Error::from)
         }
 
         pub(super) fn base(&self) -> *mut u8 {
@@ -427,7 +420,8 @@ mod os {
 
         /// SAFETY: `[at, at + len)` lies inside the reservation.
         pub(super) unsafe fn commit(&self, at: *mut u8, len: usize) -> io::Result<()> {
-            unsafe { region::protect(at, len, Protection::READ_WRITE) }.map_err(region_io)
+            unsafe { region::protect(at, len, Protection::READ_WRITE) }
+                .map_err(io::Error::from)
         }
 
         /// SAFETY: `[at, at + len)` lies inside the reservation.
@@ -437,7 +431,7 @@ mod os {
             len: usize,
             prot: Protection,
         ) -> io::Result<()> {
-            unsafe { region::protect(at, len, prot) }.map_err(region_io)
+            unsafe { region::protect(at, len, prot) }.map_err(io::Error::from)
         }
     }
 }
@@ -461,13 +455,6 @@ mod os {
 
     pub(super) fn exec_guard() -> ExecGuard {
         ExecGuard
-    }
-
-    fn region_io(e: region::Error) -> io::Error {
-        match e {
-            region::Error::SystemCall(io) => io,
-            other => io::Error::other(other),
-        }
     }
 
     pub(super) struct Reservation(*mut u8);
@@ -504,7 +491,7 @@ mod os {
             len: usize,
             prot: Protection,
         ) -> io::Result<()> {
-            unsafe { region::protect(at, len, prot) }.map_err(region_io)
+            unsafe { region::protect(at, len, prot) }.map_err(io::Error::from)
         }
     }
 

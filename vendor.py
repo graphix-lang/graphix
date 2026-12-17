@@ -174,7 +174,7 @@ def write_cargo_toml(parsed, ws_deps, ws_root, crate_dir, dest):
                             for name, dep in resolve_deps(sections[section_name], ws_deps, ws_root, crate_dir).items():
                                 lines.append(f"{name} = {format_toml_value(dep)}")
 
-    with open(dest, "w") as f:
+    with open(dest, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
 
@@ -197,7 +197,7 @@ def vendor_workspace_member(member_path, ws_deps, vendor_dir):
     write_cargo_toml(parsed, ws_deps, ROOT, ROOT / member_path, dest / "Cargo.toml")
 
     # Write dummy .cargo-checksum.json (required by cargo vendor source)
-    with open(dest / ".cargo-checksum.json", "w") as f:
+    with open(dest / ".cargo-checksum.json", "w", encoding="utf-8") as f:
         json.dump({"files": {}}, f)
 
     print(f"  {name}-{version}")
@@ -300,7 +300,7 @@ def vendor_external_path_deps(ws_deps, vendor_dir):
 
         copy_crate(crate_path, dest)
         write_cargo_toml(parsed, ext_ws_deps, ws_root or crate_path, crate_path, dest / "Cargo.toml")
-        with open(dest / ".cargo-checksum.json", "w") as f:
+        with open(dest / ".cargo-checksum.json", "w", encoding="utf-8") as f:
             json.dump({"files": {}}, f)
         print(f"  {name}-{version}")
 
@@ -322,6 +322,8 @@ def main():
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         print(f"cargo vendor failed:\n{result.stderr}", file=sys.stderr)

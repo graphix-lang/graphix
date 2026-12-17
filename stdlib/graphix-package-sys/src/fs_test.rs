@@ -40,6 +40,7 @@ fn a_part_of_mapped_bytes_keeps_the_mapping() {
     let part = all.slice(6..);
     drop(all);
     assert_eq!(&part[..], b"world");
+    drop(part);
     std::fs::write(&path, b"").unwrap();
     assert!(map_file(path.to_str().unwrap()).unwrap().is_empty());
     assert!(map_file(dir.path().to_str().unwrap()).is_err());

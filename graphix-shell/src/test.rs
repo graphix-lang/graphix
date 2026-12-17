@@ -79,5 +79,5 @@ async fn a_script_file_is_configured_by_its_canonical_path() {
     let (tx, _rx) = mpsc::channel(1);
     let (_, _exit, _) = shell.configure(tx).unwrap();
     let Mode::Script(Load::File(p)) = &shell.mode else { panic!("not a script") };
-    assert_eq!(p, &relative.canonicalize().unwrap());
+    assert_eq!(p, &dunce::canonicalize(&relative).unwrap());
 }
