@@ -1,34 +1,53 @@
 \section{Fixing: every cell ends as one type}
 \label{sec:fixing}
 
-Simple-sub ends by printing a type scheme whose variables carry their bounds, and
-MLstruct by simplifying one. Neither has to say what a variable \emph{is}, because
-nothing reads the answer. In Graphix Table~\ref{tab:readers} reads it. So when a
+Simple-sub and MLstruct end with a type scheme whose variables carry their bounds,
+simplified for printing. Neither has to say what a variable \emph{is}: in those
+papers nothing after the check reads the answer. In Graphix Table~\ref{tab:readers} reads it. So when a
 check ends, every cell that is not a scheme's variable is \emph{fixed}: given one
-type, after which its bounds are dropped and it is an ordinary decided type for the
-rest of the compiler. This is the closed-world step Dolan warns against
-(Section~\ref{sec:background-gaps}), taken once for each top-level input. It is the
-part of the design the literature helped with least, and the part of the code we are
-least satisfied with.
+decided type, after which its bounds are dropped and it is that type for the rest
+of the compiler.
 
-\subsection{The rule for one cell}
+This is a closed-world step, and Dolan argues against exactly that reading of a
+variable: ``By quantifying over ground types to interpret statements about type
+variables, we assume a closed world of types'' \citep[\S1.4]{Dolan2016}. Graphix
+takes the closed-world position on purpose, once for each generic definition and
+once for each input, because its engines need the types.
 
-\begin{enumerate}
-\item \emph{If types flow into the cell, it is their union.}
-\item \emph{If nothing flows in, it is the type with no values}, written \gx{_},
-whatever is asked of it.
-\item \emph{Unless a type-directed operation makes its value}, in which case it is
-what is asked of it.
-\end{enumerate}
+\subsection{The rule}
 
-The first case is the rule an author can hold in their head, and the language
-reference states it that way: an unannotated binding is the union of what the program
-writes to it. It is also the least type that is sound for the readers of the binding,
-since each of them was related to every lower bound when it arrived
-(Section~\ref{sec:fixing-order} has a case where the code gives a wider one).
+A cell is \emph{type-directed} if it carries the predicate \gx{Concrete}, or a cell
+that does flows into it: its values are made at run time by an operation that reads
+the type. The \emph{flows} of a cell $\alpha$ are its lower bounds after their own
+cells have been fixed, less $\bot$: $F(\alpha)=\{\fix(\lambda)\mid\lambda\in L(\alpha)\}\setminus\{\bot\}$.
+Its \emph{demands} $A(\alpha)$ are the types asked of it, directly or through the
+open cells it flows into: the decided types in $U(\alpha)$, together with
+$A(\beta)$ for each cell $\beta\in U(\alpha)$ not yet fixed.
 
-The second case is deliberate, and we arrived at it by getting it wrong
-(Section~\ref{sec:withdrawn}). In
+\begin{center}
+\fbox{\parbox{0.9\linewidth}{\textbf{Definition.} For a cell $\alpha$ that is not a
+scheme's variable,
+\[
+\fix(\alpha)=
+\begin{cases}
+\bigvee F(\alpha) & \text{if } F(\alpha)\neq\emptyset \\[0.2em]
+\mathit{meet}\,(A(\alpha)) & \text{if } F(\alpha)=\emptyset \text{ and } \alpha \text{ is type-directed} \\[0.2em]
+\bot & \text{otherwise.}
+\end{cases}
+\]}}
+\end{center}
+
+\paragraph{Types flow in: the union.}
+This is the case an author can hold in their head: an unannotated binding is the
+union of what the program writes to it. The union always exists, because unions are
+exact and unrestricted. It fits every upper bound of the cell, since \rname{Lower}
+and \rname{Upper} related each lower bound to each upper bound when the later of
+the two arrived, and \rname{UnionL} puts them together. And it is the least type
+that does, since any type the cell could be must hold each lower bound.
+
+\paragraph{Nothing flows in: no values.}
+A cell with upper bounds and no lower bound, and not type-directed, is fixed to
+$\bot$, whatever is asked of it. In
 
 \begin{lstlisting}
 let x = never();
@@ -36,43 +55,72 @@ let y: i64 = x;
 x
 \end{lstlisting}
 
-\noindent the cell of \gx{x} has the upper bound \gx{i64} and no lower bound, and it
-is fixed to \gx{_}, not to \gx{i64}. Nothing ever produces a value there, and a type
-taken from what is asked of a value must not flow on as if a value had it. The upper
-bounds of such a cell are checked against each other, and against a field or element
-read of it: with a second line
-\gx{let z: string = x} the program is refused, ``a value here is used as i64 and as
+\noindent the cell of \gx{x} has the upper bound \gx{i64} and is fixed to \gx{_},
+not to \gx{i64}. Nothing ever produces a value there, and a type taken from what is
+asked of a value must not flow on as if a value had it. The demands of such a cell
+are still checked against each other. With a second line
+\gx{let z: string = x} the program is refused: ``a value here is used as i64 and as
 string, and no value is both''.
 
-The third case is what makes type-directed operations work. The result of
-\gx{str::parse} has no lower bound, since the value will be made at run time by
-reading the type, so the type must come from above:
+This is where the rule parts from the systems that choose a type from bounds for
+one call. Kotlin's specification has a mode in which a variable's solution is ``the
+greatest lower bound of all upper bounds'' \citep{KotlinSpec}, and
+\citet{Chandra2016StaticJS} assign that to every variable of a program that has a
+use, and a default type to the rest. In Graphix
+the type of a binding is a statement about which values reach it, and readers such
+as \gx{select} are judged against it; for a binding nothing writes, $\bot$ is the
+true statement.
+
+\paragraph{Nothing flows in, and an operation makes the value: what is asked.}
+The result of \gx{str::parse} has no lower bound, since its value will be made at
+run time by reading the type. The type must come from above:
 
 \begin{lstlisting}
-let v: i64 = str::parse("1")$;    // the read's type is i64
+let v: i64 = str::parse("1")$;    // the parser's type is i64
 let w = str::parse("1")$;         // refused: the type 'b must be known here, an operation
                                   //   reads it to know what to make: annotate where
                                   //   its result goes
 \end{lstlisting}
 
-\noindent When several types are asked of such a cell, the solver looks for one type
-that satisfies them all. The code calls this a meet. It is not a lattice meet, since
-the type language has no intersections; it is a search over candidates in a fixed
-order: the first decided demand that fits under all the others, then the members of a
-union demand that fit under every demand, then an intersection of primitive types,
-then the first demand that still holds open cells, then one structural intersection.
-All but the third are tried and taken back if they fail.
+\noindent When several types are asked of such a cell, $\mathit{meet}$ gives the
+largest type the type language can write that is below all of them: one of the
+demands, if it is below the others; else the union of the members of the demands
+that are below every demand; else, for base types, their intersection; else a meet
+taken part by part. The type language has no intersection types, so this is not a
+lattice meet, and where no such type exists the program is refused: ``a value here
+is used as i64 and as string, and no value is both''. A meet that holds $\bot$ in a
+part, as \gx{Array<_>} for demands of \gx{Array<i64>} and \gx{Array<string>}, is
+refused too, since the operation could not make that part.
+
+\begin{lstlisting}
+let x = json::read("1")$;
+let a: [i64, null] = x;  let b: [i64, string] = x;        // x is read as an i64
+\end{lstlisting}
+
+\subsection{After a cell is fixed}
+
+A use that no type met is applied to the fixed type; over $\bot$ it passes, since no
+value will reach it, except that a field read, an index or a struct update is still
+held to what was written for the cell: after \gx{let y: i64 = x}, \gx{x.0} is
+refused, and after \gx!let y: {a: i64} = x!, \gx{x.a} is an \gx{i64}. That last is
+the one place where a type taken from what is asked flows on. Each predicate on the cell is judged against the fixed type: a
+\gx{Singleton} cell fixed to a union of two numeric types is the refusal ``cannot
+compute with [i64, f64]''. And the fixed type must be finite. Cells that flow into
+each other in a cycle are fixed together, to one type; a cycle that passes through
+a constructor, as in \gx{x <- [x]}, has no finite type and is refused. Only a named
+type may be recursive.
 
 \subsection{When}
 
-Cells are fixed at three main points: the close of each generic definition (those
-that did not become scheme variables), the end of each top-level input (everything
-left), and a small solve of its own when the compiler derives an instance's types. A
-few are fixed one at a time: by a pending item that needs one decided, and after the
-build, where a node met a cell no check decided. A scheme's variables are never fixed;
-each use copies them.
+Cells are fixed at two points.
 
-The end of an input is a hard edge. In the interactive shell,
+\emph{At the close of each generic definition}, for the cells that did not become
+variables of its scheme (Section~\ref{sec:generic}). So the body of a function is
+decided before any call of it is seen, except for what its variables carry to each
+instance.
+
+\emph{At the end of each input}, for everything left. This is a hard edge. In the
+interactive shell,
 
 \begin{lstlisting}
 > let e = []
@@ -85,121 +133,58 @@ declare e: Array<i64> where it is bound (line 1, column 5 in `let e = []`)
 \gx{Array<i64>}. A type that later input could still widen would be a type the
 compiler had already acted on. The refusal names the binding to declare.
 
-\subsection{Rounds}
+\subsection{In what order}
+\label{sec:schedule}
 
-A cell cannot always be fixed when its turn comes. A held union choice
-(Section~\ref{sec:model-unions}), a select waiting for a type
-(Section~\ref{sec:select}) or a pending \gx{?} may be about to give it its first
-lower bound, and each of those is itself waiting for some cell to be fixed. So
-fixing a scope is a loop of rounds that ends when a round fixes nothing. A round
+The definition assumes that when a cell is fixed, everything that will ever flow
+into it has arrived. Within one scope that is not automatic, because four kinds of
+thing are still waiting when fixing starts, and each may be about to give some cell
+its first lower bound: a use on a cell that has no type yet
+(Section~\ref{sec:uses}), a held choice among the members of a union
+(Section~\ref{sec:held}), a \gx{select} that nothing has reached or that waits for
+a part of its scrutinee to be decided (Section~\ref{sec:select-undecided}), and a
+pending \gx{?} or \gx{$}. Each
+of those is in turn waiting for some cell to be fixed. So fixing a scope is a loop:
 
 \begin{enumerate}
-\item pays what waits and is ready: held choices, waiting selects, default
-arguments, \gx{?} and \gx{$}. A choice is ready when every open cell it involves
-could be fixed now and no other pending item still feeds it;
-\item sets aside each cell that something not yet paid could still give a bound;
-\item fixes the rest in four passes: cells nothing touches, cells with something
-flowing in, type-directed cells with nothing flowing in, then the others. A cell
-with flows that an undecided type-directed cell also feeds is put off until that one
-is fixed.
+\item decide what waits and is ready, that is, whose cells could all be fixed now
+and which nothing else still waiting feeds;
+\item fix each cell that nothing still waiting could give a bound, a cell after the
+cells that flow into it, and a type-directed cell before the cells it flows into;
+\item repeat until nothing is left. At the end of an input what still waits is
+forced: a held choice that nothing decided is refused, and a cell nothing reached
+is $\bot$. At the close of a definition it is left for the code around the
+definition, or for each instance.
 \end{enumerate}
 
-\noindent Fixing one cell first fixes the decided cells that flow into it, so the
-order within a pass is by dependency where there is one. Cells that flow into each
-other in a cycle are fixed together, and the flow that closes the cycle is checked
-afterwards; if it fails, the cycle had no finite type. After a cell is fixed, its
-unmet uses are applied to the type and its predicates are queued for judgment. At
-the end of an input, when a round makes no progress and items still wait on each
-other, the order in which they are paid is loosened twice; a comment in the source
-says ``and then in whatever order is left''. Last, anything still open is fixed by
-force, and a union choice that nothing decided is refused.
+\noindent The intent is that the result does not depend on the order in which the
+program's statements were met: the bounds do not (Section~\ref{sec:inference}), and
+the schedule is driven by what feeds what, not by position. We state that as a
+conjecture in Section~\ref{sec:conjectures} and do not prove it. The literature
+says less about the schedule than about any other part of the design.
 
-\subsection{What it cost, and where order still shows}
-\label{sec:fixing-order}
+\subsection{Where the implementation differs}
 
-The rule has three cases. By our count the function that applies it to one cell
-distinguishes about thirty and a round has eight phases; the file is 2,132 lines. Almost all of it
-is there to answer one question: in what order may things be decided so that the
-order does not matter.
-
-Simple-sub gets independence of order for free: bounds only grow, and every lower
-bound meets every upper bound whichever comes first. Fixing gives up the premise on
-purpose. It replaces a cell's bounds by one type at a moment, and whatever is decided
-at a moment can depend on what has arrived by then. For plain flows the solver keeps
-the property: the union of what flows into a cell is the same in any order, and we
-know of no program where the order of plain flows changes a type. The old checker's
-rules about the order of arguments are gone and have not come back.
-
-But the property does not hold everywhere, and we did not know that until we read the
-solver again for this paper. We found three pairs of programs that differ only in
-the order of their statements and are judged differently. All three were confirmed
-by running them.
-
-\paragraph{The order of two demands on a type-directed cell.}
-The search described above takes the first candidate that works, in the order the
-demands were written.
-
-\begin{lstlisting}
-let x = json::read("1")$;
-let a: [`A(i64), `K, `X] = x;
-let b: [`A([i64, null]), `K, `Y] = x;
-select x { `A(n) => 0, `K => 1 }
-\end{lstlisting}
-
-\noindent As written, \gx{x} is fixed to \gx{[`A(i64), `K]} and the program is
-accepted. With the second and third lines exchanged, \gx{x} is fixed to \gx{`K}, and
-the program is refused because the first arm is dead. Since \gx{json::read} decodes
-by this type, the two orders also read different data.
-
-\paragraph{A union choice made on arrival.}
-When a value meets a union and a trial rules out all members but one, the value goes
-to that member at once (Section~\ref{sec:model-unions}). A trial sees the bounds that
-have arrived so far.
-
-\begin{lstlisting}
-let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-let z = never();
-let r = f([z], ["s"]);
-z <- true;
-r
-\end{lstlisting}
-
-\noindent This is refused: the array of \gx{z} is held, \gx{'b} is decided as
-\gx{Array<string>} by the second argument, and \gx{Array<bool>} then fits no member.
-With \gx{z <- true} moved above the call it is accepted: the trial sees \gx{bool},
-rules out \gx{Array<i64>}, and the array goes into \gx{'b} beside the string array.
-
-\paragraph{The order two cells were first met.}
-Within one pass of a round, cells are started in the order the check first met them.
-
-\begin{lstlisting}
-let y = never();
-let r = select y { i64 as n => 0, string as s => 1 };
-let x = json::read("1")$;
-let a: i64 = x;
-y <- x;
-r
-\end{lstlisting}
-
-\noindent As written this is accepted, with \gx{y} fixed to \gx{[i64, string]}: its
-cell is started before that of \gx{x}, sees nothing decided flowing in, and takes
-what the select asks of it. With the two lines for \gx{x} moved to the top, \gx{y} is
-fixed to \gx{i64} and the second arm is refused as dead.
-
-In all three pairs both verdicts are sound; what differs is whether a correct program
-is accepted, whether a dead arm is reported, and in the first what type a decoder is
-given. The first two behave the same at the November merge. The third does not occur
-there and came in with a December change. We also found a check that is not monotone:
-whether ``used as i64 and as string'' is reported for an empty cell depends on
-whether a cell above it happened to be fixed earlier in the round, so adding a
-writer to a refused program can make it accepted, and adding another can make it
-refused again.
-
-None of this is the old disease. The old checker refused ordinary programs by the
-order of their arguments; these need a type-directed read or a declared union of
-variables, and an undecided value, to show at all. But the claim we set out to earn,
-that no verdict depends on the order of a program's parts, is not true of the code,
-and the design document still states it as a rule. The honest summary of fixing is
-that its rule is simple, that it is surrounded by a schedule we cannot yet state as
-simply, and that the schedule and the trials are where the remaining order dependence
-lives.
+\begin{itemize}
+\item The function that applies the definition to one cell distinguishes about
+thirty situations, among them a cell demanded as exactly one declared variable
+(it \emph{is} that variable), a type-directed cell under a \gx{Singleton} one, and
+a cell met again inside its own cycle.
+\item A scheme's variables are never fixed, but a definition's close may still
+decide part of what they carry, and an instance has a small solve of its own, over
+the function's signature alone, where the check did not already fix every cell a
+read copied. That solve also runs at run time when a function value is first
+called somewhere the check could not trace.
+\item Waiting items that feed each other in a cycle are settled, at an input's end,
+in a looser order and then in the order they were recorded. We know of no program
+whose verdict that changes.
+\item The demands of a $\bot$ cell are not checked against each other through a cell
+above it that already has a type, for a \gx{Singleton} cell, or inside a cycle. Two
+demands with no value in common on a cell nothing has flowed into are refused when
+the second is recorded, before fixing.
+\item Predicates other than \gx{Singleton} are judged after all cells are fixed, or
+left to each instance. A second predicate, on cells that must be functions, makes a
+cell type-directed as \gx{Concrete} does.
+\item A few cells are fixed one at a time: by a pending item that needs one
+decided, and after the build, where a node met a cell no check decided.
+\end{itemize}

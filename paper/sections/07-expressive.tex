@@ -1,0 +1,194 @@
+\section{What the combination expresses}
+\label{sec:expressive}
+
+The four parts, bounds with levels, exact unions with deep patterns, a match as one
+deferred use, and one type for every variable, are each published. This section
+says what an author can write when they are put together, first by example and then
+against the systems the parts came from. Every program here was run; the verdicts
+are in the file of cases described in Appendix~\ref{sec:repro}.
+
+\subsection{What an author can write}
+
+\paragraph{A function over a union, with no annotation but the union.}
+The body takes the cases apart, each name has the narrow type, and the check
+reports a missing or a dead arm.
+
+\begin{lstlisting}
+let show = |v: [i64, Array<string>, null]| select v {
+  i64 as n => "number [n]",
+  Array<string> as xs => "[array::len(xs)] strings",
+  null as _ => "nothing"
+};
+\end{lstlisting}
+
+\paragraph{A union of two types with one constructor, told apart.}
+The types stay apart in the relation, and a test can separate their values, because
+the test for an array looks at its elements.
+
+\begin{lstlisting}
+|v: [Array<i64>, Array<string>]| select v {
+  Array<i64> as a => array::fold(a, 0, |acc, x| acc + x),
+  Array<string> as s => array::len(s)
+}
+\end{lstlisting}
+
+\paragraph{State that is written from several places.}
+No annotation is needed for a binding to hold more than its first value. The
+binding below is a \gx{[null, string]}, and a \gx{select} over it must cover both.
+
+\begin{lstlisting}
+let notice = null;
+notice <- "saved";
+\end{lstlisting}
+
+\paragraph{Branches of different types.}
+The result of a \gx{select} is a cell, so arms of different types need no common
+supertype to be declared: \gx!select b { true => 1, false => "s" }! is a
+\gx{[i64, string]}.
+
+\paragraph{Functions over ``anything with this field''.}
+\gx{|s| s.x} takes any struct with an \gx{x}, and \gx{|p| p.0} any tuple, with no
+row variables in the type language: the read is a use that each call meets
+(Section~\ref{sec:uses}).
+
+\paragraph{A function whose argument type is its patterns.}
+\gx!|x| select x { `J => 1, `M => 2 }! takes a \gx{[`J, `M]}, and a call that passes
+\gx{`K} is refused at the call for the missing case.
+
+\paragraph{Arithmetic that is generic and still one machine type.}
+\gx{|a, b| a + b} may be called at each numeric type, and each call is compiled for
+that type; a call at two numeric types at once is refused.
+
+\paragraph{Values made from their type.}
+\gx{let n: i64 = str::parse(s)$} parses an integer because an integer was asked
+for. Decoders and casts work the same way.
+
+\paragraph{No dependence on the order of parameters.}
+A checker that gives each variable one binding as it goes has to pick the type of
+\gx{'a} below when it meets the first argument that mentions it. Under bounds the
+call is accepted with the parameters in either order, and \gx{'a} is \gx{i64}:
+
+\begin{lstlisting}
+let app = |f: fn(v: 'a) -> i64, x: 'a| -> 'a x;
+app(|v: Any| 0, 1) + 1
+\end{lstlisting}
+
+\subsection{What it does not express}
+
+\paragraph{Width subtyping between written struct types.}
+\gx!{x: i64, y: i64}! is not a \gx!{x: i64}!. An unannotated parameter recovers the
+flexibility; an annotated one does not.
+
+\paragraph{Intersection types and overloading.}
+There is no type for ``both a function on integers and a function on strings''. A
+generic function is used at both, by two instances, but a function value passed as
+an argument is one function at one type.
+
+\paragraph{First-class polymorphism.}
+A parameter is one type throughout a body, so \gx{|g| (g(1), g("s"))} needs a
+\gx{g} that takes an \gx{[i64, string]}. A quantified function type may stand only
+as the whole of a declared signature.
+
+\paragraph{Inferred recursive types.}
+Only a named type may be recursive. A function that builds a list out of variants
+needs the list type declared; left to inference its result is refused as an
+infinite type. The types Simple-sub infers may be recursive.
+
+\paragraph{Exact coverage by constants.}
+A \gx{select} over integers by constants always needs a last arm, since a constant
+takes nothing out of the remainder (Section~\ref{sec:select}).
+
+\paragraph{Types that later code refines.}
+A binding's type is decided when its input ends. An author who wants an empty
+array to hold integers later, in another input, declares it.
+
+\paragraph{A value with nothing to say which member it joins.}
+Where a value could go to more than one member of a written union and nothing in
+the input decides, the program is refused and names what to annotate. A system
+that merges such members, or that keeps negation types, would accept it.
+
+\subsection{Against the nearest systems}
+
+Table~\ref{tab:systems} sets Graphix beside four published systems. Its entries for
+the others are taken from the papers cited, and we ran none of them.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}p{0.36\linewidth}ccccc@{}}
+\toprule
+ & Simple-sub & MLstruct & Set-theoretic & Flow & Graphix \\
+\midrule
+Generic functions inferred with no annotation & yes & yes & yes & no & yes \\
+A union may be written for a parameter & no & yes & yes & yes & yes \\
+\texttt{Array<i64>} or \texttt{Array<string>} is not an array of the union & no & no & yes & yes & yes \\
+Deep patterns in ordered arms, with missing and dead arms reported & no & tags only & yes & no & yes \\
+The types an author reads are free of negation and difference & yes & no & no & yes & yes \\
+Inference without a search over solutions & yes & yes & no & n/a & in part \\
+Principal types & yes & yes & no & n/a & not claimed \\
+Every variable ends as one type the compiler reads & no & no & in part & no & yes \\
+\bottomrule
+\end{tabular}
+\caption{Graphix beside Simple-sub \citep{Parreaux2020}, MLstruct
+\citep{ParreauxChau2022}, set-theoretic types \citep{Benzaken_2003} with inference
+as in \citet{Castagna_2016} and \citet{CastagnaLaurentNguyen2024}, and Flow
+\citep{ChaudhuriVekrisGoldmanRochLevi2017}, as the cited papers describe them.
+Simple-sub has no arrays; its entry in the third row is for records, where MLsub's
+lattice identifies a union of two records with the record of the unions, and
+neither has a test that could tell them apart.}
+\label{tab:systems}
+\end{table}
+
+\paragraph{Simple-sub.}
+Graphix takes the solver, and levels, whole. What Simple-sub cannot say is the type
+Graphix programs are made of: ``in MLsub, one cannot express the type of a function
+which takes `either an integer or a string': type $\mathit{int} \sqcup
+\mathit{string} \to \tau$ is illegal because it has the $\mathit{int} \sqcup
+\mathit{string}$ union in negative position'' \citep[\S2.4.2]{Parreaux2020}. What
+Graphix gives up for it is principal types, inferred recursive types, and a result
+that needs no closed world.
+
+\paragraph{MLstruct.}
+MLstruct lifts the restriction on unions with negation types and a Boolean algebra
+over them, and keeps principal types. Two of its choices do not fit a language
+whose tests look inside values. Its unions are not exact: ``List[Int] $\lor$
+List[Str] is identified with List[Int $\lor$ Str]. Again, to distinguish between
+these two, one should prefer the use of class-tagged unions or, equivalently,
+proper sum types'' (\S2.3.2). That costs MLstruct nothing in safety, because a
+pattern in its calculus tests a value's class and nothing inside it, so no program
+can observe the difference; in MLscript, the language built on it, nested patterns
+are translated to class tests before typing \citep{ChengParreaux2024}. And a class
+arm gives the scrutinee the bound $(\#C \land \tau_1) \lor (\lnot\#C \land \tau_2)$,
+so negation types appear in the signatures it prints. A footnote of the MLstruct
+paper names an alternative for the negations its solver introduces: ``If it were
+not for pattern matching, we could avoid negation types by adopting a more
+complicated representation of type variable bounds that internalizes the same
+information''. A \gx{select} kept as a use on the scrutinee's cell carries that
+idea to pattern matching itself, and Graphix can afford it because it never
+simplifies a scheme for printing: it fixes it.
+
+\paragraph{Set-theoretic types.}
+Semantic subtyping \citep{FrischCastagnaBenzaken2008} and CDuce
+\citep{Benzaken_2003} have the type algebra Graphix wants: exact unions, deep
+patterns, first match, each arm typed by what earlier arms left. The content of
+\gx{select} is theirs. What that line pays is in inference. With the scrutinee an
+inference variable, \citet{Castagna_2016} solve by tallying, where ``while
+unification admits principal solutions, tallying does not'', and the later
+reconstruction for dynamic languages says of itself ``Backtracking is inherent to
+our algorithm'' \citep{CastagnaLaurentNguyen2024}. Where types decide behaviour, as
+in polymorphic CDuce, ``the semantics is deterministic but implementation
+dependent'' \citep{CastagnaNguyenXuAbate2015}. Graphix has no negation, difference
+or intersection type, so it cannot state the type of an overloaded function or the
+exact remainder of a constant; in return, routing visits each arm once and the type
+a compiler reads is given by one stated rule.
+
+\paragraph{Flow.}
+On mechanism Flow is the nearest system. Its constraints map ``each unknown to a
+set of lower bounds and a set of upper bounds'', their right-hand sides include
+uses, among them one that ``will only allow the parts of $\tau$ that satisfy P to
+flow to $\alpha$'', its array elements are invariant, so an array of numbers or an
+array of strings is not an array of the union
+\citep{ChaudhuriVekrisGoldmanRochLevi2017}, and it holds a choice among the members
+of a union until it can tell \citep{FlowUnions2016}. Flow ``does not infer
+polymorphic types'', nothing compiles from its types, and a match there, as that
+paper describes it, is a chain of separate tests, each on one tag or field, with nothing that judges missing and dead arms
+over the whole.

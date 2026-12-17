@@ -1,0 +1,159 @@
+\section{The language}
+\label{sec:language}
+
+A Graphix program is a graph. Every expression is a node, a node computes again when
+something it reads changes, and \gx{x <- e} writes the value of \gx{e} into \gx{x}
+for the next cycle, which is the only way to make a loop. The type system needs
+little of that. What it needs is that a binding may be written from many places, the
+type language, and what the compiler does with a type once it has one.
+
+\subsection{Syntax}
+
+Figure~\ref{fig:syntax} gives the part of the language this paper covers. Types are
+structural. A union is written in square brackets and may hold anything, tagged or
+not; \gx{[T, null]} is the option type. A variant is a tag, written with a backtick,
+and a payload. \gx{_} is the type with no values and \gx{Any} the type of every
+value. A reference is read-only (\gx{&T}) or writable (\gx{&mut T}). A named type may
+be recursive.
+
+\begin{figure}[t]
+\small
+\[
+\begin{array}{@{}l@{\;}r@{\;}l@{}}
+\textit{Types} \quad \tau,\sigma & ::= & b \mid \texttt{[}\tau_1\texttt{,}\ldots\texttt{,}\tau_n\texttt{]} \mid \texttt{\_} \mid \texttt{Any}
+   \mid \texttt{Array<}\tau\texttt{>} \mid \texttt{(}\tau_1\texttt{,}\ldots\texttt{,}\tau_n\texttt{)}
+   \mid \texttt{\{}l_1\texttt{:}\,\tau_1\texttt{,}\ldots\texttt{,}l_n\texttt{:}\,\tau_n\texttt{\}} \\
+ & \mid & \tg{T}\texttt{(}\tau_1\texttt{,}\ldots\texttt{,}\tau_n\texttt{)}
+   \mid \texttt{fn(}\tau_1\texttt{,}\ldots\texttt{,}\tau_n\texttt{) -> }\sigma
+   \mid \texttt{\&}\tau \mid \texttt{\&mut }\tau \mid N\texttt{<}\tau_1\texttt{,}\ldots\texttt{>} \mid \texttt{'a} \\
+\textit{Base types} \quad b & ::= & \texttt{i64} \mid \texttt{f64} \mid \texttt{string} \mid \texttt{bool} \mid \texttt{null} \mid \cdots \\[0.4em]
+\textit{Expressions} \quad e & ::= & c \mid x \mid \texttt{|}x_1\texttt{,}\ldots\texttt{,}x_n\texttt{|}\;e \mid e\texttt{(}e_1\texttt{,}\ldots\texttt{,}e_n\texttt{)}
+   \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{let }x\texttt{: }\tau\texttt{ = }e\texttt{; }e \\
+ & \mid & \texttt{(}e_1\texttt{,}\ldots\texttt{)} \mid \texttt{\{}l_1\texttt{:}\,e_1\texttt{,}\ldots\texttt{\}} \mid \tg{T}\texttt{(}e_1\texttt{,}\ldots\texttt{)} \mid \texttt{[}e_1\texttt{,}\ldots\texttt{]}
+   \mid e\texttt{.}l \mid e\texttt{.}i \mid e\texttt{[}e\texttt{]} \mid e \oplus e \\
+ & \mid & x\texttt{ <- }e \mid \texttt{\&}e \mid \texttt{\&mut }e \mid \texttt{*}e \mid \texttt{*}e\texttt{ <- }e
+   \mid \texttt{never()} \mid e\texttt{?} \mid e\texttt{\$} \mid \texttt{select }e\texttt{ \{}a_1\texttt{,}\ldots\texttt{,}a_n\texttt{\}} \\
+\textit{Arms} \quad a & ::= & p\texttt{ => }e \mid p\texttt{ if }e\texttt{ => }e \\
+\textit{Patterns} \quad p & ::= & \texttt{\_} \mid x \mid c \mid \texttt{(}p_1\texttt{,}\ldots\texttt{)} \mid \texttt{\{}l_1\texttt{:}\,p_1\texttt{,}\ldots\texttt{\}} \mid \texttt{\{}l_1\texttt{:}\,p_1\texttt{,}\ldots\texttt{, ..\}}
+   \mid \tg{T}\texttt{(}p_1\texttt{,}\ldots\texttt{)} \\
+ & \mid & \texttt{[}p_1\texttt{,}\ldots\texttt{]} \mid \texttt{[}p_1\texttt{,}\ldots\texttt{, ..]} \mid x\texttt{@}\,p \mid \tau\texttt{ as }p \mid p\texttt{ | }p
+\end{array}
+\]
+\caption{The part of Graphix this paper covers. $c$ is a constant, $l$ a field name,
+$i$ a tuple position, $\oplus$ an arithmetic or comparison operator, $N$ a named
+type. A test $\tau\texttt{ as }p$ stands only at the top of an arm. The text also uses
+\texttt{let rec}, an annotated parameter \texttt{|}$x$\texttt{:} $\tau$\texttt{|},
+declared type variables, type definitions and the error type
+$\mathsf{Error}\langle\tau\rangle$. Left out altogether: labelled and variadic
+parameters, what a function throws, maps and lists, modules, traits, abstract
+types, and the constructs that order events.}
+\label{fig:syntax}
+\end{figure}
+
+Parameters need no annotations, and a \gx{let} whose value is a function is generic.
+A function may also declare type variables and bounds on them (\gx{'a: Number}), and
+the check then holds the body to exactly what was declared. A binding is written
+with \gx{<-} from anywhere in its scope:
+
+\begin{lstlisting}
+let notice = null;
+notice <- "saved";                // notice is a [null, string]
+\end{lstlisting}
+
+The one branching construct is \gx{select}. It must cover every value that can reach
+it and, once any value reaches it, may have no arm that none does. Arms are tried in order; patterns are
+deep; an arm may carry a guard; and an arm may test a type:
+
+\begin{lstlisting}
+type Shape = [`Circle(f64), `Rect({w: f64, h: f64})];
+let area = |s: Shape| select s {
+  `Circle(r) => 3.14159 * r * r,
+  `Rect({w, h}) => w * h
+};
+let show = |v: [i64, Array<string>, null]| select v {
+  i64 as n => "number [n]",
+  Array<string> as xs => "[array::len(xs)] strings",
+  null as _ => "nothing"
+};
+\end{lstlisting}
+
+\noindent The test in \gx{Array<string> as xs} happens at run time, on the value.
+There are no class tags to switch on, and where the scrutinee's type does not
+settle it, the test of an array looks at the elements.
+
+Two more constructs matter to the type system. The postfix operators \gx{e?} and
+\gx{e$} take the error case, or else the null, off a value. And some library
+operations are \emph{type-directed}: they decide what to make from the type their
+result was given, which the compiler hands them once the check has decided it.
+
+\begin{lstlisting}
+let n: i64 = str::parse("42")$;
+\end{lstlisting}
+
+\noindent \gx{str::parse} has the type \gx{fn<'b: Concrete>(s: string) -> Result<'b, ..>}
+and parses whatever \gx{'b} turns out to be. Parsers, decoders and network
+subscriptions are of this kind; a cast reads the type written for it and the type
+of its source.
+
+\subsection{Who reads a type}
+\label{sec:readers}
+
+The compiler builds one node for each expression. Each node kind states its typing
+rule against the solver of Section~\ref{sec:inference}; that pass is \emph{the
+check}, and when it ends every type variable the program made, but those a generic
+definition keeps for its instances, has been given one type
+(Section~\ref{sec:fixing}). A second pass then lets each node take its
+decisions from the types, and a third compiles the pure parts of the graph to
+native code. A function's body is checked once, where it is defined; each call
+builds its own copy of the body's nodes, which take their types from the
+definition's check with the definition's variables replaced by the call's.
+
+In most languages with inferred types the types can be erased once the check has
+passed. Table~\ref{tab:readers} lists what Graphix decides from a type after the
+check. Beside those, a value the host program writes into a typed variable or
+passes to a function is admitted by testing it against the declared type, and each
+node's type is stored
+in the image the shell caches to start a program quickly.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}p{0.63\linewidth}p{0.3\linewidth}@{}}
+\toprule
+Decision taken from a type & When \\
+\midrule
+The position of a struct field (or a lookup by name, where members of a union disagree) & second pass \\
+Whether \texttt{?} and \texttt{\$} take off an error or a null & the check, or second pass \\
+The run-time test of each \texttt{select} arm & second pass \\
+Which function a call binds to, and which implementation of a trait & second pass \\
+What a type-directed operation makes & second pass \\
+How a cast reads its source & second pass, run time \\
+How \texttt{==} and \texttt{<} compare two values & first run \\
+How a value is printed inside a string & run time \\
+The machine representation in compiled code (scalar, array, struct, variant, boxed) & native compilation \\
+\bottomrule
+\end{tabular}
+\caption{What Graphix decides from an inferred type, and when. All but one row are
+after the check has ended.}
+\label{tab:readers}
+\end{table}
+
+Three requirements on the type system follow, and the rest of the paper is
+organised by them.
+
+\begin{itemize}
+\item \emph{Unions are exact.} A \gx{select} arm compiled for \gx{Array<i64>} must
+never be handed an array that holds a string, so
+\gx{[Array<i64>, Array<string>]} cannot be read as \gx{Array<[i64, string]>}
+(Section~\ref{sec:types}).
+\item \emph{A pattern's type is what its run-time test admits}, and the test the
+compiler builds for an arm is taken from the check (Section~\ref{sec:select}).
+\item \emph{Every variable a node reads ends as one type, by a rule an author can
+predict.} One still open when the compiler reads it is a compiler failure, and a variable given
+the wrong one of two sound types changes what the program does
+(Section~\ref{sec:fixing}).
+\end{itemize}
+
+\paragraph{Inputs.}
+Each input to the interactive shell, each script and each module loaded at run time
+is checked alone, and its variables are given their types when it ends. A later
+input may read them and may not change them.

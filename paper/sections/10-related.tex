@@ -1,0 +1,129 @@
+\section{Related work}
+\label{sec:related}
+
+Every part of this checker has a precedent, several of them decades old.
+Section~\ref{sec:expressive} compared Graphix with the four nearest systems. This
+section places each part against a wider literature. Our search was by keyword and
+citation and swept no proceedings, so where we say a combination is not described,
+that is weak evidence that it is not.
+
+\paragraph{Bounds on variables.}
+A checker in the Hindley--Milner tradition \citep{milner1978,damas-milner1982}
+gives each unknown one binding and unifies. MLsub
+\citep{DolanMycroft2017,Dolan2016} showed that ML-style inference with subtyping
+has principal types if the types form a suitable lattice, and \citet{Parreaux2020}
+recast the algorithm in a form anyone can implement: ``the state of a type variable
+is simply given by all the bounds that are recorded for it''. Our
+Figure~\ref{fig:solver} is that algorithm with unions that are not lattice joins.
+The line has since added first-class polymorphism \citep{ParreauxEtAl2024}, a
+semantic account of MLstruct's relation \citep{ChauParreaux2026} and richer
+patterns \citep{ChengParreaux2024}; we use none of it. Pinafore
+\citep{PinaforeDocs05,Yakeley2024NotesAlgebraicSubtyping} is, as far as we found,
+the one language in this line whose inferred subtyping is not erased: subtype
+relations there are conversion functions that inference inserts. It merges
+\texttt{List A | List B} into \texttt{List (A | B)} as MLstruct does.
+
+\paragraph{Uses that wait, and case analysis as a constraint.}
+A use that sits on a variable and acts when a lower bound arrives is how
+control-flow analysis has worked since \citet{Shivers1988}. \citet{Heintze1994} has
+a \texttt{case} constraint on the scrutinee's set variable: each arriving
+constructed value either binds the first arm's names or is passed on to the default
+arm's variable. \citet{Pottier2000} recasts such constructs as one conditional
+constraint that the solver ignores until its condition is forced, noting its use ``as a way
+not only of introducing some control into types, but also of delaying type
+computations'', and keeps conditions one-sided so that the language cannot ``encode
+disjunctions of constraints, making constraint solving more costly''. Conditional
+types over deep patterns are in the soft type system of \citet{AikenWL1994}; the
+soft type systems built on unification \citep{CartwrightF1991,WrightC1997} type a
+match without them. \citet{PalsbergO1995} show that one such flow analysis accepts
+exactly the programs of a type system with subtyping and recursive types. Grosse's cubiml types a match by
+``a giant case usage type'' built from all the arms \citep{Grosse2020Part3}, one
+tag an arm; that is the shape of our \gx{select}. A missing case is
+already an error in Pottier's system and in cubiml. Ours differs from all of these
+in handling ordered arms and deep patterns over exact unions in one constraint, and
+in judging dead arms from it as well as missing ones.
+
+\paragraph{The content of pattern typing.}
+First match, each arm typed by the scrutinee's type less what earlier arms take, a
+name bound in several places taking the union, and missing and unreachable arms
+falling out of the same computation, are from XDuce and CDuce
+\citep{Hosoya_2001,HOSOYA_2003,Benzaken_2003}. CDuce's compiled matching already
+uses static types to decide what to test at run time. \citet{Castagna_2016} type
+arm $i$ at $t_i = (\alpha \setminus \bigvee_{j<i} \llparenthesis p_j \rrparenthesis)
+\land \llparenthesis p_i \rrparenthesis$ with the scrutinee an inference variable.
+Elixir is bringing this line to a production language in stages
+\citep{CastagnaDubocValim2023}. Occurrence typing
+\citep{TobinHochstadtFelleisen2008,TobinHochstadtFelleisen2010} narrows variables
+by tests in a language whose types are written and checked. Its union-elimination
+account \citep{CastagnaLaurentNguyenLutze2022} also reconstructs intersection types
+for unannotated functions, by typing the same code again under each hypothesis
+about a tested expression. Our
+routing computes the same parts and remainders for the regular fragment, as unions
+of ordinary types, and approximates elsewhere.
+
+\paragraph{One type from a variable's bounds.}
+Choosing one type for a variable from its bounds is local type inference
+\citep{PierceTurner2000,OderskyZengerZenger2001}, where the choice follows the
+variable's variance in the result type: the lower bound where the result is
+covariant in it, the upper where it is contravariant. The form used here, the join
+of the lower bounds if there are any and otherwise the meet of the upper bounds, is
+the rule of the Java specification \citep[\S18.4]{JLS27}, and Kotlin's has both
+choices, by a mode \citep{KotlinSpec}; each applies it to the variables of one
+call. \citet{Chandra2016StaticJS} infer types for a JavaScript subset
+so that an ahead-of-time compiler can rely on them: ``the final ascribed type must
+be a subtype of all upper bound types and a supertype of all lower bound types'',
+after which ``an assignment needs to be made to each type variable''. They have no
+union types and infer no generic functions. \citet{Rastogi2012InsOuts} solve a variable
+of a gradually typed, compiled language to the least upper bound of the types that
+flow into it, where all of its inflows can be seen. \citet{Traytel2011CoerciveSubtyping} collect constraints
+first, because deciding as they go would depend on order, then give each variable
+the supremum of its lower bounds or the infimum of its upper bounds.
+\citet{PalsbergS1991} take the least solution of flow constraints as the type. What
+Section~\ref{sec:fixing} adds is small: the rule is applied at the close of each
+definition and the end of each input, over a generalizing solver; the lower bounds
+are joined by an exact union, which always exists; a cell nothing flows into is
+$\bot$; and the upper bounds decide a type only for a value that an operation makes
+by reading its type.
+
+\paragraph{The case against.}
+Dolan's objection to reading a variable as some ground type is quoted in
+Section~\ref{sec:fixing}. Grosse states the engineering form of it as a rule, ``Do
+not include static type inference in your runtime execution model''
+\citep{Grosse2025Errors}, and had given the reason earlier: ``The static type system is part of
+the runtime semantics. In especially bad (but nevertheless common) cases, even
+knowing the type system is not enough - you need to know the precise implementation
+details of the compiler to understand which types it will infer and hence what the
+code will do'' \citep{Grosse2020Part14}. Graphix goes against that advice because
+its engines need the types. The rule of Section~\ref{sec:fixing} and Conjecture 4
+are its answer to the objection: the type a compiler reads should follow from the
+program by a rule short enough to state, and should not depend on how the program
+is laid out.
+
+\paragraph{Unions inferred from what flows in, and compiled.}
+Crystal infers the type of a variable as the union of what is assigned to it and
+compiles from that \citep{CrystalTypeInference2013}. Julia infers union types by
+abstract interpretation and specializes a method for each tuple of argument types
+\citep{Bezanson2017Julia,Bezanson2018JuliaDynamism}. Earlier concrete-type
+inference for object-oriented languages did the same for dispatch
+\citep{Agesen1995CPA,Plevyak1994Precise}. None of these checks a generic
+definition once: they analyse or compile again for each use. Graphix checks a
+definition once and derives each instance's types from that check, which for
+declared generics is ordinary monomorphization; \citet{LutzeEtAl2025} give its
+simple essence for typed programs without subtyping, and
+\citet{Griesemer2020FeatherweightGo} for structural subtyping with run-time type
+tests and explicit type arguments.
+
+\paragraph{Predicates on variables.}
+A predicate that rides a variable and is judged when the variable's type is known
+is a qualified type \citep{wadler-blott1989,jones1994book} with defaulting.
+
+\paragraph{Testing a type checker.}
+The tests of Section~\ref{sec:conjectures} follow a recent line. A study of
+typing bugs in JVM compilers \citep{chaliasos2021} led to Hephaestus
+\citep{chaliasos2022}, which tests acceptance by erasing type information a
+checker should be able to infer, and refusal by a mutation that makes a well-typed
+program ill-typed. \citet{dewey2015} generate almost-well-typed programs for Rust's
+checker, and later work builds test programs from library interfaces with
+a fault-injecting mode \citep{sotiropoulos2024} and enumerates ill-typed programs
+directly \citep{sotiropoulos2026}. Differential and metamorphic testing of
+two engines follows \citet{mckeeman1998}, \citet{yang2011} and \citet{le2014}.

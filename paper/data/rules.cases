@@ -1,0 +1,156 @@
+# The programs behind the paper's rules. `make cases GRAPHIX=path` runs them.
+# ID | EXPECT | PROGRAM      (see tools/cases.py)
+
+# Section 1: the example
+I-ok | ok | let last = never(); let describe = |ev| select ev { `Key(k) => "key [k]", `Resize({w, h}) => "[w] by [h]", `Tick => "tick" }; last <- describe(`Key("q")); last <- null; select last { null as _ => "idle", string as s => s }
+I-call-n | no "missing match cases" | let describe = |ev| select ev { `Key(k) => "key [k]", `Resize({w, h}) => "[w] by [h]", `Tick => "tick" }; describe(`Click)
+I-dead-n | no "will never match" | let last = never(); let describe = |ev| select ev { `Key(k) => "key [k]", `Resize({w, h}) => "[w] by [h]", `Tick => "tick" }; last <- describe(`Key("q")); select last { null as _ => "idle", string as s => s }
+
+# Section 3: the relation on decided types
+R-prim | ok | let v: i64 = 1; let w: [i64, string] = v; 0
+R-prim-n | no "f64 does not contain i64" | let v: i64 = 1; let w: f64 = v; 0
+R-bot | ok | let v: Array<_> = []; let w: Array<i64> = v; 0
+R-top | ok | let a: i64 = 1; let b: Any = a; 0
+R-top-n | no "i64 does not contain Any" | let a: Any = 1; let b: i64 = a; 0
+R-arr | ok | let v: Array<i64> = [1]; let w: Array<[i64, null]> = v; 0
+R-map | ok | let v: Map<string, i64> = {"a" => 1}; let w: Map<string, [i64, null]> = v; 0
+R-tup | ok | let v: (i64, bool) = (1, true); let w: ([i64, null], bool) = v; 0
+R-tup-n | no "does not contain" | let v: (i64, i64) = (1, 2); let w: (i64, i64, i64) = v; 0
+R-struct | ok | let v: {x: i64, y: string} = {y: "s", x: 1}; let w: {y: string, x: [i64, null]} = v; 0
+R-struct-n | no "does not contain" | let v: {x: i64, y: i64} = {x: 1, y: 2}; let w: {x: i64} = v; 0
+R-var | ok | let v: `A(i64) = `A(1); let w: `A([i64, null]) = v; 0
+R-var-n | no "does not contain" | let v: `A(i64) = `A(1); let w: `B(i64) = v; 0
+R-fn | ok | let f: fn(x: [i64, string]) -> i64 = |x: [i64, string]| 0; let g: fn(x: i64) -> [i64, null] = f; 0
+R-fn-arg-n | no "does not contain" | let f: fn(x: i64) -> i64 = |x: i64| 0; let g: fn(x: [i64, string]) -> i64 = f; 0
+R-fn-res-n | no "does not contain" | let f: fn(x: i64) -> [i64, null] = |x: i64| 0; let g: fn(x: i64) -> i64 = f; 0
+R-ref | ok | let x = 1; let r: &i64 = &x; let s: &[i64, null] = r; 0
+R-ref-mut | ok | let x = 1; let r: &mut i64 = &mut x; let s: &i64 = r; 0
+R-mut-n | no "does not contain" | let x = 1; let r: &mut i64 = &mut x; let s: &mut [i64, null] = r; 0
+R-ref-n | no "does not contain" | let x = 1; let r: &i64 = &x; let s: &mut i64 = r; 0
+R-union-l | ok | let v: [i64, string] = 1; let w: [string, i64, null] = v; 0
+R-union-l-n | no "does not contain" | let v: [i64, string] = 1; let w: [i64, null] = v; 0
+R-union-r | ok | let v: Array<i64> = [1]; let w: [Array<i64>, Array<string>] = v; 0
+R-exact-n | no "[Array<i64>, Array<string>] does not contain Array<[i64, string]>" | let v: Array<[i64, string]> = [1]; let w: [Array<i64>, Array<string>] = v; 0
+R-exact | ok | let v: [Array<i64>, Array<string>] = [1]; let w: Array<[i64, string]> = v; 0
+R-dist-tup | ok | let v: ([i64, string], bool) = (1, true); let w: [(i64, bool), (string, bool)] = v; 0
+R-dist-var | ok | let v: `A([i64, string]) = `A(1); let w: [`A(i64), `A(string)] = v; 0
+R-name | ok | type L = [`Cons(i64, L), `Nil]; type M = [`Nil, `Cons(i64, M)]; let v: L = `Nil; let w: M = v; 0
+R-name-n | no "M does not contain L" | type L = [`Cons(i64, L), `Nil]; type M = [`Nil, `Cons(string, M)]; let v: L = `Nil; let w: M = v; 0
+
+# Section 4: cells, bounds, levels, uses
+C-lower | ok | let x = never(); x <- 1; x <- "s"; select x { i64 as n => 0, string as s => 1 }
+C-upper-n | no "x is i64 and cannot hold string" | let x: i64 = never(); x <- "s"; x
+C-meet-n | no "does not contain" | let x = never(); x <- "s"; let y: i64 = x; y
+C-meet-n2 | no "does not contain" | let x = never(); let y: i64 = x; x <- "s"; y
+C-gen | ok | let id = |x| x; (id(1), id("s"))
+C-param-n | no "does not contain" | let f = |g| (g(1), g("s")); f(|x: i64| x)
+C-param | ok | let f = |g| (g(1), g("s")); f(|x| x)
+C-compose | ok | let c = |f, g| |x| g(f(x)); c(|x: i64| x + 1, |y: i64| "[y]")(1)
+C-one | no "cannot compute with [i64, f64]" | let mk = |z| |x| x + x; let h = mk(0); (h(1), h(1.5))
+C-one-ok | ok | let mk = |z| |x| x + x; let a = mk(0); let b = mk(0); (a(1), b(1.5))
+C-rigid-n | no "write 'a: i64" | let f = |x: 'a| -> i64 x; 0
+C-rigid | ok | let f = |x: 'a, y: 'a| -> 'a x; (f(1, 2), f("a", "b"))
+C-inf-n | no "infinite" | let f = |x| x(x); f(|y| y)
+C-inf | ok | |x| x(x)
+U-field | ok | let getx = |s| s.x; (getx({x: 1, y: 2}), getx({x: "a"}))
+U-field-n | no "does not contain" | let f = |p: {x: i64}| p.x; f({x: 1, y: 2})
+U-index-n | no "has no element 0" | let x = 1; x.0
+U-index-call-n | no "i64" | let first = |p| p.0; first(3)
+U-try-n | no "not known here" | let f = |r| r?; f(1)
+U-write-n | no "read-only" | let x = 1; let r = &x; *r <- 2
+U-index | ok | let first = |p| p.0; first((1, "s"))
+U-union | ok | let v: [{x: i64, y: i64}, {x: string}] = {x: "a"}; v.x
+U-union-n | no "x" | let v: [{x: i64}, {y: i64}] = {x: 1}; v.x
+U-arith | ok | let f = |a, b| a + b; (f(1, 2), f(1.5, 2.5))
+U-arith-n | no "cannot compute with [i64, f64]" | let f = |a, b| a + b; f(1, 2.5)
+U-write | ok | let a = 1; let r = &mut a; *r <- "s"; select a { i64 as n => 0, string as s => 1 }
+H-one | ok | let pick = |x: [Array<i64>, Array<string>]| x; pick([1])
+H-both | ok | let pick = |x: [Array<i64>, Array<string>]| x; pick([])
+H-none-n | no "[Array<i64>, Array<string>] does not contain Array<[i64, string]>" | let pick = |x: [Array<i64>, Array<string>]| x; pick([1, "a"])
+H-held | ok | let pick = |x: [Array<i64>, Array<string>]| x; let z = never(); let r = pick([z]); z <- 1; r
+H-held-n | no "does not contain" | let pick = |x: [Array<i64>, Array<string>]| x; let z = never(); let r = pick([z]); z <- true; r
+
+# Section 5: select
+S-route | ok | |x: (bool, [i64, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => n, (bool, null) as (false, _) => 1 }
+S-missing-n | no "missing match cases" | |x: [i64, string, null]| select x { i64 as n => 0, null as _ => 1 }
+S-dead-n | no "will never match" | |x: [i64, null]| select x { i64 as n => 0, null as _ => 1, string as s => 2 }
+S-bind | ok | |x: [i64, string]| select x { i64 as n => n + 1, s => { let t: string = s; 0 } }
+S-bind-n | no "does not contain" | |x: [i64, string, null]| select x { i64 as n => n + 1, s => { let t: string = s; 0 } }
+S-prod | ok | |x: (bool, bool)| select x { (true, _) => 0, (false, true) => 1, (false, false) => 2 }
+S-prod-n | no "missing match cases" | |x: (bool, bool)| select x { (true, _) => 0, (false, true) => 1 }
+S-tag | ok | |x: [`A(i64), `B(string)]| select x { `A(n) => n, `B(s) => 0 }
+S-deep | ok | |x: [`A([i64, null]), `B]| select x { `A(null) => 0, `A(i64) as `A(n) => n, `B => 1 }
+S-or | ok | let v: [`A(i64), `B(i64), `C] = `C; select v { `A(m) | `B(m) => m, `C => 0 }
+S-lit-n | no "missing match cases" | |x: i64| select x { 0 => 1, 1 => 2 }
+S-lit | ok | |x: i64| select x { 0 => 1, 1 => 2, _ => 3 }
+S-guard-n | no "missing match cases" | |x: i64| select x { n if n > 0 => 1, n if n <= 0 => 2 }
+S-len | ok | |x: Array<i64>| select x { [] => 0, [a] => a, [a, b, ..] => a + b }
+S-len-n | no "missing match cases" | |x: Array<i64>| select x { [] => 0, [a, b, ..] => a + b }
+S-form-n | no "same runtime form" | |x: [&i64, &string]| select x { &i64 as r => 0, &string as s => 1 }
+S-elems | ok | |x: Array<i64>| select x { Array<string> as xs => 0, ys => 1 }
+S-exact | ok | |v: [Array<i64>, Array<string>]| select v { Array<i64> as a => 0, Array<string> as s => 1 }
+S-later-n | no "will never match" | let v = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
+S-later | ok | let v: [`J, `M] = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
+S-param | ok | let f = |x| select x { `J => 1, `M => 2 }; (f(`J), f(`M))
+S-param-n | no "missing match cases" | let f = |x| select x { `J => 1, `M => 2 }; f(`K)
+
+# Section 6: fixing
+F-join | ok | let x = never(); x <- 1; x <- "s"; let y: [i64, string] = x; y
+F-empty | ok | let x = never(); let y: i64 = x; x
+F-empty-n | no "no value is both" | let x = never(); let y: i64 = x; let z: string = x; x
+F-made | ok | let v: i64 = str::parse("1")$; v
+F-made-n | no "must be known here" | let w = str::parse("1")$; w
+F-meet | ok | let x = json::read("1")$; let a: [i64, null] = x; let b: [i64, string] = x; select x { i64 as n => n }
+F-meet-n | no "no value is both" | let x = json::read("1")$; let a: i64 = x; let b: string = x; x
+
+F-cycle | ok | let a = never(); let b = never(); a <- b; b <- a; a <- 1; let t: i64 = b; 0
+F-inf-n | no "infinite" | let x = never(); x <- [x]; x
+
+# Section 7: what it expresses
+X-app-1 | ok | let app = |f: fn(v: 'a) -> i64, x: 'a| -> 'a x; app(|v: Any| 0, 1) + 1
+X-app-2 | ok | let app = |x: 'a, f: fn(v: 'a) -> i64| -> 'a x; app(1, |v: Any| 0) + 1
+X-notice | ok | let notice = null; notice <- "saved"; select notice { null as _ => 0, string as s => 1 }
+X-show | ok | let show = |v: [i64, Array<string>, null]| select v { i64 as n => "number [n]", Array<string> as xs => "[array::len(xs)] strings", null as _ => "nothing" }; show(1)
+X-area | ok | type Shape = [`Circle(f64), `Rect({w: f64, h: f64})]; let area = |s: Shape| select s { `Circle(r) => 3.14159 * r * r, `Rect({w, h}) => w * h }; area(`Circle(1.0))
+X-arrays | ok | |v: [Array<i64>, Array<string>]| select v { Array<i64> as a => array::fold(a, 0, |acc, x| acc + x), Array<string> as s => array::len(s) }
+X-join | ok | let b = true; let r = select b { true => 1, false => "s" }; let t: [i64, string] = r; 0
+X-rec | ok | let rec len = |l: [`Cons(i64, L), `Nil]| -> i64 select l { `Cons(_, t) => 1 + len(t), `Nil => 0 }; type L = [`Cons(i64, L), `Nil]; len(`Nil)
+X-recinfer-n | no "infinite" | let rec mk = |n| select n { 0 => `Nil, _ => `Cons(n, mk(n - 1)) }; mk(3)
+
+# Section 9: the order of statements. Each group must get one verdict.
+O-demand-1 | same demand | let x = json::read("1")$; let a: [Array<i64>, `K, string] = x; let b: [Array<[i64, null]>, `K, bytes] = x; x
+O-demand-2 | same demand | let x = json::read("1")$; let b: [Array<[i64, null]>, `K, bytes] = x; let a: [Array<i64>, `K, string] = x; x
+O-choice-1 | same choice | let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); let r = f([z], ["s"]); z <- true; r
+O-choice-2 | same choice | let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); z <- true; let r = f([z], ["s"]); r
+O-cells-1 | same cells | let y = never(); let x = json::read("1")$; let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r
+O-cells-2 | same cells | let x = json::read("1")$; let y = never(); let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r
+
+# Added after review: rules and stated verdicts that had no line
+R-ref-union-a | ok | let x: [i64, string] = 1; let r: &[i64, string] = &x; let u: [&i64, &string] = r; 0
+R-ref-union-b | ok | let x: i64 = 1; let r: [&i64, &string] = &x; let u: &[i64, string] = r; 0
+R-mut | ok | let x = 1; let r: &mut i64 = &mut x; let q: &mut i64 = r; 0
+R-arr-n | no "does not contain" | let v: Array<i64> = [1]; let w: Array<string> = v; 0
+R-refmut-n | no "does not contain" | let x = 1; let r: &mut i64 = &mut x; let q: &string = r; 0
+C-rigid-num-n | no "write 'a: Number + Singleton" | let f = 'a: Number |a: 'a, b: 'a| a + b; f(1, 2)
+C-quant-n | no "stands only as a definition's signature" | let f: Array<fn<'a: Any>(x: 'a) -> 'a> = []; 0
+S-at | ok | let x: [`A(i64), `B] = `A(1); select x { v@ `A(n) => n, `B => 0 }
+S-at-n | no "will never match" | let x: [`A(i64), `B] = `A(1); select x { v@ `A(n) => n, `B => 0, _ => 1 }
+S-fn-test-n | no "can't match on Fn type" | let f = |x: i64| x; let v: [fn(x: i64) -> i64, null] = f; select v { fn(x: i64) -> i64 as g => 1, null as _ => 0 }
+S-tvar-test-n | no "cannot name a declared type variable" | let f = |x: ['a, null]| select x { 'a as v => 1, null as _ => 0 }; f(1)
+S-any | ok | |x: Any| select x { (a, b) => 0, _ => 1 }
+S-any-n | no "missing match cases" | |x: Any| select x { i64 as n => n }
+S-param-live | ok | let f = |x| select x { `J => 1, `M => 2 }; f(`J)
+S-unreached | ok | let v = never(); let z = select v { `J => 1, `M => 2 }; z
+S-twice-n | no "will never match" | |x: i64| select x { 0 => 1, 0 => 2, _ => 3 }
+S-open-n | no "missing match cases" | |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2 }
+S-partial | ok | |x: [{a: i64, b: string}, {b: string, c: f64}]| select x { {b, ..} => b }
+F-file | ok | let e = []; e <- [1]; let t: Array<i64> = e; 0
+F-bot-index-n | no "has no element 0" | let x = never(); let y: i64 = x; x.0
+F-meet-part-n | no "must be fully known here" | let x = str::parse("1")$; let a: Array<i64> = x; let b: Array<string> = x; x
+F-made-42 | ok | let n: i64 = str::parse("42")$; n
+C-arith-eq-n | no "string does not contain i64" | let n = never(); let m = n + 1; let t: string = n; 0
+C-arr-oneway | ok | let n = never(); let m = [n, 1]; let t: string = n; 0
+C-mut-expr | ok | let f = |x: i64| x; let r = &mut f(1); *r <- "s"; 0
+U-index-range-n | no "has no element 2" | let p = (1, "s"); p.2
+U-shape-n | no "has no field b" | let x = never(); let t: {a: i64} = x; x.b
+F-bot-field-n | no "string does not contain i64" | let x = never(); let t: {a: i64} = x; let y = x.a; let u: string = y; 0

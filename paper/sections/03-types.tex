@@ -1,0 +1,169 @@
+\section{Types, values and the relation on decided types}
+\label{sec:types}
+
+From here on we write types in mathematical notation: $\tau \vee \sigma$ for the
+union \gx{[T, S]}, $\bot$ for \gx{_}, $\top$ for \gx{Any}, $\alpha$ for a type
+variable. A type is \emph{decided} if it holds no variable. This section is about
+decided types only. Their relation needs no solver, and the compiler asks it on its
+own after the check: when it lowers a call, at a cast, when it admits a value from
+outside.
+
+\subsection{What a type means}
+
+A value is a constant, an array of values, a tuple, a struct, a variant, a function
+or a reference. Each value carries enough to tell its form at run time: a constant
+its base type, a tuple its length, a struct its field names, a variant its tag. A
+type denotes a set of values:
+\[
+\begin{array}{r@{\;=\;}l@{\qquad}r@{\;=\;}l}
+\den{b} & \{c \mid c \text{ is a constant of base type } b\} &
+\den{\tau\vee\sigma} & \den{\tau}\cup\den{\sigma} \\
+\den{\bot} & \emptyset &
+\den{\top} & \text{every value} \\
+\den{\Arr{\tau}} & \{[v_1,\ldots,v_n] \mid n \ge 0,\ v_i\in\den{\tau}\} &
+\den{(\tau_1,\ldots,\tau_n)} & \{(v_1,\ldots,v_n) \mid v_i\in\den{\tau_i}\}
+\end{array}
+\]
+and likewise for structs and variants; a named type denotes what its definition
+does, unfolded. A function of type $\fn{\tau}{\sigma}$ is one that may be given any
+value of $\den{\tau}$ and returns a value of $\den{\sigma}$, and a reference of type
+$\rf{\tau}$ is one whose target holds values of $\den{\tau}$.
+
+Under this reading unions are \emph{exact}:
+$\den{\Arr{\texttt{i64}}\vee\Arr{\texttt{string}}}$ has no array that mixes the two
+and $\den{\Arr{\texttt{i64}\vee\texttt{string}}}$ has, so they are different types.
+A product is different. A tuple holds one value in each position, so
+$(\tau\vee\sigma,\rho)$ and $(\tau,\rho)\vee(\sigma,\rho)$ have the same values and
+are the same type. The relation has to respect both facts.
+
+\subsection{The relation}
+
+Figure~\ref{fig:holds} defines $\tau\sub\sigma$, \emph{a value of type $\tau$ may
+stand where a $\sigma$ is wanted}. It is meant to imply
+$\den{\tau}\subseteq\den{\sigma}$ (Section~\ref{sec:conjectures}), and we do not
+claim the converse.
+
+\begin{figure}[t]
+\small
+\begin{mathpar}
+\inferrule*[right=Bot]{ }{\bot\sub\tau}
+\and
+\inferrule*[right=Top]{ }{\tau\sub\top}
+\and
+\inferrule*[right=Base]{ }{b\sub b}
+\and
+\inferrule*[right=Array]{\tau\sub\sigma}{\Arr{\tau}\sub\Arr{\sigma}}
+\and
+\inferrule*[right=Tuple]{\tau_i\sub\sigma_i \quad (1\le i\le n)}{(\tau_1,\ldots,\tau_n)\sub(\sigma_1,\ldots,\sigma_n)}
+\and
+\inferrule*[right=Struct]{\tau_i\sub\sigma_i \quad (1\le i\le n)}{\{l_1{:}\,\tau_1,\ldots,l_n{:}\,\tau_n\}\sub\{l_1{:}\,\sigma_1,\ldots,l_n{:}\,\sigma_n\}}
+\and
+\inferrule*[right=Variant]{\tau_i\sub\sigma_i \quad (1\le i\le n)}{\tg{T}(\tau_1,\ldots,\tau_n)\sub\tg{T}(\sigma_1,\ldots,\sigma_n)}
+\and
+\inferrule*[right=Fn]{\sigma_i\sub\tau_i \quad (1\le i\le n) \\ \tau\sub\sigma}{\fn{\tau_1,\ldots,\tau_n}{\tau}\sub\fn{\sigma_1,\ldots,\sigma_n}{\sigma}}
+\and
+\inferrule*[right=Ref]{\tau\sub\sigma}{\rf{\tau}\sub\rf{\sigma}}
+\and
+\inferrule*[right=RefMut]{\tau\sub\sigma}{\rfm{\tau}\sub\rf{\sigma}}
+\and
+\inferrule*[right=Mut]{\tau\sub\sigma \\ \sigma\sub\tau}{\rfm{\tau}\sub\rfm{\sigma}}
+\and
+\inferrule*[right=UnionL]{\tau_1\sub\sigma \\ \tau_2\sub\sigma}{\tau_1\vee\tau_2\sub\sigma}
+\and
+\inferrule*[right=UnionR]{\tau\sub\sigma_i}{\tau\sub\sigma_1\vee\sigma_2}
+\and
+\inferrule*[right=Dist]{C[\tau_1]\sub\sigma \\ C[\tau_2]\sub\sigma}{C[\tau_1\vee\tau_2]\sub\sigma}
+\and
+\inferrule*[right=Name]{\tau'\sub\sigma' \\ \tau \text{ unfolds to } \tau',\ \sigma \text{ to } \sigma'}{\tau\sub\sigma}
+\end{mathpar}
+\caption{The relation on decided types. In \rname{Dist}, $C[\cdot]$ is a tuple,
+struct or variant type with one component left open. \rname{Name} is read
+coinductively: a pair of named types met again while it is being decided is taken to
+hold.}
+\label{fig:holds}
+\end{figure}
+
+Most of the figure is standard. Functions take their parameters the other way. A
+read-only reference is covariant and a writable one may stand for it; a writable
+reference is invariant, since it is written as well as read. Four points are
+particular to Graphix.
+
+\paragraph{No rule merges a union under a constructor.}
+No rule lets an $\Arr{\tau\vee\sigma}$ stand where an
+$\Arr{\tau}\vee\Arr{\sigma}$ is wanted, so the second line below is refused. The
+other direction is \rname{UnionL} and \rname{Array}.
+
+\begin{lstlisting}
+let v: [Array<i64>, Array<string>] = [1];  let w: Array<[i64, string]> = v;   // accepted
+let v: Array<[i64, string]> = [1];  let w: [Array<i64>, Array<string>] = v;   // refused
+\end{lstlisting}
+
+\paragraph{Products distribute.}
+\rname{Dist} splits a union inside a tuple, struct or variant, one component at a
+time, so a value's parts may be spread over the members of a union that take them:
+
+\begin{lstlisting}
+let v: ([i64, string], bool) = (1, true);
+let w: [(i64, bool), (string, bool)] = v;                                     // accepted
+\end{lstlisting}
+
+\noindent It does not apply to arrays or functions, whose types are not products of
+their parts.
+
+\paragraph{Structs are closed.}
+\rname{Struct} needs the same fields on both sides. A function that takes
+\gx!{x: i64}! does not take \gx!{x: 1, y: 2}!. A function with an unannotated
+parameter that reads \gx{.x} takes both, by a different mechanism
+(Section~\ref{sec:uses}).
+
+\paragraph{Base types are sets.}
+A union of base types is kept as one set of them, so \gx{Number} is an ordinary
+type, the union of the numeric base types, and \rname{Base} with the union rules is
+set inclusion.
+
+\subsection{What a test can tell}
+\label{sec:forms}
+
+A pattern \gx{T as p} is compiled to a test on the value. For constants, arrays,
+tuples, structs and variants the full test decides membership in $\den{T}$ exactly,
+visiting every element of an array; where the scrutinee's type already says that a
+value of the tested form is in $\den{T}$, the compiler builds a test of the
+outermost form only. No test can do so for references and functions. A
+reference carries no record of its target's type and a function none of its
+signature, so every reference passes a test for any reference type and no test may
+name a function type. We say two types \emph{share a run-time form} when no test
+separates their values. Section~\ref{sec:select} types a tested pattern by what the
+test admits, and refuses a \gx{select} whose arms could only be told apart by
+separating two such types. For the same reason the relation takes a union of two
+read-only references and one reference to the union,
+$\rf{\tau}\vee\rf{\sigma}$ and $\rf{(\tau\vee\sigma)}$, as one type, each below the
+other: a union is normalised when it is formed, and its read-only references are
+merged into one. That is more than Figure~\ref{fig:holds} shows, which is over
+normalised types, and it goes beyond the meaning given above; it is safe because all that can be done with such a
+reference is to read it, and a read of either gives a $\tau\vee\sigma$.
+
+\subsection{Where the implementation differs}
+
+The relation is about 1,500 lines of Rust in one file. Beyond Figure~\ref{fig:holds}
+it handles:
+
+\begin{itemize}
+\item normalisation of unions: beside read-only references, products that differ
+in one component are merged into one product over a union, and \rname{Dist} is
+applied through nested products;
+\item labelled parameters with defaults, variadic functions, and what a function
+throws (covariant); two function types must agree in the number of positional
+parameters;
+\item maps and lists (covariant) and an error type $\mathsf{Error}\langle\tau\rangle$
+(covariant, and it distributes like a product);
+\item abstract types, which are nominal and invariant in their parameters, and
+traits, which are predicates on a type and not types;
+\item declared type variables, each below itself and below its declared bound, and
+two uses of one named type, which are related by the variance of the definition's
+parameters without unfolding;
+\item limits: \rname{Dist} works within a fixed budget of splits, and a pair of
+named types is unfolded at most 1,000 times before the program is refused with
+advice to annotate.
+\end{itemize}
+
+\noindent Both limits make the relation hold less often, never more.

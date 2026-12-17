@@ -1,0 +1,92 @@
+\section{What we do not prove}
+\label{sec:conjectures}
+
+This paper has no theorems. The properties below are the ones the design is meant
+to have, stated so that they can be proved or refuted. For each we say what
+argument or evidence there is.
+
+\paragraph{Conjecture 1 (the relation).}
+For decided types without functions or references, $\tau\sub\sigma$ by
+Figure~\ref{fig:holds} implies $\den{\tau}\subseteq\den{\sigma}$.
+
+Each rule but \rname{Name} preserves inclusion by inspection, and \rname{Dist}
+does because a product holds one value in each position. \rname{Name} needs the
+usual argument for coinductive subtyping of recursive types. We do not conjecture
+the converse: the relation is incomplete by its limits
+(Section~\ref{sec:types}).
+
+\paragraph{Conjecture 2 (routing).}
+Let $(\pi,\rho,B)=\route(p,\tau)$ for a decided $\tau$. Every value of $\den{\tau}$
+that $p$ matches at run time is in $\den{\pi}$, with the value of each name $x$ it
+binds in $\den{B(x)}$; and every value of $\den{\tau}$ that $p$ does not match is in
+$\den{\rho}$.
+
+So a remainder of $\bot$ after the last arm means every value is taken, and a name
+never receives a value outside its type. The conjecture allows $\pi$ and $\rho$ to
+be too large, which is the direction every approximation of
+Section~\ref{sec:select} errs in. It says nothing about dead arms: an arm reported
+dead is dead, but an arm that is dead may go unreported.
+
+\paragraph{Conjecture 3 (soundness).}
+If the check accepts a program, then in every run the value of each node is in the
+denotation of the type that node was fixed to.
+
+The consequences an author relies on are that a \gx{select} always has an arm for
+the value it is given, that a field read finds its field, that arithmetic is given
+two numbers of one type, and that the compiled code's representation of a value is
+the right one. The argument would go through the definition of
+Section~\ref{sec:fixing}: every flow into a binding at run time is a lower bound of
+its cell during the check, so the union of the lower bounds holds every value the
+binding takes, and each reader was related to every lower bound. The parts that
+need care are the cells fixed to $\bot$, where the claim is that no value arrives;
+type-directed cells, where the value is made from the type; and the instances of a
+generic definition, whose types come by substitution.
+
+\paragraph{Conjecture 4 (order).}
+Let two programs differ only by the exchange of two adjacent statements, both
+well-scoped. Then the check gives them the same verdict, and where it accepts them
+it fixes every binding to the same type.
+
+For the state of the solver this holds by the argument of Simple-sub: bounds only
+grow, and each lower bound meets each upper bound whichever arrives first. It is
+not automatic for three things built on top: a member of a union ruled out by a
+trial (Section~\ref{sec:held}), the meet of a type-directed cell
+(Section~\ref{sec:fixing}), and the schedule of fixing
+(Section~\ref{sec:schedule}). Each is designed to depend on what feeds what and not
+on position. This is the property we would most like to prove, because it is the
+one an author feels: a program that is refused until two lines are exchanged is a
+checker whose rule cannot be learned.
+
+\draftnote{At commit \commit{} three pairs of programs break Conjecture 4, one for
+each of the three mechanisms named (cases \texttt{O-demand}, \texttt{O-choice} and
+\texttt{O-cells}; CRs \texttt{paper-02} to \texttt{paper-04}). The text assumes
+their fixes. Run \texttt{make cases} at the release commit, and remove this note
+when the three groups pass.}
+
+\paragraph{Conjecture 5 (termination).}
+The check ends on every program.
+
+The solver ends because a bound is recorded on a cell at most once and extrusion
+makes finitely many twins; routing ends because a pattern is finite and named
+types are unfolded a bounded number of times; fixing ends because each round fixes
+a cell or settles something that waits. We have no bound on the cost and make no
+claim about it.
+
+\paragraph{Not conjectured.}
+\emph{Principal types.} A scheme's variables keep their bounds and uses, but the
+cells inside a definition are fixed at its close, and fixing chooses. We do not
+know whether the scheme that results is the most general one, and for a
+type-directed cell the choice of a meet is a choice. \emph{Completeness.} The
+relation refuses some pairs whose value sets are included, and routing demands
+some arms no value needs.
+
+\paragraph{Evidence short of proof.}
+The implementation is held to its description by tests. Each rule
+the language reference states is a one-line program with its expected verdict,
+checked on every build. Each test program is
+run by two engines, an interpreter and a native compiler, which read the fixed
+types in different places, and the value is held to its static type. A fuzzer
+generates programs and compares the engines cycle by cycle, mutates accepted
+programs into ones that must be refused, and exchanges statements to test
+Conjecture 4. None of that is a proof, and the conjectures above are the list of
+what a proof would have to cover.

@@ -1,99 +1,107 @@
 \section{Introduction}
 \label{sec:intro}
 
-Graphix is a dataflow language for user interfaces and network programs. It is
-statically typed with inference; its types are structural, with union types an author
-writes freely; its one branching construct, \gx{select}, takes a union apart by testing
-values at run time; and it compiles each program to a graph that either an interpreter
-walks or a JIT compiles to native code, both of which read the inferred types. Until
-November 2026 its type checker was unification, one binding per type variable, with
-subtyping and unions added to it, rule by rule, over at least a year and a half.
-
-The rules showed. This call was refused:
-
-\begin{lstlisting}
-let app = |f: fn(v: 'a) -> i64, x: 'a| -> 'a x;
-app(|v: Any| 0, 1) + 1
-\end{lstlisting}
-
-\noindent with the message ``cannot compute Any + i64''. With the two parameters of
-\gx{app} written in the other order, and the call's arguments with them, the same
-program was accepted. The checker met the function argument first, bound \gx{'a} to
-\gx{Any} to make it fit, and the result of the call was then an \gx{Any}. Nothing in
-the language's description says that the order of two parameters matters, and the
-author's only clue was a message about arithmetic. Programs smaller than that were
-refused too:
-
-\begin{lstlisting}
-let notice = null;
-notice <- "saved";                   // refused: notice is null and cannot hold string
-
-let first = |p| p.0;                 // refused: reading a tuple needs its type
-first((1, "s"))                      //   known here: annotate the binding
-\end{lstlisting}
-
-\noindent Each refusal was a rule, each rule had exceptions, and by November the
-document that described them held 422 rules in 3,891 lines.
-
-This paper reports what happened when we replaced that checker with one that keeps
-\emph{bounds}: for each unknown type, the types that flow into it and the types it
-flows to, as in MLsub \citep{DolanMycroft2017} and Simple-sub \citep{Parreaux2020}.
-All three programs above are accepted by it, in either order, and \gx{notice} is a
-\gx{[null, string]}. The replacement was designed, prototyped, ported and merged in
-eight days by the two authors, one of whom is an AI model, and it then spent three
-weeks under a fuzzer. We describe the checker as it stands at the end of that, and how
-it got there.
-
-\paragraph{What is in the paper.}
-Every piece of this checker has a precedent, and Section~\ref{sec:related} names them;
-Flow's checker \citep{ChaudhuriVekrisGoldmanRochLevi2017} in particular arrived at
-much of the same design years before us, and the shape of our \gx{select} is that of
-the match in Grosse's cubiml \citep{Grosse2020Part3}. What we report is a combination we did not
-find described, what it forced, and what it cost:
+Graphix is a dataflow language for user interfaces and network programs. Four
+things about it bear on its type system.
 
 \begin{itemize}
-\item \emph{Bounds with exact unions and pattern matching by run-time test}
-(Sections~\ref{sec:model} and~\ref{sec:select}). A \gx{select} is one use of its
-scrutinee that waits for types: each type that reaches the scrutinee is passed down
-the arms in order, every arm takes the part its pattern admits, and what no arm takes
-is a missing case. No negation or difference type appears in what an author reads or
-writes, and matching an arm involves no search.
-\item \emph{Types that the compiler reads} (Section~\ref{sec:fixing}). The published
-algorithms return a type scheme whose variables still carry bounds, and their
-semantics never consult a type. Graphix's engines do, so every variable must end as
-one type by a rule an author can predict. That step, which we call fixing, has a
-three-line core and is the largest and least principled part of the checker.
-\item \emph{A method} (Section~\ref{sec:method}): a prototype with conditions for
-stopping written down first, a port checked by replaying one solver into the other,
-two checkers run side by side over the whole test suite, a review of every rule the
-new one lacked, and then deletion of the old one; with an account of who did what.
-\item \emph{What it took to make it hold} (Sections~\ref{sec:validation}
-to~\ref{sec:withdrawn}): 35 rounds of fuzzing, 142 bugs in the checker by our count,
-the positions we took and withdrew, and a solver that was 6,837 lines at the merge and
-is 16,579 now.
+\item Its types are structural, with union types an author writes freely, in the
+type of a parameter as anywhere else, over tagged values or untagged ones.
+\item Its one branching construct, \gx{select}, takes a union apart with ordered
+arms, deep patterns and guards, by testing values at run time, and must have an arm
+for every value and no arm that nothing reaches.
+\item Parameters and bindings need no annotations, generic functions are inferred,
+and a binding may be written from many places.
+\item It compiles each program to a graph that an interpreter walks or a native
+compiler compiles, and both read the inferred types: to choose the test of an arm,
+the position of a field, the representation of a value.
 \end{itemize}
 
-\paragraph{What is not.}
-There is no calculus here, no soundness proof and no claim of principal types. The
-evidence that the checker is sound is of another kind: a test suite in which several
-thousand one-line programs are each run four ways and the value held to its static
-type, a differential fuzzer over two engines that read the types in different places,
-so that a wrong type tends to show, and mutation of accepted programs into ones that
-must be refused (Section~\ref{sec:validation}). The evidence that it is
-not finished is in the same sections. Writing this paper meant reading the solver
-again from the source, and that reading found three pairs of programs that differ
-only in the order of their statements and get different verdicts
-(Section~\ref{sec:fixing-order}), and a change made in December that made the check
-superlinear, near cubic, in the size of some programs (Section~\ref{sec:results}). Both are reported as
-found.
+No published design we know of meets all four. Inference by bounds on type
+variables, as in MLsub \citep{DolanMycroft2017} and its reformulation Simple-sub
+\citep{Parreaux2020}, infers generic functions under subtyping with principal
+types, and cannot state the type of a function that takes an integer or a string.
+MLstruct \citep{ParreauxChau2022} can, by adding negation types, but it identifies
+a union of two lists with a list of the union, which is unsound for a language
+whose tests look at the elements. The set-theoretic languages
+\citep{FrischCastagnaBenzaken2008,Benzaken_2003} have exact unions and deep
+patterns, and their inference searches among solutions and has no principal one
+\citep{Castagna_2016,CastagnaLaurentNguyen2024}. Flow
+\citep{ChaudhuriVekrisGoldmanRochLevi2017} keeps bounds and exact unions and infers
+no generic functions. And in none of them but CDuce does anything after the check
+read the inferred types. The algebraic-subtyping systems return a scheme whose
+variables still carry bounds, Flow keeps its bounds to report errors from, and
+nothing has to say which type a variable \emph{is}.
 
-\paragraph{Numbers, in short.}
-Of the 659 one-line programs in the language reference as it stood before the change,
-the new checker gives the same verdict on 490, accepts 145 that were refused and
-refuses 24 that were accepted. At the merge the two crates that hold the checker and
-the compiler were 6,810 lines smaller than before. Starting the largest Graphix
-program from nothing, a 5,758-line administration interface compiled with the
-standard library and restored from the image of that compile, took 169 milliseconds
-before and takes 279 now.
-Section~\ref{sec:results} has the tables and Appendix~\ref{sec:repro} says how each
-number was measured.
+\paragraph{The combination.}
+The Graphix checker combines four parts, each with a published source.
+
+\begin{itemize}
+\item \emph{Bounds with levels}, from Simple-sub
+(Section~\ref{sec:inference}). Each unknown type keeps the types that flow into it
+and the types it flows to. A binding written from three places has three lower
+bounds, and that is no error.
+\item \emph{Exact unions}, from the set-theoretic line, with no negation,
+difference or intersection type in the language (Section~\ref{sec:types}). A union
+on the right of the relation is then a real choice of member, which the solver
+makes when it can and holds when it cannot.
+\item \emph{A match as one deferred use of its scrutinee}, the shape of the match
+in Grosse's cubiml \citep{Grosse2020Part3}, carried to ordered arms and deep
+patterns (Section~\ref{sec:select}). Each type that reaches the scrutinee is
+routed down the arms; each arm takes the part its pattern admits; what no arm
+takes is a missing case. The remainder after a pattern is always a union of types,
+never a negation or a difference.
+\item \emph{One type for every variable}, the rule local type inference applies to
+one call \citep{PierceTurner2000,KotlinSpec}, applied to every variable but a generic definition's own when a
+definition closes and when an input ends (Section~\ref{sec:fixing}): the union of
+what flows in; nothing, if nothing does; and what is asked, for a value that an
+operation makes by reading its type.
+\end{itemize}
+
+\noindent In a small program the parts work together like this:
+
+\begin{lstlisting}
+let last = never();                          // nothing flows in here
+let describe = |ev| select ev {              // ev: [`Key('a), `Resize({w: 'b, h: 'c}), `Tick]
+  `Key(k) => "key [k]",
+  `Resize({w, h}) => "[w] by [h]",
+  `Tick => "tick"
+};
+last <- describe(`Key("q"));                 // a string flows into last
+last <- null;                                // and a null: last is [null, string]
+select last { null as _ => "idle", string as s => s }
+\end{lstlisting}
+
+\noindent Nothing is annotated. The parameter \gx{ev} takes its type from the arms
+that take it apart, and a call that passed \gx{`Click} would be refused at the call
+for a missing case. The binding \gx{last} is the union of the two types written to
+it, and the last \gx{select} is held to exactly that: without the write of
+\gx{null} its first arm would be refused as one that nothing reaches. The compiler
+then builds the test of each arm from the type the check routed to it.
+
+\paragraph{What the paper contains.}
+\begin{itemize}
+\item A description of the type system that can be checked against: the meaning of
+types and the relation on decided types (Figure~\ref{fig:holds}), what each
+expression asks of the solver and the solver's rules
+(Figures~\ref{fig:gen} and~\ref{fig:solver}), routing as equations
+(Figure~\ref{fig:route}), and the definition of the type a variable is fixed to.
+Every rule is backed by programs that were run, and each section lists where the
+implementation does more than the rules say.
+\item An account of what the combination expresses and what it gives up, by example
+and against Simple-sub, MLstruct, the set-theoretic languages and Flow
+(Section~\ref{sec:expressive}).
+\item An account of what was hard to build, and why the hard parts follow from the
+combination (Section~\ref{sec:implementation}).
+\item The properties the design is meant to have, stated as conjectures with the
+argument or evidence for each (Section~\ref{sec:conjectures}).
+\end{itemize}
+
+\paragraph{What it does not.}
+There is no soundness proof and no claim of principal types. The rules are a model
+of the regular part of the implementation, which is the larger of the two by far.
+Graphix gives up things its sources have, among them principal types, inferred
+recursive types, width subtyping between written struct types, and intersection
+types; Section~\ref{sec:expressive} lists them. Section~\ref{sec:related} places each part against the literature;
+every one of them has a precedent, and what we claim is the combination and what it
+comes to.

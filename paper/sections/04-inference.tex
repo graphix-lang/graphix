@@ -1,0 +1,315 @@
+\section{Inference: cells, bounds and uses}
+\label{sec:inference}
+
+The check keeps, for each unknown type, the types that flow into it and the types it
+flows to, as Simple-sub \citep{Parreaux2020} does for the type system of MLsub
+\citep{DolanMycroft2017}.
+This section gives the solver's state and rules, then the three things Graphix adds
+to that core: uses that wait for a shape, a choice among the members of a written
+union, and predicates.
+
+\subsection{State}
+
+An unknown type is a \emph{cell} $\alpha$. The solver's state gives each cell
+
+\begin{itemize}
+\item $L(\alpha)$, its \emph{lower bounds}: the types of the values that flow into
+it;
+\item $U(\alpha)$, its \emph{upper bounds}: what the program wrote for it, and the
+types it flows to;
+\item $W(\alpha)$, the \emph{uses} that wait on it (Section~\ref{sec:uses});
+\item $\lev(\alpha)$, its \emph{level}: how many generic definitions enclosed the
+code that made it.
+\end{itemize}
+
+\noindent Beside the cells there is one list $H$ of \emph{held choices}
+(Section~\ref{sec:held}). Outside a trial (Section~\ref{sec:held}) bounds are only ever added. Nothing gives a cell a type
+until fixing (Section~\ref{sec:fixing}).
+
+\subsection{What an expression asks}
+
+Each node states its rule as relations between types and as uses.
+Figure~\ref{fig:gen} gives the core cases; $\beta$ is always a fresh cell at the
+current level.
+
+\begin{figure}[t]
+\small
+\begin{tabular}{@{}p{0.27\linewidth}p{0.16\linewidth}p{0.5\linewidth}@{}}
+\toprule
+Expression & Its type & What is asked \\
+\midrule
+$c$ & its base type & \\
+$x$ & & the type of $x$, or a copy of its scheme (Section~\ref{sec:generic}) \\
+\texttt{|}$x$\texttt{|} $e$ & $\fn{\beta}{\tau}$ & $e:\tau$ with $x:\beta$; a written parameter type takes the place of $\beta$ \\
+$e_0$\texttt{(}$e_1$\texttt{)}, \ $e_0:\fn{\sigma}{\rho}$ & $\rho$ & $\tau_1\sub\sigma$ \\
+$e_0$\texttt{(}$e_1$\texttt{)}, \ $e_0:\alpha$, $L(\alpha)=\emptyset$ & $\beta$ & $\alpha\sub\fn{\tau_1}{\beta}$ \\
+$e_0$\texttt{(}$e_1$\texttt{)}, \ otherwise & $\beta$ & the use $\mathit{call}(\tau_1,\beta)$ on $\tau_0$ \\
+\texttt{let} $x$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\beta$ and $x:\beta$; or $x$ gets a scheme (Section~\ref{sec:generic}) \\
+\texttt{let} $x$\texttt{:} $\sigma$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\sigma$ and $x:\sigma$ \\
+$x$ \texttt{<-} $e$ & & $\tau\sub\sigma$, where $x:\sigma$ \\
+\texttt{(}$e_1$\texttt{,} $e_2$\texttt{)} & $(\tau_1,\tau_2)$ & likewise structs and variants \\
+\texttt{[}$e_1$\texttt{,} \ldots\texttt{]} & $\Arr{\beta}$ & $\tau_i\sub\beta$ \\
+$e$\texttt{.}$l$ & $\beta$ & the use $\mathit{field}(l,\beta)$ on $\tau$; likewise $e$\texttt{.}$i$ \\
+$e_1\oplus e_2$ (arithmetic) & $\beta$ & $\tau_1$, $\tau_2$ and $\beta$ are made one type, each below the others; $\beta\sub\texttt{Number}$, and $\beta$ is \texttt{Singleton} \\
+\texttt{\&}$e$, \ \texttt{\&mut} $x$ & $\rf{\tau}$, \ $\rfm{\sigma}$ & where $x:\sigma$; \texttt{\&mut} of any other $e$ is $\rfm{\beta}$ with $\tau\sub\beta$ \\
+\texttt{*}$e$ & $\beta$ & $\tau\sub\rf{\beta}$ \\
+\texttt{*}$e$ \texttt{<-} $e'$ & & the use $\mathit{write}(\tau')$ on $\tau$ \\
+\texttt{never()} & $\bot$ & \\
+\texttt{select} $e_0$ \texttt{\{}$\ldots$\texttt{\}} & $\beta$ & Section~\ref{sec:select} \\
+\bottomrule
+\end{tabular}
+\caption{What the core expressions ask of the solver. $e_i:\tau_i$ throughout, and
+$\beta$ is fresh.}
+\label{fig:gen}
+\end{figure}
+
+Two rows carry the design. An unannotated \gx{let} does not give its name the type
+of its value: the name is a cell, the value flows into it, and so does every later
+write. And a write \gx{x <- e} is one more flow into the cell of \gx{x}. Together
+they give the rule an author holds in their head: \emph{an unannotated binding is
+the union of what the program writes to it}. An annotated binding is exactly its
+annotation.
+
+\begin{lstlisting}
+let x = never(); x <- 1; x <- "s";                  // x is [i64, string]
+select x { i64 as n => 0, string as s => 1 }
+\end{lstlisting}
+
+\subsection{The solver}
+
+Figure~\ref{fig:solver} gives the rules by which a relation $\tau\sub\sigma$ is
+added to the state. \rname{Lower} and \rname{Upper} are Simple-sub's: a new bound is
+recorded and then met with every bound on the cell's other side. Because bounds
+only grow and every lower bound meets every upper bound whichever arrives first,
+these two rules give the same state for any order of arrival.
+
+\begin{figure}[t]
+\small
+\begin{tabular}{@{}lp{0.2\linewidth}p{0.6\linewidth}@{}}
+\toprule
+Rule & To relate & do \\
+\midrule
+\rname{Decided} & $\tau\sub\sigma$, both decided & succeed if Figure~\ref{fig:holds} derives it, else refuse \\
+\rname{Level} & $\tau\sub\alpha$ or $\alpha\sub\tau$, with a cell of $\tau$ deeper than $\alpha$ & first replace $\tau$ by its copy at $\lev(\alpha)$ (Section~\ref{sec:generic}) \\
+\rname{Lower} & $\tau\sub\alpha$ & if $\tau\notin L(\alpha)$: add $\tau$ to $L(\alpha)$; apply each use in $W(\alpha)$ to $\tau$; relate $\tau\sub\upsilon$ for each $\upsilon\in U(\alpha)$ \\
+\rname{Upper} & $\alpha\sub\sigma$ & if $\sigma\notin U(\alpha)$: add $\sigma$ to $U(\alpha)$; relate $\lambda\sub\sigma$ for each $\lambda\in L(\alpha)$ \\
+\rname{Parts} & two types of one constructor & relate the parts as the rule of Figure~\ref{fig:holds} for that constructor does \\
+\rname{UnionL} & $\tau_1\vee\tau_2\sub\sigma$, $\sigma$ no cell & relate $\tau_1\sub\sigma$ and $\tau_2\sub\sigma$ \\
+\rname{UnionR} & $\tau\sub\sigma_1\vee\cdots\vee\sigma_n$, $\tau$ no cell and no union & choose a member (Section~\ref{sec:held}) \\
+\rname{Refuse} & anything else & refuse the program: ``$\sigma$ does not contain $\tau$'' \\
+\bottomrule
+\end{tabular}
+\caption{The solver. The first rule that applies is used. In \rname{Upper}, $\sigma$
+may itself be a cell.}
+\label{fig:solver}
+\end{figure}
+
+A program in which a binding takes an integer and a string is no error under these
+rules: its cell has two lower bounds. An error is a lower bound that meets an upper
+bound it does not fit, in whichever order the two arrive:
+
+\begin{lstlisting}
+let x = never(); x <- "s"; let y: i64 = x; y        // refused
+let x = never(); let y: i64 = x; x <- "s"; y        // refused
+\end{lstlisting}
+
+\noindent A union that reaches a cell is recorded whole, as one lower bound, and is
+split by \rname{UnionL} only when it meets a type that is no cell.
+
+\subsection{Levels and generic definitions}
+\label{sec:generic}
+
+Generic definitions are handled by levels, as in Simple-sub. A cell belongs to the
+definition that was being checked when it was made. A type that reaches a shallower
+cell is first copied out to that cell's level (\rname{Level}): each deeper cell in
+it is replaced by a twin at the shallower level, linked to the original by one
+bound in the direction of the flow. We add a third, invariant, direction to that
+copy, for the target of a writable reference.
+
+\paragraph{Which bindings are generic.}
+Whether a \gx{let} is generic is decided by the text of its value. A function,
+data holding functions, and a read of a generic name are; the result of a call is
+not; and neither is any binding the program writes with \gx{<-} or through
+\gx{&mut} (the value restriction). A recursive definition is monomorphic inside its
+own body, and a function's parameter is one type throughout the body:
+
+\begin{lstlisting}
+let id = |x| x;  (id(1), id("s"))                    // accepted: two instances
+let f = |g| (g(1), g("s"));  f(|x: i64| x)           // refused: g is one function
+\end{lstlisting}
+
+\paragraph{Closing a definition.}
+When the check of a generic definition ends, the cells its type reaches that are
+deeper than the code around it become the \emph{variables} of its scheme. Every
+other cell made since the definition opened is fixed then and there
+(Section~\ref{sec:fixing}). A scheme's variable is never fixed. It keeps its
+bounds, its uses, and whatever checks could not be finished while it stood for
+nothing in particular: a value two members of a union could still take, a cell that
+must be one type, a \gx{select} still waiting for a type, a comparison, a
+predicate.
+
+\paragraph{An instance.}
+A read of a generic name copies the scheme's variables with all of that, and
+shares every cell that belongs to the code around the definition. The code that
+made the copy then meets the copied uses and finishes the copied checks. So a
+function's requirements on its argument are judged at each call without the body
+being checked again:
+
+\begin{lstlisting}
+let f = |a, b| a + b;
+(f(1, 2), f(1.5, 2.5));           // accepted: one numeric type at each call
+f(1, 2.5)                         // refused: cannot compute with [i64, f64]
+\end{lstlisting}
+
+\noindent For the compiler, the definition's check records the type of each node of
+the body, and an instance takes each node's type from that record through the map
+from the definition's variables to its own.
+
+\paragraph{Declared variables.}
+A variable the author writes is treated the other way. Inside its definition it is
+\emph{rigid}: the solver records no bound on it, it has exactly the bound that was
+written (\gx{Any} if none), and a body that needs more is refused with the text to
+write, as in ``write \gx{'a: Number + Singleton}''. At a call it is copied like any
+other variable. Inference is for what was left unwritten.
+
+\subsection{Uses}
+\label{sec:uses}
+
+Some rules need the shape of a type that is not known where the rule is stated:
+\gx{s.x} over a parameter, a call of a function nobody has seen yet, a \gx{select}.
+For these a node puts a \emph{use} on a cell. A use is applied to each decided type
+that reaches the cell as a lower bound, when it arrives (\rname{Lower}). Applied to
+a union, it is applied to every member. Table~\ref{tab:uses} gives the kinds.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lp{0.3\linewidth}p{0.42\linewidth}@{}}
+\toprule
+Use & Arriving type & Effect \\
+\midrule
+$\mathit{field}(l,\beta)$ & a struct with a field $l{:}\,\sigma$ & $\sigma\sub\beta$ \\
+$\mathit{index}(i,\beta)$ & $(\sigma_0,\ldots,\sigma_{n-1})$, $i<n$ & $\sigma_i\sub\beta$ \\
+$\mathit{element}(\beta)$ & $\Arr{\sigma}$ & $\sigma\sub\beta$ \\
+$\mathit{call}(\tau_1,\beta)$ & $\fn{\sigma}{\rho}$ & $\tau_1\sub\sigma$ and $\rho\sub\beta$ \\
+$\mathit{update}(l,\tau,\beta)$ & a struct with a field $l$ & the struct with $l{:}\,\tau$ is below $\beta$ \\
+$\mathit{write}(\tau)$ & $\rfm{\sigma}$ & $\tau\sub\sigma$ \\
+$\mathit{select}(a_1,\ldots,a_n)$ & any & the type is routed down the arms (Section~\ref{sec:select}) \\
+\bottomrule
+\end{tabular}
+\caption{Uses. A type of any other form refuses the program: ``\texttt{i64} has no
+element 0'', ``can't write through a read-only reference''.}
+\label{tab:uses}
+\end{table}
+
+A use that no type has met when its cell is fixed is applied to the type the cell
+is fixed to. Where that is $\bot$ and a type was written for the cell, a field
+read, a position or an update is applied to the written type instead, and its
+result takes its type from there. A use on a scheme's variable is copied with the variable, which is how
+a function that reads a field of its parameter is given a struct with more fields
+than it reads, or two structs that agree on nothing else:
+
+\begin{lstlisting}
+let getx = |s| s.x;
+(getx({x: 1, y: 2}), getx({x: "a"}));        // accepted
+let first = |p| p.0;
+first(3)                                     // refused: i64 has no element 0
+\end{lstlisting}
+
+\noindent This is the mechanism that stands in for width subtyping and for row
+variables. The struct types themselves stay closed
+(Section~\ref{sec:types}).
+
+Not everything that waits is a use. A call of a parameter nothing has reached puts
+the call's own function type on the parameter as an upper bound (the second call row
+of Figure~\ref{fig:gen}), which is how \gx{|f, g| |x| g(f(x))} gets its type with
+no use at all. The postfix \gx{?} and \gx{$} wait on a list of their own until their
+operand is decided enough to say whether it holds an error or a null; that is a
+decision the compiler acts on, so over a generic definition's own variable they are
+refused, with advice to annotate.
+
+\subsection{A union on the right, and held choices}
+\label{sec:held}
+
+An author may write a union anywhere, so the solver must decide which member of a
+union on the right a value on the left goes to (\rname{UnionR}). With exact unions
+that is a real choice: a value sent to the wrong member cannot be moved later. The
+rule is:
+
+\begin{enumerate}
+\item A member is \emph{out} if its outermost form differs from the value's (another
+constructor, another tag, another length), or if a \emph{trial} shows that the
+value cannot fit it as the bounds stand.
+\item If one member is left, the value goes to it. If none is left and the union
+has no open cell, the program is refused.
+\item If more than one is left, the pair is a \emph{held choice}: it goes on the
+list $H$ and is decided during fixing, once the cells involved have their types.
+\end{enumerate}
+
+\begin{lstlisting}
+let pick = |x: [Array<i64>, Array<string>]| x;
+pick([1]);                        // accepted: one member is left
+pick([]);                         // accepted: the empty array is in both
+pick([1, "a"]);                   // refused: no member is left
+let z = never(); let r = pick([z]); z <- 1; r    // accepted: held, then decided by z
+\end{lstlisting}
+
+When a held choice is decided, the values waiting on one union are taken together.
+A value that every remaining member can take, and that nothing decided between, goes
+to each of them, which is sound because such a value is in every one of them. A
+choice still open when the input ends is refused, naming the value, the union, and
+that nothing decided which member. Flow describes the same policy, to ``delay
+trying a branch until a point where we can decide whether the branch will
+definitely fail or succeed'' and otherwise ask for an annotation
+\citep{FlowUnions2016}.
+
+A trial is the one departure from a state that only grows. The solver asks
+whether a relation would hold. In one form the question takes back every bound it
+added, whatever the answer. Inside it a nested choice among members is assumed to
+work, so a yes means only that nothing refuted the relation, and only a no is
+relied on. In the other form the question is the relation itself, tried: a yes
+keeps the bounds and a no takes them back. A no is safe to rely on
+for the same reason the core is order-free: bounds only grow, so a relation the
+present bounds refute stays refuted.
+
+\subsection{Predicates}
+
+Some bounds are not types. \gx{Singleton} says a cell ends as one type and not a
+union; \gx{Ordered} and \gx{NoError} and the names of traits say what its type must
+support; \gx{Concrete} marks the result of a type-directed operation. A predicate
+sits among a cell's upper bounds and is judged against the type the cell is fixed
+to, or at once where it reaches a decided type; on a scheme's variable it is copied to each instance, and on a declared
+variable it must follow from the bounds the author wrote. These are qualified types
+\citep{wadler-blott1989,jones1994book} met with bounds in place of unification.
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item A bound between two cells is stored on one of them, the deeper, and the other
+keeps a note for fixing. The state is the one described; the cost is that a bound
+across a level needs handling of its own wherever a definition is closed or copied.
+\item There are three more kinds of use: for a method call, for the defaulted
+arguments of a call, and the form a \gx{select} takes once it is on a cell. An
+update takes several fields at once, and $\mathit{element}$ also takes
+\gx{bytes}. Comparisons keep a record that is judged when both operand types are
+known.
+\item A use is checked against the shape of a decided upper bound as soon as both
+are on the cell, so a read of a field that a written type lacks is refused before
+anything flows in. Two demands that no value could meet are refused in the same
+way, when the second is recorded, in a function nothing calls as well.
+\item Where a trial of the keeping form is put to several candidates, the first
+that fits is taken, and some refusals are not made inside a trial.
+\item The second call row needs every argument to be positional. A lambda that no
+binding names is one instance. A \gx{let} with an annotation over a generic value
+is itself generic, with the written type as its scheme.
+\item The copy made by \rname{Level} is invariant under the parameters of an
+abstract type as well as under \gx{\&mut}.
+\item A \gx{Singleton} requirement is passed on to the cells that feed its cell.
+\item \rname{UnionR} has special cases for a union with exactly one member that is
+a cell (it takes what the others do not) and for base types (each is taken by the
+member that holds it).
+\item Closing a definition is the rule of Section~\ref{sec:generic} applied in a
+fixed sequence of steps, with further cases for a cell that code outside the
+definition will decide later and for a cell that a scheme's variable feeds.
+\item The solver asks trial questions at about forty places, nearly half of them in
+the code for unions and for fixing.
+\end{itemize}

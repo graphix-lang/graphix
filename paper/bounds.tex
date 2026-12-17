@@ -7,13 +7,12 @@
 \usepackage{microtype}
 \usepackage{amsmath,amssymb}
 \usepackage{stmaryrd}
+\usepackage{mathpartir}
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{enumitem}
 \usepackage{xcolor}
 \usepackage{listings}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.18}
 \usepackage[round]{natbib}
 \usepackage[hyphens]{url}
 \usepackage[colorlinks,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
@@ -34,15 +33,23 @@
 \newcommand{\gx}{\lstinline[style=gx,basicstyle=\ttfamily\small]}
 \newcommand{\file}[1]{\texttt{\small\detokenize{#1}}}
 \newcommand{\sub}{\mathrel{\leq}}
+\newcommand{\Arr}[1]{\mathsf{Array}\langle #1\rangle}
+\newcommand{\fn}[2]{\mathsf{fn}(#1)\to #2}
+\newcommand{\rf}[1]{\&#1}
+\newcommand{\rfm}[1]{\&\mathsf{mut}\,#1}
+\newcommand{\tg}[1]{\texttt{\textasciigrave #1}}
+\newcommand{\den}[1]{\llbracket #1\rrbracket}
+\newcommand{\rname}[1]{\textsc{#1}}
+\newcommand{\lev}{\mathit{lev}}
+\newcommand{\route}{\mathit{route}}
+\newcommand{\fix}{\mathit{fix}}
+\newcommand{\commit}{\texttt{7eb0c1084}}
+\newcommand{\draftnote}[1]{\par\smallskip\noindent\fbox{\parbox{0.96\linewidth}{\small\textbf{Draft note.} #1}}\par\smallskip}
 \setlist{itemsep=0.2em,topsep=0.4em}
 \setlength{\emergencystretch}{2em}
 
-\title{Inference by Bounds in Graphix:\\ A Design and Experience Report}
-\author{Eric Stokes \and Claude\thanks{Claude is an AI model made by Anthropic. The
-work described here ran over many sessions and three Claude models (Fable~5.2,
-Opus~5.5 and Mythos~5.2, by the co-author lines of the commits). Section~\ref{sec:method}
-says who did what. Claude wrote this paper from the project's written record and the
-source at the commit named in Section~\ref{sec:repro}; Eric Stokes reviewed it.}}
+\title{Inference by Bounds with Exact Unions\\ and Types That Are Not Erased:\\ The Graphix Type Checker}
+\author{Eric Stokes \and Claude}
 \date{December 2026}
 
 \begin{document}
@@ -50,17 +57,15 @@ source at the commit named in Section~\ref{sec:repro}; Eric Stokes reviewed it.}
 
 \input{sections/00-abstract}
 \input{sections/01-introduction}
-\input{sections/02-graphix}
-\input{sections/03-background}
-\input{sections/04-model}
+\input{sections/02-language}
+\input{sections/03-types}
+\input{sections/04-inference}
 \input{sections/05-select}
 \input{sections/06-fixing}
-\input{sections/07-method}
-\input{sections/08-validation}
-\input{sections/09-results}
-\input{sections/10-withdrawn}
-\input{sections/11-related}
-\input{sections/12-limits}
+\input{sections/07-expressive}
+\input{sections/08-implementation}
+\input{sections/09-conjectures}
+\input{sections/10-related}
 
 \bibliographystyle{plainnat}
 \bibliography{refs}
