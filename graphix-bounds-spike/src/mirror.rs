@@ -6,7 +6,7 @@
 
 use crate::{
     select::Pat,
-    solve::{Arg, Kind, Solver, Watch},
+    solve::{Arg, Solver, Watch},
     ty::{FnTy, Ty, Var},
 };
 use ahash::AHashMap;
@@ -67,11 +67,6 @@ impl Mirror {
 
     fn skip(&mut self, why: impl Into<String>) {
         self.skipped.get_or_insert_with(|| why.into());
-    }
-
-    /// The program used `what`, which is not replayed.
-    pub fn skipped(&mut self, what: &str) {
-        self.skip(what)
     }
 
     /// The port's verdict on the program: `ok`, `no` and why, or `skip`

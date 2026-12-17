@@ -2720,7 +2720,6 @@ dependencies = [
  "serde",
  "serde_derive",
  "smallvec",
- "tempfile",
  "tokio",
  "triomphe",
 ]
@@ -3318,7 +3317,6 @@ dependencies = [
  "netidx",
  "netidx-core",
  "netidx-value",
- "nohash",
  "parking_lot 0.12.5",
  "poolshark",
  "proptest",

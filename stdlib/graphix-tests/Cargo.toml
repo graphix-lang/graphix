@@ -9,17 +9,9 @@ publish = false
 slow-tests = []
 
 [dependencies]
-bytes = { workspace = true }
-anyhow = { workspace = true }
-arcstr = { workspace = true }
-chrono = { workspace = true }
-nohash = { workspace = true }
-ahash = { workspace = true }
-graphix-compiler = { version = "0.9.0", path = "../../graphix-compiler" }
 graphix-package = { version = "0.9.0", path = "../../graphix-package" }
 graphix-package-args = { version = "0.9.0", path = "../graphix-package-args" }
 graphix-package-core = { version = "0.9.0", path = "../graphix-package-core" }
-immutable-chunkmap = { workspace = true }
 graphix-package-array = { version = "0.9.0", path = "../graphix-package-array" }
 graphix-package-http = { version = "0.9.0", path = "../graphix-package-http" }
 graphix-package-json = { version = "0.9.0", path = "../graphix-package-json" }
@@ -35,20 +27,27 @@ graphix-package-pack = { version = "0.9.0", path = "../graphix-package-pack" }
 graphix-package-list = { version = "0.9.0", path = "../graphix-package-list" }
 graphix-package-sqlite = { version = "0.9.0", path = "../graphix-package-sqlite" }
 graphix-package-hbs = { version = "0.9.0", path = "../graphix-package-hbs" }
-rust_xlsxwriter = { workspace = true }
+
+[dev-dependencies]
+ahash = { workspace = true }
+anyhow = { workspace = true }
+arcstr = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+compact_str = { workspace = true }
+dirs = { workspace = true }
+enumflags2 = { workspace = true }
+graphix-compiler = { version = "0.9.0", path = "../../graphix-compiler" }
+immutable-chunkmap = { workspace = true }
+log = { workspace = true }
 netidx = { workspace = true }
 netidx-core = { workspace = true }
 netidx-value = { workspace = true }
 parking_lot = { workspace = true }
 poolshark = { workspace = true }
+proptest = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+sled = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 triomphe = { workspace = true }
-
-[dev-dependencies]
-compact_str = { workspace = true }
-log = { workspace = true }
-dirs = { workspace = true }
-proptest = { workspace = true }
-sled = { workspace = true }
-enumflags2 = { workspace = true }

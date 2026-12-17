@@ -12,12 +12,6 @@ readme = "../README.md"
 categories = ["network-programming", "compilers", "gui"]
 exclude = ["book", "../book"]
 
-[profile.release]
-codegen-units = 1
-opt-level = 3
-lto = true
-debug = false
-
 [[bin]]
 name = "graphix"
 path = "src/main.rs"

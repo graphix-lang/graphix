@@ -578,7 +578,7 @@ impl Solver {
                     .map(|(_, target)| target.clone())
                     .collect();
                 let lvl = self.level(a);
-                let mut same = |s: &mut Self, target: &Ty| -> Result<()> {
+                let same = |s: &mut Self, target: &Ty| -> Result<()> {
                     let target = s.instantiate(target, 0, lvl);
                     s.constrain(a, &target)?;
                     s.constrain(&target, a)
