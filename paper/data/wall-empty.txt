@@ -1,0 +1,11 @@
+# tools/wall.py on the empty program (`0`), 2026-12-17, load average about 55
+# (other work on all cores): real-time priority, CPUs 8-15, 21 runs in turn.
+old    median  76.4 ms  min  73.2  max  82.9
+merge  median  88.1 ms  min  84.4  max  90.5
+dec01  median 122.1 ms  min 117.6  max 126.4
+tip    median 143.2 ms  min 137.8  max 151.3
+# The same four binaries earlier that day on an idle machine, plain priority,
+# pinned to the same CPUs, 21 runs (and a run of 15 before it):
+#   old 43.2 (41.5)   merge 52.3 (51.6)   dec01 74.9 (73.3)   tip 84.8 (82.3)
+# data/cost.tsv's wall column includes the measuring wrapper (systemd-run, perf,
+# timeout), about 15 to 25 ms, and is not used in the paper.

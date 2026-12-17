@@ -1,0 +1,18 @@
+refused before, accepted now: 145
+    37  a value that two members of a union could take
+    20  a pattern that tests or binds inside a declared type variable
+     5  a pattern that matches more than one member of a union
+     6  a union of a signature's own type variables
+     4  the operand of ? or $ not decided where it is written
+     3  a comparison of a union with a member, or across numeric types
+    11  arithmetic and predicates on an inferred variable
+     8  the order of use, type and module statements
+    42  a second type for one binding or variable
+     9  other
+accepted before, refused now: 24
+     6  a select arm that nothing reaches
+     5  a name bound over Any is an Any
+     3  a written variable has exactly the bound written
+     3  a type-directed read of which no type is asked
+     3  a test that names a declared variable
+     4  other

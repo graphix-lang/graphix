@@ -1,0 +1,22 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 60
+#
+# Samples: 8K of event 'cycles:u'
+# Event count (approx.): 37455227207
+#
+# Children      Self  Symbol                                                                                                                
+# ........  ........  ......................................................................................................................
+#
+    96.59%     0.03%  [.] <graphix_types::typ::bounds::Solving>::generalize_in                                                              
+    96.19%     0.00%  [.] <graphix_types::typ::bounds::Solving>::quantify_in                                                                
+    91.92%     0.06%  [.] <graphix_types::typ::bounds::Solving>::given_late                                                                 
+    85.12%    85.06%  [.] <graphix_types::typ::tvar::TVar>::cell_addr                                                                       
+    84.57%     0.03%  [.] <graphix_types::typ::bounds::Solving>::given_late::{closure#0}                                                    
+    51.68%     0.00%  [.] <graphix_compiler::traits::Node>::typecheck0                                                                      
+    50.88%     0.04%  [.] <graphix_compiler::node::bind::Bind as graphix_compiler::traits::Update>::typecheck0                              
+    50.20%     0.01%  [.] <graphix_compiler::node::lambda::Lambda as graphix_compiler::traits::Update>::typecheck0                          
+    49.20%     0.00%  [.] <graphix_compiler::node::lambda::gate::DefGate>::close                                                            
+    49.18%     0.00%  [.] graphix_types::typ::bounds::with::<core::result::Result<(), anyhow::Error>, <graphix_compiler::node::lambda::gate:
+    48.93%     0.00%  [.] <graphix_compiler::ctx::CompileCtx>::in_boundary::<core::result::Result<(), anyhow::Error>, <graphix_compiler::nod

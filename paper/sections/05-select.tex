@@ -1,0 +1,170 @@
+\section{Select as routing}
+\label{sec:select}
+
+A language with unions needs a way to take them apart, and the type of a name inside
+an arm should be narrower than the type of the value matched. The set-theoretic
+languages get this from type difference, MLstruct from negation types, and occurrence
+typing \citep{TobinHochstadtFelleisen2008,TobinHochstadtFelleisen2010} from propositions about variables. This was the
+stage at which we expected the prototype to fail (Section~\ref{sec:method}). It did
+not, because under bounds narrowing is not an operation on a variable's type at all.
+It is a matter of which values flow where. The shape is that of cubiml's match
+\citep{Grosse2020Part3}, one use built from all the arms
+(Section~\ref{sec:background-practice}); what follows is what that shape needed to
+carry Graphix's patterns.
+
+\subsection{One use}
+
+The select node checks its scrutinee, then for each arm lowers the pattern to a small
+tree whose leaves are the cells of the names the arm binds, checks the guard and the
+body with those names still undecided, and makes the body's type flow into the
+select's result. Then it registers the list of arms on the scrutinee as one use.
+From then on, each decided type that reaches the scrutinee is \emph{routed}:
+
+\begin{enumerate}
+\item The type is flattened into the members of its union.
+\item The arms are visited in order. An arm is shown the members it could match, and
+for each computes two types: the \emph{part} its pattern admits and the \emph{rest}.
+\item An arm without a guard takes its members out of the remainder and puts each
+rest back. The next arm sees the remainder.
+\item After the last arm the remainder must be empty, or the program is refused:
+``missing match cases: nothing matches \ldots''. A remainder that still holds an
+undecided part waits (Section~\ref{sec:select-undecided}).
+\item Each name gets, as one lower bound, the union of the parts routed to it.
+\end{enumerate}
+
+\noindent Take
+
+\begin{lstlisting}
+|x: (bool, [i64, null])| select x {
+  (true, _) => 0,
+  (bool, i64) as (false, n) => n,
+  (bool, null) as (false, _) => 1
+}
+\end{lstlisting}
+
+\noindent The first arm takes \gx{(true, [i64, null])} and leaves
+\gx{(false, [i64, null])}. The second arm's test admits \gx{(false, i64)} of that and
+leaves \gx{(false, null)}; its \gx{n} receives \gx{i64}. The third arm takes the
+remainder, nothing is left, and every arm was reached.
+
+So the type of \gx{n} is not computed by narrowing \gx{x}. The name \gx{n} is a cell
+like any other, the select is one of the things that flow into it, and its type is
+the union of what arrived, by the ordinary rule of Section~\ref{sec:fixing}. A second
+type reaching the scrutinee later is routed in the same way and adds a second lower
+bound. Nothing is retracted.
+
+\subsection{The rest, without negation types}
+
+The rest of a type after a pattern is always an ordinary type or a union of them. For
+a product (a tuple, a struct, a variant's payload) the part is taken component by
+component, and the rest is the union of the products in which one component fails and
+those before it pass. For primitive types it is arithmetic on a bit set.
+
+Some remainders are not types an author could write: the \gx{false} half of
+\gx{bool}, the arrays whose length is not among those already taken, the arrays of
+exactly three elements whose first element an earlier arm did not take. For five such
+cases the solver uses marker types of its own inside one routing. No author can write
+one, and they are erased from every type that leaves routing: a name's bound, the
+type shown in a message, the test the compiler builds. The price is that a message
+can say more than is missing. In
+
+\begin{lstlisting}
+|x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(Array<i64>) as `A(a) => 2 }
+\end{lstlisting}
+
+\noindent only \gx{`A(false)} is unmatched, and the refusal says ``nothing matches
+\gx{`A(bool)}''.
+
+The split is exact for primitive types, \gx{bool}, \gx{null}, unions, products,
+errors, and array patterns of an exact length below 64. Elsewhere it keeps too much. A
+literal other than \gx{null} takes nothing out, so \gx!select x { 0 => a, 1 => b }!
+over an \gx{i64} is always missing cases; a guarded arm takes nothing out; an array's
+element type is taken whole or not at all, and an array pattern with an open tail
+whose element can fail takes nothing out, so that
+
+\begin{lstlisting}
+|x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2 }
+\end{lstlisting}
+
+\noindent is refused for missing cases though its arms cover every array; and from
+64 union members, or 16 in one component, the rest of a product in which more than one
+component can fail is the whole product. As we read the code, every approximation errs
+toward a larger rest or a larger part. That can add a refusal, widen a name, or leave
+a dead arm unreported (a fourth arm \gx{_ => 3} on the select above is demanded,
+though no value reaches it). It cannot hide a value from an arm. We have not proved
+that.
+
+\subsection{A test is the run-time test}
+
+A written test such as \gx{Array<string> as xs} is compiled to a test on the value.
+The check models what that test can tell, not the set the written type denotes. Two
+references have one run-time form, so a reference passes a test for any reference
+type, with the type it had. The name is bounded above by the written type, and the
+mismatch between the two is the refusal:
+
+\begin{lstlisting}
+|x: [&i64, &string]| select x { &i64 as r => 0, &string as s => 1 }
+    // refused: this pattern can't tell &i64 from &[i64, string]: both have the same
+    //   runtime form; wrap them in distinct variants
+\end{lstlisting}
+
+\noindent A test may not name a function type at all, for the same reason. An array
+is the other case: the test looks at every element, so of an \gx{Array<i64>} a test
+for \gx{Array<string>} passes only the empty array, the name gets the array of no
+element type, and nothing is refused.
+
+In the other direction, the compiler takes each arm's run-time test \emph{from} the
+check. For an arm with no written test it is the fixed union of everything routed to
+the arm. A comment at the place where the test is run states the contract: ``The
+checker narrows the arm's binds by exactly this, so a value that fails it is never
+delivered to them''.
+
+\subsection{A scrutinee that is not yet decided}
+\label{sec:select-undecided}
+
+Because routing happens when a type arrives, a select needs nothing special for a
+scrutinee whose type is not known where the select is written.
+
+\emph{A binding written later.} The types arrive when the writes are checked, and
+are routed then. Dead arms are judged once, when the input ends: an arm is dead if no
+type that reached the scrutinee during the whole input gave it a part.
+
+\begin{lstlisting}
+let v = never();
+let z = select v { `J => 1, `M => 2 };
+v <- `J;        // refused: pattern `M will never match: nothing reaches it
+\end{lstlisting}
+
+\noindent The old checker accepted programs of this shape, and a dead arm is the
+commonest reason the new one refuses a program the old one took
+(Section~\ref{sec:results}). The cure is to declare what the binding may hold,
+\gx{let v: [`J, `M] = never()}.
+
+\emph{A parameter.} If no arm is guarded or takes everything, the union of what the
+arms admit becomes the parameter's upper bound, so \gx!|x| select x { `J => 1, `M => 2 }! takes a \gx{[`J, `M]}. The select itself stays on the parameter's cell as a
+use, and is copied with the cell at each call: the argument's type is routed down the
+copy, and a call that passes \gx{`K} is refused for a missing case at the call. The
+arm bodies are not checked again.
+
+\emph{A part not yet decided.} If a pattern would look \emph{into} a part of the
+arriving type that is still an open cell, the type waits. Fixing pays it: the cells
+the patterns look into are fixed, the names they bind are left open, and the type is
+routed.
+
+\subsection{No search, and how much code}
+
+Routing does not search. Arms are taken in order, alternatives of an or-pattern in
+order, members of a union each alone, and no arm is reconsidered. The stop conditions
+we set for the prototype, negation types the author would see or a search over
+alternatives, were not met then, and routing still visits each arm once. The select
+code now asks the solver a trial question in three places (whether one member of a
+union absorbs another), and elsewhere the solver does try alternatives, one after
+another, and keeps the first that works (Sections~\ref{sec:model-unions}
+and~\ref{sec:fixing}).
+
+It is not small. The algorithm above is perhaps 150 lines. The select code is 4,274
+lines, and most of it is a table of cases: what a run-time test can and cannot tell,
+the five marker types, declared variables and abstract types, and limits that keep
+the cost linear in the size of a union. It should be read as one algorithm for the
+regular part of the type language and a rule for each irregular part, and not as an
+implementation of set difference.

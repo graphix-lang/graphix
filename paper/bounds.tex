@@ -1,0 +1,71 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{libertine}
+\usepackage[varqu,scaled=0.95]{inconsolata}
+\usepackage[letterpaper,margin=1.15in]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{stmaryrd}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[round]{natbib}
+\usepackage[hyphens]{url}
+\usepackage[colorlinks,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+
+\lstdefinestyle{gx}{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true,
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  xleftmargin=1.5em,
+  aboveskip=0.6em,
+  belowskip=0.6em,
+}
+\lstset{style=gx}
+\newcommand{\gx}{\lstinline[style=gx,basicstyle=\ttfamily\small]}
+\newcommand{\file}[1]{\texttt{\small\detokenize{#1}}}
+\newcommand{\sub}{\mathrel{\leq}}
+\setlist{itemsep=0.2em,topsep=0.4em}
+\setlength{\emergencystretch}{2em}
+
+\title{Inference by Bounds in Graphix:\\ A Design and Experience Report}
+\author{Eric Stokes \and Claude\thanks{Claude is an AI model made by Anthropic. The
+work described here ran over many sessions and three Claude models (Fable~5.2,
+Opus~5.5 and Mythos~5.2, by the co-author lines of the commits). Section~\ref{sec:method}
+says who did what. Claude wrote this paper from the project's written record and the
+source at the commit named in Section~\ref{sec:repro}; Eric Stokes reviewed it.}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\input{sections/00-abstract}
+\input{sections/01-introduction}
+\input{sections/02-graphix}
+\input{sections/03-background}
+\input{sections/04-model}
+\input{sections/05-select}
+\input{sections/06-fixing}
+\input{sections/07-method}
+\input{sections/08-validation}
+\input{sections/09-results}
+\input{sections/10-withdrawn}
+\input{sections/11-related}
+\input{sections/12-limits}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\appendix
+\input{sections/a-repro}
+
+\end{document}

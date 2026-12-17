@@ -1,0 +1,100 @@
+\section{Graphix, and who reads its types}
+\label{sec:graphix}
+
+A Graphix program is a graph. Every expression is a node, a node computes again when
+something it reads changes, and \gx{x <- e} writes the value of \gx{e} into \gx{x} for
+the next cycle, which is the only way to make a loop. This paper needs little of that.
+What it needs is the type language and what the compiler does with it.
+
+\paragraph{Types.}
+Types are structural: tuples, structs, arrays, maps, lists, functions, references
+(\gx{&T} read-only, \gx{&mut T} writable), variants written with a backtick, and
+unions written in square brackets. A union may hold anything, tagged or not:
+
+\begin{lstlisting}
+type Shape = [`Circle(f64), `Rect({w: f64, h: f64})];
+let area = |s: Shape| select s {
+  `Circle(r) => 3.14159 * r * r,
+  `Rect({w, h}) => w * h
+};
+let show = |v: [i64, Array<string>, null]| select v {
+  i64 as n => "number [n]",
+  Array<string> as xs => "[array::len(xs)] strings",
+  null as _ => "nothing"
+};
+let n: i64 = str::parse("42")$;
+\end{lstlisting}
+
+\noindent A \gx{select} must cover every value that can reach it and may have no arm
+that nothing reaches. Its patterns are deep, an arm may carry a guard, and an arm may
+test a type, as \gx{Array<string> as xs} does. That test happens at run time, on the
+value: there are no class tags to switch on, and for an array the test looks at the
+elements. The last line shows the other feature that matters here. \gx{str::parse}
+has the type \gx{fn<'b: Concrete>(s: string) -> Result<'b, ..>} and decides what to
+parse by reading, at run time, the type its result was given; the postfix \gx{$} then
+drops the error case. We call such an operation \emph{type-directed}. Parsers,
+decoders and casts are all of this kind.
+
+Parameters need no annotations, generic functions are inferred, and a \gx{let} whose
+value is a function is generic. An author may also declare type variables and bounds
+on them (\gx{'a: Number}), and the check then holds the body to exactly what was
+declared.
+
+\paragraph{The pipeline.}
+The compiler parses a program to a syntax tree and builds one node for each
+expression. Each node kind states its own typing rule against the solver; that pass
+over the nodes is \emph{the check}, and when it ends every type variable the program
+made has been given one type. A second pass, elaboration, then lets each node take
+its decisions from the types, and a third fuses pure parts of the graph and compiles
+them with Cranelift. A function's body is checked once, where it is defined. Each
+call builds its own copy of the body's nodes, and those take their types from a table
+the definition's check recorded, with the definition's variables replaced by the
+call's; the solver is not run over the body again.
+
+Each input to the interactive shell, each script and each module loaded at run time is
+checked alone, and its variables are given their types when it ends. A later input
+may read them and may not change them.
+
+\paragraph{Who reads a decided type.}
+In most languages with inferred types, the types can be erased once the check has
+passed. Table~\ref{tab:readers} lists what is decided from a type in Graphix after
+the check. Beside those, each node's type is stored in the image the shell caches to
+start a program quickly, served to the editor by the language server, and shown by
+the debugger; a value that arrives from the network is admitted to a typed variable
+by testing it against the variable's type; and the test harness holds the value of
+every test program to its static type.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}p{0.63\linewidth}p{0.3\linewidth}@{}}
+\toprule
+Decision taken from a type & When \\
+\midrule
+The position of a struct field (or a lookup by name, where members of a union disagree) & elaboration \\
+Whether \texttt{?} and \texttt{\$} take off an error or a null & the check, or elaboration \\
+The run-time test of each \texttt{select} arm & elaboration \\
+Which function a call binds to, and which implementation of a trait & elaboration \\
+What a type-directed operation makes & elaboration \\
+How a cast reads its source & elaboration, run time \\
+How \texttt{==} and \texttt{<} compare two values & first run \\
+How a value is printed inside a string & run time \\
+The machine representation in compiled code (scalar, array, struct, variant, boxed) & fusion \\
+\bottomrule
+\end{tabular}
+\caption{What Graphix decides from an inferred type after the check has ended.}
+\label{tab:readers}
+\end{table}
+
+So a type variable that is still open when the check ends is a compiler failure, a
+variable given the wrong one of two sound types changes what the program does, and
+``the check accepted it and the build then refused it'' is a class of bug that a
+language with erased types does not have. Section~\ref{sec:validation} counts how
+often we hit it.
+
+\paragraph{The relation over decided types.}
+Many of the readers above ask whether one decided type holds another: the JIT when
+it lowers a call, a cast, the admission of an outside value. That question needs no
+solver. It is answered by a relation of its own over types with no open variable,
+about 1,500 lines, begun fresh during this work
+(Section~\ref{sec:method}), and the solver itself hands a pair to it whenever no
+variable is involved.

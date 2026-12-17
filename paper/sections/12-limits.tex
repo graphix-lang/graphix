@@ -1,0 +1,77 @@
+\section{Limits, and what is next}
+\label{sec:limits}
+
+\paragraph{No proof.}
+There is no calculus and no theorem here. Soundness rests on the tests of
+Section~\ref{sec:validation}, and those tests found, by our count, 142 problems in
+the checker in three weeks. We do not claim principal types either. Fixing chooses one type where a
+scheme with bounds would keep several, and in the first pair of
+Section~\ref{sec:fixing-order} it chooses differently for the same program written
+two ways.
+
+\paragraph{A printed type is not all the check knows.}
+What a generic definition leaves to its instances (Section~\ref{sec:model-generic})
+does not appear in the type the shell and the editor show for it:
+
+\begin{lstlisting}
+> let area = |s| select s { `Circle(r) => 3.14 * r * r, `Rect(w, h) => w * h }
+> area
+-: fn(s: [`Circle(Any), `Rect(Any, Any)]) -> f64
+> let first = |p| p.0
+> first
+-: fn(p: 'a) -> _
+\end{lstlisting}
+
+\noindent The check is not fooled. The first function refuses \gx{`Circle("s")} and
+\gx{`Circle(2)} and accepts \gx{`Rect(2, 3)} and \gx{`Rect(2.0, 3.0)} side by side,
+and the second refuses \gx{3} for having no element. But an author reading \gx{Any} and
+\gx{_} there is told less than the truth, and in one place something false:
+\gx{area(`Rect(2, 3))} is typed \gx{[i64, f64]} and is 6, an integer, under a
+signature that prints \gx{-> f64}. The printed form has no way yet to show a use.
+
+\paragraph{Order, trials and cost.}
+Three known pairs of programs are judged by the order of their statements
+(Section~\ref{sec:fixing-order}), and one check is not monotone. The solver asks
+trial questions at about forty places, and inside a trial a union choice is assumed
+to work, so each is an argument that has to be made by hand. And at the measured
+commit the check is superlinear for one shape of program
+(Section~\ref{sec:results}). All of these are open as we write.
+
+\paragraph{The description has fallen behind.}
+The design document's table of rules has not grown since December 3 while the solver
+has grown by more than half, several functions it names have moved, and its opening
+summary overstates the fixing rule (a cell with no lower bound takes what is demanded
+of it only if it is type-directed, as one of the document's own rows says). Until this paper, nothing in the repository cited the
+work the checker is built on. Sections~\ref{sec:model} to~\ref{sec:fixing} are
+therefore a reading of the code, made by five passes over the source that were then
+cross-checked by running the examples, and where they say ``about'' a count, it is a
+count by hand.
+
+\paragraph{The record.}
+The account of November comes from notes written at the time. The account of
+December comes from commit messages, some of them a subject line only; nine rounds
+give no count of findings and none states its length. The classification of bugs in
+Table~\ref{tab:bugs} is ours, made after the fact, and a different reader would draw
+some lines elsewhere.
+
+\paragraph{The literature.}
+We read three papers closely before the work, knew a handful of systems by what
+they do, and read the rest after it; we swept no proceedings. Where Section~\ref{sec:related} says we did not find something
+described, that is weak evidence that it is not.
+
+\paragraph{One language, and its own authors.}
+We built one checker for one language and never built the alternatives, so we cannot
+say that an MLstruct-style or a set-theoretic checker would have cost more. One of
+the authors is the model that wrote most of the November code and wrote this paper;
+where a claim could be checked by running something, it was, and the rest should be
+read as the authors' own assessment.
+
+\paragraph{Next.}
+In order: make the check linear again; make the three pairs agree, or else say in the
+language reference where order is allowed to matter; state the schedule of fixing as
+a short set of rules, or find the design in which it is one; print what a generic
+definition leaves to its instances; and bring the design document level with the
+code. The larger question, raised by Figure~\ref{fig:size}, is whether a compiler
+that reads its types can have a fixing step as small as the solver it sits on. We
+do not know. We think the design is right in its parts, and that it is not yet
+simple in its whole.

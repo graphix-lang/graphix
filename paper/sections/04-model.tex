@@ -1,0 +1,199 @@
+\section{The check as built}
+\label{sec:model}
+
+This section and the two after it describe the solver at the commit named in
+Appendix~\ref{sec:repro}: 16,579 lines of Rust outside tests, in ten files. They were
+written from a fresh reading of that source, checked by running the examples, and not
+from the design document, which the code has left behind in places
+(Section~\ref{sec:limits}). We say what the solver does, including where that is less
+tidy than the idea.
+
+\subsection{Cells and the relation}
+
+An unknown type is a \emph{cell}. A cell holds its lower bounds (the types that flow
+into it), its upper bounds (first what the program wrote for it, then what the check
+learned), and the uses that wait on it (Section~\ref{sec:model-uses}). Nothing gives a
+cell a type until fixing (Section~\ref{sec:fixing}).
+
+One relation does the work: \emph{a value of type $a$ may stand where $b$ is wanted}.
+Every node's typing rule is stated with it. When a cell is on either side, the new
+bound is installed and then met with each bound on the cell's other side, as in the
+six lines of Section~\ref{sec:background}. A bound already present is not installed
+twice, and that test is the only memo for cells. The one table of pairs already
+related is for named recursive types, and it lasts for one comparison. Bounds are only
+added. A program in which an unannotated binding takes an
+integer and a string is no error: the binding's cell has two lower bounds.
+
+\begin{lstlisting}
+let x = never(); x <- 1; x <- "s";       // x is [i64, string]
+select x { i64 as n => 0, string as s => 1 }
+\end{lstlisting}
+
+When neither side holds an open cell or a declared variable, the pair goes to the
+relation over decided types (Section~\ref{sec:graphix}). Otherwise the solver takes the two types apart by
+constructor. Arrays, lists, maps, tuples, variants and errors are covariant.
+Functions are contravariant in their parameters and covariant in their result and in
+what they throw, and must agree in arity. A read-only reference is covariant and
+takes a writable one; \gx{&mut T} is invariant. A struct is below another only with
+the same fields: there is no width subtyping in the relation.
+
+\begin{lstlisting}
+let f = |p: {x: i64}| p.x;    f({x: 1, y: 2})     // refused
+let getx = |s| s.x;           (getx({x: 1, y: 2}), getx({x: "a"}))    // accepted
+\end{lstlisting}
+
+\noindent The second line is accepted because \gx{s} is a cell and \gx{s.x} is a use
+of it, which is the next subsection, not because one struct type holds the other.
+
+A named recursive type is unfolded when it meets a type of another shape. A pair met
+again in the same comparison is taken to hold, and after 1,000 expansions of one
+pair of definitions the program is refused with advice to annotate. A \emph{fixed}
+type is never recursive: bounds that would make a cell hold a value of its own type
+are refused as an infinite type, when the cell is fixed or when the definition that
+owns it closes. A scheme's variable is never fixed and may carry a bound that names
+itself: \gx{|x| x(x)} is accepted, and a call of it is refused if the argument would
+need an infinite type.
+
+\subsection{Levels}
+
+Generic definitions are handled by levels, as in Simple-sub: a cell belongs to the
+definition that was being checked when it was made, and a type that reaches a
+shallower cell is first copied out to that cell's level, each deeper cell in it
+replaced by a twin linked to the original by one bound. We added an invariant
+polarity to that copy, for writable references and the parameters of abstract types.
+One representation choice turned out to matter a great deal later: a bound between
+two cells is stored on one of them, the deeper, and the other gets only a note for
+fixing. So an edge that crosses a level needs handling of its own wherever a
+definition is closed or copied.
+
+\subsection{Uses}
+\label{sec:model-uses}
+
+Some rules need the shape of a type that is not known where the rule is stated:
+\gx{s.x} over a parameter, a call of a function nobody has seen yet, a \gx{select}.
+For these a node registers a \emph{use} on a cell. A use is applied to each decided
+type that arrives at the cell as a lower bound, when it arrives; one that nothing met
+is applied to the cell's type when it is fixed. There are ten kinds: a field read, a tuple index, an array
+element, a call, a struct update, a write through a reference, the defaulted
+arguments of a trait method, a method call, and two forms of select. Applied to a
+union, a use is applied to every member, so a field read of a union needs the field
+in each. If the cell ends as the type with no values, an unmet use passes, unless
+it reads a field or an element and something else is asked of the cell, when it is
+judged against that.
+
+\begin{lstlisting}
+let first = |p| p.0;
+first((1, "s"));                  // accepted
+first(3)                          // refused: i64 has no element 0
+\end{lstlisting}
+
+Not everything that waits is a use. A call whose callee is already a function type is
+related at once. A call of a parameter nothing has reached, with positional arguments,
+puts the call's own function type on the parameter as an upper bound, which is how
+\gx{|f, g| |x| g(f(x))} gets its type with no use at all. The postfix \gx{?} and
+\gx{$} strip an error or a null, and which one is a decision the compiler acts on,
+so they are settled where they are written if the operand is decided enough, and
+otherwise wait on a list that fixing pays; over a generic definition's own variable
+they are refused, with the advice to annotate. Arithmetic puts both operands and the
+result on one cell that must end as a single numeric type
+(compare \citealt{Grosse2020Part6}). A comparison relates
+neither operand to the other: each flows into a fresh cell that carries a predicate
+(\gx{Ordered} for \gx{<}), and a record is left that is judged when the types are
+known.
+
+\subsection{Generic definitions and what they leave to their instances}
+\label{sec:model-generic}
+
+Whether a \gx{let} is generic is decided by the text of its value: a function, data
+holding functions, or a read of a generic name is; the result of a call is not, and
+neither is any binding the program writes with \gx{<-} or through \gx{&mut}. A
+recursive definition is monomorphic inside its own body.
+
+When a definition's check ends, the cells its type reaches that are deeper than the
+code around it become the variables of its scheme. Every other cell made since the
+definition opened is fixed then and there. A read of the name copies the scheme's
+variables and nothing else; cells that belong to enclosing code are shared.
+
+A copy is more than a renaming, and this is where the prototype's first design
+failed (Section~\ref{sec:method}). Some checks cannot be finished while a
+definition's variables stand for nothing in particular. The solver writes each one on
+the variables it concerns, as a value of one type, \texttt{Left}, with five cases: a
+value that two members of a union could still take; a cell that must be one type, as
+for arithmetic; a \gx{select} still waiting for a type; a comparison; and predicates
+asked of a type that holds variables. A copy of a variable carries its bounds, its
+uses and these, and the check of the code that made the copy finishes them.
+
+\begin{lstlisting}
+let f = |a, b| a + b;
+(f(1, 2), f(1.5, 2.5));           // accepted: one numeric type at each call
+f(1, 2.5)                         // refused: cannot compute with [i64, f64]:
+                                  //   both operands must be one numeric type
+\end{lstlisting}
+
+A variable the author declares is treated the other way. Inside its definition it is
+rigid: the solver records no bound on it, it has exactly the bound that was written,
+and a body that needs more is refused with the text to write, as in ``write
+\gx{'a: Number + Singleton}''. Inference is for what was left unwritten.
+
+For the compiler, the definition's check records the type of each node of the body
+in a table (the few nodes with no row check themselves again). An instance takes each node's type from its row, through a map from the
+definition's cells to its own. Where the check already fixed every copy a read made,
+that map is the read's; otherwise a small solve over the function's signature alone
+finds it, and that solve also happens at run time when a function value is first
+called somewhere the check could not trace.
+
+The rule in the second paragraph is two sentences in the source. The function that
+applies it has, by our count, nineteen steps in a fixed order, and around the rule we
+count fourteen further situations: a cell that code outside the definition will give
+a type later, a cell that a scheme variable feeds (it becomes a variable too), checks
+that only an instance can finish, and others. Two of the steps, and one more at each
+copy, exist only to keep schemes small. The file is 2,473 lines.
+
+\subsection{Unions and held choices}
+\label{sec:model-unions}
+
+Unions are exact, with one exception: two read-only references have one run-time
+form and no test can tell them apart, so \gx{[&i64, &string]} is the same type as
+\gx{&[i64, string]}. Writable references, and every type a test can look into, stay
+apart. An author may write a union anywhere, so the solver has to decide
+which member of a union on the right a value on the left goes to. A member is out if
+its outermost shape differs, or if a trial shows the value cannot fit it as the
+bounds stand. If one member is left the value goes to it. If more than one is left
+the pair is a \emph{held choice}: it goes on a list, and fixing pays it when the
+types involved have been decided. There the values waiting on one union are taken
+together; a value that every remaining member can take, and that nothing decided
+between, goes to each of them; and a choice still open at the end is refused,
+naming the value, the union, and that nothing decided which member.
+
+\begin{lstlisting}
+let pick = |x: [Array<i64>, Array<string>]| x;
+pick([]);                         // accepted: the empty array is in both members
+pick([1, "a"])                    // refused: [Array<i64>, Array<string>] does not
+                                  //   contain Array<[i64, string]>
+\end{lstlisting}
+
+There are no intersection types and no negation types. A cell that is asked to be two
+things and is given no value is not their intersection; it is refused where the
+solver sees that no value could be both (Section~\ref{sec:fixing}), and
+Section~\ref{sec:fixing-order} has a case it misses.
+
+The trial in the paragraph above is the one mechanism here that breaks with
+Simple-sub's discipline. The solver can ask whether a relation would hold, and take
+back every bound the question added; there is also a form that keeps the bounds when
+the answer is yes. It asks at about forty places, nearly half of them in the code for
+unions and in fixing.
+Inside a trial the relation is weaker than outside: a union choice the shapes do not
+settle is assumed to work. So a yes is a maybe, and only a no is relied on. The
+discipline was to record every bound and let them meet, and
+Section~\ref{sec:fixing-order} shows that the trial is one of the places where the
+order of a program's statements can still be seen.
+
+\subsection{Predicates}
+
+Some bounds are not types. \gx{Singleton} says a cell ends as one type and not a
+union; \gx{Ordered}, \gx{NoError}, and the names of traits say what its type must
+support; \gx{Concrete} and \gx{Function} mark the result of a type-directed
+operation. They sit among a cell's upper bounds and are judged against the type the
+cell is fixed to, most of them once, when the input ends; on a declared variable they
+are judged when a bound arrives. \gx{Number} is not one of these: it is the union of
+the numeric types.

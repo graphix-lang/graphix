@@ -1,0 +1,153 @@
+\section{Background: what we started from}
+\label{sec:background}
+
+The check stands on a line of work usually called \emph{algebraic subtyping}, and
+this section says what we took from it and where it stopped fitting. We quote the
+papers, since the differences are in the details. Section~\ref{sec:background-practice} names three precedents from practice that the
+design also started from, and Section~\ref{sec:related} places the result against a
+wider literature, most of which we read only after the checker was built.
+
+\subsection{Bounds in place of bindings}
+
+A checker in the Hindley--Milner tradition \citep{milner1978,damas-milner1982} gives each
+unknown type one binding and unifies. With subtyping that is not enough: a variable that
+meets \gx{i64} and later \gx{string} must either be refused, or remember both.
+MLsub \citep{DolanMycroft2017,Dolan2016} showed that ML-style inference with subtyping
+has principal types if the types form a suitable lattice, and
+\citet{Parreaux2020} recast the algorithm in a form anyone can implement. In his
+Simple-sub, ``the state of a type variable is simply given by all the bounds that are
+recorded for it'', two lists, and inference is ``to find all subtyping constraints
+entailed by a given program, and to propagate these constraints until they reach type
+variables, which we can constrain by mutating their recorded bounds''. The heart is six
+lines:
+
+\begin{lstlisting}
+case (Variable(lhs), rhs) =>
+  lhs.upperBounds = rhs :: lhs.upperBounds
+  lhs.lowerBounds.foreach(constrain(_, rhs))
+case (lhs, Variable(rhs)) =>
+  rhs.lowerBounds = lhs :: rhs.lowerBounds
+  rhs.upperBounds.foreach(constrain(lhs, _))
+\end{lstlisting}
+
+A new bound is recorded and then met with every bound on the other side. Because bounds
+only grow and every lower bound meets every upper bound whichever arrives first, the
+verdict does not depend on the order the program's constraints arrive in. That property
+is what we wanted most (Section~\ref{sec:method}).
+
+Let-polymorphism is handled by \emph{levels}: variables made while checking a
+definition get a deeper level, and a deeper type that would be recorded as a bound of a
+shallower variable is first copied to that level, by a function the paper calls
+\texttt{extrude}, ``duplicating type structures as needed''. A use of a generic name
+copies the variables above its level. We kept all of this, under the same names.
+
+\subsection{Where the line stops for us}
+\label{sec:background-gaps}
+
+Three things about Graphix do not fit.
+
+\paragraph{Unions where a value is taken.}
+MLsub's inference works on \emph{polar} types: unions describe outputs and
+intersections describe inputs. Simple-sub states the consequence for the programmer:
+``in MLsub, one cannot express the type of a function which takes `either an integer or a
+string': type $\mathit{int} \sqcup \mathit{string} \to \tau$ is illegal because it has the
+$\mathit{int} \sqcup \mathit{string}$ union in negative position''
+\citep[\S2.4.2]{Parreaux2020}. In Graphix that type is the ordinary way to write a
+function, and \gx{select} (Section~\ref{sec:select}) is how its body takes the two
+cases apart.
+
+\paragraph{Unions of types with one constructor.}
+MLstruct \citep{ParreauxChau2022} lifts the polarity restriction by adding negation
+types and a Boolean algebra over them, and it types pattern matching on class tags. It
+keeps principal types with a few subtyping rules that, as the authors say, ``do not
+follow from a set-theoretic interpretation'', and under them some unions are inexact:
+``List[Int] $\lor$ List[Str] is identified with List[Int $\lor$ Str]. Again, to
+distinguish between these two, one should prefer the use of class-tagged unions or,
+equivalently, proper sum types'' (\S2.3.2). As we read the calculus, this costs MLstruct
+nothing in safety, because a pattern there tests a value's class and nothing inside it,
+so no program can observe the difference. A Graphix program can. A select arm may test
+\gx{Array<i64> as xs}, and the test looks at every element at run time, so
+\gx{[Array<i64>, Array<string>]} and \gx{Array<[i64, string]>} are different types
+with different values, and a checker that merged them would let a mixed array into an
+arm compiled for integers. Graphix's patterns are also deep, where the MLstruct
+calculus has no nested patterns and no guards.
+
+\paragraph{A compiler that reads the types.}
+Neither MLsub nor MLstruct says what a compiler does with an inferred type. Both papers
+are silent on it; their evaluation rules never consult a static type, and what inference
+returns is a type scheme whose variables still carry bounds. Graphix's two engines read
+types to choose run-time tests, field positions and machine representations
+(Section~\ref{sec:graphix}), so every variable must end as one type, by a rule that a
+programmer can predict. Dolan's thesis argues against exactly this reading of
+variables: ``By quantifying over ground types to interpret statements about type
+variables, we assume a closed world of types'' \citep[\S1.4]{Dolan2016}. We take the
+closed-world position on purpose, once per top-level input, and
+Section~\ref{sec:fixing} is about what it cost.
+
+Grosse, from whose tutorial we took the shape of our \gx{select}
+(Section~\ref{sec:background-practice}), states the case against as a rule: ``Do not
+include static type inference in your runtime execution model''
+\citep{Grosse2025Errors}. His earlier account of why reads, from where we stand, as a
+forecast: ``The static type system is part of the runtime semantics. In especially bad
+(but nevertheless common) cases, even knowing the type system is not enough - you need
+to know the precise implementation details of the compiler to understand which types
+it will infer and hence what the code will do'' \citep{Grosse2020Part14}. Graphix goes
+against that advice with its eyes open, because its engines need the types, and
+Section~\ref{sec:fixing-order} has an example of exactly what he describes.
+
+\subsection{The other line: set-theoretic types}
+
+Semantic subtyping \citep{FrischCastagnaBenzaken2008} and the languages built on it
+have the type algebra Graphix wants: unions are exact, patterns are deep, and each arm
+of a match is typed by what earlier arms left \citep{Benzaken_2003,Castagna2023Programming}.
+What that line pays for it is in inference. \citet{Castagna_2016} put the scrutinee of a
+match on an inference variable, and solve by \emph{tallying}, where ``while unification
+admits principal solutions, tallying does not''; the later reconstruction for dynamic
+languages says of itself, ``Backtracking is inherent to our algorithm''
+\citep{CastagnaLaurentNguyen2024}. And where types decide behaviour, as in polymorphic
+CDuce, the authors note that ``the semantics is deterministic but implementation
+dependent'' \citep{CastagnaNguyenXuAbate2015}, because inference chooses one of several
+sound instantiations. For a compiler we wanted a single stated rule.
+
+\subsection{Three precedents from practice}
+\label{sec:background-practice}
+
+The study that proposed the work (Section~\ref{sec:method}) said a Graphix design
+would be Simple-sub's core and a few things of its own, and that each had a precedent
+in practice and none a proof. Three of them shaped what we built.
+
+\emph{A match as one use.} Grosse's cubiml is a tutorial implementation of algebraic
+subtyping, written up as a series of posts. It types a match by building one
+\emph{usage} from all the arms and letting the scrutinee's type flow into it: ``we
+pass the list of pairs we created to \texttt{engine.case\_use} to create a giant case
+usage type, and add a flow constraint from the type of the input to that usage''
+\citep{Grosse2020Part3}. Each arm there tests one tag. The proposal for Graphix was
+``narrowing as one deferred constraint, the way cubiml's match node works'', and
+Section~\ref{sec:select} is that node grown to ordered arms, deep patterns, guards and
+exact unions. The same series sketches, as ``a horrible hack'' its author chose not to
+build, a use that remembers the type constructor of the first value to reach it and
+refuses a different one \citep{Grosse2020Part6}; our arithmetic
+(Section~\ref{sec:model-uses}) is a relative of it.
+
+\emph{A union choice that waits, or is refused.} Flow keeps
+\texttt{Array<number> | Array<string>} apart from the array of the union, and where a
+value could go to more than one member it waits until it can tell, and otherwise asks
+for an annotation \citep{ChaudhuriVekrisGoldmanRochLevi2017,FlowUnions2016}.
+Graphix's old checker already refused such a value; the new one holds the choice
+first (Section~\ref{sec:model-unions}).
+
+\emph{One type from a variable's bounds.} The Kotlin specification states, for the
+variables of one call, the rule we apply to every variable of an input: ``For a
+variable with a pull-up constraint, the solution is the least upper bound of all
+lower bounds for this variable'', and for one with a push-down constraint ``the
+greatest lower bound of all upper bounds'' \citep{KotlinSpec}.
+
+So the starting position, in November 2026, was this: take Simple-sub's solver; keep
+Graphix's exact unions, deep patterns and written union types from the set-theoretic
+side; and find out whether pattern matching and a final choice of one type per variable
+could be added without negation types in what the programmer sees and without a search
+over alternatives. Those two conditions were written down beforehand as the reasons to
+stop (Section~\ref{sec:method}). Pattern matching needed neither
+(Section~\ref{sec:select}). The final choice of a type needs some of the second:
+where several types are asked of one variable, the solver tries candidates in a fixed
+order (Section~\ref{sec:fixing}).

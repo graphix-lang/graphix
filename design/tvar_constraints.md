@@ -315,3 +315,34 @@ its scheme variable's name: `GRAPHIX_BOUNDS_DEBUG=cells` adds each line's cells 
 their address, level and whether each is quantified (`Q`), a copy (`C`) or bound (`B`).
 `GRAPHIX_ELAB_AUDIT=1` reports a build refusing what the check accepted,
 which is a checker bug.
+
+## Sources
+
+The check is built from published work. `paper/` has the long form, what was taken
+from each and what was not, and the bibliography (`paper/refs.bib`).
+
+- **Bounds on a variable, levels, `extrude`:** Parreaux, *The Simple Essence of
+  Algebraic Subtyping* (ICFP 2020), after Dolan and Mycroft, *Polymorphism,
+  Subtyping, and Type Inference in MLsub* (POPL 2017), and Dolan, *Algebraic
+  Subtyping* (thesis, Cambridge, 2016).
+- **Structural types over that solver:** Parreaux and Chau, *MLstruct* (OOPSLA
+  2022). Not taken: its union of two types of one constructor is the constructor
+  of the union, and its match leaves a negation type.
+- **A match as one use on its scrutinee, and one type constructor for arithmetic:**
+  Grosse, *Subtype Inference by Example* (cubiml), parts 3 and 6 (blog series,
+  2020). Earlier forms: Heintze, *Set-Based Analysis of ML Programs* (LFP 1994);
+  Pottier, *A Versatile Constraint-Based Type Inference System* (Nordic Journal of
+  Computing, 2000).
+- **A union choice held until it is decided, or refused with an annotation named:**
+  Chaudhuri et al., *Fast and Precise Type Checking for JavaScript* (OOPSLA 2017),
+  the nearest built system.
+- **Exact unions, deep patterns, an arm typed by what earlier arms left:** Frisch,
+  Castagna and Benzaken, *Semantic Subtyping* (JACM 2008), and CDuce (ICFP 2003).
+  Not taken: negation types and inference by tallying.
+- **One type for every variable from its bounds:** the Kotlin specification,
+  chapter "Type constraints" (per call). For a compiler: Chandra et al., *Type
+  Inference for Static Compilation of JavaScript* (OOPSLA 2016); Rastogi, Chaudhuri
+  and Hosmer, *The Ins and Outs of Gradual Type Inference* (POPL 2012).
+- **The advice this design goes against:** Grosse, *Designing type inference for
+  high quality type errors* (2025), rule 5: no static type inference in the
+  run-time model.

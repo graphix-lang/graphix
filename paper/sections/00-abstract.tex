@@ -1,0 +1,25 @@
+\begin{abstract}
+\noindent Graphix is a statically typed dataflow language with structural types,
+unions an author writes freely, pattern matching that tests values at run time, and
+two execution engines that read the inferred types. In November 2026 we replaced its
+type checker, a unifier that had grown 422 rules, with one that keeps lower and upper
+bounds on each type variable in the manner of MLsub and Simple-sub. This paper
+describes the checker as built and how it was built. Pattern matching is one deferred
+use of the scrutinee: each type that reaches it is routed down the arms, a name is
+the union of what reached it, and neither negation types nor a search over the arms
+is needed.
+Because the compiler acts on types, every variable must end as one type; that step,
+which MLsub and Simple-sub do not have, and the treatment of generic definitions
+around it are the least principled part of the checker, and account for 104 of the
+142 problems that, by our count, 35 rounds of fuzzing found in it. The replacement was prototyped with stop conditions set in
+advance, ported by replaying one solver into another, run beside the old checker
+over the whole test suite, and merged in eight days by one engineer and an AI model,
+leaving the checker and compiler 6,810 lines smaller; of 659 documented one-line
+programs it accepts 145 that the old checker refused and refuses 24 that it accepted. We also report what followed: the solver grew from 6,837
+lines to 16,579, a December change made the check superlinear for one shape of
+program, and re-reading the
+solver for this paper found three pairs of programs that differ only in the order of
+their statements and are judged differently. We claim no proof and no new theory. The contribution is an
+account, with its numbers, of what it takes to put inference by bounds into a
+compiler that reads its types.
+\end{abstract}
