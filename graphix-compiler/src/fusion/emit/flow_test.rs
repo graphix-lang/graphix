@@ -7,6 +7,7 @@ use super::{
 };
 use crate::tval::value_words;
 use arcstr::literal;
+use cranelift_codegen::ir::MemFlagsData;
 use graphix_types::{Gc, GcSlice};
 use netidx_value::Value;
 use std::mem::ManuallyDrop;
@@ -16,10 +17,8 @@ fn qop_bool_error_clears_payload() -> Result<()> {
     let bool_typ = Type::Primitive(Typ::Bool.into());
     let err_typ = Type::Error(Gc::new(Type::Any));
     let union_typ = Type::Set(GcSlice::from_iter([bool_typ.clone(), err_typ]));
-    let emitted = emit_test_fn(
-        &[types::I64, types::I64],
-        &[types::I64, types::I8],
-        |cx, params| {
+    let emitted =
+        emit_test_fn(&[types::I64, types::I64, types::I64], &[], |cx, params| {
             let disc = params[0];
             let payload = params[1];
             let inner = EmitNode::new(union_typ.clone(), move |_| {
@@ -32,11 +31,22 @@ fn qop_bool_error_clears_payload() -> Result<()> {
                 &bool_typ,
                 QopSink::Log { site, unhandled: false },
             )?;
-            Ok(Some(vec![out.disc, out.payload]))
-        },
-    )?;
+            cx.b.ins().store(MemFlagsData::trusted(), out.disc, params[2], 0);
+            cx.b.ins().store(MemFlagsData::trusted(), out.payload, params[2], 8);
+            Ok(Some(vec![]))
+        })?;
     let (_module, ptr) = emitted.compile_jit()?;
-    let f: extern "C" fn(i64, i64) -> (i64, u8) = unsafe { std::mem::transmute(ptr) };
+    #[repr(C)]
+    struct Out {
+        disc: i64,
+        payload: u8,
+    }
+    let f: extern "C" fn(i64, i64, *mut Out) = unsafe { std::mem::transmute(ptr) };
+    let call = |d: i64, p: i64| {
+        let mut out = Out { disc: 0, payload: 0xff };
+        f(d, p, &mut out);
+        (out.disc, out.payload)
+    };
 
     // Allocate a real Value::Error whose Arc pointer has a low byte outside {0, 1}.
     let mut keep = Vec::new();
@@ -50,15 +60,15 @@ fn qop_bool_error_clears_payload() -> Result<()> {
     };
     let err = ManuallyDrop::new(err);
     let [ed, ep] = value_words(&err);
-    let (out_d, out_b) = f((ed as i64) | STALE, ep as i64);
+    let (out_d, out_b) = call((ed as i64) | STALE, ep as i64);
     assert_eq!(out_b, 0, "error path must produce valid bool 0, got 0x{out_b:02x}");
     assert_ne!(out_d & TAINT, 0);
     assert_ne!(out_d & STALE, 0);
 
-    let (td, tb) = f(value_disc::BOOL, 1);
+    let (td, tb) = call(value_disc::BOOL, 1);
     assert_eq!(tb, 1);
     assert_eq!(td, value_disc::BOOL);
-    let (fd, fb) = f(value_disc::BOOL, 0);
+    let (fd, fb) = call(value_disc::BOOL, 0);
     assert_eq!(fb, 0);
     assert_eq!(fd, value_disc::BOOL);
     Ok(())

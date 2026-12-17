@@ -400,14 +400,15 @@ fn lookup_libcall_symbol(name: &str) -> Option<*const u8> {
 
 #[cfg(windows)]
 fn lookup_libcall_symbol(name: &str) -> Option<*const u8> {
-    use std::os::raw::c_void;
+    use std::{os::raw::c_void, ptr};
     use windows_sys::Win32::System::LibraryLoader;
-    const UCRTBASE: &[u8] = b"ucrtbase.dll\0";
     let c_str = std::ffi::CString::new(name).ok()?;
-    let handles = [std::ptr::null_mut(), unsafe {
-        LibraryLoader::GetModuleHandleA(UCRTBASE.as_ptr())
-    }];
-    for handle in handles {
+    let modules = [ptr::null(), b"ucrtbase.dll\0".as_ptr(), b"msvcrt.dll\0".as_ptr()];
+    for module in modules {
+        let handle = unsafe { LibraryLoader::GetModuleHandleA(module) };
+        if handle.is_null() {
+            continue;
+        }
         if let Some(addr) =
             unsafe { LibraryLoader::GetProcAddress(handle, c_str.as_ptr().cast()) }
         {
@@ -456,7 +457,15 @@ impl Generation {
         let symbols: SymbolTable = Arc::new(Mutex::new(AHashMap::new()));
         let table = symbols.clone();
         builder.symbol_lookup_fn(Box::new(move |name| {
-            table.lock().get(name).map(|p| *p as *const u8)
+            if let Some(p) = table.lock().get(name) {
+                return Some(*p as *const u8);
+            }
+            #[cfg(windows)]
+            {
+                lookup_libcall_symbol(name)
+            }
+            #[cfg(not(windows))]
+            None
         }));
         let mut module = JITModule::new(builder);
         let helpers = HelperFuncIds::new(isa.default_call_conv(), |name, sig| {

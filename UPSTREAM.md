@@ -28,6 +28,25 @@ the state of a fix, and Graphix's side.
   `JITMemoryProvider`, reserving the arena and committing a page run per
   allocation on every host. Not reported.
 
+## cranelift-jit 0.137: `lookup_with_dlsym` passes a null handle to `GetProcAddress` on Windows
+
+- **Bug.** `lookup_with_dlsym` in `cranelift-jit`'s `src/backend.rs`
+  searches `[ptr::null_mut(), GetModuleHandleA(b"ucrtbase.dll\0")]` with
+  `GetProcAddress`. `GetProcAddress(NULL, ..)` fails with
+  `ERROR_INVALID_HANDLE` instead of searching the current executable
+  (`GetModuleHandleA(ptr::null())`), and `msvcrt.dll` is not checked on
+  `windows-gnu` targets that link it instead of `ucrtbase.dll`.
+- **Repro.** Any JIT-emitted `LibCall` whose symbol lives in the main
+  executable or `msvcrt.dll` panics in `JITModule::finalize_definitions`
+  with `can't resolve libcall <name>`.
+- **Upstream fix.** Pass `GetModuleHandleA(ptr::null())` for the main
+  module, skip null module handles, and fall back to `msvcrt.dll`.
+- **Graphix's side.** Worked around (preventing libcall link panics on
+  Windows): `fusion/emit/jit/generation.rs` (`lookup_libcall_symbol`)
+  resolves against `GetModuleHandleA(ptr::null())`, `ucrtbase.dll`, and
+  `msvcrt.dll`, and registers it in `JITBuilder::symbol_lookup_fn` on
+  `cfg(windows)` ahead of cranelift-jit's fallback. Not reported.
+
 ## calamine 0.34: the ods and xls readers are dense over a sheet's used area
 
 - **Bug.** calamine reads every ods table when the workbook opens, as a

@@ -7,33 +7,43 @@ use super::{
 };
 use crate::typ::MapType;
 use arcstr::literal;
+use cranelift_codegen::ir::MemFlagsData;
 use graphix_types::Gc;
 
 #[test]
 fn read_local_as_value_to_bool_zeros_non_bool_payload() -> Result<()> {
-    let emitted = emit_test_fn(
-        &[types::I64, types::I64],
-        &[types::I64, types::I8],
-        |cx, params| {
+    let emitted =
+        emit_test_fn(&[types::I64, types::I64, types::I64], &[], |cx, params| {
             bind_local(cx, literal!("v"), params[0], params[1], LocalKind::Value, None);
             let idx = cx.env.locals.len() - 1;
             let (cv, kind) =
                 read_local_as(cx, idx, Some(LocalKind::Scalar(PrimType::Bool)))?;
             assert_eq!(kind, LocalKind::Scalar(PrimType::Bool));
-            Ok(Some(vec![cv.disc, cv.payload]))
-        },
-    )?;
+            cx.b.ins().store(MemFlagsData::trusted(), cv.disc, params[2], 0);
+            cx.b.ins().store(MemFlagsData::trusted(), cv.payload, params[2], 8);
+            Ok(Some(vec![]))
+        })?;
     let (_module, ptr) = emitted.compile_jit()?;
-    let f: extern "C" fn(i64, i64) -> (i64, u8) = unsafe { std::mem::transmute(ptr) };
+    #[repr(C)]
+    struct Out {
+        disc: i64,
+        payload: u8,
+    }
+    let f: extern "C" fn(i64, i64, *mut Out) = unsafe { std::mem::transmute(ptr) };
+    let call = |d: i64, p: i64| {
+        let mut out = Out { disc: 0, payload: 0xff };
+        f(d, p, &mut out);
+        (out.disc, out.payload)
+    };
 
-    let (ed, eb) = f(value_disc::ERROR | TAINT, 0x1234_5678_9abc_0024u64 as i64);
+    let (ed, eb) = call(value_disc::ERROR | TAINT, 0x1234_5678_9abc_0024u64 as i64);
     assert_eq!(eb, 0, "non-bool value local must narrow to 0, got 0x{eb:02x}");
     assert_eq!(ed, value_disc::BOOL | TAINT);
 
-    let (td, tb) = f(value_disc::BOOL, 1);
+    let (td, tb) = call(value_disc::BOOL, 1);
     assert_eq!(tb, 1);
     assert_eq!(td, value_disc::BOOL);
-    let (fd, fb) = f(value_disc::BOOL, 0);
+    let (fd, fb) = call(value_disc::BOOL, 0);
     assert_eq!(fb, 0);
     assert_eq!(fd, value_disc::BOOL);
     Ok(())
@@ -47,8 +57,8 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
         Type::Map(Gc::new(MapType { key: key_typ.clone(), value: val_typ.clone() }));
 
     let map_new_ir = emit_test_fn(
-        &[types::I64, types::I64, types::I64, types::I64],
-        &[types::I64, types::I64],
+        &[types::I64, types::I64, types::I64, types::I64, types::I64],
+        &[],
         |cx, p| {
             let (kd, kp, vd, vp) = (p[0], p[1], p[2], p[3]);
             let k =
@@ -56,7 +66,9 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
             let v =
                 EmitNode::new(val_typ.clone(), move |_| Ok(CompiledExpr::new(vd, vp)));
             let out = emit_map_new_node(cx, &[k, v], &map_typ)?;
-            Ok(Some(vec![out.disc, out.payload]))
+            cx.b.ins().store(MemFlagsData::trusted(), out.disc, p[4], 0);
+            cx.b.ins().store(MemFlagsData::trusted(), out.payload, p[4], 8);
+            Ok(Some(vec![]))
         },
     )?;
     let new_calls = map_new_ir.helper_calls();
@@ -70,8 +82,8 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
     );
 
     let map_ref_ir = emit_test_fn(
-        &[types::I64, types::I64, types::I64, types::I64],
-        &[types::I64, types::I64],
+        &[types::I64, types::I64, types::I64, types::I64, types::I64],
+        &[],
         |cx, p| {
             let (md, mp, kd, kp) = (p[0], p[1], p[2], p[3]);
             let m =
@@ -79,7 +91,9 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
             let k =
                 EmitNode::new(key_typ.clone(), move |_| Ok(CompiledExpr::new(kd, kp)));
             let out = emit_map_ref_node(cx, &m, &k)?;
-            Ok(Some(vec![out.disc, out.payload]))
+            cx.b.ins().store(MemFlagsData::trusted(), out.disc, p[4], 0);
+            cx.b.ins().store(MemFlagsData::trusted(), out.payload, p[4], 8);
+            Ok(Some(vec![]))
         },
     )?;
     // A tainted operand skips `graphix_map_ref` and must have >1 block.
@@ -88,16 +102,20 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
         "emit_map_ref_node must branch around graphix_map_ref when tainted"
     );
     let (_m1, new_ptr) = map_new_ir.compile_jit()?;
-    let new_fn: extern "C" fn(i64, i64, i64, i64) -> (i64, i64) =
+    let new_fn: extern "C" fn(i64, i64, i64, i64, *mut [i64; 2]) =
         unsafe { std::mem::transmute(new_ptr) };
-    let (nd, _np) = new_fn(value_disc::NULL | TAINT, 0, value_disc::I64, 1);
+    let mut new_out = [0i64; 2];
+    new_fn(value_disc::NULL | TAINT, 0, value_disc::I64, 1, &mut new_out);
+    let [nd, _np] = new_out;
     assert_eq!(nd & TAINT, TAINT);
     assert_eq!(nd & STALE, 0, "fired tainted map literal must be FRESH_BOTTOM");
 
     let (_m2, ref_ptr) = map_ref_ir.compile_jit()?;
-    let ref_fn: extern "C" fn(i64, i64, i64, i64) -> (i64, i64) =
+    let ref_fn: extern "C" fn(i64, i64, i64, i64, *mut [i64; 2]) =
         unsafe { std::mem::transmute(ref_ptr) };
-    let (rd, _rp) = ref_fn(value_disc::NULL | TAINT, 0, value_disc::NULL | TAINT, 0);
+    let mut ref_out = [0i64; 2];
+    ref_fn(value_disc::NULL | TAINT, 0, value_disc::NULL | TAINT, 0, &mut ref_out);
+    let [rd, _rp] = ref_out;
     assert_eq!(rd & TAINT, TAINT);
     assert_eq!(rd & STALE, 0, "fired tainted map ref must be FRESH_BOTTOM");
     Ok(())
