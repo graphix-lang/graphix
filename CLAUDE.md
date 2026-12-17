@@ -245,7 +245,7 @@ the EXPANDED form — code inspecting resolved types handles both. A
 (`design/env_independent_typerefs.md`). A typedef must be contractive and
 an inferred type finite. Format type variables with
 `format_with_flags(PrintFlag::DerefTVars, ..)`. Casts:
-`design/abstract_cast.md`, `typ/cast.rs`.
+`design/abstract_cast.md`, `typ/cast/`.
 
 **Builtins** (`design/builtins.md`) implement `BuiltIn` (`NAME`,
 `init()`, `EFFECT`) and register with `ExecCtx::register_builtin::<T>()`.
@@ -264,7 +264,7 @@ classification (`effects.rs`):
 wrong `Stateless` is a semantics bug. Bottom never reaches builtin authors.
 Raw `Apply` authors read args through `seam_arg`/`seam_tick`/`seam_value`.
 
-**Collection intrinsics** (`node/collection.rs`,
+**Collection intrinsics** (`node/collection/`,
 `design/collection_intrinsics.md`): the Array/List/Map traversal HOFs are
 compiler nodes built when a lambda body is a reserved marker name
 (`'array_map`, …). Never special-case them in the two-phase typecheck knot
@@ -397,7 +397,7 @@ SKILL.md`, load it before writing Graphix) and the book; the rules as built
 are in the docs named here.
 
 - **Select**: exhaustive, no dead arms; each value that reaches the
-  scrutinee is routed down the arms (`typ/bounds/select.rs`,
+  scrutinee is routed down the arms (`typ/bounds/select/`,
   `design/tvar_constraints.md`). A select over a value not decided where it
   stands is judged against what the value turns out to be, and over an
   unannotated parameter its arms say what a call may pass. Or-patterns:
