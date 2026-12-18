@@ -21,7 +21,7 @@ bottom fires.** Sources fire when they produce. The rule has three parts:
    and neither does waking one (`design/bind_driven_bodies.md`): what it
    reads stands.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says the compiler never
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the compiler never
 stores a previous value or a previous selection to decide a tag; "Why" and "The rules in
 brief" repeat it, and so does CLAUDE.md "Organic firing". Several nodes do.
 `MapQ::update` compares its stored slot count with the new length (`resized`) and fires
@@ -47,6 +47,11 @@ and `TargetWatch.watched`, for an `==` over references (node/op.rs:404-444). Nam
 three here and in CLAUDE.md, or remove the compare and name the two path memories.
 Minor: `Any` also stands a moved bottom outside a wake, when its source child moves to
 bottom (node/exprs.rs:957), where the text says 'a wake'. -->
+<!-- 2026-12-18 gemini: Removed the ByRef::publish value compare (semantics-03) and
+updated design/organic_firing.md (all three sections) and CLAUDE.md (+ AGENTS.md) to
+name all three non-value memories: collection slot count/key set, Any::from (both wake
+and child moving to bottom), and reference-path memories ByRef.registered and
+TargetWatch.watched. -->
 
 There is no init rule beside these. A "birth" in these docs and in the
 code (`View::Birth`, `View::Step`, `View::born`) is the name of a cycle
@@ -55,12 +60,15 @@ one fact about the cycle is all the state the rule needs for ordinary
 expressions: nothing is kept for an argument, a call, an arm or a
 kernel. Cadence is shaped explicitly — `uniq`, `filter`, `~`,
 `once`/`take`/`skip` — and the compiler never compares a stored previous
-value or a previous select arm to decide a tag. Only two structural
-memories are kept to detect shape or source loss: collection loops track
-previous slot count (and map traversal loops track the previous key set)
-to tell a resize or key-set change from an in-place update, and `Any`
-records `from` (which child its resident value came from) so a wake
-finding that child bottom stands bottom with `MOVED` (`Any::update`).
+value or a previous select arm to decide a tag. Only non-value structural
+and address memories are kept: collection loops track previous slot count
+(and map traversal loops track the previous key set) to tell a resize or
+key-set change from an in-place update; `Any` records `from` (which child
+its resident value came from) so a wake or that child moving to bottom
+stands bottom with `MOVED` (`Any::update`); and reference-path memories
+track place addresses (`ByRef.registered` to detect address retargeting or
+loss, and `TargetWatch.watched` so `==`/`!=` over held references wakes
+when a referenced target moves).
 The right side of a sample is a value, not an event: `e ~ v` does not
 fire when `v` leaves bottom, beyond the one banked payment.
 
@@ -105,9 +113,10 @@ implementation difficulty of the previous rules was evidence against
 them: reproducing "fire only when the selection or value changed" in a
 kernel required mirroring the interpreter's retained-instance tree into
 kernel state just to compute one tag bit. Under this rule no node in
-the language compares a stored previous value or select arm (beyond
-structural collection length/key-set tracking and `Any`'s source-child
-index), and the tail/non-tail cadence asymmetry (`f(n/2)` firing four
+the language compares a stored previous value or select arm (only
+structural collection length/key-set tracking, `Any`'s source-child
+index, and reference-path memories `ByRef.registered` /
+`TargetWatch.watched` are kept), and the tail/non-tail cadence asymmetry (`f(n/2)` firing four
 times where `0 + f(n/2)` fired once) disappears because the scrutinee
 fold IS the general rule.
 
@@ -154,8 +163,9 @@ what `organic_deltas.rs` cites.
 
 - **Organic firing** (`design/organic_firing.md`): a node fires iff a
   consumed input fires; nothing compares a stored previous value or
-  select arm to decide a tag (only collection length/key-set tracking
-  and `Any`'s source-child index are kept); `uniq`/`filter`/`~` are the
+  select arm to decide a tag (only collection length/key-set tracking,
+  `Any`'s source-child index, and reference-path memories
+  `ByRef.registered` / `TargetWatch.watched` are kept); `uniq`/`filter`/`~` are the
   cadence tools. A select emits per fired input — scrutinee delivery, a
   CONSULTED guard, or the taken arm's own production; same-arm
   re-matches emit the arm's current value. A delivery to a

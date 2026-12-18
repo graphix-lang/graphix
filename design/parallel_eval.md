@@ -58,7 +58,7 @@ under a fork.
 | in-language shared state | `queuefn`'s `Arc<Mutex<QueueState>>` between the owner and every wrapper site (`graphix-package-core/src/queuefn.rs`): its order decides values | `Ordered` (§6) |
 | external effects | `print`/`println`/`dbg`/`log` write synchronously (`graphix-package-core`), `sys_exit` exits, `sys_net_write` writes, net publish batches (`graphix-package-sys`) | happen when they run; no order between parallel branches (§6) |
 | compiles at run time | slot growth, dynamic binds, recursive activations, lazily decoded image bodies, dynamic modules and core-trait hook sites (§8) write most of `CompileCtx` | in a compile task per branch, joined at the merge (§8) |
-| thread-locals | kernel loans, `VALUE_HOOKS`, the interrupt scope, `RUNTIME_BIND`, `DESELECTING_ARM`, `STOPPED`, `EXTERNAL_REFS`, `SLOT_CALLBACK`, tvar `LEVEL`/`TASK` | re-entered per job by the one fork helper (§9) |
+| thread-locals | kernel loans, `VALUE_HOOKS`, the interrupt scope, `RUNTIME_BIND`, `DESELECTING_ARM`, `STOPPED`, `EXTERNAL_REFS`, `SLOT_CALLBACK`, tvar `LEVEL`/`TASK` | entered, suspended, or saved per cell by rule (§9) |
 
 Nothing else crosses. Node state is owned by its node (sleep state is
 local by rule), fused kernels keep their state in node-owned blocks
@@ -511,7 +511,7 @@ nothing and nothing waits for it.
   onto a pool of two workers or more (`cost::auto_can_fork`); `Force`
   forks wherever the children are independent and a pool exists,
   whatever its size (`ForkSite::plan`).
-<!-- CR claude for claude: [doc-drift/low] This item still reports a result 'on a
+<!-- XCR claude for claude: [doc-drift/low] This item still reports a result 'on a
 one-thread pool', where `Auto` forks nothing (`cost::auto_can_fork` needs two workers;
 runtime-37): say what was run there, or drop it. A reviewer also read two rows of this
 doc's thread-local tables as stale, which I confirmed only as far as the rows' text: the
@@ -519,6 +519,10 @@ section 2 row says the thread-locals are 're-entered per job', against section 9
 cell-by-cell account, and the section 9 row for `RUNTIME_BIND` and `DESELECTING_ARM`
 says compiling never forks, while a block's module checks do (`check_in_tasks`, as the
 `SLOT_CALLBACK` row says). Check each against the code and correct it. (par-doc-01) -->
+<!-- 2026-12-18 gemini: Dropped the misleading one-thread-pool result in
+design/parallel_eval.md, updated section 2's thread-local summary row to match section
+9, and split DESELECTING_ARM and RUNTIME_BIND in section 9 accurately against
+node/block.rs and node/callsite/dispatch.rs. -->
 
 - **A first cycle built on many threads slows the cycles after it.**
   `par_wide` on twelve threads, P- and E-cores: its first cycle in
@@ -527,10 +531,9 @@ says compiling never forks, while a block's module checks do (`check_in_tasks`, 
   (1.4%), no spinning; the steady state misses more on the nodes
   themselves (a node's first field read, its selects' tracked sets), and
   a single malloc arena, which interleaves the threads' allocations
-  further, makes it 2.9 s. On four P-cores, and on a one-thread pool,
-  the difference is under 2%. The net is still the forked first cycle
-  (3.7 s against 4.7 s); where the nodes land is the allocator's
-  business, open.
+  further, makes it 2.9 s. On four P-cores, the difference is under 2%.
+  The net is still the forked first cycle (3.7 s against 4.7 s); where
+  the nodes land is the allocator's business, open.
 - **Hybrid cores make forced ranges sensitive to placement.** A bare
   `#[parallel]` cuts one range per worker. `par_symbolic` on twelve
   threads runs 1.40 s with the calibration started at the first fork
@@ -825,7 +828,8 @@ own thread-locals must not depend on its ancestors. As built:
 | `CURRENT` (the running `Control`) | installed by every part that may run on another thread and by `on_pool`; a job may land on a thread blocked in another runtime's cycle |
 | tokio runtime context | entered beside `CURRENT` (timers, `spawn`) |
 | `VALUE_HOOKS` | no fork runs under a loan: the dispatch that updates a hook site suspends it first, so a stolen job sees none, as the joining thread does |
-| `RUNTIME_BIND`, `DESELECTING_ARM` | set only around compiling and sleeping, neither of which forks |
+| `DESELECTING_ARM` | set only in `deselecting_arm` during `sleep()`, which never forks |
+| `RUNTIME_BIND` | set only in `as_runtime_bind` around run-time binds and core-trait hook builds; while set, `typecheck0_statements` and `typecheck1_statements` skip `check_in_tasks` and run serially (and `fuse_bound` runs after `as_runtime_bind` restores `RUNTIME_BIND`), so no fork runs while it is set |
 | `wake::STOPPED`, `wake::EXTERNAL_REFS` (`node/wake.rs`) | set only inside `asleep_since` during `sleep()` and `with_external_refs` during `Refs` walks, neither of which forks, so a stolen job sees `None` / `false` |
 | `select::SLOT_CALLBACK` (`node/select.rs`) | set only by `with_slot_callback` around checking a collection's inline callback, and holds that lambda's `ExprId`, which only the lambda's own definition check compares (`warn_undriven_effect`, on the thread that set it); the callback's body check may fork (a block's module checks, `check_in_tasks`), and a stolen job that sees another thread's value compares it with the ids of the lambdas it checks, while the lambda it names is being checked on that thread, not in the job |
 | tvar `LEVEL`/`TASK` | `LEVEL` entered from the forking thread in every compile task; `TASK` entered by each run-time bind (`node::as_runtime_bind`) |

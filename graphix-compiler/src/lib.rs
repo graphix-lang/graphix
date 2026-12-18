@@ -78,7 +78,9 @@ pub(crate) use scope::{ErrorHandler, PendingImport, PollerState};
 pub use stack::{
     Control, CtlFlag, ParMode, PruneMode, StopCause, WORKER_STACK, with_control,
 };
-pub use stack::{set_activation_budget, set_eval_threads, set_stack_budget};
+pub use stack::{
+    eval_threads, set_activation_budget, set_eval_threads, set_stack_budget,
+};
 pub use traits::{
     Apply, ApplyView, Attribute, AttributeCheckFn, AttributeTargetFn, BindMode, BuiltIn,
     BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn, CustomBuiltinType,

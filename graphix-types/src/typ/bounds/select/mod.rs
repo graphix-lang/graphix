@@ -605,24 +605,20 @@ fn elems(array: &Type, n: usize, tuples: Type) -> Type {
     }
 }
 
-/// Inside a select, the arrays of length `>= n` (and `< from`, excluding lengths
-/// in `taken`) that earlier open-run arms left: those whose first `n` elements
-/// (or last `n` when `suffix`) belong, as an `n`-tuple, to the second type.
+/// Inside a select, the arrays of length `>= p + s` (and `< from`, excluding
+/// lengths in `taken`) that earlier open-run arms left: those whose first `p`
+/// and last `s` elements belong, as a `(p + s)`-tuple, to the second type.
 const ELEMS_OPEN: &str = "#elems_open:";
 
-fn elems_open_left(t: &Type) -> Option<(Type, u64, usize, usize, bool, Type)> {
+fn elems_open_left(t: &Type) -> Option<(Type, u64, usize, usize, usize, Type)> {
     match t {
         Type::Variant(name, ts, _) if name.starts_with(ELEMS_OPEN) && ts.len() == 2 => {
             let mut parts = name[ELEMS_OPEN.len()..].split(':');
             let taken: u64 = parts.next()?.parse().ok()?;
             let from: usize = parts.next()?.parse().ok()?;
-            let n: usize = parts.next()?.parse().ok()?;
-            let suffix = match parts.next()? {
-                "p" => false,
-                "s" => true,
-                _ => return None,
-            };
-            Some((ts[0].clone(), taken, from, n, suffix, ts[1].clone()))
+            let p: usize = parts.next()?.parse().ok()?;
+            let s: usize = parts.next()?.parse().ok()?;
+            Some((ts[0].clone(), taken, from, p, s, ts[1].clone()))
         }
         _ => None,
     }
@@ -632,23 +628,23 @@ fn elems_open(
     array: &Type,
     taken: u64,
     from: usize,
-    n: usize,
-    suffix: bool,
+    p: usize,
+    s: usize,
     tuples: Type,
 ) -> Type {
+    let min_len = p + s;
     let empty_elem = match array {
         Type::Array(e) | Type::List(e) => nothing(&plain((**e).clone())),
         _ => false,
     };
     if nothing(&tuples)
-        || n >= from
-        || (empty_elem && (from == 0 || n > 0 || taken & 1 == 1))
-        || (from <= 64 && (n..from).all(|k| taken >> k & 1 == 1))
+        || min_len >= from
+        || (empty_elem && (from == 0 || min_len > 0 || taken & 1 == 1))
+        || (from <= 64 && (min_len..from).all(|k| taken >> k & 1 == 1))
     {
         return Type::Bottom;
     }
-    let side = if suffix { 's' } else { 'p' };
-    let name = format_compact!("{ELEMS_OPEN}{taken}:{from}:{n}:{side}");
+    let name = format_compact!("{ELEMS_OPEN}{taken}:{from}:{p}:{s}");
     tag(&ArcStr::from(name.as_str()), [array.clone(), tuples])
 }
 
@@ -793,25 +789,26 @@ fn fmt_slice_tuple(
     open: &str,
     close: &str,
     xs: &[Type],
-    dots: Option<bool>,
+    dots_at: Option<usize>,
 ) -> CompactString {
     let mut s = CompactString::from(open);
-    if dots == Some(true) {
-        s.push_str("..");
-        if !xs.is_empty() {
+    let mut first = true;
+    let push_sep = |s: &mut CompactString, first: &mut bool| {
+        if !*first {
             s.push_str(", ");
         }
-    }
+        *first = false;
+    };
     for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-            s.push_str(", ");
+        if dots_at == Some(i) {
+            push_sep(&mut s, &mut first);
+            s.push_str("..");
         }
+        push_sep(&mut s, &mut first);
         s.push_str(&fmt_missing_part(env, x));
     }
-    if dots == Some(false) {
-        if !xs.is_empty() {
-            s.push_str(", ");
-        }
+    if dots_at == Some(xs.len()) {
+        push_sep(&mut s, &mut first);
         s.push_str("..");
     }
     s.push_str(close);
@@ -910,11 +907,13 @@ fn fmt_missing_part(env: &Env, t: &Type) -> CompactString {
             }
             return fmt_missing_part(env, &array);
         }
-        if let Some((array, taken, from, n, suffix, tuples)) = elems_open_left(t) {
+        if let Some((array, taken, from, p, s, tuples)) = elems_open_left(t) {
             let is_list = matches!(&array, Type::List(_));
             let (open, close) = if is_list { ("[<", ">]") } else { ("[", "]") };
-            let exact_only = from <= 64 && ((n + 1)..from).all(|k| (taken >> k) & 1 == 1);
-            let dots = (!exact_only).then_some(suffix);
+            let min_len = p + s;
+            let exact_only =
+                from <= 64 && ((min_len + 1)..from).all(|k| (taken >> k) & 1 == 1);
+            let dots = (!exact_only).then_some(p);
             let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
             let members = match &tuples {
                 Type::Set(ms) => &ms[..],

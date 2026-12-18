@@ -917,17 +917,63 @@ fn first_clif_difference(a: &str, b: &str) -> String {
 /// processes with GRAPHIX_DUMP_CLIF=1 — one serial (`GRAPHIX_EVAL_THREADS=1`)
 /// and one parallel (`GRAPHIX_EVAL_THREADS=4`) — and compare the normalized
 /// dumps and verdicts. Fusion shape must be a pure function of the program
+/// Summary returned by [`detcheck_report_with_exe`]: mismatches plus the
+/// thread counts and compile-fork counts reported by each child pair.
+#[derive(Debug, Default)]
+pub struct DetcheckReport {
+    pub flaps: Vec<(String, String)>,
+    pub serial_threads: Option<usize>,
+    pub parallel_threads: Option<usize>,
+    pub serial_compile_forks: u64,
+    pub parallel_compile_forks: u64,
+    pub per_program: Vec<(String, String, u64)>,
+}
+
+struct DetcheckPair {
+    flap: Option<String>,
+    verdict: Option<String>,
+    serial_threads: Option<usize>,
+    parallel_threads: Option<usize>,
+    serial_compile_forks: u64,
+    parallel_compile_forks: u64,
+}
+
+fn parse_detcheck_verdict(
+    raw: Option<&str>,
+) -> std::result::Result<(String, usize, u64), String> {
+    let Some(s) = raw else {
+        return Err("missing detcheck verdict".to_string());
+    };
+    let mut parts = s.split_whitespace();
+    let verdict = parts
+        .next()
+        .ok_or_else(|| format!("malformed detcheck verdict: {s:?}"))?
+        .to_string();
+    let threads = parts
+        .next()
+        .and_then(|t| t.parse::<usize>().ok())
+        .ok_or_else(|| format!("malformed detcheck threads: {s:?}"))?;
+    let forks = parts
+        .next()
+        .and_then(|f| f.parse::<u64>().ok())
+        .ok_or_else(|| format!("malformed detcheck compile_forks: {s:?}"))?;
+    Ok((verdict, threads, forks))
+}
+
+/// Compile `prog` in two isolated `detcheck-one` children — one serial
+/// (`GRAPHIX_EVAL_THREADS=1`), one parallel (`GRAPHIX_EVAL_THREADS=4`) —
+/// and compare both their compile verdict and their normalized CLIF
 /// text. A `timeout` verdict on either side skips the pair.
 /// `Some(detail)` = flap.
 pub async fn detcheck_one_pair(prog: &str, timeout: Duration) -> Option<String> {
-    detcheck_one_pair_with_exe(&child_exe(), prog, timeout).await
+    detcheck_one_pair_with_exe(&child_exe(), prog, timeout).await.flap
 }
 
 async fn detcheck_one_pair_with_exe(
     exe: &std::path::Path,
     prog: &str,
     timeout: Duration,
-) -> Option<String> {
+) -> DetcheckPair {
     async fn compile_child(
         exe: &std::path::Path,
         prog: &str,
@@ -958,19 +1004,60 @@ async fn detcheck_one_pair_with_exe(
     );
     match (a, b) {
         (Ok((ca, da)), Ok((cb, db))) => {
-            let timeout = Some("timeout".to_string());
-            if ca == timeout || cb == timeout {
-                return None;
+            let (va, ta, fa) = match parse_detcheck_verdict(ca.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return DetcheckPair {
+                        flap: Some(format!("harness: serial {e}")),
+                        verdict: None,
+                        serial_threads: None,
+                        parallel_threads: None,
+                        serial_compile_forks: 0,
+                        parallel_compile_forks: 0,
+                    };
+                }
+            };
+            let (vb, tb, fb) = match parse_detcheck_verdict(cb.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return DetcheckPair {
+                        flap: Some(format!("harness: parallel {e}")),
+                        verdict: Some(va),
+                        serial_threads: Some(ta),
+                        parallel_threads: None,
+                        serial_compile_forks: fa,
+                        parallel_compile_forks: 0,
+                    };
+                }
+            };
+            let flap = if va == "timeout" || vb == "timeout" {
+                None
+            } else if ta == tb {
+                Some(format!("detcheck children ran with equal thread count ({ta})"))
+            } else if va != vb {
+                Some(format!("verdicts differ: {va:?} vs {vb:?}"))
+            } else if da != db {
+                Some(first_clif_difference(&da, &db))
+            } else {
+                None
+            };
+            DetcheckPair {
+                flap,
+                verdict: Some(vb),
+                serial_threads: Some(ta),
+                parallel_threads: Some(tb),
+                serial_compile_forks: fa,
+                parallel_compile_forks: fb,
             }
-            if ca != cb {
-                return Some(format!("verdicts differ: {ca:?} vs {cb:?}"));
-            }
-            if da != db {
-                return Some(first_clif_difference(&da, &db));
-            }
-            None
         }
-        (Err(e), _) | (_, Err(e)) => Some(format!("harness: {e}")),
+        (Err(e), _) | (_, Err(e)) => DetcheckPair {
+            flap: Some(format!("harness: {e}")),
+            verdict: None,
+            serial_threads: None,
+            parallel_threads: None,
+            serial_compile_forks: 0,
+            parallel_compile_forks: 0,
+        },
     }
 }
 
@@ -990,20 +1077,46 @@ pub async fn detcheck_with_exe(
     programs: Vec<(String, String)>,
     timeout: Duration,
 ) -> Vec<(String, String)> {
+    detcheck_report_with_exe(exe, programs, timeout).await.flaps
+}
+
+/// [`detcheck_with_exe`], also returning the thread counts and compile-fork
+/// counts reported by the serial and parallel children.
+pub async fn detcheck_report_with_exe(
+    exe: &std::path::Path,
+    programs: Vec<(String, String)>,
+    timeout: Duration,
+) -> DetcheckReport {
     let exe = std::sync::Arc::new(exe.to_path_buf());
-    let mut flaps = Vec::new();
+    let mut report = DetcheckReport::default();
     let job = |i: usize| {
         let exe = exe.clone();
         let prog = programs[i].1.clone();
         async move { detcheck_one_pair_with_exe(&exe, &prog, timeout).await }
     };
     windowed(programs.len(), (parallelism() / 2).max(1), job, |i, r| match r {
-        Ok(None) => (),
-        Ok(Some(detail)) => flaps.push((programs[i].0.clone(), detail)),
-        Err(e) => flaps.push((programs[i].0.clone(), format!("panicked: {e}"))),
+        Ok(pair) => {
+            if let Some(detail) = pair.flap {
+                report.flaps.push((programs[i].0.clone(), detail));
+            }
+            if report.serial_threads.is_none() {
+                report.serial_threads = pair.serial_threads;
+            }
+            if report.parallel_threads.is_none() {
+                report.parallel_threads = pair.parallel_threads;
+            }
+            report.serial_compile_forks += pair.serial_compile_forks;
+            report.parallel_compile_forks += pair.parallel_compile_forks;
+            report.per_program.push((
+                programs[i].0.clone(),
+                pair.verdict.unwrap_or_default(),
+                pair.parallel_compile_forks,
+            ));
+        }
+        Err(e) => report.flaps.push((programs[i].0.clone(), format!("panicked: {e}"))),
     })
     .await;
-    flaps
+    report
 }
 
 /// Run one oracle check in a child process (`graphix-fuzz check-one`). A

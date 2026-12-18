@@ -416,9 +416,9 @@ async fn pure_runner_select_wakes_on_earlier_elements_arm_capture() -> Result<()
     .await
 }
 
-// `Catch::update` marks the error binding's readers on the `suppress_rethrow`
-// and `Receipt::Passed` overlay paths, so multi-statement catch handlers behind
-// a clean `Prune` boundary are never skipped under `PruneMode::Audit`.
+// A multi-statement catch handler behind a `Prune` boundary sees the error
+// delivery's mark on both the `suppress_rethrow` and `Receipt::Passed`
+// overlay paths under `PruneMode::Audit`.
 #[tokio::test(flavor = "multi_thread")]
 async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
     let suppress_code = r#"{
@@ -478,4 +478,47 @@ async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
         agrees(code, &expected).await?;
     }
     Ok(())
+}
+
+// A `seq` step whose block statement reads a binding that fired while the step
+// waited receives its injected catch-up fire under both `PruneMode::Audit` and
+// real pruning without skipping the statement's boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn seq_step_block_statement_receives_injected_catch_up_fire() -> Result<()> {
+    let code = r#"{
+  let step = 0;
+  step <- select step { k if k < 8 => k + 1, _ => never() };
+  let x = never();
+  x <- select step { 1 => 10, 4 => 20, _ => never() };
+  let go = select step { 1 | 4 => step, _ => never() };
+  let gate = select step { 3 => 1, 6 => 2, _ => never() };
+  let out = 0;
+  let r = seq go {
+    gate;
+    {
+      let doubled = live(x) * 2;
+      let bumped = doubled + 1;
+      out <- bumped;
+      bumped
+    }
+  };
+  (step, out)
+}"#;
+    let d_audit = run_delta_with(
+        code,
+        Mode::Interp,
+        |ctx| ctx.control.set_prune_mode(PruneMode::Audit),
+        Collect::Settled,
+    )
+    .await?;
+    let expected: Vec<String> = d_audit.values.into_iter().map(show_value).collect();
+    assert_eq!(expected.last().map(String::as_str), Some("[8, 41]"), "{expected:?}");
+    agrees_with(
+        code,
+        &expected,
+        |ctx| ctx.control.set_prune_mode(PruneMode::Audit),
+        false,
+    )
+    .await?;
+    agrees(code, &expected).await
 }

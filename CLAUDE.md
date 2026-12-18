@@ -312,8 +312,9 @@ node graph IS the IR — there is no parallel typed IR
   ORs over consumed productions.
 - **Organic firing** (`design/organic_firing.md`): a node fires iff a
   consumed input fires; nothing compares a stored previous value or
-  select arm to decide a tag (only collection length/key-set tracking
-  and `Any`'s source-child index are kept); `uniq`/`filter`/`~` are the
+  select arm to decide a tag (only collection length/key-set tracking,
+  `Any`'s source-child index, and reference-path memories
+  `ByRef.registered` / `TargetWatch.watched` are kept); `uniq`/`filter`/`~` are the
   cadence tools. Every value is
   bottom before its program's first cycle and a value that leaves bottom
   fires, so a constant fires once, in a birth (a root's first cycle, a seq
@@ -354,7 +355,8 @@ node graph IS the IR — there is no parallel typed IR
   arm exit (run `leakcheck` when adding an owned-local class); an owned
   local's words are defined only through `ValueVar::define`; a pass the
   fusion gate owns must never change what the typechecker sees. A link that
-  fails is a JIT bug and panics. No JIT code runs outside a cycle's update
+  fails (from a JIT bug or a post-startup OS page-commit/protect refusal)
+  panics. No JIT code runs outside a cycle's update
   pass. Fusion bugs: write a triggering test before adversarial review; a
   hung test is a result.
 

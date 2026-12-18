@@ -14645,3 +14645,44 @@ run!(
     refused("missing match cases: nothing matches [false, ..]");
     FuseExpect::None
 );
+
+run!(
+    open_run_longer_before_shorter_exhaustive,
+    r#"{
+    let fb = |x: Array<bool>| select x {
+        [true, true, ..] => 0,
+        [true, false, ..] => 1,
+        [false, ..] => 2,
+        [true] => 3,
+        [] => 4
+    };
+    let fv = |x: Array<[`A, `B]>| select x {
+        [`A, `A, ..] => 0,
+        [`A, `B, ..] => 1,
+        [`B, ..] => 2,
+        [`A] => 3,
+        [] => 4
+    };
+    [
+        fb([true, true]), fb([true, false, true]), fb([false]), fb([true]), fb([]),
+        fv([`A, `A]), fv([`A, `B]), fv([`B, `A]), fv([`A]), fv([])
+    ]
+}"#,
+    i64s(&[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+    FuseExpect::Jit
+);
+
+run!(
+    open_run_opposite_ends_exhaustive,
+    r#"{
+    let f = |x: Array<bool>| select x {
+        [true, ..] => 0,
+        [.., true] => 1,
+        [.., false] => 2,
+        [] => 3
+    };
+    [f([true, false]), f([false, true]), f([false, false]), f([false]), f([])]
+}"#,
+    i64s(&[0, 1, 2, 2, 3]);
+    FuseExpect::Jit
+);

@@ -1325,6 +1325,10 @@ impl Update for Module {
         &self.spec
     }
 
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        self.spec.id_if_loaded()
+    }
+
     fn typ(&self) -> &Type {
         match &self.body {
             Body::Static { .. } => {

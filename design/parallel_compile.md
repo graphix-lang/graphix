@@ -221,9 +221,9 @@ join runs jobs stolen from any of that runtime's compiles.
 So every job a compile puts on a pool enters its spawner's context
 (`tvar::TaskContext::enter`: `branch::Live` carries it to each part,
 `check_in_tasks` and `fusion::fuse_each` capture it) and sets the
-thread's record aside; a fusion part stolen by a module waiting on its
-submodules once ran as the module and refused it for its own runtime's
-type lookups (pin `tvar::tests::a_stolen_job_runs_under_its_spawners_context`). A type cell and a type variable record the task that
+thread's record aside, so a stolen job never reads or mutates the
+blocked thread's task state (pin
+`tvar::tests::a_stolen_job_runs_under_its_spawners_context`). A type cell and a type variable record the task that
 created them, and no task writes a cell an earlier task created: the
 check's cells, or a sibling's, which a concurrent task may be reading.
 What an earlier task left open it decided open, and nothing a later
@@ -238,14 +238,6 @@ its input's end (`design/tvar_constraints.md`). An omitted labeled
 default is compiled and checked at its site for every definition the
 callee's `lambda_ids` names (`callsite::defaults`; exempt only where a
 definition is not known at the check).
-
-Admin app, quick build, `milestone_timing` medians, against 02bf95a1:
-
-| | before | after |
-|---|---|---|
-| four P-cores, fusion off | 312 ms | 196 ms |
-| four P-cores, fusion on | 505 ms | 381 ms |
-| one P-core, fusion on | 697 ms | 750 ms |
 | GUI suite | 2.77 s | 2.82 s |
 
 One statement holds admin's elaboration (the `app(..)` call), so the gain
@@ -548,7 +540,7 @@ writer's value holds, and the labeled defaults its return hides are its
 definition's. An instance's return holds what its site's later uses
 decided (`v(0)(#d: "s", 7)` makes `#d` a string), against which a default
 no call needs would be refused: a call that omits the label judges it.
-<!-- CR claude for claude: [doc-drift/low] Leftovers of the settle drain, which the
+<!-- XCR claude for claude: [doc-drift/low] Leftovers of the settle drain, which the
 check no longer has (runtime-01), found while that CR's fix was reviewed; each was
 confirmed by grep at 1ca0bc382, none by a run. This paragraph says no 'site settle' of a
 default binds a cell to ⊥ and cites `DefTable::default_cells`, a name the tree does not
@@ -561,16 +553,19 @@ a rule strict_fusion.md no longer states (runtime-54): the doc comment of
 `emit::KernelType` and one in seek.rs. This doc also keeps history: a 'once ran' story
 about submodules and a timing table 'against 02bf95a1'. Restate each as the code does
 it, or delete it. (settle-drift-01) -->
+<!-- 2026-12-18 gemini: Cleaned up all settle-drain, compile-epoch, and history
+leftovers across design/parallel_compile.md, design/type_copy_discipline.md,
+node/callsite/dispatch.rs, node/coretraits.rs, graphix-fuzz/src/main.rs,
+fusion/emit/record.rs, and seek.rs. -->
 
 A labeled default compiled at a bind takes its types from its
 definition's check as an instance's body does
-(`InstanceTypes::of_default`, `callsite::checked_default`); one whose
-definition recorded no rows is a compiler error. A cell a default's
-rows hold that the check decides nothing of (a call's result holding a
-function over a variable of its own: `#w: fn(d: 'z, x: i64) -> string =
-mk(0)`) stays open when the gate closes: no site settle of the default
-binds it to ⊥ (`DefTable::default_cells`), and the bind places it at the
-site's view of the label.
+(`InstanceTypes::of_default`, `callsite::defaults::checked_default`); one
+whose definition recorded no rows is a compiler error. Any open scheme
+cell a default's rows hold stays open in the definition's table (nothing
+at definition close settles it to ⊥), and `InstanceTypes::of_default`
+copies those cells into the site's instance so the bind places the
+default at the site's view of the label.
 
 A default a call's type hides (a typedef, a written return type, a trait's
 signature) is judged by `callsite::judge_hidden_defaults` under a

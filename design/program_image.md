@@ -151,8 +151,9 @@ compile via `specs_seeded`/`seed_specs`). `Bind`, `Lambda`, `Block`, and
 `Ready` on cold compile, lazy ordinal on warm restore) so unreached
 bodies stay unloaded in both `ImageDefs` and `ImageNodes`. Because the
 image is checksummed on open, `ImagedSpec::get_arc` decodes a spec on
-first use and, if that decode ever fails, logs an error and falls back
-to `NOP` rather than panicking mid-run. A lambda an instance defined is
+first use and panics if that decode fails or its decoder has already
+dropped, rather than substituting a `NOP` expression that would corrupt
+load keys, static-callee holds, or instance row lookups. A lambda an instance defined is
 written with its rows renamed through the enclosing instance's map.
 
 Expressions and function types are objects too, keyed by content

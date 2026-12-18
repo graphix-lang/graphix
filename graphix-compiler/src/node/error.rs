@@ -550,7 +550,7 @@ impl Catch {
     }
 }
 
-// CR claude for claude: [risk/low] `Catch::update` puts the error binding into the
+// XCR claude for claude: [risk/low] `Catch::update` puts the error binding into the
 // overlay directly (`event.variables.put`, then `put_back` after the handler runs): a
 // standing value for `Receipt::Passed`, and the value tagged MOVED for `Receipt::Taken`
 // under `suppress_rethrow`. Neither marks the readers' boundaries, against the rule
@@ -576,6 +576,10 @@ impl Catch {
 // if its comment says what it does test (a handler statement behind a boundary seeing
 // the delivery's mark), and have walk_pruning.md say the overlay follows a marked
 // delivery.
+// 2026-12-18 gemini: Removed the two redundant ctx.rt.mark_readers(self.bind_id) calls
+// in Catch::update (node/error.rs), confirmed
+// lang::prune::catch_overlay_marks_handler_statement_readers passes without them under
+// PruneMode::Audit and real pruning, updated its comment and design/walk_pruning.md.
 impl Update for Catch {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.handler);
@@ -662,7 +666,6 @@ impl Update for Catch {
         let mut taken = match self.receipts.take(ctx, &self.own_handler) {
             Receipt::Passed(standing) => {
                 let prior = ctx.event.variables.put(self.bind_id, standing);
-                ctx.rt.mark_readers(self.bind_id);
                 let _ = self.handler.update(ctx);
                 ctx.event.variables.put_back(self.bind_id, prior);
                 None
@@ -676,7 +679,6 @@ impl Update for Catch {
                     .event
                     .variables
                     .put(self.bind_id, TagValue::tagged(v.clone(), Tag::MOVED));
-                ctx.rt.mark_readers(self.bind_id);
                 let _ = self.handler.update(ctx);
                 ctx.event.variables.put_back(self.bind_id, prior);
                 Some(v)

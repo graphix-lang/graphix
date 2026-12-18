@@ -5,7 +5,7 @@
 
 use crate::{
     CompileCtx, ExecCtx, Node, NodeView, PruneMode, Refs, TagValue, Update, View, branch,
-    expr::Expr,
+    expr::{Expr, ExprId},
     fusion::emit::{BodyCx, CompiledExpr},
     image::{
         ImageBuf,
@@ -255,6 +255,10 @@ impl Update for Prune {
 
     fn spec(&self) -> &Expr {
         self.child.spec()
+    }
+
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        self.child.spec_id_if_loaded()
     }
 
     fn view(&self) -> NodeView<'_> {

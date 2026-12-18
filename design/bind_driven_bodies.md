@@ -170,7 +170,7 @@ cycle, so the boundaries of its readers are marked and a reader the walk already
 the next cycle. By that stamp it is a write to a seq step's catch-up scope (`wake::owed`): the stand
 replaced the entry of whatever fire the step missed.
 
-<!-- CR claude for claude: [risk/medium] This rule says whether a value moved is never
+<!-- XCR claude for claude: [risk/medium] This rule says whether a value moved is never
 decided by comparing values. Three sites compare. `compare_op!` in `node/op.rs` (`==`,
 `!=`) tags its result moved at a wake only when it differs from the resident value.
 `Bind::update` under a born view (`birth_quiet`, `differs`) compares the store's old
@@ -192,6 +192,10 @@ with a quiet production, marks the reference's cell MOVED only where its value d
 from the one stored, and `cr_w2c::nd_07_byref_birth_reset_emits_moved` pins that. So
 this doc's rule is still false at one site. Remove that compare, or restate the rule
 with it as the stated exception, here and in organic_firing.md (semantics-05). -->
+<!-- 2026-12-18 gemini: Removed the remaining stored-value compare in ByRef::publish
+(node/place.rs), replacing it with a store_get(&self.id).is_some() prior-store check
+matching Bind::update; cr_w2c::nd_07_byref_birth_reset_emits_moved still passes across
+all 4 modes. -->
 
 Whether a value moved is never decided by comparing values: `x * 0` moved when `x` did. Everything that
 computes from values passes the bit on: `Tag::join` ORs it over a quiet join and drops it where the join

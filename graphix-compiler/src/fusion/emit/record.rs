@@ -40,7 +40,7 @@ pub(crate) type SymbolTable = Arc<Mutex<AHashMap<CompactString, usize>>>;
 /// resolution cell holds its definition weakly, and the typedef nodes of
 /// a region fusion replaces are deleted with the region. A kernel
 /// outlives the instance it was built for (later instances share it), so
-/// the type is a copy no compile epoch owns.
+/// the type is a `Type::snapshot` holding no live inference cells.
 pub struct KernelType {
     pub typ: Type,
     _defs: Vec<std::sync::Arc<ResolvedRef>>,

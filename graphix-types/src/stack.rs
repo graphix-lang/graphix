@@ -426,6 +426,7 @@ pub struct Control {
     forks: AtomicU64,
     /// Runs of compile tasks its cycles forked to build instances.
     build_forks: AtomicU64,
+    compile_forks: AtomicU64,
     /// Batches of run-time binds and compiles its cycles applied.
     rebuilds: AtomicU64,
     /// Cycles started.
@@ -533,6 +534,7 @@ impl Control {
             self_blocks: AtomicI64::new(0),
             forks: AtomicU64::new(0),
             build_forks: AtomicU64::new(0),
+            compile_forks: AtomicU64::new(0),
             rebuilds: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             verdicts: AtomicU64::new(0),
@@ -677,6 +679,17 @@ impl Control {
     #[doc(hidden)]
     pub fn build_forked(&self) {
         self.build_forks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Runs of compile tasks this runtime forked during compilation
+    /// (`check_in_tasks` and `fusion::fuse_each`).
+    pub fn compile_forks(&self) -> u64 {
+        self.compile_forks.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn compile_forked(&self) {
+        self.compile_forks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Batches of run-time binds and compiles applied so far: a count

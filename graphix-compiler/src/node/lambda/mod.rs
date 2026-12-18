@@ -455,6 +455,10 @@ impl Update for Lambda {
         &self.spec
     }
 
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        self.spec.id_if_loaded()
+    }
+
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.charged.release(&ctx.control);
         if let Some(def) = self.def.downcast_ref::<LambdaDef>() {

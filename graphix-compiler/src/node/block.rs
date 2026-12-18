@@ -748,8 +748,11 @@ fn check_in_tasks(
             (statement_result(r, n, module), solved)
         })
     };
-    match control.eval_pool() {
-        Some(_) => on_pool(control, |pool| pool.map(&mut work, &mut results, check_task)),
+    match control.eval_pool().filter(|p| p.current_num_threads() > 1) {
+        Some(_) => {
+            control.compile_forked();
+            on_pool(control, |pool| pool.map(&mut work, &mut results, check_task))
+        }
         None => results.extend(work.iter_mut().map(check_task)),
     }
     for ((_, task, _), (_, solved)) in work.drain(..).zip(results.iter_mut()) {
@@ -1039,6 +1042,10 @@ impl Update for Block {
 
     fn spec(&self) -> &Expr {
         &self.spec
+    }
+
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        self.spec.id_if_loaded()
     }
 
     fn view(&self) -> NodeView<'_> {

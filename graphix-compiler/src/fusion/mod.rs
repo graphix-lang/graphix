@@ -1142,6 +1142,21 @@ impl FusionCtx {
         self.stats.record_failure(spec, reason, self.top_id, load);
     }
 
+    /// Whether [`Self::forget_failures`] tracks any failure or handler tops
+    /// that require reading an unloaded `LazySpec` during node deletion.
+    pub(crate) fn needs_forget_id(&mut self) -> bool {
+        if !self.failure_tops.is_empty() {
+            return true;
+        }
+        match self.emission.get_mut() {
+            EmissionSlot::Root(Some(em)) => em.has_tops(),
+            EmissionSlot::Root(None) => false,
+            EmissionSlot::Task(_)
+            | EmissionSlot::NonEmitting
+            | EmissionSlot::Local(_) => true,
+        }
+    }
+
     /// Drop every fusion failure recorded under `top_id` when that root is
     /// deleted, releasing its retained `Arc<Origin>` source text.
     pub(crate) fn forget_failures(&mut self, top_id: ExprId) {
@@ -2209,7 +2224,9 @@ pub(crate) fn fuse_each<'a>(
         Some((_, e)) => Err(e),
         None => Ok(()),
     };
-    if heavy.len() < 2 || ctx.control.eval_pool().is_none() {
+    if heavy.len() < 2
+        || !ctx.control.eval_pool().is_some_and(|p| p.current_num_threads() > 1)
+    {
         return first(
             heavy
                 .drain(..)
@@ -2237,6 +2254,7 @@ pub(crate) fn fuse_each<'a>(
     let tokio = tokio::runtime::Handle::try_current().ok();
     let live = crate::branch::Live::start(control, work.len());
     let mut results: Vec<(usize, anyhow::Result<()>)> = Vec::new();
+    control.compile_forked();
     crate::branch::on_pool(control, |pool| {
         pool.map(&mut work, &mut results, |(i, n, task)| {
             crate::branch::as_part(control, tokio.as_ref(), &live, || {

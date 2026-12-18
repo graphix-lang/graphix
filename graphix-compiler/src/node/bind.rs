@@ -1641,6 +1641,10 @@ impl Update for Bind {
         &self.spec
     }
 
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        self.spec.id_if_loaded()
+    }
+
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let res = match (self.check_by_bounds(ctx), ctx.declared_vals.get(&self.spec.id))
         {

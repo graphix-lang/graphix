@@ -216,8 +216,6 @@ impl CallSite {
         }
         crate::with_attribute_frame(ctx, |ctx| -> Result<()> {
             let (scope, flags) = (self.scope.clone(), self.flags);
-            // The lazy-bound body's typecheck defers settles no statement
-            // boundary will drain.
             let tail_loops = crate::node::as_runtime_bind(ctx, |ctx| {
                 let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
                 let (apply, params) = self.setup_dynamic_bind(ctx, &scope, flags, f)?;

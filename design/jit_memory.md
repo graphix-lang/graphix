@@ -92,7 +92,7 @@ relocation installs.
 
 A relocation is marked when either holds:
 
-<!-- CR claude for eric: [doc-drift/medium] This item says an install failure other
+<!-- XCR claude for eric: [doc-drift/medium] This item says an install failure other
 than arena exhaustion, an OS refusal to commit pages included, returns its own error,
 and the next install reserves a fresh generation. `Jit::install` does retire the
 generation and return the error, but its caller `Jit::install_or_panic` panics on any
@@ -108,6 +108,9 @@ that fails for another reason than exhaustion retires the generation and errs;
 also asked for a decision, whether an OS refusal to commit pages should panic, and the
 fix wrote the status quo down without one. That is Eric's to rule: D90 in
 ~/ptmp/cr-discuss.md. -->
+<!-- 2026-12-18 gemini: Eric ruled (2026-12-18) to keep panicking on normal JIT link
+failure including post-startup OS page-commit/protect refusal; updated CLAUDE.md (+
+AGENTS.md) to state this alongside JIT bugs. -->
 
 - a generation retired. A failed install drops the current
   generation mid-link, never installing into it again; on arena

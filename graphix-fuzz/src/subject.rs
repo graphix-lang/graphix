@@ -35,6 +35,25 @@ pub async fn run_program(code: &str, mode: Mode, timeout: Duration) -> Outcome {
     run_program_routed(code, mode, Route::InLanguage, timeout).await
 }
 
+/// [`run_program`], also returning the runtime's [`Control::compile_forks`] count
+/// after driving the program (used by `detcheck-one`).
+pub async fn run_program_detcheck(
+    code: &str,
+    mode: Mode,
+    timeout: Duration,
+) -> (Outcome, u64) {
+    let run = run_subject(
+        code,
+        mode,
+        Route::InLanguage,
+        SessionImage::None,
+        timeout,
+        RunOpts::default(),
+    )
+    .await;
+    (run.outcome, run.compile_forks)
+}
+
 /// [`run_program`] on a chosen dispatch [`Route`] (identical for
 /// programs with no `callable-v1` header).
 pub async fn run_program_routed(
@@ -880,6 +899,8 @@ pub(crate) struct SubjectRun {
     /// It timed out inside one cycle: none started from the middle of its
     /// budget through the deadline ([`RunOpts::watch_progress`]).
     pub(crate) stalled: bool,
+    /// Compile task forks recorded on the runtime's [`Control::compile_forks`].
+    pub(crate) compile_forks: u64,
 }
 
 /// Why a `Write` run left no program image.
@@ -900,7 +921,13 @@ pub(crate) fn no_image() -> Result<Bytes, NoImage> {
 
 impl SubjectRun {
     fn failed(outcome: Outcome) -> Self {
-        SubjectRun { outcome, image: no_image(), stats: None, stalled: false }
+        SubjectRun {
+            outcome,
+            image: no_image(),
+            stats: None,
+            stalled: false,
+            compile_forks: 0,
+        }
     }
 }
 
@@ -1014,8 +1041,9 @@ pub(crate) async fn run_subject(
             .ok()
             .and_then(Result::ok),
     };
+    let compile_forks = ctx.rt.control().compile_forks();
     let _ = tokio::time::timeout(grace, ctx.shutdown()).await;
-    SubjectRun { outcome, image, stats, stalled }
+    SubjectRun { outcome, image, stats, stalled, compile_forks }
 }
 
 /// What a [`run_subject`] measures besides its outcome.

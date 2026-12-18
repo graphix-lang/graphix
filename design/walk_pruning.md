@@ -110,14 +110,17 @@ A boundary runs in cycle `c` when:
    `event.variables` directly; direct `Event::variables` accesses are
    limited to:
    - `wake::inject`, which puts a catch-up fire into the overlay for the
-     arm, step or call it is owed to, put back once that has run
-     (`TrackedFires::restore`);
+     arm, step or call it is owed to (marking `id`'s readers when running
+     under `View::Cycle`; `Birth`/`Step`/`Wake` views never skip a
+     boundary), put back once that has run (`TrackedFires::restore`);
    - `SeqMachine`'s same-cycle `pc` handoff: the next step runs under
      `View::Step`, where no boundary is skipped, and `deliver_took`
      delivers `pc` to its other readers after the loop;
    - `Catch::update` temporarily putting a standing or moved error into
      the overlay for its handler and restoring the prior entry afterward
-     (marking `self.bind_id`'s readers before running the handler);
+     (only reached after `Receipts::take` observes a `VarRead::Delivered`
+     fired delivery of `self.bind_id` in this cycle, which already marked
+     `self.bind_id`'s readers);
    - `PatternNode::bind_tentative` putting a temporary guard placeholder
      and `retract` restoring it (real deliveries go through
      `ExecCtx::stand`, `store_insert`, and `publish`, which mark);

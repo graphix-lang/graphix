@@ -63,7 +63,8 @@ pub(crate) use subject::{
 };
 pub use subject::{
     Session, Subject, check_only, cold_warm, compile_program, run_program,
-    run_program_routed, run_program_with_stats, run_program_with_stats_routed,
+    run_program_detcheck, run_program_routed, run_program_with_stats,
+    run_program_with_stats_routed,
 };
 pub use tm::{
     Probed, TM_CAP, TmReport, TmVerdict, tm_checks, typemorph_child, typemorph_scan,
@@ -71,10 +72,10 @@ pub use tm::{
 };
 pub(crate) use worker::parallelism;
 pub use worker::{
-    ACTIVATION_BUDGET, CAMPAIGN_MINIMIZE_BUDGET, apply_mem_limit, check_isolated_report,
-    detcheck, detcheck_one_pair, detcheck_with_exe, disable_core_dumps, fuzz,
-    generate_campaign, normalize_clif, report_self_cpu, run_aggregator, self_cpu,
-    selfcheck_one, set_budgets, windowed,
+    ACTIVATION_BUDGET, CAMPAIGN_MINIMIZE_BUDGET, DetcheckReport, apply_mem_limit,
+    check_isolated_report, detcheck, detcheck_one_pair, detcheck_report_with_exe,
+    detcheck_with_exe, disable_core_dumps, fuzz, generate_campaign, normalize_clif,
+    report_self_cpu, run_aggregator, self_cpu, selfcheck_one, set_budgets, windowed,
 };
 
 /// Every stdlib package, so generated programs can use the whole

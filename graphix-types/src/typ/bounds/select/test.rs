@@ -1243,3 +1243,80 @@ fn trying_rolls_back_select_hits_and_waiting() {
     let err = s.finish(&env).unwrap_err().to_string();
     assert!(err.contains("will never match"), "unexpected error: {err}");
 }
+
+#[test]
+fn open_array_select_handles_longer_first_and_opposite_ends() {
+    use super::{FALSE, TRUE};
+    let (env, _) = typed(&[], "null");
+    let arr_bool = parsed(&env, "Array<bool>");
+    let p_true = || Pat::Variant(None, TRUE.clone(), vec![]);
+    let p_false = || Pat::Variant(None, FALSE.clone(), vec![]);
+    let prefix = |elems: Vec<Pat>| Arm {
+        pat: Pat::ElemsPrefix { all: None, list: false, elems, tail: None },
+        guarded: false,
+    };
+    let suffix = |elems: Vec<Pat>| Arm {
+        pat: Pat::ElemsSuffix { all: None, list: false, head: None, elems },
+        guarded: false,
+    };
+    let exact = |elems: Vec<Pat>| Arm {
+        pat: Pat::Elems { all: None, list: false, elems, open: None },
+        guarded: false,
+    };
+
+    // S-open-n: longer open pattern before shorter over Array<bool>.
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let id = s.select(
+        vec![
+            prefix(vec![p_true(), p_true()]),
+            prefix(vec![p_true(), p_false()]),
+            prefix(vec![p_false()]),
+            exact(vec![p_true()]),
+            exact(vec![]),
+        ],
+        arcstr::ArcStr::from("s_open_n"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &arr_bool, &tx).unwrap();
+    s.finish(&env).unwrap();
+
+    // S-open-n2: prefix open pattern followed by suffix open patterns covering
+    // all non-empty arrays.
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let id = s.select(
+        vec![
+            prefix(vec![p_true()]),
+            suffix(vec![p_true()]),
+            suffix(vec![p_false()]),
+            exact(vec![]),
+        ],
+        arcstr::ArcStr::from("s_open_n2"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &arr_bool, &tx).unwrap();
+    s.finish(&env).unwrap();
+
+    // Missing case when [.., false] is omitted names both [false] and [false, .., false].
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let id = s.select(
+        vec![prefix(vec![p_true()]), suffix(vec![p_true()]), exact(vec![])],
+        arcstr::ArcStr::from("s_open_n2_missing"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    let err = s
+        .constrain(&env, &arr_bool, &tx)
+        .and_then(|()| s.finish(&env))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[false]"), "expected [false] in missing case: {err}");
+    assert!(
+        err.contains("[false, .., false]"),
+        "expected [false, .., false] in missing case: {err}"
+    );
+}

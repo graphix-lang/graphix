@@ -903,16 +903,8 @@ impl ByRef {
             if !holds {
                 if ctx.event.born() {
                     let mut tv = tv;
-                    if !tv.tag().moved() {
-                        let changed =
-                            ctx.rt.store_get(&self.id).is_some_and(|(prev, _)| {
-                                prev.tag().is_bottom() != tv.tag().is_bottom()
-                                    || (!tv.tag().is_bottom()
-                                        && prev.with_value(|a| tv.with_value(|b| a != b)))
-                            });
-                        if changed {
-                            tv.retag(tv.tag().moved_if(true));
-                        }
+                    if !tv.tag().moved() && ctx.rt.store_get(&self.id).is_some() {
+                        tv.retag(tv.tag().moved_if(true));
                     }
                     ctx.deliver(self.id, tv, Notify::Roots)
                 } else if tv.tag().moved() {

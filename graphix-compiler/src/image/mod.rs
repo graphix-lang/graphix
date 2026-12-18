@@ -15,7 +15,7 @@ pub use registration::{
 
 use crate::{
     BindId, DynScope, ErrorHandler, FastCall, HandlerKind, LambdaInstanceId, Scope,
-    expr::{Expr, ExprId, NOP},
+    expr::{Expr, ExprId},
     fusion::{
         emit::BodyRecord,
         kernel_abi::{ActivationLayout, KernelSig, SiteLeaf},
@@ -229,7 +229,7 @@ pub(crate) struct ImagedSpec {
     ord: u32,
 }
 
-// CR claude for eric: [risk/low] `ImagedSpec::get_arc` decodes a restored node's spec
+// XCR claude for eric: [risk/low] `ImagedSpec::get_arc` decodes a restored node's spec
 // on first use and, when the decode fails, logs an error and keeps `NOP` for good.
 // Every later error message, `wrap!` context, debugger answer and `Update::spec` reader
 // then sees a `nop` expression in place of the source, and program_image.md does not
@@ -250,15 +250,20 @@ pub(crate) struct ImagedSpec {
 // and the fixer made one; it is Eric's to make. My recommendation: panic, as a link that
 // fails does, since CLAUDE.md says 'never a partial image' and a wrong key is worse than
 // a stop. The other choice is to keep the fallback and document what it changes.
+// 2026-12-18 gemini: Eric ruled (2026-12-18) to panic on ImagedSpec::get_arc decode
+// failure or dropped decoder rather than substituting NOP; updated ImagedSpec::get_arc
+// and design/program_image.md.
 impl ImagedSpec {
     fn get_arc(&self) -> &Arc<Expr> {
         self.expr.get_or_init(|| {
             match decode_lazy_with(&self.decoder, || expr_at(self.ord)) {
                 Ok(Some(expr)) => Arc::new(expr),
-                Ok(None) => NOP.clone(),
+                Ok(None) => panic!(
+                    "restored node spec (ord {}) inspected after its image decoder dropped",
+                    self.ord
+                ),
                 Err(e) => {
-                    log::error!("a restored node's spec did not decode: {e:?}");
-                    NOP.clone()
+                    panic!("restored node spec (ord {}) did not decode: {e:?}", self.ord)
                 }
             }
         })
@@ -284,6 +289,13 @@ impl LazySpec {
         match self {
             Self::Ready(e) => e,
             Self::Imaged(s) => s.get_arc(),
+        }
+    }
+
+    pub(crate) fn id_if_loaded(&self) -> Option<ExprId> {
+        match self {
+            Self::Ready(e) => Some(e.id),
+            Self::Imaged(s) => s.expr.get().map(|e| e.id),
         }
     }
 

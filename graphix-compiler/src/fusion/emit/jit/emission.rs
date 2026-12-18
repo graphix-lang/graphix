@@ -458,6 +458,10 @@ impl Caches {
             || self.base.as_ref().is_some_and(|b| b.mentions_top(id))
     }
 
+    fn has_tops(&self) -> bool {
+        !self.handler_tops.is_empty() || self.base.as_ref().is_some_and(|b| b.has_tops())
+    }
+
     fn collect_dead_handlers(&self, env: &Env, out: &mut IntSet<BindId>) {
         for &h in self.handlers.keys() {
             if !env.by_id.contains_key(&h) {
@@ -560,6 +564,10 @@ impl Emission {
 
     pub(crate) fn mentions_top(&self, id: ExprId) -> bool {
         self.caches.mentions_top(id)
+    }
+
+    pub(crate) fn has_tops(&self) -> bool {
+        self.caches.has_tops()
     }
 
     pub(crate) fn collect_dead_handlers(&self, env: &Env, out: &mut IntSet<BindId>) {

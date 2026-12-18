@@ -1023,13 +1023,10 @@ async fn main() -> Result<ExitCode> {
         // write to stdout and call sys::exit.
         Some("detcheck-one") => {
             let code = read_stdin()?;
-            let verdict = match graphix_fuzz::run_program(
-                code.trim(),
-                Mode::Jit,
-                timeout(),
-            )
-            .await
-            {
+            let (outcome, compile_forks) =
+                graphix_fuzz::run_program_detcheck(code.trim(), Mode::Jit, timeout())
+                    .await;
+            let verdict = match outcome {
                 Outcome::CompileErr(e) => {
                     eprintln!("COMPILE REJECT: {e}");
                     "reject"
@@ -1041,7 +1038,9 @@ async fn main() -> Result<ExitCode> {
                 | Outcome::TypeViolation(_) => "ran",
                 Outcome::Checked => unreachable!("a run never answers Checked"),
             };
-            finish_child(&args, verdict)?;
+            let threads = graphix_compiler::eval_threads();
+            let line = format!("{verdict} {threads} {compile_forks}");
+            finish_child(&args, &line)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("typemorph-one") => {
@@ -1403,7 +1402,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
     ),
     (
         // a recursion that shrinks and regrows every tick: each fresh
-        // activation's lazy bind settles its own types
+        // activation dynamically binds and drops a new recursive instance
         "regrown-recursion",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
          let x = i64:0;\n\

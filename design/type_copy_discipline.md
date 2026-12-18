@@ -26,20 +26,13 @@ contradiction that never materializes in one place.
 
 ## The fork vectors
 
-### Frozen×frozen unification merges cells
+### Directed constraints instead of cell forks
 
-`contains`' TVar×TVar arm with both cells unbound and both frozen used
-to answer `Ok(true)` WITHOUT linking the cells. `frozen` means "this
-var already joined a name-alias group" (`TVar::alias` self-marks and
-refuses re-entry) — it was never a statement about unification. Two
-settled groups whose types are equated must share one cell from that
-moment on, or they fork. The arm now takes `OpenPair::Merge` →
-`TVar::alias_cells` (`typ/contains.rs`, `typ/tvar/`): a cell merge
-that bypasses the frozen gate while keeping `alias`'s occurs checks,
-committed under `Commit` like every other aliasing act. This is
-what makes the site's facts collide in one cell so the strict
-argument-boundary check fires, and it makes the null witnesses reject
-in both modes, consistent with their direct forms.
+Open inference cells are related by directed flow constraints inside the
+bounds solver (`typ/bounds/`), rather than ad-hoc deep copies that split
+live inference state. Every constraint recorded on a cell lands in one
+shared solver graph for the check, so contradictory facts from different
+positions meet on the same cell before the check closes.
 
 ### A select arm's bind is its member's part
 
@@ -90,13 +83,11 @@ way.
 ### Binding copies
 
 Copying a BINDING is copying a fact — safe iff the fact is final and
-the receiving cell's conjuncts admit it. `TVar::copy` at a bind site
-runs after the containment check has verified the incoming binding;
-the instantiation path (`reset_tvars_int` writing a fresh cell's
-binding) runs no such check. Latent and unwitnessed since the cell
-merge above; the hardening, if a witness appears, is validating copied
-bindings against the fresh cell's seeded conjuncts at the
-instantiating call site.
+the receiving cell's conjuncts admit it. The instantiation path
+(`reset_tvars_int` writing a fresh cell's binding) copies only after the
+definition's check has closed; if a witness ever shows a copied binding
+violating a fresh cell's seeded conjuncts, validate copied bindings
+against those conjuncts at the instantiating call site.
 
 ## The enforcement stack
 
@@ -108,7 +99,8 @@ instantiating call site.
    must be contained by the instance's resolved formal. `UnresolvableRef`
    (name resolution under a dead (env, scope) context) is the one
    structured artifact class still swallowed.
-3. **The cell merge** makes the facts collide so (2) actually fires.
+3. **Single-instantiation bounds** keep a call site's facts in one solver
+   graph so (2) sees every constraint together.
 
 Arithmetic is homogeneous (`fn<'a: Number + Singleton>(x: 'a, y: 'a) -> 'a`): `i64 + f64`
 is a type error, not a `[i64, f64]` union that the runtime silently
@@ -121,9 +113,8 @@ chain.
 One instance per (site, callee), owned by the `CallSite`, read by
 init, analysis, freeze and fusion alike; an instantiation snapshots its
 def's `LambdaIds` (`LambdaIds::instantiate`) so def-body facts carry
-while a site's inflows land on the site's copy. The cell merge de-fangs
-skew when copies MEET; copies that are never unified against each
-other still drift, which is why there must be exactly one.
+while a site's inflows land on the site's copy. Copies that never share
+a cell drift, which is why there must be exactly one instance per site.
 
 A written function type takes its own `LambdaIds` each time `Type::scope_refs`
 scopes it (a `let`'s annotation, a lambda's signature), so the compiles of one

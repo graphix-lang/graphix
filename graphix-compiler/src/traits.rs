@@ -52,9 +52,15 @@ impl Node {
 
     #[inline]
     pub fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        let id = self.0.spec().id;
+        let id = if ctx.fusion.needs_forget_id() {
+            Some(self.0.spec().id)
+        } else {
+            self.0.spec_id_if_loaded()
+        };
         stack::ensure_sufficient(|| self.0.delete(ctx));
-        ctx.fusion.forget_failures(id);
+        if let Some(id) = id {
+            ctx.fusion.forget_failures(id);
+        }
     }
 
     #[inline]
@@ -448,6 +454,12 @@ pub trait Update: Debug + Send + Sync + Any + 'static {
 
     /// The expression this node was compiled from.
     fn spec(&self) -> &Expr;
+
+    /// The expression id of this node's spec without forcing a lazy image
+    /// decode on teardown when no failure tracking needs it.
+    fn spec_id_if_loaded(&self) -> Option<ExprId> {
+        Some(self.spec().id)
+    }
 
     /// Pause the node (an unselected arm).
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
