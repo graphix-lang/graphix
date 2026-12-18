@@ -112,7 +112,8 @@ world as it stands and its production then differs from the resident.
 
 The handler's binding needs no mark of its own: \sym{Catch::update} puts it into the
 cycle's event only in a cycle where the error was delivered to the same binding, and
-that delivery marked its readers.
+that delivery marked its readers. An injected value's readers are marked where it is
+injected in an ordinary cycle; in a birth, a step or a wake no boundary is skipped.
 
 \subsection{What it costs}
 

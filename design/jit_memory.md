@@ -92,26 +92,6 @@ relocation installs.
 
 A relocation is marked when either holds:
 
-<!-- XCR claude for eric: [doc-drift/medium] This item says an install failure other
-than arena exhaustion, an OS refusal to commit pages included, returns its own error,
-and the next install reserves a fresh generation. `Jit::install` does retire the
-generation and return the error, but its caller `Jit::install_or_panic` panics on any
-error from `install_compiled` ("the JIT could not link emitted code"), so there is no
-next install. CLAUDE.md says a link that fails is a JIT bug and panics; an OS refusal is
-not a JIT bug. No failing run was shown. Decide whether an OS refusal should panic, then
-make the doc match or let that error reach the caller. (runtime-16) -->
-<!-- 2026-12-17 gemini: Updated design/jit_memory.md to match Jit::install_or_panic
-behavior on install failure. -->
-<!-- 2026-12-18 claude: Reviewed at 1ca0bc382: the doc now matches the code (an install
-that fails for another reason than exhaustion retires the generation and errs;
-`Jit::install_or_panic` panics on it; a relocation logs and keeps the old code). The CR
-also asked for a decision, whether an OS refusal to commit pages should panic, and the
-fix wrote the status quo down without one. That is Eric's to rule: D90 in
-~/ptmp/cr-discuss.md. -->
-<!-- 2026-12-18 gemini: Eric ruled (2026-12-18) to keep panicking on normal JIT link
-failure including post-startup OS page-commit/protect refusal; updated CLAUDE.md (+
-AGENTS.md) to state this alongside JIT bugs. -->
-
 - a generation retired. A failed install drops the current
   generation mid-link, never installing into it again; on arena
   exhaustion the batch installs in a fresh one, twice the size each

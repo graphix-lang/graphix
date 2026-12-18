@@ -186,3 +186,17 @@ async fn failed_read_registration_rolls_back_def_assertions_and_static_callees_j
         "failed read_registration leaked static_callees joins"
     );
 }
+
+#[test]
+#[should_panic(expected = "after its image decoder dropped")]
+fn a_restored_spec_read_after_its_decoder_dropped_panics() {
+    use crate::image::{ImagedSpec, LazySpec};
+    use std::sync::{OnceLock, Weak};
+
+    let spec = LazySpec::Imaged(Box::new(ImagedSpec {
+        expr: OnceLock::new(),
+        decoder: Weak::new(),
+        ord: 0,
+    }));
+    spec.get_arc();
+}

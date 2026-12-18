@@ -120,8 +120,9 @@ Any error during an attempt, a node that refuses, a type with no native
 representation, an emitter that does not handle a shape, ends the attempt and leaves
 the region's nodes as they were. The refusal is recorded with the node that caused it
 (\sym{FusionFailure}), and fusion goes on below. Losing fusion is never an error. A
-kernel that fails to link after it compiled is a bug in the code generator, and the
-runtime panics rather than run without it.
+kernel that fails to link after it compiled, through a bug in the code generator or
+because the operating system refused its pages, is not a refusal: the runtime panics
+rather than run without it.
 
 This program, case \texttt{F1}, evaluates a polynomial at each tick of the clock:
 

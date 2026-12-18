@@ -17,6 +17,9 @@ runtime.pdf: runtime.tex runtime.bib $(wildcard runtime/*.tex)
 cases:
 	python3 tools/cases.py $(GRAPHIX) data/rules.cases
 
+select-oracle:
+	python3 tools/select_oracle.py $(GRAPHIX)
+
 sem-cases:
 	python3 tools/sem_cases.py $(GRAPHIX) data/sem.cases
 
@@ -31,4 +34,4 @@ clean:
 	latexmk -C semantics.tex
 	latexmk -C runtime.tex
 
-.PHONY: cases sem-cases rt-cases rt-counts clean
+.PHONY: cases select-oracle sem-cases rt-cases rt-counts clean

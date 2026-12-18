@@ -31,26 +31,6 @@ let rec fact = |n: i64| -> i64 select n { n if n <= 1 => 1, n => n * fact(n - 1)
 let v = fact(6)
 "#;
 
-// XCR claude for claude: [test-gap/low] This test compares a compile with one worker
-// thread against one with four, and asserts only that no pair differs. Nothing in it
-// shows that the four-worker child ran any compile task on another thread, so it can
-// pass without testing what it is for (runtime-23). The first five `Exact` seeds of
-// `corpus::SEEDS` are literal arithmetic and comparisons, which call no function and
-// hold no module; whether `MULTI_FN_FUSED` or the four generated programs give
-// `fuse_each` two heavy parts, or a block two static modules, is not established, by
-// reading or by a run. Nothing pins the split either: two children with the same thread
-// count leave the test green. To settle it, have the `detcheck-one` child report
-// `Control::build_forks` beside its verdict and assert it is above zero for at least
-// one program in the four-worker child (and that the two children were given different
-// thread counts), and add a program with two static modules if none forks a module
-// check. (detcheck-01)
-// 2026-12-18 gemini: Added Control::compile_forks (distinct from runtime slot-build
-// Control::build_forks so ParMode::Off keeps build_forks == 0), counted
-// compile_forked() on check_in_tasks and fuse_each (gated on current_num_threads() >
-// 1), reported eval_threads() and compile_forks() from detcheck-one, fixed
-// double-wrapped `let result =` in MULTI_FN_FUSED and seed#i, added TWO_STATIC_MODS (// file-v1:
-// m0/m1), and asserted distinct thread counts (1 vs 4), serial_compile_forks == 0, and
-// parallel_compile_forks > 0 + verdict == ran for both multi_fn and two_static_mods.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detcheck_serial_and_parallel_agree() {
     let exe = Path::new(env!("CARGO_BIN_EXE_graphix-fuzz"));

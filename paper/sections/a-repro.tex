@@ -18,6 +18,12 @@ file, since each of its lines is an input of its own, and neither is the refusal
 of a value that could join more than one member of a union with nothing to decide
 which, for which we have no short program.
 
+The claim of Section~\ref{sec:select} that routing is exact for array patterns has
+a check of its own. \texttt{make select-oracle GRAPHIX=}\emph{path} generates 900
+selects over arrays whose elements take two or three values, with arms that test up
+to four elements at either end, decides by enumerating arrays whether the arms cover
+every array and whether any arm is dead, and fails if a verdict of the check differs.
+
 \draftnote{The cases were last run at commit \commit{}, where all pass. Run them
 again at the release commit, set \texttt{\textbackslash commit} to it, and remove
 this note.}

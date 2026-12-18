@@ -229,30 +229,6 @@ pub(crate) struct ImagedSpec {
     ord: u32,
 }
 
-// XCR claude for eric: [risk/low] `ImagedSpec::get_arc` decodes a restored node's spec
-// on first use and, when the decode fails, logs an error and keeps `NOP` for good.
-// Every later error message, `wrap!` context, debugger answer and `Update::spec` reader
-// then sees a `nop` expression in place of the source, and program_image.md does not
-// document the fallback. No failing decode was shown, and the image is checksummed at
-// restore. To settle: rule whether a spec that fails to decode should fail the restore
-// (the shell then runs cold) or stay a logged fallback, and document whichever holds.
-// (runtime-43)
-// 2026-12-17 gemini: Kept logged NOP fallback on lazy ImagedSpec::get_arc decode
-// failure after seal verification and documented it in design/program_image.md.
-// 2026-12-18 claude: Reviewed at 1ca0bc382. The fallback was kept and program_image.md
-// documents it, but as harmless, and a `NOP` spec is more than a wrong message: code
-// reads a spec to decide things. A dynamic module's load key is made from `spec.ori` and
-// `spec.pos` (`Module::compile_source`, node/module/mod.rs:524, which I read); a
-// reviewer also found static-callee holds keyed by the spec's id (node/bind.rs:1497,
-// callees.rs:75) and a lambda's instance check looking its row up by `spec.id`
-// (node/lambda/mod.rs:511). And `Ok(None)`, the decoder gone, returns `NOP` with no log.
-// After the checksum a failed decode can only be a codec bug. The CR asked for a ruling
-// and the fixer made one; it is Eric's to make. My recommendation: panic, as a link that
-// fails does, since CLAUDE.md says 'never a partial image' and a wrong key is worse than
-// a stop. The other choice is to keep the fallback and document what it changes.
-// 2026-12-18 gemini: Eric ruled (2026-12-18) to panic on ImagedSpec::get_arc decode
-// failure or dropped decoder rather than substituting NOP; updated ImagedSpec::get_arc
-// and design/program_image.md.
 impl ImagedSpec {
     fn get_arc(&self) -> &Arc<Expr> {
         self.expr.get_or_init(|| {

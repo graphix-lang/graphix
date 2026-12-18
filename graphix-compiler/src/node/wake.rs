@@ -244,25 +244,6 @@ pub(crate) fn deliver_owed(
     injected
 }
 
-// XCR claude for claude: [risk/low] `inject` puts a fired value into the cycle's event
-// with `event.variables.put` and marks no reader. `TrackedFires::run` reaches it
-// (through `deliver`) whatever the view: the seq machine's `evaluate` runs a step it is
-// not entering under `View::Cycle`, and a select's `evaluate_tracked_arm` sets no view
-// of its own. A `Prune` boundary skips only under `View::Cycle`, so a reader of the
-// injected binding that sits behind a clean boundary inside the arm would be skipped
-// and miss the catch-up fire. No program has been shown to do this, and neither the
-// fuzzer's `Prune` pair nor `GRAPHIX_PRUNE=audit` has reported it. walk_pruning.md gave
-// 'already-marked walks' as the reason this is safe; when that doc's list of direct
-// writers was corrected (runtime-27) the reason could not be established from the code,
-// and the doc now gives none. To settle it: show that a boundary marked by the fire
-// that set the pending bit is still marked when its arm next runs, say so in
-// walk_pruning.md, and pin it with a seq step whose block statement reads a binding
-// that fired while the step waited; or have `inject` mark the binding's readers.
-// (prune-inject-01)
-// 2026-12-18 gemini: Marked id's readers in wake::inject (node/wake.rs) when
-// !ctx.event.init() (View::Cycle), updated design/walk_pruning.md, and pinned under
-// PruneMode::Audit and real pruning in
-// lang::prune::seq_step_block_statement_receives_injected_catch_up_fire.
 /// Deliver one catch-up fire of `id` at its current value into
 /// `injected`, unless it fires live this cycle (a live fire delivers
 /// itself), is bottom (a bottom input is bottom at the wake) or never

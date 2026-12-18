@@ -182,8 +182,8 @@ keeps what it holds as well (\texttt{L8}).
 \begin{itemize}
 \item The values a woken arm recomputes carry a mark, \emph{moved}, which tells a
 consumer to recompute without being an event to it. The model needs no such mark,
-since it recomputes everything. Some of these marks are made by comparing a value
-with the one held, for a \gx{let} in a birth; the model compares nothing.
+since it recomputes everything. No mark is made by comparing values: a \gx{let}
+that stands quiet in a birth is marked whenever its binding already held something.
 \item Sleep also aborts an asynchronous call in flight and abandons the run of a
 \gx{seq} (Section~\ref{sec:seq}); neither is in the model.
 \end{itemize}

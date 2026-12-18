@@ -129,11 +129,6 @@ walker itself rides, so the fuzzer's pairs do not compare riding with recomputin
 what tests the walker against the model are the companion paper's 150 cases, whose
 expected lines were derived from the model's rules.
 
-\draftnote{This section assumes that whether a value moved is never decided by
-comparing values (\texttt{semantics-03}). One site still compares: a reference's
-cell, written by a quiet production in a birth, is marked moved only where its value
-differs from the one stored (\sym{ByRef::publish}). No wrong output has been shown.}
-
 \subsection{What it costs}
 
 Each node keeps a resident of sixteen bytes and, for a shared payload, a reference

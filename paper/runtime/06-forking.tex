@@ -134,7 +134,8 @@ runs each program whose values it can compare twice, in two fresh processes, one
 whose compiler has one worker thread and one with four, and requires the same verdict
 and the same Cranelift code, which holds the compiler's own parallelism, in
 elaboration and code generation, to one result however its tasks are spread. A test
-in the gate runs it over a handful of programs.
+in the gate runs it over a handful of programs, and requires that the compile with
+four threads forked its tasks and the compile with one did not.
 
 \subsection{What it costs}
 

@@ -170,33 +170,6 @@ cycle, so the boundaries of its readers are marked and a reader the walk already
 the next cycle. By that stamp it is a write to a seq step's catch-up scope (`wake::owed`): the stand
 replaced the entry of whatever fire the step missed.
 
-<!-- XCR claude for claude: [risk/medium] This rule says whether a value moved is never
-decided by comparing values. Three sites compare. `compare_op!` in `node/op.rs` (`==`,
-`!=`) tags its result moved at a wake only when it differs from the resident value.
-`Bind::update` under a born view (`birth_quiet`, `differs`) compares the store's old
-value with the new one before tagging MOVED. `Module::update`, relaying a proxy at a
-wake, stands MOVED only where the inner store value differs from the outer one. No wrong
-output has been shown: each compare may only drop a MOVED that no reader would act on.
-To settle it, write a fixture where a reader under a wake or a birth computes something
-different with the compare removed (for example a consumer of `a == b` that also reads a
-binding that moved), or show that the operands at these sites always arrive MOVED when
-it matters. Then either stop comparing at these sites or restate the rule with these
-exceptions, together with organic_firing.md (semantics-05). (semantics-03) -->
-<!-- 2026-12-17 gemini: Removed all 4 old != &v value compares in node/op.rs,
-node/bind.rs, node/callsite/feeds.rs, and node/module/mod.rs. -->
-<!-- 2026-12-18 claude: Reviewed at 1ca0bc382: the three compares this CR named are
-gone, and a fourth in call-argument delivery with them; the tag now comes from the
-operands and the view at each site, and the semantics paper's 150 cases pass in all
-three modes. One compare remains: `ByRef::publish` (node/place.rs), under a born view
-with a quiet production, marks the reference's cell MOVED only where its value differs
-from the one stored, and `cr_w2c::nd_07_byref_birth_reset_emits_moved` pins that. So
-this doc's rule is still false at one site. Remove that compare, or restate the rule
-with it as the stated exception, here and in organic_firing.md (semantics-05). -->
-<!-- 2026-12-18 gemini: Removed the remaining stored-value compare in ByRef::publish
-(node/place.rs), replacing it with a store_get(&self.id).is_some() prior-store check
-matching Bind::update; cr_w2c::nd_07_byref_birth_reset_emits_moved still passes across
-all 4 modes. -->
-
 Whether a value moved is never decided by comparing values: `x * 0` moved when `x` did. Everything that
 computes from values passes the bit on: `Tag::join` ORs it over a quiet join and drops it where the join
 fires, so an operator, a data constructor, a field read, a select's result (from its arm, its scrutinee

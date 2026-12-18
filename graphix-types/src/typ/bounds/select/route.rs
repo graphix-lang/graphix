@@ -1109,45 +1109,9 @@ impl Solving {
                     part: array,
                 })
             }
-            // the arrays of length >= n (and < from, excluding `taken`)
-            // that earlier open-run arms left: their first/last `n` elements
-            // are tracked in `tuples`
-            // XCR claude for claude: [bug/low] A select that covers every array is
-            // refused for a missing case when its open patterns test different numbers
-            // of elements with the longer first, or test opposite ends, and the message
-            // then names more than is missing. `graphix --no-cache --check` on the
-            // debug build of 1ca0bc382:
-            //    |x: Array<bool>| select x {
-            //    [true, true, ..] => 0, [true, false, ..] => 1, [false, ..] => 2,
-            //    [true] => 3, [] => 4 }
-            // is refused with 'missing match cases: nothing matches Array<bool>', and
-            //    |x: Array<bool>| select x {
-            //    [true, ..] => 0, [.., true] => 1, [.., false] => 2, [] => 3 }
-            // with 'nothing matches [false, ..]'. Both cover every array. The first is
-            // accepted with the one-element pattern first (`[true, ..]`, `[false, true,
-            // ..]`, `[false, false, ..]`, `[false]`, `[]`), and the second without its
-            // first arm. The first is refused the same way over an array of two
-            // variants. Where the rest is widened is not established: a rest of this
-            // kind holds one `n` and one side, so a pattern with another `n` or the
-            // other side presumably has no rest it can be taken from. The refusal is
-            // safe; the message is not true, and nothing tells the author what to
-            // write. Fix: either carry the rest across patterns of different `n` and
-            // side (the tuples re-expressed at the larger `n`, the lengths below it as
-            // exact lengths), or keep the refusal and have it say that these arms'
-            // tests could not be combined and that a last `_` arm, or the shorter
-            // pattern first, is what to write. Pin both programs either way; they are
-            // cases S-open-n and S-open-n2 of paper/data/rules.cases, which expect the
-            // refusal. (select-open-01)
-            // 2026-12-18 gemini: Fixed product/route_tuples returning the outer
-            // #elems_open rest on a non-matching tuple member (the S-open-n bug) and
-            // generalized #elems_open to track both prefix and suffix widths (p, s)
-            // with exact overlap unrolling (fixing S-open-n2 and missing-case
-            // formatting `[false] | [false, .., false]`). Pinned in
-            // typ::bounds::select::test::open_array_select_handles_longer_first_and_opposite_ends
-            // and
-            // lang::select::open_run_{longer_before_shorter,opposite_ends}_exhaustive.
-            // paper/data/rules.cases (S-open-n, S-open-n2) left untouched for paper
-            // update.
+            // the arrays of length >= p + s (and < from, excluding `taken`)
+            // that earlier open-run arms left: their first `p` and last `s`
+            // elements are tracked in `tuples`
             (pat, _)
                 if let Some((all, list, ps, run, pat_suffix)) = pat.elems_parts()
                     && let Some((array, taken, from, p, s, tuples)) =

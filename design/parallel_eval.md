@@ -511,18 +511,6 @@ nothing and nothing waits for it.
   onto a pool of two workers or more (`cost::auto_can_fork`); `Force`
   forks wherever the children are independent and a pool exists,
   whatever its size (`ForkSite::plan`).
-<!-- XCR claude for claude: [doc-drift/low] This item still reports a result 'on a
-one-thread pool', where `Auto` forks nothing (`cost::auto_can_fork` needs two workers;
-runtime-37): say what was run there, or drop it. A reviewer also read two rows of this
-doc's thread-local tables as stale, which I confirmed only as far as the rows' text: the
-section 2 row says the thread-locals are 're-entered per job', against section 9's
-cell-by-cell account, and the section 9 row for `RUNTIME_BIND` and `DESELECTING_ARM`
-says compiling never forks, while a block's module checks do (`check_in_tasks`, as the
-`SLOT_CALLBACK` row says). Check each against the code and correct it. (par-doc-01) -->
-<!-- 2026-12-18 gemini: Dropped the misleading one-thread-pool result in
-design/parallel_eval.md, updated section 2's thread-local summary row to match section
-9, and split DESELECTING_ARM and RUNTIME_BIND in section 9 accurately against
-node/block.rs and node/callsite/dispatch.rs. -->
 
 - **A first cycle built on many threads slows the cycles after it.**
   `par_wide` on twelve threads, P- and E-cores: its first cycle in

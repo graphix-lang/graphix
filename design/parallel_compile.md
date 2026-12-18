@@ -540,23 +540,6 @@ writer's value holds, and the labeled defaults its return hides are its
 definition's. An instance's return holds what its site's later uses
 decided (`v(0)(#d: "s", 7)` makes `#d` a string), against which a default
 no call needs would be refused: a call that omits the label judges it.
-<!-- XCR claude for claude: [doc-drift/low] Leftovers of the settle drain, which the
-check no longer has (runtime-01), found while that CR's fix was reviewed; each was
-confirmed by grep at 1ca0bc382, none by a run. This paragraph says no 'site settle' of a
-default binds a cell to ⊥ and cites `DefTable::default_cells`, a name the tree does not
-hold. type_copy_discipline.md's paragraph on `TVar::alias_cells` cites another name that
-is gone and is written as history. Two code comments still speak of settles a drain
-runs: the one in `CallSite::build_bound` ('defers settles no statement boundary will
-drain') and the `regrown-recursion` entry of the leak programs in graphix-fuzz's main.rs
-('lazy bind settles its own types'). Two more give a type's cells to a 'compile epoch',
-a rule strict_fusion.md no longer states (runtime-54): the doc comment of
-`emit::KernelType` and one in seek.rs. This doc also keeps history: a 'once ran' story
-about submodules and a timing table 'against 02bf95a1'. Restate each as the code does
-it, or delete it. (settle-drift-01) -->
-<!-- 2026-12-18 gemini: Cleaned up all settle-drain, compile-epoch, and history
-leftovers across design/parallel_compile.md, design/type_copy_discipline.md,
-node/callsite/dispatch.rs, node/coretraits.rs, graphix-fuzz/src/main.rs,
-fusion/emit/record.rs, and seek.rs. -->
 
 A labeled default compiled at a bind takes its types from its
 definition's check as an instance's body does

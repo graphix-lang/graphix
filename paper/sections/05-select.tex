@@ -107,8 +107,10 @@ The first is never $\bot$, because the empty array passes any array test. The la
 line says a reference passes a test for any reference type, with the type it had.
 
 An array pattern routes by length. \gx{[p1, ..., pn]} takes the arrays of exactly
-$n$ elements and \gx{[p1, ..., pn, ..]} those of $n$ or more, each element routed
-by its pattern, and the rest is the arrays whose length no arm has taken yet. That
+$n$ elements, \gx{[p1, ..., pn, ..]} those of $n$ or more by their first $n$, and
+\gx{[.., p1, ..., pn]} those of $n$ or more by their last $n$, each element routed
+by its pattern. The rest is the lengths no arm has taken yet and, of the lengths
+taken, the arrays whose tested elements no arm admitted. That
 remainder, like the \gx{false} half of \gx{bool}, is not a type an author can write.
 Inside one routing the solver keeps such remainders as marked types of its own and
 erases the marks from every type that leaves routing.
@@ -219,19 +221,16 @@ cells the patterns look into, leaves the names open, and the type is then routed
 
 Routing is exact, in the sense that $\pi$ and $\rho$ denote exactly the values that
 match and that do not, for base types, \gx{bool}, \gx{null}, unions, tuples, structs,
-variants, and array patterns whose length is exact or whose elements are all names.
-Elsewhere it keeps more than is there:
+variants, and array patterns, of an exact length or open at either end, over elements
+that are themselves routed exactly. So \gx{[true, ..]}, \gx{[.., true]},
+\gx{[.., false]} and \gx{[]} cover an \gx{Array<bool>}, and without the third arm
+the refusal names what is left, \gx{[false] | [false, .., false]}. Elsewhere routing
+keeps more than is there:
 
 \begin{itemize}
 \item a constant other than \gx{null}, \gx{true} and \gx{false} takes nothing out of
 the rest, so \gx!select x { 0 => a, 1 => b }! over an \gx{i64} is missing cases;
 \item a guarded arm takes nothing out;
-\item open array patterns that test different numbers of elements, or elements at
-opposite ends, can leave more than is there. Patterns that test the same elements
-take out what they match, so \gx{[true, ..]}, \gx{[false, ..]} and \gx{[]} cover an
-\gx{Array<bool>}; but \gx{[true, true, ..]}, \gx{[true, false, ..]},
-\gx{[false, ..]}, \gx{[true]} and \gx{[]} cover it too and are refused for a missing
-case, as are \gx{[true, ..]}, \gx{[.., true]}, \gx{[.., false]} and \gx{[]};
 \item a test for an array takes the element type whole or not at all.
 \end{itemize}
 
@@ -245,7 +244,7 @@ name or leave a dead arm unreported. Neither can hide a value from an arm
 \begin{itemize}
 \item There are six kinds of marked type for remainders an author cannot write:
 the two halves of \gx{bool}, array lengths not yet taken, the arrays of one length
-that earlier arms left, the longer arrays whose first or last elements earlier open
+that earlier arms left, the longer arrays whose first and last elements earlier open
 patterns left, and the like for abstract types and declared variables.
 \item A declared variable is routed by its bound, and what is left is still the
 variable, so a later name binds the variable itself. A written test may not name

@@ -143,9 +143,10 @@ S-param-live | ok | let f = |x| select x { `J => 1, `M => 2 }; f(`J)
 S-unreached | ok | let v = never(); let z = select v { `J => 1, `M => 2 }; z
 S-twice-n | no "will never match" | |x: i64| select x { 0 => 1, 0 => 2, _ => 3 }
 S-open | ok | |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2 }
-S-open-n | no "missing match cases" | |x: Array<bool>| select x { [true, true, ..] => 0, [true, false, ..] => 1, [false, ..] => 2, [true] => 3, [] => 4 }
-S-open-n2 | no "missing match cases" | |x: Array<bool>| select x { [true, ..] => 0, [.., true] => 1, [.., false] => 2, [] => 3 }
+S-open-n | ok | |x: Array<bool>| select x { [true, true, ..] => 0, [true, false, ..] => 1, [false, ..] => 2, [true] => 3, [] => 4 }
+S-open-n2 | ok | |x: Array<bool>| select x { [true, ..] => 0, [.., true] => 1, [.., false] => 2, [] => 3 }
 S-open-n3 | no "missing match cases" | |x: Array<bool>| select x { [true, ..] => 0, [] => 2 }
+S-open-n4 | no "nothing matches [true]" | |x: Array<bool>| select x { [true, true, ..] => 0, [true, false, ..] => 1, [false, ..] => 2, [] => 3 }
 S-partial | ok | |x: [{a: i64, b: string}, {b: string, c: f64}]| select x { {b, ..} => b }
 F-file | ok | let e = []; e <- [1]; let t: Array<i64> = e; 0
 F-bot-index-n | no "has no element 0" | let x = never(); let y: i64 = x; x.0
