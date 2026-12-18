@@ -1244,7 +1244,7 @@ impl Kept {
 }
 
 /// A kind of use a check may still owe when a definition closes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Pending {
     Held,
     Select,

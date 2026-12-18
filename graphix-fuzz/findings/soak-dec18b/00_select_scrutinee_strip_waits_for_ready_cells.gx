@@ -1,0 +1,6 @@
+// Inlining a scrutinee whose `?` strip waits on a `select` over a cell fed by
+// a type-directed producer must fix ready non-waiting cells before escalating
+// `fix_scope` to `Order::Free`, and `Order::Free` must never pick a downstream
+// consumer ahead of its upstream producer.
+// Found by dec18b (ryouko, typemorph let-inline).
+{ let y = never(); let x = str::parse("13")$; let a: i64 = x; y <- x; let v14 = select y { i64 as v => v }; select ({ catch(e) e ~ 1; (2 *? v14)? } *? { catch(e) e ~ 1; (2 *? v14)? }) { error as _ => 0, x => x } }

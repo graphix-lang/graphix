@@ -15116,7 +15116,7 @@ run!(
   let g: fn(k: D<Any, Any, i64>, z: i64) -> i64 = outer;
   g(`U(|x0, x1, x2| 0), 1)
 }"#,
-    refused("`Y(D<null, Any, i64>) could go to more than one member of the union");
+    refused("`Y(D<Any, i64, Any>) could go to more than one member of the union");
     FuseExpect::None
 );
 

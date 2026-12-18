@@ -32,8 +32,9 @@ bounds have a non-empty meet and satisfy its predicates (`check_unmade_empty`). 
 registered on a cell (`Use::Field`, `Index`, `Element`, `Call`, `With`, `Write`,
 `Defaults`, `Method`, `Select`/`Routed`) runs at every arrival and, if still unmet, at
 fixing. A `?` or `$`, an `ErrChain` check, and a held union choice wait in
-`Solving::strips`, `chains`, and `held` and are paid in `fix_round` (breaking remaining
-`Order::Free` ties by source position). `Number` is a union of numeric primitives, not a
+`Solving::strips`, `chains`, and `held` and are paid in `fix_scope` (`fix_pending` /
+`place_multi_held` / `fix_cells`), breaking remaining `Order::Free` ties among source SCCs
+of `fed_by` by source position. `Number` is a union of numeric primitives, not a
 predicate; `Singleton` is enforced in `fixed`; predicates (`Ordered`, `Discernible`,
 `NoError`, `Function`, `Concrete`, traits) are queued by `fix_cell` and judged in
 `judge_cell` from `judge` once every cell of the input is fixed. Type-directed builtins
@@ -73,8 +74,9 @@ untyped parameter's bound is what its body needs.
 **Unions.** A value two members of a union could take — or an open-feeder value
 against a union with a variable member, or any check inside a trial (`attempts > 0`) —
 is held until something decides (`below_union`, `held`); a member that can never take
-it is out at once. At an input's end (`fix_round`), a decided value nothing chose
-between goes to every member that takes it, and what is still held after that is
+it is out at once. At an input's end (`fix_scope`), a decided value nothing chose
+between goes to every member that takes it (`place_multi_held`, refusing placements that
+leave a recursive typedef choice held), and what is still held after that is
 refused; an open member something else decided is fixed first and takes no other type.
 
 **Selects.** A select registers its arms on its scrutinee (`bounds::select`). Each value
@@ -174,8 +176,8 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | the last fixing round is repeated while it fixes something: a cell it fixes may give a waiting select its value, and the select a cell its first bound | `Solving::fix_scope` |
 | at an input's end every scheme has closed: a cell that reaches a scheme's variable (a value a named function reads) waits for nothing, and is fixed in order with the rest, so a use waiting on it is paid | `bounds::later`, `Solving::fixable` |
 | a monomorphic function value surviving in an input's bindings or result at its end cannot leave a return-only `Concrete` or `Function` cell undecided: a cell in its return absent from its parameters is refused at the check rather than settled to bottom, while a parameter-bounded builtin held as a value stays accepted | `Solving::cells`, `settle::settle_input` |
-| a waiting use (a held choice, a select, a `?` or `$`, a chain) is paid after any other whose result flows into what it reads; at the input's end, uses that reach each other by some path are paid in that order alone, and only uses that feed each other in source-position order | `Solving::fix_round`, `fed_by` |
-| a join cell downstream of an undecided type-directed (`made_at`) feeder is deferred in `fix_round` past `ready_flowing` and `empty` so the feeder fixes by what is asked of it first; `Solving::fixed` walks upward through downstream join cells without forcing sibling lower bounds | `Solving::fix_round`, `reaching_undecided`, `Solving::constrains_by_siblings`, `Solving::fixed` |
+| a waiting use (a held choice, a select, a `?` or `$`, a chain) is paid after any other whose result flows into what it reads; `Order::Reach` uses and non-waiting cells fix to a fixed point before escalating step by step through `Order::Flow`, `Order::Free` (restricted to source SCCs of `fed_by`, breaking ties by source position), `place_multi_held`, and forced cells | `Solving::fix_scope`, `fix_pending`, `pick_free_source_scc`, `fed_by` |
+| a join cell downstream of an undecided type-directed (`made_at`) feeder is deferred in `fix_cells` past `ready_flowing` and `empty` so the feeder fixes by what is asked of it first; `Solving::fixed` walks upward through downstream join cells without forcing sibling lower bounds | `Solving::fix_cells`, `reaching_undecided`, `Solving::constrains_by_siblings`, `Solving::fixed` |
 | distinct recursive typedefs whose bodies are identical (at any polarity) or disjoint-head strict-subset unions (at covariant self-reference polarity) compare by parameter variance instead of unfolding; divergent recursive pairs hit a per-`(def_a, def_b)` `WALK_PAIRS` expansion cap rather than exhausting memory | `variance::bodies_embed`, `Solving::unfolded`, `Holds::expanded` |
 | type-mismatch refusals print generated open cells at their lower bounds while keeping user-written variable names intact | `Solving::at_lower_bound`, `Solving::unfolded` |
 | refutable or shape-mismatched `let` destructuring patterns report `let pattern {written} does not match {type}` (preserving written patterns across generic instances) | `node/pattern/compile.rs` (`destructure_let`), `Solving::destructure_written` |
@@ -318,7 +320,7 @@ no "Number does not contain Any" |x: Any| select x { (a, b) => a + b + 1, _ => 0
 
 | rule | where |
 |---|---|
-| a value two undecided members could take is held; one nothing decides is refused | `Solving::below_union`, `fix_round` |
+| a value two undecided members could take is held; one nothing decides is refused | `Solving::below_union`, `fix_scope` |
 | a trait dispatch over a union tests each member; a folded member no impl holds whole is taken apart | `Type::dispatch_members_of` |
 | a method or a val is held to its declaration by one instance fitting it, the declaration's variables constants | `bounds::fits`, `node/traits.rs`, `node/module/` |
 

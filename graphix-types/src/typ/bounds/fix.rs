@@ -8,12 +8,12 @@ use super::{
     shallow, singleton, standing_head, takes, traced_cells, use_outs, uses, with,
 };
 use crate::{
-    Gc, GcSlice,
+    AddrSet, Gc, GcSlice,
     env::Env,
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Open, TVar, Type, node_addr,
+        Bound, CoreTrait, Open, TVar, Type, TypeDefId, node_addr,
         setops::{strictly_identical, union_identical},
         tvar::{Level, ShortName},
     },
@@ -27,6 +27,39 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{fmt::Write, ops::ControlFlow};
 
+/// Visit each pending use other than `key` whose output cells in `outs` can
+/// feed a cell of `ins` along lower-bound, feeder, or `from` edges.
+fn for_each_feeder(
+    outs: &AHashMap<usize, SmallVec<[(Pending, usize); 1]>>,
+    key: (Pending, usize),
+    ins: &[TVar],
+    mut f: impl FnMut((Pending, usize)) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if outs.is_empty() {
+        return ControlFlow::Continue(());
+    }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut work: SmallVec<[TVar; 8]> = ins.iter().cloned().collect();
+    while let Some(v) = work.pop() {
+        if !v.is_open() || !seen.insert(v.cell_addr()) {
+            continue;
+        }
+        if let Some(ks) = outs.get(&v.cell_addr()) {
+            for &k in ks.iter() {
+                if k != key {
+                    f(k)?;
+                }
+            }
+        }
+        let mut below: SmallVec<[TVar; 4]> = SmallVec::new();
+        v.cell_lower().iter().for_each(|l| cells_of(l, false, &mut below));
+        work.extend(below);
+        work.extend(feeders(&v));
+        work.extend(known(&v, |k| k.from.clone()))
+    }
+    ControlFlow::Continue(())
+}
+
 /// Whether a value of a cell of `ins` may come from a cell a pending use
 /// other than `key` gives its value: `outs` holds those cells, each with
 /// the uses that give it one.
@@ -35,25 +68,81 @@ fn fed_by(
     key: (Pending, usize),
     ins: &[TVar],
 ) -> bool {
-    if outs.is_empty() {
-        return false;
+    for_each_feeder(outs, key, ins, |_| ControlFlow::Break(())).is_break()
+}
+
+pub(super) struct FreeCandidate {
+    pub(super) kind: u8,
+    pub(super) pending: Pending,
+    pub(super) idx: usize,
+    pub(super) pos: (i32, i32),
+    pub(super) ins: SmallVec<[TVar; 4]>,
+}
+
+/// Pick the earliest ready pending use among the source SCCs of the `fed_by`
+/// graph over `candidates`, so breaking a cycle never runs a downstream
+/// consumer ahead of an upstream producer.
+pub(super) fn pick_free_source_scc(
+    outs: &AHashMap<usize, SmallVec<[(Pending, usize); 1]>>,
+    candidates: &[FreeCandidate],
+) -> Option<(u8, usize)> {
+    let n = candidates.len();
+    if n == 0 {
+        return None;
     }
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut work: SmallVec<[TVar; 8]> = ins.iter().cloned().collect();
-    while let Some(v) = work.pop() {
-        if !v.is_open() || !seen.insert(v.cell_addr()) {
-            continue;
-        }
-        if outs.get(&v.cell_addr()).is_some_and(|ks| ks.iter().any(|k| *k != key)) {
-            return true;
-        }
-        let mut below: SmallVec<[TVar; 4]> = SmallVec::new();
-        v.cell_lower().iter().for_each(|l| cells_of(l, false, &mut below));
-        work.extend(below);
-        work.extend(feeders(&v));
-        work.extend(known(&v, |k| k.from.clone()))
+    if n == 1 {
+        return Some((candidates[0].kind, candidates[0].idx));
     }
-    false
+    let mut key_to_idx: LPooled<AHashMap<(Pending, usize), usize>> = LPooled::take();
+    for (i, c) in candidates.iter().enumerate() {
+        key_to_idx.insert((c.pending, c.idx), i);
+    }
+    let mut pred: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
+    let mut succ: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
+    pred.resize_with(n, SmallVec::new);
+    succ.resize_with(n, SmallVec::new);
+    for (u, c) in candidates.iter().enumerate() {
+        let _ = for_each_feeder(outs, (c.pending, c.idx), &c.ins, |k| {
+            if let Some(&v) = key_to_idx.get(&k)
+                && v != u
+                && !pred[u].contains(&v)
+            {
+                pred[u].push(v);
+                succ[v].push(u);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let reachable = |start: usize, adj: &[SmallVec<[usize; 4]>]| -> LPooled<Vec<bool>> {
+        let mut seen: LPooled<Vec<bool>> = LPooled::take();
+        seen.resize(n, false);
+        let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
+        seen[start] = true;
+        stack.push(start);
+        while let Some(x) = stack.pop() {
+            for &y in &adj[x] {
+                if !seen[y] {
+                    seen[y] = true;
+                    stack.push(y);
+                }
+            }
+        }
+        seen
+    };
+    let mut best: Option<((i32, i32), u8, usize)> = None;
+    for (u, c) in candidates.iter().enumerate() {
+        let in_source_scc = if pred[u].is_empty() {
+            true
+        } else {
+            let anc = reachable(u, &pred);
+            let desc = reachable(u, &succ);
+            (0..n).all(|v| !anc[v] || desc[v])
+        };
+        if in_source_scc && best.is_none_or(|(bp, bk, _)| (c.pos, c.kind) < (bp, bk)) {
+            best = Some((c.pos, c.kind, c.idx));
+        }
+    }
+    best.map(|(_, k, idx)| (k, idx))
 }
 
 /// The declared variables of `t` that a predicate (`Ordered`, `Discernible`,
@@ -682,6 +771,61 @@ fn topo_order_made(cells: Vec<TVar>) -> Vec<TVar> {
     ordered
 }
 
+/// Whether expanding `t` through bound cells and `Type::Ref` bodies reaches
+/// any recursive typedef cycle.
+fn has_recursive_ref(env: &Env, t: &Type) -> bool {
+    fn go(
+        env: &Env,
+        t: &Type,
+        visiting: &mut SmallVec<[TypeDefId; 8]>,
+        clean_defs: &mut AHashSet<TypeDefId>,
+        seen_nodes: &mut AddrSet,
+    ) -> bool {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => go(env, &b, visiting, clean_defs, seen_nodes),
+                None => false,
+            },
+            Type::Ref(tr) => {
+                if tr.params.iter().any(|p| go(env, p, visiting, clean_defs, seen_nodes))
+                {
+                    return true;
+                }
+                let Some(d) = tr.resolve_peek(env) else { return false };
+                let id = d.def_key();
+                if visiting.contains(&id) {
+                    return true;
+                }
+                if clean_defs.contains(&id) {
+                    return false;
+                }
+                visiting.push(id);
+                let rec = go(env, d.typ(), visiting, clean_defs, seen_nodes);
+                visiting.pop();
+                if !rec {
+                    clean_defs.insert(id);
+                }
+                rec
+            }
+            t => {
+                if let Some(n) = node_addr(t)
+                    && !seen_nodes.insert(n)
+                {
+                    return false;
+                }
+                let mut found = false;
+                t.for_each_child(&mut |c| {
+                    if !found {
+                        found = go(env, c, visiting, clean_defs, seen_nodes);
+                    }
+                });
+                found
+            }
+        })
+    }
+    go(env, t, &mut SmallVec::new(), &mut LPooled::take(), &mut LPooled::take())
+}
+
 impl Solving {
     /// Fix every cell an input left open.
     pub fn finish(&mut self, env: &Env) -> Result<()> {
@@ -731,14 +875,35 @@ impl Solving {
         self.drain_outer_replay(env)?;
         let prev_min = std::mem::replace(&mut self.fixing_min, min);
         let res = (|| {
-            while self.fix_round(env, min, last, mark, false)? {}
-            // a cell the last round fixes may give a use its value, and the
-            // use a cell its first bound: that cell is fixed by another round
-            while last && self.fix_round(env, min, last, mark, true)? {}
+            loop {
+                loop {
+                    let p = self.fix_pending(env, min, mark, Order::Reach)?;
+                    let c = self.fix_cells(env, min, last, mark, false)?;
+                    if !p && !c {
+                        break;
+                    }
+                }
+                if !last {
+                    break;
+                }
+                if self.fix_pending(env, min, mark, Order::Flow)?
+                    || self.fix_pending(env, min, mark, Order::Free)?
+                    || self.place_multi_held(env)?
+                    || self.fix_cells(env, min, last, mark, true)?
+                {
+                    continue;
+                }
+                break;
+            }
             Ok(())
         })();
         self.fixing_min = prev_min;
         res
+    }
+
+    fn has_pending(&self) -> bool {
+        !(self.held.is_empty() && self.strips.is_empty() && self.chains.is_empty())
+            || self.selects.iter().any(|x| !x.waiting.is_empty())
     }
 
     fn held_pos(&self, a: &Type) -> (i32, i32) {
@@ -754,32 +919,20 @@ impl Solving {
         best
     }
 
-    /// One round of [`Self::fix_scope`]; true if it fixed a cell. With
-    /// `force`, what is left is fixed whatever still waits.
-    fn fix_round(
+    /// Pay pending uses that are ready at `order`. Under `Order::Reach`, drains
+    /// until no more reach-free uses can run; under `Order::Flow` and
+    /// `Order::Free`, makes one step so [`Self::fix_scope`] returns immediately
+    /// to strict `Order::Reach` + non-forced cell fixing.
+    fn fix_pending(
         &mut self,
         env: &Env,
         min: u32,
-        last: bool,
         mark: usize,
-        force: bool,
+        order: Order,
     ) -> Result<bool> {
+        let mut any = false;
         let mut progress = true;
-        // at the input's end, choices that wait on each other are made in
-        // a looser order, and then broken by earliest source position
-        let mut order = Order::Reach;
-        // with nothing pending there is no use to place
-        let pending = |s: &Self| {
-            !(s.held.is_empty() && s.strips.is_empty() && s.chains.is_empty())
-                || s.selects.iter().any(|x| !x.waiting.is_empty())
-        };
-        while (progress || (last && order != Order::Free)) && pending(self) {
-            if !progress {
-                order = match order {
-                    Order::Reach => Order::Flow,
-                    Order::Flow | Order::Free => Order::Free,
-                }
-            }
+        while progress && self.has_pending() {
             progress = false;
             let held = {
                 let own = self.cells[mark..].iter().filter(|v| fixes(v, min)).cloned();
@@ -793,29 +946,25 @@ impl Solving {
                 self.chains.iter().for_each(|(c, _)| pending.extend(c.ins(env)));
                 self.held_back(own.chain(pending), min)
             };
-            // a pending use (a held choice, a select still waiting) waits
-            // for others by `order`: each one's kind and index, and the
-            // cells it gives a value
+            // Each pending use's kind, index, and the cells it gives a value.
             let mut results: Vec<((Pending, usize), SmallVec<[TVar; 4]>)> = vec![];
-            if order != Order::Free {
-                for (i, (_, b, _)) in self.held.iter().enumerate() {
-                    results.push(((Pending::Held, i), open_cells(b)))
+            for (i, (_, b, _)) in self.held.iter().enumerate() {
+                results.push(((Pending::Held, i), open_cells(b)))
+            }
+            // a select nothing has reached yet produces its names too
+            // while an open scrutinee or residue can still route to it
+            for id in 0..self.selects.len() {
+                if self.select_pending(id) {
+                    results.push(((Pending::Select, id), self.select_cells(id)))
                 }
-                // a select nothing has reached yet produces its names too
-                // while an open scrutinee or residue can still route to it
-                for id in 0..self.selects.len() {
-                    if self.select_pending(id) {
-                        results.push(((Pending::Select, id), self.select_cells(id)))
-                    }
-                }
-                for (i, (_, out, raised, _)) in self.strips.iter().enumerate() {
-                    let mut outs = open_cells(out);
-                    raised.iter().for_each(|p| outs.extend(open_cells(p)));
-                    results.push(((Pending::Strip, i), outs))
-                }
-                for (i, (c, _)) in self.chains.iter().enumerate() {
-                    results.push(((Pending::Chain, i), c.outs(self)))
-                }
+            }
+            for (i, (_, out, raised, _)) in self.strips.iter().enumerate() {
+                let mut outs = open_cells(out);
+                raised.iter().for_each(|p| outs.extend(open_cells(p)));
+                results.push(((Pending::Strip, i), outs))
+            }
+            for (i, (c, _)) in self.chains.iter().enumerate() {
+                results.push(((Pending::Chain, i), c.outs(self)))
             }
             // everything each one's result reaches
             let mut produced: Vec<((Pending, usize), Cells)> = vec![];
@@ -837,43 +986,77 @@ impl Solving {
             let apart = |key: (Pending, usize), cells: &[TVar]| {
                 !produced.iter().any(|(k, c)| *k != key && cells.iter().any(|v| c.has(v)))
             };
-            let unfed = |key: (Pending, usize), ins: &[TVar]| !fed_by(&outs, key, ins);
+            let unfed = |key: (Pending, usize), ins: &[TVar]| {
+                order == Order::Free || !fed_by(&outs, key, ins)
+            };
             let free =
                 |key: (Pending, usize), ins: &[TVar]| apart(key, ins) && unfed(key, ins);
             let free_pick: Option<(u8, usize)> = if order == Order::Free {
-                let mut best: Option<((i32, i32), u8, usize)> = None;
-                let mut consider = |pos: (i32, i32), kind: u8, idx: usize| {
-                    if best.is_none_or(|(bp, bk, _)| (pos, kind) < (bp, bk)) {
-                        best = Some((pos, kind, idx));
-                    }
-                };
+                let mut candidates: SmallVec<[FreeCandidate; 8]> = SmallVec::new();
                 for (i, (a, b, scheme)) in self.held.iter().enumerate() {
                     if *scheme {
                         continue;
                     }
                     let (avs, bvs) = (open_cells(a), open_cells(b));
                     if avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min)) {
-                        consider(self.held_pos(a), 0, i);
+                        candidates.push(FreeCandidate {
+                            kind: 0,
+                            pending: Pending::Held,
+                            idx: i,
+                            pos: self.held_pos(a),
+                            ins: avs,
+                        });
                     }
                 }
                 for (id, s) in self.selects.iter().enumerate() {
-                    if s.waiting.iter().any(|t| {
-                        open_cells(t).iter().all(|v| self.fixable(&held, v, min))
-                    }) {
-                        consider(made_pos(&s.made), 1, id);
+                    let mut ins: SmallVec<[TVar; 4]> = SmallVec::new();
+                    let mut any_ready = false;
+                    for t in &s.waiting {
+                        let cells = open_cells(t);
+                        if cells.iter().all(|v| self.fixable(&held, v, min)) {
+                            any_ready = true;
+                            ins.extend(cells);
+                        }
+                    }
+                    if any_ready {
+                        candidates.push(FreeCandidate {
+                            kind: 1,
+                            pending: Pending::Select,
+                            idx: id,
+                            pos: made_pos(&s.made),
+                            ins,
+                        });
                     }
                 }
                 for (i, (operand, _, _, made)) in self.strips.iter().enumerate() {
-                    if open_cells(operand).iter().all(|v| self.fixable(&held, v, min)) {
-                        consider(made_pos(made), 2, i);
+                    let ins = open_cells(operand);
+                    if ins.iter().all(|v| self.fixable(&held, v, min)) {
+                        candidates.push(FreeCandidate {
+                            kind: 2,
+                            pending: Pending::Strip,
+                            idx: i,
+                            pos: made_pos(made),
+                            ins,
+                        });
                     }
                 }
                 for (i, (chained, made)) in self.chains.iter().enumerate() {
-                    if chained.ins(env).iter().all(|v| self.fixable(&held, v, min)) {
-                        consider(made_pos(made), 3, i);
+                    let ins = chained.ins(env);
+                    if ins.iter().all(|v| self.fixable(&held, v, min)) {
+                        candidates.push(FreeCandidate {
+                            kind: 3,
+                            pending: Pending::Chain,
+                            idx: i,
+                            pos: made_pos(made),
+                            ins,
+                        });
                     }
                 }
-                best.map(|(_, k, idx)| (k, idx))
+                let pick = pick_free_source_scc(&outs, &candidates);
+                if pick.is_none() {
+                    break;
+                }
+                pick
             } else {
                 None
             };
@@ -943,10 +1126,16 @@ impl Solving {
                     }
                     if met {
                         progress = true;
+                        if order != Order::Reach {
+                            return Ok(true);
+                        }
                         continue;
                     }
                     for a in values {
                         progress |= self.place_held(env, &a, &b, &fixed)?
+                    }
+                    if progress && order != Order::Reach {
+                        return Ok(true);
                     }
                 } else if avs.iter().chain(bvs.iter()).any(quantified) {
                     self.held[i].2 = true;
@@ -976,6 +1165,9 @@ impl Solving {
                 !free((Pending::Select, id), std::slice::from_ref(v))
             };
             progress |= self.select_waiting(env, &ready, &awaited)?;
+            if progress && order != Order::Reach {
+                return Ok(true);
+            }
             if !self.pending_defaults.is_empty() {
                 for i in (0..self.pending_defaults.len()).rev() {
                     let t = deep(&self.pending_defaults[i].0);
@@ -984,6 +1176,9 @@ impl Solving {
                         self.apply(env, &u, &t).map_err(|e| placed(&made, e))?;
                         progress = true;
                     }
+                }
+                if progress && order != Order::Reach {
+                    return Ok(true);
                 }
             }
             for i in (0..self.strips.len()).rev() {
@@ -1018,7 +1213,10 @@ impl Solving {
                     }
                     self.stripped(env, &deep(&operand), &out, &raised, min)
                         .map_err(|e| placed(&made, e))?;
-                    progress = true
+                    progress = true;
+                    if order != Order::Reach {
+                        return Ok(true);
+                    }
                 } else if ins.iter().any(quantified) {
                     let unknown = anyhow!(
                         "the type of the operand of ? or $ is not known here: annotate it"
@@ -1037,7 +1235,10 @@ impl Solving {
                     self.strips.swap_remove(i);
                     self.stripped(env, &shape, &out, &raised, min)
                         .map_err(|e| placed(&made, e))?;
-                    progress = true
+                    progress = true;
+                    if order != Order::Reach {
+                        return Ok(true);
+                    }
                 }
             }
             for i in (0..self.chains.len()).rev() {
@@ -1063,7 +1264,10 @@ impl Solving {
                         }
                     };
                     met.map_err(|e| placed(&made, e))?;
-                    progress = true
+                    progress = true;
+                    if order != Order::Reach {
+                        return Ok(true);
+                    }
                 } else if ins.iter().any(quantified) {
                     let unknown = anyhow!(
                         "the error of this chain is not known here: what was raised may \
@@ -1072,10 +1276,63 @@ impl Solving {
                     return Err(placed(&made, unknown));
                 }
             }
-            if order == Order::Free && progress {
-                order = Order::Reach;
+            any |= progress;
+            if order != Order::Reach {
+                break;
             }
         }
+        Ok(any)
+    }
+
+    /// A decided value nothing has decided between goes to every member of its
+    /// union that takes it, before forced fixing fixes undecided member cells.
+    fn place_multi_held(&mut self, env: &Env) -> Result<bool> {
+        let mut placed_any = false;
+        for i in (0..self.held.len()).rev() {
+            let (a, b, scheme) = self.held[i].clone();
+            let (a, b) = (deep(&a), deep(&b));
+            if a.has_free() {
+                continue;
+            }
+            // a union behind a typedef's name is met as what it stands for
+            let b = match &b {
+                Type::Ref(_) => b.lookup_ref(env)?,
+                _ => b,
+            };
+            let Type::Set(ms) = &b else { continue };
+            if scheme {
+                continue;
+            }
+            let fits: SmallVec<[Type; 2]> =
+                ms.iter().filter(|m| self.probe(env, &a, m)).cloned().collect();
+            let all = |s: &mut Self| {
+                let n = s.held.len();
+                fits.iter().try_for_each(|m| s.constrain(env, &a, m))?;
+                if s.held[n..].iter().any(|(na, nb, _)| {
+                    has_recursive_ref(env, na) || has_recursive_ref(env, nb)
+                }) {
+                    bail!("recursive choice still held")
+                }
+                Ok(())
+            };
+            if !fits.is_empty() && self.attempting(all) {
+                self.held.swap_remove(i);
+                placed_any = true;
+            }
+        }
+        Ok(placed_any)
+    }
+
+    /// Fix open cells from `mark` onward at depth `>= min`; with `force`,
+    /// routes remaining waiting selects and fixes cells regardless of `waiting`.
+    fn fix_cells(
+        &mut self,
+        env: &Env,
+        min: u32,
+        last: bool,
+        mark: usize,
+        force: bool,
+    ) -> Result<bool> {
         let mine: Vec<TVar> =
             self.cells[mark..].iter().filter(|v| fixes(v, min)).cloned().collect();
         let held = self.held_back(mine.iter().cloned(), min);
@@ -1162,31 +1419,7 @@ impl Solving {
                 }
             }
         }
-        // a decided value nothing has decided between goes to every member
-        // that takes it, before the cells nothing decided are fixed
-        for i in (0..self.held.len()).rev().filter(|_| last) {
-            let (a, b, scheme) = self.held[i].clone();
-            let (a, b) = (deep(&a), deep(&b));
-            if a.has_free() {
-                continue;
-            }
-            // a union behind a typedef's name is met as what it stands for
-            let b = match &b {
-                Type::Ref(_) => b.lookup_ref(env)?,
-                _ => b,
-            };
-            let Type::Set(ms) = &b else { continue };
-            if scheme {
-                continue;
-            }
-            let fits: SmallVec<[Type; 2]> =
-                ms.iter().filter(|m| self.probe(env, &a, m)).cloned().collect();
-            let all =
-                |s: &mut Self| fits.iter().try_for_each(|m| s.constrain(env, &a, m));
-            if !fits.is_empty() && self.attempting(all) {
-                self.held.swap_remove(i);
-            }
-        }
+        let mut fixed = false;
         // a select still waiting at the input's end, on cells it may fix,
         // is routed over what it looks into before the names it binds are
         // fixed: they take what it routes to them
@@ -1194,9 +1427,8 @@ impl Solving {
             let mine = |s: &Self, id: usize, t: &Type| {
                 s.looked(env, id, &deep(t)).iter().all(|v| fixes(v, min))
             };
-            self.select_waiting(env, &mine, &|_, _| false)?;
+            fixed |= self.select_waiting(env, &mine, &|_, _| false)?;
         }
-        let mut fixed = false;
         let fix_pass = |s: &mut Self, cells: Vec<TVar>| -> Result<bool> {
             let mut any = false;
             for v in cells {
