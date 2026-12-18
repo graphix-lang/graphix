@@ -1,0 +1,75 @@
+\section{The invariants as conjectures}
+\label{sec:conjectures}
+
+This paper has no theorems. Each step's invariant is a property the implementation is
+built to have, stated relative to the model of the companion paper so that it can be
+proved or refuted. Here each is stated as a conjecture, with the check that tests it
+and what that check cannot see.
+
+\conjecture{no silent change}\label{conj:ride}
+For every program and every cycle, an awake node that rides delivers, with its moved
+bit erased, the production the model derives at its address. So a change of an
+input's value between two cycles reaches every awake consumer as a fire or as a moved
+production (Invariant~1, Section~\ref{sec:standing}).
+
+\emph{Check:} \gx{GRAPHIX_QUIET=audit}, in every fuzzer run. \emph{It cannot see} a
+quiet change that passes from node to node inside an expression with no binding read
+between, since it audits only reads by name and through a reference; a change under a
+reader that holds bottom, which it skips; a read inside a skipped boundary, which is
+not made; a read of a name the compiler makes when it lowers a \gx{seq} or a similar
+block, which the audit exempts; or a change both engines miss alike. Those show only
+as a wrong value, and only where a hand-written expectation exists.
+
+\conjecture{a clean boundary changes nothing}\label{conj:prune}
+In an ordinary cycle, walking a boundary that no delivery marked, and that was walked
+before, ends the cycle in the state skipping it does: the same productions,
+deliveries, store, reference paths, owed fires and queued effects (Invariant~2,
+Section~\ref{sec:pruning}).
+
+\emph{Check:} \gx{GRAPHIX_PRUNE=audit}, in two of the four fixture modes, and the
+fuzzer's \sym{Prune} pair. \emph{It cannot see} a boundary whose audited walk is
+itself wrong in the same way as the skip, such as one holding a node that rides where
+the model recomputes (Conjecture~\ref{conj:ride}'s concern); and it audits only
+ordinary cycles, since births, wakes and steps never skip.
+
+\conjecture{a kernel is its region}\label{conj:fusion}
+For every region the compiler replaces by a kernel, in every cycle in which the
+region's root is awake, the kernel delivers the production the region's root would
+deliver, performs the same \sym{Io} calls with the same arguments in the same order,
+and keeps state that gives the same productions in every later cycle
+(Invariant~3, Section~\ref{sec:contract}). The one exception is a run that a stack or
+activation budget stops in the walker and that native code completes.
+
+\emph{Check:} every fixture natively and all but nine in the walker; the fuzzer's \sym{Engine} pair;
+the findings corpus with its manifest of fused regions; \gx{#[native]} and
+\gx{#[tail_recursive]}. \emph{It cannot see} a fault in a builtin both engines call
+through one entry, a divergence in a value that never reaches a program's value or
+output, or one that only a program deeper than the walker's budget would show.
+
+\conjecture{a forked cycle is the serial cycle}\label{conj:fork}
+For every cycle and every choice of fork points whose children the analysis finds
+independent, the forked cycle ends in the state the serial cycle ends in, and performs
+the same effects, in an order that may differ for effects that leave the program
+(Invariant~4, Section~\ref{sec:forking}).
+
+\emph{Check:} every fixture forked, natively and all but nine in the walker; the fuzzer's \sym{Par}
+and \sym{JitPar} pairs; \gx{GRAPHIX_PAR_AUDIT} at every join of a run that sets it. \emph{It cannot see} a
+schedule it does not run: the forced mode always splits in halves and \gx{auto} splits
+where it measures work, so a conflict that only another split would expose passes.
+And a race between two branches that happens to resolve as the serial walk would, in
+every run the harness makes, passes unless the audit runs.
+
+\conjecture{the steps compose}\label{conj:compose}
+For every program and every sequence of batches, the implementation, which always
+keeps standing values, with pruning, fusion and forking each on or off, prints the
+lines and gives the top-level productions that the model gives, cycle by cycle;
+except that lines printed in one forked cycle may come in another order, and a run
+that a budget stops in one configuration may complete in another.
+
+This would follow from Conjectures \ref{conj:ride} to \ref{conj:fork} by an induction
+over cycles and over the walk, given that the steps act at different granularities:
+riding at a node, pruning at a boundary, fusion at a region, forking at a fork point.
+The harness tests combinations, not each pair of steps alone: the fixture modes
+combine pruning, with its audit, with fusion and forking, and the fuzzer runs native
+code pruned and forked. No check compares the implementation with the model itself
+(Section~\ref{sec:limits}).

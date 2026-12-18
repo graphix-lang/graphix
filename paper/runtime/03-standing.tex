@@ -1,0 +1,148 @@
+\section{Standing values are kept}
+\label{sec:standing}
+
+In the model a node that nothing changed computes, in a live cycle, the value it
+computed before, standing. The first step keeps that value so that it need not be
+computed again.
+
+\subsection{One encoding for a production}
+
+A value in the implementation is a \sym{Value} of the netidx value library: sixteen
+bytes, a discriminant word and a payload word, where the payload is a scalar or a
+pointer to shared data. The discriminant uses its low bits only. A \sym{TagValue} is
+the same two words with a \emph{tag} in the top byte of the discriminant word.
+Three bits of the tag are used:
+
+\begin{center}\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\sym{Tag} & \sym{STALE} (bit 61) & \sym{TAINT} (bit 62) & \sym{MOVED} (bit 60) & the model's production \\
+\midrule
+\sym{FIRED} & 0 & 0 & 0 & $\F\,v$ \\
+\sym{STALE} & 1 & 0 & 0 & $\St\,v$ \\
+\sym{MOVED} & 1 & 0 & 1 & $\St\,v$, recomputed by a wake \\
+\sym{FRESH_BOTTOM} & 0 & 1 & 0 & $\F\bot$ \\
+\sym{STALE_BOTTOM} & 1 & 1 & 0 & $\St\bot$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Bottom is the \sym{TAINT} bit over a placeholder payload, so it needs no
+word of its own. \sym{MOVED} is kept only under
+\sym{STALE} (\sym{Tag::from_raw} drops it from a fire). Erasing \sym{MOVED} maps every
+tag to one of the model's four kinds. The native code of Section~\ref{sec:fusion}
+reads and writes the same two words with the same bits, so a production crosses
+between the walker and a kernel with no conversion but a bottom's placeholder.
+
+Tags combine as productions do. \sym{Tag::join} ORs the bottom bit, ANDs the stale
+bit, so that one fired input makes a fire, and keeps the moved bit only where the
+join is \emph{quiet}, that is standing, with no input fired, and an input moved. This is the model's $\otimes$ with a third bit
+beside it.
+
+\subsection{Riding}
+
+Every node holds its last production, its \emph{resident}. A node with consumed inputs
+decides at the top of its \sym{update} whether to compute (the macro
+\sym{dense_gate!}). If an input it needs is bottom, it delivers bottom, with the
+joined tag. Otherwise it computes when an input it consumes fired, when an input moved,
+when the node itself has just woken, or when its resident is bottom. Otherwise it
+\emph{rides}: it sets the stale bit on its resident, clears the moved bit and returns
+it (\sym{TagValue::ride}). A ride costs a branch and a store; it allocates nothing and
+reads no input's value.
+
+A binding holds its standing value in the runtime's store. A fired or moved
+production reaches it through \sym{ExecCtx::deliver}, which stores it stamped with the
+cycle, puts it in the cycle's event for readers later in the walk, and owes it to the
+readers the walk has already passed (the model's \rname{Late}). A quiet production
+is stored, under the stamp of the binding's last fire, and put in the event too; it
+owes nothing.
+
+\subsection{Why a third bit}
+
+Riding is right exactly when the value the node would compute is the value it holds.
+That is so if every change to an input reaches the node as a fire. In the model a
+change can also reach a node without a fire. A woken arm, or a function body entered
+again, recomputes from the world as it stands; its values may differ from the ones it
+held when it slept, and the model, which recomputes everything, passes the new values
+on, standing. Nothing fired, so a reader that rides would keep the old value. The
+moved bit closes this gap: a node computed at a wake reads standing values under the
+view \sym{View::Wake} (or \sym{View::Step}, at a \gx{seq} step's run), which marks
+them moved, and its result carries the bit to its readers. A reader recomputes from a
+moved input. A moved production triggers nothing (\sym{Tag::triggers} is false for
+it): a stateful node does not count it, a sample does not take it, and a write is not
+made by it (case \texttt{T2}). A resident never keeps the bit (\sym{Tag::quiet}).
+
+This program, case \texttt{T1} of Appendix~\ref{sec:repro}, shows the bit at work.
+The clock \gx{i} counts from 0 to 5. The arm \gx{_ =>} sleeps in cycles 2 and 3,
+while \gx{x} becomes 5, and wakes in cycle 4:
+
+\begin{lstlisting}[name=moved]
+let i = 0;
+i <- select i { k if k < 5 => k + 1, _ => never() };
+let x = 0;
+x <- select i { 2 => 5, _ => never() };
+let h: fn(u: i64) -> i64 = never();
+let r = select i {
+    2 => 0,
+    3 => 0,
+    _ => {
+        let y = x * 10;
+        h <- select i { 0 => |u| y + u, _ => never() };
+        1
+    }
+};
+let q = h(0);
+println("[i]:[q]:[count(q)]");
+\end{lstlisting}
+
+\noindent It prints \gx{1:0:1}, \gx{2:0:1}, \gx{3:0:1}, \gx{4:50:1} and
+\gx{5:50:1}, in the walker, in native code and forked. The closure held in \gx{h}
+left the arm in cycle~0 and reads \gx{y}. At the wake in cycle~4, \gx{y} is computed
+again from the standing \gx{x}, as 50, moved. The call \gx{h(0)} recomputes from it,
+so \gx{q} is 50, and \gx{count(q)} stays at 1 because a moved value is not an event.
+Without the bit, \gx{q} would ride its resident and print 0 in cycle~4, which the
+model does not.
+
+\subsection{The invariant and its check}
+
+Write $\mathit{res}_c(a)$ for the resident of the node at address $a$ at the end of
+cycle $c$.
+
+\paragraph{Invariant 1 (no silent change).} In every cycle $c$ and for every awake
+node at address $a$, the production the node delivers, with its moved bit erased, is
+the production the model derives at $a$. Given that the node's inputs deliver the
+model's productions, this comes to one condition on riding: if no input the node consumes fired or moved in $c$, the node
+did not wake in $c$, and $\mathit{res}_{c-1}(a)$ is not bottom, then the model derives
+$\St\,v$ at $a$, where $v$ is the value of $\mathit{res}_{c-1}(a)$. So a change of an
+input's value between two cycles reaches every awake consumer as a fire or as a moved
+production.
+
+\paragraph{The check.} With \gx{GRAPHIX_QUIET=audit}, every read of a binding by
+name or through a reference (the nodes \sym{Ref} and \sym{Deref}) that, in an ordinary
+cycle, takes a quiet production, not moved, compares it with the value the reader
+holds (\sym{audit_quiet}). A reader that holds bottom, and a read of a name the
+compiler makes when it lowers a \gx{seq} or a similar block, are exempt; so are reads
+inside a skipped boundary, which are not made. A difference is a value that changed
+under a reader nothing told to recompute, and the runtime panics. The differential fuzzer sets the
+variable in every program it runs, and case \texttt{T1} runs under it as well. The
+walker itself rides, so the fuzzer's pairs do not compare riding with recomputing;
+what tests the walker against the model are the companion paper's 148 cases, whose
+expected lines were derived from the model's rules.
+
+\draftnote{This section assumes that whether a value moved is never decided by
+comparing values, or that the exceptions are stated and shown harmless
+(\texttt{semantics-03}). Today three sites compare: \gx{==} and \gx{!=} mark their
+result moved at a wake only when it differs from the resident, a \gx{let} under a
+birth compares the stored value with the new one before marking it moved, and a
+module relaying a proxy at a wake stands it moved only where the two differ. The intent
+is that each compare drops only a moved bit no reader would act on; no wrong output
+has been shown.}
+
+\subsection{What it costs}
+
+Each node keeps a resident of sixteen bytes and, for a shared payload, a reference
+count. The gate is a branch per node per cycle. The moved bit is a rule every node
+kind must follow: a node that computes from its inputs carries the bit, and one that
+consumes events drops it. A node kind that gets this wrong is a silent change, which
+is what the audit exists to find. Riding does not reduce the number of nodes a cycle
+visits; it reduces what each visit does. The next step reduces the visits.

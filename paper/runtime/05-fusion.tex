@@ -1,0 +1,259 @@
+\section{Fusion}
+\label{sec:fusion}
+
+The walker pays for generality at every node: a call through a pointer, a tag to test,
+a value to box or to count references on. The third step compiles regions of the graph
+that compute without state, and whose only effects are calls that print or log, made
+after the native code returns, to native code, through the Cranelift code generator, and splices each in place of its nodes as a single node, a \emph{kernel}.
+The walker stays the semantics: a kernel must deliver what its region's nodes would
+deliver, and a region that does not compile keeps its nodes.
+
+\subsection{What may enter a kernel}
+\label{sec:admission}
+
+A builtin, a function written in Rust and given a Graphix signature, declares one
+effect class (\sym{BuiltIn::EFFECT}, of type \sym{Effect}). The class is the whole
+of what fusion knows about a builtin, and it is trusted: a wrong class is a semantics
+bug. Table~\ref{tab:effects} gives the classes and how many of the standard library's
+builtins are in each.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.36\linewidth}rr@{}}
+\toprule
+Class & What it promises & Builtins & In a kernel \\
+\midrule
+\sym{Async} & may answer in a later cycle, or never & 133 & 0 \\
+\sym{Sync} & answers in its cycle, keeps state between calls & 47 & 0 \\
+\sym{Stateless}, with an entry & a function of its arguments, callable directly & 163 & 163 \\
+\sym{Stateless}, without one & the same, keeping its last result while its arguments stand & 23 & 0 \\
+\sym{Io}, with an entry & acts on the world when its trigger argument fires & 4 & 4 \\
+\sym{Io}, without one & the same & 4 & 0 \\
+\midrule
+All & & 374 & 167 \\
+\bottomrule
+\end{tabular}
+\caption{The standard library's builtins by effect class: every builtin the 19
+packages register, classified from source by \texttt{paper/tools/rt\_counts.py}. A
+builtin can sit inside a kernel when its class carries a direct-call entry
+(\texttt{Effect::fastcall}).}
+\label{tab:effects}
+\end{table}
+
+A \sym{Stateless} builtin's entry is a plain function from argument values to a
+result value (\sym{FastCall::Plain}), or one that also receives the call site's
+resolved type (\sym{FastCall::Typed}). The walker calls the same function when it
+evaluates such a builtin (\sym{fast_eval}), so the two engines share the builtin's
+code. An \sym{Io} builtin with an entry (\gx{print}, \gx{println}, \gx{dbg} and
+\gx{log}) is admitted with its effect deferred: the kernel computes the call's value,
+queues its arguments when the trigger argument fires, and the kernel's wrapper
+performs the call after the kernel returns (\sym{BuiltIn::perform}).
+
+Node kinds are admitted the same way, by what they are. Of the 64 kinds of node, the
+discovery that opens every attempt refuses 10 wherever they stand: the two kinds of
+connect, an error handler, the four kinds of node that implement \gx{seq}, a node
+that runs its child under fork flags of its own, and the module and \gx{impl}
+statements. It refuses 5 more at a region's root, where they would be all the region
+computes: a sample, \gx{any}, \gx{never}, taking a reference and reading through one. A binding
+that something writes is refused too, because its value is state that a wake keeps. The rest must emit code: each node
+kind that can be in a kernel implements \sym{Update::emit_clif}, and the default
+implementation refuses (``the node-walk computes \ldots'').
+
+\subsection{How a region becomes a kernel}
+
+Fusion runs after the check and elaboration, over the graph a compile built
+(\sym{fusion::fuse}); a function bound at run time is fused when its instance is
+built. It goes top down: it tries a node's whole subtree as a region
+(\sym{try_fuse}); if that is refused it tries the call with its unfusable arguments
+left outside (\sym{try_fuse_feeding_args}); and if that is refused it descends into the
+node's children (\sym{descend}). The highest subtree that fuses is spliced and nothing
+below it is tried, so regions are as large as admission allows.
+
+An attempt has five steps. The root must compute something, not just read a binding
+or hold a constant, and its type must have a native representation
+(\sym{region_is_candidate}, \sym{freeze_region_return}). Discovery walks the region
+and refuses it at the first node or builtin that may not enter
+(\sym{lowering::walk_node_for_builtin_calls}). Every binding the region reads from
+outside becomes an \emph{input} (\sym{collect_region_inputs}), and the functions it
+calls by a name the compiler resolves are found and compiled with it as callees.
+Then each node of the region emits its own Cranelift code into one function, and the
+function is linked. The result is a \sym{FusedKernel} node (\sym{kernel_node}) with one
+\emph{feeder} per input: a reference node that the walker runs and whose production
+the kernel reads. An argument left outside by \sym{try_fuse_feeding_args}, such as a
+stateful builtin's call, becomes a feeder the same way.
+
+A kernel's calling convention is two pointers, to its arguments and to its result.
+The arguments are four context words (whether the cycle is a birth or a wake and a
+run counter; the kernel's state; a block for a call site's callee; a pointer to the
+inputs), then two words per input, which are the input's \sym{TagValue} as the walker
+holds it, with a bottom's placeholder payload set to an empty value of the input's
+type. The result is two words, a \sym{TagValue}. No other production is converted on
+the way in or out.
+
+\subsection{What a kernel keeps}
+\label{sec:keeps}
+
+\sym{FusedKernel::update} runs its feeders, a fork point of
+Section~\ref{sec:forking}, and calls the native code when a feeder fired or moved, when the
+cycle is a birth, a wake or a step, when the kernel itself woke, or when the set of
+feeders that stand bottom has changed, which it has before the first run.
+Otherwise it rides its resident, as any node does. Inside, the native code computes
+the tags as the walker's nodes do: where the walker joins tags it ORs the bottom and
+moved bits and ANDs the stale bit. It does not clear the moved bit beside a fire as
+\sym{Tag::join} does, but the bit means nothing there: a tag is moved only when it is
+also stale (\sym{Tag::moved}), and \sym{Tag::from_raw} drops the bit from a fire.
+
+What the region's nodes would hold, the kernel holds in an array of words that starts
+at zero: the length a traversal saw last, a block for each call site whose callee
+keeps state (one per slot inside a traversal), and, for a recursion that does not run as a loop, a tree of such blocks,
+one per live activation, freed when no run reaches it. A kernel born again at the
+start of a \gx{seq} step's run zeroes its words, as the nodes it replaced would start
+again. One cache sits beside these: a loop over a collection returns its previous
+result, standing, when its source and every capture it reads stand unmoved and the
+previous run was the one just before.
+
+\subsection{Failure leaves the nodes}
+
+Any error during an attempt, a node that refuses, a type with no native
+representation, an emitter that does not handle a shape, ends the attempt and leaves
+the region's nodes as they were. The refusal is recorded with the node that caused it
+(\sym{FusionFailure}), and fusion goes on below. Losing fusion is never an error. A
+kernel that fails to link after it compiled is a bug in the code generator, and the
+runtime panics rather than run without it.
+
+This program, case \texttt{F1}, evaluates a polynomial at each tick of the clock:
+
+\begin{lstlisting}[name=native]
+let i = 0;
+i <- select i { k if k < 3 => k + 1, _ => never() };
+let poly = |x: f64| x * x * 3.0 + x * 2.0 + 1.0;
+let y = #[native] poly(cast<f64>(i)$);
+println("[i]: [y]");
+\end{lstlisting}
+
+\noindent It prints \gx{0: 1.0}, \gx{1: 6.0}, \gx{2: 17.0} and \gx{3: 34.0} with
+fusion off, on, and forked. With \gx{--fusion-stats} the shell also writes
+\gx{fusion: 4 of 4 attempted regions fused} (case \texttt{F2}). The four regions,
+which \gx{GRAPHIX_DBG_REGION=1} lists with the bindings each reads (case
+\texttt{F3}), are the guard \gx{k < 3}, the increment \gx{k + 1}, the call of
+\gx{poly} with its cast, and the call of \gx{println} with the string it prints. The connect and the \gx{select} under
+it stay in the walker; the guard and the arm's body are fused below them.
+
+\subsection{An assertion at the source}
+
+Fusion is a compiler's choice, and a choice a program cannot see is one a programmer
+cannot rely on. The attribute \gx{#[native]} on an expression asserts that the whole
+expression is compiled to native code: the build is refused if anything in it is left
+to the walker (\sym{Native::check}). In the program above it holds. In this one, case
+\texttt{F4}, it does not:
+
+\begin{lstlisting}[name=refused]
+let i = 0;
+i <- select i { k if k < 3 => k + 1, _ => never() };
+let y = #[native] count(i) * 2;
+println("[i]: [y]");
+\end{lstlisting}
+
+\noindent The build is refused, and the message names what was left to the walker:
+\begin{lstlisting}
+#[native] expression did not fully fuse to native code:
+  - builtin `count` has no fast-call entry
+\end{lstlisting}
+\noindent \gx{count} is \sym{Sync}: it keeps a count between calls. With fusion off the attribute is not
+checked and the program runs, printing \gx{0: 2} to \gx{3: 8} (case \texttt{F5}). The
+attribute is the performance model the language advertises: what it accepts runs
+natively in every build that fuses. Two more attributes of the same kind assert facts
+of a definition: \gx{#[tail_recursive]}, below, and \gx{#[pure]}, which a definition
+that prints fails, with fusion on or off (case \texttt{F10}).
+
+\subsection{Calls, activations and the tail loop}
+
+In the model every call is an activation, a copy of the function's body at its own
+address, and so it is in the walker: a call site builds an instance of the body, and a
+recursion builds one instance per depth, each holding its own state. The walker has no
+frames and no tail calls. A kernel calls the functions it found as callees directly,
+as native functions, and keeps each activation's state in its blocks.
+
+A recursion whose body is pure can be cheaper still. If the body has no state that
+two activations could tell apart, a tail call can reuse the caller's activation, and
+the kernel runs the recursion as one loop: a self-call in tail position computes the
+new arguments, rebinds the parameters and jumps to the loop's head
+(\sym{emit_self_tail_call}). The analysis admits a loop when the body's facts say it is
+pure and \sym{lowering::tail_loop_blocker} finds none of five blockers: the body does
+not call itself, the function takes a variable number of arguments, a parameter that
+changes from one pass to the next has no native representation, no self-call is in
+tail position, or the body holds per-call-site memory (a traversal's words, a
+recursion that is not a tail, a call back into a function on the path) that
+activations would hold apart and passes of a loop would share. The loop polls for an
+interrupt every 64 passes. The walker never loops: a recursion of depth $n$ is $n$
+activations there.
+
+\gx{#[tail_recursive]} on a definition asserts that a loop is built for every call of
+it. This program, case \texttt{F6}, sums the integers to ten thousand:
+
+\begin{lstlisting}[name=tail]
+#[tail_recursive]
+let rec sum = |n: i64, acc: i64| -> i64 select n {
+    0 => acc,
+    _ => sum(n - 1, acc + n)
+};
+println(sum(10000, 0));
+\end{lstlisting}
+
+\noindent It prints \gx{50005000} with fusion on, through one native loop, and with
+fusion off, through ten thousand and one activations. If the self-call reads its
+accumulator through a reference, as \gx{sum(n - 1, *(&acc) + n)}, the body does not
+fuse, and the build is refused, beginning
+\gx{#[tail_recursive]: no loop is built for the call} (case \texttt{F7}).
+
+\subsection{The contract}
+\label{sec:contract}
+
+\paragraph{Invariant 3 (a kernel is its region).} Let $R$ be a region replaced by a
+kernel $K$. In every cycle in which $R$'s root is awake, $K$ delivers the production
+$R$'s root would deliver, tag and value; it performs the \sym{Io} calls $R$'s nodes
+would perform, with the same arguments, in the same order; and the state $K$ keeps
+gives the same productions in every later cycle that $R$'s nodes would give from
+theirs. A region holds no connect, so neither writes. By Invariants 1 and 2, the
+program with $K$ computes what the model computes.
+
+That is the claim the implementation makes for fusion: \emph{fusion never changes an
+answer}. There is one known exception, an edge case outside the language. A program
+can be run under a budget of stack (\gx{GRAPHIX_STACK_BUDGET}) or of live activations
+and slots (\gx{GRAPHIX_ACTIVATION_BUDGET}); a run that exceeds one stops. Budgets are
+unlimited by default; the test fixtures and the fuzzer set them
+(Section~\ref{sec:harness}). Because the walker builds an activation per depth and the native
+loop builds none, a deep tail recursion can stop the walker where native code answers.
+Under \gx{GRAPHIX_ACTIVATION_BUDGET=1000}, the program above stops with fusion off
+(\gx{live calls and collection slots exceeded the runtime's budget}) and prints
+\gx{50005000} with fusion on (cases \texttt{F8} and \texttt{F9}). A budget is
+containment, not part of a program's meaning, so we state the exception and do not
+count the loop's passes against it.
+
+\paragraph{The check.} Every test fixture but nine runs in the walker and with
+fusion, and its predicate must hold in both (Section~\ref{sec:harness}); a fixture can
+also assert whether its build fuses anything. The fuzzer's first pair runs every program in
+the walker and with fusion and compares the per-cycle traces, the printed output and
+the exit code. Its regression corpus records how many regions each pinned program
+fuses, so a change that loses fusion shows as a difference to review, not as silence.
+\gx{#[native]} and \gx{#[tail_recursive]} turn a lost region in a program that relies
+on it into a build error. A budget stop in the walker beside a trace from native code
+is scored as contained, which is the exception above.
+
+\draftnote{This section assumes that the loop's result cache of Section~\ref{sec:keeps} is stated
+as the one cache a kernel keeps and shown transparent (\texttt{runtime-15}): its
+conditions, a source and captures that stand unmoved and a run counter one behind, are
+those under which the loop's nodes would ride. The budget exception above is the one
+\texttt{runtime-19} records; the design document is assumed to say that a budget stop
+is not part of a program's answer.}
+
+\subsection{What it costs}
+
+Every node kind that can be in a kernel is written twice, once as \sym{update} for the
+walker and once as \sym{emit_clif} for the code generator, and nothing derives one
+from the other: the fuzzer holds them together. Compiling costs time before the
+first cycle, which the image of Section~\ref{sec:startup} saves on later starts. A
+kernel's code and words are memory the nodes did not need. A program's speed depends
+on what fuses, which a reader of the source cannot see without the attribute; so the
+attribute exists, and a refusal names what blocked the region. And effects,
+state and references keep their code in the walker however hot it is.

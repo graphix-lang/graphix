@@ -1,0 +1,126 @@
+\section{Pruning}
+\label{sec:pruning}
+
+A ride is cheap, but a cycle that rides still visits every awake node. The second step
+skips whole subtrees that nothing delivered to.
+
+\subsection{Boundaries}
+
+A \emph{boundary} is a node, \sym{Prune}, placed around a subtree when it is
+compiled. There are four places: each statement of a block, the body of each function
+instance, the body of each \gx{select} arm, and each guard. Boundaries nest as the
+subtrees do, and each boundary records its parent (\sym{BoundaryRef}). Every reader of
+a binding is registered with the innermost boundary around it (\sym{prune::Reader}).
+A boundary holds the production its subtree last gave, like any node, and a
+\emph{stamp}: the last cycle in which it was marked.
+
+Two coarser skips sit above the boundaries. The runtime runs a top-level expression in
+a cycle only when something was delivered to one of its readers or it is born (a
+script is one top-level block; each input of the interactive shell is one), and it
+runs no cycle at all when nothing is waiting to be delivered, which the companion
+paper conjectures changes nothing. Below the boundaries, a traversal of the \gx{map}
+family (\gx{map}, \gx{filter}, \gx{find} and their kin, not a fold) passes over a slot
+whose element did not fire when the callback's body boundary inside it is clean,
+without entering the slot's call site; it does so only in an ordinary cycle in which
+its source did not move and its callback did not change (\sym{skip_idle_slot}).
+
+\subsection{Marks}
+
+A fired or moved delivery to a binding, through \sym{ExecCtx::deliver}, marks the
+boundaries of the binding's readers, and so does any production put in the cycle's
+event through \sym{ExecCtx::publish} (\sym{mark_readers}). A quiet delivery marks
+them too (\sym{store_insert_standing_var}), although by Invariant~1 no reader needs
+to see it. Only a guard's tentative bind of the values its readers already hold marks
+none (\sym{ExecCtx::restand}). Marking a boundary in cycle
+$c$ stamps it with $c$ and climbs to its parent, and stops at the first boundary
+already stamped with $c$ (\sym{BoundaryRef::mark}). The stamp is the cycle number, so
+no pass clears the marks: a boundary is marked in $c$ when its stamp equals $c$. The
+stamps are atomic words written with relaxed ordering, so forked branches
+(Section~\ref{sec:forking}) mark without a lock.
+
+A boundary can be \emph{dormant}: the body of an arm not taken. A mark stamps a
+dormant boundary and does not climb past it, so a write that only a sleeping arm reads
+does not make its enclosing statement walk. When the arm is taken again it is entered,
+and an entry walks everything in the body.
+
+\subsection{Skipping}
+
+\sym{Prune::update} skips its subtree when four things hold: pruning is on, the
+boundary has been walked at least once, the cycle is an ordinary one (not a birth, a
+wake or a step of a \gx{seq}, which read the world again and walk everything), and the
+boundary is not marked in this cycle. A skipped boundary rides its resident, as a node
+does in Section~\ref{sec:standing}. A walked one walks its child, which rides or
+computes node by node.
+
+Skipping changes one thing the model's \rname{Late} rule depends on: whether the walk
+has passed a reader. A reader inside a skipped boundary was never reached, so the
+runtime cannot ask it. Each boundary records the last cycle a walk reached it, and
+\sym{Reader::passed_by} decides from those stamps whether the walk, now inside some
+boundary, has left the reader's: the walk visits a boundary only inside its parent, so
+the visited boundaries of a cycle are closed upward. Besides its parent, each boundary
+keeps a pointer to an ancestor further up, chosen so that the climb to any ancestor
+takes a number of steps logarithmic in the depth; a deep recursion has boundaries as
+deep as it is.
+
+This program, case \texttt{P1}, prints a banner at every tick of a clock:
+
+\begin{lstlisting}[name=prune]
+let i = 0;
+i <- select i { k if k < 4 => k + 1, _ => never() };
+let name = "ada";
+name <- select i { 3 => "grace", _ => never() };
+let greeting = "hello, [name]";
+let banner = str::to_upper(greeting);
+println("[i]: [banner]");
+\end{lstlisting}
+
+\noindent It prints \gx{0: HELLO, ADA} through \gx{3: HELLO, ADA}, then
+\gx{4: HELLO, GRACE}. In cycles 1 to 3 only \gx{i} is delivered. Its readers are in the second, the
+fourth and the last statement, so those boundaries are marked and walked. The statements
+that bind \gx{greeting} and \gx{banner} read \gx{name}, which nothing delivered, so
+their boundaries ride: the interpolation and \gx{str::to_upper} do not run. In
+cycle~4 the write to \gx{name} lands, and the three statements that read it, directly
+or through \gx{greeting} and \gx{banner}, are walked. The program prints the same lines
+with every boundary walked (\gx{GRAPHIX_PRUNE=off}) and under the audit below.
+
+\subsection{The invariant and its check}
+
+\paragraph{Invariant 2 (a clean boundary changes nothing).} In an ordinary cycle, a
+boundary that no delivery marked and that was walked before would, if walked, deliver
+its resident as standing, deliver to no binding anything but the value standing there,
+change no entry of the store or of a
+reference's path, and queue no effect. So a cycle that skips it ends in the state a
+cycle that walks it ends in, and by Invariant~1 that is the model's.
+
+\paragraph{The check.} With \gx{GRAPHIX_PRUNE=audit}, every boundary pruning would
+skip is walked instead, in a branch of its own (\sym{branch::alone_audited}), and
+\sym{Prune::audit} compares what the walk did with a ride: its production must be the
+resident, standing, with the same bottomness and moved bit; and it must have published
+nothing new, changed no store entry or reference path, and queued no effect. Anything
+else panics with the boundary's source. The test fixtures run the audit in two of
+their four modes (Section~\ref{sec:harness}). The fuzzer runs a second check, a pair:
+the walker with every boundary walked against the walker pruned, compared on the
+programs' per-cycle traces.
+
+The invariant depends on every write going through a call that marks. Four writers put
+a production in the cycle's event directly: a \gx{seq} machine handing its step
+counter on (\sym{SeqMachine}), a woken body's injected values (\sym{wake::inject}), a
+pattern's tentative bind, and an error handler's binding. A write that should have
+marked and did not shows, in a run under the audit, wherever the program makes it and
+a skipped subtree reads it, because the audited walk computes the subtree from the
+world as it stands and its production then differs from the resident.
+
+\draftnote{This section assumes that \gx{catch} marks the readers of its error
+binding (\texttt{runtime-28}). Today \sym{Catch::update} puts the binding into the
+cycle's event directly, without marking, so a handler that is a block whose statement
+reads the binding behind a clean boundary could be skipped. No program has been shown
+to do so; the review comment names the fixture that would.}
+
+\subsection{What it costs}
+
+A boundary is a node and a small shared record around every statement, arm, guard
+and function body. A delivery climbs from each reader's boundary until it meets
+one already stamped, so the marks of one cycle cost at most one step per boundary
+plus one per reader. Skipping is coarse: a statement with one marked reader is walked
+whole, and its other nodes ride one by one. The audit needs every write to go through
+one of two calls, a rule each node kind must keep.

@@ -1,0 +1,21 @@
+\begin{abstract}
+\noindent Graphix is a dataflow language whose programs compile to a graph that
+changes while it runs. Its companion semantics paper gives a model in which one cycle
+recomputes every awake node. This paper describes, as it is built, how the
+implementation runs that model without recomputing everything, in four steps. Each
+node keeps its last production and delivers it again, with the production's tag in
+the value's own discriminant so that the interpreter and native code share one
+encoding. Subtrees that read nothing new in a cycle are not walked. Pure regions of
+the graph, which may also print or log, are compiled to native code and spliced into
+it, with the interpreter as both the semantics and the fallback. Independent parts of
+one cycle run in parallel and merge in program order. For each step we state the
+invariant that makes it compute what the model computes, and the mechanical check
+that tests it: an audit mode of the runtime, a mode of the test fixtures, or a pair
+of runs that a differential fuzzer compares. Beside the order of the lines a forked
+cycle prints, the one known way an answer can differ is an edge case: a run that a
+resource budget stops in one configuration can answer in another, as a deep tail
+recursion without state does in native code, where it runs as one loop. We claim the
+combination, over a graph that changes as it runs and with a check for each step that
+runs in the test suite or the fuzzer, for which we found no precedent. The invariants
+are stated as conjectures.
+\end{abstract}

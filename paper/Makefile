@@ -2,11 +2,17 @@
 # `make cases GRAPHIX=path/to/graphix` runs the programs behind the rules.
 # The semantics paper: `make semantics.pdf`, and `make sem-cases GRAPHIX=path/to/graphix`
 # runs the programs behind its rules.
+# The runtime paper: `make runtime.pdf`, `make rt-cases GRAPHIX=path/to/graphix`
+# runs the programs behind its statements, and `make rt-counts` prints every count
+# it states.
 bounds.pdf: bounds.tex refs.bib $(wildcard sections/*.tex)
 	latexmk -pdf -interaction=nonstopmode -halt-on-error bounds.tex
 
 semantics.pdf: semantics.tex semantics.bib $(wildcard semantics/*.tex)
 	latexmk -pdf -interaction=nonstopmode -halt-on-error semantics.tex
+
+runtime.pdf: runtime.tex runtime.bib $(wildcard runtime/*.tex)
+	latexmk -pdf -interaction=nonstopmode -halt-on-error runtime.tex
 
 cases:
 	python3 tools/cases.py $(GRAPHIX) data/rules.cases
@@ -14,8 +20,15 @@ cases:
 sem-cases:
 	python3 tools/sem_cases.py $(GRAPHIX) data/sem.cases
 
+rt-cases:
+	python3 tools/rt_cases.py $(GRAPHIX) data/rt.cases
+
+rt-counts:
+	python3 tools/rt_counts.py
+
 clean:
 	latexmk -C bounds.tex
 	latexmk -C semantics.tex
+	latexmk -C runtime.tex
 
-.PHONY: cases sem-cases clean
+.PHONY: cases sem-cases rt-cases rt-counts clean

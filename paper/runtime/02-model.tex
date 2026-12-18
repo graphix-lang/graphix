@@ -1,0 +1,56 @@
+\section{The model in one page}
+\label{sec:model}
+
+This section restates what this paper needs of the companion paper's model, in its
+notation. Its rules are not repeated.
+
+\paragraph{Productions.} What a node gives in a cycle is a \emph{production}
+$p=(\phi,v)$, with $\phi\in\{\F,\St\}$ (\emph{fired} or \emph{standing}) and
+$v\in\mathit{Val}_\bot$, a value or \emph{bottom}, which is no value. There are four
+kinds, $\F\,v$, $\F\bot$, $\St\,v$ and $\St\bot$. An \emph{event} is a fired
+production that is not bottom. An operator combines its operands' productions by
+$(\phi_1,v_1)\otimes(\phi_2,v_2)=(\phi_1\lor\phi_2,\ v_1\mathbin{\hat\oplus}v_2)$:
+firing and bottom both spread.
+
+\paragraph{State.} The state is $\Sigma=(\sigma,\Delta,Q,L,L',R,N,O)$: the standing
+value of every binding ($\sigma$), what was delivered to a binding in this cycle
+($\Delta$), the writes waiting for each binding ($Q$), the fires owed to readers the
+walk had already passed ($L$ for this cycle, $L'$ for the next), the reads made so far
+in this cycle ($R$), each node's own state ($N$: a count, a sample's owed trigger, a
+\gx{select}'s arm, a call site's activation, a traversal's slots), and the lines
+printed in this cycle ($O$). Every node has an \emph{address}; an activation of a
+function and a slot of a traversal are addresses of their own, so each holds its own
+state.
+
+\paragraph{The cycle.} $\step(\Sigma,b)=(\Sigma',O)$ runs in four parts. \emph{Reset}
+clears $\Delta$, $R$ and $O$ and moves $L'$ to $L$. \emph{Batch} lands the first write
+waiting for each binding, and each event from outside, as a fire. \emph{Walk}
+evaluates the program, $\emptyset\vdash^\beta_\varepsilon P\Downarrow p$, with the
+mode $\beta=\born$ in the first cycle and $\live$ after it. \emph{Output} prints $O$.
+
+\paragraph{The judgement.} $\J{a}{e}{p}$ says that at address $a$, in mode $\beta$,
+under environment $\rho$, the expression $e$ produces $p$. The state is threaded
+through the premises in the order of the walk: statements in text order, operands
+left to right, a call's argument before its body, a \gx{select}'s scrutinee before
+its arm. A node the rules evaluate in a cycle is \emph{awake}; one they do not
+(an arm not taken, the activation of a bottom function) is \emph{asleep} and keeps its
+state. Evaluating it again is its \emph{wake}. A constant fires only where it is
+\emph{born}: in the first cycle and at the start of a \gx{fresh} block. The entry of a
+\gx{seq} step is a third kind of birth, which the implementation has and the model
+does not formalise.
+
+\paragraph{Deliveries.} A binding receives through $\deliver(\ell,p)$, which sets
+$\sigma(\ell)$ and $\Delta(\ell)$ and owes $p$, in the next cycle, to every reader of
+$\ell$ that the walk has already passed (rule \rname{Late}). A node runs at most once
+a cycle, so a reader placed before its binding in the walk sees each fire a cycle
+late. A write $x$~\gx{<-}~$e$ queues in $Q$ and lands at the start of a later cycle,
+one write a binding a cycle.
+
+\paragraph{What the implementation runs.} The implementation's interpreter, the
+\emph{walker}, is the model's judgement written node by node. A compiled program is a
+tree of nodes (\sym{Node}, a boxed \sym{Update}), and every awake node's
+\sym{Update::update} is called once a cycle and returns its production, a
+\sym{TagValue}. Activations and slots are subtrees of their own, built when the model
+builds them. The four steps of this paper change how much of that tree a cycle
+visits, and what code visits it; in each, a cycle's results are combined in the order
+of the model's walk.

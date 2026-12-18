@@ -1,0 +1,89 @@
+\section{Introduction}
+\label{sec:intro}
+
+Graphix is a dataflow language for user interfaces and network programs. A program
+compiles to a graph whose nodes are operations and whose edges carry values, and the
+graph changes while it runs: a branch not taken sleeps until it is taken again, every
+call is a piece of graph that stays, and recursion and traversals grow and shrink it.
+The companion paper, \emph{A Synchronous Core over a Dynamic Graph: The Semantics of
+Graphix}, gives the language's run-time semantics as a small model. In the model one
+cycle takes the state and a batch of events and evaluates every awake node once, in
+the order of one walk over the program. Nothing is cached. The model is meant to be
+read, and it is the specification the implementation is held to.
+
+Run as written, the model is slow for the programs the language is for. A user
+interface spends most of its life waiting for a key press, and a key press changes one
+or two bindings. The model's cycle for that key press still evaluates every statement
+of the program, every awake arm of every \gx{select}, every activation of every
+function and every slot of every traversal, and almost all of them compute what they
+computed in the cycle before. A server that answers one request a cycle pays the same.
+A computation in the language's arithmetic, such as a fold over an array, has a
+second cost: at every node the interpreter that walks the graph, the \emph{walker},
+calls through a pointer, tests a tag, and boxes a value or counts references on one.
+
+This paper describes how the implementation avoids these costs where it can. It
+does so in four steps, each a section:
+
+\begin{enumerate}
+\item \emph{Standing values are kept} (Section~\ref{sec:standing}). Each node holds
+its last production and delivers it again when nothing it consumes has changed. The
+production's tag is kept in the top byte of the value's discriminant, so the walker
+and native code read one encoding. A third bit beside \emph{fired} and \emph{bottom},
+\emph{moved}, marks a value that a wake recomputed: its readers must recompute, and it
+is an event to none of them.
+\item \emph{Pruning} (Section~\ref{sec:pruning}). Statements, arm bodies, guards and
+function bodies are boundaries. A delivery to a binding marks the boundaries of
+its readers, and a boundary nothing marked is not walked: it delivers its last
+production again.
+\item \emph{Fusion} (Section~\ref{sec:fusion}). Regions of the graph that compute
+without state, and whose only effects are calls that print or log, made after the
+native code returns, are compiled to native code and spliced into the graph in place
+of their nodes. The walker remains the semantics and the fallback: a region that
+does not compile keeps its nodes.
+\item \emph{Forking} (Section~\ref{sec:forking}). Parts of one cycle that do not read
+what each other publish run in parallel, and their results merge in program order.
+\end{enumerate}
+
+\paragraph{What ``the same'' means.} The model's observable output is the lines a
+program prints and the productions of its top-level expressions, cycle by cycle. An
+implementation computes the model when, for every program that passes the type check
+and every sequence of event batches, it gives the same output in the same cycles. Two
+things are set aside, and each is stated where it arises. Effects that leave the
+program, a printed line among them, happen when their node runs, so a forked cycle
+may print its lines in another order; the model prints them in walk order. And a run
+that a resource budget stops, a stack budget or a budget of live activations, is
+outside the language, and one configuration can stop where another answers. The
+walker can stop where native code answers, since native code runs a tail recursion
+without state as one loop (Section~\ref{sec:contract}); and a serial and a forked run
+use the stack differently. With these two exceptions the claim of each step is that
+it changes no answer.
+
+For each step we state the \emph{invariant} that makes it compute what the model
+computes, relative to the model's state and cycle, and the \emph{check} that tests the
+invariant mechanically: an audit mode of the runtime, which checks what the step
+relies on wherever the step acts; a mode in which every test fixture runs; or a pair
+of runs that a differential fuzzer compares. None of these is a proof.
+Section~\ref{sec:harness} describes the harness, Section~\ref{sec:startup} the
+start-up image that lets a program skip its own compilation, and
+Section~\ref{sec:conjectures} restates the four invariants as conjectures, each with
+what its check cannot see, and adds a fifth, that the steps compose. Each step's
+section shows the step at work in a small program a reader can run, and ends with
+what the step costs or gives up.
+
+\paragraph{What we claim.} Every ingredient has precedent: an interpreter as the
+reference for a compiler~\citep{wuerthinger2017pe}, code generation that falls back to
+interpretation for a subtree~\citep{spark-codegenfallback}, dirty marking that stops
+at what is already marked~\citep{hammer2014adapton}, and parallel execution whose
+meaning is the serial program's~\citep{frigo1998cilk5}. What we claim is the
+combination, for which we found no precedent: a reactive graph that changes as it
+runs, regions chosen at compile time by an effect classification, a native tail loop
+held to the answers of per-activation reactive state, and a mechanical check for each
+step that runs in the test suite or the fuzzer. Our search was thin, so that is weak
+evidence; Section~\ref{sec:related} compares each mechanism with the nearest relative
+we found.
+
+\paragraph{What it does not.} There are no proofs, and few measurements: one table
+(Table~\ref{tab:measure}) compares pruning, fusion and forking each with its absence
+on a handful of programs. The debugger is left out. The types are the subject of
+another companion paper, on the type checker; this paper assumes a program that
+passed the check.

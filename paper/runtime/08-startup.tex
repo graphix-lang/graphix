@@ -1,0 +1,35 @@
+\section{Start-up}
+\label{sec:startup}
+
+Fusion moves work from every cycle to the start: the check, elaboration and code
+generation all run before the first cycle. The shell therefore keeps an \emph{image} of the compiled program
+as it stands before its first cycle, in a cache keyed by the executable's build
+identifier, and a later start of the same program restores the image instead of
+compiling (\sym{write_registration}).
+
+An image holds the environment of definitions, the node graph, the runtime's tables,
+and the kernels. Each node kind encodes and decodes itself
+(\sym{Update::image_encode}, \sym{image_decode}), and so does each function
+application and builtin. A kernel is kept as its machine code with the relocations it
+needs (\sym{BodyRecord}), callees before callers, and restoring it links the code
+again without running the code generator (\sym{install_restored}). A function instance
+behind a call site is decoded when the call site first runs (\sym{materialize}), so a
+start restores only what its cycles reach. A program entry in the cache records the
+digest of every source file it read, and the entry is used only when every file still
+has that digest; its key includes the instruction set, the build, the flags and the
+module search path.
+
+There is no partial image. A node kind without a codec fails the write
+(\sym{NOT_IMAGED}), and so does a session that holds state an image cannot
+carry, such as state a cycle made (\sym{NOT_QUIESCENT}); in either case nothing is written and the next start compiles.
+A call site whose instance fails to decode resolves it afresh, with a warning.
+
+An image must start the program in the state a compile would. Two fuzzer pairs test
+this (Table~\ref{tab:pairs}): \sym{Cold} compares a run with no cache against a run
+that compiles and writes the image, and \sym{Warm} compares that run against one
+restored from the image, each in the walker and with fusion; \sym{Warm} also compares
+a forked native run with no cache against one restored forked. Both compare traces. A
+fuzzing campaign runs them for one program in four (\gx{GRAPHIX_FUZZ_SESSIONS}); a
+check of one program runs them always. Neither sees
+state that a restored run never reads, and a decode that is lazy is tested only along
+the paths the program's cycles take.

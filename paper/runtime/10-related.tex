@@ -1,0 +1,199 @@
+\section{Related work}
+\label{sec:related}
+
+Each step has published relatives. Table~\ref{tab:related} sets each mechanism beside
+the nearest we found, and the paragraphs below say more. Our search was thin: title
+searches for the works cited, a reading of those works, and eleven web searches,
+seven of them by generic keyword; no proceedings were swept. Several bodies of work
+were not searched at all, among them Esterel's compilers, Naiad and differential
+dataflow, StreamIt's fusion, Salsa and Skip, and Smalltalk and Lisp images; some of
+them may hold nearer neighbours than the ones below. Where we say we found no precedent, that is weak evidence that there is none.
+
+\begin{table}[p]
+\centering\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.14\linewidth}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}@{}}
+\toprule
+Mechanism & Nearest precedent & The same & What differs \\
+\midrule
+Standing values re-delivered
+ & Elm's signal runtime
+ & Every node sees every event, an unchanged input carries its current value, and a
+ node whose inputs are all unchanged does not compute
+ & Elm visits every node at every event; here pruning skips subtrees, and a value a
+ wake recomputed carries a third bit \\
+Walker as the semantics, native code for regions
+ & Truffle; Spark's \texttt{CodegenFallback}
+ & The tree interpreter defines the meaning; what cannot be compiled stays interpreted
+ & Each node kind a kernel can hold is written twice and held together by testing, not derived; nothing
+ is speculative; a node left out feeds a kernel and is never called from one \\
+Admission by effect class
+ & PostgreSQL volatility; Truffle's boundary
+ & An author's trusted label on a function decides what the system may do with a call
+ & Here it decides what enters native code, and splits ``pure'' from ``has a direct
+ entry'' \\
+Assertions at the source
+ & Numba's nopython mode; Scala's \texttt{@tailrec}
+ & A missed compilation becomes a compile error
+ & \gx{#[native]} is per expression; the loop must give the activations' answers \\
+Activations and the tail loop
+ & The tagged-token dataflow architecture; Lustre's node instances
+ & State per activation, or per node instance
+ & Activations are kept across cycles; a copy of the body per activation is the
+ design TTDA rejects; Lustre's compilation excludes recursion \\
+Pruning
+ & Adapton's dirtying
+ & A write marks what depends on it, and marking stops at what is already marked
+ & Coarse boundaries, cycle stamps for marks, an eager walk in program order, exact
+ re-delivery, an audit \\
+Forking
+ & Cilk; Lingua Franca's parallel runtime
+ & The serial program is the meaning; per-branch results joined in serial order;
+ independent work of one instant in parallel
+ & Forks found by analysis at expression granularity, not written or declared;
+ writes buffered and appended in program order \\
+Start-up image
+ & V8 snapshots and lazy deserialisation; OpenJ9's AOT cache
+ & Restore instead of recompute; decode a built-in function at its first call; a
+ cache written at run time for the next run
+ & A whole reactive program before its first cycle; no partial image; tested by a
+ cold-against-warm pair \\
+Differential testing
+ & Csmith; Artemis
+ & Implementations of one specification compared on the same input; interpreter
+ against JIT
+ & Per-cycle traces of a reactive program; several pairs over one corpus; a
+ manifest of fused regions \\
+\bottomrule
+\end{tabular}
+\caption{Each mechanism and the nearest precedents we found.}
+\label{tab:related}
+\end{table}
+
+\paragraph{Standing values and pruning.}
+Elm's signal runtime \citep{czaplicki2013elm} delivers to every node at every event:
+the source the event concerns produces a new value, and the other sources produce
+``\texttt{noChange} $v$, where $v$ is the current (unchanged) value'', and a node
+whose inputs all say no change ``does not perform any new computation''. That is
+riding. Elm still visits every node; pruning exists to skip subtrees. The nearest
+precedent we found for pruning is the dirtying phase of Adapton
+\citep{hammer2014adapton}: a write marks the dependency graph backward from the
+written reference, and the marking recurses only into what was not yet dirty.
+Adapton's graph is fine-grained and dynamic, recomputes on demand, and its authors
+prove for their calculus that ``patched results will match what (re)computation from
+scratch would have produced''. Here the marks are coarse and
+syntactic, the stamp is a cycle number so no pass clears them, the walk is eager and
+in program order, and the equivalence is tested, not proved. FrTime
+\citep{cooper2006frtime} propagates in order of height, which visits only what changed
+and avoids glitches, under ``the assumption that the dataflow graph does not change in
+the middle of an update cycle''; the walk here is in program order, and a reader
+before its producer sees the fire in the next cycle. A Lustre clock
+\citep{biernacki2008clock} also decides which computations run, but is part of the
+program's meaning; pruning must be invisible. We found no system that skips coarse
+boundaries over a model that delivers to every node every cycle, with an audit that
+walks every skipped boundary.
+
+\paragraph{The walker and native code.}
+Truffle \citep{wuerthinger2013onevm,wuerthinger2017pe} implements ``the language
+semantics only once'', as an interpreter of a tree, and derives compiled code from it
+by partial evaluation; the compiled code speculates and deoptimises back to the
+interpreter. Its authors object to systems that ``duplicate language semantics in the
+interpreter, compiler, and runtime system''. This implementation duplicates by design:
+each node kind that can be in a kernel has an \sym{update} and an \sym{emit_clif}, and
+the differential fuzzer holds them together. In return nothing is speculative, a
+region is admitted or not when it is compiled, and a kernel never hands a running
+computation back. The node graph here is also the runtime's state: it holds each
+node's production, what sleeps, and every activation. Spark's
+\texttt{CodegenFallback} \citep{spark-codegenfallback} ``evaluates \texttt{e} by
+calling its \texttt{eval}, rather than by generating code for it'', from inside the
+generated code; here a node that is not admitted is never called from a kernel: it
+runs in the walker and feeds the kernel as an input. \citet{kohn2018adaptive} run one
+representation in an interpreter and in compiled code because two engines ``may cause
+subtle bugs due to minor semantic differences''; their interpreter executes the
+compiler's intermediate code, and the switch is made at run time, for latency.
+Copy-and-patch compilation \citep{xu2021copyandpatch} organises code generation by
+AST node kind, as \sym{emit_clif} does, with pre-built stencils where here each node
+emits into one open function. We found no reactive or synchronous runtime that compiles its pure
+regions with its interpreter as the reference.
+
+\paragraph{Admission and assertions.}
+PostgreSQL's volatility categories \citep{pg-volatility} are ``a promise to the
+optimizer about the behavior of the function'', declared by its author and trusted,
+which is what an effect class is; PostgreSQL uses them in optimisation, such as
+pre-evaluating a call with constant arguments, not to decide what enters compiled
+code. A Truffle boundary is also a label on code that decides whether compilation
+enters it, but behind it a call is still made from compiled code
+\citep{wuerthinger2017pe}; here a builtin that is not admitted is never called from a
+kernel. Numba's nopython mode \citep{numba-glossary} compiles a whole function with no
+interpreter or fails, and its loop-lifting can extract a loop from a function it runs
+in its slower object mode and compile that loop alone; \gx{#[native]} applies the
+first to an expression. Scala's \texttt{@tailrec} \citep{scala-tailrec} makes the compiler ``issue an error if the method cannot be
+optimized into a loop'', which is \gx{#[tail_recursive]}. We found no JIT whose
+admission rule is an effect classification of its primitives with stateful primitives
+excluded on principle.
+
+\paragraph{Activations.}
+In the tagged-token dataflow architecture \citep{arvind1990ttda} ``a function can have
+many simultaneous activations'', and the authors reject copying ``the entire graph of
+the function body for each activation'' for its cost, tagging tokens with a context
+instead. The walker takes the rejected design, because an activation here is kept
+across cycles with state of its own. Lustre's compilation gives each node instance its
+own memory \citep{biernacki2008clock} and does not consider ``recursive block
+diagrams''; \citet{caspi1996skn} admit recursive networks and note that they ``will use unbounded
+stacks''. That is the territory of the budgets in Section~\ref{sec:contract}. We found
+no precedent for a tail loop admitted only where it gives the answers of per-activation
+reactive state.
+
+\paragraph{Forking.}
+Cilk \citep{frigo1998cilk5} is ``a faithful extension of C, because the C elision of
+a Cilk program is a correct implementation of the semantics of the program'', and an
+OpenCilk list reducer's view holds, at the end of the parallel section, ``the same
+list items in the same order as would be generated in a serial execution''
+\citep{opencilk-spec}, which is what the merge of logs in program order does for the
+write queues. In Cilk the programmer writes the parallelism; here it is found by
+analysis. Concurrent revisions \citep{burckhardt2010revisions} give each revision,
+conceptually, a private copy of the shared state, as a \sym{ForkRt} does, but ``do
+not require executions to be equivalent to some sequential [\ldots] execution''; this
+design requires it, as \citet{bocchino2009hotpar} argue a parallel program should,
+with ``sequential semantics and a parallel performance model''. The fork audit asks the question of the Nondeterminator
+\citep{feng1997nondeterminator}, whether a branch touched what another wrote.
+\citet{acar2011oracle} fork where an estimate of the work pays for the fork, from
+complexities the programmer supplies and constant factors profiled at run time; here
+the estimate is measured per fork point, and the programmer supplies nothing.
+PostgreSQL assumes user functions ``parallel unsafe unless otherwise marked''
+\citep{pg-parallel-safety}; here a builtin is safe unless it declares itself ordered.
+The nearest reactive system we found is Lingua Franca \citep{menard2023lf}, whose
+runtime runs ``independent reactions'' of one logical instant in parallel ``without breaking
+determinism'', ordered within a reactor by ``the lexical declaration order''. Its
+dependencies are declared as ports and its reactions are opaque code; here
+independence is inferred, forks are at expression granularity, and conflicting writes
+are buffered and appended in program order. Parallel FRP took the other path: ``The
+semantics of parallel FRP include non-determinism'' \citep{peterson2000pfrp}. We found
+no reactive runtime that forks expression subtrees within one cycle by inferred
+independence and merges them to equal the serial evaluator.
+
+\paragraph{Start-up images.}
+V8 deserialises a snapshot ``directly into the heap to get an initialized context''
+\citep{guo2015v8snapshots}, and deserialises each built-in function ``at most once'',
+just before it is called \citep{gruber2018v8lazy}; the snapshot is made at build time.
+OpenJ9 \citep{openj9-aot} stores native code compiled at run time in a shared cache
+for the next run; JEP~483 \citep{jep483} caches loaded and linked classes for runs on
+the same release, architecture and operating system, and Julia rejects a package
+image, a cache of native code, made with other flags \citep{julia-pkgimg}; GraalVM's
+native image copies its initial heap from the binary
+\citep{graalvm-ni-basics}. The image here holds a whole reactive program before its
+first cycle, with its node graph and types, writes nothing if any node kind cannot be
+encoded, and is tested by comparing runs.
+
+\paragraph{Testing.}
+Csmith \citep{yang2011} rests on the idea that ``if one has multiple, deterministic
+implementations of the same specification, all implementations must produce the same
+result from the same valid input'', so that with three or more a tester can vote on
+which is wrong; with two engines there is no vote, and a divergence is judged against
+the intended semantics. Artemis \citep{li2023artemis} uses the interleaving of interpretation and compiled code in a JVM as an oracle, on
+final output; here one choice, fusion on or off, is compared on per-cycle traces.
+Translation validation \citep{pnueli1998transval} proves each translation correct; the
+pairs here compare runs. The CRIU test suite \citep{criu-zdtm} checkpoints and
+restores each test's process and can run the tests without that step, which is the
+shape of the cold and warm pairs. We found no test harness that holds a fused-region count in a manifest as a gate against
+a silent loss of compilation.

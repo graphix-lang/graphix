@@ -1,0 +1,39 @@
+\section{Limits}
+\label{sec:limits}
+
+\paragraph{Nothing is proved.} The four invariants are conjectures. The implementation
+has no executable model to compare with, so every pair of runs compares the
+implementation with itself, and the walker is tied to the model only by the
+companion paper's hand-predicted cases. A bug in the walker that the generated
+programs reach and those cases do not is invisible to every check here.
+
+\paragraph{Two implementations of a node kind.} A node kind that can be in a
+kernel has its meaning written twice, for the walker and for the code generator. The
+fixtures and the fuzzer find where the two part only for the programs they run, and
+only where the difference reaches a program's value, its output or its exit code.
+Builtins with a direct entry share one function between the engines, so a fault in
+one is a fault in both, and no pair sees it.
+
+\paragraph{The exceptions.} Two outcomes are not held to the model. A run that a stack
+or activation budget stops in one configuration may complete in another: in native
+code, where a tail recursion without state is a loop, or in a serial run beside a
+forked one, which use the stack differently. And the lines that two branches of one
+forked cycle print may come in either order. The budgets are unlimited unless set; the
+fixtures and the fuzzer set them.
+
+\paragraph{What the steps give up.} Each step's section ends with what it costs.
+Beyond those, the 23 pure builtins without a direct entry, among them the sorts and
+the regular expressions, run in the walker however hot they are, and nothing is
+specialised on the values a run observes, or compiled again from them.
+
+\paragraph{The evidence.} The measurements are few: Table~\ref{tab:measure} compares
+pruning, fusion and forking each with its absence on a handful of programs on one
+machine, which says little about other programs. Counts of builtins, node kinds, fixtures and pins are computed
+from the source by a script and describe the evidence, not its quality: a fixture can
+pin a weak predicate and a pin can stand for a bug that recurs in another form. The
+fuzzer's pairs are as good as its generator, which this paper does not describe. The
+native code path for one platform, macOS on ARM, is written and reviewed but has not
+run on that platform.
+
+\paragraph{The literature.} Our search for related work was thin, and the bodies of
+work named in Section~\ref{sec:related} as not searched may hold closer precedents.

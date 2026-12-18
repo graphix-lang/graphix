@@ -1,0 +1,150 @@
+\section{Forking}
+\label{sec:forking}
+
+The model's walk is one sequence. The fourth step runs parts of it in parallel, on a
+pool of threads, where the parts do not read what each other publish, and merges what
+they did so that the cycle ends as the serial walk would end it.
+
+\subsection{Where a cycle may fork}
+
+A \emph{fork point} is a node whose children the walk visits one after another and
+whose children's order the model fixes only through what they read and write. The fork
+points are the statements of a block, a call's arguments, the fields of a constructor
+(a struct, tuple, variant, array, list or map literal, or an interpolated string), the
+two operands of a binary operator, a kernel's feeders, the slots of a traversal, and
+the handler instances of a server. A \gx{select} is not one, since its
+scrutinee decides which arm runs, and neither is a fold, whose steps depend on each
+other, or a \gx{seq} machine.
+
+Two siblings are \emph{independent} when neither reads what the other publishes
+(\sym{analysis::independent}). What a subtree reads and publishes is summarised at
+compile time from its text, through the functions it calls by name; a read through a
+reference or through a call the compiler cannot resolve counts as a read of
+everything. A block's statements are planned into \emph{runs} of statements that may
+fork among themselves (\sym{plan_runs}). A statement starts a new run
+(\sym{RunBreak}) when it reads what an earlier statement of the run publishes, when it
+publishes what an earlier one reads (a reader before its binding sees the fire a cycle
+late, and a fork would show it early), when it and an earlier one both call an
+\emph{ordered} builtin, one that shares state whose order of access decides values
+(\gx{queuefn}'s queue, and the network's remote call with the builtins that name and
+abort one; a \gx{seq} machine and its abort count as ordered too), when it is or
+follows a module,
+trait or \gx{impl}, and at a \gx{catch}, which runs after what it covers.
+
+\subsection{Branches and the merge}
+
+A forked branch runs the ordinary walker on an \sym{ExecCtx} of its own, whose view
+of the runtime is a \sym{ForkRt}: the parent's state, frozen while the branch runs,
+under the branch's own changes to the store and to reference paths, and a log of
+everything else the branch did: queued writes, late fires, timers, spawned tasks, and
+readers registered and dropped.
+The cycle's event is layered the same way. The branch marks boundaries in the shared
+records of Section~\ref{sec:pruning}, which need no lock.
+
+At the join, \sym{merge_in_order} takes the branches from left to right and appends
+each one's changes and log after the last. If a branch delivered to a binding an
+earlier branch had already delivered to in this cycle, its delivery is queued first
+for the next cycle (\sym{ForkRt::queue_first}), which is where the serial walk would
+have put it. Write queues end in program order because the logs are appended in
+program order.
+
+Effects that leave the program are the exception. A \gx{println} in a branch prints
+when it runs, so two branches' lines can come in either order. The model prints in
+walk order; the implementation does not buffer effects to match it. Lines printed in
+one branch keep their order. Besides the order of lines from different branches, the
+one way a forked run may differ is a stack budget that stops it and not the serial run,
+or the reverse (Section~\ref{sec:harness}).
+
+\subsection{When to fork}
+
+\gx{GRAPHIX_PAR} chooses one of three modes (\sym{ParMode}). \gx{off} forks nothing.
+\gx{force} forks every fork point whose children are independent, in halves, and is
+what the tests use. \gx{auto}, the default, measures: each fork point times its
+children's updates in ticks of the processor's cheapest monotonic counter, keeps a
+histogram, and forks where the measured work is above a calibrated threshold, in
+pieces weighted by the measurements (\sym{ForkSite::plan}). Forks nest at
+most 16 deep (\sym{MAX_FORK_DEPTH}). The compiler never pins threads to cores.
+
+\gx{#[parallel]} on an expression asserts that it has a fork point with independent
+children, and the build is refused if it does not; \gx{#[serial]} keeps an expression
+from forking. This program, case \texttt{K1}, computes two products of the clock in a
+block marked \gx{#[parallel]}:
+
+\begin{lstlisting}[name=parallel]
+let i = 0;
+i <- select i { k if k < 3 => k + 1, _ => never() };
+let r = #[parallel] {
+    let a = i * 2;
+    let b = i * 3;
+    a + b
+};
+println("[i]: [r]");
+\end{lstlisting}
+
+\noindent It prints \gx{0: 0}, \gx{1: 5}, \gx{2: 10} and \gx{3: 15} serially, forked
+in the walker and forked with fusion, and under the audit below. If the second
+statement is \gx{let b = a + 1}, it reads what the first publishes, and the build is
+refused (case \texttt{K2}):
+\begin{lstlisting}
+#[parallel] has nothing to run in parallel: statement 2 reads `a`,
+which an earlier statement publishes
+\end{lstlisting}
+
+The merge is seen in this program, case \texttt{K3}, where two forked statements write
+the same binding in the same cycle:
+
+\begin{lstlisting}[name=order]
+let i = 0;
+i <- select i { k if k < 3 => k + 1, _ => never() };
+let x = 0;
+let t = select i { 1 => 1, _ => never() };
+#[parallel] {
+    x <- t ~ 10;
+    x <- t ~ 20
+};
+println("[i]:[x]");
+\end{lstlisting}
+
+\noindent Both writes are made in cycle~1. The model queues them in walk order and
+lands one a cycle (\rname{Batch}), so the program prints \gx{0:0}, \gx{1:0},
+\gx{2:10} and \gx{3:20}. It prints the same forked: each branch logs its write, and
+the left log comes first.
+
+\subsection{The invariant and its check}
+
+\paragraph{Invariant 4 (a forked cycle is the serial cycle).} A cycle whose walk
+forks at any set of fork points with independent children ends in the state the
+serial walk of the same cycle ends in: every node delivers the same production, every
+binding receives the same deliveries, the write queues hold the same writes in the
+same order, and the same fires are owed to the same readers in the next cycle. The
+effects that leave the program are the same, in an order that may differ.
+
+\paragraph{The check.} Every test fixture runs forked as well as serial, with every
+fork point forced, in native code and, all but nine, in the walker too, and its
+predicate must hold in every mode it runs in. The fuzzer compares the serial walker with the forced walker and
+with native code forked in \gx{auto} mode, and the serial native run with the forked
+one where the walker could not finish, on per-cycle traces. These compare results; with \gx{GRAPHIX_PAR_AUDIT} set, every join also
+checks the analysis itself: no branch may have read a binding a sibling published in
+the same cycle, neither one to its left, which the serial walk would have shown it,
+nor one to its right, whose fire the serial walk would have shown it only in the next
+cycle (\sym{audit_in_order}). A separate check, \gx{graphix-fuzz detcheck}, runs
+each program whose values it can compare twice, in two fresh processes with the same
+settings, and requires the same verdict and the same Cranelift code, which holds the
+compiler's own parallelism, in elaboration and code generation, to one result whatever
+order its tasks run in.
+
+\draftnote{This section assumes that the fork audit (\gx{GRAPHIX_PAR_AUDIT}) and the
+compile determinism check (\gx{detcheck}) run in a gate (\texttt{runtime-32},
+\texttt{runtime-23}). Today nothing sets the audit's variable, so it runs only by
+hand, as cases \texttt{K1} and \texttt{K3} run it, and nothing runs \gx{detcheck}.
+The forced and \gx{auto} pairs run in every fuzzing campaign and the forked fixture
+modes in every test run.}
+
+\subsection{What it costs}
+
+A fork point that forks builds a branch per side, with its own view of the runtime,
+and merges it; under \gx{auto} it also measures. The dependency summaries are an
+analysis over the whole program at compile time. Independence is decided from the
+text, so two subtrees that the text cannot separate, through a reference or an
+unresolved call, never fork even when they would not conflict. And lines that two
+branches of a forked cycle print are in no fixed order.

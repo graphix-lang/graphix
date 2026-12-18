@@ -1,0 +1,65 @@
+\section{Rerunning the checks}
+\label{sec:repro}
+
+Graphix is open source, at \url{https://github.com/graphix-lang/graphix}. The code
+this paper describes is in these places:
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+What & Where \\
+\midrule
+the walker's nodes & \file{graphix-compiler/src/node/} \\
+the tags & \file{graphix-compiler/src/tval.rs} \\
+boundaries and marks & \file{graphix-compiler/src/node/prune.rs}, \file{src/prune.rs} \\
+the effect classes & \file{graphix-compiler/src/effects.rs} \\
+fusion and code generation & \file{graphix-compiler/src/fusion/} \\
+forking & \file{graphix-compiler/src/branch.rs}, \file{src/analysis/fork.rs} \\
+the fixture modes & \file{stdlib/graphix-package-core/src/testing.rs} \\
+the fuzzer & \file{graphix-fuzz/} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{The cases.} Every program whose output, refusal or fusion the paper states
+is a line of \file{paper/data/rt.cases}:
+\begin{lstlisting}
+ID | MODES | EXPECTED | PROGRAM
+\end{lstlisting}
+\noindent \texttt{MODES} names the configurations the program runs in: the walker
+alone (\texttt{--no-fusion}), the default with fusion, each with every fork point
+forced (\texttt{GRAPHIX\_PAR=force}), the walker with every boundary walked or audited
+(\texttt{GRAPHIX\_PRUNE=off} or \texttt{audit}), the quiet-value audit, the fork audit,
+and two that report what fused; and it may set a variable, such as a budget, for every
+run. \texttt{EXPECTED} is the exact sequence of lines printed, separated by
+\texttt{\textvisiblespace/\textvisiblespace}, or \texttt{no} and the texts a refusal
+must contain. \texttt{PROGRAM} is a one-line program or the name of a listing in the
+text; a listing runs with
+\gx{sys::exit(sys::time::after_idle(duration:100.ms, 0))} after it, and is also
+checked alone, as printed, with \texttt{--check}. In \file{paper/},
+\begin{lstlisting}
+make rt-cases GRAPHIX=path/to/graphix
+\end{lstlisting}
+\noindent runs every case, with \texttt{--no-cache}. The runner is
+\file{paper/tools/rt_cases.py}; \texttt{--wrap "CMD"} puts a command before each run,
+to cap its memory or time. The file has 18 cases, and every one passes.
+
+\paragraph{The counts.} Every number in the paper that counts something in the
+repository (builtins by class, node kinds, fixtures, pins, regions, the companion
+paper's cases) is printed by
+\begin{lstlisting}
+make rt-counts
+\end{lstlisting}
+\noindent which runs \file{paper/tools/rt_counts.py} over the source tree. It reads
+each package's list of registered builtins, classifies each by the effect it declares,
+and exits naming any builtin it cannot classify.
+
+\paragraph{The gates.} The fixtures of Section~\ref{sec:harness} run with
+\texttt{cargo xtest} from the repository's root. The findings corpus runs with
+\texttt{graphix-fuzz regress}, which compares each pin's verdict and fused-region
+count with \file{graphix-fuzz/outcome.manifest} and
+\file{graphix-fuzz/fusecheck.manifest}. A fuzzing campaign is started by \file{graphix-fuzz/soak.sh},
+which runs \texttt{regress} first.
+
+\draftnote{The cases and counts are to be rerun at the release commit, and the
+numbers in the text replaced by what the script prints there.}

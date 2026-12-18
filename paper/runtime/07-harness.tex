@@ -1,0 +1,146 @@
+\section{Holding it together}
+\label{sec:harness}
+
+Each invariant of Sections \ref{sec:standing} to \ref{sec:forking} has a check, and
+the checks share their means: runs of the same program in two configurations, compared.
+This section describes what is compared and what a comparison can and cannot see.
+
+\subsection{Fixtures}
+
+A test fixture is a program, a predicate on its value, and the macro \sym{run!}, which
+runs it in four modes (\sym{testing::Mode}): the walker, native code, the walker with
+every fork point forked, and native code forked. Nothing compares the modes with each
+other: the harness requires the predicate to hold in each, and leaves it to the
+fixture's author to make the predicate pin the value exactly, or a refusal name its
+message, so that the modes must agree. Pruning skips for real in native code and in
+the forked walker, and in the other two, the walker and forked native code, it is
+audited. A fixture may also assert whether its build fuses anything at all
+(\sym{FuseExpect}, in the native mode), and in a debug build each walker mode fails if
+any native code ran. Fixtures run with a stack budget of 1~GiB.
+
+The repository holds 7,478 fixtures. Nine run in the two native modes only: eight
+whose native build refuses (\gx{#[native]}, \gx{#[tail_recursive]}), and one tail
+recursion deeper than that budget lets the walker's activations go (cases \texttt{F11}
+and \texttt{F12}).
+
+\subsection{The fuzzer's pairs}
+
+The differential fuzzer generates programs, runs each in several configurations in
+child processes, and compares the runs in pairs (\sym{Pair}). What it compares is a
+\emph{trace}: the program's value, the last expression, recorded at every cycle it
+fires as a pair of a cycle offset and the value, in each epoch, where an epoch is the
+program's start or a burst of events the fuzzer injects; and beside the trace, the
+lines the program printed, each with its epoch and cycle offset, and the exit code it
+asked for (\gx{sys::exit}). The lines are sorted before they are compared, so the lines
+of one cycle compare as a set and may come in any order: a forked run is held to what
+it prints in each cycle, not to the order. A difference is classified
+(\sym{TraceDiff}) as a value that differs, a fire one run made and the other did not,
+the same values at other cycles, a cap on the trace's length that one run reached and
+the other did not, or output or an exit code that differs. A program whose values the
+generator cannot predict is compared more weakly (\sym{OracleTier}): one that reads
+the clock, random numbers, the network or a process only by the kind of its outcome
+(a trace, a refusal, a timeout), and one that waits on other input from outside by its
+last value in each epoch and the set of lines each epoch printed. The fuzzer runs
+programs with a stack budget of 1~GiB and a budget of 50,000 live activations and
+slots, and with \gx{GRAPHIX_QUIET=audit}. Table~\ref{tab:pairs} lists the pairs that
+bear on this paper.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.13\linewidth}>{\raggedright\arraybackslash}p{0.21\linewidth}>{\raggedright\arraybackslash}p{0.21\linewidth}>{\raggedright\arraybackslash}p{0.37\linewidth}@{}}
+\toprule
+Pair & Reference & Tested & What it cannot see \\
+\midrule
+\sym{Engine} & walker & native code & a builtin both engines call through one entry; a
+value that never reaches the program's value or output \\
+\sym{Prune} & walker, every boundary walked & walker, pruned & pruning beside
+native code, which \sym{Engine} sees with both runs pruned \\
+\sym{Par} & serial walker & forced walker; native code forked at \gx{auto} & a
+conflict between branches that the merge happens to resolve as the serial walk would,
+which the fork audit sees \\
+\sym{JitPar} & serial native code & forked native code & runs only where the walker
+could not finish \\
+\sym{Cold}, \sym{Warm} & no image; image written & image written; image restored &
+state a restored run never reads \\
+\bottomrule
+\end{tabular}
+\caption{The fuzzer's pairs that test the steps of this paper. Every pair compares
+traces, printed output and exit codes, at the strength the program allows. The walker
+is the reference wherever it runs.}
+\label{tab:pairs}
+\end{table}
+
+All pairs share what no pair can see. Both runs use the same type checker, the same
+parser and the same builtins; a bug in any of them that changes both runs alike passes.
+And the walker is the reference, not the model: the pairs test that the steps preserve
+what the walker computes, and only the companion paper's cases, with their
+hand-derived expectations, test the walker against the model.
+
+A pair scores two outcomes besides agreement and divergence. When the walker exceeds
+its stack or activation budget and native code answers, the pair is
+\emph{contained}: no divergence is claimed, because the walker gave no answer to
+compare. This is the fusion contract's exception (Section~\ref{sec:contract}), and it
+also hides any divergence that only a program too deep for the walker would show. A
+serial and a forked run use the stack differently, so a stack budget that stops one
+and not the other is contained too. When both runs time out, the pair is scored contained as well.
+
+\subsection{The findings corpus}
+
+Every divergence the fuzzer finds is kept, once fixed, as a \emph{pin}: the program,
+minimised, under the directory of its finding. The corpus holds 861 pins in
+311 directories. Two manifests record, for each pin, its verdict and how many regions
+its build fuses. Of the 861 pins, 708 run to a trace that both engines must match, 129
+must be refused, 9 are contained, 13 are excluded, and 2 are recorded as unsure; 643
+of them fuse at least one region, 1,833 regions in all. The command
+\texttt{graphix-fuzz regress} runs every pin and compares both counts with the manifests, so a change that
+loses a region or moves a verdict fails it, and a change that means to must rewrite the
+manifests in a diff that is reviewed. \texttt{regress} is the gate every fuzzing campaign
+starts with; it is not part of the test suite's gate.
+
+\subsection{Measurements}
+
+Table~\ref{tab:measure} is the measurement the paper reports. Each row compares the
+same program in two configurations of the same build.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.38\linewidth}cc@{}}
+\toprule
+What & Programs & Baseline & With the step \\
+\midrule
+A cycle's cost: walker against native code & \file{mandelbrot.gx},
+\file{leibniz_pi.gx}, \file{tail_sum.gx}, in \file{bench/} & -- & -- \\
+A key press: unpruned against pruned & the netidx administration TUI,
+\file{graphix-package-netidx-admin}, in the netidx repository & -- & -- \\
+A wide program: serial against forked & \file{par_wide.gx}, \file{par_mandel.gx},
+\file{par_symbolic.gx}, in \file{bench/} & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Measurements. The method is in the text.}
+\label{tab:measure}
+\end{table}
+
+\draftnote{The cells of Table~\ref{tab:measure} are to be measured at the release
+commit, by the method below, and filled in before the paper is published. The terminal
+package's harness does not expose the runtime's counters today, so the second row's
+boundary counts need an accessor added to it.}
+
+The method is this. All runs use a release build of the release commit, on a quiet
+machine. The measurement pins each run's threads to cores (\texttt{taskset}; the
+compiler pins nothing): four performance cores, or for twelve threads the performance
+and efficiency cores. The programs in \file{bench/} time their own computation with the
+runtime's clock and print it, so the time to compile and start is excluded. For the
+first row, each program runs eleven times with fusion off and eleven with it on, both
+serially (\gx{GRAPHIX_PAR=off}), and the row gives the median time and the instruction
+count of one run (\texttt{perf stat}); \file{bench/run.sh}, under
+\gx{GRAPHIX_PAR=off}, runs the same programs in the same two modes. For the second row, the program is a terminal UI of
+several thousand lines of Graphix outside this repository, whose own UI examples are
+too small to show what pruning saves. It is driven through the terminal package's
+headless harness (\sym{TuiTestHarness}) as its test \sym{milestone_latency} drives it,
+Down and Up in its role menu, under \gx{GRAPHIX_PRUNE=off} and \gx{on}; the row gives
+the median time from a key's dispatch to the last update the key produced
+(\sym{TuiTestHarness::dispatch_event_timed}), and the boundaries walked and skipped per
+key (\sym{Control::boundaries}). For the third row, each
+program runs eleven times serially and under \gx{GRAPHIX_PAR=auto} on four and on
+twelve cores, and the row gives the median; \file{bench/par.sh} runs these programs in
+these modes.
