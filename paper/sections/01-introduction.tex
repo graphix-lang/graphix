@@ -61,14 +61,15 @@ operation makes by reading its type.
 \noindent In a small program the parts work together like this:
 
 \begin{lstlisting}
-let last = never();                          // nothing flows in here
-let describe = |ev| select ev {              // ev: [`Key('a), `Resize({w: 'b, h: 'c}), `Tick]
+let last = never();                  // nothing flows in here
+// ev: [`Key('a), `Resize({w: 'b, h: 'c}), `Tick]
+let describe = |ev| select ev {
   `Key(k) => "key [k]",
   `Resize({w, h}) => "[w] by [h]",
   `Tick => "tick"
 };
-last <- describe(`Key("q"));                 // a string flows into last
-last <- null;                                // and a null: last is [null, string]
+last <- describe(`Key("q"));         // a string flows into last
+last <- null;                        // and a null: last is [null, string]
 select last { null as _ => "idle", string as s => s }
 \end{lstlisting}
 
