@@ -135,7 +135,7 @@ const NESTEDMATCH2: &str = r#"
 }
 "#;
 
-run!(nestedmatch2, NESTEDMATCH2, refused("let pattern { foo: [x, y, ..], .. } does not match { bar: i64, baz: f64, foo: Array<f64> } (5:3)");
+run!(nestedmatch2, NESTEDMATCH2, refused("let pattern { foo: [x, y, ..], .. } does not match { bar: i64, baz: f64, foo: [] | [_] } (5:3)");
     FuseExpect::None);
 
 const NESTEDMATCH3: &str = r#"
@@ -456,7 +456,7 @@ const SELECT_SLICE_HOLE: &str = r#"
 }
 "#;
 
-run!(select_slice_hole_rejected, SELECT_SLICE_HOLE, refused("missing match cases: nothing matches Array<i64> (3:42)"); FuseExpect::None);
+run!(select_slice_hole_rejected, SELECT_SLICE_HOLE, refused("missing match cases: nothing matches [_] (3:42)"); FuseExpect::None);
 
 // Exact-length arms alone never cover every length.
 const SELECT_SLICE_NO_REST: &str = r#"
@@ -469,7 +469,7 @@ const SELECT_SLICE_NO_REST: &str = r#"
 }
 "#;
 
-run!(select_slice_no_rest_rejected, SELECT_SLICE_NO_REST, refused("missing match cases: nothing matches Array<i64> (3:42)"); FuseExpect::None);
+run!(select_slice_no_rest_rejected, SELECT_SLICE_NO_REST, refused("missing match cases: nothing matches [_, _, ..] (3:42)"); FuseExpect::None);
 
 // The length hint names only a ladder slice arms claimed and that still
 // reaches past the last arm: type-test arms alone get none.
@@ -492,7 +492,7 @@ const SELECT_SLICE_GUARDED_REST: &str = r#"
 run!(
     select_slice_guarded_rest_rejected,
     SELECT_SLICE_GUARDED_REST,
-    refused("missing match cases: nothing matches Array<i64> (3:42)");
+    refused("missing match cases: nothing matches [_, ..] (3:42)");
     FuseExpect::None
 );
 
@@ -604,7 +604,7 @@ const SELECT_SLICE_REFUTABLE_ELEM: &str = r#"
 run!(
     select_slice_refutable_elem_rejected,
     SELECT_SLICE_REFUTABLE_ELEM,
-    refused("missing match cases: nothing matches Array<i64> (3:42)");
+    refused("missing match cases: nothing matches [i64, ..] (3:42)");
     FuseExpect::None
 );
 
@@ -752,7 +752,7 @@ run!(
   let f = |x| select x { `A([a, b, ..]) => a, `A([]) => 0 };
   f(`A([1, 2]))
 }"#,
-    refused("missing match cases: nothing matches `A(Array<i64>) (2:22)");
+    refused("missing match cases: nothing matches `A([_]) (2:22)");
     FuseExpect::None
 );
 
@@ -940,7 +940,7 @@ run!(
   let f = |x: [`A(Array<[(i64, i64), i64]>)]| select x { `A([(a, b), ..]) => a, `A([]) => 0 };
   f(`A([3]))
 }"#,
-    refused("missing match cases: nothing matches `A(Array<[i64, (i64, i64)]>) (2:54)");
+    refused("missing match cases: nothing matches `A([i64, ..]) (2:54)");
     FuseExpect::None
 );
 
@@ -952,7 +952,7 @@ run!(
   };
   f(`A([3]))
 }"#,
-    refused("missing match cases: nothing matches `A(Array<[i64, (i64, i64)]>) (2:62)");
+    refused("missing match cases: nothing matches `A([i64, ..]) (2:62)");
     FuseExpect::None
 );
 
@@ -961,7 +961,7 @@ run!(
 run!(
     slice_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[(i64, i64), i64]>| select x { [(a, b), ..] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches Array<[i64, (i64, i64)]> (1:61)");
+    refused("missing match cases: nothing matches [i64, ..] (1:61)");
     FuseExpect::None
 );
 
@@ -971,28 +971,28 @@ run!(
   let f = |x: Array<[(i64, i64), (i64, i64, i64)]>| select x { [(a, b), ..] => a, [] => 0 };
   f([(1, 2, 3)])
 }"#,
-    refused("missing match cases: nothing matches Array<[(i64, i64), (i64, i64, i64)]> (2:60)");
+    refused("missing match cases: nothing matches [(i64, i64, i64), ..] (2:60)");
     FuseExpect::None
 );
 
 run!(
     slice_struct_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[{a: i64}, i64]>| select x { [{a}, ..] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches Array<[i64, { a: i64 }]> (1:59)");
+    refused("missing match cases: nothing matches [i64, ..] (1:59)");
     FuseExpect::None
 );
 
 run!(
     list_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: List<[(i64, i64), i64]>| select x { [<(a, b), ..>] => a, [<>] => 0 }; f([<3>]) }",
-    refused("missing match cases: nothing matches List<[i64, (i64, i64)]> (1:60)");
+    refused("missing match cases: nothing matches [<i64, ..>] (1:60)");
     FuseExpect::None
 );
 
 run!(
     slice_suffix_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[(i64, i64), i64]>| select x { [init.., (a, b)] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches Array<[i64, (i64, i64)]> (1:61)");
+    refused("missing match cases: nothing matches [.., i64] (1:61)");
     FuseExpect::None
 );
 
@@ -1013,7 +1013,7 @@ run!(
   let f = |x: Array<[(i64, i64), (string, string), null]>| select x { [(a, _), ..] => 1, [] => 0 };
   f([null])
 }"#,
-    refused("missing match cases: nothing matches Array<[null, (i64, i64), (string, string)]> (2:67)");
+    refused("missing match cases: nothing matches [null, ..] (2:67)");
     FuseExpect::None
 );
 
@@ -1114,7 +1114,7 @@ run!(
 run!(
     wildcard_beside_tag_over_a_referent_written_another_tag_refused,
     "|b: bool, c: bool| { let r = &mut (select c { true => (`M, b), false => (`M, b) }); *r <- (`N, false); select *r { (_, true) => 1, (`M, false) => 2 } }",
-    refused("missing match cases: nothing matches (`N, bool)");
+    refused("missing match cases: nothing matches (`N, false)");
     FuseExpect::None
 );
 
@@ -1164,7 +1164,7 @@ run!(slice_arms_pool_heads_per_length, r#"{
 run!(
     slice_arms_short_of_a_combination_leave_the_length,
     "{ let f = |a: Array<bool>| select a { [] => 0, [true] => 1, [_, _, ..] => 3 }; f([true]) }",
-    refused("missing match cases: nothing matches Array<bool> (1:48)");
+    refused("missing match cases: nothing matches [false] (1:48)");
     FuseExpect::None
 );
 
@@ -10445,7 +10445,7 @@ run!(pool_reads_the_abstract_payload_of_the_scrutinee, r#"{
   type Box<'a> = Abstract<'a>;
   let f = |x: Box<[`A, `B]>| select x { Box(`A) => 1 };
   f(Box(`A))
-}"#, refused("missing match cases: nothing matches Box<[`A, `B]> (3:37)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches Box(`B) (3:37)"); FuseExpect::None);
 
 // Bool heads under Box<bool> cover Box<bool>, never Box<i64>.
 run!(pool_covers_only_its_own_abstract_instantiation, r#"{
@@ -11404,7 +11404,7 @@ run!(
             `B((_, true)) => 5, `B((_, false)) => 6, `B(`A(_)) => 7, `C(_) => 8
         }
     }"#,
-    refused("missing match cases: nothing matches `A((bool, bool)) (7:16)");
+    refused("missing match cases: nothing matches `A((false, bool)) (7:16)");
     FuseExpect::None
 );
 
@@ -11620,7 +11620,7 @@ run!(
         };
         f(`C)
     }"#,
-    refused("missing match cases: nothing matches `B((bool, `Y)) (2:62)");
+    refused("missing match cases: nothing matches `B((true, `Y)) (2:62)");
     FuseExpect::None
 );
 
@@ -11872,7 +11872,7 @@ run!(
         let w: [i64, string] = 7;
         u([w])
     }"#,
-    refused("missing match cases: nothing matches Array<['b, (bool, bool)]> (2:73)");
+    refused("missing match cases: nothing matches ['b] (2:73)");
     FuseExpect::None
 );
 
@@ -13970,21 +13970,21 @@ run!(
 run!(
     variant_written_array_with_one_bool_literal_misses_the_other,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(Array<i64>) as `A(a) => 2 }; f(`A(true)) }",
-    refused("missing match cases: nothing matches `A(bool) (1:61)");
+    refused("missing match cases: nothing matches `A(false) (1:61)");
     FuseExpect::None
 );
 
 run!(
     variant_bool_literals_beside_a_slice_without_the_empty_length_miss_it,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A([a, ..]) => 2 }; f(`A(true)) }",
-    refused("missing match cases: nothing matches `A(Array<i64>) (1:61)");
+    refused("missing match cases: nothing matches `A([]) (1:61)");
     FuseExpect::None
 );
 
 run!(
     variant_bool_literal_and_slice_ladder_miss_the_other_bool,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A([a, ..]) => 2, `A([]) => 3 }; f(`A(true)) }",
-    refused("missing match cases: nothing matches `A(bool) (1:61)");
+    refused("missing match cases: nothing matches `A(false) (1:61)");
     FuseExpect::None
 );
 
@@ -14012,7 +14012,7 @@ run!(
 run!(
     variant_guarded_bool_literal_beside_an_array_slice_covers_nothing,
     "{ let f = |x: [`A([bool, Array<i64>])]| select x { `A(true) if false => 0, `A(false) => 1, `A([a, ..]) => 2, `A([]) => 3 }; f(`A(true)) }",
-    refused("missing match cases: nothing matches `A(bool) (1:61)");
+    refused("missing match cases: nothing matches `A(true) (1:61)");
     FuseExpect::None
 );
 
@@ -14054,7 +14054,7 @@ run!(
 run!(
     two_struct_members_with_one_bool_value_missing_miss_it,
     "{ type E = [{a: bool, d: i64}, {c: bool}]; let f = |x: (i64, E)| select x { (n, {a: true, d: _}) => 1, (n, {a: false, d: _}) => 2, (n, {c: true}) => 3 }; f((0, {c: true})) }",
-    refused("missing match cases: nothing matches (i64, { c: bool }) (1:86)");
+    refused("missing match cases: nothing matches (i64, { c: false }) (1:86)");
     FuseExpect::None
 );
 
@@ -14138,14 +14138,14 @@ run!(
 run!(
     half_a_pool_over_a_referent_the_arms_decide_is_refused,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => (b, \"s\"), false => (`L, `Z) }); select *r { (true, _) => 1, (_, `Z) => 3 } }; f(true, true) }",
-    refused("missing match cases: nothing matches (bool, string) (1:117)");
+    refused("missing match cases: nothing matches (false, string) (1:117)");
     FuseExpect::None
 );
 
 run!(
     guarded_half_of_a_pool_over_a_referent_the_arms_decide_is_refused,
     "{ let f = |b: bool, c: bool| { let r = &mut (select c { true => (b, \"s\"), false => (`L, `Z) }); select *r { (true, _) if c => 1, (false, _) => 2, (_, `Z) => 3 } }; f(true, true) }",
-    refused("missing match cases: nothing matches (bool, string) (1:117)");
+    refused("missing match cases: nothing matches (true, string) (1:117)");
     FuseExpect::None
 );
 
@@ -14575,4 +14575,73 @@ run!(
 }"#,
     i64s(&[8, 13, 7, 12]);
     FuseExpect::Jit
+);
+
+run!(
+    open_run_refutable_bool_array_exhaustive,
+    r#"{
+    let f = |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2 };
+    [f([true]), f([false, true]), f([])]
+}"#,
+    i64s(&[0, 1, 2]);
+    FuseExpect::Jit
+);
+
+run!(
+    open_run_refutable_bool_array_trailing_wildcard_dead,
+    r#"{
+    let f = |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2, _ => 3 };
+    f([true])
+}"#,
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    open_run_refutable_variant_array_exhaustive,
+    r#"{
+    let f = |x: Array<[`A, `B]>| select x { [`A, ..] => 0, [`B, ..] => 1, [] => 2 };
+    [f([`A, `B]), f([`B]), f([])]
+}"#,
+    i64s(&[0, 1, 2]);
+    FuseExpect::Jit
+);
+
+run!(
+    open_run_refutable_list_and_suffix_exhaustive,
+    r#"{
+    let fl = |x: List<bool>| select x { [<true, ..>] => 0, [<false, ..>] => 1, [<>] => 2 };
+    let fs = |x: Array<bool>| select x { [.., true] => 0, [.., false] => 1, [] => 2 };
+    [fl([<true, false>]), fl([<false>]), fl([<>]), fs([false, true]), fs([false]), fs([])]
+}"#,
+    i64s(&[0, 1, 2, 0, 1, 2]);
+    FuseExpect::Jit
+);
+
+run!(
+    missing_case_names_exact_bool_variant_tuple_and_slice_remainder,
+    r#"|x: [`A(bool)]| select x { `A(true) => 0 }"#,
+    refused("missing match cases: nothing matches `A(false)");
+    FuseExpect::None
+);
+
+run!(
+    missing_case_names_exact_bool_pair_remainder,
+    r#"|x: (bool, bool)| select x { (true, _) => 0, (false, true) => 1 }"#,
+    refused("missing match cases: nothing matches (false, false)");
+    FuseExpect::None
+);
+
+run!(
+    missing_case_names_exact_slice_length_remainder,
+    r#"|x: Array<i64>| select x { [] => 0, [a] => 1 }"#,
+    refused("missing match cases: nothing matches [_, _, ..]");
+    FuseExpect::None
+);
+
+run!(
+    missing_case_names_exact_open_run_slice_remainder,
+    r#"|x: Array<bool>| select x { [true, ..] => 0, [] => 1 }"#,
+    refused("missing match cases: nothing matches [false, ..]");
+    FuseExpect::None
 );

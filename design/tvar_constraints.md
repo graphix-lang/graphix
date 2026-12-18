@@ -6,68 +6,48 @@ are checked by the gate. Rulings behind the rules: `~/ptmp/cr-discuss.md`, D47 t
 
 Pins: `stdlib/graphix-tests/src/lang/{types,select,select_undecided,quantified,traits,repl_inputs,interfaces}.rs`,
 `graphix-shell/tests/shell/lsp/`, `graphix-shell/tests/deep_nesting.rs` (cost),
-`graphix-fuzz/src/mustreject.rs` (`design/must_reject.md`).
+`graphix-fuzz/src/mustreject/` (`design/must_reject.md`).
 
 ## The model
-
-<!-- CR claude for claude: [doc-drift/medium] This section says less than the solver
-does, and in places something else. Read against the code at 7eb0c1084 while writing
-paper/ (its Sections 4 to 6 give the rules as built); every name below is in the tree at
-de62fb262. CELLS: 'Nothing is decided when a bound is recorded, so no verdict depends on
-the order the program is read in' is the intent and not yet the code:
-`Solving::meets_demands` refuses as a bound is recorded, trials commit while the program
-is read, and three verdicts and one check depend on statement order, (paper-02) to
-(paper-05). Not said: a new upper bound on a cell with no lower bound is met with the
-cell's other upper bounds; two types with no open cell are related by a second
-implementation (`typ/holds.rs`), which `relate_in` hands every such pair. FIXING: 'or
-with none the type its uses demand' holds only for a cell a type-directed operation
-makes (`Solving::is_made`); any other cell with no lower bound is `_`, as the Bindings
-table says (the doc comment on `Solving::fix` repeats it). 'Once' and 'at the end of a
-check': cells are also fixed at each definition's close, in each instance's own solver
-and on demand for a waiting use; one in a cycle can be fixed again
-(`fixed_again_after`); a scheme's variables are never fixed. A `?` or `$`, a chain and a
-union's member choice are not uses on a cell: they wait in `Solving::strips`, `chains`
-and `held` and are paid in `fix_round`. A use on a cell runs at every arrival and, if
-still unmet, at fixing ('or' should be 'and'). `Number` is a union of types, not a
-predicate; `fix_cell` only queues a cell and `judge_cell` runs from `judge` once every
-cell of the input is fixed; `Singleton` is enforced in `fixed`. LEVELS: `Left` has a
-fifth kind, `Asked`. Closing makes more cells variables than 'the cells its type
-reaches' (`quantify_fed`, `instances_own`), gives some to the level around
-(`given_late`, `produced_from_outside`) and leaves open what reaches a cell decided
-later (`held_back`). The doc comment on `Level` in typ/tvar/mod.rs points at a section
-'Generalization' that this file does not have. UNIONS: at an input's end a decided value
-nothing chose between goes to EVERY member that takes it (`fix_round`), and only what is
-still held after that is refused; an open member something else decided is fixed first
-and takes no other type, a second refusal with its own message; inside a trial the
-choice is always held (`below_union`). SELECTS: a number or string literal and a guarded
-arm take nothing out of what is passed on; an array pattern with an open run and a
-refutable element takes nothing out either (paper-09); there is no function `route`
-(`select_route`, `route_reach`, `route_in`). INPUTS: 'every cell an input makes is fixed
-at its end' leaves out a scheme's variables, which `settle_input` skips. (paper-12) -->
 
 **Cells.** A type the program does not write is a cell (`TVar`). A cell holds lower
 bounds (what flows into it) and upper bounds (what its uses demand), never a guess. A
 relation `a <= b` ("a value of `a` may stand where a `b` is wanted") between a type and a
 cell records a bound and passes it on: a new lower bound meets every upper bound, a new
-upper bound every lower one (`Solving::relate_in`, `cells`, `arrive`, `record`). Nothing
-is decided when a bound is recorded, so no verdict depends on the order the program is
-read in.
+upper bound meets every lower bound and is checked against the cell's other upper bounds
+(`Solving::relate_in`, `cells`, `arrive`, `record`, `meets_demands`). Two types with no
+open cell are related by `typ/holds.rs`, which `relate_in` delegates every such pair to.
+Open union choices are held rather than eagerly committed on arrival, and pending work
+at fixing follows dataflow order with source-position tie-breaking, so statement order
+does not change the verdict.
 
-**Fixing.** At the end of a check every cell is fixed, once: the union of its lower
-bounds, or with none the type its uses demand, or with neither bottom (`Solving::finish`,
-`fix_round`, `fix`, `fixed`). What waits on a cell's type (a `?` or `$`, a field read, a
-call through a cell, a select's arms, a union's member choice) is a use registered on
-the cell, run when a value reaches it or when it is fixed. A predicate (`Number`,
-`Singleton`, `Ordered`, `Discernible`, `NoError`, `Function`, a trait) is judged when its
-cell is fixed (`judge_cell`).
+**Fixing.** Cells are fixed at each definition's close (`generalize`), in each
+instance's own solver, on demand for a waiting use, and at the end of a check
+(`Solving::finish`, `fix_round`, `fix`, `fixed`); a scheme's quantified variables are
+never fixed, and a cell in a cycle may be fixed again once its feeder settles
+(`fixed_again_after`). Fixing gives a cell the union of its lower bounds, or with none:
+for a cell a type-directed operation makes (`Solving::is_made`), the narrowest type its
+uses demand; for any other cell, bottom (`_`), after validating that its written upper
+bounds have a non-empty meet and satisfy its predicates (`check_unmade_empty`). A use
+registered on a cell (`Use::Field`, `Index`, `Element`, `Call`, `With`, `Write`,
+`Defaults`, `Method`, `Select`/`Routed`) runs at every arrival and, if still unmet, at
+fixing. A `?` or `$`, an `ErrChain` check, and a held union choice wait in
+`Solving::strips`, `chains`, and `held` and are paid in `fix_round` (breaking remaining
+`Order::Free` ties by source position). `Number` is a union of numeric primitives, not a
+predicate; `Singleton` is enforced in `fixed`; predicates (`Ordered`, `Discernible`,
+`NoError`, `Function`, `Concrete`, traits) are queued by `fix_cell` and judged in
+`judge_cell` from `judge` once every cell of the input is fixed.
 
 **Levels, schemes, instances.** A definition's check runs one level deeper than its
-surroundings. Closing it (`Solving::generalize`) makes the cells its type reaches the
-scheme's variables and fixes the rest. A read of a generic binding copies the scheme
+surroundings. Closing it (`Solving::generalize`) quantifies the cells its type reaches,
+along with own cells fed by scheme variables (`quantify_fed`) and cells an instance needs
+its own copy of (`instances_own`), promotes cells fed by outer bindings to the enclosing
+level (`given_late`, `produced_from_outside`), leaves open cells reaching a cell decided
+later (`held_back`), and fixes the rest. A read of a generic binding copies the scheme
 (`instantiate_into`, `copy_in`): each variable's copy takes copies of its bounds and of
-what the definition left to each instance (`Left`: a comparison, a `Singleton`, a select
-still waiting, a held choice). A bound is kept by the deeper of its two sides; a type
-too deep for a cell is copied out to the cell's level first (`extrude`).
+what the definition left to each instance (`Left`: `Held`, `Single`, `Waiting`,
+`Compared`, `Asked`). A bound is kept by the deeper of its two sides; a type too deep
+for a cell is copied out to the cell's level first (`extrude`).
 
 **A declared variable.** A variable a definition writes, in its header (`'a: B |..|`)
 or bare in a position (`|x: 'a|`), is one type each call picks, and its bound is exactly
@@ -86,22 +66,29 @@ applied to, alone or as a member of a union (`bounds::bounded_by_names`, before 
 body is checked and in `bounds::fits`). Inference is for what is left unwritten: an
 untyped parameter's bound is what its body needs.
 
-**Unions.** A value two members of a union could take is held until something decides
-(`below_union`, `held`); a member that can never take it is out at once. At the check's
-end a held value goes to the decided member that takes it, and one nothing decides is
-refused.
+**Unions.** A value two members of a union could take — or an open-feeder value
+against a union with a variable member, or any check inside a trial (`attempts > 0`) —
+is held until something decides (`below_union`, `held`); a member that can never take
+it is out at once. At an input's end (`fix_round`), a decided value nothing chose
+between goes to every member that takes it, and what is still held after that is
+refused; an open member something else decided is fixed first and takes no other type.
 
 **Selects.** A select registers its arms on its scrutinee (`bounds::select`). Each value
-that reaches the scrutinee is routed down the arms (`route`): an arm takes the part its
-pattern admits and passes on the rest, a name is bound to the union of the parts that
-reach it, and what no arm takes is a missing case. With no arm that takes everything
-the arms bound the scrutinee. Dead arms are judged at the end, over everything that was
-routed (`dead_arms`). A pair of typedef names met again inside its own walk shares no
-value until the walk shows one (`Walks`): values are finite.
+that reaches the scrutinee is routed down the arms (`select_route`, `route_reach`,
+`route_in`): an arm takes the part its pattern admits and passes on the rest, a name is
+bound to the union of the parts that reach it, and what no arm takes is a missing case
+(formatted from the marked remainder by `format_missing`). A number or string literal
+and a guarded arm remove nothing from what is passed on; exact-length and open-run
+array/list patterns track remaining lengths (`#lengths:`) and uncovered element tuples
+(`#elems:`, `#elems_open:`). With no arm that takes everything the arms bound the
+scrutinee. Dead arms are judged at the end, over everything that was routed
+(`dead_arms`). A pair of typedef names met again inside its own walk shares no value
+until the walk shows one (`Walks`): values are finite.
 
 **Inputs.** A REPL input, a script and a dynamic module's load are each checked alone,
-and every cell an input makes is fixed at its end (`CellFact::Settled`). A later input
-relates to what an earlier one left as to any decided type.
+and every cell an input makes (other than a scheme's quantified variables, which
+`settle_input` skips) is fixed at its end (`CellFact::Settled`). A later input relates to
+what an earlier one left as to any decided type.
 
 **Where a refusal is.** `Node::typecheck0` marks the expression being checked
 (`bounds::Site`). A refusal found later (fixing a cell, routing a value that arrived
@@ -113,17 +100,6 @@ instance of it fitting the declaration with the declaration's variables as const
 (`bounds::fits`): it may take more and give less.
 
 ## Rules
-
-<!-- CR claude for claude: [doc-drift/low] The tables below and the list of pins at the
-top cite files that are now directories and two names that have moved or gone (checked
-at de62fb262; every other qualified name in this file still resolves). `node/lambda.rs`
-is node/lambda/ (`DefGate` is in gate.rs); `node/pattern.rs` is node/pattern/
-(`destructure_let` is in compile.rs); `node/module.rs` is node/module/;
-`bounds/select.rs` is bounds/select/ (the rule it is cited for is `Solving::tested` in
-mod.rs); `graphix-fuzz/src/mustreject.rs` is graphix-fuzz/src/mustreject/.
-`ByRef::typecheck0_with` is in node/place.rs, not node/bind.rs. There is no
-`check_settled_fn_returns`: that check is inline in `settle::settle_input`. (paper-13)
--->
 
 Each line is `ok PROGRAM` or `no "text" PROGRAM`, as `--check` judges it.
 
@@ -155,8 +131,8 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | a comparison takes operands where one's type holds the other's; any two numbers order | `node/op.rs`, `Left::Compared` |
 | a comparison no instance can satisfy is refused where its definition closes, called or not: operands made of declared variables alone are what the signature says of them, and two constructors of different kinds (a reference and a function, a number and an abstract type) hold one another whatever is under them | `Solving::judge_declared`, `bounds::kinds_apart` |
 | a comparison is each instance's to judge where an operand holds a cell an instance copies, or is a cell of the definition that waits on a variable of its scheme (an operand bound by a `let` first): the verdict is the same written in place or bound | `Solving::generalize` |
-| a variable a definition writes is rigid in its body, and its bound is exactly what is written (`Any` if nothing) | `node/lambda.rs` (`DefGate`), `Solving::relate_in` |
-| every variable a definition writes as its own, in its header or bare in its signature, is its scheme's once its check closes, so a call of a lambda where it is written copies it as a call by name does; one of a definition around it stays that definition's | `node/lambda.rs` (`DefGate::open`, `DefGate::close`), `Solving::own` |
+| a variable a definition writes is rigid in its body, and its bound is exactly what is written (`Any` if nothing) | `node/lambda/gate.rs` (`DefGate`), `Solving::relate_in` |
+| every variable a definition writes as its own, in its header or bare in its signature, is its scheme's once its check closes, so a call of a lambda where it is written copies it as a call by name does; one of a definition around it stays that definition's | `node/lambda/gate.rs` (`DefGate::open`, `DefGate::close`), `Solving::own` |
 | one type is asked of a declared variable only where it declares `Singleton`, and never beside another type | `Solving::one_at_every_call` |
 | an instance's variable that nothing meets is bottom | `Known::copied` |
 | `Function` is judged by shape where the value arrives | `Solving::relate_in` |
@@ -164,7 +140,7 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | a part of a definition's value that is computed once (a call among data that holds a function, a statement of a function-giving block) is compiled and checked at the level around the outermost definition it is a part of: its cells are no scheme's, so a read nothing asks a type of is refused there as anywhere | `node/bind.rs` (`Defining::around`, `Bind::outside`), `Node::typecheck0` |
 | an open cell that flows into a cell fixed before it holds that cell, not its type: a type is asked of it only where one is asked of the cell it flows into, never by what else flowed there | `Solving::fix_cell`, `Solving::asked_of_above` |
 | an argument that is no value says nothing of its parameter: the instance keeps the definition's own type for it (a callback's, which a collection is built from) | `CallSite::instance_signature` |
-| a function no binding names is checked at the level it was compiled at: one written in a statement that a function-giving block runs once belongs to the level around the block | `node/lambda.rs` (`Lambda::around`, `DefGate::open`) |
+| a function no binding names is checked at the level it was compiled at: one written in a statement that a function-giving block runs once belongs to the level around the block | `node/lambda/` (`Lambda::around`, `DefGate::open`) |
 | a function held as a function type is called as that type lists its arguments; a variadic one is called as one wherever its own type reaches the call | `Solving::fn_below`, `Use::Call` |
 | `?` and `$` take the errors off their operand, or with none the null, and it holds one of the two; over an operand no value reaches there is nothing to take, and a `?` raises nothing | `bounds::strip` |
 | a handler nothing raises to takes its type from what it is used as, which need hold no error; a seq's own handler in a function called under one has nothing to rethrow, and its instance judges no `?` of it | `Qop::typecheck0_instance` |
@@ -190,15 +166,15 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | what a closing definition asks of its scheme's variable must be met by some value, and what is asked of a cell outside the definition is no part of it: that cell is asked more after the definition closes, so counting it would make the verdict the order of two statements. A call's argument is judged where it flows into that cell | `Solving::meetable` |
 | a scheme's variable no instance could change is copied as its value, the union of what flows into it and into each cell it holds as a bound: a cell that closed before a shallower one took its type holds that one as a bound and was given nothing since | `Solving::copy_frozen`, `bounds::frozen` |
 | a write through a reference takes its shape from a writable reference asked of the cell, never from a read-only one: a read of `*r` asks only that `r` be a reference, so a parameter read and written through is each call's reference | `Solving::demanded` |
-| a writable place through a dereference (`&mut (*r)[i]`, `&mut *r`) writes through `r`: what `*r` reads is written back whole, so the place's root is exactly `r`'s referent and `r` is writable | `node/bind.rs` (`ByRef::typecheck0_with`) |
+| a writable place through a dereference (`&mut (*r)[i]`, `&mut *r`) writes through `r`: what `*r` reads is written back whole, so the place's root is exactly `r`'s referent and `r` is writable | `node/place.rs` (`ByRef::typecheck0_with`) |
 | the last fixing round is repeated while it fixes something: a cell it fixes may give a waiting select its value, and the select a cell its first bound | `Solving::fix_scope` |
 | at an input's end every scheme has closed: a cell that reaches a scheme's variable (a value a named function reads) waits for nothing, and is fixed in order with the rest, so a use waiting on it is paid | `bounds::later`, `Solving::fixable` |
-| a monomorphic function value surviving in an input's bindings or result at its end cannot leave a return-only `Concrete` or `Function` cell undecided: a cell in its return absent from its parameters is refused at the check rather than settled to bottom, while a parameter-bounded builtin held as a value stays accepted | `Solving::cells`, `settle::settle_input` (`check_settled_fn_returns`) |
-| a waiting use (a held choice, a select, a `?` or `$`, a chain) is paid after any other whose result flows into what it reads; at the input's end, uses that reach each other by some path are paid in that order alone, and only uses that feed each other in whatever order is left | `Solving::fix_round`, `fed_by` |
+| a monomorphic function value surviving in an input's bindings or result at its end cannot leave a return-only `Concrete` or `Function` cell undecided: a cell in its return absent from its parameters is refused at the check rather than settled to bottom, while a parameter-bounded builtin held as a value stays accepted | `Solving::cells`, `settle::settle_input` |
+| a waiting use (a held choice, a select, a `?` or `$`, a chain) is paid after any other whose result flows into what it reads; at the input's end, uses that reach each other by some path are paid in that order alone, and only uses that feed each other in source-position order | `Solving::fix_round`, `fed_by` |
 | a join cell downstream of an undecided type-directed (`made_at`) feeder is deferred in `fix_round` past `ready_flowing` and `empty` so the feeder fixes by what is asked of it first; `Solving::fixed` walks upward through downstream join cells without forcing sibling lower bounds | `Solving::fix_round`, `reaching_undecided`, `Solving::constrains_by_siblings`, `Solving::fixed` |
 | distinct recursive typedefs whose bodies are identical (at any polarity) or disjoint-head strict-subset unions (at covariant self-reference polarity) compare by parameter variance instead of unfolding; divergent recursive pairs hit a per-`(def_a, def_b)` `WALK_PAIRS` expansion cap rather than exhausting memory | `variance::bodies_embed`, `Solving::unfolded`, `Holds::expanded` |
 | type-mismatch refusals print generated open cells at their lower bounds while keeping user-written variable names intact | `Solving::at_lower_bound`, `Solving::unfolded` |
-| refutable or shape-mismatched `let` destructuring patterns report `let pattern {written} does not match {type}` (preserving written patterns across generic instances) | `node/pattern.rs` (`destructure_let`), `Solving::destructure_written` |
+| refutable or shape-mismatched `let` destructuring patterns report `let pattern {written} does not match {type}` (preserving written patterns across generic instances) | `node/pattern/compile.rs` (`destructure_let`), `Solving::destructure_written` |
 | a labeled default is compiled under its definition's own share, at every call that omits it: what the compile rewrites in it (a seq, a trait method named as a value) is the rewrite the check typed | `LambdaDef::in_signature`, `InstanceTypes::of_default` |
 
 ```graphix,cases
@@ -319,10 +295,10 @@ no "is in a labeled argument's default" let f = |#foo: i64 = { type Tag = Abstra
 |---|---|
 | a select over a value not decided where it stands is judged against what the value turns out to be | `Solving::select_waiting` |
 | over an unannotated parameter the arms say what a call may pass, refused at the call | `node/select.rs` (`check_by_bounds`), `select_route` |
-| a name is the union of the parts that reach its arm | `select::route` |
-| a partial struct pattern takes every member that has its fields | `select::route` |
+| a name is the union of the parts that reach its arm | `bounds/select/route.rs` (`route_in`) |
+| a partial struct pattern takes every member that has its fields | `bounds/select/route.rs` (`route_in`) |
 | an arm nothing reaches is refused, over an undecided parameter too | `Solving::dead_arms` |
-| a written test cannot name a declared type variable | `bounds/select.rs` |
+| a written test cannot name a declared type variable | `bounds/select/mod.rs` (`Solving::tested`) |
 | no arm tells apart two types of one runtime form | `Type::rep_collision` |
 
 ```graphix,cases
@@ -340,7 +316,7 @@ no "Number does not contain Any" |x: Any| select x { (a, b) => a + b + 1, _ => 0
 |---|---|
 | a value two undecided members could take is held; one nothing decides is refused | `Solving::below_union`, `fix_round` |
 | a trait dispatch over a union tests each member; a folded member no impl holds whole is taken apart | `Type::dispatch_members_of` |
-| a method or a val is held to its declaration by one instance fitting it, the declaration's variables constants | `bounds::fits`, `node/traits.rs`, `node/module.rs` |
+| a method or a val is held to its declaration by one instance fitting it, the declaration's variables constants | `bounds::fits`, `node/traits.rs`, `node/module/` |
 
 ```graphix,cases
 no "the implementation requires ['a, `X] to be NoError" trait T { val m: fn(self, x: ['a, `X]) -> i64 }; impl T for i64 { let m = 'q: NoError |s, x: 'q| -> i64 0 }; T::m(1, error(`E))

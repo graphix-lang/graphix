@@ -2322,3 +2322,27 @@ fn select_over_tuple_arms_pairing_null_and_a_name_checks_in_time() {
     source.push_str("_ => 0\n}");
     checks_within(&source, 10 * BILLION);
 }
+
+/// Closing many generic definitions that each leave a use to their instances
+/// scales linearly with the number of definitions.
+#[test]
+#[cfg(target_os = "linux")]
+fn many_generic_field_read_definitions_check_linearly() {
+    let make = |n: usize| {
+        let mut s: LPooled<String> = LPooled::take();
+        for i in 0..n {
+            writeln!(s, "let f{i} = |r| r.id; let r{i} = f{i}({{id: 1}});").unwrap();
+        }
+        s.push_str("0\n");
+        s
+    };
+    let base = checks_within_counted("0\n", 4 * BILLION);
+    let n200 = checks_within_counted(&make(200), 5 * BILLION);
+    let n400 = checks_within_counted(&make(400), 6 * BILLION);
+    let d200 = n200.saturating_sub(base).max(1);
+    let d400 = n400.saturating_sub(base);
+    assert!(
+        d400 * 10 <= d200 * 26,
+        "non-linear check cost: base={base}, n200={n200} (+{d200}), n400={n400} (+{d400})"
+    );
+}

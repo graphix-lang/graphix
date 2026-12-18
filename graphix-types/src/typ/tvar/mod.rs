@@ -126,7 +126,7 @@ pub(crate) fn bind_epoch() -> u64 {
 pub type CellRef = Gc<CellLock>;
 
 /// Where a cell belongs (`design/tvar_constraints.md`,
-/// Generalization).
+/// Levels, schemes, instances).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Level {

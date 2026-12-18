@@ -157,7 +157,7 @@ value has a primitive form, and the primitive `array` holds arrays only
 (`contains`, `is_a`, `setops`). A list casts to an array element by
 element, and an untyped array to a list likewise.
 
-**Types.** `rep_collision` (`typ/cast.rs`) compares kinds first, then arity,
+**Types.** `rep_collision` (`typ/cast/shape.rs`) compares kinds first, then arity,
 names, tag and parts, and `rep_overlaps` decides the heads its arms do not; `MemberFacts` keys the shallow discriminant by
 kind, which an arm takes only where one scrutinee member has its kind and the
 arm's predicate can match that member (an instance's scrutinee is its own
@@ -180,94 +180,24 @@ own typed print (`f64:3.`) is untouched.
 HOF destructure leaves and the tuple fold accumulator index from
 `TUPLE_BASE`.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph, down to 'Seq machines',
-and the lines of 'The rules in brief' that repeat it describe the rule through machinery
-the check by bounds replaced: `PendingSettle::Told`, `PendingSettle::Discernible`,
-`Type::rep_collision_tested`, `Type::rep_collision_written` and `Open::Unknown` 'judged
-at the statement's settle' are in no source file at de62fb262 (grep). The rule as built
-is in typ/cast/shape.rs (`Type::rep_collision`, `test_rep_collision`,
-`rep_collision_open`, `rep_collision_open_only`), `Type::ref_over_any` in
-typ/cast/check.rs, and in how a select's routing models a test
-(typ/bounds/select/narrow.rs: a reference passes a test for any reference type with the
-type it had, and the written type bounds the name). Rewrite these paragraphs against
-that code, or cut them down to a pointer at design/tvar_constraints.md, Select. The
-'Types' paragraph above cites `typ/cast.rs`, which is now the directory typ/cast/.
-(paper-14) -->
-
-**Open members** (x-typecheck-patterns-04/05, Eric 10-18: refuse at the
-definition). A select arm's type test against what else reaches it is
-judged again at the statement's settle with open cells read as any type
-they may yet bind (`PendingSettle::Told`), and a union dispatch reads its
-open members the same way (`dispatch_members` keeps them): beside a
-reference, a function, an error, a map, an array or a Rust-backed abstract
-an open member is refused ("annotate it"). A `NoError` cell shares no
-error's form, so a select over `Result<'a, E>` stays legal. The arm's own
-test is judged from the arm's side (`Type::rep_collision_tested`): a
-cell of the test's, bound or open, is a part the arm binds and does not
-test (a bind, a slice's rest), so it collides with nothing and the walk
-looks on, except against a type bound of what else reaches the arm: a
-value of the bound passes the test whole, so the test's cell is judged as
-any type there (`` 'b: `Keep(&i64) `` refuses `` `Keep(r) `` over `` ['b,
-`Keep('c)] ``); an open cell of what else reaches the arm may be any type,
-even where the arm's capture shares it, so `` |x: ['b, `Keep('b)]| select
-x { `Keep(r) => r, r => r } `` is refused as its `` `Keep(i64) `` spelling
-is. An inferred predicate is judged that way at its arm too, with open
-cells as no type yet, so an arm of names over members that hold two
-function types or two references checks and its bind holds every member
-the arm's tests admit: `(r, n)` over `[(fn(x: i64) -> i64, i64), (fn(y:
-string) -> string, string)]` gives `r` both, `(r, 1)` the first alone. A
-written test is judged at its arm whole, its variables as the types they
-took (`Type::rep_collision_written`): one written twice is tested at one
-part as the type another decided, so `('q, 'q)` over `(fn(x: i64) -> i64,
-[fn(x: i64) -> i64, fn(y: string) -> i64])` is refused, the second part's
-other function passing as the first. A part of what else reaches the arm
-that a union of the test's holds collides with nothing there, since a
-value of it that passes is typed as it (`Type::matching_type`): a
-difference keeps a product the test holds without being it, so `('q, i64)
-as (r, n)` over `[(fn(x: i64) -> i64, i64), (fn(y: string) -> string,
-i64), null]`, where `'q` took both functions, checks beside a `_` arm for
-the null and gives `r` both. A union the test writes holds its members the same way, at the
-arm and at the settle: `([&mut i64, &mut string], i64) as (r, n)` over
-`[(&mut i64, i64), (&mut string, i64)]` gives `r` both references, and is
-refused where a `(&mut f64, i64)` reaches the arm too. The search for the
-member reads each name of the union once. A test over a product (a tuple,
-struct or variant) collides at a part only where every other part of the
-test passes a value of its counterpart (`cast.rs::parts_collision`): a
-value passes a product's test part by part (`Type::is_a`), so a member
-another part tells apart never passes it. `(&i64, i64) as (r, n)` over
-`[(&i64, i64), (&string, string)]` checks, and so does `{n: 1, ..}` over
-two structs whose `f` fields are two function types and whose `n` fields
-are an `i64` and a `string`. What a part passes is the run-time test's
-answer, not the types' (`cast.rs::may_pass`): an empty array, list or map
-passes the test for any, and a reference or function the test for any
-other, so `(Array<i64>, &i64)` over `[(Array<i64>, &i64), (Array<string>,
-&string)]` is refused; a part not decided (an open cell, a declared
-variable, `Any`) may pass, and so may a pair of names met inside itself
-or a pair past the walk's budget (`MAX_PASS_PAIRS`). A walk holds the
-pairs of names it has met clear, which is so only while its first
-collision ends it, so no walk drops a collision it found: the first walk
-of a test's judgment tells nothing, and where it finds a collision a
-second (`cast.rs::test_collision`) passes over each product a part tells
-apart before it looks inside. A member a part tells apart so hides none
-after it: with `X` and `Y` naming two structs that hold a `&i64` and a
-`&string`, `(X, string, bool)` over `[(X, string, bool), (Y, i64, i64),
-(Y, string, bool)]` is refused for the last member. A union trait
-dispatch tests its members whole, as an arm does, and takes both walks
-(`Type::rep_collision_open`): a `Show` call over `[(&i64, i64), (&string,
-string)]` checks, and one over `[(&i64, Array<i64>), (&string,
-Array<string>)]` is refused. The judgments beside a test (a comparison, a
-map key) report the first part's collision whatever the others hold: an
-ordering reads its parts in turn. A slice pattern's predicate is a
-Set whose rest cell holds the whole
-element type, so as a type it covers every array and subtracts everything
-from what reaches the arm; its test is its elements', each of which sees
-any member of the element type. So each element that is not a bind is
-judged on its own, its test among the element type less itself
-(`StructPatternNode::element_tests`, through tuples, variants, structs
-and nested slices): `` [`Keep(r), ..] `` over `` Array<['b, `Keep('b)]> ``
-is refused, `[h, ..]` over it is not. Over an unannotated parameter the
-slice's rest is an open cell of the definition, so a tested element whose
-form another type shares is refused there too ("annotate it").
+**Open members and pattern tests.** Collision checking for select arms
+and union trait dispatch lives in `typ/cast/shape.rs` (`Type::rep_collision`,
+`Type::test_rep_collision`, `Type::rep_collision_open`,
+`Type::rep_collision_open_only`), `typ/cast/check.rs` (`Type::ref_over_any`),
+and select narrowing in `typ/bounds/select/narrow.rs` (see also
+`design/tvar_constraints.md`, Select). In select routing, a reference
+passes a runtime test for any reference type keeping the type it had,
+and the written test bounds the pattern's bindings; a member of a union
+whose runtime form collides with an arm's written test is refused
+(`test_rep_collision`), and an arm over a product collides at a part
+only where every other part passes a value of its counterpart (e.g. an
+empty array passes any array's test, a reference or function passes any
+other's). Open cells beside a reference, function, error, map, array or
+Rust-backed abstract are refused by `rep_collision_open` /
+`rep_collision_open_only` (a `NoError` cell shares no error's form, so
+`Result<'a, E>` stays legal). Slice element tests are judged per element
+against the element type, and union trait dispatch uses the same whole-test
+collision rules (`Type::rep_collision_open`).
 
 **Seq machines.** A machine's `pc` holds its step labels as bare variants
 (`seq_machine.rs`, `SeqAbort`).
@@ -298,42 +228,23 @@ values in Rust use `rep` or a `GraphixShape` derive.
   A primitive `array` holds
   arrays only; `cast<string>` of a bare variant is its tag.
 
-- **One runtime form** (`Type::rep_collision`): no select arm, and so no
-  union trait dispatch, may tell apart two types that share a runtime
-  form: a reference and another reference, two function types, a
-  Rust-backed abstract at two instantiations.
-  Checked per arm, after its narrowing, in the definition's check;
-  members that share a constructor are told apart by their parts. An open
-  member there, or in a union dispatch, reads as any type it may yet bind
-  (`Open::Unknown`, judged at the statement's settle, `PendingSettle::
-  Told`): beside a member whose form another type may share it is refused
-  ("annotate it"), a `NoError` cell sharing no error's form. A cell of
-  the arm's own test, bound or open (a bind, a slice's rest: a part it
-  binds, not one it tests), collides with nothing, except against a type
-  bound of what else reaches the arm; an open one of what else reaches
-  the arm does, even where the arm's capture shares it
-  (`Type::rep_collision_tested`). A written test's variable is the type
-  it took at its arm (`Type::rep_collision_written`), and in both
-  judgments a part of what else reaches the arm that a union of the
-  test's holds passes as itself, and a tuple, struct or variant test
-  collides at a part only where every other part passes a value of its
-  counterpart (`cast.rs::parts_collision`, by the run-time test: an empty
-  array passes any array's). Each
-  element of a slice pattern is a
-  test of its own among the whole element type, whatever the rest covers
-  (`StructPatternNode::element_tests`). A
-  compared type (`==` and the orderings), a map key type and what the
-  stdlib compares or hashes (`uniq`, `min`/`max`, the sorts, `dedup`,
-  `map::` keys) may hold no such pair anywhere: the `'a: Discernible`
-  bound (`Type::indiscernible`; an abstract type without `Eq` is judged by
-  its representation for equality, and one without `Ord` for ordering,
-  the refusal naming the abstract and the missing trait), which a generic definition's variable
-  takes from its body, so each call checks it; what orders or hashes
-  (the orderings, sorts, `min`/`max`, `dedup`, map keys) takes
-  `'a: Ordered`, which also refuses a reference, a function or a type holding two
-  numeric types; a member still open at
-  the statement's settle reads as any type it may yet bind
-  (`PendingSettle::Discernible`, `design/tvar_constraints.md`).
+- **One runtime form** (`typ/cast/shape.rs`, `typ/cast/check.rs`,
+  `typ/bounds/select/narrow.rs`, `design/tvar_constraints.md`): no select
+  arm, and so no union trait dispatch, may tell apart two types that share
+  a runtime form: two references, two function types, or a Rust-backed
+  abstract at two instantiations (`Type::rep_collision`,
+  `Type::test_rep_collision`, `Type::ref_over_any`). Members sharing a
+  constructor are told apart by their parts, and a product test collides
+  only where every other part passes a value of its counterpart. Open
+  cells beside a colliding form are refused (`Type::rep_collision_open`,
+  `Type::rep_collision_open_only`), with `NoError` excluded from error
+  forms. A compared type (`==` and orderings), a map key type, and stdlib
+  comparisons/hashes require `'a: Discernible` (`Type::indiscernible`; an
+  abstract without `Eq` is judged by its representation for equality and
+  without `Ord` for ordering, naming the abstract and missing trait), and
+  what orders or hashes requires `'a: Ordered` (which also refuses
+  references, functions, or mixed numeric types), judged at fixing in the
+  bounds solver (`design/tvar_constraints.md`).
   `flat_map`'s callback returns the collection (`fn(x: 'a) ->
   Array<'b>`), so nothing splices by shape; `filter_map`'s returns
   `` [`Keep('b), null] ``: null drops an element, `` `Keep(v) `` keeps

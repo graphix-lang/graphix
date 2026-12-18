@@ -6,8 +6,9 @@ use super::super::{
     },
 };
 use super::{
-    ELEMS, LENGTHS, PAYLOAD, Pat, SelectUndo, WITHIN, admitted, blind, elems, elems_left,
-    empty, left, lengths, nothing, payload_left, plain, split, tag, unsplit, within_left,
+    ELEMS, ELEMS_OPEN, LENGTHS, PAYLOAD, Pat, SelectUndo, WITHIN, admitted, blind, elems,
+    elems_left, elems_open, elems_open_left, empty, format_missing, left, lengths,
+    nothing, payload_left, plain, split, tag, unsplit, within_left,
 };
 use crate::{
     Gc, GcSlice,
@@ -180,6 +181,7 @@ fn is_marker_tag(tag: &ArcStr) -> bool {
         || tag.as_str() == PAYLOAD
         || tag.starts_with(LENGTHS)
         || tag.starts_with(ELEMS)
+        || tag.starts_with(ELEMS_OPEN)
 }
 
 pub(super) fn pat_target(pat: &Pat) -> PatTarget<'_> {
@@ -256,7 +258,10 @@ impl Reach {
                 }
                 _ => self.wild.push(t),
             }
-        } else if lengths(&t).is_some() || elems_left(&t).is_some() {
+        } else if lengths(&t).is_some()
+            || elems_left(&t).is_some()
+            || elems_open_left(&t).is_some()
+        {
             self.other.push(t);
         } else {
             match &t {
@@ -885,6 +890,52 @@ impl Solving {
             Ok(Routed { binds: named(all, &part, binds), part, rest })
         };
         let any = |n: usize| vec![Type::Any; n];
+        let route_tuples = |ps_refs: &[&Pat],
+                            tuples: &Type,
+                            memo: Option<&mut RouteMemo>|
+         -> Result<Routed> {
+            let k = ps_refs.len();
+            let tuple_wrap = |ts: Vec<Type>| Type::Tuple(GcSlice::from(ts));
+            Ok(match tuples {
+                Type::Tuple(xs) if xs.len() == k => {
+                    product(&None, ps_refs, xs, memo, &tuple_wrap)?
+                }
+                Type::Set(ms) => {
+                    let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
+                    let mut active = match memo {
+                        Some(m) => Some(m),
+                        None => local.as_mut(),
+                    };
+                    let mut parts: LPooled<Vec<Type>> = LPooled::take();
+                    let mut rests: LPooled<Vec<Type>> = LPooled::take();
+                    let mut binds = vec![];
+                    for m in ms.iter() {
+                        if let Type::Tuple(xs) = m
+                            && xs.len() == k
+                        {
+                            let r = product(
+                                &None,
+                                ps_refs,
+                                xs,
+                                active.as_deref_mut(),
+                                &tuple_wrap,
+                            )?;
+                            parts.push(r.part);
+                            rests.push(r.rest);
+                            binds.extend(r.binds);
+                        } else {
+                            rests.push(m.clone());
+                        }
+                    }
+                    Routed {
+                        part: union_of(parts.drain(..)),
+                        rest: union_of(rests.drain(..)),
+                        binds: merge_binds(binds),
+                    }
+                }
+                _ => none(),
+            })
+        };
         match (pat, &t) {
             (_, t) if nothing(t) => Ok(none()),
             (Pat::Any(v), _) => Ok(Routed {
@@ -1040,47 +1091,7 @@ impl Solving {
                     ps_refs.extend(ps.iter());
                     ps_refs.resize(n, &any_pat);
                 }
-                let tuple_wrap = |ts: Vec<Type>| Type::Tuple(GcSlice::from(ts));
-                let r = match &tuples {
-                    Type::Tuple(xs) if xs.len() == n => {
-                        product(&None, &ps_refs, xs, memo, &tuple_wrap)?
-                    }
-                    Type::Set(ms) => {
-                        let mut local =
-                            (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
-                        let mut active = match memo {
-                            Some(m) => Some(m),
-                            None => local.as_mut(),
-                        };
-                        let mut parts: LPooled<Vec<Type>> = LPooled::take();
-                        let mut rests: LPooled<Vec<Type>> = LPooled::take();
-                        let mut binds = vec![];
-                        for m in ms.iter() {
-                            if let Type::Tuple(xs) = m
-                                && xs.len() == n
-                            {
-                                let r = product(
-                                    &None,
-                                    &ps_refs,
-                                    xs,
-                                    active.as_deref_mut(),
-                                    &tuple_wrap,
-                                )?;
-                                parts.push(r.part);
-                                rests.push(r.rest);
-                                binds.extend(r.binds);
-                            } else {
-                                rests.push(m.clone());
-                            }
-                        }
-                        Routed {
-                            part: union_of(parts.drain(..)),
-                            rest: union_of(rests.drain(..)),
-                            binds: merge_binds(binds),
-                        }
-                    }
-                    _ => none(),
-                };
+                let r = route_tuples(&ps_refs, &tuples, memo)?;
                 if nothing(&r.part) {
                     return Ok(none());
                 }
@@ -1094,8 +1105,168 @@ impl Solving {
                     part: array,
                 })
             }
+            // the arrays of length >= n (and < from, excluding `taken`)
+            // that earlier open-run arms left: their first/last `n` elements
+            // are tracked in `tuples`
             (pat, _)
-                if let Some((all, list, elems, run, _)) = pat.elems_parts()
+                if let Some((all, list, ps, run, pat_suffix)) = pat.elems_parts()
+                    && let Some((array, taken, from, n, suffix, tuples)) =
+                        elems_open_left(&t) =>
+            {
+                let e = match &array {
+                    Type::Array(e) if !list => e.clone(),
+                    Type::List(e) if list => e.clone(),
+                    _ => return Ok(none()),
+                };
+                let m = ps.len();
+                let extend = |target: usize| -> Type {
+                    if target == n {
+                        return tuples.clone();
+                    }
+                    let one = |xs: &[Type]| {
+                        let mut v: LPooled<Vec<Type>> = LPooled::take();
+                        if suffix {
+                            v.resize(target - n, (*e).clone());
+                            v.extend(xs.iter().cloned());
+                        } else {
+                            v.extend(xs.iter().cloned());
+                            v.resize(target, (*e).clone());
+                        }
+                        Type::Tuple(GcSlice::from_iter(v.drain(..)))
+                    };
+                    match &tuples {
+                        Type::Tuple(xs) if xs.len() == n => one(xs),
+                        Type::Set(ms) => union_of(ms.iter().filter_map(|t| match t {
+                            Type::Tuple(xs) if xs.len() == n => Some(one(xs)),
+                            _ => None,
+                        })),
+                        _ => Type::Bottom,
+                    }
+                };
+                let any_pat = Pat::Any(None);
+                match run {
+                    Some(_) if pat_suffix == suffix && m <= n => {
+                        let mut ps_refs: SmallVec<[&Pat; 8]> = SmallVec::with_capacity(n);
+                        if suffix {
+                            ps_refs.resize(n - m, &any_pat);
+                            ps_refs.extend(ps.iter());
+                        } else {
+                            ps_refs.extend(ps.iter());
+                            ps_refs.resize(n, &any_pat);
+                        }
+                        let r = route_tuples(&ps_refs, &tuples, memo)?;
+                        if nothing(&r.part) {
+                            return Ok(none());
+                        }
+                        let mut binds = r.binds;
+                        if let Some(Some(v)) = run {
+                            binds.push((v.clone(), array.clone()));
+                        }
+                        Ok(Routed {
+                            binds: named(all, &array, binds),
+                            rest: elems_open(&array, taken, from, n, suffix, r.rest),
+                            part: array,
+                        })
+                    }
+                    Some(_) if pat_suffix == suffix => {
+                        let gone = m >= from
+                            || (from <= 64 && (m..from).all(|k| taken >> k & 1 == 1));
+                        if gone {
+                            return Ok(none());
+                        }
+                        let ext = extend(m);
+                        let ps_refs: SmallVec<[&Pat; 8]> = ps.iter().collect();
+                        let r = route_tuples(&ps_refs, &ext, memo)?;
+                        if nothing(&r.part) {
+                            return Ok(none());
+                        }
+                        let rest = match opts.need_rest {
+                            true => union_of([
+                                elems_open(&array, taken, m.min(from), n, suffix, tuples),
+                                elems_open(&array, taken, from, m, suffix, r.rest),
+                            ]),
+                            false => t.clone(),
+                        };
+                        let mut binds = r.binds;
+                        if let Some(Some(v)) = run {
+                            binds.push((v.clone(), array.clone()));
+                        }
+                        Ok(Routed { binds: named(all, &array, binds), part: array, rest })
+                    }
+                    None => {
+                        let gone = m < n || m >= from || (m < 64 && taken >> m & 1 == 1);
+                        if gone {
+                            return Ok(none());
+                        }
+                        let ext = extend(m);
+                        let ps_refs: SmallVec<[&Pat; 8]> = ps.iter().collect();
+                        let r = route_tuples(&ps_refs, &ext, memo)?;
+                        if nothing(&r.part) {
+                            return Ok(none());
+                        }
+                        let rest = match m < 64 {
+                            true if opts.need_rest => union_of([
+                                elems_open(
+                                    &array,
+                                    taken | 1 << m,
+                                    from,
+                                    n,
+                                    suffix,
+                                    tuples,
+                                ),
+                                elems(&array, m, r.rest),
+                            ]),
+                            true => elems_open(
+                                &array,
+                                taken | 1 << m,
+                                from,
+                                n,
+                                suffix,
+                                tuples,
+                            ),
+                            false => t.clone(),
+                        };
+                        Ok(Routed {
+                            binds: named(all, &array, r.binds),
+                            part: array,
+                            rest,
+                        })
+                    }
+                    Some(_) => {
+                        let gone = m >= from
+                            || (from <= 64 && (m..from).all(|k| taken >> k & 1 == 1));
+                        if gone {
+                            return Ok(none());
+                        }
+                        let rs: SmallVec<[Result<Routed>; 4]> = ps
+                            .iter()
+                            .map(|p| {
+                                self.route_memo(env, p, &e, opts, memo.as_deref_mut())
+                            })
+                            .collect();
+                        if rs.iter().any(|r| matches!(r, Ok(r) if nothing(&r.part))) {
+                            return Ok(none());
+                        }
+                        let rs: SmallVec<[Routed; 4]> =
+                            rs.into_iter().collect::<Result<_>>()?;
+                        let whole = rs.iter().all(|r| nothing(&r.rest));
+                        let rest = match whole {
+                            true => {
+                                elems_open(&array, taken, m.min(from), n, suffix, tuples)
+                            }
+                            false => t.clone(),
+                        };
+                        let mut binds: Vec<(TVar, Type)> =
+                            rs.into_iter().flat_map(|r| r.binds).collect();
+                        if let Some(Some(v)) = run {
+                            binds.push((v.clone(), array.clone()));
+                        }
+                        Ok(Routed { binds: named(all, &array, binds), part: array, rest })
+                    }
+                }
+            }
+            (pat, _)
+                if let Some((all, list, elems, run, suffix)) = pat.elems_parts()
                     && matches!(plain(t.clone()), Type::Array(_) | Type::List(_)) =>
             {
                 // a pattern takes the arrays of its length, or of its
@@ -1143,22 +1314,17 @@ impl Solving {
                             self::elems(&array, n, rest),
                         ])
                     }
-                    // CR claude for claude: [bug/low] An array or list pattern with an
-                    // open run whose element patterns do not take the whole element
-                    // type removes nothing from the remainder (this arm), so arms that
-                    // cover every array between them are refused as missing a case, and
-                    // the `_` arm the refusal asks for is dead and not reported.
-                    // `graphix --no-cache --check` at de62fb262:
-                    //    |x: Array<bool>| select x {
-                    //      [true, ..] => 0, [false, ..] => 1, [] => 2 }
-                    // is refused (missing match cases: nothing matches Array<bool>);
-                    // with `_ => 3` added it is accepted, though no value reaches that
-                    // arm. The same over Array<[`A, `B]> with [`A, ..], [`B, ..] and
-                    // []. With exact lengths the remainder is exact: [`A] => 0, [`B] =>
-                    // 1, [] => 2, [_, _, ..] => 3 is accepted and a `_` arm after it is
-                    // refused as dead. Fix: keep what the pattern leaves as the
-                    // remainder of its prefix with the tail open, as the arm above does
-                    // for an exact length; pin the three programs. (paper-09)
+                    (false, Some(_)) if opts.need_rest => {
+                        let each: SmallVec<[Type; 4]> =
+                            (0..n).map(|_| (*e).clone()).collect();
+                        let rest = product_rests(&rs, &each, &|ts| {
+                            Type::Tuple(GcSlice::from(ts))
+                        });
+                        union_of([
+                            left(&array, taken, n.min(from)),
+                            self::elems_open(&array, taken, from, n, suffix, rest),
+                        ])
+                    }
                     (false, _) => t.clone(),
                     (true, Some(_)) => left(&array, taken, n.min(from)),
                     (true, None) if n < 64 => left(&array, taken | 1 << n, from),
@@ -1927,7 +2093,7 @@ impl Solving {
                 }
                 return Ok(());
             }
-            return Err(template.missing_case(&unsplit(&rem)));
+            return Err(template.missing_case(&format_missing(env, &rem)));
         }
         let record = self.attempts > 0;
         let was_routed = std::mem::replace(&mut self.selects[id].routed, true);

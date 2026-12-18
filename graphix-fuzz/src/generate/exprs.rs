@@ -1137,6 +1137,12 @@ fn try_str_builtin(
     let d = depth.min(1);
     match ty {
         GenType::Num(NumTy::I64) => {
+            if !ctx.codecs && rng.below(5) == 0 {
+                let n = rng.below(100);
+                return Some(format!(
+                    "{{ let y = never(); let x = str::parse(\"{n}\")$; let a: i64 = x; y <- x; select y {{ i64 as v => v }} }}"
+                ));
+            }
             Some(format!("str::len({})", gen_typed(ctx, rng, &GenType::Str, d)))
         }
         GenType::Bool => {

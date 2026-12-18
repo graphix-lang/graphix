@@ -2,8 +2,8 @@ use super::super::{
     Solving, alike, bottom_below, cells_in, deep, open, rep, shallow, union_of,
 };
 use super::{
-    PAYLOAD, WITHIN, elems, elems_left, empty, has, left, lengths, nothing, payload_left,
-    plain, split, tag, unsplit, within_left,
+    PAYLOAD, WITHIN, elems, elems_left, elems_open, elems_open_left, empty, has, left,
+    lengths, nothing, payload_left, plain, split, tag, unsplit, within_left,
 };
 use crate::{
     Gc, GcSlice,
@@ -623,6 +623,84 @@ impl Solving {
         go(self, env, t, &mut memo, &mut keep)
     }
 
+    fn both_elems(
+        &self,
+        env: &Env,
+        test: bool,
+        array: &Type,
+        n: usize,
+        tuples: &Type,
+        b: &Type,
+        wrap: impl Fn(&Type, Type) -> Type,
+    ) -> Type {
+        let is_list = matches!(array, Type::List(_));
+        fn elem_of(s: &Type, is_list: bool) -> Option<&Type> {
+            match (s, is_list) {
+                (Type::Array(e), false) | (Type::List(e), true) => Some(e),
+                _ => None,
+            }
+        }
+        let whole_kind =
+            |s: &Type| matches!(s, Type::Any) || (!is_list && has(s, Typ::Array));
+        let hit = self.both(env, test, array, b);
+        let one = |s: &Type| {
+            if let Some(e) = elem_of(s, is_list) {
+                let each = Type::Tuple(GcSlice::from_iter((0..n).map(|_| e.clone())));
+                wrap(s, self.both(env, test, tuples, &each))
+            } else if whole_kind(s) {
+                wrap(array, tuples.clone())
+            } else {
+                Type::Bottom
+            }
+        };
+        match &hit {
+            t if nothing(t) => Type::Bottom,
+            Type::Set(ms) => union_of(ms.iter().map(one)),
+            s => one(s),
+        }
+    }
+
+    fn less_elems(
+        &self,
+        env: &Env,
+        test: bool,
+        array: &Type,
+        n: usize,
+        tuples: Type,
+        b: &Type,
+        wrap: impl Fn(&Type, Type) -> Type,
+    ) -> Type {
+        let is_list = matches!(array, Type::List(_));
+        fn elem_of(s: &Type, is_list: bool) -> Option<&Type> {
+            match (s, is_list) {
+                (Type::Array(e), false) | (Type::List(e), true) => Some(e),
+                _ => None,
+            }
+        }
+        let whole_kind =
+            |s: &Type| matches!(s, Type::Any) || (!is_list && has(s, Typ::Array));
+        let missed = self.less(env, test, array, b);
+        if nothing(&missed) {
+            return Type::Bottom;
+        }
+        let hit = self.both(env, test, array, b);
+        let mut rem = tuples;
+        let mut sub = |s: &Type| {
+            if let Some(e) = elem_of(s, is_list) {
+                let each = Type::Tuple(GcSlice::from_iter((0..n).map(|_| e.clone())));
+                rem = self.less(env, test, &rem, &each);
+            } else if whole_kind(s) {
+                rem = Type::Bottom;
+            }
+        };
+        match &hit {
+            t if nothing(t) => (),
+            Type::Set(ms) => ms.iter().for_each(&mut sub),
+            s => sub(s),
+        }
+        wrap(array, rem)
+    }
+
     fn both_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
         let a_exp = self.expand(env, a);
         if let Some((taken, from, inner)) = lengths(&a_exp) {
@@ -637,31 +715,13 @@ impl Solving {
             };
         }
         if let Some((array, n, tuples)) = elems_left(&a_exp) {
-            let is_list = matches!(&array, Type::List(_));
-            fn elem_of(s: &Type, is_list: bool) -> Option<&Type> {
-                match (s, is_list) {
-                    (Type::Array(e), false) | (Type::List(e), true) => Some(e),
-                    _ => None,
-                }
-            }
-            let whole_kind =
-                |s: &Type| matches!(s, Type::Any) || (!is_list && has(s, Typ::Array));
-            let hit = self.both(env, test, &array, b);
-            let one = |s: &Type| {
-                if let Some(e) = elem_of(s, is_list) {
-                    let each = Type::Tuple(GcSlice::from_iter((0..n).map(|_| e.clone())));
-                    elems(s, n, self.both(env, test, &tuples, &each))
-                } else if whole_kind(s) {
-                    elems(&array, n, tuples.clone())
-                } else {
-                    Type::Bottom
-                }
-            };
-            return match &hit {
-                t if nothing(t) => Type::Bottom,
-                Type::Set(ms) => union_of(ms.iter().map(one)),
-                s => one(s),
-            };
+            return self
+                .both_elems(env, test, &array, n, &tuples, b, |s, t| elems(s, n, t));
+        }
+        if let Some((array, taken, from, n, suffix, tuples)) = elems_open_left(&a_exp) {
+            return self.both_elems(env, test, &array, n, &tuples, b, |s, t| {
+                elems_open(s, taken, from, n, suffix, t)
+            });
         }
         if let Some((whole, payload)) = payload_left(&a_exp) {
             let wrap = |s: &Type| match s {
@@ -906,35 +966,13 @@ impl Solving {
             };
         }
         if let Some((array, n, tuples)) = elems_left(&a_exp) {
-            let is_list = matches!(&array, Type::List(_));
-            fn elem_of(s: &Type, is_list: bool) -> Option<&Type> {
-                match (s, is_list) {
-                    (Type::Array(e), false) | (Type::List(e), true) => Some(e),
-                    _ => None,
-                }
-            }
-            let whole_kind =
-                |s: &Type| matches!(s, Type::Any) || (!is_list && has(s, Typ::Array));
-            let missed = self.less(env, test, &array, b);
-            if nothing(&missed) {
-                return Type::Bottom;
-            }
-            let hit = self.both(env, test, &array, b);
-            let mut rem = tuples;
-            let mut sub = |s: &Type| {
-                if let Some(e) = elem_of(s, is_list) {
-                    let each = Type::Tuple(GcSlice::from_iter((0..n).map(|_| e.clone())));
-                    rem = self.less(env, test, &rem, &each);
-                } else if whole_kind(s) {
-                    rem = Type::Bottom;
-                }
-            };
-            match &hit {
-                t if nothing(t) => (),
-                Type::Set(ms) => ms.iter().for_each(&mut sub),
-                s => sub(s),
-            }
-            return elems(&array, n, rem);
+            return self
+                .less_elems(env, test, &array, n, tuples, b, |s, t| elems(s, n, t));
+        }
+        if let Some((array, taken, from, n, suffix, tuples)) = elems_open_left(&a_exp) {
+            return self.less_elems(env, test, &array, n, tuples, b, |s, t| {
+                elems_open(s, taken, from, n, suffix, t)
+            });
         }
         if let Some((whole, payload)) = payload_left(&a_exp) {
             let wrap = |s: &Type| match s {

@@ -2003,13 +2003,14 @@ unchanged. The select consults the guards of the arms it tries, top down,
 up to the one it takes; a new value read by a guard below the taken arm
 changes nothing. If you want updates only when the
 value actually changes, wrap the argument (or the whole select) in <code>uniq</code>.</p>
-<p>A guard runs on every run of the select where its arm's pattern matches
-the argument, whichever arm is taken: in <code>-1 =&gt; 0, n if check(n)? =&gt; n</code>,
-<code>check(-1)</code> is called. Where the pattern does not match, the guard
-sleeps as an arm does, and like an arm it is entered with no event. So
-keep raises, effects and stateful builtins out of guards: a <code>uniq(enabled)</code>
-in a guard has no value until <code>enabled</code> fires, and a guard with no value
-leaves the select with none. Bind it outside instead: <code>let en = uniq(enabled); select key { k if en =&gt; .. }</code>.</p>
+<p>Guards run top-down, only when the chain reaches their arm and the arm's
+pattern matches the argument: in <code>-1 =&gt; 0, n if check(n)? =&gt; n</code>, <code>-1</code>
+matches arm 0 and <code>check(-1)</code> is not called. When an earlier arm takes
+the value or the pattern does not match, the guard sleeps as an arm does,
+and like an arm it is entered with no event. So keep raises, effects and
+stateful builtins out of guards: a <code>uniq(enabled)</code> in a guard has no
+value until <code>enabled</code> fires, and a guard with no value leaves the select
+with none. Bind it outside instead: <code>let en = uniq(enabled); select key { k if en =&gt; .. }</code>.</p>
 <h2 id="matching-types"><a class="header" href="#matching-types">Matching Types</a></h2>
 <p>A type test binds only the part of the argument's type that reaches the arm
 and passes the test. For an argument of type <code>[i64, string]</code>, <code>Number as n</code>
@@ -3276,13 +3277,11 @@ as described below. This is a concise way of writing,</p>
 <p>A warning from <code>$</code> names the site and the error, and the shell prints it
 on stderr, once for each (see <a href="core/../shell.html#what-a-program-reports">What a program reports</a>).
 <code>$</code> and a <code>?</code> without a covering catch report when their error operand
-fires. A guard runs
-wherever its arm's pattern matches the value, so it reports even when an
-earlier arm is selected, and a constant error in an arm entered after
-the program's first cycle never fires, so it is never reported. In fused
-code a guard can also report where its pattern does not match or the
-select's argument has no value, and several depths of a native tail loop
-can share one report. Run with <code>--no-fusion</code> to inspect the
+fires. A guard runs only when the chain reaches its arm and its pattern
+matches the value, so it does not report when an earlier arm is selected;
+a constant error in an arm entered after the program's first cycle never
+fires, so it is never reported. In fused code several depths of a native
+tail loop can share one report. Run with <code>--no-fusion</code> to inspect the
 interpreter's diagnostics.
 The error still produces no value, and a <code>?</code> covered by a catch follows the
 normal error propagation rules.</p>
@@ -3561,7 +3560,7 @@ the same way (<code>let {x, y} = p</code> over a <code>p: 'b</code> with <code>'
 values are covered only by a name or <code>_</code> at its position, or by tests
 that split its bound:</p>
 <pre><code class="language-graphix">〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) =&gt; 1, (false, null) =&gt; 2 }
-error: ... missing match cases: nothing matches (bool, 'b)
+error: ... missing match cases: nothing matches (false, 'b)
 〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) =&gt; 1, (false, null) =&gt; 2, (false, v) =&gt; 3 }
 </code></pre>
 <p>A bound may not reach its own variable, directly (<code>'a: 'a</code>), inside
@@ -6976,10 +6975,10 @@ trait Collection {
     val count: fn(self&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e
         = |c, f| fold(c, 0, |n, x| select f(x) { true =&gt; n + 1, false =&gt; n });
     /// the sum of the elements: zero where there is none
-    val sum: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+    val sum: fn&lt;'a: Concrete + Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
         = |c| fold(c, math::zero(), |acc, x| acc + x);
     /// the product of the elements: one where there is none
-    val product: fn&lt;'a: Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
+    val product: fn&lt;'a: Concrete + Number + Singleton&gt;(self&lt;'a&gt;) -&gt; 'a
         = |c| fold(c, math::one(), |acc, x| acc * x);
     /// the least element: null where there is none
     val min: fn&lt;'a: Ordered&gt;(self&lt;'a&gt;) -&gt; Option&lt;'a&gt;
@@ -7717,10 +7716,10 @@ val exists: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool
 val count: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
 
 /// the sum of the elements of a: zero where there is none
-val sum: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+val sum: fn&lt;'a: Concrete + Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
 
 /// the product of the elements of a: one where there is none
-val product: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+val product: fn&lt;'a: Concrete + Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
 
 /// the least element of a: null where there is none
 val min: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;
@@ -7823,10 +7822,10 @@ val exists: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool 
 val count: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; i64 throws 'e;
 
 /// the sum of the values of m: zero where there is none
-val sum: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+val sum: fn&lt;'k: Ordered, 'v: Concrete + Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
 
 /// the product of the values of m: one where there is none
-val product: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+val product: fn&lt;'k: Ordered, 'v: Concrete + Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
 
 /// the least value of m: null where there is none
 val min: fn&lt;'k: Ordered, 'v: Ordered&gt;(m: Map&lt;'k, 'v&gt;) -&gt; Option&lt;'v&gt;;
@@ -10741,10 +10740,10 @@ val exists: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool 
 val count: fn(l: List&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
 
 /// the sum of the elements of l: zero where there is none
-val sum: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+val sum: fn&lt;'a: Concrete + Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
 
 /// the product of the elements of l: one where there is none
-val product: fn&lt;'a: Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
+val product: fn&lt;'a: Concrete + Number + Singleton&gt;(l: List&lt;'a&gt;) -&gt; 'a;
 
 /// the least element of l: null where there is none
 val min: fn&lt;'a: Ordered&gt;(l: List&lt;'a&gt;) -&gt; Option&lt;'a&gt;;

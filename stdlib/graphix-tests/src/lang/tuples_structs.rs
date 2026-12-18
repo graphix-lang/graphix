@@ -824,7 +824,7 @@ run!(
     let {a: [h, ..], ..} = v;
     h
 }"#,
-    refused("let pattern { a: [h, ..], .. } does not match [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
+    refused("let pattern { a: [h, ..], .. } does not match { a: [], c: string } (4:5)");
     FuseExpect::None
 );
 
@@ -836,7 +836,7 @@ run!(
     let {a: [h, ..], c: _} = v;
     h
 }"#,
-    refused("let pattern { a: [h, ..], c: _ } does not match [{ a: Array<i64>, c: string }, { a: Array<string>, c: string }] (4:5)");
+    refused("let pattern { a: [h, ..], c: _ } does not match { a: [], c: string } (4:5)");
     FuseExpect::None
 );
 
@@ -850,7 +850,7 @@ run!(
     let {a: [h, ..], ..} = v;
     h
 }"#,
-    refused("let pattern { a: [h, ..], .. } does not match { a: Array<i64>, c: string } (6:5)");
+    refused("let pattern { a: [h, ..], .. } does not match { a: [], c: string } (6:5)");
     FuseExpect::None
 );
 
@@ -862,7 +862,7 @@ run!(
     let ([h, ..], _) = v;
     h
 }"#,
-    refused("let pattern ([h, ..], _) does not match [(Array<i64>, string), (Array<string>, string)] (4:5)");
+    refused("let pattern ([h, ..], _) does not match ([], string) (4:5)");
     FuseExpect::None
 );
 

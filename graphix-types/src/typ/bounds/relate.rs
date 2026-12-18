@@ -1932,22 +1932,6 @@ impl Solving {
 
     /// `a`, which is no open cell and no union, fits a member of the union
     /// `b`, whose members are `ms`.
-    // CR claude for claude: [bug/medium] A union choice made when the value arrives
-    // depends on what was recorded before it, so a verdict depends on statement order.
-    // In the last arm, a member the value cannot enter as its cells are bounded NOW is
-    // dropped, and a single candidate left takes the value at once; had the bound come
-    // later the value would be held, and at the end an open member something else
-    // decided takes no other type. `graphix --no-cache --check` at de62fb262:
-    //    let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never();
-    //    let r = f([z], ["s"]); z <- true; r
-    // is refused (type mismatch [Array<string>, Array<i64>] does not contain
-    // Array<bool>), and with `z <- true;` moved above the call it is accepted. The
-    // refusing order is pinned
-    // (union_bound_a_decided_variable_member_takes_no_other_type_refused in
-    // stdlib/graphix-tests/src/lang/types.rs); the pins beside it vary the argument
-    // order only. Both verdicts are sound: 'b as [Array<bool>, Array<string>] fits the
-    // signature. Fix: one policy for both orders, the held path's or the arrival
-    // path's, and pin the program in both statement orders. See (paper-02). (paper-03)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> Result<()> {
         // a member that is a typedef's name or a nested union is met as its members
         let mut members_set = TypeSeen::new();
@@ -2068,21 +2052,30 @@ impl Solving {
                     _ => Ok(self.push_held(a.clone(), b.clone(), false)),
                 }
             }
-            // a member that cannot take `a` as its cells are bounded never
-            // will: a bound only narrows. A question asks it of no member,
-            // or one inside another would walk every path through a
-            // recursive definition
             _ if self.attempts > 0 => Ok(self.push_held(a.clone(), b.clone(), false)),
             _ => {
                 let able: SmallVec<[&Type; 2]> =
                     takers.iter().copied().filter(|m| self.probe(env, a, m)).collect();
+                let open_feeder = || {
+                    super::open_cells(a).iter().any(|c| {
+                        let lower = c.cell_lower();
+                        lower.is_empty()
+                            || lower.iter().any(|l| l.has_free())
+                            || c.peek(|cell| {
+                                cell.solving
+                                    .as_ref()
+                                    .is_some_and(|k| !k.feeders.is_empty())
+                            })
+                    })
+                };
                 match (&able[..], &cells[..]) {
                     ([], [])
                         if !b.has_free() && !crate::typ::holds::holds(env, b, a)? =>
                     {
                         mismatch(env, b, a)
                     }
-                    ([m], []) | ([], [m]) => self.constrain(env, a, m),
+                    ([m], []) => self.constrain(env, a, m),
+                    ([], [m]) if !open_feeder() => self.constrain(env, a, m),
                     _ => Ok(self.push_held(a.clone(), b.clone(), false)),
                 }
             }
@@ -2404,25 +2397,6 @@ impl Solving {
         self.meet_in(env, ts, true)
     }
 
-    // CR claude for claude: [bug/medium] The type a type-directed read is fixed to, and
-    // with it the verdict, depends on the order of the annotations that ask for it. The
-    // loop over `stood` returns the kept members of the FIRST union demand that has
-    // any, so two demands that each hold a member below a member of the other give two
-    // answers. `graphix --no-cache --check` at de62fb262:
-    //    let x = json::read("1")$; let a: [Array<i64>, `K, string] = x;
-    //    let b: [Array<[i64, null]>, `K, bytes] = x; x
-    // is refused ('b: JsonData refuses [Array<i64>, `K]: Array<i64> .. has no tag), and
-    // with the lets of `a` and `b` exchanged it is accepted, the read fixed to `K. With
-    // tagged members both orders pass and the type differs: [`A(i64), `K, `X] then
-    // [`A([i64, null]), `K, `Y] fixes the read to [`A(i64), `K], the other order to `K.
-    // The first-match steps before and after the loop walk `ts` in the same recorded
-    // order. The rule is that no verdict depends on the order bounds arrive in
-    // (design/tvar_constraints.md, Cells; the project's CLAUDE.md, 'The check is one
-    // solver'). Fix: compute the meet from the demands as a set (keep the members every
-    // demand's kept set agrees on, here `K in both orders), or refuse both orders and
-    // name the annotation; pin each program in both orders. The same family:
-    // (paper-03), (paper-04), (paper-05); why the fuzzer did not find it: (paper-07).
-    // (paper-02)
     pub(super) fn meet_in(&mut self, env: &Env, ts: &[Type], keep: bool) -> Result<Type> {
         if ts.is_empty() {
             return Ok(Type::Bottom);
@@ -2464,22 +2438,22 @@ impl Solving {
         let stood: SmallVec<[Type; 4]> =
             ts.iter().map(|t| stands_for(env, t)).collect::<Result<_>>()?;
         let has_non_bottom = ts.iter().any(|o| !holds_bottom(o));
-        // the members of a union that every other bound holds meet them all
+        // the members across all union demands that every bound holds meet them all
+        let mut all_kept: SmallVec<[Type; 4]> = SmallVec::new();
         for t in stood.iter() {
             let Type::Set(ms) = t else { continue };
-            let kept: SmallVec<[Type; 4]> = ms
-                .iter()
-                .filter(|m| {
-                    !matches!(shallow(m), Type::Bottom)
-                        && (!has_non_bottom || !holds_bottom(m))
-                        && ts.iter().all(|o| self.probe(env, m, o))
-                })
-                .cloned()
-                .collect();
-            if kept.is_empty() {
-                continue;
+            for m in ms.iter() {
+                if !matches!(shallow(m), Type::Bottom)
+                    && (!has_non_bottom || !holds_bottom(m))
+                    && ts.iter().all(|o| self.probe(env, m, o))
+                    && !all_kept.iter().any(|k| strictly_identical(k, m))
+                {
+                    all_kept.push(m.clone());
+                }
             }
-            let u = union_of(kept);
+        }
+        if !all_kept.is_empty() {
+            let u = join(env, &all_kept)?;
             if self.trying(keep, |s| ts.iter().try_for_each(|o| s.constrain(env, &u, o)))
             {
                 return Ok(u);

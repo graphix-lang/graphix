@@ -472,3 +472,72 @@ async fn cyclic_select_shared_ref_union_place_held_and_source_reentry_cap() -> R
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn statement_order_and_monotonicity_pins() -> Result<()> {
+    // Union meets in type-directed reads agree in both annotation orders.
+    for src in [
+        r#"{ let x = json::read("1")$; let a: [Array<i64>, `K, string] = x; let b: [Array<[i64, null]>, `K, bytes] = x; x }"#,
+        r#"{ let x = json::read("1")$; let b: [Array<[i64, null]>, `K, bytes] = x; let a: [Array<i64>, `K, string] = x; x }"#,
+    ] {
+        let err = eval_modes(src, crate::TEST_REGISTER)
+            .await?
+            .expect_err("both annotation orders must refuse untagged union");
+        assert!(err.contains("JsonData refuses [Array<i64>, `K]"), "{src}: {err}");
+    }
+    for src in [
+        r#"{ let x = json::read("\"K\"")$; let a: [`A(i64), `K, `X] = x; let b: [`A([i64, null]), `K, `Y] = x; let c: [`A(i64), `K] = x; select c { `K => 1, `A(n) => n } }"#,
+        r#"{ let x = json::read("\"K\"")$; let b: [`A([i64, null]), `K, `Y] = x; let a: [`A(i64), `K, `X] = x; let c: [`A(i64), `K] = x; select c { `K => 1, `A(n) => n } }"#,
+    ] {
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(v, Value::I64(1), "{src}");
+    }
+    for src in [
+        r#"{ let x = json::read("\"K\"")$; let a: [`A(i64), `K, `X] = x; let b: [`A([i64, null]), `K, `Y] = x; let c: `K = x; c }"#,
+        r#"{ let x = json::read("\"K\"")$; let b: [`A([i64, null]), `K, `Y] = x; let a: [`A(i64), `K, `X] = x; let c: `K = x; c }"#,
+    ] {
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(v, Value::from("K"), "{src}");
+    }
+
+    // Union choice over an open element refuses in both connect/call orders.
+    for src in [
+        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); let r = f([z], ["s"]); z <- true; r }"#,
+        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); z <- true; let r = f([z], ["s"]); r }"#,
+    ] {
+        let err = eval_modes(src, crate::TEST_REGISTER)
+            .await?
+            .expect_err("both connect orders must refuse Array<bool>");
+        assert!(
+            err.contains("does not contain Array<bool>")
+                || err.contains("Array<bool> goes to no member"),
+            "{src}: {err}"
+        );
+    }
+
+    // Type-directed feeder fixes before its consumer in both let orders.
+    for src in [
+        r#"{ let y = never(); let x = json::read("1")$; let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
+        r#"{ let x = json::read("1")$; let y = never(); let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
+    ] {
+        let err = eval_modes(src, crate::TEST_REGISTER)
+            .await?
+            .expect_err("both let orders must catch dead string arm");
+        assert!(err.contains("pattern string will never match"), "{src}: {err}");
+    }
+
+    // Contradictory demands on an unmade empty cell remain refused as sibling writes are added.
+    for src in [
+        r#"{ let v = never(); let c = never(); c <- v; let p: i64 = c; let q: string = v; 0 }"#,
+        r#"{ let v = never(); let c = never(); c <- v; c <- 1; let p: i64 = c; let q: string = v; 0 }"#,
+        r#"{ let v = never(); let c = never(); c <- v; c <- 1; c <- json::read("1")$; let p: i64 = c; let q: string = v; 0 }"#,
+    ] {
+        let err = eval_modes(src, crate::TEST_REGISTER)
+            .await?
+            .expect_err("contradictory demands through c must stay refused");
+        assert!(err.contains("no value is both"), "{src}: {err}");
+    }
+    Ok(())
+}

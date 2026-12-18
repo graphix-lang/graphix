@@ -344,18 +344,31 @@ fn a_dynamic_module_binds_its_name() {
 }
 
 #[test]
-fn readers_of_a_bottom_let_do_not_commute() {
-    for init in ["never()", "(never())", "{ let z = 1; never() }", "[]"] {
-        let body = format!(
-            "{{ let g = {init}; let a: Array<fn(?#x: i64) -> i64> = [g]; \
-             let b: Array<fn(#x: i64) -> i64> = [g]; array::len(a) + array::len(b) }}"
-        );
-        let (probes, _) = probes(&body, 8);
-        assert!(
-            probes.iter().all(|p| p.kind != TmKind::StmtPermute || p.site != 1),
-            "the first reader of `g = {init}` decides its type"
-        );
-    }
+fn stmt_permute_swaps_open_readers_and_connects_safely() {
+    let readers = "{ let x = json::read(\"1\")$; let a: i64 = x; let b: [i64, string] = x; (a, b) }";
+    let (ps, _) = probes(readers, 8);
+    assert!(
+        ps.iter().any(|p| p.kind == TmKind::StmtPermute && p.site == 1),
+        "independent readers of an open let should permute"
+    );
+
+    let conn = "{ let z = never(); let r = z; z <- 1; r }";
+    let (ps, _) = probes(conn, 8);
+    assert!(
+        ps.iter().any(|p| p.kind == TmKind::StmtPermute && p.site == 1),
+        "connect should permute past a statement that does not bind or write its target"
+    );
+    assert!(
+        ps.iter().all(|p| p.kind != TmKind::StmtPermute || p.site != 0),
+        "connect must not move above its own let"
+    );
+
+    let two_writes = "{ let z = never(); z <- 1; z <- 2; z }";
+    let (ps, _) = probes(two_writes, 8);
+    assert!(
+        ps.iter().all(|p| p.kind != TmKind::StmtPermute || p.site != 1),
+        "two connects writing the same target must not permute"
+    );
 }
 
 #[test]

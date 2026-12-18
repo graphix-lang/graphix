@@ -213,7 +213,7 @@ no "missing match cases: nothing matches 'a" |x: 'a| select x { (a, b) => 0 }
 ok |x: 'a| select x { (a, b) => 0, i64 as n => n, _ => 1 }
 ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3, (false, v) => 1 }
 ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => 1, (bool, string) as (false, s) => 2, (false, null) => 3 }
-no "missing match cases: nothing matches (bool, 'b)" 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3 }
+no "missing match cases: nothing matches (false, 'b)" 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3 }
 ok let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> [i64, null] select x { [h, ..] => h.0, _ => null }; g([(3, 4)])
 ok 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x { [(a, b), ..] => a, _ => 0 }
 ok 'c: CoreCollection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null }
@@ -247,7 +247,7 @@ ok type W<'a> = Abstract<'a>; |x: [W<i64>, W<string>]| select x { W<i64> as W(n)
 ok |x: (bool, [i64, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => n, (bool, null) as (false, _) => 1 }
 no "missing match cases" |x: (bool, [i64, string, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => n, (false, null) => 3 }
 ok |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(false) => 1, `A(Array<i64>) as `A(a) => 2 }
-no "missing match cases: nothing matches `A(bool)" |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(Array<i64>) as `A(a) => 2 }
+no "missing match cases: nothing matches `A(false)" |x: [`A([bool, Array<i64>])]| select x { `A(true) => 0, `A(Array<i64>) as `A(a) => 2 }
 no "will never match" type E = [{a: i64, d: i64}, {c: i64}]; |x: (i64, E)| select x { (n, {a: _, d: _}) => 2, (n, {c: _}) => 1, _ => 3 }
 no "Number does not contain Any" |x: Any| select x { (a, b) => a + b, _ => 0 }
 ok |x: Any| select x { (i64, i64) as (a, b) => a + b, _ => 0 }

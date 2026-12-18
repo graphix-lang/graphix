@@ -541,7 +541,7 @@ run!(written_test_leaves_a_member_part_refused, r#"{
         (false, null) => 3
     };
     u((false, "abcd"))
-}"#, refused("missing match cases: nothing matches (bool, string) (2:53)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches (false, string) (2:53)"); FuseExpect::None);
 
 run!(written_tests_split_a_struct_member, r#"{
     type N = [i64, null];
@@ -573,7 +573,7 @@ run!(written_tests_narrow_two_positions_leaving_one_refused, r#"{
         (null, i64) as (_, n) => n + 1000
     };
     u((true, null))
-}"#, refused("missing match cases: nothing matches (bool, null) (2:53)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches (true, null) (2:53)"); FuseExpect::None);
 
 // A test holding part of two members of one shape covers its part of each.
 run!(written_test_over_two_members_covers_each_part, r#"{
@@ -606,7 +606,7 @@ run!(written_test_leaves_a_declared_variable_part_refused, r#"{
         (false, null) => 3
     };
     u((true, null))
-}"#, refused("missing match cases: nothing matches (bool, [Uint, i8, i16, i32, z32, z64, f32, decimal]) (2:55)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches (false, [Uint, i8, i16, i32, z32, z64, f32, decimal]) (2:55)"); FuseExpect::None);
 
 run!(written_test_naming_the_declared_variable_covers_its_part, r#"{
     let u = 'b: [i64, string] |x: (bool, ['b, null])| select x {
@@ -657,7 +657,7 @@ run!(written_test_sets_cut_each_position_refused, r#"{
         (false, _, _) => 4
     };
     u((true, u8:1, i64:2))
-}"#, refused("missing match cases: nothing matches [(bool, u8, [u8, i64]), (bool, i64, i64)] (2:66)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches [(true, u8, [u8, i64]), (true, i64, i64)] (2:66)"); FuseExpect::None);
 
 run!(written_test_sets_cut_each_position_covered, r#"{
     let u = |x: (bool, [i64, u8, null], [i64, u8, null])| select x {
@@ -678,7 +678,7 @@ run!(each_typedef_application_holds_its_own_part_refused, r#"{
         (false, _, _) => 2
     };
     u((true, null, u8:1))
-}"#, refused("missing match cases: nothing matches (bool, [u8, i64, null], u8) (3:66)"); FuseExpect::None);
+}"#, refused("missing match cases: nothing matches (true, [u8, i64, null], u8) (3:66)"); FuseExpect::None);
 
 run!(each_typedef_application_holds_its_own_part_covered, r#"{
     type O<'a> = ['a, i64, null];

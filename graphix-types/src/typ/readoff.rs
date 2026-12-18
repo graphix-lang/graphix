@@ -22,10 +22,17 @@
 //! shown in holds, stands for itself.
 
 use crate::{
+    Gc, GcSlice,
+    expr::WrittenAt,
     stack::ensure_sufficient,
-    typ::{Bound, Mutability, TVar, Type},
+    typ::{
+        Bound, FnArgKind, FnArgType, FnType, Mutability, TVar, Type,
+        bounds::{self, Pat, Template, Use},
+        tvar::Level,
+    },
 };
 use ahash::{AHashMap, AHashSet};
+use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 
@@ -329,6 +336,98 @@ impl Graph {
     fn above(&self, a: usize) -> LPooled<Vec<usize>> {
         self.closure(a, |n| &n.flows_to)
     }
+
+    fn ensure_node(&mut self, tv: &TVar) -> Option<usize> {
+        match peel(&Type::TVar(tv.clone())) {
+            Peeled::Cell(c) => {
+                let addr = c.cell_addr();
+                if !self.nodes.contains_key(&addr) {
+                    self.explore(&Type::TVar(c));
+                }
+                self.nodes.contains_key(&addr).then_some(addr)
+            }
+            Peeled::Type(_) => None,
+        }
+    }
+
+    fn add_edge(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        if let Some(n) = self.nodes.get_mut(&from)
+            && !n.flows_to.contains(&to)
+        {
+            n.flows_to.push(to);
+        }
+        if let Some(n) = self.nodes.get_mut(&to)
+            && !n.flows_from.contains(&from)
+        {
+            n.flows_from.push(from);
+        }
+    }
+
+    fn add_lower(&mut self, addr: usize, t: Type) {
+        match peel(&t) {
+            Peeled::Cell(u) => {
+                if let Some(ua) = self.ensure_node(&u) {
+                    self.add_edge(ua, addr);
+                }
+            }
+            Peeled::Type(Type::Bottom) => (),
+            Peeled::Type(t) => {
+                self.explore(&t);
+                if let Some(n) = self.nodes.get_mut(&addr)
+                    && !n.lower.contains(&t)
+                {
+                    n.lower.push(t);
+                }
+            }
+        }
+    }
+
+    fn add_upper(&mut self, addr: usize, t: Type) {
+        match peel(&t) {
+            Peeled::Cell(u) => {
+                if let Some(ua) = self.ensure_node(&u) {
+                    self.add_edge(addr, ua);
+                }
+            }
+            Peeled::Type(t) => {
+                self.explore(&t);
+                if let Some(n) = self.nodes.get_mut(&addr)
+                    && !n.upper.contains(&t)
+                {
+                    n.upper.push(t);
+                }
+            }
+        }
+    }
+
+    fn replace_upper(&mut self, addr: usize, old: Option<&Type>, new: Type) {
+        self.explore(&new);
+        if let Some(n) = self.nodes.get_mut(&addr) {
+            if let Some(old) = old {
+                n.upper.retain(|u| u != old);
+            }
+            if !n.upper.contains(&new) {
+                n.upper.push(new);
+            }
+        }
+    }
+
+    fn rewrite_types(&mut self, subst: &AHashMap<usize, Type>) {
+        if subst.is_empty() {
+            return;
+        }
+        for n in self.nodes.values_mut() {
+            for t in n.lower.iter_mut() {
+                *t = substitute(t, subst);
+            }
+            for t in n.upper.iter_mut() {
+                *t = substitute(t, subst);
+            }
+        }
+    }
 }
 
 /// How the cells of `t` stand, and the cells that name a variable the
@@ -392,6 +491,32 @@ fn stands(
     })
 }
 
+/// Flatten a union for display, dropping `Array<_>` beside another `Array<T>`
+/// and `List<_>` beside another `List<T>` (an empty collection is already a
+/// value of every collection of the same kind).
+fn flatten_display(members: impl IntoIterator<Item = Type>) -> Type {
+    let flat = Type::flatten_set(members);
+    let Type::Set(ms) = &flat else { return flat };
+    let has_non_empty_arr =
+        ms.iter().any(|m| matches!(m, Type::Array(e) if !matches!(&**e, Type::Bottom)));
+    let has_non_empty_list =
+        ms.iter().any(|m| matches!(m, Type::List(e) if !matches!(&**e, Type::Bottom)));
+    if !has_non_empty_arr && !has_non_empty_list {
+        return flat;
+    }
+    let kept: SmallVec<[Type; 4]> = ms
+        .iter()
+        .filter(|m| {
+            !(has_non_empty_arr
+                && matches!(m, Type::Array(e) if matches!(&**e, Type::Bottom)))
+                && !(has_non_empty_list
+                    && matches!(m, Type::List(e) if matches!(&**e, Type::Bottom)))
+        })
+        .cloned()
+        .collect();
+    Type::flatten_set(kept)
+}
+
 /// `t` with each cell of `subst` replaced by its type, and what that holds
 /// replaced in turn.
 fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
@@ -441,7 +566,7 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
                     Type::Set(ms) => {
                         let mut ms: LPooled<Vec<_>> =
                             Type::cow_slice(ms, |m| go(m, subst, active, memo))?;
-                        Some(Type::flatten_set(ms.drain(..)))
+                        Some(flatten_display(ms.drain(..)))
                     }
                     t => t.cow_children(&mut |c| go(c, subst, active, memo)),
                 };
@@ -457,6 +582,146 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
     go(t, subst, &mut LPooled::take(), &mut LPooled::take()).unwrap_or_else(|| t.clone())
 }
 
+/// Translate a kept upper bound `u` for a standing variable: cells in
+/// `lookup` map to their final variables, implicit `throws` slots not in
+/// `lookup` become `Bottom`, unconstrained covariant-only open cells not
+/// in `lookup` become `Any`, and any remaining non-standing open cell
+/// drops the bound.
+fn translate_bound(
+    u: &Type,
+    lookup: &AHashMap<usize, Type>,
+    aliases: &AHashMap<usize, Type>,
+) -> Option<Type> {
+    fn go(
+        t: &Type,
+        pol: Pol,
+        lookup: &AHashMap<usize, Type>,
+        aliases: &AHashMap<usize, Type>,
+        active: &mut AHashSet<usize>,
+    ) -> Option<Type> {
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if let Some(b) = tv.binding() {
+                    return go(&b, pol, lookup, aliases, active);
+                }
+                if let Some(mapped) = lookup.get(&addr) {
+                    return Some(mapped.clone());
+                }
+                if let Some(aliased) = aliases.get(&addr) {
+                    if !active.insert(addr) {
+                        return None;
+                    }
+                    let r = go(aliased, pol, lookup, aliases, active);
+                    active.remove(&addr);
+                    return r;
+                }
+                match pol {
+                    Pol::Produces => Some(Type::Any),
+                    Pol::Consumes | Pol::Both => None,
+                }
+            }
+            Type::Fn(ft) => {
+                let mut args: LPooled<Vec<FnArgType>> = LPooled::take();
+                for a in ft.args.iter() {
+                    let typ = go(&a.typ, pol.flip(), lookup, aliases, active)?;
+                    let kind = match &a.kind {
+                        FnArgKind::Labeled {
+                            name,
+                            default: Some(crate::typ::DefaultType::Of(d)),
+                        } => {
+                            let d = go(d, pol, lookup, aliases, active)?;
+                            FnArgKind::Labeled {
+                                name: name.clone(),
+                                default: Some(crate::typ::DefaultType::Of(d)),
+                            }
+                        }
+                        k => k.clone(),
+                    };
+                    args.push(FnArgType { kind, typ });
+                }
+                let vargs = match &ft.vargs {
+                    Some(v) => Some(go(v, pol.flip(), lookup, aliases, active)?),
+                    None => None,
+                };
+                let rtype = go(&ft.rtype, pol, lookup, aliases, active)?;
+                let throws = match &ft.throws {
+                    Type::TVar(tv)
+                        if !ft.explicit_throws
+                            && tv.binding().is_none()
+                            && !lookup.contains_key(&tv.cell_addr())
+                            && !aliases.contains_key(&tv.cell_addr()) =>
+                    {
+                        Type::Bottom
+                    }
+                    th => go(th, pol, lookup, aliases, active)?,
+                };
+                Some(Type::Fn(Gc::new(FnType {
+                    args: GcSlice::from_iter(args.drain(..)),
+                    vargs,
+                    rtype,
+                    throws,
+                    explicit_throws: ft.explicit_throws,
+                    quantifiers: ft.quantifiers.clone(),
+                    lambda_ids: ft.lambda_ids.clone(),
+                })))
+            }
+            Type::ByRef(Mutability::Mut, inner) => {
+                let inner = go(inner, Pol::Both, lookup, aliases, active)?;
+                Some(Type::ByRef(Mutability::Mut, Gc::new(inner)))
+            }
+            Type::Abstract { id, params } => {
+                let mut ps: LPooled<Vec<Type>> = LPooled::take();
+                for p in params.iter() {
+                    ps.push(go(p, Pol::Both, lookup, aliases, active)?);
+                }
+                Some(Type::Abstract { id: *id, params: GcSlice::from_iter(ps.drain(..)) })
+            }
+            Type::Set(ms) => {
+                let mut out: LPooled<Vec<Type>> = LPooled::take();
+                for m in ms.iter() {
+                    out.push(go(m, pol, lookup, aliases, active)?);
+                }
+                Some(Type::flatten_set(out.drain(..)))
+            }
+            t => {
+                let mut ok = true;
+                let rebuilt =
+                    t.cow_children(&mut |c| match go(c, pol, lookup, aliases, active) {
+                        Some(r) => Some(r),
+                        None => {
+                            ok = false;
+                            None
+                        }
+                    });
+                ok.then(|| rebuilt.unwrap_or_else(|| t.clone()))
+            }
+        })
+    }
+    let translated = go(u, Pol::Produces, lookup, aliases, &mut LPooled::take())?;
+    match &translated {
+        Type::Any | Type::TVar(_) => None,
+        _ => Some(translated),
+    }
+}
+
+fn call_use_type(u: &Use) -> Option<Type> {
+    let Use::Call { args, out, throws } = u else { return None };
+    let fn_args = GcSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
+        kind: match label {
+            Some(name) => FnArgKind::Labeled { name: name.clone(), default: None },
+            None => FnArgKind::Positional { name: None },
+        },
+        typ: typ.clone(),
+    }));
+    Some(Type::Fn(Gc::new(FnType {
+        args: fn_args,
+        rtype: out.clone(),
+        throws: throws.clone(),
+        ..FnType::default()
+    })))
+}
+
 type Standing = AHashMap<usize, (TVar, Stands)>;
 
 /// What each round of the reading knows.
@@ -465,11 +730,17 @@ struct Reading {
     /// The cells that stand in a type: those it holds, and the declared
     /// variables it names.
     standing: Standing,
+    /// Cells consumed through a kept upper bound of a standing variable.
+    bound_consumes: AHashSet<usize>,
     declared: AHashSet<usize>,
     /// The cells merged into a cell, by the cell.
     merged: AHashMap<usize, SmallVec<[usize; 2]>>,
+    /// Input cells replaced by a variable or concrete type (for `flows_in`).
+    aliases: AHashMap<usize, Type>,
     /// The cells already read as a type.
     read: AHashSet<usize>,
+    /// Cells whose `Use`s have already been incorporated into the reading.
+    expanded_uses: AHashSet<usize>,
 }
 
 impl Reading {
@@ -482,6 +753,69 @@ impl Reading {
             &mut self.declared,
             &mut LPooled::take(),
         );
+        self.refresh_bound_consumes();
+    }
+
+    fn refresh_bound_consumes(&mut self) {
+        self.bound_consumes.clear();
+        let standing: LPooled<Vec<(usize, Stands)>> =
+            self.standing.iter().map(|(a, (_, s))| (*a, *s)).collect();
+        let mut bound_stands: Standing = Standing::default();
+        let mut dummy_decl: AHashSet<usize> = AHashSet::default();
+        for (addr, s) in standing.iter() {
+            if !s.consumes {
+                continue;
+            }
+            let kept = s.produces
+                || self.declared.contains(addr)
+                || self.flows_into_variable(*addr).is_some()
+                || self.has_cyclic_upper(*addr);
+            if !kept {
+                continue;
+            }
+            for u in self.raw_bounds(*addr) {
+                bound_stands.clear();
+                stands(
+                    &u,
+                    Pol::Consumes,
+                    &mut bound_stands,
+                    &mut dummy_decl,
+                    &mut LPooled::take(),
+                );
+                for (b, (_, bs)) in bound_stands.iter() {
+                    if bs.consumes && *b != *addr {
+                        self.bound_consumes.insert(*b);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_aliases(&mut self, subst: &AHashMap<usize, Type>) {
+        if subst.is_empty() {
+            return;
+        }
+        for v in self.aliases.values_mut() {
+            *v = substitute(v, subst);
+        }
+        for (k, v) in subst.iter() {
+            self.aliases.insert(*k, substitute(v, subst));
+        }
+    }
+
+    fn upper_reaches_self(&self, addr: usize, u: &Type) -> bool {
+        let mut reaches = false;
+        open_cells(u, &mut |c| {
+            let ca = c.cell_addr();
+            if ca == addr || self.graph.above(ca).contains(&addr) {
+                reaches = true;
+            }
+        });
+        reaches
+    }
+
+    fn has_cyclic_upper(&self, addr: usize) -> bool {
+        self.raw_bounds(addr).iter().any(|u| self.upper_reaches_self(addr, u))
     }
 
     /// Whether the cell is a variable of the type: a cell that has its own
@@ -489,6 +823,7 @@ impl Reading {
     fn is_variable(&self, addr: usize) -> bool {
         self.declared.contains(&addr)
             || self.standing.get(&addr).is_some_and(|(_, s)| s.consumes)
+            || self.bound_consumes.contains(&addr)
     }
 
     /// What flows into the cell: the lower bounds, and the variables
@@ -502,6 +837,12 @@ impl Reading {
             if !seen.insert(a) {
                 continue;
             }
+            if a != addr
+                && let Some(aliased) = self.aliases.get(&a)
+            {
+                members.push(aliased.clone());
+                continue;
+            }
             let Some(n) = self.graph.nodes.get(&a) else { continue };
             if a != addr && self.is_variable(a) {
                 members.push(Type::TVar(n.cell.clone()));
@@ -512,7 +853,7 @@ impl Reading {
         }
         match members.is_empty() {
             true => None,
-            false => Some(Type::flatten_set(members)),
+            false => Some(flatten_display(members)),
         }
     }
 
@@ -537,8 +878,8 @@ impl Reading {
         None
     }
 
-    /// The one type the cell must fit, where the types of its upper bounds
-    /// and the upper bounds of the cells it flows into agree.
+    /// The one non-cyclic type the cell must fit, where the types of its
+    /// upper bounds and the upper bounds of the cells it flows into agree.
     fn fits(&self, addr: usize) -> Option<Type> {
         let mut found: SmallVec<[Type; 2]> = SmallVec::new();
         for a in self.graph.above(addr).iter() {
@@ -550,20 +891,20 @@ impl Reading {
             }
         }
         match &found[..] {
-            [one] => Some(one.clone()),
+            [one] if !self.upper_reaches_self(addr, one) => Some(one.clone()),
             _ => None,
         }
     }
 
-    /// The bounds a variable standing for the cell carries.
-    fn bounds(&self, addr: usize) -> SmallVec<[Type; 2]> {
+    /// All non-TVar upper bounds of the cell and of the cells merged into it.
+    fn raw_bounds(&self, addr: usize) -> SmallVec<[Type; 2]> {
         let mut found: SmallVec<[Type; 2]> = SmallVec::new();
         let own = self.merged.get(&addr).map(|m| &m[..]).unwrap_or(&[]);
         for start in std::iter::once(addr).chain(own.iter().copied()) {
             for a in self.graph.above(start).iter() {
                 let Some(n) = self.graph.nodes.get(a) else { continue };
                 for u in n.upper.iter() {
-                    if !u.has_unbound() && !found.contains(u) {
+                    if !found.contains(u) {
                         found.push(u.clone())
                     }
                 }
@@ -572,8 +913,460 @@ impl Reading {
         found
     }
 
+    fn pat_type(&mut self, p: &Pat, level: Level) -> Option<Type> {
+        ensure_sufficient(|| match p {
+            Pat::Whole(_, sub) => self.pat_type(sub, level),
+            Pat::Any(Some(v)) => match peel(&Type::TVar(v.clone())) {
+                Peeled::Cell(c) => {
+                    self.graph.ensure_node(&c);
+                    Some(Type::TVar(c))
+                }
+                Peeled::Type(t) => Some(t),
+            },
+            Pat::Any(None) => None,
+            Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
+            Pat::Test(test_t, sub) => {
+                let inner = match sub.as_ref() {
+                    Pat::Whole(_, inner) => inner.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    Pat::Any(None) => Some(test_t.clone()),
+                    Pat::Any(Some(v)) => {
+                        let atomic_prim =
+                            matches!(test_t, Type::Primitive(p) if p.len() == 1);
+                        if atomic_prim {
+                            if let Some(addr) = self.graph.ensure_node(v) {
+                                self.graph.add_lower(addr, test_t.clone());
+                            }
+                            Some(test_t.clone())
+                        } else {
+                            match peel(&Type::TVar(v.clone())) {
+                                Peeled::Cell(c) => {
+                                    if let Some(addr) = self.graph.ensure_node(&c) {
+                                        self.graph.add_upper(addr, test_t.clone());
+                                    }
+                                    Some(Type::TVar(c))
+                                }
+                                Peeled::Type(t) => Some(t),
+                            }
+                        }
+                    }
+                    _ => self.pat_type(inner, level).or_else(|| Some(test_t.clone())),
+                }
+            }
+            Pat::Tuple(all, ps) => {
+                let parts: GcSlice<Type> = GcSlice::from_iter(
+                    ps.iter().map(|p| self.pat_type(p, level).unwrap_or(Type::Any)),
+                );
+                let tup = Type::Tuple(parts);
+                if let Some(v) = all
+                    && let Some(addr) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(addr, tup.clone());
+                }
+                Some(tup)
+            }
+            Pat::Variant(all, tag, ps) => {
+                let parts: GcSlice<Type> = GcSlice::from_iter(
+                    ps.iter().map(|p| self.pat_type(p, level).unwrap_or(Type::Any)),
+                );
+                let vtyp = Type::Variant(tag.clone(), parts, WrittenAt::default());
+                if let Some(v) = all
+                    && let Some(addr) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(addr, vtyp.clone());
+                }
+                Some(vtyp)
+            }
+            Pat::Struct(all, fs, true) => {
+                let parts: GcSlice<(ArcStr, Type, WrittenAt)> =
+                    GcSlice::from_iter(fs.iter().map(|(n, p)| {
+                        (
+                            n.clone(),
+                            self.pat_type(p, level).unwrap_or(Type::Any),
+                            WrittenAt::default(),
+                        )
+                    }));
+                let styp = Type::Struct(parts);
+                if let Some(v) = all
+                    && let Some(addr) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(addr, styp.clone());
+                }
+                Some(styp)
+            }
+            Pat::Struct(_, _, false) | Pat::Abs(..) => None,
+            Pat::Or(ps) => {
+                let ts: Option<SmallVec<[Type; 4]>> =
+                    ps.iter().map(|p| self.pat_type(p, level)).collect();
+                ts.map(Type::flatten_set)
+            }
+            Pat::Elems { all, list, elems, open } => {
+                let slice = open.as_ref().and_then(|o| o.as_ref());
+                Some(self.elems_pat_type(all.as_ref(), *list, elems, slice, level))
+            }
+            Pat::ElemsPrefix { all, list, elems, tail } => Some(self.elems_pat_type(
+                all.as_ref(),
+                *list,
+                elems,
+                tail.as_ref(),
+                level,
+            )),
+            Pat::ElemsSuffix { all, list, head, elems } => Some(self.elems_pat_type(
+                all.as_ref(),
+                *list,
+                elems,
+                head.as_ref(),
+                level,
+            )),
+        })
+    }
+
+    fn elems_pat_type(
+        &mut self,
+        all: Option<&TVar>,
+        list: bool,
+        elems: &[Pat],
+        slice: Option<&TVar>,
+        level: Level,
+    ) -> Type {
+        let wrap = |elem: Type| match list {
+            true => Type::List(Gc::new(elem)),
+            false => Type::Array(Gc::new(elem)),
+        };
+        if elems.is_empty() && all.is_none() && slice.is_none() {
+            return wrap(Type::Bottom);
+        }
+        let mut elem_types: SmallVec<[Type; 2]> = SmallVec::new();
+        let mut elem_cells: SmallVec<[TVar; 2]> = SmallVec::new();
+        let mut has_wildcard = false;
+        for p in elems {
+            match p {
+                Pat::Any(Some(v)) => match peel(&Type::TVar(v.clone())) {
+                    Peeled::Cell(c) => elem_cells.push(c),
+                    Peeled::Type(t) => elem_types.push(t),
+                },
+                Pat::Any(None) => has_wildcard = true,
+                _ => elem_types.push(self.pat_type(p, level).unwrap_or(Type::Any)),
+            }
+        }
+        let elem = if !elem_types.is_empty() {
+            let mut all_elems = elem_types;
+            for c in elem_cells.iter() {
+                self.graph.ensure_node(c);
+                all_elems.push(Type::TVar(c.clone()));
+            }
+            if has_wildcard {
+                all_elems.push(Type::Any);
+            }
+            Type::flatten_set(all_elems)
+        } else if !elem_cells.is_empty() || all.is_some() || slice.is_some() {
+            let e = match elem_cells.first() {
+                Some(first) => first.clone(),
+                None => {
+                    let tv = TVar::default();
+                    tv.set_level(level);
+                    tv
+                }
+            };
+            if let Some(ea) = self.graph.ensure_node(&e) {
+                for c in elem_cells.iter().skip(1) {
+                    if let Some(ca) = self.graph.ensure_node(c) {
+                        self.graph.add_edge(ea, ca);
+                    }
+                }
+            }
+            Type::TVar(e)
+        } else {
+            Type::Any
+        };
+        let whole = wrap(elem.clone());
+        for holder in [slice, all].into_iter().flatten() {
+            if let Some(ha) = self.graph.ensure_node(holder) {
+                self.graph.add_lower(ha, whole.clone());
+                if let Type::TVar(e) = &elem
+                    && let Some(ea) = self.graph.ensure_node(e)
+                {
+                    let mut inner_uppers: SmallVec<[Type; 2]> = SmallVec::new();
+                    for a in self.graph.above(ha).iter() {
+                        if let Some(n) = self.graph.nodes.get(a) {
+                            for u in n.upper.iter() {
+                                match (list, u) {
+                                    (false, Type::Array(t)) | (true, Type::List(t)) => {
+                                        inner_uppers.push((**t).clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for u in inner_uppers {
+                        self.graph.add_upper(ea, u);
+                    }
+                }
+            }
+        }
+        whole
+    }
+
+    fn template_type(&mut self, tmpl: &Template, level: Level) -> Option<Type> {
+        let mut arm_types: SmallVec<[Type; 4]> = SmallVec::new();
+        for arm in tmpl.arms() {
+            arm_types.push(self.pat_type(&arm.pat, level)?);
+        }
+        if arm_types.is_empty() {
+            return None;
+        }
+        // Merge bare element variable arrays/lists from separate arms of the
+        // same select into one element variable (`[a, b] => .., [a] => ..`).
+        let mut arr_rep: Option<usize> = None;
+        let mut list_rep: Option<usize> = None;
+        let mut merged: SmallVec<[Type; 4]> = SmallVec::new();
+        for t in arm_types {
+            match &t {
+                Type::Array(inner) => match peel(inner) {
+                    Peeled::Cell(c) => match arr_rep {
+                        Some(rep) => {
+                            if let Some(ca) = self.graph.ensure_node(&c) {
+                                self.graph.add_edge(rep, ca);
+                            }
+                        }
+                        None => {
+                            arr_rep = self.graph.ensure_node(&c);
+                            merged.push(t);
+                        }
+                    },
+                    Peeled::Type(_) => merged.push(t),
+                },
+                Type::List(inner) => match peel(inner) {
+                    Peeled::Cell(c) => match list_rep {
+                        Some(rep) => {
+                            if let Some(ca) = self.graph.ensure_node(&c) {
+                                self.graph.add_edge(rep, ca);
+                            }
+                        }
+                        None => {
+                            list_rep = self.graph.ensure_node(&c);
+                            merged.push(t);
+                        }
+                    },
+                    Peeled::Type(_) => merged.push(t),
+                },
+                _ => merged.push(t),
+            }
+        }
+        Some(flatten_display(merged))
+    }
+
+    fn connect_pat_from_type(&mut self, p: &Pat, t: &Type) {
+        ensure_sufficient(|| match (p, t) {
+            (Pat::Whole(_, sub), t) => self.connect_pat_from_type(sub, t),
+            (Pat::Any(Some(v)), t) => {
+                if let Some(va) = self.graph.ensure_node(v) {
+                    self.graph.add_lower(va, t.clone());
+                }
+            }
+            (Pat::Test(_, sub), t) => self.connect_pat_from_type(sub, t),
+            (Pat::Or(ps), t) => {
+                for sub in ps {
+                    self.connect_pat_from_type(sub, t);
+                }
+            }
+            (p, Type::Set(ms)) => {
+                for m in ms.iter() {
+                    self.connect_pat_from_type(p, m);
+                }
+            }
+            (Pat::Tuple(all, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+                if let Some(v) = all
+                    && let Some(va) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(va, t.clone());
+                }
+                for (sub, mt) in ps.iter().zip(ts.iter()) {
+                    self.connect_pat_from_type(sub, mt);
+                }
+            }
+            (Pat::Variant(all, tag, ps), Type::Variant(ttag, ts, _))
+                if tag == ttag && ps.len() == ts.len() =>
+            {
+                if let Some(v) = all
+                    && let Some(va) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(va, t.clone());
+                }
+                for (sub, mt) in ps.iter().zip(ts.iter()) {
+                    self.connect_pat_from_type(sub, mt);
+                }
+            }
+            (Pat::Struct(all, fs, _), Type::Struct(ts)) => {
+                if let Some(v) = all
+                    && let Some(va) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(va, t.clone());
+                }
+                for (name, sub) in fs {
+                    if let Some((_, mt, _)) = ts.iter().find(|(n, _, _)| n == name) {
+                        self.connect_pat_from_type(sub, mt);
+                    }
+                }
+            }
+            (Pat::Elems { all, list: false, elems, open }, Type::Array(elem)) => {
+                for h in [all.as_ref(), open.as_ref().and_then(|o| o.as_ref())]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(ha) = self.graph.ensure_node(h) {
+                        self.graph.add_lower(ha, t.clone());
+                    }
+                }
+                for sub in elems {
+                    self.connect_pat_from_type(sub, elem);
+                }
+            }
+            (Pat::ElemsPrefix { all, list: false, elems, tail }, Type::Array(elem))
+            | (
+                Pat::ElemsSuffix { all, list: false, head: tail, elems },
+                Type::Array(elem),
+            ) => {
+                for h in [all.as_ref(), tail.as_ref()].into_iter().flatten() {
+                    if let Some(ha) = self.graph.ensure_node(h) {
+                        self.graph.add_lower(ha, t.clone());
+                    }
+                }
+                for sub in elems {
+                    self.connect_pat_from_type(sub, elem);
+                }
+            }
+            (Pat::Elems { all, list: true, elems, open }, Type::List(elem)) => {
+                for h in [all.as_ref(), open.as_ref().and_then(|o| o.as_ref())]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(ha) = self.graph.ensure_node(h) {
+                        self.graph.add_lower(ha, t.clone());
+                    }
+                }
+                for sub in elems {
+                    self.connect_pat_from_type(sub, elem);
+                }
+            }
+            (Pat::ElemsPrefix { all, list: true, elems, tail }, Type::List(elem))
+            | (
+                Pat::ElemsSuffix { all, list: true, head: tail, elems },
+                Type::List(elem),
+            ) => {
+                for h in [all.as_ref(), tail.as_ref()].into_iter().flatten() {
+                    if let Some(ha) = self.graph.ensure_node(h) {
+                        self.graph.add_lower(ha, t.clone());
+                    }
+                }
+                for sub in elems {
+                    self.connect_pat_from_type(sub, elem);
+                }
+            }
+            _ => {}
+        })
+    }
+
+    /// Expand standing consuming cells that carry `Use::Routed` or `Use::Call`
+    /// before producers are read so pattern binders and call returns stand in
+    /// the signature.
+    fn expand_uses(&mut self, subst: &mut AHashMap<usize, Type>) -> bool {
+        let mut changed = false;
+        let candidates: LPooled<Vec<(usize, TVar, Stands)>> = self
+            .standing
+            .iter()
+            .filter(|(a, (_, s))| {
+                s.consumes && !self.read.contains(*a) && !self.expanded_uses.contains(*a)
+            })
+            .map(|(a, (c, s))| (*a, c.clone(), *s))
+            .collect();
+        for (addr, cell, s) in candidates.iter() {
+            let uses = bounds::cell_uses(cell);
+            if uses.is_empty() {
+                continue;
+            }
+            let level = cell.level();
+            let mut routed: SmallVec<[&Template; 2]> = SmallVec::new();
+            let mut calls: SmallVec<[Type; 1]> = SmallVec::new();
+            for u in uses.iter() {
+                match u {
+                    Use::Routed(_, tmpl) => routed.push(tmpl),
+                    u => {
+                        if let Some(ft) = call_use_type(u) {
+                            calls.push(ft);
+                        }
+                    }
+                }
+            }
+            if routed.is_empty() && calls.is_empty() {
+                continue;
+            }
+            self.expanded_uses.insert(*addr);
+            let consumer_only = !s.produces
+                && !self.declared.contains(addr)
+                && self.flows_into_variable(*addr).is_none();
+            if let Some((first, rest)) = routed.split_first() {
+                if let Some(pt) = self.template_type(first, level) {
+                    for extra in rest {
+                        for arm in extra.arms() {
+                            self.connect_pat_from_type(&arm.pat, &pt);
+                        }
+                    }
+                    let erased = bounds::admitted(first.arms());
+                    if consumer_only && !self.upper_reaches_self(*addr, &pt) {
+                        subst.insert(*addr, pt);
+                        self.read.insert(*addr);
+                    } else {
+                        self.graph.replace_upper(*addr, erased.as_ref(), pt);
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            if let [ft] = &calls[..] {
+                if consumer_only && !self.upper_reaches_self(*addr, ft) {
+                    subst.insert(*addr, ft.clone());
+                    self.read.insert(*addr);
+                } else {
+                    self.graph.add_upper(*addr, ft.clone());
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Expand consumer-only cells whose upper bound introduces open cells
+    /// (e.g. `f: fn('a) -> 'b`) before producers are read.
+    fn expand_open_consumers(&mut self, subst: &mut AHashMap<usize, Type>) {
+        let consumers: LPooled<Vec<usize>> = self
+            .standing
+            .iter()
+            .filter(|(a, (_, s))| {
+                !s.produces
+                    && !self.declared.contains(*a)
+                    && !self.read.contains(*a)
+                    && self.flows_into_variable(**a).is_none()
+            })
+            .map(|(a, _)| *a)
+            .collect();
+        for a in consumers.iter() {
+            if let Some(fit) = self.fits(*a) {
+                let mut has_open = false;
+                open_cells(&fit, &mut |_| has_open = true);
+                if has_open {
+                    subst.insert(*a, fit);
+                    self.read.insert(*a);
+                }
+            }
+        }
+    }
+
     /// The cells of the type that flow into one `Singleton` cell are one
-    /// variable.
+    /// variable, or its one concrete type where one flows in.
     fn merge_singletons(&mut self, subst: &mut AHashMap<usize, Type>) {
         let singles: LPooled<Vec<usize>> = self
             .graph
@@ -583,14 +1376,42 @@ impl Reading {
             .map(|(a, _)| *a)
             .collect();
         for s in singles.iter() {
-            let mut into: SmallVec<[usize; 4]> = self
-                .graph
-                .below(*s)
+            let below = self.graph.below(*s);
+            let mut concrete: SmallVec<[Type; 2]> = SmallVec::new();
+            for a in below.iter() {
+                if let Some(n) = self.graph.nodes.get(a) {
+                    for l in n.lower.iter() {
+                        if !matches!(l, Type::Bottom) && !concrete.contains(l) {
+                            concrete.push(l.clone());
+                        }
+                    }
+                }
+            }
+            if !concrete.is_empty() {
+                let flat = Type::flatten_set(concrete);
+                if !matches!(flat, Type::Set(_) | Type::Bottom) {
+                    for a in below.iter() {
+                        if self.declared.contains(a)
+                            || subst.contains_key(a)
+                            || self.aliases.contains_key(a)
+                            || self.upper_reaches_self(*a, &flat)
+                        {
+                            continue;
+                        }
+                        subst.insert(*a, flat.clone());
+                    }
+                    continue;
+                }
+            }
+            let mut into: SmallVec<[usize; 4]> = below
                 .iter()
                 .copied()
-                .filter(|a| self.standing.contains_key(a) && !subst.contains_key(a))
+                .filter(|a| {
+                    (self.standing.contains_key(a) || self.bound_consumes.contains(a))
+                        && !subst.contains_key(a)
+                })
                 .collect();
-            into.sort_by_key(|a| !self.declared.contains(a));
+            into.sort_by_key(|a| (!self.declared.contains(a), *a));
             if let [rep, rest @ ..] = &into[..] {
                 let Some(cell) = self.graph.nodes.get(rep).map(|n| n.cell.clone()) else {
                     continue;
@@ -633,6 +1454,9 @@ impl Reading {
     /// once no consumer's reading can bring a variable that does.
     fn empty_producers(&mut self, top: Option<usize>, subst: &mut AHashMap<usize, Type>) {
         for a in self.producers(subst).iter() {
+            if self.bound_consumes.contains(a) {
+                continue;
+            }
             let r = match top == Some(*a) {
                 true => self.fits(*a).unwrap_or(Type::Bottom),
                 false => Type::Bottom,
@@ -676,39 +1500,20 @@ impl Type {
     /// This type with its open cells read by the bounds they hold
     /// ([the module](self)); `held` are the cells of the definition the
     /// type is shown in, which stand for themselves.
-    // CR claude for claude: [bug/medium] The type shown for an inferred function can be
-    // one the check does not honour: the parts of a parameter that a select pattern
-    // binds are shown as `Any`, and the result loses the variable that ties it to them.
-    // REPL at de62fb262 (the `-:` line; the language server's hover prints through the
-    // same `display_type`):
-    //    let k = |s| select s { `A(w) => w + 1, `B(v) => v }
-    // is shown as fn(s: [`A(Any), `B(Any)]) -> i64, yet k(`A("s")) is refused (i64 does
-    // not contain string) and k(`B("s")) is a string: `let x: i64 = k(`B("s"))` is
-    // refused.
-    //    let t = |s| select s { (a, b) => a }     shown fn(s: (Any, Any)) -> _
-    //    let i = |s| select s { `B(v) => v }      shown fn(s: `B(Any)) -> _
-    // give a result of `_`, the type with no values, to functions that return a part of
-    // their argument.
-    //    let area = |s| select s { `Circle(r) => 3.14 * r * r, `Rect(w, h) => w * h }
-    // is shown with `-> f64`, while area(`Rect(2, 3)) is [i64, f64]: `let x: f64 =
-    // area(`Rect(2, 3))` is refused. Without the select the same body reads right: `|w,
-    // h| w * h` is fn<'a: Number + Singleton>(w: 'a, h: 'a) -> 'a. Also `|x| x(x)` is
-    // shown as fn(x: fn('a) -> 'b) -> 'b, and f(|y| y) is refused as an infinite type.
-    // Not traced to a line: the cells a select's pattern binds in an unannotated
-    // parameter are where the reading goes wrong. Fix: a variable that stands on both
-    // sides of the arrow is kept and named, and a part read as a bound shows the bound
-    // the check enforces; pin the four as REPL transcripts. (paper-08)
     pub fn read_off(&self, held: &[TVar]) -> Type {
         let mut reading = Reading {
             graph: Graph::default(),
             standing: Standing::default(),
+            bound_consumes: AHashSet::default(),
             declared: held
                 .iter()
                 .filter_map(TVar::open_cell)
                 .map(|c| c.cell_addr())
                 .collect(),
             merged: AHashMap::default(),
+            aliases: AHashMap::default(),
             read: AHashSet::default(),
+            expanded_uses: AHashSet::default(),
         };
         reading.stands(self);
         if reading.standing.is_empty() {
@@ -716,7 +1521,9 @@ impl Type {
         }
         reading.graph.explore(self);
         let alias = reading.graph.merge_cycles(&reading.declared);
+        reading.record_aliases(&alias);
         let mut cur = substitute(self, &alias);
+        reading.graph.rewrite_types(&alias);
         let top = match &bound_of(&cur) {
             Type::TVar(tv) => Some(tv.cell_addr()),
             _ => None,
@@ -724,34 +1531,63 @@ impl Type {
         for _ in 0..ROUNDS {
             reading.stands(&cur);
             let mut subst: AHashMap<usize, Type> = AHashMap::default();
-            reading.merge_singletons(&mut subst);
-            reading.read_producers(&mut subst);
-            if subst.is_empty() {
-                reading.read_consumers(&mut subst);
+            let mut record_as_alias = false;
+            let uses_changed = reading.expand_uses(&mut subst);
+            if subst.is_empty() && !uses_changed {
+                reading.expand_open_consumers(&mut subst);
             }
-            if subst.is_empty() {
+            if subst.is_empty() && !uses_changed {
+                reading.merge_singletons(&mut subst);
+                record_as_alias = !subst.is_empty();
+            }
+            if subst.is_empty() && !uses_changed {
+                reading.read_producers(&mut subst);
+            }
+            if subst.is_empty() && !uses_changed {
+                reading.read_consumers(&mut subst);
+                record_as_alias = !subst.is_empty();
+            }
+            if subst.is_empty() && !uses_changed {
                 reading.empty_producers(top, &mut subst);
             }
-            if subst.is_empty() {
+            if subst.is_empty() && !uses_changed {
                 break;
             }
+            if record_as_alias {
+                reading.record_aliases(&subst);
+            }
             cur = substitute(&cur, &subst);
+            reading.graph.rewrite_types(&subst);
             reading.graph.explore(&cur);
             let alias = reading.graph.merge_cycles(&reading.declared);
+            reading.record_aliases(&alias);
             cur = substitute(&cur, &alias);
+            reading.graph.rewrite_types(&alias);
         }
         reading.stands(&cur);
         let mut variables: AHashMap<usize, Type> = AHashMap::default();
+        let mut lookup: AHashMap<usize, Type> = AHashMap::default();
+        let mut created: LPooled<Vec<(usize, TVar)>> = LPooled::take();
         for (addr, (cell, _)) in reading.standing.iter() {
-            if reading.declared.contains(addr) || !cell.is_open() {
+            if reading.declared.contains(addr) {
+                lookup.insert(*addr, Type::TVar(cell.clone()));
+                continue;
+            }
+            if !cell.is_open() {
                 continue;
             }
             let var = TVar::default();
             var.set_level(cell.level());
-            for b in reading.bounds(*addr) {
-                var.add_cell_constraint(b)
+            variables.insert(*addr, Type::TVar(var.clone()));
+            lookup.insert(*addr, Type::TVar(var.clone()));
+            created.push((*addr, var));
+        }
+        for (addr, var) in created.drain(..) {
+            for u in reading.raw_bounds(addr) {
+                if let Some(b) = translate_bound(&u, &lookup, &reading.aliases) {
+                    var.add_cell_constraint(b)
+                }
             }
-            variables.insert(*addr, Type::TVar(var));
         }
         substitute(&cur, &variables)
     }

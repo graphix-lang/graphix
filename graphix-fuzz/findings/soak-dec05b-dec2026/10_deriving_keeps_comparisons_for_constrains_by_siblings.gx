@@ -1,3 +1,4 @@
+// expect: reject
 // `instantiate_into` preserves `Left::Compared` during `deriving` so
 // `constrains_by_siblings` treats comparison join cells identically to the
 // check, while `judge` still skips re-judging comparisons during `deriving`.

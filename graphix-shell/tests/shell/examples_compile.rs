@@ -767,3 +767,25 @@ async fn book_fences_check() -> Result<()> {
     );
     Ok(())
 }
+
+/// Inferred functions that match an unannotated parameter or apply a
+/// parameter to itself show the types and bounds the check enforces.
+#[tokio::test(flavor = "multi_thread")]
+async fn inferred_select_and_self_apply_repl_transcript() -> Result<()> {
+    let mut repl = Repl::new().await?;
+    repl.transcript(
+        r#"
+〉let k = |s| select s { `A(w) => w + 1, `B(v) => v }
+-: fn(s: [`A(i64), `B('a)]) -> [i64, 'a]
+〉let t = |s| select s { (a, b) => a }
+-: fn(s: ('a, 'b)) -> 'a
+〉let i = |s| select s { `B(v) => v }
+-: fn(s: `B('a)) -> 'a
+〉let area = |s| select s { `Circle(r) => 3.14 * r * r, `Rect(w, h) => w * h }
+-: fn<'a: Number + Singleton>(s: [`Circle(f64), `Rect('a, 'a)]) -> [f64, 'a]
+〉let self_apply = |x| x(x)
+-: fn<'a: fn('a) -> 'b>(x: 'a) -> 'b
+"#,
+    )
+    .await
+}

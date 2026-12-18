@@ -449,7 +449,7 @@ pub(crate) fn probes_with_types(
     {
         let mut sites = Vec::new();
         for i in 0..stmts.len().saturating_sub(2) {
-            if permutable(&stmts[i], &stmts[i + 1], &open) {
+            if permutable(&stmts[i], &stmts[i + 1]) {
                 sites.push(i);
             }
         }
@@ -832,7 +832,7 @@ pub(crate) struct StmtNames {
     /// doesn't enumerate — treat as unknown and disqualify.
     bound: Option<Vec<ArcStr>>,
     pub(crate) refs: HashSet<String>,
-    connects: bool,
+    writes: HashSet<String>,
     glob_use: bool,
 }
 
@@ -876,7 +876,7 @@ pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
         _ => Some(Vec::new()),
     };
     let mut refs = HashSet::new();
-    let mut connects = false;
+    let mut writes = HashSet::new();
     let mut glob_use = false;
     e.fold((), &mut |(), n| match &n.kind {
         ExprKind::Ref { name } => {
@@ -893,7 +893,20 @@ pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
             }
             refs.insert(s);
         }
-        ExprKind::Connect { .. } => connects = true,
+        ExprKind::Connect { name, .. } => {
+            let s = name.to_string();
+            for sep in ["::", "/"] {
+                if let Some((first, _)) = s.split_once(sep) {
+                    let first = first.trim_start_matches('/');
+                    if !first.is_empty() {
+                        refs.insert(first.to_string());
+                        writes.insert(first.to_string());
+                    }
+                }
+            }
+            refs.insert(s.clone());
+            writes.insert(s);
+        }
         ExprKind::Use { names, .. } => {
             collect_use_items(names, &mut refs, &mut glob_use);
         }
@@ -910,7 +923,7 @@ pub(crate) fn stmt_names(e: &Expr) -> StmtNames {
         },
         _ => (),
     });
-    StmtNames { bound, refs, connects, glob_use }
+    StmtNames { bound, refs, writes, glob_use }
 }
 
 /// Each open name and the cells of open lets it reaches.
@@ -951,21 +964,7 @@ fn cells_of(open: &Open, refs: &HashSet<String>) -> HashSet<String> {
     refs.iter().filter_map(|r| open.get(r)).flatten().cloned().collect()
 }
 
-// CR claude for claude: [test-gap/medium] The statement-exchange probe skips, by
-// construction, exchanges where the check is known to depend on statement order. This
-// refuses to swap a `Connect`, and two statements that read the same open `let`
-// (`cells_of(..).is_disjoint`), on the reasoning in `open_lets` that 'their first
-// reader decides them', which is the property under test. So it cannot generate
-// (paper-02), two annotated readers of one `json::read` result exchanged, or
-// (paper-03), a connect moved above a call. (paper-04) is an exchange it allows, `let y
-// = never();` with `let x = json::read("1")$;`, and no soak round reported it, so the
-// generator does not write that shape (a type-directed read that flows into a cell a
-// select reads). A flip under stmt-permute is graded as expected and filed for triage,
-// not as a bug. Fix: add the three pairs as must-agree pins now; once they agree, let
-// the probe swap two readers of an open let and move a connect past a statement that
-// does not write its target, teach the generator the shape of (paper-04), and grade a
-// flip there as a finding. (paper-07)
-fn permutable(a: &Expr, b: &Expr, open: &Open) -> bool {
+fn permutable(a: &Expr, b: &Expr) -> bool {
     let kind_ok = |e: &Expr| {
         !matches!(
             e.kind,
@@ -975,7 +974,6 @@ fn permutable(a: &Expr, b: &Expr, open: &Open) -> bool {
                 | ExprKind::TypeDef(_)
                 | ExprKind::Trait(_)
                 | ExprKind::Impl(_)
-                | ExprKind::Connect { .. }
                 | ExprKind::Catch(_)
         )
     };
@@ -987,16 +985,14 @@ fn permutable(a: &Expr, b: &Expr, open: &Open) -> bool {
     let (Some(ba), Some(bb)) = (&na.bound, &nb.bound) else {
         return false;
     };
-    !na.connects
-        && !nb.connects
-        && !na.glob_use
+    !na.glob_use
         && !nb.glob_use
+        && na.writes.is_disjoint(&nb.writes)
         && ba.iter().all(|n| {
             let n = n.to_string();
             !nb.refs.contains(&n) && !bb.iter().any(|m| m.as_str() == n)
         })
         && bb.iter().all(|n| !na.refs.contains(&n.to_string()))
-        && cells_of(open, &na.refs).is_disjoint(&cells_of(open, &nb.refs))
 }
 
 /// Does this subtree introduce names the enclosing statement list can

@@ -10179,7 +10179,7 @@ run!(
   let f = |s| select s { ([a], [b], c) => 0, ([a, ..], [], c) => 1, ([], [b, ..], c) => 2 };
   f(([1], [2], 3))
 }"#,
-    refused("missing match cases: nothing matches (Array<i64>, Array<i64>, i64) (2:22)");
+    refused("missing match cases: nothing matches [(Array<i64>, [], i64), ([_, ..], [_, ..], i64), ([_, ..], [_, _, ..], i64)] (2:22)");
     FuseExpect::None
 );
 // Over a parameter written with two variables, a slice arm's element cells
@@ -20006,7 +20006,7 @@ run!(
     let wrap = |#w = ({ let a = |_: i64| f; a(0) })(0), z: i64| z;
     wrap(0)
 }"#,
-    is(Value::I64(0));
+    refused("must be Ordered here");
     FuseExpect::None
 );
 

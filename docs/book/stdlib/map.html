@@ -246,10 +246,10 @@ val exists: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool 
 val count: fn&lt;'k: Ordered&gt;(m: Map&lt;'k, 'v&gt;, f: fn(v: 'v) -&gt; bool throws 'e) -&gt; i64 throws 'e;
 
 /// the sum of the values of m: zero where there is none
-val sum: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+val sum: fn&lt;'k: Ordered, 'v: Concrete + Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
 
 /// the product of the values of m: one where there is none
-val product: fn&lt;'k: Ordered, 'v: Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
+val product: fn&lt;'k: Ordered, 'v: Concrete + Number + Singleton&gt;(m: Map&lt;'k, 'v&gt;) -&gt; 'v;
 
 /// the least value of m: null where there is none
 val min: fn&lt;'k: Ordered, 'v: Ordered&gt;(m: Map&lt;'k, 'v&gt;) -&gt; Option&lt;'v&gt;;

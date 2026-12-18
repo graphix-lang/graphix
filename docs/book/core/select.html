@@ -255,13 +255,14 @@ unchanged. The select consults the guards of the arms it tries, top down,
 up to the one it takes; a new value read by a guard below the taken arm
 changes nothing. If you want updates only when the
 value actually changes, wrap the argument (or the whole select) in <code>uniq</code>.</p>
-<p>A guard runs on every run of the select where its arm's pattern matches
-the argument, whichever arm is taken: in <code>-1 =&gt; 0, n if check(n)? =&gt; n</code>,
-<code>check(-1)</code> is called. Where the pattern does not match, the guard
-sleeps as an arm does, and like an arm it is entered with no event. So
-keep raises, effects and stateful builtins out of guards: a <code>uniq(enabled)</code>
-in a guard has no value until <code>enabled</code> fires, and a guard with no value
-leaves the select with none. Bind it outside instead: <code>let en = uniq(enabled); select key { k if en =&gt; .. }</code>.</p>
+<p>Guards run top-down, only when the chain reaches their arm and the arm's
+pattern matches the argument: in <code>-1 =&gt; 0, n if check(n)? =&gt; n</code>, <code>-1</code>
+matches arm 0 and <code>check(-1)</code> is not called. When an earlier arm takes
+the value or the pattern does not match, the guard sleeps as an arm does,
+and like an arm it is entered with no event. So keep raises, effects and
+stateful builtins out of guards: a <code>uniq(enabled)</code> in a guard has no
+value until <code>enabled</code> fires, and a guard with no value leaves the select
+with none. Bind it outside instead: <code>let en = uniq(enabled); select key { k if en =&gt; .. }</code>.</p>
 <h2 id="matching-types"><a class="header" href="#matching-types">Matching Types</a></h2>
 <p>A type test binds only the part of the argument's type that reaches the arm
 and passes the test. For an argument of type <code>[i64, string]</code>, <code>Number as n</code>

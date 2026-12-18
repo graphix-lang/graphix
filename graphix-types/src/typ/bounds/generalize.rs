@@ -653,7 +653,7 @@ impl Solving {
     fn reaches_kept_below(
         v: &TVar,
         kept: &Cells,
-        late: &[(TVar, TVar)],
+        late_idx: &AHashMap<usize, usize>,
         depth: u32,
     ) -> bool {
         if kept.met.is_empty() {
@@ -671,7 +671,7 @@ impl Solving {
                     || quantified(&u)
                     || u.level().is_generic()
                     || u.level().depth() <= depth
-                    || late.iter().any(|(q, _)| q.same_cell(&u))
+                    || late_idx.contains_key(&u.cell_addr())
                 {
                     continue;
                 }
@@ -692,39 +692,24 @@ impl Solving {
     /// or shallower that decides it. What such a cell gives in turn is given
     /// as late, except where it flows directly into a bare variable of the
     /// scheme (`kept`) or a cell fed by one, which stays at its own depth.
-    // CR claude for claude: [perf/high] The check is superlinear, near cubic, in the
-    // number of generic definitions that leave a use to their instances. This runs at
-    // every definition's close and walks `self.with_uses`, every cell of the whole
-    // check that ever had a use (the list shrinks only when a trial is undone), so a
-    // close collects an entry for every use the definitions before it left open, and
-    // `push_late` dedups each by a linear `find` over what it has collected. Repro: N
-    // copies of
-    //    let fN = |r| r.id; let rN = fN({id: 1});
-    // (paper/tools/cost.py writes them), `graphix --no-cache --check`, user-mode
-    // instructions. Quick build at 7eb0c1084: 4,855 M at N=200 and 28,471 M at N=400,
-    // of which 878 M is the empty program; the build of 12-01 takes 853 M and 973 M.
-    // Debug build at de62fb262: 2,297 M, 6,993 M and 40,217 M at N=100, 200 and 400
-    // over 1,363 M for the empty program, six to seven times more for each doubling. A
-    // 1,201-line file of ordinary definitions (200 blocks from the same script) checks
-    // in 29.6 s, against 0.25 s on 12-01. Bisected (paper/tools/bisect.sh) to two
-    // commits of 12-05: c240f06bc takes N=400 from 1.2 to 13.2 billion, c6d1cc3a3 from
-    // 13.2 to 26.0. perf at N=400 has 92% of the samples under this function, 85% in
-    // `TVar::cell_addr` called from `push_late` (paper/data/profile-400-copies.txt).
-    // Nothing in the gate measures the check's cost against a program with many
-    // top-level definitions, so no test noticed; the book's examples cost 8% more than
-    // on 12-01. Fix: make a close's cost depend on the definition it closes (for
-    // example record, as a use is added, the outer cells whose uses give into each open
-    // level), dedup with a set, and pin the cost: the instructions at N and at 2N
-    // within a linear ratio, beside the nesting pins in
-    // graphix-shell/tests/deep_nesting.rs. (paper-01)
     fn given_late(&mut self, depth: u32, kept: &Cells) -> SmallVec<[(TVar, TVar); 4]> {
         let mut late: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
-        let push_late = |late: &mut SmallVec<[(TVar, TVar); 4]>, c: TVar, w: &TVar| {
-            if let Some((_, existing)) = late.iter_mut().find(|(q, _)| q.same_cell(&c)) {
-                if w.level().depth() > existing.level().depth() {
-                    *existing = w.clone();
+        let mut late_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
+        let push_late = |late: &mut SmallVec<[(TVar, TVar); 4]>,
+                         late_idx: &mut AHashMap<usize, usize>,
+                         c: TVar,
+                         w: &TVar| {
+            if c.is_bound() || c.level().is_generic() || c.level().depth() <= depth {
+                return;
+            }
+            let addr = c.cell_addr();
+            if let Some(&i) = late_idx.get(&addr) {
+                if w.level().depth() > late[i].1.level().depth() {
+                    late[i].1 = w.clone();
                 }
             } else {
+                let i = late.len();
+                late_idx.insert(addr, i);
                 late.push((c, w.clone()));
             }
         };
@@ -738,22 +723,29 @@ impl Solving {
             }
             for (u, _, _) in uses(w) {
                 for p in use_outs(&u) {
-                    push_late(&mut late, p, w);
+                    push_late(&mut late, &mut late_idx, p, w);
                 }
             }
         }
-        for w in &self.with_uses {
-            if !w.is_open()
-                || quantified(w)
-                || w.level().is_generic()
-                || w.level().depth() > depth
-                || self.shallow_to_deep.contains_key(&w.cell_addr())
-            {
-                continue;
-            }
-            for (u, _, _) in uses(w) {
-                for p in use_outs(&u) {
-                    push_late(&mut late, p, w);
+        if let Some(buckets) = self.with_uses.get(depth as usize..) {
+            let mut seen_w: LPooled<AHashSet<usize>> = LPooled::take();
+            for bucket in buckets {
+                for w in bucket {
+                    let wa = w.cell_addr();
+                    if !seen_w.insert(wa)
+                        || !w.is_open()
+                        || quantified(w)
+                        || w.level().is_generic()
+                        || w.level().depth() > depth
+                        || self.shallow_to_deep.contains_key(&wa)
+                    {
+                        continue;
+                    }
+                    for (u, _, _) in uses(w) {
+                        for p in use_outs(&u) {
+                            push_late(&mut late, &mut late_idx, p, w);
+                        }
+                    }
                 }
             }
         }
@@ -772,9 +764,9 @@ impl Solving {
                         && !to.level().is_generic()
                         && to.level().depth() > depth
                         && !kept.has(to)
-                        && !Self::reaches_kept_below(to, kept, &late, depth)
+                        && !Self::reaches_kept_below(to, kept, &late_idx, depth)
                     {
-                        push_late(&mut late, to.clone(), w);
+                        push_late(&mut late, &mut late_idx, to.clone(), w);
                     }
                 }
             }
@@ -857,7 +849,9 @@ impl Solving {
                         // it at each copy, which keeps that edge
                         Type::TVar(x)
                             if kept.has(x)
-                                || Self::reaches_kept_below(x, kept, &late, depth) =>
+                                || Self::reaches_kept_below(
+                                    x, kept, &late_idx, depth,
+                                ) =>
                         {
                             ()
                         }
@@ -870,7 +864,7 @@ impl Solving {
                             && !quantified(x)
                             && !x.level().is_generic()
                             && !kept.has(x)
-                            && !Self::reaches_kept_below(x, kept, &late, depth)
+                            && !Self::reaches_kept_below(x, kept, &late_idx, depth)
                         {
                             given.push(x.clone());
                         }
@@ -878,7 +872,7 @@ impl Solving {
                 }
                 uses(&p).iter().for_each(|(u, _, _)| given.extend(use_outs(u)));
                 for c in given {
-                    push_late(&mut late, c, &w);
+                    push_late(&mut late, &mut late_idx, c, &w);
                 }
             }
             let before = late.len();
@@ -901,9 +895,9 @@ impl Solving {
                     Some(w) => {
                         for p in outs {
                             if kept.has(p)
-                                || !Self::reaches_kept_below(p, kept, &late, depth)
+                                || !Self::reaches_kept_below(p, kept, &late_idx, depth)
                             {
-                                push_late(&mut late, p.clone(), &w);
+                                push_late(&mut late, &mut late_idx, p.clone(), &w);
                             }
                         }
                         false
@@ -1605,6 +1599,28 @@ impl Solving {
             for v in own.iter() {
                 if newly.contains(&v.cell_addr()) && !v.is_bound() {
                     out.push(v.clone());
+                }
+            }
+        }
+        if self.attempts == 0 && (depth as usize) < self.with_uses.len() {
+            let drained: SmallVec<[Vec<TVar>; 2]> =
+                self.with_uses.drain(depth as usize..).collect();
+            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            for bucket in drained {
+                for v in bucket {
+                    if !seen.insert(v.cell_addr())
+                        || !v.is_open()
+                        || quantified(&v)
+                        || v.level().is_generic()
+                    {
+                        continue;
+                    }
+                    let d = uses(&v)
+                        .iter()
+                        .map(|(u, _, _)| super::use_max_depth(u))
+                        .max()
+                        .unwrap_or(0);
+                    self.record_deep_use(&v, d);
                 }
             }
         }
@@ -2378,14 +2394,22 @@ impl Solving {
         depth: u32,
     ) -> Result<()> {
         let mut targets: SmallVec<[TVar; 4]> = SmallVec::new();
-        for v in &self.with_uses {
-            if fixes(v, 0) && v.level().depth() <= depth {
-                let mut used_cells: SmallVec<[TVar; 4]> = SmallVec::new();
-                for (u, _, _) in uses(v).iter() {
-                    u.each(&mut |t| cells_of(t, true, &mut used_cells));
-                }
-                if used_cells.iter().any(|u| declared.has(u)) {
-                    targets.push(v.clone());
+        if let Some(buckets) = self.with_uses.get(depth as usize..) {
+            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            for bucket in buckets {
+                for v in bucket {
+                    if seen.insert(v.cell_addr())
+                        && fixes(v, 0)
+                        && v.level().depth() <= depth
+                    {
+                        let mut used_cells: SmallVec<[TVar; 4]> = SmallVec::new();
+                        for (u, _, _) in uses(v).iter() {
+                            u.each(&mut |t| cells_of(t, true, &mut used_cells));
+                        }
+                        if used_cells.iter().any(|u| declared.has(u)) {
+                            targets.push(v.clone());
+                        }
+                    }
                 }
             }
         }

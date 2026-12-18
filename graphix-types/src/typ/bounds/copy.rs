@@ -1110,15 +1110,10 @@ impl Solving {
                             | Use::Method { .. }
                             | Use::Defaults { .. }
                     );
+                let deep_use = super::use_max_depth(&u);
                 let made = self.site().or_else(|| orig_made.clone());
-                let mut added_use = false;
-                known_mut(&n, |k| {
-                    added_use = k.uses.is_empty();
-                    k.uses.push((u, met, made));
-                });
-                if added_use {
-                    self.with_uses.push(n.clone());
-                }
+                known_mut(&n, |k| k.uses.push((u, met, made)));
+                self.record_deep_use(&n, deep_use);
             }
             if !self.scheming {
                 self.track(&n);

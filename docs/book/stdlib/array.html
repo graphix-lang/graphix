@@ -306,10 +306,10 @@ val exists: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; bool
 val count: fn(a: Array&lt;'a&gt;, f: fn(x: 'a) -&gt; bool throws 'e) -&gt; i64 throws 'e;
 
 /// the sum of the elements of a: zero where there is none
-val sum: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+val sum: fn&lt;'a: Concrete + Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
 
 /// the product of the elements of a: one where there is none
-val product: fn&lt;'a: Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
+val product: fn&lt;'a: Concrete + Number + Singleton&gt;(a: Array&lt;'a&gt;) -&gt; 'a;
 
 /// the least element of a: null where there is none
 val min: fn&lt;'a: Ordered&gt;(a: Array&lt;'a&gt;) -&gt; Option&lt;'a&gt;;

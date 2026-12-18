@@ -269,7 +269,7 @@ the same way (<code>let {x, y} = p</code> over a <code>p: 'b</code> with <code>'
 values are covered only by a name or <code>_</code> at its position, or by tests
 that split its bound:</p>
 <pre><code class="language-graphix">〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) =&gt; 1, (false, null) =&gt; 2 }
-error: ... missing match cases: nothing matches (bool, 'b)
+error: ... missing match cases: nothing matches (false, 'b)
 〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) =&gt; 1, (false, null) =&gt; 2, (false, v) =&gt; 3 }
 </code></pre>
 <p>A bound may not reach its own variable, directly (<code>'a: 'a</code>), inside

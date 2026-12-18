@@ -148,7 +148,7 @@ that split its bound:
 
 ```graphix
 〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 1, (false, null) => 2 }
-error: ... missing match cases: nothing matches (bool, 'b)
+error: ... missing match cases: nothing matches (false, 'b)
 〉let h = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 1, (false, null) => 2, (false, v) => 3 }
 ```
 

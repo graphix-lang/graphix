@@ -253,7 +253,7 @@ let m = |x| select x { [a, t..] => array::concat(t, t), [] => [] };
     let hovers = [
         ("one", "fn(x: 'a) -> Array<'a>"),
         ("pair", "fn(x: 'a) -> (Array<'a>, 'a)"),
-        ("m", "fn(x: Array<Any>) -> Array<_>"),
+        ("m", "fn(x: Array<'a>) -> Array<'a>"),
     ];
     for (name, typ) in hovers {
         let got = c.hover("main.gx", &format!("let |{name} "));

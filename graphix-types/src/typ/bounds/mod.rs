@@ -742,6 +742,12 @@ impl Prints {
 #[derive(Debug, Clone, PartialEq, Trace)]
 pub(crate) struct Made(#[trace(ignore)] Arc<Origin>, #[trace(ignore)] SourcePosition);
 
+impl Made {
+    pub(super) fn pos(&self) -> (i32, i32) {
+        (self.1.line, self.1.column)
+    }
+}
+
 /// `e`, a refusal found with no expression at hand, placed at `made`
 /// unless it says where it arose.
 fn placed(made: &Option<Made>, e: anyhow::Error) -> anyhow::Error {
@@ -849,8 +855,9 @@ pub struct Solving {
     /// own solver (`places`): one that asks a question of two types
     /// stands at no expression.
     made_at: Vec<Option<Made>>,
-    /// Cells that have had at least one `Use` recorded on them.
-    with_uses: Vec<TVar>,
+    /// Cells with a `Use` referencing a non-generic cell at depth `d > 0`,
+    /// bucketed at index `d - 1`.
+    with_uses: SmallVec<[Vec<TVar>; 4]>,
     /// Signatures called in `call_at` while any type-directed cell exists,
     /// consulted only on a ⊥ type-directed refusal so the error names the
     /// result or parameter to annotate.
@@ -2000,6 +2007,20 @@ fn feeders(v: &TVar) -> SmallVec<[TVar; 1]> {
     v.peek(|c| c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default())
 }
 
+/// Maximum depth of any open/rigid non-generic cell referenced by `u` (0 if none).
+fn use_max_depth(u: &Use) -> u32 {
+    let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+    u.each(&mut |t| cells_of(t, true, &mut cs));
+    if let Use::Routed(_, of) = u {
+        of.cells(&mut cs);
+    }
+    cs.iter()
+        .filter(|c| !c.is_bound() && !c.level().is_generic())
+        .map(|c| c.level().depth())
+        .max()
+        .unwrap_or(0)
+}
+
 /// The open cells produced by a use's output positions.
 fn produced_outs(u: &Use) -> SmallVec<[TVar; 4]> {
     let mut outs = SmallVec::new();
@@ -2259,6 +2280,21 @@ fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
     v.peek(|c| c.solving.as_ref().map(|k| k.uses.clone()).unwrap_or_default())
 }
 
+pub(in crate::typ) fn cell_uses(v: &TVar) -> SmallVec<[Use; 1]> {
+    v.peek(|c| {
+        c.solving
+            .as_ref()
+            .map(|k| {
+                k.uses
+                    .iter()
+                    .filter(|(_, met, _)| !met)
+                    .map(|(u, _, _)| u.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// Every type known to flow into `v`: its own lower bounds and those of
 /// the cells among them. A cell decided by what is demanded of it gives
 /// none.
@@ -2390,8 +2426,26 @@ impl Solving {
         }
     }
 
+    fn record_deep_use(&mut self, v: &TVar, depth: u32) {
+        if depth == 0 {
+            return;
+        }
+        let idx = (depth - 1) as usize;
+        if self.with_uses.len() <= idx {
+            self.with_uses.resize_with(idx + 1, Vec::new);
+        }
+        let bucket = &mut self.with_uses[idx];
+        if bucket.last().is_none_or(|last| !last.same_cell(v)) {
+            bucket.push(v.clone());
+        }
+    }
+
     /// Make the write `k` into the cell of `v`, or keep it ([`Keeps`]).
     fn write(&mut self, v: &TVar, k: Kept) -> WriteOutcome {
+        let deep_use = match &k {
+            Kept::Use(u, _, _) => use_max_depth(u),
+            _ => 0,
+        };
         let cell = v.cell();
         let mut c = cell.write();
         if self.keeps(&c) {
@@ -2409,8 +2463,6 @@ impl Solving {
         let is_feeder = matches!(&k, Kept::Feeder(_));
         let is_type_dir =
             matches!(&k, Kept::Upper(Type::Bound(Bound::Concrete | Bound::Function)));
-        let first_use = matches!(&k, Kept::Use(..))
-            && c.solving.as_ref().is_none_or(|s| s.uses.is_empty());
         let added = k.make(&mut c);
         drop(c);
         if is_upper {
@@ -2419,9 +2471,7 @@ impl Solving {
         if is_feeder || is_type_dir {
             self.not_made = None;
         }
-        if first_use {
-            self.with_uses.push(v.clone());
-        }
+        self.record_deep_use(v, deep_use);
         if let Some(what) = added {
             self.note(v, what)
         }
@@ -2528,7 +2578,12 @@ impl Solving {
         self.held.extend(held);
         self.cells.extend(cells);
         self.made_at.extend(made_at);
-        self.with_uses.extend(with_uses);
+        if self.with_uses.len() < with_uses.len() {
+            self.with_uses.resize_with(with_uses.len(), Vec::new);
+        }
+        for (dst, src) in self.with_uses.iter_mut().zip(with_uses) {
+            dst.extend(src);
+        }
         self.called.extend(called);
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
@@ -2596,8 +2651,9 @@ impl Solving {
         let shallow_flowed = self.shallow_flowed.len();
         let pending_replay = self.pending_replay.len();
         let kept = self.kept.len();
-        let (cells_mark, made_at_mark, with_uses_mark) =
-            (self.cells.len(), self.made_at.len(), self.with_uses.len());
+        let (cells_mark, made_at_mark) = (self.cells.len(), self.made_at.len());
+        let with_uses_marks: SmallVec<[usize; 4]> =
+            self.with_uses.iter().map(Vec::len).collect();
         let (called_mark, singles_mark) = (self.called.len(), self.singles.len());
         let (selects_mark, late_selects_mark) =
             (self.selects.len(), self.late_selects.len());
@@ -2624,7 +2680,10 @@ impl Solving {
             self.unfolded.truncate(unfolded);
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
-            self.with_uses.truncate(with_uses_mark);
+            self.with_uses.truncate(with_uses_marks.len());
+            for (bucket, len) in self.with_uses.iter_mut().zip(with_uses_marks) {
+                bucket.truncate(len);
+            }
             self.called.truncate(called_mark);
             self.singles.truncate(singles_mark);
             self.selects.truncate(selects_mark);

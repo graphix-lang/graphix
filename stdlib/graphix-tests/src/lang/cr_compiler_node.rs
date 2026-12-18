@@ -3766,7 +3766,7 @@ run!(
     let [h, ..] = [1, 2];
     h
 }"#,
-    refused("let pattern [h, ..] does not match Array<i64>");
+    refused("let pattern [h, ..] does not match []");
     FuseExpect::None
 );
 
@@ -3779,7 +3779,7 @@ run!(
     };
     f([1, 2])
 }"#,
-    refused("let pattern [h, ..] does not match Array<i64>");
+    refused("let pattern [h, ..] does not match []");
     FuseExpect::None
 );
 
