@@ -872,6 +872,45 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    dec18c_unimported_dynmod_does_not_force_sibling_bottom_td_survival,
+    r#"{
+        let f = (|u: i64| |a: i64| queuefn)(0);
+        let src = "let h = 1";
+        let st = mod d dynamic {
+            sig {
+                use core;
+                val h: i64
+            };
+            source src
+        };
+        select st {
+            error as _ => -1,
+            null => d::h
+        }
+    }"#,
+    is(Value::I64(1))
+);
+
+run!(
+    dec18c_glob_imported_dynmod_still_refuses_sibling_bottom_td,
+    r#"{
+        let f = (|u: i64| |a: i64| queuefn)(0);
+        let src = "let h = 1";
+        let st = mod d dynamic {
+            sig {
+                use core;
+                use super::*;
+                val h: i64
+            };
+            source src
+        };
+        (st, d::h)
+    }"#,
+    refused("must be a function here");
+    FuseExpect::None
+);
+
 // c-bind-06: writing through `&mut *r` over bottom sets the root binding directly.
 run!(
     c_bind_06_bare_deref_write_over_never,

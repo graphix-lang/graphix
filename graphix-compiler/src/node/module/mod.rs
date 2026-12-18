@@ -18,8 +18,8 @@ use sig::{
 use uses::bare_package_use;
 
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, Node, Notify, Refs, Saved, Scope,
-    StaticCallees, Tag, TagValue, Update, View,
+    BindId, CFlag, CheckMark, CompileCtx, ExecCtx, Gc, GcSlice, Node, Notify, Refs,
+    Saved, Scope, StaticCallees, Tag, TagValue, Update, View,
     compiler::compile,
     env::{ImplDef, Lexical, LoadToken, Map, TraitDef},
     errf,
@@ -345,7 +345,6 @@ impl Module {
             )
             .context(ParserContext { ori: si.ori.clone(), pos: si.pos }));
         }
-        ctx.dyn_module_scopes.insert(scope.lexical.clone());
         // the source expression compiles in the enclosing scope; only
         // the loaded text compiles under the module's own scope
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
@@ -419,6 +418,13 @@ impl Module {
             }
         }
         let sig_names = ctx.env.existing_names_under(&scope.lexical);
+        for (mp, binds) in env.lexical.binds.iter() {
+            if netidx_core::path::Path::parts(&mp.0).any(crate::is_block_component) {
+                for (_, id) in binds.iter() {
+                    ctx.dyn_surviving_binds.insert(*id);
+                }
+            }
+        }
         let body = Body::dynamic(
             source,
             ctx.env.lexical(),
@@ -547,7 +553,7 @@ impl Module {
         let input = crate::Input::enter();
         let res = self
             .compile_inner(ctx, &exprs)
-            .and_then(|()| {
+            .and_then(|check_mark| {
                 crate::check_pending_imports(ctx)?;
                 for n in self.loaded.nodes.iter() {
                     crate::check_attribute_targets(n, ctx)?;
@@ -573,10 +579,10 @@ impl Module {
                     }
                     crate::check_attribute_census(ctx)?;
                 }
-                Ok(())
+                Ok(check_mark)
             })
             .map_err(|e| input.refused(ctx, e))
-            .and_then(|()| input.end(ctx, &self.loaded.env, None));
+            .and_then(|check_mark| input.end(ctx, None, check_mark.as_ref()));
         *ctx.attr_census.get_mut() = census;
         *ctx.attr_dispatched.get_mut() = dispatched;
         *ctx.attr_absorbed.get_mut() = absorbed;
@@ -608,7 +614,11 @@ impl Module {
 
     /// Compile the body. A static body is checked with its module
     /// statement (`typecheck0`), a loaded one here.
-    fn compile_inner(&mut self, ctx: &mut CompileCtx, exprs: &[Expr]) -> Result<()> {
+    fn compile_inner(
+        &mut self,
+        ctx: &mut CompileCtx,
+        exprs: &[Expr],
+    ) -> Result<Option<CheckMark>> {
         let allow_builtins = matches!(self.body, Body::Static { .. });
         let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
         let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
@@ -679,6 +689,7 @@ impl Module {
         (self.loaded.nodes, self.loaded.catches) = (nodes, catches);
         self.loaded.lets = node::Lets::wire(&mut self.loaded.nodes);
         self.loaded.runs = Runs::default();
+        let mut check_mark = None;
         if let Some(check) = check {
             self.check_body(ctx)
                 .and_then(|()| {
@@ -687,10 +698,11 @@ impl Module {
                 .and_then(|()| crate::check_pending_names(ctx))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
             self.proxy_lambda_defs(ctx);
+            check_mark = Some(CheckMark::take(ctx));
             self.typecheck1_nodes(ctx)?;
         }
         export_sig(&mut ctx.env, &self.loaded.env, &self.scope, &self.sig);
-        Ok(())
+        Ok(check_mark)
     }
 }
 

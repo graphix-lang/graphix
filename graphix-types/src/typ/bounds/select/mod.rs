@@ -1625,8 +1625,7 @@ impl Solving {
     /// and still has an open scrutinee or residue cell.
     pub(super) fn select_pending(&self, id: usize) -> bool {
         let s = &self.selects[id];
-        !s.waiting.is_empty()
-            || (!(s.routed || s.instance) && !self.select_ins(id).is_empty())
+        !s.waiting.is_empty() || (!s.routed && !self.select_ins(id).is_empty())
     }
 
     /// An arm of a select that nothing reaches.

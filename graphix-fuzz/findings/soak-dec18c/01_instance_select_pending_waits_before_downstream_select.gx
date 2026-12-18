@@ -1,0 +1,18 @@
+// A copied instance select (`select_copy`) with an open scrutinee must report
+// `select_pending == true` so downstream selects wait for it instead of fixing
+// the shared element cell to bottom before the upstream type-directed producer
+// resolves.
+// Found by dec18c (ryouko, typemorph let-extract).
+{
+  let tm__0 = |v7| {
+    let y = never();
+    let x = str::parse("98")$;
+    let a: i64 = x;
+    y <- x;
+    select y { i64 as v => v }
+  };
+  let v7 = list::map([<false, false, false>], tm__0);
+  let r = select v7 { [<h0, ..>] => h0, [<>] => 1 };
+  let p: &mut i64 = &mut r;
+  r
+}

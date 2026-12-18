@@ -7,6 +7,7 @@ use crate::{
     format_with_flags, fusion, ide, is_block_component, is_lowered, node,
     profile::{self, Phase},
     stack,
+    tracked::TrackedSet,
     typ::{self, Type},
 };
 use ahash::AHashMap;
@@ -61,13 +62,27 @@ pub(crate) fn check_and_fuse_with(
 /// What `verify` asks of the checked program, before it elaborates.
 pub(crate) type Verify<'a> = &'a dyn Fn(&CompileCtx, &Node) -> Result<()>;
 
+/// Boundary recorded at the end of checking (before `typecheck1` elaboration),
+/// so `settle_input` judges the exact same bindings and dynamic-module reach in
+/// `--check` and full builds while still marking post-elaboration cells settled.
+pub(crate) struct CheckMark {
+    bind_end: BindId,
+    dyn_surviving: TrackedSet<BindId>,
+}
+
+impl CheckMark {
+    pub(crate) fn take(ctx: &CompileCtx) -> Self {
+        Self { bind_end: BindId::new(), dyn_surviving: ctx.dyn_surviving_binds.clone() }
+    }
+}
+
 fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     node: &mut Node,
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
-) -> Result<()> {
+) -> Result<CheckMark> {
     let st = Instant::now();
     let _level = typ::tvar::AtLevel::enter(typ::tvar::Level::TOP);
     let p = profile::phase(Phase::Typecheck0);
@@ -91,8 +106,9 @@ fn check_and_fuse_inner(
         return Err(e);
     }
     drop(p);
+    let mark = CheckMark::take(ctx);
     if flags.contains(CFlag::CheckOnly) {
-        return Ok(());
+        return Ok(mark);
     }
     // an instance elaborates under its definition's env, where a type
     // its signature carries in from the caller's scope does not resolve
@@ -118,7 +134,7 @@ fn check_and_fuse_inner(
         info!("fusion time {:?}", st.elapsed());
         analysis::check_tail_loops(tail_loops, node)?;
     }
-    Ok(())
+    Ok(mark)
 }
 
 /// Fill the resolution cell of every name the types of `node` and the
@@ -711,10 +727,14 @@ fn compile_top(
         let err = input.refused(ctx, err);
         return Err(abandon_stmt(ctx, node, saved, err));
     }
-    if let Err(e) = check_and_fuse_inner(ctx, flags, &mut node, &|_| Ok(()), verify) {
-        let e = input.refused(ctx, e);
-        return Err(abandon_stmt(ctx, node, saved, e));
-    }
+    let check_mark =
+        match check_and_fuse_inner(ctx, flags, &mut node, &|_| Ok(()), verify) {
+            Ok(m) => m,
+            Err(e) => {
+                let e = input.refused(ctx, e);
+                return Err(abandon_stmt(ctx, node, saved, e));
+            }
+        };
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
     ctx.judged_hidden_defaults.clear();
@@ -725,7 +745,7 @@ fn compile_top(
     {
         return Err(abandon_stmt(ctx, node, saved, e));
     }
-    if let Err(e) = input.end(ctx, &ctx.env.lexical, Some(node.typ())) {
+    if let Err(e) = input.end(ctx, Some(node.typ()), Some(&check_mark)) {
         return Err(abandon_stmt(ctx, node, saved, expr::At::at(e, &spec)));
     }
     ctx.env.leave_input(outer);
@@ -764,17 +784,17 @@ impl Input {
     }
 
     /// The end of the input, once its checks pass: what it leaves open
-    /// in the types of the bindings `named` names that it made, and of its
-    /// value `typ`, settles ([`settle_input`]); a decision it would have
-    /// made about an earlier input's type refuses it, naming the bindings
-    /// that hold the type.
+    /// in the types of the bindings it made, and of its value `typ`,
+    /// settles ([`settle_input`]); a decision it would have made about an
+    /// earlier input's type refuses it, naming the bindings that hold the
+    /// type.
     pub(crate) fn end(
         &self,
         ctx: &CompileCtx,
-        named: &env::Lexical,
         typ: Option<&Type>,
+        check_mark: Option<&CheckMark>,
     ) -> Result<()> {
-        settle_input(ctx, named, self.since, self.since_lambda, typ)?;
+        settle_input(ctx, self.since, self.since_lambda, typ, check_mark)?;
         match self.earlier_decision(ctx) {
             None => Ok(()),
             Some(m) => bail!("{m}"),
@@ -879,39 +899,36 @@ fn annotatable(b: &env::Bind) -> bool {
 }
 
 /// Settle what an input leaves open in the types of the bindings it made
-/// (ids from `since`) that `named` names, where a later input can reach
-/// them, and of its value `typ`, so a later input reads it as decided
-/// ([`typ::settle::settle_input`]). A binding inside a definition's body
-/// or an instance, and one a lowering made, is reached only through what
-/// names it.
+/// (ids from `since`) and of its value `typ`, marking those a later input
+/// can reach (module-level bindings and block-scoped bindings kept in a
+/// dynamic module's imported view) as surviving ([`typ::settle::settle_input`]).
+/// Bindings created after `check_mark` (during `typecheck1` elaboration) and
+/// lambda definition tables are marked decided without re-checking survival.
 fn settle_input(
     ctx: &CompileCtx,
-    named: &env::Lexical,
     since: BindId,
     since_lambda: LambdaId,
     typ: Option<&Type>,
+    check_mark: Option<&CheckMark>,
 ) -> Result<()> {
+    let bind_end = check_mark.map(|m| m.bind_end);
+    let dyn_surviving = check_mark.map_or(&ctx.dyn_surviving_binds, |m| &m.dyn_surviving);
     let mut made: LPooled<Vec<&Arc<env::Bind>>> = ctx
         .env
         .by_id
         .iter()
-        .filter(|(id, b)| **id >= since && !is_lowered(&b.name))
+        .filter(|(id, b)| {
+            **id >= since && bind_end.is_none_or(|end| **id < end) && !is_lowered(&b.name)
+        })
         .map(|(_, b)| b)
         .collect();
     made.sort_unstable_by_key(|b| b.id);
-    let is_ancestor = |m: &ModPath, scope: &ModPath| {
-        m.0.as_ref() == scope.0.as_ref()
-            || m.0
-                .strip_prefix(scope.0.as_ref())
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
-    let survives = |scope: &ModPath| {
-        !netidx_core::path::Path::parts(&scope.0).any(is_block_component)
-            || named.modules.iter().any(|m| is_ancestor(m, scope))
-            || ctx.dyn_module_scopes.iter().any(|m| is_ancestor(m, scope))
+    let survives = |b: &env::Bind| {
+        !netidx_core::path::Path::parts(&b.scope.0).any(is_block_component)
+            || dyn_surviving.contains(&b.id)
     };
     let mut types: LPooled<Vec<(&Type, bool)>> =
-        made.iter().map(|b| (&b.typ, survives(&b.scope))).collect();
+        made.iter().map(|b| (&b.typ, survives(b))).collect();
     types.extend(typ.map(|t| (t, true)));
     typ::settle::settle_input(&ctx.env, &types).map_err(|(i, e)| match made.get(i) {
         Some(b) => Told::over(
@@ -925,6 +942,13 @@ fn settle_input(
         None => e,
     })?;
     typ::settle::mark_decided_settled(|visit| {
+        if let Some(end) = bind_end {
+            for (id, b) in ctx.env.by_id.iter() {
+                if *id >= end {
+                    visit(&b.typ);
+                }
+            }
+        }
         for (id, v) in ctx.lambda_defs.iter() {
             if *id >= since_lambda
                 && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()

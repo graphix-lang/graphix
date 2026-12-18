@@ -1383,3 +1383,74 @@ fn multi_held_places_finite_nested_union_and_refuses_recursive_choice() {
         "expected immediate recursive union refusal without unfolding, got {err:#}"
     );
 }
+
+#[test]
+fn copied_instance_select_stays_pending_while_scrutinee_is_open() {
+    use super::select::{Arm, Pat};
+
+    let (env, _) = typed(&[], "null");
+    let mut s = Solving::default();
+    // Simulate a generalized function body whose select (`y`) was copied into a
+    // top-level instance (`select_copy` sets `instance = true`), fed by a
+    // type-directed cell (`td: Concrete <= i64`), and consumed downstream by a
+    // second select (`v7: List<'b>`).
+    let (td, ttd) = var("td");
+    s.declare(&td, Type::Bound(Bound::Concrete));
+    s.constrain(&env, &ttd, &parsed(&env, "i64")).unwrap();
+    let (_y, ty) = var("y");
+    s.constrain(&env, &Type::Bottom, &ty).unwrap();
+    s.constrain(&env, &ttd, &ty).unwrap();
+    let (v, tv) = var("v");
+    let def_id = s.select(
+        vec![Arm {
+            pat: Pat::Test(parsed(&env, "i64"), Box::new(Pat::Any(Some(v.clone())))),
+            guarded: false,
+        }],
+        ArcStr::from("inner"),
+    );
+    let tpl = s.selects[def_id].template.clone();
+    let inner_id = s.select_copy(&tpl, &mut |_, c| c.clone());
+    s.select_scrutinee(inner_id, ty.clone());
+    s.watch(&env, &ty, Use::Routed(inner_id, s.selects[inner_id].template.clone()))
+        .unwrap();
+    assert!(
+        s.select_pending(inner_id),
+        "copied instance select with an open scrutinee must stay pending"
+    );
+
+    let (b, tb) = var("b");
+    s.constrain(&env, &tv, &tb).unwrap();
+    let list_b = over(&env, "List<'b>", &[("b", &tb)]);
+    let (h0, th0) = var("h0");
+    let outer_id = s.select(
+        vec![
+            Arm {
+                pat: Pat::ElemsPrefix {
+                    all: None,
+                    list: true,
+                    elems: vec![Pat::Any(Some(h0.clone()))],
+                    tail: None,
+                },
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Elems { all: None, list: true, elems: vec![], open: None },
+                guarded: false,
+            },
+        ],
+        ArcStr::from("outer"),
+    );
+    s.select_scrutinee(outer_id, list_b.clone());
+    s.select_wait(outer_id, list_b);
+    let (r, tr) = var("r");
+    s.constrain(&env, &th0, &tr).unwrap();
+    s.constrain(&env, &parsed(&env, "i64"), &tr).unwrap();
+    // Invariant demand (`&mut i64`): fails with `_ does not contain i64` if
+    // `outer_id` runs before `inner_id` and fixes `'b := _`.
+    s.constrain(&env, &tr, &parsed(&env, "i64")).unwrap();
+    s.constrain(&env, &parsed(&env, "i64"), &tr).unwrap();
+    s.finish(&env).unwrap();
+    assert_eq!(fixed(&b), "i64");
+    assert_eq!(fixed(&h0), "i64");
+    assert_eq!(fixed(&r), "i64");
+}

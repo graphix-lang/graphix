@@ -618,6 +618,8 @@ trace	soak-dec16a/04_place_held_unmade_contravariant_param.gx
 trace	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
 reject	N: type mismatch List<'a> does not contain L<'a>	soak-dec18a/00_frozen_scheme_tvar_in_impl_fits.gx
 trace	soak-dec18b/00_select_scrutinee_strip_waits_for_ready_cells.gx
+trace	soak-dec18c/00_settle_input_check_build_dyn_module_in_lambda.gx
+trace	soak-dec18c/01_instance_select_pending_waits_before_downstream_select.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

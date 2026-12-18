@@ -1,0 +1,19 @@
+// `settle_input` must judge the same check-phase bindings and dynamic-module
+// `sig` reach in `--check` and full builds so elaboration-created instance
+// bindings beside an unrelated nested dynamic module never diverge.
+// Found by dec18c (ryouko, check vs build divergence).
+{
+  let inner = |x: i64| {
+    let f = (|u: i64| |a: i64| queuefn)(0);
+    f({
+      let unused = |a: i64| {
+        let src = "let h = 1";
+        let st = mod m dynamic { sig { use core; val h: i64 }; source src };
+        st
+      };
+      0
+    })
+  };
+  let s: Any = inner(0);
+  0
+}
