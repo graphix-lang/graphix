@@ -24,7 +24,9 @@ operators take errors off a value: \gx{e$} drops them, and \gx{e?} raises them.
 
 \gx{e$} is \gx{e} with its errors turned to bottom or, when the type of \gx{e} holds no error, its nulls, keeping \gx{e}'s fire
 (\rname{Dollar}, Figure~\ref{fig:dollar}). Bottom is not a failure to be told: what
-reads \gx{e$} has no value while \gx{e} is an error.
+reads \gx{e$} has no value while \gx{e} is an error. Over a type that holds both an
+error and a null, a null passes: \gx{x$} with \gx{x} of type
+\gx{[i64, null, Error<`E>]} is \gx{null} when \gx{x} is (\texttt{X15}).
 
 \begin{lstlisting}
 let a = [1, 2];
@@ -112,21 +114,10 @@ and covariant and \gx{&mut T} writable and invariant, are the companion paper's.
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item \gx{?} is \gx{Qop::update} and \gx{catch} is \gx{Catch::update}
-(\file{graphix-compiler/src/node/error.rs}); the chain of handlers is \gx{DynScope}
-(\file{graphix-compiler/src/scope.rs}). A raise wraps its error in an \gx{ErrChain},
-with its place in the source and its cause.
-\item \gx{$} and \gx{?} take a null off only when the operand's type holds no error
-(\gx{Strip::of}, decided when the program is compiled). Over a type that holds both, a
-null passes: \gx{x$} with \gx{x} of type
-\gx{[i64, null, Error<`E>]} prints \gx{null} (\texttt{X15}). This is the
-$\mathit{strip}$ of \rname{Dollar}, the one place where a rule reads a type.
-\item An error that \gx{$} drops is logged under \gx{DROPPED_TARGET}, and a \gx{?}
-with no handler logs under \gx{FAILURE_TARGET}; the model has no log.
-\item Places and moving references are not modelled. They are \gx{ByRef::update} and
-\gx{Deref::update}, and the paths in \file{graphix-compiler/src/node/place.rs}. A write through a
-reference that has not yet had a value waits for it (\gx{ConnectDeref::update},
-\texttt{X14}).
-\item A reference's binding is kept alive by a count of its copies, released at the
-start of the cycle after the last one drops (\gx{ExecCtx::release_references}).
+\item A raise wraps its error with its place in the source and its cause, and the
+handler's name is bound to the whole.
+\item An error that \gx{$} drops is logged, and so is a \gx{?} with no handler; the
+model has no log.
+\item A write through a reference that has not yet had a value waits for it
+(\texttt{X14}), and a read through one is bottom.
 \end{itemize}

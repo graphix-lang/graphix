@@ -180,18 +180,10 @@ keeps what it holds as well (\texttt{L8}).
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item \gx{Select::update} (\file{graphix-compiler/src/node/select.rs}) walks the chain
-of arms and sums their productions in \gx{EmissionPlanes}: a consulted guard's fire, a
-fire with a value, any fire, a consulted guard's bottom, and a moved mark. The formula of
-\rname{Sel-Take} is that sum without the moved mark. The arm a select holds is
-\gx{Select::selected}.
-\item Each node that can skip a part of the graph keeps a \gx{WakeBit} and runs its
-wake under \gx{View::Wake}. In the model a node that was not evaluated keeps its state,
-evaluating it again is its wake, and \gx{View::Wake} is $\live$.
-\item The values a woken arm recomputes carry \gx{Tag::MOVED}, which tells a consumer
-to recompute without being an event to it. The model needs no such mark, since it
-recomputes everything. Some moved marks are made by comparing values, for a
-\gx{let} under a born view in \gx{Bind::update}; the model compares nothing.
-\item Sleep also aborts an asynchronous call in flight and resets a \gx{seq} machine
-(Section~\ref{sec:seq}); neither is in the model.
+\item The values a woken arm recomputes carry a mark, \emph{moved}, which tells a
+consumer to recompute without being an event to it. The model needs no such mark,
+since it recomputes everything. Some of these marks are made by comparing a value
+with the one held, for a \gx{let} in a birth; the model compares nothing.
+\item Sleep also aborts an asynchronous call in flight and abandons the run of a
+\gx{seq} (Section~\ref{sec:seq}); neither is in the model.
 \end{itemize}

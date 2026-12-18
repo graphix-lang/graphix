@@ -51,6 +51,12 @@ later: with \gx{v} arriving in the cycle after the event,
 reads is sampled on them: \gx!on t { count(t) }! gives \gx{1} from cycle~2 and
 \gx{2} from cycle~4 (\texttt{N4}), and so does a call over a constant,
 \gx!on t { f(5) }! with \gx{let f = |v: i64| count(v)} (\texttt{N6}).
+A read through an outside reference is sampled whole, the reference and what it
+names. With \gx{p} a reference to \gx{x}, a write of 5 to \gx{x} landing in cycle~3,
+and the event in cycles 1 and~4, \gx!on t { println("v [*p] at [i]") }! prints
+\gx{v 0 at 1} and \gx{v 5 at 4} (\texttt{N7}). An expansion that sampled only \gx{p}
+would let the read fire with \gx{x}, and prints a third line in cycle~3
+(\texttt{N8}).
 
 \subsection{\texorpdfstring{\texttt{fresh}}{fresh}: a block that starts over}
 \label{sec:fresh}
@@ -228,21 +234,7 @@ handler that ends one on an error, and strict samples that take each step's snap
 
 \subsection{Where the implementation differs}
 
-\begin{itemize}
-\item \gx{on} is lowered by the compiler as a \gx{seq} node with no machine
-(\file{graphix-types/src/expr/seq/on.rs}); \rname{On} is the rule of that lowering.
-A read through an outside reference is sampled whole, \gx{k ~! *(k ~! p)}: with only
-\gx{p} sampled, the read would fire when the binding \gx{p} names fires. With \gx{p}
-a reference to \gx{x}, written 5 in cycle~3, and the event in cycles 1 and~4,
-\gx!on t { println("v [*p] at [i]") }! prints two lines (\texttt{N7}), and an
-expansion by hand that samples only \gx{p} prints a third in cycle~3 (\texttt{N8}).
-\item \gx{fresh} is a call site of a function whose body is the block, built again
-at each event of its argument (\gx{CallSite::is_fresh}, \gx{CallSite::rebind}). With no
-instance it is \gx{set_bottom(false)}, the $\St\bot$ of \rname{Fresh-Wait}. A
-\gx{fresh} site woken in a birth drops its instance until its event fires; in the
-model a birth meets only new nodes.
-\item The machine is \gx{SeqMachine} (\file{graphix-compiler/src/node/seq_machine.rs}):
-a step's entry runs under \gx{View::Step}, and the fires owed to a step are kept by
-\gx{TrackedFires}. The lowering is in \file{graphix-types/src/expr/seq/}. A
-\gx{seqq}'s sampling at enqueue is a sample with \gx{Banking::Each}.
-\end{itemize}
+Within what this section states, the cases show no difference (\texttt{N1} to
+\texttt{N8}, \texttt{Z1} to \texttt{Z9}, \texttt{Q1} to \texttt{Q17}). The compiler
+lowers \gx{on} by \rname{On}, builds \gx{fresh} as a call whose instance is made again
+at each event, and builds the machine of Figure~\ref{fig:seq} as a node of its own.

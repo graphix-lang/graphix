@@ -148,16 +148,11 @@ beside one for the next, \texttt{<+} \citep{alvaro2011bloom}; that is the pair o
 \gx{let} and \gx{<-}. In Lingua Franca a feedback loop ``must include at least one
 microstep delay'' \citep{lohstroh2020reactors}; in ReactiveML an \texttt{await}
 receives the values emitted in an instant ``at the next instant''
-\citep{mandel2005reactiveml}; a VHDL signal assignment schedules a transaction on the
-signal \citep{fuchs1995deltavhdl}; React
-queues a render \citep{react-queueing}, and a state variable's value ``never changes
-within a render'' \citep{react-snapshot}.
+\citep{mandel2005reactiveml}.
 What differs is what several writes in one cycle do. Here they land in successive
-cycles. In VHDL the last value scheduled becomes the driving value
-\citep{fuchs1995deltavhdl}, in Lingua Franca ``only the last value will be observed''
-\citep{lohstroh2020reactors}, in ReactiveML an \texttt{await} receives one value for
-all of them \citep{mandel2005reactiveml}, and React folds its queue in one render
-\citep{react-queueing}. And where FrTime keeps a topological order, ``which guarantees
+cycles. In Lingua Franca ``only the last value will be observed''
+\citep{lohstroh2020reactors}, and in ReactiveML an \texttt{await} receives one value
+for all of them \citep{mandel2005reactiveml}. And where FrTime keeps a topological order, ``which guarantees
 the absence of glitches'' \citep{cooper2006frtime}, a reader here that the walk reaches
 before its producer takes the fire a cycle late.
 
@@ -192,10 +187,7 @@ RxJS's \texttt{switchMap} \citep{rxjs-switchmap} are relatives. None of these sa
 the block reads at its start. An \gx{on} block is close to a Lustre node applied to
 inputs sampled with \texttt{when} \citep{halbwachs1991lustre}, or to an enabled
 subsystem as \citet{bourke2020reset} model it; there one \texttt{when} samples the
-tuple of inputs, and here each read is sampled alone. In Esterel, an asynchronous task
-whose completion arrives while its statement is suspended has that completion lost
-\citep{berry2000primer}; here an asynchronous call in flight in an arm that sleeps is
-aborted.
+tuple of inputs, and here each read is sampled alone.
 
 \paragraph{Functions as graph.}
 In Lustre a node ``can be functionally instanced in any expression'', each instance
@@ -252,12 +244,7 @@ handlers ``called in the dynamic context of the signaling operation'', with no
 unwinding yet \citep{pitman2001condition}; Visual Basic's \texttt{On Error} is a
 statement in force for the rest of its procedure, found through the calling procedures
 \citep{msvb2024onerror}; and in REScala, ``Errors are propagated along the same path as
-values in the dataflow graph'' \citep{mogk2018fault}. Effect handlers
-\citep{plotkin2009handlers}, Esterel's \texttt{trap} \citep{berry2000primer}, Erlang's
-linked processes \citep{erlang2024processes}, the termination of a ReactiveX stream on
-error \citep{reactivex2024contract}, dunai's exceptions \citep{dunai2024msfexcept} and
-React's error boundaries \citep{react2024errorboundaries} each place the handler or
-its effect differently. For \gx{$} and \gx{?}, Swift's \texttt{try?} turns an error
+values in the dataflow graph'' \citep{mogk2018fault}. For \gx{$} and \gx{?}, Swift's \texttt{try?} turns an error
 into nil \citep{swift2024errors} and Akka's \texttt{Resume} drops an element
 \citep{akka2017streamerror}; Rust's \texttt{?} \citep{rustref2024question}, the
 precedent for the syntax, returns to the caller; Elm ``treats errors as data'' \citep{elm2024errors}. We found no handler that
@@ -270,10 +257,7 @@ which a variable is ``connected to the original one through the given lens'', an
 change in a parameter of a lens ``conceptually replaces the lens'': a moving reference
 in embryo. Karet's \texttt{U.view} accepts ``an observable producing lenses''
 \citep{karet2019util}. Reagent's cursors write along a path into a root
-\citep{reagent2024core}, as Om's do \citep{om2014cursors}, and SwiftUI's
-\texttt{Binding} \citep{swiftui2024binding,swiftui2024dynmember}, Jotai's focused atoms
-\citep{jotai2024optics} and Svelte's \texttt{bind:} \citep{svelte2024bind} pass a
-writable part of state to a widget. All of these are libraries. The variance of the
+\citep{reagent2024core}. All of these are libraries. The variance of the
 two reference types has long precedent \citep{pierce1993typing,reynolds1988forsythe}:
 ``\texttt{\&mut T} is invariant over \texttt{T}'' in Rust
 \citep{rustnomicon2024variance}, and Scala.React has a covariant \texttt{Signal} beside

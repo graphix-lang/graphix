@@ -153,8 +153,8 @@ recursion. Today the implementation keeps such depths asleep instead of deleting
 \inferrule*[right=Map-Slots]{\J{a.0}{e_0}{(\phi_0, [u_1, \ldots, u_n])} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ m = |K| \\ \delete(a.[j])\ (n < j \le m) \\ N(a) := (\{1..n\}, \mathit{false}) \\ \rho \vdash^\beta_{a.[j]} \mathit{call}(p_f, (\phi_0, u_j)) \Downarrow p_j\ (1 \le j \le n) \\ \phi = \textstyle\bigvee_j \fd(p_j) \lor (\phi_0 \land (n \neq m \lor n = 0 \lor w))}
   {\J{a}{\mathtt{array::map}(e_0, e_1)}{(\phi,\ [\val(p_1), \ldots, \val(p_n)])}}
 \and
-\inferrule*[right=Map-Keys]{\J{a.0}{e_0}{(\phi_0, \{k_1 \Rightarrow u_1, \ldots\})} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ \delete(a.[k])\ (k \in K \setminus \{k_j\}) \\ N(a) := (\{k_j\}, \mathit{false}) \\ \rho \vdash^\beta_{a.[k_j]} \mathit{call}(p_f, (\phi_0, u_j)) \Downarrow p_j}
-  {\J{a}{\mathtt{map::map}(e_0, e_1)}{(\textstyle\bigvee_j \fd(p_j) \lor \phi_0,\ \{k_j \Rightarrow \val(p_j)\})}}
+\inferrule*[right=Map-Keys]{\J{a.0}{e_0}{(\phi_0, \{k_1 \Rightarrow u_1, \ldots\})} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ \delete(a.[k])\ (k \in K \setminus \{k_j\}) \\ N(a) := (\{k_j\}, \mathit{false}) \\ \rho \vdash^\beta_{a.[k_j]} \mathit{call}(p_f, (\phi_0, u_j)) \Downarrow p_j \\ \phi = \textstyle\bigvee_j \fd(p_j) \lor (\phi_0 \land (K \neq \{k_j\} \lor \{k_j\} = \emptyset \lor w))}
+  {\J{a}{\mathtt{map::map}(e_0, e_1)}{(\phi,\ \{k_j \Rightarrow \val(p_j)\})}}
 \and
 \inferrule*[right=Map-Bot]{\J{a.0}{e_0}{(\phi_0, \bot)} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ \sleepf(a.[k])\ (k \in K) \\ N(a) := (K, \mathit{true})}
   {\J{a}{\mathtt{array::map}(e_0, e_1)}{(\phi_0, \bot)}}
@@ -210,47 +210,39 @@ closure made in a slot that is deleted keeps what it captured: \texttt{M7} write
 the slot of the element 2, a closure over \gx{let y = x * 100} to an outer \gx{h}, and
 \gx{h(0)} is still 200 after that slot is deleted.
 
-\paragraph{When a traversal fires.} The two flavours differ in what they consume, in the
-sense of Section~\ref{sec:firing}: an array traversal consumes its slots and its
-source's length, a map traversal its slots and its source. An array traversal fires
-when a slot fires, or when its source fires with a new length, empty, or back from
-bottom (\rname{Map-Slots}). Over \gx{[1, 2]} with \gx{[7]} in cycle~2, \gx{array::map(a, |x| 0)}
-fires in cycles 0, 2 and 3 (\texttt{M3}); over \gx{[7, 8]} in cycle~2, a change of
-values with the same length, it fires only in cycle~0 (\texttt{M12}); and over an
-empty array it fires with every fire of the source (\texttt{M10}); and over
-\gx{[1, 2]}, bottom in cycle~2, it fires in cycles 0 and~3 (\texttt{M14}). A map traversal
-fires at every fire of its source (\rname{Map-Keys}): \gx{map::map(m, |x| 0)} over a
-map with keys \gx{"a"} and \gx{"b"} in cycles 0, 1 and 3 and keys \gx{"a"} and
-\gx{"c"} in cycle~2 fires in all four, cycle~1 included (\texttt{M11}).
+\paragraph{When a traversal fires.} A traversal consumes its slots and the shape of
+its source: an array's length, a map's keys. It fires when a slot fires, or when its
+source fires with a new shape, empty, or back from bottom (\rname{Map-Slots},
+\rname{Map-Keys}). Over \gx{[1, 2]} with \gx{[7]} in cycle~2, \gx{array::map(a, |x| 0)}
+fires in cycles 0, 2 and 3 (\texttt{M3}). Over \gx{[7, 8]} in cycle~2, a change of
+values with the same length, it fires only in cycle~0 (\texttt{M12}): the callback
+does not read its element, so the result is what it was. Over an empty array it fires
+with every fire of the source (\texttt{M10}), and over \gx{[1, 2]}, bottom in
+cycle~2, it fires in cycles 0 and~3 (\texttt{M14}).
 
-\draftnote{The rules print the two traversals as they are built: \texttt{array::map}
-fires on a slot's fire or a change of length, \texttt{map::map} on every fire of its
-source. Which of the two is intended has not been ruled. Under the array's rule, read
-as a change of keys, \texttt{M11} would fire in cycles 0, 2 and 3, and not in cycle~1.}
+\draftnote{This section assumes that a map traversal fires as an array traversal
+does. Today the implementation fires \texttt{map::map} at every fire of its source
+(recorded in the repository as review comment \texttt{semantics-12}):
+\texttt{map::map(m, |x| 0)} over the keys \texttt{a} and \texttt{b} in cycles 0, 1
+and 3 and the keys \texttt{a} and \texttt{c} in cycle~2 fires in all four cycles,
+where \rname{Map-Keys} gives cycles 0, 2 and 3. Case \texttt{M11} records today's
+output.}
 
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item A call to a name the compiler resolves (\gx{CallSite::try_static_resolve},
-\gx{Callee::Static}) ignores the function's fire, the $\phi_0$ of \rname{Call}. Such a
-function value fires only in a birth, when the body is born too, so no case can see the
-difference, and Conjecture~\ref{conj:static} says no program can.
-\item A definition is a \gx{LambdaDef}, and two closures are of one definition when
-their \gx{LambdaDef}s are equal; the model's address of the lambda node makes the same
-partition (\texttt{F13}, \texttt{F14}, \texttt{M6a}).
-\item \rname{Call-Bot} is \gx{update_bottom_callee}
-(\file{graphix-compiler/src/node/callsite/dispatch.rs}).
+\item A call to a name the compiler resolves to a lambda ignores the function's fire,
+the $\phi_0$ of \rname{Call}. Such a function value fires only in a birth, when the
+body is born too, so no case can see the difference, and
+Conjecture~\ref{conj:static} says no program can.
 \item A tail recursion with no state runs as one native loop, held to the answers its
-activations would give; the companion paper describes it (\texttt{R4}).
-\item \gx{CallSite::sleep} deletes an activation when the call site is in an arm that
-sleeps and is a call the compiler knows to be recursive
-(\gx{in_deselected_arm}, \gx{CallSite::is_recursive_edge}). \rname{Shrink} asks
-$\defs$ instead. The two agree for recursion through a name, an argument, an inner
-closure and a traversal's callback (\texttt{R1}, \texttt{R8}, \texttt{R7},
-\texttt{R6}), and not for recursion through a written function variable (the draft
-note above).
-\item A callback with no state runs as one runner over all the elements
-(\gx{MapSlots::Pure}), not a slot each; the productions are the same. A bottom source
-in a birth deletes the slots rather than putting them to sleep (\gx{MapQ::update}); in
-the model a birth meets only new slots, so the two cannot differ.
+activations would give (\texttt{R4}); the companion paper describes it.
+\item The implementation deletes an activation when its call site is in an arm that
+sleeps and the call is one the compiler knows to be recursive, where \rname{Shrink}
+asks which definitions are active above. The two agree for recursion through a name,
+an argument, an inner closure and a traversal's callback (\texttt{R1}, \texttt{R8},
+\texttt{R7}, \texttt{R6}), and not for recursion through a written function variable
+(the first draft note above).
+\item A callback with no state runs as one runner over all the elements, not a slot
+each; the productions are the same.
 \end{itemize}

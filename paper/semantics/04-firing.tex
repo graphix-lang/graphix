@@ -287,46 +287,23 @@ longer taken is not paid when the arm returns.
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item \emph{The state.} $\sigma$ is \gx{GXRt::store} and $\Delta$ is
-\gx{Event::variables}; $Q$ is \gx{GXRt::var_updates}, popped by
-\gx{GX::deliver_pending}; $L$ is \gx{GXRt::late}; $R$ is each reader's stamp of the
-cycle it last read (\gx{prune::ReadStamp}) and the parts of the graph the walk has
-left (\gx{prune::Reader::passed_by}); $N$ is held by the node objects themselves. A production is a
-\gx{TagValue}: $\St\,v$ carries \gx{Tag::STALE}, $\F\bot$ is
-\gx{Tag::FRESH_BOTTOM} and $\St\bot$ is \gx{Tag::STALE_BOTTOM}. A new address is a
-new set of \gx{BindId}s.
 \item \emph{Nothing is recomputed that need not be.} Each node keeps its last
-production and delivers it again as standing, and whole statements, arms and
-activations that nothing marked are skipped (\gx{prune::Boundary},
-\gx{ExecCtx::publish}). A cycle with nothing to deliver is not run at all
-(\gx{GX::do_cycle}). The companion paper describes this and the claim that it
-computes the model.
-\item \emph{Native code.} Pure parts of the graph are compiled to native kernels, held
-to the node walk bit for bit by a fuzzer (\file{graphix-compiler/src/fusion/}).
-Every case gives the same lines with and without them.
+production and delivers it again as standing; statements, arms and activations that
+nothing wrote to are skipped; a cycle with nothing to deliver is not run; and pure
+parts of the graph are compiled to native code. The companion paper describes these
+and the claim that they compute the model. Every case gives the same lines with
+native code and without it.
 \item \emph{Forked cycles.} With \gx{GRAPHIX_PAR}, a cycle forks independent parts of
 the walk and merges their values in program order, but performs effects when they
 run, so the lines of one cycle may come in another order
 (Conjecture~\ref{conj:det}).
-\item \emph{Constants and printing.} A constant's node starts standing and fires
-under \gx{View::Birth}. \gx{println} writes at once (\gx{PrintCall::update}), not at
-the end of the cycle.
-\item \emph{Stateful builtins.} \gx{count} (\gx{Count}) stands for all of them;
-\gx{uniq}, \gx{once}, \gx{hold} and \gx{filter} each have an update of their own and
-are not modelled, and neither are the node \gx{any} and the traversal \gx{fold}. A failed operator also logs once under
-\gx{graphix_compiler::FAILURE_TARGET}.
-\item \emph{$\Wr$} is \gx{CompileCtx::connect_targets}, which records the target of
-every connect and every \gx{&mut} when the program is compiled, whether or not the
-connect ever runs. At a wake \gx{Bind::update} leaves in place the stored value of a
-binding in $\Wr$ (\gx{ExecCtx::var_written}); \rname{Let-Stand} and \rname{Let-Hold} are
-that decision without the moved mark of Section~\ref{sec:select}.
-\item \emph{Late fires.} \gx{ExecCtx::deliver_fire} asks \gx{RtView::store_fire} which
-readers the walk has passed, by the stamp of their last read, and queues each with
-\gx{RtView::late_var}; \gx{GX::deliver_late} delivers them.
-\item \emph{Writes that replace.} A write made by \gx{GXRt::set_level} replaces the
-one waiting instead of queueing; queued calls use it.
-\item \emph{Samples.} A sample is \gx{Sample} with \gx{Banking::Strict} or
-\gx{Banking::One}. \gx{Banking::Each}, the queue of requests behind \gx{seqq}, is not
-modelled. A sample that slept and is updated in a birth resets its output and its
-bank (\gx{Sample::update}); in the model a birth meets only new nodes.
+\item \emph{Printing.} \gx{println} writes when its node runs, not at the end of the
+cycle. A failed operator also logs once; the model has no log.
+\item \emph{Stateful builtins.} \gx{count} stands for all of them. \gx{uniq},
+\gx{once}, \gx{hold} and \gx{filter} each have a rule of their own and are not
+modelled, and neither are the node \gx{any} and the traversal \gx{fold}.
+\item \emph{Writes that replace.} A queued call's write replaces the one waiting
+instead of queueing behind it. The model has only writes that queue.
+\item \emph{Samples.} The queue of requests behind \gx{seqq} is a third sample, one
+that banks every trigger. It is not modelled.
 \end{itemize}
