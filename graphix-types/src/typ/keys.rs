@@ -435,19 +435,18 @@ impl<A> Kept<A> {
     }
 }
 
-/// What a memo holds beside a key that reads a type's address
-/// ([`Type::shared_identity`]), so no other type takes the address while
-/// the key stands: a var's cell, which a merge takes from the var; any
-/// other node itself.
+/// What a memo holds beside a key that reads a heap node's address
+/// ([`Type::shared_identity`]), so no other node takes the address while
+/// the key stands. Cell addresses are monotonic counters and never reuse.
 pub(crate) enum Held {
-    Cell { _cell: super::tvar::CellRef },
+    Cell,
     Node { _node: Type },
 }
 
 impl Held {
     pub(crate) fn of(t: &Type) -> Self {
         match t {
-            Type::TVar(tv) => Held::Cell { _cell: tv.cell() },
+            Type::TVar(_) => Held::Cell,
             t => Held::Node { _node: t.clone() },
         }
     }

@@ -267,7 +267,11 @@ pub(crate) fn runtime_config(
 ) -> anyhow::Result<GXConfigBuilder> {
     let cfg = config(sub, REGISTER, resolvers, move |ctx| {
         seed(ctx);
-        ctx.control.set_par_mode(fuzz_par(mode));
+        let par = fuzz_par(mode);
+        ctx.control.set_par_mode(par);
+        if par == graphix_compiler::ParMode::Force {
+            ctx.control.set_par_audit(true);
+        }
         ctx.control.set_prune_mode(mode.prune());
         if let Some(n) = limits.activations {
             ctx.control.set_activation_budget(n);

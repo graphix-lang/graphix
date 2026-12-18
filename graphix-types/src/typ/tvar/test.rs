@@ -931,3 +931,176 @@ fn narrow_pattern_memo_preserves_open_cell_identity_and_correlated_parts() {
         &mut SmallVec::new(),
     ));
 }
+
+#[test]
+fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
+    use crate::{
+        expr::{ModPath, WrittenAt, parser::parse_type},
+        typ::{AbstractId, MapType, TypeRef},
+    };
+    use netidx_value::Typ;
+
+    let i64_t = Type::Primitive(Typ::I64.into());
+    let str_t = Type::Primitive(Typ::String.into());
+    let plain_fn = parse_type("fn(i64) -> string").unwrap();
+    let plain_struct = Type::Struct(GcSlice::from_iter([
+        (literal!("a"), i64_t.clone(), WrittenAt::default()),
+        (literal!("b"), str_t.clone(), WrittenAt::default()),
+    ]));
+    let plain_ref = Type::Ref(Gc::new(TypeRef::new(
+        ModPath::root(),
+        ModPath::from(["Color"]),
+        GcSlice::from_iter([]),
+        None,
+        None,
+    )));
+    let plain_map =
+        Type::Map(Gc::new(MapType { key: str_t.clone(), value: i64_t.clone() }));
+    let plain_abs = Type::Abstract {
+        id: AbstractId::of(&ModPath::root(), "Handle"),
+        params: GcSlice::from_iter([i64_t.clone()]),
+    };
+
+    for t in [&i64_t, &plain_fn, &plain_struct, &plain_ref, &plain_map, &plain_abs] {
+        assert!(t.is_tvar_free(), "expected TVar-free: {t}");
+    }
+
+    let poly_fn = parse_type("fn<'a: Number>('a) -> 'a").unwrap();
+    if let Type::Fn(ft) = &poly_fn {
+        ft.generalize(0);
+    }
+    assert!(!poly_fn.is_tvar_free());
+    let frozen_fn = poly_fn.freeze_scheme();
+    assert!(
+        !frozen_fn.is_tvar_free(),
+        "frozen TVars must stay cyclic for O(1) is_tvar_free"
+    );
+    let wrapped_frozen = Type::Struct(GcSlice::from_iter([(
+        literal!("f"),
+        frozen_fn,
+        WrittenAt::default(),
+    )]));
+    assert!(!wrapped_frozen.is_tvar_free());
+
+    let mut_tv = Type::TVar(TVar::empty_named(literal!("x")));
+    assert!(!mut_tv.is_tvar_free());
+    assert!(!Type::Array(Gc::new(mut_tv)).is_tvar_free());
+}
+
+#[test]
+fn freeze_scheme_preserves_sharing_closed_flag_and_constraints() {
+    use netidx_value::Typ;
+
+    let a = TVar::empty_generic(literal!("a"));
+    let b = TVar::empty_generic(literal!("b"));
+    let c = TVar::empty_generic(literal!("c"));
+    b.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
+    a.generalize();
+    b.generalize();
+    let a_renamed = a.renamed(literal!("a2"));
+    let scheme = Type::Tuple(GcSlice::from_iter([
+        Type::TVar(a.clone()),
+        Type::TVar(a_renamed),
+        Type::TVar(b.clone()),
+        Type::TVar(c.clone()),
+    ]));
+    let frozen = scheme.freeze_scheme();
+    let Type::Tuple(parts) = &frozen else { unreachable!() };
+    let (Type::TVar(fa), Type::TVar(fa2), Type::TVar(fb), Type::TVar(fc)) =
+        (&parts[0], &parts[1], &parts[2], &parts[3])
+    else {
+        unreachable!()
+    };
+    assert!(fa.is_frozen());
+    assert!(fa2.is_frozen());
+    assert!(fb.is_frozen());
+    assert!(!fc.is_frozen(), "unclosed generic TVar must not be frozen");
+    assert!(fa.same_cell(fa2), "renamed wrappers must keep shared cell_id");
+    assert_eq!(&*fa2.name, "a2");
+    assert!(fa.is_closed() && fb.is_closed());
+    assert!(!fa.same_cell(&a));
+
+    let fb_cons = fb.cell_declared();
+    assert_eq!(fb_cons.len(), 1);
+    let Type::Array(elem) = &fb_cons[0] else { unreachable!() };
+    let Type::TVar(cons_a) = &**elem else { unreachable!() };
+    assert!(cons_a.is_frozen());
+    assert!(cons_a.same_cell(fa), "constraints must share the frozen TVar cell");
+
+    let unfrozen = frozen.reset_tvars();
+    let Type::Tuple(uparts) = &unfrozen else { unreachable!() };
+    let (Type::TVar(ua), Type::TVar(ua2), Type::TVar(ub)) =
+        (&uparts[0], &uparts[1], &uparts[2])
+    else {
+        unreachable!()
+    };
+    assert!(!ua.is_frozen() && !ub.is_frozen());
+    assert!(ua.same_cell(ua2));
+    assert!(ua.is_closed() && ub.is_closed());
+    ua.bind(Type::Primitive(Typ::I64.into()));
+    assert!(ua2.is_bound());
+    assert!(!fa.is_bound(), "mutating unfrozen copy must not affect frozen template");
+}
+
+#[test]
+fn plain_body_typedef_shares_body_and_fn_typedef_mints_lambda_ids() {
+    use crate::{
+        SourcePosition,
+        expr::{ModPath, Origin, TypeDefBody, parser::parse_type},
+        typ::TypeRef,
+    };
+
+    let mut env = Env::default();
+    let scope = ModPath::root();
+    let data_body = parse_type("{ x: i64, y: string }").unwrap();
+    env.deftype(
+        &scope,
+        "Point",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(data_body),
+        true,
+        None,
+        SourcePosition::default(),
+        SourcePosition::default(),
+        Arc::new(Origin::default()),
+    )
+    .unwrap();
+    let fn_body = parse_type("fn(i64) -> i64").unwrap();
+    env.deftype(
+        &scope,
+        "Op",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(fn_body),
+        true,
+        None,
+        SourcePosition::default(),
+        SourcePosition::default(),
+        Arc::new(Origin::default()),
+    )
+    .unwrap();
+
+    let mk_ref = |name: &str| {
+        Type::Ref(Gc::new(TypeRef::new(
+            scope.clone(),
+            ModPath::from([name]),
+            GcSlice::from_iter([]),
+            None,
+            None,
+        )))
+    };
+    let point_ref = mk_ref("Point");
+    let p1 = point_ref.lookup_ref(&env).unwrap();
+    let p2 = point_ref.lookup_ref(&env).unwrap();
+    let (Type::Struct(s1), Type::Struct(s2)) = (&p1, &p2) else { unreachable!() };
+    assert!(GcSlice::ptr_eq(s1, s2), "plain_body typedef must return shared body");
+
+    let op_ref = mk_ref("Op");
+    let f1 = op_ref.lookup_ref(&env).unwrap();
+    let f2 = op_ref.lookup_ref(&env).unwrap();
+    let (Type::Fn(ft1), Type::Fn(ft2)) = (&f1, &f2) else { unreachable!() };
+    assert_ne!(
+        ft1.lambda_ids.addr(),
+        ft2.lambda_ids.addr(),
+        "fn-containing typedef must mint distinct lambda_ids per expansion"
+    );
+}

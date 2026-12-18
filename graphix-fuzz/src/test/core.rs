@@ -485,6 +485,22 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
                  type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0\n",
             "abstract-param#",
         ),
+        // an open `?` cell tied by arithmetic (`same_by_bounds`) to another
+        // open `?` cell refuses at the peer's consumer or its own let
+        (
+            "{ let x = (i64:1 +? i64:1)?; let y = (i64:1 /? i64:1)?; \
+                 let f = || y % x; let v = m0::mkb(x); let z = y %? i64:2; (m0::unb(v), z) }\n\
+                 // file-v1: m0.gx\n\
+                 type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0\n",
+            "abstract-param#",
+        ),
+        (
+            "{ let y = (i64:1 /? i64:1)?; let x = ((i64:1 /? i64:1)? +? i64:1)?; \
+                 let f = || y % x; let v = m0::mkb(x); m0::unb(v) }\n\
+                 // file-v1: m0.gx\n\
+                 type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0\n",
+            "abstract-param#",
+        ),
     ] {
         let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
         assert!(rep.base == TmVerdict::Accept, "{prog}");
@@ -2245,4 +2261,25 @@ async fn scheduled_seed_sweep() {
             );
         }
     }
+}
+
+/// `regress` and `fusecheck` route `// repl-v1:` pins through the REPL
+/// session oracle and fusion counter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regress_routes_repl_v1_pins() {
+    let sess = repl_fuzz::ReplSession::new(
+        "pin_smoke",
+        &["let x = 10", "let f = |n: i64| n + x", "f(5)"],
+    );
+    let text = sess.render();
+    assert!(repl_fuzz::is_repl_session(&text));
+    let outcome = crate::regress::check_pin(&text, Duration::from_secs(15)).await;
+    assert!(
+        matches!(outcome, crate::oracle::CheckOutcome::Agree(ref r) if r.verdict == Verdict::Ran),
+        "expected Agree(Ran), got {outcome:?}"
+    );
+    let fused = crate::regress::fusecheck_pin(&text, Duration::from_secs(15))
+        .await
+        .expect("repl fusecheck succeeds");
+    assert!(fused > 0, "expected fused regions in repl pin, got {fused}");
 }

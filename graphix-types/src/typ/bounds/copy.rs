@@ -301,7 +301,6 @@ impl Solving {
                             self.track(v);
                             self.track(&n);
                             let (lower, upper) = (v.cell_lower(), v.cell_above());
-                            let cell = v.cell();
                             let link_upper = |s: &mut Self| -> Result<()> {
                                 s.write(v, Kept::Upper(Type::TVar(n.clone())));
                                 s.sent(&n, v);
@@ -312,11 +311,11 @@ impl Solving {
                                     s.escapes(&el, at)?;
                                     extruded.push(el);
                                 }
-                                n.cell().write().lower = extruded;
+                                n.with_cell(|c| c.write().lower = extruded);
                                 Ok(())
                             };
                             let link_lower = |s: &mut Self| -> Result<()> {
-                                let made = {
+                                let made = v.with_cell(|cell| {
                                     let mut c = cell.write();
                                     let made = crate::typ::tvar::decided(&c)
                                         && !crate::typ::tvar::earlier_task(&c)
@@ -325,7 +324,7 @@ impl Solving {
                                         c.lower.push(Type::TVar(n.clone()))
                                     }
                                     made
-                                };
+                                });
                                 if made {
                                     s.note(v, Added::Lower)
                                 }
@@ -345,7 +344,7 @@ impl Solving {
                                         s.sent(u, &n)
                                     }
                                 }
-                                n.cell().write().above.set([], extruded);
+                                n.with_cell(|c| c.write().above.set([], extruded));
                                 Ok(())
                             };
                             match pol {
@@ -501,7 +500,7 @@ impl Solving {
                 && let Some(c) = copies.get(&v.cell_addr())
                 && !v.same_cell(c)
             {
-                v.cell().write().set_binding(Some(Type::TVar(c.clone())))
+                v.with_cell(|cell| cell.write().set_binding(Some(Type::TVar(c.clone()))))
             }
         };
         for v in cells_in(t) {
@@ -523,7 +522,7 @@ impl Solving {
             && !cells_in(value).iter().any(|u| u.same_cell(v))
         {
             debug(|| format!("name '{} as {value}", ShortName(&v.name)));
-            v.cell().write().set_binding(Some(value.clone()))
+            v.with_cell(|cell| cell.write().set_binding(Some(value.clone())))
         }
     }
 
@@ -552,7 +551,10 @@ impl Solving {
         // what the definition left to its instances, each once
         let mut done: SmallVec<[Left; 4]> = SmallVec::new();
         while let Some(v) = self.copied.pop() {
-            let left = v.cell().read().solving.as_ref().map(|k| k.left.clone());
+            if v.is_frozen() {
+                continue;
+            }
+            let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
             for l in left.into_iter().flatten() {
                 if done.iter().any(|d| d.same(&l)) {
                     continue;
@@ -625,6 +627,9 @@ impl Solving {
     /// type naming it inside reaches such a variable; its copy is that
     /// value, so an instance does not copy what the definition made it of.
     fn copy_frozen(&mut self, t: &Type, at: Level, copies: &mut AHashMap<usize, TVar>) {
+        if t.is_tvar_free() {
+            return;
+        }
         let mut reached = Cells::new();
         self.reach(t, &mut reached);
         if !reached.iter().any(quantified) {
@@ -764,12 +769,11 @@ impl Solving {
             let (declared, upper) =
                 (predicates(v.cell_declared()), predicates(v.cell_upper()));
             let judged = !declared.is_empty() || !upper.is_empty();
-            {
-                let cell = n.cell();
+            n.with_cell(|cell| {
                 let mut c = cell.write();
                 c.above.set(declared, upper);
                 c.set_binding(Some(value));
-            }
+            });
             if judged {
                 self.judged.push(n.clone())
             }
@@ -859,6 +863,9 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
     ) -> Type {
+        if t.is_tvar_free() {
+            return t.clone();
+        }
         let mut made: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
         let mut parts = self.copied_parts.take();
         let mut own: LPooled<AHashMap<usize, Option<Type>>>;
@@ -902,10 +909,10 @@ impl Solving {
         for (v, n) in made {
             let (lower, declared, mut upper) =
                 (v.cell_lower(), v.cell_declared(), v.cell_upper());
-            let (fed, sinks, used, from, by_calls) = {
-                let cell = v.cell();
-                let c = cell.read();
-                match c.solving.as_ref() {
+            let (fed, sinks, used, from, by_calls) = if v.is_frozen() {
+                Default::default()
+            } else {
+                v.peek(|c| match c.solving.as_ref() {
                     Some(k) => (
                         k.feeders.clone(),
                         k.sinks.clone(),
@@ -914,7 +921,7 @@ impl Solving {
                         k.made,
                     ),
                     None => Default::default(),
-                }
+                })
             };
             upper.extend(sinks.into_iter().map(Type::TVar));
             let all = |s: &mut Self, ts: &[Type], copies: &mut AHashMap<usize, TVar>| {
@@ -1043,8 +1050,7 @@ impl Solving {
             }
             self.not_made = None;
             self.empty_above = None;
-            {
-                let cell = n.cell();
+            n.with_cell(|cell| {
                 let mut c = cell.write();
                 c.lower = lower;
                 c.above.set(declared, upper);
@@ -1055,7 +1061,7 @@ impl Solving {
                 k.from = sent_from;
                 // a call the definition makes makes it in every instance
                 k.made = by_calls
-            }
+            });
             // the copy is used as the original is: what flows into it in
             // this instance meets the same reads and calls
             for (u, met, orig_made) in used.iter() {
@@ -1115,11 +1121,13 @@ impl Solving {
                 known_mut(&n, |k| k.uses.push((u, met, made)));
                 self.record_deep_use(&n, deep_use);
             }
-            if !self.scheming {
-                self.track(&n);
+            if !self.scheming || v.is_frozen() {
+                if !self.scheming {
+                    self.track(&n);
+                }
                 continue;
             }
-            let left = v.cell().read().solving.as_ref().map(|k| k.left.clone());
+            let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
             for l in left.into_iter().flatten() {
                 let l = match l {
                     Left::Held(pair) => Left::Held(Gc::new((

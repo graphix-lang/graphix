@@ -280,29 +280,31 @@ let b = f(2)
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_session_binds_the_next_reads() -> Result<()> {
     const SECRET: &str = "only the session sees this";
-    let mut rt = run(PROGRAM, Mode::Interp).await?;
-    let mut s = rt.attach().await?;
-    assert_eq!(s.eval("let z = 5").await?, (None, None));
-    assert_eq!(s.eval("z + y").await?.1.as_deref(), Some("47"));
-    let shown = s.eval(&format!("\"{SECRET}\"")).await?;
-    assert_eq!(shown.1.as_deref(), Some(format!("\"{SECRET}\"").as_str()));
-    let sent = rt.sent().await?;
-    assert!(
-        !sent.iter().any(|v| matches!(v, Value::String(s) if &**s == SECRET)),
-        "{sent:?}"
-    );
-    assert!(!sent.contains(&Value::I64(47)), "{sent:?}");
-    s.close().await?;
-    let mut again = rt.attach().await?;
-    assert_eq!(again.print("z").await?.value.as_deref(), Some("5"));
-    assert_eq!(again.eval("z * 2").await?.1.as_deref(), Some("10"));
-    let sent = rt.sent().await?;
-    assert!(
-        !sent.contains(&Value::I64(5)) && !sent.contains(&Value::I64(10)),
-        "{sent:?}"
-    );
-    again.close().await?;
-    rt.shutdown().await;
+    for mode in Mode::ALL {
+        let mut rt = run(PROGRAM, mode).await?;
+        let mut s = rt.attach().await?;
+        assert_eq!(s.eval("let z = 5").await?, (None, None));
+        assert_eq!(s.eval("z + y").await?.1.as_deref(), Some("47"));
+        let shown = s.eval(&format!("\"{SECRET}\"")).await?;
+        assert_eq!(shown.1.as_deref(), Some(format!("\"{SECRET}\"").as_str()));
+        let sent = rt.sent().await?;
+        assert!(
+            !sent.iter().any(|v| matches!(v, Value::String(s) if &**s == SECRET)),
+            "{mode:?}: {sent:?}"
+        );
+        assert!(!sent.contains(&Value::I64(47)), "{mode:?}: {sent:?}");
+        s.close().await?;
+        let mut again = rt.attach().await?;
+        assert_eq!(again.print("z").await?.value.as_deref(), Some("5"));
+        assert_eq!(again.eval("z * 2").await?.1.as_deref(), Some("10"));
+        let sent = rt.sent().await?;
+        assert!(
+            !sent.contains(&Value::I64(5)) && !sent.contains(&Value::I64(10)),
+            "{mode:?}: {sent:?}"
+        );
+        again.close().await?;
+        rt.shutdown().await;
+    }
     Ok(())
 }
 
@@ -356,10 +358,9 @@ acc * 2
 }
 
 /// A binding deleted while a reference still names it keeps its record,
-/// and a write queued for it still lands, but its type's cells went with
-/// the instance that made them. The cycle that delivers that write is
-/// logged and its watches looked at without reading the type, and the
-/// program computes what it computes alone.
+/// and a write queued for it still lands, while `Lives::is_deleted` marks
+/// it gone. The cycle that delivers that write skips the deleted binding
+/// in watches and logs, and the program computes what it computes alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_instances_binding_is_survived() -> Result<()> {
     const PROGRAM: &str = r#"
@@ -655,38 +656,40 @@ acc <- input ~ acc + input;
 acc * 2
 "#;
     let paused = |o: Outcome| matches!(o, Outcome::Ok(Reply::Paused { .. }));
-    let mut rt = run(PROGRAM, Mode::Interp).await?;
-    let out = rt.program.exprs.last().map(|e| e.id).expect("the program's value");
-    let named = ModPath::from_iter(["input"]);
-    let input = rt.program.env.lookup_bind(&ModPath::root(), &named)?;
-    let input = input.ok_or_else(|| anyhow!("the program binds input"))?.1.id;
-    assert_eq!(next_update(&rt.ctx.rt, &mut rt.events, out).await?, Value::I64(0));
-    let mut s = rt.attach().await?;
+    for mode in Mode::ALL {
+        let mut rt = run(PROGRAM, mode).await?;
+        let out = rt.program.exprs.last().map(|e| e.id).expect("the program's value");
+        let named = ModPath::from_iter(["input"]);
+        let input = rt.program.env.lookup_bind(&ModPath::root(), &named)?;
+        let input = input.ok_or_else(|| anyhow!("the program binds input"))?.1.id;
+        assert_eq!(next_update(&rt.ctx.rt, &mut rt.events, out).await?, Value::I64(0));
+        let mut s = rt.attach().await?;
 
-    let wait = s.client.send(Command::Wait).await?;
-    assert_eq!(s.print("acc").await?.value.as_deref(), Some("0"));
-    assert!(paused(s.client.ask(Command::Pause).await?));
-    assert!(paused(s.client.answered(wait).await?));
+        let wait = s.client.send(Command::Wait).await?;
+        assert_eq!(s.print("acc").await?.value.as_deref(), Some("0"));
+        assert!(paused(s.client.ask(Command::Pause).await?));
+        assert!(paused(s.client.answered(wait).await?));
 
-    assert!(matches!(
-        s.client.request(Command::Step { cycles: None }).await?,
-        Reply::Stepping
-    ));
-    let wait = s.client.send(Command::Wait).await?;
-    assert_eq!(s.print("acc").await?.value.as_deref(), Some("0"));
-    assert!(paused(s.client.ask(Command::Pause).await?));
-    assert!(paused(s.client.answered(wait).await?));
-    rt.ctx.rt.set(input, 1i64)?;
-    assert_eq!(
-        s.print("input").await?.value,
-        None,
-        "the step was ended: the program is held"
-    );
-    assert!(paused(s.client.ask(Command::Wait).await?));
+        assert!(matches!(
+            s.client.request(Command::Step { cycles: None }).await?,
+            Reply::Stepping
+        ));
+        let wait = s.client.send(Command::Wait).await?;
+        assert_eq!(s.print("acc").await?.value.as_deref(), Some("0"));
+        assert!(paused(s.client.ask(Command::Pause).await?));
+        assert!(paused(s.client.answered(wait).await?));
+        rt.ctx.rt.set(input, 1i64)?;
+        assert_eq!(
+            s.print("input").await?.value,
+            None,
+            "{mode:?}: the step was ended: the program is held"
+        );
+        assert!(paused(s.client.ask(Command::Wait).await?));
 
-    assert!(matches!(s.client.request(Command::Continue).await?, Reply::Running));
-    s.close().await?;
-    assert_eq!(next_update(&rt.ctx.rt, &mut rt.events, out).await?, Value::I64(2));
-    rt.shutdown().await;
+        assert!(matches!(s.client.request(Command::Continue).await?, Reply::Running));
+        s.close().await?;
+        assert_eq!(next_update(&rt.ctx.rt, &mut rt.events, out).await?, Value::I64(2));
+        rt.shutdown().await;
+    }
     Ok(())
 }

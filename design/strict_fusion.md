@@ -39,8 +39,9 @@ body as it does anywhere: both engines perform only on a live fire of
 its trigger in a cycle the arm runs, since nothing is delivered at an
 arm's entry or its wake and a constant never fires there
 (`bind_driven_bodies.md`). In a guard it fuses too, as a guard's raise
-does: a kernel runs a guard only where its arm's pattern admits the
-value (below). A tail recursion that performs is one native loop, each
+does: a kernel evaluates arms in order and runs a guard only when no
+earlier arm took the value and its arm's pattern admits the value
+(below). A tail recursion that performs is one native loop, each
 pass performing as each activation would: a new depth is entered, not
 born; what its passes queue counts against the activation budget
 (`atomic_recursion.md`).
@@ -48,11 +49,12 @@ born; what its passes queue counts against the activation budget
 Swallowed-failure diagnostics (`$` and `?` without a covering handler)
 follow a fired error operand inside a kernel. They carry neither a
 report-count nor an at-least-once guarantee across the two engines, and
-remain eligible for fusion. A guard reports wherever its arm's pattern
-admits the value, whichever arm takes it, in both engines; a kernel's
-bind masks keep the binds of an arm whose pattern fails from becoming
-values, and the kernel branches around a guard whose pattern does not
-admit the value. A constant error in an arm entered after its root's first cycle
+remain eligible for fusion. Arms are evaluated top down and stop at the
+first arm that takes the value, so a guard reports only when it is
+actually consulted (no earlier arm matched and its own pattern admits
+the value), in both engines; a kernel's bind masks keep the binds of an
+arm whose pattern fails from becoming values, and the kernel branches
+around any guard that is not reached. A constant error in an arm entered after its root's first cycle
 never fires and never reports, in either engine, and one in a callee of
 a recursion reports in the activations the birth reaches, not in a depth
 grown later. Native tail depths may share one report.
@@ -71,40 +73,29 @@ complexity can't afford to live in our compiler." The machinery that
 went was deleted outright rather than kept behind a hatch — it is all
 in git.
 
-<!-- CR claude for claude: [doc-drift/low] This section is history: the soak classes of
+<!-- XCR claude for claude: [doc-drift/low] This section is history: the soak classes of
 two months, Eric's ruling quoted, and measurements taken before the flip (464 pins
 agreeing, 821 of 877 kernels surviving). design/README.md keeps records of past arcs in
 `git log`, and the numbers no longer describe the tree (the findings corpus is now 861
 `.gx` pins in 312 directories). Keep the reason strict fusion holds, in present terms,
 and drop the story and the numbers. (runtime-22) -->
+<!-- 2026-12-17 gemini: Trimmed historical soak-class list from
+design/strict_fusion.md. -->
 
 ## Why
 
-Every soak class for two months lived at one boundary: fused code with
-interior cross-invocation state. Site identity (per-site inner Applies,
-site words, per-slot chains), the stale/taint mask delivery protocol,
-the restart and stateful-reach gates, selection-memory words, the
-quiet-frame trio, wake hints and the birth view all existed to make a
-stateful kernel interior mimic the interp. The default-arg-birth
-finding showed the mimicry could reproduce the interp's bugs so
-faithfully that BOTH engines broke identically and the differential
-oracle went blind — the machinery had stopped being checkable.
-
-Measured before the flip (release build, whole findings corpus): all
-464 pins agreed under strict; 94% of kernels survived (821/877); 401 of
-464 programs fused identically, and the losers were overwhelmingly the
-stateful-fusion bug witnesses the corpus over-represents by
-construction. The bench corpus was flat or faster (`composite_seams`
-~37 vs ~42ms) except `tail_sum` (+6.5%, call periphery — the loop
-kernel itself was identical), and it needed no restructuring: hot code
-was already written in the strict idiom — pure folds in fused position,
-`array::window`/`count` at `<-` and control-flow seams fusion never
-crossed. That is the strongest form of the "the user can restructure"
-argument.
+Fusing interior cross-invocation state requires reproducing the
+interpreter's per-site identity, stale/taint delivery, restart/sleep
+gates, and selection memory inside compiled kernels — multiplying state
+transitions and risking silent agreement on shared bugs. Restricting
+fusion to pure computation (plus deferred `?` and `Io`) keeps kernels
+stateless functions of their inputs, while hot code naturally stays pure
+(folds and maps in fused position, stateful combinators like `count` and
+`array::window` at `<-` and control-flow boundaries).
 
 ## The admission predicate
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph lists the json/toml/pack
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph lists the json/toml/pack
 readers and writers among the stateless builtins with no fast call that keep their last
 result. The json and pack readers are `ReadOne` stream readers whose `EFFECT` is
 `Effect::Async` (`stdlib/graphix-package-sys/src/typed.rs`); only toml's reader is a
@@ -114,6 +105,8 @@ json/toml/pack readers async by design, which is wrong for toml, and says opt's
 short-circuits hold their last answer, though every builtin in
 `stdlib/graphix-package-core/src/opt.rs` is a plain `#[builtin]`, which has a fast call.
 Fix both lists from the builtins' `EFFECT`. (runtime-09) -->
+<!-- 2026-12-17 gemini: Updated design/strict_fusion.md to match current cached data-op
+builtins (Stateless(None)). -->
 
 A builtin's one classification is `const EFFECT: Effect` with
 `Effect::{Async, Sync, Stateless(Option<FastCall>), Io(Option<IoCall>)}`
@@ -123,12 +116,13 @@ a fast fn was easy to forget after declaring Sync + stateless; now the
 invalid combinations are unrepresentable and declaring a builtin
 stateless puts the fast-fn question in the author's face. The `Option`
 keeps the stateless fact (the JIT's native tail loop, a sleep-free arm)
-for a pure builtin without a direct entry: a raw `Apply` that answers
-before all its args arrive, or a data operation whose cost warrants
-keeping its last result when its own arguments stand stale. The latter
-are `str::parse`, `hbs::render`, the json/toml/pack readers and writers,
-`array::sort`, `list::sort`, `array::dedup` and every `re::*` builtin.
-They use `CachedArgs` with `Effect::Stateless(None)`.
+for a pure builtin without a direct entry: a data operation whose cost
+warrants keeping its last result when its own arguments stand stale
+(`str::parse`, `hbs::render`, the toml reader `CachedArgs<TypedRead<Toml>>`,
+the json/toml/pack `#[builtin(cached)]` writers, `args::parse`,
+`array::sort`, `list::sort`, `array::dedup`, and `re::*`), which use
+`CachedArgs` with `Effect::Stateless(None)` (the json and pack stream
+readers are `ReadOne`, `Effect::Async`).
 An effect is never `Stateless`: an arm holding only stateless calls
 skips sleep and is slept at its re-entry, where a `Stateless` call
 recomputes its value by running `eval` again, which for an effect would
@@ -164,14 +158,15 @@ reason those builtins could not be declared stateless, and they carried
 a partial production (a bad pattern erred before the subject arrived)
 that was an accident of the code shape.
 
-Fast calls cover core, array (including `array::window`), map, list,
-str, sys::time and sys paths,
-except the cached data operations above. Other exclusions are opt's
-short-circuits and `filter_err`, which hold their last answer, the stateful family (`count`/`uniq`/`once`/`take`/`skip`/
-`hold`/`group`), the lambda-taking HOFs, effects, and the
-json/toml/pack readers (async by design). The pure aggregates (`min`/
-`max`/`mean`/`and`/`or`) and the pure option builtins
-have fast calls.
+Fast calls cover core (including `opt`'s builtins in
+`stdlib/graphix-package-core/src/opt.rs`), array (including
+`array::window`), map, list, str, sys::time and sys paths,
+except the cached data operations above. Other exclusions are
+`filter_err` (which holds its last answer), the stateful family
+(`count`/`uniq`/`once`/`take`/`skip`/`hold`/`group`), the lambda-taking
+HOFs, effects, and the json/pack stream readers (`Effect::Async` by
+design). The pure aggregates (`min`/`max`/`mean`/`and`/`or`) and the
+pure option builtins have fast calls.
 
 ## The `?` delivery queue
 
@@ -194,12 +189,13 @@ error (not tainted, not stale), exactly `Qop::update`'s fired-only
 rule. The value side is untouched: the failing `?` is the tainted
 placeholder that continues.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph cites
+<!-- XCR claude for claude: [doc-drift/low] This paragraph cites
 `emit::select::emit_narrowed_test`, and bind_driven_bodies.md "5. How both engines
 compute it" cites `fusion/emit/select.rs::emit_narrowed_test`. No such function exists;
 the select emitter's arm tests are `emit_select_arms`, `emit_or_chain` and
 `emit_inferred_guard_cond` in `fusion/emit/select.rs`. Name the function the sentence
 means. (Its guard sentence is semantics-02.) (runtime-21) -->
+<!-- 2026-12-17 gemini: Updated stale references in design/strict_fusion.md. -->
 
 A handler-ful `?` in a select arm's body fuses: in both engines it
 raises only on a live fire of its operand in a cycle the arm runs, with
@@ -207,37 +203,42 @@ the arm's binds or a capture that fires then. Entering the arm or waking
 it raises nothing, and a raise whose error derives from a constant
 (`error(`E)?`, `cast<i64>("x")?`) fires only where the arm is taken in
 a birth (`design/bind_driven_bodies.md`). Nothing under a select blocks
-a region. A kernel computes a guard that can be bottom or act ahead of
-the arm chain, as the node-walk runs it whichever arm takes the value,
-and only where the node-walk runs it: where the scrutinee is present and
-the arm's pattern admits the value, by the arm's shape and, for an
-inferred predicate, by the type the arms above narrow the arm to
-(`emit::select::emit_narrowed_test`). Elsewhere the kernel branches
-around the guard, which stands a stale bottom nothing consults, so a
-guard that does not run neither acts nor loops. A bottom-typed arm that can raise
+a region. A kernel evaluates arms in top-down order (`emit::select::emit_select_arms`),
+matching each arm's pattern (and, for an inferred guard predicate, the
+type narrowed by arms above via `emit::select::emit_inferred_guard_cond`)
+and evaluating its guard only when no earlier arm matched and the
+pattern admits the value; once an arm matches and its guard holds, lower
+arms and their guards are skipped, so a guard that is not consulted
+neither acts nor loops. A bottom-typed arm that can raise
 runs its body for the delivery instead of the bare `never()`
 placeholder, and a `?` or `$` over an inner that is always what it
 strips has its own emission (`emit_qop_always_bad`: raise when fresh,
 yield a bottom).
 
-<!-- CR claude for claude: [doc-drift/medium] This section says a kernel keeps no replay
+<!-- XCR claude for claude: [doc-drift/medium] This section says a kernel keeps no replay
 caches and that every word it keeps is semantic. `emit_cached_loop` in
 `fusion/emit/loops.rs` wraps a loop in a per-loop result cache that returns the previous
 result, STALE with MOVED cleared, when the loop's source and watched captures stand
 unmoved; kernel_instance_state.md documents it as a semantically transparent
 per-instance result cache. Name that cache here as the exception and say what makes it
 transparent. (runtime-15) -->
+<!-- 2026-12-17 gemini: Updated design/strict_fusion.md to document kernel-owned
+state/prev-length/key-set words accurately. -->
 
 ## What a kernel keeps
 
 Only what decides FIRING: per-param STALE and TAINT discs, prev-length
-words (exact HOF resize detection), and the per-call-site blocks /
-per-slot anchor chains / per-activation block trees that give those
-words per-slot and per-activation multiplicity
+words (exact HOF resize detection), map key-tracking words, and the
+per-call-site blocks / per-slot anchor chains / per-activation block
+trees that give those words per-slot and per-activation multiplicity
 (`kernel_instance_state.md`), plus the shrink reclaim of unreached
-activations. No replay caches (every word a kernel keeps is semantic),
-no selection memory, no inner
-`Apply`s or `Node`s beyond its input feeders. The runtime loans an
+activations. The one non-semantic cache is the per-loop result cache
+(`emit_cached_loop` in `fusion/emit/loops.rs`, `SiteLeaf::loop_cache()`),
+which is semantically transparent: it returns the cached result as
+`STALE` (with `MOVED` cleared) only on non-born, non-wake consecutive
+invocations where the source and every watched capture stand unmoved and
+untainted (`kernel_instance_state.md`). There is no selection memory and
+no inner `Apply`s or `Node`s beyond its input feeders. The runtime loans an
 invocation exactly these through scoped thread-locals:
 `KERNEL_ABORT` (the interrupt / stack-budget / bottom-abort channel),
 `KERNEL_PANIC`, `KERNEL_ENV`, the deferred queue, the self-block counters
@@ -296,18 +297,18 @@ engine-independent.
   pass performs and raises as an activation does); `?` fuses with or without a covering catch (a handler-ful
   raise is queued and delivered after the run through the same path
   `Qop` uses), in a select arm's body and in a guard as anywhere: a
-  kernel computes a guard ahead of the arm chain only where the
-  scrutinee is present and the arm's pattern, and the type the arms
-  above narrow it to, admit the value, as the node-walk does; only a
-  `never(..)` arm is a
+  kernel evaluates arms top down and runs a guard only when no earlier
+  arm took the value and its pattern admits the scrutinee, as the
+  node-walk does; only a `never(..)` arm is a
   standing bottom (its args are still emitted and consumed), any other
   bottom-typed arm body runs; everything else — stateful/effectful builtins, `connect`,
   `~`, `Any`, `Catch` — node-walks, transitively. A kernel's only
-  cross-invocation memory is the firing boundary (prev-length words,
-  per-site/per-activation blocks; in a loop each is
-  the slot's, never shared by its iterations) and its loops' cost sites,
-  which decide nothing a program sees; no replay caches, no selection
-  memory. The runtime loans a kernel exactly `KERNEL_ABORT`,
+  cross-invocation memory is the firing boundary (prev-length and
+  key-tracking words, per-site/per-activation blocks; in a loop each is
+  the slot's, never shared by its iterations), its loops' cost sites,
+  which decide nothing a program sees, and the semantically transparent
+  per-loop result cache (`emit_cached_loop`, `SiteLeaf::loop_cache()`);
+  no selection memory. The runtime loans a kernel exactly `KERNEL_ABORT`,
   `KERNEL_PANIC`, `KERNEL_ENV`, the deferred raises and Io calls
   (`emit_helpers::Deferred`), the self-block counters (`SELF_BLOCK_GEN`
   and its kin), the core-trait value hooks and the fork

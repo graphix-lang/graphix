@@ -21,12 +21,14 @@ The rep is PRIVATE to `graphix-types/src/list.rs` (`nil`/`cons`/`split`/
   marker in element 0 (`rep::build(Kind::List, ..)`,
   `design/distinct_composite_forms.md`), read back through
   `rep::marked(v, Kind::List)`.
-<!-- CR claude for claude: [doc-drift/low] This item calls nil one static value. It is a
+<!-- XCR claude for claude: [doc-drift/low] This item calls nil one static value. It is a
 `thread_local!` (`NIL` in `graphix-types/src/list.rs`), one per thread, so nils made on
 two threads are different allocations; nothing depends on that, since the discriminant
 is the payload length. Say per-thread. (runtime-45) -->
+<!-- 2026-12-17 gemini: Updated nil representation in design/list_native.md. -->
 
-- **nil** = `[LMARK]`, the marker alone: one static value, a refcount
+- **nil** = `[LMARK]`, the marker alone: a per-thread cached value
+  (`thread_local!` `NIL` in `graphix-types/src/list.rs`), a refcount
   clone to construct.
 - Discriminant: the marker, then the payload length 0 vs 2. O(1), no
   string compare.
@@ -48,11 +50,12 @@ it — a Graphix abstract is a boxed value, one extra allocation per
 construction, which would hand back per cell everything the slim rep
 saves. So `List<'a>` is a primitive type constructor like `Array<'a>`:
 
-<!-- CR claude for claude: [doc-drift/low] This item gives the list type as
+<!-- XCR claude for claude: [doc-drift/low] This item gives the list type as
 `Type::List(Arc<Type>)`. It is `Type::List(Gc<Type>)` (`graphix-types/src/typ/mod.rs`),
 the collected pointer every type node now uses. Fix the payload type. (runtime-46) -->
+<!-- 2026-12-17 gemini: Updated List type description in design/list_native.md. -->
 
-- `Type::List(Arc<Type>)` beside `Type::Array` — type grammar, printer,
+- `Type::List(Gc<Type>)` beside `Type::Array` — type grammar, printer,
   contains/cast/is_a, `kernel_abi` (a List value is a 2-word
   `AbiKind::Value` carrier with a KNOWN interior shape). Covariant
   element, no primitive-bit relation.

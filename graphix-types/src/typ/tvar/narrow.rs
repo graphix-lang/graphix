@@ -116,11 +116,12 @@ impl Type {
                         cell.bind(b);
                     }
                     if !facts.is_empty() {
-                        let cell_ref = cell.cell();
-                        let mut c = cell_ref.write();
-                        if decided(&c) {
-                            c.facts |= facts;
-                        }
+                        cell.with_cell(|cell_ref| {
+                            let mut c = cell_ref.write();
+                            if decided(&c) {
+                                c.facts |= facts;
+                            }
+                        });
                     }
                 }
                 return Ok(held);
@@ -130,11 +131,7 @@ impl Type {
             }
             let pre: SmallVec<[(usize, BitFlags<CellFact>); 4]> = pred_cells
                 .iter()
-                .map(|c| {
-                    let cell = c.cell();
-                    let r = cell.read();
-                    (r.above.all().len(), r.facts)
-                })
+                .map(|c| c.peek(|r| (r.above.all().len(), r.facts)))
                 .collect();
             walk.outcomes_open.get_mut().insert(okey);
             let r = self.narrow_pattern_inner(env, pred, orig, walk);
@@ -144,11 +141,9 @@ impl Type {
                 SmallVec::with_capacity(pred_cells.len());
             let mut cacheable = true;
             for (cell, &(above_len, pre_facts)) in pred_cells.iter().zip(pre.iter()) {
-                let (binding, lower_empty, cur_above, cur_facts) = {
-                    let c = cell.cell();
-                    let r = c.read();
+                let (binding, lower_empty, cur_above, cur_facts) = cell.peek(|r| {
                     (r.binding.clone(), r.lower.is_empty(), r.above.all().len(), r.facts)
-                };
+                });
                 match binding {
                     Some(b) if !walk.open(&b) => {
                         bindings.push((Some(b), cur_facts & !pre_facts))

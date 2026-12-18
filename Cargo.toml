@@ -186,3 +186,6 @@ members = [
     "ide/tree-sitter-graphix",
     "xtask"
 ]
+
+[patch.crates-io]
+trashpit = { path = "../trashpit" }

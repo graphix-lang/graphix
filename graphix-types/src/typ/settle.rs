@@ -7,7 +7,7 @@ use crate::{
     typ::{
         Bound, FnType, TVar, Type,
         setops::strictly_identical,
-        tvar::{Fresh, Level, would_cycle_open},
+        tvar::{Fresh, Level, would_cycle_open_tv},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -82,18 +82,18 @@ impl TVar {
     /// member would do, and no walk here can choose it). Bound and
     /// unbounded cells have none.
     fn own_witness(&self, env: &Env) -> Result<std::result::Result<Witness, bool>> {
-        let (cons, below) = {
-            let cell = self.cell();
-            let cell = cell.read();
+        let Some((cons, below)) = self.peek(|cell| {
             if cell.binding.is_some() || (cell.above.is_empty() && cell.lower.is_empty())
             {
-                return Ok(Err(false));
+                None
+            } else {
+                Some((SmallVec::<[Type; 1]>::from(cell.above.all()), cell.lower.clone()))
             }
-            (SmallVec::<[Type; 1]>::from(cell.above.all()), cell.lower.clone())
+        }) else {
+            return Ok(Err(false));
         };
-        let cell = self.cell();
         if !below.is_empty() {
-            if below.iter().any(|l| would_cycle_open(&cell, l)) {
+            if below.iter().any(|l| would_cycle_open_tv(self, l)) {
                 return Ok(Err(false));
             }
             let below = joined_lower(env, &below)?;
@@ -109,7 +109,7 @@ impl TVar {
         'cand: for c in cons.iter() {
             // A trait conjunct is a predicate, not a binding, and a
             // conjunct reaching this cell has no finite witness.
-            if c.is_predicate() || c.is_trait_ref(env) || would_cycle_open(&cell, c) {
+            if c.is_predicate() || c.is_trait_ref(env) || would_cycle_open_tv(self, c) {
                 continue;
             }
             for o in cons.iter() {
@@ -125,13 +125,13 @@ impl TVar {
         let type_cons: SmallVec<[Type; 4]> = cons
             .iter()
             .filter(|c| {
-                !c.is_predicate() && !c.is_trait_ref(env) && !would_cycle_open(&cell, c)
+                !c.is_predicate() && !c.is_trait_ref(env) && !would_cycle_open_tv(self, c)
             })
             .cloned()
             .collect();
         if type_cons.len() > 1
             && let Some(m) = super::bounds::meet_types(env, &type_cons)
-            && !would_cycle_open(&cell, &m)
+            && !would_cycle_open_tv(self, &m)
         {
             let mut fits = true;
             for o in cons.iter() {
@@ -154,6 +154,9 @@ impl FnType {
     /// [`FnType::reached_cells`] for a type.
     #[doc(hidden)]
     pub fn reached_cells(&self, out: &mut AHashMap<usize, TVar>) {
+        if self.is_tvar_free() {
+            return;
+        }
         let mut nodes: LPooled<AddrSet> = LPooled::take();
         self.for_each_type(&mut |t| reached(t, out, &mut nodes))
     }
@@ -352,18 +355,25 @@ fn walk_reached_inner(
     include_throws: bool,
     first: &mut dyn FnMut(&TVar) -> bool,
 ) {
+    if t.is_tvar_free() {
+        return;
+    }
     crate::stack::ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if first(tv) {
-                let (bound, cons, below) = {
-                    let cell = tv.cell();
-                    let cell = cell.read();
+                if let Some((_, cons)) = tv.frozen_parts() {
+                    for t in cons.iter() {
+                        walk_reached_inner(t, nodes, include_throws, first)
+                    }
+                    return;
+                }
+                let (bound, cons, below) = tv.peek(|cell| {
                     (
                         cell.binding.clone(),
                         SmallVec::<[Type; 1]>::from(cell.above.all()),
                         cell.lower.clone(),
                     )
-                };
+                });
                 for t in bound.iter().chain(cons.iter()).chain(below.iter()) {
                     walk_reached_inner(t, nodes, include_throws, first)
                 }
@@ -505,6 +515,9 @@ impl OutsideFunctions<'_> {
 }
 
 fn reached_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
+    if t.is_tvar_free() {
+        return;
+    }
     reached(t, out, &mut LPooled::take())
 }
 
@@ -517,6 +530,9 @@ fn reached(t: &Type, out: &mut AHashMap<usize, TVar>, nodes: &mut AddrSet) {
 /// conjuncts.
 #[doc(hidden)]
 pub fn position_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
+    if t.is_tvar_free() {
+        return;
+    }
     walk_positions(t, &mut LPooled::take(), &mut |tv| {
         out.insert(tv.cell_addr(), tv.clone()).is_none()
     })
@@ -530,6 +546,9 @@ fn walk_positions(
     nodes: &mut AHashSet<usize>,
     first: &mut dyn FnMut(&TVar) -> bool,
 ) {
+    if t.is_tvar_free() {
+        return;
+    }
     crate::stack::ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if first(tv)

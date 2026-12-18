@@ -72,9 +72,9 @@ pub use tm::{
 pub(crate) use worker::parallelism;
 pub use worker::{
     ACTIVATION_BUDGET, CAMPAIGN_MINIMIZE_BUDGET, apply_mem_limit, check_isolated_report,
-    detcheck, detcheck_one_pair, disable_core_dumps, fuzz, generate_campaign,
-    normalize_clif, report_self_cpu, run_aggregator, self_cpu, selfcheck_one,
-    set_budgets, windowed,
+    detcheck, detcheck_one_pair, detcheck_with_exe, disable_core_dumps, fuzz,
+    generate_campaign, normalize_clif, report_self_cpu, run_aggregator, self_cpu,
+    selfcheck_one, set_budgets, windowed,
 };
 
 /// Every stdlib package, so generated programs can use the whole

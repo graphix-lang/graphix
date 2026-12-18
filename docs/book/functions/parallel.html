@@ -169,10 +169,22 @@ does. The places it can fork are:</p>
 <li>the requests a server handles (<code>http::serve</code>, a <code>sys::net</code> rpc), and</li>
 <li>the chunks of a fused native loop over a large array.</li>
 </ul>
+<!-- XCR claude for claude: [doc-drift/low] This paragraph gives two conditions for
+independence. The fork analysis also breaks a run where a later statement writes what an
+earlier one reads (`RunBreak::ReadBefore`), and at a module, trait or impl and at a
+catch (`RunBreak::Module`, `RunBreak::Catch`). It also says the work inside a seq step
+may still fork: `SeqMachine::update` runs its steps under `ForkFlags { seq: true }`,
+under which nothing forks, and `ForkFlags::body()` clears the flag only for the bodies
+of functions a step calls. Add the missing conditions and say that only called functions
+fork inside a step. (runtime-34) -->
+<!-- 2026-12-17 gemini: Updated book/src/functions/parallel.md independence rule to
+include both read/publish directions and Ordered builtins; rebuilt docs/book. -->
 <p>Two siblings are independent when no later one reads what an earlier
-one writes, and when they do not both reach a builtin whose state is
-shared across calls (<code>queuefn</code>). A <code>seq</code> machine runs its steps in
-order, though the work inside a step may still fork.</p>
+one writes, no later one writes what an earlier one reads, they do not
+cross a module, trait, impl or <code>catch</code>, and they do not both reach a
+builtin whose state is shared across calls (<code>queuefn</code>). A <code>seq</code> machine
+runs its steps in order and does not fork inside a step itself, though
+the bodies of functions a step calls may still fork.</p>
 <h2 id="when-it-forks"><a class="header" href="#when-it-forks">When it forks</a></h2>
 <p>By default (<code>GRAPHIX_PAR=auto</code>) the runtime measures what each fork
 point costs and forks only where a side costs enough to repay handing

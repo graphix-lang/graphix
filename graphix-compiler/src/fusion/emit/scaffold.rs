@@ -159,11 +159,13 @@ fn bind_slot(
         }
         (Parts::Walked | Parts::Keyed, Some(cursor), elems) => {
             cx.call_helper("graphix_cursor_next", &[cursor])?;
+            let part_offset =
+                if matches!(parts, Parts::Keyed) && elems.len() == 1 { 1 } else { 0 };
             for (part, elem) in elems.iter().enumerate() {
                 if elem.names_nothing() {
                     continue;
                 }
-                let part = cx.b.ins().iconst(types::I64, part as i64);
+                let part = cx.b.ins().iconst(types::I64, (part + part_offset) as i64);
                 bound.0.push(bind_elem(cx, Parts::Walked, src_disc, cursor, part, elem)?)
             }
         }
@@ -831,6 +833,9 @@ pub struct SlotFlags {
     /// a source, 0 before any; a bottom source sets [`FORGOT`] over it,
     /// forgetting the length (its return is a resize) but not the slots.
     word: ClifValue,
+    /// In a keyed loop, whether the source map's key set changed from
+    /// the run before (`1` or `0`), folded into `resized`.
+    keys_changed: Option<ClifValue>,
 }
 
 /// A prev-length word's mark of a bottom source.
@@ -848,7 +853,7 @@ impl SlotFlags {
             let site = cx.collection_site().expect("a loop has a collection site");
             cx.slot_word(site).expect("every collection site has a slot word")
         };
-        SlotFlags { accs, len, kind, word: word.0 }
+        SlotFlags { accs, len, kind, word: word.0, keys_changed: None }
     }
 
     /// Accumulated taint/moved bits across the loop's slots.
@@ -919,6 +924,13 @@ impl SlotFlags {
         // source's return is one, whether or not a slot fires. Its slots
         // stay entered.
         let resized = cx.b.ins().icmp(IntCC::NotEqual, stored, lenp1);
+        let resized = match self.keys_changed {
+            Some(kc) => {
+                let kc = cx.b.ins().icmp_imm_s(IntCC::NotEqual, kc, 0);
+                cx.b.ins().bor(resized, kc)
+            }
+            None => resized,
+        };
         let resized = cx.b.ins().band(resized, valid);
         let forgot = cx.b.ins().bor_imm_u(stored, FORGOT);
         let recorded = cx.b.ins().select(valid, lenp1, forgot);
@@ -1055,19 +1067,23 @@ impl<I> Iteration for I where
 /// a chunk at a body's top level, where its slots may fork.
 fn emit_slots(
     cx: &mut BodyCx,
-    flags: &SlotFlags,
+    flags: &mut SlotFlags,
     kind: SinkKind,
     (src, parts, src_disc, len): (ClifValue, Parts, ClifValue, ClifValue),
     facts: &LoopBody,
     iteration: impl Iteration,
 ) -> Result<Sunk> {
     let accs = flags.accs;
-    let keyed = match parts {
+    let (keyed, keys_changed) = match parts {
         Parts::Keyed if cx.keeps_slot_state(&facts.sites) => {
-            Some(cx.claim_keyed(src, src_disc)?)
+            let k = cx.claim_keyed(src, src_disc)?;
+            let kc = cx.call_helper("graphix_walk_reseated", &[k.walked])?[0];
+            (Some(k), Some(kc))
         }
-        Parts::Array | Parts::Walked | Parts::Keyed => None,
+        Parts::Keyed => (None, Some(cx.claim_map_keys(src, src_disc)?)),
+        Parts::Array | Parts::Walked => (None, None),
     };
+    flags.keys_changed = keys_changed;
     if cx.env.loop_depth == 0 && !crate::dbgenv::graphix_no_outline() {
         let lp = outline::Loop { kind, src, parts, src_disc, len, facts, keyed };
         return outline::emit_outlined(cx, lp, accs, iteration);
@@ -1144,9 +1160,9 @@ fn array_loop(
 ) -> Result<(Sunk, SlotFlags)> {
     arr.hold(cx);
     let len = arr.len(cx)?;
-    let flags = SlotFlags::new(cx, len, kind);
+    let mut flags = SlotFlags::new(cx, len, kind);
     let src = (arr.ptr, arr.parts, arr.disc, len);
-    let sunk = emit_slots(cx, &flags, sink, src, facts, iteration)?;
+    let sunk = emit_slots(cx, &mut flags, sink, src, facts, iteration)?;
     arr.drop_held(cx)?;
     Ok((sunk, flags))
 }
@@ -1220,9 +1236,9 @@ where
     let forced_disc = cx.b.ins().bor(n_disc, forced_bits);
     let n_disc = cx.b.ins().select(oversize, forced_disc, n_disc);
     let n = cx.b.ins().select(oversize, zero, n);
-    let flags = SlotFlags::new(cx, n, LoopKind::Slots);
+    let mut flags = SlotFlags::new(cx, n, LoopKind::Slots);
     let src = (zero, Parts::Array, n_disc, n);
-    let sunk = emit_slots(cx, &flags, SinkKind::Buf, src, facts, {
+    let sunk = emit_slots(cx, &mut flags, SinkKind::Buf, src, facts, {
         |cx, lp, s| {
             let ((), value) = lp.run(
                 cx,
@@ -1259,6 +1275,7 @@ pub(crate) fn emit_map_loop<F>(
     elems: &[HofElem],
     out_typ: &Type,
     out_src: CompositeSource,
+    keep_keys: bool,
     facts: &LoopBody,
     body: F,
 ) -> Result<(ClifValue, SlotFlags)>
@@ -1269,6 +1286,10 @@ where
         |cx: &mut BodyCx, lp: &LoopFrame, s: &Slots, buf: ClifValue| {
             let (bound, value) = lp.run(cx, |cx, i| s.bind(cx, i, elems), body)?;
             s.accs.fold(cx, value.disc);
+            if keep_keys {
+                let cursor = s.cursor.expect("keep_keys requires a walked cursor");
+                cx.call_helper("graphix_cursor_push_key", &[cursor, buf])?;
+            }
             push_field(cx, buf, value, out_typ, out_src)?;
             bound.drop(cx)?;
             cx.env.truncate(lp.mark);
@@ -1334,6 +1355,7 @@ pub(crate) fn emit_filter_map_loop<F>(
     arr: ArraySrc,
     elems: &[HofElem],
     out_src: CompositeSource,
+    keep_keys: bool,
     facts: &LoopBody,
     body: F,
 ) -> Result<(ClifValue, SlotFlags)>
@@ -1352,6 +1374,10 @@ where
             cx.b.ins().brif(is_null, advance, &[], push_block, &[]);
             cx.b.switch_to_block(push_block);
             cx.b.seal_block(push_block);
+            if keep_keys {
+                let cursor = s.cursor.expect("keep_keys requires a walked cursor");
+                cx.call_helper("graphix_cursor_push_key", &[cursor, buf])?;
+            }
             // A non-null result is a two-word `Keep(v)` Value; the helper
             // pushes its `v`.
             let helper = match out_src {

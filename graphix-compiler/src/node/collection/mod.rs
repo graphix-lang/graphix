@@ -45,8 +45,10 @@ use triomphe::Arc;
 pub enum MapOp {
     Init,
     Map,
+    MapVals,
     Filter,
     FilterMap,
+    FilterMapVals,
     FlatMap,
     Find,
     FindMap,
@@ -84,6 +86,10 @@ macro_rules! by_collection {
             CollectionIntrinsic::Map(_, Flavor::List) => {
                 MapQ::<ListCollection>::$f($($arg),*)
             }
+            CollectionIntrinsic::Map(
+                MapOp::MapVals | MapOp::FilterMapVals,
+                Flavor::CMap,
+            ) => MapQ::<ValueMapVals>::$f($($arg),*),
             CollectionIntrinsic::Map(_, Flavor::CMap) => MapQ::<ValueMap>::$f($($arg),*),
             CollectionIntrinsic::Fold(Flavor::Array) => FoldQ::<ValArray>::$f($($arg),*),
             CollectionIntrinsic::Fold(Flavor::List) => {
@@ -110,8 +116,10 @@ impl CollectionIntrinsic {
             "fold" => return Some(Self::Fold(flavor)),
             "init" => MapOp::Init,
             "map" => MapOp::Map,
+            "map_vals" => MapOp::MapVals,
             "filter" => MapOp::Filter,
             "filter_map" => MapOp::FilterMap,
+            "filter_map_vals" => MapOp::FilterMapVals,
             "flat_map" => MapOp::FlatMap,
             "find" => MapOp::Find,
             "find_map" => MapOp::FindMap,
@@ -119,6 +127,7 @@ impl CollectionIntrinsic {
         };
         match (op, flavor) {
             (MapOp::Init, Flavor::CMap) => None,
+            (MapOp::MapVals | MapOp::FilterMapVals, Flavor::Array | Flavor::List) => None,
             (op, flavor) => Some(Self::Map(op, flavor)),
         }
     }
@@ -179,6 +188,14 @@ trait MapCollection: Debug + Clone + Default + Send + Sync + 'static {
     /// entry as a pair.
     fn found(args: Args) -> Option<Value> {
         element(args)
+    }
+    /// Rebuild a map keeping its keys in order paired with `vals`, skipping
+    /// entries whose value is `None`. Only implemented by [`ValueMapVals`].
+    fn with_keys<'a>(
+        &self,
+        _vals: impl Iterator<Item = Option<&'a Value>>,
+    ) -> Option<Value> {
+        unreachable!("with_keys is only called on value-only map traversals")
     }
     /// Where the slots of `prev` go when they follow something other
     /// than their position: for each of `self`'s elements in order, the
@@ -378,6 +395,61 @@ pub(crate) fn entries_to_map(kv: &mut LPooled<Vec<(Value, Value)>>) -> Value {
     Value::Map(CMap::from_iter(kv.drain(..)))
 }
 
+/// Whether two maps hold the exact same sequence of keys. Skips shared
+/// AVL subtrees by node identity (`O(1)` when unchanged, `O(log N)` for
+/// persistent value updates, falling back to zipped iteration when tree
+/// shapes diverge). Key equality reads the core-trait hooks, so the caller
+/// runs this under them.
+pub(crate) fn same_map_keys(a: &ValueMap, b: &ValueMap) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    enum Shape {
+        Same,
+        Diff,
+        Mismatch,
+    }
+    fn walk(
+        a: Option<immutable_chunkmap::map::NodeRef<'_, Value, Value, 32>>,
+        b: Option<immutable_chunkmap::map::NodeRef<'_, Value, Value, 32>>,
+    ) -> Shape {
+        match (a, b) {
+            (None, None) => Shape::Same,
+            (Some(na), Some(nb)) => {
+                if na.identity() == nb.identity() {
+                    return Shape::Same;
+                }
+                match walk(na.left(), nb.left()) {
+                    Shape::Same => {}
+                    other => return other,
+                }
+                let mut pa = na.pairs();
+                let mut pb = nb.pairs();
+                loop {
+                    match (pa.next(), pb.next()) {
+                        (None, None) => break,
+                        (Some((ka, _)), Some((kb, _))) => {
+                            if ka != kb {
+                                return Shape::Diff;
+                            }
+                        }
+                        _ => return Shape::Mismatch,
+                    }
+                }
+                walk(na.right(), nb.right())
+            }
+            _ => Shape::Mismatch,
+        }
+    }
+    match walk(a.root(), b.root()) {
+        Shape::Same => true,
+        Shape::Diff => false,
+        Shape::Mismatch => {
+            a.into_iter().zip(b.into_iter()).all(|((ka, _), (kb, _))| ka == kb)
+        }
+    }
+}
+
 impl MapCollection for ValueMap {
     fn len(&self) -> usize {
         CMap::len(self)
@@ -419,11 +491,11 @@ impl MapCollection for ValueMap {
     /// A map's slot follows its key. Key order reads the core-trait
     /// hooks, so the caller runs this under them.
     fn kept_slots(&self, prev: &Self) -> Option<Kept> {
+        if same_map_keys(self, prev) {
+            return None;
+        }
         fn keys(m: &ValueMap) -> impl Iterator<Item = &Value> {
             m.into_iter().map(|(k, _)| k)
-        }
-        if keys(self).zip(keys(prev)).all(|(k, p)| k == p) {
-            return None;
         }
         let (mut old, mut at) = (keys(prev).peekable(), 0u32);
         let mut kept: Kept = LPooled::take();
@@ -452,6 +524,56 @@ impl MapCollection for ValueMap {
             Value::Map(m) => Some(m),
             _ => None,
         }
+    }
+}
+
+/// Value-only map traversal (`'map_map_vals`, `'map_filter_map_vals`):
+/// each slot passes only the entry's value to the callback and keeps its
+/// key on output, while slot identity still follows the key.
+#[derive(Debug, Clone, Default)]
+struct ValueMapVals(ValueMap);
+
+impl MapCollection for ValueMapVals {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn slot_args(&self) -> impl Iterator<Item = Args> {
+        self.0.into_iter().map(|(_, v)| smallvec![v.clone()])
+    }
+
+    const SLOT_ARITY: usize = 1;
+    fn slot_types(env: &Env, ft: &FnType) -> Result<ArgTypes> {
+        let mut vs: LPooled<Vec<Type>> = LPooled::take();
+        collect_source_members(env, &ft.args[0].typ, "Map", |t| match t {
+            Type::Map(m) => {
+                vs.push(m.value.clone());
+                true
+            }
+            _ => false,
+        })?;
+        Ok(smallvec![union_elems(vs)])
+    }
+
+    fn with_keys<'a>(
+        &self,
+        vals: impl Iterator<Item = Option<&'a Value>>,
+    ) -> Option<Value> {
+        let mut kv: LPooled<Vec<(Value, Value)>> = self
+            .0
+            .into_iter()
+            .zip(vals)
+            .filter_map(|((k, _), v)| Some((k.clone(), v?.clone())))
+            .collect();
+        Some(entries_to_map(&mut kv))
+    }
+
+    fn kept_slots(&self, prev: &Self) -> Option<Kept> {
+        self.0.kept_slots(&prev.0)
+    }
+
+    fn select(value: Value, fired: bool, spec: &Expr) -> Option<Self> {
+        ValueMap::select(value, fired, spec).map(Self)
     }
 }
 

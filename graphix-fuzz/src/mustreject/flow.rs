@@ -1280,56 +1280,129 @@ pub(crate) fn writes(stmts: &[Expr], v: &str) -> bool {
     })
 }
 
+fn is_arith_op(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::CheckedAdd
+            | BinOp::CheckedSub
+            | BinOp::CheckedMul
+            | BinOp::CheckedDiv
+            | BinOp::CheckedMod
+    )
+}
+
+fn arith_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &typemorph::unparen(e).kind {
+        ExprKind::Ref { .. } => out.push(e),
+        ExprKind::BinOp { op, lhs, rhs } if is_arith_op(*op) => {
+            arith_refs(lhs, out);
+            arith_refs(rhs, out);
+        }
+        _ => (),
+    }
+}
+
 /// The statement `si` (a `let v = ..`) and every later one that reads or
 /// writes `v` (until a statement binds the name to a value not built from
 /// it; one that may, a module, hides nothing for sure), a `let` built
-/// from it, or what
-/// a connect anywhere in such a statement relates to it (its target, and a
-/// cell it reads, which the connect decides): a change to `v`'s type meets
-/// all of them, and the checker reports whichever it reaches first.
+/// from it, or what a connect or arithmetic op (`same_by_bounds`) anywhere in
+/// such a statement relates to it: a change to `v`'s type meets all of them,
+/// and the checker reports whichever it reaches first.
 fn affected_stmts(stmts: &[Expr], si: usize, v: &str) -> Vec<usize> {
-    let mut affected: Vec<CompactString> = vec![v.into()];
     let mut sites = vec![si];
-    for (k, later) in stmts.iter().enumerate().skip(si + 1) {
-        let mentions = later.fold(false, &mut |m, n| {
-            m || matches!(&n.kind, ExprKind::Ref { name } | ExprKind::Connect { name, .. }
-                if affected.iter().any(|a| name.to_string() == **a))
-        });
-        // a let or a use binds for the statements after it (a lambda's
-        // parameter and an arm's name bind inside their own expression):
-        // a name it binds to a value not built from these is another's
-        if !mentions && matches!(later.kind, ExprKind::Bind(_) | ExprKind::Use { .. }) {
-            typemorph::each_bound(later, &mut |b| {
-                if let Some(b) = b {
-                    affected.retain(|a| **a != *b)
-                }
+    let mut seen_lets: Vec<usize> = vec![si];
+    let mut todo: Vec<(usize, CompactString)> = vec![(si, v.into())];
+    while let Some((start, seed)) = todo.pop() {
+        let mut affected: Vec<CompactString> = vec![seed];
+        for (k, later) in stmts.iter().enumerate().skip(start + 1) {
+            let mentions = later.fold(false, &mut |m, n| {
+                m || matches!(&n.kind, ExprKind::Ref { name } | ExprKind::Connect { name, .. }
+                    if affected.iter().any(|a| name.to_string() == **a))
             });
-            if affected.is_empty() {
-                break;
-            }
-        }
-        if mentions {
-            sites.push(k);
-            if let ExprKind::Bind(lb) = &later.kind {
-                lb.pattern.with_names(&mut |n| affected.push(n.as_str().into()))
-            }
-            // a connect anywhere in the statement (an `on` block's, an arm's)
-            let mut related: Vec<CompactString> = Vec::new();
-            later.fold((), &mut |(), n| {
-                let ExprKind::Connect { name, value, .. } = &n.kind else { return };
-                let mut names: Vec<CompactString> = vec![name.to_string().into()];
-                value.fold((), &mut |(), n| {
-                    if let ExprKind::Ref { name } = &n.kind {
-                        names.push(name.to_string().into())
+            // a let or a use binds for the statements after it (a lambda's
+            // parameter and an arm's name bind inside their own expression):
+            // a name it binds to a value not built from these is another's
+            if !mentions && matches!(later.kind, ExprKind::Bind(_) | ExprKind::Use { .. })
+            {
+                typemorph::each_bound(later, &mut |b| {
+                    if let Some(b) = b {
+                        affected.retain(|a| **a != *b)
                     }
                 });
-                if names.iter().any(|n| affected.contains(n)) {
-                    related.extend(names)
+                if affected.is_empty() {
+                    break;
                 }
-            });
-            affected.extend(related)
+            }
+            if mentions {
+                sites.push(k);
+                if let ExprKind::Bind(lb) = &later.kind {
+                    lb.pattern.with_names(&mut |n| {
+                        let name: CompactString = n.as_str().into();
+                        if !affected.contains(&name) {
+                            affected.push(name);
+                        }
+                    })
+                }
+                let mut related: Vec<CompactString> = Vec::new();
+                let mut peer_lets: Vec<(usize, CompactString)> = Vec::new();
+                later.fold((), &mut |(), n| match &n.kind {
+                    ExprKind::Connect { name, value, .. } => {
+                        let mut names: Vec<CompactString> = vec![name.to_string().into()];
+                        value.fold((), &mut |(), n| {
+                            if let ExprKind::Ref { name } = &n.kind {
+                                names.push(name.to_string().into())
+                            }
+                        });
+                        if names.iter().any(|n| affected.contains(n)) {
+                            related.extend(names)
+                        }
+                    }
+                    ExprKind::BinOp { op, lhs, rhs } if is_arith_op(*op) => {
+                        let mut refs: Vec<&Expr> = Vec::new();
+                        arith_refs(lhs, &mut refs);
+                        arith_refs(rhs, &mut refs);
+                        let names: Vec<CompactString> = refs
+                            .iter()
+                            .filter_map(|e| match &typemorph::unparen(e).kind {
+                                ExprKind::Ref { name } => Some(name.to_string().into()),
+                                _ => None,
+                            })
+                            .collect();
+                        if names.iter().any(|n| affected.contains(n)) {
+                            related.extend(names);
+                            for p in refs {
+                                if let Some((j, from)) = earlier_let(stmts, k, p)
+                                    && let StructurePattern::Bind(pn) = &from.pattern
+                                {
+                                    peer_lets.push((j, pn.name.as_str().into()));
+                                }
+                            }
+                        }
+                    }
+                    _ => (),
+                });
+                for (j, name) in peer_lets {
+                    if !seen_lets.contains(&j) {
+                        seen_lets.push(j);
+                        sites.push(j);
+                        todo.push((j, name));
+                    }
+                }
+                for r in related {
+                    if !affected.contains(&r) {
+                        affected.push(r);
+                    }
+                }
+            }
         }
     }
+    sites.sort_unstable();
+    sites.dedup();
     sites
 }
 

@@ -104,6 +104,9 @@ pub enum Pair {
     /// Deleting a loaded program left compiler/runtime state growing
     /// monotonically across repeated load → run → delete cycles under `Mode`.
     Cleanup(Mode),
+    /// A multi-input REPL session (`// repl-v1:`) diverged across check,
+    /// interp, jit, or forced-par.
+    Repl,
 }
 
 /// The label of one session run, for a finding's outcome fields.
@@ -218,6 +221,9 @@ impl Divergence {
             }
             (Pair::Warm(Mode::Jit | Mode::JitPar, _), _) => {
                 "image bug: the restored program differs from the cold one (jit)"
+            }
+            (Pair::Repl, _) => {
+                "REPL session bug (multi-input check/interp/jit/par divergence)"
             }
         }
     }
@@ -563,6 +569,7 @@ impl Pair {
             Pair::Rerun(_) => ("first run", "rerun"),
             Pair::Construction => ("construction", "construction"),
             Pair::Unparsed => ("parse", "parse"),
+            Pair::Repl => ("repl/interp", "repl/tested"),
             Pair::Par(m) => (mode_label(Mode::Interp), mode_label(m)),
             Pair::JitPar => (mode_label(Mode::Jit), mode_label(Mode::JitPar)),
             Pair::Watched(m) => {
@@ -621,7 +628,8 @@ impl Pair {
             | Pair::Check
             | Pair::Rerun(_)
             | Pair::Construction
-            | Pair::Unparsed => {
+            | Pair::Unparsed
+            | Pair::Repl => {
                 return None;
             }
         })

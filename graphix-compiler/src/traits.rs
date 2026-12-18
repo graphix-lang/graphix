@@ -290,17 +290,21 @@ pub enum ApplyView<'a> {
     Opaque,
 }
 
-// CR claude for claude: [doc-drift/low] This comment says `NodeView` has one variant
+// XCR claude for claude: [doc-drift/low] This comment says `NodeView` has one variant
 // per concrete `Update` impl. Several impls share or forward a variant: `Prune` returns
 // its child's view, `Trait` its defaults' and `CallNode` its call's; `Not` and `Neg`
 // share `Unary`; `Array` and `ListLit` share `SeqLit<K>`. A walk that trusts the
 // comment to enumerate the impls misses these. Say what the view covers: one variant
 // per kind a walk tells apart, with forwarding nodes answering their child's view.
 // (runtime-03)
+// 2026-12-17 gemini: Updated NodeView doc comment in graphix-compiler/src/traits.rs to
+// describe forwarding and shared variants accurately.
 /// Exhaustive typed view of the compiled node graph, one variant per
-/// concrete `Update` impl, for compile-time analysis. No catch-all:
-/// a new node type must pick a variant, and a new variant must be
-/// handled by every exhaustive match.
+/// node kind that compile-time walks tell apart (forwarding wrappers
+/// such as `Prune`, `Trait`, and `CallNode` answer their child's view,
+/// and similar nodes such as `Not`/`Neg` (`Unary`) and `Array`/`ListLit`
+/// (`SeqLit`) share a variant). No catch-all: a new node type must pick
+/// a variant, and a new variant must be handled by every exhaustive match.
 #[allow(missing_docs)]
 pub enum NodeView<'a> {
     Bind(&'a node::bind::Bind),

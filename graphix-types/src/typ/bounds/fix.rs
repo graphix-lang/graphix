@@ -709,7 +709,7 @@ impl Solving {
             {
                 let n = join_flows(env, ms)?;
                 if !matches!(&n, Type::Set(ns) if ns.len() == ms.len()) {
-                    v.cell().write().set_binding(Some(n));
+                    v.with_cell(|c| c.write().set_binding(Some(n)));
                 }
             }
         }
@@ -1232,9 +1232,7 @@ impl Solving {
             empty.into_iter().partition(|v| {
                 !above_refs.contains(&v.cell_addr())
                     && !self.shallow_to_deep.contains_key(&v.cell_addr())
-                    && {
-                        let cell = v.cell();
-                        let c = cell.read();
+                    && v.peek(|c| {
                         c.lower.is_empty()
                             && c.above.is_empty()
                             && c.solving.as_ref().is_none_or(|k| {
@@ -1243,7 +1241,7 @@ impl Solving {
                                     && k.sinks.is_empty()
                                     && k.uses.is_empty()
                             })
-                    }
+                    })
             });
         let (made_other, rest_other): (Vec<TVar>, Vec<TVar>) =
             other_empty.into_iter().partition(|v| made_addrs.contains(&v.cell_addr()));
@@ -1463,7 +1461,7 @@ impl Solving {
             let cells = traced_cells(&[&Type::TVar(v.clone()), &r]);
             format!("fix '{} := {r}{cells}", ShortName(&v.name))
         });
-        v.cell().write().set_binding(Some(r.clone()));
+        v.with_cell(|c| c.write().set_binding(Some(r.clone())));
         if !matches!(r, Type::Bottom) {
             self.empty_above = None;
         }

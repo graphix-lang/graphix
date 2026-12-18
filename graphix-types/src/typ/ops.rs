@@ -143,26 +143,30 @@ impl SeedMemo {
             | Type::Primitive(_)
             | Type::Hole
             | Type::Bound(_) => (true, u32::MAX),
-            Type::TVar(tv) => {
-                let cell = tv.cell();
-                self.visit_node(cell.addr(), |memo| {
-                    let (binding, cons, lower) = {
-                        let cell = cell.read();
-                        (
-                            cell.binding.clone(),
-                            SmallVec::<[Type; 1]>::from(cell.above.all()),
-                            cell.lower.clone(),
-                        )
-                    };
-                    let (mut ok, mut low) = (true, u32::MAX);
-                    for c in binding.iter().chain(cons.iter()).chain(lower.iter()) {
+            Type::TVar(tv) => self.visit_node(tv.cell_addr(), |memo| {
+                let (mut ok, mut low) = (true, u32::MAX);
+                if let Some((_, cons)) = tv.frozen_parts() {
+                    for c in cons.iter() {
                         let (co, cl) = memo.visit_type(c, env);
                         ok &= co;
                         low = low.min(cl);
                     }
-                    (ok, low)
-                })
-            }
+                    return (ok, low);
+                }
+                let (binding, cons, lower) = tv.peek(|cell| {
+                    (
+                        cell.binding.clone(),
+                        SmallVec::<[Type; 1]>::from(cell.above.all()),
+                        cell.lower.clone(),
+                    )
+                });
+                for c in binding.iter().chain(cons.iter()).chain(lower.iter()) {
+                    let (co, cl) = memo.visit_type(c, env);
+                    ok &= co;
+                    low = low.min(cl);
+                }
+                (ok, low)
+            }),
             Type::Ref(tr) => {
                 let step = |memo: &mut Self| {
                     let (mut ok, mut low) = match tr.resolve_in(env) {
@@ -330,6 +334,9 @@ impl Type {
 
     /// Whether a trait method's `self` occurs in this type.
     pub fn mentions_self(&self) -> bool {
+        if self.is_tvar_free() {
+            return false;
+        }
         crate::stack::ensure_sufficient(|| match self {
             Type::TVar(tv) if &*tv.name == "self" => true,
             t => {
@@ -385,11 +392,6 @@ impl Type {
                 found
             }
         })
-    }
-
-    /// Cells are garbage-collected and stay alive while referenced.
-    pub fn alive(&self) -> bool {
-        true
     }
 
     /// [`Self::try_for_each_child`] without early exit.
@@ -943,18 +945,22 @@ impl Type {
                         }
                     }
                     Type::TVar(tv) => {
-                        let cell = tv.cell();
-                        if !seen.insert(cell.addr()) {
+                        if !seen.insert(tv.cell_addr()) {
                             return;
                         }
-                        let (binding, cons, lower) = {
-                            let cell = cell.read();
+                        if let Some((_, cons)) = tv.frozen_parts() {
+                            for t in cons.iter() {
+                                go(t, env, seen, bodies, fills);
+                            }
+                            return;
+                        }
+                        let (binding, cons, lower) = tv.peek(|cell| {
                             (
                                 cell.binding.clone(),
                                 SmallVec::<[Type; 1]>::from(cell.above.all()),
                                 cell.lower.clone(),
                             )
-                        };
+                        });
                         for t in binding.iter().chain(cons.iter()).chain(lower.iter()) {
                             go(t, env, seen, bodies, fills);
                         }
@@ -1285,6 +1291,7 @@ impl Type {
                     ori: _,
                     params: _,
                     typ: def_typ,
+                    plain_body,
                     regular: _,
                     meets: _,
                 } = &*resolved;
@@ -1300,6 +1307,9 @@ impl Type {
                             canonical_name: env.canonical_typedef_name(&resolved, name),
                         });
                     }
+                }
+                if *plain_body {
+                    return Ok(Some(def_typ.clone()));
                 }
                 if !tr.hold_bounds_of(env, &resolved, commit)? {
                     return Ok(None);
@@ -1549,20 +1559,10 @@ impl Type {
             | Self::Variant(_, _, _)
             | Self::Ref(_)
             | Self::Map { .. } => f(Some(self)),
-            Self::TVar(tv) => {
-                let mut cell = tv.cell();
-                loop {
-                    let next = match &cell.read().binding {
-                        Some(Self::TVar(next)) => next.cell(),
-                        _ => break,
-                    };
-                    cell = next;
-                }
-                match cell.read().binding.as_ref() {
-                    Some(t) => ensure_sufficient(|| t.with_deref(f)),
-                    None => f(None),
-                }
-            }
+            Self::TVar(tv) => tv.with_deref_binding(|b| match b {
+                Some(t) => ensure_sufficient(|| t.with_deref(f)),
+                None => f(None),
+            }),
         }
     }
 
@@ -1888,8 +1888,7 @@ impl Type {
                         && met.insert(tv.cell_addr())
                         && !copy.same_cell(tv)
                     {
-                        let cons: SmallVec<[Type; 1]> =
-                            tv.cell().read().above.declared().into();
+                        let cons = tv.cell_declared();
                         for c in cons.iter() {
                             let c = c
                                 .scope_refs_int(scope, copies)
@@ -1899,13 +1898,14 @@ impl Type {
                     }
                     return Some(Type::TVar(copy));
                 }
-                let (bound, cons) = {
-                    let cell = tv.cell();
-                    let cell = cell.read();
-                    (
-                        cell.binding.clone(),
-                        SmallVec::<[Type; 1]>::from(cell.above.declared()),
-                    )
+                let (bound, cons) = match tv.frozen_parts() {
+                    Some((_, cons)) => (None, SmallVec::<[Type; 1]>::from(&cons[..])),
+                    None => tv.peek(|cell| {
+                        (
+                            cell.binding.clone(),
+                            SmallVec::<[Type; 1]>::from(cell.above.declared()),
+                        )
+                    }),
                 };
                 let fresh = tv.fresh_copy();
                 copies.insert(tv, fresh.clone());

@@ -56,7 +56,7 @@ expr_spans.rs` (every node's `[pos, end)` parses back to the node, over
 the examples and the stdlib). A package under development is not in the binary that checks it, so
 under `lsp_mode` a package root's name is a `package::` root for the
 check and an unknown builtin is a WARNING at its `'name`
-(`node/lambda.rs::UnknownBuiltIn` stands in: typed by the declared
+(`node/lambda/mod.rs::UnknownBuiltIn` stands in: typed by the declared
 signature like any builtin, never produces); without `lsp_mode` it
 stays an error. Warnings go through `Env::warn`: to `Ide.warnings`
 under a check with a sink, else to stderr as before. A check ends by

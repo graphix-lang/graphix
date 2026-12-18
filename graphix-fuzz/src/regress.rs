@@ -3,6 +3,7 @@ use crate::{
     oracle::{CheckOutcome, Divergence, Pair, Recorded, Verdict, check_outcome},
     orders::{Finding, MINIMIZE_PER_KEY},
     outcome::{OracleTier, Outcome, oracle_tier},
+    repl_fuzz,
     subject::{CompileOutcome, check_only, compile_with_stats, run_program},
     tm::{escape_line, unescape_line},
     worker::{parallelism, regress_parallelism, selfcheck_isolated, windowed},
@@ -58,6 +59,54 @@ pub struct Regression {
 /// records that class for the pin, or unsure) is retried alone at 4x,
 /// where a still-quiet pin passes on its own character. `bless` retries
 /// every one of them, so the verdicts it records are the unloaded ones.
+/// Check one regression pin: either a `// repl-v1:` multi-input REPL session
+/// or a single-program pin.
+pub(crate) async fn check_pin(prog: &str, timeout: Duration) -> CheckOutcome {
+    if repl_fuzz::is_repl_session(prog) {
+        let sess = match repl_fuzz::ReplSession::parse(prog) {
+            Ok(s) => s,
+            Err(e) => {
+                let o = Outcome::CompileErr(e);
+                return CheckOutcome::Diverge(Divergence {
+                    code: prog.to_string(),
+                    reference: o.clone(),
+                    tested: o,
+                    tier: OracleTier::Exact,
+                    pair: Pair::Unparsed,
+                });
+            }
+        };
+        return match repl_fuzz::check_repl_session(&sess, timeout).await {
+            Ok(None) => {
+                CheckOutcome::Agree(Recorded { verdict: Verdict::Ran, why: None })
+            }
+            Ok(Some(f)) => CheckOutcome::Diverge(Divergence {
+                code: prog.to_string(),
+                reference: Outcome::CompileErr(format!("repl step {} agreed", f.step)),
+                tested: Outcome::CompileErr(f.render()),
+                tier: OracleTier::Exact,
+                pair: Pair::Repl,
+            }),
+            Err(e) => CheckOutcome::Harness(e),
+        };
+    }
+    check_outcome(prog, timeout).await
+}
+
+/// Measure fused-region count for one regression pin (`// repl-v1:` or program).
+pub(crate) async fn fusecheck_pin(prog: &str, timeout: Duration) -> Result<u64, String> {
+    if repl_fuzz::is_repl_session(prog) {
+        let sess = repl_fuzz::ReplSession::parse(prog)?;
+        return repl_fuzz::count_fused(&sess, timeout).await;
+    }
+    match compile_with_stats(prog, Mode::Jit, timeout).await {
+        CompileOutcome::Compiled(s) | CompileOutcome::Rejected(_, s) => {
+            Ok(s.fused as u64)
+        }
+        CompileOutcome::Failed(e) => Err(e),
+    }
+}
+
 pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
     let entries = corpus::REGRESSION_CORPUS;
     let recorded = manifest_rows::<Recorded>(OUTCOME_MANIFEST);
@@ -66,7 +115,7 @@ pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
     let mut suspect: Vec<usize> = Vec::new();
     let job = |i: usize| async move {
         let _pin = InFlight::enter(entries[i].0);
-        check_outcome(entries[i].1, timeout).await
+        check_pin(entries[i].1, timeout).await
     };
     windowed(entries.len(), regress_parallelism(), job, |i, res| {
         let (d, r) = match res {
@@ -99,7 +148,7 @@ pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
             suspect.len()
         );
         for i in suspect {
-            match check_outcome(entries[i].1, timeout * 4).await {
+            match check_pin(entries[i].1, timeout * 4).await {
                 CheckOutcome::Diverge(d) => {
                     regressions.push((entries[i].0.to_string(), d))
                 }
@@ -112,6 +161,9 @@ pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
     }
     for (i, r) in verdicts.iter_mut().enumerate() {
         let Some(rec) = r else { continue };
+        if repl_fuzz::is_repl_session(entries[i].1) {
+            continue;
+        }
         let d = match unparsed(entries[i].1, rec, timeout * 4).await {
             Some(d) => Some(d),
             None => misdeclared(entries[i].1, rec.verdict, timeout * 4).await,
@@ -263,14 +315,7 @@ pub async fn run_fusecheck(timeout: Duration) -> Vec<(String, Result<u64, String
     let entries = corpus::REGRESSION_CORPUS;
     let mut counts: Vec<Result<u64, String>> =
         vec![Err("never measured".to_string()); entries.len()];
-    let job = |i: usize| async move {
-        match compile_with_stats(entries[i].1, Mode::Jit, timeout).await {
-            CompileOutcome::Compiled(s) | CompileOutcome::Rejected(_, s) => {
-                Ok(s.fused as u64)
-            }
-            CompileOutcome::Failed(e) => Err(e),
-        }
-    };
+    let job = |i: usize| async move { fusecheck_pin(entries[i].1, timeout).await };
     windowed(entries.len(), regress_parallelism(), job, |i, r| {
         counts[i] = r.and_then(|r| r)
     })

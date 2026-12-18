@@ -2124,3 +2124,123 @@ async fn warm_image_static_module_delete_preserves_scope_names() -> Result<()> {
     warm.shutdown().await;
     Ok(())
 }
+
+/// A node or `Apply` without an image codec (`ApplyView::Opaque`) refuses the
+/// image write with `NOT_IMAGED`: nothing is saved and the runtime runs cold.
+#[tokio::test]
+async fn unimaged_opaque_apply_refuses_save_with_not_imaged() -> Result<()> {
+    use graphix_compiler::{
+        Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Gc, Node, Scope, TagValue,
+        image::NOT_IMAGED, rt::GXRt, typ::FnType,
+    };
+    use netidx_core::pack::PackError;
+
+    #[derive(Debug)]
+    struct OpaqueUnimaged {
+        typ: Gc<FnType>,
+        resident: TagValue,
+    }
+
+    impl Apply for OpaqueUnimaged {
+        fn update(&mut self, ctx: &mut ExecCtx<'_>, args: &mut [Node]) -> &TagValue {
+            let tv = args[0].update(ctx).clone();
+            let tag = tv.tag();
+            if tag.is_bottom() {
+                self.resident.set_bottom_as(tag)
+            } else {
+                let n = match tv.value() {
+                    Value::I64(n) => n + 1,
+                    _ => 0,
+                };
+                self.resident.set(TagValue::tagged(Value::I64(n), tag))
+            }
+        }
+
+        fn typ(&self) -> Gc<FnType> {
+            self.typ.clone()
+        }
+
+        fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {}
+
+        fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
+
+        fn image_encode(
+            &self,
+            _buf: &mut ImageBuf,
+        ) -> std::result::Result<(), PackError> {
+            Err(PackError::Application(NOT_IMAGED))
+        }
+    }
+
+    impl BuiltIn for OpaqueUnimaged {
+        const NAME: &str = "test_opaque_unimaged";
+        const EFFECT: Effect = Effect::Sync;
+
+        fn init(
+            _ctx: &mut CompileCtx,
+            typ: &FnType,
+            _resolved: Option<&FnType>,
+            _scope: &Scope,
+            _from: &[Node],
+            _top_id: graphix_compiler::expr::ExprId,
+        ) -> Result<Box<dyn Apply>> {
+            Ok(Box::new(Self {
+                typ: Gc::new(typ.clone()),
+                resident: TagValue::default(),
+            }))
+        }
+
+        fn image_decode(
+            _ctx: &mut ExecCtx<'_>,
+            _args: &[Node],
+            _buf: &mut &[u8],
+        ) -> std::result::Result<Box<dyn Apply>, PackError> {
+            Err(PackError::Application(NOT_IMAGED))
+        }
+    }
+
+    const PROG: &str = "{ let f = |x: i64| -> i64 'test_opaque_unimaged; f(41) }";
+
+    // Direct write_registration fails with PackError::Application(NOT_IMAGED).
+    let mut state = GXRt::new_state()?;
+    state.register_builtin::<OpaqueUnimaged>()?;
+    let mut flags: BitFlags<CFlag> = CFlag::BindBuiltins.into();
+    flags.insert(CFlag::FusionDisabled);
+    let expr = graphix_compiler::expr::parser::parse_one(PROG)?;
+    let scope = Scope::root();
+    let compiled = graphix_compiler::compile(&mut state.view(), flags, &scope, expr)?;
+    let root_id = compiled.spec().id;
+    let err = state
+        .write_registration(&[(root_id, &compiled)], &scope, None)
+        .expect_err("Opaque Apply must refuse image save");
+    assert!(
+        matches!(err, PackError::Application(NOT_IMAGED)),
+        "expected PackError::Application(NOT_IMAGED), got {err:?}"
+    );
+
+    // Through a full runtime, saving the program image fails (no partial image
+    // is emitted) while the program still executes cold to its expected value.
+    let (tx, mut rx) = mpsc::channel(10);
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let cfg = config(tx, TEST_REGISTER, vec![], |st| {
+        st.register_builtin::<OpaqueUnimaged>().expect("register builtin");
+    })?
+    .flags(flags)
+    .registration(RegistrationImage::save(reg_tx))
+    .program(Load::Text(PROG.into()))
+    .program_image(prog_tx);
+    let ctx = TestCtx::start(cfg).await?;
+    let save_err = match prog_rx.await? {
+        Err(e) => e,
+        Ok(_) => anyhow::bail!("program_image save must fail for ApplyView::Opaque"),
+    };
+    assert!(
+        format!("{save_err:?}").contains(&format!("Application({NOT_IMAGED})")),
+        "expected NOT_IMAGED in save error, got {save_err:?}"
+    );
+    let values = first_values(&ctx.rt, &mut rx).await?;
+    assert_eq!(values, vec![Value::I64(42)]);
+    ctx.shutdown().await;
+    Ok(())
+}

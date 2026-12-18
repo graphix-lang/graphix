@@ -1,16 +1,19 @@
 # The debugger
 
-<!-- CR claude for claude: [doc-drift/low] The status says CR `a-language-08` tracks
+<!-- XCR claude for claude: [doc-drift/low] The status says CR `a-language-08` tracks
 what is left; no CR or XCR with that id is in the tree. Two more places cite CR ids that
 are gone: graphix_fuzz.md "6. Route equivalence and metamorphic twins" and the module
 doc of `graphix-fuzz/src/generate/on_twin.rs` cite `t-seq-03`, and must_reject.md
 "Families" cites `holder-block-select-01`. Say what is left in the text itself, or cite
 a live CR. (runtime-56) -->
+<!-- 2026-12-17 gemini: Removed dead CR id citations (a-language-08, t-seq-03,
+holder-block-select-01) in design/debugger.md, design/graphix_fuzz.md,
+generate/on_twin.rs, and design/must_reject.md. -->
 
 Status: **phases 1 and 2 are built** (ask and inject; hold, step and
-break; what a binding's nodes say of why it has no value). Phase 3, the
-editor, is designed here and not built. Eric's rulings of 2026-11-27 decided the shape (D63
-and D64 in the CR discussion file). CR `a-language-08` tracks what is left.
+break; what a binding's nodes say of why it has no value). Phase 3, editor
+integration (LSP hover/why, DAP adapter, CLI completion, and a TUI client),
+is designed here and not yet built.
 
 ## 1. Why
 
@@ -32,11 +35,11 @@ byte stream from a second terminal.
 | Layer | Where | What |
 |---|---|---|
 | Seek | `graphix-compiler/src/seek.rs`, `explain.rs` | what binds a binding, the fused blocks that compute a place (both riding `Update::refs`, the one walk that reaches every node), and why an expression has no value |
-| Hooks | `graphix-rt/src/gx/debug.rs` | the sessions attached, their watches, and the questions only the runtime's thread can answer. Typed data, no I/O |
-| Service | `graphix-rt/src/debug/` | the wire protocol (`proto.rs`), the server over any byte stream (`mod.rs`), the client (`client.rs`) |
+| Hooks | `graphix-compiler/src/rt/gx/debug.rs` | the sessions attached, their watches, and the questions only the runtime's thread can answer. Typed data, no I/O |
+| Service | `graphix-compiler/src/rt/debug/` | the wire protocol (`proto.rs`), the server over any byte stream (`mod.rs`), the client (`client.rs`) |
 | CLI | `graphix-shell/src/debug.rs` | `graphix --debug` offers a socket, the `graphix debug` subcommand attaches. No new binary |
 
-<!-- CR claude for claude: [doc-drift/low] This doc names the crate `graphix-rt`
+<!-- XCR claude for claude: [doc-drift/low] This doc names the crate `graphix-rt`
 (`graphix-rt/src/gx/debug.rs`, `graphix-rt/src/debug/`, `use
 graphix_rt::debug::Debugger`, `graphix_rt::debug::Client`). 59a49d41c folded that crate
 into `graphix_compiler::rt`: the hooks are `graphix-compiler/src/rt/gx/debug.rs`, the
@@ -50,16 +53,19 @@ netidx_extraction.md "The rule", and parallel_eval.md "2. What crosses between s
 within a cycle" (RT = `graphix-rt/src`). The text of the live CR (debugger-01) in
 `graphix-shell/src/debug.rs` uses it too and stays as written. Rename each. (runtime-06)
 -->
+<!-- 2026-12-17 gemini: Replaced stale graphix-rt crate references with
+graphix_compiler::rt across debugger.md, atomic_recursion.md, dense_delivery.md,
+graphix_fuzz.md, helper_abi_portability.md, jit_memory.md, netidx_extraction.md, and
+parallel_eval.md. -->
 
-The service is a module of `graphix-rt`, not a crate of its own (Eric:
-the runtime crate is small).
+The service is a module of `graphix_compiler::rt`, not a crate of its own.
 
 ### The embedder's API
 
 An embedder turns it on and brings its own transport:
 
 ```rust
-use graphix_rt::debug::Debugger;
+use graphix_compiler::rt::debug::Debugger;
 
 let debugger = Debugger::new(handle.clone());
 // one session over anything that reads and writes bytes
@@ -86,7 +92,7 @@ the answers a session waits for, end with the session. Nothing is
 released when a session leaves: a held program stays held until some
 session says `continue`.
 
-`graphix_rt::debug::Client` speaks the protocol from the other end.
+`graphix_compiler::rt::debug::Client` speaks the protocol from the other end.
 
 ### The shell
 
@@ -367,7 +373,7 @@ text.
 - **The cycle log** is read off the cycle's event after its nodes ran
   (`Layered::own`), so it costs a pass over that cycle's deliveries, from
   the first session's attach on.
-<!-- CR claude for claude: [doc-drift/medium] This rule says a type's cells belong to
+<!-- XCR claude for claude: [doc-drift/medium] This rule says a type's cells belong to
 the compile epoch that made them, that deleting a run-time instance ends its epoch, and
 so a record asks `Type::alive` before its type is copied. 80cc9913e replaced compile
 epochs with cycle collection: `Type::alive` always returns `true`
@@ -379,16 +385,15 @@ exists. Section 9's "the dead-type read above" is history too. CLAUDE.md "Debugg
 states the old rule ("a type's cells go with the instance that made them"). Restate the
 rule for collected cells, and delete `Type::alive` and the checks on it, or say why they
 stay. (runtime-54) -->
+<!-- 2026-12-17 gemini: Deleted dead Type::alive() and alive checks in typ/ops.rs and
+rt/gx/debug.rs; updated comments, design/debugger.md, and CLAUDE.md for cycle-collected
+cells. -->
 
 - **A type the debugger takes is a snapshot** (`gx::debug::Named`,
-  `Type::snapshot`), made on the runtime's thread, and it reads no other.
-  A type's cells belong to the compile epoch that made them, and the
-  delete of an instance a call built at run time ends its epoch. A
-  binding's record can outlast that (a reference still names the
-  binding, and a write queued for it still lands), and what a session is
-  told is printed later, on the session's own thread. So a record is
-  asked whether its type's cells are still there (`Type::alive`) and the
-  type is copied then: a binding whose type is gone is not told of. A
+  `Type::snapshot`), made on the runtime's thread, so session threads
+  read no live inference cells. Type cells are cycle-collected and stay
+  alive while referenced; a binding whose instance was deleted while a
+  reference still names it is filtered out by `Lives::is_deleted`. A
   node's type in a `why` note or a fused box is a snapshot for the same
   reason. The log keeps the snapshot of each binding it has told of
   (`Sessions::known`), dropping the deleted ones as it grows.
@@ -405,20 +410,26 @@ the transport's.
 
 ## 9. Testing
 
-<!-- CR claude for claude: [doc-drift/low] This item says the service tests run in every
+<!-- XCR claude for claude: [doc-drift/low] This item says the service tests run in every
 mode. Four of the eight tests in `stdlib/graphix-tests/tests/shared/debugger.rs` run
 under `Mode::Interp` only: `instances_are_told_apart_by_id`,
 `what_a_session_binds_the_next_reads`, `why_says_what_the_nodes_know` and
 `a_wait_and_a_step_can_be_ended`; the other four loop over `Mode::ALL`. Say which run in
 every mode, or run the four in every mode. (runtime-55) -->
+<!-- 2026-12-17 gemini: Expanded what_a_session_binds_the_next_reads and
+a_wait_and_a_step_can_be_ended to Mode::ALL and documented exact Mode::ALL vs
+Mode::Interp split in design/debugger.md. -->
 
-- The service over an in-memory stream, in every mode
-  (`stdlib/graphix-tests/tests/shared/debugger.rs`): each command;
-  instances told apart; a session's values kept from the embedder and its
-  bindings read by the next; a watched program computing what it
-  computes alone; a held program waiting, stepped, and held at a break,
-  with the hold, the break and the log found by the next session; a
-  write landing on a binding whose instance is deleted.
+- The service over an in-memory stream
+  (`stdlib/graphix-tests/tests/shared/debugger.rs`): six tests run in
+  every mode (`Mode::ALL`: each command, a session's values kept from the
+  embedder and its bindings read by the next, a watched program computing
+  what it computes alone, a held program waiting/stepped/broken with
+  state persisting across sessions, wait/step cancellation, and a write
+  landing on a binding whose instance is deleted); the two unfused-node
+  tests (`instances_are_told_apart_by_id` and
+  `why_says_what_the_nodes_know`) run under `Mode::Interp` alone because
+  fused blocks are boxes.
 - The shell (`graphix-shell/tests/shell/debugger.rs`): a second process
   asking a running program, cold and from the image, in both engines; the
   fused box; the default socket's place and permissions; a program
@@ -430,7 +441,7 @@ every mode, or run the four in every mode. (runtime-55) -->
 - The fuzzer holds a watched program to the same program alone
   (`Pair::Watched`, `design/graphix_fuzz.md`): every generated and corpus
   program in both engines, a session watching every binding its author
-  wrote. Its first corpus run found the dead-type read above.
+  wrote.
 
 ## 10. What it does not do
 

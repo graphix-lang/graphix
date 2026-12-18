@@ -6,7 +6,7 @@ Pins: `stdlib/graphix-tests/src/lang/modules.rs` (`sig_type_through_use_alias`,
 `private_type_union_member`, `use_in_value_position_is_compile_error`,
 `declaration_in_value_position_is_compile_error`),
 `graphix-types/src/expr/parser/test.rs` (`use_groups`, `use_new_grammar`,
-`keyword_rooted_typath`), `graphix-types/src/env.rs` (`mod_root_strips_marked`).
+`keyword_rooted_typath`), `graphix-types/src/env/` (`mod_root_strips_marked`).
 
 ## The invariant
 

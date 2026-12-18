@@ -117,7 +117,7 @@ select x {
   predicate, any after an alternative that matches anything); the rest
   is `Reach::arm`'s walk, which subtracts each irrefutable alternative
   from what reaches the next against its own member.
-- **Coverage is per coverage atom** (`PatternNode::atoms`, `node/pattern.rs`):
+- **Coverage is per coverage atom** (`PatternNode::atoms`, `node/pattern/`):
   an or-arm claims once per alternative against its own member of the
   raw inferred Set, so `true | false` completes bool and `[] | [_, ..]`
   feeds the slice length ladder (the bound spelling `[] | [x, rest..]`
@@ -137,7 +137,7 @@ alternatives; a 1-element Or is never built) and an alternative is
 never itself an `Or` (the grammar cannot spell one). The printer emits
 `p1 | p2 | …` and needs no parens.
 
-`StructPatternNode::Or { alts }` on the node side (`node/pattern.rs`).
+`StructPatternNode::Or { alts }` on the node side (`node/pattern/`).
 `is_match(Or)` = any; `bind(Or)` = bind of the FIRST matching
 alternative; `ids`/`fresh_ids`/`delete` walk alternative 0 only (the
 others share its ids — walking all would double-visit);
@@ -186,9 +186,9 @@ cell for the rest).
   never miscompiles); each id takes its alternatives' common kind, or a
   Value where they differ (the shared name's type is the union of
   theirs), and an alternative's block widens its scalar to the Value
-  words. In the guard prologue, `emit_select_arms` branches around the
-  guard wherever the scrutinee is absent or the arm's pattern does not
-  admit the value (standing asleep as `TAINT | STALE`); the take chain
+  words. In the sequential arm chain, `emit_select_arms` evaluates each
+  arm's guard inline only when the scrutinee is present, no earlier arm
+  claimed the value, and this arm's pattern admits it; the take chain
   passes the arm's fail block and `done` is match-only. The arm's env
   mark is taken BEFORE the chain, so the select-arm-exit scope drops
   cover the chain's owned binds on every edge. Refusal residue is

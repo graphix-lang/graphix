@@ -1269,6 +1269,129 @@ async fn rec_shrink_deletes_unreached_depths(mode: Mode) -> Result<()> {
 
 modes!(rec_shrink_deletes_unreached_depths);
 
+// Variable recursion obeys the same shrink = delete rule as `let rec`.
+async fn rec_variable_shrink_deletes_unreached_depths(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let h: fn(n: i64) -> i64 = never();
+        let f = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + h(n - 1) };
+        h <- f;
+        let t = array::iter(once(h) ~ [3, 1, 3, 0, 3]);
+        f(t)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+    Ok(())
+}
+
+modes!(rec_variable_shrink_deletes_unreached_depths);
+
+// Static mutual recursion obeys shrink = delete.
+async fn rec_mutual_static_shrink_deletes_unreached_depths(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let t = array::iter([3, 1, 3, 0, 3]);
+        let rec a = |n: i64| -> i64 {
+            let b = |m: i64| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1) };
+            select n { 0 => 0, _ => count(n) + b(n - 1) }
+        };
+        a(t)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+    Ok(())
+}
+
+modes!(rec_mutual_static_shrink_deletes_unreached_depths);
+
+// Dynamic mutual recursion through a function variable obeys shrink = delete.
+async fn rec_mutual_dynamic_shrink_deletes_unreached_depths(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let b: fn(n: i64) -> i64 = never();
+        let a = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + b(n - 1) };
+        b <- |m: i64| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1) };
+        let t = array::iter(once(b) ~ [3, 1, 3, 0, 3]);
+        a(t)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+    Ok(())
+}
+
+modes!(rec_mutual_dynamic_shrink_deletes_unreached_depths);
+
+// Recursion through a closure passed as an argument obeys shrink = delete.
+async fn rec_closure_arg_shrink_deletes_unreached_depths(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let apply = |g: fn(i64) -> i64, x: i64| -> i64 g(x);
+        let h: fn(n: i64) -> i64 = never();
+        let f = |n: i64| -> i64 select n {
+            0 => 0,
+            _ => count(n) + apply(|k| h(k), n - 1)
+        };
+        h <- f;
+        let t = array::iter(once(h) ~ [3, 1, 3, 0, 3]);
+        f(t)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+    Ok(())
+}
+
+modes!(rec_closure_arg_shrink_deletes_unreached_depths);
+
+// Recursive call inside a collection callback (both `let rec` and variable)
+// obeys shrink = delete.
+async fn rec_collection_callback_shrink_deletes_unreached_depths(
+    mode: Mode,
+) -> Result<()> {
+    let static_code = r#"{
+        let t = array::iter([3, 1, 3, 0, 3]);
+        let rec f = |n: i64| -> i64 select n {
+            0 => 0,
+            _ => count(n) + array::fold([n - 1], 0, |a, x| a + f(x))
+        };
+        f(t)
+    }"#;
+    let (values, _) = run_delta(static_code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+
+    let dyn_code = r#"{
+        let h: fn(n: i64) -> i64 = never();
+        let f = |n: i64| -> i64 select n {
+            0 => 0,
+            _ => count(n) + array::fold([n - 1], 0, |a, x| a + h(x))
+        };
+        h <- f;
+        let t = array::iter(once(h) ~ [3, 1, 3, 0, 3]);
+        f(t)
+    }"#;
+    let (values, _) = run_delta(dyn_code, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 2, 6, 0, 6]);
+    Ok(())
+}
+
+modes!(rec_collection_callback_shrink_deletes_unreached_depths);
+
+// Static nested higher-order calls (`panel(a, || panel(b, || count(x)))`) are
+// distinct instantiations, not recursion: deselecting pauses rather than
+// deleting their state.
+async fn static_nested_hof_pauses_not_deletes(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let step = array::iter([0, 1, 2, 3, 4]);
+        let panel = |show: bool, body: fn() -> i64| -> i64 select show {
+            true => body(),
+            false => -1
+        };
+        let a = select step { 2 => false, _ => true };
+        let b = select step { 1 => false, _ => true };
+        panel(a, || panel(b, || count(step)))
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [1, -1, -1, 2, 3]);
+    Ok(())
+}
+
+modes!(static_nested_hof_pauses_not_deletes);
+
 // A pure recursion's depth swinging 10, 5, 10, .. for 250 cycles: each
 // shrink deletes the depths below it, each deep cycle enters them afresh,
 // and every cycle answers its own sum.

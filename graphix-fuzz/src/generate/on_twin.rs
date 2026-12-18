@@ -9,8 +9,8 @@
 //! which are taken at the event, and the program compares the two: each
 //! state variable's writes and each block's value, cycle by cycle.
 //!
-//! Not drawn: a glob `use` in the block (CR `t-seq-03`), `catch` and
-//! dynamic modules (refused), a nested `seq`.
+//! Not drawn: a glob `use` in the block (not modeled by the twin's
+//! syntax tree), `catch` and dynamic modules (refused), a nested `seq`.
 
 use super::chance;
 use crate::{mutate::Rng, schedule::Schedule};

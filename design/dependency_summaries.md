@@ -6,13 +6,13 @@ Pins: `stdlib/graphix-tests/src/lang/seq_steps.rs` (each failure in §1,
 the wake re-raise, a same-cycle `until`, a `let`'s fire in a later
 cycle), the netidx-admin tests (`roster_adds_and_edits_an_admin` found
 the carried `let`), the seq suites listed in
-`seq_blocks.md`, `graphix-types/src/expr/seq.rs`
+`seq_blocks.md`, `graphix-types/src/expr/seq/`
 (`a_long_seq_lowers_flat`).
 
 **What each piece of code reads and writes, known after resolution.**
 A summary says which variables a node reads and which it writes,
 following statically resolved calls into their bodies. The analysis
-pass (`graphix-compiler/src/analysis.rs`) computes it, and its first
+pass (`graphix-compiler/src/analysis/`) computes it, and its first
 consumer is `seq`: the machine is a compiler node that decides its step
 boundaries per instance from the summaries. Automatic parallel
 evaluation is the second consumer (§6).
@@ -109,7 +109,7 @@ loop fuses as it does outside a seq.
 are awake no longer depends on grouping; the one decision per boundary
 is whether step `j+1` enters in the cycle `j` completes or the next.
 
-The desugar (`expr/seq.rs`) keeps the preamble (the `pc` variable, the
+The desugar (`expr/seq/`) keeps the preamble (the `pc` variable, the
 busy gate, the machine's handler, the `abort` event, the `seqq` queue)
 and the per-statement atoms (issue snapshots, `SeqGuard`, `try`'s jump
 handlers), and emits the steps as `ExprKind::SeqMachine`: per step a

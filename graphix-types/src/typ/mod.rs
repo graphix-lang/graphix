@@ -7,7 +7,7 @@ use crate::{
     image::{self, KeyedNode},
     stack::ensure_sufficient,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
@@ -502,6 +502,9 @@ pub struct ResolvedRef {
     ori: Arc<Origin>,
     params: Arc<[(TVar, Option<Type>)]>,
     typ: Type,
+    /// `params` is empty and `typ` holds neither a `TVar` nor a structural `Fn`
+    /// (so expanding this ref needs no substitution or `lambda_ids` minting).
+    plain_body: bool,
     /// [`expansive::expansive`] found it regular with every name it
     /// reached defined, so no flow through it comes back to a definition
     /// made later.
@@ -606,6 +609,8 @@ impl ResolvedRef {
         params: Arc<[(TVar, Option<Type>)]>,
         typ: Type,
     ) -> Self {
+        let plain_body =
+            params.is_empty() && typ.is_tvar_free() && !typ.contains_fn_structural();
         Self {
             id,
             canonical_scope,
@@ -613,6 +618,7 @@ impl ResolvedRef {
             ori,
             params,
             typ,
+            plain_body,
             regular: OnceLock::new(),
             meets: OnceLock::new(),
         }
@@ -673,10 +679,8 @@ impl ResolvedRef {
 /// What a type reference's name resolved to, written once: a typedef
 /// (held weakly; its `TypeDef` owns it) or a trait, which a bound names.
 #[doc(hidden)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub enum Resolution {
-    #[default]
-    Open,
     Def(TypeDefId, Weak<ResolvedRef>),
     Trait(TraitId),
 }
@@ -717,7 +721,7 @@ pub struct TypeRef {
     #[trace(ignore)]
     pub ori: Option<Arc<Origin>>,
     #[trace(ignore)]
-    pub(in crate::typ) resolved: Arc<Mutex<Resolution>>,
+    pub(in crate::typ) resolved: Arc<OnceLock<Resolution>>,
 }
 
 impl TypeRef {
@@ -744,6 +748,7 @@ pub(crate) fn resolved_encode(
         ori,
         params,
         typ,
+        plain_body: _,
         regular: _,
         meets: _,
     } = r;
@@ -758,16 +763,12 @@ pub(crate) fn resolved_decode(
     id: TypeDefId,
     buf: &mut impl Buf,
 ) -> Result<ResolvedRef, PackError> {
-    Ok(ResolvedRef {
-        id,
-        canonical_scope: PackTrait::decode(buf)?,
-        pos: image::pos_decode(buf)?,
-        ori: image::origin_decode(buf)?,
-        params: PackTrait::decode(buf)?,
-        typ: PackTrait::decode(buf)?,
-        regular: OnceLock::new(),
-        meets: OnceLock::new(),
-    })
+    let canonical_scope = PackTrait::decode(buf)?;
+    let pos = image::pos_decode(buf)?;
+    let ori = image::origin_decode(buf)?;
+    let params = PackTrait::decode(buf)?;
+    let typ = PackTrait::decode(buf)?;
+    Ok(ResolvedRef::with_id(id, canonical_scope, pos, ori, params, typ))
 }
 
 /// The syntax codec writes the name and parameters and mints a fresh
@@ -859,13 +860,17 @@ impl TypeRef {
     /// name's final target; a new scope may not even reach it). An
     /// unfilled cell stays fresh.
     pub(crate) fn with_scope(&self, scope: ModPath, params: GcSlice<Type>) -> Self {
+        let resolved = OnceLock::new();
+        if let Some(r) = self.resolved.get() {
+            let _ = resolved.set(r.clone());
+        }
         Self {
             scope,
             name: self.name.clone(),
             params,
             pos: self.pos,
             ori: self.ori.clone(),
-            resolved: Arc::new(Mutex::new(self.resolved.lock().clone())),
+            resolved: Arc::new(resolved),
         }
     }
 
@@ -874,28 +879,33 @@ impl TypeRef {
     /// the arity mismatches. No constraint checks.
     pub fn expand_cell(&self) -> Option<Type> {
         let r = self.resolved()?;
+        if r.plain_body && self.params.is_empty() {
+            return Some(r.typ.clone());
+        }
         Some(r.typ.replace_tvars(&*r.bindings(&self.params)?))
     }
 
     /// Read the cell's state without consulting any [`Env`].
+    #[inline]
     pub(crate) fn cell_state(&self) -> CellState {
-        match &*self.resolved.lock() {
-            Resolution::Open => CellState::Open,
-            Resolution::Def(id, w) => match w.upgrade() {
+        match self.resolved.get() {
+            None => CellState::Open,
+            Some(Resolution::Def(id, w)) => match w.upgrade() {
                 Some(d) => CellState::Def(d),
                 None => CellState::Dead(*id),
             },
-            Resolution::Trait(id) => CellState::Trait(*id),
+            Some(Resolution::Trait(id)) => CellState::Trait(*id),
         }
     }
 
     /// The resolved target identity stored in the cell, without upgrading any `Weak`.
+    #[inline]
     #[doc(hidden)]
     pub fn target(&self) -> RefTarget {
-        match &*self.resolved.lock() {
-            Resolution::Open => RefTarget::Open,
-            Resolution::Def(id, _) => RefTarget::Def(*id),
-            Resolution::Trait(id) => RefTarget::Trait(*id),
+        match self.resolved.get() {
+            None => RefTarget::Open,
+            Some(Resolution::Def(id, _)) => RefTarget::Def(*id),
+            Some(Resolution::Trait(id)) => RefTarget::Trait(*id),
         }
     }
 
@@ -959,14 +969,10 @@ impl TypeRef {
         else {
             return None;
         };
-        let mut cell = self.resolved.lock();
-        match &*cell {
-            Resolution::Open => {
-                *cell = Resolution::Trait(id);
-                Some(id)
-            }
-            Resolution::Trait(id) => Some(*id),
-            Resolution::Def(..) => None,
+        let _ = self.resolved.set(Resolution::Trait(id));
+        match self.resolved.get() {
+            Some(Resolution::Trait(id)) => Some(*id),
+            _ => None,
         }
     }
 
@@ -1119,10 +1125,8 @@ impl TypeRef {
 
     /// Fill an open cell with `def`.
     fn fill(&self, def: &sync::Arc<ResolvedRef>) {
-        let mut cell = self.resolved.lock();
-        if let Resolution::Open = &*cell {
-            *cell = Resolution::Def(def.def_key(), sync::Arc::downgrade(def))
-        }
+        let _ =
+            self.resolved.set(Resolution::Def(def.def_key(), sync::Arc::downgrade(def)));
     }
 
     /// Fill an open cell with what `row` names, the same written name as
@@ -1135,8 +1139,9 @@ impl TypeRef {
         }
     }
 
+    #[inline]
     pub(crate) fn is_open(&self) -> bool {
-        matches!(&*self.resolved.lock(), Resolution::Open)
+        self.resolved.get().is_none()
     }
 
     /// Does the name mean something: its filled cell, a typedef visible
@@ -1195,7 +1200,7 @@ impl TypeRef {
             if matches!(bound, Type::TVar(u) if u.same_cell(tv)) {
                 return Ok(());
             }
-            match tvar::cycle_toward(&tv.cell(), bound, tvar::Toward::Above) {
+            match tvar::cycle_toward_tv(tv, bound, tvar::Toward::Above) {
                 Some(tvar::Cycle::Constructor) => {
                     return Err(contains::InfiniteType.into());
                 }
@@ -1287,14 +1292,12 @@ impl TypeRef {
         let Some(crate::env::TypeName::Def(r)) = self.resolve_open(env) else {
             return None;
         };
-        let mut cell = self.resolved.lock();
-        match &*cell {
-            Resolution::Def(_, w) => w.upgrade().or_else(dead),
-            Resolution::Trait(_) => None,
-            Resolution::Open => {
-                *cell = Resolution::Def(r.def_key(), sync::Arc::downgrade(&r));
-                Some(r)
-            }
+        match self.resolved.set(Resolution::Def(r.def_key(), sync::Arc::downgrade(&r))) {
+            Ok(()) => Some(r),
+            Err(_) => match self.resolved.get() {
+                Some(Resolution::Def(_, w)) => w.upgrade().or_else(dead),
+                _ => None,
+            },
         }
     }
 
@@ -1305,15 +1308,10 @@ impl TypeRef {
         let Some(hit) = env.resolve_type_name(&self.scope, &self.name)? else {
             return Err(UnresolvableRef::error(self, env));
         };
-        let mut cell = self.resolved.lock();
-        if let Resolution::Open = &*cell {
-            *cell = match hit {
-                TypeName::Def(d) => {
-                    Resolution::Def(d.def_key(), sync::Arc::downgrade(&d))
-                }
-                TypeName::Trait(id) => Resolution::Trait(id),
-            }
-        }
+        let _ = self.resolved.set(match hit {
+            TypeName::Def(d) => Resolution::Def(d.def_key(), sync::Arc::downgrade(&d)),
+            TypeName::Trait(id) => Resolution::Trait(id),
+        });
         Ok(())
     }
 }
@@ -1479,6 +1477,33 @@ pub enum Type {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Type>() <= 32);
+
+impl Type {
+    /// Whether this type contains no `TVar` anywhere in its structural tree
+    /// (without expanding `TypeRef` bodies). O(1) via `trashpit`'s `ACYCLIC`
+    /// header bit, because `TVarTarget` is `#[trace(cyclic)]` and every other
+    /// leaf is acyclic.
+    #[inline]
+    pub fn is_tvar_free(&self) -> bool {
+        self.is_acyclic()
+    }
+
+    pub(crate) fn contains_fn_structural(&self) -> bool {
+        fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
+            ensure_sufficient(|| match t {
+                Type::Fn(_) => true,
+                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t => t
+                    .try_for_each_child(&mut |c| match go(c, seen) {
+                        true => ControlFlow::Break(()),
+                        false => ControlFlow::Continue(()),
+                    })
+                    .is_break(),
+            })
+        }
+        go(self, &mut LPooled::take())
+    }
+}
 
 /// A map type's key and value types, in one allocation so a map many
 /// paths share is one node ([`node_addr`]).

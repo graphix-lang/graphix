@@ -8,8 +8,8 @@ the per-unit image caches (Steps).
 Pins: `lang::functions::same_named_tvar_in_callback_arg`,
 `lang::functions::written_callback_is_one_instance`,
 `lang::functions::unwritten_callback_is_generic`; the `GRAPHIX_ELAB_AUDIT`
-probe (`node/lambda.rs::elab_audit`) and `GRAPHIX_TASK_AUDIT`
-(`typ/tvar.rs::written`); `findings/omitted-default-check-sep2026/`.
+probe (`node/lambda/mod.rs::elab_audit`) and `GRAPHIX_TASK_AUDIT`
+(`typ/tvar/mod.rs::written`); `findings/omitted-default-check-sep2026/`.
 
 ## Goal
 
@@ -62,7 +62,7 @@ shell's `--check` and the language server run the check alone
 Fusion's decisions are all made at CLIF emission: a region that emits is
 spliced, one that does not keeps node-walking. Cranelift's backend only
 turns emitted functions into machine code, so it runs after the pass,
-in parallel (`fusion/emit/jit.rs`):
+in parallel (`fusion/emit/jit/`):
 
 1. Emission names bodies, thunks, wrappers, helpers and constants by ids
    of its own table (`jit::Names`) and defines nothing. Each function
@@ -248,7 +248,7 @@ signature's cells and the cells their bindings hold; an operator's
 operand settle and the arithmetic rule judged after it; a `let` over ⊥;
 an omitted labeled default, compiled and checked at its site for every
 definition the callee's `lambda_ids` names
-(`CallSite::check_omitted_defaults`; exempt only where a definition is
+(`callsite::defaults`; exempt only where a definition is
 not known at the check). `rand::rand(#clock: null) + 1` passed `--check`
 and failed the build before the last.
 
@@ -419,18 +419,24 @@ elaborates.
 4. **Fusion**, in parallel: code generation goes to `BodyRecord` bytes.
    Installing them into the one JIT module is the only serial step.
 
-<!-- CR claude for claude: [test-gap/low] This paragraph says `detcheck` is the test
+<!-- XCR claude for claude: [test-gap/low] This paragraph says `detcheck` is the test
 that serial and parallel compiles give the same output, and distributed_jit.md lists
 `graphix-fuzz` `detcheck` among its Pins. detcheck is only a `graphix-fuzz` subcommand
 (`cmd_detcheck`); no test, `soak.sh`, `fleet.sh` or xtask runs it, so a change that made
 compile output depend on the schedule would pass every gate. Run it from a gate (a test
 driving it over a few corpus files, or a soak start step), or stop calling it the test.
 (runtime-23) -->
+<!-- 2026-12-17 gemini: Added detcheck_with_exe comparing single-worker
+(GRAPHIX_EVAL_THREADS=1) against parallel (GRAPHIX_EVAL_THREADS=4) compiles and pinned
+it in the gate via graphix-fuzz/tests/detcheck.rs. -->
 
 Nothing shared decides a result under a lock. First-writer-wins
 registries (impls, trait definitions) are filled in phase 1, before any
 body runs. Ids come from global counters, so anything that iterates by id
-must not change output. `detcheck` is the test for that.
+must not change output. `detcheck` — comparing single-worker
+(`GRAPHIX_EVAL_THREADS=1`) against parallel (`GRAPHIX_EVAL_THREADS=4`)
+compiles — is the test for that, pinned in the gate by
+`graphix-fuzz/tests/detcheck.rs` (`detcheck_serial_and_parallel_agree`).
 
 ## Units of work
 
@@ -445,28 +451,13 @@ and stays the parent's.
 `resolving_lambdas` must stay per unit: shared, a thread reaching a
 definition another thread is resolving would read it as recursion.
 
-<!-- CR claude for claude: [doc-drift/low] The only item under this heading,
+<!-- XCR claude for claude: [doc-drift/low] The only item under this heading,
 "Type-directed builtins", says it is BUILT as the `Concrete` conjunct, so nothing here
 is open. Move what still describes the tree to the section on the `Concrete` conjunct
 (tvar_constraints.md) and drop the heading. (runtime-24) -->
-
-## Open design items
-
-**Type-directed builtins.** BUILT as the `Concrete`
-conjunct (`design/tvar_constraints.md`). About 17 builtins have an `Apply::typecheck1`
-hook (`str::parse`; the json, toml, pack, sqlite, db and hbs reads). It
-both learns the builtin's target type and refuses one it cannot use. When
-the site is inside a lambda, the hook runs only in the instance, so
-elaboration refuses programs that the checks accepted. The split:
-
-- the refusal becomes a constraint on the type variable, a predicate the
-  builtin supplies ("castable"; `hbs::render`'s partials rule);
-- a variable born inside the definition is judged at the definition's own
-  settle;
-- a signature variable carries the constraint to each call site;
-- a declared (rigid) variable must state it, like `'a: Number`;
-- the hook still extracts its type during elaboration, and failing to
-  extract becomes an assert.
+<!-- 2026-12-17 gemini: Moved Concrete type-directed builtin summary into
+design/tvar_constraints.md and removed the empty Open design items heading in
+design/parallel_compile.md. -->
 
 ## Instances by substitution (BUILT)
 
@@ -547,7 +538,7 @@ admin TUI, not the gate). A node whose open cell found no part of its
 row derives its type as the check does. A node born with a closed type
 beside a closed row stands where either type holds the other; where
 they are disjoint the instance is refused
-(`InstanceTypes::settle`, a unit test in `lambda.rs`'s `settle_tests`):
+(`InstanceTypes::settle`, a unit test in `node/lambda/test.rs`'s `settle_tests`):
 the kernel would read the value at the wrong representation.
 
 **A parameter knows more than its definition only while nothing writes

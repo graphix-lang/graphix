@@ -95,12 +95,10 @@ pub(crate) fn made(t: &Type) -> bool {
     match t {
         // a declared variable is read by its bound, which that relation
         // does
-        Type::TVar(tv) if tv.is_rigid() => false,
-        Type::TVar(tv) => {
-            let cell = tv.cell();
-            let c = cell.read();
+        Type::TVar(tv) if tv.is_frozen() || tv.is_rigid() => false,
+        Type::TVar(tv) => tv.peek(|c| {
             c.binding.is_none() && c.solving.as_ref().is_some_and(|k| !k.only_from())
-        }
+        }),
         _ => false,
     }
 }
@@ -184,15 +182,14 @@ pub fn end(env: &Env) -> Result<()> {
 /// bounds and what the solver kept of it only led to. What it declares
 /// stays with it.
 fn release(v: &TVar) {
-    let cell = v.cell();
-    let held = {
+    let held = v.with_cell(|cell| {
         let mut c = cell.write();
         let lower = std::mem::take(&mut c.lower);
         let learned: SmallVec<[Type; 1]> = c.above.upper().into();
         let declared: SmallVec<[Type; 1]> = c.above.declared().into();
         c.above.set(declared, []);
         (c.solving.take(), lower, learned)
-    };
+    });
     drop(held)
 }
 
@@ -1572,12 +1569,13 @@ fn mismatch<T>(env: &Env, wanted: &Type, got: &Type) -> Result<T> {
 
 /// `f` over what the solver keeps of the cell of `v`.
 fn known<R>(v: &TVar, f: impl FnOnce(&Known) -> R) -> R {
-    let cell = v.cell();
-    let c = cell.read();
-    match &c.solving {
+    if v.is_frozen() {
+        return f(&Known::default());
+    }
+    v.peek(|c| match &c.solving {
         Some(k) => f(k),
         None => f(&Known::default()),
-    }
+    })
 }
 
 /// Variance polarity when extruding a type across binding levels.
@@ -1609,7 +1607,7 @@ fn shift_use(u: &mut Use, base: usize) {
 /// `f` over what the solver keeps of the cell of `v`, a cell of the
 /// definition being checked.
 fn known_mut(v: &TVar, f: impl FnOnce(&mut Known)) {
-    f(v.cell().write().solving.get_or_insert_default())
+    v.with_cell(|cell| f(cell.write().solving.get_or_insert_default()));
 }
 
 /// Whether an operation reads the type `v` stands for to know what to do:
@@ -1622,6 +1620,9 @@ fn reads_type(v: &TVar) -> bool {
 
 /// Whether `v` is an open cell with no bounds, no uses, and no feeders/sinks.
 pub fn untouched_cell(v: &TVar) -> bool {
+    if let Some((_, cons)) = v.frozen_parts() {
+        return cons.is_empty();
+    }
     v.peek(|c| {
         c.binding.is_none()
             && c.lower.is_empty()
@@ -1743,6 +1744,9 @@ pub fn written_test(t: &Type) -> Type {
 }
 
 fn map_cells(t: &Type, f: &mut impl FnMut(&TVar) -> Option<Type>) -> Type {
+    if t.is_tvar_free() {
+        return t.clone();
+    }
     map_cells_in(t, f, &mut LPooled::take(), false)
 }
 
@@ -1755,6 +1759,9 @@ fn map_cells_in(
     mapped: &mut AHashMap<usize, Option<Type>>,
     keep_settled_bottom: bool,
 ) -> Type {
+    if t.is_tvar_free() {
+        return t.clone();
+    }
     // a part many places share is mapped once, and one nothing changes
     // in stays shared: `f` gives a cell the same answer wherever it is
     fn go(
@@ -1763,6 +1770,9 @@ fn map_cells_in(
         mapped: &mut AHashMap<usize, Option<Type>>,
         keep_settled_bottom: bool,
     ) -> Option<Type> {
+        if t.is_tvar_free() {
+            return None;
+        }
         ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
                 Some(_) if keep_settled_bottom && tv.settled_bottom() => None,
@@ -1796,6 +1806,9 @@ fn map_cells_in(
 /// The unbound cells of `t`, each once, bound cells looked through;
 /// declared variables inside their definition too where `rigid`.
 fn cells_of(t: &Type, rigid: bool, out: &mut SmallVec<[TVar; 4]>) {
+    if t.is_tvar_free() {
+        return;
+    }
     OpenWalk { rigid, seen: LPooled::take(), path: SmallVec::new(), met_again: None }
         .go(t, out)
 }
@@ -1814,15 +1827,17 @@ struct OpenWalk {
 
 impl OpenWalk {
     fn go(&mut self, t: &Type, out: &mut SmallVec<[TVar; 4]>) {
+        if t.is_tvar_free() {
+            return;
+        }
         ensure_sufficient(|| match t {
             // a ground cell reaches no open cell
             Type::TVar(tv) if tv.ground_now() => (),
-            Type::TVar(tv) => match tv.peek(|c| (c.binding.is_some(), c.rigid_gates > 0))
-            {
+            Type::TVar(tv) => match (tv.is_bound(), tv.is_rigid_cell()) {
                 (true, _) => {
                     if self.seen.insert(tv.cell_addr()) {
                         for v in self.below(tv) {
-                            let declared = v.peek(|c| c.rigid_gates > 0);
+                            let declared = v.is_rigid_cell();
                             if (self.rigid || !declared)
                                 && self.seen.insert(v.cell_addr())
                             {
@@ -1948,22 +1963,25 @@ fn made_by_type(v: &TVar) -> bool {
 }
 
 fn quantified(v: &TVar) -> bool {
-    v.peek(|c| c.solving.as_ref().is_some_and(|k| k.quantified))
+    !v.is_frozen() && v.peek(|c| c.solving.as_ref().is_some_and(|k| k.quantified))
 }
 
 /// Whether `v` is an instance's copy of a scheme's variable
 /// ([`Known::copied`]).
 fn copied(v: &TVar) -> bool {
-    v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied))
+    !v.is_frozen() && v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied))
 }
 
 fn copied_formal(v: &TVar) -> bool {
-    v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied_formal))
+    !v.is_frozen() && v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied_formal))
 }
 
 /// Whether `v` is a cell of the definition closing over `depth` that its
 /// check left neither decided nor the scheme's.
 fn open_own(v: &TVar, depth: u32) -> bool {
+    if v.is_frozen() {
+        return false;
+    }
     v.peek(|c| {
         c.level.depth() > depth
             && c.binding.is_none()
@@ -1982,7 +2000,7 @@ fn later(v: &TVar, min: u32) -> bool {
 }
 
 fn demanded(v: &TVar) -> bool {
-    v.cell().read().solving.as_ref().is_some_and(|k| k.demanded)
+    !v.is_frozen() && v.peek(|c| c.solving.as_ref().is_some_and(|k| k.demanded))
 }
 
 /// Whether the cell `v` is below an open cell `t` holds: it flows into
@@ -2004,6 +2022,9 @@ fn takes(t: &Type, v: &TVar) -> bool {
 }
 
 fn feeders(v: &TVar) -> SmallVec<[TVar; 1]> {
+    if v.is_frozen() {
+        return SmallVec::new();
+    }
     v.peek(|c| c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default())
 }
 
@@ -2076,6 +2097,9 @@ fn singleton(v: &TVar) -> bool {
 /// Whether a definition closing at `min` may fix `v`: an open cell of
 /// its own, no scheme's variable.
 fn fixes(v: &TVar, min: u32) -> bool {
+    if v.is_frozen() {
+        return false;
+    }
     v.peek(|c| {
         c.binding.is_none()
             && c.rigid_gates == 0
@@ -2277,10 +2301,16 @@ impl fmt::Display for SealedSink {
 impl std::error::Error for SealedSink {}
 
 fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
+    if v.is_frozen() {
+        return SmallVec::new();
+    }
     v.peek(|c| c.solving.as_ref().map(|k| k.uses.clone()).unwrap_or_default())
 }
 
 pub(in crate::typ) fn cell_uses(v: &TVar) -> SmallVec<[Use; 1]> {
+    if v.is_frozen() {
+        return SmallVec::new();
+    }
     v.peek(|c| {
         c.solving
             .as_ref()
@@ -2382,35 +2412,35 @@ impl Solving {
     /// it was added. The bound may hold the cell, so nothing is compared
     /// under the cell's lock.
     fn record(&mut self, v: &TVar, t: &Type, lower: bool) -> Option<SmallVec<[Type; 1]>> {
-        let cell = v.cell();
-        let had = {
-            let c = cell.read();
-            if lower { c.lower.clone() } else { c.above.all().into() }
-        };
+        let had = v.peek(|c| if lower { c.lower.clone() } else { c.above.all().into() });
         if self.prints.among(&had, t) {
             return None;
         }
         match lower {
             true => {
-                let mut c = cell.write();
-                // what flows into a cell an earlier task made widens a type
-                // the code around this one decides: refused, and not made
-                if !super::tvar::decided(&c)
-                    || super::tvar::earlier_task(&c)
-                    || self.keeps(&c)
-                {
-                    return None;
+                let res = v.with_cell(|cell| {
+                    let mut c = cell.write();
+                    // what flows into a cell an earlier task made widens a type
+                    // the code around this one decides: refused, and not made
+                    if !super::tvar::decided(&c)
+                        || super::tvar::earlier_task(&c)
+                        || self.keeps(&c)
+                    {
+                        return None;
+                    }
+                    c.lower.push(t.clone());
+                    Some(SmallVec::<[Type; 1]>::from(c.above.all()))
+                });
+                if res.is_some() {
+                    self.not_made = None;
                 }
-                c.lower.push(t.clone());
-                drop(c);
-                self.not_made = None;
-                Some(cell.read().above.all().into())
+                res
             }
             false => {
                 if matches!(t, Type::Bound(Bound::Concrete | Bound::Function)) {
                     self.has_type_directed = true;
                 }
-                let lower = cell.read().lower.clone();
+                let lower = v.cell_lower();
                 self.write(v, Kept::Upper(t.clone()));
                 Some(lower)
             }
@@ -2446,36 +2476,48 @@ impl Solving {
             Kept::Use(u, _, _) => use_max_depth(u),
             _ => 0,
         };
-        let cell = v.cell();
-        let mut c = cell.write();
-        if self.keeps(&c) {
-            drop(c);
-            self.kept.push((v.clone(), k));
-            return WriteOutcome::Kept;
-        }
-        if super::tvar::earlier_task(&c) {
-            if matches!(k, Kept::Upper(_) | Kept::Use(..) | Kept::Sink(_)) {
-                let _ = super::tvar::decided(&c);
-            }
-            return WriteOutcome::Skipped;
-        }
         let is_upper = matches!(&k, Kept::Upper(_));
         let is_feeder = matches!(&k, Kept::Feeder(_));
         let is_type_dir =
             matches!(&k, Kept::Upper(Type::Bound(Bound::Concrete | Bound::Function)));
-        let added = k.make(&mut c);
-        drop(c);
-        if is_upper {
-            self.empty_above = None;
+        enum Step {
+            Kept(Kept),
+            Skipped,
+            Applied(Option<Added>),
         }
-        if is_feeder || is_type_dir {
-            self.not_made = None;
+        let step = v.with_cell(|cell| {
+            let mut c = cell.write();
+            if self.keeps(&c) {
+                return Step::Kept(k);
+            }
+            if super::tvar::earlier_task(&c) {
+                if matches!(k, Kept::Upper(_) | Kept::Use(..) | Kept::Sink(_)) {
+                    let _ = super::tvar::decided(&c);
+                }
+                return Step::Skipped;
+            }
+            Step::Applied(k.make(&mut c))
+        });
+        match step {
+            Step::Kept(k) => {
+                self.kept.push((v.clone(), k));
+                WriteOutcome::Kept
+            }
+            Step::Skipped => WriteOutcome::Skipped,
+            Step::Applied(added) => {
+                if is_upper {
+                    self.empty_above = None;
+                }
+                if is_feeder || is_type_dir {
+                    self.not_made = None;
+                }
+                self.record_deep_use(v, deep_use);
+                if let Some(what) = added {
+                    self.note(v, what)
+                }
+                WriteOutcome::Applied
+            }
         }
-        self.record_deep_use(v, deep_use);
-        if let Some(what) = added {
-            self.note(v, what)
-        }
-        WriteOutcome::Applied
     }
 
     /// Take in the solver of a module's check ([`in_task`]): what it left
@@ -2556,12 +2598,13 @@ impl Solving {
             let mut shifted: LPooled<AHashSet<usize>> = LPooled::take();
             for v in &cells {
                 if shifted.insert(v.cell_addr()) {
-                    let cell = v.cell();
-                    if let Some(k) = cell.write().solving.as_mut() {
-                        for (u, _, _) in &mut k.uses {
-                            shift_use(u, select_base);
+                    v.with_cell(|cell| {
+                        if let Some(k) = cell.write().solving.as_mut() {
+                            for (u, _, _) in &mut k.uses {
+                                shift_use(u, select_base);
+                            }
                         }
-                    }
+                    });
                 }
             }
             for (c, _) in &mut chains {
@@ -2726,25 +2769,26 @@ impl Solving {
                 }
             }
             for (v, what) in self.added.drain(mark..).rev() {
-                let cell = v.cell();
-                let mut c = cell.write();
-                match (what, c.solving.as_mut()) {
-                    (Added::Lower, _) => drop(c.lower.pop()),
-                    (Added::Upper, _) => c.above.pop_upper(),
-                    (Added::Feeder, Some(k)) => drop(k.feeders.pop()),
-                    (Added::Sink, Some(k)) => drop(k.sinks.pop()),
-                    (Added::From, Some(k)) => k.pop_from(),
-                    (Added::Use, Some(k)) => drop(k.uses.pop()),
-                    (Added::Met(i), Some(k)) => {
-                        if let Some(u) = k.uses.get_mut(i) {
-                            u.1 = false;
+                v.with_cell(|cell| {
+                    let mut c = cell.write();
+                    match (what, c.solving.as_mut()) {
+                        (Added::Lower, _) => drop(c.lower.pop()),
+                        (Added::Upper, _) => c.above.pop_upper(),
+                        (Added::Feeder, Some(k)) => drop(k.feeders.pop()),
+                        (Added::Sink, Some(k)) => drop(k.sinks.pop()),
+                        (Added::From, Some(k)) => k.pop_from(),
+                        (Added::Use, Some(k)) => drop(k.uses.pop()),
+                        (Added::Met(i), Some(k)) => {
+                            if let Some(u) = k.uses.get_mut(i) {
+                                u.1 = false;
+                            }
                         }
+                        (Added::Made, Some(k)) => k.made = false,
+                        (Added::Demanded, Some(k)) => k.demanded = false,
+                        (Added::Listed, Some(k)) => k.listed = false,
+                        (_, None) => (),
                     }
-                    (Added::Made, Some(k)) => k.made = false,
-                    (Added::Demanded, Some(k)) => k.demanded = false,
-                    (Added::Listed, Some(k)) => k.listed = false,
-                    (_, None) => (),
-                }
+                });
             }
         }
         if self.attempts == 0 {
@@ -2891,13 +2935,16 @@ impl Solving {
     }
 
     fn track_open_non_generic(&mut self, t: &Type) {
+        if t.is_tvar_free() {
+            return;
+        }
         match t {
             Type::Primitive(_)
             | Type::Bottom
             | Type::Any
             | Type::Hole
             | Type::Bound(_) => return,
-            Type::TVar(v) => match v.peek(|c| (c.binding.is_some(), c.rigid_gates > 0)) {
+            Type::TVar(v) => match (v.is_bound(), v.is_rigid_cell()) {
                 (false, false) => {
                     if !v.level().is_generic() && !quantified(v) {
                         self.track(v);
@@ -2944,19 +2991,18 @@ impl Solving {
             self.not_made = None;
         }
         self.empty_above = None;
-        v.cell().write().above.add_declared(bound);
+        v.with_cell(|cell| cell.write().above.add_declared(bound));
         self.track(v)
     }
 
     /// Have `v` among the cells this check fixes.
     pub fn track(&mut self, v: &TVar) {
-        let listed = {
-            let cell = v.cell();
+        let listed = v.with_cell(|cell| {
             let mut c = cell.write();
             self.keeps(&c)
                 || super::tvar::earlier_task(&c)
                 || std::mem::replace(&mut c.solving.get_or_insert_default().listed, true)
-        };
+        });
         if !listed {
             self.cells.push(v.clone());
             self.made_at.push(self.site());

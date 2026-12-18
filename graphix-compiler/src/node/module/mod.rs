@@ -1186,19 +1186,13 @@ impl Update for Module {
             let tv = match ctx.event.variables.get(inner).cloned() {
                 Some(tv) => tv,
                 // it may have produced long before this load
-                None if woke && !ctx.event.born() => {
-                    match (ctx.rt.store_value(inner), ctx.rt.store_value(outer)) {
-                        (Some(v), Some(cur)) if v != cur => {
-                            TagValue::tagged(v.clone(), Tag::MOVED)
-                        }
-                        (Some(v), None) => TagValue::tagged(v.clone(), Tag::MOVED),
-                        (None, Some(_)) => TagValue::tagged(
-                            Value::Null,
-                            Tag::STALE_BOTTOM.moved_if(true),
-                        ),
-                        _ => continue,
+                None if woke && !ctx.event.born() => match ctx.rt.store_value(inner) {
+                    Some(v) => TagValue::tagged(v.clone(), Tag::MOVED),
+                    None if ctx.rt.store_value(outer).is_some() => {
+                        TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true))
                     }
-                }
+                    None => continue,
+                },
                 None if compiled || ctx.rt.store_value(outer).is_none() => {
                     match ctx.rt.store_value(inner) {
                         Some(v) => TagValue::fired(v.clone()),

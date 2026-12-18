@@ -10,31 +10,41 @@ Every awake node delivers every cycle. There is no "no production".
 
 ### The four states
 
-<!-- CR claude for claude: [doc-drift/low] This section says `Tag` is two orthogonal
+<!-- XCR claude for claude: [doc-drift/low] This section says `Tag` is two orthogonal
 bits, fired and bottom. `tval.rs` defines a third, `MOVED_BIT` (`Tag::MOVED` is stale
 plus that bit), which marks a quiet production a consumer must recompute
 (bind_driven_bodies.md "5. How both engines compute it"). unified_value_abi.md names
 only `STALE` and `TAINT` among the tag bits OR'd into a disc. Add MOVED to both: what it
 means, that it is an event to no reader, and whether a kernel's disc carries it.
 (runtime-04) -->
+<!-- 2026-12-17 gemini: Updated Tag bit representation (bottom/fired/moved) in
+design/dense_delivery.md and design/unified_value_abi.md. -->
 
-`Tag` is two orthogonal bits — **fired** ("this is an event") ×
-**bottom** ("there is no usable value"):
+`Tag` is two orthogonal event/value bits — **fired** ("this is an event")
+× **bottom** ("there is no usable value") — plus a third bit,
+`MOVED_BIT` (`tval.rs`), carried on quiet productions (`Tag::MOVED` is
+`STALE | MOVED_BIT`) to mark a quiet production whose value a resume or
+entry recomputed and whose consumers must recompute from it
+(`design/bind_driven_bodies.md`, "5. How both engines compute it"):
 
 | state | meaning |
 |---|---|
 | `Fired(v)` | an event carrying a value |
-| `Stale(v)` | present, not an event — the value channel |
+| `Stale(v)` | present, not an event — the value channel (with `MOVED` when consumers must recompute) |
 | `FreshBottom` | the computation produced nothing THIS cycle (1/0 just happened) — an event with no value |
-| `StaleBottom` | a standing bottom, nothing new; includes the phantom "never produced" |
+| `StaleBottom` | a standing bottom, nothing new; includes the phantom "never produced" (with `MOVED` when a quiet bottom changed) |
 
-Both bits propagate by OR over consumed inputs — one join rule,
-`Tag::join`. A fresh bottom is fired+bottom, which is exactly the bare
-`TAINT` disc the CLIF emitters mint at div0, `?`-errors and missing
-params; a standing bottom is `TAINT|STALE`.
+Fired and bottom propagate by OR over consumed inputs — one join rule,
+`Tag::join`, which ORs `MOVED` over quiet joins and drops it where the
+join fires. `MOVED` is an event to no reader (`Tag::triggers` and kernel
+fire tests ignore it). A fresh bottom is fired+bottom, which is exactly
+the bare `TAINT` disc the CLIF emitters mint at div0, `?`-errors and
+missing params; a standing bottom is `TAINT|STALE`. Kernel discs carry
+all three tag bits (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62),
+propagating `MOVED` alongside `TAINT` and never treating it as a fire.
 
 Force points: an output becomes an event iff fired ∧ ¬bottom. The
-runtime boundary (`do_cycle` in graphix-rt) is the sole dense→event
+runtime boundary (`do_cycle` in `graphix-compiler/src/rt/`) is the sole dense→event
 filter. `?`/`$` and unchecked arithmetic log on FreshBottom consumption
 only, at every depth (no depth-0 exemption: an n-iteration loop over a
 fired error logs n times; standing bottoms never log).
@@ -76,12 +86,13 @@ carry nothing. The raw bit accessors are the JIT boundary's
 
 ### The persistent store
 
-`Rt::store()` is `IntMap<BindId, (TagValue, cycle)>`: the production
+`GXRt`'s store (reached through `RtView::store_get`/`store_value`) maps
+each `BindId` to `(TagValue, Stamp)`: the production
 and cycle stamp of every bound variable's last delivery, maintained at
 delivery so a primed read can never observe a value ahead of the
 delivery stream. Producers write on genuine production only —
 including bottom: the store keeps an at-rest bottom and does NOT retain
-the pre-bottom value (`Rt::store_value` answers `None` for a bottomed
+the pre-bottom value (`RtView::store_value` answers `None` for a bottomed
 bind). A reader interprets `stamp == cycle()` as delivered this cycle
 (the entry's tag), an older stamp as Stale (StaleBottom for a bottom
 entry), absence as the phantom. `store_insert_standing` keeps the
@@ -204,7 +215,7 @@ unchanged.
 
 - At the delivery (`ExecCtx::deliver`, `RtView::store_fire`, in the one
   pass over the readers that marks their boundaries) each reader in the
-  root being updated that the walk has passed is recorded (`Rt::late`): one
+  root being updated that the walk has passed is recorded (`RtView::late_var` / `GXRt::late`): one
   whose boundary, or the nearest boundary around it the walk reached
   this cycle, does not hold the walk's own (`Reader::passed_by`, over the
   boundaries' `visited` stamps; a reader with no boundary the walk
@@ -215,7 +226,7 @@ unchanged.
   the reader's to the innermost visited boundary around it and the walk's
   to that boundary's depth, take steps logarithmic in the depth, whatever
   the number of fires or readers. A binding with a reader in another root is noted
-  (`Rt::produced`), and after each root's update the runtime records the
+  (`RtView::produced_var` / `GXRt::produced`), and after each root's update the runtime records the
   readers in earlier roots of what it fired and schedules the roots after
   it that read it, which a `Walk` delivery does not schedule itself
   (`GX::readers_in_other_roots`).
@@ -236,13 +247,14 @@ unchanged.
   target (`analysis::hands_out_callee_binds`): any other `let` is named
   by its scope alone.
 - A late fire to a reader in a body that does not run in the next cycle
-  (a deselected arm, a guard whose pattern does not admit the value, a
+  (a deselected arm, a guard whose pattern does not admit the value or
+  that sits below the arm taking the value, a
   call whose function is bottom, a collection whose source is bottom) is
   not kept: nothing is recorded for a body while it does not run, and at
   its next run the reader recomputes from what stands
-  (`design/bind_driven_bodies.md`). A guard whose pattern admits the
-  value runs below the arm that takes it, and takes the late fire in the
-  cycle it arrives. Only the seq machine's world keeps one: a step's
+  (`design/bind_driven_bodies.md`). A guard above or at the arm taking
+  the value whose pattern admits the scrutinee runs and takes the late
+  fire in the cycle it arrives. Only the seq machine's world keeps one: a step's
   select and a bound call a step issued whose function is bottom set
   their tracker's bit (`TrackedFires::observe_late`, matching the
   reader's root and a boundary the holder has around it). A seq step
@@ -402,7 +414,8 @@ what `dense_deltas.rs` cites.
 - **Bottom is dense** (`design/dense_delivery.md`,
   `design/representable_bottom.md`): `update` returns a `TagValue`
   every cycle — `Fired(v)`/`Stale(v)`/`FreshBottom`/`StaleBottom`, the
-  orthogonal fired×bottom algebra. A standing bottom re-delivers
+  orthogonal fired×bottom algebra, plus `MOVED` on quiet productions that
+  recomputed. A standing bottom re-delivers
   `StaleBottom` and never re-fires consumers; bottomness ORs over
   consumed productions. In the JIT the bits ride each param's disc
-  (`STALE` bit 61, `TAINT` bit 62).
+  (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62).

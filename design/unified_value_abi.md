@@ -11,9 +11,12 @@ arguments and returns, fast-fn calls — a datum is a two-word
 encoding:
 
 - `disc` = the one-hot `Value` discriminant (bits 0–31) OR'd with the
-  graphix tag bits (`STALE`, `TAINT`; `tval.rs` reserves the top byte
-  as `TAG_MASK`). Disc 0 is never a real value — it is the pending
-  sentinel, and `(0, 0)` is the uniform abort return.
+  graphix tag bits (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62;
+  `tval.rs` reserves the top byte as `TAG_MASK`). `MOVED` marks a quiet
+  production whose consumers must recompute and is never treated as a
+  fire; kernels propagate it alongside `TAINT`. Disc 0 is never a real
+  value — it is the pending sentinel, and `(0, 0)` is the uniform abort
+  return.
 - `payload` = the genuine `Value` payload word for that disc:
   - scalars: the value bits, widened per `pack_value_to_u64` (signed
     ints sign-extend, unsigned zero-extend, floats bit-cast;
@@ -41,33 +44,30 @@ encoding:
 
 Every kernel returns two words. Because every seam
 pair IS a tagged `Value`, the runtime decodes every kernel result
-through one arm (`TagValue::from_raw`), a callee's TAINT/STALE travels
+through one arm (`TagValue::from_raw`), a callee's TAINT/STALE/MOVED travels
 in-band in the disc, and a producer whose static type disagrees with a
 consumer's cannot manufacture a mis-encoded word: the encoding is the
 same on both sides by construction.
 
-<!-- CR claude for claude: [doc-drift/low] This section is a bug story ("Six soak
+<!-- XCR claude for claude: [doc-drift/low] This section is a bug story ("Six soak
 findings were one defect", the seams each fix patched). design/README.md says the docs
 hold the design as built and that records of past arcs are in `git log`. Keep the reason
 the single encoding holds, in present terms, and drop the story. (runtime-05) -->
+<!-- 2026-12-17 gemini: Trimmed historical soak bug story from
+design/unified_value_abi.md. -->
 
 ## Why
 
-Six soak findings were one defect: the payload word's encoding was
-chosen from a static type, and producer and consumer could hold
-DIFFERENT static types for the same word — inference widens a call
-expression's type to the consumer's union, so a callee froze a String
-return one way and the caller read it another. Each fix patched one
-seam (a widening layer here, a callee-result flag side channel there,
-a five-arm dispatch return protocol) and the next finding was the same
-bug at the next seam. With one encoding there is nothing to disagree
-about, and the reconciliation layers reduced to their scalar widening
-arms plus debug assertions.
+Inference can widen an expression's static type at a consumer (for
+example, a callee returning `string` into a union-typed caller), so
+producer and consumer at a seam do not always share one static type.
+Fixing a single encoding across every seam makes producer and consumer
+agree by construction, leaving only scalar widening at memory seams and
+debug assertions.
 
-The box the composite handle replaced (`*mut ValArray` behind
-`Box::into_raw`) also cost an allocation at every composite entry
-clone, cross-kernel composite arg, and borrowed→owned conversion; all
-of those are now bare refcount bumps.
+Using the one-word `ValArray` handle directly (rather than a boxed
+pointer) also makes composite entry clones, cross-kernel composite args,
+and borrowed→owned conversions bare refcount bumps with no allocation.
 
 ## Register classes are not encoding
 

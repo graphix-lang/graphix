@@ -326,9 +326,10 @@ macro_rules! compare_op {
                         l.with_value(|lv| r.with_value(|rv| (lv $op rv).into()))
                     }),
                 };
-                let changed = self.resident.tag().is_bottom()
-                    || self.resident.with_value(|old| old != &v);
-                let tag = tag.moved_if(woke && !tag.triggers() && changed);
+                let tag = tag.moved_if(
+                    woke && !tag.triggers()
+                        && !matches!(self.state, Equality::Values { hooks: false }),
+                );
                 self.resident.set(TagValue::tagged(v, tag))
             }
 

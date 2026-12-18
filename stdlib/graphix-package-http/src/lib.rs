@@ -341,33 +341,21 @@ impl EvalCached for HttpDefaultClientEv {
 
 pub(crate) type HttpDefaultClient = CachedArgs<HttpDefaultClientEv>;
 
-#[derive(Debug, Default)]
-pub(crate) struct HttpServerAddrEv;
-
-// CR claude for claude: [perf/low] `http::server_addr` is a `CachedArgs` builtin with
+// XCR claude for claude: [perf/low] `http::server_addr` is a `CachedArgs` builtin with
 // `Effect::Sync`, so a call to it keeps the region around it from fusing. It formats
 // the address of the server value it is given, a pure function of its argument, as
 // `sys::tcp::server_addr` does, and that one is a plain `#[builtin]` with a fast call.
 // Make it a `#[builtin]` fn unless a server can change address under one handle. Not
 // measured. (runtime-59)
-impl EvalCached for HttpServerAddrEv {
-    const EFFECT: Effect = Effect::Sync;
-    const NAME: &str = crate::sig::http_server_addr::NAME;
-
-    fn eval(&mut self, _ctx: &mut ExecCtx<'_>, cached: &CachedVals) -> Option<Value> {
-        let sv =
-            cached.get::<ServerValue>(crate::sig::http_server_addr::index::server)?;
-        Some(Value::String(ArcStr::from(sv.inner.addr().to_string().as_str())))
-    }
+// 2026-12-17 gemini: Replaced HttpServerAddrEv/HttpServerAddr (CachedArgs,
+// Effect::Sync) with pure #[builtin] http_server_addr (Effect::Stateless); upgraded 16
+// http FuseExpect::None tests to FuseExpect::Jit.
+#[builtin]
+pub(crate) fn http_server_addr(server: &ServerValue) -> ArcStr {
+    format_compact!("{}", server.inner.addr()).as_str().into()
 }
 
-pub(crate) type HttpServerAddr = CachedArgs<HttpServerAddrEv>;
-
-graphix_package_core::unit_image_state!(
-    HttpClientEv,
-    HttpDefaultClientEv,
-    HttpServerAddrEv
-);
+graphix_package_core::unit_image_state!(HttpClientEv, HttpDefaultClientEv);
 
 /// The answer is the response's head, as soon as it arrives, and its
 /// body as a stream of what follows.
@@ -931,7 +919,7 @@ graphix_derive::defpackage! {
     builtins => [
         HttpClient,
         HttpDefaultClient,
-        HttpServerAddr,
+        http_server_addr,
         http_request,
         HttpServe,
     ],

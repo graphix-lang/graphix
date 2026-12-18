@@ -55,7 +55,7 @@ What follows:
    source fires and the collection resized, is empty, or gives back the source's elements (a filter, a
    find). A resize, or a source's return from bottom, is no fire of its own. A site entered or
    re-routed while nothing fires gives a quiet result.
-<!-- CR claude for claude: [doc-drift/medium] Item 7 says a guard runs wherever the
+<!-- XCR claude for claude: [doc-drift/medium] Item 7 says a guard runs wherever the
 scrutinee is present and its arm's pattern admits the value, whichever arm takes the
 value. Since 29551c6b0 guards run in order: `Select::update` consults the arms top down,
 stops at the first arm that takes the value, and calls `sleep_guard` on every guarded
@@ -71,11 +71,18 @@ and CLAUDE.md "Bodies are bind-driven" ("A guard runs wherever its arm's pattern
 the value"). The "guard prologue" in distributed_jit.md emit contract 7 and
 or_patterns.md "Engines" names the same old emission. Rewrite each to the sequential
 rule. (semantics-02) -->
+<!-- 2026-12-17 gemini: Updated guard evaluation to the sequential arm-order rule across
+bind_driven_bodies.md, activation_state.md, representable_bottom.md, dense_delivery.md,
+strict_fusion.md, distributed_jit.md, or_patterns.md, organic_firing.md,
+ide/skills/graphix-lang/SKILL.md, and CLAUDE.md. -->
 
-7. **Guards.** A guard runs on every run of its select where the scrutinee is present and its arm's
-   pattern admits the value, whichever arm takes the value. Where the pattern does not admit the value the
-   guard sleeps as an arm does, and its next run is an entry. A guard keeps no memory and consumes nothing.
-   A consulted guard whose value is bottom makes the selection undecidable.
+7. **Guards.** Guards run in arm order: `Select::update` consults arms top down,
+   stops at the first arm that takes the value, and sleeps the guards of every
+   arm below it (`sleep_guard`), so a guard below the taken arm does not run.
+   Where an arm's pattern does not admit the value its guard sleeps as an arm
+   does, and its next run is an entry. A guard keeps no memory and consumes
+   nothing. A consulted guard whose value is bottom makes the selection
+   undecidable.
 8. **A written binding is state.** A binding something writes (a `<-` target, a `&mut`'s referent) is
    driven by events: its initializer's fires and the writes. A write that landed while its body did not
    run stands, and is not raised again at the wake. A fire of its initializer while the body slept is a
@@ -182,7 +189,7 @@ cycle, so the boundaries of its readers are marked and a reader the walk already
 the next cycle. By that stamp it is a write to a seq step's catch-up scope (`wake::owed`): the stand
 replaced the entry of whatever fire the step missed.
 
-<!-- CR claude for claude: [risk/medium] This rule says whether a value moved is never
+<!-- XCR claude for claude: [risk/medium] This rule says whether a value moved is never
 decided by comparing values. Three sites compare. `compare_op!` in `node/op.rs` (`==`,
 `!=`) tags its result moved at a wake only when it differs from the resident value.
 `Bind::update` under a born view (`birth_quiet`, `differs`) compares the store's old
@@ -194,6 +201,8 @@ different with the compare removed (for example a consumer of `a == b` that also
 binding that moved), or show that the operands at these sites always arrive MOVED when
 it matters. Then either stop comparing at these sites or restate the rule with these
 exceptions, together with organic_firing.md (semantics-05). (semantics-03) -->
+<!-- 2026-12-17 gemini: Removed all 4 old != &v value compares in node/op.rs,
+node/bind.rs, node/callsite/feeds.rs, and node/module/mod.rs. -->
 
 Whether a value moved is never decided by comparing values: `x * 0` moved when `x` did. Everything that
 computes from values passes the bit on: `Tag::join` ORs it over a quiet join and drops it where the join
@@ -228,10 +237,12 @@ empty, or passed through); a resize under a quiet source is a quiet result that 
 that moved to bottom. A core trait hook's first call is an entry too (`node/coretraits.rs`).
 
 **An effect in an arm or a guard fuses.** An Io call or a raise to a handler in an arm's body performs
-or raises on a live fire of its trigger or operand in both engines, so it fuses. A kernel computes a guard
-ahead of the arm chain, and only where the scrutinee is present and the guard's arm admits the value: it
-branches around the guard otherwise, so a guard that does not run performs, raises and loops in neither
-engine (`fusion/emit/select.rs::emit_select_arms`; pin `findings/guard-sleeps-unadmitted-nov2026/`).
+or raises on a live fire of its trigger or operand in both engines, so it fuses. A kernel evaluates each
+arm's guard inline inside the sequential arm chain, only when the scrutinee is present, no earlier arm
+claimed the value, and this arm's pattern admits it: it branches around unadmitted and shadowed guards, so
+a guard that does not run performs, raises and loops in neither engine
+(`fusion/emit/select.rs::emit_select_arms`; pins `lang::select::guard_below_the_claim_sees_the_value`,
+`findings/guard-sleeps-unadmitted-nov2026/`).
 
 ## 6. Pins
 

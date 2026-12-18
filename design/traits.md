@@ -540,7 +540,7 @@ block that declared the trait has left the environment, checks the bound
 from the cell; `trait_of_ref` reads a filled cell and walks the table
 only for an empty one.
 
-**Dispatch** (`node/callsite.rs`): `try_static_resolve` finds no
+**Dispatch** (`node/callsite/`): `try_static_resolve` finds no
 lambda behind a dispatcher `Ref` and calls `resolve_trait_call`: the
 instantiated signature's self-argument type, resolved and
 alias-expanded, selects the impl (or the trait's default); the call's

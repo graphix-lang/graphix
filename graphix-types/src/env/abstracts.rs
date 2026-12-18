@@ -265,6 +265,14 @@ pub(super) fn collect_candidate_abstracts(
             }
         }
         Type::TVar(tv) => {
+            if let Some((addr, cons)) = tv.frozen_parts() {
+                if seen.insert(addr) {
+                    for c in cons.iter() {
+                        collect_candidate_abstracts(c, candidates, pinned, seen);
+                    }
+                }
+                return;
+            }
             let parts = tv.peek_if_alive(|addr, c| {
                 seen.insert(addr).then(|| {
                     (

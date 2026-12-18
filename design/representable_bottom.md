@@ -65,8 +65,8 @@ validity mask. Emission lives under `fusion/emit/`.
 Evaluation is atomic within a cycle on both engines: a program may
 legally spin forever inside one, and a native loop cannot yield to the
 scheduler. Containment is the interrupt (`GXHandle::interrupt`, which
-stops the runtime for good, polled by the interpreter's tail driver and
-every emitted loop head), not a bottom the kernel fails to represent.
+stops the runtime for good, polled by the node-walk and every emitted
+loop head), not a bottom the kernel fails to represent.
 
 ## The rules in brief
 
@@ -75,11 +75,10 @@ every emitted loop head), not a bottom the kernel fails to represent.
   still routes the taken arm's own fires. **Consulted-guard rule**: arms
   are consulted top-down, structure then guard; a consulted guard whose
   channel is bottom makes the selection undecidable; a never-produced
-  guard is unknown, not false; a guard runs on every run of its select
-  where the scrutinee is present and its arm's pattern admits the value,
-  whichever arm takes the value; where the pattern refuses the value it
-  sleeps, as an unselected arm does, and its next run is an entry: it
-  keeps no memory (`design/bind_driven_bodies.md`). `&&`/`||` are strict (`false && ⊥ = ⊥`).
+  guard is unknown, not false; guards run sequentially in arm order,
+  stopping at the first arm that takes the value, and any guard below
+  the taken arm or whose pattern refuses the value sleeps as an
+  unselected arm does, keeping no memory (`design/bind_driven_bodies.md`). `&&`/`||` are strict (`false && ⊥ = ⊥`).
 
 - **`never<T>()` is syntax** (`ExprKind::Never`): typed bottom or `T`;
   args stay live and are consumed. An unannotated `let` over a ⊥

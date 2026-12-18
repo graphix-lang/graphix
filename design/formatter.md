@@ -6,7 +6,7 @@ Pins: `graphix-types/src/expr/parser/test.rs`, `expr/format.rs`'s tests.
 `graphix fmt`: parse, print, reparse. Canonical printing, what rides beside the AST, comments and layout.
 
 **Formatter** (`graphix fmt`, `expr/format.rs`): parse → the one
-printer (`PrettyDisplay`, `expr/print.rs`) → reparse; a result whose
+printer (`PrettyDisplay`, `expr/print/`) → reparse; a result whose
 syntax, comments, attributes or string delimiters differ from the input
 is refused, never written. The AST stays canonical (struct fields, union
 members and a use statement's names are held sorted); what the author

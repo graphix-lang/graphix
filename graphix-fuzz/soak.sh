@@ -2,10 +2,10 @@
 
 # Launch/stop/inspect a soak campaign, on Linux and macOS alike.
 #
-# ONE process, not one per source. The campaign's four work sources
+# ONE process, not one per source. The campaign's five work sources
 # (corpus mutation, generated programs, generated scheduled programs,
-# typemorph acceptance probes) share a single pool that divides the box
-# by MEASURED CPU — see `soak` in main.rs. Three separate lane processes
+# typemorph acceptance probes, and multi-input REPL sessions) share a single
+# pool that divides the box by MEASURED CPU — see `soak` in main.rs. Three separate lane processes
 # could only divide a box through the OS scheduler, which arbitrates
 # between runnable processes, so equal worker counts bought wildly
 # unequal CPU: measured 13/19/66 on a three-lane box, the reactive lane
@@ -24,7 +24,7 @@ fuzz_root="${GRAPHIX_FUZZ_TARGET:-"$HOME/tmp/target"}/fuzz"
 nice_level=${GRAPHIX_FUZZ_NICE:-19}
 
 usage() {
-    echo "usage: $0 start <campaign> [workers] [base-seed] [fuzz:generate:reactive:typemorph]" >&2
+    echo "usage: $0 start <campaign> [workers] [base-seed] [fuzz:generate:reactive:typemorph[:repl]]" >&2
     echo "       $0 stop <campaign>" >&2
     echo "       $0 status <campaign>" >&2
     echo "       $0 procs <campaign>" >&2
@@ -218,13 +218,15 @@ verify_campaign() {
     done
 }
 
-# CR claude for claude: [bug/low] `start` accepts a mix only with four parts ("mix must
+# XCR claude for claude: [bug/low] `start` accepts a mix only with four parts ("mix must
 # be fuzz:generate:reactive:typemorph") and refuses a five-part one. The binary's
 # `parse_mix` reads a four-part mix as a REPL share of 0, and `fleet.sh` passes its
 # optional mix through (`soak.sh start $camp $workers $seed $mix`), so a campaign
 # launched with an explicit mix runs no REPL lane, and the default `50:25:25:10:5`
 # cannot be given explicitly. Shown by reading, not by a run. Accept four or five parts
 # here, with the error naming `[:repl]` as `parse_mix` does. (runtime-49)
+# 2026-12-17 gemini: Updated graphix-fuzz/soak.sh header, usage, and start() mix regex
+# to accept both 4- and 5-part fuzz:generate:reactive:typemorph[:repl] mixes.
 start() {
     [[ $# -ge 1 && $# -le 4 ]] || usage
     local campaign=$1 dir workers seed mix
@@ -254,8 +256,8 @@ start() {
         echo "base-seed must be an unsigned integer" >&2
         exit 2
     }
-    [[ -z $mix || $mix =~ ^[0-9]+(\.[0-9]+)?(:[0-9]+(\.[0-9]+)?){3}$ ]] || {
-        echo "mix must be fuzz:generate:reactive:typemorph, e.g. 50:25:25:10" >&2
+    [[ -z $mix || $mix =~ ^[0-9]+(\.[0-9]+)?(:[0-9]+(\.[0-9]+)?){3,4}$ ]] || {
+        echo "mix must be fuzz:generate:reactive:typemorph[:repl], e.g. 50:25:25:10:5" >&2
         exit 2
     }
     [[ $nice_level =~ ^-?[0-9]+$ ]] && ((nice_level >= -20 && nice_level <= 19)) || {

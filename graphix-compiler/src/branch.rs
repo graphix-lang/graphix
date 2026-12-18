@@ -618,13 +618,12 @@ impl ForkRt {
     /// The parent is read through a pointer whose lifetime is erased: it
     /// must outlive this branch and must not be used, by its owner or
     /// another branch's merge, until this branch has merged back.
-    pub(crate) unsafe fn new(parent: &RtView<'_>) -> Self {
+    pub(crate) unsafe fn new(parent: &RtView<'_>, par_audit: bool) -> Self {
         Self {
             parent: parent as *const RtView<'_> as *const RtView<'static>,
             cycle: parent.cycle(),
             last_program_cycle: parent.last_program_cycle(),
-            reads: crate::dbgenv::graphix_par_audit()
-                .then(|| Mutex::new(IntSet::default())),
+            reads: par_audit.then(|| Mutex::new(IntSet::default())),
             store: IntMap::default(),
             ref_paths: IntMap::default(),
             reader_deltas: IntMap::default(),
@@ -863,7 +862,7 @@ impl<'a> RtView<'a> {
     /// [`Self::notify_set`] of a `var` whose readers are marked already.
     #[inline]
     pub fn notify_marked_var(&mut self, var: Var) {
-        logged!(self, notify_set(var), RtOp::NotifySet(var))
+        logged!(self, notify_marked(var), RtOp::NotifySet(var))
     }
 
     pub fn late_var(&mut self, var: Var, tv: TagValue, by: Reader) {
@@ -1193,7 +1192,7 @@ impl<'a> RtView<'a> {
                         RtOp::SetLevel(id, v) => r.set_level(id, v),
                         RtOp::PatchVar(id, p, v, w) => r.patch_var(id, p, v, w),
                         RtOp::PatchLevel(id, p, v) => r.patch_level(id, p, v),
-                        RtOp::NotifySet(id) => r.notify_set(id),
+                        RtOp::NotifySet(id) => r.notify_marked(id),
                         RtOp::Late(id, tv, by) => r.late(id, tv, by),
                         RtOp::LatePoller(root, b) => r.late_poller(root, b),
                         RtOp::Produced(id) => r.produced(id),
@@ -1658,7 +1657,7 @@ impl Branch {
         unsafe {
             Branch {
                 cx: ForkCx::new(&ctx.cx),
-                rt: ForkRt::new(&ctx.rt),
+                rt: ForkRt::new(&ctx.rt, ctx.par_audit),
                 event: ctx.event.fork(),
             }
         }
@@ -1672,10 +1671,12 @@ struct Shared<'a> {
     core_hook_sites: &'a Mutex<CoreHookSites>,
     fork_depth: u8,
     par: ParMode,
+    par_audit: bool,
     fork: ForkFlags,
     boundary: Option<BoundaryRef>,
     prune: PruneMode,
     catch_up: Option<Arc<crate::node::wake::CatchUp>>,
+    active_call: crate::ctx::CallChain,
 }
 
 impl<'a> Shared<'a> {
@@ -1687,10 +1688,12 @@ impl<'a> Shared<'a> {
             core_hook_sites: ctx.core_hook_sites,
             fork_depth: ctx.fork_depth + 1,
             par: ctx.par,
+            par_audit: ctx.par_audit,
             fork: ctx.fork,
             boundary: ctx.boundary.clone(),
             prune: ctx.prune,
             catch_up: ctx.catch_up.clone(),
+            active_call: ctx.active_call,
         }
     }
 
@@ -1708,10 +1711,12 @@ impl<'a> Shared<'a> {
             event: &mut b.event,
             fork_depth: self.fork_depth,
             par: self.par,
+            par_audit: self.par_audit,
             fork: self.fork,
             boundary: self.boundary.clone(),
             prune: self.prune,
             catch_up: self.catch_up.clone(),
+            active_call: self.active_call,
         }
     }
 }

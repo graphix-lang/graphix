@@ -11,7 +11,7 @@ use crate::{
         setops::{strictly_identical, union_identical},
         tvar::{
             Cycle, Declared, Fresh, HeldQuantifiers, RigidGate, Toward, UndeclaredBound,
-            cycle_toward, settled_cause_note,
+            cycle_toward_tv, settled_cause_note,
         },
     },
 };
@@ -1161,7 +1161,7 @@ impl Type {
                         Some(b) => go(&b, t, seen),
                         None => {
                             (!matches!(t, Type::TVar(u) if u.same_cell(tv))
-                                && cycle_toward(&tv.cell(), t, Toward::Any)
+                                && cycle_toward_tv(tv, t, Toward::Any)
                                     == Some(Cycle::Constructor))
                                 || tv.cell_lower().iter().any(|l| go(l, t, seen))
                         }

@@ -401,7 +401,7 @@ pub(super) fn sorted_tvars(
     tvs: impl IntoIterator<Item = (ArcStr, TVar)>,
 ) -> LPooled<Vec<(ArcStr, TVar)>> {
     let mut v: LPooled<Vec<(ArcStr, TVar)>> = tvs.into_iter().collect();
-    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.read().id.cmp(&b.1.read().id)));
+    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.tvar_id().cmp(&b.1.tvar_id())));
     v
 }
 
@@ -603,14 +603,18 @@ pub fn written_name(name: ArcStr) -> TVar {
         if let Some(tv) = sig.names.get(&name) {
             return tv.clone();
         }
-        let tv = TVar::empty_generic(name.clone());
         match &mut sig.waiting {
-            Some(waiting) => waiting.push((name, tv.clone())),
+            Some(waiting) => {
+                let tv = TVar::empty_waiting(name.clone());
+                waiting.push((name, tv.clone()));
+                tv
+            }
             None => {
+                let tv = TVar::empty_generic(name.clone());
                 sig.names.insert(name, tv.clone());
+                tv
             }
         }
-        tv
     })
 }
 
@@ -934,7 +938,7 @@ pub fn seed_conjuncts<'a>(
     for (tv, tc) in constraints {
         let q = &known[&tv.name];
         let tc = tc.normalize();
-        if tvar::would_cycle_inner(&q.cell(), &tc) {
+        if tvar::would_cycle_tv(q, &tc) {
             let path = format_compact!("'{0}'s bound reaches '{0}", q.name);
             return Err(recursive_bound(&q.name, &path));
         }
@@ -1363,6 +1367,9 @@ impl FnType {
         &self,
         cx: &mut super::normalize::ResolveTvarsCx,
     ) -> Option<Self> {
+        if self.is_tvar_free() {
+            return None;
+        }
         self.open_quantifiers(|_, open| {
             cx.quantifiers.insert(open.cell_addr());
         });
@@ -1746,7 +1753,17 @@ impl FnType {
 
     /// Each of the signature's own quantifiers whose cell is open, as the
     /// signature names it and as its open cell.
+    /// O(1): whether this function signature contains no `TVar` anywhere in
+    /// its structural tree.
+    #[inline]
+    pub fn is_tvar_free(&self) -> bool {
+        self.is_acyclic()
+    }
+
     fn open_quantifiers(&self, mut f: impl FnMut(&TVar, TVar)) {
+        if self.is_tvar_free() {
+            return;
+        }
         self.each_quantifier(|_, tv| {
             if let Some(open) = tv.open_cell() {
                 f(tv, open)
@@ -1756,6 +1773,9 @@ impl FnType {
 
     /// A use of the signature at `at` ([`bounds::instantiate`]).
     pub fn instantiate(&self, at: Level) -> Self {
+        if self.is_tvar_free() {
+            return self.clone();
+        }
         let mut unowned = false;
         self.for_each_type(&mut |t| unowned = unowned || bounds::holds_unowned(t));
         if !unowned {
@@ -1772,6 +1792,9 @@ impl FnType {
     /// binding lowered above it is its environment's.
     #[doc(hidden)]
     pub fn generalize(&self, depth: u32) {
+        if self.is_tvar_free() {
+            return;
+        }
         let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         self.reached_cells(&mut cells);
         for tv in cells.values() {
@@ -1785,6 +1808,9 @@ impl FnType {
     /// ([`TVar::claim`]).
     #[doc(hidden)]
     pub fn claim(&self, level: Level) {
+        if self.is_tvar_free() {
+            return;
+        }
         let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         self.reached_cells(&mut cells);
         for tv in cells.values() {
@@ -1796,6 +1822,9 @@ impl FnType {
     /// portion that normalizes away carries no constraint force, and
     /// identity must not depend on the stored form.
     pub fn collect_tvars(&self, known: &mut AHashMap<ArcStr, TVar>) {
+        if self.is_tvar_free() {
+            return;
+        }
         self.collect_tvars_seen(known, &mut TVarsSeen::take())
     }
 
@@ -1804,6 +1833,9 @@ impl FnType {
         known: &mut AHashMap<ArcStr, TVar>,
         seen: &mut TVarsSeen,
     ) {
+        if self.is_tvar_free() {
+            return;
+        }
         self.in_name_scope(seen, |seen| {
             self.for_each_part_passing(
                 seen,

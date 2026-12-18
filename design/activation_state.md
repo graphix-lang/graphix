@@ -42,8 +42,8 @@ out.**
   legitimate (that is what stale means, and what `~` does); a ride
   cache overwriting a delivered bottom for emission is banned.
 - Bottoms are STICKY on the value plane: a standing bottom keeps the
-  channel valueless until a sound delivery replaces it (`Rt::
-  store_value` answers `None` for a bottomed bind). **`hold` is the
+  channel valueless until a sound delivery replaces it (`GXRt::store_get`
+  / `RtView::store_get` sees bottom). **`hold` is the
   explicit recovery tool** — riding over bottoms is what it is for,
   exactly as `uniq`/`filter`/`~` are the explicit tools on the fired
   plane; the compiler never rides silently.
@@ -101,31 +101,30 @@ expects arm 1's match to make arm 2's guard irrelevant. "If the
 programmer has guards, and they bottom, it makes the select undecidable
 when it happens — we have to bottom."
 
-- A guard runs on every run of its select where the scrutinee is
-  present and its arm's pattern admits the value, whichever arm takes
-  the value, wherever the chain stops. Where the pattern does not admit
-  the value, or the scrutinee is bottom, it sleeps as an unselected arm
-  does, and its next run is an entry: it keeps no memory and is
-  delivered nothing but its binds (`LazyArmFacts::guard_ran`,
-  `bind_driven_bodies.md`). So `n if check(n)?` and `_ if check(x)?`
-  under a `-1 =>` arm both run `check(-1)`. A kernel computes such a
-  guard ahead of the arm chain and branches around it where the
-  scrutinee is bottom or its arm's pattern does not admit the value.
+- Guards run sequentially in arm order: `Select::update` consults arms
+  top down, stops at the first arm that takes the value, and sleeps the
+  guards of every arm below it (`sleep_guard`), so a guard below a taken
+  arm does not run. Where an arm's pattern does not admit the value, or
+  the scrutinee is bottom, or an earlier arm took the value, the guard
+  sleeps as an unselected arm does, and its next run is an entry: it
+  keeps no memory and is delivered nothing but its binds
+  (`LazyArmFacts::guard_ran`, `bind_driven_bodies.md`). A kernel
+  evaluates each guard inline in the sequential arm chain, branching
+  around it where the scrutinee is bottom, an earlier arm took the value,
+  or this arm's pattern does not admit it.
   Pins: `findings/guard-sleeps-unadmitted-nov2026/`,
-  `lang::select::guard_below_the_claim_*`,
-  `guard_sleeps_where_its_pattern_refuses_the_value`,
-  `native_guard_prologue_follows_the_chain`.
-- "Consumed" is chain-scoped. Every guard whose pattern admits the value
-  runs, but only CONSULTED productions are consumed on both planes. The
-  interpreter's `arm_match` returns `ArmMatch::{NoStruct, GuardFalse,
-  GuardBottom, Matched}`; `Select::consulted` stores the consulted mask
-  from the last re-match so quiet cycles honour it, and a standing
-  consulted bottom keeps the select bottom until the guard recovers.
-  The kernel re-runs its chain every invocation and needs no memory:
-  the prologue evaluates each guard and the chain branches a
-  bottom-channel guard to a shared undetermined block
-  (`emit_select_bottom_value`), whose freshness reads the fired-plane
-  accumulator.
+  `lang::select::guard_below_the_claim_sees_the_value`,
+  `guard_sleeps_where_its_pattern_refuses_the_value`.
+- "Consumed" is chain-scoped. Only CONSULTED guards run and are consumed
+  on both planes. The interpreter's `arm_match` returns
+  `ArmMatch::{NoStruct, GuardFalse, GuardBottom, Matched}`;
+  `Select::consulted` stores the consulted mask from the last re-match so
+  quiet cycles honour it, and a standing consulted bottom keeps the
+  select bottom until the guard recovers. The kernel re-runs its chain
+  every invocation and needs no memory: each arm evaluates its guard
+  inline and branches a bottom-channel guard to a shared undetermined
+  block (`emit_select_bottom_value`), whose freshness reads the
+  fired-plane accumulator.
 - Sound-beats-bottom does not apply to guards: a sound scrutinee fire
   cannot rescue a consulted bottom guard by riding a held verdict — a
   previous delivery's verdict cannot route this one. A tainted guard is

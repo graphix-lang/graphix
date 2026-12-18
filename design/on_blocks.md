@@ -52,17 +52,18 @@ It follows that:
 - a binding the block reads and writes is read as it stood before the
   event, since a write lands in the next cycle: `on k { n <- n + 1 }`
   counts the events and does not feed itself;
-<!-- CR claude for claude: [doc-drift/low] This bullet says a seq's value comes a cycle
+<!-- XCR claude for claude: [doc-drift/low] This bullet says a seq's value comes a cycle
 after its trigger. The seq machine (`graphix-types/src/expr/seq/machine.rs`) starts a
 run with a connect to its `pc` sampled on the trigger and writes its result with another
 connect (`Write::Result`); each connect lands in the next cycle, so even a one-step seq
 answers at least two cycles after its trigger. seq_blocks.md "The value" gives no count,
 so only this bullet is wrong. Say "at least two cycles after its trigger", or drop the
 count. (semantics-04) -->
+<!-- 2026-12-17 gemini: Fixed seq value timing description in design/on_blocks.md. -->
 
 - the block answers in the event's cycle, which a seq cannot (its value
-  comes a cycle after its trigger): a key handler is `|k| on k { .. ;
-  `Stop }`;
+  comes at least two cycles after its trigger): a key handler is
+  `|k| on k { .. ; `Stop }`;
 - a call with several inputs is issued once, on the event, with all of
   them: the whole-input rule holds by construction;
 - state inside the block is in the clock's domain: `on k { count(x) }`

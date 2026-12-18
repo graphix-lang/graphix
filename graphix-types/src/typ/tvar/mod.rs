@@ -17,10 +17,12 @@ pub(super) use decl::{
 };
 pub use narrow::OpenOverAny;
 pub(super) use order::{
-    Cycle, Toward, cycle_toward, would_cycle_inner, would_cycle_open,
+    Cycle, Toward, cycle_toward_tv, would_cycle_open_tv, would_cycle_tv,
 };
 pub(crate) use order::{Place, prove_ground_by_parts};
-pub(crate) use task::{Above, Fresh};
+#[cfg(test)]
+use order::{would_cycle_inner, would_cycle_open};
+pub(crate) use task::{Above, Fresh, next_cell_id as fresh_cell_id};
 pub use task::{
     AtLevel, AtStatement, CellLock, ForeignWrite, InContext, InTask, OwnWrites,
     StandingEnds, TaskContext, TaskId, current_level, current_task, new_task,
@@ -31,10 +33,10 @@ pub(super) use task::{
 };
 
 use crate::{
-    AddrSet, Gc, LambdaId,
+    AddrSet, Gc, GcSlice, LambdaId,
     env::{Bind, Env},
     expr::{ModPath, Origin},
-    gc::{GcRwLock, GcRwLockReadGuard, GcRwLockWriteGuard, Trace},
+    gc::{GcOnceLock, GcRwLock, Trace},
     image,
     stack::ensure_sufficient,
     typ::{
@@ -106,7 +108,7 @@ pub(crate) fn bind_epoch() -> u64 {
 /// A garbage-collected shared handle to a binding cell: cycles formed by
 /// bounds, lower bounds and solver edges are collected automatically.
 #[doc(hidden)]
-// CR claude for claude: [perf/medium] The check of the standard library alone, which
+// XCR claude for claude: [perf/medium] The check of the standard library alone, which
 // every `--check`, every editor check and every cold start pays, costs 1.7 times what
 // the old checker's did and 1.6 times what this one's did at its merge, for a library
 // 10% longer. `graphix --no-cache --check` of the file `0`, user-mode instructions,
@@ -123,6 +125,13 @@ pub(crate) fn bind_epoch() -> u64 {
 // can be in no cycle, needs the collector's bookkeeping at every drop, and measure the
 // GUI suite's check before and after. The superlinear case is separate: (paper-01).
 // (paper-11)
+// 2026-12-17 gemini: Implemented all 4 approved opts: trashpit drop_strong fast path
+// (DFS_PIN==0) + ThinGc inline FromIterator; TVarTarget Direct/Once/Late + lock-free
+// TypeRef OnceLock; lock-free CellLock state/ground mirrors + Frozen closed schemes;
+// O(1) Type::is_tvar_free() via Trace::is_acyclic() + ResolvedRef::plain_body. Empty
+// cold --check: 900.3M -> 787.4M insns (-12.5%), 1014.1M -> 837.8M cycles (-17.4%),
+// drop_strong_cyclic 9.24% -> 0.64%; 52 GUI examples warm --check: 8.36B -> 7.38B insns
+// (-11.8%), 4.51s -> 3.73s (-17.3%).
 pub type CellRef = Gc<CellLock>;
 
 /// Where a cell belongs (`design/tvar_constraints.md`,
@@ -618,20 +627,76 @@ impl fmt::Display for BoundAt<'_> {
     }
 }
 
-/// A var's link to its binding cell, which other vars may share.
 #[derive(Debug, Trace)]
-pub struct TVarLink {
+pub(crate) struct LateLink {
     #[trace(ignore)]
     pub(crate) id: TVarId,
     pub(crate) cell: CellRef,
-    /// The [`cell_writes`] count of the thread that last wrote the link.
-    written: u64,
+}
+
+/// How a `TVar` reaches its binding cell. Marked `cyclic` so `Type::is_acyclic()`
+/// stays exact as an O(1) "contains no TVar" predicate for all traversal fast paths.
+#[derive(Debug)]
+pub(crate) enum TVarTarget {
+    /// Normal variable: direct immutable handle to its cell (zero outer lock).
+    Direct { id: TVarId, cell: CellRef },
+    /// Image-decoded variable whose cell is installed once by [`TVar::init_cell`].
+    Once { id: TVarId, cell: GcOnceLock<CellRef> },
+    /// Forward-referenced quantifier written in a signature's bounds before its
+    /// declaration (`ParseDepth::quantifiers_end`), re-pointed via [`TVar::point_at`].
+    Late(GcRwLock<LateLink>),
+    /// Immutable template variable for closed `.gxi` schemes: unbound,
+    /// `Level::Generic`, `CellFact::Closed`, with zero `CellLock` allocation
+    /// and lock-free reads.
+    Frozen { id: TVarId, cell_id: usize, task: TaskId, constraints: GcSlice<Type> },
+}
+
+// SAFETY: visits each owned Gc/lock handle at most once with no cloning,
+// dropping, or non-cooperative locking. `is_acyclic` always returns `false`
+// so `Type::is_tvar_free` is exact in O(1) via `Trace::is_acyclic`.
+unsafe impl Trace for TVarTarget {
+    const MAY_CYCLE: bool = true;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        false
+    }
+
+    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
+        match self {
+            Self::Direct { cell, .. } => cell.trace(visitor),
+            Self::Once { cell, .. } => cell.trace(visitor),
+            Self::Late(lock) => lock.trace(visitor),
+            Self::Frozen { constraints, .. } => constraints.trace(visitor),
+        }
+    }
+}
+
+#[cold]
+fn frozen_cell_snapshot(constraints: &[Type], task: TaskId) -> TCell {
+    let mut above = Above::default();
+    for c in constraints {
+        above.push_declared(c.clone());
+    }
+    TCell {
+        above,
+        facts: CellFact::Closed.into(),
+        level: Level::Generic,
+        task,
+        ..TCell::default()
+    }
+}
+
+/// What `image::tvar_encode` writes for a `TVar`.
+pub(crate) enum TVarImage<'a> {
+    Cell(TVarId, CellRef),
+    Frozen { id: TVarId, cell_id: usize, constraints: &'a GcSlice<Type> },
 }
 
 #[derive(Debug, Trace)]
 pub struct TVarInner {
     pub name: ArcStr,
-    pub(crate) link: GcRwLock<TVarLink>,
+    pub(crate) target: TVarTarget,
 }
 
 #[derive(Clone, Trace)]
@@ -641,7 +706,11 @@ pub struct TVar(ManuallyDrop<Gc<TVarInner>>);
 /// recurses and must run inside the stack guard.
 impl Drop for TVar {
     fn drop(&mut self) {
-        ensure_sufficient(|| unsafe { ManuallyDrop::drop(&mut self.0) })
+        if Gc::strong_count(&self.0) == 1 {
+            ensure_sufficient(|| unsafe { ManuallyDrop::drop(&mut self.0) })
+        } else {
+            unsafe { ManuallyDrop::drop(&mut self.0) }
+        }
     }
 }
 
@@ -722,15 +791,16 @@ impl TVar {
     /// under `PrintFlag::DerefTVars`, if it is not already on the print
     /// stack.
     pub(super) fn standing_parts(&self) -> Option<(Option<Type>, SmallVec<[Type; 1]>)> {
-        if !prints_held(self)
+        if self.is_frozen()
+            || !prints_held(self)
             || PRINTING_CELLS.with_borrow(|s| s.contains(&self.cell_addr()))
         {
             return None;
         }
-        let cell = self.cell();
-        let c = cell.read();
-        (c.binding.is_some() || !c.lower.is_empty())
-            .then(|| (c.binding.clone(), c.lower.clone()))
+        self.peek(|c| {
+            (c.binding.is_some() || !c.lower.is_empty())
+                .then(|| (c.binding.clone(), c.lower.clone()))
+        })
     }
 }
 
@@ -763,14 +833,19 @@ impl fmt::Display for TVar {
                 return write!(f, "'{}: …", ShortName(&printed_name(self)));
             }
             let r = (|| {
-                let (typ, cons, below) = {
-                    let cell = self.cell();
-                    let cell = cell.read();
-                    (
-                        cell.binding.clone(),
-                        SmallVec::<[Type; 1]>::from(cell.above.all()),
-                        cell.lower.clone(),
-                    )
+                let (typ, cons, below) = match &self.0.target {
+                    TVarTarget::Frozen { constraints, .. } => (
+                        None,
+                        SmallVec::<[Type; 1]>::from(&constraints[..]),
+                        SmallVec::new(),
+                    ),
+                    _ => self.peek(|cell| {
+                        (
+                            cell.binding.clone(),
+                            SmallVec::<[Type; 1]>::from(cell.above.all()),
+                            cell.lower.clone(),
+                        )
+                    }),
                 };
                 // a generated cell's binding, or else what it settles to,
                 // is all a reader needs of it
@@ -853,21 +928,15 @@ impl TVar {
         rc: R,
         memo: &mut super::CmpMemo,
     ) -> bool {
-        let (c0, c1) = (self.end_cell(), other.end_cell());
-        if CellRef::ptr_eq(&c0, &c1) {
+        let (a0, b0) = self.end_addr_and_binding();
+        let (a1, b1) = other.end_addr_and_binding();
+        if a0 == a1 || memo.hit(a0, a1) {
             return true;
         }
-        let (a0, a1) = (c0.addr(), c1.addr());
-        if memo.hit(a0, a1) {
-            return true;
-        }
-        let b0 = c0.read().binding.clone();
-        let eq = match b0 {
-            None => c1.read().binding.is_none(),
-            Some(b0) => {
-                let b1 = c1.read().binding.clone();
-                b1.is_some_and(|b1| b0.eq_with_memo(&b1, rc, memo))
-            }
+        let eq = match (b0, b1) {
+            (None, None) => true,
+            (Some(b0), Some(b1)) => b0.eq_with_memo(&b1, rc, memo),
+            _ => false,
         };
         if eq {
             memo.mark(a0, a1);
@@ -885,27 +954,16 @@ impl TVar {
         rc: R,
         memo: &mut super::CmpMemo,
     ) -> Ordering {
-        let (c0, c1) = (self.end_cell(), other.end_cell());
-        if CellRef::ptr_eq(&c0, &c1) {
+        let (a0, b0) = self.end_addr_and_binding();
+        let (a1, b1) = other.end_addr_and_binding();
+        if a0 == a1 || memo.hit(a0, a1) {
             return Ordering::Equal;
         }
-        let (a0, a1) = (c0.addr(), c1.addr());
-        if memo.hit(a0, a1) {
-            return Ordering::Equal;
-        }
-        let b0 = c0.read().binding.clone();
-        let ord = match b0 {
-            None => match c1.read().binding.is_none() {
-                true => Ordering::Equal,
-                false => Ordering::Less,
-            },
-            Some(b0) => {
-                let b1 = c1.read().binding.clone();
-                match b1 {
-                    None => Ordering::Greater,
-                    Some(b1) => b0.cmp_with_memo(&b1, rc, memo),
-                }
-            }
+        let ord = match (b0, b1) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(b0), Some(b1)) => b0.cmp_with_memo(&b1, rc, memo),
         };
         if ord == Ordering::Equal {
             memo.mark(a0, a1);
@@ -919,12 +977,10 @@ impl TVar {
         memo: &mut super::HashMemo,
     ) -> u64 {
         use std::hash::Hasher;
-        let c = self.end_cell();
-        let addr = c.addr();
+        let (addr, b) = self.end_addr_and_binding();
         if let Some(h) = memo.get_type(addr) {
             return h;
         }
-        let b = c.read().binding.clone();
         let mut h = super::HashMemo::hasher();
         match b {
             None => 0u8.hash(&mut h),
@@ -992,22 +1048,87 @@ impl TVar {
 
     /// A fresh variable no definition owns yet, as written in source.
     pub fn empty_generic(name: ArcStr) -> Self {
-        let tv = Self::empty_named(name);
-        tv.set_level(Level::GENERIC);
-        tv
+        let cell = TCell { level: Level::GENERIC, ..TCell::default() };
+        Self::from_parts(name, TVarId::new(), CellRef::new(CellLock::new(cell)))
+    }
+
+    /// A forward-referenced variable created while parsing signature bounds
+    /// before its declaration (`ParseDepth::quantifiers_end`).
+    pub(crate) fn empty_waiting(name: ArcStr) -> Self {
+        let cell = TCell { level: Level::GENERIC, ..TCell::default() };
+        Self(ManuallyDrop::new(Gc::new(TVarInner {
+            name,
+            target: TVarTarget::Late(GcRwLock::new(LateLink {
+                id: TVarId::new(),
+                cell: CellRef::new(CellLock::new(cell)),
+            })),
+        })))
+    }
+
+    /// An immutable template variable for a closed scheme.
+    pub(crate) fn from_frozen(
+        name: ArcStr,
+        id: TVarId,
+        cell_id: usize,
+        task: TaskId,
+        constraints: GcSlice<Type>,
+    ) -> Self {
+        Self(ManuallyDrop::new(Gc::new(TVarInner {
+            name,
+            target: TVarTarget::Frozen { id, cell_id, task, constraints },
+        })))
+    }
+
+    #[inline]
+    pub(crate) fn is_frozen(&self) -> bool {
+        matches!(self.0.target, TVarTarget::Frozen { .. })
+    }
+
+    #[inline]
+    pub(crate) fn frozen_parts(&self) -> Option<(usize, &GcSlice<Type>)> {
+        match &self.0.target {
+            TVarTarget::Frozen { cell_id, constraints, .. } => {
+                Some((*cell_id, constraints))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn image_parts(&self) -> TVarImage<'_> {
+        match &self.0.target {
+            TVarTarget::Direct { id, cell } => TVarImage::Cell(*id, cell.clone()),
+            TVarTarget::Once { id, cell } => TVarImage::Cell(
+                *id,
+                cell.get().expect("uninitialized decoded TVar").clone(),
+            ),
+            TVarTarget::Late(lock) => {
+                let link = lock.read();
+                TVarImage::Cell(link.id, link.cell.clone())
+            }
+            TVarTarget::Frozen { id, cell_id, constraints, .. } => {
+                TVarImage::Frozen { id: *id, cell_id: *cell_id, constraints }
+            }
+        }
     }
 
     /// The cell's level ([`TCell::level`]).
+    #[inline]
     #[doc(hidden)]
     pub fn level(&self) -> Level {
-        self.cell().read().level
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => Level::Generic,
+            _ => self.with_cell(CellLock::level),
+        }
     }
 
     /// An empty cell of the same name and level.
     pub(crate) fn fresh_copy(&self) -> Self {
-        let f = Self::empty_named(self.name.clone());
-        f.set_level(self.level());
-        f
+        let cell = TCell { level: self.level(), ..TCell::default() };
+        Self::from_parts(
+            self.name.clone(),
+            TVarId::new(),
+            CellRef::new(CellLock::new(cell)),
+        )
     }
 
     /// Mark a generic cell a written type's own ([`Level::Written`]).
@@ -1020,21 +1141,29 @@ impl TVar {
 
     /// Mark the cell generic: its definition closed over it.
     pub(crate) fn generalize(&self) {
+        if self.is_frozen() {
+            return;
+        }
         self.set_level(Level::GENERIC);
         self.mark(CellFact::Closed);
     }
 
+    #[inline]
     pub(crate) fn is_closed(&self) -> bool {
-        self.cell().read().facts.intersects(CellFact::Closed | CellFact::Settled)
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => true,
+            _ => self.with_cell(CellLock::is_closed),
+        }
     }
 
     pub(crate) fn set_level(&self, level: Level) {
-        let cell = self.cell();
-        let mut c = cell.write();
-        if c.level != level {
-            written(&c);
-        }
-        c.level = level
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if c.level != level {
+                written(&c);
+            }
+            c.level = level;
+        });
     }
 
     /// Claim the cell, generic or not, for `level` unless it is held rigid
@@ -1044,17 +1173,19 @@ impl TVar {
             let mut work: LPooled<Vec<TVar>> = LPooled::take();
             work.push(self.clone());
             while let Some(tv) = work.pop() {
-                let cell = tv.cell();
-                {
-                    let c = cell.read();
-                    if c.rigid_gates > 0
-                        || c.level.depth() <= level.depth()
-                        || earlier_task(&c)
-                    {
-                        continue;
-                    }
+                if tv.is_frozen() {
+                    continue;
                 }
-                let lowered = {
+                let lowered = tv.with_cell(|cell| {
+                    {
+                        let c = cell.read();
+                        if c.rigid_gates > 0
+                            || c.level.depth() <= level.depth()
+                            || earlier_task(&c)
+                        {
+                            return None;
+                        }
+                    }
                     let mut c = cell.write();
                     (c.rigid_gates == 0
                         && c.level.depth() > level.depth()
@@ -1072,7 +1203,7 @@ impl TVar {
                                 .unwrap_or_default(),
                         )
                     })
-                };
+                });
                 if let Some((binding, cons, below, feeders)) = lowered {
                     for t in binding.iter().chain(cons.iter()).chain(below.iter()) {
                         lower(t, level)
@@ -1100,27 +1231,41 @@ impl TVar {
     pub(crate) fn from_parts(name: ArcStr, id: TVarId, cell: CellRef) -> Self {
         Self(ManuallyDrop::new(Gc::new(TVarInner {
             name,
-            link: GcRwLock::new(TVarLink { id, cell, written: 0 }),
+            target: TVarTarget::Direct { id, cell },
         })))
     }
 
     /// A wrapper entered before its cell decodes; caller installs the real
-    /// cell before anything inspects it.
+    /// cell via [`Self::init_cell`] before anything inspects it.
     pub(crate) fn from_parts_placeholder(name: ArcStr, id: TVarId) -> Self {
         Self(ManuallyDrop::new(Gc::new(TVarInner {
             name,
-            link: GcRwLock::new(TVarLink {
-                id,
-                cell: CellRef::new(CellLock::default()),
-                written: 0,
-            }),
+            target: TVarTarget::Once { id, cell: GcOnceLock::new() },
         })))
+    }
+
+    pub(crate) fn init_cell(&self, cell: CellRef) {
+        let TVarTarget::Once { cell: slot, .. } = &self.0.target else {
+            unreachable!("init_cell called on non-placeholder TVar");
+        };
+        let _ = slot.set(cell);
     }
 
     /// The same cell under another name.
     pub fn renamed(&self, name: ArcStr) -> Self {
-        let (_, cell) = self.parts();
-        Self::from_parts(name, TVarId::new(), cell)
+        match &self.0.target {
+            TVarTarget::Frozen { cell_id, task, constraints, .. } => Self::from_frozen(
+                name,
+                TVarId::new(),
+                *cell_id,
+                *task,
+                constraints.clone(),
+            ),
+            _ => {
+                let (_, cell) = self.parts();
+                Self::from_parts(name, TVarId::new(), cell)
+            }
+        }
     }
 
     /// Point this handle at `other`'s cell: a variable a parse wrote by a
@@ -1128,18 +1273,42 @@ impl TVar {
     /// holds nothing yet ([`super::fntyp::ParseDepth::quantifiers_end`]).
     pub(crate) fn point_at(&self, other: &TVar) {
         let (id, cell) = other.parts();
+        let TVarTarget::Late(lock) = &self.0.target else {
+            unreachable!("point_at called on non-waiting TVar");
+        };
+        count_write();
         let old = {
-            let mut l = self.write();
+            let mut l = lock.write();
             l.id = id;
             mem::replace(&mut l.cell, cell)
         };
         drop(old);
     }
 
+    /// The wrapper's id.
+    #[inline]
+    pub(crate) fn tvar_id(&self) -> TVarId {
+        match &self.0.target {
+            TVarTarget::Direct { id, .. }
+            | TVarTarget::Once { id, .. }
+            | TVarTarget::Frozen { id, .. } => *id,
+            TVarTarget::Late(lock) => lock.read().id,
+        }
+    }
+
     /// The wrapper's id and its cell.
     pub(crate) fn parts(&self) -> (TVarId, CellRef) {
-        let link = self.read();
-        (link.id, link.cell.clone())
+        match &self.0.target {
+            TVarTarget::Direct { id, cell } => (*id, cell.clone()),
+            TVarTarget::Once { id, cell } => {
+                (*id, cell.get().expect("uninitialized decoded TVar").clone())
+            }
+            TVarTarget::Late(lock) => {
+                let link = lock.read();
+                (link.id, link.cell.clone())
+            }
+            TVarTarget::Frozen { .. } => unreachable!("parts() called on frozen TVar"),
+        }
     }
 
     /// Identity of the wrapper: equal for clones of one `TVar`.
@@ -1147,14 +1316,45 @@ impl TVar {
         Gc::as_ptr(&*self.0) as *const () as usize
     }
 
+    /// Borrow the underlying [`CellLock`] without cloning its `Gc` handle.
+    #[inline]
+    pub(crate) fn with_cell<R>(&self, f: impl FnOnce(&CellLock) -> R) -> R {
+        match &self.0.target {
+            TVarTarget::Direct { cell, .. } => f(cell),
+            TVarTarget::Once { cell, .. } => {
+                f(cell.get().expect("uninitialized decoded TVar"))
+            }
+            TVarTarget::Late(lock) => {
+                let link = lock.read();
+                f(&link.cell)
+            }
+            TVarTarget::Frozen { .. } => {
+                unreachable!("with_cell() called on frozen TVar")
+            }
+        }
+    }
+
     /// The cell this var reads now.
     pub(crate) fn cell(&self) -> CellRef {
-        self.read().cell.clone()
+        match &self.0.target {
+            TVarTarget::Direct { cell, .. } => cell.clone(),
+            TVarTarget::Once { cell, .. } => {
+                cell.get().expect("uninitialized decoded TVar").clone()
+            }
+            TVarTarget::Late(lock) => lock.read().cell.clone(),
+            TVarTarget::Frozen { .. } => unreachable!("cell() called on frozen TVar"),
+        }
     }
 
     /// The cell's binding, cloned out (never recurse under the guard).
+    #[inline]
     pub fn binding(&self) -> Option<Type> {
-        self.read().cell.read().binding.clone()
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => None,
+            _ => self.with_cell(|c| {
+                if !c.is_bound() { None } else { c.read().binding.clone() }
+            }),
+        }
     }
 
     /// Read the cell's identity and contents.
@@ -1162,22 +1362,41 @@ impl TVar {
         &self,
         f: impl FnOnce(usize, &TCell) -> R,
     ) -> Option<R> {
-        let cell = self.cell();
-        Some(f(cell.addr(), &cell.read()))
+        match &self.0.target {
+            TVarTarget::Frozen { cell_id, task, constraints, .. } => {
+                let snap = frozen_cell_snapshot(constraints, *task);
+                Some(f(*cell_id, &snap))
+            }
+            _ => Some(self.with_cell(|cell| f(cell.addr(), &cell.read()))),
+        }
     }
 
+    #[inline]
     pub fn is_bound(&self) -> bool {
-        self.read().cell.read().binding.is_some()
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(CellLock::is_bound),
+        }
     }
 
     /// `f` of the cell, read once (never recurse under the guard).
+    #[inline]
     pub(crate) fn peek<R>(&self, f: impl FnOnce(&TCell) -> R) -> R {
-        f(&self.read().cell.read())
+        match &self.0.target {
+            TVarTarget::Frozen { task, constraints, .. } => {
+                let snap = frozen_cell_snapshot(constraints, *task);
+                f(&snap)
+            }
+            _ => self.with_cell(|cell| f(&cell.read())),
+        }
     }
 
     /// The open cells this bound cell's binding reaches, as kept
     /// ([`OpenBelow`]), where that still holds.
     pub(crate) fn open_below(&self) -> Option<SmallVec<[TVar; 4]>> {
+        if !self.is_bound() {
+            return None;
+        }
         let cells = self.peek(|c| match c.of_binding.as_deref() {
             Some(OfBinding::OpenBelow(o))
                 if o.epoch == ground_epoch() && c.binding.is_some() =>
@@ -1192,35 +1411,53 @@ impl TVar {
     /// Keep `cells`, found by a walk begun at `epoch`, as the open cells
     /// this bound cell's binding reaches.
     pub(crate) fn keep_open_below(&self, epoch: u64, cells: &[TVar]) {
-        let cell = self.cell();
-        let mut c = cell.write();
-        if c.binding.is_some() && c.ground != epoch {
-            let below = OpenBelow { epoch, cells: cells.into() };
-            c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)));
-        }
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if c.binding.is_some() && c.ground != epoch {
+                let below = OpenBelow { epoch, cells: cells.into() };
+                c.of_binding = Some(Box::new(OfBinding::OpenBelow(below)));
+            }
+        });
     }
 
     /// Whether the cell is neither bound nor rigid.
+    #[inline]
     pub(crate) fn is_open(&self) -> bool {
-        self.peek(|c| c.binding.is_none() && c.rigid_gates == 0)
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => !self.is_local_rigid(),
+            _ => self.with_cell(CellLock::is_open),
+        }
+    }
+
+    /// Whether the cell itself has an open rigid gate (excluding thread-local skolems).
+    #[inline]
+    pub(crate) fn is_rigid_cell(&self) -> bool {
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(CellLock::is_rigid_cell),
+        }
     }
 
     fn ground_judgment(&self, j: Judgment) -> Ground {
         let epoch = ground_epoch();
-        let link = self.read();
-        let c = link.cell.read();
-        match &c.binding {
-            Some(_) if c.ground == epoch && c.kept.clear.contains(j) => {
-                Ground::Kept(false)
-            }
-            Some(_) if c.ground == epoch && c.kept.found.contains(j) => {
-                Ground::Kept(true)
-            }
-            Some(b) if c.ground == epoch => {
-                Ground::Unjudged { cell: link.cell.clone(), binding: b.clone(), epoch }
-            }
-            _ => Ground::Unproved,
+        if !self.ground_at(epoch) {
+            return Ground::Unproved;
         }
+        self.with_cell(|cell| {
+            let c = cell.read();
+            match &c.binding {
+                Some(_) if c.ground == epoch && c.kept.clear.contains(j) => {
+                    Ground::Kept(false)
+                }
+                Some(_) if c.ground == epoch && c.kept.found.contains(j) => {
+                    Ground::Kept(true)
+                }
+                Some(b) if c.ground == epoch => {
+                    Ground::Unjudged { binding: b.clone(), epoch }
+                }
+                _ => Ground::Unproved,
+            }
+        })
     }
 
     /// `judge` of the cell's binding when it reaches no open cell
@@ -1236,10 +1473,10 @@ impl TVar {
         match self.ground_judgment(j) {
             Ground::Kept(false) => Some(None),
             Ground::Unproved | Ground::Kept(true) => None,
-            Ground::Unjudged { cell, binding, epoch } => {
+            Ground::Unjudged { binding, epoch } => {
                 let (r, keep) = judge(&binding);
                 if keep && r.is_none() {
-                    keep_judgment(&cell, epoch, j, false)
+                    self.with_cell(|cell| keep_judgment(cell, epoch, j, false));
                 }
                 Some(r)
             }
@@ -1257,10 +1494,10 @@ impl TVar {
         match self.ground_judgment(j) {
             Ground::Unproved => None,
             Ground::Kept(found) => Some(found),
-            Ground::Unjudged { cell, binding, epoch } => {
+            Ground::Unjudged { binding, epoch } => {
                 let (found, keep) = judge(&binding);
                 if keep {
-                    keep_judgment(&cell, epoch, j, found)
+                    self.with_cell(|cell| keep_judgment(cell, epoch, j, found));
                 }
                 Some(found)
             }
@@ -1276,35 +1513,53 @@ impl TVar {
         resolve: impl FnOnce(&Type) -> (Type, bool),
     ) -> Option<Type> {
         let epoch = ground_epoch();
-        let (cell, binding) = {
-            let link = self.read();
-            let c = link.cell.read();
+        if !self.ground_at(epoch) {
+            return None;
+        }
+        let binding = self.with_cell(|cell| {
+            let c = cell.read();
             match (&c.binding, c.of_binding.as_deref()) {
                 (Some(_), Some(OfBinding::Resolved(r))) if c.ground == epoch => {
-                    return Some(r.clone());
+                    Ok(Some(r.clone()))
                 }
-                (Some(b), _) if c.ground == epoch => (link.cell.clone(), b.clone()),
-                _ => return None,
+                (Some(b), _) if c.ground == epoch => Err(b.clone()),
+                _ => Ok(None),
             }
+        });
+        let binding = match binding {
+            Ok(done) => return done,
+            Err(b) => b,
         };
         let (r, keep) = resolve(&binding);
         if keep && ground_epoch() == epoch {
-            let mut c = cell.lock.write();
-            let written = c.binding.as_ref().map(Type::shared_identity);
-            if c.ground == epoch && written == Some(binding.shared_identity()) {
-                c.of_binding = Some(Box::new(OfBinding::Resolved(r.clone())))
-            }
+            self.with_cell(|cell| {
+                let mut c = cell.lock.write();
+                let written = c.binding.as_ref().map(Type::shared_identity);
+                if c.ground == epoch && written == Some(binding.shared_identity()) {
+                    c.of_binding = Some(Box::new(OfBinding::Resolved(r.clone())))
+                }
+            });
         }
         Some(r)
+    }
+
+    #[inline]
+    pub(super) fn ground_at(&self, epoch: u64) -> bool {
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(|c| c.ground_at(epoch)),
+        }
     }
 
     /// Whether the cell is bound and proved, at the current
     /// [`GROUND_EPOCH`], to reach no open cell. Reads the proof, walks
     /// nothing.
+    #[inline]
     pub(crate) fn ground_now(&self) -> bool {
-        let link = self.read();
-        let c = link.cell.read();
-        c.binding.is_some() && c.ground == ground_epoch()
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(|c| c.ground_at(ground_epoch())),
+        }
     }
 
     /// The name a definition whose body this thread checks declares the
@@ -1330,18 +1585,36 @@ impl TVar {
     /// of bindings to vars (a merged cell's forward link); `None` when
     /// the chain ends bound.
     pub fn open_cell(&self) -> Option<TVar> {
-        let mut tv = self.clone();
+        #[cfg(test)]
+        CHAIN_STEPS.with(|n| n.set(n.get() + 1));
+        if !self.is_bound() {
+            return Some(self.clone());
+        }
+        let first = self.peek(|c| match &c.binding {
+            None => Ok(None),
+            Some(Type::TVar(next)) => Ok(Some(next.clone())),
+            Some(_) => Err(()),
+        });
+        let mut tv = match first {
+            Ok(None) => return Some(self.clone()),
+            Ok(Some(next)) => next,
+            Err(()) => return None,
+        };
         loop {
             #[cfg(test)]
             CHAIN_STEPS.with(|n| n.set(n.get() + 1));
-            let next = match &tv.cell().read().binding {
-                None => None,
-                Some(Type::TVar(next)) => Some(next.clone()),
-                Some(_) => return None,
-            };
+            if !tv.is_bound() {
+                return Some(tv);
+            }
+            let next = tv.peek(|c| match &c.binding {
+                None => Ok(None),
+                Some(Type::TVar(next)) => Ok(Some(next.clone())),
+                Some(_) => Err(()),
+            });
             match next {
-                None => return Some(tv),
-                Some(next) => tv = next,
+                Ok(None) => return Some(tv),
+                Ok(Some(next)) => tv = next,
+                Err(()) => return None,
             }
         }
     }
@@ -1362,36 +1635,39 @@ impl TVar {
     fn write_binding_in(&self, t: Type, reaching: bool, seen: &mut Lowered) {
         super::bounds::old_binding(self, &t);
         lower_in(&t, self.level(), seen);
-        let cell = self.cell();
-        let mut c = cell.write();
-        if decided_as(&c, &t) {
-            if reaching && c.binding.is_some() {
-                bound_cell_changes();
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if decided_as(&c, &t) {
+                if reaching && c.binding.is_some() {
+                    bound_cell_changes();
+                }
+                c.set_binding(Some(t));
             }
-            c.set_binding(Some(t))
-        }
+        });
     }
 
     /// Add a conjunct to this var's cell constraints (deduped).
     pub fn add_cell_constraint(&self, c: Type) {
-        let cell = self.cell();
-        let existing: SmallVec<[Type; 1]> = cell.read().above.declared().into();
+        let (existing, level) = self.peek(|cell| {
+            (SmallVec::<[Type; 1]>::from(cell.above.declared()), cell.level)
+        });
         let new = new_conjuncts(&existing, [c]);
-        let level = cell.read().level;
         for c in new.iter() {
             lower(c, level)
         }
         if new.is_empty() {
             return;
         }
-        let mut c = cell.write();
-        if !decided(&c) {
-            return;
-        }
-        if c.binding.is_some() {
-            bound_cell_changes();
-        }
-        new.iter().for_each(|t| c.above.push_declared(t.clone()))
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if !decided(&c) {
+                return;
+            }
+            if c.binding.is_some() {
+                bound_cell_changes();
+            }
+            new.iter().for_each(|t| c.above.push_declared(t.clone()));
+        });
     }
 
     /// The refusal of the bounds `needs` a body needs of the variable of its
@@ -1427,7 +1703,7 @@ impl TVar {
     /// finite type satisfies `self ⊆ C<..self..>`.
     pub(super) fn check_finite_conjunct(&self, env: &Env, c: &Type) -> Result<()> {
         c.seed_refs(env);
-        if cycle_toward(&self.cell(), c, Toward::Above) == Some(Cycle::Constructor) {
+        if cycle_toward_tv(self, c, Toward::Above) == Some(Cycle::Constructor) {
             return Err(super::contains::InfiniteType.into());
         }
         Ok(())
@@ -1456,17 +1732,26 @@ impl TVar {
 
     /// What the program wrote of the cell ([`TCell::declared`]).
     pub fn cell_declared(&self) -> SmallVec<[Type; 1]> {
-        self.read().cell.read().above.declared().into()
+        match &self.0.target {
+            TVarTarget::Frozen { constraints, .. } => constraints.as_ref().into(),
+            _ => self.peek(|c| c.above.declared().into()),
+        }
     }
 
     /// What the check learned the cell flows to ([`TCell::upper`]).
     pub fn cell_upper(&self) -> SmallVec<[Type; 1]> {
-        self.read().cell.read().above.upper().into()
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => SmallVec::new(),
+            _ => self.peek(|c| c.above.upper().into()),
+        }
     }
 
     /// Everything the cell's binding must fit ([`TCell::above`]).
     pub fn cell_above(&self) -> SmallVec<[Type; 1]> {
-        self.read().cell.read().above.all().into()
+        match &self.0.target {
+            TVarTarget::Frozen { constraints, .. } => constraints.as_ref().into(),
+            _ => self.peek(|c| c.above.all().into()),
+        }
     }
 
     /// Whether one of the cell's conjuncts implies the bound `c`
@@ -1488,7 +1773,10 @@ impl TVar {
 
     /// The cell's lower bounds (cloned out).
     pub fn cell_lower(&self) -> SmallVec<[Type; 1]> {
-        self.read().cell.read().lower.clone()
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => SmallVec::new(),
+            _ => self.peek(|c| c.lower.clone()),
+        }
     }
 
     /// Bound the open cell from below by `t` (deduped, and a bound that a
@@ -1497,9 +1785,7 @@ impl TVar {
     /// conjuncts admit `t`; they are handed to `t`'s open cells as a
     /// binding's are.
     pub(crate) fn add_lower(&self, t: Type) {
-        let cell = self.cell();
-        let (existing, level) = {
-            let c = cell.read();
+        let (existing, level) = self.peek(|c| {
             let existing = if c.lower.is_empty() {
                 None
             } else {
@@ -1508,7 +1794,7 @@ impl TVar {
                 Some(out)
             };
             (existing, c.level)
-        };
+        });
         if let Some(existing) = &existing {
             let held = |m: &Type| {
                 existing.iter().any(|e| union_identical(e, m) || union_member(e, m))
@@ -1534,40 +1820,33 @@ impl TVar {
             }
         }
         drop(existing);
-        let mut c = cell.write();
-        if decided_as(&c, &t) {
-            if c.binding.is_some() {
-                bound_cell_changes();
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if decided_as(&c, &t) {
+                if c.binding.is_some() {
+                    bound_cell_changes();
+                }
+                if let Some(drop_from) = &drop_from
+                    && c.lower.len() == drop_from.len()
+                {
+                    let mut drop_iter = drop_from.iter();
+                    c.lower.retain(|_| !*drop_iter.next().unwrap());
+                }
+                c.lower.push(t);
             }
-            if let Some(drop_from) = &drop_from
-                && c.lower.len() == drop_from.len()
-            {
-                let mut drop_iter = drop_from.iter();
-                c.lower.retain(|_| !*drop_iter.next().unwrap());
-            }
-            c.lower.push(t)
-        }
-    }
-
-    pub fn read<'a>(&'a self) -> GcRwLockReadGuard<'a, TVarLink> {
-        self.link.read()
-    }
-
-    pub fn write<'a>(&'a self) -> GcRwLockWriteGuard<'a, TVarLink> {
-        let writes = count_write();
-        let mut link = self.link.write();
-        link.written = writes;
-        link
+        });
     }
 
     /// Whether the cell holds the bound conjunct `b`.
     pub(crate) fn requires(&self, b: Bound) -> bool {
-        self.cell()
-            .read()
-            .above
-            .all()
-            .iter()
-            .any(|c| matches!(c, Type::Bound(x) if *x == b))
+        match &self.0.target {
+            TVarTarget::Frozen { constraints, .. } => {
+                constraints.iter().any(|c| matches!(c, Type::Bound(x) if *x == b))
+            }
+            _ => self.peek(|c| {
+                c.above.all().iter().any(|c| matches!(c, Type::Bound(x) if *x == b))
+            }),
+        }
     }
 
     /// Whether the cell holds the `Concrete` conjunct.
@@ -1600,16 +1879,20 @@ impl TVar {
     /// Clear the binding, and the requirement a ⊥ binding carried; the
     /// constraints stay.
     pub fn unbind(&self) {
-        let cell = self.cell();
-        let mut c = cell.write();
-        if c.binding.is_some() && !decided(&c) {
+        if self.is_frozen() {
             return;
         }
-        if c.binding.is_some() {
-            bound_cell_changes();
-        }
-        c.set_binding(None);
-        c.facts.remove(CellFact::BottomRequired);
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if c.binding.is_some() && !decided(&c) {
+                return;
+            }
+            if c.binding.is_some() {
+                bound_cell_changes();
+            }
+            c.set_binding(None);
+            c.facts.remove(CellFact::BottomRequired);
+        });
     }
 
     /// Open a rigid gate on the open cell this var stands for
@@ -1617,8 +1900,16 @@ impl TVar {
     /// others reading a cell that forwards), else on the cell it reads;
     /// see [`TCell::rigid_gates`].
     pub fn open_rigid(&self) -> RigidGate {
+        if self.is_frozen() {
+            return self.open_local_rigid();
+        }
         let cell = match self.open_cell() {
-            Some(open) => open.cell(),
+            Some(open) => {
+                if open.is_frozen() {
+                    return open.open_local_rigid();
+                }
+                open.cell()
+            }
             None => self.cell(),
         };
         {
@@ -1650,30 +1941,49 @@ impl TVar {
 
     /// Whether a compile task started before the running one created the
     /// cell.
+    #[inline]
     #[doc(hidden)]
     pub fn earlier_task(&self) -> bool {
-        earlier_task(&self.cell().read())
+        match &self.0.target {
+            TVarTarget::Frozen { task, .. } => *task < TASK.get(),
+            _ => self.with_cell(CellLock::earlier_task),
+        }
     }
 
+    #[inline]
     #[doc(hidden)]
     pub fn is_rigid(&self) -> bool {
-        self.read().cell.read().rigid_gates > 0 || self.is_local_rigid()
+        self.is_rigid_cell() || self.is_local_rigid()
     }
 
     /// Whether the cell holds ⊥ as its input's end settled it.
     pub(super) fn settled_bottom(&self) -> bool {
-        let cell = self.cell();
-        let c = cell.read();
-        matches!(c.binding, Some(Type::Bottom)) && c.facts.contains(CellFact::Settled)
+        if !self.is_settled() || !self.is_bound() {
+            return false;
+        }
+        self.peek(|c| {
+            matches!(c.binding, Some(Type::Bottom)) && c.facts.contains(CellFact::Settled)
+        })
     }
 
     /// Whether the cell holds a non-bottom type settled solely from its upper
     /// bounds when its input ended (nothing flowed into it).
     pub(super) fn settled_at_bound(&self) -> bool {
-        let cell = self.cell();
-        let c = cell.read();
-        c.facts.contains(CellFact::Settled | CellFact::Demanded)
-            && c.binding.as_ref().is_some_and(|b| !matches!(b, Type::Bottom))
+        if !self.is_settled() || !self.is_demanded() || !self.is_bound() {
+            return false;
+        }
+        self.peek(|c| {
+            c.facts.contains(CellFact::Settled | CellFact::Demanded)
+                && c.binding.as_ref().is_some_and(|b| !matches!(b, Type::Bottom))
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(CellLock::is_settled),
+        }
     }
 
     /// Whether the cell was settled by its input's end with nothing flowing in
@@ -1683,11 +1993,12 @@ impl TVar {
     }
 
     fn mark(&self, fact: CellFact) {
-        let cell = self.cell();
-        let mut c = cell.write();
-        if !c.facts.contains(fact) && decided(&c) {
-            c.facts |= fact;
-        }
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if !c.facts.contains(fact) && decided(&c) {
+                c.facts |= fact;
+            }
+        });
     }
 
     /// Mark the cell settled by its input's end; see [`CellFact::Settled`].
@@ -1702,20 +2013,28 @@ impl TVar {
 
     /// Whether the cell was fixed solely from its upper bounds; see
     /// [`CellFact::Demanded`].
+    #[inline]
     #[doc(hidden)]
     pub fn is_demanded(&self) -> bool {
-        self.cell().read().facts.contains(CellFact::Demanded)
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(CellLock::is_demanded),
+        }
     }
 
     /// Whether a ⊥ was produced into the cell while it was open: a
     /// binding over ⊥ that took its type from its first use.
+    #[inline]
     #[doc(hidden)]
     pub fn bottom_fed(&self) -> bool {
-        self.cell().read().facts.contains(CellFact::BottomFed)
+        match &self.0.target {
+            TVarTarget::Frozen { .. } => false,
+            _ => self.with_cell(CellLock::bottom_fed),
+        }
     }
 
     pub(super) fn would_cycle(&self, t: &Type) -> bool {
-        would_cycle_inner(&self.cell(), t)
+        would_cycle_tv(self, t)
     }
 
     /// True iff both vars share one binding cell (aliases of each other).
@@ -1723,31 +2042,111 @@ impl TVar {
         self.cell_addr() == other.cell_addr()
     }
 
-    /// The cell this var stands for: its own, or the end of the forward
-    /// links merges left ([`Self::open_cell`], bound or not).
-    fn end_cell(&self) -> CellRef {
-        let mut cell = self.cell();
+    /// The end-of-forwarding address and binding (`None` when unbound).
+    fn end_addr_and_binding(&self) -> (usize, Option<Type>) {
+        if !self.is_bound() {
+            return (self.cell_addr(), None);
+        }
+        let first = self.with_cell(|c| match &c.read().binding {
+            Some(Type::TVar(next)) => Err(next.clone()),
+            other => Ok((c.addr(), other.clone())),
+        });
+        let mut cur = match first {
+            Ok(v) => return v,
+            Err(next) => next,
+        };
         loop {
-            let next = match &cell.read().binding {
-                Some(Type::TVar(next)) => Some(next.cell()),
-                _ => None,
-            };
-            match next {
-                Some(next) => cell = next,
-                None => return cell,
+            if !cur.is_bound() {
+                return (cur.cell_addr(), None);
+            }
+            let step = cur.with_cell(|c| match &c.read().binding {
+                Some(Type::TVar(next)) => Err(next.clone()),
+                other => Ok((c.addr(), other.clone())),
+            });
+            match step {
+                Ok(v) => return v,
+                Err(next) => cur = next,
             }
         }
     }
 
-    /// The address of [`Self::end_cell`].
+    /// Call `f` with the dereferenced binding of the end cell (`None` when unbound),
+    /// holding the end cell's read guard across `f`.
+    pub(super) fn with_deref_binding<R>(&self, f: impl FnOnce(Option<&Type>) -> R) -> R {
+        if !self.is_bound() {
+            return f(None);
+        }
+        let mut f = Some(f);
+        let first = self.with_cell(|c| {
+            let guard = c.read();
+            match &guard.binding {
+                Some(Type::TVar(next)) => Err(next.clone()),
+                Some(t) => Ok(f.take().unwrap()(Some(t))),
+                None => Ok(f.take().unwrap()(None)),
+            }
+        });
+        let mut cur = match first {
+            Ok(r) => return r,
+            Err(next) => next,
+        };
+        loop {
+            if !cur.is_bound() {
+                return f.take().unwrap()(None);
+            }
+            let step = cur.with_cell(|c| {
+                let guard = c.read();
+                match &guard.binding {
+                    Some(Type::TVar(next)) => Err(next.clone()),
+                    Some(t) => Ok(f.take().unwrap()(Some(t))),
+                    None => Ok(f.take().unwrap()(None)),
+                }
+            });
+            match step {
+                Ok(r) => return r,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// The address of the cell this var stands for (following forwarding links).
     pub fn stands_for(&self) -> usize {
-        self.end_cell().addr()
+        if !self.is_bound() {
+            return self.cell_addr();
+        }
+        let first = self.with_cell(|c| match &c.read().binding {
+            Some(Type::TVar(next)) => Err(next.clone()),
+            _ => Ok(c.addr()),
+        });
+        let mut cur = match first {
+            Ok(addr) => return addr,
+            Err(next) => next,
+        };
+        loop {
+            if !cur.is_bound() {
+                return cur.cell_addr();
+            }
+            match cur.with_cell(|c| match &c.read().binding {
+                Some(Type::TVar(next)) => Err(next.clone()),
+                _ => Ok(c.addr()),
+            }) {
+                Ok(addr) => return addr,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// Identity of the shared binding cell, for set membership tests.
+    #[inline]
     #[doc(hidden)]
     pub fn cell_addr(&self) -> usize {
-        self.read().cell.addr()
+        match &self.0.target {
+            TVarTarget::Direct { cell, .. } => cell.addr(),
+            TVarTarget::Once { cell, .. } => {
+                cell.get().expect("uninitialized decoded TVar").addr()
+            }
+            TVarTarget::Late(lock) => lock.read().cell.addr(),
+            TVarTarget::Frozen { cell_id, .. } => *cell_id,
+        }
     }
 
     /// `self`'s cell under `like`'s name when a program wrote that name: a
@@ -1788,7 +2187,8 @@ impl TVar {
             return f.named_as(self);
         }
         if !fresh.is_empty()
-            && matches!(self.read().cell.read().binding, Some(Type::TVar(_)))
+            && self.is_bound()
+            && self.peek(|c| matches!(c.binding, Some(Type::TVar(_))))
             && let Some(end) = memo.ends().open_cell(self)
             && let Some(f) = fresh.get(&end)
         {
@@ -1824,8 +2224,13 @@ impl TVar {
             f.add_lower(walk(&t, fresh, memo).unwrap_or(t));
         }
         // what the source's checks learned holds of every copy
-        let facts = self.cell().read().facts;
-        f.cell().write().facts |= facts;
+        let facts = match &self.0.target {
+            TVarTarget::Frozen { .. } => BitFlags::from(CellFact::Closed),
+            _ => self.peek(|c| c.facts),
+        };
+        if !facts.is_empty() {
+            f.with_cell(|cell| cell.write().facts |= facts);
+        }
         if let Some(t) = self.binding() {
             memo.in_binding(true);
             let t = walk(&t, fresh, memo).unwrap_or(t);
@@ -1851,15 +2256,24 @@ fn cell_contents<R>(tv: &TVar, f: impl FnOnce(Option<&Type>, &[Type]) -> R) -> O
             WRITING.with_borrow_mut(|w| w.pop());
         }
     }
-    let cell = tv.cell();
-    let key = cell.addr();
-    if WRITING.with_borrow(|w| w.contains(&key)) {
-        return None;
+    if let Some((key, constraints)) = tv.frozen_parts() {
+        if WRITING.with_borrow(|w| w.contains(&key)) {
+            return None;
+        }
+        WRITING.with_borrow_mut(|w| w.push(key));
+        let _writing = Writing;
+        return Some(f(None, constraints));
     }
-    WRITING.with_borrow_mut(|w| w.push(key));
-    let _writing = Writing;
-    let cell = cell.read();
-    Some(f(cell.binding.as_ref(), cell.above.declared()))
+    tv.with_cell(|cell| {
+        let key = cell.addr();
+        if WRITING.with_borrow(|w| w.contains(&key)) {
+            return None;
+        }
+        WRITING.with_borrow_mut(|w| w.push(key));
+        let _writing = Writing;
+        let cell = cell.read();
+        Some(f(cell.binding.as_ref(), cell.above.declared()))
+    })
 }
 
 /// Under an image session the wrapper and its cell are shared objects
@@ -1914,12 +2328,13 @@ impl Pack for TVar {
         if let Some(t) = bound {
             tv.bind(t)
         }
-        {
-            let cell = tv.cell();
-            let mut cell = cell.write();
-            for c in constraints {
-                cell.above.add_declared(c);
-            }
+        if !constraints.is_empty() {
+            tv.with_cell(|cell| {
+                let mut cell = cell.write();
+                for c in constraints {
+                    cell.above.add_declared(c);
+                }
+            });
         }
         Ok(tv)
     }

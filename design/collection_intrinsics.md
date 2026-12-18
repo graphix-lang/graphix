@@ -10,7 +10,7 @@ Supersedes: sync_subset, sync_control, value_returning_loops,
 impure_hof_fusion, composite_hof_fusion, clone_rebind_testing
 
 Collection HOFs are language operations implemented as ordinary
-compiler Nodes (`node/collection.rs`). They are not expressible in
+compiler Nodes (`node/collection/`). They are not expressible in
 Graphix source and do not pretend to be ordinary Rust builtins.
 
 ## Why they are nodes
@@ -228,7 +228,7 @@ intrinsics do not pay.
 
 ## The rules in brief
 
-**Collection intrinsics** (`node/collection.rs`,
+**Collection intrinsics** (`node/collection/`,
 `design/collection_intrinsics.md`): the Array/List/Map traversal HOFs
 are compiler nodes (`MapQ`/`FoldQ`) built when a lambda body is a
 reserved marker name (`'array_map`, …); they own callback

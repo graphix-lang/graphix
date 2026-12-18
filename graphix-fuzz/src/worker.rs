@@ -359,9 +359,22 @@ pub(crate) async fn run_child(
     stderr: StderrCapture,
     deadline: Deadline,
 ) -> ChildRun {
+    run_child_exe(&child_exe(), sub, args, env, input, stderr, deadline).await
+}
+
+/// [`run_child`] against an explicit `graphix-fuzz` binary path.
+async fn run_child_exe(
+    exe: &std::path::Path,
+    sub: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &str,
+    stderr: StderrCapture,
+    deadline: Deadline,
+) -> ChildRun {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    let mut cmd = child_command();
+    let mut cmd = child_command_for(exe);
     let sandbox = sandbox(&mut cmd);
     let verdict = sandbox.path().join("verdict");
     let piped = !matches!(stderr, StderrCapture::None);
@@ -424,10 +437,13 @@ pub(crate) async fn run_child(
     }
 }
 
-/// A child of this binary, its compile and evaluation threads capped
-/// unless the caller set them.
+#[cfg(test)]
 pub(crate) fn child_command() -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(child_exe());
+    child_command_for(&child_exe())
+}
+
+fn child_command_for(exe: &std::path::Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(exe);
     // a select no arm matches is a hole in the check: a crash, a finding
     cmd.env("GRAPHIX_ABORT_ON_NO_MATCH", "1");
     if std::env::var_os("GRAPHIX_QUIET").is_none() {
@@ -898,25 +914,48 @@ fn first_clif_difference(a: &str, b: &str) -> String {
 }
 
 /// The determinism gate: run `prog` to quiescence in two fresh child
-/// processes with GRAPHIX_DUMP_CLIF=1 and compare the normalized dumps
-/// and verdicts. Fusion shape must be a pure function of the program
+/// processes with GRAPHIX_DUMP_CLIF=1 — one serial (`GRAPHIX_EVAL_THREADS=1`)
+/// and one parallel (`GRAPHIX_EVAL_THREADS=4`) — and compare the normalized
+/// dumps and verdicts. Fusion shape must be a pure function of the program
 /// text. A `timeout` verdict on either side skips the pair.
 /// `Some(detail)` = flap.
 pub async fn detcheck_one_pair(prog: &str, timeout: Duration) -> Option<String> {
+    detcheck_one_pair_with_exe(&child_exe(), prog, timeout).await
+}
+
+async fn detcheck_one_pair_with_exe(
+    exe: &std::path::Path,
+    prog: &str,
+    timeout: Duration,
+) -> Option<String> {
     async fn compile_child(
+        exe: &std::path::Path,
         prog: &str,
+        env: &[(&str, &str)],
         timeout: Duration,
     ) -> std::result::Result<(Option<String>, String), String> {
         let deadline = Deadline::Fixed(timeout * 2 + Duration::from_secs(30));
-        let env = [("GRAPHIX_DUMP_CLIF", "1")];
-        let c = run_child("detcheck-one", &[], &env, prog, StderrCapture::Clif, deadline)
-            .await;
+        let c = run_child_exe(
+            exe,
+            "detcheck-one",
+            &[],
+            env,
+            prog,
+            StderrCapture::Clif,
+            deadline,
+        )
+        .await;
         match c.status {
             None => Err("HANG (compile)".to_string()),
             Some(_) => Ok((c.verdict, normalize_clif(&c.stderr))),
         }
     }
-    let (a, b) = tokio::join!(compile_child(prog, timeout), compile_child(prog, timeout));
+    let serial = [("GRAPHIX_DUMP_CLIF", "1"), ("GRAPHIX_EVAL_THREADS", "1")];
+    let parallel = [("GRAPHIX_DUMP_CLIF", "1"), ("GRAPHIX_EVAL_THREADS", "4")];
+    let (a, b) = tokio::join!(
+        compile_child(exe, prog, &serial, timeout),
+        compile_child(exe, prog, &parallel, timeout),
+    );
     match (a, b) {
         (Ok((ca, da)), Ok((cb, db))) => {
             let timeout = Some("timeout".to_string());
@@ -941,10 +980,22 @@ pub async fn detcheck(
     programs: Vec<(String, String)>,
     timeout: Duration,
 ) -> Vec<(String, String)> {
+    detcheck_with_exe(&child_exe(), programs, timeout).await
+}
+
+/// [`detcheck`] against an explicit `graphix-fuzz` binary path (used by
+/// integration tests via `CARGO_BIN_EXE_graphix-fuzz`).
+pub async fn detcheck_with_exe(
+    exe: &std::path::Path,
+    programs: Vec<(String, String)>,
+    timeout: Duration,
+) -> Vec<(String, String)> {
+    let exe = std::sync::Arc::new(exe.to_path_buf());
     let mut flaps = Vec::new();
     let job = |i: usize| {
+        let exe = exe.clone();
         let prog = programs[i].1.clone();
-        async move { detcheck_one_pair(&prog, timeout).await }
+        async move { detcheck_one_pair_with_exe(&exe, &prog, timeout).await }
     };
     windowed(programs.len(), (parallelism() / 2).max(1), job, |i, r| match r {
         Ok(None) => (),

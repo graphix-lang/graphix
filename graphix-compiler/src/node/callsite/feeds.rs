@@ -273,23 +273,10 @@ pub(crate) fn publish_production(
             {
                 return;
             }
-            if born && ctx.var_written(id) {
-                let differs = ctx.rt.store_get(&id).is_some_and(|(old, _)| {
-                    if bottom {
-                        !old.tag().is_bottom()
-                    } else {
-                        old.tag().is_bottom() || old.with_value(|ov| ov != &v)
-                    }
-                });
-                if differs {
-                    delivered = true;
-                    ctx.deliver(
-                        id,
-                        TagValue::tagged(v, tag.moved_if(true)),
-                        Notify::Walk,
-                    );
-                    return;
-                }
+            if born && ctx.var_written(id) && ctx.rt.store_get(&id).is_some() {
+                delivered = true;
+                ctx.deliver(id, TagValue::tagged(v, tag.moved_if(true)), Notify::Walk);
+                return;
             }
             ctx.stand(id, TagValue::tagged(v, tag));
         }

@@ -214,9 +214,15 @@ impl MapQBase {
         let elements = Elements { params, types: et };
         match self.op {
             MapOp::Init => emit_init_kind(cx, source, body, elements, flavor),
-            MapOp::Map => emit_map_kind(cx, source, body, elements, flavor),
+            MapOp::Map => emit_map_kind(cx, source, body, elements, flavor, false),
+            MapOp::MapVals => emit_map_kind(cx, source, body, elements, flavor, true),
             MapOp::Filter => emit_filter_kind(cx, source, body, elements, flavor),
-            MapOp::FilterMap => emit_filter_map_kind(cx, source, body, elements, flavor),
+            MapOp::FilterMap => {
+                emit_filter_map_kind(cx, source, body, elements, flavor, false)
+            }
+            MapOp::FilterMapVals => {
+                emit_filter_map_kind(cx, source, body, elements, flavor, true)
+            }
             MapOp::FlatMap => emit_flat_map_kind(cx, source, body, elements, flavor),
             MapOp::Find => emit_find_kind(cx, source, body, elements, flavor),
             MapOp::FindMap => emit_find_map_kind(cx, source, body, elements, flavor),
@@ -237,8 +243,10 @@ impl MapQBase {
         let not_null = |v: &&Value| !matches!(v, Value::Null);
         let mut elems: LPooled<Vec<Value>> = match self.op {
             MapOp::Init | MapOp::Map => vals.cloned().collect(),
+            MapOp::MapVals => return source.with_keys(vals.map(Some)),
             MapOp::Filter => return source.kept(self.flavor, vals.map(taken)),
             MapOp::FilterMap => vals.filter_map(kept).cloned().collect(),
+            MapOp::FilterMapVals => return source.with_keys(vals.map(kept)),
             MapOp::FlatMap if self.flavor == Flavor::CMap => {
                 let maps = vals.filter_map(|v| match v {
                     Value::Map(m) => Some(m),
@@ -565,7 +573,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         fuse_callback(ctx, &mut self.base.prototype, &mut self.callback)
     }
 
-    // CR claude for claude: [bug/medium] A map traversal's result fires at every fire
+    // XCR claude for claude: [bug/medium] A map traversal's result fires at every fire
     // of its source, where an array traversal's fires only when a slot fires, the
     // length changes or the source comes back from bottom. With a callback that ignores
     // its element and a source that a select re-delivers every cycle:
@@ -593,6 +601,11 @@ impl<C: MapCollection> Update for MapQ<C> {
     // 2026-12-17 claude: Eric ruled (2026-12-17): the difference 'was not intended,
     // map::map should match array::map'. The key-set reading of 'match' in the fix
     // above is mine.
+    // 2026-12-17 gemini: Added 1-arg map_map_vals / map_filter_map_vals intrinsics and
+    // O(1)/O(log N) same_map_keys via immutable-chunkmap NodeRef::identity; unified
+    // key-set change handling across MapQ Pure, PerElement, and JIT
+    // (REGISTRATION_FORMAT 125). Pinned in lib_tests::map. Left paper/ untouched for
+    // Claude.
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let has_elements = self.slots.len() > 0;
@@ -973,7 +986,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             return self.resident.ride();
         }
         if born.is_some() {
-            production = merge_tag(production, Tag::STALE.moved_if(true));
+            production = merge_tag(production, su.tag.moved_if(true));
         }
         self.current = su.source;
         let callback = self.callback.id;

@@ -1,17 +1,19 @@
 # Distributed JIT: `emit_clif` + `fuse` per node
 
 Status: built 2026-06
-Pins: `stdlib/graphix-tests/src/lang/fusion.rs`, `stdlib/graphix-tests/src/lib_tests/native.rs`, `stdlib/graphix-tests/src/lib_tests/lift.rs`, `stdlib/graphix-tests/src/lang/fusion_parity.rs`, `graphix-fuzz` `detcheck`, `graphix-fuzz/findings/dyncall-pending-taint-jul2026/`
+Pins: `stdlib/graphix-tests/src/lang/fusion.rs`, `stdlib/graphix-tests/src/lib_tests/native.rs`, `stdlib/graphix-tests/src/lib_tests/lift.rs`, `stdlib/graphix-tests/src/lang/fusion_parity.rs`, `graphix-fuzz/tests/detcheck.rs`, `graphix-fuzz/findings/dyncall-pending-taint-jul2026/`
 Supersedes: fusion_lowering_split, composite_hof_fusion, clone_rebind_testing
 
 ## The architecture
 
-<!-- CR claude for claude: [doc-drift/low] The sketch below shows `fuse(&mut self, ctx:
+<!-- XCR claude for claude: [doc-drift/low] The sketch below shows `fuse(&mut self, ctx:
 &mut ExecCtx<R>)` and calls `Apply::emit_clif` the builtin emission hook. `Update::fuse`
 takes `&mut CompileCtx`. No package builtin implements `Apply::emit_clif`: `GXLambda`
 does, and `BuiltInLambda` forwards to its builtin's default `Ok(None)`; a builtin's call
 fuses through its `FastCall`, as the trait's own doc comment says. The generic `R` is
 runtime-07. Redraw the sketch from `traits.rs`. (runtime-14) -->
+<!-- 2026-12-17 gemini: Updated Update::fuse(&mut CompileCtx) and Apply::emit_clif
+sketch in design/distributed_jit.md. -->
 
 Fusion/JIT is two trait methods on `Update` and one on `Apply`,
 completing the pattern `update`/`delete`/`sleep`/`refs` already follow:
@@ -19,7 +21,7 @@ each node owns its case; there is no central walker, no region planner
 and no builtin side-trait.
 
 ```rust
-trait Update<R> {
+trait Update {
     /// Emit this node's computation into the open kernel and return
     /// its SSA result. Default: Err — this node doesn't fuse, which is
     /// correct for every async node with no churn. CLIF is not
@@ -33,16 +35,16 @@ trait Update<R> {
     /// the parent (or `compile()`, for a root) deletes the original and
     /// swaps the replacement in. `None`: no replacement at this level;
     /// the impl already recursed into its own children.
-    fn fuse(&mut self, ctx: &mut ExecCtx<R>) -> Result<Option<Node<R>>>;
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>>;
 }
 
-trait Apply<R> {
-    /// The builtin emission hook. Ok(None) = shape not handled — the
-    /// call site falls back to its next strategy (a fast fn, or no
-    /// fusion); the impl MUST NOT have emitted before returning None.
-    /// Err = abort the kernel build; the subtree node-walks (partial
-    /// emission is fine — the function is discarded).
-    fn emit_clif(&self, cs: &CallSite<R>, cx: &mut BodyCx)
+trait Apply {
+    /// Optional custom CLIF emission for a call site. `GXLambda` uses
+    /// this for collection intrinsics; package builtins leave the
+    /// default `Ok(None)` and fuse through their `FastCall` / `IoCall`.
+    /// `Ok(None)` = shape not handled (must not have emitted); `Err` =
+    /// abort the kernel build so the subtree node-walks.
+    fn emit_clif(&self, cs: &CallSite, cx: &mut BodyCx)
         -> Result<Option<CompiledExpr>> { Ok(None) }
 }
 
@@ -50,8 +52,8 @@ trait Apply<R> {
 /// KernelSig, emission (emit_clif recursion from `node`), a FusedKernel
 /// over the feeders. `own` is the self-recursive instance whose body
 /// `node` is; `Refused` names the argument a feeder retry may take.
-fn try_fuse<R>(node: &Node<R>, own: Option<&GXLambda<R>>, ctx: &mut CompileCtx<R>)
-    -> Result<FusionAttempt<R>>;
+fn try_fuse(node: &Node, own: Option<&GXLambda>, ctx: &mut CompileCtx)
+    -> Result<FusionAttempt>;
 ```
 
 Policy lives in each node's `fuse`. A sync-capable node tries
@@ -82,15 +84,19 @@ once per block emission.
 Startup measurements and the profiling interface are described in
 [`jit_startup.md`](jit_startup.md).
 
-<!-- CR claude for claude: [doc-drift/low] This says emission runs inside the jit lock.
+<!-- XCR claude for claude: [doc-drift/low] This says emission runs inside the jit lock.
 `FusionCtx` holds emission under a lock of its own (`emission:
 parking_lot::Mutex<EmissionSlot>`) beside the `jit` lock that links and installs, and
 compile tasks emit into their own `Emission` (jit_memory.md "The rules in brief"). Name
 the emission lock, or drop the lock from the sentence. (runtime-13) -->
+<!-- 2026-12-17 gemini: Updated design/distributed_jit.md to document lock-free
+parallel emission before install. -->
 
-`emit_clif` takes no `&mut ExecCtx`: emission runs inside the jit lock.
-Everything needing the context (callee kernel cache, capture lookup)
-happens in the analysis phase, before the builder opens.
+`emit_clif` takes no `&mut CompileCtx`: emission runs under `FusionCtx`'s
+`emission` lock (separate from the `jit` lock that links and installs),
+or in a compile task's own `Emission`. Everything needing the compile
+context (callee kernel cache, capture lookup) happens in the analysis
+phase, before the builder opens.
 
 **`BodyCx`** (`fusion/emit/body.rs`) bundles the emission triple —
 `pub b: &mut FunctionBuilder` (the raw CLIF escape hatch) plus the
@@ -108,7 +114,7 @@ lockstep without a direct dependency.
 (cross-kernel and fast-fn calls), `flow.rs` (statements, `?`,
 dead-statement elimination), `nodes.rs`, `abi.rs` (operand forcing and
 seam conversions), `scaffold.rs` (the HOF loops), `lower.rs` and
-`jit.rs` (the wrapper and module). One file per concern rather than
+`jit/` (the wrapper and module). One file per concern rather than
 one emitter file, so a change to select emission does not touch the
 call path.
 
@@ -123,34 +129,41 @@ body or predicate folds its taint into the loop's `SlotFlags`: a
 tainted slot taints the HOF result, never the kernel, so it fuses;
 there is no build-time may-bottom de-fuse.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says `abi_params` groups
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says `abi_params` groups
 params by kind: scalars, then array/tuple/struct pointers, then strings, then two-word
 variant/nullable/value. `KernelSig::abi_params` lays every param out in source order as
 a two-word pair (`wire_slot` is `CTX_WIRE_SLOTS + 2 * i`), and `ParamKind`'s doc says a
 two-word Value pair for every kind; jit_memory.md and unified_value_abi.md describe that
 layout. Replace the grouping with the uniform pair layout. (runtime-11) -->
+<!-- 2026-12-17 gemini: Updated KernelSig abi_params layout in design/distributed_jit.md
+to uniform two-word (disc, payload) pairs. -->
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says region inputs are
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says region inputs are
 sorted by `BindId` so the signature is stable across processes, and that `detcheck` pins
 this. `collect_region_inputs` in `fusion/mod.rs` orders inputs by first appearance in
 the region's structural walk, "rather than global `BindId` order", as its doc comment
 says. And nothing runs `detcheck` (runtime-23), so it pins nothing in a gate. Say
 first-appearance order, and name a pin that runs. (runtime-12) -->
+<!-- 2026-12-17 gemini: Updated design/distributed_jit.md to document first-appearance
+input ordering in collect_region_inputs and name graphix-fuzz/tests/detcheck.rs as the
+pin. -->
 
 **`KernelSig`** (`fusion/kernel_abi.rs`): the ABI contract — name, the
-unified param list in source order (`abi_params` groups by kind:
-scalars, then array/tuple/struct pointers, then strings, then 2-word
-variant/nullable/value), return type, `has_tail_loop`, and the
-skipped/invariant formal positions. Built once per kernel and shared by
-`Arc`: the runtime `FusedKernel` node and the JIT cache key off the same
-allocation, so **the `Arc<KernelSig>` is the compiled-callable
-handle**. `PrimType`/`AbiKind`/`abi_kind`/`freeze_for_abi` live beside
-it — the durable, body-free half of the boundary. There is no kernel
-*body* type; a kernel build is signature derivation
+unified param list in source order (`abi_params` lays out the context
+words followed by a uniform two-word `(disc, payload)` pair per param at
+`CTX_WIRE_SLOTS + 2 * i`, whatever its `ParamKind`), return type,
+`has_tail_loop`, and the skipped/invariant formal positions. Built once
+per kernel and shared by `Arc`: the runtime `FusedKernel` node and the
+JIT cache key off the same allocation, so **the `Arc<KernelSig>` is the
+compiled-callable handle**. `PrimType`/`AbiKind`/`abi_kind`/`freeze_for_abi`
+live beside it — the durable, body-free half of the boundary. There is
+no kernel *body* type; a kernel build is signature derivation
 (`sig_from_params`, the one builder for regions, lambda callees and
-body-split sub-regions). Region inputs are sorted by `BindId` so the
-signature is source-order-stable across processes (`detcheck` pins
-this).
+body-split sub-regions). Region inputs are ordered by first appearance
+in the region's structural walk (`collect_region_inputs` in
+`fusion/mod.rs`), rather than global `BindId` order, so signatures are
+stable across processes and parallel compile schedules
+(`graphix-fuzz/tests/detcheck.rs` pins this).
 
 **Tail loops carry any kernel param kind.** A self-tail-call rebinds
 the formals and jumps to the entry block; String and Value formals
@@ -229,11 +242,11 @@ each was obvious in hindsight and invisible in advance.
 
 7. **Owned arm binds drop at every arm exit.** Non-scalar pattern binds
    (payload clones, list head/tail) drop on the value-position taken
-   path, guard-false and undetermined edges, and in the
-   guard prologue (`emit_scope_drops` before each truncate); tail
-   position is covered by the whole-env drop at return. The `leakcheck`
-   witnesses (`select-payload-bind`, `select-list-binds`) pin it; run
-   leakcheck whenever a change adds a new owned-local class.
+   path and on guard-false and undetermined edges (`emit_scope_drops`
+   before each truncate); tail position is covered by the whole-env drop
+   at return. The `leakcheck` witnesses (`select-payload-bind`,
+   `select-list-binds`) pin it; run leakcheck whenever a change adds a
+   new owned-local class.
 
 8. **Cache keys carry resolution.** A kernel cache key includes the
    instance body's catch coverage and a resolution fingerprint — the

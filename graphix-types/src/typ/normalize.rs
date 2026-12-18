@@ -498,6 +498,9 @@ impl Type {
     /// cell, preserving alias topology. The result shares no cell with
     /// the original; TVar-free subtrees are returned shared.
     pub fn resolve_tvars(&self) -> Self {
+        if self.is_tvar_free() {
+            return self.clone();
+        }
         self.resolve_tvars_seen_int(&mut ResolveTvarsCx::take())
             .unwrap_or_else(|| self.clone())
     }
@@ -530,6 +533,9 @@ impl Type {
     /// [`Self::resolve_tvars`] for tooling: an open cell keeps the
     /// predicates it must satisfy.
     pub fn snapshot(&self) -> Self {
+        if self.is_tvar_free() {
+            return self.clone();
+        }
         let mut cx = ResolveTvarsCx { predicates: true, ..ResolveTvarsCx::take() };
         self.resolve_tvars_seen_int(&mut cx).unwrap_or_else(|| self.clone())
     }
@@ -538,12 +544,18 @@ impl Type {
     /// bounds (`CellFact::Demanded`) to `Type::Bottom`.
     #[doc(hidden)]
     pub fn resolve_tvars_demanded_bottom(&self) -> Self {
+        if self.is_tvar_free() {
+            return self.clone();
+        }
         let mut cx = ResolveTvarsCx { demanded_bottom: true, ..ResolveTvarsCx::take() };
         self.resolve_tvars_seen_int(&mut cx).unwrap_or_else(|| self.clone())
     }
 
     /// `None` = no TVar anywhere beneath — the caller keeps the original.
     pub(super) fn resolve_tvars_seen_int(&self, cx: &mut ResolveTvarsCx) -> Option<Self> {
+        if self.is_tvar_free() {
+            return None;
+        }
         ensure_sufficient(|| self.resolve_tvars_seen(cx))
     }
 

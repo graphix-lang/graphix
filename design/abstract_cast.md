@@ -27,7 +27,7 @@ trait Cast {
   `abstract_value::to_data`. A cast out of an abstract value
   (`cast<T>(w)`) whose target does not already admit that abstract type
   directly (e.g. `Any`, `W`, `[W, i64]`) likewise converts through
-  `to_value` (`typ/cast.rs::cast_out_abstract`, sharing the
+  `to_value` (`cast_out_abstract` in `typ/cast/`, sharing the
   `abstract_value::MAX_DEPTH` = 1024 cycle guard).
 - **Only the defining module implements it.** The impl must sit where
   the representation is visible (`Env::abstract_rep`). A method the
@@ -81,7 +81,7 @@ writer reaches it", and "fn(..) is not data".
   left out) or `CastHook::Ran(v)`. The methods are implicitly
   `#[sync]`.
 - **Reads.**
-  - The cast walk's `Type::Abstract` arm (`typ/cast.rs`) holds a value
+  - The cast walk's `Type::Abstract` arm (`typ/cast/`) holds a value
     of the same id and params. Otherwise it asks `from_value`; for the
     representation it casts the data against `rep` at the params and
     wraps the result.

@@ -340,6 +340,7 @@ pub struct CallSite {
     pub(crate) callee: Callee,
     pub(crate) static_target: Option<StaticCallTarget>,
     pub(crate) recursive_edge: AtomicBool,
+    pub(crate) runtime_recursive: AtomicBool,
     pub(super) flags: BitFlags<CFlag>,
     pub(super) scope: Scope,
     pub(super) top_id: ExprId,
@@ -459,6 +460,7 @@ impl CallSite {
             callee: Callee::DynamicUnbound,
             static_target: None,
             recursive_edge: AtomicBool::new(false),
+            runtime_recursive: AtomicBool::new(false),
             flags,
             scope,
             top_id,
@@ -598,6 +600,10 @@ impl CallSite {
 
     pub(crate) fn is_recursive_edge(&self) -> bool {
         self.recursive_edge.load(Relaxed)
+    }
+
+    pub(crate) fn is_runtime_recursive(&self) -> bool {
+        self.runtime_recursive.load(Relaxed)
     }
 
     pub(crate) fn set_recursive_edge(&self, recursive: bool) {

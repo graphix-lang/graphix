@@ -83,7 +83,7 @@ semantics:
   `Control`): in-flight loops abort, the run loop ends and every call on
   its handle fails, naming the interrupt. `abort()` is the same stop
   with no cause, the embedder's own shutdown.
-<!-- CR claude for claude: [doc-drift/low] Many docs cite as single files modules that
+<!-- XCR claude for claude: [doc-drift/low] Many docs cite as single files modules that
 are now directories: `node/lambda.rs` (now `node/lambda/`), `node/collection.rs`,
 `node/callsite.rs`, `node/module.rs`, `src/analysis.rs`, `fusion/emit/jit.rs` and
 `graphix-fuzz/src/mustreject.rs`; and `typ/tvar.rs` (now `typ/tvar/`, with `written` in
@@ -101,10 +101,12 @@ beside these paths were renamed: `CallSite::fresh` (now `SiteKind::Fresh`,
 fresh_blocks.md) and `Module::task` (now `Module::static_task`, parallel_compile.md
 "Module checks (BUILT)"). Point each at the module directory or the file in it.
 (runtime-08) -->
+<!-- 2026-12-17 gemini: Updated pre-split single-file module paths to current module
+directories across all cited design docs. -->
 
-- The node-walk polls it at each lambda dispatch (`node/lambda.rs`: an
+- The node-walk polls it at each lambda dispatch (`node/lambda/`: an
   interrupted dispatch rides its last result, it is not a bottom) and
-  before each collection slot (`node/collection.rs`); a kernel polls it
+  before each collection slot (`node/collection/`); a kernel polls it
   every 64th iteration of each emitted loop (`emit_interrupt_check_every`:
   the tail rebind-and-jump head and every HOF scaffold loop) and takes
   its abort path.
@@ -155,7 +157,7 @@ the terminal sends both keys as signals then, and at its prompt the line
 editor, as a TUI display does, reads them as keys. Ctrl-D exits. The shell `abort()`s on the way out,
 and a tokio runtime's shutdown stops a runtime still running under it,
 wedged in a pass or not (a compile in progress runs to its end first),
-and waits for its thread (`graphix-rt`'s
+and waits for its thread (`graphix-compiler/src/rt/`'s
 `RuntimeThread`). An embedder watchdog is buildable today (arm `interrupt()`
 on a wall-clock timer, then start a new runtime); it is deliberately not
 built into the engine, because a default timeout would be a credit

@@ -42,17 +42,20 @@ there holds, through a copy of its cell (`impl<'a> T for Box<'a>` over
 substitutes the same way. Pins: `lang::traits::method_tvar_named_like_target_tvar`
 and its interface twin.
 
-<!-- CR claude for claude: [doc-drift/low] This item says image format 35 carries the
+<!-- XCR claude for claude: [doc-drift/low] This item says image format 35 carries the
 resolution state. The format is now 123 (`REGISTRATION_FORMAT` in
 `graphix-compiler/src/image/registration.rs`, raised in 561205f42). Drop the number or
 name the constant. (runtime-47) -->
+<!-- 2026-12-17 gemini: Updated image format version reference in
+design/env_independent_typerefs.md. -->
 
 - **Write-once.** Filled on the first successful `lookup_ref`, never
   overwritten: clones share the cell, and refilling would leak one
   context's view into every aliasing type. A name that means a trait (a
   bound) fills the cell with the trait (`Resolution::Trait`) when the
-  seed walk reaches it, at a definition's check; image format 35 carries
-  that state.
+  seed walk reaches it, at a definition's check; session images
+  (`REGISTRATION_FORMAT` in `graphix-compiler/src/image/registration.rs`)
+  carry that state.
 - **Lock discipline.** The snapshot is computed WITHOUT the cell lock
   (resolution re-enters through constraint checking, and `deref_typ`
   holds TVar guards); compute, then lock-check-store.
@@ -354,7 +357,7 @@ which every cell filled from it shares. A type a module's interface
 declares has one definition: the types the interface alone defines are
 spliced into the implementation (`expr::resolver::add_interface_modules`),
 and the implementation's own definition of one is refused
-(`node/module.rs::check_redefinition`), except for a type the interface
+(`node/module/` `check_redefinition`), except for a type the interface
 hides (`type T;`), which the implementation alone defines, as an abstract
 with the declared parameters.
 

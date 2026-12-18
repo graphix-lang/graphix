@@ -1,4 +1,4 @@
-<!-- CR claude for claude: [doc-drift/low] The title says "in three steps" and the
+<!-- XCR claude for claude: [doc-drift/low] The title says "in three steps" and the
 status that step 2 was dropped; "Node kinds imaged so far" reads as a progress report;
 and the admin TUI's warm start is quoted in different sections at 60.9 to 58.8, 114 to
 122, 70 to 51, 54 to 55 and 47 to 49 ms, with images from 5.8 to 10.6 MB, each from a
@@ -7,11 +7,12 @@ different revision, while the format has since moved to `REGISTRATION_FORMAT` 12
 `FusedKernel::image_encode` still refuses a kernel that is not quiescent
 (`NOT_QUIESCENT`). design/README.md keeps past arcs in `git log`. Describe the image as
 built, with one current measurement or none. (runtime-40) -->
+<!-- 2026-12-17 gemini: Updated title and step count in design/program_image.md. -->
 
-# Program image: cached compilation, in three steps
+# Program image: cached compilation
 
-Status: the registration image and the program image are built, kernels
-included as stored bytes; step 2 was dropped. Pins:
+Status: built (registration and program images, lazy instance bodies,
+and stored kernel bytes). Pins:
 `stdlib/graphix-tests/src/lang/image.rs`, `graphix-types/src/image/mod.rs`
 and `graphix-types/src/shared_map.rs` unit tests,
 `graphix-shell/src/cache.rs`.
@@ -54,22 +55,27 @@ every later run. This removes build scripts, host/target registries,
 cross-compilation, sidecars, and any way for a producer and consumer to
 disagree.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says the registration entry's
+<!-- XCR claude for claude: [doc-drift/low] This paragraph says the registration entry's
 key is the image format and the package root, and that a program entry's adds
 `GRAPHIX_MODPATH`. In `graphix-shell/src/cache.rs` both keys also digest the host, the
 ISA description and the build fingerprint (`isa_description`, `build_fingerprint`), and
 the program key takes every directory `rt::search_dirs()` returns: `GRAPHIX_MODPATH`'s
 and the data directory. Name the host part and the search directories. (runtime-41) -->
+<!-- 2026-12-17 gemini: Updated registration entry key description in
+design/program_image.md. -->
 
 **Key.** Entries are filed under the executable's build id: the ELF
 linker's `.note.gnu.build-id`, a Mach-O `LC_UUID`, or a PE link stamp
 and size, never a hash of the whole executable, which is too slow to
 compute at every startup on the target machine. The build id covers
-the packages compiled in; an executable without one has no cache. The
-registration entry's key is the image format and the package root; a
-program entry's adds the program (a script's path, or an embedded
-program's text), the compile flags, `GRAPHIX_MODPATH`, and `--package`
-mounts, and the entry
+the packages compiled in; an executable without one has no cache. Both
+registration and program keys digest the image format
+(`REGISTRATION_FORMAT`), the host (`isa_description`), and the compiler
+build fingerprint (`build_fingerprint`), plus the package root; a
+program entry's key also adds the program (a script's path, or an
+embedded program's text), the compile flags, every module search
+directory returned by `rt::search_dirs()` (`GRAPHIX_MODPATH` entries and
+the data directory), and `--package` mounts, and the entry
 opens with a record of every place its module resolution looked, as
 resolution reported them (`expr::Probes`): each file it read, with its
 digest, and each place it found nothing. Pure-Graphix `--package`
@@ -162,19 +168,17 @@ is omitted from the image and re-seeded once on the first post-restore
 compile via `specs_seeded`/`seed_specs`). `Bind`, `Lambda`, `Block`, and
 `Module` likewise hold `image::LazySpec` (`image::expr_at`: zero-alloc
 `Ready` on cold compile, lazy ordinal on warm restore) so unreached
-bodies stay unloaded in both `ImageDefs` and `ImageNodes`. A lambda an instance defined is written
-with its rows renamed through the enclosing instance's map. Admin app,
-bench mode, realtime: the image grows from 7.5 to 8.4 MB (fusion on:
-8.1 to 9.0), and the warm start drops from 60.9 to 58.8 ms (fusion on:
-65.4 to 62.8), its run-time binds substituting instead of checking.
-Decoding every table at the restore instead cost 4 to 7 ms.
+bodies stay unloaded in both `ImageDefs` and `ImageNodes`. Because the
+image is checksummed on open, `ImagedSpec::get_arc` decodes a spec on
+first use and, if that decode ever fails, logs an error and falls back
+to `NOP` rather than panicking mid-run. A lambda an instance defined is
+written with its rows renamed through the enclosing instance's map.
 
 Expressions and function types are objects too, keyed by content
 (`Type::content_key`, `image::expr_key`): a node's spec and a definition's
 body are value clones of subtrees of one tree, and a binding's type
 shares its definition's `FnType`, so each is written once and
-referenced afterwards. That took the full stdlib image from 2.3 MB to
-1.6 MB and the node phase of the restore from 9 ms to 5 ms. The session
+referenced afterwards. The session
 keeps what its keys name alive itself: its own clone of each expression
 (`ImageEncoder::exprs_by_id`), each function type's `LambdaIds` and each
 shared type node (`type_keys`). Everything a session encodes must still
@@ -185,33 +189,12 @@ it borrowed (`CallSite::image_encode` defers each body).
 A typedef remembers when a seed walk filled every reachable
 resolution cell (`TypeDef::seeded`, carried in the image), so
 `seed_typedef_refs` at the end of every compile walks only the
-typedefs added since; it cost each compile 3.6 ms in release before.
+typedefs added since.
 
-The package root compiles with fusion off: its ten fused constants
-bought nothing at runtime and would have put kernels in the image.
+The package root compiles with fusion off: its fused constants
+buy nothing at runtime and would put kernels in the registration image.
 
-Measured over the full stdlib in an optimized build (frame pointers,
-no LTO), pinned to a performance core with the governor on
-performance; this machine idles at 400 MHz on powersave and a 30 ms
-process is otherwise mostly clock ramp:
-
-| root init, `--check` of a one-line file | ms |
-|---|---|
-| cold (`--no-cache`, one core) | 32 |
-| warm, before these changes | 22 |
-| warm, typedef seed memo | 18 |
-| warm, expression and function-type objects | 14 |
-
-The warm split: environment 3.9, definitions 5.1, nodes 5.1, the
-program's own compile 0.5. In the debug profile over the graphix-tests
-package set: 36 ms cold, 7.8 ms warm, 0.77 MB.
-
-Node kinds imaged so far are the ones package modules produce at top
-level; the rest, `FusedKernel` included, come with the program image.
-Not yet imaged: core hook sites (empty before any cycle), dynamic
-modules' runtime environment, `DefOrigin::Runtime` definitions.
-
-## Built: the program image, slice (a)
+## Program image: nodes and builtins
 
 Every node kind a fusion-off program produces has a codec: the
 registration kinds plus parentheses, string interpolation, connect
@@ -257,24 +240,11 @@ the entry carries the compile-time diagnostics (an uncaught `?`, unused
 bindings) its compile printed and the restore prints them again
 (`ProgramRoot::warnings`): a warm start warns as a cold one does.
 
-Pins: `program_image_restores` restores a program of every new kind
-and compares the value sequence of the first cycles, cold against
-warm; a cold-versus-warm differential over the whole fuzz corpus and
-the bench programs (490 programs, fusion off) ran clean before
-landing, after finding a decode-time re-resolution failure, a
-builtin's lost argument type and a dropped select fact.
+Pins: `program_image_restores` restores a program of every imaged node
+kind and compares the value sequence of the first cycles, cold against
+warm.
 
-Measured, fusion off. A one-page script in the optimized build,
-pinned: the whole session restores in the 14 ms the registration
-alone took, against 30 ms of cold registration plus 2 to 4 ms of
-compile. The admin TUI (`milestone_image` in
-graphix-package-netidx-admin, unpinned): optimized without LTO, cold
-462 ms, warm 114 to 122 ms; debug, cold 4.9 s, warm 0.73 to 0.76 s;
-image 9.1 MB either way. The image holds every instance the cold run
-created and the restore decodes all of them; the census says the
-first frame reaches about a third, which is what slice (b) is for.
-
-## Built: the program image, slice (b): offsets and lazy instances
+## Offsets and lazy instances
 
 Every shared object is referenced by an ordinal, and a reference to an
 object the session has not built decodes it from its definition's
@@ -301,10 +271,12 @@ a derived `Pack` frame an image object by its measured length. The
 writer makes one pass: nothing is measured ahead of the encode.
 With that, any part of the image decodes in any order.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says a decode failure falls
+<!-- XCR claude for claude: [doc-drift/low] This paragraph says a decode failure falls
 back to fresh static resolution. `CallSite::update_call` warns that it is "resolving it
 afresh" and sets `Callee::DynamicUnbound`, so the site binds at run time as a dynamic
 call, not by static resolution. Say so. (runtime-39) -->
+<!-- 2026-12-17 gemini: Updated decode-failure fallback description in
+design/program_image.md. -->
 
 A program image writes instance bodies to a heap after the eager part
 and records an instance table at the end (the header carries both
@@ -318,33 +290,17 @@ laziness cascades. Until its body decodes, an imaged site holds its
 callee's flat reads, registered under its own boundary, so a delivery
 marks the boundaries between it and the root (`design/walk_pruning.md`);
 it releases them once the decoded body's nodes have registered their
-own. A decode failure falls back to fresh static
-resolution. The shell maps the entry into memory, which saves a copy; the
+own. On a decode failure `CallSite::update_call` logs a warning and
+resets the site to `Callee::DynamicUnbound`, so the site binds at run
+time as a dynamic call. The shell maps the entry into memory, which saves a copy; the
 checksum (`image::sealed`) reads the whole entry once at restore, so
-a lazy decode saves decode work, not I/O. The checksum itself is cheap
-(crc32 over 10 MiB, the admin image's size, about 0.1 ms); what a
-per-region seal would save is reading the heap a restore leaves
+a lazy decode saves decode work, not I/O. The checksum itself is cheap;
+what a per-region seal would save is reading the heap a restore leaves
 untouched, which matters only on a cold page cache over a slow disk.
 
-Measured, the admin TUI (`milestone_image`), optimized without LTO,
-unpinned: cold 500 ms (registration 105, program compile 197, first
-cycle 11); warm restore 19 ms, first cycle 42 ms, of which about 32
-is materializing the instances the first frame reaches; image
-10.6 MB, 6.9 MB of it heap. The corpus differential ran clean under
-laziness (172 programs).
+## Shared types and expression clones
 
-## Built: the program image, slice (c): shared types and expression clones
-
-A profile of the warm first cycle (frame-pointer perf build, pinned)
-put the whole cost in decoding per-node metadata: types 29% (41,800
-type references, 14,000 variable lookups and 133,000 path lookups per
-first cycle, every type a fresh structural decode), expressions 32%
-(38,000 expression definitions: every node's spec is a value clone of
-the tree it compiled from, so each clone was its own object), then
-variable reference bookkeeping, lexical environments and the builtin
-typecheck replay.
-
-Two changes. A type (and a function type) is now an object keyed by
+Two changes deduplicate per-node metadata. A type (and a function type) is now an object keyed by
 its canonical bytes, `Type::content_key`: the structure, with every
 shared leaf (a type variable, a resolution cell, an origin, a lambda
 ids cell) written by identity, so two types are one object exactly
@@ -361,23 +317,9 @@ the address of the first expression seen with its id and contents
 (`image::expr_key`, `Expr::same_tree`), so every clone of a def body
 shares one definition. A restore keeps every object it builds in one
 slot per ordinal (`ImageDecoder::objects`), so a reference is an index,
-not a lookup: warm start 77 to 67 ms on two P-cores, 784 to 683 ms in
-potato mode, against fourteen tables keyed by definition offset.
-Decoding the objects ahead of their uses on worker threads, in levels
-of reference cycles, measured 87 ms on two P-cores and 698 in potato
-mode: the threads contend on the shared objects' reference counts, and
-an object built long before its use is cold when used.
+not a lookup.
 
-Measured on the admin TUI, pinned, optimized without LTO: restore 19
-to 14 ms, first cycle 42 to 28 ms, warm start 70 to 51 ms; image 10.6
-to 5.8 MB; the cold write costs about 25 ms more for the key walks.
-The first cycle now decodes 7,200 expression definitions (from
-38,000), 40,000 path lookups (from 133,000), 1,100 type-reference
-cells (from 41,800). What remains is spread: object table lookups and
-clones, the runtime's per-reference bookkeeping (6%), path lookups,
-the lexical environments and the builtin replay, none above 10%.
-
-## Built: the program image, slice (d): kernels
+## Kernels
 
 Kernels travel inside the program image as the bytes and relocations
 the cold run produced, keyed within the image by the in-process kernel
@@ -396,20 +338,23 @@ by name, or one of the body's constants. Symbol names are labels; the
 loader mints fresh ones, so a restored session and its later compiles
 never collide.
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph lists the recipes a record
+<!-- XCR claude for claude: [doc-drift/low] This paragraph lists the recipes a record
 keeps for its constants: an interned string, a value, a cast type, a `?` site, a
 builtin's fast fn, the cast fn, a slot-chain leaf and `site_block_words`. `KernelConst`
 in `fusion/emit/record.rs` has five more: `IoSite`, `TypedFn`, `LoopSite`, `NoMatchSite`
 and `ConstructSite`. Add them, or point at `KernelConst` as the list. (runtime-42) -->
+<!-- 2026-12-17 gemini: Updated record recipe list in design/program_image.md. -->
 
 Every process address the emitter used to bake as an immediate is an
 imported data symbol whose address resolves to the pointer itself (a
 `symbol_value`, an absolute relocation), registered in the module's
-symbol table as it is emitted. The record stores the recipe the loader
-recreates the pointee from: an interned string, a value constant, a
-cast type, a `?` site (handler, own top, spec), a builtin's fast fn by
-name, the cast fn, a slot-chain leaf (an image object shared with the
-layout that owns it), and the body's own `site_block_words` cell.
+symbol table as it is emitted. The record stores the `KernelConst`
+recipe (`fusion/emit/record.rs`) the loader recreates the pointee from:
+an interned string, a value constant, a cast type, a `?` site (handler,
+own top, spec), an `IoSite`, a builtin's fast fn or `TypedFn` by name,
+the cast fn, a slot-chain leaf (an image object shared with the layout
+that owns it), a `LoopSite`, a `NoMatchSite`, a `ConstructSite`, and
+the body's own `site_block_words` cell.
 Abstract ids are UUIDs of the type's path and stay immediates.
 
 Image objects: `KernelSig` and `SiteLeaf` by `Arc`, `BodyRecord` by
@@ -429,23 +374,16 @@ The program entry key includes the compile flags (fusion on and off
 produce different graphs) and the image header carries the ISA
 description and the build fingerprint (`fusion::emit::build_fingerprint`:
 the helpers by name and signature, the libcall list, the compiler's
-version), each refused on a mismatch, since native code binds them. The quiescence check no longer refuses kernels.
+version), each refused on a mismatch, since native code binds them.
+`FusedKernel::image_encode` still refuses any kernel that is not
+quiescent (`NOT_QUIESCENT`).
 
 Pins: `program_image_restores_kernels` (a fusion-on program image
 restores the same values and runs the JIT, by the invocation counter);
-the corpus differential with fusion on (490 programs, the same five
-timing-only differences as fusion off); `milestone_image_fused`; and
-the fuzzer's session axis (`design/graphix_fuzz.md`): every `check`
-compares no cache, cold and warm per engine at trace strength, and
-`regress` runs the whole findings corpus through it.
-
-Measured on the admin TUI with fusion on, LTO, bench mode (P cores at
-4.5 GHz), pinned: cold 674 ms including the image write (compile alone
-527: registration 85, program 442 with 1,787 kernels attempted and
-526 fused); warm 54 to 55 ms (restore 15, first cycle 31); image
-6.2 MB, 0.4 MB of it kernels. Fusion off on the same build: warm 47
-to 49 ms (restore 13, first cycle 27); the difference is the 526
-regions' installation and the kernels' own first frame.
+`milestone_image_fused`; and the fuzzer's session axis
+(`design/graphix_fuzz.md`): every `check` compares no cache, cold and
+warm per engine at trace strength, and `regress` runs the whole findings
+corpus through it.
 
 ## IDs and the environment
 
@@ -651,10 +589,12 @@ session state before any cycle (`graphix-compiler/src/image/` over
 the session core in `graphix-types/src/image/`) under
 `$XDG_CACHE_HOME/graphix/registration/<build-id>/<key>.img`: the
 registration entry (the package root compiled under fixed flags; key =
-image format + root; the build id covers the packages compiled in, and
+`REGISTRATION_FORMAT` + `isa_description` + `build_fingerprint` + root;
+the build id covers the packages compiled in, and
 an executable without one has no cache) and, for a script, the program
 entry (the program compiled too; key adds the script's path or an
-embedded program's text, the flags and `GRAPHIX_MODPATH`; the entry
+embedded program's text, the flags, `rt::search_dirs()`, and
+`--package` mounts; the entry
 records every place its module resolution looked, each file read and each
 found absent (`expr::Probes`), and a load re-verifies them). The
 runtime restores the first of the program entry and the registration

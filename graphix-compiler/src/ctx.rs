@@ -688,6 +688,70 @@ impl std::ops::DerefMut for ExecState {
 
 /// What a node's update, delete and sleep read and write: a view of an
 /// [`ExecState`].
+/// One active lambda invocation on the current call chain, linked on the Rust
+/// stack while `CallSite::update_call` dispatches its callee and shared
+/// read-only across forked branches.
+struct ActiveCall {
+    parent: CallChain,
+    lambda: LambdaId,
+    site: *const std::sync::atomic::AtomicBool,
+    dynamic: bool,
+}
+
+/// Pointer to the head of the active lambda call chain on the current stack.
+///
+/// # Safety
+/// Every node on the chain lives on an ancestor `CallSite::update_call` stack
+/// frame that outlives any callee dispatch or forked branch carrying this
+/// handle, and the only mutation reached through `site` is an atomic store on
+/// `CallSite::runtime_recursive`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CallChain(Option<*const ActiveCall>);
+
+unsafe impl Send for CallChain {}
+unsafe impl Sync for CallChain {}
+
+impl CallChain {
+    /// If `lambda` is already active on this chain and the cycle from that
+    /// ancestor down to this call crosses at least one dynamic call site, mark
+    /// `site` and every call site strictly inside the cycle as
+    /// runtime-recursive so shrink-on-deselect deletes their activations.
+    fn mark_cycle(
+        &self,
+        lambda: LambdaId,
+        dynamic: bool,
+        site: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut saw_dynamic = dynamic;
+        let mut hit = None;
+        let mut cur = self.0;
+        while let Some(ptr) = cur {
+            let frame = unsafe { &*ptr };
+            if frame.lambda == lambda {
+                hit = Some(ptr);
+                break;
+            }
+            saw_dynamic |= frame.dynamic;
+            cur = frame.parent.0;
+        }
+        if let Some(target) = hit
+            && saw_dynamic
+        {
+            site.store(true, Relaxed);
+            let mut cur = self.0;
+            while let Some(ptr) = cur {
+                if ptr == target {
+                    break;
+                }
+                let frame = unsafe { &*ptr };
+                unsafe { &*frame.site }.store(true, Relaxed);
+                cur = frame.parent.0;
+            }
+        }
+    }
+}
+
 pub struct ExecCtx<'a> {
     pub cx: branch::CxView<'a>,
     pub(crate) image_decoder: &'a std::sync::OnceLock<image::SharedDecoder>,
@@ -699,6 +763,8 @@ pub struct ExecCtx<'a> {
     pub(crate) fork_depth: u8,
     /// The runtime's parallel mode when the view was made.
     pub(crate) par: graphix_types::stack::ParMode,
+    /// Whether forked branches record reads for the sibling read/write audit.
+    pub(crate) par_audit: bool,
     /// What the code around the node being updated says about forking.
     pub(crate) fork: branch::ForkFlags,
     /// The boundary the walk is inside (`design/walk_pruning.md`); the
@@ -709,6 +775,9 @@ pub struct ExecCtx<'a> {
     /// What the arm being caught up owes the inputs it learns as it runs
     /// (`node::wake::CatchUp`).
     pub(crate) catch_up: Option<triomphe::Arc<node::wake::CatchUp>>,
+    /// Active lambda call chain on the current evaluation stack, for runtime
+    /// recursion detection on dynamic call cycles.
+    pub(crate) active_call: CallChain,
 }
 
 impl<'a> std::ops::Deref for ExecCtx<'a> {
@@ -1260,6 +1329,7 @@ impl ExecState {
     pub fn view(&mut self) -> ExecCtx<'_> {
         let Self { cx, image_decoder, libstate, rt, core_hook_sites, event } = self;
         let (par, prune) = (cx.control.par_mode(), cx.control.prune_mode());
+        let par_audit = cx.control.par_audit() || crate::dbgenv::graphix_par_audit();
         let rt = branch::RtView::Root(rt);
         let cx = branch::CxView::Root(cx);
         ExecCtx {
@@ -1271,10 +1341,12 @@ impl ExecState {
             event,
             fork_depth: 0,
             par,
+            par_audit,
             fork: branch::ForkFlags::default(),
             boundary: None,
             prune,
             catch_up: None,
+            active_call: CallChain::default(),
         }
     }
 }
@@ -1649,6 +1721,26 @@ impl<'a> ExecCtx<'a> {
         });
     }
 
+    /// Run `f` with a lambda invocation recorded on the active call chain.
+    pub(crate) fn with_active_call<T>(
+        &mut self,
+        lambda: LambdaId,
+        dynamic: bool,
+        site: &std::sync::atomic::AtomicBool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.active_call.mark_cycle(lambda, dynamic, site);
+        let prev = self.active_call;
+        let frame = ActiveCall { parent: prev, lambda, site: site as *const _, dynamic };
+        self.active_call = CallChain(Some(&frame as *const _));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        self.active_call = prev;
+        match r {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
     /// The same view, borrowed for a shorter time, over `event`.
     pub fn with_event<'b>(&'b mut self, event: &'b mut Event) -> ExecCtx<'b> {
         event.variables.set_aliases(self.event.variables.aliases().clone());
@@ -1661,10 +1753,12 @@ impl<'a> ExecCtx<'a> {
             event,
             fork_depth: self.fork_depth,
             par: self.par,
+            par_audit: self.par_audit,
             fork: self.fork,
             boundary: self.boundary.clone(),
             prune: self.prune,
             catch_up: self.catch_up.clone(),
+            active_call: self.active_call,
         }
     }
 

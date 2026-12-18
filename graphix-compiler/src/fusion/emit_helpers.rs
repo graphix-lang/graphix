@@ -1610,6 +1610,29 @@ fn graphix_walk_keyed(
         }
         _ => {}
     }
+    let unchanged_keys = guard_panic(None, || unsafe {
+        with_key(seen, |prev| match prev {
+            Value::Map(prev) => Some(crate::node::collection::same_map_keys(prev, held)),
+            _ => Some(false),
+        })
+    });
+    match unchanged_keys {
+        None => {
+            drop(unsafe { TagValue::from_raw(now[1], now[2]) }.value());
+            walked.rows.resize(held.len(), 0);
+            return rows(seen, keys).max(1);
+        }
+        Some(true) => {
+            drop(unsafe { TagValue::from_raw(seen[1], seen[2]) }.value());
+            seen.copy_from_slice(&now);
+            match keys.is_empty() {
+                true => walked.rows.extend(0..held.len() as u64),
+                false => walked.rows.extend_from_slice(order),
+            }
+            return rows(seen, keys);
+        }
+        Some(false) => {}
+    }
     if keys.is_empty() {
         unsafe {
             with_key(seen, |prev| {
@@ -1712,6 +1735,42 @@ fn graphix_walk_rows(walked: *mut Walked) -> *const u64 {
 /// ([`graphix_walk_keyed`]): 1 or 0.
 fn graphix_walk_reseated(walked: *mut Walked) -> u64 {
     unsafe { &*walked }.reseated as u64
+}
+
+/// Track the map of the run before in `s_word` (a [`SiteLeaf::keys`]
+/// anchor) and return 1 if `walked`'s map has a different key set than
+/// the run before (0 on first run, unchanged keys, or bottom source).
+fn graphix_walk_keys_changed(
+    walked: *mut Walked,
+    s_word: *mut u64,
+    source_present: u64,
+) -> u64 {
+    let walked = unsafe { &*walked };
+    let held = match &walked.source {
+        Source::Map { held, .. } if source_present != 0 => held,
+        Source::Map { .. } | Source::List { .. } => return 0,
+    };
+    let seen = unsafe { owned_table(s_word) };
+    let now = key_row(&Value::Map(held.clone()));
+    let changed = match seen[..] {
+        [] => {
+            seen.extend_from_slice(&now);
+            return 0;
+        }
+        [_, disc, payload] if [disc, payload] == now[1..] => {
+            drop(unsafe { TagValue::from_raw(disc, payload) }.value());
+            return 0;
+        }
+        _ => guard_panic(false, || unsafe {
+            with_key(seen, |prev| match prev {
+                Value::Map(prev) => !crate::node::collection::same_map_keys(prev, held),
+                _ => true,
+            })
+        }),
+    };
+    drop(unsafe { TagValue::from_raw(seen[1], seen[2]) }.value());
+    seen.copy_from_slice(&now);
+    changed as u64
 }
 
 /// Clear what one of a keyed loop's tables holds for the rows whose keys
@@ -1871,6 +1930,13 @@ fn graphix_cursor_keep(cursor: *mut Cursor, buf: *mut LPooled<Vec<Value>>) {
     let parts = unsafe { (*cursor).parts };
     let kept = parts.iter().filter_map(|part| unsafe { part.as_ref() });
     unsafe { &mut *buf }.extend(kept.cloned())
+}
+
+/// Push the key of the map slot `cursor` stands on into `buf`.
+fn graphix_cursor_push_key(cursor: *mut Cursor, buf: *mut LPooled<Vec<Value>>) {
+    if let Some(k) = cursor_part(cursor, 0) {
+        unsafe { &mut *buf }.push(k.clone());
+    }
 }
 
 /// The slot the cursor stands on as an owned Value, what a find takes

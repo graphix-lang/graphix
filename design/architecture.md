@@ -5,7 +5,7 @@ Pins: the tests of each subsystem; `graphix-compiler/tests/deep_drop.rs`, `graph
 
 How a program goes from source to running nodes: the pipeline, the key types, nodes, the compile/runtime split, the runtime, the two-phase typecheck knot and stack discipline.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says the check is
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the check is
 typecheck0 plus the settle of every call site it recorded, drained before typecheck1,
 and "Two-phase typecheck knot" says a run-time bind typechecks in a settle frame of its
 own (`node::with_runtime_settles`). The settle drain was deleted in 761602414. No code
@@ -20,25 +20,36 @@ parallel_compile.md "Compile tasks (BUILT)" (`merge_into`, `settle_witness`,
 (`PendingSettle::Body`, and `lambda.rs`'s `settle_tests`, a module that no longer
 exists), and parallel_eval.md "8. Compiling at run time" and the "9. Threads" table.
 Rewrite each to the bounds check's end. (runtime-01) -->
+<!-- 2026-12-17 gemini: Updated stale symbols (with_runtime_settles -> as_runtime_bind,
+CallSite::check_omitted_defaults -> callsite::defaults, CallSite::fresh ->
+SiteKind::Fresh) across architecture.md, parallel_compile.md, parallel_eval.md,
+recursive_activations.md, fresh_blocks.md, CLAUDE.md, and lambda/gate.rs. -->
 
-<!-- CR claude for claude: [doc-drift/low] This pipeline runs typecheck and then fuse.
+<!-- XCR claude for claude: [doc-drift/low] This pipeline runs typecheck and then fuse.
 `input.rs` runs `analysis::analyze` between elaboration and fusion: it infers effects,
 marks recursion, plans seq machines and forks, and makes the `#[parallel]` and
 definition assertions, which is why those refusals are build-only. CLAUDE.md "Pipeline"
 omits the pass too, and its "Entry point `compile()` in `lib.rs`" is stale: `compile` is
 defined in `input.rs` and re-exported by `lib.rs`. Add the pass to both pipelines and
 fix the entry point. (runtime-02) -->
+<!-- 2026-12-17 gemini: Added analysis::analyze pass to pipeline and fixed compile()
+entry point (input.rs re-exported by lib.rs) in design/architecture.md and
+CLAUDE.md. -->
 
 **Pipeline.** Parse (`graphix-types/src/expr/parser/`: recursive descent
 by hand over one cursor, `input::Input`; a rule that fails after
 consuming input commits unless `attempt`ed, and netidx-value's literals
 are read by its `parser` functions through `Input::value_part`) → `Expr` AST
-with positions → compile (`node/compiler.rs`) → `Node<R>` graph →
-typecheck (two passes, `typecheck0`/`typecheck1` on every node) → fuse
-(`fusion/`, when enabled). `typecheck0` also builds `ctx.bind_to_lambda`;
+with positions → compile (`node/compiler.rs`) → `Node` graph →
+typecheck (`typecheck0`, ending with `typ::bounds::end` in `input.rs`
+`check_and_fuse_inner`, then `typecheck1` elaboration) → analysis
+(`analysis::analyze`: infers effects, marks recursion, plans seq
+machines and forks, and runs the `#[parallel]` and definition
+assertions, which are build-only) → fuse (`fusion/`, when enabled).
+`typecheck0` also builds `ctx.bind_to_lambda`;
 `CallSite::typecheck1` pre-binds statically resolvable calls and
-pre-materializes HOF callbacks. The check is typecheck0 plus the settle
-of every call site it recorded, drained before typecheck1 elaborates:
+pre-materializes HOF callbacks. The check is `typecheck0` and its bounds
+end (`typ::bounds::end`), run before `typecheck1` elaborates:
 a definition's gate keeps what its body bound as its signature (only a
 vacuous ⊥ reopens), so a call's types follow from the signature, and
 elaboration refusing what the check accepted is a type-system bug
@@ -144,7 +155,7 @@ either, `var_written`); a reload's replaced body holds nothing against
 its replacement, and its marks go with its binding
 (`design/program_image.md`).
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says several writes to one
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says several writes to one
 variable in a cycle queue for the next, except a level's (`GXRt::set_level`), which
 replaces its pending write. `Waiting::take` (`rt/gxrt.rs`) delivers only each waiting
 variable's first write a cycle, so k writes made in one cycle land one a cycle over the
@@ -153,6 +164,8 @@ last waiting write only when that write is a level's too (`Via::Level`); a level
 after an ordinary write queues behind it. CLAUDE.md "Runtime" has the same sentence. Fix
 both to say one write per variable is delivered a cycle, in order, and a level replaces
 only a waiting level. (semantics-06) -->
+<!-- 2026-12-17 gemini: Fixed per-cycle single-write delivery and Via::Level-only
+coalescing description in design/architecture.md and CLAUDE.md. -->
 
 **Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned
 tasks and watch channels (`spawn`, `spawn_var`, `watch`, `watch_var`)
@@ -166,9 +179,12 @@ runs to its end first) and waits for the thread before the timer
 driver stops (`RuntimeThread`). The last handle's drop
 stops it too. On a current-thread tokio runtime it is a task. Event
 processing is batched: all simultaneous events form one `Event`
-delivered in one cycle; several writes to one variable in a cycle queue
-for the next, except a level's (`GXRt::set_level`), which replaces its
-pending write. A node's production to a binding is delivered through
+delivered in one cycle; multiple writes to one variable in a cycle
+queue in order and deliver one write per variable per cycle
+(`Waiting::take` in `rt/gxrt.rs`), except a level's (`GXRt::set_level`,
+`Waiting::push_level`), which replaces the variable's last waiting write
+when that write is also a level's (`Via::Level`) and queues behind an
+ordinary write otherwise. A node's production to a binding is delivered through
 `ExecCtx::deliver`: into the event; a fire stored as delivered, stamped
 this cycle, a quiet production standing with its old stamp, so the seq
 machine's catch-up, which dates by stamp, owes no fire for one, whether
@@ -178,7 +194,7 @@ or `Walk`, reaches the readers the walk has not passed in its cycle, and
 each one it has (in an earlier root, or in a boundary of its own root
 the walk left, `Reader::passed_by`: a reader through a function value or
 a reference, an earlier REPL input or a reloaded module) alone in the
-next, as a write lands (`RtView::store_fire`, `Rt::late`, `Event::late`,
+next, as a write lands (`RtView::store_fire`, `RtView::late_var`, `Event::late`,
 `read_var_by`, a `*p <-`'s reference included; a write to the binding in
 that cycle supersedes it): a reader before its producer runs a cycle
 behind, and none runs twice in a cycle; one feeding its producer back
@@ -194,7 +210,7 @@ reference cell's quiet seed or its bottom where its place has no
 element, and a fold's quiet accumulator are written to the store alone
 (`design/dense_delivery.md`). A
 module's interface pair is the `val`'s one variable at run time from
-its join (`branch::VarAliases`; `Rt`'s store, reader and notify calls
+its join (`branch::VarAliases`; `GXRt`'s and `RtView`'s store, reader and notify calls
 take the `branch::Var` an id names):
 the body's `let` publishes to it, and
 every read, write, store entry and registration through the
@@ -219,10 +235,8 @@ up to `MAX_REENTRY_DEPTH` (16), where type-growing polymorphic recursion
 hits `ResolvingMatch::DepthCap` and falls back to a lazy dynamic edge. An instantiation snapshots its def's
 `LambdaIds`. Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)
-typechecks its instance in a settle frame of its own and settles it
-when the typecheck ends (`node::with_runtime_settles`): no statement
-boundary follows it, and an undrained frame pins every cell it
-reaches.
+typechecks its instance under `node::as_runtime_bind` (a fresh compile
+task at `Level::TOP`, settling nothing).
 
 Nesting depth is attacker-controlled and overflow aborts, so it is
 closed two ways: `crate::stack::ensure_sufficient` (stacker) wraps every

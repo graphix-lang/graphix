@@ -46,6 +46,7 @@ impl CallSite {
         }
         self.callee_refs.take();
         self.bind_holds.clear();
+        self.runtime_recursive.store(false, Relaxed);
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
         }
@@ -466,7 +467,7 @@ impl CallSite {
         }
     }
 
-    // CR claude for claude: [bug/medium] A recursion's unreached depths are deleted or
+    // XCR claude for claude: [bug/medium] A recursion's unreached depths are deleted or
     // kept depending on how the recursion is written, and the two give different
     // answers. The rule (design/recursive_activations.md, 'Shrink = delete') is that a
     // depth not reached this cycle is deleted and a regrown depth is a fresh
@@ -498,6 +499,11 @@ impl CallSite {
     // 2026-12-17 claude: Eric (2026-12-17): 'the recursion one seems worth fixing'. My
     // reading: build the rule for every way of writing a recursion, and narrow the doc
     // only if that proves impossible.
+    // 2026-12-17 gemini: Tracked active lambda call chain (ActiveCall/CallChain) on
+    // ExecCtx across forks, marking CallSite::runtime_recursive on dynamic cycles;
+    // CallSite::sleep deletes on is_recursive_edge || is_runtime_recursive. Pinned
+    // variable, static/dynamic mutual, closure-arg, collection-callback recursion and
+    // static nested HOF pause in lang::functions.
     pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.step_due = false;
@@ -509,7 +515,7 @@ impl CallSite {
             self.callee_refs.take();
         }
         if crate::node::in_deselected_arm()
-            && self.is_recursive_edge()
+            && (self.is_recursive_edge() || self.is_runtime_recursive())
             && !matches!(
                 self.callee,
                 Callee::Imaged { .. }
@@ -726,55 +732,74 @@ impl CallSite {
         let absent = self.absent.take();
         let returned = absent.is_some();
         let prev_learned = mem::take(&mut ctx.event.learned);
-        let res = match self.callee.apply_mut() {
-            None => None,
-            Some(_) if ctx.control.interrupted() => None,
-            Some(f) if !bound => {
-                let arg_refs = &mut self.arg_refs;
-                match absent {
+        let lambda_id = self.callee.apply().and_then(|f| match f.view() {
+            ApplyView::Lambda(g) => Some(g.id()),
+            _ => None,
+        });
+        let dynamic = !self.bound_statically();
+        let runtime_recursive = &self.runtime_recursive;
+        let dispatch = |ctx: &mut ExecCtx<'_>,
+                        callee: &mut Callee,
+                        arg_refs: &mut Vec<Node>,
+                        step_due: bool| {
+            match callee.apply_mut() {
+                None => None,
+                Some(_) if ctx.control.interrupted() => None,
+                Some(f) if !bound => match absent {
                     None => Some(f.update(ctx, arg_refs).clone()),
                     Some(absent) => Some((*absent).dispatch(ctx, f, arg_refs)),
+                },
+                Some(f) => {
+                    // A fresh bind is a body's entry: nothing in it is born,
+                    // unless a seq step issued the call (or its function was
+                    // replaced while the step was pending), which runs with a
+                    // birth and fresh frame.
+                    let tv = match (renew, step_due) {
+                        (true, _) => {
+                            let owed =
+                                crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
+                            let tv = ctx.born(|ctx| f.update(ctx, arg_refs).clone());
+                            TrackedFires::restore(ctx.event, owed);
+                            tv
+                        }
+                        (false, true) if !fresh_step => {
+                            let frame = FreshFrame::open(ctx, |r| {
+                                f.refs(r);
+                                arg_refs.iter().for_each(|n| n.refs(r))
+                            });
+                            let tv = ctx.under(View::Birth, |ctx| {
+                                f.update(ctx, arg_refs).clone()
+                            });
+                            frame.close(ctx);
+                            tv
+                        }
+                        (false, true) => {
+                            let owed =
+                                crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
+                            let tv = ctx.under(View::Birth, |ctx| {
+                                f.update(ctx, arg_refs).clone()
+                            });
+                            TrackedFires::restore(ctx.event, owed);
+                            tv
+                        }
+                        (false, false) => {
+                            let owed =
+                                crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
+                            let tv =
+                                ctx.enter_body(|ctx| f.update(ctx, arg_refs).clone());
+                            TrackedFires::restore(ctx.event, owed);
+                            tv
+                        }
+                    };
+                    Some(tv)
                 }
             }
-            Some(f) => {
-                // A fresh bind is a body's entry: nothing in it is born,
-                // unless a seq step issued the call (or its function was
-                // replaced while the step was pending), which runs with a
-                // birth and fresh frame.
-                let arg_refs = &mut self.arg_refs;
-                let tv = match (renew, self.step_due) {
-                    (true, _) => {
-                        let owed = crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
-                        let tv = ctx.born(|ctx| f.update(ctx, arg_refs).clone());
-                        TrackedFires::restore(ctx.event, owed);
-                        tv
-                    }
-                    (false, true) if !fresh_step => {
-                        let frame = FreshFrame::open(ctx, |r| {
-                            f.refs(r);
-                            arg_refs.iter().for_each(|n| n.refs(r))
-                        });
-                        let tv =
-                            ctx.under(View::Birth, |ctx| f.update(ctx, arg_refs).clone());
-                        frame.close(ctx);
-                        tv
-                    }
-                    (false, true) => {
-                        let owed = crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
-                        let tv =
-                            ctx.under(View::Birth, |ctx| f.update(ctx, arg_refs).clone());
-                        TrackedFires::restore(ctx.event, owed);
-                        tv
-                    }
-                    (false, false) => {
-                        let owed = crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
-                        let tv = ctx.enter_body(|ctx| f.update(ctx, arg_refs).clone());
-                        TrackedFires::restore(ctx.event, owed);
-                        tv
-                    }
-                };
-                Some(tv)
-            }
+        };
+        let res = match lambda_id {
+            Some(id) => ctx.with_active_call(id, dynamic, runtime_recursive, |ctx| {
+                dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due)
+            }),
+            None => dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
         };
         let inner_learned = ctx.event.learned;
         if bound {

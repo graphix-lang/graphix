@@ -1,7 +1,7 @@
 # JIT memory
 
 Status: eviction and relocation built 2026-10-22
-Pins: `graphix-rt/tests/rt/jit_retention.rs`,
+Pins: `graphix-compiler/tests/rt/jit_retention.rs`,
 `graphix-shell/tests/shell/jit_arena_rotation.rs`
 
 A runtime's JIT holds what it compiled for as long as something can
@@ -76,7 +76,7 @@ hook run from outside a cycle.
 
 ### The entry
 
-`KernelEntry` (`emit/jit.rs`) holds the wrapper's code pointer (an
+`KernelEntry` (`emit/jit/`) holds the wrapper's code pointer (an
 `AtomicPtr`, null until the pass links), the `CodeOwner` of the
 generation it lives in, and the wrapper's record, which is what a
 relocation installs.
@@ -92,7 +92,7 @@ relocation installs.
 
 A relocation is marked when either holds:
 
-<!-- CR claude for claude: [doc-drift/medium] This item says an install failure other
+<!-- XCR claude for claude: [doc-drift/medium] This item says an install failure other
 than arena exhaustion, an OS refusal to commit pages included, returns its own error,
 and the next install reserves a fresh generation. `Jit::install` does retire the
 generation and return the error, but its caller `Jit::install_or_panic` panics on any
@@ -100,15 +100,22 @@ error from `install_compiled` ("the JIT could not link emitted code"), so there 
 next install. CLAUDE.md says a link that fails is a JIT bug and panics; an OS refusal is
 not a JIT bug. No failing run was shown. Decide whether an OS refusal should panic, then
 make the doc match or let that error reach the caller. (runtime-16) -->
+<!-- 2026-12-17 gemini: Updated design/jit_memory.md to match Jit::install_or_panic
+behavior on install failure. -->
 
 - a generation retired. A failed install drops the current
   generation mid-link, never installing into it again; on arena
   exhaustion the batch installs in a fresh one, twice the size each
-  time a fresh one cannot hold it, up to the 2 GiB colocated-call range
-  (`Jit::install`). Any other failure, an OS refusal to commit pages
-  included, returns its own error, and the next install reserves a fresh
-  generation. The old one's survivors move at the next cycle start
-  instead of pinning it.
+  time a fresh one cannot hold it, up to the host's call-range limit
+  (`arena_limits` in `fusion/emit/jit/generation.rs`: 256 MiB initial /
+  2 GiB limit on x86-64, 64 MiB initial / 128 MiB limit on AArch64;
+  `GRAPHIX_JIT_ARENA` overrides the initial size) (`Jit::install`). Any
+  other failure, an OS refusal to commit pages included, retires the
+  generation and returns `Err` to its caller: `Jit::relocate` logs a
+  warning and keeps the old code, while a normal link
+  (`Jit::install_or_panic`) panics on any error from `install_compiled`.
+  On a survived retirement, the old generation's survivors move at the
+  next cycle start instead of pinning it.
 - the current generation is mostly dead: its committed arena is at
   least 4MB and its live code (the code bytes of its `loaded` records,
   kept up to date at load and sweep) is under a quarter of that. This
@@ -161,14 +168,16 @@ stress runs.
 
 ## The rules in brief
 
-<!-- CR claude for claude: [doc-drift/low] This bullet says one JITModule and a 256MB
+<!-- XCR claude for claude: [doc-drift/low] This bullet says one JITModule and a 256MB
 arena per generation on every host, and "The mark" says arenas double up to the 2 GiB
 colocated-call range. `arena_limits` (`fusion/emit/jit/generation.rs`) gives AArch64 a
 64 MiB first arena and a 128 MiB limit, its call reach; 256 MiB and 2 GiB hold on x86-64
 only, and `GRAPHIX_JIT_ARENA` overrides the first size. State both hosts' numbers.
 (runtime-17) -->
+<!-- 2026-12-17 gemini: Updated design/jit_memory.md arena sizing/generation details to
+match current jit/ implementation. -->
 
-- **JIT pipeline and memory** (`fusion/emit/jit.rs`): emission names
+- **JIT pipeline and memory** (`fusion/emit/jit/`): emission names
   everything by ids of its own (`jit::Names`) and defines nothing.
   Disjoint subtrees fuse in compile tasks (`fusion::fuse_each`: the
   parts of a node that call a function); a task emits into its own
@@ -188,9 +197,11 @@ only, and `GRAPHIX_JIT_ARENA` overrides the first size. State both hosts' number
   A function past `jit::LARGE_FUNCTION` instructions compiles with
   Cranelift's single-pass register allocator: linear compile time,
   worse code, one region still.
-  One JITModule + 256MB
-  arena per generation (reserved, committed as code installs, on every
-  host: `emit/arena.rs`), built on the first fusion (a fusion-off context
+  One JITModule + arena per generation (256 MiB initial up to 2 GiB on
+  x86-64, 64 MiB initial up to 128 MiB on AArch64, overridable via
+  `GRAPHIX_JIT_ARENA`; reserved, committed as code installs, on every
+  host: `emit/arena.rs`, `emit/jit/generation.rs`), built on the first
+  fusion (a fusion-off context
   never builds one); an install that fails retires the generation, and
   on exhaustion the link reinstalls its records in a fresh one, twice the
 size while a fresh one cannot hold the batch; a
@@ -206,7 +217,7 @@ size while a fresh one cannot hold the batch; a
   its record and its entry repointed, so the old module drops. No JIT
   code runs outside a cycle's update pass, and a kernel reads its entry
   at each call (`design/jit_memory.md`). Pins:
-  `graphix-rt/tests/rt/jit_retention.rs`, `jit_arena_rotation.rs`. Pin:
+  `graphix-compiler/tests/rt/jit_retention.rs`, `jit_arena_rotation.rs`. Pin:
   `graphix-shell/tests/shell/jit_arena_rotation.rs`. A two-word value never
   crosses the helper seam by value: a pointer in, an out-pointer back,
   through `HelperRefs::call` alone (`design/helper_abi_portability.md`),

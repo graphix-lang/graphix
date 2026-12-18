@@ -832,3 +832,54 @@ run!(
         r#"[[i64:0, i64:1, i64:1, i64:1, i64:1, i64:2, {"a" => i64:1, "c" => i64:1}, i64:2, i64:2], [i64:1, i64:2, i64:2, i64:2, i64:1, i64:3, {"b" => i64:2, "c" => i64:2}, i64:2, i64:2], [i64:2, i64:3, i64:3, i64:2, i64:1, i64:4, {"b" => i64:3, "c" => i64:3}, i64:2, i64:2], [i64:3, i64:4, i64:4, i64:2, i64:1, i64:5, {"b" => i64:4, "c" => i64:4}, i64:2, i64:2], [i64:4, i64:5, i64:5, i64:3, i64:1, i64:7, {"b" => i64:6, "c" => i64:5}, i64:3, i64:2], [i64:5, i64:6, i64:6, i64:4, i64:1, i64:7, {"b" => i64:6, "c" => i64:6}, i64:2, i64:2], [i64:7, i64:7, i64:7, i64:5, i64:2, i64:9, {"b" => i64:8, "c" => i64:8}, i64:2, i64:2], [i64:8, i64:8, i64:8, i64:6, i64:2, i64:10, {"c" => i64:9, "d" => i64:9}, i64:2, i64:2], [i64:9, i64:9, i64:9, i64:7, i64:2, i64:11, {"b" => i64:10, "c" => i64:10}, i64:2, i64:2]]"#
     )
 );
+
+// A map traversal whose callback ignores its element fires only on birth,
+// key-set change (including same-length key swap), and return from bottom —
+// matching `array::map` on unchanged keys, across `map::map`, `map::filter_map`,
+// `map::map_kv`, and stateful (per-element) callbacks.
+run!(
+    map_traversal_fires_only_on_key_change_or_slot_fire,
+    r#"{
+  let i = 0;
+  i <- select i { k if k < 5 => k + 1, _ => never() };
+  let m = select i {
+    2 => {"a" => 1, "c" => 2},
+    4 => never(),
+    _ => {"a" => 1, "b" => 2}
+  };
+  let r_map = #[native] map::map(m, |_| 0);
+  let r_fm = #[native] map::filter_map(m, |_| `Keep(0));
+  let r_kv = #[native] map::map_kv(m, |_, _| ("z", 0));
+  let r_state = map::map(m, |_| { let _ = count(0); 0 });
+  let c_map = count(r_map);
+  let c_fm = count(r_fm);
+  let c_kv = count(r_kv);
+  let c_state = count(r_state);
+  array::group((i, c_map, c_fm, c_kv, c_state), |n, _| n == 5)
+}"#,
+    prints(
+        "[[i64:0, i64:1, i64:1, i64:1, i64:1], [i64:1, i64:1, i64:1, i64:1, i64:1], [i64:2, i64:2, i64:2, i64:2, i64:2], [i64:3, i64:3, i64:3, i64:3, i64:3], [i64:5, i64:4, i64:4, i64:4, i64:4]]"
+    )
+);
+
+// Persistent value-only updates (`map::insert` on an existing key) keep the key
+// set intact, so an element-ignoring `map::map` does not re-fire; inserting a
+// new key or replacing a key does.
+run!(
+    map_insert_same_key_does_not_refire_constant_map,
+    r#"{
+  let i = 0;
+  i <- select i { k if k < 4 => k + 1, _ => never() };
+  let m = {"a" => 0, "b" => 0};
+  m <- select i {
+    1 => map::insert(m, "a", 10),
+    2 => map::insert(m, "b", 20),
+    3 => map::insert(m, "c", 30),
+    _ => never()
+  };
+  let r = #[native] map::map(m, |_| 1);
+  let hits = count(r);
+  select i { 4 => (hits, r), _ => never() }
+}"#,
+    prints(r#"[i64:2, {"a" => i64:1, "b" => i64:1, "c" => i64:1}]"#)
+);

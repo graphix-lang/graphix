@@ -7,7 +7,8 @@ use std::{
     sync::{
         LazyLock, OnceLock,
         atomic::{
-            AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+            AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64,
+            AtomicUsize, Ordering,
         },
     },
     thread::JoinHandle,
@@ -413,6 +414,7 @@ pub struct Control {
     /// every thread of its evaluation.
     grown: AtomicUsize,
     par: AtomicU8,
+    par_audit: AtomicBool,
     /// Fused kernel runs and JIT wrapper entries in this runtime's
     /// cycles, for the test harness's fusion expectations.
     fused_runs: AtomicU64,
@@ -525,6 +527,7 @@ impl Control {
             stack_budget: AtomicUsize::new(default_budget()),
             grown: AtomicUsize::new(0),
             par: AtomicU8::new(ParMode::from_env() as u8),
+            par_audit: AtomicBool::new(false),
             fused_runs: AtomicU64::new(0),
             jit_runs: AtomicU64::new(0),
             self_blocks: AtomicI64::new(0),
@@ -730,6 +733,14 @@ impl Control {
 
     pub fn set_par_mode(&self, mode: ParMode) {
         self.par.store(mode as u8, Ordering::Relaxed)
+    }
+
+    pub fn par_audit(&self) -> bool {
+        self.par_audit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_par_audit(&self, on: bool) {
+        self.par_audit.store(on, Ordering::Relaxed)
     }
 
     /// The bytes of grown stack segments a cycle of this runtime may

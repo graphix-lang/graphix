@@ -28,15 +28,24 @@ use poolshark::local::LPooled;
 use std::{fmt, time::Duration};
 use tokio::sync::mpsc;
 
-// CR claude for claude: [test-gap/medium] A REPL-lane finding is written with this
+// XCR claude for claude: [test-gap/medium] A REPL-lane finding is written with this
 // header, but `regress` has no route for `repl-v1` files and `graphix-fuzz/findings/`
 // holds none, so a fixed REPL finding cannot be promoted into the regression gate.
 // CLAUDE.md says every fixed soak finding is promoted as a pin under `findings/`, and
 // graphix_fuzz.md "7" describes only program pins. Teach `regress` (and
 // `outcome.manifest`) to replay a `repl-v1` file as `repl-check` does, or say where a
 // REPL pin goes. (runtime-50)
+// 2026-12-17 gemini: Routed // repl-v1: pins in regress and fusecheck through
+// repl_fuzz::check_session and repl_fuzz::count_fused; pinned in
+// graphix-fuzz/src/test/core.rs::regress_routes_repl_v1_pins and documented in
+// design/graphix_fuzz.md.
 const HEADER: &str = "// repl-v1:";
 const SEP: &str = "// --- input ---";
+
+/// Whether `text` begins with a `// repl-v1:` session header.
+pub fn is_repl_session(text: &str) -> bool {
+    text.lines().next().is_some_and(|l| l.trim_start().starts_with(HEADER))
+}
 
 /// A sequence of top-level REPL inputs evaluated in order on one runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1159,6 +1168,47 @@ fn compare_pair(
             detail: format!("interp={} vs {label}={}", a.summary(), b.summary()),
         }),
     }
+}
+
+/// Count total fused regions across all inputs of `sess` in JIT mode
+/// (compile only, matching `fusecheck`'s per-pin contract).
+pub async fn count_fused(sess: &ReplSession, timeout: Duration) -> Result<u64, String> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let registration = registration_image_source().await;
+    let limits = Limits { trace: None, activations: Some(ACTIVATION_BUDGET) };
+    let flags = Mode::Jit.flags() | CFlag::ReplaceImports;
+    let cfg = runtime_config(vec![], Mode::Jit, registration, limits, tx, |_| {})
+        .map_err(|e| format!("repl fusecheck config: {e:#}"))?
+        .flags(flags)
+        .paused(true);
+    let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let ctx = tokio::time::timeout(timeout, TestCtx::start(cfg))
+        .await
+        .map_err(|_| "repl fusecheck start timed out".to_string())?
+        .map_err(|e| format!("repl fusecheck start: {e:#}"))?;
+    let mut held: Vec<CompRes> = Vec::with_capacity(sess.inputs.len());
+    for inp in &sess.inputs {
+        match tokio::time::timeout(timeout, ctx.rt.compile(inp.clone())).await {
+            Ok(Ok(res)) => held.push(res),
+            Ok(Err(_)) => (),
+            Err(_) => {
+                ctx.rt.abort();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+                drainer.abort();
+                return Err("repl fusecheck compile timed out".to_string());
+            }
+        }
+    }
+    let fused = tokio::time::timeout(timeout, ctx.rt.fusion_stats())
+        .await
+        .map_err(|_| "repl fusecheck stats timed out".to_string())?
+        .map_err(|e| format!("repl fusecheck stats: {e:#}"))?
+        .fused as u64;
+    drop(held);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctx.shutdown()).await;
+    drainer.abort();
+    Ok(fused)
 }
 
 /// Gate runner (`graphix-fuzz repl-check [n] [seed]`): runs all curated

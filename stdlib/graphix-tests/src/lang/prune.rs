@@ -2,8 +2,9 @@
 // delivered to is not walked, and the program computes what the unpruned
 // node-walk does.
 
-use super::dense_deltas::{FIVE_MODES, agrees, run_delta_with, show_value};
+use super::dense_deltas::{FIVE_MODES, agrees, agrees_with, run_delta_with, show_value};
 use anyhow::Result;
+use graphix_compiler::PruneMode;
 use graphix_package_core::testing::{Collect, Mode, TestState};
 use netidx::publisher::Value;
 
@@ -413,4 +414,68 @@ async fn pure_runner_select_wakes_on_earlier_elements_arm_capture() -> Result<()
         ],
     )
     .await
+}
+
+// `Catch::update` marks the error binding's readers on the `suppress_rethrow`
+// and `Receipt::Passed` overlay paths, so multi-statement catch handlers behind
+// a clean `Prune` boundary are never skipped under `PruneMode::Audit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
+    let suppress_code = r#"{
+  let step = 0;
+  step <- select step { k if k < 8 => k + 1, _ => never() };
+  let go = filter(step, |k| k == 1 || k == 4);
+  let ab = filter(step, |k| k == 3);
+  let seen = 0;
+  let r = seq go; abort(ab) {
+    try {
+      select live(step) { 2 => error(`Bad(20))?, 5 => error(`Bad(50))?, _ => never() }
+    } with(e) {
+      let copy = e;
+      let code = select copy.0.error { `Bad(x) => x };
+      seen <- code;
+      code
+    }
+  };
+  (step, seen)
+}"#;
+    let passed_code = r#"{
+  let step = 0;
+  step <- select step { k if k < 6 => k + 1, _ => never() };
+  let awake = select step { 2 => false, _ => true };
+  let seen = 0;
+  let r = select awake {
+    true => {
+      catch(e) {
+        let copy = e;
+        let code = select copy.0.error { `Bad(x) => x };
+        seen <- code;
+        code
+      };
+      select step { k@ 1 => error(k ~ `Bad(10))?, k@ 4 => error(k ~ `Bad(40))?, _ => 0 }
+    },
+    false => -1
+  };
+  (step, seen)
+}"#;
+    for (code, last) in [(suppress_code, "[8, 50]"), (passed_code, "[6, 40]")] {
+        let d_audit = run_delta_with(
+            code,
+            Mode::Interp,
+            |ctx| ctx.control.set_prune_mode(PruneMode::Audit),
+            Collect::Settled,
+        )
+        .await?;
+        let expected: Vec<String> = d_audit.values.into_iter().map(show_value).collect();
+        assert_eq!(expected.last().map(String::as_str), Some(last), "{expected:?}");
+        agrees_with(
+            code,
+            &expected,
+            |ctx| ctx.control.set_prune_mode(PruneMode::Audit),
+            false,
+        )
+        .await?;
+        agrees(code, &expected).await?;
+    }
+    Ok(())
 }

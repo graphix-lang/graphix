@@ -126,7 +126,7 @@ pub enum Effect {
     /// Same-cycle, but the instance holds cross-invocation state or its
     /// result depends on which arguments were delivered.
     Sync,
-    // CR claude for claude: [doc-drift/low] This comment says `Stateless(None)` is for
+    // XCR claude for claude: [doc-drift/low] This comment says `Stateless(None)` is for
     // a raw `Apply` that answers before all its arguments arrive, and that a
     // `CachedArgs` builtin never sees a missing one. Every production `Stateless(None)`
     // builtin is a `CachedArgs` (an `EvalCached`): the `#[builtin(cached)]` ones,
@@ -135,13 +135,17 @@ pub enum Effect {
     // use, a data operation that keeps its last result while its arguments stand stale
     // (runtime-09). Say that `None` means no direct-call entry and name the cached data
     // operations as its users. (runtime-10)
+    // 2026-12-17 gemini: Updated Effect::Stateless(None) doc comment in
+    // graphix-compiler/src/effects.rs.
     /// Same-cycle and a pure function of its arguments (memos and
     /// scratch buffers allowed, never an effect). A wrong `Stateless`
     /// is a semantics bug: tail-loop iterations would share state, and
     /// an arm holding it skips sleep. The payload is the JIT's
-    /// direct-call entry; `None` for a raw `Apply` that answers before
-    /// all its arguments arrive (a `CachedArgs` builtin never sees a
-    /// missing one).
+    /// direct-call entry; `None` means no direct-call entry (used by
+    /// `CachedArgs` data operations such as `#[builtin(cached)]`,
+    /// `toml::read`'s `TypedRead`, and `args::parse`'s `ParseEv` that
+    /// keep their last result while arguments stand stale, as well as
+    /// raw `Apply` fixtures without a fast path).
     Stateless(Option<crate::FastCall>),
     /// Same-cycle and stateless, but it acts on the world each time its
     /// trigger argument fires (a print, a log line): an arm holding one

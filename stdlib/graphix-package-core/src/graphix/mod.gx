@@ -31,8 +31,6 @@ let throttle = |#rate = duration:0.5s, v| 'core_throttle;
 
 let map_values = |m: Map<'k, 'v>| -> Array<'v> 'core_map_values;
 let list_to_array = |l: List<'a>| -> Array<'a> 'core_list_to_array;
-let map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> ('k2, 'v2) throws 'e| -> Map<'k2, 'v2> throws 'e 'map_map;
-let filter_map_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> [`Keep(('k2, 'v2)), null] throws 'e| -> Map<'k2, 'v2> throws 'e 'map_filter_map;
 let filter_entries = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e| -> Map<'k, 'v> throws 'e 'map_filter;
 let fold_entries = |m: Map<'k, 'v>, init: 'b, f: fn(acc: 'b, k: 'k, v: 'v) -> 'b throws 'e| -> 'b throws 'e 'map_fold;
 let find_entry = |m: Map<'k, 'v>, f: fn(k: 'k, v: 'v) -> bool throws 'e| -> Option<('k, 'v)> throws 'e 'map_find;
@@ -55,12 +53,9 @@ impl Collection for Array<'_> {
 
 impl<'k: Ordered> Collection for Map<'k, '_> {
     let fold = |m, init, f| fold_entries(m, init, |acc, _, v| f(acc, v));
-    let filter_map = |m, f| filter_map_entries(m, |k, v| select f(v) {
-        null as _ => null,
-        `Keep(r) => `Keep((k, r))
-    });
+    let filter_map = |m, f| 'map_filter_map_vals;
     let flat_map = |m, f| flat_map_entries(m, |_, v| f(v));
-    let map = |m, f| map_entries(m, |k, v| (k, f(v)));
+    let map = |m, f| 'map_map_vals;
     let filter = |m, f| filter_entries(m, |_, v| f(v));
     let find = |m, f| select find_entry(m, |_, v| f(v)) {
         null as _ => null,

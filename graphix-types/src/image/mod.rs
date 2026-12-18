@@ -23,7 +23,9 @@ use crate::{
     typ::{
         FnType, MapType, ResolvedRef, TVar, Type,
         fntyp::LambdaIds,
-        tvar::{CellLock, CellRef, TCell, TVarId},
+        tvar::{
+            CellLock, CellRef, TCell, TVarId, TVarImage, current_task, fresh_cell_id,
+        },
     },
 };
 use ahash::AHashMap;
@@ -220,6 +222,7 @@ pub struct ImageEncoder {
     origins: Table<usize, Arc<Origin>>,
     tvars: Table<usize, TVar>,
     cells: Table<usize, CellRef>,
+    frozen_cells: Table<usize, GcSlice<Type>>,
     /// Expressions by the address of the session's clone
     /// ([`expr_key`]).
     pub(crate) exprs: Table<usize>,
@@ -289,6 +292,13 @@ impl ImageEncoder {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct FrozenCell {
+    cell_id: usize,
+    constraints: GcSlice<Type>,
+}
+
 /// A decoded object in its ordinal's slot of the store.
 #[doc(hidden)]
 pub enum Obj {
@@ -298,6 +308,7 @@ pub enum Obj {
     Origin(Arc<Origin>),
     TVar(TVar),
     Cell(CellRef),
+    FrozenCell(FrozenCell),
     Expr(Box<Expr>),
     Type(Type),
     FnType(Box<FnType>),
@@ -348,6 +359,7 @@ object!(Resolved, Resolved);
 object!(Arc<Origin>, Origin);
 object!(TVar, TVar);
 object!(CellRef, Cell);
+object!(FrozenCell, FrozenCell);
 object!(box Expr, Expr);
 object!(Type, Type);
 object!(box FnType, FnType);
@@ -722,7 +734,7 @@ pub(crate) fn is_decoding() -> bool {
 
 /// A type reference's write-once resolution cell, shared by every
 /// rebuild of the reference (`TypeRef::with_params`).
-pub(crate) type RefCell = Arc<Mutex<crate::typ::Resolution>>;
+pub(crate) type RefCell = Arc<std::sync::OnceLock<crate::typ::Resolution>>;
 
 /// A typedef's definition, held by its `TypeDef` and weakly by every
 /// cell naming it: an object by identity, so all of them decode to one.
@@ -777,10 +789,10 @@ enum CellState {
 
 fn cell_state(cell: &RefCell) -> CellState {
     use crate::typ::Resolution;
-    match &*cell.lock() {
-        Resolution::Open => CellState::Empty,
-        Resolution::Trait(id) => CellState::Trait(*id),
-        Resolution::Def(_, w) => match w.upgrade() {
+    match cell.get() {
+        None => CellState::Empty,
+        Some(Resolution::Trait(id)) => CellState::Trait(*id),
+        Some(Resolution::Def(_, w)) => match w.upgrade() {
             Some(r) => CellState::Live(r),
             None => CellState::Dead,
         },
@@ -825,7 +837,7 @@ pub(crate) fn refcell_decode(buf: &mut impl Buf) -> Result<RefCell, PackError> {
             // Entered before its contents: the definition can reach this
             // cell again.
             use crate::typ::{Resolution, TraitId};
-            let cell: RefCell = Arc::new(Mutex::new(Resolution::Open));
+            let cell: RefCell = Arc::new(std::sync::OnceLock::new());
             if !enter(Obj::RefCell(cell.clone()))? {
                 return Err(PackError::InvalidFormat);
             }
@@ -836,15 +848,15 @@ pub(crate) fn refcell_decode(buf: &mut impl Buf) -> Result<RefCell, PackError> {
                 CELL_EMPTY => {}
                 CELL_LIVE => {
                     let (id, w) = resolved_decode_weak(sub)?;
-                    *cell.lock() = Resolution::Def(id, w);
+                    let _ = cell.set(Resolution::Def(id, w));
                 }
                 CELL_DEAD => {
-                    *cell.lock() =
-                        Resolution::Def(crate::typ::TypeDefId::new(), Weak::new());
+                    let _ = cell
+                        .set(Resolution::Def(crate::typ::TypeDefId::new(), Weak::new()));
                 }
                 CELL_TRAIT => {
-                    *cell.lock() =
-                        Resolution::Trait(TraitId::from_inner(u64::decode(sub)?))
+                    let _ = cell
+                        .set(Resolution::Trait(TraitId::from_inner(u64::decode(sub)?)));
                 }
                 _ => return Err(PackError::UnknownTag),
             }
@@ -1665,12 +1677,34 @@ pub(crate) fn tvar_encode(tv: &TVar, buf: &mut impl BufMut) -> Result<(), PackEr
         |k| (*k, tv.clone()),
         |e| &mut e.tvars,
         buf,
-        |buf| {
-            let (id, cell) = tv.parts();
-            tv.name.encode(buf)?;
-            id.encode(buf)?;
-            cell_encode(&cell, buf)
+        |buf| match tv.image_parts() {
+            TVarImage::Cell(id, cell) => {
+                0u8.encode(buf)?;
+                tv.name.encode(buf)?;
+                id.encode(buf)?;
+                cell_encode(&cell, buf)
+            }
+            TVarImage::Frozen { id, cell_id, constraints } => {
+                1u8.encode(buf)?;
+                tv.name.encode(buf)?;
+                id.encode(buf)?;
+                frozen_cell_encode(cell_id, constraints, buf)
+            }
         },
+    )
+}
+
+fn frozen_cell_encode(
+    cell_id: usize,
+    constraints: &GcSlice<Type>,
+    buf: &mut impl BufMut,
+) -> Result<(), PackError> {
+    object_encode(
+        &cell_id,
+        |k| (*k, constraints.clone()),
+        |e| &mut e.frozen_cells,
+        buf,
+        |buf| slice_encode(constraints, buf),
     )
 }
 
@@ -1741,21 +1775,54 @@ pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
     shared_decode(
         buf,
         built::<TVar>,
-        |sub| {
-            let name = Pack::decode(sub)?;
-            let id = TVarId::decode(sub)?;
-            // Entered over a placeholder before its cell: the cell's
-            // bound type or a constraint can reach this wrapper.
-            let tv = TVar::from_parts_placeholder(name, id);
-            if !enter(Obj::TVar(tv.clone()))? {
-                return Err(PackError::InvalidFormat);
+        |sub| match u8::decode(sub)? {
+            0 => {
+                let name = Pack::decode(sub)?;
+                let id = TVarId::decode(sub)?;
+                // Entered over a placeholder before its cell: the cell's
+                // bound type or a constraint can reach this wrapper.
+                let tv = TVar::from_parts_placeholder(name, id);
+                if !enter(Obj::TVar(tv.clone()))? {
+                    return Err(PackError::InvalidFormat);
+                }
+                let cell = cell_decode(sub)?;
+                tv.init_cell(cell);
+                Ok(tv)
             }
-            let cell = cell_decode(sub)?;
-            tv.write().cell = cell;
-            Ok(tv)
+            1 => {
+                let name = Pack::decode(sub)?;
+                let id = TVarId::decode(sub)?;
+                let fc = frozen_cell_decode(sub)?;
+                let tv = TVar::from_frozen(
+                    name,
+                    id,
+                    fc.cell_id,
+                    current_task(),
+                    fc.constraints,
+                );
+                if !enter(Obj::TVar(tv.clone()))? {
+                    return Err(PackError::InvalidFormat);
+                }
+                Ok(tv)
+            }
+            _ => Err(PackError::InvalidFormat),
         },
         |b| tvar_decode(b),
         unknown_tag,
+    )
+}
+
+fn frozen_cell_decode(buf: &mut impl Buf) -> Result<FrozenCell, PackError> {
+    object_decode(
+        buf,
+        |sub| {
+            let constraints: Vec<Type> = Pack::decode(sub)?;
+            Ok(FrozenCell {
+                cell_id: fresh_cell_id(),
+                constraints: GcSlice::from_iter(constraints),
+            })
+        },
+        |b| frozen_cell_decode(b),
     )
 }
 

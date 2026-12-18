@@ -382,8 +382,9 @@ ok {"a" => 1}
 Unchecked `+ - *` wrap; integer `/` by zero and `MIN / -1` bottom, and
 `x % -1` is 0 (both engines report the failure on stderr, once); checked
 (`+?` …) returns `[T, Error<`ArithError(string)>]`. `$` and a
-handler-less `?` report fired error operands. A guard reports wherever its
-arm's pattern admits the value, whichever arm takes it; a constant error in
+handler-less `?` report fired error operands. A guard runs and reports
+only when the arm chain reaches it (no earlier arm claimed the value)
+and its arm's pattern admits the value; a constant error in
 an arm entered after the program's first cycle never reports.
 `&&`/`||` are strict
 (`false && ⊥ = ⊥`). A comparison takes two operands where one's type

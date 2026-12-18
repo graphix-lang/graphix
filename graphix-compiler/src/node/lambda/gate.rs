@@ -330,7 +330,7 @@ pub(super) fn capture_names(
 /// each default compiles in the def's scope and must fit its parameter.
 /// Against a declared tvar it must fit the tvar's constraints, not the
 /// variable, since a default is allowed to instantiate the variable at
-/// a site that omits the argument (`CallSite::check_omitted_defaults`).
+/// a site that omits the argument (`callsite::defaults`).
 /// A default whose type holds an enclosing definition's declared
 /// variable fits its parameter whole: a call instantiates no variable of
 /// the definitions around it, and an omitting site outside them sees

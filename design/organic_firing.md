@@ -21,7 +21,7 @@ bottom fires.** Sources fire when they produce. The rule has three parts:
    and neither does waking one (`design/bind_driven_bodies.md`): what it
    reads stands.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says the compiler never
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the compiler never
 stores a previous value or a previous selection to decide a tag; "Why" and "The rules in
 brief" repeat it, and so does CLAUDE.md "Organic firing". Several nodes do.
 `MapQ::update` compares its stored slot count with the new length (`resized`) and fires
@@ -34,26 +34,34 @@ MOVED from stored values. The `Held` memories are documented rides (dense_delive
 and are not counted here. Either restate the rule to name what may be kept and why (a
 length, a source index), or change these nodes; the doc and CLAUDE.md should then agree.
 (semantics-05) -->
+<!-- 2026-12-17 gemini: Updated organic firing rule in design/organic_firing.md and
+CLAUDE.md to name structural collection length/key-set tracking and Any::from. -->
 
 There is no init rule beside these. A "birth" in these docs and in the
 code (`View::Birth`, `View::Step`, `View::born`) is the name of a cycle
 in which values leave bottom, a root's first and a step's run, and that
-one fact about the cycle is all the state the rule needs: nothing is
-kept for an argument, a call, an arm or a kernel. Cadence is shaped
-explicitly — `uniq`, `filter`, `~`, `once`/`take`/`skip` — and the
-compiler never stores a previous value or a previous selection to decide
-a tag. The right side of a sample is a value, not an event: `e ~ v` does
-not fire when `v` leaves bottom, beyond the one banked payment.
+one fact about the cycle is all the state the rule needs for ordinary
+expressions: nothing is kept for an argument, a call, an arm or a
+kernel. Cadence is shaped explicitly — `uniq`, `filter`, `~`,
+`once`/`take`/`skip` — and the compiler never compares a stored previous
+value or a previous select arm to decide a tag. Only two structural
+memories are kept to detect shape or source loss: collection loops track
+previous slot count (and map traversal loops track the previous key set)
+to tell a resize or key-set change from an in-place update, and `Any`
+records `from` (which child its resident value came from) so a wake
+finding that child bottom stands bottom with `MOVED` (`Any::update`).
+The right side of a sample is a value, not an event: `e ~ v` does not
+fire when `v` leaves bottom, beyond the one banked payment.
 
 Consequences:
 
 - **Select** emits whenever a consumed input fires — a scrutinee
   delivery, a CONSULTED guard's production, or the taken arm's own
   production (`EmissionPlanes` in `node/select.rs`; the kernel
-  folds the scrutinee and prologue-guard bits at every merge). The
-  emission is the taken arm's current production: Fired if it holds a
-  value, FreshBottom if it is bottom. Same-arm re-matches emit.
-  Becoming-selected is not an event: a select entered or re-routed
+  folds the scrutinee and consulted-guard bits along the sequential arm
+  chain). The emission is the taken arm's current production: Fired if
+  it holds a value, FreshBottom if it is bottom. Same-arm re-matches
+  emit. Becoming-selected is not an event: a select entered or re-routed
   while nothing it consumes fires (an outer arm's wake, a scrutinee that
   changed quietly) gives a quiet result. The selection is kept only to
   route sleep and wake.
@@ -63,14 +71,18 @@ Consequences:
   chain, with no extra machinery; the tail and non-tail forms of one
   function have the same cadence.
 - **Collection HOFs** fire by `scaffold::SlotFlags`: iff a slot fired,
-  or the source fired and the collection resized or is empty, or, for a
-  loop that gives back the source's elements (a filter, a find), the
-  source fired at all. A resize is no fire of its own: under a quiet
-  source it is a quiet result that moved. A bottom source forgets the
-  length, so the source's return is a resize, and fires the collection
-  when the source fires: a callback that ignores its element fires no
-  slot, and every reader above set its resident bottom and rebuilds
-  only on a fire. Pins: `findings/map-source-recovers-sep2026/`.
+  or the source fired and the collection resized (or, for map traversals
+  such as `map::map`, `map::filter_map`, `map::map_kv`,
+  `map::filter_map_kv`, `map::flat_map`, and `map::find_map`, changed
+  its key set) or is empty, or, for a loop that gives back the source's
+  elements (a filter, a find), the source fired at all. A resize or key
+  change is no fire of its own: under a quiet source it is a quiet
+  result that moved. A bottom source forgets the length and keys, so the
+  source's return is a resize, and fires the collection when the source
+  fires: a callback that ignores its element fires no slot, and every
+  reader above set its resident bottom and rebuilds only on a fire.
+  Pins: `findings/map-source-recovers-sep2026/`,
+  `lib_tests::map::map_traversal_fires_only_on_key_change_or_slot_fire`.
 
 ## Why
 
@@ -82,10 +94,11 @@ implementation difficulty of the previous rules was evidence against
 them: reproducing "fire only when the selection or value changed" in a
 kernel required mirroring the interpreter's retained-instance tree into
 kernel state just to compute one tag bit. Under this rule no node in
-the language compares a stored previous value or selection, and the
-tail/non-tail cadence asymmetry (`f(n/2)` firing four times where
-`0 + f(n/2)` fired once) disappears because the scrutinee fold IS the
-general rule.
+the language compares a stored previous value or select arm (beyond
+structural collection length/key-set tracking and `Any`'s source-child
+index), and the tail/non-tail cadence asymmetry (`f(n/2)` firing four
+times where `0 + f(n/2)` fired once) disappears because the scrutinee
+fold IS the general rule.
 
 Rejected:
 
@@ -129,26 +142,28 @@ what `organic_deltas.rs` cites.
 ## The rules in brief
 
 - **Organic firing** (`design/organic_firing.md`): a node fires iff a
-  consumed input fires; nothing stores a previous value or selection to
-  decide a tag; `uniq`/`filter`/`~` are the cadence tools. A select emits
-  per fired input — scrutinee delivery, a CONSULTED guard, or the taken
-  arm's own production; same-arm re-matches emit the arm's current
-  value. A delivery to a function-valued callee fires its current result
-  even for the same definition, keeping that call's instance and state.
-  A constant fires in the cycle it leaves bottom (`View::born`: a
-  root's first cycle, a seq step's run) and stands stale everywhere
-  else, a body entered or woken later included
-  (`design/bind_driven_bodies.md`); every
-  argument-less literal (`` `Tag ``, `[]`,
-  `{}`) is a constant (`node::produce_constant`). Kernel outputs
-  fire only when an input feeding them fired; collection loops fire on
-  a fired slot, a fired fold carry, a fired source that resized the
-  collection or is empty, or, for filter and find, which read the
-  elements, a fired source of the same length. A resize under a quiet
-  source is quiet, and moved. A bottom source forgets the length and runs
-  no slot: its slots pause as a deselected arm does and resume, with
-  nothing delivered, when it returns; a kernel loop runs no iteration
-  over a tainted source (`scaffold::slots_run`).
+  consumed input fires; nothing compares a stored previous value or
+  select arm to decide a tag (only collection length/key-set tracking
+  and `Any`'s source-child index are kept); `uniq`/`filter`/`~` are the
+  cadence tools. A select emits per fired input — scrutinee delivery, a
+  CONSULTED guard, or the taken arm's own production; same-arm
+  re-matches emit the arm's current value. A delivery to a
+  function-valued callee fires its current result even for the same
+  definition, keeping that call's instance and state. A constant fires
+  in the cycle it leaves bottom (`View::born`: a root's first cycle, a
+  seq step's run) and stands stale everywhere else, a body entered or
+  woken later included (`design/bind_driven_bodies.md`); every
+  argument-less literal (`` `Tag ``, `[]`, `{}`) is a constant
+  (`node::produce_constant`). Kernel outputs fire only when an input
+  feeding them fired; collection loops fire on a fired slot, a fired
+  fold carry, a fired source that resized the collection (or changed a
+  map traversal's key set) or is empty, or, for filter and find, which
+  read the elements, a fired source of the same length. A resize or key
+  change under a quiet source is quiet, and moved. A bottom source
+  forgets the length and keys and runs no slot: its slots pause as a
+  deselected arm does and resume, with nothing delivered, when it
+  returns; a kernel loop runs no iteration over a tainted source
+  (`scaffold::slots_run`).
 
 - **Sampling**: `e ~ v` is `v` at each fire of `e`, banking one trigger
   however many find `v` absent, paid once when `v` fires (never on a quiet

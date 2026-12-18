@@ -5,7 +5,7 @@ Pins: `stdlib/graphix-tests/src/lib_tests/net.rs` (`net_rpc0`, `net_subscribe_ar
 
 ## The rule
 
-`graphix-compiler` and `graphix-rt` depend only on netidx's VALUE layer
+`graphix-compiler` (including its `rt` module) depends only on netidx's VALUE layer
 (`netidx-core` for `Path`/Pack/`atomic_id`, `netidx-value` for `Value`
 and `Type`). The networking crates appear only in stdlib packages —
 `graphix-package-sys` owns netidx end to end. A runtime that never
@@ -33,7 +33,7 @@ a package's factory shares state with its builtins.
 
 **`NetState` in `ctx.libstate`** (`graphix-package-sys/src/netstate.rs`)
 is the whole `sys::net` surface over the generic conduits every package
-already has (`Rt::watch_var`, `spawn_var`, `CustomBuiltinType` events):
+already has (`GXRt::watch_var` / `RtView::watch_var`, `spawn_var`, `CustomBuiltinType` events):
 
 - one subscription pump draining each `subscribe` `Reader`'s own netidx
   updates channel (`NetState::subscribe`) into `(BindId, Value)` batches;

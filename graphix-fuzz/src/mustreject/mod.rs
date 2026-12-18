@@ -1,7 +1,9 @@
-// CR claude for claude: [doc-drift/low] This module doc lists the families up to 19
+// XCR claude for claude: [doc-drift/low] This module doc lists the families up to 19
 // (abstract `Cast` violations). `Family` has two more, `AbstractWholeCapture` and
 // `PartialStructAny`, which must_reject.md documents as families 20 and 21. Add them,
 // or point at `Family` in place of the list. (runtime-57)
+// 2026-12-17 gemini: Added families 20 (AbstractWholeCapture) and 21
+// (PartialStructAny) to graphix-fuzz/src/mustreject/mod.rs module doc.
 
 //! Must-reject mutation (`design/must_reject.md`): take a program the
 //! checker accepts and its checked types, apply ONE mutation a rule says
@@ -14,7 +16,10 @@
 //! param), 14 (contravariant/invariant typedef subtyping), 15 (`?` over
 //! unguarded rigid variables without `NoError`), 16 (trait-bound type
 //! arguments), 17 (alias orphan/coherence bypass), 18 (non-contractive
-//! and expansive forward typedefs), and 19 (abstract `Cast` violations).
+//! and expansive forward typedefs), 19 (abstract `Cast` violations),
+//! 20 (whole-expression capture of an abstract value, `AbstractWholeCapture`),
+//! and 21 (partial struct annotation against `Any`, `PartialStructAny`);
+//! see [`Family`] for the exhaustive list.
 
 mod flow;
 mod rules;

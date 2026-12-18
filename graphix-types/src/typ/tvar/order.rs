@@ -24,6 +24,9 @@ fn reaches_no_open_cell(
     seen: &mut AddrSet,
     walked: &mut Vec<CellRef>,
 ) -> bool {
+    if t.is_tvar_free() {
+        return true;
+    }
     ensure_sufficient(|| {
         if let Some(node) = node_addr(t)
             && !seen.insert(node)
@@ -35,23 +38,29 @@ fn reaches_no_open_cell(
                 r.params.iter().all(|p| reaches_no_open_cell(p, epoch, seen, walked))
             }
             Type::TVar(tv) => {
-                let cell = tv.cell();
-                if !seen.insert(cell.addr()) {
+                let addr = tv.cell_addr();
+                if !seen.insert(addr) {
                     return true;
                 }
-                let (binding, cons, below) = {
-                    let c = cell.read();
-                    match &c.binding {
-                        None => return false,
-                        Some(_) if c.ground == epoch => return true,
-                        Some(b) => (
-                            b.clone(),
-                            SmallVec::<[Type; 1]>::from(c.above.all()),
-                            c.lower.clone(),
-                        ),
-                    }
+                if !tv.is_bound() {
+                    return false;
+                }
+                if tv.ground_now() {
+                    return true;
+                }
+                let (binding, cons, below) = match tv.peek(|c| match &c.binding {
+                    None => Err(false),
+                    Some(_) if c.ground == epoch => Err(true),
+                    Some(b) => Ok((
+                        b.clone(),
+                        SmallVec::<[Type; 1]>::from(c.above.all()),
+                        c.lower.clone(),
+                    )),
+                }) {
+                    Ok(v) => v,
+                    Err(done) => return done,
                 };
-                walked.push(cell);
+                walked.push(tv.cell());
                 reaches_no_open_cell(&binding, epoch, seen, walked)
                     && cons
                         .iter()
@@ -81,12 +90,13 @@ fn mark_ground(cells: &mut Vec<CellRef>, epoch: u64) {
     }
 }
 
-fn mark_one_ground(cell: &CellRef, epoch: u64) {
+fn mark_one_ground(cell: &CellLock, epoch: u64) {
     let mut c = cell.lock.write();
     if c.binding.is_some() && c.ground < epoch {
         c.ground = epoch;
         c.kept = Kept::default();
         c.of_binding = None;
+        cell.set_ground(epoch);
     }
 }
 
@@ -98,7 +108,7 @@ pub(super) enum Ground {
     /// [`TVar::ground_verdict`] keeps only what found nothing.
     Kept(bool),
     /// Ground, its binding not judged so.
-    Unjudged { cell: CellRef, binding: Type, epoch: u64 },
+    Unjudged { binding: Type, epoch: u64 },
 }
 
 /// Keep judgment `j` of `cell`'s ground binding, made at `epoch`, while
@@ -224,7 +234,10 @@ impl ReachOrder {
 }
 
 pub(in crate::typ) fn would_cycle_inner(cell: &CellLock, t: &Type) -> bool {
-    let mut walk = CycleWalk::new(cell, false);
+    if t.is_tvar_free() {
+        return false;
+    }
+    let mut walk = CycleWalk::new(cell.addr(), Some(cell), false);
     let found = walk.go(t, Toward::Any, false).is_break();
     if !found {
         walk.number()
@@ -232,21 +245,35 @@ pub(in crate::typ) fn would_cycle_inner(cell: &CellLock, t: &Type) -> bool {
     found
 }
 
+pub(in crate::typ) fn would_cycle_tv(tv: &TVar, t: &Type) -> bool {
+    if t.is_tvar_free() {
+        return false;
+    }
+    if let Some((cell_id, _)) = tv.frozen_parts() {
+        let mut walk = CycleWalk::new(cell_id, None, false);
+        let found = walk.go(t, Toward::Any, false).is_break();
+        if !found {
+            walk.number()
+        }
+        return found;
+    }
+    tv.with_cell(|c| would_cycle_inner(c, t))
+}
+
 /// Whether every cell `t` holds, read through its structure but not into
 /// a cell, is bound and proved ground at `epoch`; a node in `seen` was
 /// read already.
 fn parts_ground(t: &Type, epoch: u64, seen: &mut AddrSet) -> bool {
+    if t.is_tvar_free() {
+        return true;
+    }
     if let Some(node) = node_addr(t)
         && !seen.insert(node)
     {
         return true;
     }
     ensure_sufficient(|| match t {
-        Type::TVar(tv) => {
-            let c = tv.cell();
-            let c = c.read();
-            c.binding.is_some() && c.ground == epoch
-        }
+        Type::TVar(tv) => tv.ground_at(epoch),
         Type::Ref(r) => r.params.iter().all(|p| parts_ground(p, epoch, seen)),
         t => t
             .try_for_each_child(&mut |c| match parts_ground(c, epoch, seen) {
@@ -262,29 +289,34 @@ fn parts_ground(t: &Type, epoch: u64, seen: &mut AddrSet) -> bool {
 /// the bottom up is proved one link at a time, never walked again.
 pub(crate) fn prove_ground_by_parts(v: &TVar) {
     let epoch = ground_epoch();
-    let cell = v.cell();
-    let (binding, cons, below) = {
-        let c = cell.read();
-        match &c.binding {
-            None => return,
-            Some(_) if c.ground == epoch => return,
-            Some(b) => {
-                (b.clone(), SmallVec::<[Type; 1]>::from(c.above.all()), c.lower.clone())
-            }
+    if !v.is_bound() || v.ground_at(epoch) {
+        return;
+    }
+    let Some((binding, cons, below)) = v.peek(|c| match &c.binding {
+        None => None,
+        Some(_) if c.ground == epoch => None,
+        Some(b) => {
+            Some((b.clone(), SmallVec::<[Type; 1]>::from(c.above.all()), c.lower.clone()))
         }
+    }) else {
+        return;
     };
     let mut seen = LPooled::take();
     let ground = parts_ground(&binding, epoch, &mut seen)
         && cons.iter().chain(below.iter()).all(|t| parts_ground(t, epoch, &mut seen));
     if ground && ground_epoch() == epoch {
-        mark_one_ground(&cell, epoch)
+        v.with_cell(|cell| mark_one_ground(cell, epoch));
     }
 }
 
 /// [`would_cycle_inner`] toward the open cell `cell`: false at once
 /// for a type that reaches no open cell, which its bound cells remember,
 /// so a chain of bound cells is walked once however many cells ask.
+#[cfg(test)]
 pub(in crate::typ) fn would_cycle_open(cell: &CellLock, t: &Type) -> bool {
+    if t.is_tvar_free() {
+        return false;
+    }
     let epoch = ground_epoch();
     let mut walked: LPooled<Vec<CellRef>> = LPooled::take();
     if reaches_no_open_cell(t, epoch, &mut LPooled::take(), &mut walked) {
@@ -292,6 +324,19 @@ pub(in crate::typ) fn would_cycle_open(cell: &CellLock, t: &Type) -> bool {
         return false;
     }
     would_cycle_inner(cell, t)
+}
+
+pub(in crate::typ) fn would_cycle_open_tv(tv: &TVar, t: &Type) -> bool {
+    if t.is_tvar_free() {
+        return false;
+    }
+    let epoch = ground_epoch();
+    let mut walked: LPooled<Vec<CellRef>> = LPooled::take();
+    if reaches_no_open_cell(t, epoch, &mut LPooled::take(), &mut walked) {
+        mark_ground(&mut walked, epoch);
+        return false;
+    }
+    would_cycle_tv(tv, t)
 }
 
 /// How a type reaches a cell ([`cycle_toward`]).
@@ -347,15 +392,15 @@ impl Toward {
 
 /// How `t` reaches the cell at `addr` by the edges `toward` takes, a
 /// constructor path over a bare one.
-pub(in crate::typ) fn cycle_toward(
-    cell: &CellLock,
+pub(in crate::typ) fn cycle_toward_tv(
+    tv: &TVar,
     t: &Type,
     toward: Toward,
 ) -> Option<Cycle> {
-    if !would_cycle_inner(cell, t) {
+    if !would_cycle_tv(tv, t) {
         return None;
     }
-    let mut walk = CycleWalk::new(cell, true);
+    let mut walk = CycleWalk::new(tv.cell_addr(), None, true);
     match walk.go(t, toward, false) {
         ControlFlow::Break(()) => Some(Cycle::Constructor),
         ControlFlow::Continue(()) => walk.bare.then_some(Cycle::Bare),
@@ -430,12 +475,12 @@ struct CycleWalk<'a> {
 }
 
 impl<'a> CycleWalk<'a> {
-    fn new(cell: &'a CellLock, track: bool) -> Self {
+    fn new(addr: usize, cell: Option<&'a CellLock>, track: bool) -> Self {
         let visits = match track {
-            false => Visits::Once(LPooled::take(), Numbering::toward(Some(cell))),
+            false => Visits::Once(LPooled::take(), Numbering::toward(cell)),
             true => Visits::PerState(LPooled::take()),
         };
-        Self { addr: cell.addr(), visits, bare: false }
+        Self { addr, visits, bare: false }
     }
 
     fn tracking(&self) -> bool {
@@ -469,6 +514,9 @@ impl<'a> CycleWalk<'a> {
     }
 
     fn go(&mut self, t: &Type, toward: Toward, under: bool) -> ControlFlow<()> {
+        if t.is_tvar_free() {
+            return ControlFlow::Continue(());
+        }
         ensure_sufficient(|| {
             let node = node_addr(t);
             if let Some(node) = node
@@ -527,8 +575,7 @@ impl<'a> CycleWalk<'a> {
     }
 
     fn cell(&mut self, tv: &TVar, toward: Toward, under: bool) -> ControlFlow<()> {
-        let cell = tv.cell();
-        let cell_addr = cell.addr();
+        let cell_addr = tv.cell_addr();
         if cell_addr == self.addr {
             if under || !self.tracking() {
                 return ControlFlow::Break(());
@@ -541,10 +588,14 @@ impl<'a> CycleWalk<'a> {
         }
         #[cfg(test)]
         CYCLE_CELLS.with(|n| n.set(n.get() + 1));
-        let (edges, place) = {
-            let c = cell.read();
-            (toward.edges(&c), c.place())
-        };
+        if let Some((_, constraints)) = tv.frozen_parts() {
+            if matches!(toward, Toward::Any | Toward::Above) {
+                constraints.iter().try_for_each(|c| self.go(c, toward, under))?;
+            }
+            self.leave();
+            return ControlFlow::Continue(());
+        }
+        let (edges, place) = tv.peek(|c| (toward.edges(c), c.place()));
         // whether the cell's number stands, and it may then reach the target
         let stands = match (&mut self.visits, &place) {
             (Visits::Once(_, numbering), Some(place)) => {
@@ -559,7 +610,7 @@ impl<'a> CycleWalk<'a> {
         if stands.is_none()
             && let Visits::Once(_, numbering) = &mut self.visits
         {
-            numbering.walked.push((cell, place))
+            numbering.walked.push((tv.cell(), place))
         }
         ControlFlow::Continue(())
     }

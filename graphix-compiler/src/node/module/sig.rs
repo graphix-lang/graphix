@@ -248,6 +248,10 @@ fn bind_sig_item(
             if let Type::Fn(ft) = &typ {
                 ft.generalize(0)
             }
+            let typ = match &typ {
+                Type::Fn(_) => typ.freeze_scheme(),
+                _ => typ,
+            };
             if ctx.env.ide.is_lsp() {
                 typ.record_ide_refs(&ctx.env, &scope.lexical);
             }

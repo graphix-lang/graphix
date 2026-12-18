@@ -2,7 +2,7 @@
 
 Status: as built, by the check by bounds.
 Code: `graphix-types/src/typ/bounds/select.rs` (the routing), `graphix-compiler/src/node/select.rs`
-(`check_by_bounds`), `node/pattern.rs` (a pattern as the solver's `Pat`).
+(`check_by_bounds`), `node/pattern/` (a pattern as the solver's `Pat`).
 Pins: `stdlib/graphix-tests/src/lang/select.rs`, `select_undecided.rs`.
 The model in one paragraph, and the rules beside the other typing rules:
 `design/tvar_constraints.md`. The author's view: `ide/skills/graphix-lang/select.md`.

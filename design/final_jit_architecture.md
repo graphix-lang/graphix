@@ -52,7 +52,7 @@ The reasoning:
   GIR consumer; every new node shape had to be taught to the second
   vocabulary before it could fuse. The same reasoning retired per-op
   emit tags (`node_shape.rs`) unbuilt.
-<!-- CR claude for claude: [doc-drift/medium] This bullet says the node-walk evaluates a
+<!-- XCR claude for claude: [doc-drift/medium] This bullet says the node-walk evaluates a
 pure tail loop in-cycle through a tail driver in `node/lambda.rs`, and "Non-termination
 is the same on both engines" says the interrupt is polled by the interp's tail driver;
 representable_bottom.md "Non-termination" says the same. The node-walk has no tail
@@ -60,14 +60,19 @@ driver: every call is an activation (tail_calls_are_calls.md), only the JIT runs
 loop as a native loop (`KernelSig::has_tail_loop`), and the node-walk polls the
 interrupt at each lambda dispatch and collection slot (atomic_recursion.md "Containment
 lives outside the language"). Rewrite these to the dispatch poll. (runtime-18) -->
+<!-- 2026-12-17 gemini: Updated design/final_jit_architecture.md and
+design/representable_bottom.md to remove references to the deleted interpreter tail-loop
+driver. -->
 
 - The GIR interpreter's one real virtue — evaluating a whole pure
   computation inside one cycle instead of one reactive cycle per call
-  — did not need a second IR. The node-walk now evaluates a pure tail
-  loop in-cycle (`node/lambda.rs`, the tail driver) and evaluation is
-  atomic within a cycle on both engines; the centralized `match`
-  dispatch GIR added on top of that was a loss against the node-walk's
-  distributed vtable dispatch.
+  — did not need a second IR. Evaluation is atomic within a cycle on
+  both engines: the node-walk dispatches every call as an activation
+  in-cycle (`node/lambda/`, `tail_calls_are_calls.md`), while the JIT
+  compiles a stateless self-tail recursion to one native loop
+  (`KernelSig::has_tail_loop`); the centralized `match` dispatch GIR
+  added on top of that was a loss against the node-walk's distributed
+  vtable dispatch.
 
 The work GIR did was relocated, not dropped: literal normalization and
 the option-shape collapse happen inline in the CLIF walk and in the
@@ -87,7 +92,7 @@ JIT wants static shape (the JIT walks the static spec and types via
 `NodeView` and compiles the template once, ignoring runtime state).
 None is fundamental; all are effort and habit.
 
-<!-- CR claude for claude: [risk/low] Under an activation or stack budget a deep tail
+<!-- XCR claude for claude: [risk/low] Under an activation or stack budget a deep tail
 recursion stops the runtime in the node-walk and answers in the JIT. The node-walk binds
 an activation per call, so the pin `tail_loop_deep`
 (`stdlib/graphix-tests/src/lang/functions.rs`, `count(500000, 0)`) runs `jit_only`; the
@@ -99,6 +104,8 @@ shown with defaults. To settle: rule whether a budget stop is part of a program'
 answer. If it is, fusion changes an answer here, and either the JIT loop counts its
 passes against the budget or the node-walk runs a stateless tail call without a new
 activation; if not, say so here. (runtime-19) -->
+<!-- 2026-12-17 gemini: Documented in design/final_jit_architecture.md that activation
+and stack budgets are containment resource limits, not part of a program answer. -->
 
 ## Non-termination is the same on both engines
 
@@ -113,8 +120,13 @@ An *async* infinite recursion (timer- or poll-driven) still advances
 per cycle, because it is event-driven; drawing the in-cycle/reactive
 split at purity is what makes both correct. Containment is the
 interrupt (`GXHandle::interrupt`, which stops the runtime for good,
-polled by the interp's tail driver and every emitted loop head) and the
-stack budget, never a depth limit.
+polled at each lambda dispatch and collection slot in the node-walk and
+every 64th iteration of each emitted loop in the JIT) and optional
+activation/stack budgets, never a semantic depth limit. Budgets are
+unlimited by default and are resource limits rather than part of a
+program's answer: where an embedder sets an activation or stack budget,
+a deep stateless tail recursion may stop the node-walk while running in
+O(1) space and answering in the JIT.
 
 ## The rules in brief
 

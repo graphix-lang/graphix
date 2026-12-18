@@ -64,4 +64,4 @@ The registration image cache is keyed by the executable's GNU build-id
 note; a PE executable has none and is keyed by its COFF link stamp and
 length (`graphix-shell/src/cache.rs`). An entry that fails to decode is
 discarded with a warning and the session compiles cold
-(`graphix-rt/src/gx.rs`): a cache is never fatal.
+(`graphix-compiler/src/rt/gx.rs`): a cache is never fatal.

@@ -9,7 +9,7 @@ Pins: `lang/functions.rs` (`tail_stateful_per_iteration`,
 `string_invariant_tail_loop`, `fn_formal_two_callbacks`,
 `fn_formal_rebound`, `fn_formal_forwarded`, `cps_wrapper_recursion`,
 `open_return_callee_in_callback`, `deep_nontail_recursion_completes`),
-`graphix-fuzz/src/lib.rs` (`jit_deep_nontail_probe`), `lang/attributes.rs`
+`graphix-fuzz/src/test/` (`jit_deep_nontail_probe`), `lang/attributes.rs`
 `tail_recursive_stateful`, `lang/errors.rs` (`catch_per_activation`,
 `catch_in_callee_stays_in_callee`, `catch_through_call`),
 `lang/collection.rs`, `lang/select.rs`
@@ -174,7 +174,7 @@ per-iteration answer is the consistent one.
 
 ## 2. Mechanism — the interpreter needs no new driver
 
-The non-tail dispatch path (`node/lambda.rs`, the body update under
+The non-tail dispatch path (`node/lambda/`, the body update under
 `ensure_sufficient`) IS the per-iteration driver:
 
 - **Activation = a retained instance per level.** Slot identity is
@@ -193,10 +193,11 @@ The non-tail dispatch path (`node/lambda.rs`, the body update under
 time is a lazy bind: `CallSite::bind` typechecks the new instance and
 its call sites defer their terminal settles, which a compile drains at
 the statement boundary. A run-time bind has none, so it runs in a
-settle frame of its own and settles it when the typecheck ends
-(`node::with_runtime_settles`); an undrained frame kept every fresh
-activation's signature cells alive, so a recursion that shrank and
-regrew grew without bound. Leak witnesses: `regrown-recursion`,
+runtime-bind frame of its own and settles it when the typecheck ends
+(`node::as_runtime_bind`, entering a fresh `InTask` at `Level::TOP` and
+a fresh settle frame); an undrained frame kept every fresh activation's
+signature cells alive, so a recursion that shrank and regrew grew
+without bound. Leak witnesses: `regrown-recursion`,
 `regrown-tail-recursion`; `leakcheck` also bounds the node-walk's own
 slope.
 
@@ -208,10 +209,17 @@ re-descent would make a per-depth `count(e)` depend on the loop's depth
 history — unpredictable, and inconsistent with MapQ, whose regrown
 slots are fresh. Built as a scoped `node::deselecting_arm` flag, set only
 while `Select::update` sleeps an arm it actively DESELECTS (a genuine
-shrink, not a whole-recursion pause), under which a recursive-edge
+shrink, not a whole-recursion pause), under which a recursive
 `CallSite::sleep` deletes its callee (cascading) instead of retaining
 it; cleared on crossing a callee body (`GXLambda::sleep`) so a
 whole-recursion pause and external calls in the deselected arm retain.
+A call site is recognized as recursive both statically (`is_recursive_edge`
+on SCCs in `analysis::tail_loops`) and dynamically at run time
+(`is_runtime_recursive`, marked via `ExecCtx::with_active_call` whenever
+an active lambda call chain re-enters a lambda across at least one
+non-static call site, covering variable recursion, dynamic mutual
+recursion, closure-argument recursion, and collection-callback recursion
+while keeping static nested higher-order calls paused).
 Sleep is still pause for arms that PERSIST — an arm is a fixed position
 (pause/resume), a recursion depth is a transient invocation
 (delete/fresh). The JIT twin is `FusedKernel::update`'s reclaim of
@@ -223,6 +231,12 @@ fresh, its formals fire when their arguments do, and what it captures
 stands stale (`bind_driven_bodies.md`). No callee is kept across a
 shrink, pure or not. Pins:
 `lang::functions::rec_shrink_deletes_unreached_depths`,
+`rec_variable_shrink_deletes_unreached_depths`,
+`rec_mutual_static_shrink_deletes_unreached_depths`,
+`rec_mutual_dynamic_shrink_deletes_unreached_depths`,
+`rec_closure_arg_shrink_deletes_unreached_depths`,
+`rec_collection_callback_shrink_deletes_unreached_depths`,
+`static_nested_hof_pauses_not_deletes`,
 `rec_pure_depth_swing_answers_each_cycle`,
 `rec_regrown_depth_reads_its_capture_as_it_stands`.
 
@@ -243,7 +257,7 @@ its site blocks, so `f(n - 1, acc + max(n))` fuses and answers the same
 on both engines (`tail_stateful_scalar`). A body that is stateless
 loops by rebind-and-jump over one set of slots.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says one shared predicate
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says one shared predicate
 decides which lambdas loop so both engines agree, and lists four conditions. Only fusion
 reads it: `tail_loop()` is read by `fusion/lowering.rs` (`sig.has_tail_loop`) and
 `analysis/tail_loops.rs`, and the node-walk dispatches every call as an activation
@@ -252,29 +266,43 @@ reads it: `tail_loop()` is read by `fusion/lowering.rs` (`sig.has_tail_loop`) an
 not loop (`NoLoop::Memory`). The doc comment on `tail_loop_blocker` makes the same
 two-engine claim ("the interpreter's `tail_loop` gate"). Say the predicate gates the
 JIT's native loop alone, and list all five conditions. (runtime-20) -->
+<!-- 2026-12-17 gemini: Updated design/recursive_activations.md and tail_loop_blocker
+doc comment in fusion/lowering.rs to state it gates JIT native loops alone and list all
+five conditions including site_memory. -->
 
-**Which lambdas loop is ONE shared predicate** (`tail_loop_blocker`,
-`fusion/lowering.rs`), so both engines agree: the body references its
-own binding, every formal is positional with no varargs, every
-LOOP-CARRIED formal is a kernel-encodable kind (scalars in registers,
-composite pointers and two-word Values and Strings via the clone/drop
-protocol — every kernel `ParamKind`), and the body has a self tail call.
+**Which lambdas loop in the JIT is decided by one predicate**
+(`tail_loop_blocker`, `fusion/lowering.rs`, read by `analysis/tail_loops.rs`
+to set `GXLambda::tail_loop` and by `fusion/lowering.rs` to set
+`sig.has_tail_loop`; the node-walk dispatches every call as an activation,
+`tail_calls_are_calls.md`). Besides the stateless/Sync gate in
+`analysis/tail_loops.rs` (`LambdaFacts::is_pure`), `tail_loop_blocker`
+checks five structural conditions:
+1. the body references its own binding (`self_bind`);
+2. the function has no variadic formal (`vargs.is_none()`);
+3. every loop-carried formal has a kernel-encodable kind (scalars in
+   registers, composite pointers, and two-word Values and Strings via
+   the clone/drop protocol — every kernel `ParamKind`; `NoLoop::Formals`);
+4. the body contains a self-call in tail position (`body_has_self_tail_call`);
+5. the body holds no per-site memory (`site_memory`: a collection loop's
+   words, a non-tail self-call's block root, a cycle through another
+   function, or a callee holding any of those; `NoLoop::Memory`) that a
+   native loop's passes would share where activations each hold their own.
+
 An INVARIANT formal — passed unchanged by every self-call
 (`invariant_formals`) — is never rebound, so even an fn-typed one
 loops: it drops out of the kernel signature (`KernelSig::skipped_args`,
 the fn-capture precedent — its body uses are statically resolved calls)
 and `emit_self_tail_call` rebinds by explicit slot index, skipping
-invariant slots. Collapse is unobservable for a stateless body, so
-what the lockstep protects is space parity, not semantics. Two
-prerequisites fell out of the skip: the kernel cache key carries a
-RESOLUTION FINGERPRINT (`FnResolutions` — per static lambda call site
-the callee's LambdaId plus each forwarded fn-typed arg's resolution),
-because a kernel bakes its instance's callback resolutions as CLIF
-calls and two sites agreeing on every type can still resolve different
-callbacks; and the premat wiring's synthetic Refs resolve by BindId
-alone in the emitter (`JitEnv::lookup_id`). A collection-bodied lambda
-refuses `build_lambda_kernel` explicitly — its sites inline the
-scaffold.
+invariant slots. Collapse is unobservable for a stateless body, so the
+node-walk and the JIT loop answer the same. Two prerequisites fell out
+of the skip: the kernel cache key carries a RESOLUTION FINGERPRINT
+(`FnResolutions` — per static lambda call site the callee's LambdaId
+plus each forwarded fn-typed arg's resolution), because a kernel bakes
+its instance's callback resolutions as CLIF calls and two sites agreeing
+on every type can still resolve different callbacks; and the premat
+wiring's synthetic Refs resolve by BindId alone in the emitter
+(`JitEnv::lookup_id`). A collection-bodied lambda refuses
+`build_lambda_kernel` explicitly — its sites inline the scaffold.
 
 ## 4. Depth is bounded by memory, not a counter
 

@@ -1576,12 +1576,8 @@ impl Update for Bind {
             if tag.is_bottom() {
                 self.pattern.ids(&mut |id| {
                     if !held.contains(&id) {
-                        let differs = birth_quiet
-                            && ctx
-                                .rt
-                                .store_get(&id)
-                                .is_some_and(|(old, _)| !old.tag().is_bottom());
-                        let tv = TagValue::tagged(Value::Null, tag.moved_if(differs));
+                        let prior = birth_quiet && ctx.rt.store_get(&id).is_some();
+                        let tv = TagValue::tagged(Value::Null, tag.moved_if(prior));
                         ctx.deliver(id, tv, Notify::Roots)
                     }
                 });
@@ -1589,13 +1585,10 @@ impl Update for Bind {
                 let v = tv.value_cloned();
                 self.pattern.bind(&v, &mut |id, v| {
                     if !held.contains(&id) {
-                        let differs = birth_quiet
-                            && ctx.rt.store_get(&id).is_some_and(|(old, _)| {
-                                old.tag().is_bottom() || old.with_value(|ov| ov != &v)
-                            });
+                        let prior = birth_quiet && ctx.rt.store_get(&id).is_some();
                         ctx.deliver(
                             id,
-                            TagValue::tagged(v, tag.moved_if(differs)),
+                            TagValue::tagged(v, tag.moved_if(prior)),
                             Notify::Roots,
                         )
                     }

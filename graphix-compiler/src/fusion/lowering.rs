@@ -2108,13 +2108,15 @@ fn region_capture_slots(
     Ok(out)
 }
 
-/// The reason `g` cannot run as a structural tail loop (`None` when it
-/// can), shared by the JIT's native-loop gate and the interpreter's
-/// `tail_loop` gate so both backends loop the same lambdas. A loop
-/// requires `g` to be self-recursive through `self_bind`, take no
-/// variadic, carry only kernel-encodable loop-carried formals, and place
-/// a self-call in tail position. Not sync-gated; the interpreter's
-/// `analyze` adds that gate.
+/// The reason `g` cannot run as a native JIT tail loop (`None` when it
+/// can), read by `analysis/tail_loops.rs` to set `GXLambda::tail_loop`
+/// and by `fusion/lowering.rs` (`sig.has_tail_loop`). The node-walk
+/// dispatches every call as an activation (`design/tail_calls_are_calls.md`).
+/// A native loop requires five structural conditions (in addition to
+/// `LambdaFacts::is_pure`, checked by `analysis/tail_loops.rs`): `g`
+/// references `self_bind`, takes no variadic, carries only kernel-encodable
+/// loop-carried formals, places a self-call in tail position, and holds no
+/// per-site memory (`site_memory`).
 pub(crate) fn tail_loop_blocker(
     g: &GXLambda,
     self_bind: BindId,

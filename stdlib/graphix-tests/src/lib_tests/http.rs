@@ -22,7 +22,7 @@ run!(http_round_trip, r#"{
     text(resp.body)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 run!(https_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
@@ -46,7 +46,7 @@ run!(https_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     text(resp.body)
 }}"#) }, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A client that connects and never speaks holds only its own handshake:
 // a request beside it answers at once, well inside the handshake timeout.
@@ -73,7 +73,7 @@ run!(https_beside_a_silent_client, { let cd = crate::lib_tests::cert_dir(); form
     text(resp.body)
 }}"#) }, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "hello GET")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A #ca_cert holding no certificate is refused, never a client that
 // trusts nothing.
@@ -193,7 +193,7 @@ run!(http_raising_handler_then_good, r#"{
     "[r1.status] [r2.status] [text(r2.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "500 200 hi bob")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A handler with no value for a request leaves it unanswered; once its
 // client gives up, its connection is let go and the next request is
@@ -235,7 +235,7 @@ run!(http_abandoned_request_dropped_when_its_client_leaves, r#"{
     sys::time::after_idle(duration:300.ms, out)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "error")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // The instance of a request whose client gave up is deleted: its timer
 // stops ticking, so the program goes idle and answers. One left running
@@ -257,7 +257,7 @@ run!(http_abandoned_request_instance_stops, r#"{
     sys::time::after_idle(duration:300.ms, (out, ticks)).0
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "error")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A request whose instance raises is answered 500, and a concurrent one
 // whose instance answers gets its own page.
@@ -277,7 +277,7 @@ run!(http_raises_answer_their_own_requests, r#"{
     "[a.status] [b.status] [text(b.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "500 200 /b")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // Concurrent requests each get their own instance's answer.
 run!(http_concurrent_requests_pair, r#"{
@@ -295,7 +295,7 @@ run!(http_concurrent_requests_pair, r#"{
     "[text(a.body)] [text(b.body)] [text(c.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "page /a page /b page /c")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A fire the request did not cause (a shared counter's write) answers
 // nothing: each sequential request gets its own page.
@@ -316,7 +316,7 @@ run!(http_sequential_requests_pair, r#"{
     "[text(a.body)] [text(b.body)] [text(c.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "page /a page /b page /c")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A reply that waits on an async value is sent when the value arrives.
 run!(http_async_handler_answers, r#"{
@@ -332,7 +332,7 @@ run!(http_async_handler_answers, r#"{
     "[r.status] [text(r.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "200 GET p /a")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A restart on the same address keeps the socket: the port is the same and
 // the restarted server answers.
@@ -354,7 +354,7 @@ run!(http_restart_same_address, r#"{
     "[once(addr) == addr2] [text(r2.body)]"
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "true ok /b")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A body over #max_body is answered 413 without reaching the handler.
 run!(http_max_body, r#"{
@@ -386,7 +386,7 @@ run!(http_raw_body, r#"{
     Read::read_all(back.body)$ == bytes:/+7/7g==
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // rest::post sends JSON headers, the bearer and the body.
 run!(http_rest_post, r#"{
@@ -534,7 +534,7 @@ run!(http_500_body_is_generic, r#"{
     (a.status, text(a.body))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"[u16:500, "Internal Server Error"]"#)
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A reply's body that reads is sent as it is read, with no length
 // declared, and the client reads it as a stream: here a line at a time.
@@ -572,7 +572,7 @@ run!(http_a_reply_streams_a_reader_of_its_own, r#"{
     buffer::to_string_lossy(Read::read_all(r.body)$)
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "read three bytes at a time")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A handler's instance is deleted once its streamed reply has been sent:
 // its timer stops ticking, so the program goes idle and answers. One left
@@ -592,7 +592,7 @@ run!(http_a_streamed_reply_lets_its_instance_go, r#"{
     sys::time::after_idle(duration:300.ms, (out, ticks)).0
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::String(s)) if &**s == "a streamed reply")
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A client's #max_body bounds a response's body: a read past it is an
 // error, whether the server declares the body's length or sends it as it
@@ -681,7 +681,7 @@ run!(http_a_reply_of_two_reader_types, r#"{
     (text(a.body), text(b.body))
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(v) if v.to_string() == r#"["from a cursor", "from a reader of its own"]"#)
-}; FuseExpect::None);
+}; FuseExpect::Jit);
 
 // A request's body that reads is sent as it is read, a stream of the
 // runtime's and a reader written in Graphix alike.

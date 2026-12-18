@@ -838,6 +838,7 @@ pub(crate) fn emit_map_kind(
     body: &Node,
     elements: Elements,
     flavor: Flavor,
+    keep_keys: bool,
 ) -> Result<Option<CompiledExpr>> {
     let Some(bindable) = elements.bindable() else { return Ok(None) };
     let Some(output_type) = kernel_abi::freeze_for_abi_normalized(body.typ()) else {
@@ -855,11 +856,17 @@ pub(crate) fn emit_map_kind(
             &elements.elems(&bindable),
             &output_type,
             output_source,
+            keep_keys,
             sites,
             |cx| body.emit_clif(cx),
         )?;
         let taint = [src_disc, flags.slot_taint(cx)];
-        Ok((flavor.emit_result(cx, ptr, &output_type, &taint)?, flags))
+        let res = if keep_keys {
+            flavor.emit_elements(cx, ptr, &taint)?
+        } else {
+            flavor.emit_result(cx, ptr, &output_type, &taint)?
+        };
+        Ok((res, flags))
     })
 }
 
@@ -894,6 +901,7 @@ pub(crate) fn emit_filter_map_kind(
     body: &Node,
     elements: Elements,
     flavor: Flavor,
+    keep_keys: bool,
 ) -> Result<Option<CompiledExpr>> {
     let Some(output_type) = kernel_abi::freeze_for_abi_normalized(body.typ()) else {
         return Ok(None);
@@ -914,11 +922,17 @@ pub(crate) fn emit_filter_map_kind(
             src,
             &elements.elems(&bindable),
             output_source,
+            keep_keys,
             sites,
             |cx| body.emit_clif(cx),
         )?;
         let taint = [src_disc, flags.slot_taint(cx)];
-        Ok((flavor.emit_result(cx, ptr, &kept, &taint)?, flags))
+        let res = if keep_keys {
+            flavor.emit_elements(cx, ptr, &taint)?
+        } else {
+            flavor.emit_result(cx, ptr, &kept, &taint)?
+        };
+        Ok((res, flags))
     })
 }
 

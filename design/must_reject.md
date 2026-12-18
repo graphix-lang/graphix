@@ -2,7 +2,7 @@
 
 Status: BUILT (2026-09-25): the type map (`Ide::expr_types`,
 `GXHandle::check_with_types`), the right-site check, every family
-(`graphix-fuzz/src/mustreject.rs`, run by every typemorph subject), the
+(`graphix-fuzz/src/mustreject/`, run by every typemorph subject), the
 labeled/optional generation and its typemorph transforms. Each family
 says what of it is built; what it lists as open is not.
 Pins: `graphix-fuzz` `must_reject_families_are_refused_where_their_rules_say`;
@@ -101,7 +101,7 @@ instance may reach it, so the other use's argument is refused:
 `let` of a block whose value is a lambda, a generalized binding or a
 field or tuple read of one generalizes (Generalization, "Generic only
 where a binding names it", in `tvar_constraints.md`); a select's arms
-are not seen through (CR holder-block-select-01). Right site: the
+are not seen through. Right site: the
 definition, or the statement of any use up to the second of the two:
 every use shares the written binding's cells, so the checker refuses at
 whichever conflicts first, a use the map gives no primitive first
@@ -193,7 +193,7 @@ and under an arithmetic operator whose other operand reads a binding
 something writes, every statement that names that binding: the operands are
 one type, so the literal's type reaches the binding's other readers, and a
 select over it refuses the value where the select stands
-(`mustreject.rs::written_readers`).
+(`mustreject/rules.rs::written_readers`).
 A comparison is no consumer: one operand's type holding the other's
 suffices, and the widened operand holds the literal's. One hop is built
 (see Hops). A
@@ -254,7 +254,7 @@ parameter holds, nor the bound of one a parameter holds, nor a payload
 bounds from below (a type-directed read's `'b: Concrete` target such as
 `str::parse` or `json::read`, `sys::exit`'s result, `db::tree`'s key and
 value): no argument decides that part of the result, so its first use does
-(`mustreject.rs::open_return`). The same judgment of an open value
+(`mustreject/rules.rs::open_return`). The same judgment of an open value
 (`open_init`) skips family 3's argument, the hop's `let`, family 5's
 scrutinee, 9 (b)'s referent and family 11's value. Right site:
 both ways, the `let` and every later statement that reads or writes `v`,
@@ -460,7 +460,7 @@ any top-level `type`. Mutation: wrap the recursive parameter argument in
 expansive cycle (`type Tm__0<'a> = [`Tm__N, `Tm__C(Tm__1<Array<'a>>)]; type
 Tm__1<'b> = Tm__0<'b>`) into `sig` for (b) or beside the `type` for (c).
 Rule: `Type::reaches_unguarded` (`typ/mod.rs`), `typ::expansive`
-(`typ/expansive.rs`), and `bind_sig_item` (`node/module.rs`) follow filled
+(`typ/expansive.rs`), and `bind_sig_item` (`node/module/`) follow filled
 `TypeRef` cells and recheck pending forward typedefs in blocks and `sig`s,
 refusing unguarded self-recursion ("refers back to itself") and growing
 recursive parameters ("grows its parameter"). Right site: the mutated
@@ -476,7 +476,7 @@ single primitive type `T` with disjoint primitive `U`. Mutation: insert
 Tm__0<'a> = Abstract<'a>` with `impl Cast for Tm__0<U> {}` ONLY, wrap `v`
 as `Tm__0<T>`, and cast it to `Tm__0<U>` or `[Tm__0<U>, null]` (or declare
 `impl Cast for Tm__0<fn(T) -> U> {}`). Rule: `target_admits_abstract` and
-`uncastable_source` (`typ/cast.rs`) require matching type parameters (no
+`uncastable_source` (`typ/cast/`) require matching type parameters (no
 cross-instantiation `Cast` bypass: "has no Cast implementation"), and
 `Impl::compile` (`node/traits.rs`) instantiates parameterized abstract
 representations before rejecting functions/references ("its representation

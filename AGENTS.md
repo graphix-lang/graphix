@@ -245,7 +245,7 @@ Rust workspace:
   fusion/JIT, and the runtime (`rt`: executes node graphs on a thread of
   its own, driven through `GXHandle`, plus the debugger's service
   `rt::debug`); re-exports graphix-types' modules (`graphix_compiler::
-  {expr, typ, env}`). Entry point `compile()` in `lib.rs`.
+  {expr, typ, env}`). Entry point `compile()` in `input.rs` (re-exported by `lib.rs`).
 - **graphix-package**: package manager (loading, vendoring, standalone
   builds). **graphix-derive**: proc macros (`defpackage!`, `#[builtin]`).
 - **graphix-shell**: REPL and CLI; the binary is `graphix`.
@@ -339,8 +339,10 @@ off-topic failure is discussed with Eric before it is fixed.
   predicate pins the value exactly and a refusal names its message
   (`testing::refused`). `interp` also fails unless the check alone refuses
   exactly when the build does. `FuseExpect::{Jit, None}` asserts WHETHER
-  the build fuses anything, both ways (a run-time bind fuses later);
-  `#[native]` asserts that an expression does. Details:
+  the build fuses anything in debug builds (`cfg(debug_assertions)`), both
+  ways (a run-time bind fuses later); `#[native]` asserts that an
+  expression does. `; jit_only` runs only the fused modes; `run!` prunes
+  for real in `jit`/`par` and audits skips in `interp`/`jit_par`. Details:
   `design/testing.md`.
 - **graphix-fuzz** (`design/graphix_fuzz.md`): node-walk vs JIT with a
   per-cycle trace oracle, cold and warm images, forked against serial,
@@ -365,7 +367,9 @@ The long form is `design/architecture.md`, and each subsystem's own doc.
 **Pipeline.** Parse (`graphix-types/src/expr/parser/`, recursive descent
 by hand) → `Expr` AST with positions → compile (`node/compiler.rs`) →
 `Node` graph → typecheck (`typecheck0`/`typecheck1` on every node) →
-fuse (`fusion/`). The check is typecheck0, which relates types as bounds
+analysis (`analysis::analyze`: effect inference, recursion marking,
+seq/fork planning, `#[parallel]` and def assertions) → fuse (`fusion/`).
+The check is typecheck0, which relates types as bounds
 (`typ/bounds/`), and its end, which fixes every cell, before typecheck1
 elaborates; `--check` and the language server run it alone. **Elaboration refusing what the check
 accepted is a type-system bug** (`GRAPHIX_ELAB_AUDIT` reports it). An
@@ -407,9 +411,10 @@ asserts (debug) that nothing is left.
 
 **Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned
 tasks and watch channels. Event processing is batched: all simultaneous
-events form one `Event` delivered in one cycle; several writes to one
-variable in a cycle queue for the next, except a level's
-(`GXRt::set_level`). A production is delivered through `ExecCtx::deliver`,
+events form one `Event` delivered in one cycle; multiple writes to one
+variable in a cycle deliver one per cycle in order over subsequent cycles,
+and a level write (`GXRt::set_level`) replaces a waiting write only when
+that write is also a level (`Via::Level`). A production is delivered through `ExecCtx::deliver`,
 and a reader the walk has already passed takes a fire alone next cycle, so
 none runs twice in a cycle (`design/dense_delivery.md`). Every write marks
 its readers' boundaries (`design/walk_pruning.md`): publish through
@@ -514,8 +519,10 @@ node graph IS the IR — there is no parallel typed IR
   bottom re-delivers `StaleBottom` and never re-fires consumers; bottomness
   ORs over consumed productions.
 - **Organic firing** (`design/organic_firing.md`): a node fires iff a
-  consumed input fires; nothing stores a previous value or selection to
-  decide a tag; `uniq`/`filter`/`~` are the cadence tools. Every value is
+  consumed input fires; nothing compares a stored previous value or
+  select arm to decide a tag (only collection length/key-set tracking
+  and `Any`'s source-child index are kept); `uniq`/`filter`/`~` are the
+  cadence tools. Every value is
   bottom before its program's first cycle and a value that leaves bottom
   fires, so a constant fires once, in a birth (a root's first cycle, a seq
   step's run), and stands stale everywhere else. There is no init rule
@@ -525,8 +532,9 @@ node graph IS the IR — there is no parallel typed IR
   event, and neither is waking one. Nothing fires in a body but its binds
   (a pattern bind, a slot's element, a formal) and the captures that fire
   while it runs. Nothing is kept for a body that does not run: no catch-up,
-  no first-entry constants, in either engine. A guard runs wherever its
-  arm's pattern admits the value and sleeps otherwise.
+  no first-entry constants, in either engine. Guards run sequentially in
+  arm order: `Select` stops at the first matching arm and sleeps guards
+  below it (and any guard whose arm's pattern does not admit the value).
 - **Bottom scrutinee ⇒ bottom select.** No stored-selection ride of any
   kind; `hold` on the scrutinee is the tool. Arms are consulted top-down,
   structure then guard; a consulted guard whose channel is bottom makes the
@@ -623,7 +631,7 @@ are in the docs named here.
   over at each fire of one event and runs live between. A start is a
   birth: new state, constants fire, and what it reads fires with the
   value that stands, so a capture in it is a level. It lowers to a call
-  whose instance is built again at each fire (`CallSite::fresh`), never
+  whose instance is built again at each fire (`SiteKind::Fresh`), never
   reset in place.
 - **`seq` / `seqq`** (`design/seq_blocks.md`): a machine node
   (`node/seq_machine.rs`), every statement a step; a step sees the world as
@@ -666,8 +674,9 @@ outlives the session that set it. The service is
 hooks `graphix-compiler/src/rt/gx/debug.rs`, and what it asks of the node graph
 rides `Update::refs` (`graphix-compiler/src/seek.rs`). A debugger that
 changes what a program computes is a bug. It reads a type only as a
-snapshot made on the runtime's thread (`gx::debug::Named`): a type's
-cells go with the instance that made them.
+snapshot made on the runtime's thread (`gx::debug::Named`,
+`Type::snapshot`), keeping session threads off live cycle-collected
+inference cells.
 
 `TRACE` (`set_trace`, `with_trace(enable, spec, f)`, `tdbg!`) scopes
 compiler tracing to one expression — the stdlib typechecks on every

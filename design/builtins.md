@@ -45,7 +45,7 @@ any kind, the other's where a binding writes none (`sig::agreed`).
 **What a build read is what every binding has.** `sig::<name>::BUILT`
 records the kinds (`arg::Built`), `#[builtin]` hands it to the builtin
 (`BuiltIn::BUILT`, through `EvalCached::BUILT`), and where a binding of
-the builtin compiles (`node/lambda.rs`) `Built::admits` refuses one
+the builtin compiles (`node/lambda/`) `Built::admits` refuses one
 whose parameter its reader does not read, whose result its answer is
 not, or with another count of parameters: a trait impl whose trait was
 not the one the build took, another package's binding under a signature

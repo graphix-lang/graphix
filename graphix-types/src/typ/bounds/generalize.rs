@@ -548,11 +548,12 @@ impl Solving {
             }
             if !drop_idx.is_empty() {
                 let mut cur = 0usize;
-                let cell = p.cell();
-                cell.write().above.retain_all(|_| {
-                    let keep = !drop_idx.contains(&cur);
-                    cur += 1;
-                    keep
+                p.with_cell(|cell| {
+                    cell.write().above.retain_all(|_| {
+                        let keep = !drop_idx.contains(&cur);
+                        cur += 1;
+                        keep
+                    });
                 });
             }
         }
@@ -2026,26 +2027,23 @@ impl Solving {
                 }
                 out
             });
-            {
-                let cell = a.cell();
-                cell.write().above.set(a_declared, new_upper);
-            }
+            a.with_cell(|cell| cell.write().above.set(a_declared, new_upper));
             {
                 let new_from = (aa != ba).then(|| a.clone());
-                let cell = b.cell();
-                let mut w = cell.write();
-                if let Some(nl) = new_lower {
-                    w.lower = nl;
-                }
-                if let Some(k) = w.solving.as_mut() {
-                    if let Some(nf) = new_feeders {
-                        k.feeders = nf;
+                b.with_cell(|cell| {
+                    let mut w = cell.write();
+                    if let Some(nl) = new_lower {
+                        w.lower = nl;
                     }
-                    k.replace_from(ma, new_from);
-                }
+                    if let Some(k) = w.solving.as_mut() {
+                        if let Some(nf) = new_feeders {
+                            k.feeders = nf;
+                        }
+                        k.replace_from(ma, new_from);
+                    }
+                });
             }
-            {
-                let cell = m.cell();
+            m.with_cell(|cell| {
                 let mut w = cell.write();
                 w.lower.clear();
                 w.above.set(std::iter::empty(), std::iter::empty());
@@ -2055,7 +2053,7 @@ impl Solving {
                     k.from_addrs = None;
                 }
                 w.set_binding(Some(Type::TVar(a.clone())));
-            }
+            });
             contracted.push(m.clone());
         }
         if !contracted.is_empty() {
@@ -2076,8 +2074,7 @@ impl Solving {
                 }
             }
             if cur.cell_addr() != first_addr {
-                let cell = m.cell();
-                cell.write().set_binding(Some(Type::TVar(cur)));
+                m.with_cell(|cell| cell.write().set_binding(Some(Type::TVar(cur))));
             }
         }
     }
@@ -2341,17 +2338,21 @@ impl Solving {
                 || new_decl.is_some()
                 || new_upper.is_some()
             {
-                let cell = v.cell();
-                let mut w = cell.write();
-                if let Some(nb) = new_binding {
-                    w.set_binding(Some(nb));
-                }
-                if let Some(nl) = new_lower {
-                    w.lower = nl;
-                }
-                if new_decl.is_some() || new_upper.is_some() {
-                    w.above.set(new_decl.unwrap_or(declared), new_upper.unwrap_or(upper));
-                }
+                v.with_cell(|cell| {
+                    let mut w = cell.write();
+                    if let Some(nb) = new_binding {
+                        w.set_binding(Some(nb));
+                    }
+                    if let Some(nl) = new_lower {
+                        w.lower = nl;
+                    }
+                    if new_decl.is_some() || new_upper.is_some() {
+                        w.above.set(
+                            new_decl.unwrap_or(declared),
+                            new_upper.unwrap_or(upper),
+                        );
+                    }
+                });
             }
         }
         rewrite_collapsed(t, &collapse, &mut memo)
@@ -2421,10 +2422,11 @@ impl Solving {
                 let nu = self.normalize_use_for_cell(env, &v, u)?;
                 normalized.push((nu, met, made));
             }
-            let cell = v.cell();
-            if let Some(k) = cell.write().solving.as_mut() {
-                k.uses = normalized;
-            }
+            v.with_cell(|cell| {
+                if let Some(k) = cell.write().solving.as_mut() {
+                    k.uses = normalized;
+                }
+            });
         }
         Ok(())
     }

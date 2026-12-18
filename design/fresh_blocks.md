@@ -127,7 +127,7 @@ fresh let (a, b) = e { a + b }
 (|#frv| { let (a, b) = #frv; a + b })(e)
 ```
 
-The call site carries the rest (`CallSite::fresh`, `node/callsite.rs`).
+The call site carries the rest (`SiteKind::Fresh`, `node/callsite/`).
 It never binds statically. It holds no instance until its argument fires
 with a value, and at each such fire it binds its function again
 (`rebind` under `renew`), which deletes the instance it held and builds

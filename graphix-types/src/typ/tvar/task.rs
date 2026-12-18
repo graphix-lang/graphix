@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::CHAIN_STEPS;
 use super::{
-    CellRef, Level, TCell, TVar,
+    CellFact, Level, TCell, TVar,
     decl::{DECLARED, Declared},
 };
 use crate::{
@@ -19,7 +19,7 @@ use std::{
     cell::RefCell,
     mem,
     ops::{Deref, DerefMut},
-    sync::atomic::{self, AtomicUsize},
+    sync::atomic::{self, AtomicU8, AtomicU64, AtomicUsize},
 };
 
 thread_local! {
@@ -53,16 +53,61 @@ pub(super) fn count_write() -> u64 {
 static CELL_IDS: AtomicUsize = AtomicUsize::new(7);
 
 #[inline]
-fn next_cell_id() -> usize {
+pub(crate) fn next_cell_id() -> usize {
     CELL_IDS.fetch_add(8, atomic::Ordering::Relaxed)
 }
 
+const STATE_BOUND: u8 = 1 << 0;
+const STATE_RIGID: u8 = 1 << 1;
+const STATE_CLOSED: u8 = 1 << 2;
+const STATE_SETTLED: u8 = 1 << 3;
+const STATE_DEMANDED: u8 = 1 << 4;
+const STATE_BOTTOM_FED: u8 = 1 << 5;
+const STATE_LEVEL_GENERIC: u8 = 1 << 6;
+const STATE_LEVEL_TOP: u8 = 1 << 7;
+
+#[inline]
+fn encode_state(c: &TCell) -> u8 {
+    let mut s = 0u8;
+    if c.binding.is_some() {
+        s |= STATE_BOUND;
+    }
+    if c.rigid_gates > 0 {
+        s |= STATE_RIGID;
+    }
+    if c.facts.contains(CellFact::Closed) {
+        s |= STATE_CLOSED;
+    }
+    if c.facts.contains(CellFact::Settled) {
+        s |= STATE_SETTLED;
+    }
+    if c.facts.contains(CellFact::Demanded) {
+        s |= STATE_DEMANDED;
+    }
+    if c.facts.contains(CellFact::BottomFed) {
+        s |= STATE_BOTTOM_FED;
+    }
+    match c.level {
+        Level::Generic => s |= STATE_LEVEL_GENERIC,
+        Level::Top => s |= STATE_LEVEL_TOP,
+        Level::Def { .. } | Level::Written => (),
+    }
+    s
+}
+
 /// A cell's lock: each write counts toward [`cell_writes`] and takes the
-/// cell's [`Place`], whatever it changes.
+/// cell's [`Place`], whatever it changes. Lock-free mirrors (`task`,
+/// `ground`, `state`) answer common queries without acquiring the rwlock.
 #[derive(Debug, Trace)]
 #[trace(cyclic)]
 pub struct CellLock {
     id: usize,
+    #[trace(ignore)]
+    task: TaskId,
+    #[trace(ignore)]
+    ground: AtomicU64,
+    #[trace(ignore)]
+    state: AtomicU8,
     pub(super) lock: GcRwLock<TCell>,
 }
 
@@ -73,8 +118,16 @@ impl Default for CellLock {
 }
 
 pub(crate) struct CellWriteGuard<'a> {
-    id: usize,
+    lock: &'a CellLock,
     guard: GcRwLockWriteGuard<'a, TCell>,
+}
+
+impl Drop for CellWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Runs before `self.guard` drops and releases the write lock.
+        self.lock.sync_state(&self.guard);
+    }
 }
 
 impl Deref for CellWriteGuard<'_> {
@@ -95,7 +148,87 @@ impl DerefMut for CellWriteGuard<'_> {
 
 impl CellLock {
     pub(crate) fn new(cell: TCell) -> Self {
-        Self { id: next_cell_id(), lock: GcRwLock::new(cell) }
+        let task = cell.task;
+        let ground = if cell.binding.is_some() { cell.ground } else { 0 };
+        let state = encode_state(&cell);
+        Self {
+            id: next_cell_id(),
+            task,
+            ground: AtomicU64::new(ground),
+            state: AtomicU8::new(state),
+            lock: GcRwLock::new(cell),
+        }
+    }
+
+    #[inline]
+    fn sync_state(&self, c: &TCell) {
+        self.state.store(encode_state(c), atomic::Ordering::Release);
+        self.ground.store(
+            if c.binding.is_some() { c.ground } else { 0 },
+            atomic::Ordering::Release,
+        );
+    }
+
+    #[inline]
+    pub(super) fn set_ground(&self, epoch: u64) {
+        self.ground.store(epoch, atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn ground_at(&self, epoch: u64) -> bool {
+        self.ground.load(atomic::Ordering::Acquire) == epoch
+    }
+
+    #[inline]
+    pub(super) fn is_bound(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & STATE_BOUND) != 0
+    }
+
+    #[inline]
+    pub(super) fn is_open(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & (STATE_BOUND | STATE_RIGID)) == 0
+    }
+
+    #[inline]
+    pub(super) fn is_rigid_cell(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & STATE_RIGID) != 0
+    }
+
+    #[inline]
+    pub(super) fn is_closed(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & (STATE_CLOSED | STATE_SETTLED)) != 0
+    }
+
+    #[inline]
+    pub(super) fn is_settled(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & STATE_SETTLED) != 0
+    }
+
+    #[inline]
+    pub(super) fn is_demanded(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & STATE_DEMANDED) != 0
+    }
+
+    #[inline]
+    pub(super) fn bottom_fed(&self) -> bool {
+        (self.state.load(atomic::Ordering::Acquire) & STATE_BOTTOM_FED) != 0
+    }
+
+    #[inline]
+    pub(super) fn earlier_task(&self) -> bool {
+        self.task < TASK.get()
+    }
+
+    #[inline]
+    pub(super) fn level(&self) -> Level {
+        let s = self.state.load(atomic::Ordering::Acquire);
+        if (s & STATE_LEVEL_GENERIC) != 0 {
+            Level::Generic
+        } else if (s & STATE_LEVEL_TOP) != 0 {
+            Level::Top
+        } else {
+            self.lock.read().level
+        }
     }
 
     #[inline]
@@ -111,7 +244,7 @@ impl CellLock {
         if let Some(place) = cell.place.take() {
             place.by.wrote(place.n)
         }
-        CellWriteGuard { id: self.id, guard: cell }
+        CellWriteGuard { lock: self, guard: cell }
     }
 
     #[inline]
@@ -248,7 +381,7 @@ pub(in crate::typ) fn earlier_task(cell: &TCell) -> bool {
 /// enclosing body's, a sibling's) the check settled, and a concurrent
 /// sibling may be reading it.
 pub(in crate::typ) fn written(cell: &CellWriteGuard<'_>) {
-    written_of(cell.task, "cell", Some(cell.id))
+    written_of(cell.task, "cell", Some(cell.lock.id))
 }
 
 /// A rigid gate opened or closed on `cell` by the running task, reported
@@ -267,7 +400,7 @@ pub(super) fn gated(cell: &CellWriteGuard<'_>) {
 /// recorded and not made: every module of a run that would make it is
 /// refused, whatever order they ran in, and none sees another's.
 pub(in crate::typ) fn decided(cell: &CellWriteGuard<'_>) -> bool {
-    decided_of(cell.task, "cell", Some(cell.id), || None)
+    decided_of(cell.task, "cell", Some(cell.lock.id), || None)
 }
 
 /// Whether `u` is a union that holds `t` as one of its members.
@@ -277,7 +410,7 @@ pub(super) fn union_member(u: &Type, t: &Type) -> bool {
 
 /// [`decided`], where the decision would make the cell `would`.
 pub(in crate::typ) fn decided_as(cell: &CellWriteGuard<'_>, would: &Type) -> bool {
-    decided_of(cell.task, "cell", Some(cell.id), || Some(would.clone()))
+    decided_of(cell.task, "cell", Some(cell.lock.id), || Some(would.clone()))
 }
 
 fn decided_of(
@@ -529,23 +662,30 @@ impl ChainEnds {
             walked += 1;
             #[cfg(test)]
             CHAIN_STEPS.with(|n| n.set(n.get() + 1));
-            let next = match &at.cell().read().binding {
-                None => break Some(addr),
-                Some(Type::TVar(next)) => next.clone(),
-                Some(_) => break None,
+            let next = at.peek(|c| match &c.binding {
+                None => Ok(None),
+                Some(Type::TVar(next)) => Ok(Some(next.clone())),
+                Some(_) => Err(()),
+            });
+            at = match next {
+                Ok(None) => break Some(addr),
+                Ok(Some(next)) => next,
+                Err(()) => break None,
             };
-            at = next;
         };
         if walked > Self::SHORT {
             let memo = self.0.get_or_insert_with(LPooled::take);
             let mut at = tv.clone();
             for _ in 0..walked {
                 memo.insert(at.cell_addr(), end);
-                let next = match &at.cell().read().binding {
-                    Some(Type::TVar(next)) => next.clone(),
-                    _ => break,
-                };
-                at = next;
+                let next = at.peek(|c| match &c.binding {
+                    Some(Type::TVar(next)) => Some(next.clone()),
+                    _ => None,
+                });
+                match next {
+                    Some(next) => at = next,
+                    None => break,
+                }
             }
         }
         end
@@ -553,12 +693,12 @@ impl ChainEnds {
 }
 
 /// Where each chain of forwarding links longer than [`ChainEnds::SHORT`]
-/// ends, by the address of its first cell, which it keeps alive, for walks
-/// one owner makes while this thread writes no cell: forgotten at the next.
+/// ends, by the address of its first cell, for walks one owner makes while
+/// this thread writes no cell: forgotten at the next.
 #[derive(Default)]
 pub struct StandingEnds {
     at: u64,
-    ends: Option<LPooled<AHashMap<usize, (CellRef, Option<usize>)>>>,
+    ends: Option<LPooled<AHashMap<usize, Option<usize>>>>,
 }
 
 impl StandingEnds {
@@ -571,26 +711,47 @@ impl StandingEnds {
             }
             self.at = writes;
         }
-        let start = tv.cell();
-        let addr = start.addr();
-        if let Some((_, end)) = self.ends.as_ref().and_then(|e| e.get(&addr)) {
-            return *end;
+        let addr = tv.cell_addr();
+        if !tv.is_bound() {
+            #[cfg(test)]
+            CHAIN_STEPS.with(|n| n.set(n.get() + 1));
+            return Some(addr);
         }
-        let mut walked = 0;
-        let mut cell = start.clone();
+        if let Some(&end) = self.ends.as_ref().and_then(|e| e.get(&addr)) {
+            return end;
+        }
+        let mut walked = 1usize;
+        #[cfg(test)]
+        CHAIN_STEPS.with(|n| n.set(n.get() + 1));
+        let first = tv.peek(|c| match &c.binding {
+            None => Ok(Some(addr)),
+            Some(Type::TVar(next)) => Err(next.clone()),
+            Some(_) => Ok(None),
+        });
+        let mut cur = match first {
+            Ok(end) => return end,
+            Err(next) => next,
+        };
         let end = loop {
             walked += 1;
             #[cfg(test)]
             CHAIN_STEPS.with(|n| n.set(n.get() + 1));
-            let next = match &cell.read().binding {
-                None => break Some(cell.addr()),
-                Some(Type::TVar(next)) => next.cell(),
-                Some(_) => break None,
-            };
-            cell = next;
+            let cur_addr = cur.cell_addr();
+            if !cur.is_bound() {
+                break Some(cur_addr);
+            }
+            let step = cur.peek(|c| match &c.binding {
+                None => Ok(Some(cur_addr)),
+                Some(Type::TVar(next)) => Err(next.clone()),
+                Some(_) => Ok(None),
+            });
+            match step {
+                Ok(end) => break end,
+                Err(next) => cur = next,
+            }
         };
         if walked > ChainEnds::SHORT {
-            self.ends.get_or_insert_with(LPooled::take).insert(addr, (start, end));
+            self.ends.get_or_insert_with(LPooled::take).insert(addr, end);
         }
         end
     }
@@ -653,6 +814,9 @@ pub(super) fn once(
 /// still a scheme), and a cell already at or above `level`'s depth
 /// reaches nothing deeper.
 pub(in crate::typ) fn lower(t: &Type, level: Level) {
+    if t.is_tvar_free() || level.is_generic() {
+        return;
+    }
     lower_in(t, level, &mut LPooled::take())
 }
 
@@ -661,6 +825,9 @@ pub(in crate::typ) fn lower(t: &Type, level: Level) {
 /// lowered.
 pub(super) fn lower_in(t: &Type, level: Level, seen: &mut Lowered) {
     fn go(t: &Type, level: Level, seen: &mut Lowered) {
+        if t.is_tvar_free() {
+            return;
+        }
         ensure_sufficient(|| match t {
             Type::TVar(tv) if tv.level() != Level::Generic => tv.claim(level),
             Type::TVar(_) => (),
@@ -668,7 +835,7 @@ pub(super) fn lower_in(t: &Type, level: Level, seen: &mut Lowered) {
             t => t.for_each_child(&mut |c| go(c, level, seen)),
         })
     }
-    if !level.is_generic() {
+    if !t.is_tvar_free() && !level.is_generic() {
         go(t, level, seen)
     }
 }

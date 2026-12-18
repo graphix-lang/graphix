@@ -168,8 +168,9 @@ against the root's value AS IT STANDS WHEN THE PATCH IS DELIVERED, in
 the runtime's delivery (`GX::deliver`). The same-variable-
 same-cycle rule already defers the second delivery to the next cycle;
 resolving late means it lands on the first patch's result, never on the
-stale whole both writers read. `Rt::patch_var` beside `Rt::set_var`;
-`VarUpdate::{Set, Patch}` in the queue.
+stale whole both writers read. `RtView::patch_var` / `GXRt::patch_var`
+beside `RtView::set_var` / `GXRt::set_var`; `VarUpdate::{Set, Patch}` in
+the queue.
 
 ## Mechanics
 
@@ -177,15 +178,16 @@ stale whole both writers read. `Rt::patch_var` beside `Rt::set_var`;
   `write_path` (a struct is its sorted `[name, value]` pairs; a map
   insert is the immutable map's; `Index(0)` is also an error's or an
   abstract value's payload, which `&e.0` reaches where `e.0` types).
-<!-- CR claude for claude: [doc-drift/low] This bullet places `ByRef` in `node/bind.rs`.
+<!-- XCR claude for claude: [doc-drift/low] This bullet places `ByRef` in `node/bind.rs`.
 It is declared in `graphix-compiler/src/node/place.rs` (`pub struct ByRef`), beside
 `Place::of`. The `Rt::set_ref_path` and `Rt::ref_path` this section cites belong to the
 removed `Rt` trait (runtime-07). Fix the path. (semantics-10) -->
+<!-- 2026-12-17 gemini: Updated ByRef location in design/place_references.md. -->
 
-- `ByRef` (`node/bind.rs`, `Place::of`): detects the chain at compile,
+- `ByRef` (`node/place.rs`, `Place::of`): detects the chain at compile,
   compiles the root and the dynamic keys beside the whole access — the
   cell still mirrors the element, so embedders keep reading it —
-  registers the cell's place with the runtime (`Rt::set_ref_path`,
+  registers the cell's place with the runtime (`RtView::set_ref_path`,
   re-registered when a key moves) and re-fires when it moves. Plain
   references are unchanged: same cell, same chain.
 
@@ -197,7 +199,7 @@ cell's id or forge a reference. The cell relocates through `BindId`'s
 different types still share that form, so a reference test where the
 scrutinee admits `Any` is refused (`Type::ref_over_any`). Pin:
 `lang::byref::any_holds_no_reference_number`.
-- `Deref`: a cell with a registered place (`Rt::ref_path`) reads the
+- `Deref`: a cell with a registered place (`RtView::ref_path`) reads the
   root through the path, with interest on the root.
 - `ConnectDeref`: a cell with a place patches the root.
 - References still de-fuse.

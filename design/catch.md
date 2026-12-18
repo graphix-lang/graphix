@@ -73,11 +73,12 @@ flow — `design/seq_blocks.md` §7).
   `(BindId, ExprId)`; the lexical path is unchanged, so post-catch
   exports stay visible. All three lookup clocks (Qop compile, callsite
   typecheck, late instance binds) see the same chain.
-<!-- CR claude for claude: [doc-drift/low] This bullet places `DynScope` in `lib.rs`. It
+<!-- XCR claude for claude: [doc-drift/low] This bullet places `DynScope` in `lib.rs`. It
 is declared in `graphix-compiler/src/scope.rs` (`pub struct DynScope`). Fix the path.
 (semantics-09) -->
+<!-- 2026-12-17 gemini: Updated DynScope location in design/catch.md. -->
 
-- The dynamic scope is `DynScope` (`lib.rs`): a parent-linked chain
+- The dynamic scope is `DynScope` (`graphix-compiler/src/scope.rs`): a parent-linked chain
   with ONE NODE PER HANDLER INSTALL and nothing else. `Scope::append`
   (blocks, arms, lambdas, modules) extends the lexical path only;
   `Scope::with_catch` extends the dynamic one. An instantiated body
@@ -115,7 +116,7 @@ is declared in `graphix-compiler/src/scope.rs` (`pub struct DynScope`). Fix the 
   Their deliveries still land on the error variable, one a cycle, maybe
   while it sleeps; at its wake `Receipts::landed_asleep` counts those
   as arrived: the given-up deliveries owed less the writes to the variable
-  still on their way (`Rt::waiting_writes`, plus one delivered this cycle),
+  still on their way (`RtView::waiting_writes`, plus one delivered this cycle),
   less the raises made since, which queue behind them. The handler hears
   exactly what `Receipts::take` takes. A given-up raise is an event the
   handler missed, and its error stands in the binder as a value that

@@ -10,7 +10,7 @@ Pins: `stdlib/graphix-tests/src/lang/{seq,seq_calls,seq_try,seq_errors,seqq,seq_
 `graphix-fuzz/src/generate/reactive.rs` (`ceremony`, the differential lane's seq/seqq programs),
 `lib_tests/bottom.rs` (`strict_sample`, `strict_bottom`),
 `graphix-types/src/expr/parser/test.rs` (`seq_parses`, `try_with_parses`),
-`graphix-types/src/expr/seq.rs` unit tests (`a_long_seq_lowers_flat`).
+`graphix-types/src/expr/seq/` unit tests (`a_long_seq_lowers_flat`).
 Supersedes: pure_select, pure_dataflow_plan, levels_and_events,
 seq_review_2026-09-04, seq_review_2026-09-06.
 
@@ -357,7 +357,7 @@ one instance, read live.
 
 ## 6. The lowering
 
-A desugar (`expr/seq.rs`) to ordinary Graphix around one compiler
+A desugar (`expr/seq/`) to ordinary Graphix around one compiler
 node, the machine (`ExprKind::SeqMachine`, `node/seq_machine.rs`), so
 both engines run one implementation. Positions carry from each
 statement to the nodes it lowers to, so a type error names the step.

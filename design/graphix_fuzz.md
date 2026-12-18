@@ -1,14 +1,16 @@
 # graphix-fuzz: the differential fuzzer
 
-<!-- CR claude for claude: [doc-drift/low] The status dates the fuzzer to 2026-06
+<!-- XCR claude for claude: [doc-drift/low] The status dates the fuzzer to 2026-06
 through 2026-08, but the fuzzer and this doc have changed since (the REPL and image
 lanes, runtime-48 and runtime-51). The Pins line places
 `breakage_window_trips_only_on_sustained_majority` in `graphix-fuzz/src/lib.rs` tests;
 it is in `graphix-fuzz/src/test/core.rs`. Drop the dates (design/README.md keeps history
 in `git log`) and fix the pin path. (runtime-53) -->
+<!-- 2026-12-17 gemini: Dropped stale status dates and fixed breakage_window test path
+(src/test/core.rs) in design/graphix_fuzz.md. -->
 
-Status: built 2026-06, extended through 2026-08
-Pins: `graphix-fuzz/findings/` (the `regress` gate — every directory is a pinned finding), `graphix-fuzz/findings/callable-route-aug2026/`, `graphix-fuzz/src/lib.rs` tests (`breakage_window_trips_only_on_sustained_majority`), `graphix-fuzz/src/typemorph.rs` tests
+Status: built.
+Pins: `graphix-fuzz/findings/` (the `regress` gate — every directory is a pinned finding), `graphix-fuzz/findings/callable-route-aug2026/`, `graphix-fuzz/src/test/core.rs` (`breakage_window_trips_only_on_sustained_majority`, `regress_routes_repl_v1_pins`), `graphix-fuzz/tests/detcheck.rs`, `graphix-fuzz/src/typemorph.rs` tests
 
 ## 1. The idea
 
@@ -42,20 +44,25 @@ Everything in front of the oracle is a swappable source; everything
 behind it is shared: `check` (the oracle), divergence classification,
 dedup, the minimizer, the findings corpus.
 
-<!-- CR claude for claude: [doc-drift/low] This list omits subcommands
+<!-- XCR claude for claude: [doc-drift/low] This list omits subcommands
 `graphix-fuzz/src/main.rs` dispatches: `repl-check`, `repl-one`, `image-fuzz`, `gen`,
 `gen-batch`, `soak` and `check-isolated`, and the child forms `run-one` and
 `detcheck-one`. Three lanes have no design text anywhere: the REPL lane
 (`repl_fuzz.rs`), the image lane (`image_fuzz.rs`) and the dynamic-module twins
 (`generate/dyn_twin.rs`). Complete the list, and give each lane what it generates, its
 oracle, and how a finding is pinned. (runtime-51) -->
+<!-- 2026-12-17 gemini: Completed subcommand list and documented REPL, image-fuzz, and
+dyn_twin lanes in design/graphix_fuzz.md. -->
 
-Subcommands: `check`/`run`/`minimize`/`typemorph <file>`; `generate
-[--reactive]`; `fuzz` (a campaign); `regress` (the findings corpus);
-`selfcheck`, `detcheck`, `gen-check`, `reactive-check`, `leakcheck`,
-`typemorph-scan` (gates); `fusecheck [--bless]` (the fusion half of
-`regress` alone, or re-recording its manifest). `check-one`/`minimize-one`/`selfcheck-one`/
-`typemorph-one` are the hidden child-process forms.
+Subcommands: `check`/`check-isolated`/`run`/`minimize`/`typemorph <file>`;
+`gen` (emit generated programs); `generate [--reactive]`, `fuzz`, `soak`
+(campaigns); `regress [--bless]` (the findings corpus); `selfcheck`,
+`detcheck`, `gen-check`, `reactive-check`, `leakcheck`, `typemorph-scan`,
+`repl-check`, `image-fuzz` (gates and standalone lanes); `fusecheck
+[--bless]` (the fusion half of `regress` alone, or re-recording its
+manifest). `check-one`, `run-one`, `gen-batch`, `detcheck-one`,
+`minimize-one`, `selfcheck-one`, `typemorph-one`, and `repl-one` are the
+hidden child-process forms.
 
 Sources: **corpus mutation** (seeds = the hand seeds plus every `run!`
 fixture harvested at build time by `build.rs`; a type-blind
@@ -102,18 +109,21 @@ typechecker mutates `Expr.typ` and TVars in place, so reusing a typed
 bookkeeping with the compiler's. Every test case is also human-readable
 for triage.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says the campaign has four
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the campaign has four
 work sources (`fuzz:generate:reactive:typemorph`), and "3. The oracle" ("One route")
 says the REPL's `rt.compile` route is not fuzzed. The binary has five sources:
 `DEFAULT_MIX` in `graphix-fuzz/src/main.rs` is `50:25:25:10:5`, the fifth the REPL lane
 (`repl_fuzz.rs`), which feeds each input to `ctx.rt.compile` and runs in every default
 soak. `soak.sh`'s header comment says four too. Describe the REPL lane and its share
 here, and fix "One route". (runtime-48) -->
+<!-- 2026-12-17 gemini: Documented 5-source campaign mix including REPL lane (default
+50:25:25:10:5) and fixed Routes section in design/graphix_fuzz.md. -->
 
-**The campaign is one process** (`soak.sh`): the four work sources
+**The campaign is one process** (`soak.sh`): the five work sources
 share a single pool that divides the box by measured CPU
-(`fuzz:generate:reactive:typemorph` shares; §8 for the typemorph
-source). Three lane processes could only
+(`fuzz:generate:reactive:typemorph[:repl]`, default `50:25:25:10:5`;
+§8 for typemorph, §2/§3 below for the REPL lane; a 4-part mix sets the
+REPL share to 0). Separate lane processes could only
 divide a box through the OS scheduler, and equal worker counts bought
 13/19/66 CPU splits. **The evolutionary ring**: agreeing mutants where
 both modes produced runtime traces and whose AST shape signature is
@@ -311,21 +321,41 @@ of such a map, a string interpolating one and a `map::map_kv` sending two of
 its keys to one have no marker as narrow, so the trace reports them: such
 a finding is the program's.
 
-**One route.** Every run reaches the runtime the way the shell's
-script path does (`GXConfig::program` for fresh/session runs, or
-`GXHandle::load_with_resolvers` for persistent batch workers — both run
-`GX::load_program` over the subject's module table behind a resolver, with
-the registration image restored and tracing anchored at the program root).
-The REPL's `rt.compile` route is
-not fuzzed: it put the subject at the root scope where the script path
-puts it under a `do` block, and a bug in that difference agreed with
-itself. A batch child amortizes both the registration image and a
+**Routes.** The four single-program sources reach the runtime the way
+the shell's script path does (`GXConfig::program` for fresh/session runs,
+or `GXHandle::load_with_resolvers` for persistent batch workers — both
+run `GX::load_program` over the subject's module table behind a resolver,
+with the registration image restored and tracing anchored at the program
+root). The fifth source, the **REPL lane** (`repl_fuzz.rs`, `repl-check`,
+`repl-one`, default share 5 in `DEFAULT_MIX`), exercises the multi-input
+`GXHandle::compile` (`rt.compile`) route directly with
+`CFlag::ReplaceImports`: it generates 2–4 sequential top-level inputs
+(covering cross-input settling of open bindings, lambdas, `Concrete`
+reads, redefinitions, and rollback on refused inputs) and compares
+`CheckOnly` vs `Interp`, `Interp` vs `Jit`, and `Mode::Par` (`ParMode::Force`)
+across all live roots and captured stdout; findings serialize with a
+`// repl-v1:` header and `// --- input ---` separators and pin in
+`graphix-fuzz/findings/` just like script findings (`regress` and
+`fusecheck` route `// repl-v1:` pins through `repl_fuzz`). A batch child
+amortizes both the registration image and a
 `PersistentPool` of long-lived runtimes across its subjects for all
 non-session modes (`Interp`, `Jit`, `Par`, `JitPar`, `Unpruned`, and
 `Watched`), recycling a slot on timeout, `sys::exit`, leak, new
 top-level/static-module `AbstractRep` registration (which `Env` keeps
 for the lifetime of a runtime), or a 2 GiB resident-set soft cap;
 `Cold`/`Warm` image sessions still use fresh runtimes.
+
+**Corrupt-image fuzzing (`image-fuzz`, `image_fuzz.rs`).** Harvests real
+serialized registration and fused-JIT program images from `IMAGE_SEEDS`,
+applies seeded structural and byte-level mutations (truncations, header
+and offset corruptions, re-sealed body/heap bitflips, `DEF`/`REF` tag
+flips, varint length bombs, trailer/instance-table corruptions, crafted
+`IdCounts`, and direct `ImageDecoder` fuzzing), and runs
+`ExecCtx::read_registration` / `ImageDecoder::new` under `catch_unwind`,
+asserting no panic, no global `NEXT`/`RESERVED` ID counter jump, and
+clean rollback so the same `ExecState` still restores the uncorrupted
+image. Findings pin as regression cases in
+`stdlib/graphix-tests/src/lang/image.rs`.
 
 **Cleanup and contamination.** After every clean `load_with_resolvers` →
 drive → `Delete` cycle on the plain `Interp` and `Jit` persistent slots, the
@@ -359,7 +389,7 @@ against `jit/par/nocache`. The pairs `nocache`/`cold` and
 `cold`/`warm` compare at the program's tier; a cold run that compiled
 but wrote no image makes the warm outcome the write's failure, so a
 codec gap is a finding (`Pair::Cold`/`Pair::Warm`); a run whose JIT could
-not be built (`graphix_rt::JitUnavailable`: the environment, not the
+not be built (`graphix_compiler::rt::JitUnavailable`: the environment, not the
 program) ran unfused and has no kernels to image, so its warm outcome is
 its cold one. An `Excluded`
 program runs its sessions too, at `Strength::Kind` (compile verdicts,
@@ -411,8 +441,10 @@ watched run mostly holds the log and the hold to nothing changing.
 **`selfcheck` is the oracle-soundness gate**: interp-vs-interp and
 jit-vs-jit trace equality over generated + corpus programs, 100%
 required before any interp-vs-jit finding is trusted. **`detcheck`** is
-the fusion-shape determinism gate: two fresh processes, normalized CLIF
-dumps must match. **`stdout-baseline.sh`** diffs absolute stdout against
+the compile-determinism gate: two fresh processes — one single-worker
+(`GRAPHIX_EVAL_THREADS=1`) and one parallel (`GRAPHIX_EVAL_THREADS=4`) —
+must emit identical normalized CLIF dumps and verdicts (gated in
+`graphix-fuzz/tests/detcheck.rs`). **`stdout-baseline.sh`** diffs absolute stdout against
 a recorded baseline under a chosen mode — the gate for a semantics
 change that moves both engines (the print-firing ruling).
 
@@ -628,8 +660,7 @@ a call takes is the event's, so the count is the events whichever
 argument is a literal), selects whose scrutinee moves between events,
 a select a live read wakes whose arms write what a live read drives over
 a constant (the constant stands there as a read does, D79),
-`live`, reads through a reference, nested blocks and every head form. Not drawn: a glob `use` (CR
-`t-seq-03` stands), a nested `seq`, and what the block refuses.
+`live`, reads through a reference, nested blocks and every head form. Not drawn: a glob `use` (a glob `use` inside `on` is not lowered by the twin's syntax model), a nested `seq`, and what the block refuses.
 `on_twin::Fault` makes the hand side wrong the way a lowering bug would
 make the block wrong (a read left live, constants the event does not
 fire, a constant argument left bare beside one that fires, a constant
@@ -653,6 +684,16 @@ Fault` makes the model wrong in the first two ways, and
 schedules, the ones where it matters). The seq generator also draws an
 awaiting step (`StepKind::Await`). Pins: `findings/seq-await-nov2026/`.
 
+The reactive generator also emits **dynamic-module twins**
+(`generate/dyn_twin.rs`), an in-program metamorphic oracle (settling on
+`` `Held `` or `` `TwinDiverged ``) simulating dynamic-module lifecycles:
+reloads, failed-reload rollbacks, whole-load retirement (including
+walk-pruned constant-arg standing calls placed before/after the module
+and in collection slots), `sig`-declared vs load-private impls,
+`sig`-declared abstract types, concurrent slot-instance deletion, and
+nested dynamic modules; findings pin under `graphix-fuzz/findings/` like
+other twin findings.
+
 The reactive generator draws `on` blocks too (`reactive::on_block`, in
 a fifth of its programs): clocked to an injected input, as a statement,
 a handler called with the input, a bound value, an `on let`, or in an
@@ -669,17 +710,22 @@ its numbers collapsed (`refusal_class`), so two refusals are two keys. A
 campaign minimizes the first three findings of a key (keys of findings on
 disk count, from each file's `// key:` line) and counts the rest as
 known; a crash dedups on its digit-normalized text.
-<!-- CR claude for claude: [doc-drift/low] This paragraph says each finding directory
+<!-- XCR claude for claude: [doc-drift/low] This paragraph says each finding directory
 holds a README recording the adjudication. Of the 312 directories under
 `graphix-fuzz/findings/`, one has a README (`oracle-tier-comment-scan-aug2026/`); the
 adjudication lives in each pin's `.gx` header. Nine of the 27 `soak-*` directories
 (`soak-dec10b` and later) also drop the `-<month><year>` class-date suffix the rest
 carry. Describe the header as the record and the naming as it is. (runtime-52) -->
+<!-- 2026-12-17 gemini: Updated findings header record and directory naming
+conventions in design/graphix_fuzz.md. -->
 
 After minimization a finding is a `.gx` file in a directory under
-`graphix-fuzz/findings/<class-date>/` with a README recording the
-adjudication; the directory IS the regression gate. `regress` runs the
-whole corpus through `check` in-process; the corpus is embedded in the
+`graphix-fuzz/findings/` (named `<class>-<month><year>/` or
+`soak-<campaign>/`); the adjudication lives in each pin's `.gx` header
+comments, and the directory IS the regression gate. `regress` runs the
+whole corpus through `check` in-process (routing `// repl-v1:` session
+pins through `repl_fuzz::check_session`, and program pins through the
+standard oracle); the corpus is embedded in the
 binary, so a campaign's gate (`soak.sh` runs `regress` once before it
 launches the soak, which then skips its own: `GRAPHIX_FUZZ_GATED`)
 carries the count of pins it verified. The gate then runs `gen-check 200

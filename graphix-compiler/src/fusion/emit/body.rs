@@ -500,6 +500,34 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         Ok(super::lower::Keyed { walked, k_word, cap })
     }
 
+    /// Claim a key-tracking anchor word ([`kernel_abi::SiteLeaf::keys`]) for
+    /// a stateless keyed loop and report whether `walked`'s key set changed
+    /// from the previous run (`1` or `0`). Emit in the loop's preheader.
+    pub(crate) fn claim_map_keys(
+        &mut self,
+        walked: ClifValue,
+        src_disc: ClifValue,
+    ) -> Result<ClifValue> {
+        let enclosing: SmallVec<[(ClifValue, ClifValue, Variable); 4]> = {
+            let frames = self.ctx.slot_tables.borrow();
+            frames.iter().map(|f| (f.len, f.src_disc, f.idx_var)).collect()
+        };
+        let n_dirs = enclosing.len();
+        let leaf = triomphe::Arc::new(kernel_abi::SiteLeaf::keys());
+        let (anchor, word) = self.claim_anchor(n_dirs as u32, Some(leaf.clone()));
+        let leaf_ptr = self.const_ptr(KernelConst::SiteLeaf(leaf.clone()))?;
+        let word = self.emit_dir_walk(word.0, &enclosing, n_dirs, leaf_ptr)?;
+        if let Some(f) = self.ctx.slot_tables.borrow_mut().last_mut() {
+            f.pending.push(TruncRec {
+                anchor,
+                n_dirs: n_dirs as u32,
+                leaf: TruncLeaf::Blocks(leaf),
+            });
+        }
+        let valid = emit_untainted_i64(self.b, src_disc);
+        Ok(self.call_helper("graphix_walk_keys_changed", &[walked, word, valid])?[0])
+    }
+
     /// Claim a loop's result-cache word: an anchor of `n_dirs` directory
     /// levels (mirroring any enclosing loops) whose leaf is a
     /// [`kernel_abi::SiteLeaf::loop_cache`] block. Returns the `*mut u64`

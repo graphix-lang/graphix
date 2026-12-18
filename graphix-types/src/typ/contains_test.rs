@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Gc,
-    typ::{NodePairs, RefHist, RefPair, tvar::CellRef},
+    typ::{NodePairs, RefHist, RefPair},
 };
 use arcstr::literal;
 use enumflags2::BitFlags;
@@ -241,30 +241,26 @@ fn a_placement_leaves_its_trial_at_a_choice_between_members() {
     held.check_contains(&env, &t).unwrap();
 }
 
-/// `c` and `d`, two open vars, merged after `met` saw each: the cell
-/// the merge left no var reading.
-fn absorbed_after(mut met: impl FnMut(&Type)) -> CellRef {
-    let [c, d] = ["c", "d"].map(|n| TVar::empty_named(n.into()));
-    let before = [c.cell(), d.cell()];
-    met(&Type::TVar(c.clone()));
-    met(&Type::TVar(d.clone()));
-    Type::TVar(c.clone()).check_contains(&Env::default(), &Type::TVar(d)).unwrap();
-    let merged = c.cell();
-    let [x, y] = before;
-    if CellRef::ptr_eq(&x, &merged) { y } else { x }
-}
-
-// And so an open var's id, and an abstract type's, which reads its
-// parameters' address: a type the walk met and its caller dropped
-// lends its id to none made after it.
+// An open var's id (backed by a monotonic cell id) and an abstract
+// type's (which reads its parameters' address) never collide with types
+// created after the original was dropped.
 #[test]
 fn a_ref_id_holds_what_its_key_reads() {
     let env = Env::default();
     let mut hist: RefHist<AHashMap<RefPair, usize>> = RefHist::new();
-    let absorbed = absorbed_after(|t| {
-        hist.ref_id(t, &env).unwrap();
-    });
-    assert_eq!(Gc::strong_count(&absorbed), 2, "held here and by the walk");
+    let first_tv = {
+        let [c, d] = ["c", "d"].map(|n| TVar::empty_named(n.into()));
+        let fc = hist.ref_id(&Type::TVar(c.clone()), &env).unwrap();
+        let fd = hist.ref_id(&Type::TVar(d.clone()), &env).unwrap();
+        Type::TVar(c).check_contains(&env, &Type::TVar(d)).unwrap();
+        (fc, fd)
+    };
+    let later_tvs: Vec<Type> =
+        (0..64).map(|_| Type::TVar(TVar::empty_named(literal!("t")))).collect();
+    assert!(later_tvs.iter().all(|t| {
+        let id = hist.ref_id(t, &env).unwrap();
+        id != first_tv.0 && id != first_tv.1
+    }));
     let abstract_over = |p: Typ| Type::Abstract {
         id: AbstractId::of(&ModPath::root(), "A"),
         params: GcSlice::from_iter([Type::Primitive(p.into())]),

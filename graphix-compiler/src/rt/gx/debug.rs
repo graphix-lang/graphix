@@ -46,12 +46,10 @@ const LOG_WIDTH: usize = 128;
 const KNOWN: usize = 1024;
 
 /// A binding as the debugger tells of it: its record, and its type as a
-/// snapshot that shares no cell with the program's. A type's cells go
-/// with the compile epoch that made them, which the delete of an
-/// instance ends, while a record can stay (a reference still names the
-/// binding) and what a session is told is read later, on its own thread.
-/// So a record's own type is read only where this is made: on the
-/// runtime's thread, the one that ends epochs.
+/// snapshot that shares no live inference cell with the program. Type
+/// cells are cycle-collected and stay alive while referenced, while a
+/// session prints on its own thread; taking the snapshot on the runtime's
+/// thread keeps session threads off live compiler cells.
 #[derive(Debug, Clone)]
 pub(crate) struct Named {
     bind: Arc<Bind>,
@@ -59,10 +57,8 @@ pub(crate) struct Named {
 }
 
 impl Named {
-    /// `None` where the epoch that made the type has ended.
-    pub(crate) fn of(bind: &Arc<Bind>) -> Option<Self> {
-        let alive = bind.typ.alive();
-        alive.then(|| Named { bind: bind.clone(), typ: bind.typ.snapshot() })
+    pub(crate) fn of(bind: &Arc<Bind>) -> Self {
+        Named { bind: bind.clone(), typ: bind.typ.snapshot() }
     }
 
     pub(crate) fn id(&self) -> BindId {
@@ -330,13 +326,12 @@ pub(crate) struct Watching {
     pub(crate) stop: Option<Stop>,
 }
 
-/// `bind` as it stands; `None` where its type can no longer be read
-/// ([`Named::of`]).
+/// `bind` as it stands; `None` once its instance has been deleted.
 pub(crate) fn held(ctx: &ExecState, bind: &Arc<Bind>) -> Option<Held> {
     if ctx.control.lives().is_deleted(bind.id) {
         return None;
     }
-    let bind = Named::of(bind)?;
+    let bind = Named::of(bind);
     let var = ctx.rt.var_of(bind.id());
     let entry = ctx.rt.store.get(&var.id());
     Some(Held {
@@ -537,10 +532,10 @@ fn is_fn(typ: &Type) -> bool {
 }
 
 /// `id` as the log tells of it: a binding the program's author wrote, no
-/// function, whose type can be read.
+/// function.
 fn logs(env: &Env, id: BindId) -> Option<Named> {
     let bind = env.by_id.get(&id).filter(|b| authored(env, b))?;
-    Named::of(bind).filter(|b| !is_fn(&b.typ))
+    (!is_fn(&bind.typ)).then(|| Named::of(bind))
 }
 
 /// Whether the program's author wrote `b`: no lowering made its name,
@@ -672,7 +667,7 @@ impl GX {
                 let named = ids
                     .iter()
                     .filter(|id| !lives.is_deleted(**id))
-                    .filter_map(|id| Named::of(env.by_id.get(id)?));
+                    .filter_map(|id| env.by_id.get(id).map(Named::of));
                 let watches = named.map(|bind| Watch { n, bind, stop: stop.clone() });
                 self.debug.watches.extend(watches);
                 let _ = res.send(n);
@@ -904,7 +899,6 @@ impl GX {
                 }
             } else if authored(&self.ctx.env, bind)
                 && !self.ctx.control.lives().is_deleted(id)
-                && bind.typ.alive()
                 && !is_fn(&bind.typ)
                 && !out.contains(&id)
             {

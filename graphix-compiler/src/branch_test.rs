@@ -481,7 +481,7 @@ fn fork_rt_unref_masks_parent_readers() {
     state.rt.ref_var(y, r1.clone());
 
     let ctx = state.view();
-    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt, false) };
     let mut fork = RtView::Fork(&mut fork_rt);
     fork.unref_var(x, r1.clone());
     fork.ref_var(x, r2.clone());
@@ -505,7 +505,7 @@ fn fork_rt_set_var_aliases_migrates_left_alias_and_rewrites_late() {
     state.rt.ref_var(inner, r1.clone());
 
     let ctx = state.view();
-    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt, false) };
     let mut fork = RtView::Fork(&mut fork_rt);
     fork.late_var(Var(outer), TagValue::fired(Value::I64(7)), r1.clone());
     fork.set_var_aliases(VarAliases::new(IntMap::default(), 2));
@@ -530,7 +530,7 @@ fn fork_rt_interrupted_merge_drops_side_effects_keeps_structural_ops() {
     let r1 = Reader { root: ExprId::new(), boundary: None, late: true, read: None };
     let mut state = crate::rt::GXRt::new_state().expect("new_state");
     let mut ctx = state.view();
-    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt) };
+    let mut fork_rt = unsafe { ForkRt::new(&ctx.rt, false) };
     {
         let mut fork = RtView::Fork(&mut fork_rt);
         fork.ref_var(x, r1.clone());

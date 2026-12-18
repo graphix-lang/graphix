@@ -342,6 +342,9 @@ where
     let resolvers = vec![VfsResolver::new(tbl)];
     let setup = |ctx: &mut TestState| {
         ctx.control.set_par_mode(mode.par());
+        if mode.par() == ParMode::Force {
+            ctx.control.set_par_audit(true);
+        }
         ctx.control.set_prune_mode(mode.fixture_prune());
         setup(ctx)
     };

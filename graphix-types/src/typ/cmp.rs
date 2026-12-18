@@ -1,7 +1,6 @@
 use super::{Bound, FnType, Lazy, RefTarget, Resolution, Type, TypeRef, node_addr, tag};
 use crate::{Gc, GcSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use std::{
     cmp::Ordering,
@@ -893,22 +892,26 @@ impl Type {
                 let res = ensure_sufficient(|| {
                     let new_params = memo.detach_slice(&tr.params, env);
                     if tr.is_open() {
-                        let res = match env.and_then(|e| tr.resolve_open(e)) {
+                        let resolved = std::sync::OnceLock::new();
+                        match env.and_then(|e| tr.resolve_open(e)) {
                             Some(crate::env::TypeName::Def(d)) => {
-                                Resolution::Def(d.def_key(), sync::Arc::downgrade(&d))
+                                let _ = resolved.set(Resolution::Def(
+                                    d.def_key(),
+                                    sync::Arc::downgrade(&d),
+                                ));
                             }
                             Some(crate::env::TypeName::Trait(id)) => {
-                                Resolution::Trait(id)
+                                let _ = resolved.set(Resolution::Trait(id));
                             }
-                            None => Resolution::Open,
-                        };
+                            None => (),
+                        }
                         Some(Type::Ref(Gc::new(TypeRef {
                             scope: tr.scope.clone(),
                             name: tr.name.clone(),
                             params: new_params.unwrap_or_else(|| tr.params.clone()),
                             pos: tr.pos,
                             ori: tr.ori.clone(),
-                            resolved: Arc::new(Mutex::new(res)),
+                            resolved: Arc::new(resolved),
                         })))
                     } else {
                         new_params

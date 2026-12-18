@@ -34,7 +34,7 @@ var already joined a name-alias group" (`TVar::alias` self-marks and
 refuses re-entry) — it was never a statement about unification. Two
 settled groups whose types are equated must share one cell from that
 moment on, or they fork. The arm now takes `OpenPair::Merge` →
-`TVar::alias_cells` (`typ/contains.rs`, `typ/tvar.rs`): a cell merge
+`TVar::alias_cells` (`typ/contains.rs`, `typ/tvar/`): a cell merge
 that bypasses the frozen gate while keeping `alias`'s occurs checks,
 committed under `Commit` like every other aliasing act. This is
 what makes the site's facts collide in one cell so the strict
@@ -80,9 +80,9 @@ stands when the arm narrows. Pins:
 
 | site | why it is legal |
 |---|---|
-| `node/callsite.rs` site instantiation | the def→site boundary: the def gate has closed and the signature holds what the body bound, relations between its positions included. This is THE instantiation. |
+| `node/callsite/` site instantiation | the def→site boundary: the def gate has closed and the signature holds what the body bound, relations between its positions included. This is THE instantiation. |
 | `node/genn.rs` builtin generic ftype | the same boundary |
-| `typ/fntyp.rs` settle witness snapshot | copies the constraint store's type; the store is finished by construction, and the copy is what keeps live inference from writing into the store |
+| `typ/fntyp/` settle witness snapshot | copies the constraint store's type; the store is finished by construction, and the copy is what keeps live inference from writing into the store |
 | `name_auto_variables` | display only |
 
 A new `reset_tvars` call must name its quiescence boundary the same
