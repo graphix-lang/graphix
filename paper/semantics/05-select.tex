@@ -1,0 +1,197 @@
+\section{Select}
+\label{sec:select}
+
+\gx{select} is the one branching construct, and the one place where part of the
+graph stops running while the rest goes on. This section gives its rules: how a
+value is routed to an arm, what bottom does, and what an arm does while it is not
+taken and when it is taken again.
+
+\subsection{Routing}
+
+Write arm $j$ as $\pi_j\texttt{ if }g_j\texttt{ => }e_j$, at address $a.j$, with
+$g_j=\texttt{true}$ for an arm with no guard; its guard is at $a.j.g$ and the names of
+its pattern at $a.j.x$. Given the scrutinee's production $(\phi_0,v_0)$ and
+$\theta_j=\matchf(\pi_j,v_0)$, the environment $\rho\theta_j$ is $\rho$ extended by
+$x\mapsto a.j.x$, after $\bindf(a.j.x,(\phi_0,\theta_j(x)))$ for each name $x$ of
+$\theta_j$. So the names a pattern binds carry the scrutinee's fire.
+$\skipf_j(\phi)$ says that arm $j$ is passed, with a fire $\phi$ that counts toward the
+select's. Figure~\ref{fig:select} gives the rules. In each of them, a guard that the
+chain of arms does not consult in this cycle sleeps.
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Guard-Skip]{\matchf(\pi_j, v_0) = \mathit{fail}}{\skipf_j(\St)}
+\and
+\inferrule*[right=Guard-Skip]{\matchf(\pi_j, v_0) = \theta_j \\ \rho\theta_j \vdash^\beta_{a.j.g} g_j \Downarrow (\phi_j, \mathit{false})}{\skipf_j(\phi_j)}
+\and
+\inferrule*[right=Sel-Take]{\J{a.0}{e_0}{(\phi_0, v_0)} \\ v_0 \neq \bot \\ \skipf_j(\phi_j)\ (j < i) \\ \matchf(\pi_i, v_0) = \theta_i \\ \rho\theta_i \vdash^\beta_{a.i.g} g_i \Downarrow (\phi_i, \mathit{true}) \\ N(a) \notin \{i, \none\} \Rightarrow \sleepf(a.N(a)) \\ N(a) := i \\ \rho\theta_i \vdash^\beta_{a.i} e_i \Downarrow p}
+  {\J{a}{\mathtt{select}\ e_0\ \{r_1, \ldots, r_n\}}{(\phi_0 \lor \textstyle\bigvee_{j \le i}\phi_j \lor \fd(p),\ \val(p))}}
+\and
+\inferrule*[right=Sel-Bot]{\J{a.0}{e_0}{(\phi_0, \bot)} \\ \sleepf(a.N(a)) \\ N(a) := \none}
+  {\J{a}{\mathtt{select}\ e_0\ \{\ldots\}}{(\phi_0, \bot)}}
+\and
+\inferrule*[right=Sel-Undec]{\J{a.0}{e_0}{(\phi_0, v_0)} \\ v_0 \neq \bot \\ \skipf_j(\phi_j)\ (j < i) \\ \matchf(\pi_i, v_0) = \theta_i \\ \rho\theta_i \vdash^\beta_{a.i.g} g_i \Downarrow (\phi_i, \bot) \\ \sleepf(a.N(a)) \\ N(a) := \none}
+  {\J{a}{\mathtt{select}\ e_0\ \{\ldots\}}{(\phi_0 \lor \textstyle\bigvee_{j \le i}\phi_j,\ \bot)}}
+\and
+\inferrule*[right=Sleep]{c \succeq b \\ N(c) = (o, u)\ \text{is a}\ {\sim}\ \text{node}}
+  {\sleepf(b)\ \text{sets}\ N(c) := (\mathit{false}, u)\ \text{and runs}\ \shrink(b)}
+\end{mathpar}
+\caption{Select. $N(a)$ is the arm the select holds, or $\none$; $\sleepf(\none)$ does
+nothing. \rname{Shrink} is in Figure~\ref{fig:shrink}.}
+\label{fig:select}
+\end{figure}
+
+An arm is passed when its pattern refuses the value, and then its guard does not run,
+or when its guard, consulted, is false (\rname{Guard-Skip}). Arms are tried from the
+top, the pattern first and the guard second; the first arm that matches with a true
+guard runs, and the select fires when its scrutinee, a consulted guard or the arm
+fires (\rname{Sel-Take}). A guard below the arm that takes the value does not run. In
+
+\begin{lstlisting}
+let r = select i {
+  1 => -1,
+  k if count(k) == 2 => 100,
+  k => k
+};
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent the count in the guard runs only in the cycles the chain reaches it. With
+the bound at 5 the program prints \gx{0:0}, \gx{1:-1}, \gx{2:100}, \gx{3:3}, \gx{4:4},
+\gx{5:5} (\texttt{E1}): in cycle~1 the first arm takes the value and the guard sleeps,
+so the count sees the events of cycles 0 and 2, and is 2 in cycle~2.
+
+A consulted guard's fire is the select's, and nothing compares the guard's value with
+its last. Over a standing scrutinee and a guard \gx{g} whose write lands in cycle~3,
+the select fires in cycle~3, with \gx{1} if the write was \gx{true} (\texttt{E4}) and with \gx{2},
+as before, if it was \gx{false} (\texttt{E16}). A guard that the chain does not reach
+fires nothing: with an arm \gx{1 => 10} above it, which takes the scrutinee's value
+every time, the guarded arm's \gx{g} can change and the select prints \gx{0:10} once
+(\texttt{E14}).
+
+\subsection{Bottom}
+
+A bottom scrutinee makes the select bottom and puts the arm it holds to sleep
+(\rname{Sel-Bot}). No select keeps its last arm through a bottom scrutinee; an author
+who wants that writes it, with \gx{hold} on the scrutinee. A consulted guard that is
+bottom makes the choice undecidable: the select is bottom, and the arm it held sleeps
+(\rname{Sel-Undec}). Arms below are not tried, since the guard might have been true.
+
+\begin{lstlisting}
+let g = never();
+g <- select i { 3 => true, _ => never() };
+let r = select i { k if g => 1, _ => 2 };
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 5 this prints \gx{4:1} and \gx{5:1} (\texttt{E3}): until
+\gx{g} has a value no line is printed, and the last arm is never taken. A select over
+\gx{x}, which is bottom in cycle~2 only, with one arm \gx{k => count(k)}, prints
+\gx{0:1}, \gx{1:2}, \gx{3:3}, \gx{4:4} (\texttt{E2}): the arm sleeps in cycle~2 and
+resumes its count in cycle~3.
+
+\subsection{Sleep and wake}
+\label{sec:wake}
+
+When a select leaves an arm, the arm sleeps (\rname{Sleep}). Every bank of a sample
+under it is dropped, and so is every activation of a recursion that the arm no longer
+reaches (\rname{Shrink}, Section~\ref{sec:recursion}). All other state under it is
+kept: counts, the values bindings hold, the arms of inner selects, activations and
+slots. A sleeping arm is not evaluated, and when the select takes it again it is
+evaluated live, which is its wake.
+
+\paragraph{Entering or waking an arm is not an event.} A woken arm reads the values
+that stand as standing, so a wake fires nothing, and neither does the first entry of
+an arm after the program's first cycle. Nothing fires in an arm but the names its
+pattern binds, when the scrutinee fires, and the values it reads that fire while it
+runs. Nothing is kept for an arm while it sleeps: an event in that time is not
+delivered at the wake.
+
+\begin{lstlisting}
+let x = 0;
+x <- select i { 2 => 5, _ => never() };
+let r = select i { 2 => 0, 3 => 0, _ => count(x) };
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 5 this prints \gx{0:1}, \gx{1:1}, \gx{2:0}, \gx{3:0},
+\gx{4:1}, \gx{5:1} (\texttt{E6}). The count's arm sleeps in cycles 2 and 3; \gx{x}
+fires 5 in cycle~3, which the count does not see; and the wake in cycle~4 fires
+nothing in the arm, so the count stays at 1. An operator in the same place,
+\gx{x * 10}, has 50 at the wake (\texttt{E7}), and stands: a count over \gx{x == 5}
+there does not advance at the wake (\texttt{E13}). What computes from values
+recomputes, and what consumes events waits for one. An effect does not act at a wake:
+with the arm \gx!{ println("in [x]"); x }!, the line \gx{in 0} is printed in cycle~0
+and \gx{in 5} never (\texttt{E8}).
+
+The same rule decides what a write in an arm does. A connect writes when its right
+side fires, so \gx!{ x <- 5; 0 }! in an arm first taken in cycle~2 never writes
+(\texttt{E15}). Sampling the constant on the arm's bind makes the entry the event:
+
+\begin{lstlisting}
+let x = 0;
+let r = select i { k if k >= 2 => { x <- k ~ 5; 0 }, _ => 1 };
+println("[i]:[x]")
+\end{lstlisting}
+
+\noindent prints \gx{0:0}, \gx{1:0}, \gx{2:0}, \gx{3:5}, \gx{4:5}, \gx{4:5} with the
+bound at 4 (\texttt{E15b}): \gx{k} fires in cycles 2, 3 and 4, and each write lands a
+cycle later.
+
+\paragraph{Sleep drops a bank.} A trigger owed when its arm sleeps is not paid when
+the arm returns. In \texttt{S7} the arm \gx{_ => t ~ v} banks the trigger of cycle~1,
+sleeps in cycles 2 and 3, and wakes before \gx{v} arrives in cycle~5; it never pays,
+and the program prints only the lines of cycles 2 and 3. The same sample in a function
+called outside any select pays \gx{42} in cycle~5 (\texttt{F12c}). A guard that is not
+consulted sleeps as an arm does: \gx{k if (t ~ v) == 42 => 1} below an arm that takes
+cycle~2 drops its bank there and never pays (\texttt{E17}).
+
+\paragraph{A written binding at a wake.} A \gx{let} in a woken arm whose value stands
+with a new value takes it if nothing writes the binding (\rname{Let-Stand}) and keeps
+what it holds if something does (\rname{Let-Hold}):
+
+\begin{lstlisting}
+let x = 0;
+x <- select i { 1 => 7, _ => never() };
+let r = select i {
+  1 => -1,
+  2 => -1,
+  _ => {
+    let u = x;
+    let w = x;
+    w <- select i { 0 => 9, _ => never() };
+    u * 100 + w
+  }
+};
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 5 this prints \gx{0:0}, \gx{1:-1}, \gx{2:-1}, then
+\gx{3:709} in cycles 3 to 5 (\texttt{L4}). The write of 9 to \gx{w} lands in cycle~1,
+while the arm sleeps, and \gx{x} becomes 7 in cycle~2. At the wake \gx{u} takes 7 and
+\gx{w} keeps 9. Whether a binding is state is a fact of the program's text, not of
+what runs. In \texttt{L7} the arm is
+\gx!{ let u = x; let f = |v: i64| { u <- v; v }; u * 100 }!, and \gx{f} is never called.
+The program prints \gx{3:0} at the wake: the connect in \gx{f} puts \gx{u} in $\Wr$,
+and \gx{u} keeps 0. A \gx{let p = &mut u} in place of \gx{f} does the same
+(\texttt{L9}). A written binding whose value goes bottom while its arm sleeps
+keeps what it holds as well (\texttt{L8}).
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item \gx{Select::update} (\file{graphix-compiler/src/node/select.rs}) walks the chain
+of arms and sums their productions in \gx{EmissionPlanes}: a consulted guard's fire, a
+fire with a value, any fire, a consulted guard's bottom, and a moved mark. The formula of
+\rname{Sel-Take} is that sum without the moved mark. The arm a select holds is
+\gx{Select::selected}.
+\item Each node that can skip a part of the graph keeps a \gx{WakeBit} and runs its
+wake under \gx{View::Wake}. In the model a node that was not evaluated keeps its state,
+evaluating it again is its wake, and \gx{View::Wake} is $\live$.
+\item The values a woken arm recomputes carry \gx{Tag::MOVED}, which tells a consumer
+to recompute without being an event to it. The model needs no such mark, since it
+recomputes everything. Some moved marks are made by comparing values, for a
+\gx{let} under a born view in \gx{Bind::update}; the model compares nothing.
+\item Sleep also aborts an asynchronous call in flight and resets a \gx{seq} machine
+(Section~\ref{sec:seq}); neither is in the model.
+\end{itemize}

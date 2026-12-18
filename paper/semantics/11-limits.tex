@@ -1,0 +1,32 @@
+\section{Limits}
+\label{sec:limits}
+
+\paragraph{No proofs.} The model is stated and its properties are conjectured
+(Section~\ref{sec:conjectures}). Nothing here proves that the rules are deterministic,
+that a wake fires nothing, or that the implementation computes what the rules say.
+
+\paragraph{A fragment.} The model covers the constructs of Figure~\ref{fig:syntax}.
+Most cases test those constructs. The rest back what the text says of \gx{seq} and
+\gx{seqq}, \gx{catch} and \gx{?}, and places, which have no rules: there a case shows
+that one program prints what the text says, and no rule predicts it. No case tests
+timers and asynchronous calls, the stateful builtins other than \gx{count}, writes
+that replace the one waiting, or modules loaded while the program runs. What the
+paper says of those comes from the implementation's design and its own tests. Within the fragment, \rname{Deref} and
+\rname{Ref-Write} say nothing of a bottom reference, and the model has no log. The
+model is untyped, but for \rname{Dollar}, which reads whether its operand's type
+holds an error, and assumes a program that passed the check.
+
+\paragraph{Agreement is by example.} That the implementation prints what the rules
+predict is shown by the cases: each is a program, run in three modes, whose every line
+the rules predict, each cycle's lines in the order the rules give, but for \texttt{L6}
+and \texttt{F16} in forked mode (Conjecture~\ref{conj:det}). A rule could be right on every case and wrong on a program no case
+resembles. Two draft notes in Section~\ref{sec:functions} mark what is not settled.
+In one, recursion through a written function variable, the rules and the
+implementation disagree today, no case covers it, and the text assumes the
+implementation will change. In the other, the firing of the two traversals, the rules
+follow the implementation, and which rule is intended has not been decided.
+
+\paragraph{The search.} The comparison with other systems rests on a web search by
+keyword that swept no conference proceedings. Each statement about another
+system rests on a passage we read in its paper or documentation; we ran none of them.
+Where we say we found no precedent, the search may have missed one.

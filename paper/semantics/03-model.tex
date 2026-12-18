@@ -1,0 +1,186 @@
+\section{The model}
+\label{sec:model}
+
+The model is a reference semantics for one cycle. It is meant to be read, not run
+fast: in every cycle it evaluates every node that is awake, and it caches nothing.
+This section gives its values, the addresses of nodes, the state, the cycle and the
+judgement. Sections~\ref{sec:firing} to~\ref{sec:errors} give the rules.
+
+\subsection{Values and productions}
+
+A value is a constant, an array or a map of values, a closure, a reference to a
+location, or an error:
+\[
+v \;::=\; c \mid \texttt{[}v\texttt{,}\ldots\texttt{]} \mid \texttt{\{}v\texttt{ => }v\texttt{,}\ldots\texttt{\}}
+  \mid \langle d, x, e, \rho\rangle \mid \texttt{\&}\ell \mid \mathit{err}(v)
+\]
+A closure carries its \emph{definition} $d$, the address of the lambda node that made
+it, besides its parameter, body and environment. $\mathit{Val}_\bot$ is the values
+and \emph{bottom}, $\bot$, which is no value.
+
+What a node gives in a cycle is a \emph{production} $p=(\phi,v)$, with
+$\phi\in\{\F,\St\}$ and $v\in\mathit{Val}_\bot$. There are four kinds:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+& a value & bottom \\
+\midrule
+\emph{fired} & $\F\,v$ & $\F\bot$ \\
+\emph{standing} & $\St\,v$ & $\St\bot$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+$\fd(p)$ holds when $p$ is fired, $\val(p)$ is its value or $\bot$, and $\ev(p)$, an
+\emph{event}, is $\fd(p)\land\val(p)\neq\bot$. A fired bottom is a change to no value,
+such as a division whose divisor has just become zero. An operator combines its
+operands' productions by
+\[
+(\phi_1,v_1)\otimes(\phi_2,v_2)=(\phi_1\lor\phi_2,\ v_1\mathbin{\hat\oplus}v_2)
+\]
+where $\F\lor\St=\F$ and $v_1\mathbin{\hat\oplus}v_2$ is $\bot$ when either side is
+$\bot$ or the operator fails, as an integer division by zero does. Fired-ness and
+bottom both spread. The forms with many parts are the same: an array, a map or a
+string with a bottom part is bottom.
+
+\subsection{Addresses}
+
+Every node has an \emph{address}, which says where in the running graph it is:
+\[
+a \;::=\; \varepsilon \mid a.i \mid a.\act{d}{n} \mid a.[k]^n \mid a.\#n
+\]
+$a.i$ is the $i$-th child of the node at $a$. $a.\act{d}{n}$ is the $n$-th
+\emph{activation} of the definition $d$ at the call site $a$: the body of the function,
+built for that site. $a.[k]^n$ is the $n$-th \emph{slot} for the position or key $k$
+of the traversal at $a$, and $a.\#n$ is the $n$-th instance of the \gx{fresh} block
+at $a$. The \emph{incarnation} $n$ makes an activation or a slot that is built again a
+new address, so it starts from nothing, while a closure that captured a location of
+the old one still reads and writes it. A \emph{location} $\ell$ is the address of a
+binder: a \gx{let}, a parameter, or a name in a pattern. $b\succeq a$ when $b$
+extends $a$, and $\defs(a)$ is the set of definitions $d$ with an $\act{d}{n}$ in
+$a$: the functions active on the path from the root to $a$. An environment $\rho$
+maps names to locations, except that in a recursive closure's own environment its
+\gx{let rec} name is the closure.
+
+\subsection{State}
+
+The state of a running program is
+$\Sigma=(\sigma,\Delta,Q,L,L',R,N,O)$, with one static set beside it, $\Wr$.
+Figure~\ref{fig:state} says what each part holds.
+
+\begin{figure}[t]
+\small
+\begin{tabular}{@{}lp{0.36\linewidth}p{0.32\linewidth}@{}}
+\toprule
+Part & Holds & For \\
+\midrule
+$\sigma : \mathit{Loc}\to\mathit{Val}_\bot$ & the standing value of every binding & reads across cycles \\
+$\Delta : \mathit{Loc}\rightharpoonup\mathit{Prod}$ & what was delivered to a binding in this cycle & readers later in the walk see the fire \\
+$Q : \mathit{Loc}\to\mathit{Val}^*$ & the writes waiting for each binding, first in first out & a write lands in a later cycle, one a cycle \\
+$L, L' : \mathit{Loc}\times\mathit{Addr}\rightharpoonup\mathit{Prod}$ & fires owed to readers the walk had already passed: $L$ this cycle's, $L'$ the next's & a node runs once a cycle \\
+$R\subseteq\mathit{Loc}\times\mathit{Addr}$ & the reads made so far in this cycle & who has been passed \\
+$N : \mathit{Addr}\rightharpoonup\ldots$ & each node's own state: a count; a sample's owed trigger and last output; a strict sample's last output; a \gx{select}'s arm or $\none$; a call site's activation $(d,n)$ or $\none$; a traversal's slots and whether it was bottom; a \gx{fresh} block's instance or $\none$ & state that lives from cycle to cycle \\
+$O$ & the lines printed in this cycle & output \\
+$\Wr$ (static) & every binder that a connect anywhere in the program's text targets, whether or not the connect ever runs, and every binder of which a writable reference is taken & bindings that are state \\
+\bottomrule
+\end{tabular}
+\caption{The state of the model.}
+\label{fig:state}
+\end{figure}
+
+Two things are not state. Nothing marks a node asleep: a node the rules do not
+evaluate in a cycle keeps its part of $N$ untouched, and evaluating it again is its
+wake. And \emph{born} is not state but the mode $\beta$ of the judgement below.
+A rule writes $a.\langle N(a)\rangle$, $a.N(a)$ and $a.\#N(a)$ for the activation, the
+arm and the instance that $N(a)$ names, and $a.[k]$ for the slot of $k$ that it holds.
+
+\subsection{The cycle}
+
+A cycle takes the state and a batch $b$ of events from outside to a new state and
+the cycle's lines, $\step(\Sigma,b)=(\Sigma',O)$, in four parts:
+
+\begin{enumerate}
+\item \emph{Reset.} $L:=L'$, $L':=\emptyset$, $\Delta:=\emptyset$, $R:=\emptyset$,
+$O:=\varepsilon$.
+\item \emph{Batch.} Every queue that is not empty gives up its first write
+(\rname{Batch}, Figure~\ref{fig:cycle}). An event in $b$, such as a timer's or a
+reply's, is delivered the same way. In the programs of this paper the only one is
+the timer that ends the program.
+\item \emph{Walk.} The program is evaluated, $\emptyset\vdash^\beta_\varepsilon
+P\Downarrow p$, with $\beta=\born$ in the first cycle and $\beta=\live$ after it.
+\item \emph{Output.} The lines $O$ are printed, in the order the walk made them.
+\end{enumerate}
+
+\noindent A cycle runs only when $b$ is not empty, a queue is not empty, or $L'$ is
+not empty. Otherwise the program is idle (Conjecture~\ref{conj:quiet} says a cycle
+then would change nothing).
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Batch]{Q(\ell) = v \cdot q}
+  {Q(\ell) := q \quad \sigma(\ell) := v \quad \Delta(\ell) := \F\,v}
+\and
+\inferrule*[right=Late]{(\ell, r) \in R}
+  {\deliver(\ell, p)\ \text{also sets}\ L'(\ell, r) := p}
+\end{mathpar}
+\small
+\[
+\begin{array}{@{}l@{\;}l@{}}
+\deliver(\ell,p): & \sigma(\ell):=\val(p),\ \ \Delta(\ell):=p,\ \ \text{and}\ L'(\ell,r):=p\ \text{for every}\ (\ell,r)\in R \\
+\bindf(\ell,p): & \deliver(\ell,p)\ \text{if}\ \fd(p),\ \text{else}\ \sigma(\ell):=\val(p)
+\end{array}
+\]
+\caption{The rules of the cycle. A write lands at the start of a cycle, and a
+delivery to a binding that a reader has already read in this cycle is owed to that
+reader in the next. $\bindf$ is how pattern names and parameters receive.}
+\label{fig:cycle}
+\end{figure}
+
+\paragraph{The order of the walk.} Statements are walked in the order of the text.
+Within a node, the premises of its rule are evaluated in the order the rule lists
+them: operands from left to right; a call's argument, then its function, then the
+body; a \gx{select}'s scrutinee, then the guards as they are consulted, then the arm
+it takes; a sample's trigger, then its value; a traversal's source, its callback,
+then its slots in the order of their positions or keys. Case \texttt{F16} prints the
+order of a sample, a traversal and a \gx{select}, and this program (case
+\texttt{F11}, one of the cases without a clock) prints \gx{arg}, \gx{fn} and \gx{1}:
+
+\begin{lstlisting}
+let f = |v: i64| v;
+let r = (select 0 { _ => { println("fn"); f } })({ println("arg"); 1 });
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
+\end{lstlisting}
+
+\paragraph{Late fires.} The walk delivers to a binding only through $\deliver$, when
+a \gx{let}'s value fires or a pattern name or a parameter receives a fired
+production. A node runs at most once in a cycle, so a delivery to $\ell$ after the
+walk has passed a reader of $\ell$ is owed to that reader in the next cycle
+(\rname{Late}), unless a write lands on $\ell$ in that cycle, which wins. Which
+readers come before their binding is fixed by the walk order: they are the reads that
+reach a binding through a function value or a reference made after them.
+
+\subsection{The judgement}
+
+The rules derive
+\[
+\J{a}{e}{p}
+\]
+\emph{at address $a$, in mode $\beta$, under $\rho$, $e$ produces $p$}. The state is
+threaded through the premises in the order they are written, which is the order of
+the walk; a premise $X:=Y$ changes the state, and a rule names only the parts of the
+state it reads or changes. $\beta$ passes unchanged to every premise unless a rule
+says otherwise. The mode is \emph{born} in the program's first cycle and inside a
+\gx{fresh} block's start (Section~\ref{sec:fresh}), which are the \emph{births}, and
+\emph{live} everywhere else;
+$\phi_\beta$ is $\F$ when $\beta=\born$ and $\St$ when $\beta=\live$. A node at an
+address the rules evaluate in a cycle is \emph{awake}. One they do not evaluate (an
+arm not taken, a guard not consulted, the activation of a bottom function, the slots
+of a bottom collection) is \emph{asleep}, and keeps its state.
+
+There are 38 named rules: the two of Figure~\ref{fig:cycle}, 33 that derive the judgement,
+and three, \rname{Guard-Skip} (printed in two parts), \rname{Sleep} and
+\rname{Shrink}, that say what passing an arm, putting a node to sleep and shrinking a
+recursion do (Sections~\ref{sec:firing} to~\ref{sec:errors}). Programs are assumed to
+pass the type check, and the rules need of a pattern $\pi$ only
+$\matchf(\pi,v)$, which is a substitution $\theta$ from the names of $\pi$ to parts of
+$v$, or $\mathit{fail}$.

@@ -1,0 +1,282 @@
+\section{Related work}
+\label{sec:related}
+
+Each mechanism of the model has a published relative, and most have several.
+Table~\ref{tab:related} sets each beside its nearest, and the paragraphs below say
+more, group by group. Our search was a web search by keyword and swept no
+proceedings, so where we say we found no precedent, that is weak evidence that there
+is none.
+
+\begin{table}[p]
+\centering\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.14\linewidth}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}@{}}
+\toprule
+Mechanism & Nearest precedent & The same & What differs \\
+\midrule
+Four kinds of production, one type
+ & Elm; Esterel's valued signals
+ & A change bit carried with a standing value, every node every round (Elm); a status and a permanent value, one reaction to a set of inputs (Esterel)
+ & Elm has no bottom and takes one event a round; reading Esterel's undefined value is an error; neither has a fired bottom \\
+Firing rule
+ & Elm; Rx \texttt{combineLatest}
+ & A node computes when an input is new, with no comparison of values
+ & One rule for selects, calls and slots; a constant fires only in a birth \\
+Bottom
+ & Lustre's \texttt{nil}; OpenFormula's errors
+ & A state with no value; strict propagation (OpenFormula)
+ & Bottom recurs while the program runs, passes through scrutinees and guards, and has its own fire \\
+Sampling
+ & Rx \texttt{withLatestFrom} and \texttt{sample}; Ptolemy's \texttt{MostRecent}; Lustre's \texttt{current}
+ & The value at the trigger, held between triggers
+ & These drop the trigger or give a default; we found no sample that banks \\
+Feedback
+ & Lustre's \texttt{pre}; FrTime's \texttt{delay}; Bloom's \texttt{<+}; Lingua Franca
+ & Every loop passes through a delay; a binding beside a write for the next step (Bloom)
+ & Several writes to one binding in a cycle land in successive cycles; a reader before its producer takes the fire a cycle late \\
+Sleep and wake
+ & Esterel's \texttt{suspend}; Lucid Synchrone's clocks and modes
+ & State frozen while inactive; a choice between resuming and resetting
+ & Resume is the default; we found no rule that entering or waking a branch is not an event \\
+\texttt{fresh}
+ & \texttt{reset} \ldots{} \texttt{every}
+ & A new instance at each event
+ & What the block reads fires at the start \\
+\texttt{on}
+ & A Lustre node over inputs sampled by \texttt{when}
+ & A block that runs on a sampled clock
+ & Each read is sampled alone, with no clock typing \\
+Activations
+ & Lustre's node instances; Lucid Synchrone's \texttt{reconfigure}
+ & An instance for each call, with its own memory
+ & Function values, which Lustre lacks; a call to a new definition rebuilds with no operator written for it \\
+Recursion
+ & Synchronous Kahn networks; FrTime
+ & Memory for each depth (Caspi and Pouzet); a dead branch deleted (FrTime)
+ & An unreached depth deleted and a regrown one new, tail calls included: we found it nowhere \\
+Slots
+ & Bonsai's \texttt{assoc}; React; Solid's \texttt{Index}
+ & State for each key or each position
+ & A rule of the language for each kind of collection \\
+\texttt{seq}
+ & Esterel's \texttt{await}; C\# \texttt{async}; RxJS \texttt{exhaustMap} and \texttt{concatMap}; STATEMATE
+ & A machine with a state variable; drop or queue while busy; a step reads the values at its start
+ & A step may span cycles; \texttt{seqq} samples at enqueue \\
+Errors
+ & Solid's \texttt{onError}; Common Lisp's \texttt{handler-bind}; Visual Basic's \texttt{On Error}; REScala
+ & An install on a scope, a rethrow going to the parent; no unwinding; the call chain; errors along dataflow edges
+ & We found no handler with the four properties listed below \\
+Places
+ & Reactive lenses; Karet's \texttt{U.view}; Reagent's cursors
+ & Writable views into a root; a lens that changes over time
+ & A language construct with typed reading and writing and the cycle's timing \\
+\bottomrule
+\end{tabular}
+\caption{Each mechanism and its nearest precedents.}
+\label{tab:related}
+\end{table}
+
+\paragraph{Values and firing.}
+The nearest precedent for the four kinds of production is the signal runtime of
+\citet{elm2013}. In it every source node produces one value for each event, a special
+\texttt{noChange} value when the event is not its own, and a node ``does not perform
+any new computation'' when all its inputs are unchanged, and computes when any is
+new. That is the firing rule of Section~\ref{sec:firing}, with no comparison of
+values. Elm differs in three ways. Every input signal has a default value, so there is
+no bottom. Its dispatcher ensures that ``events are totally ordered and no two events
+occur at exactly the same time'', so a round is one event, not a batch. And its signal
+graph is acyclic and fixed: FElm ``has no way to construct recursive signal terms'',
+and its type system ``rules out programs that use signals of signals''. Esterel's
+valued signals \citep{berry2000primer} have a status and a value that ``is
+permanent'', which is the pair of fired and standing; but a value may be undefined:
+``Accessing a yet undefined signal or trap value is an error.'' Signal
+\citep{benveniste2003twelve} and Lingua Franca \citep{lohstroh2020reactors} have a
+mark of absence in each reaction. Lingua Franca keeps no standing value, resetting
+every port to absent, and Signal keeps one by an operator, \texttt{cell}, described
+below. Functional reactive programming as \citet{elliott2009pushpull} frames it keeps
+events and values that persist apart by type: ``FRP makes a fundamental, type-level
+distinction between events and behaviors''; and most reactive languages provide both
+\citep{bainomugisha2013survey}. The opposite firing rule propagates only a change of
+value: in FrTime, ``If the new value differs from the old one, the signal's dependents
+are enqueued for update'' \citep{cooper2006frtime}, and Solid by default compares
+with \texttt{===} \citep{solid-createsignal}. Rx makes that comparison an operator,
+\texttt{distinctUntilChanged} \citep{rx-distinct}, as Graphix has \gx{uniq}. Rx's
+\texttt{combineLatest} emits whenever an input emits, once every input has emitted
+\citep{rx2026combinelatest}, which is the firing rule with bottom at the start.
+
+Bottom has relatives that each do part of what it does. Lustre's \texttt{pre} begins
+with \texttt{nil}, ``an undefined value denoting an uninitialized memory'', which a
+static check keeps away from outputs \citep{halbwachs1991lustre}. FrTime's values
+include an undefined value \citep{cooper2006frtime}. The nearest for a state with no
+value that recurs and spreads is the spreadsheet error: in OpenFormula, ``Unless
+otherwise noted, if any value being provided is an Error, the result is an Error''
+\citep{oasis2011openformula}. Here bottom also has a fire of its own and passes through
+a \gx{select}'s scrutinee and guards. None of the systems we read has a fired bottom.
+
+\paragraph{Sampling.}
+The named sampling operators we found all do something else when the value is
+missing. Rx's
+\texttt{withLatestFrom} emits nothing until every input has emitted, and drops the
+triggers before that \citep{rxjs2026withlatestfrom}; Rx's \texttt{sample} emits nothing
+for a period with no new item \citep{rx2026sample}; Ptolemy's \texttt{MostRecent}
+gives an initial value, or no output \citep{ptolemy2026mostrecent}. Lustre's
+\texttt{current} \citep{halbwachs1991lustre} and Signal's \texttt{cell}
+\citep{leguernic1991signal} hold the last value, and a \texttt{cell} given no initial
+value starts at its type's null value \citep{signalv4refman}. In Esterel the program
+waits by hand: ``The `await Speed' delay is necessary to ensure that the value of the
+Speed signal is well-defined'' \citep{berry2000primer}. The functional reactive
+languages make the sampled value total: Fran's \texttt{snapshot}
+\citep{elliott1997fran} samples a behaviour, and so does Flapjax's
+\texttt{snapshotE}, where a behaviour built from events is given ``an initial value
+\ldots{} to hold before the first event fires'' \citep{meyerovich2009flapjax}. The
+nearest in structure is a compilation scheme for Lustre's reset, which uses a flag
+``to remember the occurrence of a reset and apply it when the equation is next
+active'' \citep{bourke2023statemachines}, a problem \citet{hamon2000reset} also name;
+it is a way to compile a reset, not an operator that samples. An issue on a small
+dataflow library proposes a sampled input that the node waits for rather than drops
+\citep{johnhenry2026dataflowissue}; it is not peer reviewed and does not say that
+triggers that find the input absent collapse to one. We found no published sample that
+banks a trigger.
+
+\paragraph{Feedback.}
+Breaking every loop with a delay is the best covered of the mechanisms. In Lustre,
+``any cycle in the network should contain at least one \texttt{pre} operator''
+\citep{halbwachs1991lustre}. In FrTime a cycle must pass through \texttt{delay}, whose
+value comes back through the external event mechanism \citep{cooper2006frtime}, which
+is how a write comes back here. Bloom puts a binding for this timestep, \texttt{<=},
+beside one for the next, \texttt{<+} \citep{alvaro2011bloom}; that is the pair of
+\gx{let} and \gx{<-}. In Lingua Franca a feedback loop ``must include at least one
+microstep delay'' \citep{lohstroh2020reactors}; in ReactiveML an \texttt{await}
+receives the values emitted in an instant ``at the next instant''
+\citep{mandel2005reactiveml}; a VHDL signal assignment schedules a transaction on the
+signal \citep{fuchs1995deltavhdl}; React
+queues a render \citep{react-queueing}, and a state variable's value ``never changes
+within a render'' \citep{react-snapshot}.
+What differs is what several writes in one cycle do. Here they land in successive
+cycles. In VHDL the last value scheduled becomes the driving value
+\citep{fuchs1995deltavhdl}, in Lingua Franca ``only the last value will be observed''
+\citep{lohstroh2020reactors}, in ReactiveML an \texttt{await} receives one value for
+all of them \citep{mandel2005reactiveml}, and React folds its queue in one render
+\citep{react-queueing}. And where FrTime keeps a topological order, ``which guarantees
+the absence of glitches'' \citep{cooper2006frtime}, a reader here that the walk reaches
+before its producer takes the fire a cycle late.
+
+\paragraph{Branches that sleep.}
+Esterel's \texttt{suspend} freezes a statement's state: ``The state is frozen until
+next instant'' \citep{berry2000primer}. A Lustre node on a sampled clock counts only
+when its clock is true \citep{halbwachs1991lustre}; in Lucid Synchrone \texttt{pre}
+in a block on a clock refers to the value its argument had the last time the clock was
+true \citep{pouzet2006lucidsync,colaco2005automata}; SCADE's activation conditions
+freeze a node's outputs while the condition is false \citep{benveniste2003twelve};
+ReactiveML has \texttt{do} \ldots{} \texttt{when} \citep{mandel2005reactiveml}. In
+the clocked dataflow languages, Lustre, Lucid Synchrone and SCADE, every flow has a
+value at every tick of its clock, so whether entering a branch is an event is not a
+question they can ask. Graphix asks it, and answers no. The designs with events that
+we found answer yes: a statechart's entry action is carried out ``upon entering the
+state'' \citep{harel1987statecharts}, Céu's pausing block can react to ``the special
+pause and resume events'' \citep{ceu2026manual}, and Yampa's immediate switches start
+the new signal function at the switch \citep{yampa2026switches}. Jane Street's
+Incremental neither computes an untaken branch nor speaks of events
+\citep{janestreet2026incrementalintf}. We found no rule that entering or waking a
+branch is not an event. On what a branch keeps, the synchronous languages with state
+machines default the other way: in Lucid Synchrone, ``by default, when entering in a
+state, every computation in the state is reseted'', and \texttt{continue} enters by
+history \citep{pouzet2006lucidsync}, as in Vélus \citep{bourke2023statemachines} and
+the automata of \citet{colaco2005automata}; statecharts enter by history too
+\citep{harel1987statecharts}. Graphix resumes by default and restarts by a construct,
+\gx{fresh}, whose nearest precedent is Hamon and Pouzet's \texttt{reset} \ldots{}
+\texttt{every}, which ``restarts the execution of \texttt{ball} \ldots{} every time
+\texttt{click} is true'' \citep{hamon2000reset}, a fresh instance at each reset in the
+model of \citet{bourke2020reset}; Esterel's \texttt{every} \citep{berry2000primer} and
+RxJS's \texttt{switchMap} \citep{rxjs-switchmap} are relatives. None of these says what
+the block reads at its start. An \gx{on} block is close to a Lustre node applied to
+inputs sampled with \texttt{when} \citep{halbwachs1991lustre}, or to an enabled
+subsystem as \citet{bourke2020reset} model it; there one \texttt{when} samples the
+tuple of inputs, and here each read is sampled alone. In Esterel, an asynchronous task
+whose completion arrives while its statement is suspended has that completion lost
+\citep{berry2000primer}; here an asynchronous call in flight in an arm that sleeps is
+aborted.
+
+\paragraph{Functions as graph.}
+In Lustre a node ``can be functionally instanced in any expression'', each instance
+with its own variables, but only static networks can be described: there are no
+recursive node calls \citep{halbwachs1991lustre}. Lucid Synchrone's
+\texttt{reconfigure} ``instantiates the current value of the code every time a new
+code is received'' \citep{pouzet2006lucidsync}, which is what \rname{Call-New} does,
+but as an operator the program writes. In FrTime a time-varying function position
+rebuilds a part of the graph, whose signals ``must be deleted when a change in the
+trigger invalidates the existing branch'' \citep{cooper2006frtime}, and Flapjax
+reapplies a function whenever a behaviour changes \citep{meyerovich2009flapjax}; in
+neither does a call keep state. For recursion, the synchronous Kahn networks of
+\citet{caspi1996skn} create a new machine at each depth of a recursive sieve, and ``the
+memory size is not bounded anymore''; ReactiveML creates a process for each prime
+through recursion \citep{mandel2005reactiveml}, and a process ends when it terminates
+or is preempted. In neither did we find a depth deleted because the recursion no
+longer reaches it. FrTime ``must delete all of the signals in the dead branch''
+\citep{cooper2006frtime}, which is the other half. Elm rules the shape out for the reason Graphix accepts it: it ``would
+allow the possibility of having two identically defined signals that have different
+values, based on when they were created'' \citep{elm2013}. We found no source with the
+whole rule of Section~\ref{sec:recursion}, and none that treats a tail call as an
+activation; of the second, that we found none is weaker evidence still. For traversals, Bonsai's
+\texttt{assoc} makes every key and value of a map ``its own component, each with
+[its] own independent state'' \citep{bonsai-flow}; React keeps a component's state
+while it is rendered at its position, and discards it when it is removed
+\citep{react-preserving-state}; Solid offers \texttt{Index}, by position, beside
+\texttt{For}, by identity \citep{solid-index,solid-for}; Yampa's dynamic collections
+keep state as the network changes \citep{nilsson2002frpcont}. These are choices a
+library offers. Here they are rules of the language: an array is traversed by
+position and a map by key.
+
+\paragraph{Sequencing.}
+Lowering a sequence to a machine is well known: Esterel compiles to automata and its
+\texttt{await} ``always takes time'' \citep{berry2000primer}; in Céu, waiting for an
+event halts the running trail \citep{santanna2013ceu}; and the C\# compiler ``turns
+your asynchronous method into a statemachine'' \citep{torgersen2011pauseplay}. Esterel's
+sequence is instantaneous, where a step here waits for its predecessor's effect to be
+seen. RxJS's \texttt{exhaustMap} ignores a new trigger while the last is running
+\citep{rxjs-exhaustmap}, as \gx{seq} does, and \texttt{concatMap} queues it
+\citep{rxjs-concatmap}, as \gx{seqq} does; but RxJS reads the world when a queued item
+starts \citep{rxjs-mergeinternals}, where \gx{seqq} samples it when the trigger comes.
+The nearest for a step's snapshot is STATEMATE, where the value used ``is the value X
+had at the beginning of the step'' \citep{harel1996statemate}; there a step is one
+reaction, and here it may last several cycles.
+
+\paragraph{Errors.}
+The nearest handler in structure is Solid's \texttt{onError}, which runs ``whenever an
+error is thrown within the context of the child scopes'', and an error thrown again
+inside it goes to ``the next available parent handler'' \citep{solid2022signalsrc}. Solid later dropped it: ``It worked by registering
+an error handler on the parent scope, but left it ambiguous how to handle siblings''
+\citep{solid2023v17}. A \gx{catch} answers that: it covers the statements
+after it in its block and nothing before. Common Lisp's \texttt{handler-bind} has
+handlers ``called in the dynamic context of the signaling operation'', with no
+unwinding yet \citep{pitman2001condition}; Visual Basic's \texttt{On Error} is a
+statement in force for the rest of its procedure, found through the calling procedures
+\citep{msvb2024onerror}; and in REScala, ``Errors are propagated along the same path as
+values in the dataflow graph'' \citep{mogk2018fault}. Effect handlers
+\citep{plotkin2009handlers}, Esterel's \texttt{trap} \citep{berry2000primer}, Erlang's
+linked processes \citep{erlang2024processes}, the termination of a ReactiveX stream on
+error \citep{reactivex2024contract}, dunai's exceptions \citep{dunai2024msfexcept} and
+React's error boundaries \citep{react2024errorboundaries} each place the handler or
+its effect differently. For \gx{$} and \gx{?}, Swift's \texttt{try?} turns an error
+into nil \citep{swift2024errors} and Akka's \texttt{Resume} drops an element
+\citep{akka2017streamerror}; Rust's \texttt{?} \citep{rustref2024question}, the
+precedent for the syntax, returns to the caller; Elm ``treats errors as data'' \citep{elm2024errors}. We found no handler that
+is installed for the rest of a block, unwinds nothing, is itself a node of the graph,
+and is found by the chain of calls.
+
+\paragraph{References to places.}
+The nearest academic precedent is reactive lenses \citep{maier2013reactivelenses}, in
+which a variable is ``connected to the original one through the given lens'', and a
+change in a parameter of a lens ``conceptually replaces the lens'': a moving reference
+in embryo. Karet's \texttt{U.view} accepts ``an observable producing lenses''
+\citep{karet2019util}. Reagent's cursors write along a path into a root
+\citep{reagent2024core}, as Om's do \citep{om2014cursors}, and SwiftUI's
+\texttt{Binding} \citep{swiftui2024binding,swiftui2024dynmember}, Jotai's focused atoms
+\citep{jotai2024optics} and Svelte's \texttt{bind:} \citep{svelte2024bind} pass a
+writable part of state to a widget. All of these are libraries. The variance of the
+two reference types has long precedent \citep{pierce1993typing,reynolds1988forsythe}:
+``\texttt{\&mut T} is invariant over \texttt{T}'' in Rust
+\citep{rustnomicon2024variance}, and Scala.React has a covariant \texttt{Signal} beside
+an invariant \texttt{Var} \citep{maier2012deprecating}. We found no language that puts
+together place syntax over arrays, structures and maps, types that split reading from
+writing, references that move with their key, and the timing of a cycle.

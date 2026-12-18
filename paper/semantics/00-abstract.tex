@@ -1,0 +1,17 @@
+\begin{abstract}
+\noindent Graphix is a dataflow language whose programs compile to a graph that
+changes while it runs: a branch not taken sleeps until it is taken again, every call
+is a piece of graph that stays, and recursion and traversals grow and shrink it. This
+paper gives the language's run-time semantics as a small formal model. One cycle
+takes a state and a batch of events to a state and the program's output, and it
+recomputes every awake node once. What a node gives in a cycle carries two bits,
+whether it fired in this cycle and whether it is bottom, and one rule decides firing
+everywhere: a node fires only when an input it consumes fires, and a constant only when it
+is born. Each of the model's 38 rules is backed by programs whose output, cycle by
+cycle, is checked against the implementation in three engine modes. What we claim is
+the combination, a synchronous core over a dynamic graph, and three rules for which we
+found no precedent: entering or waking a branch is not an event; a sample banks one
+trigger; and recursion runs over live activations, where a depth no longer reached is
+deleted and one reached again is new. The design's properties are stated as
+conjectures.
+\end{abstract}

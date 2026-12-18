@@ -1,0 +1,93 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\DeclareUnicodeCharacter{2032}{\ensuremath{'}}
+\usepackage{libertine}
+\usepackage[varqu,scaled=0.95]{inconsolata}
+\usepackage[letterpaper,margin=1.15in]{geometry}
+\usepackage{microtype}
+\DisableLigatures[-]{family=tt*}
+\usepackage{amsmath,amssymb}
+\usepackage{stmaryrd}
+\usepackage{mathpartir}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[round]{natbib}
+\usepackage[hyphens]{url}
+\usepackage[colorlinks,linkcolor=black,citecolor=black,urlcolor=blue!50!black]{hyperref}
+
+\lstdefinestyle{gx}{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true,
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  xleftmargin=1.5em,
+  aboveskip=0.6em,
+  belowskip=0.6em,
+}
+\lstset{style=gx}
+\newcommand{\gx}{\lstinline[style=gx,basicstyle=\ttfamily\small]}
+\newcommand{\file}[1]{\texttt{\small\detokenize{#1}}}
+\newcommand{\rname}[1]{\textsc{#1}}
+\newcommand{\tg}[1]{\texttt{\textasciigrave #1}}
+\newcommand{\draftnote}[1]{\par\smallskip\noindent\fbox{\parbox{0.96\linewidth}{\small\textbf{Draft note.} #1}}\par\smallskip}
+\setlist{itemsep=0.2em,topsep=0.4em}
+\newcounter{conj}
+\newcommand{\conjecture}[1]{\refstepcounter{conj}\paragraph{Conjecture~\theconj{} (#1).}}
+\setlength{\emergencystretch}{2em}
+
+% The model's notation.
+\newcommand{\F}{\mathsf{F}}
+\newcommand{\St}{\mathsf{S}}
+\newcommand{\ev}{\mathit{ev}}
+\newcommand{\fd}{\mathit{fd}}
+\newcommand{\val}{\mathit{val}}
+\newcommand{\J}[3]{\rho \vdash^{\beta}_{#1} #2 \Downarrow #3}
+\newcommand{\born}{\mathsf{born}}
+\newcommand{\live}{\mathsf{live}}
+\newcommand{\Wr}{\mathit{Wr}}
+\newcommand{\deliver}{\mathit{deliver}}
+\newcommand{\bindf}{\mathit{bind}}
+\newcommand{\sleepf}{\mathit{sleep}}
+\newcommand{\shrink}{\mathit{shrink}}
+\newcommand{\delete}{\mathit{delete}}
+\newcommand{\matchf}{\mathit{match}}
+\newcommand{\skipf}{\mathit{skip}}
+\newcommand{\defs}{\mathit{defs}}
+\newcommand{\none}{\mathit{none}}
+\newcommand{\step}{\mathit{step}}
+\newcommand{\act}[2]{\langle #1\rangle^{#2}}
+
+\title{A Synchronous Core over a Dynamic Graph:\\ The Semantics of Graphix}
+\author{Eric Stokes \and Claude}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\input{semantics/00-abstract}
+\input{semantics/01-introduction}
+\input{semantics/02-language}
+\input{semantics/03-model}
+\input{semantics/04-firing}
+\input{semantics/05-select}
+\input{semantics/06-functions}
+\input{semantics/07-blocks}
+\input{semantics/08-errors}
+\input{semantics/09-conjectures}
+\input{semantics/10-related}
+\input{semantics/11-limits}
+
+\bibliographystyle{plainnat}
+\bibliography{semantics}
+
+\appendix
+\input{semantics/a-repro}
+
+\end{document}

@@ -1,0 +1,132 @@
+\section{Errors and places}
+\label{sec:errors}
+
+This section covers two things that are values with more to them: errors, which a
+program can drop or raise, and references, which name a binding and let a program
+read or write it from elsewhere.
+
+\subsection{Errors are values}
+
+An error is a value, $\mathit{err}(v)$. Indexing an array out of range makes one, and
+so do the checked arithmetic operators and the library functions that can fail. It
+travels as data like any other value; the unchecked operators of
+Section~\ref{sec:firing} never make one, and fail to bottom instead. Two postfix
+operators take errors off a value: \gx{e$} drops them, and \gx{e?} raises them.
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Dollar]{\J{a.1}{e}{(\phi, v)}}
+  {\J{a}{e\$}{(\phi,\ v \in \mathit{strip}(e)\ ?\ \bot : v)}}
+\end{mathpar}
+\caption{\texttt{\$}. $\mathit{strip}(e)$ is fixed by the type of $e$: the error values when that type holds an error, and $\{\mathtt{null}\}$ when it holds none.}
+\label{fig:dollar}
+\end{figure}
+
+\gx{e$} is \gx{e} with its errors turned to bottom or, when the type of \gx{e} holds no error, its nulls, keeping \gx{e}'s fire
+(\rname{Dollar}, Figure~\ref{fig:dollar}). Bottom is not a failure to be told: what
+reads \gx{e$} has no value while \gx{e} is an error.
+
+\begin{lstlisting}
+let a = [1, 2];
+let k = select i { 2 => 5, _ => 0 };
+let v = a[k]$;
+println("[i]:[v]")
+\end{lstlisting}
+
+\noindent With the bound at 3 this prints \gx{0:1}, \gx{1:1} and \gx{3:1}
+(\texttt{X1}): in cycle~2 the index is out of range, and the line is bottom.
+
+\gx{e?} strips errors in the same way, and when \gx{e} fires with an error it raises
+the error to a handler; on a null it raises \gx{`NullError} (\texttt{X8}). A handler
+is installed by \gx{catch(x) h}, a statement that covers the statements after it in
+its block and everything they call. A raise goes to the nearest handler on the chain
+of calls, not to the nearest in the text, so a function's raise is heard by the
+handlers around the place it is called from (\texttt{X4}). The handler \gx{h} is an
+expression like any other, awake while its block runs, and the name \gx{x} fires in it
+in each cycle a raise is taken. A handler takes at most one raise a cycle, so several
+raises to one handler in one cycle reach it in successive cycles, as writes do
+(\texttt{X5}). A standing error raises nothing (\texttt{X6}); a handler's own \gx{?}
+raises to the handler installed before it (\texttt{X7}). Inside \gx{seq},
+\gx{try .. with} is the form, and an error ends the run (Section~\ref{sec:seq}).
+
+The model leaves \gx{catch} and \gx{?} out. A rule for them needs the chain of
+handlers of the calls in progress as a parameter of the judgement, which no other rule
+needs. The cases that use them (\texttt{X4} to \texttt{X8}) back the prose above, not
+a rule.
+
+\subsection{References}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Ref]{\rho(x) = \ell}{\J{a}{\&x}{(\phi_\beta, \&\ell)}}
+\and
+\inferrule*[right=Deref]{\J{a.1}{e}{(\phi, \&\ell)} \\ \J{a}{\ell}{(\phi', v)}}
+  {\J{a}{{*e}}{(\phi \lor \phi', v)}}
+\and
+\inferrule*[right=Ref-Write]{\J{a.0}{e_0}{(\phi, \&\ell)} \\ \J{a.1}{e_1}{p} \\ \ev(p) \Rightarrow Q(\ell) := Q(\ell) \cdot \val(p)}
+  {\J{a}{{*e_0} \leftarrow e_1}{\St\bot}}
+\end{mathpar}
+\caption{References. $\J{a}{\ell}{\ldots}$ is \rname{Read} of the location $\ell$
+itself. \rname{Deref} and \rname{Ref-Write} have no case for a bottom reference. In the
+implementation \texttt{*e} is then bottom, as in cycle~0 of \texttt{X3}, and a write
+through it waits for the reference's first value.}
+\label{fig:ref}
+\end{figure}
+
+\gx{&x} is a reference to the binding \gx{x}, and like a constant it fires only in a
+birth (\rname{Ref}, Figure~\ref{fig:ref}). \gx{*r} reads the binding \gx{r} names, by
+\rname{Read}, and fires when the reference or the binding fires (\rname{Deref}).
+\gx{*r <- e} is a write to that binding, and lands as a connect's does
+(\rname{Ref-Write}). A binding of which a writable reference \gx{&mut x} is taken is
+written, and so is in $\Wr$.
+
+\begin{lstlisting}
+let x = 0;
+let r = &mut x;
+let y = *r * 10;
+*r <- select i { 2 => 5, _ => never() };
+println("[y ~ i]:[y]")
+\end{lstlisting}
+
+\noindent With the bound at 4 this prints \gx{0:0} and \gx{3:50} (\texttt{X2}): the
+write made in cycle~2 lands on \gx{x} in cycle~3, and the read through \gx{r} fires.
+Since the read goes through \rname{Read}, a reference to a binding the walk reaches
+later is read a cycle late, as a capture is: \gx{let q = *r + 0} before
+\gx{let y = i * 10}, with \gx{r} written \gx{&y}, gives the values of \gx{y} one cycle
+behind (\texttt{X3}).
+
+\paragraph{Places.} A reference may also name a part of a binding: \gx{&a[i]},
+\gx{&s.f}, \gx{&t.0} and \gx!&m{k}! are \emph{places}, a binding and a path into
+it. Reading one follows the path; writing one rebuilds the binding along the path and
+delivers the whole new value to it, when the write lands (\texttt{X9}). A place whose
+key is a variable, such as \gx{&vals[focus]}, is a moving reference: it names whatever
+the key names, and the reference fires when the key moves, not when a write leaves it
+where it was (\texttt{X10}). A place that does not exist reads as bottom; a write to a
+missing map key inserts it (\texttt{X12}), and a write to any other missing part is
+dropped (\texttt{X11}). A reference keeps the binding it names alive while any copy of
+it exists, so a reference that outlives its slot or activation still reads and writes
+there (\texttt{X13}). The model has no places, and treats
+every reference as naming a whole binding. The types of references, \gx{&T} read-only
+and covariant and \gx{&mut T} writable and invariant, are the companion paper's.
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item \gx{?} is \gx{Qop::update} and \gx{catch} is \gx{Catch::update}
+(\file{graphix-compiler/src/node/error.rs}); the chain of handlers is \gx{DynScope}
+(\file{graphix-compiler/src/scope.rs}). A raise wraps its error in an \gx{ErrChain},
+with its place in the source and its cause.
+\item \gx{$} and \gx{?} take a null off only when the operand's type holds no error
+(\gx{Strip::of}, decided when the program is compiled). Over a type that holds both, a
+null passes: \gx{x$} with \gx{x} of type
+\gx{[i64, null, Error<`E>]} prints \gx{null} (\texttt{X15}). This is the
+$\mathit{strip}$ of \rname{Dollar}, the one place where a rule reads a type.
+\item An error that \gx{$} drops is logged under \gx{DROPPED_TARGET}, and a \gx{?}
+with no handler logs under \gx{FAILURE_TARGET}; the model has no log.
+\item Places and moving references are not modelled. They are \gx{ByRef::update} and
+\gx{Deref::update}, and the paths in \file{graphix-compiler/src/node/place.rs}. A write through a
+reference that has not yet had a value waits for it (\gx{ConnectDeref::update},
+\texttt{X14}).
+\item A reference's binding is kept alive by a count of its copies, released at the
+start of the cycle after the last one drops (\gx{ExecCtx::release_references}).
+\end{itemize}

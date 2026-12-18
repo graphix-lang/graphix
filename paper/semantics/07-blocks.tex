@@ -1,0 +1,248 @@
+\section{Blocks on events}
+\label{sec:blocks}
+
+Section~\ref{sec:select} left two needs open. Entering an arm is not an event, so an
+author who wants an arm's constants to act at each entry, or its state to start over,
+must say so. And sampling each read of a handler by hand is easy to get wrong. Three
+blocks serve these needs. \gx!on e { .. }! clocks a block to the event \gx{e};
+\gx!fresh e { .. }! starts a block over at each event of \gx{e}; and \gx{seq} runs a
+list of statements one after another. The first two have rules in the model. The
+third is a second layer built on the core, which the model does not formalise.
+
+\subsection{\texorpdfstring{\texttt{on}}{on}: a block clocked to one event}
+\label{sec:on}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=On]{k\ \text{fresh} \\ \J{a}{\mathtt{let}\ k = e;\ B[\,k \mathbin{\sim!} {*(k \mathbin{\sim!} y)}\,/\,{*y},\ k \mathbin{\sim!} y\,/\,y,\ k \mathbin{\sim!} c\,/\,c\,]}{p}}
+  {\J{a}{\mathtt{on}\ e\ \{B\}}{p}}
+\end{mathpar}
+\caption{\texttt{on}. $k$ is a name used nowhere else; $y$ ranges over the reads in
+$B$ of names bound outside $B$, and $c$ over the largest parts of $B$ that read no
+name. A read through an outside reference, $*y$, is sampled whole as well as its
+reference, so it does not follow its referent between events (case \texttt{N7}). A name
+in function position and the target of a connect are left alone.}
+\label{fig:on}
+\end{figure}
+
+An \gx{on} block is its body with every read of an outside binding and every constant
+sampled strictly on the event (\rname{On}, Figure~\ref{fig:on}). So each value is
+taken when the event comes, a constant acts once an event, and nothing banks.
+
+\begin{lstlisting}
+let n = 0;
+let t = never();
+t <- select i { 1 => 1, 3 => 3, _ => never() };
+on t { n <- n + 1 };
+println("[i]:[n]")
+\end{lstlisting}
+
+\noindent With the bound at 5 this prints \gx{0:0}, \gx{1:0}, \gx{2:0}, \gx{3:1},
+\gx{4:1}, \gx{5:2} (\texttt{N1}): \gx{t} fires in cycles 2 and 4, and each event writes
+the count it read plus one. The expansion written by hand, \gx{n <- t ~! n + 1},
+prints the same (\texttt{N5}). Without the block, \gx{n <- n + 1} reads and writes
+\gx{n}, and is a loop that writes in every cycle (\texttt{W7}).
+
+The other rules of \gx{on} follow from \rname{On}. A read is the value at the event:
+\gx!on t { println("tick [i]") }! prints \gx{tick 2} and \gx{tick 4}
+(\texttt{N2}). A read with no value at the event stops what reads it, and is not paid
+later: with \gx{v} arriving in the cycle after the event,
+\gx!on t { println("got [v]") }! never prints its line (\texttt{N3}). State in the block counts events, since everything it
+reads is sampled on them: \gx!on t { count(t) }! gives \gx{1} from cycle~2 and
+\gx{2} from cycle~4 (\texttt{N4}), and so does a call over a constant,
+\gx!on t { f(5) }! with \gx{let f = |v: i64| count(v)} (\texttt{N6}).
+
+\subsection{\texorpdfstring{\texttt{fresh}}{fresh}: a block that starts over}
+\label{sec:fresh}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Fresh-Start]{\J{a.0}{e}{p_e} \\ \ev(p_e) \\ \delete(a.\#N(a)) \\ N(a) := n'\ \text{new} \\ \bindf(a.\#n'.x, p_e) \\ \rho[x \mapsto a.\#n'.x] \vdash^{\born}_{a.\#n'} B \Downarrow p}
+  {\J{a}{\mathtt{fresh\ let}\ x = e\ \{B\}}{p}}
+\and
+\inferrule*[right=Fresh-Live]{\J{a.0}{e}{p_e} \\ \neg\ev(p_e) \\ N(a) = n \\ \bindf(a.\#n.x, p_e) \\ \rho[x \mapsto a.\#n.x] \vdash^\beta_{a.\#n} B \Downarrow p}
+  {\J{a}{\mathtt{fresh\ let}\ x = e\ \{B\}}{p}}
+\and
+\inferrule*[right=Fresh-Wait]{\J{a.0}{e}{p_e} \\ \neg\ev(p_e) \\ N(a) = \none}
+  {\J{a}{\mathtt{fresh\ let}\ x = e\ \{B\}}{\St\bot}}
+\end{mathpar}
+\caption{\texttt{fresh}. $N(a)$ is the incarnation of the block's instance, or
+$\none$ before the first event.}
+\label{fig:fresh}
+\end{figure}
+
+A \gx{fresh} block is bottom until its event first fires (\rname{Fresh-Wait}). Each
+event deletes the block's instance and builds a new one, born
+(\rname{Fresh-Start}); between events the instance runs live
+(\rname{Fresh-Live}). This is the one place after the first cycle where the mode of
+the judgement is $\born$: the block's constants fire, and what it reads fires with the
+value that stands.
+
+\begin{lstlisting}
+let t = never();
+t <- select i { 1 => 1, 3 => 3, _ => never() };
+let r = fresh t { count(i) };
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 5 this prints \gx{2:1}, \gx{3:2}, \gx{4:1}, \gx{5:2}
+(\texttt{Z3}): the count starts over at each event and counts \gx{i} between them.
+\gx!fresh t { count(t) }! is always 1 (\texttt{Z1}), where the \gx{on} block counts.
+A start fires the values the block reads: \gx!fresh t { x * 10 }! with \gx{x} a
+constant fires 50 at each event (\texttt{Z2}). A binding the block declares takes its
+initializer again (\texttt{Z6}). A bottom event starts nothing over: the instance goes
+on (\texttt{Z7}).
+
+In an arm, the block's event is the arm's bind. With
+\gx!k if k >= 2 => fresh k { count(i) }!, the arm starts over each time its
+scrutinee fires, and prints 1 in every cycle from 2 (\texttt{Z4}), where
+\gx{count(i)} alone in that arm prints 1, 2, 3, 4 (\texttt{Z5}). An arm woken with no
+event of its scrutinee starts nothing over: its instance resumes (\texttt{Z9}). So
+\gx{fresh} gives an arm what entering it does not: a rebirth, at the events the author
+names.
+
+\paragraph{A capture is a level.} Because a start fires what the block reads, an event
+the block reads as a value is delivered again at each start. In \texttt{Z8}, \gx{k}
+fires once, in cycle~1, and \gx!fresh t { on k { println("key [k]") } }! prints
+\gx{key 1} at both of \gx{t}'s events, in cycles 2 and 4. An event meant for the block
+comes in as the argument of a function it makes, or as a value that is bottom between
+its fires.
+
+\subsection{\texorpdfstring{\texttt{seq}}{seq} and \texorpdfstring{\texttt{seqq}}{seqq}}
+\label{sec:seq}
+
+A \gx{seq} runs its statements as steps, one after another, at each event of its
+trigger: \gx!seq t { s0; ..; sn }!. It is meant for ceremonies, such as issuing a
+request, waiting for the reply, and writing what came back, which written as plain
+dataflow need a step variable, a sample at every read, and a select over the step.
+\gx{seq} writes that machine for the author. It is a second layer, and the model does
+not formalise it: it is built from the core's constructs and one node of its own, the
+\emph{machine}, whose rules are given here in prose.
+
+Figure~\ref{fig:seq} shows a small \gx{seq} and the machine it lowers to. The machine
+holds a step variable \gx{pc}, which is \gx{-1} between runs, and each statement is a
+step, an arm of the machine over \gx{pc}.
+
+\begin{figure}[t]
+\begin{minipage}[t]{0.32\linewidth}
+\begin{lstlisting}[xleftmargin=0pt]
+let t = never();
+let n = 0;
+let r = seq t {
+  let a = t * 10;
+  n <- a + 1;
+  a + n
+};
+println("[r]")
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.66\linewidth}
+\begin{lstlisting}[xleftmargin=0pt]
+let pc: i64 = -1;
+let idle = select pc { -1 => true, _ => false };
+let res = never();
+let tt = never();
+let go = core::filter(t, |x| x ~ idle);
+catch(e) rethrow(e) then pc <- -1 (machine pc);
+pc <- go ~ 0;
+tt <- go;
+machine pc {
+  `S0 => {
+    let v0 = tt * 10;
+    let a = any(pc ~! v0, v0)
+  } -> `S1,
+  `S1 => {
+    let s1 = any(pc, once((pc, a))) ~! (pc, a);
+    let v1 = s1.1 + 1;
+    n <- any(pc ~! v1, v1)
+  } -> `S2,
+  `S2 => {
+    let s2 = any(pc, once((pc, a, n))) ~! (pc, a, n);
+    let v2 = s2.1 + s2.2;
+    res <- any(pc ~! v2, v2)
+  } -> end
+};
+res
+\end{lstlisting}
+\end{minipage}
+\caption{A \texttt{seq} (left) and the machine the implementation builds for it
+(right), as \texttt{graphix --expand} prints it with the generated names shortened,
+each step's nested block flattened, and the generated lets that only name a tuple or
+a part of one written in place. The value of \texttt{seq} is \texttt{res}. The
+compiler decides that \texttt{S1} follows \texttt{S0} in the same cycle and
+\texttt{S2} follows \texttt{S1} in the next. With a clock and a write of 1 to
+\texttt{t} in cycle~0, the program prints \texttt{21} in cycle~4 (\texttt{Q1}).}
+\label{fig:seq}
+\end{figure}
+
+\begin{itemize}
+\item \emph{A run starts the cycle after its trigger} (\texttt{Q2}). \gx{go} passes
+an event of \gx{t} only while the machine is idle, so a \gx{seq} drops a trigger that
+comes while it runs (\texttt{Q3}). \gx{pc <- go ~ 0} starts the run, and
+\gx{tt <- go} keeps the value that started it, which the body reads in place of
+\gx{t}.
+\item \emph{A step completes at the first event of its value after its entry.} A
+step's value is \gx{any(pc ~! v, v)}: at the step's entry \gx{pc} fires, and the value
+as it stands completes the step; if it has none, its first event does, and a fired
+bottom does not (\texttt{Q4}). A step whose value never has an event stalls the run.
+\item \emph{A step sees the world as it stood at its entry.} The outer bindings a
+step's own text reads are sampled together when it enters, or in the first cycle all
+of them have values (\gx{s1} and \gx{s2} in the figure; \texttt{Q7}). The snapshot
+does not change while the step runs, so a step that waits on it for a later value
+stalls (\texttt{Q6}). A step that must follow a binding after its entry reads it under
+\gx{live(e)}; \gx{until live(ready)} is a step that waits for \gx{ready} to be true
+(\texttt{Q5}). A function the step calls is not sampled: it reads its captures as they
+stand in each cycle it runs (\texttt{Q8}).
+\item \emph{A step starts in the first cycle its predecessor's effect can be seen.} A
+\gx{let}'s effect is its binding, seen by dataflow at once, so \gx{S1} enters in the
+cycle \gx{S0} completes. A connect's effect is its write, which lands in the next
+cycle, so \gx{S2}, which reads \gx{n}, enters in the cycle after \gx{S1}. A completed
+step sleeps and keeps its bindings.
+\item \emph{The last step writes the result.} The value of a \gx{seq} fires once a
+completed run, and is bottom until the first run completes (\texttt{Q9}).
+\item \emph{An error ends the run.} A \gx{?} in a step that no \gx{try .. with} in the
+\gx{seq} handles reaches the machine's handler, which sets \gx{pc} idle and raises the
+error on to the handler around the \gx{seq} (\texttt{Q10}).
+\end{itemize}
+
+\noindent \gx{seqq} differs in that it queues its triggers instead of dropping
+them. Each trigger is stored with the values of the outer bindings the body only
+reads, sampled when the trigger comes, and one request is released each time a run
+completes or is ended by an error (\texttt{Q11}, \texttt{Q13}). So a \gx{seqq} run sees
+the world as it was when it was requested, and a \gx{seq} run sees it as it is when
+each step starts. A \gx{seqq} run that finds the machine idle starts two cycles after
+its trigger, not one (\texttt{Q12}).
+
+The machine has three rules that the core does not, and a model of \gx{seq} would need
+each as a rule of its own. A step's entry is a third kind of birth: its constants fire
+(\texttt{Q15}), and a call the step makes is built anew in each run (\texttt{Q14}). A
+fire of an input that a step reads under \gx{live}, made while no step was reading it,
+is owed to that step once, at its entry, where the core keeps nothing for a body that
+does not run (\texttt{Q16}). And when the arm around a \gx{seq} sleeps, the run is
+abandoned, not paused: the machine goes idle and its steps sleep, where the core keeps
+everything but the banks (\texttt{Q17}). For sleep and wake the machine is a select
+over \gx{pc} whose arms are its steps. It advances \gx{pc} itself, by a write when the
+next step enters in the next cycle and by a delivery when it enters in the same one.
+The rest is built from the language's other constructs: a connect that starts a run, a
+handler that ends one on an error, and strict samples that take each step's snapshot.
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item \gx{on} is lowered by the compiler as a \gx{seq} node with no machine
+(\file{graphix-types/src/expr/seq/on.rs}); \rname{On} is the rule of that lowering.
+A read through an outside reference is sampled whole, \gx{k ~! *(k ~! p)}: with only
+\gx{p} sampled, the read would fire when the binding \gx{p} names fires. With \gx{p}
+a reference to \gx{x}, written 5 in cycle~3, and the event in cycles 1 and~4,
+\gx!on t { println("v [*p] at [i]") }! prints two lines (\texttt{N7}), and an
+expansion by hand that samples only \gx{p} prints a third in cycle~3 (\texttt{N8}).
+\item \gx{fresh} is a call site of a function whose body is the block, built again
+at each event of its argument (\gx{CallSite::is_fresh}, \gx{CallSite::rebind}). With no
+instance it is \gx{set_bottom(false)}, the $\St\bot$ of \rname{Fresh-Wait}. A
+\gx{fresh} site woken in a birth drops its instance until its event fires; in the
+model a birth meets only new nodes.
+\item The machine is \gx{SeqMachine} (\file{graphix-compiler/src/node/seq_machine.rs}):
+a step's entry runs under \gx{View::Step}, and the fires owed to a step are kept by
+\gx{TrackedFires}. The lowering is in \file{graphix-types/src/expr/seq/}. A
+\gx{seqq}'s sampling at enqueue is a sample with \gx{Banking::Each}.
+\end{itemize}

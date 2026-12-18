@@ -1,0 +1,332 @@
+\section{Firing, bottom, feedback and sampling}
+\label{sec:firing}
+
+This section gives the rules for the nodes that are not branches, calls or blocks:
+constants, operators, bindings, connects and samples. Together they say when a node
+fires. The rule they share is short: \emph{a node fires when an input it consumes
+fires}, and a constant, which has no inputs, fires in a birth. Nothing stores a
+previous value to compare with.
+
+\subsection{Constants and births}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Const]{ }{\J{a}{c}{(\phi_\beta, c)}}
+\and
+\inferrule*[right=Never]{\J{a.1}{e}{p}}{\J{a}{\mathtt{never}(e)}{\St\bot}}
+\and
+\inferrule*[right=Block]{\J{a.1}{e_1}{p_1} \\ \J{a.2}{e_2}{p_2}}{\J{a}{\{e_1;\, e_2\}}{p_2}}
+\and
+\inferrule*[right=Print]{\J{a.1}{e}{p} \\ \ev(p) \Rightarrow O := O \cdot \mathit{show}(\val(p))}
+  {\J{a}{\mathtt{println}(e)}{(\fd(p),\ \val(p) = \bot\ ?\ \bot : \mathtt{null})}}
+\end{mathpar}
+\caption{Constants, blocks and printing. $\mathit{show}(v)$ is the line that prints $v$.}
+\label{fig:const}
+\end{figure}
+
+Figure~\ref{fig:const} gives four rules. A constant fires in a birth and stands
+everywhere else (\rname{Const}). \gx{never(e)} is a standing bottom, and its argument
+still runs (\rname{Never}, \texttt{K7}). A block runs its statements in order and produces its
+last (\rname{Block}). A line is printed when the argument of \gx{println} is an event
+(\rname{Print}).
+
+Every value is bottom before its program's first cycle, so the first cycle is the
+one in which every constant leaves bottom, and a constant fires there, and after it
+only where a \gx{fresh} block starts over or a \gx{seq} step begins
+(Section~\ref{sec:blocks}). With the clock bounded at 3, \gx{let c = 7; println("[c ~ i]:[c]")} prints
+\gx{0:7} and nothing more (case \texttt{K3}). The rule has a consequence worth
+stating on its own: \emph{a constant in an arm that is first taken
+after the program's first cycle never fires}.
+
+\begin{lstlisting}
+let r = select i {
+  k if k >= 2 => { println(70); k },
+  k => k
+};
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 4 this prints \gx{0:0} to \gx{4:4} and never \gx{70}
+(\texttt{K4}): the first arm is entered in cycle~2, live, and its \gx{70} stands.
+With the test written \gx{k if k < 2} and the bound at 3, the first arm is taken in
+cycle~0, its constant fires in that birth, and \gx{70} is printed once, before
+\gx{0:0}, though the arm is taken again in cycle~1 (\texttt{K5}).
+Section~\ref{sec:select} says why entering an arm is not a birth.
+
+\subsection{Operators and bottom}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Op]{\J{a.1}{e_1}{(\phi_1, v_1)} \\ \J{a.2}{e_2}{(\phi_2, v_2)}}
+  {\J{a}{e_1 \oplus e_2}{(\phi_1 \lor \phi_2,\ v_1 \mathbin{\hat\oplus} v_2)}}
+\and
+\inferrule*[right=Count]{\J{a.1}{e}{p} \\ n = N(a) \\ \ev(p) \Rightarrow N(a) := n{+}1}
+  {\J{a}{\mathtt{count}(e)}{\mbox{$\begin{cases}(\fd(p), \bot) & \val(p) = \bot\\ \F\,(n{+}1) & \ev(p)\\ (\St, n) & n > 0\\ \St\bot & n = 0\end{cases}$}}}
+\end{mathpar}
+\caption{Operators and the one stateful builtin. $N(a)$ is $0$ for a count that has
+seen no event.}
+\label{fig:op}
+\end{figure}
+
+An operator fires when an operand fires and is bottom when an operand is or when it
+fails (\rname{Op}, Figure~\ref{fig:op}). Bottom is strict everywhere, \gx{&&} and
+\gx{||} included, so \gx{false && b} is bottom while \gx{b} is (\texttt{O3}). A
+division by zero is bottom, in the cycle its divisor is zero and no other:
+
+\begin{lstlisting}
+let d = select i { 2 => 0, _ => 1 };
+let q = 10 / d;
+println("[i]:[q]")
+\end{lstlisting}
+
+\noindent With the bound at 4 this prints \gx{0:10}, \gx{1:10}, \gx{3:10} and
+\gx{4:10} (\texttt{O1}). In cycle~2 the quotient and the line are bottom, and in
+cycle~3 they have a value again. In a cycle that wakes no branch a value changes only
+because an input fired, so \emph{a value that leaves bottom fires}: in \texttt{O2}, \gx{a + x} with \gx{a}
+standing at 5 and \gx{x} bottom until a write lands in cycle~2 fires once, in
+cycle~2, with 7.
+
+\gx{count} advances on each event of its input, and has no value before the first or
+while its input is bottom (\rname{Count}): over \gx{10 / d} with \gx{d} zero in
+cycle~2 it prints \gx{0:1}, \gx{1:2}, \gx{3:3}, \gx{4:4} (\texttt{O7}). It stands
+for every builtin with state: such a builtin consumes events and gives nothing until
+an input fires. So a count over the clock-driven
+\gx{t} that fires in cycles 2 and 4 prints \gx{2:1}, \gx{3:1}, \gx{4:2} (\texttt{O5}),
+and a count over a standing value in an arm entered later is bottom for good:
+
+\begin{lstlisting}
+let t = 9;
+let r = select i { k if k >= 2 => count(t), _ => -1 };
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent prints \gx{0:-1} and \gx{1:-1} and then nothing, with the bound at 4
+(\texttt{O6}). \gx{t} fired in cycle~0, when the count was not running, and never
+fires again.
+
+\subsection{Bindings}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Let-Fire]{\J{a.1}{e_1}{p} \\ \fd(p) \\ \deliver(a, p) \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
+  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+\and
+\inferrule*[right=Let-Stand]{\J{a.1}{e_1}{(\St, v)} \\ a \notin \Wr \lor \sigma(a) = \bot \\ \sigma(a) := v \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
+  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+\and
+\inferrule*[right=Let-Hold]{\J{a.1}{e_1}{(\St, v)} \\ a \in \Wr \\ \sigma(a) \neq \bot \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
+  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+\and
+\inferrule*[right=Read]{\rho(x) = \ell \\ R := R \cup \{(\ell, a)\}}
+  {\J{a}{x}{\mbox{$\begin{cases}\Delta(\ell) & \text{if defined}\\ L(\ell, a) & \text{if defined}\\ (\phi_\beta, \sigma(\ell)) & \sigma(\ell) \neq \bot\\ \St\bot & \text{otherwise}\end{cases}$}}}
+\end{mathpar}
+\caption{Bindings and reads. The location of a \texttt{let} is its own address.}
+\label{fig:let}
+\end{figure}
+
+A \gx{let} whose value fires delivers it, value or bottom, to the binding, and owes
+it to readers the walk has passed (\rname{Let-Fire}, Figure~\ref{fig:let}). A
+standing value sets, quietly, a binding nothing writes or one that holds no value
+(\rname{Let-Stand}). A read
+sees the binding's delivery in this cycle, else a late fire owed to this reader, else
+the standing value, which fires in a birth (\rname{Read}).
+
+\paragraph{A binding something writes is state.} For a binding that holds a value,
+the last two let rules differ only in $\Wr$. A binding that some connect targets is driven by events, the fires of its
+value and the writes, and a standing value does not replace what it holds
+(\rname{Let-Hold}); a binding nothing writes is a value, and follows its
+initializer. $\Wr$ is a fact about the program's text: a binding is state if a
+connect anywhere in the program targets it, whether that connect ever runs or not.
+The difference shows only where a \gx{let}'s value stands with a new value, which
+happens when a branch wakes; Section~\ref{sec:wake} has the program in which a
+connect that never runs decides what a wake does.
+
+Two programs show a written binding between its writes and its initializer. With
+the bound at 4,
+
+\begin{lstlisting}
+let base = 1;
+base <- select i { 3 => 100, _ => never() };
+let n = base;
+n <- select i { 1 => 50, _ => never() };
+println("[i]:[n]")
+\end{lstlisting}
+
+\noindent prints \gx{0:1}, \gx{1:1}, \gx{2:50}, \gx{3:50}, \gx{4:100}
+(\texttt{L2}): \gx{n} takes the write that lands in cycle~2, keeps it, and takes its
+initializer's value when \gx{base} fires in cycle~4. When the write to \gx{base} is
+made in cycle~1 instead, both writes land in cycle~2, and \gx{n} is 100 from then on
+(\texttt{L3}): \rname{Batch} delivers the write to \gx{n} at the start of the cycle,
+and \rname{Let-Fire} delivers the initializer's fire later in the walk, which
+replaces it.
+
+The fired and the standing bottom differ in one place, a written binding:
+\rname{Let-Fire} delivers a fired bottom and empties the binding, where
+\rname{Let-Hold} keeps it. With \gx{let n = 10 / d}, a write of 77 to \gx{n} made in
+cycle~1, and \gx{d} becoming 0 in cycle~3, the program prints \gx{0:10}, \gx{1:10},
+\gx{2:77} and then nothing (\texttt{L5}): the division fires bottom in cycle~3 and
+\gx{n} has no value after it.
+
+\subsection{Feedback}
+\label{sec:feedback}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Connect]{\rho(x) = \ell \\ \J{a.1}{e}{p} \\ \ev(p) \Rightarrow Q(\ell) := Q(\ell) \cdot \val(p)}
+  {\J{a}{x \leftarrow e}{\St\bot}}
+\end{mathpar}
+\caption{Connect. \rname{Batch} (Figure~\ref{fig:cycle}) lands the write.}
+\label{fig:connect}
+\end{figure}
+
+A write is queued when its right side is an event (\rname{Connect},
+Figure~\ref{fig:connect}), and \rname{Batch} lands it at the start of a later cycle,
+one write a cycle for each binding. A connect is the only way to make a loop, since a
+\gx{let} cannot read what it defines and a write's effect is always in a later cycle.
+The clock is such a loop: each value of \gx{i} writes the next, which fires \gx{i} in
+the next cycle, and the \gx{select} that stops it at the bound is what ends it. A
+loop of this kind runs one step a cycle, never two in one.
+
+Because a write lands a cycle later, a binding trails what is written to it:
+
+\begin{lstlisting}
+let x = 0;
+x <- i * 10;
+println("[i]:[x]")
+\end{lstlisting}
+
+\noindent prints \gx{0:0}, \gx{1:0}, \gx{2:10}, \gx{3:20}, \gx{3:30} with the bound at
+3 (\texttt{W1}). The last write is made in cycle~3 and lands in cycle~4, where the
+clock has stopped and \gx{i} still stands at 3. Several writes to one binding in one
+cycle land in successive cycles, in the order they were made: three writes made in
+cycle~1, of 10, 20 and 30, print \gx{1:10}, \gx{1:20} and \gx{1:30} in cycles 2, 3
+and 4 (\texttt{W3}).
+
+\paragraph{Late fires.} A read can reach a binding the walk has not yet delivered to,
+through a function value or a reference made later in the text. The reader then
+takes each fire a cycle late:
+
+\begin{lstlisting}
+let h: fn(u: i64) -> i64 = never();
+let r = h(0);
+let x = i * 10;
+h <- select i { 0 => |u| x + u, _ => never() };
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent prints \gx{1:0}, \gx{2:10}, \gx{3:20}, \gx{4:30}, \gx{4:40} with the bound
+at 4 (\texttt{W4}). The call \gx{h(0)} is walked before \gx{x}, and the body it runs
+reads \gx{x}. In each cycle the read sees the value \gx{x} had in the cycle before,
+delivered by \rname{Late}, and the last value, made in cycle~4, reaches the call in
+a cycle the clock no longer drives: a cycle runs because $L'$ is not empty. A write to
+\gx{x} that lands in a cycle beats the late fire owed in it: adding
+\gx!x <- select i { 2 => 999, _ => never() }! makes the line of cycle~3 \gx{3:999}
+(\texttt{W6}).
+
+\subsection{Sampling}
+\label{sec:sample}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Smp-Pay]{\J{a.1}{e_1}{p_t} \\ \J{a.2}{e_2}{p_v} \\ N(a) = (o, u) \\ o \lor \ev(p_t) \\ \val(p_v) \neq \bot \\ \ev(p_t) \lor \fd(p_v) \\ N(a) := (\mathit{false}, \val(p_v))}
+  {\J{a}{e_1 \sim e_2}{\F\,\val(p_v)}}
+\and
+\inferrule*[right=Smp-Ride]{\J{a.1}{e_1}{p_t} \\ \J{a.2}{e_2}{p_v} \\ N(a) = (o, u) \\ \neg\bigl((o \lor \ev(p_t)) \land \val(p_v) \neq \bot \land (\ev(p_t) \lor \fd(p_v))\bigr) \\ N(a) := (o \lor \ev(p_t), u)}
+  {\J{a}{e_1 \sim e_2}{(\St, u)}}
+\and
+\inferrule*[right=Strict-Fire]{\J{a.1}{e_1}{p_t} \\ \J{a.2}{e_2}{p_v} \\ \ev(p_t) \\ N(a) := \val(p_v)}
+  {\J{a}{e_1 \mathbin{\sim!} e_2}{(\F, \val(p_v))}}
+\and
+\inferrule*[right=Strict-Ride]{\J{a.1}{e_1}{p_t} \\ \J{a.2}{e_2}{p_v} \\ \neg\ev(p_t)}
+  {\J{a}{e_1 \mathbin{\sim!} e_2}{(\St, N(a))}}
+\end{mathpar}
+\caption{Sample and strict sample. A sample's state is $(o,u)$: whether a trigger is
+owed, and its last output; it starts as $(\mathit{false},\bot)$. A strict sample's
+state is its last output, $\bot$ at first.}
+\label{fig:sample}
+\end{figure}
+
+A sample \gx{e ~ v} pays the value of \gx{v} when an event of the trigger \gx{e} is
+owed and the value is there: at the trigger's event, or at the value's next fire
+(\rname{Smp-Pay}, Figure~\ref{fig:sample}). Otherwise it stands on its last payment
+and \emph{banks} the trigger (\rname{Smp-Ride}): one payment is owed however many
+triggers found the value absent. The strict sample \gx{e ~! v} fires with the value
+as it is at the trigger's event, bottom included, and banks nothing
+(\rname{Strict-Fire}); between events it stands on its last result
+(\rname{Strict-Ride}). Neither follows the value between triggers: with \gx{t} firing
+in cycle~1 only, \gx{t ~ (i * 10)} is \gx{10} in cycles 1 to 3, though \gx{i * 10}
+fires in each (\texttt{S4}), and so is \gx{t ~! (i * 10)} (\texttt{S8}).
+
+\begin{lstlisting}
+let v = never();
+v <- select i { 3 => 42, _ => never() };
+let t = select i { 1 => 1, 2 => 2, _ => never() };
+let s = t ~ v;
+println("[s ~ i]:[s]")
+\end{lstlisting}
+
+\noindent With the bound at 4 this prints \gx{4:42} (\texttt{S1}). The triggers of
+cycles 1 and 2 find \gx{v} bottom; \gx{v} arrives in cycle~4, and the sample pays once.
+With a trigger in cycles 1 and 5 and the bound at 5, \gx{t ~ v} prints \gx{4:42} and
+\gx{5:42}, the banked payment and the trigger's own (\texttt{S3}), and \gx{t ~! v}
+prints only \gx{5:42}: its trigger in cycle~1 gives a fired bottom and is owed
+nothing (\texttt{S2}). The same holds when the value is bottom for a while rather than
+not yet there: over \gx{v = 10 / d} with \gx{d} zero in cycle~2 and triggers in
+cycles 1 and 2, \gx{t ~ v} prints \gx{1:10} and \gx{3:10}, paying the second trigger
+when \gx{v} comes back (\texttt{S5}), and \gx{t ~! v} prints only \gx{1:10}
+(\texttt{S6}).
+
+\paragraph{What banking is for.} A trigger that arrives before what it samples is
+common in an interactive program: a key pressed before the list it acts on has
+loaded, a request made before a connection is up. With \gx{~} the trigger is answered
+once, when the value arrives, and the author writes no wait. Where a late answer
+would be a false event, the strict form drops it. A branch that sleeps drops the
+banks inside it (Section~\ref{sec:wake}), so a trigger owed in an arm that is no
+longer taken is not paid when the arm returns.
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item \emph{The state.} $\sigma$ is \gx{GXRt::store} and $\Delta$ is
+\gx{Event::variables}; $Q$ is \gx{GXRt::var_updates}, popped by
+\gx{GX::deliver_pending}; $L$ is \gx{GXRt::late}; $R$ is each reader's stamp of the
+cycle it last read (\gx{prune::ReadStamp}) and the parts of the graph the walk has
+left (\gx{prune::Reader::passed_by}); $N$ is held by the node objects themselves. A production is a
+\gx{TagValue}: $\St\,v$ carries \gx{Tag::STALE}, $\F\bot$ is
+\gx{Tag::FRESH_BOTTOM} and $\St\bot$ is \gx{Tag::STALE_BOTTOM}. A new address is a
+new set of \gx{BindId}s.
+\item \emph{Nothing is recomputed that need not be.} Each node keeps its last
+production and delivers it again as standing, and whole statements, arms and
+activations that nothing marked are skipped (\gx{prune::Boundary},
+\gx{ExecCtx::publish}). A cycle with nothing to deliver is not run at all
+(\gx{GX::do_cycle}). The companion paper describes this and the claim that it
+computes the model.
+\item \emph{Native code.} Pure parts of the graph are compiled to native kernels, held
+to the node walk bit for bit by a fuzzer (\file{graphix-compiler/src/fusion/}).
+Every case gives the same lines with and without them.
+\item \emph{Forked cycles.} With \gx{GRAPHIX_PAR}, a cycle forks independent parts of
+the walk and merges their values in program order, but performs effects when they
+run, so the lines of one cycle may come in another order
+(Conjecture~\ref{conj:det}).
+\item \emph{Constants and printing.} A constant's node starts standing and fires
+under \gx{View::Birth}. \gx{println} writes at once (\gx{PrintCall::update}), not at
+the end of the cycle.
+\item \emph{Stateful builtins.} \gx{count} (\gx{Count}) stands for all of them;
+\gx{uniq}, \gx{once}, \gx{hold} and \gx{filter} each have an update of their own and
+are not modelled, and neither are the node \gx{any} and the traversal \gx{fold}. A failed operator also logs once under
+\gx{graphix_compiler::FAILURE_TARGET}.
+\item \emph{$\Wr$} is \gx{CompileCtx::connect_targets}, which records the target of
+every connect and every \gx{&mut} when the program is compiled, whether or not the
+connect ever runs. At a wake \gx{Bind::update} leaves in place the stored value of a
+binding in $\Wr$ (\gx{ExecCtx::var_written}); \rname{Let-Stand} and \rname{Let-Hold} are
+that decision without the moved mark of Section~\ref{sec:select}.
+\item \emph{Late fires.} \gx{ExecCtx::deliver_fire} asks \gx{RtView::store_fire} which
+readers the walk has passed, by the stamp of their last read, and queues each with
+\gx{RtView::late_var}; \gx{GX::deliver_late} delivers them.
+\item \emph{Writes that replace.} A write made by \gx{GXRt::set_level} replaces the
+one waiting instead of queueing; queued calls use it.
+\item \emph{Samples.} A sample is \gx{Sample} with \gx{Banking::Strict} or
+\gx{Banking::One}. \gx{Banking::Each}, the queue of requests behind \gx{seqq}, is not
+modelled. A sample that slept and is updated in a birth resets its output and its
+bank (\gx{Sample::update}); in the model a birth meets only new nodes.
+\end{itemize}

@@ -1,0 +1,256 @@
+\section{Functions as graph}
+\label{sec:functions}
+
+A call in Graphix is not a jump that returns. It is a part of the graph, the
+activation, built at the call site and kept there, with state that lives from
+cycle to cycle. This section gives the rules for closures and calls, for recursion,
+and for the traversals that call a function once for each element of a collection.
+
+\subsection{Closures and calls}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Lam]{ }{\J{a}{|x|\,e}{(\phi_\beta, \langle a, x, e, \rho\rangle)}}
+\and
+\inferrule*[right=Call]{\J{a.1}{e_1}{p_1} \\ \J{a.0}{e_0}{(\phi_0, \langle d, x, e, \rho'\rangle)} \\ N(a) = (d, n) \\ b = a.\act{d}{n} \\ \bindf(b.x, p_1) \\ \rho'[x \mapsto b.x] \vdash^\beta_{b} e \Downarrow p}
+  {\J{a}{e_0(e_1)}{(\phi_0 \lor \fd(p),\ \val(p))}}
+\and
+\inferrule*[right=Call-New]{\J{a.1}{e_1}{p_1} \\ \J{a.0}{e_0}{(\phi_0, \langle d, x, e, \rho'\rangle)} \\ N(a) \neq (d, \_) \\ \delete(a.\langle N(a)\rangle) \\ N(a) := (d, n')\ \text{with}\ n'\ \text{new} \\ b = a.\act{d}{n'} \\ \bindf(b.x, p_1) \\ \rho'[x \mapsto b.x] \vdash^\beta_{b} e \Downarrow p}
+  {\J{a}{e_0(e_1)}{(\phi_0 \lor \fd(p),\ \val(p))}}
+\and
+\inferrule*[right=Call-Bot]{\J{a.1}{e_1}{p_1} \\ \J{a.0}{e_0}{(\phi_0, \bot)} \\ \sleepf(a.\langle N(a)\rangle)}
+  {\J{a}{e_0(e_1)}{(\phi_0 \lor \fd(p_1), \bot)}}
+\end{mathpar}
+\caption{Closures and calls. $\delete(c)$ removes $N(c')$ for every $c'\succeq c$ and
+leaves $\sigma$ as it is; $\delete$ and $\sleepf$ of $\langle\none\rangle$ do nothing.}
+\label{fig:call}
+\end{figure}
+
+A lambda is a closure whose definition is the address of the lambda node, and like a
+constant it fires only in a birth (\rname{Lam}, Figure~\ref{fig:call}). A call to the
+definition whose activation the call site holds passes the argument's production to
+the parameter and runs the body there (\rname{Call}). A call to another definition,
+or the first call, deletes the old activation and enters a new one (\rname{Call-New}).
+A bottom function makes the call bottom and puts its activation to sleep, so the same
+definition, when it returns, resumes it (\rname{Call-Bot}). A call fires when its body
+fires or the function value is delivered again.
+
+Each call site has its own activation. With \gx{let f = |v| count(v)}, the calls
+\gx{f(i)} and \gx{f(t)} keep two counts, and with \gx{t} 0 until a write of 1 lands in
+cycle~2 the program prints \gx{0:1:1}, \gx{1:2:1}, \gx{2:3:2}, \gx{3:4:2}
+(\texttt{F1}). A new activation is entered, not born: it runs in the caller's mode,
+so a call is a birth only inside one. Its constants fire if it is entered in the
+program's first cycle and not otherwise. With
+\gx!let f = |v| { println("body"); v * 2 }!, the call \gx{f(i)} at the top prints
+\gx{body} once, in cycle~0 (\texttt{F5}), and a call of \gx{f} in an arm first taken
+in cycle~2 never prints it (\texttt{F4}). And a body that does not read its parameter
+does not fire when the argument does: \gx{let f = |v| k} with \gx{k} a constant gives
+\gx{f(i)} = 100 once, in cycle~0 (\texttt{F2}).
+
+\paragraph{Captures.} A captured name needs no rule. The body runs under the
+closure's environment, so a capture is a read of the defining binding as it stands
+when the call runs: \gx{|v| v + x} over \gx{i} gives \gx{0}, \gx{1}, \gx{9},
+\gx{10} when a write of 7 to \gx{x} lands in cycle~2 (\texttt{F3}). A capture of a
+binding the walk reaches after the call is read a cycle late, by \rname{Late}
+(\texttt{W4}, Section~\ref{sec:feedback}). Deleting an activation removes its state
+but not its bindings' values, so a closure that left it still reads and writes what it
+captured (\texttt{M7}, below). A closure made in an arm reads the arm's bindings as
+they stood when the arm slept; when the arm wakes it recomputes them, and a call
+outside the arm sees the new value with no event (\texttt{F9}).
+
+\paragraph{When a call changes function.} What makes two closures the same function
+is their definition, the lambda node that made them. In
+
+\begin{lstlisting}
+let f = |v: i64| count(v);
+let g = |v: i64| count(v) * 100;
+let h: fn(v: i64) -> i64 = never();
+h <- select i { 0 => f, 2 => f, 3 => g, _ => never() };
+let r = h(i);
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent the call keeps its activation when \gx{f} is written again and builds a new
+one for \gx{g}. With the bound at 4 it prints \gx{1:1}, \gx{2:2}, \gx{3:3} and
+\gx{4:100} (\texttt{F6}): the second write of \gx{f} lands in cycle~3 and the count
+goes on, and \gx{g}, written in cycle~3, starts its own count at 1 in cycle~4. A
+function value delivered again fires the call even when the body does not fire:
+writing \gx{|v: i64| 7} in cycles 0 and 2 fires \gx{h(i)} in cycles 1 and 3 and no
+other (\texttt{F7}). Two lambdas with the same text in two arms are two definitions,
+and a call that changes from one to the other starts over (\texttt{F13}); one lambda in
+one arm, taken twice, is one definition, and the call keeps its count (\texttt{F14}).
+Two closures made by two calls of one function, \gx{mk(0)} and \gx{mk(0)} with
+\gx{let mk = |z: i64| |u: i64| count(u) + z}, are two definitions as well, since each
+comes from a lambda node in its own activation (\texttt{F10}).
+
+A function that is bottom for a while pauses its activation. With \gx{h} bottom in
+cycles 2 and 3 and \gx{f} again after, \gx{h(i)} prints \gx{0:1}, \gx{1:2}, \gx{4:3},
+\gx{5:4} (\texttt{F8}). The activation slept as an arm does, so an event of the
+argument in that time is not delivered at the return (\texttt{F8b}), and a sample's
+bank in it is dropped (\texttt{F15}).
+
+\subsection{Recursion}
+\label{sec:recursion}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Shrink]{c = b.c_1.\act{d}{n} \\ d \in \defs(b)}
+  {\shrink(b)\ \text{runs}\ \delete(c)}
+\end{mathpar}
+\caption{Shrink. When the node at $b$ sleeps, every activation below it of a
+definition already active above it is deleted.}
+\label{fig:shrink}
+\end{figure}
+
+Recursion needs no rule of its own to grow: a recursive call is a call, and each depth
+is an activation with its own state. A tail call is no different, and builds an
+activation too. What recursion needs is a rule to shrink. When an arm sleeps, every
+activation below it of a definition already active above it is deleted
+(\rname{Shrink}, Figure~\ref{fig:shrink}), so a later call there is a
+\rname{Call-New}, and a depth that is reached again starts from nothing.
+
+\begin{lstlisting}
+let t = select i { 2 => 3, 3 => 1, 4 => 3, 5 => 0, 6 => 3, _ => never() };
+let rec f = |n: i64| -> i64 select n {
+  0 => 0,
+  _ => count(n) + f(n - 1)
+};
+println("[f(t)]")
+\end{lstlisting}
+
+\noindent With the bound at 7 this prints \gx{3}, \gx{2}, \gx{6}, \gx{0}, \gx{6}
+(\texttt{R1}). In cycle~2, \gx{f(3)} builds three depths, each with a count of~1. In
+cycle~3, \gx{f(1)} advances the first count to 2, and at the second depth the select
+takes the arm \gx{0}: its other arm sleeps, and the third depth, below it, is deleted.
+In cycle~4, \gx{f(3)} gives $3+2+1$: the first count is at 3, the second depth, which
+was only asleep, resumes at 2, and the third is new. In cycle~5, \gx{f(0)} deletes
+every depth below the first, and in cycle~6 the first count is at 4 and the two below
+are new.
+
+Shrink depends only on which definitions are active above the arm, not on how the
+recursion is written. The program prints the same written with an accumulator, so
+that the recursive call is a tail call (\texttt{R3}); with the recursive call made by
+an inner closure (\texttt{R7}); through a function passed as an argument
+(\texttt{R8}); and through a traversal's callback (\texttt{R6}). A bottom argument
+deletes the depths below the first as well: with \gx{t} 3, bottom, 3, \gx{f(t)} prints
+\gx{3} and \gx{4} (\texttt{R5}). An arm whose path from the root holds no activation
+of the definition it calls only pauses:
+\gx!select t { 0 => 0, k => f(k) }! at the top keeps every depth through a \gx{0}
+and prints \gx{2:2}, \gx{3:0}, \gx{4:4} for \gx{t} = 2, 0, 2 (\texttt{R2}). A
+recursion that keeps no count is expected to give the same answers whether its
+depths are deleted or kept (Conjecture~\ref{conj:shrink}): the sum \gx{s(t, 0)} prints
+\gx{6}, \gx{1}, \gx{10} for \gx{t} = 3, 1, 4 (\texttt{R4}).
+
+\draftnote{This section assumes that recursion through a written function variable
+(\texttt{h <- f}, with \texttt{f} calling \texttt{h}) follows Shrink like every other
+recursion. Today the implementation keeps such depths asleep instead of deleting them
+(recorded in the repository as review comment \texttt{semantics-01}), and the cases include no such program.}
+
+\subsection{Traversal slots}
+
+\begin{figure}[t]
+\begin{mathpar}
+\inferrule*[right=Map-Slots]{\J{a.0}{e_0}{(\phi_0, [u_1, \ldots, u_n])} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ m = |K| \\ \delete(a.[j])\ (n < j \le m) \\ N(a) := (\{1..n\}, \mathit{false}) \\ \rho \vdash^\beta_{a.[j]} \mathit{call}(p_f, (\phi_0, u_j)) \Downarrow p_j\ (1 \le j \le n) \\ \phi = \textstyle\bigvee_j \fd(p_j) \lor (\phi_0 \land (n \neq m \lor n = 0 \lor w))}
+  {\J{a}{\mathtt{array::map}(e_0, e_1)}{(\phi,\ [\val(p_1), \ldots, \val(p_n)])}}
+\and
+\inferrule*[right=Map-Keys]{\J{a.0}{e_0}{(\phi_0, \{k_1 \Rightarrow u_1, \ldots\})} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ \delete(a.[k])\ (k \in K \setminus \{k_j\}) \\ N(a) := (\{k_j\}, \mathit{false}) \\ \rho \vdash^\beta_{a.[k_j]} \mathit{call}(p_f, (\phi_0, u_j)) \Downarrow p_j}
+  {\J{a}{\mathtt{map::map}(e_0, e_1)}{(\textstyle\bigvee_j \fd(p_j) \lor \phi_0,\ \{k_j \Rightarrow \val(p_j)\})}}
+\and
+\inferrule*[right=Map-Bot]{\J{a.0}{e_0}{(\phi_0, \bot)} \\ \J{a.1}{e_1}{p_f} \\ N(a) = (K, w) \\ \sleepf(a.[k])\ (k \in K) \\ N(a) := (K, \mathit{true})}
+  {\J{a}{\mathtt{array::map}(e_0, e_1)}{(\phi_0, \bot)}}
+\end{mathpar}
+\caption{Traversals. A traversal's state $N(a) = (K, w)$ is its slots' positions or keys and whether it was bottom when last evaluated. $\mathit{call}(p_f,p)$ is a call site at the slot's address,
+applied to the callback $p_f$ and the element's production $p$ by \rname{Call},
+\rname{Call-New} or \rname{Call-Bot}. As with an array written out, the result is
+bottom when any slot is. \rname{Map-Bot} holds for \texttt{map::map} as well (case \texttt{M4m}).}
+\label{fig:map}
+\end{figure}
+
+A traversal keeps one activation of its callback for each element, its slot.
+An array's slots are kept by position (\rname{Map-Slots}, Figure~\ref{fig:map}): each
+takes the element at its position, with the source's fire; slots past the new length
+are deleted, and new ones are entered, not born. A map's slots are kept by key: the
+slot of a key that leaves is deleted, and a key that comes back has a new one
+(\rname{Map-Keys}). A bottom source makes the traversal bottom and puts its slots to
+sleep (\rname{Map-Bot}).
+
+\begin{lstlisting}
+let a = select i { 2 => [10, 30], _ => [10, 20, 30] };
+let r = array::map(a, |x| count(x) * 1000 + x);
+println("[i]:[r]")
+\end{lstlisting}
+
+\noindent With the bound at 4 this prints (\texttt{M1}):
+
+\begin{lstlisting}
+0:[1010, 1020, 1030]
+1:[2010, 2020, 2030]
+2:[3010, 3030]
+3:[4010, 4020, 1030]
+4:[5010, 5020, 2030]
+\end{lstlisting}
+
+\noindent The second slot counts every element at the second position, \gx{30}
+included, and the third slot, deleted in cycle~2, starts over in cycle~3. The same
+program over maps keyed 1, 2 and 3, with key 2 absent in cycle~2, keeps the counts of
+keys 1 and 3 throughout, and the slot of key 2 starts over in cycle~3
+(\texttt{M2}).
+
+A new slot runs no constants: a callback that prints \gx{slot} prints it once, in
+cycle~0, though a second slot is built in cycle~2 (\texttt{M5}). The slots are walked
+in order of position, so \gx{array::map([i, i + 10], |x| println("[x]"))} prints
+\gx{0}, \gx{10}, \gx{1}, \gx{11}, \gx{2}, \gx{12} (\texttt{M9}). A callback that
+changes definition is a \rname{Call-New} in every slot (\texttt{M6a}); over a source
+that no longer fires, the new activations have no event to count, so the slots and
+the traversal are bottom (\texttt{M6b}). One bottom slot makes the traversal bottom:
+\gx{10 / x} over \gx{[1, 0]} gives no line in that cycle (\texttt{M8}). A bottom
+source pauses the slots: \gx{array::map(a, |x| count(x))} over \gx{[i]}, bottom in
+cycle~2, prints \gx{0:[1]}, \gx{1:[2]}, \gx{3:[3]}, \gx{4:[4]} (\texttt{M4}). And a
+closure made in a slot that is deleted keeps what it captured: \texttt{M7} writes, from
+the slot of the element 2, a closure over \gx{let y = x * 100} to an outer \gx{h}, and
+\gx{h(0)} is still 200 after that slot is deleted.
+
+\paragraph{When a traversal fires.} The two flavours differ in what they consume, in the
+sense of Section~\ref{sec:firing}: an array traversal consumes its slots and its
+source's length, a map traversal its slots and its source. An array traversal fires
+when a slot fires, or when its source fires with a new length, empty, or back from
+bottom (\rname{Map-Slots}). Over \gx{[1, 2]} with \gx{[7]} in cycle~2, \gx{array::map(a, |x| 0)}
+fires in cycles 0, 2 and 3 (\texttt{M3}); over \gx{[7, 8]} in cycle~2, a change of
+values with the same length, it fires only in cycle~0 (\texttt{M12}); and over an
+empty array it fires with every fire of the source (\texttt{M10}); and over
+\gx{[1, 2]}, bottom in cycle~2, it fires in cycles 0 and~3 (\texttt{M14}). A map traversal
+fires at every fire of its source (\rname{Map-Keys}): \gx{map::map(m, |x| 0)} over a
+map with keys \gx{"a"} and \gx{"b"} in cycles 0, 1 and 3 and keys \gx{"a"} and
+\gx{"c"} in cycle~2 fires in all four, cycle~1 included (\texttt{M11}).
+
+\draftnote{The rules print the two traversals as they are built: \texttt{array::map}
+fires on a slot's fire or a change of length, \texttt{map::map} on every fire of its
+source. Which of the two is intended has not been ruled. Under the array's rule, read
+as a change of keys, \texttt{M11} would fire in cycles 0, 2 and 3, and not in cycle~1.}
+
+\subsection{Where the implementation differs}
+
+\begin{itemize}
+\item A call to a name the compiler resolves (\gx{CallSite::try_static_resolve},
+\gx{Callee::Static}) ignores the function's fire, the $\phi_0$ of \rname{Call}. Such a
+function value fires only in a birth, when the body is born too, so no case can see the
+difference, and Conjecture~\ref{conj:static} says no program can.
+\item A definition is a \gx{LambdaDef}, and two closures are of one definition when
+their \gx{LambdaDef}s are equal; the model's address of the lambda node makes the same
+partition (\texttt{F13}, \texttt{F14}, \texttt{M6a}).
+\item \rname{Call-Bot} is \gx{update_bottom_callee}
+(\file{graphix-compiler/src/node/callsite/dispatch.rs}).
+\item A tail recursion with no state runs as one native loop, held to the answers its
+activations would give; the companion paper describes it (\texttt{R4}).
+\item \gx{CallSite::sleep} deletes an activation when the call site is in an arm that
+sleeps and is a call the compiler knows to be recursive
+(\gx{in_deselected_arm}, \gx{CallSite::is_recursive_edge}). \rname{Shrink} asks
+$\defs$ instead. The two agree for recursion through a name, an argument, an inner
+closure and a traversal's callback (\texttt{R1}, \texttt{R8}, \texttt{R7},
+\texttt{R6}), and not for recursion through a written function variable (the draft
+note above).
+\item A callback with no state runs as one runner over all the elements
+(\gx{MapSlots::Pure}), not a slot each; the productions are the same. A bottom source
+in a birth deletes the slots rather than putting them to sleep (\gx{MapQ::update}); in
+the model a birth meets only new slots, so the two cannot differ.
+\end{itemize}

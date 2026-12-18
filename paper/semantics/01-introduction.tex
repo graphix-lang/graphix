@@ -1,0 +1,143 @@
+\section{Introduction}
+\label{sec:intro}
+
+Graphix is a dataflow language for user interfaces and network programs. A program
+compiles to a graph whose nodes are its expressions, and when a value changes, what
+depends on it computes again. In Lustre the graph is fixed when the program is
+compiled. In Graphix it is not: a \gx{select} sets aside
+the arms it does not take, a call builds the body of the function it calls, and
+recursion and traversals of collections add and remove parts of the graph from one
+cycle to the next. A language of that kind has to decide four things that a language
+with a fixed graph either does not face or settles by construction.
+
+\paragraph{What a value is between events.} In each cycle every node that runs
+gives a \emph{production}: a value or \emph{bottom} (no value), tagged \emph{fired}
+(new in this cycle) or \emph{standing} (as it was). So there are four kinds, and one
+type serves for events and for values that persist: an \emph{event} is a fired
+production with a value. A node fires when an input it consumes fires, and a
+constant fires only when it is born: in the program's first cycle, when a \gx{fresh}
+block starts over, or when a step of a \gx{seq} begins (Section~\ref{sec:blocks}). Bottom is strict, so an
+operator with a bottom operand is bottom, and in a cycle that wakes no branch a value
+that comes back from bottom fires.
+
+\paragraph{What a branch does while it is not taken.} It sleeps. Nothing in it runs,
+and its state is kept, but for the triggers its samples owe and the depths of a
+recursion it no longer reaches. When the branch is taken again it resumes from the world as
+it stands, and the resumption is no event: nothing fires because a branch was
+entered or woken, and a constant in a branch first taken after the program's first
+cycle never fires. What fired while the branch slept is not delivered to it.
+
+\paragraph{What a call is.} An \emph{activation}: the body of the function, built
+at the call site the first time it is reached and kept while the site calls the same
+function, with state that lives from cycle to cycle. A call of another function
+deletes the activation and builds a new one. Recursion builds one activation for
+each depth, a tail call included; a depth that the recursion no longer reaches is
+deleted, so a depth reached again starts from nothing. A traversal of a collection
+keeps one activation of its callback for each element: for each position of an
+array, and for each key of a map.
+
+\paragraph{How feedback is written.} Only by a write, \gx{x <- e}, which lands at the
+start of a later cycle, one write a cycle for each binding. A node never runs twice
+in one cycle, so a reader that the cycle has already passed takes a value made after
+it in the next cycle. A sample \gx{e ~ v} is \gx{v} at each event of \gx{e}, and when
+\gx{v} has no value it owes one answer, paid when \gx{v} next fires.
+
+\medskip
+\noindent Here is a small program that shows three of the four; calls come in
+Section~\ref{sec:functions}. Each statement is a node of the graph, and the first two lines make \gx{i} count the cycles
+(Section~\ref{sec:language}).
+
+\begin{lstlisting}
+let i = 0;
+i <- select i { k if k < 6 => k + 1, _ => never() };
+let clicks = never();
+clicks <- select i { 0 => 1, 2 => 2, 4 => 3, _ => never() };
+let total = 0;
+total <- clicks ~ total + 1;
+let shown = select i {
+  3 => "hidden",
+  _ => "seen [count(clicks)], total [total]"
+};
+println("[i]: [shown]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
+\end{lstlisting}
+
+\noindent It prints one line a cycle from the second cycle on (Table~\ref{tab:intro}).
+\gx{clicks} has no value until the write made in cycle~0 lands in cycle~1, so in
+cycle~0 the count, the string and the line are bottom and nothing is printed. Each
+write lands a cycle after it is made, so \gx{total} trails \gx{clicks} by a cycle. In
+cycle~3 the second arm sleeps with its count at~1, and the click that lands in that
+cycle is an event the sleeping count never sees. In cycle~4 the arm wakes, the count
+resumes at~1, and the wake fires nothing in it. At the end the count says~2 and
+\gx{total} says~3.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}clll@{}}
+\toprule
+Cycle & \gx{clicks} & \gx{total} & Printed \\
+\midrule
+0 & $\bot$ & 0, fired & nothing \\
+1 & 1, fired & 0 & \gx{1: seen 1, total 0} \\
+2 & 1 & 1, fired & \gx{2: seen 1, total 1} \\
+3 & 2, fired & 1 & \gx{3: hidden} \\
+4 & 2 & 2, fired & \gx{4: seen 1, total 2} \\
+5 & 3, fired & 2 & \gx{5: seen 2, total 2} \\
+6 & 3 & 3, fired & \gx{6: seen 2, total 3} \\
+\bottomrule
+\end{tabular}
+\caption{The program of Section~\ref{sec:intro}, cycle by cycle (case \texttt{I1}).}
+\label{tab:intro}
+\end{table}
+
+\paragraph{The claim.} Each of these mechanisms has a published relative, and
+Section~\ref{sec:related} sets each beside it. What we claim is the combination: the
+discipline of the synchronous languages, with cycles, absence, sampling, delayed
+feedback and the choice between resuming and restarting, over a graph that functions,
+closures, recursion and collections grow and shrink as the program runs, with one
+type for events and for values that persist. Among the systems we read, Lustre fixes
+the graph when the program is compiled, Elm rules out the signals of signals that
+would let it change, and the synchronous languages with recursive networks let it
+grow, with nothing we found on shrinking it; FrTime, whose graph does change,
+propagates a change only where a new value differs from the old one, and functional
+reactive programming as Elliott frames it separates events from behaviours by type.
+We also claim
+three rules for which our search of the literature found no precedent:
+
+\begin{itemize}
+\item entering or waking a branch is not an event (Section~\ref{sec:select});
+\item a sample banks one trigger: a trigger that finds the sampled value absent is
+paid once when the value next fires, however many triggers came meanwhile
+(Section~\ref{sec:sample});
+\item recursion runs over live activations: every depth is an activation that keeps
+its state, a depth the recursion no longer reaches is deleted, and a depth reached
+again is new (Section~\ref{sec:recursion}).
+\end{itemize}
+
+\noindent The search was a web search by keyword and swept no proceedings, so that we
+found none is weak evidence that there is none.
+
+\paragraph{What the paper contains.} A formal model of one cycle
+(Section~\ref{sec:model}): its state, the order in which it visits the graph, and a
+judgement whose rules (Sections~\ref{sec:firing} to~\ref{sec:errors}) give each
+construct's production. The model recomputes every node that runs in a cycle. Every
+rule is backed by programs that were run in three modes of the implementation and
+printed what the rules predict, cycle by cycle, except that in the forked mode one of
+them may print the lines of a cycle in another order (Conjecture~\ref{conj:det}). Each
+section says by example what
+its rules mean for programs and lists where the implementation does more than the
+rules say. Section~\ref{sec:blocks} gives blocks clocked to an event and blocks that
+start over at one as rules, and the sequencing block \gx{seq}, which is built on the
+core, in prose with its lowering. Section~\ref{sec:conjectures} states the properties
+the design is meant to have as conjectures, and Section~\ref{sec:related} sets each
+mechanism beside its nearest published relative.
+
+\paragraph{What it does not.} There are no proofs. The types are the subject of a
+companion paper on the type checker; the model here is untyped and assumes a program
+that passed the check. How the model is run fast, by keeping standing values, skipping
+parts of the graph nothing changed, compiling pure parts to native code and running
+independent parts in parallel, is the subject of a second companion paper; here it
+appears only in the lists of where the implementation differs. \gx{seq}, error
+handlers, references to parts of a binding, timers, asynchronous calls and the
+stateful builtins other than \gx{count} are left out of the model
+(Section~\ref{sec:limits}).

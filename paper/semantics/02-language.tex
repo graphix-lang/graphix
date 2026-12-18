@@ -1,0 +1,92 @@
+\section{The language, briefly}
+\label{sec:language}
+
+Figure~\ref{fig:syntax} is the part of Graphix the model covers. A program is a block:
+a sequence of statements, each an expression, in which a \gx{let} binds a name for
+the statements after it. Every expression is a node of the program's graph, and its
+value is a stream: a node has a value in each cycle, or none.
+
+\begin{figure}[t]
+\small
+\[
+\begin{array}{@{}l@{\;}r@{\;}l@{}}
+\textit{Constants} \quad c & ::= & n \mid s \mid \texttt{true} \mid \texttt{false} \mid \texttt{null}
+  \mid \texttt{[}c\texttt{,}\ldots\texttt{]} \mid \texttt{\{}c\texttt{ => }c\texttt{,}\ldots\texttt{\}} \\[0.3em]
+\textit{Expressions} \quad e & ::= & c \mid x \mid e \oplus e
+  \mid \texttt{count(}e\texttt{)} \mid \texttt{println(}e\texttt{)} \mid \texttt{never(}e\texttt{)}
+  \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{\{}e\texttt{; }e\texttt{\}} \\
+ & \mid & x\texttt{ <- }e \mid e\texttt{ \textasciitilde{} }e \mid e\texttt{ \textasciitilde! }e
+  \mid \texttt{select }e\texttt{ \{}r\texttt{,}\ldots\texttt{,}r\texttt{\}} \\
+ & \mid & \texttt{|}x\texttt{|}\;e \mid \texttt{let rec }f\texttt{ = |}x\texttt{| }e\texttt{; }e \mid e\texttt{(}e\texttt{)}
+  \mid \texttt{array::map(}e\texttt{, }e\texttt{)} \mid \texttt{map::map(}e\texttt{, }e\texttt{)} \\
+ & \mid & \texttt{on }e\texttt{ \{}e\texttt{\}} \mid \texttt{fresh let }x\texttt{ = }e\texttt{ \{}e\texttt{\}}
+  \mid e\texttt{\$} \mid \texttt{\&}x \mid \texttt{*}e \mid \texttt{*}e\texttt{ <- }e \\[0.3em]
+\textit{Arms} \quad r & ::= & \pi\texttt{ => }e \mid \pi\texttt{ if }e\texttt{ => }e \\[0.3em]
+\textit{Patterns} \quad \pi & ::= & \texttt{\_} \mid x \mid c \mid x\texttt{@}\pi
+  \mid \texttt{(}\pi\texttt{,}\ldots\texttt{)} \mid \tg{T}\texttt{(}\pi\texttt{,}\ldots\texttt{)}
+  \mid \texttt{[}\pi\texttt{,}\ldots\texttt{]} \\[0.3em]
+\textit{Programs} \quad P & ::= & e
+\end{array}
+\]
+\caption{The fragment of Graphix the model covers. $n$ is a number, $s$ a string, $x$
+and $f$ names, $\tg{T}$ a tag. $\oplus$ stands for \texttt{+ - * / == < \&\& ||} and
+for three forms with any number of parts: a string that interpolates expressions,
+\texttt{"}$\ldots$\texttt{[}$e$\texttt{]}$\ldots$\texttt{"}, an array
+\texttt{[}$e$\texttt{,} $\ldots$\texttt{]} and a map
+\texttt{\{}$e$\texttt{ => }$e$\texttt{,} $\ldots$\texttt{\}}. Several parameters are a
+tuple. \texttt{never()} is \texttt{never(null)}, and \texttt{fresh }$e$\texttt{
+\{}$B$\texttt{\}} is \texttt{fresh let \_ = }$e$\texttt{ \{}$B$\texttt{\}}.}
+\label{fig:syntax}
+\end{figure}
+
+\noindent Most of the forms are what they look like. Four need a word here and a
+section later.
+
+\begin{itemize}
+\item \gx{x <- e} is a \emph{connect}: it writes the value of \gx{e} to the binding
+\gx{x}, and the write lands at the start of a later cycle (Section~\ref{sec:feedback}).
+It is the only way to make a loop.
+\item \gx{e ~ v} is a \emph{sample}: the value of \gx{v} at each event of \gx{e}.
+\gx{e ~! v} is the strict sample (Section~\ref{sec:sample}).
+\item \gx{select} takes a value apart with ordered arms, each a pattern and an
+optional guard. It is the one branching construct (Section~\ref{sec:select}).
+\item \gx{count(e)} counts the events of \gx{e}, and stands in the model for every
+builtin that keeps state; \gx{println(e)} prints, and stands for every builtin with an
+effect. \gx{never(e)} is a bottom that never fires.
+\end{itemize}
+
+\noindent Graphix has much more: structural types with unions, modules, traits,
+error values, the stateful builtins \gx{uniq}, \gx{once}, \gx{hold}, \gx{filter} and
+others, timers, asynchronous calls, and the sequencing blocks \gx{seq} and \gx{seqq}.
+The model is untyped. It assumes a program that passed the check of the companion
+paper on the type checker, so that, for instance, the function of a call is a
+closure and the operand of \gx{*} a reference. It leaves out, and the paper
+describes in prose, \gx{seq} and \gx{seqq} (Section~\ref{sec:seq}), the error handler
+\gx{catch} and the operator \gx{?} (Section~\ref{sec:errors}), timers and
+asynchronous calls, writes that replace the one waiting instead of queueing behind
+it, modules loaded while the program runs, and every stateful builtin but
+\gx{count}.
+
+\paragraph{The programs in this paper.} Each program below, but the one in
+Figure~\ref{fig:seq}, which shows a lowering, is a case that was run
+(Appendix~\ref{sec:repro}). All but a few, which have no clock, begin with the same two lines and end with the
+same one:
+
+\begin{lstlisting}
+let i = 0;
+i <- select i { k if k < 4 => k + 1, _ => never() };
+println("[i]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
+\end{lstlisting}
+
+\noindent The first two are a \emph{clock}. \gx{i} is 0 in the first cycle; each
+value of \gx{i} below the bound writes the next, which lands in the next cycle; at the
+bound the arm is \gx{never()} and nothing is written. So \gx{i} is the number of the
+cycle, up to the bound, and this program prints \gx{0} to \gx{4}, one a cycle (\texttt{C0}). The
+last line ends the program once it has had no work for 100 milliseconds; the timer
+is outside the model. From here on a listing shows the statements between the clock
+and the exit, and says what the clock's bound is. A program prints
+\gx{"[i]:[r]"} to show \gx{r} in every cycle in which it has a value, and
+\gx{"[r ~ i]:[r]"} to show the cycles in which \gx{r} fires: a string interpolation is
+an operator, so the line is printed when \gx{r ~ i} or \gx{r} fires, and \gx{r ~ i}
+fires when \gx{r} does.

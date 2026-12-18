@@ -1,0 +1,117 @@
+\section{What we do not prove}
+\label{sec:conjectures}
+
+This paper has no theorems. The properties below are the ones the design is meant to
+have, stated over the model so that they can be proved or refuted. For each we say
+what argument or evidence there is.
+
+\conjecture{determinism}\label{conj:det}
+For every program, every state $\Sigma$ reachable from its start and every batch $b$,
+$\step$ gives one $\Sigma'$ and one sequence of lines $O$. The implementation's
+serial modes print that $O$; its forked mode prints, in each cycle, the same lines in
+some order.
+
+The first sentence holds by construction if every rule is deterministic, which they
+are read to be, up to the choice of new incarnations: each premise has one result, and
+the walk fixes the order of the premises. The forked mode performs an effect when its part of the graph runs, and
+independent parts have no order between them, so the lines of one cycle can come in
+any order: case \texttt{L6}, two \gx{println}s in a row, prints its two lines of one
+cycle in either order when forked, and in program order in the serial modes. The
+model's $O$ is a sequence, which is what a reader expects and what the serial modes
+give. A rule that predicts all three modes would make $O$, in each cycle, ordered
+only where one effect's node depends on the other's or both lie in one branch the
+fork does not split; or, more coarsely, a multiset.
+
+\conjecture{firing}\label{conj:firing}
+In every derivation, a production is fired only if a production its rule consumes is
+fired, or its rule is a birth (\rname{Const}, \rname{Lam}, \rname{Ref}, \rname{Read}
+under $\born$), or it reads a delivery (\rname{Read} of $\Delta$ or $L$). Hence a
+constant fires only in a birth, and a cycle after the first in which nothing is
+delivered fires nothing.
+
+This is the rule of Section~\ref{sec:firing}, and it can be checked rule by rule: the
+fire of each conclusion is a disjunction of the fires of its premises, $\phi_\beta$,
+or $\F$ under a premise that is an event. The cases \texttt{K3}, \texttt{K4},
+\texttt{E15} and \texttt{F4} are its consequences in programs.
+
+\conjecture{a wake fires nothing}\label{conj:wake}
+Evaluating live a body that was not evaluated in the last cycle, in a cycle in which
+nothing it reads is delivered and no late fire is owed to it, gives only standing
+productions inside it: no line, no write and no payment.
+
+It would follow from Conjecture~\ref{conj:firing} with $\beta=\live$, since \rname{Sleep}
+emptied every bank in the body when it slept. The cases \texttt{E6} to \texttt{E10},
+\texttt{E13} and \texttt{F9} test it at the wake of an arm, \texttt{Z9} at the wake of
+a \gx{fresh} block, and \texttt{S7} and \texttt{F15} for a bank.
+
+\conjecture{quiescence}\label{conj:quiet}
+If $Q$ and $L'$ are empty, $b$ is empty and the cycle is not the first, then
+$\step(\Sigma,\emptyset)=(\Sigma,\varepsilon)$, up to $R$.
+
+So running a cycle only when there is work to do is sound, and the implementation
+relies on it. The argument needs Conjecture~\ref{conj:firing}, and that every value a
+quiet cycle recomputes equals the one $\sigma$ holds, which takes an induction over
+the cycles before it.
+
+\conjecture{static callees}\label{conj:static}
+Replacing the $\phi_0$ of \rname{Call} by $\St$, when $e_0$ is a lambda or a name that
+a \gx{let} nothing writes binds to a lambda, changes no output.
+
+Such a function value fires only in a birth, when the body is born too. The
+implementation makes this replacement, and every case passes in it. The condition
+matters: in \texttt{F8b} the function is a name that nothing writes but that is bound
+to a \gx{select}, and its fire is why the call fires in cycle~1.
+
+\conjecture{two bottoms}\label{conj:bottoms}
+Identifying $\F\bot$ with $\St\bot$ changes no output, except through
+\rname{Let-Fire} on a binding in $\Wr$.
+
+A fired bottom's fire reaches only other bottoms: a rule that consumes one either
+produces bottom or acts only on events, which have values. \rname{Let-Fire} is the
+exception: it delivers the bottom and empties the binding (\texttt{L5}).
+
+\conjecture{Shrink is invisible to bodies without state}\label{conj:shrink}
+Deleting an activation that holds no state in $N$ and building it again gives the
+productions that putting it to sleep and waking it would.
+
+No case runs one recursion both ways, so no case tests this. \texttt{R4}, a sum by
+tail recursion, prints what the rules predict with its depths deleted. A recursion
+whose depths hold no state is what the implementation runs as a loop.
+
+\conjecture{late fires need a backward read}\label{conj:late}
+A program in which every read of a location comes after the location's binder in the
+walk never fills $L'$. In it, each binding fires at most once a cycle for each reader.
+
+Pattern names and parameters are bound before their bodies are walked, and a
+\gx{let} before the statements after it, so only a read through a function value or a
+reference can come first. The cases with late fires, \texttt{W4}, \texttt{W6} and
+\texttt{X3}, each read through one.
+
+\conjecture{\texttt{on} is a desugaring}\label{conj:on}
+An \gx{on} block and its expansion by \rname{On} give the same output in the
+implementation.
+
+In the model it holds by definition. The implementation lowers \gx{on} by its own
+route, and \texttt{N1} and its expansion by hand, \texttt{N5}, print the same.
+
+\conjecture{\texttt{fresh} is a rebirth}\label{conj:fresh}
+At an event, \gx!fresh e { B }! produces what \gx{B} would produce at the program's
+birth in the world as it stands.
+
+\texttt{Z1} to \texttt{Z4} and \texttt{Z6} are instances: a count that starts at
+1, a constant read that fires, a binding that takes its initializer again.
+
+\paragraph{Not conjectured.}
+\emph{That the model is the implementation outside the fragment.} Within it,
+Conjecture~\ref{conj:det} says that the implementation prints what the rules give, and
+the evidence is the cases (Section~\ref{sec:limits}).
+\emph{Termination of a cycle.} A cycle's walk is a derivation, and a recursion with no base case has none;
+the model says nothing about such a program.
+
+\paragraph{Evidence short of proof.}
+Besides the cases, the implementation is held to itself. The language's tests run
+each program by the node walk and by native code, each serially and forked, and a
+fuzzer generates programs and compares, cycle by cycle, the node walk with native code,
+a forked cycle with a serial one, and a cold start with a start from a saved image. None of that compares the implementation
+with the model, and none of it is a proof. The conjectures above are the list of what
+a proof would have to cover.

@@ -1,0 +1,32 @@
+\section{Reproduction}
+\label{sec:repro}
+
+Graphix is open source, at \url{https://github.com/graphix-lang/graphix}. The nodes
+whose updates the rules describe are in \file{graphix-compiler/src/node/}, the cycle in
+\file{graphix-compiler/src/rt/}, \gx{count} and \gx{println} in
+\file{stdlib/graphix-package-core/}, and the lowering of \gx{on}, \gx{fresh} and
+\gx{seq} in \file{graphix-types/src/expr/seq/}.
+
+Every program whose output the paper states is a line of \file{paper/data/sem.cases}:
+\begin{lstlisting}
+ID | RULES | EXPECTED | PROGRAM
+\end{lstlisting}
+\noindent where \texttt{RULES} names the rules the program exercises, or, for a
+program behind a statement that has no rule (\gx{seq}, \gx{catch}, places), the
+construct it tests, and
+\texttt{EXPECTED} is the exact sequence of lines it prints, separated by
+\texttt{\textvisiblespace/\textvisiblespace}. The listings in the text are these
+programs with the clock and the exit left out, as Section~\ref{sec:language} describes.
+In \file{paper/},
+\begin{lstlisting}
+make sem-cases GRAPHIX=path/to/graphix
+\end{lstlisting}
+\noindent runs each program three ways, with \texttt{--no-cache}: by the node walk
+alone (\texttt{--no-fusion}), by default (pure parts compiled to native code), and with
+every cycle forked (\texttt{GRAPHIX\_PAR=force}). A case passes when every run prints
+\texttt{EXPECTED}. A directive line in the file lets cases \texttt{L6} and
+\texttt{F16} print a cycle's lines in any order in forked mode
+(Conjecture~\ref{conj:det}). The runner is
+\file{paper/tools/sem_cases.py}; \texttt{-r}~$N$ runs each mode $N$ times, and
+\texttt{--wrap "CMD"} puts a command before each run, to cap its memory or time. The
+file has 148 cases, and every one passes.
