@@ -56,6 +56,14 @@ cycle, preserving each invocation's argument delta.
 
 ## Semantics
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph says `pop_count > 0` and a
+queue holding a call of a site awake are mutually exclusive. `QueueFn::trigger`
+(`stdlib/graphix-package-core/src/queuefn.rs`) looks only for the oldest unpaid call of
+a site awake: a call whose site has a release in flight is marked `paid` and stays
+queued, and a trigger that finds no unpaid call does `pop_count += 1`. So a positive
+`pop_count` and a queued, paid call of an awake site can stand together. State the
+invariant for unpaid calls, and say what `paid` means. (semantics-07) -->
+
 State per `queuefn` call site: `queue` (pending invocations, oldest
 first) and `pop_count` (banked permission slots, initialized to **1**
 so the first invocation runs immediately and may emit in the same

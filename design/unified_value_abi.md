@@ -46,6 +46,11 @@ in-band in the disc, and a producer whose static type disagrees with a
 consumer's cannot manufacture a mis-encoded word: the encoding is the
 same on both sides by construction.
 
+<!-- CR claude for claude: [doc-drift/low] This section is a bug story ("Six soak
+findings were one defect", the seams each fix patched). design/README.md says the docs
+hold the design as built and that records of past arcs are in `git log`. Keep the reason
+the single encoding holds, in present terms, and drop the story. (runtime-05) -->
+
 ## Why
 
 Six soak findings were one defect: the payload word's encoding was

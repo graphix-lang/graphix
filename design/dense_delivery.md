@@ -10,6 +10,14 @@ Every awake node delivers every cycle. There is no "no production".
 
 ### The four states
 
+<!-- CR claude for claude: [doc-drift/low] This section says `Tag` is two orthogonal
+bits, fired and bottom. `tval.rs` defines a third, `MOVED_BIT` (`Tag::MOVED` is stale
+plus that bit), which marks a quiet production a consumer must recompute
+(bind_driven_bodies.md "5. How both engines compute it"). unified_value_abi.md names
+only `STALE` and `TAINT` among the tag bits OR'd into a disc. Add MOVED to both: what it
+means, that it is an event to no reader, and whether a kernel's disc carries it.
+(runtime-04) -->
+
 `Tag` is two orthogonal bits — **fired** ("this is an event") ×
 **bottom** ("there is no usable value"):
 

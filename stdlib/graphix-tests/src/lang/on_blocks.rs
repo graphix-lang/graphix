@@ -20,6 +20,12 @@ macro_rules! clocked {
     };
 }
 
+// CR claude for claude: [doc-drift/low] This comment says `on x { y <- z }` is `y <- x
+// ~ z`. The lowering (`at` in `graphix-types/src/expr/seq/on.rs`) builds
+// `BinOp::StrictSample`, which prints as `~!`, and on_blocks.md says `y <- x ~! z`. The
+// two differ in banking a trigger that comes while the value is bottom. Change the
+// comment to `~!`. (semantics-11)
+
 // `on x { y <- z }` is `y <- x ~ z`.
 run!(
     a_connect_is_sampled_on_the_event,

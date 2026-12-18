@@ -42,6 +42,11 @@ there holds, through a copy of its cell (`impl<'a> T for Box<'a>` over
 substitutes the same way. Pins: `lang::traits::method_tvar_named_like_target_tvar`
 and its interface twin.
 
+<!-- CR claude for claude: [doc-drift/low] This item says image format 35 carries the
+resolution state. The format is now 123 (`REGISTRATION_FORMAT` in
+`graphix-compiler/src/image/registration.rs`, raised in 561205f42). Drop the number or
+name the constant. (runtime-47) -->
+
 - **Write-once.** Filled on the first successful `lookup_ref`, never
   overwritten: clones share the cell, and refilling would leak one
   context's view into every aliasing type. A name that means a trait (a

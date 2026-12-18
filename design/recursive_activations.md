@@ -243,6 +243,16 @@ its site blocks, so `f(n - 1, acc + max(n))` fuses and answers the same
 on both engines (`tail_stateful_scalar`). A body that is stateless
 loops by rebind-and-jump over one set of slots.
 
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says one shared predicate
+decides which lambdas loop so both engines agree, and lists four conditions. Only fusion
+reads it: `tail_loop()` is read by `fusion/lowering.rs` (`sig.has_tail_loop`) and
+`analysis/tail_loops.rs`, and the node-walk dispatches every call as an activation
+(tail_calls_are_calls.md). `tail_loop_blocker` also has a fifth condition,
+`site_memory`: a body that holds per-site memory a native loop's passes would share does
+not loop (`NoLoop::Memory`). The doc comment on `tail_loop_blocker` makes the same
+two-engine claim ("the interpreter's `tail_loop` gate"). Say the predicate gates the
+JIT's native loop alone, and list all five conditions. (runtime-20) -->
+
 **Which lambdas loop is ONE shared predicate** (`tail_loop_blocker`,
 `fusion/lowering.rs`), so both engines agree: the body references its
 own binding, every formal is positional with no varargs, every

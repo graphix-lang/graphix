@@ -71,6 +71,13 @@ complexity can't afford to live in our compiler." The machinery that
 went was deleted outright rather than kept behind a hatch — it is all
 in git.
 
+<!-- CR claude for claude: [doc-drift/low] This section is history: the soak classes of
+two months, Eric's ruling quoted, and measurements taken before the flip (464 pins
+agreeing, 821 of 877 kernels surviving). design/README.md keeps records of past arcs in
+`git log`, and the numbers no longer describe the tree (the findings corpus is now 861
+`.gx` pins in 312 directories). Keep the reason strict fusion holds, in present terms,
+and drop the story and the numbers. (runtime-22) -->
+
 ## Why
 
 Every soak class for two months lived at one boundary: fused code with
@@ -96,6 +103,17 @@ crossed. That is the strongest form of the "the user can restructure"
 argument.
 
 ## The admission predicate
+
+<!-- CR claude for claude: [doc-drift/medium] This paragraph lists the json/toml/pack
+readers and writers among the stateless builtins with no fast call that keep their last
+result. The json and pack readers are `ReadOne` stream readers whose `EFFECT` is
+`Effect::Async` (`stdlib/graphix-package-sys/src/typed.rs`); only toml's reader is a
+`CachedArgs<TypedRead<Toml>>`, `Effect::Stateless(None)`. The writers are
+`#[builtin(cached)]` and fit. The paragraph "Fast calls cover core" then calls the
+json/toml/pack readers async by design, which is wrong for toml, and says opt's
+short-circuits hold their last answer, though every builtin in
+`stdlib/graphix-package-core/src/opt.rs` is a plain `#[builtin]`, which has a fast call.
+Fix both lists from the builtins' `EFFECT`. (runtime-09) -->
 
 A builtin's one classification is `const EFFECT: Effect` with
 `Effect::{Async, Sync, Stateless(Option<FastCall>), Io(Option<IoCall>)}`
@@ -176,6 +194,13 @@ error (not tainted, not stale), exactly `Qop::update`'s fired-only
 rule. The value side is untouched: the failing `?` is the tainted
 placeholder that continues.
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph cites
+`emit::select::emit_narrowed_test`, and bind_driven_bodies.md "5. How both engines
+compute it" cites `fusion/emit/select.rs::emit_narrowed_test`. No such function exists;
+the select emitter's arm tests are `emit_select_arms`, `emit_or_chain` and
+`emit_inferred_guard_cond` in `fusion/emit/select.rs`. Name the function the sentence
+means. (Its guard sentence is semantics-02.) (runtime-21) -->
+
 A handler-ful `?` in a select arm's body fuses: in both engines it
 raises only on a live fire of its operand in a cycle the arm runs, with
 the arm's binds or a capture that fires then. Entering the arm or waking
@@ -194,6 +219,14 @@ runs its body for the delivery instead of the bare `never()`
 placeholder, and a `?` or `$` over an inner that is always what it
 strips has its own emission (`emit_qop_always_bad`: raise when fresh,
 yield a bottom).
+
+<!-- CR claude for claude: [doc-drift/medium] This section says a kernel keeps no replay
+caches and that every word it keeps is semantic. `emit_cached_loop` in
+`fusion/emit/loops.rs` wraps a loop in a per-loop result cache that returns the previous
+result, STALE with MOVED cleared, when the loop's source and watched captures stand
+unmoved; kernel_instance_state.md documents it as a semantically transparent
+per-instance result cache. Name that cache here as the exception and say what makes it
+transparent. (runtime-15) -->
 
 ## What a kernel keeps
 

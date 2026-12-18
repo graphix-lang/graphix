@@ -83,6 +83,25 @@ semantics:
   `Control`): in-flight loops abort, the run loop ends and every call on
   its handle fails, naming the interrupt. `abort()` is the same stop
   with no cause, the embedder's own shutdown.
+<!-- CR claude for claude: [doc-drift/low] Many docs cite as single files modules that
+are now directories: `node/lambda.rs` (now `node/lambda/`), `node/collection.rs`,
+`node/callsite.rs`, `node/module.rs`, `src/analysis.rs`, `fusion/emit/jit.rs` and
+`graphix-fuzz/src/mustreject.rs`; and `typ/tvar.rs` (now `typ/tvar/`, with `written` in
+`task.rs`). Where: this bullet (`node/lambda.rs`, `node/collection.rs`); builtins.md,
+top; collection_intrinsics.md, top and "The rules in brief"; dependency_summaries.md,
+top; distributed_jit.md "The architecture" (`jit.rs`); env_independent_typerefs.md "Same
+definition"; final_jit_architecture.md "Why there is no separate typed IR";
+fresh_blocks.md "How it is built"; helper_abi_portability.md "Where it is enforced";
+jit_memory.md "The entry" and "The rules in brief"; jit_startup.md "Full compiler
+profiling"; language_server.md, top; must_reject.md, top and "Families" (three);
+parallel_compile.md, top and "Code generation (BUILT)"; parallel_eval.md "2", "3.1 Fork
+points" and "8. Compiling at run time"; recursive_activations.md "2. Mechanism";
+traits.md "7. v1 as built"; type_copy_discipline.md, two sections. Two symbols cited
+beside these paths were renamed: `CallSite::fresh` (now `SiteKind::Fresh`,
+fresh_blocks.md) and `Module::task` (now `Module::static_task`, parallel_compile.md
+"Module checks (BUILT)"). Point each at the module directory or the file in it.
+(runtime-08) -->
+
 - The node-walk polls it at each lambda dispatch (`node/lambda.rs`: an
   interrupted dispatch rides its last result, it is not a bottom) and
   before each collection slot (`node/collection.rs`); a kernel polls it

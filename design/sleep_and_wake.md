@@ -25,6 +25,13 @@ A node skips recomputation when no consumed input fires. That is sound for a nod
 value changes only by firing, and it saw every fire. A node that slept did not, so its first update
 after the sleep recomputes from the present values instead of riding its resident.
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph lists the owners of a `slept:
+WakeBit` and includes `CachedArgs`, which has none: it keeps `woke_pending: bool`
+(`stdlib/graphix-package-core/src/cached.rs`). The list omits owners that hold one:
+`Module`, `FoldQBase`, and the stdlib event sources (`graphix-package-sys`'s `io.rs`,
+`net.rs`, `serve.rs`, `time.rs` and `watch.rs`, and `graphix-package-db`'s
+`subscribe.rs`). Correct the list, or state the rule and drop the list. (runtime-30) -->
+
 State lives in nodes, never in an `ExecCtx` field: nothing may end up behind a lock, since compilation
 is parallel and the evaluator forks. Every node or `Apply` that can skip work owns a `slept: WakeBit`
 its own `sleep()` sets and its next update takes: the `dense_gate!` structs (the macro takes

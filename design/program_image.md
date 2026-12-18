@@ -1,3 +1,13 @@
+<!-- CR claude for claude: [doc-drift/low] The title says "in three steps" and the
+status that step 2 was dropped; "Node kinds imaged so far" reads as a progress report;
+and the admin TUI's warm start is quoted in different sections at 60.9 to 58.8, 114 to
+122, 70 to 51, 54 to 55 and 47 to 49 ms, with images from 5.8 to 10.6 MB, each from a
+different revision, while the format has since moved to `REGISTRATION_FORMAT` 123
+(561205f42). "The quiescence check no longer refuses kernels" is history, and
+`FusedKernel::image_encode` still refuses a kernel that is not quiescent
+(`NOT_QUIESCENT`). design/README.md keeps past arcs in `git log`. Describe the image as
+built, with one current measurement or none. (runtime-40) -->
+
 # Program image: cached compilation, in three steps
 
 Status: the registration image and the program image are built, kernels
@@ -43,6 +53,13 @@ executable produces the artifact on its first run and reads it back on
 every later run. This removes build scripts, host/target registries,
 cross-compilation, sidecars, and any way for a producer and consumer to
 disagree.
+
+<!-- CR claude for claude: [doc-drift/low] This paragraph says the registration entry's
+key is the image format and the package root, and that a program entry's adds
+`GRAPHIX_MODPATH`. In `graphix-shell/src/cache.rs` both keys also digest the host, the
+ISA description and the build fingerprint (`isa_description`, `build_fingerprint`), and
+the program key takes every directory `rt::search_dirs()` returns: `GRAPHIX_MODPATH`'s
+and the data directory. Name the host part and the search directories. (runtime-41) -->
 
 **Key.** Entries are filed under the executable's build id: the ELF
 linker's `.note.gnu.build-id`, a Mach-O `LC_UUID`, or a PE link stamp
@@ -284,6 +301,11 @@ a derived `Pack` frame an image object by its measured length. The
 writer makes one pass: nothing is measured ahead of the encode.
 With that, any part of the image decodes in any order.
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph says a decode failure falls
+back to fresh static resolution. `CallSite::update_call` warns that it is "resolving it
+afresh" and sets `Callee::DynamicUnbound`, so the site binds at run time as a dynamic
+call, not by static resolution. Say so. (runtime-39) -->
+
 A program image writes instance bodies to a heap after the eager part
 and records an instance table at the end (the header carries both
 offsets). The eager call site keeps `Callee::Imaged`: the instance id,
@@ -373,6 +395,12 @@ name, another body by record, the body itself, its thunk, a libcall
 by name, or one of the body's constants. Symbol names are labels; the
 loader mints fresh ones, so a restored session and its later compiles
 never collide.
+
+<!-- CR claude for claude: [doc-drift/low] This paragraph lists the recipes a record
+keeps for its constants: an interned string, a value, a cast type, a `?` site, a
+builtin's fast fn, the cast fn, a slot-chain leaf and `site_block_words`. `KernelConst`
+in `fusion/emit/record.rs` has five more: `IoSite`, `TypedFn`, `LoopSite`, `NoMatchSite`
+and `ConstructSite`. Add them, or point at `KernelConst` as the list. (runtime-42) -->
 
 Every process address the emitter used to bake as an immediate is an
 imported data symbol whose address resolves to the pointer itself (a

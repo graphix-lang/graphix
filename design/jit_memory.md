@@ -92,6 +92,15 @@ relocation installs.
 
 A relocation is marked when either holds:
 
+<!-- CR claude for claude: [doc-drift/medium] This item says an install failure other
+than arena exhaustion, an OS refusal to commit pages included, returns its own error,
+and the next install reserves a fresh generation. `Jit::install` does retire the
+generation and return the error, but its caller `Jit::install_or_panic` panics on any
+error from `install_compiled` ("the JIT could not link emitted code"), so there is no
+next install. CLAUDE.md says a link that fails is a JIT bug and panics; an OS refusal is
+not a JIT bug. No failing run was shown. Decide whether an OS refusal should panic, then
+make the doc match or let that error reach the caller. (runtime-16) -->
+
 - a generation retired. A failed install drops the current
   generation mid-link, never installing into it again; on arena
   exhaustion the batch installs in a fresh one, twice the size each
@@ -151,6 +160,13 @@ stress runs.
   state or address that depends on where the code lives diverges.
 
 ## The rules in brief
+
+<!-- CR claude for claude: [doc-drift/low] This bullet says one JITModule and a 256MB
+arena per generation on every host, and "The mark" says arenas double up to the 2 GiB
+colocated-call range. `arena_limits` (`fusion/emit/jit/generation.rs`) gives AArch64 a
+64 MiB first arena and a 128 MiB limit, its call reach; 256 MiB and 2 GiB hold on x86-64
+only, and `GRAPHIX_JIT_ARENA` overrides the first size. State both hosts' numbers.
+(runtime-17) -->
 
 - **JIT pipeline and memory** (`fusion/emit/jit.rs`): emission names
   everything by ids of its own (`jit::Names`) and defines nothing.

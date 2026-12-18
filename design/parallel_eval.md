@@ -1,5 +1,10 @@
 # Parallel evaluation
 
+<!-- CR claude for claude: [doc-drift/low] The status says the book chapter (phase 7) is
+deferred. `book/src/functions/parallel.md` exists and `book/src/SUMMARY.md` lists it as
+"Parallel Evaluation". Mark phase 7 built here and in its row of "11. Phases".
+(runtime-33) -->
+
 Status: built (phases 1-6, §11); the book chapter (phase 7) is
 deferred. `Auto` is the default mode. The decisions taken are in §13.
 Pins: `lang::par_attrs`, `lang::par_loops`, every `run!` fixture's
@@ -37,6 +42,14 @@ Non-goals: overlapping cycles (pipelining), parallel compile (that is
 program means.
 
 ## 2. What crosses between subtrees within a cycle
+
+<!-- CR claude for claude: [doc-drift/low] This section is a survey of the tree at
+`ecb3bb23` (October) and cites code by file and line (`C/lib.rs:156`,
+`C/node/callsite.rs:1549`, `C/node/module.rs:781` and more); the same form recurs in
+"3.1 Fork points" and "8. Compiling at run time". Those files have since split into
+directories (runtime-08) and the lines have moved, and the `graphix-rt` crate is gone
+(runtime-06). Restate each channel by symbol as the tree stands, or drop the survey.
+(runtime-36) -->
 
 A fork is legal only where the two sides do not communicate within the
 cycle. The inventory below lists every channel by which one subtree's
@@ -188,6 +201,15 @@ earlier independent one and reorder their writes.
 Top-level roots are not planned: a script compiles as one block, which
 is.
 
+<!-- CR claude for claude: [test-gap/medium] This paragraph, "4.2 Merge" ("That makes
+the fuzzer's forced-parallel pair test the analysis itself") and phase 3 of "11. Phases"
+("the audit runs under the fuzzer's forced mode") say the fuzzer runs the fork-plan
+audit. Nothing sets `GRAPHIX_PAR_AUDIT`: only `dbgenv.rs` and `branch.rs` in
+graphix-compiler name it, and no file in graphix-fuzz, `testing.rs` or xtask does, so
+the forced pair compares results and the audit runs only by hand. The "5300 tests" here
+is one past run. Set it in the fuzzer's forced-parallel children or in `run!`'s `par`
+modes, or say the audit is manual. (runtime-32) -->
+
 **`GRAPHIX_PAR_AUDIT=1`**: every forked branch records the variables it
 reads (`ForkRt::note_read`, from `read_var`); at a join, a right
 branch that read what its left sibling published panics. The forced
@@ -196,6 +218,20 @@ gaps the plan now closes (a fused kernel's reads through its feeders,
 the reference a `*r <- v` reads) and the core-trait hook dependency.
 
 ## 4. The branch context
+
+<!-- CR claude for claude: [doc-drift/low] This section sketches `pub struct ExecCtx<'a,
+R: Rt>`, requires `R: Sync`, and says `Rt` keeps `&mut self`; "4.4 As built (phase 2)"
+says `Rt::store()` became the per-id store. 59a49d41c removed the `Rt` trait:
+`ExecCtx<'a>` is concrete over `GXRt`, a branch reaches it through `RtView`, and nothing
+is generic in `R`. The trait or the generic also stands in distributed_jit.md "The
+architecture" (`trait Update<R>`, `ExecCtx<R>`, `Node<R>`, `try_fuse<R>`),
+architecture.md "Pipeline" (`Node<R>`) and its `Rt::late`, activation_state.md "Ruling
+1", catch.md "Mechanics" (`Rt::waiting_writes`), dense_delivery.md "The persistent
+store" and "A fire the walk passed" (`Rt::store()`, `Rt::store_value`, `Rt::late`,
+`Rt::produced`), netidx_extraction.md "The mechanisms" (`Rt::watch_var`), and
+place_references.md "Two writes to one root in one cycle" and "Mechanics"
+(`Rt::patch_var`, `Rt::set_var`, `Rt::set_ref_path`, `Rt::ref_path`). Name the `GXRt` or
+`RtView` method in each. (runtime-07) -->
 
 ### 4.1 Shape
 
@@ -292,6 +328,12 @@ enters it where it is made (§4.5).
   branch's entries and removals over its parent's. Custom deliveries
   are one locked map every branch shares (`Event::take_custom`,
   `with_custom`).
+<!-- CR claude for claude: [doc-drift/low] This bullet says a branch's compile inherits
+its parent's task, and that giving run-time compiles tasks of their own waits on a
+`GRAPHIX_TASK_AUDIT` run (phase 4). A run-time bind already runs in a task of its own:
+`node::as_runtime_bind` enters `InTask::enter(new_task())` at `Level::TOP`. Say what a
+branch's run-time compile does now, and drop the pending step. (runtime-38) -->
+
 - **`CxView`** (`ctx.cx`): the parent's compile state, read through,
   until the branch first writes; then a boxed `CompileCtx::fork` that
   joins at the merge. It inherits the parent's compile task: a new task
@@ -501,6 +543,12 @@ nothing and nothing waits for it.
 
 **Measured, not fixed (phase 5):**
 
+<!-- CR claude for claude: [doc-drift/low] This item says `par_wide` on a one-thread
+pool forks only its top level. It does not say which mode; under `Auto`, the default,
+that no longer holds since 03b163b0f: `Auto` forks only where the pool has two workers
+or more (`auto_can_fork` in `cost.rs`), so a one-thread pool forks nothing. Say which
+mode the measurement ran under, and re-measure or drop it. (runtime-37) -->
+
 - **A branch's reads cost about 30%.** `par_wide` on a one-thread pool
   forks only its top level (the pool is saturated at once) and runs its
   steady state in 7.0 s against 5.4 s serial: every read in a branch
@@ -627,6 +675,14 @@ The asymmetry is deliberate. `#[parallel]` is lexical: forcing every
 fork in every callee would fork tiny library functions everywhere.
 `#[serial]` is dynamic: "run this serially" means the whole
 computation, wherever it calls.
+
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says the `#[parallel]`
+assertion runs at the node's `typecheck1` (`analysis::check_parallel`).
+`ForkControl::typecheck1` only typechecks its child; `check_parallel` runs in
+`analysis::analyze` and `analyze_bound_callee`, after elaboration. So the check alone
+(`CFlag::CheckOnly`, the language server) never makes this refusal: it is a build-only
+refusal, listed in `BUILD_ONLY_REFUSALS` ("#[parallel] has nothing to run in parallel").
+Say it runs in the analysis pass and is build-only. (runtime-35) -->
 
 **As built.** `node/fork_control.rs`: a `ForkControl` node runs its
 child under `ExecCtx::fork` (`branch::ForkFlags`): `#[serial]` sets
@@ -787,6 +843,12 @@ values hidden under `Any` before comparing or inserting), and a reference prints
 | `sorted_tvars` breaks name ties by `TVarId` (T/typ/fntyp.rs:284) | id order | constraint order in diagnostics | accepted: diagnostics only |
 
 Compile-time paths sort by id for stable image bytes (C/image/registration.rs:103) and kernel input order (C/fusion/mod.rs:656); neither is observable.
+
+<!-- CR claude for claude: [doc-drift/low] This section's table of thread-locals, and
+how a fork treats each, omits three: `wake::STOPPED` and `wake::EXTERNAL_REFS`
+(`node/wake.rs`) and `select::SLOT_CALLBACK` (`node/select.rs`). Its tvar row also names
+`with_runtime_settles` (runtime-01). Add the three with what a stolen job sees of each.
+(runtime-31) -->
 
 ## 9. Threads
 

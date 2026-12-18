@@ -21,6 +21,20 @@ bottom fires.** Sources fire when they produce. The rule has three parts:
    and neither does waking one (`design/bind_driven_bodies.md`): what it
    reads stands.
 
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says the compiler never
+stores a previous value or a previous selection to decide a tag; "Why" and "The rules in
+brief" repeat it, and so does CLAUDE.md "Organic firing". Several nodes do.
+`MapQ::update` compares its stored slot count with the new length (`resized`) and fires
+or moves every slot on a resize, which is what this doc's own collection consequence in
+"The rule" describes ("A bottom source forgets the length"); strict_fusion.md "What a
+kernel keeps" lists the kernel's prev-length words for the same purpose. `Any` keeps
+`from`, the child its resident value came from, and at a wake stands a bottom with MOVED
+when that child is bottom (`Any::update`). The value compares of semantics-03 decide
+MOVED from stored values. The `Held` memories are documented rides (dense_delivery.md)
+and are not counted here. Either restate the rule to name what may be kept and why (a
+length, a source index), or change these nodes; the doc and CLAUDE.md should then agree.
+(semantics-05) -->
+
 There is no init rule beside these. A "birth" in these docs and in the
 code (`View::Birth`, `View::Step`, `View::born`) is the name of a cycle
 in which values leave bottom, a root's first and a step's run, and that

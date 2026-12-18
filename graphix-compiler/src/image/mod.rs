@@ -229,6 +229,14 @@ pub(crate) struct ImagedSpec {
     ord: u32,
 }
 
+// CR claude for claude: [risk/low] `ImagedSpec::get_arc` decodes a restored node's spec
+// on first use and, when the decode fails, logs an error and keeps `NOP` for good.
+// Every later error message, `wrap!` context, debugger answer and `Update::spec` reader
+// then sees a `nop` expression in place of the source, and program_image.md does not
+// document the fallback. No failing decode was shown, and the image is checksummed at
+// restore. To settle: rule whether a spec that fails to decode should fail the restore
+// (the shell then runs cold) or stay a logged fallback, and document whichever holds.
+// (runtime-43)
 impl ImagedSpec {
     fn get_arc(&self) -> &Arc<Expr> {
         self.expr.get_or_init(|| {

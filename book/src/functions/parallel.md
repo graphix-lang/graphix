@@ -13,6 +13,15 @@ does. The places it can fork are:
 - the requests a server handles (`http::serve`, a `sys::net` rpc), and
 - the chunks of a fused native loop over a large array.
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph gives two conditions for
+independence. The fork analysis also breaks a run where a later statement writes what an
+earlier one reads (`RunBreak::ReadBefore`), and at a module, trait or impl and at a
+catch (`RunBreak::Module`, `RunBreak::Catch`). It also says the work inside a seq step
+may still fork: `SeqMachine::update` runs its steps under `ForkFlags { seq: true }`,
+under which nothing forks, and `ForkFlags::body()` clears the flag only for the bodies
+of functions a step calls. Add the missing conditions and say that only called functions
+fork inside a step. (runtime-34) -->
+
 Two siblings are independent when no later one reads what an earlier
 one writes, and when they do not both reach a builtin whose state is
 shared across calls (`queuefn`). A `seq` machine runs its steps in

@@ -1,3 +1,8 @@
+// CR claude for claude: [doc-drift/low] This module doc lists the families up to 19
+// (abstract `Cast` violations). `Family` has two more, `AbstractWholeCapture` and
+// `PartialStructAny`, which must_reject.md documents as families 20 and 21. Add them,
+// or point at `Family` in place of the list. (runtime-57)
+
 //! Must-reject mutation (`design/must_reject.md`): take a program the
 //! checker accepts and its checked types, apply ONE mutation a rule says
 //! the checker must refuse, and require the refusal where the mutation

@@ -550,6 +550,17 @@ impl Catch {
     }
 }
 
+// CR claude for claude: [risk/low] `Catch::update` puts the error binding into the
+// overlay directly (`event.variables.put`, then `put_back` after the handler runs): a
+// standing value for `Receipt::Passed`, and the value tagged MOVED for `Receipt::Taken`
+// under `suppress_rethrow`. Neither marks the readers' boundaries, against the rule
+// that a node writes through `ExecCtx::publish`/`try_publish` (walk_pruning.md "Marks
+// and shared state"). If the handler is a block whose statement reads the binding
+// behind a clean `Prune`, a cycle walk could skip that statement and miss the MOVED.
+// Not shown. To settle: a fixture whose handler is a block of several statements
+// reading the error binding, raised so the `suppress_rethrow` path runs, under
+// `GRAPHIX_PRUNE=audit`; an audit panic is the defect. A fix marks the binding's
+// readers before the handler runs. (runtime-28)
 impl Update for Catch {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.handler);

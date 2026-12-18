@@ -52,6 +52,15 @@ The reasoning:
   GIR consumer; every new node shape had to be taught to the second
   vocabulary before it could fuse. The same reasoning retired per-op
   emit tags (`node_shape.rs`) unbuilt.
+<!-- CR claude for claude: [doc-drift/medium] This bullet says the node-walk evaluates a
+pure tail loop in-cycle through a tail driver in `node/lambda.rs`, and "Non-termination
+is the same on both engines" says the interrupt is polled by the interp's tail driver;
+representable_bottom.md "Non-termination" says the same. The node-walk has no tail
+driver: every call is an activation (tail_calls_are_calls.md), only the JIT runs a tail
+loop as a native loop (`KernelSig::has_tail_loop`), and the node-walk polls the
+interrupt at each lambda dispatch and collection slot (atomic_recursion.md "Containment
+lives outside the language"). Rewrite these to the dispatch poll. (runtime-18) -->
+
 - The GIR interpreter's one real virtue — evaluating a whole pure
   computation inside one cycle instead of one reactive cycle per call
   — did not need a second IR. The node-walk now evaluates a pure tail
@@ -77,6 +86,19 @@ its construction and maintenance); the node graph is stateful and the
 JIT wants static shape (the JIT walks the static spec and types via
 `NodeView` and compiles the template once, ignoring runtime state).
 None is fundamental; all are effort and habit.
+
+<!-- CR claude for claude: [risk/low] Under an activation or stack budget a deep tail
+recursion stops the runtime in the node-walk and answers in the JIT. The node-walk binds
+an activation per call, so the pin `tail_loop_deep`
+(`stdlib/graphix-tests/src/lang/functions.rs`, `count(500000, 0)`) runs `jit_only`; the
+JIT runs it as one native loop, which atomic_recursion.md says binds nothing and is not
+counted. graphix_fuzz.md "3. The oracle" scores a node-walk budget stop beside a JIT
+trace as CONTAINED, so the fuzzer does not report it. Budgets are unlimited by default,
+so the gap opens only where an embedder or the fuzzer sets one, and no wrong answer was
+shown with defaults. To settle: rule whether a budget stop is part of a program's
+answer. If it is, fusion changes an answer here, and either the JIT loop counts its
+passes against the budget or the node-walk runs a stateless tail call without a new
+activation; if not, say so here. (runtime-19) -->
 
 ## Non-termination is the same on both engines
 

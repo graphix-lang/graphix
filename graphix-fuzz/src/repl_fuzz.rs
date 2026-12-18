@@ -28,6 +28,13 @@ use poolshark::local::LPooled;
 use std::{fmt, time::Duration};
 use tokio::sync::mpsc;
 
+// CR claude for claude: [test-gap/medium] A REPL-lane finding is written with this
+// header, but `regress` has no route for `repl-v1` files and `graphix-fuzz/findings/`
+// holds none, so a fixed REPL finding cannot be promoted into the regression gate.
+// CLAUDE.md says every fixed soak finding is promoted as a pin under `findings/`, and
+// graphix_fuzz.md "7" describes only program pins. Teach `regress` (and
+// `outcome.manifest`) to replay a `repl-v1` file as `repl-check` does, or say where a
+// REPL pin goes. (runtime-50)
 const HEADER: &str = "// repl-v1:";
 const SEP: &str = "// --- input ---";
 

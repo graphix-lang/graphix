@@ -344,6 +344,12 @@ pub(crate) type HttpDefaultClient = CachedArgs<HttpDefaultClientEv>;
 #[derive(Debug, Default)]
 pub(crate) struct HttpServerAddrEv;
 
+// CR claude for claude: [perf/low] `http::server_addr` is a `CachedArgs` builtin with
+// `Effect::Sync`, so a call to it keeps the region around it from fusing. It formats
+// the address of the server value it is given, a pure function of its argument, as
+// `sys::tcp::server_addr` does, and that one is a plain `#[builtin]` with a fast call.
+// Make it a `#[builtin]` fn unless a server can change address under one handle. Not
+// measured. (runtime-59)
 impl EvalCached for HttpServerAddrEv {
     const EFFECT: Effect = Effect::Sync;
     const NAME: &str = crate::sig::http_server_addr::NAME;

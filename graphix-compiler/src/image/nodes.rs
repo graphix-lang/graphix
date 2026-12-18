@@ -10,6 +10,13 @@ use crate::{ExecCtx, Node, image::ImageBuf, node};
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{PackError, encode_varint};
 
+// CR claude for claude: [test-gap/low] CLAUDE.md "Session images" says a node kind
+// without an image codec fails the write and the shell runs cold, never a partial
+// image. No test names `NOT_IMAGED`, and none found makes a write fail for a kind with
+// no codec and checks that nothing is saved; the image tests check reads and
+// `NOT_QUIESCENT`. A test that images a root holding a call whose apply has no codec
+// (`ApplyView::Opaque`) and asserts the save is refused would pin the rule.
+// (runtime-44)
 /// `PackError::Application` payload: a node kind with no image codec.
 pub const NOT_IMAGED: u64 = 1;
 

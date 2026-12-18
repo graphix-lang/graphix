@@ -1,5 +1,12 @@
 # graphix-fuzz: the differential fuzzer
 
+<!-- CR claude for claude: [doc-drift/low] The status dates the fuzzer to 2026-06
+through 2026-08, but the fuzzer and this doc have changed since (the REPL and image
+lanes, runtime-48 and runtime-51). The Pins line places
+`breakage_window_trips_only_on_sustained_majority` in `graphix-fuzz/src/lib.rs` tests;
+it is in `graphix-fuzz/src/test/core.rs`. Drop the dates (design/README.md keeps history
+in `git log`) and fix the pin path. (runtime-53) -->
+
 Status: built 2026-06, extended through 2026-08
 Pins: `graphix-fuzz/findings/` (the `regress` gate — every directory is a pinned finding), `graphix-fuzz/findings/callable-route-aug2026/`, `graphix-fuzz/src/lib.rs` tests (`breakage_window_trips_only_on_sustained_majority`), `graphix-fuzz/src/typemorph.rs` tests
 
@@ -34,6 +41,14 @@ Build both halves; neither subsumes the other.
 Everything in front of the oracle is a swappable source; everything
 behind it is shared: `check` (the oracle), divergence classification,
 dedup, the minimizer, the findings corpus.
+
+<!-- CR claude for claude: [doc-drift/low] This list omits subcommands
+`graphix-fuzz/src/main.rs` dispatches: `repl-check`, `repl-one`, `image-fuzz`, `gen`,
+`gen-batch`, `soak` and `check-isolated`, and the child forms `run-one` and
+`detcheck-one`. Three lanes have no design text anywhere: the REPL lane
+(`repl_fuzz.rs`), the image lane (`image_fuzz.rs`) and the dynamic-module twins
+(`generate/dyn_twin.rs`). Complete the list, and give each lane what it generates, its
+oracle, and how a finding is pinned. (runtime-51) -->
 
 Subcommands: `check`/`run`/`minimize`/`typemorph <file>`; `generate
 [--reactive]`; `fuzz` (a campaign); `regress` (the findings corpus);
@@ -86,6 +101,14 @@ typechecker mutates `Expr.typ` and TVars in place, so reusing a typed
 `Expr` across compiles would cross-contaminate the generator's
 bookkeeping with the compiler's. Every test case is also human-readable
 for triage.
+
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says the campaign has four
+work sources (`fuzz:generate:reactive:typemorph`), and "3. The oracle" ("One route")
+says the REPL's `rt.compile` route is not fuzzed. The binary has five sources:
+`DEFAULT_MIX` in `graphix-fuzz/src/main.rs` is `50:25:25:10:5`, the fifth the REPL lane
+(`repl_fuzz.rs`), which feeds each input to `ctx.rt.compile` and runs in every default
+soak. `soak.sh`'s header comment says four too. Describe the REPL lane and its share
+here, and fix "One route". (runtime-48) -->
 
 **The campaign is one process** (`soak.sh`): the four work sources
 share a single pool that divides the box by measured CPU
@@ -646,6 +669,13 @@ its numbers collapsed (`refusal_class`), so two refusals are two keys. A
 campaign minimizes the first three findings of a key (keys of findings on
 disk count, from each file's `// key:` line) and counts the rest as
 known; a crash dedups on its digit-normalized text.
+<!-- CR claude for claude: [doc-drift/low] This paragraph says each finding directory
+holds a README recording the adjudication. Of the 312 directories under
+`graphix-fuzz/findings/`, one has a README (`oracle-tier-comment-scan-aug2026/`); the
+adjudication lives in each pin's `.gx` header. Nine of the 27 `soak-*` directories
+(`soak-dec10b` and later) also drop the `-<month><year>` class-date suffix the rest
+carry. Describe the header as the record and the naming as it is. (runtime-52) -->
+
 After minimization a finding is a `.gx` file in a directory under
 `graphix-fuzz/findings/<class-date>/` with a README recording the
 adjudication; the directory IS the regression gate. `regress` runs the

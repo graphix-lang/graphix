@@ -419,6 +419,14 @@ elaborates.
 4. **Fusion**, in parallel: code generation goes to `BodyRecord` bytes.
    Installing them into the one JIT module is the only serial step.
 
+<!-- CR claude for claude: [test-gap/low] This paragraph says `detcheck` is the test
+that serial and parallel compiles give the same output, and distributed_jit.md lists
+`graphix-fuzz` `detcheck` among its Pins. detcheck is only a `graphix-fuzz` subcommand
+(`cmd_detcheck`); no test, `soak.sh`, `fleet.sh` or xtask runs it, so a change that made
+compile output depend on the schedule would pass every gate. Run it from a gate (a test
+driving it over a few corpus files, or a soak start step), or stop calling it the test.
+(runtime-23) -->
+
 Nothing shared decides a result under a lock. First-writer-wins
 registries (impls, trait definitions) are filled in phase 1, before any
 body runs. Ids come from global counters, so anything that iterates by id
@@ -436,6 +444,11 @@ in the fork and the join appends them; the resolution scratch
 and stays the parent's.
 `resolving_lambdas` must stay per unit: shared, a thread reaching a
 definition another thread is resolving would read it as recursion.
+
+<!-- CR claude for claude: [doc-drift/low] The only item under this heading,
+"Type-directed builtins", says it is BUILT as the `Concrete` conjunct, so nothing here
+is open. Move what still describes the tree to the section on the `Concrete` conjunct
+(tvar_constraints.md) and drop the heading. (runtime-24) -->
 
 ## Open design items
 

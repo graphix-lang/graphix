@@ -218,6 +218,13 @@ verify_campaign() {
     done
 }
 
+# CR claude for claude: [bug/low] `start` accepts a mix only with four parts ("mix must
+# be fuzz:generate:reactive:typemorph") and refuses a five-part one. The binary's
+# `parse_mix` reads a four-part mix as a REPL share of 0, and `fleet.sh` passes its
+# optional mix through (`soak.sh start $camp $workers $seed $mix`), so a campaign
+# launched with an explicit mix runs no REPL lane, and the default `50:25:25:10:5`
+# cannot be given explicitly. Shown by reading, not by a run. Accept four or five parts
+# here, with the error naming `[:repl]` as `parse_mix` does. (runtime-49)
 start() {
     [[ $# -ge 1 && $# -le 4 ]] || usage
     local campaign=$1 dir workers seed mix

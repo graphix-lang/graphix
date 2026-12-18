@@ -55,6 +55,23 @@ What follows:
    source fires and the collection resized, is empty, or gives back the source's elements (a filter, a
    find). A resize, or a source's return from bottom, is no fire of its own. A site entered or
    re-routed while nothing fires gives a quiet result.
+<!-- CR claude for claude: [doc-drift/medium] Item 7 says a guard runs wherever the
+scrutinee is present and its arm's pattern admits the value, whichever arm takes the
+value. Since 29551c6b0 guards run in order: `Select::update` consults the arms top down,
+stops at the first arm that takes the value, and calls `sleep_guard` on every guarded
+arm below it, so a guard below the taken arm does not run. The pins say so:
+`guard_below_the_claim_sees_the_value` in `stdlib/graphix-tests/src/lang/select.rs` and
+the `guard_ran` assertions in `node/select_test.rs`. The old rule also stands in this
+doc's section 5 (the paragraph "An effect in an arm or a guard fuses"),
+activation_state.md "Ruling 1a" (its `check(-1)` example), representable_bottom.md "The
+rules in brief", dense_delivery.md "A fire the walk passed", strict_fusion.md "The
+rule", "The `?` delivery queue" and "The rules in brief" (a kernel computing a guard
+ahead of the arm chain), the graphix-lang skill's SKILL.md "Operators (highest first)",
+and CLAUDE.md "Bodies are bind-driven" ("A guard runs wherever its arm's pattern admits
+the value"). The "guard prologue" in distributed_jit.md emit contract 7 and
+or_patterns.md "Engines" names the same old emission. Rewrite each to the sequential
+rule. (semantics-02) -->
+
 7. **Guards.** A guard runs on every run of its select where the scrutinee is present and its arm's
    pattern admits the value, whichever arm takes the value. Where the pattern does not admit the value the
    guard sleeps as an arm does, and its next run is an entry. A guard keeps no memory and consumes nothing.
@@ -164,6 +181,19 @@ it, a kernel's fire test ignores it, and the seq tracker sets no fire bit for it
 cycle, so the boundaries of its readers are marked and a reader the walk already passed takes it, quiet,
 the next cycle. By that stamp it is a write to a seq step's catch-up scope (`wake::owed`): the stand
 replaced the entry of whatever fire the step missed.
+
+<!-- CR claude for claude: [risk/medium] This rule says whether a value moved is never
+decided by comparing values. Three sites compare. `compare_op!` in `node/op.rs` (`==`,
+`!=`) tags its result moved at a wake only when it differs from the resident value.
+`Bind::update` under a born view (`birth_quiet`, `differs`) compares the store's old
+value with the new one before tagging MOVED. `Module::update`, relaying a proxy at a
+wake, stands MOVED only where the inner store value differs from the outer one. No wrong
+output has been shown: each compare may only drop a MOVED that no reader would act on.
+To settle it, write a fixture where a reader under a wake or a birth computes something
+different with the compare removed (for example a consumer of `a == b` that also reads a
+binding that moved), or show that the operands at these sites always arrive MOVED when
+it matters. Then either stop comparing at these sites or restate the rule with these
+exceptions, together with organic_firing.md (semantics-05). (semantics-03) -->
 
 Whether a value moved is never decided by comparing values: `x * 0` moved when `x` did. Everything that
 computes from values passes the bit on: `Tag::join` ORs it over a quiet join and drops it where the join

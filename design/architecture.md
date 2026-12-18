@@ -5,6 +5,30 @@ Pins: the tests of each subsystem; `graphix-compiler/tests/deep_drop.rs`, `graph
 
 How a program goes from source to running nodes: the pipeline, the key types, nodes, the compile/runtime split, the runtime, the two-phase typecheck knot and stack discipline.
 
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says the check is
+typecheck0 plus the settle of every call site it recorded, drained before typecheck1,
+and "Two-phase typecheck knot" says a run-time bind typechecks in a settle frame of its
+own (`node::with_runtime_settles`). The settle drain was deleted in 761602414. No code
+defines `with_runtime_settles`, `PendingSettle`, `settle_witness`, `settle_bottom` or
+`TVar::merge_into`, and `CallSite::check_omitted_defaults` survives only in a doc
+comment in `node/lambda/gate.rs`. A run-time bind is `node::as_runtime_bind` (a new task
+at `Level::TOP`, settling nothing), and an input's check ends with `typ::bounds::end`
+(`input.rs`, `check_and_fuse_inner`). The drain also stands in recursive_activations.md
+"2. Mechanism" (the paragraph "A fresh activation settles its own types"),
+parallel_compile.md "Compile tasks (BUILT)" (`merge_into`, `settle_witness`,
+`PendingSettle`, "The check decides every cell") and "Instances by substitution (BUILT)"
+(`PendingSettle::Body`, and `lambda.rs`'s `settle_tests`, a module that no longer
+exists), and parallel_eval.md "8. Compiling at run time" and the "9. Threads" table.
+Rewrite each to the bounds check's end. (runtime-01) -->
+
+<!-- CR claude for claude: [doc-drift/low] This pipeline runs typecheck and then fuse.
+`input.rs` runs `analysis::analyze` between elaboration and fusion: it infers effects,
+marks recursion, plans seq machines and forks, and makes the `#[parallel]` and
+definition assertions, which is why those refusals are build-only. CLAUDE.md "Pipeline"
+omits the pass too, and its "Entry point `compile()` in `lib.rs`" is stale: `compile` is
+defined in `input.rs` and re-exported by `lib.rs`. Add the pass to both pipelines and
+fix the entry point. (runtime-02) -->
+
 **Pipeline.** Parse (`graphix-types/src/expr/parser/`: recursive descent
 by hand over one cursor, `input::Input`; a rule that fails after
 consuming input commits unless `attempt`ed, and netidx-value's literals
@@ -119,6 +143,16 @@ statically only where no name of the variable is written
 either, `var_written`); a reload's replaced body holds nothing against
 its replacement, and its marks go with its binding
 (`design/program_image.md`).
+
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says several writes to one
+variable in a cycle queue for the next, except a level's (`GXRt::set_level`), which
+replaces its pending write. `Waiting::take` (`rt/gxrt.rs`) delivers only each waiting
+variable's first write a cycle, so k writes made in one cycle land one a cycle over the
+next k cycles, not together in the next. `Waiting::push_level` replaces the variable's
+last waiting write only when that write is a level's too (`Via::Level`); a level written
+after an ordinary write queues behind it. CLAUDE.md "Runtime" has the same sentence. Fix
+both to say one write per variable is delivered a cycle, in order, and a level replaces
+only a waiting level. (semantics-06) -->
 
 **Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned
 tasks and watch channels (`spawn`, `spawn_var`, `watch`, `watch_var`)

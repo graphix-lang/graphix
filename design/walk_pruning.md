@@ -95,6 +95,24 @@ nodes traversed outside their boundary.
 
 A boundary runs in cycle `c` when:
 
+<!-- CR claude for claude: [doc-drift/low] This item says readers are marked on
+`ExecCtx::stand_moved`. That method was removed in c4ebdfddd. A moved stand now goes
+through `ExecCtx::stand`, which calls `ExecCtx::deliver` and the private `deliver_fire`,
+and that is where its readers' boundaries are marked. bind_driven_bodies.md "5. How both
+engines compute it" cites `ExecCtx::stand_moved` too ("A moved stand is stored as a fire
+is"). Name `ExecCtx::stand` in both. (semantics-08) -->
+
+<!-- CR claude for claude: [doc-drift/low] This item says nodes publish through
+`ExecCtx::publish`/`try_publish` and that `Event::variables` stays `pub` only for
+`wake::inject` and `SeqMachine`'s same-cycle `pc` handoff. Other nodes write the overlay
+directly: `Catch::update` puts the error binding for its handler and puts the old entry
+back (runtime-28); `PatternNode::bind_tentative` puts a placeholder and `retract`
+restores it; `ExecCtx::restand` inserts a stand that marks no reader by design; and
+`Module::update`, call-site dispatch, `Bind` and a collection's `clear_locals` remove
+entries. `bind_tentative`'s real deliveries go through `ExecCtx::stand`, `store_insert`
+and `publish`, which mark. List every direct writer and why each needs no mark.
+(runtime-27) -->
+
 1. **A read id is delivered or moved.** `RtView::mark_readers` marks the
    boundary of every reader of an id: on a stamped `store_insert`, on
    `notify_set`, on `ExecCtx::stand_moved` (a quiet production that a
@@ -117,6 +135,13 @@ A boundary runs in cycle `c` when:
    nested count).
 
 ## Sleep and wake
+
+<!-- CR claude for claude: [doc-drift/low] This paragraph lists `reset_for_reuse` among
+the places a body select marks its arms' boundaries dormant
+(`BoundaryRef::set_dormant(true)`). `Select::reset_for_reuse` clears the selection and
+guard state and sets no dormancy. The fourth place is `Select::set_arms_dormant`, which
+a collection's shared pure runner calls at each pass's start and at its sleep
+(`node/collection/pure.rs`). Name it instead. (runtime-25) -->
 
 Registration covers every node a statement holds, selected or not. A
 tracker-less body select (`!seq_world(flags)`) marks every untaken or
@@ -171,6 +196,12 @@ only walks a boundary with the same result as the serial walk.
   own boundary until the callee materializes, then releases them once the
   decoded body's nodes register their own. A lazily decoded instance body
   decodes into a fresh boundary and dispatches as a body's entry.
+<!-- CR claude for claude: [doc-drift/low] This bullet says each REPL statement is also
+its own boundary. No `Prune` wraps a REPL statement: `compile_stmt` (`input.rs`) builds
+none, and the only caller of `Prune::wrap` is `node/block.rs`. A statement is skipped by
+root scheduling (`GXRt.by_ref`), as "The problem" describes, not by a boundary. Say
+that. (runtime-26) -->
+
 - **REPL roots** are one root per statement; each root's statement is
   also its own boundary.
 
