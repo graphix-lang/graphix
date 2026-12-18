@@ -24,13 +24,13 @@ builtins are in each.
 Class & What it promises & Builtins & In a kernel \\
 \midrule
 \sym{Async} & may answer in a later cycle, or never & 133 & 0 \\
-\sym{Sync} & answers in its cycle, keeps state between calls & 47 & 0 \\
-\sym{Stateless}, with an entry & a function of its arguments, callable directly & 163 & 163 \\
+\sym{Sync} & answers in its cycle, keeps state between calls & 46 & 0 \\
+\sym{Stateless}, with an entry & a function of its arguments, callable directly & 164 & 164 \\
 \sym{Stateless}, without one & the same, keeping its last result while its arguments stand & 23 & 0 \\
 \sym{Io}, with an entry & acts on the world when its trigger argument fires & 4 & 4 \\
 \sym{Io}, without one & the same & 4 & 0 \\
 \midrule
-All & & 374 & 167 \\
+All & & 374 & 168 \\
 \bottomrule
 \end{tabular}
 \caption{The standard library's builtins by effect class: every builtin the 19
@@ -104,13 +104,15 @@ moved bits and ANDs the stale bit. It does not clear the moved bit beside a fire
 also stale (\sym{Tag::moved}), and \sym{Tag::from_raw} drops the bit from a fire.
 
 What the region's nodes would hold, the kernel holds in an array of words that starts
-at zero: the length a traversal saw last, a block for each call site whose callee
+at zero: the length an array or list traversal saw last, the map a map traversal saw
+last, a block for each call site whose callee
 keeps state (one per slot inside a traversal), and, for a recursion that does not run as a loop, a tree of such blocks,
 one per live activation, freed when no run reaches it. A kernel born again at the
 start of a \gx{seq} step's run zeroes its words, as the nodes it replaced would start
-again. One cache sits beside these: a loop over a collection returns its previous
-result, standing, when its source and every capture it reads stand unmoved and the
-previous run was the one just before.
+again. One cache sits beside these: outside a birth and a wake, a loop over a
+collection returns its previous result, standing, when its source and every capture it
+reads stand unmoved, each capture bottom or not as it was, and the previous run was
+the one just before.
 
 \subsection{Failure leaves the nodes}
 
@@ -239,13 +241,6 @@ fuses, so a change that loses fusion shows as a difference to review, not as sil
 \gx{#[native]} and \gx{#[tail_recursive]} turn a lost region in a program that relies
 on it into a build error. A budget stop in the walker beside a trace from native code
 is scored as contained, which is the exception above.
-
-\draftnote{This section assumes that the loop's result cache of Section~\ref{sec:keeps} is stated
-as the one cache a kernel keeps and shown transparent (\texttt{runtime-15}): its
-conditions, a source and captures that stand unmoved and a run counter one behind, are
-those under which the loop's nodes would ride. The budget exception above is the one
-\texttt{runtime-19} records; the design document is assumed to say that a budget stop
-is not part of a program's answer.}
 
 \subsection{What it costs}
 

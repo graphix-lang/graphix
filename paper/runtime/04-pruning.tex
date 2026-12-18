@@ -102,19 +102,17 @@ their four modes (Section~\ref{sec:harness}). The fuzzer runs a second check, a 
 the walker with every boundary walked against the walker pruned, compared on the
 programs' per-cycle traces.
 
-The invariant depends on every write going through a call that marks. Four writers put
-a production in the cycle's event directly: a \gx{seq} machine handing its step
+The invariant depends on every write going through a call that marks. Four writers
+in the compiler put a production in the cycle's event directly: a \gx{seq} machine handing its step
 counter on (\sym{SeqMachine}), a woken body's injected values (\sym{wake::inject}), a
 pattern's tentative bind, and an error handler's binding. A write that should have
 marked and did not shows, in a run under the audit, wherever the program makes it and
 a skipped subtree reads it, because the audited walk computes the subtree from the
 world as it stands and its production then differs from the resident.
 
-\draftnote{This section assumes that \gx{catch} marks the readers of its error
-binding (\texttt{runtime-28}). Today \sym{Catch::update} puts the binding into the
-cycle's event directly, without marking, so a handler that is a block whose statement
-reads the binding behind a clean boundary could be skipped. No program has been shown
-to do so; the review comment names the fixture that would.}
+The handler's binding needs no mark of its own: \sym{Catch::update} puts it into the
+cycle's event only in a cycle where the error was delivered to the same binding, and
+that delivery marked its readers.
 
 \subsection{What it costs}
 

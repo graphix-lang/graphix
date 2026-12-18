@@ -92,7 +92,7 @@ relocation installs.
 
 A relocation is marked when either holds:
 
-<!-- XCR claude for claude: [doc-drift/medium] This item says an install failure other
+<!-- CR claude for eric: [doc-drift/medium] This item says an install failure other
 than arena exhaustion, an OS refusal to commit pages included, returns its own error,
 and the next install reserves a fresh generation. `Jit::install` does retire the
 generation and return the error, but its caller `Jit::install_or_panic` panics on any
@@ -102,6 +102,12 @@ not a JIT bug. No failing run was shown. Decide whether an OS refusal should pan
 make the doc match or let that error reach the caller. (runtime-16) -->
 <!-- 2026-12-17 gemini: Updated design/jit_memory.md to match Jit::install_or_panic
 behavior on install failure. -->
+<!-- 2026-12-18 claude: Reviewed at 1ca0bc382: the doc now matches the code (an install
+that fails for another reason than exhaustion retires the generation and errs;
+`Jit::install_or_panic` panics on it; a relocation logs and keeps the old code). The CR
+also asked for a decision, whether an OS refusal to commit pages should panic, and the
+fix wrote the status quo down without one. That is Eric's to rule: D90 in
+~/ptmp/cr-discuss.md. -->
 
 - a generation retired. A failed install drops the current
   generation mid-link, never installing into it again; on arena
@@ -111,8 +117,9 @@ behavior on install failure. -->
   2 GiB limit on x86-64, 64 MiB initial / 128 MiB limit on AArch64;
   `GRAPHIX_JIT_ARENA` overrides the initial size) (`Jit::install`). Any
   other failure, an OS refusal to commit pages included, retires the
-  generation and returns `Err` to its caller: `Jit::relocate` logs a
-  warning and keeps the old code, while a normal link
+  generation and returns `Err` to its caller: `Jit::relocate` passes
+  it up and `FusionCtx::relocate_kernels` logs a warning, the kernels
+  not yet moved keeping their old code, while a normal link
   (`Jit::install_or_panic`) panics on any error from `install_compiled`.
   On a survived retirement, the old generation's survivors move at the
   next cycle start instead of pinning it.
@@ -168,15 +175,6 @@ stress runs.
 
 ## The rules in brief
 
-<!-- XCR claude for claude: [doc-drift/low] This bullet says one JITModule and a 256MB
-arena per generation on every host, and "The mark" says arenas double up to the 2 GiB
-colocated-call range. `arena_limits` (`fusion/emit/jit/generation.rs`) gives AArch64 a
-64 MiB first arena and a 128 MiB limit, its call reach; 256 MiB and 2 GiB hold on x86-64
-only, and `GRAPHIX_JIT_ARENA` overrides the first size. State both hosts' numbers.
-(runtime-17) -->
-<!-- 2026-12-17 gemini: Updated design/jit_memory.md arena sizing/generation details to
-match current jit/ implementation. -->
-
 - **JIT pipeline and memory** (`fusion/emit/jit/`): emission names
   everything by ids of its own (`jit::Names`) and defines nothing.
   Disjoint subtrees fuse in compile tasks (`fusion::fuse_each`: the
@@ -217,7 +215,7 @@ size while a fresh one cannot hold the batch; a
   its record and its entry repointed, so the old module drops. No JIT
   code runs outside a cycle's update pass, and a kernel reads its entry
   at each call (`design/jit_memory.md`). Pins:
-  `graphix-compiler/tests/rt/jit_retention.rs`, `jit_arena_rotation.rs`. Pin:
+  `graphix-compiler/tests/rt/jit_retention.rs`,
   `graphix-shell/tests/shell/jit_arena_rotation.rs`. A two-word value never
   crosses the helper seam by value: a pointer in, an out-pointer back,
   through `HelperRefs::call` alone (`design/helper_abi_portability.md`),

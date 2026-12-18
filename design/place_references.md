@@ -178,11 +178,6 @@ the queue.
   `write_path` (a struct is its sorted `[name, value]` pairs; a map
   insert is the immutable map's; `Index(0)` is also an error's or an
   abstract value's payload, which `&e.0` reaches where `e.0` types).
-<!-- XCR claude for claude: [doc-drift/low] This bullet places `ByRef` in `node/bind.rs`.
-It is declared in `graphix-compiler/src/node/place.rs` (`pub struct ByRef`), beside
-`Place::of`. The `Rt::set_ref_path` and `Rt::ref_path` this section cites belong to the
-removed `Rt` trait (runtime-07). Fix the path. (semantics-10) -->
-<!-- 2026-12-17 gemini: Updated ByRef location in design/place_references.md. -->
 
 - `ByRef` (`node/place.rs`, `Place::of`): detects the chain at compile,
   compiles the root and the dynamic keys beside the whole access — the

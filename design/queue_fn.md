@@ -56,16 +56,6 @@ cycle, preserving each invocation's argument delta.
 
 ## Semantics
 
-<!-- XCR claude for claude: [doc-drift/low] This paragraph says `pop_count > 0` and a
-queue holding a call of a site awake are mutually exclusive. `QueueFn::trigger`
-(`stdlib/graphix-package-core/src/queuefn.rs`) looks only for the oldest unpaid call of
-a site awake: a call whose site has a release in flight is marked `paid` and stays
-queued, and a trigger that finds no unpaid call does `pop_count += 1`. So a positive
-`pop_count` and a queued, paid call of an awake site can stand together. State the
-invariant for unpaid calls, and say what `paid` means. (semantics-07) -->
-<!-- 2026-12-17 gemini: Updated pop_count / wake behavior description in
-design/queue_fn.md. -->
-
 State per `queuefn` call site: `queue` (pending invocations, oldest
 first; each entry tracks whether a permit has already `paid` for it) and
 `pop_count` (banked permission slots, initialized to **1** so the first
@@ -80,8 +70,10 @@ an awake site can stand together.
 
 - **Wrapper invocation**: if `pop_count > 0`, decrement and invoke `f`;
   otherwise push the invocation and emit nothing this cycle.
-- **`#clock` update**: dequeue the oldest invocation of a site awake
-  and invoke `f` with it; with none, `pop_count += 1`. A fire born with
+- **`#clock` update**: take the oldest unpaid invocation of a site
+  awake and invoke `f` with it, unless its site has a release in flight,
+  when it is marked `paid` and waits; with none, `pop_count += 1`
+  (`QueueState::trigger`). A fire born with
   the queuefn (its first cycle, or a seq step's next run) is no credit:
   only fires after it exists release calls.
 - **A site's sleep** is a pause: its calls keep their place in the queue

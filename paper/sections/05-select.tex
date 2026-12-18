@@ -226,8 +226,12 @@ Elsewhere it keeps more than is there:
 \item a constant other than \gx{null}, \gx{true} and \gx{false} takes nothing out of
 the rest, so \gx!select x { 0 => a, 1 => b }! over an \gx{i64} is missing cases;
 \item a guarded arm takes nothing out;
-\item an open array pattern \gx{[p, ..]} whose element patterns can fail takes
-nothing out;
+\item open array patterns that test different numbers of elements, or elements at
+opposite ends, can leave more than is there. Patterns that test the same elements
+take out what they match, so \gx{[true, ..]}, \gx{[false, ..]} and \gx{[]} cover an
+\gx{Array<bool>}; but \gx{[true, true, ..]}, \gx{[true, false, ..]},
+\gx{[false, ..]}, \gx{[true]} and \gx{[]} cover it too and are refused for a missing
+case, as are \gx{[true, ..]}, \gx{[.., true]}, \gx{[.., false]} and \gx{[]};
 \item a test for an array takes the element type whole or not at all.
 \end{itemize}
 
@@ -239,9 +243,10 @@ name or leave a dead arm unreported. Neither can hide a value from an arm
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item There are five kinds of marked type for remainders an author cannot write:
+\item There are six kinds of marked type for remainders an author cannot write:
 the two halves of \gx{bool}, array lengths not yet taken, the arrays of one length
-that earlier arms left, and the like for abstract types and declared variables.
+that earlier arms left, the longer arrays whose first or last elements earlier open
+patterns left, and the like for abstract types and declared variables.
 \item A declared variable is routed by its bound, and what is left is still the
 variable, so a later name binds the variable itself. A written test may not name
 one.

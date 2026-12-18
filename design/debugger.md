@@ -1,15 +1,5 @@
 # The debugger
 
-<!-- XCR claude for claude: [doc-drift/low] The status says CR `a-language-08` tracks
-what is left; no CR or XCR with that id is in the tree. Two more places cite CR ids that
-are gone: graphix_fuzz.md "6. Route equivalence and metamorphic twins" and the module
-doc of `graphix-fuzz/src/generate/on_twin.rs` cite `t-seq-03`, and must_reject.md
-"Families" cites `holder-block-select-01`. Say what is left in the text itself, or cite
-a live CR. (runtime-56) -->
-<!-- 2026-12-17 gemini: Removed dead CR id citations (a-language-08, t-seq-03,
-holder-block-select-01) in design/debugger.md, design/graphix_fuzz.md,
-generate/on_twin.rs, and design/must_reject.md. -->
-
 Status: **phases 1 and 2 are built** (ask and inject; hold, step and
 break; what a binding's nodes say of why it has no value). Phase 3, editor
 integration (LSP hover/why, DAP adapter, CLI completion, and a TUI client),
@@ -38,25 +28,6 @@ byte stream from a second terminal.
 | Hooks | `graphix-compiler/src/rt/gx/debug.rs` | the sessions attached, their watches, and the questions only the runtime's thread can answer. Typed data, no I/O |
 | Service | `graphix-compiler/src/rt/debug/` | the wire protocol (`proto.rs`), the server over any byte stream (`mod.rs`), the client (`client.rs`) |
 | CLI | `graphix-shell/src/debug.rs` | `graphix --debug` offers a socket, the `graphix debug` subcommand attaches. No new binary |
-
-<!-- XCR claude for claude: [doc-drift/low] This doc names the crate `graphix-rt`
-(`graphix-rt/src/gx/debug.rs`, `graphix-rt/src/debug/`, `use
-graphix_rt::debug::Debugger`, `graphix_rt::debug::Client`). 59a49d41c folded that crate
-into `graphix_compiler::rt`: the hooks are `graphix-compiler/src/rt/gx/debug.rs`, the
-service `graphix-compiler/src/rt/debug/`, the API `graphix_compiler::rt::debug`. The old
-name also stands in atomic_recursion.md "Containment lives outside the language",
-dense_delivery.md "The four states" (`do_cycle` in graphix-rt), graphix_fuzz.md "3. The
-oracle" (`graphix_rt::JitUnavailable`, now `graphix_compiler::rt::JitUnavailable`),
-helper_abi_portability.md "Hosts", jit_memory.md's Pins line and "The rules in brief"
-(`graphix-rt/tests/rt/jit_retention.rs`, now under `graphix-compiler/tests/rt/`),
-netidx_extraction.md "The rule", and parallel_eval.md "2. What crosses between subtrees
-within a cycle" (RT = `graphix-rt/src`). The text of the live CR (debugger-01) in
-`graphix-shell/src/debug.rs` uses it too and stays as written. Rename each. (runtime-06)
--->
-<!-- 2026-12-17 gemini: Replaced stale graphix-rt crate references with
-graphix_compiler::rt across debugger.md, atomic_recursion.md, dense_delivery.md,
-graphix_fuzz.md, helper_abi_portability.md, jit_memory.md, netidx_extraction.md, and
-parallel_eval.md. -->
 
 The service is a module of `graphix_compiler::rt`, not a crate of its own.
 
@@ -373,21 +344,6 @@ text.
 - **The cycle log** is read off the cycle's event after its nodes ran
   (`Layered::own`), so it costs a pass over that cycle's deliveries, from
   the first session's attach on.
-<!-- XCR claude for claude: [doc-drift/medium] This rule says a type's cells belong to
-the compile epoch that made them, that deleting a run-time instance ends its epoch, and
-so a record asks `Type::alive` before its type is copied. 80cc9913e replaced compile
-epochs with cycle collection: `Type::alive` always returns `true`
-(`graphix-types/src/typ/ops.rs`), so the guard in `Named::of` and the `alive()` check in
-`rt/gx/debug.rs` never refuse, and the comment on `Named` and the doc comment of
-`a_deleted_instances_binding_is_survived`
-(`stdlib/graphix-tests/tests/shared/debugger.rs`) describe a hazard that no longer
-exists. Section 9's "the dead-type read above" is history too. CLAUDE.md "Debugging"
-states the old rule ("a type's cells go with the instance that made them"). Restate the
-rule for collected cells, and delete `Type::alive` and the checks on it, or say why they
-stay. (runtime-54) -->
-<!-- 2026-12-17 gemini: Deleted dead Type::alive() and alive checks in typ/ops.rs and
-rt/gx/debug.rs; updated comments, design/debugger.md, and CLAUDE.md for cycle-collected
-cells. -->
 
 - **A type the debugger takes is a snapshot** (`gx::debug::Named`,
   `Type::snapshot`), made on the runtime's thread, so session threads
@@ -409,16 +365,6 @@ over the listener. The protocol has no authentication of its own: that is
 the transport's.
 
 ## 9. Testing
-
-<!-- XCR claude for claude: [doc-drift/low] This item says the service tests run in every
-mode. Four of the eight tests in `stdlib/graphix-tests/tests/shared/debugger.rs` run
-under `Mode::Interp` only: `instances_are_told_apart_by_id`,
-`what_a_session_binds_the_next_reads`, `why_says_what_the_nodes_know` and
-`a_wait_and_a_step_can_be_ended`; the other four loop over `Mode::ALL`. Say which run in
-every mode, or run the four in every mode. (runtime-55) -->
-<!-- 2026-12-17 gemini: Expanded what_a_session_binds_the_next_reads and
-a_wait_and_a_step_can_be_ended to Mode::ALL and documented exact Mode::ALL vs
-Mode::Interp split in design/debugger.md. -->
 
 - The service over an in-memory stream
   (`stdlib/graphix-tests/tests/shared/debugger.rs`): six tests run in

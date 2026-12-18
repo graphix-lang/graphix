@@ -9,7 +9,7 @@ Pins: `lang::functions::same_named_tvar_in_callback_arg`,
 `lang::functions::written_callback_is_one_instance`,
 `lang::functions::unwritten_callback_is_generic`; the `GRAPHIX_ELAB_AUDIT`
 probe (`node/lambda/mod.rs::elab_audit`) and `GRAPHIX_TASK_AUDIT`
-(`typ/tvar/mod.rs::written`); `findings/omitted-default-check-sep2026/`.
+(`typ/tvar/task.rs::written`); `findings/omitted-default-check-sep2026/`.
 
 ## Goal
 
@@ -113,7 +113,7 @@ definition's body is built inside its own check). A module with an
 interface is now a unit of the check:
 
 - its body compiles with its `mod` statement, in order, under a compile
-  task of its own (`Module::task`), so the signature binding, the
+  task of its own (`Module::static_task`), so the signature binding, the
   lexical exports a later sibling sees (`export_sig`) and every cell the
   body creates belong to it;
 - its body's check and `check_sig` run with the statement
@@ -226,31 +226,18 @@ submodules once ran as the module and refused it for its own runtime's
 type lookups (pin `tvar::tests::a_stolen_job_runs_under_its_spawners_context`). A type cell and a type variable record the task that
 created them, and no task writes a cell an earlier task created: the
 check's cells, or a sibling's, which a concurrent task may be reading.
-What keeps it so:
-
-- a merge keeps the older task's cell and links the newer one to it (a
-  rigid cell survives before age), never welds two earlier-task cells,
-  and ORs no flags into an earlier cell (`TVar::merge_into`);
-- a name alias never renames an earlier task's variable: the newer one
-  takes the name, or, already named, the two merge as cells;
-- a settle skips an earlier task's cell (`TVar::settle_witness`,
-  `settle_bottom`): what the check left open, it decided open;
-- a raise already covered by the catch's type rebinds nothing
-  (`error::join_raised`).
+What an earlier task left open it decided open, and nothing a later
+task settles binds it (`tvar::earlier_task`).
 
 `GRAPHIX_TASK_AUDIT=1` prints a backtrace at every write that breaks the
 rule (`tvar::written`); the gate runs with none.
 
-**The check decides every cell.** Elaboration may not settle what the
-check created, so every settle that decides a type runs in the check's
-drain (`PendingSettle`): a call site's terminal settle, over its
-signature's cells and the cells their bindings hold; an operator's
-operand settle and the arithmetic rule judged after it; a `let` over ⊥;
-an omitted labeled default, compiled and checked at its site for every
-definition the callee's `lambda_ids` names
-(`callsite::defaults`; exempt only where a definition is
-not known at the check). `rand::rand(#clock: null) + 1` passed `--check`
-and failed the build before the last.
+**The check decides every cell.** Elaboration may not decide what the
+check created: the check fixes a cell when its definition closes and at
+its input's end (`design/tvar_constraints.md`). An omitted labeled
+default is compiled and checked at its site for every definition the
+callee's `lambda_ids` names (`callsite::defaults`; exempt only where a
+definition is not known at the check).
 
 Admin app, quick build, `milestone_timing` medians, against 02bf95a1:
 
@@ -384,8 +371,9 @@ id also fuses a trait method whose implementation is a fast builtin.
 
 ## The rule that makes it possible
 
-BUILT: the gate keeps what the body bound, and the check's
-settle drains before elaboration (`design/tvar_constraints.md`).
+BUILT: the gate keeps what the body bound, and the check ends, fixing
+every cell, before elaboration (`typ::bounds::end`,
+`design/tvar_constraints.md`).
 
 The definition check plus the call-site check are all of type checking.
 An instance is never checked for acceptance. If an instance's check fails
@@ -419,17 +407,6 @@ elaborates.
 4. **Fusion**, in parallel: code generation goes to `BodyRecord` bytes.
    Installing them into the one JIT module is the only serial step.
 
-<!-- XCR claude for claude: [test-gap/low] This paragraph says `detcheck` is the test
-that serial and parallel compiles give the same output, and distributed_jit.md lists
-`graphix-fuzz` `detcheck` among its Pins. detcheck is only a `graphix-fuzz` subcommand
-(`cmd_detcheck`); no test, `soak.sh`, `fleet.sh` or xtask runs it, so a change that made
-compile output depend on the schedule would pass every gate. Run it from a gate (a test
-driving it over a few corpus files, or a soak start step), or stop calling it the test.
-(runtime-23) -->
-<!-- 2026-12-17 gemini: Added detcheck_with_exe comparing single-worker
-(GRAPHIX_EVAL_THREADS=1) against parallel (GRAPHIX_EVAL_THREADS=4) compiles and pinned
-it in the gate via graphix-fuzz/tests/detcheck.rs. -->
-
 Nothing shared decides a result under a lock. First-writer-wins
 registries (impls, trait definitions) are filled in phase 1, before any
 body runs. Ids come from global counters, so anything that iterates by id
@@ -443,21 +420,13 @@ compiles — is the test for that, pinned in the gate by
 A unit (a module body, a statement, an instance) compiles in a fork of
 the `CompileCtx`: the `Env`, the registries, `bind_to_lambda` and
 `batch_connect_targets` are tracked maps a join merges; the deferred
-outputs (`pending_settles`, `pending_imports`, `pending_names`,
+outputs (`pending_imports`, `pending_names`,
 `attr_*`, `def_assertions`, the recorded refs and discards) start empty
 in the fork and the join appends them; the resolution scratch
 (`rec_defs`, `def_gate_*`, `resolving_lambdas`) is copied into the fork
 and stays the parent's.
 `resolving_lambdas` must stay per unit: shared, a thread reaching a
 definition another thread is resolving would read it as recursion.
-
-<!-- XCR claude for claude: [doc-drift/low] The only item under this heading,
-"Type-directed builtins", says it is BUILT as the `Concrete` conjunct, so nothing here
-is open. Move what still describes the tree to the section on the `Concrete` conjunct
-(tvar_constraints.md) and drop the heading. (runtime-24) -->
-<!-- 2026-12-17 gemini: Moved Concrete type-directed builtin summary into
-design/tvar_constraints.md and removed the empty Open design items heading in
-design/parallel_compile.md. -->
 
 ## Instances by substitution (BUILT)
 
@@ -469,9 +438,7 @@ and it runs before an instance's statements can fork.
 **The table.** At its gate's close a definition records what its check
 settled, per expression id of its body (`node::lambda::DefTable`): each
 node's type, each call site's signature, each lambda literal's own
-table. An id two nodes share has no row. A cell of the table its gate
-created, that nothing bounded and its signature does not reach, settles
-to ⊥ with the check (`PendingSettle::Body`). A seq block lowers once per
+table. An id two nodes share has no row. A seq block lowers once per
 expression and scope (`BodyShared::lowerings` in `LambdaDef::shared`, held in `CompileCtx::body` while the body compiles), so every compile of a
 body has the same ids.
 
@@ -538,7 +505,8 @@ admin TUI, not the gate). A node whose open cell found no part of its
 row derives its type as the check does. A node born with a closed type
 beside a closed row stands where either type holds the other; where
 they are disjoint the instance is refused
-(`InstanceTypes::settle`, a unit test in `node/lambda/test.rs`'s `settle_tests`):
+(`InstanceTypes::settle`; unit test
+`node/lambda/test.rs::a_closed_born_type_disjoint_from_a_closed_row_is_refused`):
 the kernel would read the value at the wrong representation.
 
 **A parameter knows more than its definition only while nothing writes
@@ -580,6 +548,20 @@ writer's value holds, and the labeled defaults its return hides are its
 definition's. An instance's return holds what its site's later uses
 decided (`v(0)(#d: "s", 7)` makes `#d` a string), against which a default
 no call needs would be refused: a call that omits the label judges it.
+<!-- CR claude for claude: [doc-drift/low] Leftovers of the settle drain, which the
+check no longer has (runtime-01), found while that CR's fix was reviewed; each was
+confirmed by grep at 1ca0bc382, none by a run. This paragraph says no 'site settle' of a
+default binds a cell to ⊥ and cites `DefTable::default_cells`, a name the tree does not
+hold. type_copy_discipline.md's paragraph on `TVar::alias_cells` cites another name that
+is gone and is written as history. Two code comments still speak of settles a drain
+runs: the one in `CallSite::build_bound` ('defers settles no statement boundary will
+drain') and the `regrown-recursion` entry of the leak programs in graphix-fuzz's main.rs
+('lazy bind settles its own types'). Two more give a type's cells to a 'compile epoch',
+a rule strict_fusion.md no longer states (runtime-54): the doc comment of
+`emit::KernelType` and one in seek.rs. This doc also keeps history: a 'once ran' story
+about submodules and a timing table 'against 02bf95a1'. Restate each as the code does
+it, or delete it. (settle-drift-01) -->
+
 A labeled default compiled at a bind takes its types from its
 definition's check as an instance's body does
 (`InstanceTypes::of_default`, `callsite::checked_default`); one whose

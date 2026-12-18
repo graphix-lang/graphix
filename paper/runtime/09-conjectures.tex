@@ -53,7 +53,7 @@ the same effects, in an order that may differ for effects that leave the program
 (Invariant~4, Section~\ref{sec:forking}).
 
 \emph{Check:} every fixture forked, natively and all but nine in the walker; the fuzzer's \sym{Par}
-and \sym{JitPar} pairs; \gx{GRAPHIX_PAR_AUDIT} at every join of a run that sets it. \emph{It cannot see} a
+and \sym{JitPar} pairs; the fork audit at every join of the fixtures' forced modes and the fuzzer's forced walker. \emph{It cannot see} a
 schedule it does not run: the forced mode always splits in halves and \gx{auto} splits
 where it measures work, so a conflict that only another split would expose passes.
 And a race between two branches that happens to resolve as the serial walk would, in

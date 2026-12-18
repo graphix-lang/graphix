@@ -99,7 +99,7 @@ opaque. There is no alias analysis.
 
 A callback written inline in a seq step is issued as `pc ~! |x| ..`
 (`seq_blocks.md` §6.3); `CallSite` resolves it as the literal it
-samples (`callsite.rs::lambda_literal`), so a step calling
+samples (`node/callsite/mod.rs::lambda_literal`), so a step calling
 `array::map(xs, |x| ..)` reaches the callback's instance, and the
 loop fuses as it does outside a seq.
 

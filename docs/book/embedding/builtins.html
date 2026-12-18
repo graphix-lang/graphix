@@ -189,9 +189,10 @@ println(once(clock))
 <p>We expect this example to print the datetime exactly one time. The
 clock created by <code>sys::time::timer</code> ticks once per second forever: the
 built-in asks the
-<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/trait.Rt.html"><code>Rt</code></a>
-for a timer, which schedules a cycle a second from now and records that
-the toplevel node (<code>let clock = ...</code>) depends on the timer's event.
+<a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXRt.html"><code>GXRt</code></a>
+for a timer (<code>ctx.rt.set_timer</code>), which schedules a cycle a second
+from now and records that the toplevel node (<code>let clock = ...</code>)
+depends on the timer's event.
 When the timer fires, the approximate sequence of events is,</p>
 <ul>
 <li><code>let clock = ..</code>: the toplevel <code>Bind</code> updates its right side

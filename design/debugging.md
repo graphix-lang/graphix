@@ -54,7 +54,7 @@ compile, so unscoped prints are gigabytes.
 | `GRAPHIX_FUSE_SERIAL=1` | fusion visits every part in order on one context instead of fusing disjoint subtrees in tasks (A/B: the decisions must agree) |
 | `GRAPHIX_TM_SITES=1` | `graphix-fuzz typemorph <file>`: a must-reject flip's verdict also says where the refusal was placed (the expression, the positions it passed) and what the mutation reached; triage only, since the verdict text is a finding's class |
 | `GRAPHIX_ABORT_ON_NO_MATCH=1` | an abort at a select no arm matched, a coverage hole (both engines report it once; the fuzzer's children set it, so a hole is a crash finding) |
-| `GRAPHIX_PAR_AUDIT=1` | a panic at a join whose right branch read what its left sibling published |
+| `GRAPHIX_PAR_AUDIT=1` | a panic at a join where a forked branch read a variable that a sibling on either side published and it did not publish itself (`branch::audit_in_order`) |
 | `GRAPHIX_QUIET=<any>` | a panic where a reader in an ordinary cycle reads a quiet value, which no wake stood again (`Tag::moved`), that differs from its last production: a value changed under a reader nothing told to recompute (`design/bind_driven_bodies.md`, the moved mark; a seq machine's own names are exempt). Read as a `dbg_flag!`, so any value enables it. The fixtures of `lib_tests::bottom` that deliver a changed value stale by hand trip it |
 | `GRAPHIX_PRUNE=audit` | walk pruning walks every boundary and panics where a skip would have changed a production or published (`off` walks everything) |
 | `GRAPHIX_PAR_T=<ticks>` | the base wake threshold fixed in place of calibration; `Auto` still accounts for measured branch overhead and unprofitable forks |
@@ -76,7 +76,7 @@ compile, so unscoped prints are gigabytes.
 | `GXDBG_LETBIND=1` / `GXDBG_REF=1` | let publication decisions / every read (delivered, standing, miss) |
 | `GRAPHIX_ELAB_AUDIT=1` / `=bt` | each elaboration refusal of what the check accepted (a type-system bug), with a backtrace |
 | `GRAPHIX_JIT_RELOCATE=every` | every cycle's start moves every live kernel into a fresh JIT generation (stress for relocation) |
-| `GRAPHIX_JIT_ARENA=<bytes>` | the arena a JIT generation reserves (256MB by default; outside a page..2GiB, fusion is unavailable) |
+| `GRAPHIX_JIT_ARENA=<bytes>` | the arena a JIT generation reserves first (by default 256 MiB on x86-64, 64 MiB on AArch64; outside a page to `JIT_ARENA_MAX`, 2 GiB − 1 byte on x86-64 and 128 MiB on AArch64, fusion is unavailable; `arena_limits` in `fusion/emit/jit/generation.rs`) |
 | `GRAPHIX_DISABLE_PACKED_AST=1` | module resolution parses source even where a packed AST is available |
 | `GRAPHIX_TEST_ROOT=compile` | every test runtime compiles its package root from source instead of restoring the process's image of it (A/B for the restore) |
 | `GRAPHIX_FUSE_AUDIT=1` | `run!` prints `FUSEAUDIT`, `FUSEAUDIT-BLOCKER`, and `PARAUDIT-NOFORK` lines instead of asserting `FuseExpect` (`design/testing.md`) |

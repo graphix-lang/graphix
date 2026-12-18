@@ -1,14 +1,5 @@
 # graphix-fuzz: the differential fuzzer
 
-<!-- XCR claude for claude: [doc-drift/low] The status dates the fuzzer to 2026-06
-through 2026-08, but the fuzzer and this doc have changed since (the REPL and image
-lanes, runtime-48 and runtime-51). The Pins line places
-`breakage_window_trips_only_on_sustained_majority` in `graphix-fuzz/src/lib.rs` tests;
-it is in `graphix-fuzz/src/test/core.rs`. Drop the dates (design/README.md keeps history
-in `git log`) and fix the pin path. (runtime-53) -->
-<!-- 2026-12-17 gemini: Dropped stale status dates and fixed breakage_window test path
-(src/test/core.rs) in design/graphix_fuzz.md. -->
-
 Status: built.
 Pins: `graphix-fuzz/findings/` (the `regress` gate — every directory is a pinned finding), `graphix-fuzz/findings/callable-route-aug2026/`, `graphix-fuzz/src/test/core.rs` (`breakage_window_trips_only_on_sustained_majority`, `regress_routes_repl_v1_pins`), `graphix-fuzz/tests/detcheck.rs`, `graphix-fuzz/src/typemorph.rs` tests
 
@@ -43,16 +34,6 @@ Build both halves; neither subsumes the other.
 Everything in front of the oracle is a swappable source; everything
 behind it is shared: `check` (the oracle), divergence classification,
 dedup, the minimizer, the findings corpus.
-
-<!-- XCR claude for claude: [doc-drift/low] This list omits subcommands
-`graphix-fuzz/src/main.rs` dispatches: `repl-check`, `repl-one`, `image-fuzz`, `gen`,
-`gen-batch`, `soak` and `check-isolated`, and the child forms `run-one` and
-`detcheck-one`. Three lanes have no design text anywhere: the REPL lane
-(`repl_fuzz.rs`), the image lane (`image_fuzz.rs`) and the dynamic-module twins
-(`generate/dyn_twin.rs`). Complete the list, and give each lane what it generates, its
-oracle, and how a finding is pinned. (runtime-51) -->
-<!-- 2026-12-17 gemini: Completed subcommand list and documented REPL, image-fuzz, and
-dyn_twin lanes in design/graphix_fuzz.md. -->
 
 Subcommands: `check`/`check-isolated`/`run`/`minimize`/`typemorph <file>`;
 `gen` (emit generated programs); `generate [--reactive]`, `fuzz`, `soak`
@@ -109,20 +90,10 @@ typechecker mutates `Expr.typ` and TVars in place, so reusing a typed
 bookkeeping with the compiler's. Every test case is also human-readable
 for triage.
 
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the campaign has four
-work sources (`fuzz:generate:reactive:typemorph`), and "3. The oracle" ("One route")
-says the REPL's `rt.compile` route is not fuzzed. The binary has five sources:
-`DEFAULT_MIX` in `graphix-fuzz/src/main.rs` is `50:25:25:10:5`, the fifth the REPL lane
-(`repl_fuzz.rs`), which feeds each input to `ctx.rt.compile` and runs in every default
-soak. `soak.sh`'s header comment says four too. Describe the REPL lane and its share
-here, and fix "One route". (runtime-48) -->
-<!-- 2026-12-17 gemini: Documented 5-source campaign mix including REPL lane (default
-50:25:25:10:5) and fixed Routes section in design/graphix_fuzz.md. -->
-
 **The campaign is one process** (`soak.sh`): the five work sources
 share a single pool that divides the box by measured CPU
 (`fuzz:generate:reactive:typemorph[:repl]`, default `50:25:25:10:5`;
-§8 for typemorph, §2/§3 below for the REPL lane; a 4-part mix sets the
+§8 for typemorph, §3 for the REPL lane; a 4-part mix sets the
 REPL share to 0). Separate lane processes could only
 divide a box through the OS scheduler, and equal worker counts bought
 13/19/66 CPU splits. **The evolutionary ring**: agreeing mutants where
@@ -710,21 +681,13 @@ its numbers collapsed (`refusal_class`), so two refusals are two keys. A
 campaign minimizes the first three findings of a key (keys of findings on
 disk count, from each file's `// key:` line) and counts the rest as
 known; a crash dedups on its digit-normalized text.
-<!-- XCR claude for claude: [doc-drift/low] This paragraph says each finding directory
-holds a README recording the adjudication. Of the 312 directories under
-`graphix-fuzz/findings/`, one has a README (`oracle-tier-comment-scan-aug2026/`); the
-adjudication lives in each pin's `.gx` header. Nine of the 27 `soak-*` directories
-(`soak-dec10b` and later) also drop the `-<month><year>` class-date suffix the rest
-carry. Describe the header as the record and the naming as it is. (runtime-52) -->
-<!-- 2026-12-17 gemini: Updated findings header record and directory naming
-conventions in design/graphix_fuzz.md. -->
 
 After minimization a finding is a `.gx` file in a directory under
 `graphix-fuzz/findings/` (named `<class>-<month><year>/` or
 `soak-<campaign>/`); the adjudication lives in each pin's `.gx` header
 comments, and the directory IS the regression gate. `regress` runs the
 whole corpus through `check` in-process (routing `// repl-v1:` session
-pins through `repl_fuzz::check_session`, and program pins through the
+pins through `repl_fuzz::check_repl_session`, and program pins through the
 standard oracle); the corpus is embedded in the
 binary, so a campaign's gate (`soak.sh` runs `regress` once before it
 launches the soak, which then skips its own: `GRAPHIX_FUZZ_GATED`)
@@ -911,8 +874,9 @@ refusal lands, their FLIPs recorded as typeflips.
   when the serial node-walk is contained or dropped), and a program
   both builds refuse
   also against the check alone (`Pair::Check`: elaboration refused what
-  the check passed); every run on the shell's script
-  path (`GXConfig::program`), never the REPL's `rt.compile`; a corpus
+  the check passed); the single-program sources run as the shell's
+  script path does (`GXConfig::program`), and the REPL lane feeds its
+  inputs to the REPL's `rt.compile` (§3); a corpus
   pin both engines reject is a regression unless it says
   `// expect: reject`; `check`/`run`/`generate`/`fuzz`/`minimize`/
   `regress`/`selfcheck`/`gen-check`/`detcheck`/`typemorph`; every

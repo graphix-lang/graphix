@@ -5,18 +5,6 @@ Pins: `graphix-package-core/src/testing.rs`.
 
 How `run!` fixtures run, and what a landing owes.
 
-<!-- XCR claude for claude: [doc-drift/low] This item says `FuseExpect::{Jit, None}`
-asserts whether the build fuses anything, but `check_fuse_expectation` is compiled only
-under `cfg(debug_assertions)`, so a release-profile gate does not check it (the item
-says so for the no-fused-code check only). It omits the `; jit_only` form, which runs a
-fixture only in the fused modes (`tail_loop_deep` uses it), and that `run!` prunes for
-real in `jit` and `par` and audits every skip in `interp` and `jit_par`
-(`Mode::fixture_prune`, beside the `Unpruned` reference mode; walk_pruning.md "Verifying
-it"). Add all three; CLAUDE.md "Testing is differential" repeats the FuseExpect
-sentence. (runtime-58) -->
-<!-- 2026-12-17 gemini: Documented cfg(debug_assertions) FuseExpect gating, ; jit_only,
-and run! prune modes in design/testing.md and CLAUDE.md. -->
-
 - `run!` (`graphix-package-core/src/testing.rs`) runs a fixture in
   each `testing::Mode`: `interp` and `jit` (serial unless `GRAPHIX_PAR`
   is set), and each again with every fork point forked (`par`,

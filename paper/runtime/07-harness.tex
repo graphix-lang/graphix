@@ -87,11 +87,11 @@ and not the other is contained too. When both runs time out, the pair is scored 
 \subsection{The findings corpus}
 
 Every divergence the fuzzer finds is kept, once fixed, as a \emph{pin}: the program,
-minimised, under the directory of its finding. The corpus holds 861 pins in
-311 directories. Two manifests record, for each pin, its verdict and how many regions
-its build fuses. Of the 861 pins, 708 run to a trace that both engines must match, 129
-must be refused, 9 are contained, 13 are excluded, and 2 are recorded as unsure; 643
-of them fuse at least one region, 1,833 regions in all. The command
+minimised, under the directory of its finding. The corpus holds 863 pins in
+313 directories. Two manifests record, for each pin, its verdict and how many regions
+its build fuses. Of the 863 pins, 709 run to a trace that both engines must match, 130
+must be refused, 9 are contained, 13 are excluded, and 2 are recorded as unsure; 644
+of them fuse at least one region, 1,836 regions in all. The command
 \texttt{graphix-fuzz regress} runs every pin and compares both counts with the manifests, so a change that
 loses a region or moves a verdict fails it, and a change that means to must rewrite the
 manifests in a diff that is reviewed. \texttt{regress} is the gate every fuzzing campaign

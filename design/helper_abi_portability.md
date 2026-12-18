@@ -46,7 +46,7 @@ return into a trailing pointer parameter with no return slots.
 
 The other seams were already portable: kernel entry is
 `WrapperFn = unsafe extern "C" fn(args: *const u64, out: *mut u64)`
-(`emit/jit.rs`), a loop chunk is scalars and a pointer
+(`fusion/emit/jit/mod.rs`), a loop chunk is scalars and a pointer
 (`par_loop.rs`), and kernel→kernel calls are CLIF on both ends.
 
 Cost: one 16-byte stack slot and two stores per pair argument, one

@@ -38,10 +38,10 @@ of `fed_by` by source position. `Number` is a union of numeric primitives, not a
 predicate; `Singleton` is enforced in `fixed`; predicates (`Ordered`, `Discernible`,
 `NoError`, `Function`, `Concrete`, traits) are queued by `fix_cell` and judged in
 `judge_cell` from `judge` once every cell of the input is fixed. Type-directed builtins
-(`str::parse`, and the json, toml, pack, sqlite, db, and hbs reads) express their
+(`str::parse`, and the json, toml, pack, sqlite and db reads) express their
 target-type requirements as `Concrete` constraints so refusals happen at the check
-(definition settle, call site, or rigid variable bound) rather than in elaboration,
-leaving `Apply::typecheck1` to extract the already-decided type.
+rather than in elaboration, leaving `Apply::typecheck1` to extract the already-decided
+type.
 
 **Levels, schemes, instances.** A definition's check runs one level deeper than its
 surroundings. Closing it (`Solving::generalize`) quantifies the cells its type reaches,

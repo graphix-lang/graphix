@@ -123,22 +123,18 @@ effects that leave the program are the same, in an order that may differ.
 fork point forced, in native code and, all but nine, in the walker too, and its
 predicate must hold in every mode it runs in. The fuzzer compares the serial walker with the forced walker and
 with native code forked in \gx{auto} mode, and the serial native run with the forked
-one where the walker could not finish, on per-cycle traces. These compare results; with \gx{GRAPHIX_PAR_AUDIT} set, every join also
-checks the analysis itself: no branch may have read a binding a sibling published in
-the same cycle, neither one to its left, which the serial walk would have shown it,
-nor one to its right, whose fire the serial walk would have shown it only in the next
-cycle (\sym{audit_in_order}). A separate check, \gx{graphix-fuzz detcheck}, runs
-each program whose values it can compare twice, in two fresh processes with the same
-settings, and requires the same verdict and the same Cranelift code, which holds the
-compiler's own parallelism, in elaboration and code generation, to one result whatever
-order its tasks run in.
-
-\draftnote{This section assumes that the fork audit (\gx{GRAPHIX_PAR_AUDIT}) and the
-compile determinism check (\gx{detcheck}) run in a gate (\texttt{runtime-32},
-\texttt{runtime-23}). Today nothing sets the audit's variable, so it runs only by
-hand, as cases \texttt{K1} and \texttt{K3} run it, and nothing runs \gx{detcheck}.
-The forced and \gx{auto} pairs run in every fuzzing campaign and the forked fixture
-modes in every test run.}
+one where the walker could not finish, on per-cycle traces. These compare results. The fork audit checks the analysis itself, at every join of
+the fixtures' forced modes and of the fuzzer's forced walker, and of any run with
+\gx{GRAPHIX_PAR_AUDIT} set: no branch may have read a binding that a sibling
+published in the same cycle and that it did not publish itself, neither a sibling to
+its left, which the serial walk would have shown it, nor one to its right, whose fire
+the serial walk would have shown it only in the next cycle (\sym{audit_in_order}); a
+branch that did stops the runtime. A separate check, \gx{graphix-fuzz detcheck},
+runs each program whose values it can compare twice, in two fresh processes, one
+whose compiler has one worker thread and one with four, and requires the same verdict
+and the same Cranelift code, which holds the compiler's own parallelism, in
+elaboration and code generation, to one result however its tasks are spread. A test
+in the gate runs it over a handful of programs.
 
 \subsection{What it costs}
 

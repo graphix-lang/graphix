@@ -53,12 +53,6 @@ pub struct Regression {
     pub verdicts: Vec<(String, Recorded)>,
 }
 
-/// Run the embedded regression corpus (every finding under `findings/`)
-/// through the oracle, in parallel. An agreement a loaded run cannot vouch
-/// for (both contained or both rejected, unless the outcome manifest
-/// records that class for the pin, or unsure) is retried alone at 4x,
-/// where a still-quiet pin passes on its own character. `bless` retries
-/// every one of them, so the verdicts it records are the unloaded ones.
 /// Check one regression pin: either a `// repl-v1:` multi-input REPL session
 /// or a single-program pin.
 pub(crate) async fn check_pin(prog: &str, timeout: Duration) -> CheckOutcome {
@@ -107,6 +101,12 @@ pub(crate) async fn fusecheck_pin(prog: &str, timeout: Duration) -> Result<u64, 
     }
 }
 
+/// Run the embedded regression corpus (every finding under `findings/`)
+/// through the oracle, in parallel. An agreement a loaded run cannot vouch
+/// for (both contained or both rejected, unless the outcome manifest
+/// records that class for the pin, or unsure) is retried alone at 4x,
+/// where a still-quiet pin passes on its own character. `bless` retries
+/// every one of them, so the verdicts it records are the unloaded ones.
 pub async fn run_regression(timeout: Duration, bless: bool) -> Regression {
     let entries = corpus::REGRESSION_CORPUS;
     let recorded = manifest_rows::<Recorded>(OUTCOME_MANIFEST);

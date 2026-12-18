@@ -181,16 +181,16 @@ compile fails first: the spliced item, or a body statement reading it,
 that reads the missing name is refused as not defined.
 The `.gx` may not define a type or trait its interface
 defines: only a hidden type (`type T;`) takes a definition there, an
-abstract with the declared parameters (`module.rs::check_redefinition`).
+abstract with the declared parameters (`node/module/sig.rs::check_redefinition`).
 The reverse does not hold: a name the `.gxi` writes resolves through
 what the `.gxi` imports and declares, the prelude and other modules'
 paths, never through the `.gx`'s imports or its own types, so an
 interface means one thing whatever its implementation imports. The
 interface check resolves each item's names in that view
-(`module.rs::interface_env`, `check_interface_names`) and refuses one it
+(`node/module/sig.rs::interface_env`, `check_interface_names`) and refuses one it
 does not give; a script's interface alike. So the `.gx` may not declare
 a type of its own under a name its `.gxi` writes
-(`module.rs::check_one_meaning`): the two would be written alike in one
+(`node/module/sig.rs::check_one_meaning`): the two would be written alike in one
 scope and mean two types, and what compares types by their written name
 (`Type::takes_constructor_of`, `TypeRef`'s equality) would take the
 implementation's for the interface's, so `type Number = string; let g =
@@ -199,7 +199,7 @@ a number. The refusal is at the body's type and says to rename it. Pins:
 `lang::interfaces::a_body_s_own_type_takes_no_name_its_interface_writes`
 and its dynamic twin. A dynamic module's `sig` is
 held to it at the program's check as at each load
-(`module.rs::check_sig_decls`), both in the env its statement compiled
+(`node/module/sig.rs::check_sig_decls`), both in the env its statement compiled
 in (`Body::Dynamic::sig_env`): a type the script or the module's body
 around it declares below the dynamic module is not in that env, and a
 sig naming one, by an import or by its path, is refused, "declare it
@@ -217,7 +217,7 @@ for values and types — a private type in a public lambda's body is the
 module's own business when the body is instance-elaborated elsewhere.
 
 At run time a `val` and the binding implementing it are one variable,
-the val's, from the module's check on (`module.rs::Proxy`, joined in
+the val's, from the module's check on (`node/module/sig.rs::Proxy`, joined in
 `StaticCallees`). The two stay two bindings to the checker, each with
 its own type, and the runtime reads the implementing binding's id as
 the val's (`branch::VarAliases`, given to the runtime and the cycle's
@@ -589,7 +589,7 @@ variables standing inside function types. A variable outside every
 function type (`val v: Array<'a>`) no use copies, so a
 write at one type and a read at another would share one cell: the
 module's check refuses such a val, "declare the val at one type"
-(`module.rs::check_val_variables` over the val's binding, run before the
+(`node/module/sig.rs::check_val_variables` over the val's binding, run before the
 static body's statements check, a variable counted whatever a use has bound
 it to, so a sibling's check decides nothing here;
 `Type::variable_outside_functions`: a typedef as its expansion, an abstract
@@ -600,7 +600,7 @@ interface at `check_script_sig`.
 
 ### Checking implementations against `val` and trait declarations
 
-After the body checks, `module.rs::check_val` checks every exported `val`
+After the body checks, `node/module/sig.rs::check_val` checks every exported `val`
 against its implementing binding's type through `typ::bounds::fits(env, typ,
 declared, outer, false)` (`design/tvar_constraints.md`): one instance of the
 implementation's scheme must fit `declared` with every variable of
@@ -615,7 +615,7 @@ undecided cell).
 - An implementation cell no use copies (a written `let`'s, an outer
   binding's, a call result's) cannot stand where `declared` has a rigid
   variable: `bounds::fits` refuses it with `SealedSink`, which
-  `module.rs::check_val` downcasts and passes to `Holder::of` to name
+  `node/module/sig.rs::check_val` downcasts and passes to `Holder::of` to name
   the nearest captured holder (`Captured`, `Written`, `Instance`) with
   tailored remedies (falling back to `SealedSink`'s `Display` for
   `Lambda`/`NoLambda`). Pins:
@@ -918,7 +918,7 @@ netidx-aware embedder (`ShellBuilder::setup_context`,
   `CompileCtx::declared_returns` omits the `"drop -> 'a"` hint on
   val-supplied return types and `CompileCtx::declared_vals` attaches a
   `Told::over` note on refusal). After the body checks,
-  `module.rs::check_val` (and `traits.rs::fits_declared` for trait methods)
+  `node/module/sig.rs::check_val` (and `traits.rs::fits_declared` for trait methods)
   confirms through `typ::bounds::fits` that one instance of the
   implementation fits the declaration with the declaration's variables held
   rigid, so an implementation cell no use copies (a written `let`'s, an

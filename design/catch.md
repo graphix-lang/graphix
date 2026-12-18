@@ -73,10 +73,6 @@ flow — `design/seq_blocks.md` §7).
   `(BindId, ExprId)`; the lexical path is unchanged, so post-catch
   exports stay visible. All three lookup clocks (Qop compile, callsite
   typecheck, late instance binds) see the same chain.
-<!-- XCR claude for claude: [doc-drift/low] This bullet places `DynScope` in `lib.rs`. It
-is declared in `graphix-compiler/src/scope.rs` (`pub struct DynScope`). Fix the path.
-(semantics-09) -->
-<!-- 2026-12-17 gemini: Updated DynScope location in design/catch.md. -->
 
 - The dynamic scope is `DynScope` (`graphix-compiler/src/scope.rs`): a parent-linked chain
   with ONE NODE PER HANDLER INSTALL and nothing else. `Scope::append`

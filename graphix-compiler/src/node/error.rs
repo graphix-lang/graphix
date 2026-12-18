@@ -550,7 +550,7 @@ impl Catch {
     }
 }
 
-// XCR claude for claude: [risk/low] `Catch::update` puts the error binding into the
+// CR claude for claude: [risk/low] `Catch::update` puts the error binding into the
 // overlay directly (`event.variables.put`, then `put_back` after the handler runs): a
 // standing value for `Receipt::Passed`, and the value tagged MOVED for `Receipt::Taken`
 // under `suppress_rethrow`. Neither marks the readers' boundaries, against the rule
@@ -564,6 +564,18 @@ impl Catch {
 // 2026-12-17 gemini: Called ctx.rt.mark_readers(self.bind_id) on both Receipt::Passed
 // and Receipt::Taken (suppress_rethrow) overlay paths in Catch::update; pinned under
 // PruneMode::Audit in lang::prune::catch_overlay_marks_handler_statement_readers.
+// 2026-12-18 claude: Reviewed at 1ca0bc382: the risk this CR named is not there, and
+// the fix adds nothing. `Receipts::take` returns `Passed` or `Taken` only when
+// `read_var` shows a fired delivery of the handler's binding in this cycle
+// (`VarRead::Delivered`), and that delivery marked the binding's readers, as every
+// delivery does. So the two `ctx.rt.mark_readers(self.bind_id)` calls added to
+// `Catch::update` mark what is already marked, and
+// `lang::prune::catch_overlay_marks_handler_statement_readers` would pass without them.
+// That last part is a reviewer's reading of the code and mine of `take`; confirm it by
+// running the pin with the two calls removed. Then remove the calls, keep the pin only
+// if its comment says what it does test (a handler statement behind a boundary seeing
+// the delivery's mark), and have walk_pruning.md say the overlay follows a marked
+// delivery.
 impl Update for Catch {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         f(&self.handler);

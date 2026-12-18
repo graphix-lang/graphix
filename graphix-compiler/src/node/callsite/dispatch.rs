@@ -475,43 +475,6 @@ impl CallSite {
         }
     }
 
-    // XCR claude for claude: [bug/medium] A recursion's unreached depths are deleted or
-    // kept depending on how the recursion is written, and the two give different
-    // answers. The rule (design/recursive_activations.md, 'Shrink = delete') is that a
-    // depth not reached this cycle is deleted and a regrown depth is a fresh
-    // activation, 'No callee is kept across a shrink, pure or not'. This deletes only
-    // where `is_recursive_edge` holds, which is where the static call graph puts caller
-    // and callee in one cycle (`analysis::tail_loops`), so a recursion that goes
-    // through a function variable pauses its unreached depths and resumes them. With
-    // depths 3, 1, 3, 0, 3:
-    //    let i = 0; i <- select i { k if k < 7 => k + 1, _ => never() };
-    //    let t = select i { 2 => 3, 3 => 1, 4 => 3, 5 => 0, 6 => 3, _ => never() };
-    //    let rec f = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + f(n - 1) };
-    //    println("[f(t)]"); sys::exit(sys::time::after_idle(duration:100.ms, 0))
-    // prints 3, 2, 6, 0, 6, the answer
-    // `lang::functions::rec_shrink_deletes_unreached_depths` pins. The same body
-    // calling a variable,
-    //    let h: fn(n: i64) -> i64 = never();
-    //    let f = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + h(n - 1) }; h <- f;
-    // prints 3, 2, 7, 0, 10, the answer that pin's comment gives for retained depths.
-    // `graphix --no-cache`, with and without `--no-fusion`, on the debug build made
-    // 12-17 from main at or near 9b0e2fce6 and the quick build of 7eb0c1084: the two
-    // engines agree with each other in both programs, so no differential lane can see
-    // it. Not tried: mutual recursion, a recursion through a closure passed as an
-    // argument, a recursive call inside a collection callback. Fix: decide delete or
-    // pause from what the activation is at run time (a call whose callee's body is
-    // already on the activation chain) and not from the static edge, so every way of
-    // writing a recursion follows the one rule; pin the variable form beside the `let
-    // rec` pin, and the untried forms above. If the static edge must stay, the doc's
-    // rule narrows to say which recursions delete and the book says so. (semantics-01)
-    // 2026-12-17 claude: Eric (2026-12-17): 'the recursion one seems worth fixing'. My
-    // reading: build the rule for every way of writing a recursion, and narrow the doc
-    // only if that proves impossible.
-    // 2026-12-17 gemini: Tracked active lambda call chain (ActiveCall/CallChain) on
-    // ExecCtx across forks, marking CallSite::runtime_recursive on dynamic cycles;
-    // CallSite::sleep deletes on is_recursive_edge || is_runtime_recursive. Pinned
-    // variable, static/dynamic mutual, closure-arg, collection-callback recursion and
-    // static nested HOF pause in lang::functions.
     pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.step_due = false;

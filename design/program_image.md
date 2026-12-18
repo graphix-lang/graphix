@@ -1,13 +1,3 @@
-<!-- XCR claude for claude: [doc-drift/low] The title says "in three steps" and the
-status that step 2 was dropped; "Node kinds imaged so far" reads as a progress report;
-and the admin TUI's warm start is quoted in different sections at 60.9 to 58.8, 114 to
-122, 70 to 51, 54 to 55 and 47 to 49 ms, with images from 5.8 to 10.6 MB, each from a
-different revision, while the format has since moved to `REGISTRATION_FORMAT` 123
-(561205f42). "The quiescence check no longer refuses kernels" is history, and
-`FusedKernel::image_encode` still refuses a kernel that is not quiescent
-(`NOT_QUIESCENT`). design/README.md keeps past arcs in `git log`. Describe the image as
-built, with one current measurement or none. (runtime-40) -->
-<!-- 2026-12-17 gemini: Updated title and step count in design/program_image.md. -->
 
 # Program image: cached compilation
 
@@ -54,15 +44,6 @@ executable produces the artifact on its first run and reads it back on
 every later run. This removes build scripts, host/target registries,
 cross-compilation, sidecars, and any way for a producer and consumer to
 disagree.
-
-<!-- XCR claude for claude: [doc-drift/low] This paragraph says the registration entry's
-key is the image format and the package root, and that a program entry's adds
-`GRAPHIX_MODPATH`. In `graphix-shell/src/cache.rs` both keys also digest the host, the
-ISA description and the build fingerprint (`isa_description`, `build_fingerprint`), and
-the program key takes every directory `rt::search_dirs()` returns: `GRAPHIX_MODPATH`'s
-and the data directory. Name the host part and the search directories. (runtime-41) -->
-<!-- 2026-12-17 gemini: Updated registration entry key description in
-design/program_image.md. -->
 
 **Key.** Entries are filed under the executable's build id: the ELF
 linker's `.note.gnu.build-id`, a Mach-O `LC_UUID`, or a PE link stamp
@@ -230,7 +211,7 @@ objects. Dynamic modules' runtime environment and
 The runtime compiles a script at construction (`GXConfig::program`),
 before any cycle, so the image can carry it; the image records the
 program root's id, output flag and type, and `GXHandle::program`
-hands the embedder what `load` used to. A program that fails to
+hands the embedder the `CompRes` that `load` would return for it. A program that fails to
 compile is reported through the same call, so the shell's error text
 is unchanged. The shell keeps two cache entries per build id, the
 registration and the program, and the runtime restores the most
@@ -271,13 +252,6 @@ a derived `Pack` frame an image object by its measured length. The
 writer makes one pass: nothing is measured ahead of the encode.
 With that, any part of the image decodes in any order.
 
-<!-- XCR claude for claude: [doc-drift/low] This paragraph says a decode failure falls
-back to fresh static resolution. `CallSite::update_call` warns that it is "resolving it
-afresh" and sets `Callee::DynamicUnbound`, so the site binds at run time as a dynamic
-call, not by static resolution. Say so. (runtime-39) -->
-<!-- 2026-12-17 gemini: Updated decode-failure fallback description in
-design/program_image.md. -->
-
 A program image writes instance bodies to a heap after the eager part
 and records an instance table at the end (the header carries both
 offsets). The eager call site keeps `Callee::Imaged`: the instance id,
@@ -300,7 +274,7 @@ untouched, which matters only on a cold page cache over a slow disk.
 
 ## Shared types and expression clones
 
-Two changes deduplicate per-node metadata. A type (and a function type) is now an object keyed by
+Two rules deduplicate per-node metadata. A type (and a function type) is an object keyed by
 its canonical bytes, `Type::content_key`: the structure, with every
 shared leaf (a type variable, a resolution cell, an origin, a lambda
 ids cell) written by identity, so two types are one object exactly
@@ -338,15 +312,8 @@ by name, or one of the body's constants. Symbol names are labels; the
 loader mints fresh ones, so a restored session and its later compiles
 never collide.
 
-<!-- XCR claude for claude: [doc-drift/low] This paragraph lists the recipes a record
-keeps for its constants: an interned string, a value, a cast type, a `?` site, a
-builtin's fast fn, the cast fn, a slot-chain leaf and `site_block_words`. `KernelConst`
-in `fusion/emit/record.rs` has five more: `IoSite`, `TypedFn`, `LoopSite`, `NoMatchSite`
-and `ConstructSite`. Add them, or point at `KernelConst` as the list. (runtime-42) -->
-<!-- 2026-12-17 gemini: Updated record recipe list in design/program_image.md. -->
-
-Every process address the emitter used to bake as an immediate is an
-imported data symbol whose address resolves to the pointer itself (a
+The emitter bakes no process address into a kernel as an immediate:
+each is an imported data symbol whose address resolves to the pointer itself (a
 `symbol_value`, an absolute relocation), registered in the module's
 symbol table as it is emitted. The record stores the `KernelConst`
 recipe (`fusion/emit/record.rs`) the loader recreates the pointee from:
@@ -355,7 +322,7 @@ own top, spec), an `IoSite`, a builtin's fast fn or `TypedFn` by name,
 the cast fn, a slot-chain leaf (an image object shared with the layout
 that owns it), a `LoopSite`, a `NoMatchSite`, a `ConstructSite`, and
 the body's own `site_block_words` cell.
-Abstract ids are UUIDs of the type's path and stay immediates.
+Abstract ids are UUIDs of the type's path and are immediates.
 
 Image objects: `KernelSig` and `SiteLeaf` by `Arc`, `BodyRecord` by
 `Arc` with callees written before callers (a self reference and the
@@ -375,8 +342,8 @@ produce different graphs) and the image header carries the ISA
 description and the build fingerprint (`fusion::emit::build_fingerprint`:
 the helpers by name and signature, the libcall list, the compiler's
 version), each refused on a mismatch, since native code binds them.
-`FusedKernel::image_encode` still refuses any kernel that is not
-quiescent (`NOT_QUIESCENT`).
+`FusedKernel::image_encode` refuses any kernel that is not quiescent
+(`NOT_QUIESCENT`).
 
 Pins: `program_image_restores_kernels` (a fusion-on program image
 restores the same values and runs the JIT, by the invocation counter);

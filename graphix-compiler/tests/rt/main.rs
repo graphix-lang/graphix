@@ -1,4 +1,4 @@
-//! graphix-rt's integration tests that need no process of their own, one
+//! graphix-compiler's integration tests that need no process of their own, one
 //! binary so they run side by side. A test that sets process-wide state (the
 //! global thread pool, a panic hook) or times itself against the wall clock
 //! stays a target of its own beside this one.

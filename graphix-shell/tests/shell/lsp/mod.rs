@@ -1080,7 +1080,8 @@ fn a_save_rechecks_only_what_it_changes() {
 }
 
 /// A check that fails leaves the server checking every other file. A
-/// check that panics is graphix-rt's `a_panicking_check_leaves_the_runtime_checking`.
+/// check that panics is graphix-compiler's
+/// `a_panicking_check_leaves_the_runtime_checking` (`tests/rt/runtime_api.rs`).
 #[test]
 fn a_failed_check_leaves_the_server_running() {
     let mut c = Client::start(&[

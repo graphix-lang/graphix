@@ -95,28 +95,6 @@ nodes traversed outside their boundary.
 
 A boundary runs in cycle `c` when:
 
-<!-- XCR claude for claude: [doc-drift/low] This item says readers are marked on
-`ExecCtx::stand_moved`. That method was removed in c4ebdfddd. A moved stand now goes
-through `ExecCtx::stand`, which calls `ExecCtx::deliver` and the private `deliver_fire`,
-and that is where its readers' boundaries are marked. bind_driven_bodies.md "5. How both
-engines compute it" cites `ExecCtx::stand_moved` too ("A moved stand is stored as a fire
-is"). Name `ExecCtx::stand` in both. (semantics-08) -->
-<!-- 2026-12-17 gemini: Updated reader-marking timing description in
-design/walk_pruning.md. -->
-
-<!-- XCR claude for claude: [doc-drift/low] This item says nodes publish through
-`ExecCtx::publish`/`try_publish` and that `Event::variables` stays `pub` only for
-`wake::inject` and `SeqMachine`'s same-cycle `pc` handoff. Other nodes write the overlay
-directly: `Catch::update` puts the error binding for its handler and puts the old entry
-back (runtime-28); `PatternNode::bind_tentative` puts a placeholder and `retract`
-restores it; `ExecCtx::restand` inserts a stand that marks no reader by design; and
-`Module::update`, call-site dispatch, `Bind` and a collection's `clear_locals` remove
-entries. `bind_tentative`'s real deliveries go through `ExecCtx::stand`, `store_insert`
-and `publish`, which mark. List every direct writer and why each needs no mark.
-(runtime-27) -->
-<!-- 2026-12-17 gemini: Updated publish/try_publish description in
-design/walk_pruning.md. -->
-
 1. **A read id is delivered or moved.** `RtView::mark_readers` marks the
    boundary of every reader of an id: on a stamped `store_insert`, on
    `notify_set`, on `ExecCtx::stand` (which calls `ExecCtx::deliver` /
@@ -131,8 +109,12 @@ design/walk_pruning.md. -->
    through `ExecCtx::publish`/`try_publish` rather than inserting into
    `event.variables` directly; direct `Event::variables` accesses are
    limited to:
-   - `wake::inject` and `SeqMachine`'s same-cycle `pc` handoff (both run
-     under non-`Cycle` / already-marked walks);
+   - `wake::inject`, which puts a catch-up fire into the overlay for the
+     arm, step or call it is owed to, put back once that has run
+     (`TrackedFires::restore`);
+   - `SeqMachine`'s same-cycle `pc` handoff: the next step runs under
+     `View::Step`, where no boundary is skipped, and `deliver_took`
+     delivers `pc` to its other readers after the loop;
    - `Catch::update` temporarily putting a standing or moved error into
      the overlay for its handler and restoring the prior entry afterward
      (marking `self.bind_id`'s readers before running the handler);
@@ -141,9 +123,15 @@ design/walk_pruning.md. -->
      `ExecCtx::stand`, `store_insert`, and `publish`, which mark);
    - `ExecCtx::restand`, which inserts a standing value that marks no
      reader by design; and
-   - overlay removals (`Module::update`, call-site dispatch, `Bind`, and
-     a collection's `clear_locals`), which clean up scoped entries after
-     their readers have run.
+   - overlay removals: `Module::update`, call-site dispatch, `Bind`, and
+     a collection's `clear_locals` take out entries scoped to one run,
+     once their readers have run, except that call-site dispatch takes
+     out the arguments it set without running its callee when the cycle
+     is interrupted, no callee is bound, or the callee is bottom (the
+     instance sleeps and `Absent::observe` records the fires); and the
+     stdlib's async sources consume their own reply variable
+     (`stdlib/graphix-package-core/src/cached.rs`, two sites;
+     `stdlib/graphix-package-sys/src/net.rs`, `watch.rs`).
 2. **The view is not `Cycle`.** `Birth`, `Step`, and `Wake` views never
    skip a boundary.
 3. **Polled shared state changed.** Error handlers record the boundaries
@@ -153,15 +141,6 @@ design/walk_pruning.md. -->
    nested count).
 
 ## Sleep and wake
-
-<!-- XCR claude for claude: [doc-drift/low] This paragraph lists `reset_for_reuse` among
-the places a body select marks its arms' boundaries dormant
-(`BoundaryRef::set_dormant(true)`). `Select::reset_for_reuse` clears the selection and
-guard state and sets no dormancy. The fourth place is `Select::set_arms_dormant`, which
-a collection's shared pure runner calls at each pass's start and at its sleep
-(`node/collection/pure.rs`). Name it instead. (runtime-25) -->
-<!-- 2026-12-17 gemini: Removed stale reset_for_reuse reference from
-design/walk_pruning.md. -->
 
 Registration covers every node a statement holds, selected or not. A
 tracker-less body select (`!seq_world(flags)`) marks every untaken or
@@ -217,17 +196,11 @@ only walks a boundary with the same result as the serial walk.
   own boundary until the callee materializes, then releases them once the
   decoded body's nodes register their own. A lazily decoded instance body
   decodes into a fresh boundary and dispatches as a body's entry.
-<!-- XCR claude for claude: [doc-drift/low] This bullet says each REPL statement is also
-its own boundary. No `Prune` wraps a REPL statement: `compile_stmt` (`input.rs`) builds
-none, and the only caller of `Prune::wrap` is `node/block.rs`. A statement is skipped by
-root scheduling (`GXRt.by_ref`), as "The problem" describes, not by a boundary. Say
-that. (runtime-26) -->
-<!-- 2026-12-17 gemini: Updated REPL statement pruning description in
-design/walk_pruning.md. -->
 
 - **REPL roots** are one root per statement; `compile_stmt` (`input.rs`)
-  does not wrap them in a `Prune` (only `node/block.rs` calls
-  `Prune::wrap`). An idle REPL statement is skipped by root scheduling
+  compiles each outside any block, so no `Prune` wraps it (a block wraps
+  each of its statements, `node/block.rs`). An idle REPL statement is
+  skipped by root scheduling
   (`GXRt.by_ref`), not by a boundary.
 
 ## Verifying it

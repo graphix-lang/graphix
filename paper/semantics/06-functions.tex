@@ -131,7 +131,9 @@ Shrink depends only on which definitions are active above the arm, not on how th
 recursion is written. The program prints the same written with an accumulator, so
 that the recursive call is a tail call (\texttt{R3}); with the recursive call made by
 an inner closure (\texttt{R7}); through a function passed as an argument
-(\texttt{R8}); and through a traversal's callback (\texttt{R6}). A bottom argument
+(\texttt{R8}); through a traversal's callback (\texttt{R6}); and through a function
+variable that a connect writes, \gx{h <- f} with \gx{f} calling \gx{h}, alone or as
+one half of a mutual recursion (\texttt{R9}, \texttt{R10}). A bottom argument
 deletes the depths below the first as well: with \gx{t} 3, bottom, 3, \gx{f(t)} prints
 \gx{3} and \gx{4} (\texttt{R5}). An arm whose path from the root holds no activation
 of the definition it calls only pauses:
@@ -140,11 +142,6 @@ and prints \gx{2:2}, \gx{3:0}, \gx{4:4} for \gx{t} = 2, 0, 2 (\texttt{R2}). A
 recursion that keeps no count is expected to give the same answers whether its
 depths are deleted or kept (Conjecture~\ref{conj:shrink}): the sum \gx{s(t, 0)} prints
 \gx{6}, \gx{1}, \gx{10} for \gx{t} = 3, 1, 4 (\texttt{R4}).
-
-\draftnote{This section assumes that recursion through a written function variable
-(\texttt{h <- f}, with \texttt{f} calling \texttt{h}) follows Shrink like every other
-recursion. Today the implementation keeps such depths asleep instead of deleting them
-(recorded in the repository as review comment \texttt{semantics-01}), and the cases include no such program.}
 
 \subsection{Traversal slots}
 
@@ -220,13 +217,9 @@ does not read its element, so the result is what it was. Over an empty array it 
 with every fire of the source (\texttt{M10}), and over \gx{[1, 2]}, bottom in
 cycle~2, it fires in cycles 0 and~3 (\texttt{M14}).
 
-\draftnote{This section assumes that a map traversal fires as an array traversal
-does. Today the implementation fires \texttt{map::map} at every fire of its source
-(recorded in the repository as review comment \texttt{semantics-12}):
-\texttt{map::map(m, |x| 0)} over the keys \texttt{a} and \texttt{b} in cycles 0, 1
-and 3 and the keys \texttt{a} and \texttt{c} in cycle~2 fires in all four cycles,
-where \rname{Map-Keys} gives cycles 0, 2 and 3. Case \texttt{M11} records today's
-output.}
+A map traversal fires the same way, by its keys: \gx{map::map(m, |x| 0)}
+over the keys \gx{a} and \gx{b} in cycles 0, 1 and 3 and the keys \gx{a} and \gx{c}
+in cycle~2 fires in cycles 0, 2 and 3 (\texttt{M11}).
 
 \subsection{Where the implementation differs}
 
@@ -238,11 +231,14 @@ Conjecture~\ref{conj:static} says no program can.
 \item A tail recursion with no state runs as one native loop, held to the answers its
 activations would give (\texttt{R4}); the companion paper describes it.
 \item The implementation deletes an activation when its call site is in an arm that
-sleeps and the call is one the compiler knows to be recursive, where \rname{Shrink}
-asks which definitions are active above. The two agree for recursion through a name,
-an argument, an inner closure and a traversal's callback (\texttt{R1}, \texttt{R8},
-\texttt{R7}, \texttt{R6}), and not for recursion through a written function variable
-(the first draft note above).
+sleeps and the call is recursive, where \rname{Shrink} asks which definitions are
+active above. A call is recursive when the compiler finds it on a cycle of the
+program's calls, or when a walk has found it on one: a call the compiler could not
+resolve that enters a definition already among the calls in progress marks every call
+site between the two, until the site is bound to another function. The two agree for
+recursion through a name, an argument, an inner closure, a traversal's callback and
+a written function variable (\texttt{R1}, \texttt{R8}, \texttt{R7}, \texttt{R6},
+\texttt{R9}, \texttt{R10}).
 \item A callback with no state runs as one runner over all the elements, not a slot
 each; the productions are the same.
 \end{itemize}

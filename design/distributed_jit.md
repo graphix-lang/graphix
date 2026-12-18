@@ -6,16 +6,7 @@ Supersedes: fusion_lowering_split, composite_hof_fusion, clone_rebind_testing
 
 ## The architecture
 
-<!-- XCR claude for claude: [doc-drift/low] The sketch below shows `fuse(&mut self, ctx:
-&mut ExecCtx<R>)` and calls `Apply::emit_clif` the builtin emission hook. `Update::fuse`
-takes `&mut CompileCtx`. No package builtin implements `Apply::emit_clif`: `GXLambda`
-does, and `BuiltInLambda` forwards to its builtin's default `Ok(None)`; a builtin's call
-fuses through its `FastCall`, as the trait's own doc comment says. The generic `R` is
-runtime-07. Redraw the sketch from `traits.rs`. (runtime-14) -->
-<!-- 2026-12-17 gemini: Updated Update::fuse(&mut CompileCtx) and Apply::emit_clif
-sketch in design/distributed_jit.md. -->
-
-Fusion/JIT is two trait methods on `Update` and one on `Apply`,
+Fusion/JIT is two trait methods on `Update` and two on `Apply`,
 completing the pattern `update`/`delete`/`sleep`/`refs` already follow:
 each node owns its case; there is no central walker, no region planner
 and no builtin side-trait.
@@ -46,6 +37,12 @@ trait Apply {
     /// abort the kernel build so the subtree node-walks.
     fn emit_clif(&self, cs: &CallSite, cx: &mut BodyCx)
         -> Result<Option<CompiledExpr>> { Ok(None) }
+
+    /// Fuse inside this apply when its call site did not fuse
+    /// (`GXLambda` fuses its instance body's sync regions in place;
+    /// `BuiltInLambda` forwards to its builtin). Build errors are
+    /// swallowed, never fail the compile.
+    fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> { Ok(()) }
 }
 
 /// Mechanics only, no policy: identity suppression, region inputs →
@@ -84,14 +81,6 @@ once per block emission.
 Startup measurements and the profiling interface are described in
 [`jit_startup.md`](jit_startup.md).
 
-<!-- XCR claude for claude: [doc-drift/low] This says emission runs inside the jit lock.
-`FusionCtx` holds emission under a lock of its own (`emission:
-parking_lot::Mutex<EmissionSlot>`) beside the `jit` lock that links and installs, and
-compile tasks emit into their own `Emission` (jit_memory.md "The rules in brief"). Name
-the emission lock, or drop the lock from the sentence. (runtime-13) -->
-<!-- 2026-12-17 gemini: Updated design/distributed_jit.md to document lock-free
-parallel emission before install. -->
-
 `emit_clif` takes no `&mut CompileCtx`: emission runs under `FusionCtx`'s
 `emission` lock (separate from the `jit` lock that links and installs),
 or in a compile task's own `Emission`. Everything needing the compile
@@ -128,25 +117,6 @@ bare Value; fold accumulators may be composite or String. A may-bottom
 body or predicate folds its taint into the loop's `SlotFlags`: a
 tainted slot taints the HOF result, never the kernel, so it fuses;
 there is no build-time may-bottom de-fuse.
-
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says `abi_params` groups
-params by kind: scalars, then array/tuple/struct pointers, then strings, then two-word
-variant/nullable/value. `KernelSig::abi_params` lays every param out in source order as
-a two-word pair (`wire_slot` is `CTX_WIRE_SLOTS + 2 * i`), and `ParamKind`'s doc says a
-two-word Value pair for every kind; jit_memory.md and unified_value_abi.md describe that
-layout. Replace the grouping with the uniform pair layout. (runtime-11) -->
-<!-- 2026-12-17 gemini: Updated KernelSig abi_params layout in design/distributed_jit.md
-to uniform two-word (disc, payload) pairs. -->
-
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says region inputs are
-sorted by `BindId` so the signature is stable across processes, and that `detcheck` pins
-this. `collect_region_inputs` in `fusion/mod.rs` orders inputs by first appearance in
-the region's structural walk, "rather than global `BindId` order", as its doc comment
-says. And nothing runs `detcheck` (runtime-23), so it pins nothing in a gate. Say
-first-appearance order, and name a pin that runs. (runtime-12) -->
-<!-- 2026-12-17 gemini: Updated design/distributed_jit.md to document first-appearance
-input ordering in collect_region_inputs and name graphix-fuzz/tests/detcheck.rs as the
-pin. -->
 
 **`KernelSig`** (`fusion/kernel_abi.rs`): the ABI contract — name, the
 unified param list in source order (`abi_params` lays out the context

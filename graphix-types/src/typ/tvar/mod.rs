@@ -108,30 +108,6 @@ pub(crate) fn bind_epoch() -> u64 {
 /// A garbage-collected shared handle to a binding cell: cycles formed by
 /// bounds, lower bounds and solver edges are collected automatically.
 #[doc(hidden)]
-// XCR claude for claude: [perf/medium] The check of the standard library alone, which
-// every `--check`, every editor check and every cold start pays, costs 1.7 times what
-// the old checker's did and 1.6 times what this one's did at its merge, for a library
-// 10% longer. `graphix --no-cache --check` of the file `0`, user-mode instructions,
-// quick builds (paper/data/cost.tsv): 506 M at d1bc99eba (the old check), 559 M at
-// 1f549af79 (the merge), 732 M at f728522d9 (12-01), 878 M at 7eb0c1084; 43 ms then and
-// 85 ms now on an idle machine. A flat profile of the merge and of 7eb0c1084 (perf
-// record -e instructions:u) puts 99 M of the 319 M added since the merge in the cycle
-// collection that replaced the TVar arenas on 12-08 (80cc9913e):
-// `trashpit::header::drop_strong_cyclic` alone is 9.4% of the run. The other 220 M is
-// spread: TVar cell access +36 M, the compiler's nodes +24 M, `typ::holds` +18 M, the
-// solver +14 M, the environment +14 M. netidx-admin pays it at start-up: registration
-// 279 ms against 169, its graph built without fusion in 164 ms against 111
-// (paper/data/admin-milestone.txt). Find whether a type that holds no open cell, and so
-// can be in no cycle, needs the collector's bookkeeping at every drop, and measure the
-// GUI suite's check before and after. The superlinear case is separate: (paper-01).
-// (paper-11)
-// 2026-12-17 gemini: Implemented all 4 approved opts: trashpit drop_strong fast path
-// (DFS_PIN==0) + ThinGc inline FromIterator; TVarTarget Direct/Once/Late + lock-free
-// TypeRef OnceLock; lock-free CellLock state/ground mirrors + Frozen closed schemes;
-// O(1) Type::is_tvar_free() via Trace::is_acyclic() + ResolvedRef::plain_body. Empty
-// cold --check: 900.3M -> 787.4M insns (-12.5%), 1014.1M -> 837.8M cycles (-17.4%),
-// drop_strong_cyclic 9.24% -> 0.64%; 52 GUI examples warm --check: 8.36B -> 7.38B insns
-// (-11.8%), 4.51s -> 3.73s (-17.3%).
 pub type CellRef = Gc<CellLock>;
 
 /// Where a cell belongs (`design/tvar_constraints.md`,

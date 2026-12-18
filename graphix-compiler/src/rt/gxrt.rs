@@ -738,16 +738,6 @@ impl GXRt {
         self.notify_inner(var, true);
     }
 
-    // XCR claude for claude: [dead/low] `GXRt::notify_marked` is `#[allow(dead_code)]`
-    // and has no caller. `RtView::notify_marked_var` (`branch.rs`), documented as
-    // `notify_set` of a variable whose readers are marked already, calls
-    // `GXRt::notify_set`, which marks them again; `RtView::notify_set` marks first and
-    // then calls it, so every notify marks twice. Harmless, but the skip this function
-    // exists for never happens. Route `notify_marked_var` through it, or delete it.
-    // (runtime-29)
-    // 2026-12-17 gemini: Removed #[allow(dead_code)] on GXRt::notify_marked and routed
-    // RtView::notify_marked_var and RtOp::NotifySet replay through
-    // GXRt::notify_marked.
     pub(crate) fn notify_marked(&mut self, var: Var) {
         self.notify_inner(var, false);
     }

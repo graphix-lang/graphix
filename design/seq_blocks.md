@@ -478,7 +478,7 @@ seq's `pc`) reads stale, never re-raising a previous run's event. A fused call i
 born, its interior memory cleared, over the same delivered inputs. What
 the callee captures from outside keeps its value. A bound callee whose
 function value is bottom at the issue sleeps until the function returns,
-and that dispatch is the birth it missed (`callsite.rs::Unborn`): under
+and that dispatch is the birth it missed (`node/callsite/feeds.rs::Unborn`): under
 the view it was due and, inside an issued call, a fresh frame of its own
 over its callee's inputs and its arguments; a call in the callee meeting
 a bottom function at its birth is born the same way. If a dynamic call's
@@ -1135,7 +1135,7 @@ keyword earns its keep as the surface in §2.
   catch's binder, which has none, keeps its last value;
   selects forget their entry history); what the callee captures keeps its
   value, an event's last fire included. A bound callee whose function value is bottom then is
-  born so when the function returns (`callsite.rs::Unborn`), as is a
+  born so when the function returns (`node/callsite/feeds.rs::Unborn`), as is a
   call in the callee meeting a bottom function at its birth; replacing a
   dynamic call's function value while the step is still pending retires
   the old instance and re-issues the step on the replacement under

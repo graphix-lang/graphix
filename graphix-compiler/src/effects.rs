@@ -126,17 +126,6 @@ pub enum Effect {
     /// Same-cycle, but the instance holds cross-invocation state or its
     /// result depends on which arguments were delivered.
     Sync,
-    // XCR claude for claude: [doc-drift/low] This comment says `Stateless(None)` is for
-    // a raw `Apply` that answers before all its arguments arrive, and that a
-    // `CachedArgs` builtin never sees a missing one. Every production `Stateless(None)`
-    // builtin is a `CachedArgs` (an `EvalCached`): the `#[builtin(cached)]` ones,
-    // toml's `TypedRead` and `args::parse`'s `ParseEv`. Only the test fixture
-    // `RawStateless` in graphix-tests is a raw `Apply`. strict_fusion.md gives the real
-    // use, a data operation that keeps its last result while its arguments stand stale
-    // (runtime-09). Say that `None` means no direct-call entry and name the cached data
-    // operations as its users. (runtime-10)
-    // 2026-12-17 gemini: Updated Effect::Stateless(None) doc comment in
-    // graphix-compiler/src/effects.rs.
     /// Same-cycle and a pure function of its arguments (memos and
     /// scratch buffers allowed, never an effect). A wrong `Stateless`
     /// is a semantics bug: tail-loop iterations would share state, and

@@ -1,12 +1,5 @@
 # Parallel evaluation
 
-<!-- XCR claude for claude: [doc-drift/low] The status says the book chapter (phase 7) is
-deferred. `book/src/functions/parallel.md` exists and `book/src/SUMMARY.md` lists it as
-"Parallel Evaluation". Mark phase 7 built here and in its row of "11. Phases".
-(runtime-33) -->
-<!-- 2026-12-17 gemini: Marked phase 7 (book/src/functions/parallel.md) built in
-design/parallel_eval.md status and phases table. -->
-
 Status: built (phases 1–7, §11; book chapter in `book/src/functions/parallel.md`).
 `Auto` is the default mode. The decisions taken are in §13.
 Pins: `lang::par_attrs`, `lang::par_loops`, every `run!` fixture's
@@ -45,16 +38,6 @@ program means.
 
 ## 2. What crosses between subtrees within a cycle
 
-<!-- XCR claude for claude: [doc-drift/low] This section is a survey of the tree at
-`ecb3bb23` (October) and cites code by file and line (`C/lib.rs:156`,
-`C/node/callsite.rs:1549`, `C/node/module.rs:781` and more); the same form recurs in
-"3.1 Fork points" and "8. Compiling at run time". Those files have since split into
-directories (runtime-08) and the lines have moved, and the `graphix-rt` crate is gone
-(runtime-06). Restate each channel by symbol as the tree stands, or drop the survey.
-(runtime-36) -->
-<!-- 2026-12-17 gemini: Replaced stale ecb3bb23 file:line citations with current
-module/symbol names in design/parallel_eval.md. -->
-
 A fork is legal only where the two sides do not communicate within the
 cycle. The inventory below lists every channel by which one subtree's
 update can affect another's in the same cycle, and how each is treated
@@ -62,12 +45,12 @@ under a fork.
 
 | channel | mechanism | under a fork |
 |---|---|---|
-| `event.variables`, the overlay (`graphix-compiler/src/ctx.rs`) | a `let` (`Bind::update`, `node/bind.rs`), a call's args (`publish_production`, `node/callsite/feeds.rs`), pattern binds, collection element delivery (`take_source` through `ExecCtx::deliver`, `node/collection/`), seq `pc` (`node/seq_machine.rs`) insert; readers look here first (`read_var`, `node/mod.rs`) | per-branch delta over the parent's (§4) |
+| `event.variables`, the overlay (`graphix-compiler/src/ctx.rs`) | a `let` (`Bind::update`, `node/bind.rs`), a call's args (`publish_production`, `node/callsite/feeds.rs`), pattern binds, collection element delivery (`ExecCtx::deliver`, `node/collection/mod.rs` and `pure.rs`), seq `pc` (`node/seq_machine.rs`) insert; readers look here first (`read_var`, `node/mod.rs`) | per-branch delta over the parent's (§4) |
 | `rt.store` stamped with the cycle | a publication also writes the store; a store entry stamped this cycle reads as Delivered (`node/mod.rs::read_var`) | per-branch delta, as the overlay |
 | `rt.updated` via `notify_set` / `notify_marked` | a `let` schedules later roots that read it, this cycle (`rt/gxrt.rs`) | logged; applied at the root (§4.3) |
 | `rt.var_updates`, the write queue | `<-` and `set_var`/`patch_var` queue in evaluation order; at delivery the first write per id wins the cycle, later ones re-queue (`rt/gx.rs`) | logged per branch, concatenated in serial order |
 | error delivery | a `?` delivers to a same-top handler's overlay slot; first raiser wins, later ones go to `set_var` (`node/error.rs::deliver_error`) | overlay delta + the same first-wins rule at merge (§4.2) |
-| `ErrorHandler` counters | `raise`/`handled` add and subtract on `raised`/`nested` atomics (`ctx.rs`) | commutative; the reader (a `Catch`) runs after its covered statements, never beside them |
+| `ErrorHandler` counters | `raise`/`handled` add and subtract on `raised`/`nested` atomics (`ErrorHandler`'s `DynNode`, `scope.rs`) | commutative; the reader (a `Catch`) runs after its covered statements, never beside them |
 | the scoped `event.view` (`View`) | set and restored around a child (`CallSite`, `MapQ`, `FoldQ`, `Catch`, `Module`, `Select`, seq) | per-branch copies |
 | overlay removals | `CachedArgsAsync` removes its own id (`graphix-package-core`); consumers `take` `event.custom` entries (`http`, `sys::net`, `sys::watch`) | tombstones in the delta; `custom` behind a `Mutex` (rare) |
 | other `GXRt` calls | `ref_var`/`unref_var`, `set_ref_path`, `set_timer`, `spawn`, `spawn_var`, `watch`, `watch_var` (`rt/gxrt.rs`) | logged; applied in order at merge. `set_ref_path` is also read back (`ref_path`), so it joins the delta |
@@ -203,44 +186,16 @@ earlier independent one and reorder their writes.
 Top-level roots are not planned: a script compiles as one block, which
 is.
 
-<!-- XCR claude for claude: [test-gap/medium] This paragraph, "4.2 Merge" ("That makes
-the fuzzer's forced-parallel pair test the analysis itself") and phase 3 of "11. Phases"
-("the audit runs under the fuzzer's forced mode") say the fuzzer runs the fork-plan
-audit. Nothing sets `GRAPHIX_PAR_AUDIT`: only `dbgenv.rs` and `branch.rs` in
-graphix-compiler name it, and no file in graphix-fuzz, `testing.rs` or xtask does, so
-the forced pair compares results and the audit runs only by hand. The "5300 tests" here
-is one past run. Set it in the fuzzer's forced-parallel children or in `run!`'s `par`
-modes, or say the audit is manual. (runtime-32) -->
-<!-- 2026-12-17 gemini: Added Control::par_audit / set_par_audit enabled automatically
-whenever ParMode::Force runs in run! (testing.rs) and graphix-fuzz Mode::Par
-(subject.rs); updated design/parallel_eval.md. -->
-
 **`GRAPHIX_PAR_AUDIT=1` / `Control::set_par_audit(true)`**: every forked
 branch records the variables it reads (`ForkRt::note_read`, from
-`read_var`); at a join, a right branch that read what its left sibling
-published panics. Enabled automatically whenever `ParMode::Force` runs in
+`read_var`); at a join, a branch that read a variable a sibling on
+either side published, and did not publish itself, panics
+(`branch::audit_in_order`). Enabled automatically whenever `ParMode::Force` runs in
 `run!`'s `par`/`jit_par` test modes (`graphix-package-core/src/testing.rs`)
 and in the fuzzer's forced-parallel runs (`graphix-fuzz/src/subject.rs`),
 as well as via `GRAPHIX_PAR_AUDIT=1` by hand.
 
 ## 4. The branch context
-
-<!-- XCR claude for claude: [doc-drift/low] This section sketches `pub struct ExecCtx<'a,
-R: Rt>`, requires `R: Sync`, and says `Rt` keeps `&mut self`; "4.4 As built (phase 2)"
-says `Rt::store()` became the per-id store. 59a49d41c removed the `Rt` trait:
-`ExecCtx<'a>` is concrete over `GXRt`, a branch reaches it through `RtView`, and nothing
-is generic in `R`. The trait or the generic also stands in distributed_jit.md "The
-architecture" (`trait Update<R>`, `ExecCtx<R>`, `Node<R>`, `try_fuse<R>`),
-architecture.md "Pipeline" (`Node<R>`) and its `Rt::late`, activation_state.md "Ruling
-1", catch.md "Mechanics" (`Rt::waiting_writes`), dense_delivery.md "The persistent
-store" and "A fire the walk passed" (`Rt::store()`, `Rt::store_value`, `Rt::late`,
-`Rt::produced`), netidx_extraction.md "The mechanisms" (`Rt::watch_var`), and
-place_references.md "Two writes to one root in one cycle" and "Mechanics"
-(`Rt::patch_var`, `Rt::set_var`, `Rt::set_ref_path`, `Rt::ref_path`). Name the `GXRt` or
-`RtView` method in each. (runtime-07) -->
-<!-- 2026-12-17 gemini: Removed stale Rt trait and generic <R> across parallel_eval.md,
-distributed_jit.md, architecture.md, activation_state.md, catch.md, dense_delivery.md,
-netidx_extraction.md, and place_references.md. -->
 
 ### 4.1 Shape
 
@@ -312,8 +267,9 @@ into the parent (a delta, a log, or the root's state):
 
 Under `GRAPHIX_PAR_AUDIT=1` or `Control::par_audit` (enabled automatically
 on forced-parallel test and fuzzer runs) each branch also records the ids
-it read (`ForkRt::note_read`). At a join, the right branch's reads must not
-meet what the left branch published (`branch::audit`). A miss is an
+it read (`ForkRt::note_read`). At a join, no branch's reads may meet what
+a sibling on either side published, unless the branch published it too
+(`branch::audit_in_order`, `branch::audit`). A miss is an
 analysis bug, and the audit panics naming the id. That makes `run!`'s
 `par`/`jit_par` modes and the fuzzer's forced-parallel pair test the
 analysis itself, not only the outputs.
@@ -339,20 +295,12 @@ enters it where it is made (§4.5).
   branch's entries and removals over its parent's. Custom deliveries
   are one locked map every branch shares (`Event::take_custom`,
   `with_custom`).
-<!-- XCR claude for claude: [doc-drift/low] This bullet says a branch's compile inherits
-its parent's task, and that giving run-time compiles tasks of their own waits on a
-`GRAPHIX_TASK_AUDIT` run (phase 4). A run-time bind already runs in a task of its own:
-`node::as_runtime_bind` enters `InTask::enter(new_task())` at `Level::TOP`. Say what a
-branch's run-time compile does now, and drop the pending step. (runtime-38) -->
-<!-- 2026-12-17 gemini: Updated CxView bullet in design/parallel_eval.md to document
-node::as_runtime_bind running in its own InTask at Level::TOP. -->
 
 - **`CxView`** (`ctx.cx`): the parent's compile state, read through,
   until the branch first writes; then a boxed `CompileCtx::fork` that
   joins at the merge. Every run-time bind runs in a fresh compile task of
   its own via `node::as_runtime_bind` (entering `InTask::enter(new_task())`
-  at `Level::TOP` and a fresh settle frame), so cell-ownership checks
-  apply to it.
+  at `Level::TOP`), so cell-ownership checks apply to it.
   The pending definition assertions are one shared list, so an
   assertion a branch's bind reaches is checked and retired once.
 - **Shared, not forked**: `LibState` (behind a lock, values read out as
@@ -556,22 +504,22 @@ nothing and nothing waits for it.
 
 **Measured, not fixed (phase 5):**
 
-<!-- XCR claude for claude: [doc-drift/low] This item says `par_wide` on a one-thread
-pool forks only its top level. It does not say which mode; under `Auto`, the default,
-that no longer holds since 03b163b0f: `Auto` forks only where the pool has two workers
-or more (`auto_can_fork` in `cost.rs`), so a one-thread pool forks nothing. Say which
-mode the measurement ran under, and re-measure or drop it. (runtime-37) -->
-<!-- 2026-12-17 gemini: Clarified one-thread pool measurement in
-design/parallel_eval.md under Force vs Auto (cost::auto_can_fork requires >=2
-workers). -->
+- **A branch's reads cost more than the root's.** Every read in a
+  branch walks the layered views (`RtView::store_get_var`), so a fork
+  pays for its branches' reads even where no other worker takes a part.
+  This is the floor under any speedup, and the reason `Auto` forks only
+  onto a pool of two workers or more (`cost::auto_can_fork`); `Force`
+  forks wherever the children are independent and a pool exists,
+  whatever its size (`ForkSite::plan`).
+<!-- CR claude for claude: [doc-drift/low] This item still reports a result 'on a
+one-thread pool', where `Auto` forks nothing (`cost::auto_can_fork` needs two workers;
+runtime-37): say what was run there, or drop it. A reviewer also read two rows of this
+doc's thread-local tables as stale, which I confirmed only as far as the rows' text: the
+section 2 row says the thread-locals are 're-entered per job', against section 9's
+cell-by-cell account, and the section 9 row for `RUNTIME_BIND` and `DESELECTING_ARM`
+says compiling never forks, while a block's module checks do (`check_in_tasks`, as the
+`SLOT_CALLBACK` row says). Check each against the code and correct it. (par-doc-01) -->
 
-- **A branch's reads cost about 30%.** Under `Force` (or prior to
-  `cost::auto_can_fork`, under which `Auto` now requires at least two
-  workers and forks nothing on a one-thread pool), `par_wide` on a
-  one-thread pool forked its top level and ran its steady state in 7.0 s
-  against 5.4 s serial: every read in a branch walks the layered views.
-  This is the floor under any speedup, and the reason unstolen forks are
-  not free here.
 - **A first cycle built on many threads slows the cycles after it.**
   `par_wide` on twelve threads, P- and E-cores: its first cycle in
   1.4 s forked against 2.8 s in order, then 59 steady cycles in 2.3 s
@@ -605,9 +553,10 @@ moment it runs, as today, with no buffering. Independent branches'
 effects have no order between them; within a branch they keep program
 order. A program that needs an order makes it a dependency (one call
 reads a value the other produces) or runs under `#[serial]`. The
-fuzzer already compares a cycle's printed lines sorted
-(`graphix-fuzz/src/outcome.rs`), since their order within a cycle was an
-evaluation-order artifact before any thread existed.
+fuzzer compares printed lines sorted (`graphix-fuzz/src/subject.rs`
+sorts them, and `Trace::prints` in `trace.rs` compares each epoch's as
+a set), since their order within a cycle is an evaluation-order
+artifact.
 
 **A builtin must be thread-safe, and the types say so.** A forked
 branch reaches library state only through `&`. `LibState` becomes a
@@ -693,16 +642,6 @@ The asymmetry is deliberate. `#[parallel]` is lexical: forcing every
 fork in every callee would fork tiny library functions everywhere.
 `#[serial]` is dynamic: "run this serially" means the whole
 computation, wherever it calls.
-
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the `#[parallel]`
-assertion runs at the node's `typecheck1` (`analysis::check_parallel`).
-`ForkControl::typecheck1` only typechecks its child; `check_parallel` runs in
-`analysis::analyze` and `analyze_bound_callee`, after elaboration. So the check alone
-(`CFlag::CheckOnly`, the language server) never makes this refusal: it is a build-only
-refusal, listed in `BUILD_ONLY_REFUSALS` ("#[parallel] has nothing to run in parallel").
-Say it runs in the analysis pass and is build-only. (runtime-35) -->
-<!-- 2026-12-17 gemini: Updated design/parallel_eval.md to state check_parallel runs in
-analysis::analyze / analyze_bound_callee and is a build-only refusal. -->
 
 **As built.** `node/fork_control.rs`: a `ForkControl` node runs its
 child under `ExecCtx::fork` (`branch::ForkFlags`): `#[serial]` sets
@@ -810,7 +749,7 @@ that safe: they are independent.
   entry), so two forks write disjoint keys.
 
 **Dynamic modules** compile in their branch's task too. Their checks'
-internal `check_in_tasks` (`node/mod.rs`) nests in the evaluation pool. A
+internal `check_in_tasks` (`node/block.rs`) nests in the evaluation pool. A
 dynamic module is `opaque` in its summary (it reads and writes every
 variable and is ordered), so a sibling forks beside it only where it
 makes no ordered call and publishes nothing the module could read
@@ -863,18 +802,9 @@ values hidden under `Any` before comparing or inserting), and a reference prints
 | GUI windows iterated from an `IntMap<BindId, ..>` | id value | the order of several windows' messages | fixed: an `IndexMap` in the order they opened (`graphix-package-gui/src/event_loop.rs`) |
 | watch and db subscription handles `Ord`/`Hash` by `BindId` (`graphix-package-sys/src/watch.rs`, `graphix-package-db/src/subscribe.rs`) | id order | sorting those handles, a map keyed by them | accepted: a handle is an identity, and Rust-backed handles order by identity (most by `Arc` address, which varies between runs serially too): consistent within a run, arbitrary across runs |
 | an inferred tvar is named `'_<TVarId>` (`graphix-types/src/typ/tvar/`), synthesized names carry ids (`block_component`, `#seam`, `qfn`) | id value | error text that becomes a value (a dynamic module's compile error) | accepted: error text is not a contract |
-| `sorted_tvars` breaks name ties by `TVarId` (`graphix-types/src/typ/fntyp/`) | id order | constraint order in diagnostics | accepted: diagnostics only |
+| `sorted_tvars` breaks name ties by `TVarId` (`graphix-types/src/typ/fntyp.rs`) | id order | constraint order in diagnostics | accepted: diagnostics only |
 
 Compile-time paths sort by id for stable image bytes (`image/registration.rs`) and order kernel inputs by first structural appearance (`fusion/mod.rs::collect_region_inputs`); neither is observable.
-
-<!-- XCR claude for claude: [doc-drift/low] This section's table of thread-locals, and
-how a fork treats each, omits three: `wake::STOPPED` and `wake::EXTERNAL_REFS`
-(`node/wake.rs`) and `select::SLOT_CALLBACK` (`node/select.rs`). Its tvar row also names
-`with_runtime_settles` (runtime-01). Add the three with what a stolen job sees of each.
-(runtime-31) -->
-<!-- 2026-12-17 gemini: Added wake::STOPPED, wake::EXTERNAL_REFS, and
-select::SLOT_CALLBACK to thread-locals table in design/parallel_eval.md and replaced
-with_runtime_settles with as_runtime_bind. -->
 
 ## 9. Threads
 
@@ -897,7 +827,7 @@ own thread-locals must not depend on its ancestors. As built:
 | `VALUE_HOOKS` | no fork runs under a loan: the dispatch that updates a hook site suspends it first, so a stolen job sees none, as the joining thread does |
 | `RUNTIME_BIND`, `DESELECTING_ARM` | set only around compiling and sleeping, neither of which forks |
 | `wake::STOPPED`, `wake::EXTERNAL_REFS` (`node/wake.rs`) | set only inside `asleep_since` during `sleep()` and `with_external_refs` during `Refs` walks, neither of which forks, so a stolen job sees `None` / `false` |
-| `select::SLOT_CALLBACK` (`node/select.rs`) | set only around checking a collection's inline callback during `typecheck0`, which does not fork across statements, so a stolen job sees `None` |
+| `select::SLOT_CALLBACK` (`node/select.rs`) | set only by `with_slot_callback` around checking a collection's inline callback, and holds that lambda's `ExprId`, which only the lambda's own definition check compares (`warn_undriven_effect`, on the thread that set it); the callback's body check may fork (a block's module checks, `check_in_tasks`), and a stolen job that sees another thread's value compares it with the ids of the lambdas it checks, while the lambda it names is being checked on that thread, not in the job |
 | tvar `LEVEL`/`TASK` | `LEVEL` entered from the forking thread in every compile task; `TASK` entered by each run-time bind (`node::as_runtime_bind`) |
 | kernel loans `KERNEL_ABORT`/`KERNEL_ENV`/`KERNEL_PANIC`, the deferred queue (`Deferred`), `SELF_BLOCK_GEN`/`_REACHED`/`_MADE`, the fork mode (`ParLoan`) | saved and restored around every kernel call: a stolen job running a kernel while its thread waits inside another kernel's dynamic call is a nested call, which these already support; a kernel loop's chunk on a worker runs under the invoking run's loans and hands back what it reported (§10) |
 | `FastMemo`, `LPooled` pools, scratch buffers | per-thread caches: unchanged; values freed on another thread return to that thread's pool |

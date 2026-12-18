@@ -55,26 +55,6 @@ What follows:
    source fires and the collection resized, is empty, or gives back the source's elements (a filter, a
    find). A resize, or a source's return from bottom, is no fire of its own. A site entered or
    re-routed while nothing fires gives a quiet result.
-<!-- XCR claude for claude: [doc-drift/medium] Item 7 says a guard runs wherever the
-scrutinee is present and its arm's pattern admits the value, whichever arm takes the
-value. Since 29551c6b0 guards run in order: `Select::update` consults the arms top down,
-stops at the first arm that takes the value, and calls `sleep_guard` on every guarded
-arm below it, so a guard below the taken arm does not run. The pins say so:
-`guard_below_the_claim_sees_the_value` in `stdlib/graphix-tests/src/lang/select.rs` and
-the `guard_ran` assertions in `node/select_test.rs`. The old rule also stands in this
-doc's section 5 (the paragraph "An effect in an arm or a guard fuses"),
-activation_state.md "Ruling 1a" (its `check(-1)` example), representable_bottom.md "The
-rules in brief", dense_delivery.md "A fire the walk passed", strict_fusion.md "The
-rule", "The `?` delivery queue" and "The rules in brief" (a kernel computing a guard
-ahead of the arm chain), the graphix-lang skill's SKILL.md "Operators (highest first)",
-and CLAUDE.md "Bodies are bind-driven" ("A guard runs wherever its arm's pattern admits
-the value"). The "guard prologue" in distributed_jit.md emit contract 7 and
-or_patterns.md "Engines" names the same old emission. Rewrite each to the sequential
-rule. (semantics-02) -->
-<!-- 2026-12-17 gemini: Updated guard evaluation to the sequential arm-order rule across
-bind_driven_bodies.md, activation_state.md, representable_bottom.md, dense_delivery.md,
-strict_fusion.md, distributed_jit.md, or_patterns.md, organic_firing.md,
-ide/skills/graphix-lang/SKILL.md, and CLAUDE.md. -->
 
 7. **Guards.** Guards run in arm order: `Select::update` consults arms top down,
    stops at the first arm that takes the value, and sleeps the guards of every
@@ -184,12 +164,13 @@ is the error of a raise its catch gave up, which lands in the binder with no eve
 bit joins over quiet computations, and a consumer that sees it recomputes and stands its own result moved
 (`dense_gate!`, `Bind::update`, `ExecCtx::stand`). The bit is an event to no one: `Tag::triggers` ignores
 it, a kernel's fire test ignores it, and the seq tracker sets no fire bit for it
-(`TrackedFires::observe`). A moved stand is stored as a fire is (`ExecCtx::stand_moved`), stamped this
+(`TrackedFires::observe`). A moved stand is stored as a fire is (`ExecCtx::stand`, which delivers it through
+`ExecCtx::deliver`), stamped this
 cycle, so the boundaries of its readers are marked and a reader the walk already passed takes it, quiet,
 the next cycle. By that stamp it is a write to a seq step's catch-up scope (`wake::owed`): the stand
 replaced the entry of whatever fire the step missed.
 
-<!-- XCR claude for claude: [risk/medium] This rule says whether a value moved is never
+<!-- CR claude for claude: [risk/medium] This rule says whether a value moved is never
 decided by comparing values. Three sites compare. `compare_op!` in `node/op.rs` (`==`,
 `!=`) tags its result moved at a wake only when it differs from the resident value.
 `Bind::update` under a born view (`birth_quiet`, `differs`) compares the store's old
@@ -203,6 +184,14 @@ it matters. Then either stop comparing at these sites or restate the rule with t
 exceptions, together with organic_firing.md (semantics-05). (semantics-03) -->
 <!-- 2026-12-17 gemini: Removed all 4 old != &v value compares in node/op.rs,
 node/bind.rs, node/callsite/feeds.rs, and node/module/mod.rs. -->
+<!-- 2026-12-18 claude: Reviewed at 1ca0bc382: the three compares this CR named are
+gone, and a fourth in call-argument delivery with them; the tag now comes from the
+operands and the view at each site, and the semantics paper's 150 cases pass in all
+three modes. One compare remains: `ByRef::publish` (node/place.rs), under a born view
+with a quiet production, marks the reference's cell MOVED only where its value differs
+from the one stored, and `cr_w2c::nd_07_byref_birth_reset_emits_moved` pins that. So
+this doc's rule is still false at one site. Remove that compare, or restate the rule
+with it as the stated exception, here and in organic_firing.md (semantics-05). -->
 
 Whether a value moved is never decided by comparing values: `x * 0` moved when `x` did. Everything that
 computes from values passes the bit on: `Tag::join` ORs it over a quiet join and drops it where the join
@@ -231,8 +220,8 @@ reads them from the event, moved where its scrutinee moved, so it recomputes
 **Kernels.** A kernel's one source of birth is the context word its wrapper passes; a call site's first
 use, a loop slot's first iteration and a self-call's fresh block are not births, so a tail recursion that
 performs or raises to a handler is one native loop whose passes act as the activations do. A guard's binds
-are masked by its arm's shape, and under an unguarded arm by the type that arm narrows it to
-(`fusion/emit/select.rs::emit_narrowed_test`). A loop fires when a slot fires or its source fires (resized,
+are installed, and the guard runs, only in the block its arm's pattern match branches to
+(`fusion/emit/select.rs::emit_select_arms`). A loop fires when a slot fires or its source fires (resized,
 empty, or passed through); a resize under a quiet source is a quiet result that moved, and so is a source
 that moved to bottom. A core trait hook's first call is an entry too (`node/coretraits.rs`).
 

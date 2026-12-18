@@ -126,17 +126,13 @@ inside a skipped boundary, which are not made. A difference is a value that chan
 under a reader nothing told to recompute, and the runtime panics. The differential fuzzer sets the
 variable in every program it runs, and case \texttt{T1} runs under it as well. The
 walker itself rides, so the fuzzer's pairs do not compare riding with recomputing;
-what tests the walker against the model are the companion paper's 148 cases, whose
+what tests the walker against the model are the companion paper's 150 cases, whose
 expected lines were derived from the model's rules.
 
 \draftnote{This section assumes that whether a value moved is never decided by
-comparing values, or that the exceptions are stated and shown harmless
-(\texttt{semantics-03}). Today three sites compare: \gx{==} and \gx{!=} mark their
-result moved at a wake only when it differs from the resident, a \gx{let} under a
-birth compares the stored value with the new one before marking it moved, and a
-module relaying a proxy at a wake stands it moved only where the two differ. The intent
-is that each compare drops only a moved bit no reader would act on; no wrong output
-has been shown.}
+comparing values (\texttt{semantics-03}). One site still compares: a reference's
+cell, written by a quiet production in a birth, is marked moved only where its value
+differs from the one stored (\sym{ByRef::publish}). No wrong output has been shown.}
 
 \subsection{What it costs}
 

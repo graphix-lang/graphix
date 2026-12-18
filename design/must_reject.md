@@ -193,7 +193,7 @@ and under an arithmetic operator whose other operand reads a binding
 something writes, every statement that names that binding: the operands are
 one type, so the literal's type reaches the binding's other readers, and a
 select over it refuses the value where the select stands
-(`mustreject/rules.rs::written_readers`).
+(`mustreject/flow.rs::written_readers`).
 A comparison is no consumer: one operand's type holding the other's
 suffices, and the widened operand holds the literal's. One hop is built
 (see Hops). A
@@ -254,7 +254,7 @@ parameter holds, nor the bound of one a parameter holds, nor a payload
 bounds from below (a type-directed read's `'b: Concrete` target such as
 `str::parse` or `json::read`, `sys::exit`'s result, `db::tree`'s key and
 value): no argument decides that part of the result, so its first use does
-(`mustreject/rules.rs::open_return`). The same judgment of an open value
+(`mustreject/mod.rs::open_return`). The same judgment of an open value
 (`open_init`) skips family 3's argument, the hop's `let`, family 5's
 scrutinee, 9 (b)'s referent and family 11's value. Right site:
 both ways, the `let` and every later statement that reads or writes `v`,
@@ -269,7 +269,7 @@ them:
   lacks, and may omit a label with a default; labels match by name,
   never by position;
 - a default is checked at the definition against its parameter's type
-  (or a declared variable's constraints, `lambda.rs::check_defaults`; a
+  (or a declared variable's constraints, `node/lambda/gate.rs::check_defaults`; a
   variable nested in the type is any instance of it there, and a default
   holding an enclosing definition's declared variable fits its parameter
   whole) and again at each site that omits it, where it may narrow that
@@ -515,7 +515,7 @@ by a rule that reads the written type alone (`Type::
 variable_outside_functions`), the shallow kind left to its pins
 (`lang::interfaces::val_variable_*`). The rule that holds an
 implementation cell no use copies under a val's variable
-(`typ::bounds::fits` via `module.rs::check_val`, trait methods included) needs a generated val
+(`typ::bounds::fits` via `node/module/sig.rs::check_val`, trait methods included) needs a generated val
 with a variable, which the generator does not write; its pins are
 `lang::interfaces::*_over_an_outer_binding_refused`,
 `lang::traits::*method_over_an_outer_binding_refused`,

@@ -9,7 +9,10 @@ Supersedes: impure_hof_fusion, replay_frames, pure_dataflow_plan
 Fusion admits pure computation only. A subtree fuses iff every node in
 it emits CLIF and every builtin it reaches carries a fast fn; a kernel
 is a pure function of its inputs to (result, deliveries), with exactly
-one kind of cross-invocation memory: the firing boundary. Everything
+one kind of cross-invocation memory a program can see: the firing
+boundary (a loop's semantically transparent result cache and its cost
+site are kept too, and decide nothing a program sees; "What a kernel
+keeps", "The rules in brief"). Everything
 else — a builtin without a fast fn (stateful, seam-gated), `connect`,
 async producers — refuses emission and node-walks, transitively through
 callees. The user model is one sentence: *pure code over fastcall
@@ -68,20 +71,6 @@ counts, and retained native calls in all four modes:
 | Constant error in a late arm | 0 | 0 |
 | Constant error over six tail depths | 1 | 1 |
 
-Eric's ruling: "Complexity needs to pay rent, and this whack of
-complexity can't afford to live in our compiler." The machinery that
-went was deleted outright rather than kept behind a hatch — it is all
-in git.
-
-<!-- XCR claude for claude: [doc-drift/low] This section is history: the soak classes of
-two months, Eric's ruling quoted, and measurements taken before the flip (464 pins
-agreeing, 821 of 877 kernels surviving). design/README.md keeps records of past arcs in
-`git log`, and the numbers no longer describe the tree (the findings corpus is now 861
-`.gx` pins in 312 directories). Keep the reason strict fusion holds, in present terms,
-and drop the story and the numbers. (runtime-22) -->
-<!-- 2026-12-17 gemini: Trimmed historical soak-class list from
-design/strict_fusion.md. -->
-
 ## Why
 
 Fusing interior cross-invocation state requires reproducing the
@@ -95,34 +84,20 @@ stateless functions of their inputs, while hot code naturally stays pure
 
 ## The admission predicate
 
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph lists the json/toml/pack
-readers and writers among the stateless builtins with no fast call that keep their last
-result. The json and pack readers are `ReadOne` stream readers whose `EFFECT` is
-`Effect::Async` (`stdlib/graphix-package-sys/src/typed.rs`); only toml's reader is a
-`CachedArgs<TypedRead<Toml>>`, `Effect::Stateless(None)`. The writers are
-`#[builtin(cached)]` and fit. The paragraph "Fast calls cover core" then calls the
-json/toml/pack readers async by design, which is wrong for toml, and says opt's
-short-circuits hold their last answer, though every builtin in
-`stdlib/graphix-package-core/src/opt.rs` is a plain `#[builtin]`, which has a fast call.
-Fix both lists from the builtins' `EFFECT`. (runtime-09) -->
-<!-- 2026-12-17 gemini: Updated design/strict_fusion.md to match current cached data-op
-builtins (Stateless(None)). -->
-
 A builtin's one classification is `const EFFECT: Effect` with
 `Effect::{Async, Sync, Stateless(Option<FastCall>), Io(Option<IoCall>)}`
-(`effects.rs`). The five knobs it replaced (`EFFECT`/`STATELESS`/
-`SLEEP_RESTARTS`/`FASTCALL`/`FASTCALL_TYPED`) had to be set together and
-a fast fn was easy to forget after declaring Sync + stateless; now the
-invalid combinations are unrepresentable and declaring a builtin
-stateless puts the fast-fn question in the author's face. The `Option`
+(`effects.rs`). Its invalid combinations are unrepresentable, and
+declaring a builtin stateless puts the fast-fn question in the author's
+face. The `Option`
 keeps the stateless fact (the JIT's native tail loop, a sleep-free arm)
 for a pure builtin without a direct entry: a data operation whose cost
 warrants keeping its last result when its own arguments stand stale
-(`str::parse`, `hbs::render`, the toml reader `CachedArgs<TypedRead<Toml>>`,
-the json/toml/pack `#[builtin(cached)]` writers, `args::parse`,
-`array::sort`, `list::sort`, `array::dedup`, and `re::*`), which use
-`CachedArgs` with `Effect::Stateless(None)` (the json and pack stream
-readers are `ReadOne`, `Effect::Async`).
+(the `#[builtin(cached)]` builtins `str::parse`, `hbs::render`, the
+json/toml/pack writers, `array::sort`, `array::sort_keyed`,
+`array::dedup`, `list::sort`, `list::dedup`, `re::*` and `sys::env`;
+the toml reader `CachedArgs<TypedRead<Toml>>`; and `args::parse`),
+which use `CachedArgs` with `Effect::Stateless(None)` (the json and
+pack stream readers are `ReadOne` and `ReadMany`, `Effect::Async`).
 An effect is never `Stateless`: an arm holding only stateless calls
 skips sleep and is slept at its re-entry, where a `Stateless` call
 recomputes its value by running `eval` again, which for an effect would
@@ -153,10 +128,7 @@ hole. A configuration a fast fn compiles from its args — a regex, an
 escape table, a template registry — lives in a bounded thread-local
 `FastMemo` keyed by the configuring values: a cache, never state (a
 miss rebuilds from the key; one memo per thread serves every site; it
-evicts an entry when full). The per-instance memos this replaced were the
-reason those builtins could not be declared stateless, and they carried
-a partial production (a bad pattern erred before the subject arrived)
-that was an accident of the code shape.
+evicts an entry when full).
 
 Fast calls cover core (including `opt`'s builtins in
 `stdlib/graphix-package-core/src/opt.rs`), array (including
@@ -170,9 +142,9 @@ pure option builtins have fast calls.
 
 ## The `?` delivery queue
 
-A handler-ful `?` fuses. Eric: "`?` is central to array access … the
-fact that it fuses with no catch and doesn't with catch is even worse
-for predictable performance." The delivery is an effect, but a pure
+A handler-ful `?` fuses: `?` is central to array access, and a `?`
+that fused without a catch but not under one would make performance
+unpredictable. The delivery is an effect, but a pure
 function of the kernel's inputs, so it is emitted statelessly: a
 failing handler-ful `?` calls `graphix_qop_raise(site, disc, payload)`
 — `site` an interned `QopSite` (handler, own top, spec) — which clones
@@ -189,14 +161,6 @@ error (not tainted, not stale), exactly `Qop::update`'s fired-only
 rule. The value side is untouched: the failing `?` is the tainted
 placeholder that continues.
 
-<!-- XCR claude for claude: [doc-drift/low] This paragraph cites
-`emit::select::emit_narrowed_test`, and bind_driven_bodies.md "5. How both engines
-compute it" cites `fusion/emit/select.rs::emit_narrowed_test`. No such function exists;
-the select emitter's arm tests are `emit_select_arms`, `emit_or_chain` and
-`emit_inferred_guard_cond` in `fusion/emit/select.rs`. Name the function the sentence
-means. (Its guard sentence is semantics-02.) (runtime-21) -->
-<!-- 2026-12-17 gemini: Updated stale references in design/strict_fusion.md. -->
-
 A handler-ful `?` in a select arm's body fuses: in both engines it
 raises only on a live fire of its operand in a cycle the arm runs, with
 the arm's binds or a capture that fires then. Entering the arm or waking
@@ -204,8 +168,9 @@ it raises nothing, and a raise whose error derives from a constant
 (`error(`E)?`, `cast<i64>("x")?`) fires only where the arm is taken in
 a birth (`design/bind_driven_bodies.md`). Nothing under a select blocks
 a region. A kernel evaluates arms in top-down order (`emit::select::emit_select_arms`),
-matching each arm's pattern (and, for an inferred guard predicate, the
-type narrowed by arms above via `emit::select::emit_inferred_guard_cond`)
+matching each arm's pattern (an inferred type predicate of the arm's is
+tested as the node-walk's shape test reads it,
+`emit::select::emit_inferred_guard_cond`)
 and evaluating its guard only when no earlier arm matched and the
 pattern admits the value; once an arm matches and its guard holds, lower
 arms and their guards are skipped, so a guard that is not consulted
@@ -214,16 +179,6 @@ runs its body for the delivery instead of the bare `never()`
 placeholder, and a `?` or `$` over an inner that is always what it
 strips has its own emission (`emit_qop_always_bad`: raise when fresh,
 yield a bottom).
-
-<!-- XCR claude for claude: [doc-drift/medium] This section says a kernel keeps no replay
-caches and that every word it keeps is semantic. `emit_cached_loop` in
-`fusion/emit/loops.rs` wraps a loop in a per-loop result cache that returns the previous
-result, STALE with MOVED cleared, when the loop's source and watched captures stand
-unmoved; kernel_instance_state.md documents it as a semantically transparent
-per-instance result cache. Name that cache here as the exception and say what makes it
-transparent. (runtime-15) -->
-<!-- 2026-12-17 gemini: Updated design/strict_fusion.md to document kernel-owned
-state/prev-length/key-set words accurately. -->
 
 ## What a kernel keeps
 
@@ -236,8 +191,11 @@ activations. The one non-semantic cache is the per-loop result cache
 (`emit_cached_loop` in `fusion/emit/loops.rs`, `SiteLeaf::loop_cache()`),
 which is semantically transparent: it returns the cached result as
 `STALE` (with `MOVED` cleared) only on non-born, non-wake consecutive
-invocations where the source and every watched capture stand unmoved and
-untainted (`kernel_instance_state.md`). There is no selection memory and
+invocations where the source stands unmoved and untainted and every
+watched capture stands unmoved with the taint it had in the cached run
+(the first 64 by the run's `taint_mask`, any beyond untainted;
+`emit_helpers::graphix_loop_cache_hit`, `kernel_instance_state.md`).
+There is no selection memory and
 no inner `Apply`s or `Node`s beyond its input feeders. The runtime loans an
 invocation exactly these through scoped thread-locals:
 `KERNEL_ABORT` (the interrupt / stack-budget / bottom-abort channel),
@@ -258,25 +216,22 @@ first iteration and a self-call's fresh block are entries, not births
 ## What a kernel does not hold
 
 A kernel holds no inner `Apply`, no selection memory and no replay
-words: each was a stateful interior, and strict fusion admits none. A
+words: each is a stateful interior, and strict fusion admits none. A
 fused select claims nothing; its firing is organic
 (`organic_firing.md`). A connect is an effect, so `Connect::emit_clif`
-refuses it. A mid-kernel `?` delivers through the queue above. The
-machinery that held those, and the permissive hatch beside it, are in
-`git log`.
+refuses it. A mid-kernel `?` delivers through the queue above.
 
-What survives regardless is the interp semantics built alongside
-(sleep as pause, the sys::net level effects) — language semantics,
+Sleep as pause and the sys::net level effects are language semantics,
 engine-independent.
 
 ## Alternatives ruled out
 
 - **Keeping stateful kernels behind a stricter gate** (fuse stateful
-  interiors only when no arm sleeps, or only outside frames): every
-  such gate was tried in some form and each produced its own soak
-  class; the gates were the complexity, not the cure.
-- **Removing the JIT entirely** (the pure-dataflow arc): built and
-  gated on a branch, but the node-walk alone cannot make hot pure
+  interiors only when no arm sleeps, or only outside frames): wherever
+  such a gate admits a stateful interior, the kernel must still
+  reproduce the node-walk's state ("Why"); the gate is complexity, not
+  a cure.
+- **Removing the JIT entirely**: the node-walk alone cannot make hot pure
   loops fast, and predictable performance is a core value. Fusion
   stays, narrowed to the regime where its rent is paid. The shell fuses
   every program, UIs included, unless `--no-fusion` is given
@@ -348,10 +303,11 @@ engine-independent.
   Loaded dynamic module top-level statements likewise fuse under
   `fusion::in_runtime_emission`, enforcing `#[native]` and
   `#[tail_recursive]` at load time.
-  A kernel so shared outlives the instance it was built for, and a type's
-  cells go with the compile epoch that made them, so every type a kernel's
-  constants hold (a cast's, a `?` site's raise, an io site's trigger) is a
-  copy no epoch owns (`emit::KernelType`, `Type::detached`). Pin:
+  A kernel so shared outlives the instance it was built for, so every
+  type a kernel's constants hold (a cast's, a `?` site's raise, an io
+  site's trigger) is a copy sharing no cell with the instance's
+  (`Type::detached`), kept with the definitions its names resolve to,
+  which a resolution cell holds only weakly (`emit::KernelType`). Pin:
   `lang::fresh_blocks::a_later_start_raises_from_the_kernel_an_earlier_one_built`.
 
 Coverage today: scalar arithmetic/comparison/logic/casts, producers and

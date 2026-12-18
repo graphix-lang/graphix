@@ -118,7 +118,8 @@ when it happens — we have to bottom."
 - "Consumed" is chain-scoped. Only CONSULTED guards run and are consumed
   on both planes. The interpreter's `arm_match` returns
   `ArmMatch::{NoStruct, GuardFalse, GuardBottom, Matched}`;
-  `Select::consulted` stores the consulted mask from the last re-match so
+  `Select`'s `consulted_guard_mask` stores the consulted mask from the
+  last re-match (read by `Select::guard_consulted`) so
   quiet cycles honour it, and a standing consulted bottom keeps the
   select bottom until the guard recovers. The kernel re-runs its chain
   every invocation and needs no memory: each arm evaluates its guard

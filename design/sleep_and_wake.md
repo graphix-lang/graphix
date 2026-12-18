@@ -25,20 +25,12 @@ A node skips recomputation when no consumed input fires. That is sound for a nod
 value changes only by firing, and it saw every fire. A node that slept did not, so its first update
 after the sleep recomputes from the present values instead of riding its resident.
 
-<!-- XCR claude for claude: [doc-drift/low] This paragraph lists the owners of a `slept:
-WakeBit` and includes `CachedArgs`, which has none: it keeps `woke_pending: bool`
-(`stdlib/graphix-package-core/src/cached.rs`). The list omits owners that hold one:
-`Module`, `FoldQBase`, and the stdlib event sources (`graphix-package-sys`'s `io.rs`,
-`net.rs`, `serve.rs`, `time.rs` and `watch.rs`, and `graphix-package-db`'s
-`subscribe.rs`). Correct the list, or state the rule and drop the list. (runtime-30) -->
-<!-- 2026-12-17 gemini: Updated slept: Slept owner list in design/sleep_and_wake.md. -->
-
 State lives in nodes, never in an `ExecCtx` field: nothing may end up behind a lock, since compilation
 is parallel and the evaluator forks. Every node or `Apply` that can skip work owns local sleep state
 that its own `sleep()` sets and its next update takes — a `slept: WakeBit` on compiler nodes
 (`dense_gate!` structs, where the macro takes `$self.slept` so the field is macro-enforced, the op
-macros, `StringInterpolate`, `MapQ`, `FoldQBase`, `Bind`, `Module`, `CallSite`, `GXLambda`,
-`FusedKernel`, `Select`) and stdlib event sources (`graphix-package-sys`'s `io.rs`, `net.rs`,
+macros, `StringInterpolate`, `Any`, `Sample`, `ConnectDeref`, `MapQ`, `FoldQBase`, `Bind`, `Module`,
+`CallSite`, `GXLambda`, `FusedKernel`, `Select`) and stdlib event sources (`graphix-package-sys`'s `io.rs`, `net.rs`,
 `serve.rs`, `time.rs`, `watch.rs` and `graphix-package-db`'s `subscribe.rs`), and
 `woke_pending: bool` on `CachedArgs`. `Node` stays a bare 16-byte newtype; the
 bits hide in struct padding. Nodes that recompute unconditionally need none. `~` rides: it is edge

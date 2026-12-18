@@ -189,17 +189,12 @@ The non-tail dispatch path (`node/lambda/`, the body update under
   identically (slot i's acc is slot i−1's output).
 - **Stack** is heap-segmented under `ensure_sufficient`.
 
-**A fresh activation settles its own types.** A depth reached at run
-time is a lazy bind: `CallSite::bind` typechecks the new instance and
-its call sites defer their terminal settles, which a compile drains at
-the statement boundary. A run-time bind has none, so it runs in a
-runtime-bind frame of its own and settles it when the typecheck ends
-(`node::as_runtime_bind`, entering a fresh `InTask` at `Level::TOP` and
-a fresh settle frame); an undrained frame kept every fresh activation's
-signature cells alive, so a recursion that shrank and regrew grew
-without bound. Leak witnesses: `regrown-recursion`,
-`regrown-tail-recursion`; `leakcheck` also bounds the node-walk's own
-slope.
+**A fresh activation is a run-time bind.** A depth reached at run
+time is a lazy bind: `CallSite::bind` builds the new instance in a
+compile task of its own at `Level::TOP` (`CallSite::build_bound` under
+`node::as_runtime_bind`). Leak witnesses, a recursion that shrinks and
+regrows every tick: `regrown-recursion`, `regrown-tail-recursion`;
+`leakcheck` also bounds the node-walk's own slope.
 
 **Shrink = delete.** A depth not reached this cycle is deleted
 immediately; re-reaching it is a fresh activation. This is MapQ's rule
@@ -256,19 +251,6 @@ self-call is the ordinary native recursive call whose activation owns
 its site blocks, so `f(n - 1, acc + max(n))` fuses and answers the same
 on both engines (`tail_stateful_scalar`). A body that is stateless
 loops by rebind-and-jump over one set of slots.
-
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says one shared predicate
-decides which lambdas loop so both engines agree, and lists four conditions. Only fusion
-reads it: `tail_loop()` is read by `fusion/lowering.rs` (`sig.has_tail_loop`) and
-`analysis/tail_loops.rs`, and the node-walk dispatches every call as an activation
-(tail_calls_are_calls.md). `tail_loop_blocker` also has a fifth condition,
-`site_memory`: a body that holds per-site memory a native loop's passes would share does
-not loop (`NoLoop::Memory`). The doc comment on `tail_loop_blocker` makes the same
-two-engine claim ("the interpreter's `tail_loop` gate"). Say the predicate gates the
-JIT's native loop alone, and list all five conditions. (runtime-20) -->
-<!-- 2026-12-17 gemini: Updated design/recursive_activations.md and tail_loop_blocker
-doc comment in fusion/lowering.rs to state it gates JIT native loops alone and list all
-five conditions including site_memory. -->
 
 **Which lambdas loop in the JIT is decided by one predicate**
 (`tail_loop_blocker`, `fusion/lowering.rs`, read by `analysis/tail_loops.rs`

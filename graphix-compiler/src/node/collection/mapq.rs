@@ -573,39 +573,6 @@ impl<C: MapCollection> Update for MapQ<C> {
         fuse_callback(ctx, &mut self.base.prototype, &mut self.callback)
     }
 
-    // XCR claude for claude: [bug/medium] A map traversal's result fires at every fire
-    // of its source, where an array traversal's fires only when a slot fires, the
-    // length changes or the source comes back from bottom. With a callback that ignores
-    // its element and a source that a select re-delivers every cycle:
-    //    let i = 0; i <- select i { k if k < 3 => k + 1, _ => never() };
-    //    let m = select i { 2 => {"a" => 1, "c" => 2}, _ => {"a" => 1, "b" => 2} };
-    //    let r = map::map(m, |x| 0); println("[r ~ i]:[r]");
-    //    sys::exit(sys::time::after_idle(duration:100.ms, 0))
-    // prints a line in cycles 0, 1, 2 and 3, though in cycles 1 and 3 no slot fired and
-    // in cycle 1 the keys are the ones the traversal already held. The same program
-    // with
-    //    let a = select i { 2 => [7, 8], _ => [1, 2] }; let r = array::map(a, |x| 0);
-    // prints in cycle 0 alone. `graphix --no-cache`, the same in `--no-fusion`, default
-    // and `GRAPHIX_PAR=force`, on the debug build made 12-17 from main at or near
-    // 9b0e2fce6; these are cases M11 and M12 of paper/data/sem.cases. Where the extra
-    // fire comes from is not established: `kept_slots` for a map returns `None` when
-    // the keys are unchanged, so cycle 1's fire is not the reseat below; start from
-    // what `production` is merged with when the source fires over a map with its keys
-    // unchanged, and from whether `map::map` reaches this node as `array::map` does.
-    // Fix: a map traversal fires when a slot fires, when its key set changes (the map's
-    // resize), or when its source comes back from bottom, and not otherwise; pin M11
-    // with the lines of cycles 0, 2 and 3 only, beside the array pin.
-    // paper/semantics/06-functions.tex prints both rules as built (Map-Slots, Map-Keys)
-    // under a draft note: make Map-Keys follow Map-Slots there when this is fixed.
-    // (semantics-12)
-    // 2026-12-17 claude: Eric ruled (2026-12-17): the difference 'was not intended,
-    // map::map should match array::map'. The key-set reading of 'match' in the fix
-    // above is mine.
-    // 2026-12-17 gemini: Added 1-arg map_map_vals / map_filter_map_vals intrinsics and
-    // O(1)/O(log N) same_map_keys via immutable-chunkmap NodeRef::identity; unified
-    // key-set change handling across MapQ Pure, PerElement, and JIT
-    // (REGISTRATION_FORMAT 125). Pinned in lib_tests::map. Left paper/ untouched for
-    // Claude.
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         let has_elements = self.slots.len() > 0;

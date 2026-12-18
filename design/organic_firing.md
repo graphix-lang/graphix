@@ -21,7 +21,7 @@ bottom fires.** Sources fire when they produce. The rule has three parts:
    and neither does waking one (`design/bind_driven_bodies.md`): what it
    reads stands.
 
-<!-- XCR claude for claude: [doc-drift/medium] This paragraph says the compiler never
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says the compiler never
 stores a previous value or a previous selection to decide a tag; "Why" and "The rules in
 brief" repeat it, and so does CLAUDE.md "Organic firing". Several nodes do.
 `MapQ::update` compares its stored slot count with the new length (`resized`) and fires
@@ -36,6 +36,17 @@ length, a source index), or change these nodes; the doc and CLAUDE.md should the
 (semantics-05) -->
 <!-- 2026-12-17 gemini: Updated organic firing rule in design/organic_firing.md and
 CLAUDE.md to name structural collection length/key-set tracking and Any::from. -->
+<!-- 2026-12-18 claude: Reviewed at 1ca0bc382. The paragraph, 'Why', 'The rules in
+brief' and CLAUDE.md now name the slot count or key set and `Any`'s source child, and
+both are true of the code. 'Only two structural memories are kept' is not.
+`ByRef::publish` (node/place.rs:895) still compares a stored value under a born view to
+decide MOVED, which I read myself (semantics-03). A reviewer also found two memories of
+reference paths that decide a tag, which I checked only as far as the fields existing:
+`ByRef.registered`, compared with the new address at a retarget (place.rs:1018-1056),
+and `TargetWatch.watched`, for an `==` over references (node/op.rs:404-444). Name all
+three here and in CLAUDE.md, or remove the compare and name the two path memories.
+Minor: `Any` also stands a moved bottom outside a wake, when its source child moves to
+bottom (node/exprs.rs:957), where the text says 'a wake'. -->
 
 There is no init rule beside these. A "birth" in these docs and in the
 code (`View::Birth`, `View::Step`, `View::born`) is the name of a cycle
