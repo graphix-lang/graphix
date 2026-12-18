@@ -18,15 +18,21 @@ use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
-use nohash::IntSet;
+use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
-use poolshark::local::LPooled;
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::{
     collections::hash_map::Entry,
     mem,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use triomphe::Arc;
 
@@ -670,6 +676,8 @@ pub struct ExecState {
     pub(crate) core_hook_sites: Mutex<node::coretraits::CoreHookSites>,
     /// The cycle's event.
     pub event: Event,
+    /// Per-thread index of active lambda frames on the evaluation stack.
+    call_index: CallIndex,
 }
 
 impl std::ops::Deref for ExecState {
@@ -686,16 +694,20 @@ impl std::ops::DerefMut for ExecState {
     }
 }
 
-/// What a node's update, delete and sleep read and write: a view of an
-/// [`ExecState`].
+#[derive(Clone, Copy)]
+struct FramePtr(*const ActiveCall);
+
+unsafe impl Send for FramePtr {}
+unsafe impl Sync for FramePtr {}
+
 /// One active lambda invocation on the current call chain, linked on the Rust
 /// stack while `CallSite::update_call` dispatches its callee and shared
 /// read-only across forked branches.
 struct ActiveCall {
-    parent: CallChain,
-    lambda: LambdaId,
-    site: *const std::sync::atomic::AtomicBool,
-    dynamic: bool,
+    parent: Option<FramePtr>,
+    site: *const AtomicBool,
+    /// Dynamic call edges strictly below root up to and including this frame.
+    dyn_count: u32,
 }
 
 /// Pointer to the head of the active lambda call chain on the current stack.
@@ -706,51 +718,75 @@ struct ActiveCall {
 /// handle, and the only mutation reached through `site` is an atomic store on
 /// `CallSite::runtime_recursive`.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct CallChain(Option<*const ActiveCall>);
+pub(crate) struct CallChain(Option<FramePtr>);
 
-unsafe impl Send for CallChain {}
-unsafe impl Sync for CallChain {}
+static CALL_INDEX_POOL: LazyLock<Pool<IntMap<LambdaId, FramePtr>>> =
+    LazyLock::new(|| Pool::new(64, 1024));
 
-impl CallChain {
-    /// If `lambda` is already active on this chain and the cycle from that
-    /// ancestor down to this call crosses at least one dynamic call site, mark
-    /// `site` and every call site strictly inside the cycle as
-    /// runtime-recursive so shrink-on-deselect deletes their activations.
-    fn mark_cycle(
-        &self,
-        lambda: LambdaId,
-        dynamic: bool,
-        site: &std::sync::atomic::AtomicBool,
-    ) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut saw_dynamic = dynamic;
-        let mut hit = None;
-        let mut cur = self.0;
-        while let Some(ptr) = cur {
-            let frame = unsafe { &*ptr };
-            if frame.lambda == lambda {
-                hit = Some(ptr);
-                break;
+/// O(1) index of the most recent active [`ActiveCall`] per [`LambdaId`] for a
+/// branch segment, chaining read-only to ancestor segments across forks.
+pub(crate) struct CallIndex {
+    parent: Option<*const CallIndex>,
+    top: Option<GPooled<IntMap<LambdaId, FramePtr>>>,
+}
+
+unsafe impl Send for CallIndex {}
+unsafe impl Sync for CallIndex {}
+
+impl CallIndex {
+    pub(crate) fn root() -> Self {
+        Self { parent: None, top: None }
+    }
+
+    /// A branch-local index chaining read-only to `parent`.
+    ///
+    /// # Safety
+    /// `parent` must outlive this `CallIndex` and must not be mutated while
+    /// this branch is running.
+    pub(crate) unsafe fn fork(parent: &CallIndex) -> Self {
+        Self { parent: Some(parent as *const CallIndex), top: None }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.top.as_ref().is_none_or(|m| m.is_empty())
+    }
+
+    fn get(&self, lambda: LambdaId) -> Option<FramePtr> {
+        let mut cur = Some(self);
+        while let Some(idx) = cur {
+            if let Some(map) = idx.top.as_ref()
+                && let Some(&ptr) = map.get(&lambda)
+            {
+                return Some(ptr);
             }
-            saw_dynamic |= frame.dynamic;
-            cur = frame.parent.0;
+            cur = idx.parent.map(|p| unsafe { &*p });
         }
-        if let Some(target) = hit
-            && saw_dynamic
-        {
-            site.store(true, Relaxed);
-            let mut cur = self.0;
-            while let Some(ptr) = cur {
-                if ptr == target {
-                    break;
+        None
+    }
+
+    fn push(&mut self, lambda: LambdaId, ptr: FramePtr) -> Option<FramePtr> {
+        self.top.get_or_insert_with(|| CALL_INDEX_POOL.take()).insert(lambda, ptr)
+    }
+
+    fn pop(&mut self, lambda: LambdaId, prev: Option<FramePtr>) {
+        if let Some(map) = self.top.as_mut() {
+            match prev {
+                Some(old) => {
+                    map.insert(lambda, old);
                 }
-                let frame = unsafe { &*ptr };
-                unsafe { &*frame.site }.store(true, Relaxed);
-                cur = frame.parent.0;
+                None => {
+                    map.remove(&lambda);
+                    if map.is_empty() && map.capacity() > 1024 {
+                        self.top = None;
+                    }
+                }
             }
         }
     }
 }
+
+/// What a node's update, delete and sleep read and write: a view of an
+/// [`ExecState`].
 
 pub struct ExecCtx<'a> {
     pub cx: branch::CxView<'a>,
@@ -778,6 +814,8 @@ pub struct ExecCtx<'a> {
     /// Active lambda call chain on the current evaluation stack, for runtime
     /// recursion detection on dynamic call cycles.
     pub(crate) active_call: CallChain,
+    /// O(1) lookup index for `active_call`.
+    pub(crate) call_index: &'a mut CallIndex,
 }
 
 impl<'a> std::ops::Deref for ExecCtx<'a> {
@@ -1320,6 +1358,7 @@ impl ExecState {
             rt,
             core_hook_sites: Mutex::new(node::coretraits::CoreHookSites::default()),
             event: Event::new(),
+            call_index: CallIndex::root(),
         };
         this.register_attribute::<Native>()?;
         Ok(this)
@@ -1327,7 +1366,9 @@ impl ExecState {
 
     /// The view nodes run under.
     pub fn view(&mut self) -> ExecCtx<'_> {
-        let Self { cx, image_decoder, libstate, rt, core_hook_sites, event } = self;
+        let Self { cx, image_decoder, libstate, rt, core_hook_sites, event, call_index } =
+            self;
+        debug_assert!(call_index.is_empty());
         let (par, prune) = (cx.control.par_mode(), cx.control.prune_mode());
         let par_audit = cx.control.par_audit() || crate::dbgenv::graphix_par_audit();
         let rt = branch::RtView::Root(rt);
@@ -1347,6 +1388,7 @@ impl ExecState {
             prune,
             catch_up: None,
             active_call: CallChain::default(),
+            call_index,
         }
     }
 }
@@ -1726,19 +1768,46 @@ impl<'a> ExecCtx<'a> {
         &mut self,
         lambda: LambdaId,
         dynamic: bool,
-        site: &std::sync::atomic::AtomicBool,
+        site: &AtomicBool,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        self.active_call.mark_cycle(lambda, dynamic, site);
-        let prev = self.active_call;
-        let frame = ActiveCall { parent: prev, lambda, site: site as *const _, dynamic };
-        self.active_call = CallChain(Some(&frame as *const _));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
-        self.active_call = prev;
-        match r {
-            Ok(v) => v,
-            Err(p) => std::panic::resume_unwind(p),
+        let prev_head = self.active_call.0;
+        let prev_dyn = prev_head.map_or(0, |p| unsafe { (*p.0).dyn_count });
+        let dyn_count = prev_dyn + u32::from(dynamic);
+        if dyn_count > 0
+            && let Some(target) = self.call_index.get(lambda)
+            && dyn_count > unsafe { (*target.0).dyn_count }
+        {
+            site.store(true, Ordering::Relaxed);
+            let mut cur = prev_head;
+            while let Some(ptr) = cur {
+                if ptr.0 == target.0 {
+                    break;
+                }
+                let frame = unsafe { &*ptr.0 };
+                unsafe { &*frame.site }.store(true, Ordering::Relaxed);
+                cur = frame.parent;
+            }
         }
+        let frame = ActiveCall { parent: prev_head, site: site as *const _, dyn_count };
+        let frame_ptr = FramePtr(&frame as *const ActiveCall);
+        let prev_in_seg = self.call_index.push(lambda, frame_ptr);
+        self.active_call = CallChain(Some(frame_ptr));
+        struct Guard<'a, 'b> {
+            ctx: &'a mut ExecCtx<'b>,
+            prev_head: CallChain,
+            lambda: LambdaId,
+            prev_in_seg: Option<FramePtr>,
+        }
+        impl Drop for Guard<'_, '_> {
+            fn drop(&mut self) {
+                self.ctx.active_call = self.prev_head;
+                self.ctx.call_index.pop(self.lambda, self.prev_in_seg);
+            }
+        }
+        let guard =
+            Guard { ctx: self, prev_head: CallChain(prev_head), lambda, prev_in_seg };
+        f(guard.ctx)
     }
 
     /// The same view, borrowed for a shorter time, over `event`.
@@ -1759,6 +1828,7 @@ impl<'a> ExecCtx<'a> {
             prune: self.prune,
             catch_up: self.catch_up.clone(),
             active_call: self.active_call,
+            call_index: self.call_index,
         }
     }
 

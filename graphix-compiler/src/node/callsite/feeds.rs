@@ -195,11 +195,17 @@ pub(super) fn update_args_in_order(
     let mut out = ArgsOut::default();
     let Pass { keep, root, latch } = pass;
     for (i, arg) in args.values_mut().enumerate() {
+        if ctx.control.interrupted() {
+            break;
+        }
         let Some(node) = &mut arg.node else { continue };
         if !arg.stage.runs() {
             continue;
         }
         let tv = timed(&mut meter, i, || node.update(ctx));
+        if ctx.control.interrupted() {
+            break;
+        }
         if latch {
             if tv.is_fired() {
                 out.fired = true;

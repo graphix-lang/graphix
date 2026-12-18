@@ -315,16 +315,21 @@ impl Solving {
                                 Ok(())
                             };
                             let link_lower = |s: &mut Self| -> Result<()> {
-                                let made = v.with_cell(|cell| {
-                                    let mut c = cell.write();
-                                    let made = crate::typ::tvar::decided(&c)
-                                        && !crate::typ::tvar::earlier_task(&c)
-                                        && !s.keeps(&c);
-                                    if made {
-                                        c.lower.push(Type::TVar(n.clone()))
-                                    }
-                                    made
-                                });
+                                let made = if v.is_frozen() {
+                                    v.check_frozen_write(None);
+                                    false
+                                } else {
+                                    v.with_cell(|cell| {
+                                        let mut c = cell.write();
+                                        let made = crate::typ::tvar::decided(&c)
+                                            && !crate::typ::tvar::earlier_task(&c)
+                                            && !s.keeps(&c);
+                                        if made {
+                                            c.lower.push(Type::TVar(n.clone()))
+                                        }
+                                        made
+                                    })
+                                };
                                 if made {
                                     s.note(v, Added::Lower)
                                 }
@@ -497,6 +502,7 @@ impl Solving {
     ) {
         let forward = |v: &TVar| {
             if !v.is_bound()
+                && !v.is_frozen()
                 && let Some(c) = copies.get(&v.cell_addr())
                 && !v.same_cell(c)
             {
@@ -519,6 +525,7 @@ impl Solving {
     pub fn name_as(&mut self, held: &Type, value: &Type) {
         if let Type::TVar(v) = &shallow(held)
             && !v.is_bound()
+            && !v.is_frozen()
             && !cells_in(value).iter().any(|u| u.same_cell(v))
         {
             debug(|| format!("name '{} as {value}", ShortName(&v.name)));

@@ -494,11 +494,12 @@ impl Solving {
     ) -> Cells {
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
-        for v in kept.iter().filter(|v| quantified(v)) {
+        for v in kept.iter().filter(|v| quantified(v) || v.is_frozen()) {
             out.insert(v);
         }
-        let has_deep_kept =
-            kept.iter().any(|v| !quantified(v) && v.level().depth() > depth);
+        let has_deep_kept = kept
+            .iter()
+            .any(|v| !quantified(v) && !v.is_frozen() && v.level().depth() > depth);
         if !has_deep_kept && !closing {
             return out;
         }
@@ -567,7 +568,10 @@ impl Solving {
                 p.claim(*target);
             }
         }
-        for v in kept.iter().filter(|v| !quantified(v) && v.level().depth() > depth) {
+        for v in kept
+            .iter()
+            .filter(|v| !quantified(v) && !v.is_frozen() && v.level().depth() > depth)
+        {
             if let Some(w) = produced_from_outside(v, depth) {
                 self.track(v);
                 v.claim(claim_level_for(v, &w, depth));
@@ -630,7 +634,7 @@ impl Solving {
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
         for v in kept.iter() {
-            if quantified(v) {
+            if quantified(v) || v.is_frozen() {
                 out.insert(v);
             } else if v.level().depth() > depth {
                 debug(|| format!("quantify '{}", ShortName(&v.name)));
@@ -1296,7 +1300,7 @@ impl Solving {
         }
         let mut own: SmallVec<[TVar; 8]> = kept
             .iter()
-            .filter(|v| v.level().depth() > depth && !v.is_bound())
+            .filter(|v| !v.is_frozen() && v.level().depth() > depth && !v.is_bound())
             .cloned()
             .collect();
         self.check_scheme_own(env, &own, &newly, &declared, depth)?;
@@ -1332,7 +1336,8 @@ impl Solving {
             let after_own: SmallVec<[TVar; 8]> = after_kept
                 .iter()
                 .filter(|v| {
-                    v.level().depth() > depth
+                    !v.is_frozen()
+                        && v.level().depth() > depth
                         && !v.is_bound()
                         && !own_addrs.contains(&v.cell_addr())
                 })
@@ -1562,6 +1567,7 @@ impl Solving {
         // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
         let quantifiable = |u: &TVar| {
             !u.is_rigid()
+                && !u.is_frozen()
                 && u.peek(|c| {
                     c.binding.is_none()
                         && c.rigid_gates == 0
@@ -2281,7 +2287,8 @@ impl Solving {
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
         let keeps = self.keeps;
         let can_rewrite = |v: &TVar| {
-            (v.level().is_generic() || v.level().depth() > depth)
+            !v.is_frozen()
+                && (v.level().is_generic() || v.level().depth() > depth)
                 && !abandoned.contains(&v.cell_addr())
                 && v.peek(|c| {
                     !crate::typ::tvar::earlier_task(c)
@@ -2693,10 +2700,11 @@ impl Solving {
     pub(super) fn leave(&self, t: &Type, left: impl Fn(&[Left]) -> Option<Left>) {
         let mut cells = SmallVec::new();
         cells_of(t, true, &mut cells);
-        for v in cells
-            .iter()
-            .filter(|v| (v.is_rigid() || v.level().is_generic()) && !v.earlier_task())
-        {
+        for v in cells.iter().filter(|v| {
+            (v.is_rigid() || v.level().is_generic())
+                && !v.earlier_task()
+                && !v.is_frozen()
+        }) {
             // `left` reads cells, `v` among them, so not under its lock
             let ls = known(v, |k| k.left.clone());
             if let Some(l) = left(&ls) {

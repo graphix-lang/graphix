@@ -182,6 +182,9 @@ pub fn end(env: &Env) -> Result<()> {
 /// bounds and what the solver kept of it only led to. What it declares
 /// stays with it.
 fn release(v: &TVar) {
+    if v.is_frozen() {
+        return;
+    }
     let held = v.with_cell(|cell| {
         let mut c = cell.write();
         let lower = std::mem::take(&mut c.lower);
@@ -2418,6 +2421,10 @@ impl Solving {
         }
         match lower {
             true => {
+                if v.is_frozen() {
+                    v.check_frozen_write(Some(t));
+                    return None;
+                }
                 let res = v.with_cell(|cell| {
                     let mut c = cell.write();
                     // what flows into a cell an earlier task made widens a type
@@ -2484,6 +2491,12 @@ impl Solving {
             Kept(Kept),
             Skipped,
             Applied(Option<Added>),
+        }
+        if v.is_frozen() {
+            if matches!(k, Kept::Upper(_) | Kept::Use(..) | Kept::Sink(_)) {
+                v.check_frozen_write(None);
+            }
+            return WriteOutcome::Skipped;
         }
         let step = v.with_cell(|cell| {
             let mut c = cell.write();
@@ -2597,7 +2610,7 @@ impl Solving {
         if select_base > 0 {
             let mut shifted: LPooled<AHashSet<usize>> = LPooled::take();
             for v in &cells {
-                if shifted.insert(v.cell_addr()) {
+                if !v.is_frozen() && shifted.insert(v.cell_addr()) {
                     v.with_cell(|cell| {
                         if let Some(k) = cell.write().solving.as_mut() {
                             for (u, _, _) in &mut k.uses {
@@ -2997,6 +3010,9 @@ impl Solving {
 
     /// Have `v` among the cells this check fixes.
     pub fn track(&mut self, v: &TVar) {
+        if v.is_frozen() {
+            return;
+        }
         let listed = v.with_cell(|cell| {
             let mut c = cell.write();
             self.keeps(&c)
@@ -3037,7 +3053,7 @@ impl Solving {
     /// The declared variable `v` is its scheme's from here on: its
     /// definition has closed, so it is no constant any more.
     pub fn own(&mut self, v: &TVar) {
-        if !v.is_bound() {
+        if !v.is_bound() && !v.is_frozen() {
             known_mut(v, |k| k.quantified = true);
             v.generalize()
         }

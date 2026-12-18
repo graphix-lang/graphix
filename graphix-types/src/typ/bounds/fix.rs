@@ -1432,6 +1432,7 @@ impl Solving {
     fn fix_cell(&mut self, env: &Env, v: &TVar) -> Result<()> {
         if v.is_bound()
             || v.is_rigid()
+            || v.is_frozen()
             || quantified(v)
             || !self.fixing.insert(v.cell_addr())
         {

@@ -1104,3 +1104,48 @@ fn plain_body_typedef_shares_body_and_fn_typedef_mints_lambda_ids() {
         "fn-containing typedef must mint distinct lambda_ids per expansion"
     );
 }
+
+#[test]
+fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
+    use crate::{
+        expr::parser::parse_type,
+        typ::{
+            bounds::{self, Solving},
+            tvar::Level,
+        },
+    };
+    use ahash::AHashMap;
+
+    let env = Env::default();
+    let raw = parse_type("fn('a) -> Array<'a>").unwrap();
+    let mut raw_vars = AHashMap::default();
+    raw.collect_tvars(&mut raw_vars);
+    for tv in raw_vars.values() {
+        tv.generalize();
+    }
+    let frozen = raw.freeze_scheme();
+    let mut fvar_map = AHashMap::default();
+    frozen.collect_tvars(&mut fvar_map);
+    let fvars: Vec<TVar> = fvar_map.into_values().collect();
+    assert_eq!(fvars.len(), 1);
+    assert!(fvars[0].is_frozen());
+
+    let declared = parse_type("fn('a) -> i64").unwrap();
+    let res = bounds::fits(&env, &frozen, &declared, Level::TOP, true);
+    assert!(res.is_err(), "fn('a) -> Array<'a> must not fit fn('a) -> i64");
+
+    let mut s = Solving::default();
+    let mark = s.mark();
+    s.quantify(&frozen, 0);
+    s.track(&fvars[0]);
+    s.own(&fvars[0]);
+    let mut copies = AHashMap::default();
+    let inst =
+        s.instantiate_into(&frozen, Level::GENERIC.depth() - 1, Level::TOP, &mut copies);
+    s.stand_as(&frozen, &fvars, &copies);
+    s.name_as(&Type::TVar(fvars[0].clone()), &inst);
+    assert!(!frozen.take_row(&inst));
+    s.generalize(&env, &frozen, 0, mark).unwrap();
+    s.finish(&env).unwrap();
+    assert!(fvars[0].is_frozen() && !fvars[0].is_bound());
+}

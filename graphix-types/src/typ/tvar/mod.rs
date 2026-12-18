@@ -1084,6 +1084,12 @@ impl TVar {
         matches!(self.0.target, TVarTarget::Frozen { .. })
     }
 
+    pub(crate) fn check_frozen_write(&self, would: Option<&Type>) {
+        if let TVarTarget::Frozen { cell_id, task, .. } = &self.0.target {
+            let _ = task::decided_frozen(*task, *cell_id, would);
+        }
+    }
+
     #[inline]
     pub(crate) fn frozen_parts(&self) -> Option<(usize, &GcSlice<Type>)> {
         match &self.0.target {

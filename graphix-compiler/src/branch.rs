@@ -1642,6 +1642,7 @@ struct Branch {
     cx: ForkCx,
     rt: ForkRt,
     event: Event,
+    call_index: crate::ctx::CallIndex,
 }
 
 impl Branch {
@@ -1659,6 +1660,7 @@ impl Branch {
                 cx: ForkCx::new(&ctx.cx),
                 rt: ForkRt::new(&ctx.rt, ctx.par_audit),
                 event: ctx.event.fork(),
+                call_index: crate::ctx::CallIndex::fork(ctx.call_index),
             }
         }
     }
@@ -1717,6 +1719,7 @@ impl<'a> Shared<'a> {
             prune: self.prune,
             catch_up: self.catch_up.clone(),
             active_call: self.active_call,
+            call_index: &mut b.call_index,
         }
     }
 }
@@ -1744,7 +1747,7 @@ fn audit_in_order(branches: &[&Branch]) {
 /// queued where serial evaluation would queue it.
 fn merge_in_order(ctx: &mut ExecCtx<'_>, branches: impl IntoIterator<Item = Branch>) {
     let mut delivered: LPooled<IntSet<BindId>> = LPooled::take();
-    for Branch { cx, mut rt, mut event } in branches {
+    for Branch { cx, mut rt, mut event, call_index: _ } in branches {
         let interrupted = ctx.control.interrupted();
         if !interrupted {
             let again: LPooled<Vec<BindId>> =

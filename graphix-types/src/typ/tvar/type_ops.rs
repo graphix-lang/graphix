@@ -293,6 +293,7 @@ impl Type {
                 Some(b) => b.take_row_at(row, lenient, seen),
                 None => match row {
                     Type::TVar(r) if r.cell_addr() == tv.cell_addr() => true,
+                    _ if tv.is_frozen() => false,
                     row if would_cycle_tv(tv, row) => false,
                     row => {
                         if lenient {
@@ -517,9 +518,10 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.drop_bounds(),
-                None => {
+                None if !tv.is_frozen() => {
                     tv.with_cell(|cell| cell.write().above.set([], []));
                 }
+                None => (),
             },
             Type::Fn(ft) => ft.for_each_part(&mut |t, _| t.drop_bounds()),
             t => t.for_each_child(&mut |c| c.drop_bounds()),

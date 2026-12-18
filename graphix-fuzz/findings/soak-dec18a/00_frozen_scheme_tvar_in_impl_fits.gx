@@ -1,0 +1,5 @@
+// expect: reject
+// A frozen stdlib scheme TVar (list::to_array) checked against a trait method
+// signature via fits() must not mutate the frozen template cell during quantify().
+// Found by dec18a (ryouko).
+{ type L<'a> = [`C('a, L<'a>), `N]; trait Ctor { val size: fn(self<'a>) -> i64 }; impl Ctor for L<'_> { let size = list::to_array }; 0 }

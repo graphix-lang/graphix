@@ -131,7 +131,9 @@ impl CallSite {
                 return Err(e);
             }
         }
-        self.prime_bound(ctx, set);
+        if !ctx.control.interrupted() {
+            self.prime_bound(ctx, set);
+        }
         Ok(())
     }
 
@@ -224,7 +226,7 @@ impl CallSite {
                 Self::unregister_fn_params(ctx, params, res.is_ok());
                 res
             })?;
-            if !ctx.fusion.disabled() {
+            if !ctx.fusion.disabled() && !ctx.control.interrupted() {
                 let recorded = ctx.fusion.stats.failed.len();
                 let fused = self.fuse_bound(ctx, f, tail_loops);
                 ctx.fusion.keep_new_failures(recorded);
@@ -414,6 +416,9 @@ impl CallSite {
         let birth = self.step_due;
         let run = |ctx: &mut ExecCtx<'_>| {
             for arg in self.args.values_mut() {
+                if ctx.control.interrupted() {
+                    break;
+                }
                 if arg.stage == ArgStage::Compiled
                     && let Some(node) = &mut arg.node
                 {
@@ -426,6 +431,9 @@ impl CallSite {
                     } else {
                         node.update(ctx).clone()
                     };
+                    if ctx.control.interrupted() {
+                        break;
+                    }
                     let feeds = Feeds::Id(arg.id);
                     if publish_production(ctx, feeds, &tv, QuietAtRoot::Stand) {
                         set.push(arg.id);
@@ -550,6 +558,9 @@ impl CallSite {
 
 impl CallSite {
     fn update_call(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if ctx.control.interrupted() {
+            return self.resident.ride();
+        }
         let woke = self.slept.take();
         let reborn = woke && ctx.event.born();
         if reborn && self.is_fresh() {
@@ -601,6 +612,12 @@ impl CallSite {
             &mut self.fork,
             pass,
         );
+        if ctx.control.interrupted() {
+            for id in set.drain(..) {
+                ctx.event.variables.remove(&id);
+            }
+            return self.resident.ride();
+        }
         // `fnode.update` runs every cycle for its effects; a `Static`
         // callee discards the value.
         let static_callee = matches!(self.callee, Callee::Static { .. });
@@ -613,6 +630,12 @@ impl CallSite {
             let tag = tv.tag();
             (tag, (!static_callee && !tag.is_bottom()).then(|| tv.value_cloned()))
         };
+        if ctx.control.interrupted() {
+            for id in set.drain(..) {
+                ctx.event.variables.remove(&id);
+            }
+            return self.resident.ride();
+        }
         if fnode_tag.is_bottom() && !static_callee {
             if !self.is_retired() && n_given < self.args.len() {
                 let d = update_args_in_order(
@@ -648,6 +671,12 @@ impl CallSite {
         } else {
             fnode_value.is_some_and(|v| self.rebind(ctx, v, &mut set, renew))
         };
+        if ctx.control.interrupted() {
+            for id in set.drain(..) {
+                ctx.event.variables.remove(&id);
+            }
+            return self.resident.ride();
+        }
         if (static_callee || !bound) && n_given < self.args.len() {
             let d = update_args_in_order(
                 ctx,

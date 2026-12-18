@@ -413,6 +413,15 @@ pub(in crate::typ) fn decided_as(cell: &CellWriteGuard<'_>, would: &Type) -> boo
     decided_of(cell.task, "cell", Some(cell.lock.id), || Some(would.clone()))
 }
 
+/// [`decided`] for a frozen template cell that carries no mutable lock.
+pub(in crate::typ) fn decided_frozen(
+    owner: TaskId,
+    cell_id: usize,
+    would: Option<&Type>,
+) -> bool {
+    decided_of(owner, "cell", Some(cell_id), || would.cloned())
+}
+
 fn decided_of(
     owner: TaskId,
     what: &str,

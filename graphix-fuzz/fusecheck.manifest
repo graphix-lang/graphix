@@ -616,6 +616,7 @@
 0	soak-dec16a/03_holds_shared_byref_tuple_union.gx
 0	soak-dec16a/04_place_held_unmade_contravariant_param.gx
 31	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
+0	soak-dec18a/00_frozen_scheme_tvar_in_impl_fits.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx
