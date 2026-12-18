@@ -718,9 +718,9 @@ impl Solving {
             return self
                 .both_elems(env, test, &array, n, &tuples, b, |s, t| elems(s, n, t));
         }
-        if let Some((array, taken, from, n, suffix, tuples)) = elems_open_left(&a_exp) {
-            return self.both_elems(env, test, &array, n, &tuples, b, |s, t| {
-                elems_open(s, taken, from, n, suffix, t)
+        if let Some((array, taken, from, p, s, tuples)) = elems_open_left(&a_exp) {
+            return self.both_elems(env, test, &array, p + s, &tuples, b, |arr, t| {
+                elems_open(arr, taken, from, p, s, t)
             });
         }
         if let Some((whole, payload)) = payload_left(&a_exp) {
@@ -969,10 +969,47 @@ impl Solving {
             return self
                 .less_elems(env, test, &array, n, tuples, b, |s, t| elems(s, n, t));
         }
-        if let Some((array, taken, from, n, suffix, tuples)) = elems_open_left(&a_exp) {
-            return self.less_elems(env, test, &array, n, tuples, b, |s, t| {
-                elems_open(s, taken, from, n, suffix, t)
-            });
+        if let Some((array, taken, from, p, s, tuples)) = elems_open_left(&a_exp) {
+            let min_len = p + s;
+            let missed = self.less(env, test, &array, b);
+            if nothing(&missed) {
+                return Type::Bottom;
+            }
+            let has_longer = from > min_len.saturating_add(1)
+                && !(from <= 64 && ((min_len + 1)..from).all(|k| taken >> k & 1 == 1));
+            if !has_longer {
+                return self.less_elems(
+                    env,
+                    test,
+                    &array,
+                    min_len,
+                    tuples,
+                    b,
+                    |arr, t| elems_open(arr, taken, from, p, s, t),
+                );
+            }
+            let has_min = min_len < 64 && (taken >> min_len) & 1 == 0;
+            if !has_min {
+                return elems_open(&array, taken, from, p, s, tuples);
+            }
+            let rem_min = self.less_elems(
+                env,
+                test,
+                &array,
+                min_len,
+                tuples.clone(),
+                b,
+                |arr, t| elems(arr, min_len, t),
+            );
+            if let Some((_, _, rem_tuples)) = elems_left(&rem_min)
+                && strictly_identical(&rem_tuples, &tuples)
+            {
+                return elems_open(&array, taken, from, p, s, tuples);
+            }
+            return union_of([
+                rem_min,
+                elems_open(&array, taken | (1u64 << min_len), from, p, s, tuples),
+            ]);
         }
         if let Some((whole, payload)) = payload_left(&a_exp) {
             let wrap = |s: &Type| match s {

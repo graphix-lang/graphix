@@ -4,14 +4,16 @@
 usage: select_oracle.py GRAPHIX [N] [SEED]
 
 Generates N selects (default 900) over an array whose element takes two or
-three values, alone or as the second part of a pair with a bool. An arm is
-an exact pattern `[a, b]`, one open at the end `[a, b, ..]`, one open at the
-start `[.., a, b]`, or `_`; an element is a value or `_`. With at most P
+three values, alone, as the second part of a pair with a bool, in a union
+with i64 alongside type-test arms, or with sub-element array type-test arms.
+An arm is an exact pattern `[a, b]`, one open at the end `[a, b, ..]`, one
+open at the start `[.., a, b]`, a type test (`Array<T> as _`,
+`[Array<T>, i64] as a`), or `_`; an element is a value or `_`. With at most P
 elements tested at either end and exact patterns of at most C, an array of
-P + P elements or more is matched by its first P and last P elements alone,
-so enumerating the arrays up to max(2P, C) + 1 elements decides whether the
-arms cover every array and which arms nothing reaches. The check must refuse
-exactly the selects that miss a case or hold a dead arm.
+P + P elements or more is matched by its first P and last P elements alone
+(and an array of length >= K + 1 can contain every element value for
+sub-element type tests), so enumerating arrays up to max(2P, C, K) + 1
+decides exhaustiveness, dead arms, and binder soundness.
 
 Prints the count of each outcome and exits 1 if any verdict differs.
 """
@@ -25,7 +27,7 @@ class Domain:
     def __init__(self, k, ps, cl):
         self.k, self.ps, self.cl = k, ps, cl
         vals = tuple(range(k))
-        top = max(2 * ps, cl) + 1
+        top = max(2 * ps, cl, k) + 1
         self.arrays = [a for n in range(top + 1)
                        for a in itertools.product(vals, repeat=n)]
         self.pool = (
@@ -35,10 +37,17 @@ class Domain:
                for es in itertools.product(vals, repeat=n)]
             + [("exact", es) for n in range(cl + 1)
                for es in itertools.product(vals, repeat=n)])
+        self.subsets = [
+            s for r in range(1, k)
+            for s in itertools.combinations(vals, r)
+        ]
 
     def universe(self, shape):
-        heads = (0, 1) if shape == "pair" else (0,)
-        return [(h, a) for h in heads for a in self.arrays]
+        if shape == "pair":
+            return [(h, a) for h in (0, 1) for a in self.arrays]
+        if shape in ("union_test", "sub_union_test"):
+            return [("int", None)] + [("arr", a) for a in self.arrays]
+        return [(0, a) for a in self.arrays]
 
 
 def elem_matches(p, v):
@@ -51,6 +60,10 @@ def array_matches(pat, a):
         return True
     if kind == "exact":
         return len(a) == len(es) and all(map(elem_matches, es, a))
+    if kind == "type_arr":
+        return True
+    if kind == "type_sub":
+        return all(v in es for v in a)
     if len(a) < len(es):
         return False
     part = a[:len(es)] if kind == "prefix" else a[len(a) - len(es):]
@@ -58,16 +71,30 @@ def array_matches(pat, a):
 
 
 def arm_matches(arm, val):
-    return elem_matches(arm[0], val[0]) and array_matches(arm[1], val[1])
+    head, pat = arm
+    if head == "int":
+        return val[0] == "int"
+    if head == "union_full" or head == "union_full_add":
+        return True
+    if head == "union_sub" or head == "union_sub_add":
+        return val[0] == "int" or all(v in pat[1] for v in val[1])
+    if head == "arr_only":
+        return val[0] == "arr" and array_matches(pat, val[1])
+    if head == "any_val":
+        return True
+    return elem_matches(head, val[0]) and array_matches(pat, val[1])
 
 
 def truth(dom, shape, arms):
-    left, dead = set(dom.universe(shape)), False
+    left, dead, bad_add = set(dom.universe(shape)), False, False
     for arm in arms:
         hit = {v for v in left if arm_matches(arm, v)}
         dead |= not hit
+        if arm[0] in ("union_full_add", "union_sub_add"):
+            if any(v[0] == "arr" for v in hit):
+                bad_add = True
         left -= hit
-    return not left, dead
+    return not left, dead, bad_add
 
 
 def random_arm(r, dom, shape):
@@ -79,6 +106,29 @@ def random_arm(r, dom, shape):
         arr = ("suffix", tuple(elem() for _ in range(r.randint(1, dom.ps))))
     else:
         arr = ("exact", tuple(elem() for _ in range(r.randint(0, dom.cl))))
+    if shape == "sub_test":
+        if r.random() < 0.30:
+            arr = ("type_sub", r.choice(dom.subsets))
+        return (None, arr)
+    if shape == "union_test":
+        u = r.random()
+        if u < 0.22:
+            return ("union_full_add" if r.random() < 0.6 else "union_full", ("any", ()))
+        if u < 0.38:
+            return ("arr_only", ("type_arr", ()))
+        if u < 0.50:
+            return ("int", ("any", ()))
+        return ("arr_only", arr)
+    if shape == "sub_union_test":
+        u = r.random()
+        if u < 0.28:
+            sub = r.choice(dom.subsets)
+            return ("union_sub_add" if r.random() < 0.6 else "union_sub", ("type_sub", sub))
+        if u < 0.44:
+            return ("arr_only", ("type_sub", r.choice(dom.subsets)))
+        if u < 0.54:
+            return ("int", ("any", ()))
+        return ("arr_only", arr)
     if shape != "pair":
         return (None, arr)
     if r.random() < 0.15:
@@ -92,8 +142,26 @@ def complete(r, dom, shape, arms):
     left = set(dom.universe(shape))
     for arm in arms:
         left -= {v for v in left if arm_matches(arm, v)}
-    heads = (0, 1, None) if shape == "pair" else (None,)
-    cands = [(h, p) for h in heads for p in dom.pool]
+    if shape == "pair":
+        cands = [(h, p) for h in (0, 1, None) for p in dom.pool]
+    elif shape == "sub_test":
+        cands = [(None, p) for p in dom.pool] + [(None, ("type_sub", s)) for s in dom.subsets]
+    elif shape == "union_test":
+        cands = (
+            [("arr_only", p) for p in dom.pool]
+            + [("arr_only", ("type_arr", ())), ("int", ("any", ())),
+               ("union_full", ("any", ())), ("union_full_add", ("any", ()))]
+        )
+    elif shape == "sub_union_test":
+        cands = (
+            [("arr_only", p) for p in dom.pool]
+            + [("arr_only", ("type_sub", s)) for s in dom.subsets]
+            + [("int", ("any", ()))]
+            + [("union_sub", ("type_sub", s)) for s in dom.subsets]
+            + [("union_sub_add", ("type_sub", s)) for s in dom.subsets]
+        )
+    else:
+        cands = [(None, p) for p in dom.pool]
     while left and len(arms) < 14:
         r.shuffle(cands)
         best = None
@@ -105,40 +173,77 @@ def complete(r, dom, shape, arms):
             arms.append(best[1])
             left -= {v for v in left if arm_matches(best[1], v)}
     if left:
-        arms.append((None, ("any", ())))
+        if shape in ("union_test", "sub_union_test"):
+            arms.append(("any_val", ("any", ())))
+        else:
+            arms.append((None, ("any", ())))
     return arms
 
 
 def show(dom, shape, arms):
-    names = ("`A", "`B", "`C") if shape == "variant" else ("false", "true", "null")
+    use_variants = shape in ("variant", "sub_test", "sub_union_test")
+    names = ("`A", "`B", "`C") if use_variants else ("false", "true", "null")
     elem = lambda p, ns: "_" if p is None else ns[p]
+    el = "bool" if dom.k == 2 else "[bool, null]"
+    vt = "[`A, `B]" if dom.k == 2 else "[`A, `B, `C]"
+
+    def sub_ty(es):
+        if len(es) == 1:
+            return names[es[0]]
+        return "[" + ", ".join(names[v] for v in es) + "]"
 
     def array(pat):
         kind, es = pat
         if kind == "any":
             return "_"
+        if kind == "type_arr":
+            return f"Array<{el}> as _"
+        if kind == "type_sub":
+            return f"Array<{sub_ty(es)}> as _"
         body = ", ".join(elem(p, names) for p in es)
         return {"exact": f"[{body}]", "prefix": f"[{body}, ..]",
                 "suffix": f"[.., {body}]"}[kind]
 
     out = []
     for i, (head, arr) in enumerate(arms):
-        if shape != "pair":
-            pat = array(arr)
+        if shape in ("union_test", "sub_union_test"):
+            if head == "any_val":
+                out.append(f"_ => {i}")
+            elif head == "int":
+                out.append(f"i64 as _ => {i}")
+            elif head == "union_full":
+                out.append(f"[Array<{el}>, i64] as _ => {i}")
+            elif head == "union_full_add":
+                out.append(f"[Array<{el}>, i64] as a => a + 1")
+            elif head == "union_sub":
+                out.append(f"[Array<{sub_ty(arr[1])}>, i64] as _ => {i}")
+            elif head == "union_sub_add":
+                out.append(f"[Array<{sub_ty(arr[1])}>, i64] as a => a + 1")
+            else:
+                out.append(f"{array(arr)} => {i}")
+        elif shape != "pair":
+            out.append(f"{array(arr)} => {i}")
         elif head is None and arr[0] == "any" and i == len(arms) - 1:
-            pat = "_"
+            out.append(f"_ => {i}")
         else:
             pat = f"({elem(head, ('false', 'true'))}, {array(arr)})"
-        out.append(f"{pat} => {i}")
-    el = "bool" if dom.k == 2 else "[bool, null]"
-    vt = "[`A, `B]" if dom.k == 2 else "[`A, `B, `C]"
-    ty = {"plain": f"Array<{el}>", "variant": f"Array<{vt}>",
-          "pair": f"(bool, Array<{el}>)"}[shape]
+            out.append(f"{pat} => {i}")
+    ty = {
+        "plain": f"Array<{el}>",
+        "variant": f"Array<{vt}>",
+        "pair": f"(bool, Array<{el}>)",
+        "union_test": f"[Array<{el}>, i64]",
+        "sub_test": f"Array<{vt}>",
+        "sub_union_test": f"[Array<{vt}>, i64]",
+    }[shape]
     return f"|x: {ty}| select x {{ {', '.join(out)} }}"
 
 
 def generate(r, dom):
-    shape = r.choice(["plain", "plain", "variant", "pair", "pair"])
+    shape = r.choice([
+        "plain", "variant", "pair", "pair",
+        "union_test", "sub_test", "sub_union_test",
+    ])
     base = [random_arm(r, dom, shape) for _ in range(r.randint(1, 4))]
     mode = r.random()
     if mode < 0.80:
@@ -148,8 +253,9 @@ def generate(r, dom):
         if r.random() < 0.3:
             r.shuffle(arms)
     else:
-        arms = base + ([(None, ("any", ()))] if r.random() < 0.3 else [])
-    return show(dom, shape, arms), truth(dom, shape, arms)
+        tail = ("any_val", ("any", ())) if shape in ("union_test", "sub_union_test") else (None, ("any", ()))
+        arms = base + ([tail] if r.random() < 0.3 else [])
+    return shape, show(dom, shape, arms), truth(dom, shape, arms)
 
 
 def check(binary, path):
@@ -166,29 +272,51 @@ def main():
     tmp = tempfile.mkdtemp()
     cases = []
     for i in range(n):
-        prog, (covers, dead) = generate(r, domains[i % len(domains)])
+        shape, prog, (covers, dead, bad_add) = generate(r, domains[i % len(domains)])
         path = os.path.join(tmp, f"p{i}.gx")
         with open(path, "w") as f:
             f.write(prog + "\n")
-        cases.append((prog, covers, dead, path))
+        cases.append((shape, prog, covers, dead, bad_add, path))
     with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 2)) as ex:
-        results = list(ex.map(lambda c: check(binary, c[3]), cases))
+        results = list(ex.map(lambda c: check(binary, c[5]), cases))
     counts, wrong = {}, []
-    for (prog, covers, dead, _), (ok, msg) in zip(cases, results):
-        want = "ok" if covers and not dead else "missing" if not covers else "dead"
+    for (shape, prog, covers, dead, bad_add, _), (ok, msg) in zip(cases, results):
         said = ("ok" if ok else "missing" if "missing match cases" in msg
-                else "dead" if "will never match" in msg else "other")
-        # a select that both misses a case and holds a dead arm may be
-        # refused for either
-        good = said == want or (not covers and dead and said == "dead")
-        key = f"{'agree' if good else 'DIFFER'}: oracle {want}, check {said}"
+                else "dead" if "will never match" in msg
+                else "type" if "does not contain" in msg else "other")
+        exact_shape = shape in ("plain", "variant", "pair", "union_test")
+        if exact_shape:
+            want = ("type" if bad_add else "ok" if covers and not dead
+                    else "missing" if not covers else "dead")
+            # a select with multiple errors may report any of them
+            errs = set()
+            if bad_add:
+                errs.add("type")
+            if not covers:
+                errs.add("missing")
+            if dead:
+                errs.add("dead")
+            good = (said == "ok") if not errs else (said in errs)
+        else:
+            # sub-element array tests over-approximate Array<T> \ Array<S> = Array<T>:
+            # check soundness (never accept non-exhaustive or bad_add; never falsely
+            # flag a reachable arm dead; never produce an unexpected error)
+            want = ("type" if bad_add else "ok" if covers and not dead
+                    else "missing" if not covers else "dead")
+            if bad_add or not covers:
+                good = said not in ("ok", "other")
+            elif not dead:
+                good = said in ("ok", "missing", "type")
+            else:
+                good = said in ("ok", "missing", "dead", "type")
+        key = f"{'agree' if good else 'DIFFER'}: {shape} oracle {want}, check {said}"
         counts[key] = counts.get(key, 0) + 1
         if not good:
-            wrong.append((prog, key))
+            wrong.append((prog, key, msg.strip()))
     for key in sorted(counts):
         print(f"{counts[key]:6}  {key}")
-    for prog, key in wrong[:20]:
-        print(f"\n{key}\n  {prog}")
+    for prog, key, msg in wrong[:20]:
+        print(f"\n{key}\n  {prog}\n  -> {msg}")
     print(f"{n} selects, {len(wrong)} differ")
     sys.exit(1 if wrong else 0)
 

@@ -1261,15 +1261,38 @@ impl Solving {
                                         rests.push(elems(&array, k, r.rest));
                                     }
                                 }
-                            } else if opts.need_rest {
-                                rests.push(elems_open(
-                                    &array,
-                                    taken,
-                                    overlap_end,
-                                    p,
-                                    s,
-                                    tuples.clone(),
-                                ));
+                            } else {
+                                let rs: SmallVec<[Result<Routed>; 4]> = ps
+                                    .iter()
+                                    .map(|p| {
+                                        self.route_memo(
+                                            env,
+                                            p,
+                                            &e,
+                                            RouteOpts { need_rest: false, ..opts },
+                                            active.as_deref_mut(),
+                                        )
+                                    })
+                                    .collect();
+                                if !rs
+                                    .iter()
+                                    .any(|r| matches!(r, Ok(r) if nothing(&r.part)))
+                                {
+                                    for r in rs {
+                                        binds.extend(r?.binds);
+                                    }
+                                    matched = true;
+                                }
+                                if opts.need_rest {
+                                    rests.push(elems_open(
+                                        &array,
+                                        taken,
+                                        overlap_end,
+                                        p,
+                                        s,
+                                        tuples.clone(),
+                                    ));
+                                }
                             }
                         }
                         let disjoint_live = new_min < from

@@ -20407,3 +20407,99 @@ run!(
     refused("too many arguments");
     FuseExpect::None
 );
+
+run!(
+    suffix_open_array_followed_by_union_type_test_refuses_unsound_use,
+    r#"|x: [Array<bool>, i64]| select x {
+    [] => 0,
+    [.., true] => 1,
+    [Array<bool>, i64] as a => a + 1,
+    _ => 2
+}"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+run!(
+    suffix_open_array_followed_by_union_type_test_runtime,
+    r#"{
+    let f = |x: [Array<bool>, i64]| select x {
+        [] => 0,
+        [.., true] => 1,
+        [Array<bool>, i64] as a => select a {
+            Array<bool> as xs => array::len(xs) + 10,
+            i64 as n => n + 100
+        }
+    };
+    (f([]), f([true]), f([false]), f([true, false]), f(7))
+}"#,
+    prints("[i64:0, i64:1, i64:11, i64:12, i64:107]");
+    FuseExpect::Jit
+);
+
+run!(
+    suffix_open_array_followed_by_array_type_test_exhaustive,
+    r#"{
+    let f = |x: Array<bool>| select x {
+        [] => 0,
+        [.., true] => 1,
+        Array<bool> as a => array::len(a) + 10
+    };
+    (f([]), f([true]), f([false]), f([false, false]))
+}"#,
+    prints("[i64:0, i64:1, i64:11, i64:12]");
+    FuseExpect::Jit
+);
+
+run!(
+    prefix_and_suffix_open_array_followed_by_union_type_test_refused,
+    r#"|x: [Array<bool>, i64]| select x {
+    [] => 0,
+    [true, ..] => 1,
+    [.., true] => 2,
+    [Array<bool>, i64] as a => a + 1
+}"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+run!(
+    open_array_followed_by_sub_element_type_test_refused_non_exhaustive,
+    r#"|x: Array<[`A, `B]>| select x {
+    [] => 0,
+    [`A, ..] => 1,
+    Array<`B> as _ => 2
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    open_array_followed_by_sub_element_type_test_and_longer_arm_runtime,
+    r#"{
+    let f = |x: Array<[`A, `B]>| select x {
+        [] => 0,
+        [`A, ..] => 1,
+        Array<`B> as _ => 2,
+        [`B, _, ..] => 3
+    };
+    (f([]), f([`A]), f([`B]), f([`B, `B]), f([`B, `A]))
+}"#,
+    prints("[i64:0, i64:1, i64:2, i64:2, i64:3]");
+    FuseExpect::Jit
+);
+
+run!(
+    open_array_single_length_left_sub_element_type_test_exhaustive,
+    r#"{
+    let f = |x: Array<[`A, `B]>| select x {
+        [_, _, ..] => 0,
+        [] => 1,
+        [`A, ..] => 2,
+        Array<`B> as _ => 3
+    };
+    (f([]), f([`A]), f([`B]), f([`B, `A]))
+}"#,
+    prints("[i64:1, i64:2, i64:3, i64:0]");
+    FuseExpect::Jit
+);

@@ -1320,3 +1320,104 @@ fn open_array_select_handles_longer_first_and_opposite_ends() {
         "expected [false, .., false] in missing case: {err}"
     );
 }
+
+#[test]
+fn elems_open_type_test_narrowing_soundness() {
+    let (env, _) = typed(&[], "null");
+    let arr_bool = parsed(&env, "Array<bool>");
+    let arr_bool_or_i64 = parsed(&env, "[Array<bool>, i64]");
+    let arr_ab = parsed(&env, "Array<[`A, `B]>");
+    let arr_b = parsed(&env, "Array<`B>");
+    let p_true = || Pat::Variant(None, TRUE.clone(), vec![]);
+    let p_a = || Pat::Variant(None, ArcStr::from("A"), vec![]);
+    let prefix = |elems: Vec<Pat>| Arm {
+        pat: Pat::ElemsPrefix { all: None, list: false, elems, tail: None },
+        guarded: false,
+    };
+    let suffix = |elems: Vec<Pat>| Arm {
+        pat: Pat::ElemsSuffix { all: None, list: false, head: None, elems },
+        guarded: false,
+    };
+    let exact = |elems: Vec<Pat>| Arm {
+        pat: Pat::Elems { all: None, list: false, elems, open: None },
+        guarded: false,
+    };
+
+    // Suffix open pattern followed by a union type test must preserve the
+    // array remainder in the binder (not drop it by building a 0-tuple).
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    let (a, ta) = var("a");
+    s.track(&x);
+    s.track(&a);
+    let id = s.select(
+        vec![
+            exact(vec![]),
+            suffix(vec![p_true()]),
+            Arm {
+                pat: Pat::Test(
+                    arr_bool_or_i64.clone(),
+                    Box::new(Pat::Any(Some(a.clone()))),
+                ),
+                guarded: false,
+            },
+        ],
+        arcstr::ArcStr::from("suffix_union_test"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &arr_bool_or_i64, &tx).unwrap();
+    s.finish(&env).unwrap();
+    assert!(
+        ta.contains(&env, &arr_bool).unwrap(),
+        "arm binder must include Array<bool>, got {ta}"
+    );
+    assert!(
+        ta.contains(&env, &parsed(&env, "i64")).unwrap(),
+        "arm binder must include i64, got {ta}"
+    );
+
+    // Open prefix followed by a proper-subset array type test cannot exhaust
+    // arrays with untracked middle elements (e.g. [`B, `A]).
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let id = s.select(
+        vec![
+            exact(vec![]),
+            prefix(vec![p_a()]),
+            Arm {
+                pat: Pat::Test(arr_b.clone(), Box::new(Pat::Any(None))),
+                guarded: false,
+            },
+        ],
+        arcstr::ArcStr::from("open_sub_elem_not_exhaustive"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    let err = s
+        .constrain(&env, &arr_ab, &tx)
+        .and_then(|()| s.finish(&env))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("missing match cases"),
+        "expected missing match cases for [`B, `A], got: {err}"
+    );
+
+    // When only length min_len remains, a proper-subset array type test does
+    // exhaust that length because there are no untracked middle elements.
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let id = s.select(
+        vec![
+            prefix(vec![Pat::Any(None), Pat::Any(None)]),
+            exact(vec![]),
+            prefix(vec![p_a()]),
+            Arm { pat: Pat::Test(arr_b, Box::new(Pat::Any(None))), guarded: false },
+        ],
+        arcstr::ArcStr::from("open_single_len_sub_elem_exhaustive"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &arr_ab, &tx).unwrap();
+    s.finish(&env).unwrap();
+}
