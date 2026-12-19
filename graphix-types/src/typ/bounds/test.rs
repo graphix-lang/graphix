@@ -596,7 +596,7 @@ fn waiting_select_pattern_bindings_quantify_for_each_instance() {
         ],
         ArcStr::from("here"),
     );
-    let pair = Type::Tuple(crate::GcSlice::from_iter([tp.clone(), parsed(&env, "i64")]));
+    let pair = Type::Tuple(crate::TypSlice::from_iter([tp.clone(), parsed(&env, "i64")]));
     s.watch(&env, &pair, Use::Select(id)).unwrap();
     s.constrain(&env, &tr, &tout).unwrap();
     let f = over(&env, "fn(p: 'p) -> 'out", &[("p", &tp), ("out", &tout)]);
@@ -690,11 +690,11 @@ fn extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance() 
         let (_, ta) = rigid_at("a", 1, []);
         let abs = Type::Abstract {
             id: crate::typ::AbstractId::of(&crate::expr::ModPath::root(), "Box"),
-            params: crate::GcSlice::from_iter([ta.clone()]),
+            params: crate::TypSlice::from_iter([ta.clone()]),
         };
         assert!(s.constrain(&env, &abs, &t_outer).is_err());
         let (_, tc) = rigid_at("c", 1, []);
-        let app = Type::App(crate::Gc::new(tc), crate::Gc::new(ta));
+        let app = Type::App(crate::TypArc::new(tc), crate::TypArc::new(ta));
         assert!(s.constrain(&env, &app, &t_outer).is_err());
     }
     // Covariant walked typedef Maybe<'a> still extrudes covariantly (no false refusal).
@@ -730,13 +730,13 @@ fn below_union_and_set_below_set_match_primitive_map() {
     let (b, tb) = var("b");
     s.track(&b);
     let lhs =
-        Type::Set(crate::GcSlice::from_iter([map_concrete.clone(), i64_ty.clone()]));
-    let rhs = Type::Set(crate::GcSlice::from_iter([map_prim.clone(), tb.clone()]));
+        Type::Set(crate::TypSlice::from_iter([map_concrete.clone(), i64_ty.clone()]));
+    let rhs = Type::Set(crate::TypSlice::from_iter([map_prim.clone(), tb.clone()]));
     s.constrain(&env, &lhs, &rhs).unwrap();
     s.constrain(
         &env,
         &map_concrete,
-        &Type::Set(crate::GcSlice::from_iter([map_prim, i64_ty.clone()])),
+        &Type::Set(crate::TypSlice::from_iter([map_prim, i64_ty.clone()])),
     )
     .unwrap();
     s.finish(&env).unwrap();
@@ -938,7 +938,7 @@ fn standing_whole_memoizes_deep_dag() {
     for i in 1..=30 {
         let (v, tv) = var(&format!("c{i}"));
         let pair =
-            Type::Tuple(crate::GcSlice::from_iter([prev_t.clone(), prev_t.clone()]));
+            Type::Tuple(crate::TypSlice::from_iter([prev_t.clone(), prev_t.clone()]));
         s.constrain(&env, &pair, &tv).unwrap();
         prev_v = v;
         prev_t = tv;
@@ -963,7 +963,7 @@ fn iterative_reach_and_extrude_handle_deep_chains() {
                 let (v, tv) = var_at(&format!("a{i}"), 1);
                 s.track(&v);
                 let pair =
-                    Type::Tuple(crate::GcSlice::from_iter([prev, parsed(&env, "i64")]));
+                    Type::Tuple(crate::TypSlice::from_iter([prev, parsed(&env, "i64")]));
                 s.constrain(&env, &pair, &tv).unwrap();
                 prev = tv;
             }
@@ -982,7 +982,7 @@ fn iterative_reach_and_extrude_handle_deep_chains() {
                 let (v, tv) = var_at(&format!("b{i}"), 1);
                 s2.track(&v);
                 let pair =
-                    Type::Tuple(crate::GcSlice::from_iter([cur, parsed(&env, "i64")]));
+                    Type::Tuple(crate::TypSlice::from_iter([cur, parsed(&env, "i64")]));
                 s2.constrain(&env, &pair, &tv).unwrap();
                 cur = tv;
             }

@@ -1,7 +1,7 @@
 use super::super::{Solving, alike, deep, map_cells, rep, union_of};
 use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     expr::WrittenAt,
     stack::ensure_sufficient,
@@ -950,7 +950,7 @@ impl Solving {
                         if made.params.is_empty() {
                             let whole = Rem::Plain(Type::Abstract {
                                 id: *id,
-                                params: GcSlice::from([]),
+                                params: TypSlice::from([]),
                             });
                             Ok(Routed {
                                 binds: named(all, &whole, r.binds),
@@ -1088,7 +1088,7 @@ impl Solving {
                 let r = self.route_memo(
                     env,
                     pat,
-                    &Rem::Plain(Type::Array(Gc::new(Type::Any))),
+                    &Rem::Plain(Type::Array(TypArc::new(Type::Any))),
                     opts,
                     memo,
                 )?;
@@ -1105,7 +1105,7 @@ impl Solving {
                 | Pat::ElemsSuffix { list, .. },
                 Rem::Plain(Type::Any),
             ) => {
-                let e = Gc::new(Type::Any);
+                let e = TypArc::new(Type::Any);
                 let r = self.route_memo(
                     env,
                     pat,

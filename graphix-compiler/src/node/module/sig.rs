@@ -1,7 +1,7 @@
 use super::uses::{compile_use_items, items_bound_names, items_lead_segments, use_glob};
 use crate::{
-    BindId, CompileCtx, Gc, GcSlice, LambdaId, Node, PrintFlag, Scope, SourcePosition,
-    Update,
+    BindId, CompileCtx, LambdaId, Node, PrintFlag, Scope, SourcePosition, TypArc,
+    TypSlice, Update,
     env::{
         Env, Glob, ImplDef, Lexical, Map, Redeclared, TraitDef, TypeDef, TypeName,
         scope_params,
@@ -343,7 +343,7 @@ fn bind_sig_item(
             let bscope = scope.append_block("impl", item as u64);
             let mut methods: Map<CompactString, BindId> = Map::new();
             for d in trait_def.methods.iter() {
-                let typ = Type::Fn(Gc::new(method_sig_at(&d.typ, &target)));
+                let typ = Type::Fn(TypArc::new(method_sig_at(&d.typ, &target)));
                 let bind = ctx.env.bind_variable(
                     &bscope.lexical,
                     &d.name,
@@ -443,7 +443,7 @@ fn head_sig(im: &ImplDef) -> FnType {
 /// [`head_sig`] of a head `impl<params> .. for target`.
 fn impl_sig(target: &Type, params: &[crate::typ::SchemeRef]) -> FnType {
     FnType {
-        args: GcSlice::from_iter([FnArgType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: None },
             typ: target.clone(),
         }]),
@@ -454,17 +454,17 @@ fn impl_sig(target: &Type, params: &[crate::typ::SchemeRef]) -> FnType {
 
 fn type_addr(t: &Type) -> Option<usize> {
     match t {
-        Type::Ref(a) => Some(Gc::as_ptr(a) as usize),
-        Type::Fn(a) => Some(Gc::as_ptr(a) as usize),
+        Type::Ref(a) => Some(TypArc::as_ptr(a) as usize),
+        Type::Fn(a) => Some(TypArc::as_ptr(a) as usize),
         Type::Set(a) | Type::Tuple(a) | Type::Variant(_, a, _) => {
             Some(a.as_ptr() as usize)
         }
         Type::Struct(a) => Some(a.as_ptr() as usize),
         Type::Array(a) | Type::List(a) | Type::Error(a) | Type::ByRef(_, a) => {
-            Some(Gc::as_ptr(a) as usize)
+            Some(TypArc::as_ptr(a) as usize)
         }
-        Type::Map(a) => Some(Gc::as_ptr(a) as usize),
-        Type::App(a, _) => Some(Gc::as_ptr(a) as usize),
+        Type::Map(a) => Some(TypArc::as_ptr(a) as usize),
+        Type::App(a, _) => Some(TypArc::as_ptr(a) as usize),
         Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
         Type::Rigid(r) => Some(r.slot_addr()),
@@ -1020,8 +1020,10 @@ fn check_impl_head(
     declared: &FnType,
     implemented: &ImplDef,
 ) -> Result<()> {
-    let (declared, implemented_sig) =
-        (Type::Fn(Gc::new(declared.clone())), Type::Fn(Gc::new(head_sig(implemented))));
+    let (declared, implemented_sig) = (
+        Type::Fn(TypArc::new(declared.clone())),
+        Type::Fn(TypArc::new(head_sig(implemented))),
+    );
     if declared.same_up_to_renaming(env, &implemented_sig) {
         return Ok(());
     }

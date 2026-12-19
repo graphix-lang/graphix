@@ -12,7 +12,7 @@
 //! value is written bare, so no abstract type carries a tag there.
 
 use crate::{
-    GcSlice,
+    TypSlice,
     env::Env,
     typ::{AbstractId, Typ, Type},
 };
@@ -191,7 +191,7 @@ impl<'a> Walk<'a> {
         &mut self,
         named: Named,
         read_by: Option<ArcStr>,
-        params: &GcSlice<Type>,
+        params: &TypSlice<Type>,
         body: Type,
     ) -> Result<(), TextRefusal> {
         let params = Type::cow_slice(params, |p| p.detach_open_refs(Some(self.env)))
@@ -301,7 +301,7 @@ impl<'a> Walk<'a> {
         &mut self,
         t: &Type,
         id: AbstractId,
-        params: &GcSlice<Type>,
+        params: &TypSlice<Type>,
     ) -> Result<(), TextRefusal> {
         let Some(rep) = self.env.abstract_reps.get(&id) else { return Ok(()) };
         let body = rep.instantiate_with(params);

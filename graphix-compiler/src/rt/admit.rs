@@ -7,7 +7,7 @@
 //! both the runtime `Keep` metadata and (when available) the static source type.
 
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     abstract_value::GxAbstract,
     env::Env,
     list,
@@ -36,7 +36,7 @@ enum Met {
 
 #[derive(Default)]
 struct AdmitHist {
-    expanded: LPooled<AHashMap<RefKey, (GcSlice<Type>, Option<Type>)>>,
+    expanded: LPooled<AHashMap<RefKey, (TypSlice<Type>, Option<Type>)>>,
     met: LPooled<AHashMap<(RefKey, usize, u64), Met>>,
     cuts: usize,
     next_src_id: u64,
@@ -123,10 +123,10 @@ fn admits_fn(env: &Env, expected_ft: &FnType, lb: &LambdaDef) -> bool {
     let _level = AtLevel::enter(Level::TOP);
     let mut check = bounds::Check::begin();
     let (expected, _) =
-        Type::Fn(Gc::new(expected_ft.clone())).snapshot().skolemize_quant(Level::TOP);
+        Type::Fn(TypArc::new(expected_ft.clone())).snapshot().skolemize_quant(Level::TOP);
     let inst = lb.sig().instantiate(current_level());
     expected
-        .check_contains(env, &Type::Fn(Gc::new(inst)))
+        .check_contains(env, &Type::Fn(TypArc::new(inst)))
         .and_then(|()| check.end(env))
         .is_ok()
 }
@@ -178,7 +178,7 @@ fn combine_src(parts: &mut SmallVec<[Type; 2]>) -> Option<Cow<'static, Type>> {
     match parts.len() {
         0 => Some(Cow::Owned(Type::Bottom)),
         1 => Some(Cow::Owned(parts.pop().unwrap())),
-        _ => Some(Cow::Owned(Type::Set(GcSlice::from_iter(parts.drain(..))))),
+        _ => Some(Cow::Owned(Type::Set(TypSlice::from_iter(parts.drain(..))))),
     }
 }
 
@@ -543,7 +543,7 @@ fn admits_inner(
             let Some((actual_mut, actual_inner)) = reference::ref_type(v) else {
                 return false;
             };
-            let actual = Type::ByRef(actual_mut, Gc::new(actual_inner.clone()));
+            let actual = Type::ByRef(actual_mut, TypArc::new(actual_inner.clone()));
             let rigid_sub = matches!(expected_mut, Mutability::Mut);
             if !types_subtyped_strict(env, target, &actual, rigid_sub) {
                 return false;

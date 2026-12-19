@@ -1,5 +1,5 @@
 use crate::{
-    GcSlice, PrintFlag,
+    PrintFlag, TypSlice,
     env::Env,
     expr::{AbstractOf, Apart, ManyMembers, Origin, StructurePattern},
     format_with_flags,
@@ -443,7 +443,7 @@ fn rigid_written(
         [] => t,
         _ if held.len() == members.len() => t,
         [m] => m.clone(),
-        _ => Type::Set(GcSlice::from_iter(held)),
+        _ => Type::Set(TypSlice::from_iter(held)),
     };
     Some(abstract_parts_held(env, ids, pat, &t))
 }
@@ -458,7 +458,7 @@ fn abstract_parts_held(
     t: &Type,
 ) -> Type {
     use StructurePattern as P;
-    let parts = |ps: &[StructurePattern], ts: &[Type]| -> GcSlice<Type> {
+    let parts = |ps: &[StructurePattern], ts: &[Type]| -> TypSlice<Type> {
         ps.iter()
             .zip(ts.iter())
             .map(|(p, t)| abstract_parts_held(env, ids, p, t))

@@ -1,11 +1,11 @@
 use crate::{
-    AddrMap, AddrSet, Gc, GcSlice, LambdaId, PRINT_FLAGS, PrintFlag,
+    AddrMap, AddrSet, HasTypeFlags, LambdaId, PRINT_FLAGS, PrintFlag, TypArc, TypSlice,
+    TypeFlags,
     env::Env,
     expr::{
         ModPath,
         print::{PrettyBuf, PrettyDisplay},
     },
-    gc::Trace,
     image,
     typ::{
         Mutability, TVar, TVarsSeen, Type, bounds, key_text,
@@ -42,7 +42,7 @@ use triomphe::Arc;
 /// call-site key. A labeled argument a call may leave out has a
 /// `default`: the type of the value a call that leaves it out passes in
 /// its place, as if the caller had written it. It is part of the type.
-#[derive(Debug, Clone, Pack, Trace)]
+#[derive(Debug, Clone, Pack)]
 #[pack(unwrapped)]
 pub enum FnArgKind {
     Positional { name: Option<ArcStr> },
@@ -59,7 +59,7 @@ pub(crate) enum Polarity {
 }
 
 /// The type of what a call that leaves a label out passes.
-#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
+#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[pack(unwrapped)]
 pub enum DefaultType {
     /// The parameter's own: a written `?#d: T`.
@@ -280,11 +280,22 @@ impl Hash for FnArgKind {
     }
 }
 
-#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
+#[derive(Debug, Clone, Pack, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[pack(unwrapped)]
 pub struct FnArgType {
     pub kind: FnArgKind,
     pub typ: Type,
+}
+
+impl HasTypeFlags for FnArgType {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        let mut f = self.typ.type_flags();
+        if let Some(DefaultType::Of(d)) = self.kind.default() {
+            f |= d.type_flags();
+        }
+        f
+    }
 }
 
 impl FnArgType {
@@ -370,9 +381,9 @@ impl LambdaIds {
 /// A function signature. Constraints live only in the tvar cells: a
 /// quantifier like `fn<'a: Number>` seeds `'a`'s cell conjunction, and
 /// [`FnType::constraint_view`] derives the listing from reachable cells.
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub struct FnType {
-    pub args: GcSlice<FnArgType>,
+    pub args: TypSlice<FnArgType>,
     pub vargs: Option<Type>,
     pub rtype: Type,
     pub throws: Type,
@@ -380,15 +391,20 @@ pub struct FnType {
     /// The quantifier names the `fn<...>` header declared, in source
     /// order. They decide which variables a call freshens or holds rigid,
     /// and which conjuncts `constraint_view`, and so Eq and Ord, see.
-    #[trace(ignore)]
     pub quantifiers: Arc<[ArcStr]>,
     /// Declared bounds `(quantifier_name, bound_type)` carried on syntactic
     /// signatures (parsed AST). Empty on compiled solver signatures where
     /// bounds live in `TVar` cells.
-    pub bounds: GcSlice<(ArcStr, Type)>,
+    pub bounds: TypSlice<(ArcStr, Type)>,
     /// Every LambdaId this type might represent.
-    #[trace(ignore)]
     pub lambda_ids: LambdaIds,
+}
+
+impl HasTypeFlags for FnType {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        FnType::type_flags(self)
+    }
 }
 
 /// Signature vars in their deterministic order, by (name, TVarId):
@@ -419,7 +435,7 @@ thread_local! {
     /// signature it pins, so a walk collects each signature's once rather
     /// than once per signature above it. A cell's handle follows its
     /// aliases, so an entry stands while the parse aliases.
-    static POSITIONS: RefCell<AddrMap<(Gc<FnType>, Vec<(ArcStr, QuantVar)>)>> =
+    static POSITIONS: RefCell<AddrMap<(TypArc<FnType>, Vec<(ArcStr, QuantVar)>)>> =
         RefCell::new(AddrMap::default());
     /// For the outermost `for_each_part` call: what each nested quantified
     /// signature holds from outside itself, as `collect_held` finds it,
@@ -444,7 +460,7 @@ struct FreeCells {
 
 /// What `collect_held` found of a signature: the signature, the cells, and
 /// the guard keys the walk entered, sorted, which it found them under.
-type FreeEntry = (Gc<FnType>, Vec<(ArcStr, QuantVar)>, Vec<usize>);
+type FreeEntry = (TypArc<FnType>, Vec<(ArcStr, QuantVar)>, Vec<usize>);
 
 impl FreeCells {
     /// The entries that still stand: none after a cell write.
@@ -553,8 +569,11 @@ fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, QuantVar>) {
 /// cut is the same under every set of guards that holds none of the
 /// signatures and cells it entered them for, and one that found nothing
 /// finds nothing under any.
-pub(super) fn free_quant_vars(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, QuantVar>) {
-    let key = Gc::as_ptr(ft) as usize;
+pub(super) fn free_quant_vars(
+    ft: &TypArc<FnType>,
+    known: &mut AHashMap<ArcStr, QuantVar>,
+) {
+    let key = TypArc::as_ptr(ft) as usize;
     let hit = FREE.with_borrow_mut(|m| match m.current().get(&key) {
         Some((_, vars, entered)) if vars.is_empty() || !Walking::holds_any(entered) => {
             for (name, qv) in vars {
@@ -587,7 +606,7 @@ pub(super) fn free_quant_vars(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, Quan
     }
 }
 
-pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
+pub(super) fn free_cells(ft: &TypArc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
     let mut vars: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
     free_quant_vars(ft, &mut vars);
     for (name, qv) in vars.drain() {
@@ -599,8 +618,11 @@ pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
 
 /// The variables `ft`'s positions name, its own quantifiers' included, into
 /// `out`: memoized while a `for_each_part` walk is in progress.
-pub(super) fn position_quant_vars(ft: &Gc<FnType>, out: &mut AHashMap<ArcStr, QuantVar>) {
-    let key = Gc::as_ptr(ft) as usize;
+pub(super) fn position_quant_vars(
+    ft: &TypArc<FnType>,
+    out: &mut AHashMap<ArcStr, QuantVar>,
+) {
+    let key = TypArc::as_ptr(ft) as usize;
     let hit = POSITIONS.with_borrow(|m| {
         m.get(&key).map(|(_, vars)| {
             for (name, qv) in vars {
@@ -911,7 +933,7 @@ impl FnType {
     pub fn declaring_params(
         mut self,
         constraints: &[(ArcStr, Type)],
-    ) -> Result<Gc<Self>> {
+    ) -> Result<TypArc<Self>> {
         check_param_bounds_acyclic(constraints)?;
         let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
         let mut seen_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
@@ -933,8 +955,8 @@ impl FnType {
             a == b && x == y && var_names(x).as_slice() == var_names(y).as_slice()
         });
         self.quantifiers = Arc::from_iter(names.drain(..));
-        self.bounds = GcSlice::from_iter(bounds.drain(..));
-        Ok(Gc::new(self))
+        self.bounds = TypSlice::from_iter(bounds.drain(..));
+        Ok(TypArc::new(self))
     }
 
     /// Declared `(name, bound)` pairs: reads [`Self::bounds`] on syntactic
@@ -954,7 +976,7 @@ impl FnType {
     /// in source order (a `+`-bound variable is one quantifier), whose
     /// cells hold the conjuncts; refused where a conjunct reaches its own
     /// cell ([`seed_conjuncts`]).
-    pub fn declaring(mut self, constraints: &[(TVar, Type)]) -> Result<Gc<Self>> {
+    pub fn declaring(mut self, constraints: &[(TVar, Type)]) -> Result<TypArc<Self>> {
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
         for (tv, _) in constraints.iter() {
@@ -964,7 +986,7 @@ impl FnType {
             }
         }
         self.quantifiers = Arc::from_iter(names.drain(..));
-        let ft = Gc::new(self);
+        let ft = TypArc::new(self);
         seed_conjuncts(&known, constraints.iter().map(|(tv, tc)| (tv, tc.clone())))?;
         Ok(ft)
     }
@@ -1448,13 +1470,13 @@ impl Hash for FnType {
 impl Default for FnType {
     fn default() -> Self {
         Self {
-            args: GcSlice::from_iter([]),
+            args: TypSlice::from_iter([]),
             vargs: None,
             rtype: Default::default(),
             throws: Default::default(),
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: LambdaIds::default(),
         }
     }
@@ -1760,7 +1782,7 @@ impl FnType {
         let mut standing: LPooled<AHashSet<usize>> = LPooled::take();
         standing.extend(held.iter().filter_map(TVar::open_cell).map(|c| c.cell_addr()));
         standing_cells(
-            &Type::Fn(Gc::new(self.clone())),
+            &Type::Fn(TypArc::new(self.clone())),
             &mut standing,
             &mut LPooled::take(),
         );
@@ -1919,13 +1941,25 @@ impl FnType {
         }
     }
 
-    /// Each of the signature's own quantifiers whose cell is open, as the
-    /// signature names it and as its open cell.
-    /// O(1): whether this function signature contains no `TVar` anywhere in
-    /// its structural tree.
+    /// O(1) structural summary of variable / provenance nodes inside this
+    /// function signature.
+    #[inline]
+    pub fn type_flags(&self) -> TypeFlags {
+        let mut f = self.args.flags()
+            | self.rtype.type_flags()
+            | self.throws.type_flags()
+            | self.bounds.flags();
+        if let Some(v) = &self.vargs {
+            f |= v.type_flags();
+        }
+        f
+    }
+
+    /// O(1): whether this function signature contains no variable or
+    /// provenance node anywhere in its structural tree.
     #[inline]
     pub fn is_tvar_free(&self) -> bool {
-        self.is_acyclic()
+        self.type_flags().is_empty()
     }
 
     fn open_quantifiers(&self, mut f: impl FnMut(&TVar, TVar)) {
@@ -1949,7 +1983,7 @@ impl FnType {
         if !unowned {
             return self.clone();
         }
-        match &bounds::instantiate(&Type::Fn(Gc::new(self.clone())), at) {
+        match &bounds::instantiate(&Type::Fn(TypArc::new(self.clone())), at) {
             Type::Fn(ft) => (**ft).clone(),
             t => unreachable!("a use of a signature is {t}"),
         }
@@ -2125,7 +2159,7 @@ impl FnType {
         (args_changed || vargs.is_some() || rtype.is_some() || throws.is_some()).then(
             || FnType {
                 args: match args_changed {
-                    true => GcSlice::from_iter(args),
+                    true => TypSlice::from_iter(args),
                     false => self.args.clone(),
                 },
                 vargs: vargs.or_else(|| self.vargs.clone()),
@@ -2311,7 +2345,7 @@ impl FnType {
             throws: new_throws.unwrap_or_else(|| throws.clone()),
             explicit_throws: *explicit_throws,
             quantifiers: quantifiers.clone(),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: lambda_ids.instantiate(),
         }
     }
@@ -2368,8 +2402,9 @@ impl Type {
                     {
                         return cached.clone();
                     }
-                    let res =
-                        ft.name_auto_variables_cow(held).map(|ft| Type::Fn(Gc::new(ft)));
+                    let res = ft
+                        .name_auto_variables_cow(held)
+                        .map(|ft| Type::Fn(TypArc::new(ft)));
                     if let Some(k) = key {
                         memo.insert(k, res.clone());
                     }
@@ -2958,13 +2993,13 @@ impl FnType {
         buf: &mut impl Buf,
         own: Option<LambdaId>,
     ) -> Result<Self, PackError> {
-        let args = <GcSlice<FnArgType> as Pack>::decode(buf)?;
+        let args = <TypSlice<FnArgType> as Pack>::decode(buf)?;
         let vargs = <Option<Type> as Pack>::decode(buf)?;
         let rtype = <Type as Pack>::decode(buf)?;
         let throws = <Type as Pack>::decode(buf)?;
         let explicit_throws = <bool as Pack>::decode(buf)?;
         let quantifiers = <Arc<[ArcStr]> as Pack>::decode(buf)?;
-        let bounds = <GcSlice<(ArcStr, Type)> as Pack>::decode(buf)?;
+        let bounds = <TypSlice<(ArcStr, Type)> as Pack>::decode(buf)?;
         // Provenance only; excluded from FnType identity.
         let lambda_ids = LambdaIds::default();
         if let Some(id) = own {

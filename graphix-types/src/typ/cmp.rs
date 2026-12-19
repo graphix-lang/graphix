@@ -1,7 +1,7 @@
 use super::{
     Bound, FnType, Lazy, Mutability, RefTarget, Resolution, Type, TypeRef, node_addr,
 };
-use crate::{Gc, GcSlice, env::Env, stack::ensure_sufficient};
+use crate::{TypArc, TypSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use poolshark::local::LPooled;
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 use triomphe::Arc;
 
-/// Lazy DAG memoization for structural hashing across shared `Type`/`GcSlice`/`TVar`
+/// Lazy DAG memoization for structural hashing across shared `Type`/`TypSlice`/`TVar`
 /// nodes, allocating nothing for small types (below `EAGER` steps) and staying linear on
 /// shared DAGs.
 pub(crate) struct HashMemo {
@@ -52,8 +52,8 @@ impl HashMemo {
         .build_hasher()
     }
 
-    fn gc_type<R: RefCmp>(&mut self, t: &Gc<Type>, rc: R) -> u64 {
-        let addr = Gc::as_ptr(t).addr();
+    fn gc_type<R: RefCmp>(&mut self, t: &TypArc<Type>, rc: R) -> u64 {
+        let addr = TypArc::as_ptr(t).addr();
         if let Some(h) = self.get_type(addr) {
             return h;
         }
@@ -62,7 +62,7 @@ impl HashMemo {
         h
     }
 
-    pub(crate) fn slice_hash<R: RefCmp>(&mut self, ts: &GcSlice<Type>, rc: R) -> u64 {
+    pub(crate) fn slice_hash<R: RefCmp>(&mut self, ts: &TypSlice<Type>, rc: R) -> u64 {
         if ts.is_empty() {
             let mut h = Self::hasher();
             0usize.hash(&mut h);
@@ -296,20 +296,20 @@ impl Type {
     }
 
     pub(crate) fn slice_eq_with<R: RefCmp>(
-        a: &GcSlice<Type>,
-        b: &GcSlice<Type>,
+        a: &TypSlice<Type>,
+        b: &TypSlice<Type>,
         rc: R,
     ) -> bool {
         Self::slice_eq_with_memo(a, b, rc, &mut CmpMemo::new())
     }
 
     pub(crate) fn slice_eq_with_memo<R: RefCmp>(
-        a: &GcSlice<Type>,
-        b: &GcSlice<Type>,
+        a: &TypSlice<Type>,
+        b: &TypSlice<Type>,
         rc: R,
         memo: &mut CmpMemo,
     ) -> bool {
-        if GcSlice::ptr_eq(a, b) {
+        if TypSlice::ptr_eq(a, b) {
             return true;
         }
         if a.len() != b.len() {
@@ -330,20 +330,20 @@ impl Type {
     }
 
     pub(crate) fn slice_cmp_with<R: RefCmp>(
-        a: &GcSlice<Type>,
-        b: &GcSlice<Type>,
+        a: &TypSlice<Type>,
+        b: &TypSlice<Type>,
         rc: R,
     ) -> Ordering {
         Self::slice_cmp_with_memo(a, b, rc, &mut CmpMemo::new())
     }
 
     pub(crate) fn slice_cmp_with_memo<R: RefCmp>(
-        a: &GcSlice<Type>,
-        b: &GcSlice<Type>,
+        a: &TypSlice<Type>,
+        b: &TypSlice<Type>,
         rc: R,
         memo: &mut CmpMemo,
     ) -> Ordering {
-        if GcSlice::ptr_eq(a, b) {
+        if TypSlice::ptr_eq(a, b) {
             return Ordering::Equal;
         }
         let same_len_nonempty = !a.is_empty() && a.len() == b.len();
@@ -369,7 +369,7 @@ impl Type {
     }
 
     pub(crate) fn slice_hash_with<H: Hasher, R: RefCmp>(
-        ts: &GcSlice<Type>,
+        ts: &TypSlice<Type>,
         state: &mut H,
         rc: R,
     ) {
@@ -383,11 +383,11 @@ impl Type {
         rc: R,
         memo: &mut CmpMemo,
     ) -> bool {
-        let mut one_eq = |a: &Gc<Type>, b: &Gc<Type>| {
-            if Gc::ptr_eq(a, b) {
+        let mut one_eq = |a: &TypArc<Type>, b: &TypArc<Type>| {
+            if TypArc::ptr_eq(a, b) {
                 return true;
             }
-            let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+            let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
             if memo.hit(pa, pb) {
                 return true;
             }
@@ -425,10 +425,10 @@ impl Type {
             Type::Local(a) => matches!(other, Type::Local(b) if a == b),
             Type::Ref(a) => match other {
                 Type::Ref(b) => {
-                    if Gc::ptr_eq(a, b) {
+                    if TypArc::ptr_eq(a, b) {
                         return true;
                     }
-                    let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+                    let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
                     if memo.hit(pa, pb) {
                         return true;
                     }
@@ -442,10 +442,10 @@ impl Type {
             },
             Type::Fn(a) => match other {
                 Type::Fn(b) => {
-                    if Gc::ptr_eq(a, b) {
+                    if TypArc::ptr_eq(a, b) {
                         return true;
                     }
-                    let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+                    let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
                     if memo.hit(pa, pb) {
                         return true;
                     }
@@ -474,7 +474,7 @@ impl Type {
             }
             Type::Struct(a) => match other {
                 Type::Struct(b) => {
-                    if GcSlice::ptr_eq(a, b) {
+                    if TypSlice::ptr_eq(a, b) {
                         return true;
                     }
                     if a.len() != b.len() {
@@ -503,10 +503,10 @@ impl Type {
             }
             Type::Map(m0) => match other {
                 Type::Map(m1) => {
-                    if Gc::ptr_eq(m0, m1) {
+                    if TypArc::ptr_eq(m0, m1) {
                         return true;
                     }
-                    let (pa, pb) = (Gc::as_ptr(m0).addr(), Gc::as_ptr(m1).addr());
+                    let (pa, pb) = (TypArc::as_ptr(m0).addr(), TypArc::as_ptr(m1).addr());
                     if memo.hit(pa, pb) {
                         return true;
                     }
@@ -544,15 +544,15 @@ impl Type {
 
     /// Definition-aware slice equality using filled `TypeRef` cells.
     #[doc(hidden)]
-    pub fn slice_eq_with_defs(a: &GcSlice<Type>, b: &GcSlice<Type>) -> bool {
+    pub fn slice_eq_with_defs(a: &TypSlice<Type>, b: &TypSlice<Type>) -> bool {
         Self::slice_eq_with(a, b, FilledRef)
     }
 
     /// Definition-aware slice equality peeking open cells in `env`.
     #[doc(hidden)]
     pub fn slice_eq_with_defs_in(
-        a: &GcSlice<Type>,
-        b: &GcSlice<Type>,
+        a: &TypSlice<Type>,
+        b: &TypSlice<Type>,
         env: &Env,
     ) -> bool {
         Self::slice_eq_with(a, b, PeekRef(env))
@@ -617,11 +617,11 @@ impl Type {
         rc: R,
         memo: &mut CmpMemo,
     ) -> Ordering {
-        let mut one_cmp = |a: &Gc<Type>, b: &Gc<Type>| {
-            if Gc::ptr_eq(a, b) {
+        let mut one_cmp = |a: &TypArc<Type>, b: &TypArc<Type>| {
+            if TypArc::ptr_eq(a, b) {
                 return Ordering::Equal;
             }
-            let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+            let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
             if memo.hit(pa, pb) {
                 return Ordering::Equal;
             }
@@ -634,10 +634,10 @@ impl Type {
         match (self, other) {
             (Type::Primitive(a), Type::Primitive(b)) => a.cmp(b),
             (Type::Ref(a), Type::Ref(b)) => {
-                if Gc::ptr_eq(a, b) {
+                if TypArc::ptr_eq(a, b) {
                     return Ordering::Equal;
                 }
-                let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+                let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
                 if memo.hit(pa, pb) {
                     return Ordering::Equal;
                 }
@@ -648,10 +648,10 @@ impl Type {
                 ord
             }
             (Type::Fn(a), Type::Fn(b)) => {
-                if Gc::ptr_eq(a, b) {
+                if TypArc::ptr_eq(a, b) {
                     return Ordering::Equal;
                 }
-                let (pa, pb) = (Gc::as_ptr(a).addr(), Gc::as_ptr(b).addr());
+                let (pa, pb) = (TypArc::as_ptr(a).addr(), TypArc::as_ptr(b).addr());
                 if memo.hit(pa, pb) {
                     return Ordering::Equal;
                 }
@@ -675,7 +675,7 @@ impl Type {
             | (Type::List(a), Type::List(b))
             | (Type::ByRef(_, a), Type::ByRef(_, b)) => one_cmp(a, b),
             (Type::Struct(a), Type::Struct(b)) => {
-                if GcSlice::ptr_eq(a, b) {
+                if TypSlice::ptr_eq(a, b) {
                     return Ordering::Equal;
                 }
                 let same_len_nonempty = !a.is_empty() && a.len() == b.len();
@@ -706,9 +706,9 @@ impl Type {
                 .cmp(t1)
                 .then_with(|| Self::slice_cmp_with_memo(a, b, rc, memo))
                 .then_with(|| w0.cmp(w1)),
-            (Type::Map(m0), Type::Map(m1)) if Gc::ptr_eq(m0, m1) => Ordering::Equal,
+            (Type::Map(m0), Type::Map(m1)) if TypArc::ptr_eq(m0, m1) => Ordering::Equal,
             (Type::Map(m0), Type::Map(m1)) => {
-                let (pa, pb) = (Gc::as_ptr(m0).addr(), Gc::as_ptr(m1).addr());
+                let (pa, pb) = (TypArc::as_ptr(m0).addr(), TypArc::as_ptr(m1).addr());
                 if memo.hit(pa, pb) {
                     return Ordering::Equal;
                 }
@@ -788,7 +788,7 @@ impl Type {
         }
         ensure_sufficient(|| match self {
             Type::Ref(r) => {
-                let addr = Gc::as_ptr(r).addr();
+                let addr = TypArc::as_ptr(r).addr();
                 let rh = if let Some(cached) = memo.get_type(addr) {
                     cached
                 } else {
@@ -799,7 +799,7 @@ impl Type {
                 rh.hash(&mut h);
             }
             Type::Fn(f) => {
-                let addr = Gc::as_ptr(f).addr();
+                let addr = TypArc::as_ptr(f).addr();
                 let fh = if let Some(cached) = memo.get_type(addr) {
                     cached
                 } else {
@@ -841,7 +841,7 @@ impl Type {
                 memo.slice_hash(ts, rc).hash(&mut h);
             }
             Type::Map(m) => {
-                let addr = Gc::as_ptr(m).addr();
+                let addr = TypArc::as_ptr(m).addr();
                 let mh = if let Some(cached) = memo.get_type(addr) {
                     cached
                 } else {
@@ -932,14 +932,14 @@ impl Type {
             | Type::Hole
             | Type::Bound(_) => None,
             Type::Settled(s) => s.typ.detach_open_refs_memo(env, memo).map(|nt| {
-                Type::Settled(Arc::new(super::Settled {
-                    id: s.id,
-                    name: s.name.clone(),
-                    typ: nt,
-                    above: s.above.clone(),
-                    demanded: s.demanded,
-                    at_input_end: s.at_input_end,
-                }))
+                Type::Settled(super::Settled::with_parts(
+                    s.id,
+                    s.name.clone(),
+                    nt,
+                    s.above.clone(),
+                    s.demanded,
+                    s.at_input_end,
+                ))
             }),
             Type::TVar(tv) => {
                 let Some(b) = tv.binding() else { return None };
@@ -966,7 +966,7 @@ impl Type {
                 self.cow_children(&mut |c| c.detach_open_refs_memo(env, memo))
             }),
             Type::Ref(tr) => {
-                let addr = Gc::as_ptr(tr).addr();
+                let addr = TypArc::as_ptr(tr).addr();
                 if let Some(cached) = memo.types.get(&addr) {
                     return cached.clone();
                 }
@@ -986,7 +986,7 @@ impl Type {
                             }
                             None => (),
                         }
-                        Some(Type::Ref(Gc::new(TypeRef {
+                        Some(Type::Ref(TypArc::new(TypeRef {
                             scope: tr.scope.clone(),
                             name: tr.name.clone(),
                             params: new_params.unwrap_or_else(|| tr.params.clone()),
@@ -996,7 +996,7 @@ impl Type {
                         })))
                     } else {
                         new_params
-                            .map(|params| Type::Ref(Gc::new(tr.with_params(params))))
+                            .map(|params| Type::Ref(TypArc::new(tr.with_params(params))))
                     }
                 });
                 memo.types.insert(addr, res.clone());
@@ -1025,7 +1025,7 @@ impl Type {
 
 struct DetachMemo {
     types: LPooled<AHashMap<usize, Option<Type>>>,
-    slices: LPooled<AHashMap<usize, Option<GcSlice<Type>>>>,
+    slices: LPooled<AHashMap<usize, Option<TypSlice<Type>>>>,
 }
 
 impl DetachMemo {
@@ -1035,9 +1035,9 @@ impl DetachMemo {
 
     fn detach_slice(
         &mut self,
-        ts: &GcSlice<Type>,
+        ts: &TypSlice<Type>,
         env: Option<&Env>,
-    ) -> Option<GcSlice<Type>> {
+    ) -> Option<TypSlice<Type>> {
         if ts.is_empty() {
             return None;
         }
@@ -1188,18 +1188,18 @@ impl Hash for DefFnType {
     }
 }
 
-/// A `GcSlice<Type>` keyed by resolved [`TypeDefId`]/[`TraitId`] identity.
+/// A `TypSlice<Type>` keyed by resolved [`TypeDefId`]/[`TraitId`] identity.
 #[derive(Debug, Clone)]
-pub struct DefSlice(GcSlice<Type>);
+pub struct DefSlice(TypSlice<Type>);
 
 impl DefSlice {
-    pub fn resolve(ts: &GcSlice<Type>, env: &Env) -> Self {
+    pub fn resolve(ts: &TypSlice<Type>, env: &Env) -> Self {
         let mut memo = DetachMemo::new();
         let ts = memo.detach_slice(ts, Some(env)).unwrap_or_else(|| ts.clone());
         Self(ts)
     }
 
-    pub fn from_filled(ts: GcSlice<Type>) -> Self {
+    pub fn from_filled(ts: TypSlice<Type>) -> Self {
         let mut memo = DetachMemo::new();
         let ts = memo.detach_slice(&ts, None).unwrap_or(ts);
         Self(ts)

@@ -1,7 +1,7 @@
 use crate::{
     AddrSet, Attribute, BindId, BitFlags, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx,
-    Gc, LambdaId, Native, Node, NodeView, Saved, Scope, SourcePosition, analysis, bailat,
-    check_script_sig,
+    LambdaId, Native, Node, NodeView, Saved, Scope, SourcePosition, TypArc, analysis,
+    bailat, check_script_sig,
     env::{self, Env},
     expr::{self, Expr, ExprId, ExprKind, ModPath, Told},
     fusion, ide, is_lowered, node,
@@ -140,7 +140,7 @@ impl ZonkMark {
                 info.typ.zonk_with(memo).map(|z| BuiltinBindInfo {
                     name: info.name.clone(),
                     argspec: info.argspec.clone(),
-                    typ: Gc::new(z),
+                    typ: TypArc::new(z),
                 })
             });
             if let Some(info) = z {
@@ -187,7 +187,7 @@ pub(crate) fn zonk_ctx(
                 BuiltinBindInfo {
                     name: info.name.clone(),
                     argspec: info.argspec.clone(),
-                    typ: Gc::new(z),
+                    typ: TypArc::new(z),
                 },
             ));
         }

@@ -11,7 +11,7 @@ use super::{
     settled_told, shallow, singleton, traced_cells, union_of, uses, with,
 };
 use crate::{
-    Gc, GcSlice, LambdaId,
+    LambdaId, TypArc, TypSlice,
     env::Env,
     expr::Told,
     stack::ensure_sufficient,
@@ -91,7 +91,7 @@ pub(in crate::typ) fn match_head(
                             [] => None,
                             [one] => Some(one.clone()),
                             many => {
-                                Some(Type::Set(GcSlice::from_iter(many.iter().cloned())))
+                                Some(Type::Set(TypSlice::from_iter(many.iter().cloned())))
                             }
                         })
                         .or_else(|| match &p.cell_above()[..] {
@@ -1421,7 +1421,7 @@ impl SubMode for Solving {
             && let (Type::Fn(f), Type::Fn(g)) = (a, b)
         {
             debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
-            if Gc::ptr_eq(f, g) {
+            if TypArc::ptr_eq(f, g) {
                 self.signature = false;
                 return Ok(Some(()));
             }
@@ -1447,7 +1447,7 @@ impl SubMode for Solving {
                     || g.args.iter().any(|x| x.has_default());
                 if any_default {
                     debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
-                    if Gc::ptr_eq(f, g) {
+                    if TypArc::ptr_eq(f, g) {
                         self.decl_sig = false;
                         return Ok(Some(()));
                     }
@@ -2027,7 +2027,7 @@ impl SubMode for Solving {
         self.made_by_calls(f);
         let f_inst;
         let f = if !self.signature && !self.decl_sig {
-            let ft_ty = Type::Fn(Gc::new(f.clone()));
+            let ft_ty = Type::Fn(TypArc::new(f.clone()));
             if ft_ty.has_scheme() {
                 let cur = crate::typ::tvar::current_level();
                 let at = if cur.is_generic() { Level::TOP } else { cur };

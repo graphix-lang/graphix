@@ -4,7 +4,7 @@ use super::{
     shallow, union_of, use_outs, uses,
 };
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -94,7 +94,7 @@ fn strip_inner(
     // text; over an operand no value reaches there is none to take
     if raises && null && nulls {
         let text = Type::Primitive(Typ::String.into());
-        let raised = (ArcStr::from("NullError"), GcSlice::from_iter([text]));
+        let raised = (ArcStr::from("NullError"), TypSlice::from_iter([text]));
         payloads.push(Type::Variant(raised.0, raised.1, Default::default()))
     }
     // a raise extends a chain only when the stripped error payload is visibly
@@ -545,8 +545,8 @@ impl Solving {
             )
         };
         let app = Type::App(
-            Gc::new(Type::TVar(ctor_cell.clone())),
-            Gc::new(Type::TVar(elem_cell.clone())),
+            TypArc::new(Type::TVar(ctor_cell.clone())),
+            TypArc::new(Type::TVar(elem_cell.clone())),
         );
         args[recv_at].1 = app.clone();
         let method_use = Use::Method {
@@ -733,7 +733,7 @@ impl Solving {
             }
             if let Type::Rigid(v) = &a {
                 if let Type::App(_, elem) = &shallow(&args[*at].1) {
-                    let recv = Type::App(Gc::new(a.clone()), elem.clone());
+                    let recv = Type::App(TypArc::new(a.clone()), elem.clone());
                     if self.apply_method_typing(
                         env, &recv, typings, *receiver, *at, args, out, throws, *level,
                     )? {
@@ -856,7 +856,7 @@ impl Solving {
                 let fs = fs
                     .iter()
                     .map(|(n, t, at)| (n.clone(), new(n).unwrap_or(t).clone(), *at));
-                let updated = Type::Struct(GcSlice::from_iter(fs));
+                let updated = Type::Struct(TypSlice::from_iter(fs));
                 self.constrain(env, &updated, out).map(|()| true)
             }
             (Type::Abstract { id, params }, Use::Index { i: 0, out, write, from }) => {

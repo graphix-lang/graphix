@@ -259,7 +259,7 @@ mod order_check_test {
     fn filter_and_handler_decode_reject_mismatched_arities() -> Result<()> {
         use crate::Handler;
         use graphix_compiler::{
-            BuiltIn, Gc, Scope,
+            BuiltIn, Scope, TypArc,
             expr::ExprId,
             image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
             node::{ErrorRelay, genn},
@@ -268,9 +268,9 @@ mod order_check_test {
         use netidx_core::pack::{Pack, PackError, encode_varint};
 
         let mut src = GXRt::new_state()?;
-        let fn0 = Gc::new(parse_fn_type("fn() -> bool")?);
-        let fn1 = Gc::new(parse_fn_type("fn(x: i64) -> bool")?);
-        let fn2 = Gc::new(parse_fn_type("fn(x: i64, y: i64) -> bool")?);
+        let fn0 = TypArc::new(parse_fn_type("fn() -> bool")?);
+        let fn1 = TypArc::new(parse_fn_type("fn(x: i64) -> bool")?);
+        let fn2 = TypArc::new(parse_fn_type("fn(x: i64, y: i64) -> bool")?);
         let cb0 =
             genn::Callback::new(&mut src.cx, &Scope::root(), &fn0, &[], ExprId::new())?;
         let cb1 = genn::Callback::new(

@@ -6,7 +6,6 @@ use super::{
     decl::{DECLARED, Declared},
 };
 use crate::{
-    gc::Trace,
     stack::ensure_sufficient,
     typ::{Type, node_addr, setops::union_identical},
 };
@@ -320,7 +319,7 @@ pub(crate) enum Fresh {
 /// it (a signature's bound and predicates, what a body needs of a variable
 /// its definition writes without declaring), then the upper bounds the
 /// check learned it flows to.
-#[derive(Debug, Clone, Default, Trace)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Above {
     all: SmallVec<[Type; 1]>,
     declared: u16,

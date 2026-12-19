@@ -14,7 +14,7 @@ fn boxed(payload: i64) -> GxAbstract {
     GxAbstract::new(
         AbstractId::of(&crate::expr::ModPath::from(["m"]), "T"),
         arcstr::literal!("T"),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
         Value::I64(payload),
     )
 }
@@ -68,7 +68,7 @@ fn load_private_abstracts_order_by_base_id_across_loads() {
             vals.push(GxAbstract::new(
                 id,
                 ArcStr::from(name),
-                GcSlice::from_iter([]),
+                TypSlice::from_iter([]),
                 Value::I64(1),
             ));
         }

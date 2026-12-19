@@ -33,14 +33,14 @@ fn deep_value_prints_iteratively() {
 // checks each level once: deep and wide values both print.
 #[test]
 fn deep_typed_value_prints() {
-    use crate::{Gc, expr::ModPath, expr::parser::parse_type, typ::Type};
+    use crate::{TypArc, expr::ModPath, expr::parser::parse_type, typ::Type};
     use triomphe::Arc;
     let env = Env::default();
     let mut v = Value::I64(0);
     let mut typ = Type::Primitive(netidx_value::Typ::I64.into());
     for _ in 0..1000 {
         v = Value::Array([v].into_iter().collect());
-        typ = Type::Array(Gc::new(typ));
+        typ = Type::Array(TypArc::new(typ));
     }
     assert!(typ.is_a(&env, &v));
     let s = format_compact!("{}", TVal { env: &env, typ: &typ, v: &v });
@@ -86,13 +86,13 @@ fn abstract_payload_prints_in_composite_context() {
     let v_str = abstract_value::wrap(
         id,
         literal!("Box"),
-        crate::GcSlice::from_iter([]),
+        crate::TypSlice::from_iter([]),
         Value::from("hello"),
     );
     let v_num = abstract_value::wrap(
         id,
         literal!("Box"),
-        crate::GcSlice::from_iter([]),
+        crate::TypSlice::from_iter([]),
         Value::U32(7),
     );
     assert_eq!(format_compact!("{}", Naked(&v_str)), r#"Box("hello")"#);
@@ -115,7 +115,7 @@ fn abstract_payload_prints_in_composite_context() {
         deep = abstract_value::wrap(
             id,
             literal!("Box"),
-            crate::GcSlice::from_iter([]),
+            crate::TypSlice::from_iter([]),
             deep,
         );
     }

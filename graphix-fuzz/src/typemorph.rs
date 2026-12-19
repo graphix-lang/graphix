@@ -557,10 +557,10 @@ pub(crate) fn probes_with_types(
             let nb = ExprKind::Bind(Arc::new(BindExpr {
                 rec: b.rec,
                 pattern: b.pattern.clone(),
-                typ: Some(Type::Ref(graphix_compiler::Gc::new(TypeRef::synthetic(
+                typ: Some(Type::Ref(graphix_compiler::TypArc::new(TypeRef::synthetic(
                     ModPath::root(),
                     mp(TYP),
-                    graphix_compiler::GcSlice::from_iter(std::iter::empty::<Type>()),
+                    graphix_compiler::TypSlice::from_iter(std::iter::empty::<Type>()),
                 )))),
                 value: b.value.clone(),
             }))

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::{
         ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Doc, ExprKind, LambdaBody, LambdaExpr,
         ModuleKind, SelectExpr, SigKind, StructExpr, StructurePattern, TypeDefBody,
@@ -26,10 +26,10 @@ fn call(function: Expr, args: impl IntoIterator<Item = Expr>) -> Expr {
 }
 
 fn tref(name: &str) -> Type {
-    Type::Ref(Gc::new(TypeRef::synthetic(
+    Type::Ref(TypArc::new(TypeRef::synthetic(
         ModPath::root(),
         [name].into(),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )))
 }
 
@@ -1073,7 +1073,7 @@ fn select1() {
     let arms = Arc::from_iter([
         (
             Pattern {
-                type_predicate: Some(Type::Array(Gc::new(Type::Primitive(
+                type_predicate: Some(Type::Array(TypArc::new(Type::Primitive(
                     Typ::I64.into(),
                 )))),
                 structure_predicate: StructurePattern::Slice {
@@ -1105,7 +1105,7 @@ fn select1() {
         ),
         (
             Pattern {
-                type_predicate: Some(Type::Array(Gc::new(Type::Primitive(
+                type_predicate: Some(Type::Array(TypArc::new(Type::Primitive(
                     Typ::I64.into(),
                 )))),
                 structure_predicate: StructurePattern::SlicePrefix {
@@ -1124,7 +1124,7 @@ fn select1() {
         ),
         (
             Pattern {
-                type_predicate: Some(Type::Array(Gc::new(Type::Primitive(
+                type_predicate: Some(Type::Array(TypArc::new(Type::Primitive(
                     Typ::I64.into(),
                 )))),
                 structure_predicate: StructurePattern::SliceSuffix {
@@ -1142,7 +1142,7 @@ fn select1() {
         ),
         (
             Pattern {
-                type_predicate: Some(Type::Array(Gc::new(Type::Primitive(
+                type_predicate: Some(Type::Array(TypArc::new(Type::Primitive(
                     Typ::I64.into(),
                 )))),
                 structure_predicate: StructurePattern::Slice {
@@ -1461,7 +1461,7 @@ fn apply_typed_lambda() {
                     comments: Default::default(),
                     kind: ArgKind::Positional,
                     pattern: StructurePattern::Bind("b".into()),
-                    constraint: Some(Type::Set(GcSlice::from_iter([
+                    constraint: Some(Type::Set(TypSlice::from_iter([
                         Type::Primitive(Typ::Null.into()),
                         tref("Number"),
                     ]))),
@@ -1494,7 +1494,7 @@ fn typed_array() {
                 comments: Default::default(),
                 kind: ArgKind::Positional,
                 pattern: StructurePattern::Bind("a".into()),
-                constraint: Some(Type::Array(Gc::new(Type::Param("a".into())))),
+                constraint: Some(Type::Array(TypArc::new(Type::Param("a".into())))),
                 pos: Default::default(),
             }]),
             vargs: None,
@@ -1516,8 +1516,8 @@ fn labeled_argument_lambda() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
         rec: false,
         pattern: StructurePattern::Bind(literal!("a").into()),
-        typ: Some(Type::Fn(Gc::new(FnType {
-            args: GcSlice::from_iter([
+        typ: Some(Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([
                 FnArgType {
                     kind: FnArgKind::Labeled {
                         name: "foo".into(),

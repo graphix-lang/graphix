@@ -1,5 +1,5 @@
 use super::*;
-use crate::GcSlice;
+use crate::TypSlice;
 use netidx_value::Typ;
 
 #[test]
@@ -8,7 +8,7 @@ fn variant_unfolding_is_bounded() {
     for level in 1..=40 {
         typ = Type::Variant(
             arcstr::literal!("A"),
-            GcSlice::from_iter([typ.clone(), typ]),
+            TypSlice::from_iter([typ.clone(), typ]),
             Default::default(),
         );
         if level <= 10 {
@@ -32,7 +32,7 @@ fn map_key_holds_abstract_checks_distinct_typedef_instantiations() {
     let scope = ModPath::root();
     let name = ModPath::from(["MyMap"]);
     let param = arcstr::literal!("k");
-    let map_body = Type::Map(Gc::new(MapType {
+    let map_body = Type::Map(TypArc::new(MapType {
         key: Type::Param(param.clone()),
         value: Type::Primitive(Typ::I64.into()),
     }));
@@ -48,27 +48,27 @@ fn map_key_holds_abstract_checks_distinct_typedef_instantiations() {
         Arc::new(Origin::default()),
     )
     .unwrap();
-    let int_map = Type::Ref(Gc::new(TypeRef::new(
+    let int_map = Type::Ref(TypArc::new(TypeRef::new(
         scope.clone(),
         name.clone(),
-        GcSlice::from_iter([Type::Primitive(Typ::I64.into())]),
+        TypSlice::from_iter([Type::Primitive(Typ::I64.into())]),
         None,
         None,
     )));
     let abs_key = Type::Abstract {
         id: AbstractId::of(&scope, "AbsKey"),
-        params: GcSlice::from_iter([]),
+        params: TypSlice::from_iter([]),
     };
-    let abs_map = Type::Ref(Gc::new(TypeRef::new(
+    let abs_map = Type::Ref(TypArc::new(TypeRef::new(
         scope,
         name,
-        GcSlice::from_iter([abs_key]),
+        TypSlice::from_iter([abs_key]),
         None,
         None,
     )));
     assert!(!map_key_holds_abstract(&int_map, &env));
     assert!(map_key_holds_abstract(&abs_map, &env));
-    let union = Type::Set(GcSlice::from_iter([int_map, abs_map]));
+    let union = Type::Set(TypSlice::from_iter([int_map, abs_map]));
     assert!(map_key_holds_abstract(&union, &env));
 }
 
@@ -81,7 +81,7 @@ fn map_key_holds_abstract_is_linear_on_typedef_dag() {
     };
     let mut env = Env::default();
     let scope = ModPath::root();
-    let i64_map = Type::Map(Gc::new(MapType {
+    let i64_map = Type::Map(TypArc::new(MapType {
         key: Type::Primitive(Typ::I64.into()),
         value: Type::Primitive(Typ::I64.into()),
     }));
@@ -100,10 +100,10 @@ fn map_key_holds_abstract_is_linear_on_typedef_dag() {
         .unwrap();
     };
     let mk_ref = |name: &str| {
-        Type::Ref(Gc::new(TypeRef::new(
+        Type::Ref(TypArc::new(TypeRef::new(
             scope.clone(),
             ModPath::from([name]),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             None,
             None,
         )))
@@ -116,15 +116,15 @@ fn map_key_holds_abstract_is_linear_on_typedef_dag() {
         def_alias(
             &mut env,
             &format_compact!("T{i}"),
-            Type::Set(GcSlice::from_iter([a, b])),
+            Type::Set(TypSlice::from_iter([a, b])),
         );
     }
     assert!(!map_key_holds_abstract(&mk_ref("T35"), &env));
 
-    let abs_map = Type::Map(Gc::new(MapType {
+    let abs_map = Type::Map(TypArc::new(MapType {
         key: Type::Abstract {
             id: AbstractId::of(&scope, "DagKey"),
-            params: GcSlice::from_iter([]),
+            params: TypSlice::from_iter([]),
         },
         value: Type::Primitive(Typ::I64.into()),
     }));
@@ -132,7 +132,7 @@ fn map_key_holds_abstract_is_linear_on_typedef_dag() {
     def_alias(
         &mut env,
         "A1",
-        Type::Set(GcSlice::from_iter([mk_ref("T35"), mk_ref("A0")])),
+        Type::Set(TypSlice::from_iter([mk_ref("T35"), mk_ref("A0")])),
     );
     assert!(map_key_holds_abstract(&mk_ref("A1"), &env));
 }

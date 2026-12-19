@@ -173,9 +173,9 @@ graphix_derive::defpackage! {
     ],
     is_custom => |gx, env, e| {
         graphix_package::shows_as(env, e, &["gui", "Window"], |w| {
-            Type::Array(graphix_compiler::Gc::new(Type::ByRef(
+            Type::Array(graphix_compiler::TypArc::new(Type::ByRef(
                 Mutability::Shared,
-                graphix_compiler::Gc::new(w),
+                graphix_compiler::TypArc::new(w),
             )))
         })
     },

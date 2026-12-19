@@ -1,7 +1,7 @@
 use super::super::{Solving, alike, bottom_below, deep, open, shallow, union_of};
 use super::{empty, has, nothing};
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     expr::WrittenAt,
     stack::ensure_sufficient,
@@ -614,7 +614,9 @@ impl Solving {
                 return cached.clone();
             }
             let out = ensure_sufficient(|| match &t {
-                Type::ByRef(..) => Type::ByRef(Mutability::Shared, Gc::new(Type::Any)),
+                Type::ByRef(..) => {
+                    Type::ByRef(Mutability::Shared, TypArc::new(Type::Any))
+                }
                 Type::Fn(_) => Type::Any,
                 Type::Abstract { id, params }
                     if !params.is_empty() && !env.abstract_reps.contains_key(id) =>
@@ -622,11 +624,11 @@ impl Solving {
                     Type::Any
                 }
                 Type::Set(ms) => union_of(ms.iter().map(|m| go(s, env, m, memo, keep))),
-                Type::Array(e) => Type::Array(Gc::new(go(s, env, e, memo, keep))),
-                Type::List(e) => Type::List(Gc::new(go(s, env, e, memo, keep))),
+                Type::Array(e) => Type::Array(TypArc::new(go(s, env, e, memo, keep))),
+                Type::List(e) => Type::List(TypArc::new(go(s, env, e, memo, keep))),
                 Type::Error(e) => match go(s, env, e, memo, keep) {
                     r if nothing(&r) => Type::Bottom,
-                    r => Type::Error(Gc::new(r)),
+                    r => Type::Error(TypArc::new(r)),
                 },
                 Type::Map(m) => Type::map(
                     go(s, env, &m.key, memo, keep),
@@ -637,7 +639,7 @@ impl Solving {
                         ys.iter().map(|y| go(s, env, y, memo, keep)).collect();
                     match ts.iter().any(nothing) {
                         true => Type::Bottom,
-                        false => Type::Tuple(GcSlice::from_iter(ts)),
+                        false => Type::Tuple(TypSlice::from_iter(ts)),
                     }
                 }
                 Type::Variant(name, ys, at) => {
@@ -645,7 +647,9 @@ impl Solving {
                         ys.iter().map(|y| go(s, env, y, memo, keep)).collect();
                     match ts.iter().any(nothing) {
                         true => Type::Bottom,
-                        false => Type::Variant(name.clone(), GcSlice::from_iter(ts), *at),
+                        false => {
+                            Type::Variant(name.clone(), TypSlice::from_iter(ts), *at)
+                        }
                     }
                 }
                 Type::Struct(ys) => {
@@ -655,7 +659,7 @@ impl Solving {
                         .collect();
                     match fs.iter().any(|(_, t, _)| nothing(t)) {
                         true => Type::Bottom,
-                        false => Type::Struct(GcSlice::from_iter(fs)),
+                        false => Type::Struct(TypSlice::from_iter(fs)),
                     }
                 }
                 Type::App(c, x) => match Type::app_filled(c, x) {
@@ -666,7 +670,7 @@ impl Solving {
                         if nothing(&nc) || nothing(&nx) {
                             Type::Bottom
                         } else {
-                            Type::App(Gc::new(nc), Gc::new(nx))
+                            Type::App(TypArc::new(nc), TypArc::new(nx))
                         }
                     }
                 },
@@ -701,10 +705,10 @@ impl Solving {
 
     fn both_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
         let (a, b) = (self.expand(env, a), self.expand(env, b));
-        let each = |xs: &[Type], ys: &[Type]| -> Option<GcSlice<Type>> {
+        let each = |xs: &[Type], ys: &[Type]| -> Option<TypSlice<Type>> {
             let ts: SmallVec<[Type; 4]> =
                 xs.iter().zip(ys).map(|(x, y)| self.both(env, test, x, y)).collect();
-            (!ts.iter().any(nothing)).then(|| GcSlice::from_iter(ts))
+            (!ts.iter().any(nothing)).then(|| TypSlice::from_iter(ts))
         };
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => a,
@@ -776,20 +780,20 @@ impl Solving {
             (p, Type::Error(e)) if has(p, Typ::Error) => match test {
                 true => match self.both(env, true, &Type::Any, e) {
                     r if nothing(&r) => Type::Bottom,
-                    r => Type::Error(Gc::new(r)),
+                    r => Type::Error(TypArc::new(r)),
                 },
                 false => b,
             },
             (Type::Array(_), p) if has(p, Typ::Array) => a,
             (p, Type::Array(e)) if has(p, Typ::Array) => match test {
-                true => Type::Array(Gc::new(self.both(env, true, &Type::Any, e))),
+                true => Type::Array(TypArc::new(self.both(env, true, &Type::Any, e))),
                 false => b,
             },
             (Type::Array(x), Type::Array(y)) => {
-                Type::Array(Gc::new(self.both(env, test, x, y)))
+                Type::Array(TypArc::new(self.both(env, test, x, y)))
             }
             (Type::List(x), Type::List(y)) => {
-                Type::List(Gc::new(self.both(env, test, x, y)))
+                Type::List(TypArc::new(self.both(env, test, x, y)))
             }
             (Type::Map(_), p) if has(p, Typ::Map) => a,
             (p, Type::Map(m)) if has(p, Typ::Map) => match test {
@@ -806,7 +810,7 @@ impl Solving {
             ),
             (Type::Error(x), Type::Error(y)) => match self.both(env, test, x, y) {
                 t if nothing(&t) => Type::Bottom,
-                t => Type::Error(Gc::new(t)),
+                t => Type::Error(TypArc::new(t)),
             },
             (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
                 each(xs, ys).map(Type::Tuple).unwrap_or(Type::Bottom)
@@ -825,7 +829,7 @@ impl Solving {
                     .collect();
                 match fs.iter().any(|(_, t, _)| nothing(t)) {
                     true => Type::Bottom,
-                    false => Type::Struct(GcSlice::from_iter(fs)),
+                    false => Type::Struct(TypSlice::from_iter(fs)),
                 }
             }
             // a value of an abstract type passes a test of it where its
@@ -839,7 +843,7 @@ impl Solving {
                 None => b,
             },
             (Type::App(c, x), Type::App(_, y)) => {
-                Type::App(c.clone(), Gc::new(self.both(env, test, x, y)))
+                Type::App(c.clone(), TypArc::new(self.both(env, test, x, y)))
             }
             (Type::App(c, x), t) => {
                 if test
@@ -905,25 +909,26 @@ impl Solving {
         let (a, b) = (self.expand(env, a), self.expand(env, b));
         // a product less a product: the products that differ from it in a
         // first component
-        let product = |xs: &[Type], ys: &[Type], wrap: &dyn Fn(GcSlice<Type>) -> Type| {
-            let mut out: SmallVec<[Type; 4]> = SmallVec::new();
-            for i in 0..xs.len() {
-                let left = self.less(env, test, &xs[i], &ys[i]);
-                if !nothing(&left) {
-                    let mut ts: SmallVec<[Type; 4]> = xs[..i]
-                        .iter()
-                        .zip(ys)
-                        .map(|(x, y)| self.both(env, test, x, y))
-                        .collect();
-                    ts.push(left);
-                    ts.extend(xs[i + 1..].iter().cloned());
-                    if !ts.iter().any(nothing) {
-                        out.push(wrap(GcSlice::from_iter(ts)))
+        let product =
+            |xs: &[Type], ys: &[Type], wrap: &dyn Fn(TypSlice<Type>) -> Type| {
+                let mut out: SmallVec<[Type; 4]> = SmallVec::new();
+                for i in 0..xs.len() {
+                    let left = self.less(env, test, &xs[i], &ys[i]);
+                    if !nothing(&left) {
+                        let mut ts: SmallVec<[Type; 4]> = xs[..i]
+                            .iter()
+                            .zip(ys)
+                            .map(|(x, y)| self.both(env, test, x, y))
+                            .collect();
+                        ts.push(left);
+                        ts.extend(xs[i + 1..].iter().cloned());
+                        if !ts.iter().any(nothing) {
+                            out.push(wrap(TypSlice::from_iter(ts)))
+                        }
                     }
                 }
-            }
-            union_of(out)
-        };
+                union_of(out)
+            };
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => Type::Bottom,
             (_, Type::Any) | (Type::Bottom, _) => Type::Bottom,
@@ -1009,7 +1014,7 @@ impl Solving {
             // of what is left of that
             (Type::Error(x), Type::Error(y)) => match self.less(env, test, x, y) {
                 left if nothing(&left) => Type::Bottom,
-                left => Type::Error(Gc::new(left)),
+                left => Type::Error(TypArc::new(left)),
             },
             (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
                 product(xs, ys, &Type::Tuple)
@@ -1026,7 +1031,7 @@ impl Solving {
                     .unzip();
                 product(&xs, &ys, &|ts| {
                     let fields = fs.iter().zip(ts.iter());
-                    Type::Struct(GcSlice::from_iter(
+                    Type::Struct(TypSlice::from_iter(
                         fields.map(|(f, t)| (f.0.clone(), t.clone(), f.2)),
                     ))
                 })

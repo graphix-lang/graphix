@@ -6,7 +6,7 @@ use crate::mutate;
 use ahash::AHashSet;
 use arcstr::ArcStr;
 use graphix_compiler::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::{
         BindExpr, Expr, ExprKind, ImplExpr, ImplHead, LambdaBody, LambdaExpr, ModuleKind,
         Name, Sig, StructurePattern, TraitExpr, TypeDefBody, TypeDefExpr, parser,
@@ -468,10 +468,10 @@ pub(super) fn trait_bound_args(
     };
     let add_arg = |tr: &TypeRef, hole: bool| {
         let arg = if hole { Type::Hole } else { Type::Primitive(Typ::I64.into()) };
-        Type::Ref(Gc::new(TypeRef::synthetic(
+        Type::Ref(TypArc::new(TypeRef::synthetic(
             tr.scope.clone(),
             tr.name.clone(),
-            GcSlice::from_iter([arg]),
+            TypSlice::from_iter([arg]),
         )))
     };
     let mut taken = 0usize;
@@ -766,11 +766,11 @@ fn make_expansive(ty: &Type, tname: &str, params: &[ArcStr], done: &mut bool) ->
     {
         *done = true;
         let mut new_params: LPooled<Vec<Type>> = tr.params.iter().cloned().collect();
-        new_params[k] = Type::Array(Gc::new(new_params[k].clone()));
-        return Type::Ref(Gc::new(TypeRef::synthetic(
+        new_params[k] = Type::Array(TypArc::new(new_params[k].clone()));
+        return Type::Ref(TypArc::new(TypeRef::synthetic(
             tr.scope.clone(),
             tr.name.clone(),
-            GcSlice::from_iter(new_params.drain(..)),
+            TypSlice::from_iter(new_params.drain(..)),
         )));
     }
     ty.cow_children(&mut |c| {

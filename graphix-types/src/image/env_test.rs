@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    GcSlice, SourcePosition,
+    SourcePosition, TypSlice,
     expr::Origin,
     image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
     typ::ResolvedRef,
@@ -36,7 +36,7 @@ fn env_decode_restores_block_and_private_abstract_names() {
         SourcePosition::default(),
         Arc::new(Origin::default()),
         Arc::from_iter([]),
-        Type::Abstract { id: id_bt, params: GcSlice::from_iter([]) },
+        Type::Abstract { id: id_bt, params: TypSlice::from_iter([]) },
     ));
     env.block_types = BlockTypes::from_entries([(
         CompactString::from("BlockOpaque"),
@@ -73,11 +73,11 @@ fn env_decode_restores_block_and_private_abstract_names() {
     assert_eq!(id_rep.name().as_deref(), Some("PrivateSecret"));
     assert_eq!(id_bt.name().as_deref(), Some("BlockOpaque"));
     assert_eq!(
-        format!("{}", Type::Abstract { id: id_rep, params: GcSlice::from_iter([]) }),
+        format!("{}", Type::Abstract { id: id_rep, params: TypSlice::from_iter([]) }),
         "PrivateSecret"
     );
     assert_eq!(
-        format!("{}", Type::Abstract { id: id_bt, params: GcSlice::from_iter([]) }),
+        format!("{}", Type::Abstract { id: id_bt, params: TypSlice::from_iter([]) }),
         "BlockOpaque"
     );
     drop(bt_resolved);

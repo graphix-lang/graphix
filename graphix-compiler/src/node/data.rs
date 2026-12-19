@@ -1,7 +1,7 @@
 use super::{WakeBit, compiler::compile, dense_gate, one_bound, read_bound, solving};
 use crate::cost::ForkSite;
 use crate::{
-    CFlag, CompileCtx, ExecCtx, GcSlice, Node, NodeView, Scope, TagValue, Update,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, TypSlice, Update,
     abstract_value, bailat, deref_typ,
     expr::{At, Expr, ExprId, ExprKind, ModPath, WrittenAt},
     fusion::{
@@ -135,7 +135,7 @@ impl Struct {
             .iter()
             .zip(n.iter())
             .map(|(n, a)| (n.clone(), a.typ().clone(), WrittenAt::NOWHERE));
-        let typ = Type::Struct(GcSlice::from_iter(typs));
+        let typ = Type::Struct(TypSlice::from_iter(typs));
         Ok(Self::with(spec, typ, names, n, Default::default()))
     }
 }
@@ -561,7 +561,7 @@ impl Tuple {
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
-        let typ = Type::Tuple(GcSlice::from_iter(n.iter().map(|n| n.typ().clone())));
+        let typ = Type::Tuple(TypSlice::from_iter(n.iter().map(|n| n.typ().clone())));
         Ok(Self::with(spec, typ, n, Default::default()))
     }
 }
@@ -644,7 +644,7 @@ impl Variant {
             .iter()
             .map(|e| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
-        let typs = GcSlice::from_iter(n.iter().map(|n| n.typ().clone()));
+        let typs = TypSlice::from_iter(n.iter().map(|n| n.typ().clone()));
         let typ = Type::Variant(tag.clone(), typs, WrittenAt::NOWHERE);
         let tag = ctx.tag(tag);
         Ok(Self::with(spec, typ, tag, n, Default::default()))
@@ -703,7 +703,7 @@ pub struct Construct {
     /// `typ`'s parameters as the checker left them, taken at the first
     /// construction along with the shared key cell every value minted here
     /// shares.
-    params: Option<Box<(GcSlice<Type>, abstract_value::ParamsKey)>>,
+    params: Option<Box<(TypSlice<Type>, abstract_value::ParamsKey)>>,
     resident: TagValue,
     slept: WakeBit,
 }
@@ -801,7 +801,7 @@ impl Update for Construct {
         let (params, params_key) = &**self.params.get_or_insert_with(|| {
             let params = match &self.typ.frozen(&ctx.env) {
                 Type::Abstract { params, .. } => params.clone(),
-                _ => GcSlice::from_iter([]),
+                _ => TypSlice::from_iter([]),
             };
             let params_key = abstract_value::params_key_for(&params);
             Box::new((params, params_key))

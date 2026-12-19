@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use graphix_compiler::{
-    BindId, CompileCtx, ExecCtx, Gc, LambdaId, Node, Notify, Refs, Scope, TagValue,
-    TagView, branch,
+    BindId, CompileCtx, ExecCtx, LambdaId, Node, Notify, Refs, Scope, TagValue, TagView,
+    TypArc, branch,
     cost::SlotSite,
     errf,
     expr::ExprId,
@@ -172,7 +172,7 @@ pub struct Handler<Q> {
     proto: Request,
     /// The function's value.
     pid: BindId,
-    ftyp: Gc<FnType>,
+    ftyp: TypArc<FnType>,
     scope: Scope,
     top_id: ExprId,
     /// Requests not yet given an instance.
@@ -205,7 +205,7 @@ impl Request {
     fn new(
         ctx: &mut CompileCtx,
         function: Result<BindId, Value>,
-        ftyp: &Gc<FnType>,
+        ftyp: &TypArc<FnType>,
         scope: &Scope,
         top_id: ExprId,
         fn_gen: u64,
@@ -255,7 +255,7 @@ impl<Q: Reply> Handler<Q> {
     fn with(
         proto: Request,
         pid: BindId,
-        ftyp: Gc<FnType>,
+        ftyp: TypArc<FnType>,
         scope: Scope,
         top_id: ExprId,
     ) -> Self {
@@ -443,7 +443,7 @@ impl<Q: Reply> Handler<Q> {
         let call = genn::Callback::image_decode(ctx, buf)?;
         let relay = ErrorRelay::image_decode(ctx, buf)?;
         let pid = BindId::decode(buf)?;
-        let ftyp = Gc::new(FnType::decode(buf)?);
+        let ftyp = TypArc::new(FnType::decode(buf)?);
         let scope = image::scope_decode(buf)?;
         let top_id = ExprId::decode(buf)?;
         if call.args().len() != 1 || ftyp.args.len() != 1 {

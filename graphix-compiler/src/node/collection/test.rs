@@ -6,9 +6,9 @@ use crate::{
     typ::{FnArgKind, FnArgType},
 };
 
-fn fn_of_arity(n: usize) -> Gc<FnType> {
-    Gc::new(FnType {
-        args: GcSlice::from_iter((0..n).map(|_| FnArgType {
+fn fn_of_arity(n: usize) -> TypArc<FnType> {
+    TypArc::new(FnType {
+        args: TypSlice::from_iter((0..n).map(|_| FnArgType {
             kind: FnArgKind::Positional { name: None },
             typ: Type::Bottom,
         })),

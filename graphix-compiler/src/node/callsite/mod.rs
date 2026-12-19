@@ -20,8 +20,8 @@ use super::{
     lambda::{GXLambda, Lambda},
 };
 use crate::{
-    Apply, ApplyView, BindId, CFlag, CompileCtx, ExecCtx, Gc, LambdaId, LambdaInstanceId,
-    Node, NodeView, Refs, Scope, StaticHold, TagValue, bailat,
+    Apply, ApplyView, BindId, CFlag, CompileCtx, ExecCtx, LambdaId, LambdaInstanceId,
+    Node, NodeView, Refs, Scope, StaticHold, TagValue, TypArc, bailat,
     cost::ForkSite,
     env::{KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
@@ -273,7 +273,7 @@ struct LoadWatch {
 pub(crate) struct StaticCallTarget {
     pub definition: LambdaId,
     pub instance: LambdaInstanceId,
-    pub ftype: Gc<FnType>,
+    pub ftype: TypArc<FnType>,
 }
 
 impl Callee {
@@ -329,7 +329,7 @@ impl Callee {
 pub struct CallSite {
     pub(super) slept: WakeBit,
     pub(super) spec: TArc<Expr>,
-    pub(super) ftype: Option<Gc<FnType>>,
+    pub(super) ftype: Option<TypArc<FnType>>,
     pub(super) rtype: Type,
     pub(crate) fnode: Node,
     pub(crate) args: ArgMap,
@@ -449,7 +449,7 @@ impl CallSite {
         Self {
             slept: WakeBit::default(),
             spec,
-            ftype: ftype.map(Gc::new),
+            ftype: ftype.map(TypArc::new),
             rtype,
             fnode,
             args,

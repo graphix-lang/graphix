@@ -3,14 +3,14 @@ use super::{
     *,
 };
 use crate::node::Constant;
-use graphix_types::{Gc, SourcePosition};
+use graphix_types::{SourcePosition, TypArc};
 use netidx_value::{Typ, Value};
 use triomphe::Arc;
 
 #[test]
 fn emit_fold_kind_rejects_bottom_init() -> Result<()> {
     let elem_typ = Type::Primitive(Typ::I64.into());
-    let arr_typ = Type::Array(Gc::new(elem_typ.clone()));
+    let arr_typ = Type::Array(TypArc::new(elem_typ.clone()));
     let spec = Arc::new(Expr::new(
         crate::expr::ExprKind::Constant(Value::Null),
         SourcePosition::default(),
@@ -59,10 +59,10 @@ fn emit_fold_kind_rejects_bottom_init() -> Result<()> {
 
 #[test]
 fn emit_fold_kind_rejects_mismatched_init_slot() -> Result<()> {
-    use graphix_types::GcSlice;
+    use graphix_types::TypSlice;
 
     let elem_typ = Type::Primitive(Typ::I64.into());
-    let arr_typ = Type::Array(Gc::new(elem_typ.clone()));
+    let arr_typ = Type::Array(TypArc::new(elem_typ.clone()));
     let spec = Arc::new(Expr::new(
         crate::expr::ExprKind::Constant(Value::Null),
         SourcePosition::default(),
@@ -80,9 +80,9 @@ fn emit_fold_kind_rejects_mismatched_init_slot() -> Result<()> {
     let acc = CallbackParam::bound(literal!("acc"), BindId::new());
     let elem = [CallbackParam::bound(literal!("x"), BindId::new())];
     let elem_typs = [elem_typ.clone()];
-    let val_tuple_union = Type::Set(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([Type::Bottom, elem_typ.clone()])),
-        Type::Tuple(GcSlice::from_iter([elem_typ.clone(), Type::Bottom])),
+    let val_tuple_union = Type::Set(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([Type::Bottom, elem_typ.clone()])),
+        Type::Tuple(TypSlice::from_iter([elem_typ.clone(), Type::Bottom])),
     ]));
     let val_tuple_node = EmitNode::new(val_tuple_union, |cx| {
         let d =

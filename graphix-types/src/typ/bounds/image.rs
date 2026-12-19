@@ -2,7 +2,7 @@
 
 use super::select::{Arm, Pat, Template};
 use crate::{
-    GcSlice,
+    TypSlice,
     image::{PREALLOC_CAP, decode_count, with_decode_depth},
     typ::Type,
 };
@@ -101,7 +101,8 @@ impl<V: Pack> Pat<V> {
             Pat::Abs(v, id, p) => {
                 buf.put_u8(8);
                 put_cell(v, buf)?;
-                Type::Abstract { id: *id, params: GcSlice::from_iter([]) }.encode(buf)?;
+                Type::Abstract { id: *id, params: TypSlice::from_iter([]) }
+                    .encode(buf)?;
                 p.image_encode(buf)
             }
             Pat::Whole(v, p) => {

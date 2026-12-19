@@ -4,8 +4,8 @@ use super::{
     table::{Captured, DefTable, Tables},
 };
 use crate::{
-    AddrSet, ApplyView, BindId, BindMode, CFlag, CompileCtx, Gc, LambdaId, Node,
-    NodeView, Scope, SourcePosition, bailat,
+    AddrSet, ApplyView, BindId, BindMode, CFlag, CompileCtx, LambdaId, Node, NodeView,
+    Scope, SourcePosition, TypArc, bailat,
     env::{Env, Lexical},
     expr::{At, Expr, ExprId, ModPath, WrittenPath},
     fusion,
@@ -35,8 +35,8 @@ struct DefGate {
     def: LambdaId,
     depth: u32,
     _at: AtLevel,
-    sig: Gc<FnType>,
-    rigid_sig: Gc<FnType>,
+    sig: TypArc<FnType>,
+    rigid_sig: TypArc<FnType>,
     rigid_group: Option<(RigidGroupId, LPooled<Vec<TVar>>)>,
     faux: RaiseProbe,
     args: LPooled<Vec<Node>>,
@@ -199,8 +199,10 @@ impl DefGate {
             (sig.clone(), None, SmallVec::<[(RigidRef, TVar); 4]>::new())
         } else {
             let built = RigidGroup::from_tvars(&rigid_vars, None, true, 0);
-            let rigid_sig =
-                sig.replace_cells(&built.map).map(Gc::new).unwrap_or_else(|| sig.clone());
+            let rigid_sig = sig
+                .replace_cells(&built.map)
+                .map(TypArc::new)
+                .unwrap_or_else(|| sig.clone());
             let pairs: SmallVec<[(RigidRef, TVar); 4]> = built
                 .rigids
                 .iter()
@@ -253,7 +255,7 @@ impl DefGate {
         checked: &mut Option<DefTable>,
         spec: &Expr,
         body_ok: bool,
-    ) -> Result<Option<Gc<FnType>>> {
+    ) -> Result<Option<TypArc<FnType>>> {
         ctx.def_gate_depth -= 1;
         let mut closed = Ok(());
         let orig_sig = Type::Fn(self.sig.clone());
@@ -310,7 +312,7 @@ impl DefGate {
             if let Some(u) =
                 self.sig.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
             {
-                updated_sig = Some(Gc::new(u));
+                updated_sig = Some(TypArc::new(u));
             }
             if let Some(table) = checked.as_mut() {
                 table.unskolemize(gid, vars, &mut unsk_graphs);

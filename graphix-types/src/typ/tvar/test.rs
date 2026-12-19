@@ -3,14 +3,14 @@ use super::{
     *,
 };
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     typ::{FnType, Mutability},
 };
 use ahash::AHashSet;
 use arcstr::literal;
 
 fn array_of(tv: &TVar) -> Type {
-    Type::Array(Gc::new(Type::TVar(tv.clone())))
+    Type::Array(TypArc::new(Type::TVar(tv.clone())))
 }
 
 /// `n` open cells, each bounded by an array of the next.
@@ -48,7 +48,6 @@ fn tvar_cycles_collect_and_deep_chains_drop() {
         b.add_cell_constraint(array_of(&a));
         let _chain = chain_of_bounds("deep", 20_000);
     });
-    crate::gc::collect();
 }
 
 /// A var a merge left forwarding to another cell is that cell to an
@@ -254,7 +253,7 @@ fn pairs_through_cells(n: usize, leaf: Type) -> Type {
     (0..n).fold(leaf, |t, i| {
         let part = TVar::empty_named(arcstr::format!("p{i}"));
         part.bind(t);
-        Type::Tuple(GcSlice::from_iter([Type::TVar(part.clone()), Type::TVar(part)]))
+        Type::Tuple(TypSlice::from_iter([Type::TVar(part.clone()), Type::TVar(part)]))
     })
 }
 
@@ -298,7 +297,9 @@ fn module_task_isolates_outer_cells_and_records_foreign_writes() {
         assert_eq!(foreign.len(), 1);
         let w = &foreign[0];
         assert!(!older.is_bound(), "a decision about an enclosing cell is not made");
-        assert!(w.held_by(&Type::Tuple(GcSlice::from_iter([Type::TVar(older.clone())]))));
+        assert!(
+            w.held_by(&Type::Tuple(TypSlice::from_iter([Type::TVar(older.clone())])))
+        );
         assert!(!w.held_by(&Type::TVar(old.clone())), "the write names its own cell");
     });
 }
@@ -323,13 +324,13 @@ fn cells_bound_alike_print_once() {
     let i64 = Type::Primitive(netidx_value::Typ::I64.into());
     let string = Type::Primitive(netidx_value::Typ::String.into());
     let (a, b) = (TVar::empty_named(literal!("_1")), TVar::empty_named(literal!("_2")));
-    a.bind(Type::Array(Gc::new(i64.clone())));
-    b.bind(Type::Array(Gc::new(i64.clone())));
+    a.bind(Type::Array(TypArc::new(i64.clone())));
+    b.bind(Type::Array(TypArc::new(i64.clone())));
     let c = TVar::empty_named(literal!("_3"));
     let d = c.renamed(literal!("_4"));
     let shown = |members: Vec<Type>| {
         crate::format_with_flags(PrintFlag::DerefTVars, || {
-            Type::Set(GcSlice::from_iter(members)).to_string()
+            Type::Set(TypSlice::from_iter(members)).to_string()
         })
     };
     assert_eq!(shown(vec![Type::TVar(a.clone()), Type::TVar(b.clone())]), "Array<i64>");
@@ -353,16 +354,16 @@ fn written_form_writes_each_cell() {
         TVar::empty_named(literal!("_3")),
         TVar::empty_named(literal!("_4")),
     );
-    bound.bind(Type::Array(Gc::new(Type::TVar(named.clone()))));
+    bound.bind(Type::Array(TypArc::new(Type::TVar(named.clone()))));
     below.add_lower(i64.clone());
-    below.add_lower(Type::Array(Gc::new(i64.clone())));
-    let t = Type::Tuple(GcSlice::from_iter(
+    below.add_lower(Type::Array(TypArc::new(i64.clone())));
+    let t = Type::Tuple(TypSlice::from_iter(
         [&bound, &below, &open].map(|tv| Type::TVar(tv.clone())),
     ));
     let x = Type::TVar(TVar::empty_named(literal!("x")));
     let mut name = |tv: &TVar| tv.same_cell(&named).then(|| x.clone());
     assert_eq!(t.written_form(&mut name), None);
-    let t = Type::Tuple(GcSlice::from_iter(
+    let t = Type::Tuple(TypSlice::from_iter(
         [&bound, &below].map(|tv| Type::TVar(tv.clone())),
     ));
     let written = t.written_form(&mut name).unwrap();
@@ -370,7 +371,7 @@ fn written_form_writes_each_cell() {
     let a = Type::TVar(TVar::empty_named(literal!("a")));
     assert_eq!(a.written_form(&mut |_| None).unwrap().to_string(), "'a");
     let i64_null = Type::Primitive(netidx_value::Typ::I64 | netidx_value::Typ::Null);
-    let both = Type::Set(GcSlice::from_iter([i64, i64_null]));
+    let both = Type::Set(TypSlice::from_iter([i64, i64_null]));
     assert_eq!(both.written_form(&mut |_| None).unwrap().to_string(), "[i64, null]");
 }
 
@@ -425,7 +426,7 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
     let settled = TVar::empty_named(literal!("_1"));
     settled.bind(Type::Bottom);
     settled.settle_at_input_end();
-    let arr_settled = Type::Array(Gc::new(Type::TVar(settled)));
+    let arr_settled = Type::Array(TypArc::new(Type::TVar(settled)));
     let ori = Arc::new(Origin::unspecified("let e = []"));
     env.bind_variable(
         &ModPath::root(),
@@ -435,10 +436,10 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
         ori,
     );
     let prim = |t: Typ| Type::Primitive(t.into());
-    let set = |ts: Vec<Type>| Type::Set(GcSlice::from_iter(ts));
-    let tuple = |ts: Vec<Type>| Type::Tuple(GcSlice::from_iter(ts));
-    let arr_i64 = Type::Array(Gc::new(prim(Typ::I64)));
-    let arr_str = Type::Array(Gc::new(prim(Typ::String)));
+    let set = |ts: Vec<Type>| Type::Set(TypSlice::from_iter(ts));
+    let tuple = |ts: Vec<Type>| Type::Tuple(TypSlice::from_iter(ts));
+    let arr_i64 = Type::Array(TypArc::new(prim(Typ::I64)));
+    let arr_str = Type::Array(TypArc::new(prim(Typ::String)));
 
     // Unrelated union member (f64) fails [string, i64]: opening e does not lift it.
     let v = set(vec![arr_settled.clone(), prim(Typ::F64)]);
@@ -457,14 +458,16 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
     assert!(note.contains("`e`"), "{note}");
 
     // Invariant &mut over a union blames settled-⊥ when other members match, not otherwise.
-    let mr_ok =
-        Type::ByRef(Mutability::Mut, Gc::new(set(vec![prim(Typ::F64), arr_i64.clone()])));
-    let mr_v = Type::ByRef(Mutability::Mut, Gc::new(v.clone()));
+    let mr_ok = Type::ByRef(
+        Mutability::Mut,
+        TypArc::new(set(vec![prim(Typ::F64), arr_i64.clone()])),
+    );
+    let mr_v = Type::ByRef(Mutability::Mut, TypArc::new(v.clone()));
     let note = settled_cause_note(&env, &mr_ok, &mr_v, false).expect("mut union");
     assert!(note.contains("`e`"), "{note}");
     let mr_bad = Type::ByRef(
         Mutability::Mut,
-        Gc::new(set(vec![prim(Typ::String), arr_i64.clone()])),
+        TypArc::new(set(vec![prim(Typ::String), arr_i64.clone()])),
     );
     assert!(settled_cause_note(&env, &mr_bad, &mr_v, false).is_none());
 
@@ -485,8 +488,8 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
         true,
     )));
     let fn_of = |a: Type, r: Type| {
-        Type::Fn(Gc::new(FnType {
-            args: GcSlice::from_iter([crate::typ::FnArgType {
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([crate::typ::FnArgType {
                 kind: crate::typ::FnArgKind::Positional { name: None },
                 typ: a,
             }]),
@@ -495,12 +498,12 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
             throws: Type::Bottom,
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: Default::default(),
         }))
     };
     let fn_q = fn_of(Type::TVar(q.clone()), Type::TVar(q));
-    let arr_fn_q = Type::Array(Gc::new(fn_q.clone()));
+    let arr_fn_q = Type::Array(TypArc::new(fn_q.clone()));
     env.bind_variable(
         &ModPath::root(),
         "a",
@@ -531,7 +534,7 @@ fn generated_cells_number_per_message_from_one() {
     let a = TVar::empty_named(literal!("_8144"));
     let b = TVar::empty_named(literal!("_9999"));
     let c = TVar::empty_named(literal!("_8144"));
-    let t = Type::Tuple(GcSlice::from_iter([
+    let t = Type::Tuple(TypSlice::from_iter([
         Type::TVar(a.clone()),
         Type::TVar(b),
         Type::TVar(a),
@@ -579,7 +582,7 @@ fn undeclared_bound_uses_written_form_and_skips_self_reaching_conjunct() {
     let _decl = Declaring::enter([a.clone(), d.clone()]);
 
     let b = TVar::empty_named(literal!("b"));
-    b.add_cell_constraint(Type::Array(Gc::new(Type::Rigid(d))));
+    b.add_cell_constraint(Type::Array(TypArc::new(Type::Rigid(d))));
     let err = Type::TVar(b).check_contains(&env, &Type::Rigid(a.clone())).unwrap_err();
     let msg = format!("{err}");
     let note = msg.split_once(": the body needs").expect("note present").1;
@@ -590,7 +593,7 @@ fn undeclared_bound_uses_written_form_and_skips_self_reaching_conjunct() {
     );
 
     let b_self = TVar::empty_named(literal!("b"));
-    b_self.add_cell_constraint(Type::Array(Gc::new(Type::Rigid(a.clone()))));
+    b_self.add_cell_constraint(Type::Array(TypArc::new(Type::Rigid(a.clone()))));
     let err = Type::TVar(b_self).check_contains(&env, &Type::Rigid(a)).unwrap_err();
     let msg = format!("{err}");
     assert!(!msg.contains("the body needs"), "{msg}");
@@ -603,7 +606,7 @@ fn undeclared_bound_for_lowered_trait_param_names_parameter() {
     let show = Type::Primitive(netidx_value::Typ::number());
     let s = crate::typ::RigidRef::single(literal!("#s"), [show], [], Level::TOP, true, 0);
     let _decl = Declaring::enter([s.clone()]);
-    let tag_j = Type::Variant(literal!("J"), GcSlice::from_iter([]), Default::default());
+    let tag_j = Type::Variant(literal!("J"), TypSlice::from_iter([]), Default::default());
     let note = s.undeclared_bound(&env, &[&tag_j]);
     assert_eq!(
         note,
@@ -660,7 +663,7 @@ fn add_lower_and_tvar_comparisons_handle_nested_cells_and_unions() {
     x.add_lower(i64.clone());
     x.add_lower(i64.clone());
     assert_eq!(x.cell_lower().len(), 1);
-    let union = Type::Set(GcSlice::from_iter([i64.clone(), string.clone()]));
+    let union = Type::Set(TypSlice::from_iter([i64.clone(), string.clone()]));
     x.add_lower(union.clone());
     assert_eq!(x.cell_lower().len(), 1);
     assert_eq!(x.cell_lower()[0], union);
@@ -710,7 +713,7 @@ fn reaches_cell_and_check_tvars_declared_cover_composite_shapes() {
     let b = TVar::empty_named(literal!("b"));
     let bound = TVar::empty_named(literal!("c"));
     bound.bind(array_of(&a));
-    let t = Type::Tuple(GcSlice::from_iter([Type::TVar(bound)]));
+    let t = Type::Tuple(TypSlice::from_iter([Type::TVar(bound)]));
     assert!(t.reaches_cell(a.cell_addr()));
     assert!(!t.reaches_cell(b.cell_addr()));
 
@@ -728,7 +731,7 @@ fn narrow_pattern_over_nested_recursive_union_scales_linearly() {
     let build_nested = |d: usize, leaf: Type| {
         (0..d).fold(leaf, |acc, _| {
             let w = TVar::default();
-            Type::Tuple(GcSlice::from_iter([acc, Type::TVar(w)]))
+            Type::Tuple(TypSlice::from_iter([acc, Type::TVar(w)]))
         })
     };
 
@@ -766,7 +769,7 @@ fn keep_open_below_does_not_forge_ground_over_lower_bound() {
     y.write_cell(|c| c.lower.push(Type::TVar(x.clone())));
     y.bind(Type::Primitive(netidx_value::Typ::I64.into()));
     let z = TVar::empty_named(literal!("z"));
-    z.bind(Type::Array(Gc::new(Type::TVar(y))));
+    z.bind(Type::Array(TypArc::new(Type::TVar(y))));
 
     let epoch = ground_epoch();
     z.keep_open_below(epoch, &[]);
@@ -781,7 +784,7 @@ fn narrow_pattern_memo_preserves_open_cell_identity_and_correlated_parts() {
     use netidx_value::Typ;
     let env = Env::default();
     let prim = |t: Typ| Type::Primitive(t.into());
-    let i64_or_str = Type::Set(GcSlice::from_iter([prim(Typ::I64), prim(Typ::String)]));
+    let i64_or_str = Type::Set(TypSlice::from_iter([prim(Typ::I64), prim(Typ::String)]));
 
     // Distinct unbound cells in an open scrutinee must not collide under the
     // memo even when both parts narrow against the same shared sub-predicate.
@@ -789,59 +792,61 @@ fn narrow_pattern_memo_preserves_open_cell_identity_and_correlated_parts() {
     a.add_cell_constraint(prim(Typ::I64));
     let b = TVar::empty_named(literal!("b"));
     b.add_cell_constraint(prim(Typ::String));
-    let sub = Type::Tuple(GcSlice::from_iter([
-        Type::Array(Gc::new(prim(Typ::I64))),
+    let sub = Type::Tuple(TypSlice::from_iter([
+        Type::Array(TypArc::new(prim(Typ::I64))),
         Type::TVar(TVar::default()),
     ]));
-    let pair_pred = Type::Tuple(GcSlice::from_iter([sub.clone(), sub]));
-    let scrut_bad = Type::Tuple(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([array_of(&a), i64_or_str.clone()])),
-        Type::Tuple(GcSlice::from_iter([array_of(&b), i64_or_str.clone()])),
+    let pair_pred = Type::Tuple(TypSlice::from_iter([sub.clone(), sub]));
+    let scrut_bad = Type::Tuple(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([array_of(&a), i64_or_str.clone()])),
+        Type::Tuple(TypSlice::from_iter([array_of(&b), i64_or_str.clone()])),
     ]));
-    let scrut_ok = Type::Tuple(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([array_of(&a), i64_or_str.clone()])),
-        Type::Tuple(GcSlice::from_iter([array_of(&a), i64_or_str.clone()])),
+    let scrut_ok = Type::Tuple(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([array_of(&a), i64_or_str.clone()])),
+        Type::Tuple(TypSlice::from_iter([array_of(&a), i64_or_str.clone()])),
     ]));
     assert!(!scrut_bad.narrow_pattern(&env, &pair_pred).unwrap());
     assert!(scrut_ok.narrow_pattern(&env, &pair_pred).unwrap());
 
     // Correlated member parts: (i64, f64) matches neither ([i64, f64], string)
     // nor (bool, f64).
-    let corr = Type::Set(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([
-            Type::Set(GcSlice::from_iter([prim(Typ::I64), prim(Typ::F64)])),
+    let corr = Type::Set(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([
+            Type::Set(TypSlice::from_iter([prim(Typ::I64), prim(Typ::F64)])),
             prim(Typ::String),
         ])),
-        Type::Tuple(GcSlice::from_iter([prim(Typ::Bool), prim(Typ::F64)])),
+        Type::Tuple(TypSlice::from_iter([prim(Typ::Bool), prim(Typ::F64)])),
     ]));
-    let bad_corr = Type::Tuple(GcSlice::from_iter([prim(Typ::I64), prim(Typ::F64)]));
-    let good_corr = Type::Tuple(GcSlice::from_iter([prim(Typ::I64), prim(Typ::String)]));
+    let bad_corr = Type::Tuple(TypSlice::from_iter([prim(Typ::I64), prim(Typ::F64)]));
+    let good_corr = Type::Tuple(TypSlice::from_iter([prim(Typ::I64), prim(Typ::String)]));
     assert!(!corr.narrow_pattern(&env, &bad_corr).unwrap());
     assert!(corr.narrow_pattern(&env, &good_corr).unwrap());
 
     // Closed scrutinee with a shared open sub-predicate across distinct siblings.
     let sub_open =
-        Type::Tuple(GcSlice::from_iter([prim(Typ::I64), Type::TVar(TVar::default())]));
-    let closed_pred = Type::Tuple(GcSlice::from_iter([sub_open.clone(), sub_open]));
-    let bool_or_str = Type::Set(GcSlice::from_iter([prim(Typ::Bool), prim(Typ::String)]));
-    let i64_or_bool = Type::Set(GcSlice::from_iter([prim(Typ::I64), prim(Typ::Bool)]));
-    let closed_bad = Type::Tuple(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([i64_or_str.clone(), prim(Typ::I64)])),
-        Type::Tuple(GcSlice::from_iter([bool_or_str, prim(Typ::I64)])),
+        Type::Tuple(TypSlice::from_iter([prim(Typ::I64), Type::TVar(TVar::default())]));
+    let closed_pred = Type::Tuple(TypSlice::from_iter([sub_open.clone(), sub_open]));
+    let bool_or_str =
+        Type::Set(TypSlice::from_iter([prim(Typ::Bool), prim(Typ::String)]));
+    let i64_or_bool = Type::Set(TypSlice::from_iter([prim(Typ::I64), prim(Typ::Bool)]));
+    let closed_bad = Type::Tuple(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([i64_or_str.clone(), prim(Typ::I64)])),
+        Type::Tuple(TypSlice::from_iter([bool_or_str, prim(Typ::I64)])),
     ]));
-    let closed_ok = Type::Tuple(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([i64_or_str, prim(Typ::I64)])),
-        Type::Tuple(GcSlice::from_iter([i64_or_bool, prim(Typ::I64)])),
+    let closed_ok = Type::Tuple(TypSlice::from_iter([
+        Type::Tuple(TypSlice::from_iter([i64_or_str, prim(Typ::I64)])),
+        Type::Tuple(TypSlice::from_iter([i64_or_bool, prim(Typ::I64)])),
     ]));
     assert!(!closed_bad.narrow_pattern(&env, &closed_pred).unwrap());
     assert!(closed_ok.narrow_pattern(&env, &closed_pred).unwrap());
 
     // fresh_image preserves open-cell alias topology.
     let (x, y, z) = (TVar::default(), TVar::default(), TVar::default());
-    let aliased = Type::Tuple(GcSlice::from_iter([Type::TVar(x.clone()), Type::TVar(x)]));
+    let aliased =
+        Type::Tuple(TypSlice::from_iter([Type::TVar(x.clone()), Type::TVar(x)]));
     let aliased_copy =
-        Type::Tuple(GcSlice::from_iter([Type::TVar(y.clone()), Type::TVar(y.clone())]));
-    let unaliased = Type::Tuple(GcSlice::from_iter([Type::TVar(y), Type::TVar(z)]));
+        Type::Tuple(TypSlice::from_iter([Type::TVar(y.clone()), Type::TVar(y.clone())]));
+    let unaliased = Type::Tuple(TypSlice::from_iter([Type::TVar(y), Type::TVar(z)]));
     let mut walk = Narrowing::new();
     assert!(fresh_image(
         &aliased,
@@ -877,22 +882,22 @@ fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
     let i64_t = Type::Primitive(Typ::I64.into());
     let str_t = Type::Primitive(Typ::String.into());
     let plain_fn = parse_type("fn(i64) -> string").unwrap();
-    let plain_struct = Type::Struct(GcSlice::from_iter([
+    let plain_struct = Type::Struct(TypSlice::from_iter([
         (literal!("a"), i64_t.clone(), WrittenAt::default()),
         (literal!("b"), str_t.clone(), WrittenAt::default()),
     ]));
-    let plain_ref = Type::Ref(Gc::new(TypeRef::new(
+    let plain_ref = Type::Ref(TypArc::new(TypeRef::new(
         ModPath::root(),
         ModPath::from(["Color"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
         None,
         None,
     )));
     let plain_map =
-        Type::Map(Gc::new(MapType { key: str_t.clone(), value: i64_t.clone() }));
+        Type::Map(TypArc::new(MapType { key: str_t.clone(), value: i64_t.clone() }));
     let plain_abs = Type::Abstract {
         id: AbstractId::of(&ModPath::root(), "Handle"),
-        params: GcSlice::from_iter([i64_t.clone()]),
+        params: TypSlice::from_iter([i64_t.clone()]),
     };
 
     for t in [&i64_t, &plain_fn, &plain_struct, &plain_ref, &plain_map, &plain_abs] {
@@ -909,7 +914,7 @@ fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
         !sealed_fn.is_tvar_free(),
         "sealed schemes must stay non-tvar-free for O(1) is_tvar_free"
     );
-    let wrapped_sealed = Type::Struct(GcSlice::from_iter([(
+    let wrapped_sealed = Type::Struct(TypSlice::from_iter([(
         literal!("f"),
         sealed_fn,
         WrittenAt::default(),
@@ -918,7 +923,7 @@ fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
 
     let mut_tv = Type::TVar(TVar::empty_named(literal!("x")));
     assert!(!mut_tv.is_tvar_free());
-    assert!(!Type::Array(Gc::new(mut_tv)).is_tvar_free());
+    assert!(!Type::Array(TypArc::new(mut_tv)).is_tvar_free());
 }
 
 #[test]
@@ -930,11 +935,11 @@ fn seal_scheme_preserves_sharing_and_constraints() {
     let b = TVar::empty_generic(literal!("b"));
     let c = TVar::empty_named(literal!("c"));
     c.set_level(Level::TOP);
-    b.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
+    b.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(a.clone()))));
     a.generalize();
     b.generalize();
     let a_renamed = a.renamed(literal!("a2"));
-    let scheme = Type::Tuple(GcSlice::from_iter([
+    let scheme = Type::Tuple(TypSlice::from_iter([
         Type::TVar(a.clone()),
         Type::TVar(a_renamed),
         Type::TVar(b.clone()),
@@ -1013,10 +1018,10 @@ fn plain_body_typedef_shares_body_and_fn_typedef_mints_lambda_ids() {
     .unwrap();
 
     let mk_ref = |name: &str| {
-        Type::Ref(Gc::new(TypeRef::new(
+        Type::Ref(TypArc::new(TypeRef::new(
             scope.clone(),
             ModPath::from([name]),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             None,
             None,
         )))
@@ -1025,7 +1030,7 @@ fn plain_body_typedef_shares_body_and_fn_typedef_mints_lambda_ids() {
     let p1 = point_ref.lookup_ref(&env).unwrap();
     let p2 = point_ref.lookup_ref(&env).unwrap();
     let (Type::Struct(s1), Type::Struct(s2)) = (&p1, &p2) else { unreachable!() };
-    assert!(GcSlice::ptr_eq(s1, s2), "plain_body typedef must return shared body");
+    assert!(TypSlice::ptr_eq(s1, s2), "plain_body typedef must return shared body");
 
     let op_ref = mk_ref("Op");
     let f1 = op_ref.lookup_ref(&env).unwrap();

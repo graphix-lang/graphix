@@ -14,10 +14,9 @@ pub(super) use narrow::Walks;
 
 use super::{Solving, deep, placed, rep, union_of};
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     expr::{At, Expr, WrittenAt},
-    gc::Trace,
     stack::ensure_sufficient,
     typ::{AbstractId, TVar, Type, node_addr, setops::strictly_identical},
 };
@@ -77,57 +76,6 @@ pub enum Pat<V = TVar> {
     Abs(Option<V>, AbstractId, Box<Pat<V>>),
     /// A pattern, and a cell that takes the whole of what it admits.
     Whole(V, Box<Pat<V>>),
-}
-
-// SAFETY: visits each owned `Type` and `V` field without mutating, cloning, or dropping.
-unsafe impl<V: Trace> Trace for Pat<V> {
-    const MAY_CYCLE: bool = true;
-
-    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        ensure_sufficient(|| match self {
-            Pat::Any(v) | Pat::Bool(v, _) => v.trace(visitor),
-            Pat::Test(t, p) => {
-                t.trace(visitor)?;
-                p.trace(visitor)
-            }
-            Pat::Lit(t, _) | Pat::LitVal(t, _) => t.trace(visitor),
-            Pat::Tuple(v, ps) | Pat::Variant(v, _, ps) => {
-                v.trace(visitor)?;
-                ps.trace(visitor)
-            }
-            Pat::Struct(v, fs, _) => {
-                v.trace(visitor)?;
-                for (_, p) in fs {
-                    p.trace(visitor)?;
-                }
-                Ok(())
-            }
-            Pat::Elems { all, elems, open, .. } => {
-                all.trace(visitor)?;
-                elems.trace(visitor)?;
-                open.trace(visitor)
-            }
-            Pat::ElemsPrefix { all, elems, tail, .. } => {
-                all.trace(visitor)?;
-                elems.trace(visitor)?;
-                tail.trace(visitor)
-            }
-            Pat::ElemsSuffix { all, head, elems, .. } => {
-                all.trace(visitor)?;
-                head.trace(visitor)?;
-                elems.trace(visitor)
-            }
-            Pat::Or(ps) => ps.trace(visitor),
-            Pat::Abs(v, _, p) => {
-                v.trace(visitor)?;
-                p.trace(visitor)
-            }
-            Pat::Whole(v, p) => {
-                v.trace(visitor)?;
-                p.trace(visitor)
-            }
-        })
-    }
 }
 
 impl<V> Drop for Pat<V> {
@@ -769,8 +717,8 @@ impl Pat {
     /// scrutinee nothing has decided; none where it admits anything.
     pub fn admits(&self) -> Option<Type> {
         ensure_sufficient(|| {
-            let all = |ps: &[Pat]| -> GcSlice<Type> {
-                GcSlice::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
+            let all = |ps: &[Pat]| -> TypSlice<Type> {
+                TypSlice::from_iter(ps.iter().map(|p| p.admits().unwrap_or(Type::Any)))
             };
             match self {
                 Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
@@ -781,19 +729,19 @@ impl Pat {
                     Some(Type::Variant(tag.clone(), all(ps), WrittenAt::default()))
                 }
                 Pat::Struct(_, fs, true) => {
-                    Some(Type::Struct(GcSlice::from_iter(fs.iter().map(|(n, p)| {
+                    Some(Type::Struct(TypSlice::from_iter(fs.iter().map(|(n, p)| {
                         (n.clone(), p.admits().unwrap_or(Type::Any), WrittenAt::default())
                     }))))
                 }
                 Pat::Elems { list: false, .. }
                 | Pat::ElemsPrefix { list: false, .. }
                 | Pat::ElemsSuffix { list: false, .. } => {
-                    Some(Type::Array(Gc::new(Type::Any)))
+                    Some(Type::Array(TypArc::new(Type::Any)))
                 }
                 Pat::Elems { list: true, .. }
                 | Pat::ElemsPrefix { list: true, .. }
                 | Pat::ElemsSuffix { list: true, .. } => {
-                    Some(Type::List(Gc::new(Type::Any)))
+                    Some(Type::List(TypArc::new(Type::Any)))
                 }
                 Pat::Or(ps) => {
                     let ts: Option<SmallVec<[Type; 4]>> =
@@ -953,14 +901,6 @@ pub struct Arm<V = TVar> {
     pub guarded: bool,
 }
 
-unsafe impl<V: Trace> Trace for Arm<V> {
-    const MAY_CYCLE: bool = true;
-
-    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        self.pat.trace(visitor)
-    }
-}
-
 /// `t` with each part `f` answers for replaced, a part's own parts after
 /// it; a union is rebuilt as one. A part that comes out as it went in is
 /// the part itself, so what `t` shares with other types stays shared, and
@@ -1116,14 +1056,6 @@ pub struct Template<V = TVar> {
     let_pattern: Option<ArcStr>,
 }
 
-unsafe impl<V: Trace> Trace for Template<V> {
-    const MAY_CYCLE: bool = true;
-
-    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        self.arms.trace(visitor)
-    }
-}
-
 impl<V> Template<V> {
     pub(in crate::typ) fn arms(&self) -> &[Arm<V>] {
         &self.arms
@@ -1249,7 +1181,7 @@ impl Select {
 }
 
 pub(super) struct Select {
-    pub(super) template: Gc<Template>,
+    pub(super) template: Arc<Template>,
     hit: Vec<bool>,
     pub(super) routed: bool,
     /// A copy made for an instance of a generic definition: an arm
@@ -1599,7 +1531,7 @@ impl Solving {
         let made = self.site();
         let id = self.selects.len();
         self.selects.push(Select {
-            template: Gc::new(Template { arms, at, let_pattern: None }),
+            template: Arc::new(Template { arms, at, let_pattern: None }),
             hit,
             routed: false,
             instance: false,
@@ -1617,7 +1549,7 @@ impl Solving {
     /// Record the written pattern text for a one-arm `let` destructure select
     /// so non-exhaustive refusals name `let` and the written pattern.
     pub fn destructure_written(&mut self, id: usize, written: ArcStr) {
-        Gc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
+        Arc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
     }
 
     /// Name the arms of the select `id` as they are written.
@@ -1686,7 +1618,7 @@ impl Solving {
         &mut self,
         of: &Template,
         f: &mut dyn FnMut(&mut Self, &TVar) -> TVar,
-    ) -> Gc<Template> {
+    ) -> Arc<Template> {
         let arms = of
             .arms
             .iter()
@@ -1695,7 +1627,11 @@ impl Solving {
                 guarded: a.guarded,
             })
             .collect();
-        Gc::new(Template { arms, at: of.at.clone(), let_pattern: of.let_pattern.clone() })
+        Arc::new(Template {
+            arms,
+            at: of.at.clone(),
+            let_pattern: of.let_pattern.clone(),
+        })
     }
 
     /// The cells a select's patterns bind.

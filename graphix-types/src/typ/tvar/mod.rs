@@ -33,7 +33,6 @@ use crate::{
     AddrSet, LambdaId,
     env::{Bind, Env},
     expr::{ModPath, Origin},
-    gc::Trace,
     image,
     stack::ensure_sufficient,
     typ::{
@@ -447,22 +446,6 @@ impl fmt::Display for BoundAt<'_> {
 pub struct TVar {
     pub name: ArcStr,
     pub(crate) cell: CellId,
-}
-
-// SAFETY: `TVar` holds no `Gc` pointers (`trace` is a no-op). `is_acyclic`
-// returns `false` until Phase D5 replaces `Gc`/`is_tvar_free` with `TypeFlags`.
-unsafe impl Trace for TVar {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    #[inline]
-    fn trace(&self, _: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        Ok(())
-    }
 }
 
 // Cycle-guarded: a cell's conjuncts can reach the cell itself.

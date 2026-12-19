@@ -1,5 +1,5 @@
 use crate::{
-    GcSlice,
+    TypSlice,
     dbgenv::graphix_dbg_bind,
     env::{Env, ImplDef},
     stack::ensure_sufficient,
@@ -17,16 +17,16 @@ use triomphe::Arc;
 
 /// The named types a member walk expanded: each definition's parameter
 /// lists, told apart by [`strictly_identical`], so two open cells are two.
-pub(super) type Expanded = AHashMap<super::TypeDefId, SmallVec<[GcSlice<Type>; 1]>>;
+pub(super) type Expanded = AHashMap<super::TypeDefId, SmallVec<[TypSlice<Type>; 1]>>;
 
 /// Whether `params` of `def` is not in `seen` yet; adds it.
 pub(super) fn first_expansion(
     seen: &mut Expanded,
     def: super::TypeDefId,
-    params: &GcSlice<Type>,
+    params: &TypSlice<Type>,
 ) -> bool {
     let applied = seen.entry(def).or_default();
-    let same = |ps: &GcSlice<Type>| {
+    let same = |ps: &TypSlice<Type>| {
         ps.len() == params.len()
             && ps.iter().zip(params.iter()).all(|(p0, p1)| strictly_identical(p0, p1))
     };
@@ -143,11 +143,11 @@ fn unfold_in(
         _ => return SmallVec::new(),
     };
     let rebuilt = |parts: &[Type]| match t {
-        Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(parts.iter().cloned())),
+        Type::Tuple(_) => Type::Tuple(TypSlice::from_iter(parts.iter().cloned())),
         Type::Variant(tag, _, at) => {
-            Type::Variant(tag.clone(), GcSlice::from_iter(parts.iter().cloned()), *at)
+            Type::Variant(tag.clone(), TypSlice::from_iter(parts.iter().cloned()), *at)
         }
-        Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
+        Type::Struct(fs) => Type::Struct(TypSlice::from_iter(
             fs.iter()
                 .zip(parts.iter())
                 .map(|((n, _, at), t)| (n.clone(), t.clone(), *at)),

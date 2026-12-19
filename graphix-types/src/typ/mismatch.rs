@@ -1,5 +1,5 @@
 use crate::{
-    AddrSet, GcSlice, PrintFlag, SourcePosition,
+    AddrSet, PrintFlag, SourcePosition, TypSlice,
     dbgenv::{graphix_dbg_bind, graphix_dbg_cycle_bt},
     env::{Env, EphemeralKeep, current_abstracts},
     expr::{ModPath, Told},
@@ -470,7 +470,7 @@ pub struct AmbiguousMember {
 impl AmbiguousMember {
     pub(super) fn new(s: &[Type], t: &Type, members: &[&Type]) -> anyhow::Error {
         use std::fmt::Write;
-        let union = Type::Set(GcSlice::from_iter(s.iter().cloned()));
+        let union = Type::Set(TypSlice::from_iter(s.iter().cloned()));
         if graphix_dbg_bind() {
             eprintln!("AMBIGUOUS {union} <- {t}");
         }
@@ -566,7 +566,7 @@ struct DataMeet<'a> {
     /// Each side's enclosing function types' own quantifiers: such a cell
     /// judges what its function is called with, never the function.
     own: [SmallVec<[ArcStr; 2]>; 2],
-    /// Structural identity pairs walked (surviving fresh `Gc` allocations from
+    /// Structural identity pairs walked (surviving fresh `TypArc` allocations from
     /// `lookup_ref_probe` without retaining expanded nodes).
     seen: LPooled<AHashSet<(u128, u128)>>,
     /// Fast pointer-pair dedup before any `Type::Ref` expansion allocates fresh nodes.

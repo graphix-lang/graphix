@@ -3,7 +3,7 @@ use super::{
     table::{DefTable, DefTables, InstanceTypes, KnownMap, decode_lazy},
 };
 use crate::{
-    Apply, BindId, BindMode, CFlag, CompileCtx, Gc, InitFn, LambdaId, Node, Scope,
+    Apply, BindId, BindMode, CFlag, CompileCtx, InitFn, LambdaId, Node, Scope, TypArc,
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     expr::{Arg, Expr, ExprId, LambdaBody, ModPath},
@@ -212,7 +212,7 @@ pub struct Around {
     pub declared: Arc<[(ArcStr, Type)]>,
     /// The types of their instances, which a run-time bind's kernels are
     /// kept by ([`crate::fusion::BoundKey`]).
-    pub instances: Arc<[Gc<FnType>]>,
+    pub instances: Arc<[TypArc<FnType>]>,
 }
 
 impl Around {
@@ -269,13 +269,13 @@ impl Around {
                 None => (n.clone(), t.clone()),
             })
             .collect();
-        let instances: SmallVec<[Gc<FnType>; 2]> = self
+        let instances: SmallVec<[TypArc<FnType>; 2]> = self
             .instances
             .iter()
             .map(|ft| match map_ft(cx, ft) {
                 Some(u) => {
                     changed = true;
-                    Gc::new(u)
+                    TypArc::new(u)
                 }
                 None => ft.clone(),
             })
@@ -338,14 +338,14 @@ pub struct LambdaDef {
     pub env: Lexical,
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     /// The finalized signature after generalization seals its scheme cells to
     /// immutable `Type::Scheme` nodes (or after unskolemizing an inner def).
     /// Read through [`LambdaDef::sig`].
-    pub sealed_typ: OnceLock<Gc<FnType>>,
+    pub sealed_typ: OnceLock<TypArc<FnType>>,
     /// The finalized zonked signature after `bounds::end` eliminates all bound
     /// `TVar`s. Read through [`LambdaDef::sig`].
-    pub zonked_typ: OnceLock<Gc<FnType>>,
+    pub zonked_typ: OnceLock<TypArc<FnType>>,
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
@@ -415,7 +415,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         table: SArc<DefTables>,
         shared: BodyShare,
         facts: LambdaFacts,
@@ -459,7 +459,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
         facts: LambdaFacts,
@@ -497,7 +497,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         init: InitFn,
         source: ExprId,
         level: Level,
@@ -524,7 +524,7 @@ impl LambdaDef {
         env: Lexical,
         scope: Scope,
         argspec: Arc<[Arg]>,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
         facts: LambdaFacts,
@@ -729,11 +729,11 @@ pub struct ParamCalls {
 impl LambdaDef {
     /// The definition's current signature: its sealed scheme once generalized,
     /// or its initial `typ` during checking / for non-generic defs.
-    pub fn sig(&self) -> &Gc<FnType> {
+    pub fn sig(&self) -> &TypArc<FnType> {
         self.zonked_typ.get().or_else(|| self.sealed_typ.get()).unwrap_or(&self.typ)
     }
 
-    pub(super) fn set_sealed_typ(&self, ft: Gc<FnType>) {
+    pub(super) fn set_sealed_typ(&self, ft: TypArc<FnType>) {
         let _ = self.sealed_typ.set(ft);
     }
 
@@ -743,7 +743,7 @@ impl LambdaDef {
         if self.zonked_typ.get().is_none()
             && let Some(z) = self.sig().zonk_with(memo)
         {
-            let _ = self.zonked_typ.set(Gc::new(z));
+            let _ = self.zonked_typ.set(TypArc::new(z));
         }
         self.table.zonk(memo);
         if let DefOrigin::Source { data, .. } = &self.origin {
@@ -969,7 +969,7 @@ impl LambdaDef {
                 let cur_sig = inner.sig();
                 let ty = Type::Fn(cur_sig.clone());
                 rw.pre_type(&ty);
-                let new_typ = rw.fntyp(cur_sig).map(Gc::new);
+                let new_typ = rw.fntyp(cur_sig).map(TypArc::new);
                 let new_table = inner.table.get().and_then(|ts| {
                     rw.table(&ts.table).map(|t| {
                         let dt = DefTables::default();
@@ -1064,7 +1064,7 @@ impl LambdaDef {
                         })
                         .collect();
                     if changed {
-                        *tr = tr.with_params(crate::GcSlice::from_iter(params));
+                        *tr = tr.with_params(crate::TypSlice::from_iter(params));
                     }
                 }
                 crate::Pending::Body(t, _)

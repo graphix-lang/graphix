@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::{TypeDefBody, parser::parse_type},
     is_block_component,
     reference::Lives,
@@ -245,7 +245,7 @@ fn sweep_names_rollback_and_escaped_binding_pin() {
         .bind_variable(
             &root,
             "b",
-            Type::Abstract { id, params: GcSlice::from_iter([]) },
+            Type::Abstract { id, params: TypSlice::from_iter([]) },
             pos,
             ori,
         )
@@ -783,7 +783,7 @@ fn imported_view_resolves_synthetic_errchain_without_core_import() {
     let core = ModPath::from(["core"]);
     env.lexical.modules.insert_cow(core.clone());
     let param = TVar::empty_named(ArcStr::from("a"));
-    let body = Type::Struct(GcSlice::from_iter([(
+    let body = Type::Struct(TypSlice::from_iter([(
         ArcStr::from("error"),
         Type::TVar(param.clone()),
         crate::expr::WrittenAt::default(),
@@ -829,10 +829,10 @@ fn reaches_unguarded_follows_filled_cells_in_imported_view() {
             ori.clone(),
         )
         .unwrap();
-    let hidden_ref = Type::Ref(Gc::new(TypeRef::new(
+    let hidden_ref = Type::Ref(TypArc::new(TypeRef::new(
         root.clone(),
         ModPath::from(["Hidden"]),
-        GcSlice::from_iter([Type::TVar(a.clone())]),
+        TypSlice::from_iter([Type::TVar(a.clone())]),
         Some(pos),
         Some(ori.clone()),
     )));
@@ -865,13 +865,13 @@ fn reaches_unguarded_follows_filled_cells_in_imported_view() {
     env.import(&m, "Alias", imp, false).unwrap();
     let mut view = env.imported_view(&m, env.names.get(&m), []);
     view.lexical.modules.insert_cow(m.clone());
-    let bad_ref = Type::Ref(Gc::new(TypeRef::new(
+    let bad_ref = Type::Ref(TypArc::new(TypeRef::new(
         m.clone(),
         ModPath::from(["Alias"]),
-        GcSlice::from_iter([Type::Ref(Gc::new(TypeRef::new(
+        TypSlice::from_iter([Type::Ref(TypArc::new(TypeRef::new(
             m.clone(),
             ModPath::from(["Bad"]),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             Some(pos),
             Some(ori.clone()),
         )))]),
@@ -902,7 +902,7 @@ fn chain_error_type_recognizes_filled_user_errchain_without_core() {
     let pos = SourcePosition::default();
     env.lexical.modules.insert_cow(core.clone());
     let param = TVar::empty_named(ArcStr::from("a"));
-    let body = Type::Struct(GcSlice::from_iter([(
+    let body = Type::Struct(TypSlice::from_iter([(
         ArcStr::from("error"),
         Type::TVar(param.clone()),
         crate::expr::WrittenAt::default(),
@@ -924,14 +924,14 @@ fn chain_error_type_recognizes_filled_user_errchain_without_core() {
     let user_tr = TypeRef::new(
         core.clone(),
         ModPath::from(["ErrChain"]),
-        GcSlice::from_iter([i64_ty.clone()]),
+        TypSlice::from_iter([i64_ty.clone()]),
         Some(pos),
         Some(ori),
     );
     assert!(user_tr.resolve_in(&env).is_some());
     let m = ModPath::from(["m"]);
     let view = env.imported_view(&m, None, []);
-    let got = Type::Ref(Gc::new(user_tr)).chain_error_type(&view).unwrap();
+    let got = Type::Ref(TypArc::new(user_tr)).chain_error_type(&view).unwrap();
     assert_eq!(got, Some(i64_ty));
 }
 
@@ -986,12 +986,12 @@ fn typeref_resolution_distinguishes_traits_and_dead_defs() {
     };
     env.import(&root, "T", mk_imp(&a), true).unwrap();
     let r1 =
-        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), GcSlice::from_iter([]));
+        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), TypSlice::from_iter([]));
     assert_eq!(r1.resolve_trait_in(&env), Some(ta.id));
 
     env.import(&root, "T", mk_imp(&b), true).unwrap();
     let r2 =
-        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), GcSlice::from_iter([]));
+        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), TypSlice::from_iter([]));
     assert_eq!(r2.resolve_trait_in(&env), Some(tb.id));
 
     assert!(!r1.same_definition(&r2, &env));
@@ -1000,7 +1000,7 @@ fn typeref_resolution_distinguishes_traits_and_dead_defs() {
 
     // Same TraitId resolved from different scopes compares equal.
     let r1_direct =
-        TypeRef::synthetic(a.clone(), ModPath::from(["T"]), GcSlice::from_iter([]));
+        TypeRef::synthetic(a.clone(), ModPath::from(["T"]), TypSlice::from_iter([]));
     assert_eq!(r1_direct.resolve_trait_in(&env), Some(ta.id));
     assert!(r1.same_definition(&r1_direct, &env));
     assert!(r1.same_filled_definition(&r1_direct));
@@ -1025,7 +1025,7 @@ fn typeref_resolution_distinguishes_traits_and_dead_defs() {
 
     // Dead Resolution::Def must never compare equal to Trait or re-resolve as a trait.
     let dead_ref =
-        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), GcSlice::from_iter([]));
+        TypeRef::synthetic(root.clone(), ModPath::from(["T"]), TypSlice::from_iter([]));
     assert!(dead_ref.resolve_in(&env).is_some());
     env.undeftype(&root, "T");
     assert!(dead_ref.resolved().is_none());
@@ -1266,15 +1266,15 @@ fn rewrite_trait_args_disambiguates_colliding_synthesized_names() {
             ori,
         )
         .unwrap();
-    let a_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let a_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["A"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
-    let b_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let b_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["B"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     let i64_ty = Type::Primitive(netidx_value::Typ::I64.into());
     // `fn(arg1: A, B) -> i64` and `fn(A, arg0: B) -> i64` both collide on `#arg1` / `#arg0`.
@@ -1304,14 +1304,14 @@ fn rewrite_trait_args_disambiguates_colliding_synthesized_names() {
             },
         ],
     ] {
-        let ft = Type::Fn(Gc::new(FnType {
-            args: GcSlice::from_iter(args),
+        let ft = Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter(args),
             vargs: None,
             rtype: i64_ty.clone(),
             throws: Type::Bottom,
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: Default::default(),
         }));
         let rewritten_ty = ft.rewrite_declared_args(&env).unwrap();
@@ -1556,15 +1556,15 @@ fn bound_dispatchers_and_trait_of_binding_handle_spliced_anchors() {
     assert_eq!(env.trait_of_binding(spliced.anchor, TraitDef::ANCHOR), Some(iface.id));
 
     let tv = TVar::empty_named(arcstr::literal!("a"));
-    let tr = Type::Ref(Gc::new(TypeRef::synthetic(
+    let tr = Type::Ref(TypArc::new(TypeRef::synthetic(
         scope.clone(),
         ModPath::from(["Mk"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     tr.seed_refs(&env);
     tv.add_cell_constraint(tr);
     let ft = FnType {
-        args: GcSlice::from_iter([crate::typ::FnArgType {
+        args: TypSlice::from_iter([crate::typ::FnArgType {
             kind: crate::typ::FnArgKind::Positional { name: Some(arcstr::literal!("v")) },
             typ: Type::TVar(tv),
         }]),
@@ -1585,7 +1585,7 @@ fn heads_overlap_unifies_shared_vars_outside_bounds_solver() {
     let ori = Arc::new(Origin::default());
     let p_a = TVar::empty_named(arcstr::literal!("a"));
     let p_b = TVar::empty_named(arcstr::literal!("b"));
-    let rep = Type::Tuple(GcSlice::from_iter([
+    let rep = Type::Tuple(TypSlice::from_iter([
         Type::TVar(p_a.clone()),
         Type::TVar(p_b.clone()),
     ]));
@@ -1603,15 +1603,15 @@ fn heads_overlap_unifies_shared_vars_outside_bounds_solver() {
         )
         .unwrap();
     let shared_a = TVar::empty_named(arcstr::literal!("x"));
-    let pair_same = Type::Ref(Gc::new(TypeRef::synthetic(
+    let pair_same = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Pair"]),
-        GcSlice::from_iter([Type::TVar(shared_a.clone()), Type::TVar(shared_a)]),
+        TypSlice::from_iter([Type::TVar(shared_a.clone()), Type::TVar(shared_a)]),
     )));
-    let pair_diff = Type::Ref(Gc::new(TypeRef::synthetic(
+    let pair_diff = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Pair"]),
-        GcSlice::from_iter([
+        TypSlice::from_iter([
             Type::Primitive(Typ::I64.into()),
             Type::Primitive(Typ::String.into()),
         ]),
@@ -1619,10 +1619,10 @@ fn heads_overlap_unifies_shared_vars_outside_bounds_solver() {
     pair_same.seed_refs(&env);
     pair_diff.seed_refs(&env);
     assert!(!env.heads_overlap(&pair_same, &pair_diff).unwrap());
-    let pair_eq = Type::Ref(Gc::new(TypeRef::synthetic(
+    let pair_eq = Type::Ref(TypArc::new(TypeRef::synthetic(
         root,
         ModPath::from(["Pair"]),
-        GcSlice::from_iter([
+        TypSlice::from_iter([
             Type::Primitive(Typ::I64.into()),
             Type::Primitive(Typ::I64.into()),
         ]),
@@ -1727,7 +1727,10 @@ fn abstract_rep_widest_respects_variance_and_predicate_bounds() {
             (a.name.clone(), None),
             (
                 b.name.clone(),
-                Some(Type::ByRef(crate::typ::Mutability::Mut, Gc::new(Type::TVar(a)))),
+                Some(Type::ByRef(
+                    crate::typ::Mutability::Mut,
+                    TypArc::new(Type::TVar(a)),
+                )),
             ),
         ]),
         rep: Type::TVar(b),
@@ -1737,14 +1740,14 @@ fn abstract_rep_widest_respects_variance_and_predicate_bounds() {
     };
     let w = rep_mut.widest(&env);
     assert_eq!(w[0], Type::Any);
-    assert_eq!(w[1], Type::ByRef(crate::typ::Mutability::Shared, Gc::new(Type::Any)));
+    assert_eq!(w[1], Type::ByRef(crate::typ::Mutability::Shared, TypArc::new(Type::Any)));
     assert!(!rep_mut.widest_holds_each(&env));
 
     let c = TVar::empty_named(arcstr::literal!("c"));
-    let sh_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let sh_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Sh"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     sh_ref.seed_refs(&env);
     let rep_trait = AbstractRep {
@@ -1905,8 +1908,8 @@ fn self_beyond_receiver_checks_throws() {
     let pos = SourcePosition::default();
     let ori = Arc::new(Origin::default());
     let self_tv = TVar::empty_named(arcstr::literal!("self"));
-    let throws_fn = Type::Error(Gc::new(Type::Fn(Gc::new(FnType {
-        args: GcSlice::from_iter([crate::typ::FnArgType {
+    let throws_fn = Type::Error(TypArc::new(Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([crate::typ::FnArgType {
             kind: crate::typ::FnArgKind::Positional { name: None },
             typ: Type::TVar(self_tv.clone()),
         }]),
@@ -1916,8 +1919,8 @@ fn self_beyond_receiver_checks_throws() {
     let sig = TraitMethodSig {
         name: arcstr::literal!("m"),
         pos,
-        typ: Gc::new(FnType {
-            args: GcSlice::from_iter([crate::typ::FnArgType {
+        typ: TypArc::new(FnType {
+            args: TypSlice::from_iter([crate::typ::FnArgType {
                 kind: crate::typ::FnArgKind::Positional {
                     name: Some(arcstr::literal!("self")),
                 },
@@ -1986,20 +1989,20 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
         )
         .unwrap();
     let al_p = TVar::empty_named(arcstr::literal!("y"));
-    let box_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let box_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Box"]),
-        GcSlice::from_iter([Type::TVar(al_p.clone())]),
+        TypSlice::from_iter([Type::TVar(al_p.clone())]),
     )));
-    let id_inner = Type::Ref(Gc::new(TypeRef::synthetic(
+    let id_inner = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Id"]),
-        GcSlice::from_iter([box_ref]),
+        TypSlice::from_iter([box_ref]),
     )));
-    let id_outer = Type::Ref(Gc::new(TypeRef::synthetic(
+    let id_outer = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["Id"]),
-        GcSlice::from_iter([id_inner]),
+        TypSlice::from_iter([id_inner]),
     )));
     let _ = env
         .deftype(
@@ -2014,10 +2017,10 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
             ori,
         )
         .unwrap();
-    let head = Type::Ref(Gc::new(TypeRef::synthetic(
+    let head = Type::Ref(TypArc::new(TypeRef::synthetic(
         root,
         ModPath::from(["Alias"]),
-        GcSlice::from_iter([Type::TVar(TVar::empty_named(arcstr::literal!("q")))]),
+        TypSlice::from_iter([Type::TVar(TVar::empty_named(arcstr::literal!("q")))]),
     )));
     assert_eq!(env.head_abstract(&head), Some(box_id));
     head.seed_refs(&env);

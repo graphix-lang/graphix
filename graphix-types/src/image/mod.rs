@@ -17,7 +17,7 @@ mod env;
 pub use env::{lexical_decode, lexical_encode};
 
 use crate::{
-    BindId, CFlag, Gc, GcSlice, LambdaId, LambdaInstanceId, SourcePosition,
+    BindId, CFlag, LambdaId, LambdaInstanceId, SourcePosition, TypArc, TypSlice,
     expr::{Expr, ExprId, ModPath, Origin, Source, WrittenAt},
     ids::{IdRelocation, IdSpan, IdSpans},
     typ::{
@@ -1522,11 +1522,11 @@ pub fn unknown_tag<T>(_: u8) -> Result<T, PackError> {
 /// another node's key.
 #[allow(dead_code)]
 pub(crate) enum KeyedNode {
-    Types(GcSlice<Type>),
-    Type(Gc<Type>),
-    Fn(Gc<FnType>),
-    Fields(GcSlice<(ArcStr, Type, WrittenAt)>),
-    Map(Gc<MapType>),
+    Types(TypSlice<Type>),
+    Type(TypArc<Type>),
+    Fn(TypArc<FnType>),
+    Fields(TypSlice<(ArcStr, Type, WrittenAt)>),
+    Map(TypArc<MapType>),
 }
 
 /// Append the interned key of the shared type node at `ptr`, walking
@@ -1737,14 +1737,14 @@ pub(crate) fn settled_decode(buf: &mut impl Buf) -> Result<Arc<Settled>, PackErr
             let above: Vec<Type> = Pack::decode(sub)?;
             let demanded = bool::decode(sub)?;
             let at_input_end = bool::decode(sub)?;
-            Ok(Arc::new(Settled {
-                id: SettledId::new(),
+            Ok(Settled::with_parts(
+                SettledId::new(),
                 name,
                 typ,
-                above: above.into_boxed_slice(),
+                above.into_boxed_slice(),
                 demanded,
                 at_input_end,
-            }))
+            ))
         },
         |b| settled_decode(b),
     )

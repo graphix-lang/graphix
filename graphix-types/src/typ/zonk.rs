@@ -6,7 +6,7 @@ use super::{
     DefaultType, FnArgKind, FnArgType, FnType, MapType, SchemeGraph, SchemeRef,
     SchemeRemapMap, Settled, Type, TypeRef, node_addr,
 };
-use crate::{Gc, GcSlice, stack::ensure_sufficient};
+use crate::{TypArc, TypSlice, TypeFlags, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -72,7 +72,7 @@ impl ZonkMemo {
         &mut self,
         graph: &Arc<SchemeGraph>,
     ) -> Option<Arc<SchemeGraph>> {
-        if !graph.has_external_vars() {
+        if !graph.external_flags().intersects(TypeFlags::TVAR | TypeFlags::SCHEME) {
             return None;
         }
         let gptr = Arc::as_ptr(graph) as usize;
@@ -183,16 +183,16 @@ impl ZonkMemo {
                 }
                 let flip_end = self.at_input_end && !s.at_input_end;
                 if ntyp.is_some() || nabove.is_some() || flip_end {
-                    Some(Type::Settled(Arc::new(Settled {
-                        id: s.id,
-                        name: s.name.clone(),
-                        typ: ntyp.unwrap_or_else(|| s.typ.clone()),
-                        above: nabove
+                    Some(Type::Settled(Settled::with_parts(
+                        s.id,
+                        s.name.clone(),
+                        ntyp.unwrap_or_else(|| s.typ.clone()),
+                        nabove
                             .map(|v| v.into_iter().collect())
                             .unwrap_or_else(|| s.above.clone()),
-                        demanded: s.demanded,
-                        at_input_end: s.at_input_end || self.at_input_end,
-                    })))
+                        s.demanded,
+                        s.at_input_end || self.at_input_end,
+                    )))
                 } else {
                     None
                 }
@@ -252,19 +252,20 @@ impl Type {
     }
 
     /// Whether any `Type::TVar` node is reachable from `self` (including inside
-    /// `Type::Scheme` external variables and `Type::Settled`).
+    /// `Type::Scheme` external variables and `Type::Settled`). O(1).
+    #[inline]
     pub fn has_tvar(&self) -> bool {
-        self.first_tvar().is_some()
+        self.type_flags().contains(TypeFlags::TVAR)
     }
 
     /// The first `Type::TVar` node reachable from `self` (including inside
     /// `Type::Scheme` external variables and `Type::Settled`), if any.
     pub fn first_tvar(&self) -> Option<Type> {
-        if self.is_tvar_free() {
+        if !self.type_flags().contains(TypeFlags::TVAR) {
             return None;
         }
         fn go(t: &Type, seen: &mut AHashSet<usize>) -> Option<Type> {
-            if t.is_tvar_free() {
+            if !t.type_flags().contains(TypeFlags::TVAR) {
                 return None;
             }
             ensure_sufficient(|| match t {
@@ -377,7 +378,7 @@ fn apply_row_at(
 enum SliceRow {
     Fail,
     Same,
-    Changed(GcSlice<Type>),
+    Changed(TypSlice<Type>),
 }
 
 fn apply_row_slice(
@@ -413,7 +414,7 @@ fn apply_row_slice(
     }
     match out {
         None => SliceRow::Same,
-        Some(mut v) => SliceRow::Changed(GcSlice::from_iter(v.drain(..))),
+        Some(mut v) => SliceRow::Changed(TypSlice::from_iter(v.drain(..))),
     }
 }
 
@@ -458,11 +459,11 @@ fn apply_row_inner(
                 (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
                 (nc, nx) => {
                     let c = match nc {
-                        ApplyRow::Changed(t) => Gc::new(t),
+                        ApplyRow::Changed(t) => TypArc::new(t),
                         _ => c.clone(),
                     };
                     let x = match nx {
-                        ApplyRow::Changed(t) => Gc::new(t),
+                        ApplyRow::Changed(t) => TypArc::new(t),
                         _ => x.clone(),
                     };
                     ApplyRow::Changed(Type::App(c, x))
@@ -489,11 +490,11 @@ fn apply_row_inner(
                             (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
                             (nc, nx) => {
                                 let c = match nc {
-                                    ApplyRow::Changed(t) => Gc::new(t),
+                                    ApplyRow::Changed(t) => TypArc::new(t),
                                     _ => c.clone(),
                                 };
                                 let x = match nx {
-                                    ApplyRow::Changed(t) => Gc::new(t),
+                                    ApplyRow::Changed(t) => TypArc::new(t),
                                     _ => x.clone(),
                                 };
                                 ApplyRow::Changed(Type::App(c, x))
@@ -520,7 +521,7 @@ fn apply_row_inner(
                                 ApplyRow::Changed(t) => t,
                                 _ => x,
                             };
-                            ApplyRow::Changed(Type::App(Gc::new(c), Gc::new(x)))
+                            ApplyRow::Changed(Type::App(TypArc::new(c), TypArc::new(x)))
                         }
                     }
                 }
@@ -549,23 +550,25 @@ fn apply_row_inner(
         (Type::Array(a), Type::Array(b)) => match apply_row_at(a, b, seen) {
             ApplyRow::Fail => ApplyRow::Fail,
             ApplyRow::Same => ApplyRow::Same,
-            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Array(Gc::new(t))),
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Array(TypArc::new(t))),
         },
         (Type::List(a), Type::List(b)) => match apply_row_at(a, b, seen) {
             ApplyRow::Fail => ApplyRow::Fail,
             ApplyRow::Same => ApplyRow::Same,
-            ApplyRow::Changed(t) => ApplyRow::Changed(Type::List(Gc::new(t))),
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::List(TypArc::new(t))),
         },
         (Type::Error(a), Type::Error(b)) => match apply_row_at(a, b, seen) {
             ApplyRow::Fail => ApplyRow::Fail,
             ApplyRow::Same => ApplyRow::Same,
-            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Error(Gc::new(t))),
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Error(TypArc::new(t))),
         },
         (Type::ByRef(m0, a), Type::ByRef(m1, b)) if m0 == m1 => {
             match apply_row_at(a, b, seen) {
                 ApplyRow::Fail => ApplyRow::Fail,
                 ApplyRow::Same => ApplyRow::Same,
-                ApplyRow::Changed(t) => ApplyRow::Changed(Type::ByRef(*m0, Gc::new(t))),
+                ApplyRow::Changed(t) => {
+                    ApplyRow::Changed(Type::ByRef(*m0, TypArc::new(t)))
+                }
             }
         }
         (Type::Struct(a), Type::Struct(b))
@@ -594,7 +597,7 @@ fn apply_row_inner(
             match out {
                 None => ApplyRow::Same,
                 Some(mut v) => {
-                    ApplyRow::Changed(Type::Struct(GcSlice::from_iter(v.drain(..))))
+                    ApplyRow::Changed(Type::Struct(TypSlice::from_iter(v.drain(..))))
                 }
             }
         }
@@ -614,7 +617,7 @@ fn apply_row_inner(
                         ApplyRow::Changed(t) => t,
                         _ => a.value.clone(),
                     };
-                    ApplyRow::Changed(Type::Map(Gc::new(MapType { key, value })))
+                    ApplyRow::Changed(Type::Map(TypArc::new(MapType { key, value })))
                 }
             }
         }
@@ -635,7 +638,7 @@ fn apply_row_inner(
                 SliceRow::Fail => ApplyRow::Fail,
                 SliceRow::Same => ApplyRow::Same,
                 SliceRow::Changed(params) => {
-                    ApplyRow::Changed(Type::Ref(Gc::new(TypeRef {
+                    ApplyRow::Changed(Type::Ref(TypArc::new(TypeRef {
                         scope: a.scope.clone(),
                         name: a.name.clone(),
                         params,
@@ -715,8 +718,8 @@ fn apply_row_inner(
             {
                 return ApplyRow::Same;
             }
-            ApplyRow::Changed(Type::Fn(Gc::new(FnType {
-                args: GcSlice::from_iter(args.drain(..)),
+            ApplyRow::Changed(Type::Fn(TypArc::new(FnType {
+                args: TypSlice::from_iter(args.drain(..)),
                 vargs,
                 rtype,
                 throws,

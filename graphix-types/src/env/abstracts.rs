@@ -1,6 +1,6 @@
 use super::{Env, InputTables};
 use crate::{
-    AddrSet, GcSlice,
+    AddrSet, TypSlice,
     expr::ModPath,
     typ::{AbstractId, ResolvedRef, Type, variance},
 };
@@ -169,7 +169,7 @@ impl AbstractRep {
             }
         }
         let rep = self.rep.replace_tvars(&known);
-        (Type::Abstract { id, params: GcSlice::from_iter(fresh.iter().cloned()) }, rep)
+        (Type::Abstract { id, params: TypSlice::from_iter(fresh.iter().cloned()) }, rep)
     }
 
     /// The representation with the formals replaced by `params`.

@@ -17,10 +17,9 @@ use super::{
     tvar::{AtLevel, Level},
 };
 use crate::{
-    Gc, GcSlice,
+    TypSlice, TypeFlags,
     env::{Env, TraitMethodRef},
     expr::ModPath,
-    gc::{Trace, TraceResult, Visitor},
     image::{PREALLOC_CAP, decode_count, slice_encode},
     stack::ensure_sufficient,
 };
@@ -54,18 +53,34 @@ pub struct Settled {
     pub above: Box<[Type]>,
     pub demanded: bool,
     pub at_input_end: bool,
+    pub flags: TypeFlags,
 }
 
 impl Settled {
+    pub fn with_parts(
+        id: SettledId,
+        name: ArcStr,
+        typ: Type,
+        above: Box<[Type]>,
+        demanded: bool,
+        at_input_end: bool,
+    ) -> Arc<Self> {
+        let mut flags = typ.type_flags();
+        for b in above.iter() {
+            flags |= b.type_flags();
+        }
+        Arc::new(Self { id, name, typ, above, demanded, at_input_end, flags })
+    }
+
     pub fn bottom(name: ArcStr, above: impl IntoIterator<Item = Type>) -> Arc<Self> {
-        Arc::new(Self {
-            id: SettledId::new(),
+        Self::with_parts(
+            SettledId::new(),
             name,
-            typ: Type::Bottom,
-            above: above.into_iter().collect(),
-            demanded: false,
-            at_input_end: true,
-        })
+            Type::Bottom,
+            above.into_iter().collect(),
+            false,
+            true,
+        )
     }
 
     pub fn demanded(
@@ -74,14 +89,14 @@ impl Settled {
         above: impl IntoIterator<Item = Type>,
         at_input_end: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            id: SettledId::new(),
+        Self::with_parts(
+            SettledId::new(),
             name,
             typ,
-            above: above.into_iter().collect(),
-            demanded: true,
+            above.into_iter().collect(),
+            true,
             at_input_end,
-        })
+        )
     }
 
     /// Same provenance tombstone marked settled at its input's end.
@@ -93,6 +108,7 @@ impl Settled {
             above: self.above.clone(),
             demanded: self.demanded,
             at_input_end: true,
+            flags: self.flags,
         })
     }
 
@@ -383,6 +399,9 @@ pub(crate) struct SchemeSlot {
 
 const _: () = assert!(std::mem::align_of::<SchemeSlot>() >= 8);
 
+const EXTERNAL_VAR_FLAGS: TypeFlags =
+    TypeFlags::TVAR.union(TypeFlags::RIGID).union(TypeFlags::SCHEME);
+
 /// Immutable constraint graph of a sealed generic scheme. Sibling references
 /// use `Type::Local(u32)` / `SchemeBind::Local(u32)`, so a `SchemeGraph` never
 /// owns an `Arc` cycle to itself.
@@ -391,10 +410,9 @@ pub struct SchemeGraph {
     pub(crate) id: SchemeGraphId,
     pub(crate) slots: Box<[SchemeSlot]>,
     pub(crate) left: Box<[SchemeLeft]>,
-    /// `true` iff any slot or `left` entry mentions an external `TVar`,
-    /// `Rigid`, or enclosing `Scheme` (only possible for a generic definition
-    /// nested inside another generic definition).
-    pub(crate) has_external_vars: bool,
+    /// Union of [`TypeFlags`] (minus `LOCAL`) over every external type stored
+    /// in `slots` and `left`.
+    pub(crate) external_flags: TypeFlags,
 }
 
 /// Handle to one immutable quantified scheme variable inside an
@@ -916,104 +934,51 @@ impl SchemeLeft {
     }
 }
 
+#[inline]
 fn type_has_local(t: &Type) -> bool {
-    if matches!(t, Type::Local(_)) {
-        return true;
-    }
-    if t.is_tvar_free() {
-        return false;
-    }
-    fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
-        if t.is_tvar_free() {
-            return false;
+    t.type_flags().contains(TypeFlags::LOCAL)
+}
+
+fn for_each_slot_and_left_type(
+    slots: &[SchemeSlot],
+    left: &[SchemeLeft],
+    f: &mut dyn FnMut(&Type),
+) {
+    for slot in slots.iter() {
+        for b in slot.bounds.iter() {
+            f(b);
         }
-        ensure_sufficient(|| match t {
-            Type::Local(_) => true,
-            Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) => false,
-            Type::Settled(s) => {
-                seen.insert(s.addr())
-                    && (go(&s.typ, seen) || s.above.iter().any(|b| go(b, seen)))
+        for l in slot.lower.iter() {
+            f(l);
+        }
+        for b in slot.feeders.iter().chain(slot.sinks.iter()).chain(slot.from.iter()) {
+            if let SchemeBind::External(t) = b {
+                f(t);
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
-            t => t
-                .try_for_each_child(&mut |c| {
-                    if go(c, seen) {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                })
-                .is_break(),
-        })
-    }
-    go(t, &mut LPooled::take())
-}
-
-fn type_has_external_var(t: &Type) -> bool {
-    if t.is_tvar_free() {
-        return false;
-    }
-    fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
-        if t.is_tvar_free() {
-            return false;
         }
-        ensure_sufficient(|| match t {
-            Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) => true,
-            Type::Local(_) | Type::Param(_) => false,
-            Type::Settled(s) => seen.insert(s.addr()) && go(&s.typ, seen),
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
-            t => t
-                .try_for_each_child(&mut |c| {
-                    if go(c, seen) {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                })
-                .is_break(),
-        })
-    }
-    go(t, &mut LPooled::take())
-}
-
-fn slot_has_external_var(slot: &SchemeSlot) -> bool {
-    if slot.bounds.iter().any(type_has_external_var)
-        || slot.lower.iter().any(type_has_external_var)
-        || slot
-            .feeders
-            .iter()
-            .chain(slot.sinks.iter())
-            .chain(slot.from.iter())
-            .any(|b| matches!(b, SchemeBind::External(_)))
-    {
-        return true;
-    }
-    let mut found = false;
-    for (u, _, _) in slot.uses.iter() {
-        u.for_each_type_and_bind(
-            &mut found,
-            &mut |found, t| *found = *found || type_has_external_var(t),
-            &mut |found, b| *found = *found || matches!(b, SchemeBind::External(_)),
-        );
-        if found {
-            return true;
+        for (u, _, _) in slot.uses.iter() {
+            u.for_each_type_and_bind(f, &mut |f, t| f(t), &mut |f, b| {
+                if let SchemeBind::External(t) = b {
+                    f(t);
+                }
+            });
         }
     }
-    false
+    for l in left.iter() {
+        l.for_each_type_and_bind(f, &mut |f, t| f(t), &mut |f, b| {
+            if let SchemeBind::External(t) = b {
+                f(t);
+            }
+        });
+    }
 }
 
-fn left_has_external_var(l: &SchemeLeft) -> bool {
-    let mut found = false;
-    l.for_each_type_and_bind(
-        &mut found,
-        &mut |found, t| *found = *found || type_has_external_var(t),
-        &mut |found, b| *found = *found || matches!(b, SchemeBind::External(_)),
-    );
-    found
-}
-
-fn graph_has_external_vars(slots: &[SchemeSlot], left: &[SchemeLeft]) -> bool {
-    slots.iter().any(slot_has_external_var) || left.iter().any(left_has_external_var)
+fn graph_external_flags(slots: &[SchemeSlot], left: &[SchemeLeft]) -> TypeFlags {
+    let mut flags = TypeFlags::EMPTY;
+    for_each_slot_and_left_type(slots, left, &mut |t| {
+        flags |= t.type_flags().without(TypeFlags::LOCAL);
+    });
+    flags
 }
 
 /// Collect `Type::Local(idx)` indices in negative (input/invariant) positions of `t`.
@@ -1424,7 +1389,7 @@ fn rewrite_type_with_graphs(
                 return (!remap.is_identity(&sr.graph))
                     .then(|| Type::Scheme(remap.map_ref(sr)));
             }
-            if !sr.graph.has_external_vars {
+            if !sr.graph.has_external_vars() {
                 return None;
             }
             let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
@@ -1462,16 +1427,14 @@ fn rewrite_type_with_graphs(
                 }
             }
             (nt.is_some() || nabove.is_some()).then(|| {
-                Type::Settled(Arc::new(Settled {
-                    id: s.id,
-                    name: s.name.clone(),
-                    typ: nt.unwrap_or_else(|| s.typ.clone()),
-                    above: nabove
-                        .map(Vec::into_boxed_slice)
-                        .unwrap_or_else(|| s.above.clone()),
-                    demanded: s.demanded,
-                    at_input_end: s.at_input_end,
-                }))
+                Type::Settled(Settled::with_parts(
+                    s.id,
+                    s.name.clone(),
+                    nt.unwrap_or_else(|| s.typ.clone()),
+                    nabove.map(Vec::into_boxed_slice).unwrap_or_else(|| s.above.clone()),
+                    s.demanded,
+                    s.at_input_end,
+                ))
             })
         }
         Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
@@ -1549,16 +1512,14 @@ fn rewrite_to_local(
                 }
             }
             (nt.is_some() || nabove.is_some()).then(|| {
-                Type::Settled(Arc::new(Settled {
-                    id: s.id,
-                    name: s.name.clone(),
-                    typ: nt.unwrap_or_else(|| s.typ.clone()),
-                    above: nabove
-                        .map(Vec::into_boxed_slice)
-                        .unwrap_or_else(|| s.above.clone()),
-                    demanded: s.demanded,
-                    at_input_end: s.at_input_end,
-                }))
+                Type::Settled(Settled::with_parts(
+                    s.id,
+                    s.name.clone(),
+                    nt.unwrap_or_else(|| s.typ.clone()),
+                    nabove.map(Vec::into_boxed_slice).unwrap_or_else(|| s.above.clone()),
+                    s.demanded,
+                    s.at_input_end,
+                ))
             })
         }
         Type::Rigid(_) | Type::Param(_) => None,
@@ -1596,8 +1557,13 @@ impl SchemeGraph {
     }
 
     #[inline]
+    pub fn external_flags(&self) -> TypeFlags {
+        self.external_flags
+    }
+
+    #[inline]
     pub fn has_external_vars(&self) -> bool {
-        self.has_external_vars
+        self.external_flags.intersects(EXTERNAL_VAR_FLAGS)
     }
 
     /// Tagged slot address (`| 6`), disjoint from `node_addr` (`0..=4`),
@@ -1610,50 +1576,10 @@ impl SchemeGraph {
     /// Visit every `Type` stored inside this graph's private tables (excluding
     /// `Type::Local`). Callers only need to call this when `has_external_vars`.
     pub fn for_each_external(&self, f: &mut dyn FnMut(&Type)) {
-        if !self.has_external_vars {
+        if !self.has_external_vars() {
             return;
         }
-        for slot in self.slots.iter() {
-            for b in slot.bounds.iter() {
-                f(b);
-            }
-            for l in slot.lower.iter() {
-                f(l);
-            }
-            for b in slot.feeders.iter().chain(slot.sinks.iter()).chain(slot.from.iter())
-            {
-                if let SchemeBind::External(t) = b {
-                    f(t);
-                }
-            }
-            for (u, _, _) in slot.uses.iter() {
-                u.for_each_type_and_bind(f, &mut |f, t| f(t), &mut |f, b| {
-                    if let SchemeBind::External(t) = b {
-                        f(t);
-                    }
-                });
-            }
-        }
-        for l in self.left.iter() {
-            l.for_each_type_and_bind(f, &mut |f, t| f(t), &mut |f, b| {
-                if let SchemeBind::External(t) = b {
-                    f(t);
-                }
-            });
-        }
-    }
-
-    pub(crate) fn trace_external(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !self.has_external_vars {
-            return Ok(());
-        }
-        let mut err: TraceResult = Ok(());
-        self.for_each_external(&mut |t| {
-            if err.is_ok() {
-                err = t.trace(visitor);
-            }
-        });
-        err
+        for_each_slot_and_left_type(&self.slots, &self.left, f);
     }
 }
 
@@ -1787,12 +1713,12 @@ impl SchemeGraph {
                 frozen_value: None,
             });
         }
-        let has_external_vars = graph_has_external_vars(&slots, &[]);
+        let external_flags = graph_external_flags(&slots, &[]);
         let graph = Arc::new(SchemeGraph {
             id: SchemeGraphId::new(),
             slots: slots.drain(..).collect(),
             left: Box::new([]),
-            has_external_vars,
+            external_flags,
         });
         let mut ext_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
         for (idx, tv) in ordered.iter().enumerate() {
@@ -1867,7 +1793,7 @@ impl SchemeGraph {
                     }
                 }
                 Type::Scheme(sr) => {
-                    if sr.graph.has_external_vars
+                    if sr.graph.has_external_vars()
                         && absorbed_set.insert(Arc::as_ptr(&sr.graph) as usize)
                     {
                         absorbed_list.push(sr.graph.clone());
@@ -2477,12 +2403,12 @@ impl SchemeGraph {
         }
 
         compute_frozen(&mut slots, &left_sealed);
-        let has_external_vars = graph_has_external_vars(&slots, &left_sealed);
+        let external_flags = graph_external_flags(&slots, &left_sealed);
         let graph = Arc::new(SchemeGraph {
             id: SchemeGraphId::new(),
             slots: slots.drain(..).collect(),
             left: left_sealed.drain(..).collect(),
-            has_external_vars,
+            external_flags,
         });
         let mut ext_map: AHashMap<usize, Type> = AHashMap::with_capacity(ordered.len());
         for (idx, tv) in ordered.iter().enumerate() {
@@ -2527,7 +2453,7 @@ impl SchemeGraph {
         if let Some(existing) = graphs.get(&key) {
             return (!existing.is_identity(this)).then(|| existing.graph.clone());
         }
-        if !this.has_external_vars {
+        if !this.has_external_vars() {
             return None;
         }
         let Some(_guard) = MapTypesVisit::enter(key) else {
@@ -2553,16 +2479,14 @@ impl SchemeGraph {
                         }
                     }
                     (nt.is_some() || nabove.is_some()).then(|| {
-                        Type::Settled(Arc::new(Settled {
-                            id: s.id,
-                            name: s.name.clone(),
-                            typ: nt.unwrap_or_else(|| s.typ.clone()),
-                            above: nabove
-                                .map(Into::into)
-                                .unwrap_or_else(|| s.above.clone()),
-                            demanded: s.demanded,
-                            at_input_end: s.at_input_end,
-                        }))
+                        Type::Settled(Settled::with_parts(
+                            s.id,
+                            s.name.clone(),
+                            nt.unwrap_or_else(|| s.typ.clone()),
+                            nabove.map(Into::into).unwrap_or_else(|| s.above.clone()),
+                            s.demanded,
+                            s.at_input_end,
+                        ))
                     })
                 }
                 Type::TVar(_) | Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
@@ -2712,12 +2636,12 @@ impl SchemeGraph {
             return None;
         }
         compute_frozen(&mut new_slots, &new_left);
-        let has_external_vars = graph_has_external_vars(&new_slots, &new_left);
+        let external_flags = graph_external_flags(&new_slots, &new_left);
         let ng = Arc::new(SchemeGraph {
             id: SchemeGraphId::new(),
             slots: new_slots.drain(..).collect(),
             left: new_left.drain(..).collect(),
-            has_external_vars,
+            external_flags,
         });
         graphs.insert(key, SchemeRemap::whole(ng.clone(), 0));
         Some(ng)
@@ -2790,7 +2714,7 @@ impl SchemeGraph {
         let n = this.slots.len();
         let any_own_in_cells =
             (0..n).any(|i| cells.contains_key(&this.slot_addr(i as u32)));
-        if !any_own_in_cells && !this.has_external_vars {
+        if !any_own_in_cells && !this.has_external_vars() {
             return None;
         }
         if visiting.contains(&key) {
@@ -3112,12 +3036,12 @@ impl SchemeGraph {
             return None;
         }
         compute_frozen(&mut new_slots, &new_left);
-        let has_external_vars = graph_has_external_vars(&new_slots, &new_left);
+        let external_flags = graph_external_flags(&new_slots, &new_left);
         let ng = Arc::new(SchemeGraph {
             id: SchemeGraphId::new(),
             slots: new_slots.drain(..).collect(),
             left: new_left.drain(..).collect(),
-            has_external_vars,
+            external_flags,
         });
         let remap = if any_own_in_cells {
             SchemeRemap {
@@ -3169,7 +3093,7 @@ impl SchemeGraph {
         for l in self.left.iter() {
             l.image_encode(buf)?;
         }
-        self.has_external_vars.encode(buf)
+        self.has_external_vars().encode(buf)
     }
 
     pub(crate) fn image_decode(buf: &mut impl Buf) -> Result<Arc<Self>, PackError> {
@@ -3233,12 +3157,15 @@ impl SchemeGraph {
                 return Err(PackError::InvalidFormat);
             }
         }
-        let has_external_vars = bool::decode(buf)?;
+        let _has_external_vars = bool::decode(buf)?;
+        let slots = slots.into_boxed_slice();
+        let left = left.into_boxed_slice();
+        let external_flags = graph_external_flags(&slots, &left);
         Ok(Arc::new(SchemeGraph {
             id: SchemeGraphId::new(),
-            slots: slots.into_boxed_slice(),
-            left: left.into_boxed_slice(),
-            has_external_vars,
+            slots,
+            left,
+            external_flags,
         }))
     }
 }
@@ -3342,7 +3269,7 @@ impl SchemeRef {
 
     #[inline]
     pub fn has_external_vars(&self) -> bool {
-        self.graph.has_external_vars
+        self.graph.has_external_vars()
     }
 
     #[inline]
@@ -3666,7 +3593,7 @@ pub(crate) fn open_schemes_raw(
                         let (_, at, lp) = of.parts();
                         Use::Routed(
                             usize::MAX,
-                            Gc::new(Template::of_parts(arms, at.clone(), lp.clone())),
+                            Arc::new(Template::of_parts(arms, at.clone(), lp.clone())),
                         )
                     }
                     SchemeUse::Method {
@@ -3681,7 +3608,7 @@ pub(crate) fn open_schemes_raw(
                     } => Use::Method {
                         method: *method,
                         name: name.clone(),
-                        typings: GcSlice::from_iter(typings.iter().cloned()),
+                        typings: TypSlice::from_iter(typings.iter().cloned()),
                         receiver: *receiver,
                         at: *at,
                         args: args.iter().map(|(l, t)| (l.clone(), mt!(t))).collect(),
@@ -3714,8 +3641,12 @@ pub(crate) fn open_schemes_raw(
 impl Type {
     /// Whether `self` (following bound `TVar`s) contains any `Type::Scheme`.
     pub fn has_scheme(&self) -> bool {
-        if self.is_tvar_free() {
+        let f = self.type_flags();
+        if !f.intersects(TypeFlags::SCHEME | TypeFlags::TVAR) {
             return false;
+        }
+        if !f.intersects(TypeFlags::TVAR | TypeFlags::SETTLED) {
+            return true;
         }
         fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
             if t.is_tvar_free() {
@@ -3993,14 +3924,14 @@ impl Type {
                         return Some(Type::TVar(tv.clone()));
                     }
                     go(&s.typ, opened, memo, visiting).map(|nt| {
-                        Type::Settled(Arc::new(Settled {
-                            id: s.id,
-                            name: s.name.clone(),
-                            typ: nt,
-                            above: s.above.clone(),
-                            demanded: s.demanded,
-                            at_input_end: s.at_input_end,
-                        }))
+                        Type::Settled(Settled::with_parts(
+                            s.id,
+                            s.name.clone(),
+                            nt,
+                            s.above.clone(),
+                            s.demanded,
+                            s.at_input_end,
+                        ))
                     })
                 }
                 Type::TVar(tv) => {

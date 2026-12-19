@@ -1,7 +1,7 @@
 use super::super::{Solving, Use};
 use super::{Arm, Pat};
 use crate::{
-    Gc, GcSlice, LambdaId,
+    LambdaId, TypArc, TypSlice,
     env::Env,
     typ::{
         RigidRef, TVar, Type,
@@ -327,7 +327,7 @@ fn many_arms_scale_linearly_for_variants_and_literals() {
             let tag = format_compact!("`V{i}");
             Type::Variant(
                 ArcStr::from(tag.as_str()),
-                GcSlice::from_iter([parsed(&env, "i64")]),
+                TypSlice::from_iter([parsed(&env, "i64")]),
                 Default::default(),
             )
         })
@@ -831,7 +831,7 @@ fn by_test_drops_empty_lengths() {
 #[test]
 fn route_memo_distinguishes_same_named_distinct_typedefs() {
     use super::{Pat, rem::Rem, route::RouteMemo};
-    use crate::{Gc, expr::ModPath, typ::TypeRef};
+    use crate::{TypArc, expr::ModPath, typ::TypeRef};
     use arcstr::literal;
     use netidx_value::Typ;
     let mut env = Env::default();
@@ -874,29 +874,29 @@ fn route_memo_distinguishes_same_named_distinct_typedefs() {
         used: triomphe::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     env.import(&root, "T", mk_imp(&m1), true).unwrap();
-    let t_null = Type::Ref(Gc::new(TypeRef::synthetic(
+    let t_null = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["T"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     t_null.seed_refs(&env);
     env.import(&root, "T", mk_imp(&m2), true).unwrap();
-    let t_str = Type::Ref(Gc::new(TypeRef::synthetic(
+    let t_str = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["T"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     t_str.seed_refs(&env);
 
-    let a_pair = Type::Tuple(GcSlice::from_iter([
-        Type::Variant(literal!("A"), GcSlice::from_iter([]), Default::default()),
+    let a_pair = Type::Tuple(TypSlice::from_iter([
+        Type::Variant(literal!("A"), TypSlice::from_iter([]), Default::default()),
         t_null,
     ]));
-    let b_pair = Type::Tuple(GcSlice::from_iter([
-        Type::Variant(literal!("B"), GcSlice::from_iter([]), Default::default()),
+    let b_pair = Type::Tuple(TypSlice::from_iter([
+        Type::Variant(literal!("B"), TypSlice::from_iter([]), Default::default()),
         t_str,
     ]));
-    let scrut = Type::Set(GcSlice::from_iter([a_pair, b_pair]));
+    let scrut = Type::Set(TypSlice::from_iter([a_pair, b_pair]));
     let pat = Pat::Tuple(
         None,
         vec![
@@ -957,8 +957,8 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
     // v@ W(_) over [W<i64>, Any] refuses (even though W<i64> is present)
     let cap_v = TVar::default();
     let pat_cap = Pat::Abs(Some(cap_v), wid, Box::new(Pat::Any(None)));
-    let scrut_union = Type::Set(GcSlice::from_iter([
-        Type::Abstract { id: wid, params: GcSlice::from_iter([parsed(&env, "i64")]) },
+    let scrut_union = Type::Set(TypSlice::from_iter([
+        Type::Abstract { id: wid, params: TypSlice::from_iter([parsed(&env, "i64")]) },
         Type::Any,
     ]));
     let err = s
@@ -1003,9 +1003,9 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
 
     let k_tag = Pat::Variant(None, literal!("K"), vec![]);
     let tup_pat = Pat::Tuple(None, vec![partial, k_tag]);
-    let j_pair = Type::Tuple(GcSlice::from_iter([
+    let j_pair = Type::Tuple(TypSlice::from_iter([
         Type::Any,
-        Type::Variant(literal!("J"), GcSlice::from_iter([]), Default::default()),
+        Type::Variant(literal!("J"), TypSlice::from_iter([]), Default::default()),
     ]));
     let res = s
         .route_memo(
@@ -1078,20 +1078,20 @@ fn product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs() {
     let mut env = Env::default();
     let pos = crate::SourcePosition::default();
     let ori = triomphe::Arc::new(crate::expr::Origin::default());
-    let expr_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let expr_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         ModPath::root(),
         ModPath::from(["Expr"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
-    let body = Type::Set(GcSlice::from_iter([
+    let body = Type::Set(TypSlice::from_iter([
         Type::Variant(
             literal!("Add"),
-            GcSlice::from_iter([expr_ref.clone(), expr_ref.clone()]),
+            TypSlice::from_iter([expr_ref.clone(), expr_ref.clone()]),
             WrittenAt::default(),
         ),
         Type::Variant(
             literal!("Lit"),
-            GcSlice::from_iter([parsed(&env, "i64")]),
+            TypSlice::from_iter([parsed(&env, "i64")]),
             WrittenAt::default(),
         ),
     ]));
@@ -1182,10 +1182,10 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
     )
     .unwrap();
     let wid = AbstractId::of(&ModPath::root(), "W");
-    let b_ref = Type::Ref(Gc::new(TypeRef::synthetic(
+    let b_ref = Type::Ref(TypArc::new(TypeRef::synthetic(
         ModPath::root(),
         ModPath::from(["B"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     b_ref.seed_refs(&env);
     let bool_ty = Type::Primitive(Typ::Bool.into());
@@ -1193,12 +1193,12 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
 
     // Disjoint sibling separates untestable ByRef in leaks_form
     let s = Solving::default();
-    let p_str = Type::Tuple(GcSlice::from_iter([
-        Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "string"))),
+    let p_str = Type::Tuple(TypSlice::from_iter([
+        Type::ByRef(Mutability::Shared, TypArc::new(parsed(&env, "string"))),
         parsed(&env, "string"),
     ]));
-    let p_int = Type::Tuple(GcSlice::from_iter([
-        Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "i64"))),
+    let p_int = Type::Tuple(TypSlice::from_iter([
+        Type::ByRef(Mutability::Shared, TypArc::new(parsed(&env, "i64"))),
         parsed(&env, "i64"),
     ]));
     assert!(!s.leaks_form(&env, &p_str, &p_int));

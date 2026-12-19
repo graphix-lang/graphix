@@ -3,7 +3,7 @@
 //! identity and its payload, minted only by the constructor `T(..)`.
 
 use crate::{
-    GcSlice,
+    TypSlice,
     typ::{AbstractId, ResolvedRef, Type},
 };
 use anyhow::{Result, anyhow};
@@ -157,7 +157,7 @@ pub struct GxAbstract {
     /// The type arguments the value was constructed at, so a core-trait
     /// implementation for one instantiation is told from another's.
     #[doc(hidden)]
-    pub params: GcSlice<Type>,
+    pub params: TypSlice<Type>,
     #[doc(hidden)]
     pub payload: Value,
     /// `params` read as regular trees ([`crate::typ::regular`]), made at
@@ -168,7 +168,7 @@ pub struct GxAbstract {
 }
 
 impl GxAbstract {
-    fn new(id: AbstractId, name: ArcStr, params: GcSlice<Type>, payload: Value) -> Self {
+    fn new(id: AbstractId, name: ArcStr, params: TypSlice<Type>, payload: Value) -> Self {
         let params_key = params_key_for(&params);
         Self::new_with_key(id, name, params, params_key, payload)
     }
@@ -176,7 +176,7 @@ impl GxAbstract {
     fn new_with_key(
         id: AbstractId,
         name: ArcStr,
-        params: GcSlice<Type>,
+        params: TypSlice<Type>,
         params_key: ParamsKey,
         payload: Value,
     ) -> Self {
@@ -505,7 +505,7 @@ pub fn register() {
 pub fn wrap(
     id: AbstractId,
     name: ArcStr,
-    params: GcSlice<Type>,
+    params: TypSlice<Type>,
     payload: Value,
 ) -> Value {
     WRAPPER.wrap(GxAbstract::new(id, name, params, payload))
@@ -517,7 +517,7 @@ pub fn wrap(
 pub fn wrap_with_key(
     id: AbstractId,
     name: ArcStr,
-    params: GcSlice<Type>,
+    params: TypSlice<Type>,
     params_key: ParamsKey,
     payload: Value,
 ) -> Value {

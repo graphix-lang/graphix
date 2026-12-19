@@ -2,7 +2,7 @@ use super::{
     DefaultType, FnArgKind, FnType, MapType, Mutability, NormKey, ResolvedRef, TVar,
     Type, TypeDefId, TypeRef,
 };
-use crate::{AddrMap, Gc, GcSlice, env::Env, stack::ensure_sufficient};
+use crate::{AddrMap, TypArc, TypSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use nohash::IntMap;
@@ -35,7 +35,7 @@ impl Type {
             Type::TVar(tv) => Some(tv.cell_addr()),
             Type::Rigid(r) => Some(r.slot_addr()),
             Type::Scheme(sr) => Some(sr.slot_addr()),
-            Type::Ref(r) => Some(Gc::as_ptr(r).addr()),
+            Type::Ref(r) => Some(TypArc::as_ptr(r).addr()),
             t => node_addr(t),
         }
     }
@@ -119,7 +119,7 @@ impl Type {
             Type::Local(slot) => out.extend([26, *slot as usize]),
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
             Type::Fn(f) if !f.quantifiers.is_empty() => {
-                out.extend([6, Gc::as_ptr(f).addr()])
+                out.extend([6, TypArc::as_ptr(f).addr()])
             }
             Type::Ref(r) => {
                 let known = match r.params.is_empty() {
@@ -378,8 +378,8 @@ impl Type {
 /// parameter among them, and for `App`, whose content is two allocations.
 pub(crate) fn node_addr(t: &Type) -> Option<usize> {
     const _: () = assert!(align_of::<Type>() >= 8);
-    let slice = |a: &GcSlice<Type>, kind: usize| (**a).as_ptr().addr() | kind;
-    let boxed = |a: &Gc<Type>, kind: usize| (&**a as *const Type).addr() | kind;
+    let slice = |a: &TypSlice<Type>, kind: usize| (**a).as_ptr().addr() | kind;
+    let boxed = |a: &TypArc<Type>, kind: usize| (&**a as *const Type).addr() | kind;
     match t {
         Type::Set(a) => Some(slice(a, 0)),
         Type::Tuple(a) => Some(slice(a, 1)),
@@ -393,7 +393,7 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         Type::ByRef(Mutability::Shared, a) => Some(boxed(a, 3)),
         Type::ByRef(Mutability::Mut, a) => Some(boxed(a, 4)),
         Type::Map(m) => Some((&**m as *const MapType).addr()),
-        Type::Ref(r) if !r.params.is_empty() => Some(Gc::as_ptr(r).addr()),
+        Type::Ref(r) if !r.params.is_empty() => Some(TypArc::as_ptr(r).addr()),
         Type::Ref(_)
         | Type::App(..)
         | Type::Hole
@@ -515,7 +515,7 @@ pub(crate) struct RefHist<H: IsoPoolable> {
     ref_defs: Lazy<AHashMap<TypeDefId, sync::Arc<ResolvedRef>>>,
     /// (Definition key, param list address) → the param list, pinned,
     /// and its application's id: a ref met again keeps its id.
-    ref_nodes: Lazy<AHashMap<(TypeDefId, usize), (GcSlice<Type>, usize)>>,
+    ref_nodes: Lazy<AHashMap<(TypeDefId, usize), (TypSlice<Type>, usize)>>,
     /// (Definition key, the params' [`Self::param_id`]s) → id.
     ref_apps: Lazy<AHashMap<(TypeDefId, SmallVec<[usize; 4]>), usize>>,
     /// Content identity → id for non-Ref types, so the cycle memo does

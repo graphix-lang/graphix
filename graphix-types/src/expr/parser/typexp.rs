@@ -9,7 +9,7 @@ use super::{
     sep_by1_tok_trailing, sort_unique, typname,
 };
 use crate::{
-    Gc, GcSlice, SourcePosition,
+    SourcePosition, TypArc, TypSlice,
     expr::{
         Comment, Comments, Eol, ItemComments, ModPath, Name, TypeDefBody, TypeDefExpr,
         TypeNote, TypeNotes, WrittenAt, WrittenPath, get_origin, noted_items,
@@ -183,7 +183,7 @@ fn fnpositional(i: &mut Input) -> R<FnArgType> {
                 kind: FnArgKind::Positional { name: Some(literal!("self")) },
                 typ: match arg {
                     None => self_tvar(),
-                    Some(arg) => Type::App(Gc::new(self_tvar()), Gc::new(arg)),
+                    Some(arg) => Type::App(TypArc::new(self_tvar()), TypArc::new(arg)),
                 },
             })
         },
@@ -229,7 +229,7 @@ pub(super) fn fntype(i: &mut Input) -> R<FnType> {
     fnshared(i).map(|ft| (*ft).clone())
 }
 
-fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
+fn fnshared(i: &mut Input) -> R<TypArc<FnType>> {
     keyword(i, "fn")?;
     let nested = i.fn_depth > 0;
     i.fn_depth += 1;
@@ -238,7 +238,7 @@ fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     res
 }
 
-fn fnshared_body(i: &mut Input, nested: bool) -> R<Gc<FnType>> {
+fn fnshared_body(i: &mut Input, nested: bool) -> R<TypArc<FnType>> {
     let constraints = fnconstraints(i, nested)?;
     let mut args = fnargs(i)?;
     i.spstring("->")?;
@@ -275,7 +275,7 @@ fn fnshared_body(i: &mut Input, nested: bool) -> R<Gc<FnType>> {
     })) {
         return Err(i.refuse(at, LABELED_FIRST));
     }
-    let args = GcSlice::from_iter(args.drain(..).map(|(_, t)| match t {
+    let args = TypSlice::from_iter(args.drain(..).map(|(_, t)| match t {
         Either::Left(t) => t,
         Either::Right(_) => unreachable!(),
     }));
@@ -315,7 +315,7 @@ fn varianttyp(i: &mut Input) -> R<Type> {
         })
     })?;
     let mut t = typs.unwrap_or_else(LPooled::take);
-    Ok(Type::Variant(tag, GcSlice::from_iter(t.drain(..)), WrittenAt(pos)))
+    Ok(Type::Variant(tag, TypSlice::from_iter(t.drain(..)), WrittenAt(pos)))
 }
 
 /// A refusal of what was read at a position, or what was parsed.
@@ -376,7 +376,7 @@ fn tupletyp(i: &mut Input) -> R<Type> {
     match exps.len() {
         1 if trailing => Err(i.refuse(end, ONE_TUPLE)),
         1 => Ok(exps.pop().unwrap()),
-        _ => Ok(Type::Tuple(GcSlice::from_iter(exps.drain(..)))),
+        _ => Ok(Type::Tuple(TypSlice::from_iter(exps.drain(..)))),
     }
 }
 
@@ -391,9 +391,9 @@ fn typref(i: &mut Input) -> R<Type> {
         }
     };
     let params = params
-        .map(|mut a| GcSlice::from_iter(a.drain(..)))
-        .unwrap_or_else(|| GcSlice::from_iter([]));
-    Ok(Type::Ref(Gc::new(TypeRef::new(
+        .map(|mut a| TypSlice::from_iter(a.drain(..)))
+        .unwrap_or_else(|| TypSlice::from_iter([]));
+    Ok(Type::Ref(TypArc::new(TypeRef::new(
         ModPath::root(),
         n,
         params,
@@ -416,7 +416,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
             |i| {
                 i.token('&')?;
                 let m = mutability(i)?;
-                typ(i).map(|t| Type::ByRef(m, Gc::new(t)))
+                typ(i).map(|t| Type::ByRef(m, TypArc::new(t)))
             },
             |i| i.token('_').map(|_| Type::Bottom),
             |i| uniontyp(i, false).map(|(t, _)| t),
@@ -424,8 +424,8 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
             |i| structtyp(i, false).map(|(t, _)| t),
             varianttyp,
             |i| fnshared(i).map(Type::Fn),
-            |i| applied(i, "Array").map(|t| Type::Array(Gc::new(t))),
-            |i| applied(i, "List").map(|t| Type::List(Gc::new(t))),
+            |i| applied(i, "Array").map(|t| Type::Array(TypArc::new(t))),
+            |i| applied(i, "List").map(|t| Type::List(TypArc::new(t))),
             |i| keyword(i, "Any").map(|_| Type::Any),
             |i| {
                 keyword(i, "Map")?;
@@ -436,7 +436,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 })?;
                 Ok(Type::map(k, v))
             },
-            |i| applied(i, "Error").map(|t| Type::Error(Gc::new(t))),
+            |i| applied(i, "Error").map(|t| Type::Error(TypArc::new(t))),
             |i| {
                 keyword(i, "Abstract")?;
                 Err(i.because(
@@ -456,7 +456,7 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 })?;
                 Ok(match i.optional(|i| i.attempt(|i| angles(i, typ)))? {
                     None => self_tvar(),
-                    Some(arg) => Type::App(Gc::new(self_tvar()), Gc::new(arg)),
+                    Some(arg) => Type::App(TypArc::new(self_tvar()), TypArc::new(arg)),
                 })
             },
             |i| keyword(i, "'_").map(|_| Type::Hole),
@@ -464,7 +464,9 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
                 let name = tvar(i)?;
                 Ok(match i.optional(|i| i.attempt(|i| angles(i, typ)))? {
                     None => Type::Param(name),
-                    Some(arg) => Type::App(Gc::new(Type::Param(name)), Gc::new(arg)),
+                    Some(arg) => {
+                        Type::App(TypArc::new(Type::Param(name)), TypArc::new(arg))
+                    }
                 })
             },
             typref
@@ -664,7 +666,7 @@ pub(super) fn struct_fields(
         let (_, name, typ) = i.item;
         fields.push((name, typ, WrittenAt(at)));
     }
-    Ok((Type::Struct(GcSlice::from_iter(fields.drain(..))), notes))
+    Ok((Type::Struct(TypSlice::from_iter(fields.drain(..))), notes))
 }
 
 /// Build a union type from its listed members, validating and collecting their

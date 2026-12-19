@@ -21,7 +21,6 @@ crc32fast = { workspace = true }
 crossbeam-deque = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
-trashpit = { workspace = true }
 enumflags2 = { workspace = true }
 futures = { workspace = true }
 nohash = { workspace = true }

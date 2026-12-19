@@ -6,7 +6,7 @@ use super::{
     Name, Sig, SigKind, StructurePattern, TypeDefBody, WrittenAt,
 };
 use crate::{
-    Gc,
+    TypArc,
     env::Env,
     stack::ensure_sufficient,
     typ::{FnArgKind, FnType, Type},
@@ -208,7 +208,7 @@ pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
         FnType { quantifiers: Arc::from_iter(names.iter().cloned()), ..sig.clone() };
     let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     known.insert(literal!("self"), target.clone());
-    let at = Type::Fn(Gc::new(own)).replace_tvars(&known);
+    let at = Type::Fn(TypArc::new(own)).replace_tvars(&known);
     let Type::Fn(at) = &at else {
         unreachable!("a substituted function type is a function type")
     };
@@ -220,7 +220,7 @@ pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
         quantifiers: sig.quantifiers.iter().map(renamed).collect(),
         ..(**at).clone()
     };
-    match &crate::typ::SchemeGraph::seal_declared(&Type::Fn(Gc::new(out))) {
+    match &crate::typ::SchemeGraph::seal_declared(&Type::Fn(TypArc::new(out))) {
         Type::Fn(ft) => (**ft).clone(),
         _ => unreachable!("a sealed function type is a function type"),
     }
@@ -340,7 +340,7 @@ pub fn has_lambda_tail(mut value: &Expr) -> bool {
 /// Expand `t` through resolved type aliases, an optional lookup `env`
 /// (without committing resolution cells), or aliases in `sig` itself to
 /// its underlying function signature, if it is one.
-fn fn_sig(sig: &Sig, env: Option<&Env>, t: &Type) -> Option<Gc<FnType>> {
+fn fn_sig(sig: &Sig, env: Option<&Env>, t: &Type) -> Option<TypArc<FnType>> {
     let mut cur = t.clone();
     for _ in 0..32 {
         match &cur {

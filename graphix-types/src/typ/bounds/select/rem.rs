@@ -1,7 +1,7 @@
 use super::super::{Solving, rep, union_of};
 use super::nothing;
 use crate::{
-    GcSlice,
+    TypSlice,
     env::Env,
     expr::WrittenAt,
     stack::ensure_sufficient,
@@ -123,7 +123,7 @@ impl Rem {
             return Rem::empty();
         }
         if xs.iter().all(|r| matches!(r, Rem::Plain(_))) {
-            let ts = GcSlice::from_iter(xs.into_iter().map(|r| match r {
+            let ts = TypSlice::from_iter(xs.into_iter().map(|r| match r {
                 Rem::Plain(t) => t,
                 _ => unreachable!(),
             }));
@@ -143,7 +143,7 @@ impl Rem {
             return Rem::empty();
         }
         if xs.iter().all(|r| matches!(r, Rem::Plain(_))) {
-            let ts = GcSlice::from_iter(xs.into_iter().map(|r| match r {
+            let ts = TypSlice::from_iter(xs.into_iter().map(|r| match r {
                 Rem::Plain(t) => t,
                 _ => unreachable!(),
             }));
@@ -161,7 +161,7 @@ impl Rem {
             return Rem::empty();
         }
         if fs.iter().all(|(_, r, _)| matches!(r, Rem::Plain(_))) {
-            let ts = GcSlice::from_iter(fs.into_iter().map(|(n, r, at)| match r {
+            let ts = TypSlice::from_iter(fs.into_iter().map(|(n, r, at)| match r {
                 Rem::Plain(t) => (n, t, at),
                 _ => unreachable!(),
             }));
@@ -266,13 +266,13 @@ impl Rem {
             Rem::Lengths(l) => l.0.clone(),
             Rem::Payload(p) => p.0.clone(),
             Rem::Within(w) => w.0.clone(),
-            Rem::Tuple(xs) => Type::Tuple(GcSlice::from_iter(xs.iter().map(Rem::erase))),
+            Rem::Tuple(xs) => Type::Tuple(TypSlice::from_iter(xs.iter().map(Rem::erase))),
             Rem::Variant(name, at, xs) => Type::Variant(
                 name.clone(),
-                GcSlice::from_iter(xs.iter().map(Rem::erase)),
+                TypSlice::from_iter(xs.iter().map(Rem::erase)),
                 *at,
             ),
-            Rem::Struct(fs) => Type::Struct(GcSlice::from_iter(
+            Rem::Struct(fs) => Type::Struct(TypSlice::from_iter(
                 fs.iter().map(|(n, r, at)| (n.clone(), r.erase(), *at)),
             )),
             Rem::Set(ms) => union_of(ms.iter().map(Rem::erase)),

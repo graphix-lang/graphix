@@ -4,8 +4,8 @@ use super::{
     lambda_literal, static_builtin,
 };
 use crate::{
-    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, FnArgIdentity, Gc, GcSlice,
-    LambdaId, Node, NodeView, ResolvingLambda, Scope, analysis, bailat, dbgenv,
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, FnArgIdentity, LambdaId, Node,
+    NodeView, ResolvingLambda, Scope, TypArc, TypSlice, analysis, bailat, dbgenv,
     effects::RecursionKind,
     env::TraitMethodRef,
     expr::{At, Expr, ExprId},
@@ -372,7 +372,7 @@ impl CallSite {
     fn refresh_static_ftype(&mut self) -> Option<FnType> {
         let ftype = self.instance_ftype()?;
         if let Some(target) = &mut self.static_target {
-            target.ftype = Gc::new(ftype.clone());
+            target.ftype = TypArc::new(ftype.clone());
         }
         Some(ftype)
     }
@@ -462,7 +462,7 @@ impl CallSite {
                 self.static_target = Some(StaticCallTarget {
                     definition: def.id,
                     instance: active.instance,
-                    ftype: Gc::new(active.ftype.resolve_tvars()),
+                    ftype: TypArc::new(active.ftype.resolve_tvars()),
                 });
                 return Ok(());
             }
@@ -527,7 +527,7 @@ impl CallSite {
                 self.static_target = Some(StaticCallTarget {
                     definition: def.id,
                     instance,
-                    ftype: Gc::new(instance_ftype.clone()),
+                    ftype: TypArc::new(instance_ftype.clone()),
                 });
             }
             self.set_callee(Callee::to_static(apply, true));
@@ -575,12 +575,12 @@ impl CallSite {
                     if let Some(ft) = &mut self.ftype
                         && let Some(z) = ft.zonk_with(&mut memo)
                     {
-                        *ft = Gc::new(z);
+                        *ft = TypArc::new(z);
                     }
                     if let Some(st) = &mut self.static_target
                         && let Some(z) = st.ftype.zonk_with(&mut memo)
                     {
-                        st.ftype = Gc::new(z);
+                        st.ftype = TypArc::new(z);
                     }
                     if let Some(z) = resolved_ftype.zonk_with(&mut memo) {
                         resolved_ftype = z;
@@ -964,7 +964,7 @@ impl CallSite {
     fn constructor_method(
         &self,
         ctx: &CompileCtx,
-    ) -> Option<(TraitMethodRef, ArcStr, GcSlice<Type>, usize)> {
+    ) -> Option<(TraitMethodRef, ArcStr, TypSlice<Type>, usize)> {
         let NodeView::Ref(r) = self.fnode.view() else { return None };
         let method = *ctx.env.trait_methods.get(&r.id)?;
         let def = ctx.env.trait_def(method.trait_id).filter(|d| d.hole)?;
@@ -1053,7 +1053,7 @@ impl CallSite {
         // written. Where the callee's own type is not decided here it is
         // the site's signature, which the bind fits the callee to.
         let used = |throws: Type| FnType {
-            args: GcSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
+            args: TypSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
                 kind: match label {
                     Some(name) => {
                         FnArgKind::Labeled { name: name.clone(), default: None }
@@ -1067,7 +1067,7 @@ impl CallSite {
             throws,
             explicit_throws: false,
             quantifiers: TArc::from_iter([]),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: Default::default(),
         };
         let raised = handler
@@ -1082,7 +1082,7 @@ impl CallSite {
                 bailat!(self.spec, "{name} is called without its receiver")
             };
             if self.ftype.is_none() {
-                self.ftype = Some(Gc::new(used(raised.clone())))
+                self.ftype = Some(TypArc::new(used(raised.clone())))
             }
             let call = Use::Method {
                 method,
@@ -1156,7 +1156,7 @@ impl CallSite {
             None if args.iter().all(|(label, _)| label.is_none())
                 && !bounds::reached(&callee) =>
             {
-                let used = Gc::new(used(raised));
+                let used = TypArc::new(used(raised));
                 if self.ftype.is_none() {
                     self.ftype = Some(used.clone())
                 }
@@ -1165,7 +1165,7 @@ impl CallSite {
             // every function that reaches the callee is called as written
             _ => {
                 if self.ftype.is_none() {
-                    self.ftype = Some(Gc::new(used(raised.clone())))
+                    self.ftype = Some(TypArc::new(used(raised.clone())))
                 }
                 let call = Use::Call { args, out: self.rtype.clone(), throws: raised };
                 wrap!(self, solving(|s| s.watch(&ctx.env, &callee, call)))
@@ -1197,7 +1197,7 @@ impl CallSite {
             if let Some(ft) = &mut self.ftype
                 && let Some(z) = ft.zonk_with(&mut memo)
             {
-                *ft = Gc::new(z);
+                *ft = TypArc::new(z);
             }
             self.fnode.zonk(&mut memo);
             for (_, a) in self.args.iter_mut() {

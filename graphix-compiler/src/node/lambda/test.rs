@@ -2,8 +2,8 @@ use super::{
     BuiltInLambda, DefTable, GXLambda, InstanceTypes, SelfCall, Tables, table::Known,
 };
 use crate::{
-    Apply, CompileCtx, ExecCtx, Gc, GcSlice, LambdaId, LambdaInstanceId, Node, Scope,
-    TagValue,
+    Apply, CompileCtx, ExecCtx, LambdaId, LambdaInstanceId, Node, Scope, TagValue,
+    TypArc, TypSlice,
     env::Env,
     expr::ExprId,
     ide::Ide,
@@ -44,7 +44,7 @@ fn a_closed_born_type_disjoint_from_a_closed_row_is_refused() {
 #[test]
 fn a_closed_born_type_beside_a_row_that_holds_it_or_is_held_by_it_stands() {
     let (env, id) = (Env::default(), ExprId::new());
-    let mut wide = Type::Set(GcSlice::from_iter([
+    let mut wide = Type::Set(TypSlice::from_iter([
         Type::Primitive(Typ::I64.into()),
         Type::Primitive(Typ::String.into()),
     ]));
@@ -155,7 +155,7 @@ fn builtin_and_lambda_decode_reject_mismatched_arity() {
     };
 
     let two_arg_fn = FnType {
-        args: GcSlice::from_iter([
+        args: TypSlice::from_iter([
             FnArgType { kind: FnArgKind::Positional { name: None }, typ: Type::Bottom },
             FnArgType { kind: FnArgKind::Positional { name: None }, typ: Type::Bottom },
         ]),
@@ -245,7 +245,7 @@ fn builtin_and_lambda_decode_reject_mismatched_arity() {
         LambdaId::new().encode(&mut buf)?;
         LambdaInstanceId::new().encode(&mut buf)?;
         image::slice_encode(&[StructPatternNode::Ignore], &mut buf)?;
-        Gc::new(two_arg_fn.clone()).encode(&mut buf)?;
+        TypArc::new(two_arg_fn.clone()).encode(&mut buf)?;
         body.image_encode(&mut buf)?;
         Option::<SelfCall>::None.encode(&mut buf)?;
         image::lexical_encode(&crate::env::Lexical::default(), &mut buf)

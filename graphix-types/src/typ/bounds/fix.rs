@@ -9,7 +9,7 @@ use super::{
     shallow, singleton, takes, traced_cells, use_outs, uses, with,
 };
 use crate::{
-    Gc, GcSlice,
+    TypSlice,
     env::Env,
     expr::Told,
     stack::ensure_sufficient,
@@ -27,6 +27,7 @@ use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{fmt::Write, ops::ControlFlow};
+use triomphe::Arc;
 
 /// Whether any cell of `ins` is reached forward from a pending use other than
 /// `key`: `fed` maps each reached open cell to the pending uses that reach it.
@@ -790,7 +791,7 @@ impl Solving {
                     }
                 } else if avs.iter().chain(bvs.iter()).any(quantified) {
                     self.held[i].2 = true;
-                    let pair = Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
+                    let pair = Type::Tuple(TypSlice::from_iter([a.clone(), b.clone()]));
                     self.leave(&pair, |ls| {
                         let same = |l: &Left| match l {
                             Left::Held(p) => {
@@ -800,7 +801,7 @@ impl Solving {
                             _ => false,
                         };
                         (!ls.iter().any(same))
-                            .then(|| Left::Held(Gc::new((a.clone(), b.clone()))))
+                            .then(|| Left::Held(Arc::new((a.clone(), b.clone()))))
                     })
                 }
             }

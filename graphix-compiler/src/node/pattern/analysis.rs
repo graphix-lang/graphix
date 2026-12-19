@@ -3,7 +3,7 @@ use super::{
     merge_leaves, set_members, struct_fields, union_of,
 };
 use crate::{
-    BindId, Gc, GcSlice, PrintFlag, env::Env, expr::WrittenAt, format_with_flags,
+    BindId, PrintFlag, TypArc, TypSlice, env::Env, expr::WrittenAt, format_with_flags,
     stack::ensure_sufficient, typ::Type,
 };
 use ahash::AHashMap;
@@ -70,7 +70,7 @@ impl StructPatternNode {
             })?;
             match inferred {
                 true => set_members(&et, n + rest as usize),
-                false => Some(GcSlice::from_iter((0..n).map(|_| et.clone()))),
+                false => Some(TypSlice::from_iter((0..n).map(|_| et.clone()))),
             }
         };
         match self {
@@ -393,7 +393,7 @@ impl StructPatternNode {
                             })
                         })
                     };
-                    let any = Gc::new(Type::Any);
+                    let any = TypArc::new(Type::Any);
                     admitted
                         .then(|| if list { Type::List(any) } else { Type::Array(any) })
                 }
@@ -461,11 +461,11 @@ impl StructPatternNode {
         };
         match self {
             Self::Slice { kind: SliceKind::Tuple, .. } => {
-                Some(Type::Tuple(GcSlice::from_iter(parts()?)))
+                Some(Type::Tuple(TypSlice::from_iter(parts()?)))
             }
             Self::Variant { tag, .. } => Some(Type::Variant(
                 tag.clone(),
-                GcSlice::from_iter(parts()?),
+                TypSlice::from_iter(parts()?),
                 WrittenAt::NOWHERE,
             )),
             Self::Struct { binds, width, .. } => {
@@ -480,7 +480,7 @@ impl StructPatternNode {
                     Some((n.clone(), t, *at))
                 });
                 let fields = fields.collect::<Option<SmallVec<[_; 8]>>>()?;
-                Some(Type::Struct(GcSlice::from_iter(fields)))
+                Some(Type::Struct(TypSlice::from_iter(fields)))
             }
             _ => parts().map(|_| match m {
                 Type::Abstract { id, params } => Type::Abstract {
@@ -611,7 +611,7 @@ impl StructPatternNode {
             let Ok(open_tvar) = typ.union_members_open(env, &mut members) else {
                 return Ok(());
             };
-            let taken = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>| {
+            let taken = |fs: &TypSlice<(ArcStr, Type, WrittenAt)>| {
                 width.admits(fs.len())
                     && binds.iter().all(|(n, _, _)| fs.iter().any(|(f, _, _)| f == n))
             };
@@ -647,7 +647,7 @@ impl StructPatternNode {
                 return Ok(());
             }
             let Some(first) = structs.first() else { return Ok(()) };
-            let place = |fs: &GcSlice<(ArcStr, Type, WrittenAt)>, name: &ArcStr| {
+            let place = |fs: &TypSlice<(ArcStr, Type, WrittenAt)>, name: &ArcStr| {
                 fs.iter().position(|(f, _, _)| f == name)
             };
             let agree = structs.iter().all(|fs| {
@@ -781,7 +781,7 @@ impl StructPatternNode {
                 .zip(ts.iter())
                 .map(|(b, t)| b.part(env, t, heads))
                 .collect::<Option<SmallVec<[Type; 8]>>>()?;
-            Some(GcSlice::from_iter(parts))
+            Some(TypSlice::from_iter(parts))
         };
         let literal = |typ_of: Typ| {
             let t = Type::Primitive(typ_of.into());
@@ -821,7 +821,7 @@ impl StructPatternNode {
                             Some((n.clone(), t, *at))
                         })
                         .collect::<Option<SmallVec<[_; 8]>>>()?;
-                    Some(Type::Struct(GcSlice::from_iter(fields)))
+                    Some(Type::Struct(TypSlice::from_iter(fields)))
                 }
                 t => self.members_part(env, t, heads),
             },

@@ -6,7 +6,7 @@ use super::{
     dense_gate,
 };
 use crate::{
-    CFlag, CompileCtx, ExecCtx, GcSlice, Node, NodeView, Scope, TagValue, Update,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, TypSlice, Update,
     cost::ForkSite,
     defetyp, err, errf,
     expr::{Expr, ExprId},
@@ -311,7 +311,7 @@ impl MapRef {
             Type::Map(m) => m.value.clone(),
             _ => Type::empty_tvar(),
         };
-        let typ = Type::Set(GcSlice::from_iter([vtyp.clone(), ERR.clone()]));
+        let typ = Type::Set(TypSlice::from_iter([vtyp.clone(), ERR.clone()]));
         Ok(Self::with(spec, typ, vtyp, source, key, true))
     }
 }

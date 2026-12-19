@@ -4,8 +4,8 @@
 //! emitters consume.
 
 use crate::{
-    ApplyView, BindId, CompileCtx, Gc, LambdaDef, LambdaId, LambdaInstanceId, Node,
-    NodeView, PrintFlag, Refs,
+    ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node, NodeView,
+    PrintFlag, Refs, TypArc,
     effects::NoLoop,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath},
@@ -124,7 +124,7 @@ pub enum SiteDispatch {
     /// A builtin's plain fast fn, by the builtin's name.
     Fast { name: ArcStr, f: crate::FastFn },
     /// A builtin's typed fast fn, directed by the site's resolved type.
-    Typed { name: ArcStr, f: crate::TypedFastFn, typ: Gc<FnType> },
+    Typed { name: ArcStr, f: crate::TypedFastFn, typ: TypArc<FnType> },
     /// A cast from `source` to `target`, through [`cast_typed`].
     Cast { target: Type, source: Type, check_keys: bool },
     /// An `Effect::Io` builtin: `f` is its result, and each fire of
@@ -529,7 +529,7 @@ fn try_register_builtin_call_from_callsite(
         }
         (_, crate::FastCall::Plain(f)) => SiteDispatch::Fast { name, f },
         (_, crate::FastCall::Typed(f)) => {
-            SiteDispatch::Typed { name, f, typ: Gc::new(fn_type.clone()) }
+            SiteDispatch::Typed { name, f, typ: TypArc::new(fn_type.clone()) }
         }
     };
     out.insert(
@@ -880,7 +880,7 @@ impl Default for ResolveCx {
 }
 
 struct RefSlot {
-    key: Gc<TypeRef>,
+    key: TypArc<TypeRef>,
     /// Whether `key`'s parameters are TVar-free (an unbound cell compares
     /// equal to any other, so only closed keys can be memoized across sites).
     closed: bool,
@@ -920,7 +920,7 @@ impl std::fmt::Debug for MemoEntry {
 
 impl ResolveCx {
     /// Intern `tr` to a dense index and return `(id, closed)`.
-    fn intern(&self, tr: &Gc<TypeRef>, env: &Env) -> (usize, bool) {
+    fn intern(&self, tr: &TypArc<TypeRef>, env: &Env) -> (usize, bool) {
         let (fp, closed) = self.fp.borrow_mut().fp_ref_in(tr, Some(env));
         let index = self.index.borrow();
         if let Some(bucket) = index.get(&fp) {

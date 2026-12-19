@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::parser::parse_one,
     format_with_flags,
     typ::{Bound, FnArgKind, FnArgType, FnType, Mutability, Type, TypeRef},
@@ -606,7 +606,7 @@ fn strip_fn_quantifiers(t: Type) -> Type {
     fn go(t: &Type) -> Option<Type> {
         match t {
             Type::Fn(ft) => {
-                let args = GcSlice::from_iter(ft.args.iter().map(|a| FnArgType {
+                let args = TypSlice::from_iter(ft.args.iter().map(|a| FnArgType {
                     kind: match &a.kind {
                         FnArgKind::Labeled {
                             name,
@@ -624,14 +624,14 @@ fn strip_fn_quantifiers(t: Type) -> Type {
                 let vargs = ft.vargs.as_ref().map(|v| go(v).unwrap_or_else(|| v.clone()));
                 let rtype = go(&ft.rtype).unwrap_or_else(|| ft.rtype.clone());
                 let throws = go(&ft.throws).unwrap_or_else(|| ft.throws.clone());
-                Some(Type::Fn(Gc::new(FnType {
+                Some(Type::Fn(TypArc::new(FnType {
                     args,
                     vargs,
                     rtype,
                     throws,
                     explicit_throws: ft.explicit_throws,
                     quantifiers: Arc::from_iter([]),
-                    bounds: GcSlice::from_iter([]),
+                    bounds: TypSlice::from_iter([]),
                     lambda_ids: ft.lambda_ids.clone(),
                 })))
             }
@@ -655,37 +655,40 @@ fn typexp() -> impl Strategy<Value = Type> {
     leaf.prop_recursive(5, 20, 10, |inner| {
         prop_oneof![
             collection::vec(inner.clone(), (2, 20))
-                .prop_map(|t| Type::Set(GcSlice::from(t))),
+                .prop_map(|t| Type::Set(TypSlice::from(t))),
             collection::vec(inner.clone(), (2, 20))
-                .prop_map(|t| Type::Tuple(GcSlice::from(t))),
+                .prop_map(|t| Type::Tuple(TypSlice::from(t))),
             (typart(), collection::vec(inner.clone(), (0, 20))).prop_map(
                 |(tag, typs)| Type::Variant(
                     tag,
-                    GcSlice::from_iter(typs),
+                    TypSlice::from_iter(typs),
                     WrittenAt::NOWHERE
                 )
             ),
             collection::vec((field_name(), inner.clone()), (1, 20)).prop_map(|mut t| {
                 t.sort_by_key(|(n, _)| n.clone());
                 t.dedup_by_key(|(n, _)| n.clone());
-                Type::Struct(GcSlice::from_iter(
+                Type::Struct(TypSlice::from_iter(
                     t.into_iter().map(|(n, t)| (n, t, WrittenAt::NOWHERE)),
                 ))
             }),
-            inner.clone().prop_map(|t| Type::Array(Gc::new(t))),
-            inner.clone().prop_map(|t| Type::Array(Gc::new(t))),
-            inner.clone().prop_map(|t| Type::List(Gc::new(t))),
-            inner.clone().prop_map(|t| Type::Error(Gc::new(t))),
+            inner.clone().prop_map(|t| Type::Array(TypArc::new(t))),
+            inner.clone().prop_map(|t| Type::Array(TypArc::new(t))),
+            inner.clone().prop_map(|t| Type::List(TypArc::new(t))),
+            inner.clone().prop_map(|t| Type::Error(TypArc::new(t))),
             (inner.clone(), inner.clone()).prop_map(|(k, v)| Type::map(k, v)),
-            (tvar(), inner.clone())
-                .prop_map(|(c, t)| Type::App(Gc::new(Type::Param(c)), Gc::new(t))),
-            (mutability(), inner.clone()).prop_map(|(m, t)| Type::ByRef(m, Gc::new(t))),
+            (tvar(), inner.clone()).prop_map(|(c, t)| Type::App(
+                TypArc::new(Type::Param(c)),
+                TypArc::new(t)
+            )),
+            (mutability(), inner.clone())
+                .prop_map(|(m, t)| Type::ByRef(m, TypArc::new(t))),
             (typath(), collection::vec(inner.clone(), (0, 8))).prop_map(
                 |(name, params)| {
-                    Type::Ref(Gc::new(TypeRef::synthetic(
+                    Type::Ref(TypArc::new(TypeRef::synthetic(
                         ModPath::root(),
                         name,
-                        GcSlice::from(params),
+                        TypSlice::from(params),
                     )))
                 }
             ),
@@ -731,7 +734,7 @@ fn typexp() -> impl Strategy<Value = Type> {
                     let explicit_throws = throws.is_some();
                     let throws = throws.map(strip_fn_quantifiers).unwrap_or(Type::Bottom);
                     let ft = FnType {
-                        args: GcSlice::from_iter(args),
+                        args: TypSlice::from_iter(args),
                         vargs,
                         rtype,
                         throws,
@@ -758,7 +761,7 @@ fn typexp() -> impl Strategy<Value = Type> {
                             }
                         }
                     }
-                    let undeclared = Gc::new(ft.clone());
+                    let undeclared = TypArc::new(ft.clone());
                     Type::Fn(ft.declaring_params(&declared).unwrap_or(undeclared))
                 })
         ]
@@ -987,18 +990,18 @@ fn noted_body() -> impl Strategy<Value = (Type, TypeNotes)> {
             fs.dedup_by(|(a, _), (b, _)| a == b);
             let fs =
                 fs.into_iter().enumerate().map(|(i, (n, t))| (n, t, WrittenAt(at(i))));
-            Type::Struct(GcSlice::from_iter(fs))
+            Type::Struct(TypSlice::from_iter(fs))
         });
     let variants = collection::vec((typart(), collection::vec(typexp(), 0..3)), 2..6)
         .prop_map(move |mut vs| {
             vs.sort_by(|(a, _), (b, _)| a.cmp(b));
             vs.dedup_by(|(a, _), (b, _)| a == b);
             let vs = vs.into_iter().map(|(tag, ts)| {
-                Type::Variant(tag, GcSlice::from_iter(ts), WrittenAt::NOWHERE)
+                Type::Variant(tag, TypSlice::from_iter(ts), WrittenAt::NOWHERE)
             });
             match &Type::flatten_written(vs) {
                 Type::Set(ms) => {
-                    Type::Set(GcSlice::from_iter(ms.iter().enumerate().map(|(i, m)| {
+                    Type::Set(TypSlice::from_iter(ms.iter().enumerate().map(|(i, m)| {
                         match m {
                             Type::Variant(tag, ts, _) => {
                                 Type::Variant(tag.clone(), ts.clone(), WrittenAt(at(i)))
@@ -1053,7 +1056,7 @@ fn typedef() -> impl Strategy<Value = Expr> {
 }
 
 /// A trait method signature: `fn(self, x: T, ..) -> R`.
-fn trait_method_sig() -> impl Strategy<Value = Gc<FnType>> {
+fn trait_method_sig() -> impl Strategy<Value = TypArc<FnType>> {
     (collection::vec((random_fname(), typexp()), 0..3), typexp()).prop_map(
         |(mut args, rtype)| {
             args.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1067,8 +1070,8 @@ fn trait_method_sig() -> impl Strategy<Value = Gc<FnType>> {
                     kind: FnArgKind::Positional { name: Some(n) },
                     typ: strip_fn_quantifiers(typ),
                 }));
-            Gc::new(FnType {
-                args: GcSlice::from_iter(args),
+            TypArc::new(FnType {
+                args: TypSlice::from_iter(args),
                 vargs: None,
                 rtype: strip_fn_quantifiers(rtype),
                 throws: Type::Bottom,
@@ -1142,12 +1145,12 @@ macro_rules! impl_decl {
             typath(),
             prop_oneof![
                 3 => typexp(),
-                1 => Just(Type::Array(Gc::new(Type::Hole))),
+                1 => Just(Type::Array(TypArc::new(Type::Hole))),
                 1 => typath().prop_map(|name| {
-                    Type::Ref(Gc::new(TypeRef::synthetic(
+                    Type::Ref(TypArc::new(TypeRef::synthetic(
                         ModPath::root(),
                         name,
-                        GcSlice::from_iter([Type::Hole]),
+                        TypSlice::from_iter([Type::Hole]),
                     )))
                 }),
             ],

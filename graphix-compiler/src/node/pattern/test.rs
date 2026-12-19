@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Gc, expr::parser::parse_one, typ::TVar};
+use crate::{TypArc, expr::parser::parse_one, typ::TVar};
 use netidx_value::Typ;
 
 #[test]
@@ -91,13 +91,13 @@ fn distinct_unbound_tvars_do_not_collide_in_pattern_memo() -> Result<()> {
         )?;
         let a = TVar::empty_named(arcstr::literal!("a"));
         let b_tv = TVar::empty_named(arcstr::literal!("b"));
-        let scr = Type::Set(GcSlice::from_iter([
-            Type::Tuple(GcSlice::from_iter([
-                Type::Array(Gc::new(Type::TVar(a.clone()))),
+        let scr = Type::Set(TypSlice::from_iter([
+            Type::Tuple(TypSlice::from_iter([
+                Type::Array(TypArc::new(Type::TVar(a.clone()))),
                 Type::Primitive(Typ::I64.into()),
             ])),
-            Type::Tuple(GcSlice::from_iter([
-                Type::Array(Gc::new(Type::TVar(b_tv.clone()))),
+            Type::Tuple(TypSlice::from_iter([
+                Type::Array(TypArc::new(Type::TVar(b_tv.clone()))),
                 Type::Primitive(Typ::I64.into()),
             ])),
         ]));
@@ -360,7 +360,7 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
     let mut abs_pat = StructPatternNode::Abstract {
         id: wid,
         all: None,
-        own: Type::Abstract { id: wid, params: GcSlice::from_iter([Type::Bottom]) },
+        own: Type::Abstract { id: wid, params: TypSlice::from_iter([Type::Bottom]) },
         rep: Type::Bottom,
         bind: Box::new(StructPatternNode::Struct {
             width: StructWidth::AtLeast(1),
@@ -368,9 +368,9 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
             binds: Box::from([(arcstr::literal!("b"), 0, StructPatternNode::Ignore)]),
         }),
     };
-    let u = Type::Set(GcSlice::from_iter([
-        Type::Abstract { id: wid, params: GcSlice::from_iter([s1.clone()]) },
-        Type::Abstract { id: wid, params: GcSlice::from_iter([s2.clone()]) },
+    let u = Type::Set(TypSlice::from_iter([
+        Type::Abstract { id: wid, params: TypSlice::from_iter([s1.clone()]) },
+        Type::Abstract { id: wid, params: TypSlice::from_iter([s2.clone()]) },
     ]));
     abs_pat.realign_decided(&state.cx.env, &u)?;
     assert!(matches!(
@@ -399,7 +399,7 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
         all: None,
         binds: Box::from([(arcstr::literal!("b"), 0, StructPatternNode::Ignore)]),
     };
-    let u_any = Type::Set(GcSlice::from_iter([s1, Type::Any]));
+    let u_any = Type::Set(TypSlice::from_iter([s1, Type::Any]));
     partial_any.realign_decided(&state.cx.env, &u_any)?;
     assert!(matches!(
         partial_any,

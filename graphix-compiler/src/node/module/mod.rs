@@ -18,8 +18,8 @@ use sig::{
 use uses::bare_package_use;
 
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, Node, Notify, Refs, Saved, Scope,
-    StaticCallees, Tag, TagValue, Update, View,
+    BindId, CFlag, CompileCtx, ExecCtx, Node, Notify, Refs, Saved, Scope, StaticCallees,
+    Tag, TagValue, TypArc, TypSlice, Update, View,
     compiler::compile,
     env::{ImplDef, Lexical, LoadToken, Map, TraitDef},
     errf,
@@ -62,9 +62,10 @@ static ERR_TAG: ArcStr = literal!("DynamicLoadError");
 /// A dynamic module's value: `null` once its text loaded, else the
 /// load's error.
 static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
-    let t = GcSlice::from_iter([Type::Primitive(Typ::String.into())]);
-    let err = Type::Error(Gc::new(Type::Variant(ERR_TAG.clone(), t, WrittenAt::NOWHERE)));
-    Type::Set(GcSlice::from_iter([err, Type::Primitive(Typ::Null.into())]))
+    let t = TypSlice::from_iter([Type::Primitive(Typ::String.into())]);
+    let err =
+        Type::Error(TypArc::new(Type::Variant(ERR_TAG.clone(), t, WrittenAt::NOWHERE)));
+    Type::Set(TypSlice::from_iter([err, Type::Primitive(Typ::Null.into())]))
 });
 
 /// Where a module's body comes from.

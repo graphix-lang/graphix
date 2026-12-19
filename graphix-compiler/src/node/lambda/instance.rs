@@ -5,8 +5,8 @@ use super::{
     table::{DefTables, InstanceTypes},
 };
 use crate::{
-    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, Gc, GcSlice,
-    LambdaId, LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, dbgenv,
+    Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, LambdaId,
+    LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, TypArc, TypSlice, dbgenv,
     env::Lexical,
     explain::{Because, Explain},
     expr::{self, Arg, At, Expr, ExprId, Origin},
@@ -83,7 +83,7 @@ pub struct GXLambda {
     instance_id: LambdaInstanceId,
     args: Box<[StructPatternNode]>,
     pub(super) body: Node,
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     /// How the body calls itself ([`SelfCall`]), when it does.
     self_call: Mutex<Option<SelfCall>>,
     /// The dispatch's return slot, lent to the owning `CallSite`.
@@ -130,12 +130,12 @@ impl GXLambda {
 /// one the body writes holds what is written too.
 fn written_formals(
     ctx: &CompileCtx,
-    site: Gc<FnType>,
+    site: TypArc<FnType>,
     def: &FnType,
     types: &InstanceTypes,
     argspec: &[Arg],
     body: &Expr,
-) -> Gc<FnType> {
+) -> TypArc<FnType> {
     if site.args.len() != def.args.len() || site.args.len() != argspec.len() {
         return site;
     }
@@ -152,8 +152,8 @@ fn written_formals(
     }
     match args {
         None => site,
-        Some(mut args) => Gc::new(FnType {
-            args: GcSlice::from_iter(args.drain(..)),
+        Some(mut args) => TypArc::new(FnType {
+            args: TypSlice::from_iter(args.drain(..)),
             ..(*site).clone()
         }),
     }
@@ -166,10 +166,10 @@ pub(crate) enum Typing {
     Definition,
     /// From the definition's check, substituted by the instance's
     /// signature: the definition's tables and signature.
-    Substituted(SArc<DefTables>, Gc<FnType>),
+    Substituted(SArc<DefTables>, TypArc<FnType>),
     /// Like [`Self::Substituted`], carrying the construction's substitution
     /// map consumed by the first check.
-    Prepared(Box<(SArc<DefTables>, Gc<FnType>, InstanceTypes)>),
+    Prepared(Box<(SArc<DefTables>, TypArc<FnType>, InstanceTypes)>),
     /// Restored from an image, written after its check.
     Restored,
 }
@@ -220,7 +220,7 @@ impl GXLambda {
     }
 
     /// This instance's resolved `FnType` (same as `Apply::typ()`).
-    pub fn typ(&self) -> &Gc<FnType> {
+    pub fn typ(&self) -> &TypArc<FnType> {
         &self.typ
     }
 
@@ -265,7 +265,7 @@ impl Typing {
         &mut self,
         ctx: &CompileCtx,
         id: LambdaId,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
     ) -> Result<Option<InstanceTypes>> {
         if matches!(self, Typing::Prepared(_)) {
             let Typing::Prepared(b) = mem::replace(self, Typing::Definition) else {
@@ -282,7 +282,7 @@ impl Typing {
         &self,
         ctx: &CompileCtx,
         id: LambdaId,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
     ) -> Result<Option<InstanceTypes>> {
         let (table, def) = match self {
             Typing::Definition => return Ok(None),
@@ -325,7 +325,7 @@ impl Apply for GXLambda {
 
     fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
         if let Some(z) = self.typ.zonk_with(memo) {
-            self.typ = Gc::new(z);
+            self.typ = TypArc::new(z);
         }
         for pat in self.args.iter_mut() {
             pat.zonk(memo);
@@ -471,7 +471,7 @@ impl Apply for GXLambda {
         fusion::fuse_instance_body(self, ctx)
     }
 
-    fn typ(&self) -> Gc<FnType> {
+    fn typ(&self) -> TypArc<FnType> {
         self.typ.clone()
     }
 
@@ -510,7 +510,7 @@ impl GXLambda {
         instance_id: LambdaInstanceId,
         args: Box<[StructPatternNode]>,
         body: Node,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         self_call: Option<SelfCall>,
         env: Lexical,
         typing: Typing,
@@ -537,7 +537,7 @@ impl GXLambda {
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         id: LambdaId,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         args: &[Node],
@@ -647,7 +647,7 @@ impl GXLambda {
     pub(in crate::node) fn new_collection(
         ctx: &mut CompileCtx,
         id: LambdaId,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         arg_count: usize,
@@ -679,7 +679,7 @@ impl GXLambda {
         ctx: &mut CompileCtx,
         id: LambdaId,
         instance_id: LambdaInstanceId,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         typing: Typing,
         argspec: Arc<[Arg]>,
         arg_count: usize,
@@ -773,7 +773,7 @@ impl GXLambda {
         let id = LambdaId::decode(buf)?;
         let instance_id = LambdaInstanceId::decode(buf)?;
         let args = Vec::<StructPatternNode>::decode(buf)?.into_boxed_slice();
-        let typ: Gc<FnType> = Pack::decode(buf)?;
+        let typ: TypArc<FnType> = Pack::decode(buf)?;
         if args.len() != typ.args.len() {
             return Err(PackError::InvalidFormat);
         }
@@ -797,14 +797,14 @@ impl GXLambda {
 
 #[derive(Debug)]
 pub(crate) struct BuiltInLambda {
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     name: ArcStr,
     apply: Box<dyn Apply + Send + Sync + 'static>,
 }
 
 impl BuiltInLambda {
     pub(super) fn with(
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         name: ArcStr,
         apply: Box<dyn Apply + Send + Sync + 'static>,
     ) -> Self {
@@ -816,7 +816,7 @@ impl BuiltInLambda {
         from: &[Node],
         buf: &mut &[u8],
     ) -> Result<Self, PackError> {
-        let typ = Gc::new(FnType::decode(buf)?);
+        let typ = TypArc::new(FnType::decode(buf)?);
         let name = ArcStr::decode(buf)?;
         let (decode, arity) = ctx
             .registry
@@ -891,7 +891,7 @@ impl Apply for BuiltInLambda {
 
     fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
         if let Some(z) = self.typ.zonk_with(memo) {
-            self.typ = Gc::new(z);
+            self.typ = TypArc::new(z);
         }
         self.apply.zonk_types(memo);
     }
@@ -946,7 +946,7 @@ impl Apply for BuiltInLambda {
         self.apply.typecheck1(ctx, args, resolved)
     }
 
-    fn typ(&self) -> Gc<FnType> {
+    fn typ(&self) -> TypArc<FnType> {
         self.typ.clone()
     }
 
@@ -977,9 +977,9 @@ pub(crate) fn same_parameters(a: &FnType, b: &FnType) -> bool {
 pub(super) fn instantiate(
     ctx: &mut CompileCtx,
     mode: BindMode<'_>,
-    def_typ: &Gc<FnType>,
+    def_typ: &TypArc<FnType>,
     table: &SArc<DefTables>,
-    build: impl FnOnce(&mut CompileCtx, Gc<FnType>, Typing) -> Result<GXLambda>,
+    build: impl FnOnce(&mut CompileCtx, TypArc<FnType>, Typing) -> Result<GXLambda>,
 ) -> Result<Box<dyn Apply>> {
     let typing = match mode {
         BindMode::Definition => Typing::Definition,
@@ -1003,12 +1003,12 @@ pub(super) fn instantiate(
 pub(super) fn instance_type(
     ctx: &mut CompileCtx,
     mode: BindMode<'_>,
-    def_typ: &Gc<FnType>,
-) -> Result<Gc<FnType>> {
+    def_typ: &TypArc<FnType>,
+) -> Result<TypArc<FnType>> {
     Ok(match mode {
-        BindMode::Static { instance, .. } => Gc::new(instance.clone()),
-        BindMode::Dynamic(r, _) if same_parameters(r, def_typ) => Gc::new(r.clone()),
-        BindMode::Dynamic(r, _) => Gc::new(fit_callee(ctx, r, def_typ)?),
+        BindMode::Static { instance, .. } => TypArc::new(instance.clone()),
+        BindMode::Dynamic(r, _) if same_parameters(r, def_typ) => TypArc::new(r.clone()),
+        BindMode::Dynamic(r, _) => TypArc::new(fit_callee(ctx, r, def_typ)?),
         BindMode::Definition => def_typ.clone(),
     })
 }
@@ -1024,9 +1024,9 @@ pub(crate) fn fit_callee(
     // a definition the check made generic: the instance the site's view
     // decides, with its types; one it decided whole is held to the view by
     // the same relation
-    let scheme = Type::Fn(Gc::new(def_typ.clone()));
+    let scheme = Type::Fn(TypArc::new(def_typ.clone()));
     if bounds::scheme(&scheme) || !scheme.has_unbound() {
-        let view = Type::Fn(Gc::new(site.clone()));
+        let view = Type::Fn(TypArc::new(site.clone()));
         let mut known = bounds::instance(&ctx.env, &scheme, &view, &[])?;
         return match &bounds::specialize(&scheme, &mut known) {
             Type::Fn(ft) => Ok((**ft).clone()),

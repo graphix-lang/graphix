@@ -2,8 +2,8 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use graphix_compiler::{
-    Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, Gc, InitFn, LambdaId,
-    Node, Notify, Refs, Scope, Tag, TagValue, TagView, View, WriteTarget,
+    Apply, BindId, BindMode, BuiltIn, CompileCtx, Effect, ExecCtx, InitFn, LambdaId,
+    Node, Notify, Refs, Scope, Tag, TagValue, TagView, TypArc, View, WriteTarget,
     env::Env,
     expr::{Arg, ArgKind, ExprId, StructurePattern, WrittenAt},
     image::{self, ImageBuf},
@@ -249,7 +249,7 @@ struct WrapperApply {
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
     call: genn::Callback,
     arg_state: SmallVec<[ArgState; 4]>,
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     out: Resident,
 }
 
@@ -402,7 +402,7 @@ impl Apply for WrapperApply {
         self.call.typecheck0(ctx)
     }
 
-    fn typ(&self) -> Gc<FnType> {
+    fn typ(&self) -> TypArc<FnType> {
         self.typ.clone()
     }
 
@@ -464,7 +464,7 @@ pub(crate) struct QueueFn {
     fid: BindId,
     /// Resolved fn type of `f`. Filled in during the CallSite typecheck
     /// phase.
-    ftyp: Option<Gc<FnType>>,
+    ftyp: Option<TypArc<FnType>>,
     /// The wrapped LambdaDef value, emitted as the queuefn call site's
     /// output. Built lazily once `ftyp` and `f`'s value are known.
     lambda: Option<Value>,
@@ -489,7 +489,7 @@ impl BuiltIn for QueueFn {
         let last_written_depth = i64::decode(buf)?;
         let fid = BindId::decode(buf)?;
         let top_id = ExprId::decode(buf)?;
-        let ftyp = Option::<FnType>::decode(buf)?.map(Gc::new);
+        let ftyp = Option::<FnType>::decode(buf)?.map(TypArc::new);
         let scope = image::scope_decode(buf)?;
         ctx.record_ref(fid, top_id);
         if let Some(c) = count_cell {
@@ -531,7 +531,7 @@ impl QueueFn {
     fn with(
         state: StateRef,
         fid: BindId,
-        ftyp: Option<Gc<FnType>>,
+        ftyp: Option<TypArc<FnType>>,
         count_cell: Option<BindId>,
         top_id: ExprId,
         scope: Scope,
@@ -772,7 +772,7 @@ fn build_wrapper_apply(
     _args: &mut [Node],
     state: StateRef,
     fid: BindId,
-    ftyp: Gc<FnType>,
+    ftyp: TypArc<FnType>,
     tid: ExprId,
 ) -> Result<Box<dyn Apply>> {
     let scope = scope.append(&format_compact!("qfn{}", LambdaId::new().inner()));
@@ -793,7 +793,7 @@ fn build_wrapper_apply(
 
 /// The function type `ft.args[idx]` holds, through bindings and type
 /// references: the signature's `Function` bound promises one.
-fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<Gc<FnType>> {
+fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<TypArc<FnType>> {
     let mut typ = ft.args.get(idx)?.typ.with_deref(|t| t.cloned())?;
     loop {
         typ = match &typ {

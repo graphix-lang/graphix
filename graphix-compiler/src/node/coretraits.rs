@@ -10,7 +10,7 @@
 
 use super::genn::SynthCall;
 use crate::{
-    BindId, Event, ExecCtx, Gc, Notify, Scope, TagValue,
+    BindId, Event, ExecCtx, Notify, Scope, TagValue, TypArc,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
@@ -76,7 +76,7 @@ impl Method {
 struct Hook {
     bind: BindId,
     typ: Type,
-    ftype: Gc<FnType>,
+    ftype: TypArc<FnType>,
 }
 
 fn method_bind(env: &Env, m: Method, im: &ImplDef) -> Result<Option<BindId>> {
@@ -114,7 +114,7 @@ fn hook_of(
         return Err(anyhow!("core trait method {bind:?} is not a function"));
     };
     let ftype = crate::typ::bounds::scoped(|| {
-        let replaced = Type::Fn(Gc::new(ftype.replace_tvars(open)));
+        let replaced = Type::Fn(TypArc::new(ftype.replace_tvars(open)));
         match crate::typ::SchemeGraph::seal_declared(&replaced) {
             Type::Fn(ref ft) => ft.clone(),
             _ => unreachable!("a sealed function type is a function type"),
@@ -213,7 +213,7 @@ fn impls_on(
 
 /// The method signature behind a binding, for the `Impl` node's
 /// prototype call sites.
-pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<Gc<FnType>> {
+pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<TypArc<FnType>> {
     match env.by_id.get(&bind).map(|b| &b.typ) {
         Some(Type::Fn(ft)) => Some(ft.clone()),
         _ => None,

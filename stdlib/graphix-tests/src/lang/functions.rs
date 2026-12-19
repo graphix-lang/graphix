@@ -6801,3 +6801,19 @@ run!(
     refused("an unnamed lambda cannot be generic");
     FuseExpect::None
 );
+
+run!(
+    dynamic_closure_defining_generic_map_helper,
+    r#"{
+        let outer = |_: i64| |_: i64| {
+            let n = |a, f: fn(x: 'a) -> 'b| -> Array<'b> {
+                let g = f;
+                array::map(a, |v| ({ let inner = |_| g; inner(0) })(v))
+            };
+            n(["a"], |s| "[s]!")
+        };
+        (outer(0))(0)
+    }"#,
+    prints(r#"["a!"]"#);
+    FuseExpect::None
+);

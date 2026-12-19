@@ -15,8 +15,8 @@ use super::{
     lambda::GXLambda, list, pattern::StructPatternNode,
 };
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, ExecCtx, Gc, GcSlice, Node, NodeView, Notify,
-    Scope, SourcePosition, Tag, TagValue, View,
+    AddrSet, ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Scope,
+    SourcePosition, Tag, TagValue, TypArc, TypSlice, View,
     cost::ProbeSite,
     env::Env,
     expr::{Expr, ExprId},
@@ -138,7 +138,7 @@ impl CollectionIntrinsic {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {
@@ -229,7 +229,7 @@ fn collect_source_members(
         seen_nodes: &mut AddrSet,
         seen_refs: &mut ahash::AHashMap<
             crate::typ::TypeDefId,
-            SmallVec<[GcSlice<Type>; 1]>,
+            SmallVec<[TypSlice<Type>; 1]>,
         >,
         kind: &str,
         one: &mut impl FnMut(&Type) -> bool,
@@ -249,7 +249,7 @@ fn collect_source_members(
                 Type::Ref(r) => {
                     if let Some(def) = r.resolve_in(env) {
                         let applied = seen_refs.entry(def.def_key()).or_default();
-                        let same = |ps: &GcSlice<Type>| {
+                        let same = |ps: &TypSlice<Type>| {
                             ps.len() == r.params.len()
                                 && ps.iter().zip(r.params.iter()).all(|(p0, p1)| {
                                     crate::typ::strictly_identical(p0, p1)
@@ -276,7 +276,7 @@ fn collect_source_members(
     }
     let mut seen_nodes: LPooled<AddrSet> = LPooled::take();
     let mut seen_refs: LPooled<
-        ahash::AHashMap<crate::typ::TypeDefId, SmallVec<[GcSlice<Type>; 1]>>,
+        ahash::AHashMap<crate::typ::TypeDefId, SmallVec<[TypSlice<Type>; 1]>>,
     > = LPooled::take();
     go(env, t, &mut seen_nodes, &mut seen_refs, kind, &mut one)
 }
@@ -285,7 +285,7 @@ fn union_elems(mut elems: LPooled<Vec<Type>>) -> Type {
     match elems.len() {
         0 => Type::Bottom,
         1 => elems.pop().unwrap(),
-        _ => Type::Set(GcSlice::from_iter(elems.drain(..))).normalize(),
+        _ => Type::Set(TypSlice::from_iter(elems.drain(..))).normalize(),
     }
 }
 
@@ -709,7 +709,7 @@ impl SlotState {
 struct Callback {
     scope: Scope,
     id: BindId,
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     top_id: ExprId,
     /// The kernels a slot takes from the fused prototype.
     share: Option<SlotShare>,
@@ -722,14 +722,14 @@ struct Callback {
 impl Callback {
     fn zonk(&mut self, memo: &mut crate::typ::ZonkMemo) {
         if let Some(z) = self.typ.zonk_with(memo) {
-            self.typ = Gc::new(z);
+            self.typ = TypArc::new(z);
         }
     }
 
     fn with(
         scope: Scope,
         id: BindId,
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         top_id: ExprId,
         share: Option<SlotShare>,
         arg: Option<Arc<Expr>>,
@@ -758,7 +758,7 @@ impl Callback {
         let Some(cb_typ) = typ.args.last().map(|a| &a.typ) else {
             bail!("a collection intrinsic takes a callback")
         };
-        let mut fns: LPooled<Vec<Gc<FnType>>> = LPooled::take();
+        let mut fns: LPooled<Vec<TypArc<FnType>>> = LPooled::take();
         collect_source_members(env, cb_typ, "function", |t| match t {
             Type::Fn(ft) => {
                 fns.push(ft.clone());
@@ -767,12 +767,15 @@ impl Callback {
             _ => false,
         })?;
         let arity = arg_types.len();
-        let strip = |ft: Gc<FnType>| -> Result<Gc<FnType>> {
+        let strip = |ft: TypArc<FnType>| -> Result<TypArc<FnType>> {
             let ft = match ft.args.iter().any(FnArgType::has_default) {
                 false => ft,
                 true => {
                     let passed = ft.args.iter().filter(|a| !a.has_default()).cloned();
-                    Gc::new(FnType { args: GcSlice::from_iter(passed), ..(*ft).clone() })
+                    TypArc::new(FnType {
+                        args: TypSlice::from_iter(passed),
+                        ..(*ft).clone()
+                    })
                 }
             };
             if ft.args.len() != arity {
@@ -790,14 +793,14 @@ impl Callback {
                     kind: FnArgKind::Positional { name: None },
                     typ: t.clone(),
                 });
-                Gc::new(FnType {
-                    args: GcSlice::from_iter(args),
+                TypArc::new(FnType {
+                    args: TypSlice::from_iter(args),
                     vargs: None,
                     rtype: Type::Bottom,
                     throws: Type::Bottom,
                     explicit_throws: false,
                     quantifiers: Arc::from_iter([]),
-                    bounds: GcSlice::from_iter([]),
+                    bounds: TypSlice::from_iter([]),
                     lambda_ids: Default::default(),
                 })
             }
@@ -816,14 +819,14 @@ impl Callback {
                     kind: FnArgKind::Positional { name: None },
                     typ: t.clone(),
                 });
-                Gc::new(FnType {
-                    args: GcSlice::from_iter(args),
+                TypArc::new(FnType {
+                    args: TypSlice::from_iter(args),
                     vargs: None,
                     rtype: union_elems(rtypes),
                     throws: union_elems(throws),
                     explicit_throws,
                     quantifiers: Arc::from_iter([]),
-                    bounds: GcSlice::from_iter([]),
+                    bounds: TypSlice::from_iter([]),
                     lambda_ids: Default::default(),
                 })
             }

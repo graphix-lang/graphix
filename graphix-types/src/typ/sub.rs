@@ -18,7 +18,7 @@ use super::{
     setops::strictly_identical, tvar::RigidCheck, variance,
 };
 use crate::{
-    AddrSet, Gc, GcSlice, dbgenv::graphix_dbg_bind, env::Env, expr::Told,
+    AddrSet, TypArc, TypSlice, dbgenv::graphix_dbg_bind, env::Env, expr::Told,
     stack::ensure_sufficient,
 };
 use ahash::{AHashMap, AHashSet};
@@ -1025,15 +1025,15 @@ fn container_parts(t: &Type) -> Option<SmallVec<[Type; 8]>> {
 
 fn rebuild_container(template: &Type, mut fields: SmallVec<[Type; 8]>) -> Type {
     match template {
-        Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(fields)),
+        Type::Tuple(_) => Type::Tuple(TypSlice::from_iter(fields)),
         Type::Variant(tag, _, at) => {
-            Type::Variant(tag.clone(), GcSlice::from_iter(fields), *at)
+            Type::Variant(tag.clone(), TypSlice::from_iter(fields), *at)
         }
-        Type::Error(_) => Type::Error(Gc::new(fields.swap_remove(0))),
+        Type::Error(_) => Type::Error(TypArc::new(fields.swap_remove(0))),
         Type::ByRef(Mutability::Shared, _) => {
-            Type::ByRef(Mutability::Shared, Gc::new(fields.swap_remove(0)))
+            Type::ByRef(Mutability::Shared, TypArc::new(fields.swap_remove(0)))
         }
-        Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
+        Type::Struct(fs) => Type::Struct(TypSlice::from_iter(
             fs.iter().zip(fields).map(|((n, _, at), t)| (n.clone(), t, *at)),
         )),
         _ => unreachable!(),
@@ -1334,7 +1334,7 @@ impl<'e> Decided<'e> {
             if projected.len() >= 2 {
                 projected.sort_unstable_by_key(|(id, _)| *id);
                 let proj =
-                    Type::Set(GcSlice::from_iter(projected.into_iter().map(|(_, t)| t)));
+                    Type::Set(TypSlice::from_iter(projected.into_iter().map(|(_, t)| t)));
                 self.keep.push(proj.clone());
                 if self.attempt(&fields[0], &proj)? {
                     return Ok(true);
@@ -1382,7 +1382,7 @@ impl<'e> Decided<'e> {
                         return Err(SubErr::Mismatch);
                     }
                     projected.sort_unstable_by_key(|(id, _)| *id);
-                    let proj = Type::Set(GcSlice::from_iter(
+                    let proj = Type::Set(TypSlice::from_iter(
                         projected.into_iter().map(|(_, t)| t),
                     ));
                     d.keep.push(proj.clone());

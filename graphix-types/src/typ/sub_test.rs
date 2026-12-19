@@ -151,7 +151,7 @@ fn holds_checks_json_data_and_toml_data_predicates() {
 
     // Rigid open variable beside a tag in an array stays deferred under
     // `holds_sealed` (judged at the call), while unsealed `holds` refuses.
-    let arr_with_var = Type::Array(Gc::new(Type::Set(GcSlice::from_iter([
+    let arr_with_var = Type::Array(TypArc::new(Type::Set(TypSlice::from_iter([
         json_var,
         parsed(&env, "`A"),
     ]))));
@@ -337,17 +337,17 @@ fn holds_ident_distinguishes_same_named_distinct_typedefs() {
         used: triomphe::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     env.import(&root, "T", mk_imp(&a_scope), true).unwrap();
-    let t_i64 = Type::Ref(Gc::new(TypeRef::synthetic(
+    let t_i64 = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["T"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     t_i64.seed_refs(&env);
     env.import(&root, "T", mk_imp(&b_scope), true).unwrap();
-    let t_str = Type::Ref(Gc::new(TypeRef::synthetic(
+    let t_str = Type::Ref(TypArc::new(TypeRef::synthetic(
         root.clone(),
         ModPath::from(["T"]),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     )));
     t_str.seed_refs(&env);
 
@@ -360,9 +360,14 @@ fn holds_ident_distinguishes_same_named_distinct_typedefs() {
 #[test]
 fn union_containing_unfilled_app_holds_itself() {
     let env = Env::default();
-    let app = Type::App(Gc::new(Type::Bottom), Gc::new(Type::Primitive(Typ::I64.into())));
-    let u =
-        Type::Set(GcSlice::from_iter([Type::Primitive(Typ::String.into()), app.clone()]));
+    let app = Type::App(
+        TypArc::new(Type::Bottom),
+        TypArc::new(Type::Primitive(Typ::I64.into())),
+    );
+    let u = Type::Set(TypSlice::from_iter([
+        Type::Primitive(Typ::String.into()),
+        app.clone(),
+    ]));
     assert!(holds(&env, &u, &app).unwrap());
     assert!(holds(&env, &u, &u).unwrap());
     assert!(holds(&env, &Type::Any, &app).unwrap());
@@ -438,25 +443,25 @@ fn unified_subtyping_eliminates_mode_divergences() {
         ori,
     )
     .unwrap();
-    let base_ref = Type::Ref(Gc::new(TypeRef {
+    let base_ref = Type::Ref(TypArc::new(TypeRef {
         scope: scope.clone(),
         name: ModPath::from(["Base"]),
-        params: GcSlice::default(),
+        params: TypSlice::default(),
         pos: None,
         ori: None,
         resolved: Default::default(),
     }));
-    let sub_ref = Type::Ref(Gc::new(TypeRef {
+    let sub_ref = Type::Ref(TypArc::new(TypeRef {
         scope,
         name: ModPath::from(["Sub"]),
-        params: GcSlice::default(),
+        params: TypSlice::default(),
         pos: None,
         ori: None,
         resolved: Default::default(),
     }));
 
     // 1. `[Base, i64] >= Sub` (trait sub on left against union sup containing supertrait).
-    let base_or_i64 = Type::Set(GcSlice::from_iter([
+    let base_or_i64 = Type::Set(TypSlice::from_iter([
         base_ref.clone(),
         Type::Primitive(Typ::I64.into()),
     ]));
@@ -477,8 +482,8 @@ fn unified_subtyping_eliminates_mode_divergences() {
     // 3. `Primitive(Array) <= [Array<'x>, i64]` succeeds in Solving too.
     let _check = bounds::Check::begin();
     let x = crate::typ::TVar::empty_named(literal!("_x"));
-    let union = Type::Set(GcSlice::from_iter([
-        Type::Array(Gc::new(Type::TVar(x.clone()))),
+    let union = Type::Set(TypSlice::from_iter([
+        Type::Array(TypArc::new(Type::TVar(x.clone()))),
         Type::Primitive(Typ::I64.into()),
     ]));
     let prim_arr = Type::Primitive(Typ::Array.into());

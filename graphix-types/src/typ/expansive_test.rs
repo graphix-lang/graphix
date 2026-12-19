@@ -182,7 +182,7 @@ fn parameters_passed_on_are_regular() {
 #[test]
 fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
     use crate::{
-        Gc, GcSlice, SourcePosition,
+        SourcePosition, TypArc, TypSlice,
         expr::{ModPath, Origin, TypeDefBody},
         typ::{TVar, Type, TypeRef, Unguarded},
     };
@@ -214,22 +214,22 @@ fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
     assert_eq!(u_w, Unguarded::Unknown);
 
     // 2. Outer `type Helper<'a> = [`N, `C(m::W<Array<'a>>)]` must NOT cache `regular`.
-    let w_app = Type::Ref(Gc::new(TypeRef::new(
+    let w_app = Type::Ref(TypArc::new(TypeRef::new(
         root.clone(),
         ModPath::from(["m", "W"]),
-        GcSlice::from_iter([Type::Array(Gc::new(Type::TVar(a.clone())))]),
+        TypSlice::from_iter([Type::Array(TypArc::new(Type::TVar(a.clone())))]),
         Some(pos),
         Some(ori.clone()),
     )));
     let helper_body = Type::flatten_set([
         Type::Variant(
             ArcStr::from("N"),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             crate::expr::WrittenAt::default(),
         ),
         Type::Variant(
             ArcStr::from("C"),
-            GcSlice::from_iter([w_app]),
+            TypSlice::from_iter([w_app]),
             crate::expr::WrittenAt::default(),
         ),
     ]);
@@ -272,10 +272,10 @@ fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
             false,
         )
         .unwrap();
-    let helper_ref = Type::Ref(Gc::new(TypeRef::new(
+    let helper_ref = Type::Ref(TypArc::new(TypeRef::new(
         m.clone(),
         ModPath::from(["Helper"]),
-        GcSlice::from_iter([Type::TVar(a.clone())]),
+        TypSlice::from_iter([Type::TVar(a.clone())]),
         Some(pos),
         Some(ori.clone()),
     )));

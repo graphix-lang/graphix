@@ -130,15 +130,15 @@ graphix_package_core::run!(
 #[test]
 fn net_builtins_image_decode_reject_bad_arity() -> Result<()> {
     use graphix_compiler::{
-        Gc,
+        TypArc,
         expr::parser::parse_fn_type,
         image::{DecodeImage, EncodeImage, ImageDecoder, ImageEncoder},
         rt::GXRt,
     };
 
     let mut src = GXRt::new_state()?;
-    let fn0 = Gc::new(parse_fn_type("fn() -> null")?);
-    let fn1 = Gc::new(parse_fn_type("fn(x: i64) -> null")?);
+    let fn0 = TypArc::new(parse_fn_type("fn() -> null")?);
+    let fn1 = TypArc::new(parse_fn_type("fn(x: i64) -> null")?);
     let cb0 = genn::Callback::new(&mut src.cx, &Scope::root(), &fn0, &[], ExprId::new())?;
     let cb1 =
         genn::Callback::new(&mut src.cx, &Scope::root(), &fn1, &["x"], ExprId::new())?;

@@ -10,7 +10,7 @@ pub(crate) enum OpenVarOwned {
     Scheme(SchemeRef),
 }
 use crate::{
-    AddrMap, AddrSet, Gc, GcSlice, SourcePosition,
+    AddrMap, AddrSet, SourcePosition, TypArc, TypSlice,
     dbgenv::gxdbg_typeref,
     env::Env,
     expr::{ModPath, Origin, Source},
@@ -433,7 +433,7 @@ impl Type {
         &self,
         env: &Env,
         taken: bool,
-        seen: &mut SmallVec<[(TypeDefId, bool, GcSlice<Type>); 4]>,
+        seen: &mut SmallVec<[(TypeDefId, bool, TypSlice<Type>); 4]>,
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
@@ -624,10 +624,10 @@ impl Type {
                 )),
             },
             Type::Ref(tr) => Type::cow_slice(&tr.params, |t| f(t))
-                .map(|params| Type::Ref(Gc::new(tr.with_params(params)))),
+                .map(|params| Type::Ref(TypArc::new(tr.with_params(params)))),
             Type::Abstract { id, params } => Type::cow_slice(params, |t| f(t))
                 .map(|params| Type::Abstract { id: *id, params }),
-            Type::Error(t) => f(t).map(|t| Type::Error(Gc::new(t))),
+            Type::Error(t) => f(t).map(|t| Type::Error(TypArc::new(t))),
             Type::Settled(s) => {
                 let nt = f(&s.typ);
                 let mut na: Option<SmallVec<[Type; 2]>> = None;
@@ -642,21 +642,20 @@ impl Type {
                 if nt.is_none() && na.is_none() {
                     None
                 } else {
-                    Some(Type::Settled(Arc::new(super::Settled {
-                        id: s.id,
-                        name: s.name.clone(),
-                        typ: nt.unwrap_or_else(|| s.typ.clone()),
-                        above: na
-                            .map(|v| v.into_boxed_slice())
+                    Some(Type::Settled(super::Settled::with_parts(
+                        s.id,
+                        s.name.clone(),
+                        nt.unwrap_or_else(|| s.typ.clone()),
+                        na.map(|v| v.into_boxed_slice())
                             .unwrap_or_else(|| s.above.clone()),
-                        demanded: s.demanded,
-                        at_input_end: s.at_input_end,
-                    })))
+                        s.demanded,
+                        s.at_input_end,
+                    )))
                 }
             }
-            Type::Array(t) => f(t).map(|t| Type::Array(Gc::new(t))),
-            Type::List(t) => f(t).map(|t| Type::List(Gc::new(t))),
-            Type::ByRef(m, t) => f(t).map(|t| Type::ByRef(*m, Gc::new(t))),
+            Type::Array(t) => f(t).map(|t| Type::Array(TypArc::new(t))),
+            Type::List(t) => f(t).map(|t| Type::List(TypArc::new(t))),
+            Type::ByRef(m, t) => f(t).map(|t| Type::ByRef(*m, TypArc::new(t))),
             Type::Map(m) => match (f(&m.key), f(&m.value)) {
                 (None, None) => None,
                 (k, v) => Some(Type::map(
@@ -672,7 +671,7 @@ impl Type {
                 Type::cow_slice(fs, |(n, t, at)| f(t).map(|t| (n.clone(), t, *at)))
                     .map(Type::Struct)
             }
-            Type::Fn(ft) => ft.cow_walk(|t| f(t)).map(|ft| Type::Fn(Gc::new(ft))),
+            Type::Fn(ft) => ft.cow_walk(|t| f(t)).map(|ft| Type::Fn(TypArc::new(ft))),
         }
     }
 
@@ -681,7 +680,7 @@ impl Type {
     }
 
     pub fn map(key: Type, value: Type) -> Type {
-        Type::Map(Gc::new(MapType { key, value }))
+        Type::Map(TypArc::new(MapType { key, value }))
     }
 
     /// Apply a constructor to an argument: a concrete constructor (a
@@ -689,10 +688,10 @@ impl Type {
     /// until it binds.
     pub fn app(ctor: Type, arg: Type) -> Type {
         match &ctor {
-            Type::TVar(_) => Type::App(Gc::new(ctor), Gc::new(arg)),
+            Type::TVar(_) => Type::App(TypArc::new(ctor), TypArc::new(arg)),
             c => c
                 .fill_hole(&arg)
-                .unwrap_or_else(|| Type::App(Gc::new(ctor), Gc::new(arg))),
+                .unwrap_or_else(|| Type::App(TypArc::new(ctor), TypArc::new(arg))),
         }
     }
 
@@ -810,8 +809,9 @@ impl Type {
             .trait_of_ref(tr)
             .and_then(|tid| env.trait_def(tid))
             .is_some_and(|d| d.hole);
-        let applied =
-            |elem: Type| Type::App(Gc::new(Type::TVar(tv.clone())), Gc::new(elem));
+        let applied = |elem: Type| {
+            Type::App(TypArc::new(Type::TVar(tv.clone())), TypArc::new(elem))
+        };
         match (hole, &tr.params[..]) {
             (true, []) => Ok(applied(Type::empty_tvar())),
             (true, [elem]) => Ok(applied(elem.clone())),
@@ -854,13 +854,14 @@ impl Type {
 
     fn apply_ctor_quantifiers_int(&self, ctors: &[(ArcStr, Type)]) -> Option<Type> {
         ensure_sufficient(|| match self {
-            Type::TVar(tv) => ctors
-                .iter()
-                .find(|(name, _)| *name == tv.name)
-                .map(|(_, elem)| Type::App(Gc::new(self.clone()), Gc::new(elem.clone()))),
+            Type::TVar(tv) => {
+                ctors.iter().find(|(name, _)| *name == tv.name).map(|(_, elem)| {
+                    Type::App(TypArc::new(self.clone()), TypArc::new(elem.clone()))
+                })
+            }
             Type::App(c, a) => a
                 .apply_ctor_quantifiers_int(ctors)
-                .map(|a| Type::App(c.clone(), Gc::new(a))),
+                .map(|a| Type::App(c.clone(), TypArc::new(a))),
             t => t.cow_children(&mut |c| c.apply_ctor_quantifiers_int(ctors)),
         })
     }
@@ -879,19 +880,22 @@ impl Type {
     /// parameters. Syntactic: a reference is taken by name.
     pub fn decompose(&self) -> Option<(Type, Type)> {
         match self {
-            Type::Array(t) => Some((Type::Array(Gc::new(Type::Hole)), (**t).clone())),
-            Type::List(t) => Some((Type::List(Gc::new(Type::Hole)), (**t).clone())),
+            Type::Array(t) => Some((Type::Array(TypArc::new(Type::Hole)), (**t).clone())),
+            Type::List(t) => Some((Type::List(TypArc::new(Type::Hole)), (**t).clone())),
             Type::Map(m) => Some((Type::map(m.key.clone(), Type::Hole), m.value.clone())),
             Type::Ref(tr) if !tr.params.is_empty() => {
                 let n = tr.params.len() - 1;
-                let params = GcSlice::from_iter(
+                let params = TypSlice::from_iter(
                     tr.params.iter().take(n).cloned().chain(iter::once(Type::Hole)),
                 );
-                Some((Type::Ref(Gc::new(tr.with_params(params))), tr.params[n].clone()))
+                Some((
+                    Type::Ref(TypArc::new(tr.with_params(params))),
+                    tr.params[n].clone(),
+                ))
             }
             Type::Abstract { id, params } if !params.is_empty() => {
                 let n = params.len() - 1;
-                let ps = GcSlice::from_iter(
+                let ps = TypSlice::from_iter(
                     params.iter().take(n).cloned().chain(iter::once(Type::Hole)),
                 );
                 Some((Type::Abstract { id: *id, params: ps }, params[n].clone()))
@@ -1336,7 +1340,7 @@ impl Type {
     pub(crate) fn resolved_abstract(&self) -> Option<AbstractId> {
         const MAX_HOPS: usize = 64;
         let mut cur = self.clone();
-        let mut seen: SmallVec<[(TypeDefId, GcSlice<Type>); 4]> = SmallVec::new();
+        let mut seen: SmallVec<[(TypeDefId, TypSlice<Type>); 4]> = SmallVec::new();
         for _ in 0..MAX_HOPS {
             match cur {
                 Type::Abstract { id, .. } => return Some(id),
@@ -1485,10 +1489,10 @@ impl Type {
 
     /// Core's `ErrChain<payload>`.
     pub fn err_chain(payload: Type) -> Type {
-        Type::Ref(Gc::new(TypeRef::synthetic(
+        Type::Ref(TypArc::new(TypeRef::synthetic(
             CORE_SCOPE.clone(),
             ERRCHAIN_NAME.clone(),
-            GcSlice::from_iter([payload]),
+            TypSlice::from_iter([payload]),
         )))
     }
 
@@ -1550,7 +1554,7 @@ impl Type {
                     match errors.len() {
                         0 => Ok(None),
                         1 => Ok(errors.pop()),
-                        _ => Ok(Some(Type::Set(GcSlice::from_iter(errors.drain(..))))),
+                        _ => Ok(Some(Type::Set(TypSlice::from_iter(errors.drain(..))))),
                     }
                 }
                 _ => Ok(None),
@@ -1891,17 +1895,19 @@ impl Type {
                                 quantifiers.iter().any(|q| &**q == n)
                             });
                             let tv = TVar::empty_generic(name.clone());
-                            tv.add_cell_constraint(Type::Ref(Gc::new(tr.unapplied())));
+                            tv.add_cell_constraint(Type::Ref(TypArc::new(
+                                tr.unapplied(),
+                            )));
                             let t = match &Type::trait_param(env, tv, tr)? {
                                 Type::App(c, elem) if !tr.params.is_empty() => {
-                                    Type::App(c.clone(), Gc::new(part(elem)?))
+                                    Type::App(c.clone(), TypArc::new(part(elem)?))
                                 }
                                 // a fn type's element is a quantifier, copied per call
                                 Type::App(c, _) => {
                                     let elem = Type::elem_name(&name);
                                     quantifiers.push(elem.clone());
                                     let elem = Type::TVar(TVar::empty_generic(elem));
-                                    Type::App(c.clone(), Gc::new(elem))
+                                    Type::App(c.clone(), TypArc::new(elem))
                                 }
                                 t => t.clone(),
                             };
@@ -1935,7 +1941,7 @@ impl Type {
                 }
                 quantifiers.extend(ctors.iter().map(|(q, _)| Type::elem_name(q)));
                 let ft = FnType {
-                    args: GcSlice::from_iter(args.drain(..)),
+                    args: TypSlice::from_iter(args.drain(..)),
                     vargs,
                     rtype,
                     throws,
@@ -1945,11 +1951,11 @@ impl Type {
                     lambda_ids: ft.lambda_ids.clone(),
                 };
                 if ctors.is_empty() {
-                    return Ok(Some(Type::Fn(Gc::new(ft))));
+                    return Ok(Some(Type::Fn(TypArc::new(ft))));
                 }
                 let ft =
                     ft.cow_walk(|t| t.apply_ctor_quantifiers_int(&ctors)).unwrap_or(ft);
-                Ok(Some(Type::Fn(Gc::new(ft))))
+                Ok(Some(Type::Fn(TypArc::new(ft))))
             }
             t => {
                 let mut err = None;
@@ -1985,12 +1991,12 @@ impl Type {
                     None => Type::Param(tv.name.clone()),
                 }),
                 Type::Ref(tr) => {
-                    let params = GcSlice::from_iter(
+                    let params = TypSlice::from_iter(
                         tr.params
                             .iter()
                             .map(|p| go(p, scope).unwrap_or_else(|| p.clone())),
                     );
-                    Some(Type::Ref(Gc::new(tr.with_scope(scope.clone(), params))))
+                    Some(Type::Ref(TypArc::new(tr.with_scope(scope.clone(), params))))
                 }
                 Type::Fn(ft) => {
                     let walked = ft.cow_walk(|c| go(c, scope));
@@ -2009,9 +2015,9 @@ impl Type {
                     if walked.is_some() || bounds_changed {
                         let mut f = walked.unwrap_or_else(|| (**ft).clone());
                         if bounds_changed {
-                            f.bounds = GcSlice::from_iter(bounds.drain(..));
+                            f.bounds = TypSlice::from_iter(bounds.drain(..));
                         }
-                        Some(Type::Fn(Gc::new(f)))
+                        Some(Type::Fn(TypArc::new(f)))
                     } else {
                         None
                     }
@@ -2163,13 +2169,13 @@ impl Type {
                 Some(Type::TVar(fresh))
             }
             Type::Ref(tr) => {
-                let params = GcSlice::from_iter(tr.params.iter().map(|t| {
+                let params = TypSlice::from_iter(tr.params.iter().map(|t| {
                     t.scope_refs_int(scope, copies).unwrap_or_else(|| t.clone())
                 }));
                 let scope = scope.unwrap_or(&tr.scope).clone();
-                Some(Type::Ref(Gc::new(tr.with_scope(scope, params))))
+                Some(Type::Ref(TypArc::new(tr.with_scope(scope, params))))
             }
-            Type::Fn(ft) => Some(Type::Fn(Gc::new(ft.scope_refs_in(scope, copies)))),
+            Type::Fn(ft) => Some(Type::Fn(TypArc::new(ft.scope_refs_in(scope, copies)))),
             t => t.cow_children(&mut |c| c.scope_refs_int(scope, copies)),
         }
     }

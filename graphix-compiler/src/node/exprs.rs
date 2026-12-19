@@ -6,8 +6,8 @@ use super::{
     write_mismatch::write_mismatch,
 };
 use crate::{
-    BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, ExecCtx, GcSlice, Node, NodeView,
-    PrintFlag, Refs, Scope, Tag, TagValue, Update, bailat,
+    BindId, CAST_ERR, CAST_ERR_TAG, CFlag, CompileCtx, ExecCtx, Node, NodeView,
+    PrintFlag, Refs, Scope, Tag, TagValue, TypSlice, Update, bailat,
     cost::ForkSite,
     env, errf,
     explain::{self, Because, Explain, Note},
@@ -1110,7 +1110,7 @@ impl Banking {
     fn result_type(&self, trigger: &Type, arg: &Type) -> Type {
         match self {
             Self::Each(_) => {
-                Type::Tuple(GcSlice::from_iter([trigger.clone(), arg.clone()]))
+                Type::Tuple(TypSlice::from_iter([trigger.clone(), arg.clone()]))
             }
             Self::Strict | Self::One { .. } => arg.clone(),
         }

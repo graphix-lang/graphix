@@ -15,7 +15,7 @@ use super::{
     Bound, FnType, SchemeGraph, SchemeRef, SchemeRemapMap, TVar, Type, node_addr,
     tvar::Level,
 };
-use crate::{Gc, env::Env, stack::ensure_sufficient};
+use crate::{TypArc, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use arcstr::ArcStr;
@@ -1050,13 +1050,13 @@ impl Type {
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
                 Type::Fn(ft) => {
-                    let addr = Gc::as_ptr(ft) as usize;
+                    let addr = TypArc::as_ptr(ft) as usize;
                     if let Some(cached) = memo.get(&addr) {
                         return cached.clone();
                     }
                     let out = ft
                         .cow_walk(|c| go(c, map, graphs, memo, visiting))
-                        .map(|f| Type::Fn(Gc::new(f)));
+                        .map(|f| Type::Fn(TypArc::new(f)));
                     memo.insert(addr, out.clone());
                     out
                 }
@@ -1108,7 +1108,7 @@ impl Type {
                 }
                 Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => (),
                 Type::Fn(ft) => {
-                    let addr = Gc::as_ptr(ft) as usize;
+                    let addr = TypArc::as_ptr(ft) as usize;
                     if !seen_nodes.insert(addr) {
                         return;
                     }
@@ -1461,13 +1461,13 @@ impl Type {
                 }
                 Type::Rigid(_) | Type::TVar(_) | Type::Param(_) | Type::Local(_) => None,
                 Type::Fn(ft) => {
-                    let addr = Gc::as_ptr(ft) as usize;
+                    let addr = TypArc::as_ptr(ft) as usize;
                     if let Some(cached) = memo.get(&addr) {
                         return cached.clone();
                     }
                     let out = ft
                         .cow_walk(|c| go(c, group_id, replace, graphs, memo))
-                        .map(|f| Type::Fn(Gc::new(f)));
+                        .map(|f| Type::Fn(TypArc::new(f)));
                     memo.insert(addr, out.clone());
                     out
                 }

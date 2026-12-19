@@ -122,7 +122,7 @@ fn fastcall_tags_follow_the_arg_discs() {
 #[test]
 fn walk_keyed_and_cursor_guard_panicking_hooks() {
     use graphix_types::{
-        GcSlice,
+        TypSlice,
         abstract_value::{self, GxAbstract, ValueHookDispatch, with_value_hooks},
         typ::AbstractId,
     };
@@ -182,7 +182,7 @@ fn walk_keyed_and_cursor_guard_panicking_hooks() {
         abstract_value::wrap(
             id,
             arcstr::literal!("TestKey"),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             Value::I64(n),
         )
     };

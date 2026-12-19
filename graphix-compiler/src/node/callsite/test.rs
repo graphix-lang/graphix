@@ -3,8 +3,8 @@ use super::{
     escape::WALK_STEPS, publish_production,
 };
 use crate::{
-    ApplyView, CFlag, Gc, GcSlice, LambdaId, LambdaInstanceId, Node, NodeView, Notify,
-    Scope, Tag, TagValue, View,
+    ApplyView, CFlag, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Scope, Tag,
+    TagValue, TypArc, TypSlice, View,
     expr::{Expr, ExprId},
     image,
     node::pattern::StructPatternNode,
@@ -23,12 +23,12 @@ use triomphe::Arc as TArc;
 #[test]
 fn carried_out_walks_a_shared_node_once() {
     crate::typ::bounds::scoped(|| {
-        let mut t = Type::Tuple(GcSlice::from_iter([
+        let mut t = Type::Tuple(TypSlice::from_iter([
             Type::empty_tvar(),
             Type::Primitive(Typ::I64.into()),
         ]));
         for _ in 0..24 {
-            t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
+            t = Type::Tuple(TypSlice::from_iter([t.clone(), t.clone()]));
         }
         WALK_STEPS.with(|n| n.set(0));
         assert!(carried_out(crate::typ::RigidGroupId::new(), &t).is_none());
@@ -267,7 +267,7 @@ fn materialize_arity_mismatch_drops_decoder_lock_before_delete() -> Result<()> {
     let mut state = crate::rt::GXRt::new_state()?;
     let inst_id = LambdaInstanceId::new();
     let one_arg_fn = FnType {
-        args: GcSlice::from_iter([FnArgType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: None },
             typ: Type::Bottom,
         }]),
@@ -280,7 +280,7 @@ fn materialize_arity_mismatch_drops_decoder_lock_before_delete() -> Result<()> {
         LambdaId::new().encode(&mut buf)?;
         inst_id.encode(&mut buf)?;
         image::slice_encode(&[StructPatternNode::Ignore], &mut buf)?;
-        Gc::new(one_arg_fn.clone()).encode(&mut buf)?;
+        TypArc::new(one_arg_fn.clone()).encode(&mut buf)?;
         Nop::new(Type::Bottom).image_encode(&mut buf)?;
         Option::<SelfCall>::None.encode(&mut buf)?;
         image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;

@@ -57,8 +57,8 @@ fn extract_typed_writes_the_call_types() {
         let fn_of = |a: Type, c: Type| {
             let args =
                 [arg("a", a), arg("b", Type::Primitive(Typ::String.into())), arg("c", c)];
-            Type::Fn(graphix_compiler::Gc::new(FnType {
-                args: graphix_compiler::GcSlice::from_iter(args),
+            Type::Fn(graphix_compiler::TypArc::new(FnType {
+                args: graphix_compiler::TypSlice::from_iter(args),
                 ..FnType::default()
             }))
         };
@@ -82,8 +82,8 @@ fn extract_typed_writes_the_call_types() {
         let typed =
             extract_typed(body, site, |_| Some(fn_of(f64_.clone(), Type::TVar(bounded))));
         assert_eq!(typed, None);
-        let short = Type::Fn(graphix_compiler::Gc::new(FnType {
-            args: graphix_compiler::GcSlice::from_iter([arg("a", f64_)]),
+        let short = Type::Fn(graphix_compiler::TypArc::new(FnType {
+            args: graphix_compiler::TypSlice::from_iter([arg("a", f64_)]),
             ..FnType::default()
         }));
         assert_eq!(extract_typed(body, site, |_| Some(short)), None);

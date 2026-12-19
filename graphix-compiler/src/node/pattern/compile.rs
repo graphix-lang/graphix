@@ -3,7 +3,7 @@ use super::{
     members_refusal, set_members,
 };
 use crate::{
-    BindId, CompileCtx, Gc, GcSlice, PrintFlag, Scope, SourcePosition,
+    BindId, CompileCtx, PrintFlag, Scope, SourcePosition, TypArc, TypSlice,
     env::{ChangesLater, scope_kind},
     expr::{Name, Origin, StructurePattern, WrittenAt},
     format_with_flags,
@@ -341,9 +341,9 @@ impl StructPatternNode {
         mut mode: BindMode,
     ) -> Result<(Option<BindId>, Option<BindId>, Box<[Self]>)> {
         let want = if list {
-            Type::List(Gc::new(Type::empty_tvar()))
+            Type::List(TypArc::new(Type::empty_tvar()))
         } else {
-            Type::Array(Gc::new(Type::empty_tvar()))
+            Type::Array(TypArc::new(Type::empty_tvar()))
         };
         typ.check_contains(&ctx.env, &want)?;
         let et = typ.with_deref(|t| match t {
@@ -609,7 +609,7 @@ impl StructPatternNode {
                 if !matches!(type_predicate.deref_cloned(), Some(Type::Tuple(_))) {
                     type_predicate.check_contains(
                         &ctx.env,
-                        &Type::Tuple(GcSlice::from_iter(
+                        &Type::Tuple(TypSlice::from_iter(
                             binds.iter().map(|_| Type::empty_tvar()),
                         )),
                     )?;
@@ -636,7 +636,7 @@ impl StructPatternNode {
                         &ctx.env,
                         &Type::Variant(
                             tag.clone(),
-                            GcSlice::from_iter(binds.iter().map(|_| Type::empty_tvar())),
+                            TypSlice::from_iter(binds.iter().map(|_| Type::empty_tvar())),
                             WrittenAt::NOWHERE,
                         ),
                     )?;
@@ -708,7 +708,7 @@ impl StructPatternNode {
                     _ if *exhaustive => {
                         type_predicate.check_contains(
                             &ctx.env,
-                            &Type::Struct(GcSlice::from_iter(binds.iter().map(
+                            &Type::Struct(TypSlice::from_iter(binds.iter().map(
                                 |(name, _, _)| {
                                     (name.clone(), Type::empty_tvar(), WrittenAt::NOWHERE)
                                 },

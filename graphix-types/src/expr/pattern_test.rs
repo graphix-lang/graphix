@@ -15,11 +15,11 @@ fn or_slice_collection_view_unions_both_orders() {
     let env = Env::default();
     let elem = Type::TVar(TVar::empty_named(literal!("a")));
     let ctor = Type::App(
-        Gc::new(Type::TVar(TVar::empty_named(literal!("c")))),
-        Gc::new(elem.clone()),
+        TypArc::new(Type::TVar(TVar::empty_named(literal!("c")))),
+        TypArc::new(elem.clone()),
     );
-    let arr = Type::Array(Gc::new(elem.clone()));
-    let lst = Type::List(Gc::new(elem));
+    let arr = Type::Array(TypArc::new(elem.clone()));
+    let lst = Type::List(TypArc::new(elem));
 
     let arr_first = parse_pat("[h, t..] | [<h, t..>]");
     let v1 = arr_first.collection_view(&env, &ctor).expect("view arr first");
@@ -44,13 +44,13 @@ fn or_slice_collection_view_unions_both_orders() {
 fn complete_slice_reads_applied_constructor_elem() {
     let env = Env::default();
     let i64_t = Type::Primitive(Typ::I64.into());
-    let st = Type::Struct(GcSlice::from_iter([
+    let st = Type::Struct(TypSlice::from_iter([
         (literal!("a"), i64_t.clone(), WrittenAt::NOWHERE),
         (literal!("b"), i64_t.clone(), WrittenAt::NOWHERE),
     ]));
     let open_ctor = Type::App(
-        Gc::new(Type::TVar(TVar::empty_named(literal!("c")))),
-        Gc::new(st.clone()),
+        TypArc::new(Type::TVar(TVar::empty_named(literal!("c")))),
+        TypArc::new(st.clone()),
     );
     let scope = ModPath::root();
 
@@ -79,7 +79,7 @@ fn complete_slice_reads_applied_constructor_elem() {
     assert_eq!(fs.len(), 2);
 
     let tup_pat = parse_pat("([{a, ..}, ..], _)");
-    let tup_scrut = Type::Tuple(GcSlice::from_iter([open_ctor, i64_t]));
+    let tup_scrut = Type::Tuple(TypSlice::from_iter([open_ctor, i64_t]));
     let ptype = tup_pat.infer_type_predicate(&env, &scope).unwrap();
     let completed = tup_pat
         .complete_type_predicate(&env, &ptype, &tup_scrut)
@@ -91,7 +91,8 @@ fn complete_slice_reads_applied_constructor_elem() {
     let Type::Struct(fs) = &parts[0] else { panic!("expected Struct") };
     assert_eq!(fs.len(), 2);
 
-    let filled_list = Type::App(Gc::new(Type::List(Gc::new(Type::Hole))), Gc::new(st));
+    let filled_list =
+        Type::App(TypArc::new(Type::List(TypArc::new(Type::Hole))), TypArc::new(st));
     let ptype = arr_pat.infer_type_predicate(&env, &scope).unwrap();
     assert!(
         arr_pat.complete_type_predicate(&env, &ptype, &filled_list).unwrap().is_none()

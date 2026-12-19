@@ -86,7 +86,7 @@ pub fn shows_as(
     wrap: impl FnOnce(graphix_compiler::typ::Type) -> graphix_compiler::typ::Type,
 ) -> bool {
     use graphix_compiler::{
-        Gc, GcSlice,
+        TypArc, TypSlice,
         expr::ModPath,
         typ::{Type, TypeRef},
     };
@@ -96,10 +96,10 @@ pub fn shows_as(
     if typ.has_bottom() || typ == Type::Any || typ.has_unbound() {
         return false;
     }
-    let display = wrap(Type::Ref(Gc::new(TypeRef::synthetic(
+    let display = wrap(Type::Ref(TypArc::new(TypeRef::synthetic(
         ModPath::root(),
         ModPath::from_iter(path.iter().copied()),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
     ))));
     display.decided_holds(env, &typ).unwrap_or(false)
 }

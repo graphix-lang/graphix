@@ -8,7 +8,7 @@ use super::{
 use crate::typ::MapType;
 use arcstr::literal;
 use cranelift_codegen::ir::MemFlagsData;
-use graphix_types::Gc;
+use graphix_types::TypArc;
 
 #[test]
 fn read_local_as_value_to_bool_zeros_non_bool_payload() -> Result<()> {
@@ -51,10 +51,10 @@ fn read_local_as_value_to_bool_zeros_non_bool_payload() -> Result<()> {
 
 #[test]
 fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
-    let key_typ = Type::Error(Gc::new(Type::Any));
+    let key_typ = Type::Error(TypArc::new(Type::Any));
     let val_typ = Type::Primitive(Typ::I64.into());
     let map_typ =
-        Type::Map(Gc::new(MapType { key: key_typ.clone(), value: val_typ.clone() }));
+        Type::Map(TypArc::new(MapType { key: key_typ.clone(), value: val_typ.clone() }));
 
     let map_new_ir = emit_test_fn(
         &[types::I64, types::I64, types::I64, types::I64, types::I64],
@@ -153,12 +153,12 @@ fn emit_never_emits_args_before_valarray_empty() -> Result<()> {
 fn node_composite_source_classifies_normalized_and_fallback_string_ref_as_owned()
 -> Result<()> {
     use crate::node::genn;
-    use graphix_types::GcSlice;
+    use graphix_types::TypSlice;
 
     let mut state = crate::rt::GXRt::new_state()?;
     let id = BindId::new();
     let top = ExprId::new();
-    let collapsed_str = Type::Set(GcSlice::from_iter([
+    let collapsed_str = Type::Set(TypSlice::from_iter([
         Type::Bottom,
         Type::Primitive(Typ::String.into()),
     ]));
@@ -167,7 +167,7 @@ fn node_composite_source_classifies_normalized_and_fallback_string_ref_as_owned(
     let arr_ref = genn::reference(
         &mut state.cx,
         BindId::new(),
-        Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
+        Type::Array(TypArc::new(Type::Primitive(Typ::I64.into()))),
         top,
     );
     emit_test_fn(&[types::I64, types::I64], &[], |cx, params| {

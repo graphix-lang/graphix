@@ -2133,14 +2133,14 @@ async fn warm_image_static_module_delete_preserves_scope_names() -> Result<()> {
 #[tokio::test]
 async fn unimaged_opaque_apply_refuses_save_with_not_imaged() -> Result<()> {
     use graphix_compiler::{
-        Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Gc, Node, Scope, TagValue,
+        Apply, BuiltIn, CompileCtx, Effect, ExecCtx, Node, Scope, TagValue, TypArc,
         image::NOT_IMAGED, rt::GXRt, typ::FnType,
     };
     use netidx_core::pack::PackError;
 
     #[derive(Debug)]
     struct OpaqueUnimaged {
-        typ: Gc<FnType>,
+        typ: TypArc<FnType>,
         resident: TagValue,
     }
 
@@ -2159,7 +2159,7 @@ async fn unimaged_opaque_apply_refuses_save_with_not_imaged() -> Result<()> {
             }
         }
 
-        fn typ(&self) -> Gc<FnType> {
+        fn typ(&self) -> TypArc<FnType> {
             self.typ.clone()
         }
 
@@ -2188,7 +2188,7 @@ async fn unimaged_opaque_apply_refuses_save_with_not_imaged() -> Result<()> {
             _top_id: graphix_compiler::expr::ExprId,
         ) -> Result<Box<dyn Apply>> {
             Ok(Box::new(Self {
-                typ: Gc::new(typ.clone()),
+                typ: TypArc::new(typ.clone()),
                 resident: TagValue::default(),
             }))
         }

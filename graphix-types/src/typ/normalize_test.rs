@@ -9,13 +9,13 @@ fn error_ladder(depth: usize) -> (Type, Type) {
     let mut s = Type::Primitive(Typ::I64.into());
     let mut t = Type::Primitive(Typ::String.into());
     for _ in 0..depth {
-        let (es, et) = (Type::Error(Gc::new(s)), Type::Error(Gc::new(t)));
-        s = Type::Set(GcSlice::from_iter([
+        let (es, et) = (Type::Error(TypArc::new(s)), Type::Error(TypArc::new(t)));
+        s = Type::Set(TypSlice::from_iter([
             es.clone(),
             et.clone(),
             Type::Primitive(Typ::I64.into()),
         ]));
-        t = Type::Set(GcSlice::from_iter([es, et, Type::Primitive(Typ::String.into())]));
+        t = Type::Set(TypSlice::from_iter([es, et, Type::Primitive(Typ::String.into())]));
     }
     (s, t)
 }
@@ -28,7 +28,7 @@ fn nested_unions_flatten_once_per_node() {
     let depth = 16;
     let (s, t) = error_ladder(depth);
     let mut cx = FlatCx::default();
-    let members = [Type::Error(Gc::new(s)), Type::Error(Gc::new(t))];
+    let members = [Type::Error(TypArc::new(s)), Type::Error(TypArc::new(t))];
     let flat = Type::flatten_set_with(members.iter().cloned(), &mut cx);
     assert!(matches!(&flat, Type::Set(m) if m.len() == 2), "{flat}");
     assert_eq!(cx.flattened, 2 * depth);
@@ -82,9 +82,9 @@ fn a_union_of_alternatives_keeps_a_signature_union_of_renamings() {
 #[test]
 fn ordering_does_not_walk_a_shared_node() {
     let (s, t) = error_ladder(64);
-    let members = [Type::Error(Gc::new(s)), Type::Error(Gc::new(t))];
-    let a = Type::Set(GcSlice::from_iter(members.iter().cloned()));
-    let b = Type::Set(GcSlice::from_iter(members.iter().cloned()));
+    let members = [Type::Error(TypArc::new(s)), Type::Error(TypArc::new(t))];
+    let a = Type::Set(TypSlice::from_iter(members.iter().cloned()));
+    let b = Type::Set(TypSlice::from_iter(members.iter().cloned()));
     assert_eq!(a.cmp(&b), Ordering::Equal);
 }
 
@@ -102,7 +102,7 @@ fn links(tv: &TVar) -> usize {
 /// of a slice pattern of `k` positions once they are one cell.
 fn slice_of(cell: &TVar, k: usize) -> Type {
     let elems = std::iter::repeat_n(Type::TVar(cell.clone()), k);
-    Type::Array(Gc::new(Type::Set(elems.collect())))
+    Type::Array(TypArc::new(Type::Set(elems.collect())))
 }
 
 /// The one element cell slice arms leave an open scrutinee is alone
@@ -115,10 +115,10 @@ fn narrowing_slice_arms_over_their_one_cell_copies_nothing() {
     c.add_lower(Type::Primitive(Typ::I64.into()));
     e.bind(Type::TVar(c.clone()));
     let mut arms: Vec<Type> = (2..=13).rev().map(|k| slice_of(&c, k)).collect();
-    arms.push(Type::Array(Gc::new(Type::TVar(e))));
+    arms.push(Type::Array(TypArc::new(Type::TVar(e))));
     let scrut = Type::TVar(TVar::empty_named("x".into()));
     let Type::TVar(x) = &scrut else { unreachable!() };
-    x.bind(Type::Set(GcSlice::from_iter(arms.iter().cloned())));
+    x.bind(Type::Set(TypSlice::from_iter(arms.iter().cloned())));
     for arm in arms.iter() {
         assert!(scrut.narrow_pattern(&env, arm).unwrap());
     }
@@ -132,13 +132,13 @@ fn narrowing_slice_arms_over_their_one_cell_copies_nothing() {
 fn named_and_abstract_members_are_keyed() {
     let abs = |name| Type::Abstract {
         id: AbstractId::of(&ModPath::root(), name),
-        params: GcSlice::from_iter([]),
+        params: TypSlice::from_iter([]),
     };
     let named = |name: &str| {
-        Type::Ref(Gc::new(TypeRef::synthetic(
+        Type::Ref(TypArc::new(TypeRef::synthetic(
             ModPath::root(),
             ModPath::from([name]),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
         )))
     };
     let key = |t: &Type| MergeKey::of(t, &Members::AsTheyStand).expect("keyed");
@@ -158,11 +158,11 @@ fn open_cell() -> Type {
 fn products_of_distinct_cells_are_not_walked_pairwise() {
     use crate::typ::setops::IDENTITY_STEPS;
     let i64t = Type::Primitive(Typ::I64.into());
-    let tuple = |a, b| Type::Tuple(GcSlice::from_iter([a, b]));
+    let tuple = |a, b| Type::Tuple(TypSlice::from_iter([a, b]));
     let variant = |a, b| {
         Type::Variant(
             arcstr::literal!("A"),
-            GcSlice::from_iter([a, b]),
+            TypSlice::from_iter([a, b]),
             WrittenAt::default(),
         )
     };
@@ -183,7 +183,7 @@ fn products_merge_only_through_one_cell() {
     let (c0, c1) = (open_cell(), open_cell());
     let (i, s) = (Type::Primitive(Typ::I64.into()), Type::Primitive(Typ::String.into()));
     let pair =
-        |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
+        |a: &Type, b: &Type| Type::Tuple(TypSlice::from_iter([a.clone(), b.clone()]));
     let apart = Type::flatten_set([pair(&i, &c0), pair(&i, &c1)]);
     assert!(matches!(&apart, Type::Set(ms) if ms.len() == 2), "{apart:?}");
     let joined = Type::flatten_set([pair(&i, &c0), pair(&s, &c0)]);

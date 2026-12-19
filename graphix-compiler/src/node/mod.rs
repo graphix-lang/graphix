@@ -1061,10 +1061,8 @@ pub(crate) fn as_runtime_bind<T>(
 ) -> Result<T> {
     let names = ctx.pending_names.len();
     let _level = AtLevel::enter(Level::TOP);
-    let res = bounds::scoped(|| {
-        let _restore = Restore::replace(&RUNTIME_BIND, true);
-        f(ctx)
-    });
+    let _restore = Restore::replace(&RUNTIME_BIND, true);
+    let res = f(ctx);
     // a runtime bind elaborates: what it defers is no check's
     ctx.pending_names.truncate(names);
     res

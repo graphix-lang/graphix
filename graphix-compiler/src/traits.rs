@@ -1,5 +1,5 @@
 use crate::{
-    CompileCtx, Effect, ExecCtx, Gc, GcSlice, Refs, Scope, TagValue, arg, env,
+    CompileCtx, Effect, ExecCtx, Refs, Scope, TagValue, TypArc, TypSlice, arg, env,
     env::KeptView,
     expr::{Attr, Expr, ExprId},
     fusion::{
@@ -243,9 +243,9 @@ pub trait Apply: Debug + Send + Sync + Any {
     ) -> std::result::Result<(), netidx_core::pack::PackError>;
 
     /// The lambda's type; the BuiltIn wrapper implements it for builtins.
-    fn typ(&self) -> Gc<FnType> {
-        Gc::new(FnType {
-            args: GcSlice::from_iter([]),
+    fn typ(&self) -> TypArc<FnType> {
+        TypArc::new(FnType {
+            args: TypSlice::from_iter([]),
             rtype: Type::Bottom,
             throws: Type::Bottom,
             vargs: None,

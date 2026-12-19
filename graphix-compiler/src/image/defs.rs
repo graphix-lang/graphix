@@ -16,7 +16,7 @@ use crate::{
     image,
     node::lambda::{
         Around, BodyShare, BodyShared, DefBody, DefKind, DefOrigin, DefShare, DefSource,
-        Held, LambdaDef, SourceData, tables_decode, tables_encode,
+        DefTable, Held, LambdaDef, SourceData, tables_decode, tables_encode,
     },
     typ::FnType,
 };
@@ -239,7 +239,13 @@ pub(crate) fn def_encode(
         captures: _,
         ..
     } = def;
-    let typ = def.sig();
+    let (typ, imaged_table) = match table.get() {
+        Some(t) => {
+            let (sig, tbl) = DefTable::imaged_with_sig(def.sig(), t);
+            (sig, Some((t, tbl)))
+        }
+        None => (def.sig().clone(), None),
+    };
     // a runtime-built definition exists only once a cycle ran
     let DefOrigin::Source { kind, flags, data, body_lexical: _ } = origin else {
         return Err(PackError::Application(super::NOT_QUIESCENT));
@@ -258,7 +264,7 @@ pub(crate) fn def_encode(
     kind_encode(kind, buf)?;
     flags_encode(*flags, buf)?;
     source_data_encode(data, buf)?;
-    tables_encode(table.get(), buf)?;
+    tables_encode(imaged_table.as_ref().map(|(t, i)| (*t, i)), buf)?;
     body_share_encode(shared.get(), buf)
 }
 
@@ -271,7 +277,7 @@ pub(crate) fn def_decode(
     let env = lexical_decode(buf)?;
     let scope = scope_decode(buf)?;
     let argspec: Arc<[Arg]> = Pack::decode(buf)?;
-    let typ: crate::Gc<FnType> = Pack::decode(buf)?;
+    let typ: crate::TypArc<FnType> = Pack::decode(buf)?;
     let facts = LambdaFacts::decode(buf)?;
     let param_calls = super::super::node::lambda::ParamCalls::decode(buf)?;
     let recursion = Pack::decode(buf)?;

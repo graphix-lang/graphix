@@ -1,5 +1,5 @@
 use crate::{
-    AddrSet, Gc, GcSlice,
+    AddrSet, TypArc, TypSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -1652,7 +1652,7 @@ fn same_ref(env: &Env, r0: &TypeRef, r1: &TypeRef) -> bool {
 }
 
 /// The members of the union `t` stands for through its bindings.
-fn members_of(t: &Type) -> Option<GcSlice<Type>> {
+fn members_of(t: &Type) -> Option<TypSlice<Type>> {
     t.with_deref(|t| match t {
         Some(Type::Set(ms)) => Some(ms.clone()),
         _ => None,
@@ -1753,14 +1753,14 @@ fn alternatives(ts: &[&Type], tags: &[u32]) -> SmallVec<[Type; 4]> {
         .drain(..)
         .map(|mut ms| match ms.len() {
             1 => ms.remove(0),
-            _ => Type::Set(GcSlice::from_iter(ms)),
+            _ => Type::Set(TypSlice::from_iter(ms)),
         })
         .collect()
 }
 
 /// The two-member union of `a` and `b`.
 fn pair(a: &Type, b: &Type) -> Type {
-    Type::Set(GcSlice::from_iter([a.clone(), b.clone()]))
+    Type::Set(TypSlice::from_iter([a.clone(), b.clone()]))
 }
 
 /// How a union treats two applications of one definition that differ
@@ -1811,7 +1811,7 @@ impl Type {
         let mut params: LPooled<Vec<Type>> = t0.params.iter().cloned().collect();
         params[i] = p0.union_int(env, hist, merge, collapsing, p1)?;
         let merged =
-            Type::Ref(Gc::new(t0.with_params(GcSlice::from_iter(params.drain(..)))));
+            Type::Ref(TypArc::new(t0.with_params(TypSlice::from_iter(params.drain(..)))));
         if merged.decided_holds(env, self)? && merged.decided_holds(env, t)? {
             Ok(merged)
         } else {
@@ -1911,13 +1911,13 @@ impl Type {
             {
                 Ok(Type::Primitive(*p))
             }
-            (Type::Error(e0), Type::Error(e1)) => {
-                Ok(Type::Error(Gc::new(e0.union_int(env, hist, merge, collapsing, e1)?)))
-            }
-            (Type::Set(s0), Type::Set(s1)) => Ok(Type::Set(GcSlice::from_iter(
+            (Type::Error(e0), Type::Error(e1)) => Ok(Type::Error(TypArc::new(
+                e0.union_int(env, hist, merge, collapsing, e1)?,
+            ))),
+            (Type::Set(s0), Type::Set(s1)) => Ok(Type::Set(TypSlice::from_iter(
                 s0.iter().cloned().chain(s1.iter().cloned()),
             ))),
-            (Type::Set(s), t) | (t, Type::Set(s)) => Ok(Type::Set(GcSlice::from_iter(
+            (Type::Set(s), t) | (t, Type::Set(s)) => Ok(Type::Set(TypSlice::from_iter(
                 s.iter().cloned().chain(iter::once(t.clone())),
             ))),
             (u @ Type::Variant(tg0, t0, at), t @ Type::Variant(tg1, t1, _)) => {
@@ -1946,7 +1946,7 @@ impl Type {
                         .collect::<Result<LPooled<Vec<_>>>>()?;
                     Ok(Type::Variant(
                         tg0.clone(),
-                        GcSlice::from_iter(typs.drain(..)),
+                        TypSlice::from_iter(typs.drain(..)),
                         *at,
                     ))
                 } else {
@@ -2186,7 +2186,7 @@ impl Type {
                     Ok(match diffs.len() {
                         0 => Type::Primitive(BitFlags::empty()),
                         1 => diffs.pop().unwrap(),
-                        _ => Type::Set(GcSlice::from_iter(diffs.drain(..))),
+                        _ => Type::Set(TypSlice::from_iter(diffs.drain(..))),
                     })
                 }
             }
@@ -2329,7 +2329,7 @@ impl Type {
                         }
                         d => {
                             hist.over_cut = hist.over_cut.map(|n| n + 1);
-                            Ok(Type::Error(Gc::new(d)))
+                            Ok(Type::Error(TypArc::new(d)))
                         }
                     }
                 }

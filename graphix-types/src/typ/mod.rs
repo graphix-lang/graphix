@@ -1,9 +1,8 @@
 use crate::{
-    Gc, GcSlice, PRINT_FLAGS, PrintFlag, SourcePosition,
+    PRINT_FLAGS, PrintFlag, SourcePosition,
     env::Env,
     expr::{ModPath, Origin, Source, WrittenAt},
     format_with_flags,
-    gc::Trace,
     image::{self, KeyedNode},
     stack::ensure_sufficient,
 };
@@ -40,6 +39,8 @@ use triomphe::Arc;
 static CORE_SCOPE: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["core"]));
 static ERRCHAIN_NAME: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["ErrChain"]));
 
+mod arc;
+pub use arc::{HasTypeFlags, TypArc, TypSlice, TypeFlags};
 pub mod bounds;
 mod cast;
 pub use cast::{CastInput, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnamed};
@@ -126,17 +127,7 @@ impl Unguarded {
 /// [`abstract_uuid`] of its canonical path. Its `Pack` impl is
 /// `uuid_id_codec!`'s.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    Trace,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 pub struct AbstractId(u64);
 
@@ -725,19 +716,21 @@ pub(crate) enum Peeked {
 /// never resolves again. The cell depends on (scope, name, env) but not
 /// `params`: [`TypeRef::with_params`] shares it, [`TypeRef::with_scope`]
 /// mints a new one. Never overwrite a filled cell — clones share it.
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub struct TypeRef {
-    #[trace(ignore)]
     pub scope: ModPath,
-    #[trace(ignore)]
     pub name: ModPath,
-    pub params: GcSlice<Type>,
-    #[trace(ignore)]
+    pub params: TypSlice<Type>,
     pub pos: Option<SourcePosition>,
-    #[trace(ignore)]
     pub ori: Option<Arc<Origin>>,
-    #[trace(ignore)]
     pub(in crate::typ) resolved: Arc<OnceLock<Resolution>>,
+}
+
+impl HasTypeFlags for TypeRef {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        self.params.flags()
+    }
 }
 
 impl TypeRef {
@@ -745,13 +738,13 @@ impl TypeRef {
     /// element, which a parameter typed by it (`c: Collection<string>`)
     /// writes beside it.
     pub fn unapplied(&self) -> TypeRef {
-        TypeRef { params: GcSlice::from_iter([]), ..self.clone() }
+        TypeRef { params: TypSlice::from_iter([]), ..self.clone() }
     }
 }
 
 /// A type reference as a path walk keys it: its definition and the
 /// parameters it is applied to, so `Id<i64>` and `Id<&i64>` are two.
-pub(crate) type RefKey = (TypeDefId, GcSlice<Type>);
+pub(crate) type RefKey = (TypeDefId, TypSlice<Type>);
 
 pub(crate) fn resolved_encode(
     r: &ResolvedRef,
@@ -853,7 +846,7 @@ impl TypeRef {
     pub fn new(
         scope: ModPath,
         name: ModPath,
-        params: GcSlice<Type>,
+        params: TypSlice<Type>,
         pos: Option<SourcePosition>,
         ori: Option<Arc<Origin>>,
     ) -> Self {
@@ -861,13 +854,13 @@ impl TypeRef {
     }
 
     /// A `TypeRef` with no source-position info.
-    pub fn synthetic(scope: ModPath, name: ModPath, params: GcSlice<Type>) -> Self {
+    pub fn synthetic(scope: ModPath, name: ModPath, params: TypSlice<Type>) -> Self {
         Self::new(scope, name, params, None, None)
     }
 
     /// This ref with different `params`, sharing the resolution cell.
     #[doc(hidden)]
-    pub fn with_params(&self, params: GcSlice<Type>) -> Self {
+    pub fn with_params(&self, params: TypSlice<Type>) -> Self {
         Self { params, ..self.clone() }
     }
 
@@ -875,7 +868,7 @@ impl TypeRef {
     /// this ref's cell when that is resolved (a filled cell is the
     /// name's final target; a new scope may not even reach it). An
     /// unfilled cell stays fresh.
-    pub(crate) fn with_scope(&self, scope: ModPath, params: GcSlice<Type>) -> Self {
+    pub(crate) fn with_scope(&self, scope: ModPath, params: TypSlice<Type>) -> Self {
         let resolved = OnceLock::new();
         if let Some(r) = self.resolved.get() {
             let _ = resolved.set(r.clone());
@@ -1444,7 +1437,7 @@ impl Default for TypeRef {
         Self {
             scope: ModPath::root(),
             name: ModPath::root(),
-            params: GcSlice::from(Vec::<Type>::new()),
+            params: TypSlice::from(Vec::<Type>::new()),
             pos: None,
             ori: None,
             resolved: Arc::default(),
@@ -1480,7 +1473,7 @@ impl Ord for TypeRef {
 
 /// A bound a cell's constraints may hold beside its types: what a type
 /// binding the cell must be, judged as a whole rather than contained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Trace)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Bound {
     /// The conjunct `'a: Concrete`: whatever binds the cell is fully known,
     /// with no open cell and no ⊥ in it, so a type-directed builtin can act
@@ -1531,9 +1524,9 @@ pub enum Type {
     Primitive(BitFlags<Typ>),
     /// Boxed: inline, a ref (two paths, params, position, origin and
     /// cell) would make every type half again as large.
-    Ref(Gc<TypeRef>),
-    Fn(Gc<FnType>),
-    Set(GcSlice<Type>),
+    Ref(TypArc<TypeRef>),
+    Fn(TypArc<FnType>),
+    Set(TypSlice<Type>),
     /// Syntactic type variable parameter (parsed AST, signatures, typedefs).
     Param(ArcStr),
     /// Immutable skolem / rigid type variable (never escapes `typecheck0`).
@@ -1547,25 +1540,25 @@ pub enum Type {
     #[doc(hidden)]
     Local(u32),
     TVar(TVar),
-    Error(Gc<Type>),
-    Array(Gc<Type>),
+    Error(TypArc<Type>),
+    Array(TypArc<Type>),
     /// The native linked list. The runtime rep is private to
     /// `node::list`.
-    List(Gc<Type>),
-    ByRef(Mutability, Gc<Type>),
-    Tuple(GcSlice<Type>),
-    Struct(GcSlice<(ArcStr, Type, WrittenAt)>),
-    Variant(ArcStr, GcSlice<Type>, WrittenAt),
-    Map(Gc<MapType>),
+    List(TypArc<Type>),
+    ByRef(Mutability, TypArc<Type>),
+    Tuple(TypSlice<Type>),
+    Struct(TypSlice<(ArcStr, Type, WrittenAt)>),
+    Variant(ArcStr, TypSlice<Type>, WrittenAt),
+    Map(TypArc<MapType>),
     Abstract {
         id: AbstractId,
-        params: GcSlice<Type>,
+        params: TypSlice<Type>,
     },
     /// A type constructor applied to one argument (`self<'a>`,
     /// `'c<i64>`). The constructor is a type variable that binds to a
     /// type with a [`Type::Hole`] in its last parameter; once bound the
     /// application is its filled type ([`Type::app`]).
-    App(Gc<Type>, Gc<Type>),
+    App(TypArc<Type>, TypArc<Type>),
     /// The hole in a type constructor, written `'_` (`impl Collection
     /// for Array<'_>`). Legal nowhere else.
     Hole,
@@ -1574,76 +1567,24 @@ pub enum Type {
     Bound(Bound),
 }
 
-// SAFETY: visits each owned `Gc`/`GcSlice`/`TVar` field at most once with no
-// cloning, dropping, or locking. `is_acyclic` returns `false` for `Param` and
-// `TVar` so `Type::is_tvar_free` stays exact in O(1) across both.
-unsafe impl Trace for Type {
-    const MAY_CYCLE: bool = true;
-
+impl HasTypeFlags for Type {
     #[inline]
-    fn is_acyclic(&self) -> bool {
-        match self {
-            Type::Bottom
-            | Type::Any
-            | Type::Primitive(_)
-            | Type::Hole
-            | Type::Bound(_) => true,
-            Type::Param(_)
-            | Type::Rigid(_)
-            | Type::Scheme(_)
-            | Type::Settled(_)
-            | Type::Local(_)
-            | Type::TVar(_) => false,
-            Type::Ref(r) => Gc::is_acyclic(r),
-            Type::Fn(f) => Gc::is_acyclic(f),
-            Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
-                GcSlice::is_acyclic(ts)
-            }
-            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
-                Gc::is_acyclic(t)
-            }
-            Type::Struct(fs) => GcSlice::is_acyclic(fs),
-            Type::Map(m) => Gc::is_acyclic(m),
-            Type::Abstract { params, .. } => GcSlice::is_acyclic(params),
-            Type::App(c, a) => Gc::is_acyclic(c) && Gc::is_acyclic(a),
-        }
+    fn type_flags(&self) -> TypeFlags {
+        Type::type_flags(self)
     }
+}
 
-    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        match self {
-            Type::Bottom
-            | Type::Any
-            | Type::Primitive(_)
-            | Type::Param(_)
-            | Type::Rigid(_)
-            | Type::Local(_)
-            | Type::Hole
-            | Type::Bound(_) => Ok(()),
-            Type::Scheme(sr) => sr.graph.trace_external(visitor),
-            Type::Settled(s) => {
-                s.typ.trace(visitor)?;
-                for b in s.above.iter() {
-                    b.trace(visitor)?;
-                }
-                Ok(())
-            }
-            Type::Ref(r) => r.trace(visitor),
-            Type::Fn(f) => f.trace(visitor),
-            Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
-                ts.trace(visitor)
-            }
-            Type::TVar(tv) => tv.trace(visitor),
-            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
-                t.trace(visitor)
-            }
-            Type::Struct(fs) => fs.trace(visitor),
-            Type::Map(m) => m.trace(visitor),
-            Type::Abstract { params, .. } => params.trace(visitor),
-            Type::App(c, a) => {
-                c.trace(visitor)?;
-                a.trace(visitor)
-            }
-        }
+impl HasTypeFlags for (ArcStr, Type, WrittenAt) {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        self.1.type_flags()
+    }
+}
+
+impl HasTypeFlags for (ArcStr, Type) {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        self.1.type_flags()
     }
 }
 
@@ -1651,13 +1592,42 @@ unsafe impl Trace for Type {
 const _: () = assert!(size_of::<Type>() <= 32);
 
 impl Type {
-    /// Whether this type contains no `TVar` anywhere in its structural tree
-    /// (without expanding `TypeRef` bodies). O(1) via `trashpit`'s `ACYCLIC`
-    /// header bit, because `TVarTarget` is `#[trace(cyclic)]` and every other
-    /// leaf is acyclic.
+    /// O(1) structural bitmask of non-ground variable / provenance variants
+    /// reachable in this type without expanding `TypeRef` bodies.
+    #[inline]
+    pub fn type_flags(&self) -> TypeFlags {
+        match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => TypeFlags::EMPTY,
+            Type::TVar(_) => TypeFlags::TVAR,
+            Type::Param(_) => TypeFlags::PARAM,
+            Type::Rigid(_) => TypeFlags::RIGID,
+            Type::Local(_) => TypeFlags::LOCAL,
+            Type::Scheme(sr) => TypeFlags::SCHEME | sr.graph().external_flags(),
+            Type::Settled(s) => TypeFlags::SETTLED | s.flags,
+            Type::Ref(r) => r.flags(),
+            Type::Fn(f) => f.flags(),
+            Type::Set(ts)
+            | Type::Tuple(ts)
+            | Type::Variant(_, ts, _)
+            | Type::Abstract { params: ts, .. } => ts.flags(),
+            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                t.flags()
+            }
+            Type::Struct(fs) => fs.flags(),
+            Type::Map(m) => m.flags(),
+            Type::App(c, a) => c.flags() | a.flags(),
+        }
+    }
+
+    /// Whether this type contains no variable or provenance node anywhere in
+    /// its structural tree (without expanding `TypeRef` bodies). O(1).
     #[inline]
     pub fn is_tvar_free(&self) -> bool {
-        self.is_acyclic()
+        self.type_flags().is_empty()
     }
 
     pub(crate) fn contains_fn_structural(&self) -> bool {
@@ -1679,10 +1649,17 @@ impl Type {
 
 /// A map type's key and value types, in one allocation so a map many
 /// paths share is one node ([`node_addr`]).
-#[derive(Debug, Trace)]
+#[derive(Debug)]
 pub struct MapType {
     pub key: Type,
     pub value: Type,
+}
+
+impl HasTypeFlags for MapType {
+    #[inline]
+    fn type_flags(&self) -> TypeFlags {
+        self.key.type_flags() | self.value.type_flags()
+    }
 }
 
 impl Debug for Type {
@@ -1738,7 +1715,7 @@ impl Debug for Type {
 /// Whether a reference may be written through: `&T` reads, `&mut T`
 /// also writes.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, netidx_derive::Pack, Trace,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, netidx_derive::Pack,
 )]
 pub enum Mutability {
     Shared,
@@ -1803,7 +1780,7 @@ pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
     out.put_slice(s.as_bytes());
 }
 
-fn key_list(ts: &GcSlice<Type>, out: &mut Vec<u8>) {
+fn key_list(ts: &TypSlice<Type>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Types(ts.clone());
     image::shared_key(<[Type]>::as_ptr(ts) as usize, keep, out, |out| {
         encode_varint(ts.len() as u64, out);
@@ -1813,17 +1790,17 @@ fn key_list(ts: &GcSlice<Type>, out: &mut Vec<u8>) {
     })
 }
 
-fn key_map(m: &Gc<MapType>, out: &mut Vec<u8>) {
+fn key_map(m: &TypArc<MapType>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Map(m.clone());
-    image::shared_key(Gc::as_ptr(m) as usize, keep, out, |out| {
+    image::shared_key(TypArc::as_ptr(m) as usize, keep, out, |out| {
         m.key.content_key(out);
         m.value.content_key(out)
     })
 }
 
-fn key_one(t: &Gc<Type>, out: &mut Vec<u8>) {
+fn key_one(t: &TypArc<Type>, out: &mut Vec<u8>) {
     let keep = || KeyedNode::Type(t.clone());
-    image::shared_key(Gc::as_ptr(t) as usize, keep, out, |out| t.content_key(out))
+    image::shared_key(TypArc::as_ptr(t) as usize, keep, out, |out| t.content_key(out))
 }
 
 impl TypeRef {
@@ -1879,7 +1856,7 @@ impl Type {
             Type::Fn(f) => {
                 out.put_u8(tag::FN);
                 let keep = || KeyedNode::Fn(f.clone());
-                image::shared_key(Gc::as_ptr(f) as usize, keep, out, |out| {
+                image::shared_key(TypArc::as_ptr(f) as usize, keep, out, |out| {
                     f.content_key(out)
                 });
             }
@@ -2208,7 +2185,7 @@ impl Type {
     pub fn of_literal(v: &netidx_value::Value) -> Result<Type> {
         use netidx_value::Value;
         ensure_sufficient(|| match v {
-            Value::Error(p) => Ok(Type::Error(Gc::new(Type::of_literal(p)?))),
+            Value::Error(p) => Ok(Type::Error(TypArc::new(Type::of_literal(p)?))),
             Value::Abstract(_) => {
                 bail!(
                     "an abstract value literal has no type: build it with its constructor"
@@ -2237,11 +2214,11 @@ impl Drop for Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
-            | Type::Scheme(_)
             | Type::Local(_)
             | Type::TVar(_) => false,
+            Type::Scheme(sr) => Arc::is_unique(&sr.graph),
             Type::Settled(s) => Arc::is_unique(s),
-            Type::Ref(tr) => tr.is_unique() && tr.params.is_unique(),
+            Type::Ref(tr) => tr.is_unique(),
             Type::Fn(f) => f.is_unique(),
             Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => ts.is_unique(),
             Type::Abstract { params, .. } => params.is_unique(),

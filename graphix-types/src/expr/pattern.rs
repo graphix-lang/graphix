@@ -2,7 +2,7 @@ use super::{
     Expr, IntRadix, ModPath, Name, WrittenAt, WrittenForm, parser, print::Literal,
 };
 use crate::{
-    Gc, GcSlice, PrintFlag,
+    PrintFlag, TypArc, TypSlice,
     env::{Env, EphemeralKeep, current_abstracts},
     format_with_flags,
     image::{PREALLOC_CAP, decode_count, with_decode_depth},
@@ -431,11 +431,11 @@ impl StructurePattern {
             env: &Env,
             ps: &'a [StructurePattern],
             ts: &'a [Type],
-        ) -> Option<GcSlice<Type>> {
+        ) -> Option<TypSlice<Type>> {
             if ps.len() != ts.len() {
                 return None;
             }
-            parts(env, ps.iter().map(Some).zip(ts.iter())).map(GcSlice::from_iter)
+            parts(env, ps.iter().map(Some).zip(ts.iter())).map(TypSlice::from_iter)
         }
         fn seq<'a>(
             env: &Env,
@@ -466,7 +466,7 @@ impl StructurePattern {
             if !open && view.is_none() {
                 return None;
             }
-            let et = view.map(Gc::new).unwrap_or_else(|| et.clone());
+            let et = view.map(TypArc::new).unwrap_or_else(|| et.clone());
             Some(if list { Type::List(et) } else { Type::Array(et) })
         }
         fn push_unique(out: &mut SmallVec<[Type; 8]>, t: Type) {
@@ -486,7 +486,7 @@ impl StructurePattern {
             match out.len() {
                 0 => None,
                 1 => out.pop(),
-                _ => Some(Type::Set(GcSlice::from_iter(out))),
+                _ => Some(Type::Set(TypSlice::from_iter(out))),
             }
         }
         use StructurePattern as P;
@@ -621,14 +621,14 @@ impl StructurePattern {
                     .iter()
                     .map(|p| p.infer_type_predicate(env, scope))
                     .collect::<Result<SmallVec<[_; 8]>>>()?;
-                Ok(Type::Tuple(GcSlice::from_iter(a)))
+                Ok(Type::Tuple(TypSlice::from_iter(a)))
             }
             Self::Variant { all: _, tag, binds } => {
                 let a = binds
                     .iter()
                     .map(|p| p.infer_type_predicate(env, scope))
                     .collect::<Result<SmallVec<[_; 8]>>>()?;
-                Ok(Type::Variant(tag.clone(), GcSlice::from_iter(a), WrittenAt::NOWHERE))
+                Ok(Type::Variant(tag.clone(), TypSlice::from_iter(a), WrittenAt::NOWHERE))
             }
             Self::Abstract { name, .. } => {
                 let td = env
@@ -638,7 +638,7 @@ impl StructurePattern {
                     bail!("{name} is not an abstract type, so it has no constructor")
                 };
                 let params =
-                    GcSlice::from_iter(params.iter().map(|_| Type::empty_tvar()));
+                    TypSlice::from_iter(params.iter().map(|_| Type::empty_tvar()));
                 Ok(Type::Abstract { id: *id, params })
             }
             Self::Slice { list, all: _, binds } => {
@@ -659,7 +659,7 @@ impl StructurePattern {
                     })
                     .collect::<Result<SmallVec<[(ArcStr, Type, WrittenAt); 8]>>>()?;
                 typs.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok(Type::Struct(GcSlice::from_iter(typs.into_iter())))
+                Ok(Type::Struct(TypSlice::from_iter(typs.into_iter())))
             }
             Self::Or(alts) => {
                 // The uncollapsed Set keeps one member per alternative so
@@ -668,7 +668,7 @@ impl StructurePattern {
                     .iter()
                     .map(|p| p.infer_type_predicate(env, scope))
                     .collect::<Result<SmallVec<[_; 8]>>>()?;
-                Ok(Type::Set(GcSlice::from_iter(a)))
+                Ok(Type::Set(TypSlice::from_iter(a)))
             }
         }
     }
@@ -695,7 +695,7 @@ impl StructurePattern {
         if rest {
             ts.push(Type::empty_tvar())
         }
-        Ok(slice_type(list, Type::Set(GcSlice::from_iter(ts))))
+        Ok(slice_type(list, Type::Set(TypSlice::from_iter(ts))))
     }
 
     /// Complete a partial struct pattern's inferred type (`{x, ..}` infers
@@ -756,7 +756,7 @@ impl StructurePattern {
         pts: &[Type],
         sts: &[Type],
         over_any: &mut OverAny,
-    ) -> Result<Option<GcSlice<Type>>> {
+    ) -> Result<Option<TypSlice<Type>>> {
         let mut changed = false;
         let mut out: SmallVec<[Type; 8]> = SmallVec::new();
         for ((p, pt), st) in elems.iter().zip(pts).zip(sts) {
@@ -764,7 +764,7 @@ impl StructurePattern {
             changed |= c;
             out.push(t)
         }
-        Ok(changed.then(|| GcSlice::from_iter(out)))
+        Ok(changed.then(|| TypSlice::from_iter(out)))
     }
 
     /// The refusal of this pattern, which holds a partial struct pattern,
@@ -880,7 +880,7 @@ impl StructurePattern {
                         };
                         fields.push((sn.clone(), t, *at))
                     }
-                    Ok(changed.then(|| Type::Struct(GcSlice::from_iter(fields))))
+                    Ok(changed.then(|| Type::Struct(TypSlice::from_iter(fields))))
                 })
             }
             Self::Tuple { all: _, binds } => {
@@ -930,7 +930,7 @@ impl StructurePattern {
                     changed |= c;
                     out.push(t)
                 }
-                Ok(changed.then(|| Type::Set(GcSlice::from_iter(out))))
+                Ok(changed.then(|| Type::Set(TypSlice::from_iter(out))))
             }
             Self::Abstract { .. }
             | Self::Ignore
@@ -950,11 +950,11 @@ impl StructurePattern {
         elems: &[Self],
         over_any: &mut OverAny,
     ) -> Result<Option<Type>> {
-        fn slice_elem(env: &Env, list: bool, t: &Type) -> Option<Gc<Type>> {
+        fn slice_elem(env: &Env, list: bool, t: &Type) -> Option<TypArc<Type>> {
             crate::stack::ensure_sufficient(|| match (list, t) {
                 (true, Type::List(t)) | (false, Type::Array(t)) => Some(t.clone()),
                 (false, Type::Primitive(p)) if p.contains(Typ::Array) => {
-                    Some(Gc::new(Type::Any))
+                    Some(TypArc::new(Type::Any))
                 }
                 (_, Type::App(c, a)) => match Type::app_filled(c, a) {
                     Some(f) => slice_elem(env, list, &f),
@@ -983,7 +983,7 @@ impl StructurePattern {
                     }
                 }
             }
-            Ok(changed.then(|| slice_type(list, Type::Set(GcSlice::from_iter(ts)))))
+            Ok(changed.then(|| slice_type(list, Type::Set(TypSlice::from_iter(ts)))))
         })
     }
 }
@@ -1571,7 +1571,7 @@ pub struct Decided<'a> {
 }
 
 fn slice_type(list: bool, elem: Type) -> Type {
-    if list { Type::List(Gc::new(elem)) } else { Type::Array(Gc::new(elem)) }
+    if list { Type::List(TypArc::new(elem)) } else { Type::Array(TypArc::new(elem)) }
 }
 
 /// Memo over `(pattern_ptr, Type)` for recursive pattern walks (`meets`,

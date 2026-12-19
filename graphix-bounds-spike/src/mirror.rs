@@ -12,7 +12,7 @@ use crate::{
 use ahash::AHashMap;
 use arcstr::ArcStr;
 use graphix_types::{
-    Gc, GcSlice, LambdaId,
+    LambdaId, TypArc, TypSlice,
     env::{Env, ImplDef, TraitMethodRef, TraitMethodSig},
     expr::{ModPath, TraitMethod, TypeDefBody, WrittenAt, parser::parse_type},
     typ::{
@@ -165,13 +165,13 @@ impl Mirror {
         });
         let args: Vec<FnArgType> = args.collect();
         FnType {
-            args: GcSlice::from_iter(args),
+            args: TypSlice::from_iter(args),
             vargs: ft.vargs.as_ref().map(|t| self.typ(s, t)),
             rtype: self.typ(s, &ft.ret),
             throws: self.typ(s, &ft.throws),
             explicit_throws: false,
             quantifiers: Arc::from(Vec::<ArcStr>::new()),
-            bounds: GcSlice::from_iter([]),
+            bounds: TypSlice::from_iter([]),
             lambda_ids: Default::default(),
         }
     }
@@ -287,23 +287,24 @@ impl Mirror {
 
     /// The prototype's type as the tree's.
     fn typ(&mut self, s: &Solver, t: &Ty) -> Type {
-        let all = |m: &mut Self, ts: &[Ty]| -> GcSlice<Type> {
+        let all = |m: &mut Self, ts: &[Ty]| -> TypSlice<Type> {
             let ts: Vec<Type> = ts.iter().map(|t| m.typ(s, t)).collect();
-            GcSlice::from_iter(ts)
+            TypSlice::from_iter(ts)
         };
         match t {
             Ty::Bot => Type::Bottom,
             Ty::Any => Type::Any,
             Ty::Prim(p) => Type::Primitive(*p),
-            Ty::Array(t) => Type::Array(Gc::new(self.typ(s, t))),
-            Ty::List(t) => Type::List(Gc::new(self.typ(s, t))),
-            Ty::Error(t) => Type::Error(Gc::new(self.typ(s, t))),
-            Ty::Map(k, v) => {
-                Type::Map(Gc::new(MapType { key: self.typ(s, k), value: self.typ(s, v) }))
-            }
+            Ty::Array(t) => Type::Array(TypArc::new(self.typ(s, t))),
+            Ty::List(t) => Type::List(TypArc::new(self.typ(s, t))),
+            Ty::Error(t) => Type::Error(TypArc::new(self.typ(s, t))),
+            Ty::Map(k, v) => Type::Map(TypArc::new(MapType {
+                key: self.typ(s, k),
+                value: self.typ(s, v),
+            })),
             Ty::Ref(m, t) => {
                 let m = if *m { Mutability::Mut } else { Mutability::Shared };
-                Type::ByRef(m, Gc::new(self.typ(s, t)))
+                Type::ByRef(m, TypArc::new(self.typ(s, t)))
             }
             Ty::Tuple(ts) => Type::Tuple(all(self, ts)),
             Ty::Variant(tag, ts) => {
@@ -314,9 +315,9 @@ impl Mirror {
                     .iter()
                     .map(|(n, t)| (n.clone(), self.typ(s, t), WrittenAt::default()))
                     .collect();
-                Type::Struct(GcSlice::from_iter(fs))
+                Type::Struct(TypSlice::from_iter(fs))
             }
-            Ty::Fn(ft) => Type::Fn(Gc::new(self.fn_typ(s, ft))),
+            Ty::Fn(ft) => Type::Fn(TypArc::new(self.fn_typ(s, ft))),
             Ty::Union(ts) => {
                 let ts: Vec<Type> = ts.iter().map(|t| self.typ(s, t)).collect();
                 union_of(ts)
@@ -365,7 +366,7 @@ impl Mirror {
             let args: Vec<String> = args.iter().map(|(_, t)| t.to_string()).collect();
             eprintln!(
                 "call {} ({}) -> {out}",
-                Type::Fn(Gc::new(ft.clone())),
+                Type::Fn(TypArc::new(ft.clone())),
                 args.join(", ")
             )
         }
@@ -556,7 +557,7 @@ impl Mirror {
                         index: 0,
                     },
                     name: of.name.clone(),
-                    typings: GcSlice::from_iter(typings),
+                    typings: TypSlice::from_iter(typings),
                     receiver: of.receiver,
                     at: *at,
                     args: args

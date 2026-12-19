@@ -15,7 +15,7 @@
 //! is applied stays as written and counts as a constructor.
 
 use crate::{
-    AddrSet, Gc,
+    AddrSet, TypArc,
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
@@ -449,7 +449,7 @@ impl<'a> Aliases<'a> {
                     && self.may_return(name, tr) =>
             {
                 Type::cow_slice(&tr.params, |a| self.arg(name, a))
-                    .map(|params| Type::Ref(Gc::new(tr.with_params(params))))
+                    .map(|params| Type::Ref(TypArc::new(tr.with_params(params))))
             }
             Type::Abstract { id, params }
                 if passes_formal(params, self.formals)

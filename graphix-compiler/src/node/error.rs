@@ -1,8 +1,8 @@
 use super::{VarRead, read_var, wake::FreshFrame};
 use crate::{
-    BindId, CFlag, CompileCtx, ErrorHandler, ExecCtx, Gc, GcSlice, HandlerKind, Node,
-    NodeView, Notify, PollerState, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue,
-    Update, View, bailat,
+    BindId, CFlag, CompileCtx, ErrorHandler, ExecCtx, HandlerKind, Node, NodeView,
+    Notify, PollerState, PrintFlag, Refs, Scope, SourcePosition, Tag, TagValue, TypArc,
+    TypSlice, Update, View, bailat,
     compiler::{compile, compile_sink},
     defetyp,
     env::{Bind, Env},
@@ -862,7 +862,7 @@ impl Strip {
         // that holds an error leaves the strip decided (errors come off
         // first); beside none it would pick the null form or the error form
         // on what it later holds
-        let err = Type::Error(Gc::new(Type::empty_tvar()));
+        let err = Type::Error(TypArc::new(Type::empty_tvar()));
         let members = Type::dispatch_members(&ctx.env, typ)?;
         let open_member = |m: &Type| m.with_deref(|t| t.is_none()) && m.has_free();
         let open = match typ.with_deref(|t| t.is_none()) {
@@ -968,7 +968,7 @@ impl Strip {
         let ms = Type::dispatch_members(env, typ)?
             .into_iter()
             .filter(|m| self.takes_member(m) == taken);
-        Ok(Type::Set(GcSlice::from_iter(ms)).normalize())
+        Ok(Type::Set(TypSlice::from_iter(ms)).normalize())
     }
 
     fn strips(self, v: &Value) -> bool {
@@ -1997,7 +1997,7 @@ impl Qop {
             }
             let payloads = bounds::strip_payloads(env, &t).ok()?;
             let chain = Type::err_chain(bounds::union_of(payloads));
-            Some(Type::Error(Gc::new(chain)))
+            Some(Type::Error(TypArc::new(chain)))
         };
         let nothing = handler.with_deref(|t| matches!(t, Some(Type::Bottom)));
         format_with_flags(PrintFlag::DerefTVars, || match raised() {
@@ -2042,7 +2042,7 @@ impl Qop {
                     let payload = Type::empty_tvar();
                     if let Some(h) = &handler {
                         let chain =
-                            Type::Error(Gc::new(Type::err_chain(payload.clone())));
+                            Type::Error(TypArc::new(Type::err_chain(payload.clone())));
                         h.check_contains(env, &chain)
                             .map_err(|e| self.unfit(env, h, e))?
                     }

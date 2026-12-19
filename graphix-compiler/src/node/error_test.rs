@@ -63,12 +63,12 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
         let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
         let env = Env::default();
         let open = Type::empty_tvar();
-        let err_a = Type::Error(Gc::new(Type::Variant(
+        let err_a = Type::Error(TypArc::new(Type::Variant(
             literal!("A"),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             Default::default(),
         )));
-        let union = Type::Set(GcSlice::from_iter([open, err_a.clone()]));
+        let union = Type::Set(TypSlice::from_iter([open, err_a.clone()]));
         assert!(
             !bounds::strippable(&env, &union, true)?,
             "union with open non-rigid TVar lacking NoError must not be strippable eagerly for ?"
@@ -82,7 +82,7 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
             crate::typ::TVar::empty_named(literal!("w"))
         };
         let written_union =
-            Type::Set(GcSlice::from_iter([Type::TVar(written), err_a.clone()]));
+            Type::Set(TypSlice::from_iter([Type::TVar(written), err_a.clone()]));
         assert!(
             !bounds::strippable(&env, &written_union, true)?,
             "union with Level::Written TVar lacking NoError must not be strippable eagerly for ?"
@@ -90,7 +90,8 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
         // An open TVar carrying NoError (as in `Result<'r, 'e>`) stays strippable.
         let safe = crate::typ::TVar::empty_named(literal!("r"));
         safe.add_cell_constraint(Type::Bound(crate::typ::Bound::NoError));
-        let safe_union = Type::Set(GcSlice::from_iter([Type::TVar(safe), err_a.clone()]));
+        let safe_union =
+            Type::Set(TypSlice::from_iter([Type::TVar(safe), err_a.clone()]));
         assert!(
             bounds::strippable(&env, &safe_union, true)?,
             "union with open TVar carrying NoError must remain strippable"
@@ -105,7 +106,7 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
             true,
             0,
         );
-        let rigid_union = Type::Set(GcSlice::from_iter([Type::Rigid(rigid), err_a]));
+        let rigid_union = Type::Set(TypSlice::from_iter([Type::Rigid(rigid), err_a]));
         let err = bounds::strip(&env, &rigid_union, true).expect_err(
             "bounds::strip must refuse rigid TVar without NoError when raising",
         );
@@ -126,9 +127,9 @@ fn catch_image_roundtrips_scoped_written_type() -> Result<()> {
     let mut state = crate::rt::GXRt::new_state()?;
     let scope = Scope::root();
     let top_id = ExprId::new();
-    let written_ty = Type::Error(Gc::new(Type::Variant(
+    let written_ty = Type::Error(TypArc::new(Type::Variant(
         literal!("E"),
-        GcSlice::from_iter([]),
+        TypSlice::from_iter([]),
         Default::default(),
     )));
     let spec = Arc::new(Expr::new(

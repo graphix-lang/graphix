@@ -16,7 +16,7 @@ use shape::rep_head;
 pub use shape::{Indiscernible, Open, ShallowScrutinee};
 
 use crate::{
-    AbstractTypeRegistry, CAST_ERR_TAG, Gc, GcSlice,
+    AbstractTypeRegistry, CAST_ERR_TAG, TypArc, TypSlice,
     abstract_value::{self, CastHook},
     env::Env,
     errf, list, rep,
@@ -140,10 +140,10 @@ fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option
                 return match &heads[..] {
                     [one] => Some(one.clone()),
                     [_, ..] if heads.iter().all(|h| matches!(h, Type::Array(_))) => {
-                        Some(Type::Array(Gc::new(Type::Any)))
+                        Some(Type::Array(TypArc::new(Type::Any)))
                     }
                     [_, ..] if heads.iter().all(|h| matches!(h, Type::List(_))) => {
-                        Some(Type::List(Gc::new(Type::Any)))
+                        Some(Type::List(TypArc::new(Type::Any)))
                     }
                     _ => None,
                 };
@@ -206,7 +206,7 @@ struct CastCx {
     hist: LPooled<AHashSet<(RefKey, usize)>>,
     /// Each reference's expansion, by definition and params allocation,
     /// with the params held so the allocation stays theirs.
-    expanded: LPooled<AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Type)>>,
+    expanded: LPooled<AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Type)>>,
     /// Each union's reading of a value inside another union's, by the
     /// union's members, the value's address and `holds`, with the union
     /// held so the members stay its: a union tries several members over
@@ -452,7 +452,7 @@ impl CastCx {
 #[derive(Default)]
 struct IsAHist {
     met: AHashMap<((super::TypeDefId, usize), usize), Met>,
-    expanded: AHashMap<(super::TypeDefId, usize), (GcSlice<Type>, Option<Type>)>,
+    expanded: AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Option<Type>)>,
     cuts: usize,
 }
 

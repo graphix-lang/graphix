@@ -10,8 +10,8 @@ pub(super) use refusal::{Holder, members_refusal, rigid_refusal};
 use compile::PatCx;
 
 use crate::{
-    BindId, CFlag, CompileCtx, ExecCtx, GcSlice, Notify, Scope, SourcePosition, Tag,
-    TagValue, abstract_value,
+    BindId, CFlag, CompileCtx, ExecCtx, Notify, Scope, SourcePosition, Tag, TagValue,
+    TypSlice, abstract_value,
     branch::Stamp,
     env::Env,
     expr::{ExprId, Origin, Pattern, WrittenAt},
@@ -225,7 +225,7 @@ impl StructPatternNode {
 
 /// The members of an inferred Set, one per child: an or-pattern's
 /// alternatives, or a slice's elements followed by its rest.
-pub(crate) fn set_members(typ: &Type, n: usize) -> Option<GcSlice<Type>> {
+pub(crate) fn set_members(typ: &Type, n: usize) -> Option<TypSlice<Type>> {
     typ.with_deref(|t| match t {
         Some(Type::Set(ts)) if ts.len() == n => Some(ts.clone()),
         _ => None,
@@ -248,7 +248,7 @@ fn union_of(mut parts: SmallVec<[Type; 4]>) -> Option<Type> {
     match parts.len() {
         0 => None,
         1 => parts.pop(),
-        _ => Some(Type::Set(GcSlice::from_iter(parts)).normalize()),
+        _ => Some(Type::Set(TypSlice::from_iter(parts)).normalize()),
     }
 }
 
@@ -275,7 +275,7 @@ fn decided_head(env: &Env, typ: &Type) -> bool {
     })
 }
 
-fn struct_fields(env: &Env, typ: &Type) -> Option<GcSlice<(ArcStr, Type, WrittenAt)>> {
+fn struct_fields(env: &Env, typ: &Type) -> Option<TypSlice<(ArcStr, Type, WrittenAt)>> {
     typ.with_deref(|t| match t {
         Some(t @ Type::Ref(_)) => match &t.lookup_ref(env) {
             Ok(Type::Struct(elts)) => Some(elts.clone()),

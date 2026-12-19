@@ -22,7 +22,7 @@
 //! shown in holds, stands for itself.
 
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
@@ -657,8 +657,8 @@ fn translate_bound(
                     }
                     th => go(th, pol, lookup, aliases, active)?,
                 };
-                Some(Type::Fn(Gc::new(FnType {
-                    args: GcSlice::from_iter(args.drain(..)),
+                Some(Type::Fn(TypArc::new(FnType {
+                    args: TypSlice::from_iter(args.drain(..)),
                     vargs,
                     rtype,
                     throws,
@@ -670,14 +670,17 @@ fn translate_bound(
             }
             Type::ByRef(Mutability::Mut, inner) => {
                 let inner = go(inner, Pol::Both, lookup, aliases, active)?;
-                Some(Type::ByRef(Mutability::Mut, Gc::new(inner)))
+                Some(Type::ByRef(Mutability::Mut, TypArc::new(inner)))
             }
             Type::Abstract { id, params } => {
                 let mut ps: LPooled<Vec<Type>> = LPooled::take();
                 for p in params.iter() {
                     ps.push(go(p, Pol::Both, lookup, aliases, active)?);
                 }
-                Some(Type::Abstract { id: *id, params: GcSlice::from_iter(ps.drain(..)) })
+                Some(Type::Abstract {
+                    id: *id,
+                    params: TypSlice::from_iter(ps.drain(..)),
+                })
             }
             Type::Set(ms) => {
                 let mut out: LPooled<Vec<Type>> = LPooled::take();
@@ -709,14 +712,14 @@ fn translate_bound(
 
 fn call_use_type(u: &Use) -> Option<Type> {
     let Use::Call { args, out, throws } = u else { return None };
-    let fn_args = GcSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
+    let fn_args = TypSlice::from_iter(args.iter().map(|(label, typ)| FnArgType {
         kind: match label {
             Some(name) => FnArgKind::Labeled { name: name.clone(), default: None },
             None => FnArgKind::Positional { name: None },
         },
         typ: typ.clone(),
     }));
-    Some(Type::Fn(Gc::new(FnType {
+    Some(Type::Fn(TypArc::new(FnType {
         args: fn_args,
         rtype: out.clone(),
         throws: throws.clone(),
@@ -967,7 +970,7 @@ impl Reading {
                 }
             }
             Pat::Tuple(all, ps) => {
-                let parts: GcSlice<Type> = GcSlice::from_iter(
+                let parts: TypSlice<Type> = TypSlice::from_iter(
                     ps.iter().map(|p| self.pat_type(p, level).unwrap_or(Type::Any)),
                 );
                 let tup = Type::Tuple(parts);
@@ -979,7 +982,7 @@ impl Reading {
                 Some(tup)
             }
             Pat::Variant(all, tag, ps) => {
-                let parts: GcSlice<Type> = GcSlice::from_iter(
+                let parts: TypSlice<Type> = TypSlice::from_iter(
                     ps.iter().map(|p| self.pat_type(p, level).unwrap_or(Type::Any)),
                 );
                 let vtyp = Type::Variant(tag.clone(), parts, WrittenAt::default());
@@ -991,8 +994,8 @@ impl Reading {
                 Some(vtyp)
             }
             Pat::Struct(all, fs, true) => {
-                let parts: GcSlice<(ArcStr, Type, WrittenAt)> =
-                    GcSlice::from_iter(fs.iter().map(|(n, p)| {
+                let parts: TypSlice<(ArcStr, Type, WrittenAt)> =
+                    TypSlice::from_iter(fs.iter().map(|(n, p)| {
                         (
                             n.clone(),
                             self.pat_type(p, level).unwrap_or(Type::Any),
@@ -1043,8 +1046,8 @@ impl Reading {
         level: Level,
     ) -> Type {
         let wrap = |elem: Type| match list {
-            true => Type::List(Gc::new(elem)),
-            false => Type::Array(Gc::new(elem)),
+            true => Type::List(TypArc::new(elem)),
+            false => Type::Array(TypArc::new(elem)),
         };
         if elems.is_empty() && all.is_none() && slice.is_none() {
             return wrap(Type::Bottom);

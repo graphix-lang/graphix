@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Gc,
+    TypArc,
     typ::{NodePairs, RefHist, RefPair},
 };
 use arcstr::literal;
@@ -11,12 +11,12 @@ use enumflags2::BitFlags;
 // not met `A(p) against `B(p) over the same payload.
 #[test]
 fn a_walks_node_pairs_tell_apart_variants_over_one_payload() {
-    let ts: GcSlice<Type> = GcSlice::from_iter([Type::Primitive(Typ::I64.into())]);
+    let ts: TypSlice<Type> = TypSlice::from_iter([Type::Primitive(Typ::I64.into())]);
     let v = |tag| Type::Variant(tag, ts.clone(), Default::default());
     let (a, b) = (v(literal!("A")), v(literal!("B")));
     let past_eager = |last: &Type| {
         let filler = (0..2 * NodePairs::EAGER as usize).map(|_| a.clone());
-        Type::Tuple(GcSlice::from_iter(filler.chain([a.clone(), last.clone()])))
+        Type::Tuple(TypSlice::from_iter(filler.chain([a.clone(), last.clone()])))
     };
     let (aa, ab) = (past_eager(&a), past_eager(&b));
     let env = Env::default();
@@ -36,7 +36,7 @@ fn applicable() -> (Env, Type) {
 /// level's parameter is the next level's node.
 fn applied(t: &Type, n: usize, leaf: Type) -> Vec<Type> {
     let Type::Ref(tr) = t else { unreachable!() };
-    nested(n, leaf, |p| Type::Ref(Gc::new(tr.with_params(GcSlice::from_iter([p])))))
+    nested(n, leaf, |p| Type::Ref(TypArc::new(tr.with_params(TypSlice::from_iter([p])))))
 }
 
 /// `leaf` wrapped `n` times, outermost first.
@@ -52,7 +52,7 @@ fn nested(n: usize, leaf: Type, wrap: impl Fn(Type) -> Type) -> Vec<Type> {
 
 fn tagged(n: usize, leaf: Type) -> Vec<Type> {
     nested(n, leaf, |p| {
-        Type::Variant(literal!("V"), GcSlice::from_iter([p]), Default::default())
+        Type::Variant(literal!("V"), TypSlice::from_iter([p]), Default::default())
     })
 }
 
@@ -82,7 +82,7 @@ fn a_walk_visits_an_application_once() {
     assert!(node_addr(&t).is_some() && node_addr(&bare).is_none());
     let steps = |n: usize| {
         let levels = applied(&t, n, Type::TVar(var("a")));
-        let all = Type::Tuple(GcSlice::from_iter(levels));
+        let all = Type::Tuple(TypSlice::from_iter(levels));
         crate::typ::fntyp::TVAR_WALK_STEPS.with(|c| c.set(0));
         let mut known = AHashMap::default();
         all.collect_tvars(&mut known);
@@ -102,18 +102,18 @@ fn a_rewrite_of_a_chain_keeps_its_levels_shared() {
     let (_env, t) = applicable();
     let prim = |t: Typ| Type::Primitive(t.into());
     let unflat = || {
-        let inner = Type::Set(GcSlice::from_iter([prim(Typ::String), prim(Typ::I64)]));
-        Type::Set(GcSlice::from_iter([prim(Typ::I64), inner]))
+        let inner = Type::Set(TypSlice::from_iter([prim(Typ::String), prim(Typ::I64)]));
+        Type::Set(TypSlice::from_iter([prim(Typ::I64), inner]))
     };
     for chain in [applied(&t, 50, unflat()), tagged(50, unflat())] {
-        let all = Type::Tuple(GcSlice::from_iter(chain));
+        let all = Type::Tuple(TypSlice::from_iter(chain));
         let normal = levels_of(&all.normalize());
         assert_ne!(part(&normal[49]), unflat());
         assert!(nests_shared(&normal));
     }
     for chain in [applied(&t, 50, Type::TVar(var("a"))), tagged(50, Type::TVar(var("a")))]
     {
-        let all = Type::Tuple(GcSlice::from_iter(chain.iter().cloned()));
+        let all = Type::Tuple(TypSlice::from_iter(chain.iter().cloned()));
         let copy = levels_of(&all.resolve_tvars());
         assert_ne!(copy[0].node_key(), chain[0].node_key());
         assert!(nests_shared(&copy));
@@ -183,16 +183,16 @@ fn a_cell_outside_and_inside_a_function_type_is_hashed_for_each() {
         _ => unreachable!("two vars"),
     }
     let twin =
-        Type::Tuple(GcSlice::from_iter([ts[0].clone(), parsed("fn(x: 'b) -> i64")]));
+        Type::Tuple(TypSlice::from_iter([ts[0].clone(), parsed("fn(x: 'b) -> i64")]));
     assert!(!union_identical(&t, &twin));
     let mut hist: RefHist<AHashMap<RefPair, usize>> = RefHist::new();
     assert_ne!(hist.ref_id(&t, &env), hist.ref_id(&twin, &env));
 
-    let q0 = Type::Tuple(GcSlice::from_iter([
+    let q0 = Type::Tuple(TypSlice::from_iter([
         ts[0].clone(),
         parsed("fn<'p: Any>(x: 'p) -> 'p"),
     ]));
-    let q1 = Type::Tuple(GcSlice::from_iter([
+    let q1 = Type::Tuple(TypSlice::from_iter([
         ts[0].clone(),
         parsed("fn<'q: Any>(x: 'q) -> 'q"),
     ]));
@@ -206,7 +206,7 @@ fn a_cell_outside_and_inside_a_function_type_is_hashed_for_each() {
 fn a_shape_hash_that_read_a_cell_is_not_kept() {
     let env = Env::default();
     let tv = var("a");
-    let open = Type::Array(Gc::new(Type::TVar(tv.clone())));
+    let open = Type::Array(TypArc::new(Type::TVar(tv.clone())));
     let closed = parsed("Array<i64>");
     let mut hist: RefHist<AHashMap<RefPair, usize>> = RefHist::new();
     assert_ne!(hist.ref_id(&open, &env), hist.ref_id(&closed, &env));
@@ -263,7 +263,7 @@ fn a_ref_id_holds_what_its_key_reads() {
     }));
     let abstract_over = |p: Typ| Type::Abstract {
         id: AbstractId::of(&ModPath::root(), "A"),
-        params: GcSlice::from_iter([Type::Primitive(p.into())]),
+        params: TypSlice::from_iter([Type::Primitive(p.into())]),
     };
     let first = hist.ref_id(&abstract_over(Typ::I64), &env);
     let later: Vec<Type> = (0..64).map(|_| abstract_over(Typ::String)).collect();
@@ -279,10 +279,10 @@ fn shared(tuple: bool) -> Type {
     let mut t = Type::Primitive(Typ::I64.into());
     for _ in 0..60 {
         t = match tuple {
-            true => Type::Tuple(GcSlice::from_iter([t.clone(), t])),
+            true => Type::Tuple(TypSlice::from_iter([t.clone(), t])),
             false => Type::Variant(
                 literal!("A"),
-                GcSlice::from_iter([t.clone(), t]),
+                TypSlice::from_iter([t.clone(), t]),
                 Default::default(),
             ),
         };
@@ -295,7 +295,7 @@ fn shared(tuple: bool) -> Type {
 #[test]
 fn brief_is_bounded() {
     let [pair, tags, alike] = shared_unions(60);
-    let twin = Type::Set(GcSlice::from_iter([shared(true), shared(true)]));
+    let twin = Type::Set(TypSlice::from_iter([shared(true), shared(true)]));
     for t in [shared(true), shared(false), pair, tags, alike, twin] {
         let s = format_compact!("{}", Brief(&t));
         assert!(s.len() <= Brief::BYTES + '…'.len_utf8() && s.ends_with('…'), "{s}");
@@ -356,18 +356,18 @@ fn brief_of_a_union_is_its_print_cut() {
 #[test]
 fn brief_of_a_union_prints_alike_members_once() {
     let i64s = |n| {
-        Type::Tuple(GcSlice::from_iter((0..n).map(|_| Type::Primitive(Typ::I64.into()))))
+        Type::Tuple(TypSlice::from_iter((0..n).map(|_| Type::Primitive(Typ::I64.into()))))
     };
     let alike = |n| {
         let member = || {
             let cell = TVar::empty_named(literal!("_7"));
             cell.add_lower(Type::Primitive(Typ::I64.into()));
-            Type::Tuple(GcSlice::from_iter([i64s(n), Type::TVar(cell)]))
+            Type::Tuple(TypSlice::from_iter([i64s(n), Type::TVar(cell)]))
         };
-        Type::Set(GcSlice::from_iter([member(), member()]))
+        Type::Set(TypSlice::from_iter([member(), member()]))
     };
     let behind =
-        Type::Set(GcSlice::from_iter([i64s(40), Type::Array(Gc::new(alike(50)))]));
+        Type::Set(TypSlice::from_iter([i64s(40), Type::Array(TypArc::new(alike(50)))]));
     let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
     for t in [alike(60), behind] {
         let whole = format_with_flags(flags, || format!("{t}"));
@@ -385,9 +385,9 @@ fn two_open_cells_of_one_generated_name_print_apart() {
     for name in [literal!("_7"), ArcStr::from(minted.as_str())] {
         let member = || {
             let cell = Type::TVar(TVar::empty_named(name.clone()));
-            Type::Tuple(GcSlice::from_iter([Type::Primitive(Typ::I64.into()), cell]))
+            Type::Tuple(TypSlice::from_iter([Type::Primitive(Typ::I64.into()), cell]))
         };
-        let t = Type::Set(GcSlice::from_iter([member(), member()]));
+        let t = Type::Set(TypSlice::from_iter([member(), member()]));
         let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
         let want = "[(i64, '_1: unbound), (i64, '_2: unbound)]";
         assert_eq!(format_with_flags(flags, || format!("{t}")), want);
@@ -406,8 +406,8 @@ fn lowered() -> Type {
 /// `c1`, `c2` two cells `cell` makes.
 fn alike_over_cells(depth: usize, cell: impl Fn() -> Type) -> Type {
     (0..depth).fold(prim(Typ::I64), |t, _| {
-        let member = || Type::Tuple(GcSlice::from_iter([t.clone(), cell()]));
-        Type::Set(GcSlice::from_iter([member(), member()]))
+        let member = || Type::Tuple(TypSlice::from_iter([t.clone(), cell()]));
+        Type::Set(TypSlice::from_iter([member(), member()]))
     })
 }
 
@@ -452,8 +452,8 @@ fn members_told_by_their_parts_print_as_their_text_would() {
     let named = |n: &'static str| move || Type::TVar(TVar::empty_named(ArcStr::from(n)));
     let pair = |a: Type, b: Type| {
         let shared = alike_over_cells(2, lowered);
-        let member = |c| Type::Tuple(GcSlice::from_iter([shared.clone(), c]));
-        Type::Set(GcSlice::from_iter([member(a), member(b)]))
+        let member = |c| Type::Tuple(TypSlice::from_iter([shared.clone(), c]));
+        Type::Set(TypSlice::from_iter([member(a), member(b)]))
     };
     let inner = "((i64, string), string)";
     let apart = pair(named("_7")(), named("_8")());
@@ -481,9 +481,9 @@ fn members_alike_but_for_cells_holding_a_union_print_as_before() {
                 let member = || {
                     let cell = TVar::empty_named(literal!("_9"));
                     cell.bind(level(depth - 1));
-                    Type::Tuple(GcSlice::from_iter([prim(Typ::I64), Type::TVar(cell)]))
+                    Type::Tuple(TypSlice::from_iter([prim(Typ::I64), Type::TVar(cell)]))
                 };
-                Type::Set(GcSlice::from_iter([member(), member()]))
+                Type::Set(TypSlice::from_iter([member(), member()]))
             }
         }
     }
@@ -502,8 +502,8 @@ fn members_over_one_cell_under_two_names_print_as_their_text_would() {
     generated.bind(prim(Typ::String));
     let written = generated.renamed(literal!("a"));
     let member =
-        |v: &TVar| Type::Tuple(GcSlice::from_iter([Type::TVar(v.clone()), lowered()]));
-    let t = Type::Set(GcSlice::from_iter([member(&generated), member(&written)]));
+        |v: &TVar| Type::Tuple(TypSlice::from_iter([Type::TVar(v.clone()), lowered()]));
+    let t = Type::Set(TypSlice::from_iter([member(&generated), member(&written)]));
     assert_eq!(member_prints(&t), (1, 1, String::from("(string, string)")));
 }
 
@@ -515,11 +515,11 @@ fn members_over_one_cell_under_two_names_print_as_their_text_would() {
 fn members_over_a_cell_named_by_a_later_member_print_as_their_text_would() {
     let c = || Type::TVar(TVar::empty_named(literal!("_7")));
     let x = TVar::empty_named(literal!("b"));
-    let pair = |a: TVar, b: Type| Type::Tuple(GcSlice::from_iter([Type::TVar(a), b]));
+    let pair = |a: TVar, b: Type| Type::Tuple(TypSlice::from_iter([Type::TVar(a), b]));
     let k = pair(x.renamed(literal!("_6")), c());
     let t = pair(x.clone(), prim(Typ::I64));
     let u = pair(x.renamed(literal!("z")), c());
-    let s = Type::Set(GcSlice::from_iter([k, t, u]));
+    let s = Type::Set(TypSlice::from_iter([k, t, u]));
     let want = "[('_1: unbound, '_2: unbound), ('_1: unbound, i64), \
                     ('_1: unbound, '_3: unbound)]";
     assert_eq!(member_prints(&s), (3, 3, String::from(want)));
@@ -595,9 +595,9 @@ fn a_member_linked_to_an_open_cell_is_free() {
     let c = TVar::empty_named(literal!("c"));
     let b = TVar::empty_named(literal!("b"));
     b.bind(Type::TVar(c.clone()));
-    let linked = Type::Set(GcSlice::from_iter([
+    let linked = Type::Set(TypSlice::from_iter([
         Type::TVar(b.clone()),
-        Type::Array(Gc::new(Type::TVar(b))),
+        Type::Array(TypArc::new(Type::TVar(b))),
     ]));
     let free = parsed("['b, Array<'b>]");
     assert!(linked.contains(&env, &free).unwrap());
@@ -609,7 +609,7 @@ fn a_bound_cell_the_other_side_mentions_answers_by_its_binding() {
     let env = Env::default();
     let a = TVar::empty_named(literal!("a"));
     a.bind(Type::Any);
-    let array = Type::Array(Gc::new(Type::TVar(a.clone())));
+    let array = Type::Array(TypArc::new(Type::TVar(a.clone())));
     assert!(Type::TVar(a).contains(&env, &array).unwrap());
 }
 
@@ -619,14 +619,14 @@ fn a_bound_cell_the_other_side_mentions_answers_by_its_binding() {
 fn shared_unions(depth: usize) -> [Type; 3] {
     let leaf = || Type::Primitive(Typ::I64.into());
     let variant = |tag, ts: &[Type]| {
-        Type::Variant(tag, GcSlice::from_iter(ts.iter().cloned()), Default::default())
+        Type::Variant(tag, TypSlice::from_iter(ts.iter().cloned()), Default::default())
     };
     let mut ts = [leaf(), leaf(), leaf()];
     for _ in 0..depth {
         let [pair, tags, alike] = &ts;
         ts = [
             [
-                Type::Tuple(GcSlice::from_iter([pair.clone(), pair.clone()])),
+                Type::Tuple(TypSlice::from_iter([pair.clone(), pair.clone()])),
                 Type::Primitive(Typ::Null.into()),
             ],
             [
@@ -638,7 +638,7 @@ fn shared_unions(depth: usize) -> [Type; 3] {
                 variant(literal!("A"), &[alike.clone(), leaf()]),
             ],
         ]
-        .map(|members| Type::Set(GcSlice::from_iter(members)));
+        .map(|members| Type::Set(TypSlice::from_iter(members)));
     }
     ts
 }

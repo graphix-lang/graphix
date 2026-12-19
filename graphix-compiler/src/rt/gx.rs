@@ -1937,7 +1937,7 @@ impl GX {
                 genn::reference(&mut self.ctx.view(), *id, arg.typ.clone(), eid)
             })
             .collect::<smallvec::SmallVec<[_; 2]>>();
-        let fnode = genn::constant(v.clone(), Type::Fn(crate::Gc::new(callee)));
+        let fnode = genn::constant(v.clone(), Type::Fn(crate::TypArc::new(callee)));
         let mut n = match genn::apply(fnode, Scope::root(), argn, &ftype, eid) {
             Ok(n) => n,
             Err(e) => {

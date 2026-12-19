@@ -217,41 +217,43 @@ impl CallSite {
         crate::with_attribute_frame(ctx, |ctx| -> Result<()> {
             let (scope, flags) = (self.scope.clone(), self.flags);
             let tail_loops = crate::node::as_runtime_bind(ctx, |ctx| {
-                let zmark = crate::ZonkMark::begin(ctx);
-                let res = (|| {
+                let (apply, params) = crate::typ::bounds::scoped(|| {
+                    let zmark = crate::ZonkMark::begin(ctx);
                     let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
-                    let (apply, params) = self
-                        .setup_dynamic_bind(ctx, &scope, flags, f)
-                        .inspect_err(crate::typ::bounds::freeze_err)?;
-                    drop(setup_span);
                     let res = self
-                        .elaborate_bound(ctx, fv, f, apply)
+                        .setup_dynamic_bind(ctx, &scope, flags, f)
                         .inspect_err(crate::typ::bounds::freeze_err);
-                    Self::unregister_fn_params(ctx, params, res.is_ok());
-                    res
-                })();
-                if res.is_ok() {
-                    let mut memo = crate::typ::ZonkMemo::input_end();
-                    if let Some(apply) = self.callee.apply_mut() {
-                        apply.zonk_types(&mut memo);
-                    }
-                    if let Some(ft) = &mut self.ftype
-                        && let Some(z) = ft.zonk_with(&mut memo)
-                    {
-                        *ft = crate::Gc::new(z);
-                    }
-                    for (_, a) in self.args.iter_mut() {
-                        if let Some(n) = &mut a.node {
-                            n.zonk(&mut memo);
+                    drop(setup_span);
+                    match res {
+                        Ok((mut apply, params)) => {
+                            let mut memo = crate::typ::ZonkMemo::input_end();
+                            apply.zonk_types(&mut memo);
+                            if let Some(ft) = &mut self.ftype
+                                && let Some(z) = ft.zonk_with(&mut memo)
+                            {
+                                *ft = crate::TypArc::new(z);
+                            }
+                            for (_, a) in self.args.iter_mut() {
+                                if let Some(n) = &mut a.node {
+                                    n.zonk(&mut memo);
+                                }
+                            }
+                            for r in self.arg_refs.iter_mut() {
+                                r.zonk(&mut memo);
+                            }
+                            zmark.zonk(ctx, &mut memo);
+                            Ok((apply, params))
+                        }
+                        Err(e) => {
+                            zmark.discard(ctx);
+                            Err(e)
                         }
                     }
-                    for r in self.arg_refs.iter_mut() {
-                        r.zonk(&mut memo);
-                    }
-                    zmark.zonk(ctx, &mut memo);
-                } else {
-                    zmark.discard(ctx);
-                }
+                })?;
+                let res = self
+                    .elaborate_bound(ctx, fv, f, apply)
+                    .inspect_err(crate::typ::bounds::freeze_err);
+                Self::unregister_fn_params(ctx, params, res.is_ok());
                 res
             })?;
             if !ctx.fusion.disabled() && !ctx.control.interrupted() {
@@ -1092,7 +1094,7 @@ impl Update for CallNode {
                 if let Some(ft) = &mut c.ftype
                     && let Some(z) = ft.zonk_with(memo)
                 {
-                    *ft = crate::Gc::new(z);
+                    *ft = crate::TypArc::new(z);
                 }
                 #[cfg(debug_assertions)]
                 if let Some(ft) = &c.ftype
@@ -1106,7 +1108,7 @@ impl Update for CallNode {
                 if let Some(st) = &mut c.static_target
                     && let Some(z) = st.ftype.zonk_with(memo)
                 {
-                    st.ftype = crate::Gc::new(z);
+                    st.ftype = crate::TypArc::new(z);
                 }
                 if let Some(copies) = &mut c.copies {
                     let mut changed = false;

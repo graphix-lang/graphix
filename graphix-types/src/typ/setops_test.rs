@@ -1,5 +1,5 @@
 use crate::{
-    Gc, GcSlice, PrintFlag,
+    PrintFlag, TypArc, TypSlice,
     env::Env,
     expr::{ModPath, parser::parse_type},
     format_with_flags,
@@ -31,15 +31,15 @@ fn bound(env: &Env, t: &str) -> Type {
 #[test]
 fn alternatives_read_their_nodes_once_while_no_cell_is_written() {
     let pair =
-        |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
+        |a: &Type, b: &Type| Type::Tuple(TypSlice::from_iter([a.clone(), b.clone()]));
     let (x, y, z) = (
-        Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
-        Type::Array(Gc::new(Type::Primitive(Typ::I64.into()))),
-        Type::Array(Gc::new(Type::Primitive(Typ::String.into()))),
+        Type::Array(TypArc::new(Type::Primitive(Typ::I64.into()))),
+        Type::Array(TypArc::new(Type::Primitive(Typ::I64.into()))),
+        Type::Array(TypArc::new(Type::Primitive(Typ::String.into()))),
     );
     let cell = TVar::empty_named(literal!("c"));
-    let held = Type::Array(Gc::new(Type::TVar(cell.clone())));
-    let beside = Type::Array(Gc::new(Type::Primitive(Typ::Bool.into())));
+    let held = Type::Array(TypArc::new(Type::TVar(cell.clone())));
+    let beside = Type::Array(TypArc::new(Type::Primitive(Typ::Bool.into())));
     cell.bind(pair(&x, &held));
     let mut alts = Alternatives::new(
         [pair(&x, &y), pair(&z, &Type::TVar(cell.clone()))].into_iter().collect(),
@@ -115,7 +115,7 @@ fn diff_reads_bound_cells_through() {
     let expanded = |t: Type| t.lookup_ref(&env).unwrap();
     let app = bound("'k<'c>");
     let Type::App(k, _) = &app else { unreachable!() };
-    let app_i64 = Type::App(k.clone(), Gc::new(Type::Primitive(Typ::I64.into())));
+    let app_i64 = Type::App(k.clone(), TypArc::new(Type::Primitive(Typ::I64.into())));
     for (t0, t1) in [
         (bound("Map<'c, i64>"), parsed(&env, "Map<i64, i64>")),
         (parsed(&env, "Map<i64, i64>"), bound("Map<'c, i64>")),
@@ -466,11 +466,11 @@ fn diff_and_could_match_memos_change_no_answer() {
         parsed(&env, "[Error<R<Any>>, Array<Any>, (Any, `X)]"),
         any("[Array<'c>, Array<Any>, ('d, `X), (Any, `X)]"),
         parsed(&env, "[Error<S>, Array<i64>]"),
-        Type::Set(GcSlice::from_iter([
+        Type::Set(TypSlice::from_iter([
             parsed(&env, "Error<P>"),
             parsed(&env, "Error<Error<P>>"),
         ])),
-        Type::Set(GcSlice::from_iter([
+        Type::Set(TypSlice::from_iter([
             any("Error<('d, `X)>"),
             parsed(&env, "Error<Error<(Any, `X)>>"),
         ])),
@@ -1088,7 +1088,7 @@ fn walks_as_one_of_reads_a_long_chain_once() {
         w[0].bind(Type::TVar(w[1].clone()))
     }
     let union = |t: Typ| {
-        Type::Set(GcSlice::from_iter([
+        Type::Set(TypSlice::from_iter([
             Type::TVar(cells[0].clone()),
             Type::Primitive(t.into()),
         ]))
@@ -1129,7 +1129,7 @@ fn a_cell_met_beside_itself_pairs_with_no_other() {
     assert!(!union_identical(&unq_a, &unq_c));
 
     // Also when the shared cell stands inside a shared composite Arc or a bound cell.
-    let arr_a = Type::Array(Gc::new(a.clone()));
+    let arr_a = Type::Array(TypArc::new(a.clone()));
     let bound_c = cell("c");
     let Type::TVar(cv) = &bound_c else { unreachable!() };
     cv.bind(arr_a.clone());
@@ -1235,7 +1235,7 @@ fn diff_of_two_tuple_dags_is_linear_in_their_nodes() {
     let dag = |leaf: &str, depth: usize| {
         let mut t = parsed(&env, leaf);
         for _ in 0..depth {
-            t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
+            t = Type::Tuple(TypSlice::from_iter([t.clone(), t.clone()]));
         }
         t
     };
@@ -1245,7 +1245,7 @@ fn diff_of_two_tuple_dags_is_linear_in_their_nodes() {
             let tv = TVar::empty_named(arcstr::format!("n{i}"));
             tv.bind(t);
             let v = Type::TVar(tv);
-            t = Type::Tuple(GcSlice::from_iter([v.clone(), v]));
+            t = Type::Tuple(TypSlice::from_iter([v.clone(), v]));
         }
         t
     };
@@ -1277,7 +1277,7 @@ fn union_of_many_struct_alternatives_collapses_linearly() {
     let env = Env::default();
     let structs: Vec<Type> = (0..2000)
         .map(|_| {
-            Type::Struct(GcSlice::from_iter([
+            Type::Struct(TypSlice::from_iter([
                 (literal!("x"), Type::Primitive(Typ::I64.into()), Default::default()),
                 (literal!("y"), Type::Primitive(Typ::String.into()), Default::default()),
             ]))
@@ -1306,7 +1306,7 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
     };
     let env = Env::default();
     let make_fn0 = |ret: &Type| {
-        Type::Fn(Gc::new(FnType {
+        Type::Fn(TypArc::new(FnType {
             rtype: ret.clone(),
             throws: Type::Bottom,
             ..FnType::default()
@@ -1387,7 +1387,7 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
     let ub = TVar::empty_generic(literal!("b"));
     let f_q0 = Type::Fn(
         FnType {
-            args: GcSlice::from_iter([
+            args: TypSlice::from_iter([
                 FnArgType {
                     kind: FnArgKind::Positional { name: Some(literal!("x")) },
                     typ: Type::TVar(qa.clone()),
@@ -1397,7 +1397,7 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
                     typ: Type::TVar(ub.clone()),
                 },
             ]),
-            rtype: Type::Tuple(GcSlice::from_iter([
+            rtype: Type::Tuple(TypSlice::from_iter([
                 Type::TVar(qa.clone()),
                 Type::TVar(ub),
             ])),
@@ -1411,7 +1411,7 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
     let ud = TVar::empty_generic(literal!("d"));
     let f_q1_swapped = Type::Fn(
         FnType {
-            args: GcSlice::from_iter([
+            args: TypSlice::from_iter([
                 FnArgType {
                     kind: FnArgKind::Positional { name: Some(literal!("x")) },
                     typ: Type::TVar(ud.clone()),
@@ -1421,7 +1421,7 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
                     typ: Type::TVar(qc.clone()),
                 },
             ]),
-            rtype: Type::Tuple(GcSlice::from_iter([
+            rtype: Type::Tuple(TypSlice::from_iter([
                 Type::TVar(ud),
                 Type::TVar(qc.clone()),
             ])),
@@ -1444,7 +1444,7 @@ fn union_and_diff_handle_type_app_cells_and_sets() {
     let i64_ty = Type::Primitive(Typ::I64.into());
     let str_ty = Type::Primitive(Typ::String.into());
     let app = |c: &TVar, arg: &Type| {
-        Type::App(Gc::new(Type::TVar(c.clone())), Gc::new(arg.clone()))
+        Type::App(TypArc::new(Type::TVar(c.clone())), TypArc::new(arg.clone()))
     };
 
     // Distinct open constructor applications must NOT collapse in union.
@@ -1462,22 +1462,22 @@ fn union_and_diff_handle_type_app_cells_and_sets() {
     // Union with a Set flattens cleanly rather than nesting.
     let f_i64 = app(&f, &i64_ty);
     let g_i64 = app(&g, &i64_ty);
-    let set_g_str = Type::Set(GcSlice::from_iter([g_i64.clone(), str_ty.clone()]));
+    let set_g_str = Type::Set(TypSlice::from_iter([g_i64.clone(), str_ty.clone()]));
     let u_flat = Type::union(&env, &[&f_i64, &set_g_str]).unwrap();
     let Type::Set(ms) = &u_flat else { panic!("expected 3-member Set, got {u_flat}") };
     assert_eq!(ms.len(), 3);
 
     // Filled `App` expands in `union` and `diff`.
     let h = TVar::empty_generic(literal!("h"));
-    h.bind(Type::Array(Gc::new(Type::Hole)));
+    h.bind(Type::Array(TypArc::new(Type::Hole)));
     let h_i64 = app(&h, &i64_ty);
-    let arr_i64 = Type::Array(Gc::new(i64_ty.clone()));
+    let arr_i64 = Type::Array(TypArc::new(i64_ty.clone()));
     let u_filled = Type::union(&env, &[&h_i64, &arr_i64]).unwrap();
     assert_eq!(u_filled.to_string(), "Array<i64>");
     assert!(h_i64.diff(&env, &arr_i64).unwrap().is_uninhabited());
 
     // `Set.diff(App)` and `App.diff(Set)` handle `App` properly.
-    let set_f_str = Type::Set(GcSlice::from_iter([f_i64.clone(), str_ty.clone()]));
+    let set_f_str = Type::Set(TypSlice::from_iter([f_i64.clone(), str_ty.clone()]));
     assert_eq!(set_f_str.diff(&env, &f_i64).unwrap(), str_ty);
     let kept = set_f_str.diff(&env, &g_i64).unwrap();
     let Type::Set(ms) = &kept else {
@@ -1624,16 +1624,16 @@ fn another_pairing_large_union_is_polynomial() {
         (0..n).map(|i| TVar::empty_generic(arcstr::format!("v{i}"))).collect();
     let make_fn = |a: &[TVar], b: &[TVar]| {
         let union =
-            Type::Set(GcSlice::from_iter(a.iter().zip(b.iter()).map(|(x, y)| {
-                Type::Tuple(GcSlice::from_iter([
+            Type::Set(TypSlice::from_iter(a.iter().zip(b.iter()).map(|(x, y)| {
+                Type::Tuple(TypSlice::from_iter([
                     Type::TVar(x.clone()),
                     Type::TVar(y.clone()),
                 ]))
             })));
         let quantifiers =
             triomphe::Arc::from_iter(a.iter().chain(b.iter()).map(|tv| tv.name.clone()));
-        Type::Fn(Gc::new(FnType {
-            args: GcSlice::from_iter([FnArgType {
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
                 kind: FnArgKind::Positional { name: Some(literal!("x")) },
                 typ: union,
             }]),

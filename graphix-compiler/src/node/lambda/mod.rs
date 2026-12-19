@@ -20,8 +20,8 @@ pub(crate) use table::{tables_decode, tables_encode};
 use self::instance::ActivationCharge;
 use super::produce_constant;
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Gc, GcSlice, LambdaId, Node, NodeView, Scope,
-    SourcePosition, TagValue, Update, bailat,
+    CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView, Scope, SourcePosition,
+    TagValue, TypArc, TypSlice, Update, bailat,
     effects::{LambdaFacts, RecursionKind},
     env::Env,
     expr::{self, ArgKind, Expr, ExprId, LambdaBody},
@@ -191,14 +191,14 @@ impl Lambda {
                             || trait_quantifiers.iter().any(|(tv, _)| &*tv.name == n)
                     });
                     let tv = TVar::empty_named(name);
-                    let bound = Type::Ref(Gc::new(tr.unapplied()));
+                    let bound = Type::Ref(TypArc::new(tr.unapplied()));
                     trait_quantifiers.push((tv.clone(), bound));
                     match (&Type::trait_param(env, tv, tr)?, typ) {
                         // the element as written: the definition's own
                         // variables are its
                         (Type::App(c, _), Type::Ref(raw)) if !raw.params.is_empty() => {
                             let elem = written(env, &raw.params[0])?;
-                            Ok(Type::App(c.clone(), Gc::new(elem)))
+                            Ok(Type::App(c.clone(), TypArc::new(elem)))
                         }
                         (t, _) => Ok(t.clone()),
                     }
@@ -286,7 +286,7 @@ impl Lambda {
             }
         }
         let typ = {
-            let args = GcSlice::from_iter(argspec.iter().zip(param_types.iter()).map(
+            let args = TypSlice::from_iter(argspec.iter().zip(param_types.iter()).map(
                 |(a, pt)| {
                     let typ = match pt {
                         Some(t) => t.clone(),
@@ -538,7 +538,7 @@ impl Update for Lambda {
             if let Type::Fn(row_ft) = &row {
                 let mut ft = (**row_ft).clone();
                 ft.lambda_ids = def.sig().lambda_ids.clone();
-                let sealed_ft = Gc::new(ft);
+                let sealed_ft = TypArc::new(ft);
                 def.set_sealed_typ(sealed_ft.clone());
                 self.typ = Type::Fn(sealed_ft);
             } else {

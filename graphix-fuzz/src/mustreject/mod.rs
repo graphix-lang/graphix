@@ -25,7 +25,7 @@ use ahash::AHashMap;
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::{
-    Gc, SourcePosition,
+    SourcePosition, TypArc,
     env::Env,
     expr::{
         BinOp, Expr, ExprKind, LambdaExpr, ModuleKind, Origin, Pattern, SelectExpr,
@@ -297,7 +297,7 @@ impl TypeMap {
     }
 
     /// The declared function type of the binding the callee `f` names.
-    fn declared(&self, f: &Expr) -> Option<Gc<FnType>> {
+    fn declared(&self, f: &Expr) -> Option<TypArc<FnType>> {
         let t = self.entry(typemorph::unparen(f))?.declared.as_ref()?;
         t.with_deref(|d| match d {
             Some(Type::Fn(ft)) => Some(ft.clone()),

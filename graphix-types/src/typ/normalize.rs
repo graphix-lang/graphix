@@ -1,5 +1,5 @@
 use crate::{
-    AddrMap, AddrSet, Gc, GcSlice,
+    AddrMap, AddrSet, TypArc, TypSlice,
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
@@ -78,7 +78,7 @@ impl NormCx {
 /// pinning its key: a union shared by many payloads is flattened once.
 #[derive(Default)]
 struct FlatCx {
-    flat: Option<LPooled<AHashMap<usize, (GcSlice<Type>, Type)>>>,
+    flat: Option<LPooled<AHashMap<usize, (TypSlice<Type>, Type)>>>,
     flattened: usize,
     members: Members,
     alts: Alternatives,
@@ -417,10 +417,10 @@ impl Type {
         collapsing: &mut Collapsing,
     ) -> (Self, bool) {
         let mut leaves: LPooled<Vec<Self>> = LPooled::take();
-        let mut nested: LPooled<Vec<(GcSlice<Self>, usize)>> = LPooled::take();
+        let mut nested: LPooled<Vec<(TypSlice<Self>, usize)>> = LPooled::take();
         let mut saw_bottom = false;
         let mut changed = false;
-        let mut absorb = |t: Self, nested: &mut Vec<(GcSlice<Self>, usize)>| {
+        let mut absorb = |t: Self, nested: &mut Vec<(TypSlice<Self>, usize)>| {
             match t {
                 Type::Set(ref s) => {
                     changed = true;
@@ -481,7 +481,7 @@ impl Type {
             [] if saw_bottom => (Type::Bottom, true),
             [] => (Type::Primitive(BitFlags::empty()), true),
             [t] => (t.clone(), true),
-            _ => (Type::Set(GcSlice::from_iter(acc.drain(..))), changed),
+            _ => (Type::Set(TypSlice::from_iter(acc.drain(..))), changed),
         }
     }
 
@@ -671,7 +671,9 @@ impl Type {
                 cx.in_progress.remove(&addr);
                 r
             }),
-            Type::Fn(ft) => ft.resolve_tvars_seen_int(cx).map(|ft| Type::Fn(Gc::new(ft))),
+            Type::Fn(ft) => {
+                ft.resolve_tvars_seen_int(cx).map(|ft| Type::Fn(TypArc::new(ft)))
+            }
             t => t.cow_children(&mut |c| c.resolve_tvars_seen_int(cx)),
         };
         if let Some(k) = key {
@@ -722,9 +724,9 @@ impl Type {
                 let (flat, changed) = Self::normalize_members(s.iter(), cx);
                 changed.then_some(flat)
             }
-            Type::Fn(ft) => {
-                cx.in_signature(|cx| ft.normalize_int(cx)).map(|ft| Type::Fn(Gc::new(ft)))
-            }
+            Type::Fn(ft) => cx
+                .in_signature(|cx| ft.normalize_int(cx))
+                .map(|ft| Type::Fn(TypArc::new(ft))),
             t => t.cow_children(&mut |c| c.normalize_int(cx)),
         };
         if let Some(k) = key {
@@ -941,7 +943,7 @@ impl Type {
                 Type::ByRef(Mutability::Shared, t1),
             ) => t0
                 .merge(t1, cx, collapsing)
-                .map(|t| Type::ByRef(Mutability::Shared, Gc::new(t))),
+                .map(|t| Type::ByRef(Mutability::Shared, TypArc::new(t))),
             (Type::ByRef(m0, t0), Type::ByRef(m1, t1)) => {
                 if m0 == m1 && flat_eq(t0, t1, cx, collapsing) {
                     Some(Type::ByRef(*m0, t0.clone()))
@@ -954,7 +956,7 @@ impl Type {
                     None => Some(self.clone()),
                     Some((i, m)) => {
                         let mut m = Some(m);
-                        Some(Type::Tuple(GcSlice::from_iter(t0.iter().enumerate().map(
+                        Some(Type::Tuple(TypSlice::from_iter(t0.iter().enumerate().map(
                             |(j, t)| if j == i { m.take().unwrap() } else { t.clone() },
                         ))))
                     }
@@ -968,7 +970,7 @@ impl Type {
                     Some((i, m)) => {
                         let mut m = Some(m);
                         let ts =
-                            GcSlice::from_iter(t0.iter().enumerate().map(|(j, t)| {
+                            TypSlice::from_iter(t0.iter().enumerate().map(|(j, t)| {
                                 if j == i { m.take().unwrap() } else { t.clone() }
                             }));
                         Some(Type::Variant(tag0.clone(), ts, *at))
@@ -992,7 +994,7 @@ impl Type {
                     None => Some(self.clone()),
                     Some((i, m)) => {
                         let mut m = Some(m);
-                        let fs: GcSlice<(ArcStr, Type, WrittenAt)> = GcSlice::from_iter(
+                        let fs: TypSlice<(ArcStr, Type, WrittenAt)> = TypSlice::from_iter(
                             t0.iter().enumerate().map(|(j, (n, t, at))| {
                                 let t =
                                     if j == i { m.take().unwrap() } else { t.clone() };

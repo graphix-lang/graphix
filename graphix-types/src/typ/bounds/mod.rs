@@ -5,10 +5,9 @@
 //! consistent with each other.
 
 use crate::{
-    Gc, GcSlice, SourcePosition,
+    SourcePosition, TypSlice,
     env::{Env, TraitMethodRef},
     expr::{At, Expr, ModPath, Origin},
-    gc::Trace,
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, DefaultType, FnType, Mutability, NodeKey, RigidGroupId,
@@ -350,7 +349,7 @@ pub fn absorb(task: Tasked) {
 }
 
 /// What the solver keeps of an open cell beside its bounds.
-#[derive(Debug, Default, Clone, Trace)]
+#[derive(Debug, Default, Clone)]
 pub struct Known {
     /// The cells at this one's depth that flow into it. What flows into
     /// them is passed on as it arrives, so this is a record for fixing.
@@ -364,7 +363,6 @@ pub struct Known {
     /// its binds). What could ever reach a cell is read here alone.
     pub(crate) from: SmallVec<[TVar; 1]>,
     /// Populated once `from` grows past 15 entries so membership checks stay O(1).
-    #[trace(ignore)]
     from_addrs: Option<Box<AHashSet<usize>>>,
     /// A scheme's variable: each use of the scheme takes a copy, and
     /// nothing fixes it.
@@ -494,45 +492,45 @@ impl Left {
         let id = strictly_identical;
         match (self, other) {
             (Left::Held(p), Left::Held(q)) => {
-                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1))
+                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1))
             }
             (Left::Compared(p), Left::Compared(q)) => {
-                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1) && p.2 == q.2)
+                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1) && p.2 == q.2)
             }
             (Left::Asked(p), Left::Asked(q)) => {
-                Gc::ptr_eq(p, q) || (id(&p.0, &q.0) && p.2 == q.2)
+                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && p.2 == q.2)
             }
             (Left::Single(u), Left::Single(w)) => u.same_cell(w),
             (Left::Waiting(s, u), Left::Waiting(t, w)) => {
-                (Gc::ptr_eq(s, t) || s.written_at(t)) && id(u, w)
+                (Arc::ptr_eq(s, t) || s.written_at(t)) && id(u, w)
             }
             _ => false,
         }
     }
 }
 
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub(crate) struct Asked(pub Type, pub SmallVec<[Type; 1]>, pub ArcStr);
 
 /// A check a generic definition could not finish, because the types its
 /// instances give its variables decide it.
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub(crate) enum Left {
     /// A type below a union more than one of whose members could take
     /// it.
-    Held(Gc<(Type, Type)>),
+    Held(Arc<(Type, Type)>),
     /// A cell inside the definition that takes more than one value, and
     /// must be of one type in each instance.
     Single(TVar),
     /// A select waiting on a type.
-    Waiting(Gc<Template>, Type),
+    Waiting(Arc<Template>, Type),
     /// The operands of a comparison, one of whose types must hold the
     /// other's, and whether it is an ordering.
-    Compared(Gc<(Type, Type, bool)>),
+    Compared(Arc<(Type, Type, bool)>),
     /// A type one of the definition's cells was fixed to, the predicates
     /// that cell carries and its name: they hold of what the type is in
     /// each instance.
-    Asked(Gc<Asked>),
+    Asked(Arc<Asked>),
 }
 
 /// A call's argument: its label, if it is passed by one, and its type.
@@ -541,19 +539,13 @@ pub type Arg = (Option<ArcStr>, Type);
 /// A use that needs the shape of what it is given: it is applied to each
 /// decided type that flows into the cell it waits on, as that type
 /// arrives.
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub enum Use {
     /// A read of the field, which goes to `out`.
     Field { field: ArcStr, out: Type, write: bool },
     /// A read of a tuple's element, or of a payload: an error's, or an
     /// abstract type's where its definition is visible from `from`.
-    Index {
-        i: usize,
-        out: Type,
-        write: bool,
-        #[trace(ignore)]
-        from: ModPath,
-    },
+    Index { i: usize, out: Type, write: bool, from: ModPath },
     /// A read of an element by its position: an array's element, or a
     /// byte of `bytes`.
     Element { out: Type },
@@ -570,7 +562,7 @@ pub enum Use {
     Select(usize),
     /// [`Use::Select`] as a cell keeps it: with the select as written,
     /// which a later copy of the cell is routed down a copy of.
-    Routed(usize, Gc<Template>),
+    Routed(usize, Arc<Template>),
     /// The receiver of a call of a method whose type the receiver's
     /// decides (a trait whose `self` is a constructor): `typings` is the
     /// method as each implementation types it, a scheme each; the call
@@ -578,16 +570,14 @@ pub enum Use {
     /// receiver, which is the `at`th of `args`. What the method raises
     /// goes to `throws`, and the typing's cells are made at `level`.
     Method {
-        #[trace(ignore)]
         method: TraitMethodRef,
         name: ArcStr,
-        typings: GcSlice<Type>,
+        typings: TypSlice<Type>,
         receiver: usize,
         at: usize,
         args: SmallVec<[Arg; 4]>,
         out: Type,
         throws: Type,
-        #[trace(ignore)]
         level: Level,
     },
 }
@@ -778,8 +768,8 @@ impl Prints {
 
 /// Where a cell was first bounded: the file and place of the expression
 /// then being checked.
-#[derive(Debug, Clone, PartialEq, Trace)]
-pub(crate) struct Made(#[trace(ignore)] Arc<Origin>, #[trace(ignore)] SourcePosition);
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Made(Arc<Origin>, SourcePosition);
 
 /// `e`, a refusal found with no expression at hand, placed at `made`
 /// unless it says where it arose.
@@ -994,7 +984,7 @@ pub struct Solving {
     /// What a definition asked of a type its variables decide, which
     /// this instance of it judges: the type, the predicates and the name
     /// of the variable they bound.
-    asked: Vec<Gc<Asked>>,
+    asked: Vec<Arc<Asked>>,
     /// Isolated unification probe ([`unifies`]): skip type-directed `Bottom`
     /// refusals on open cells while still enforcing all predicates and held choices.
     unifying: bool,
@@ -2673,7 +2663,7 @@ impl Solving {
                 None => false,
             }
         };
-        let rw_tmpl = |of: &mut Gc<select::Template>,
+        let rw_tmpl = |of: &mut Arc<select::Template>,
                        graphs: &mut SchemeRemapMap,
                        memo: &mut AHashMap<usize, Option<Type>>,
                        rewrite: &mut dyn FnMut(
@@ -2684,7 +2674,7 @@ impl Solving {
          -> bool {
             match of.map_types(&mut |t| rewrite(t, graphs, memo)) {
                 Some(nt) => {
-                    *of = Gc::new(nt);
+                    *of = Arc::new(nt);
                     true
                 }
                 None => false,
@@ -2754,7 +2744,7 @@ impl Solving {
                     let a = rewrite(&p.0, graphs, memo);
                     let b = rewrite(&p.1, graphs, memo);
                     if a.is_some() || b.is_some() {
-                        *p = Gc::new((
+                        *p = Arc::new((
                             a.unwrap_or_else(|| p.0.clone()),
                             b.unwrap_or_else(|| p.1.clone()),
                         ));
@@ -2767,7 +2757,7 @@ impl Solving {
                     let a = rewrite(&p.0, graphs, memo);
                     let b = rewrite(&p.1, graphs, memo);
                     if a.is_some() || b.is_some() {
-                        *p = Gc::new((
+                        *p = Arc::new((
                             a.unwrap_or_else(|| p.0.clone()),
                             b.unwrap_or_else(|| p.1.clone()),
                             p.2,
@@ -2791,7 +2781,7 @@ impl Solving {
                             })
                             .collect();
                     if t.is_some() || p_changed {
-                        *a = Gc::new(Asked(
+                        *a = Arc::new(Asked(
                             t.unwrap_or_else(|| a.0.clone()),
                             preds,
                             a.2.clone(),
@@ -2883,7 +2873,8 @@ impl Solving {
                     })
                     .collect();
             if t.is_some() || p_changed {
-                *a = Gc::new(Asked(t.unwrap_or_else(|| a.0.clone()), preds, a.2.clone()));
+                *a =
+                    Arc::new(Asked(t.unwrap_or_else(|| a.0.clone()), preds, a.2.clone()));
             }
         }
         for s in self.selects.iter_mut() {

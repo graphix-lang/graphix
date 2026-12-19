@@ -6,7 +6,7 @@ use super::{
     task::{CopyMemo, Fresh, once},
 };
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     expr::TypeDefBody,
     stack::ensure_sufficient,
@@ -748,7 +748,7 @@ impl Type {
             Type::TVar(tv) => pick(tv).then(|| Type::TVar(tv.renamed(name.clone()))),
             Type::Fn(ft) => once(self, memo, |memo| {
                 ft.cow_walk(|t| t.renamed_cells(pick, name, memo))
-                    .map(|f| Type::Fn(Gc::new(f)))
+                    .map(|f| Type::Fn(TypArc::new(f)))
             }),
             t => once(t, memo, |memo| {
                 t.cow_children(&mut |c| c.renamed_cells(pick, name, memo))
@@ -896,6 +896,15 @@ impl Type {
 
     /// A rigid variable anywhere beneath, through bindings.
     pub fn has_rigid(&self) -> bool {
+        let f = self.type_flags();
+        if !f.intersects(crate::TypeFlags::RIGID | crate::TypeFlags::TVAR) {
+            return false;
+        }
+        if !f.intersects(
+            crate::TypeFlags::TVAR | crate::TypeFlags::SETTLED | crate::TypeFlags::SCHEME,
+        ) {
+            return true;
+        }
         self.open_beneath_in(false, true, false, &|_| false)
     }
 
@@ -1124,7 +1133,7 @@ impl Type {
             // shares the resolution cell; commit copies rely on that.
             // A nested fn type is always fresh: its `lambda_ids` cell
             // must be the instance's own.
-            Type::Fn(ft) => Some(Type::Fn(Gc::new(ft.reset_tvars_int(known, how)))),
+            Type::Fn(ft) => Some(Type::Fn(TypArc::new(ft.reset_tvars_int(known, how)))),
             t => once(t, nodes, |nodes| {
                 t.cow_children(&mut |c| c.reset_memo(known, nodes, how))
             }),
@@ -1182,7 +1191,7 @@ impl Type {
             }),
             Type::Fn(ft) => ft.cow_walk(|t| t.rename_memo(known, memo)).map(|f| {
                 let image = |tv: &TVar| Type::TVar(tv.clone()).rename_memo(known, memo);
-                Type::Fn(Gc::new(keep_quantifiers(ft, f, image)))
+                Type::Fn(TypArc::new(keep_quantifiers(ft, f, image)))
             }),
             t => {
                 once(t, memo, |memo| t.cow_children(&mut |c| c.rename_memo(known, memo)))
@@ -1229,7 +1238,7 @@ impl Type {
                     t.instantiate_memo(k, m, how)
                 })))
             }
-            Type::Fn(ft) => Some(Type::Fn(Gc::new(ft.instantiate_how(known, how)))),
+            Type::Fn(ft) => Some(Type::Fn(TypArc::new(ft.instantiate_how(known, how)))),
             t => once(t, memo, |memo| {
                 t.cow_children(&mut |c| c.instantiate_memo(known, memo, how))
             }),
@@ -1298,7 +1307,7 @@ impl Type {
                             .collect();
                         w.walking.remove(&sr.slot_addr());
                         if !lower.is_empty() {
-                            Type::Set(GcSlice::from_iter(lower))
+                            Type::Set(TypSlice::from_iter(lower))
                         } else if !sr.generated() && !crate::is_lowered(&sr.name) {
                             Type::Param(sr.name.clone())
                         } else {
@@ -1326,7 +1335,7 @@ impl Type {
                                     })
                                     .collect();
                                 match (lower.is_empty(), tv.written_open()) {
-                                    (false, _) => Type::Set(GcSlice::from_iter(lower)),
+                                    (false, _) => Type::Set(TypSlice::from_iter(lower)),
                                     (true, Some(t)) => t,
                                     (true, None) => {
                                         w.unwritable = true;
@@ -1420,13 +1429,13 @@ impl Type {
                         };
                     f.quantifiers = f.quantifiers.iter().map(renamed).collect();
                     if !f.bounds.is_empty() {
-                        f.bounds = GcSlice::from_iter(
+                        f.bounds = TypSlice::from_iter(
                             f.bounds.iter().map(|(q, b)| (renamed(q), b.clone())),
                         );
                     }
                 }
                 f.lambda_ids = ft.lambda_ids.instantiate();
-                Some(Type::Fn(Gc::new(f)))
+                Some(Type::Fn(TypArc::new(f)))
             }
             // a union substituted into a union is one union: unflattened, a
             // non-regular typedef's unfoldings nest without end

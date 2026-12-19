@@ -8,15 +8,15 @@ use super::{
 use crate::tval::value_words;
 use arcstr::literal;
 use cranelift_codegen::ir::MemFlagsData;
-use graphix_types::{Gc, GcSlice};
+use graphix_types::{TypArc, TypSlice};
 use netidx_value::Value;
 use std::mem::ManuallyDrop;
 
 #[test]
 fn qop_bool_error_clears_payload() -> Result<()> {
     let bool_typ = Type::Primitive(Typ::Bool.into());
-    let err_typ = Type::Error(Gc::new(Type::Any));
-    let union_typ = Type::Set(GcSlice::from_iter([bool_typ.clone(), err_typ]));
+    let err_typ = Type::Error(TypArc::new(Type::Any));
+    let union_typ = Type::Set(TypSlice::from_iter([bool_typ.clone(), err_typ]));
     let emitted =
         emit_test_fn(&[types::I64, types::I64, types::I64], &[], |cx, params| {
             let disc = params[0];

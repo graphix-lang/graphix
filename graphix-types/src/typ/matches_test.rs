@@ -166,13 +166,13 @@ fn nested_pairs(n: usize, m: usize) -> Vec<(String, String)> {
 #[test]
 fn could_pass_reads_a_predicate_dag_once_a_node() {
     use crate::{
-        GcSlice,
+        TypSlice,
         env::Env,
         typ::{TVar, Type},
     };
     use arcstr::literal;
     let n = 20;
-    let pair = |t: Type| Type::Tuple(GcSlice::from_iter([t.clone(), t]));
+    let pair = |t: Type| Type::Tuple(TypSlice::from_iter([t.clone(), t]));
     let c = TVar::empty_named(literal!("c"));
     let i64 = parsed(&Env::default(), "i64");
     c.bind(i64.clone());

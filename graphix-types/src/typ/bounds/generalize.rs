@@ -8,7 +8,6 @@ use super::{
     scheme, shallow, singleton, union_of, use_outs, uses,
 };
 use crate::{
-    Gc,
     env::Env,
     expr::Told,
     stack::ensure_sufficient,
@@ -21,6 +20,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use triomphe::Arc;
 
 /// The open cells of `t` where it takes a value (a function's argument, a
 /// writable reference, a parameter of an abstract or named type, which are
@@ -686,10 +686,10 @@ impl Solving {
             let predicates: SmallVec<[Type; 1]> =
                 v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
             self.hold_shape(env, &v, &t)?;
-            let asked = Gc::new(Asked(t, predicates, v.name.clone()));
+            let asked = Arc::new(Asked(t, predicates, v.name.clone()));
             self.leave(&asked.0, |ls| {
                 let same =
-                    |l: &Left| matches!(l, Left::Asked(a) if Gc::ptr_eq(a, &asked));
+                    |l: &Left| matches!(l, Left::Asked(a) if Arc::ptr_eq(a, &asked));
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
@@ -721,7 +721,7 @@ impl Solving {
                         }
                     }
                 }
-                let pair = Gc::new((a, b));
+                let pair = Arc::new((a, b));
                 let leave_held = |ls: &[Left]| {
                     let same = |l: &Left| match l {
                         Left::Held(p) => {
@@ -789,10 +789,10 @@ impl Solving {
                     made: made.clone(),
                 });
             }
-            let pair = Gc::new((a, b, ordered));
+            let pair = Arc::new((a, b, ordered));
             let judges = |ls: &[Left]| {
                 let same =
-                    |l: &Left| matches!(l, Left::Compared(p) if Gc::ptr_eq(p, &pair));
+                    |l: &Left| matches!(l, Left::Compared(p) if Arc::ptr_eq(p, &pair));
                 (!ls.iter().any(same)).then(|| Left::Compared(pair.clone()))
             };
             // the variables a waiting cell reaches carry it to each copy
@@ -814,7 +814,7 @@ impl Solving {
                 let waits = |ls: &[Left]| {
                     let same = |l: &Left| match l {
                         Left::Waiting(t, u) => {
-                            Gc::ptr_eq(t, &of) && strictly_identical(u, &w)
+                            Arc::ptr_eq(t, &of) && strictly_identical(u, &w)
                         }
                         _ => false,
                     };

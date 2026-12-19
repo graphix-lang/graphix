@@ -15,8 +15,8 @@ use graphix_compiler::rt::{
     props,
 };
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Gc, Node, Notify, Scope,
-    StopCause, TagValue,
+    Apply, BindId, BuiltIn, CFlag, CompileCtx, Effect, ExecCtx, Node, Notify, Scope,
+    StopCause, TagValue, TypArc,
     expr::{
         Load, ModPath, ModuleResolver, Origin, Probes, Resolution, ResolverRef, VfsEntry,
         VfsResolver,
@@ -925,7 +925,7 @@ struct HeldWakeState(
 
 #[derive(Debug)]
 struct HeldProbe {
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     out: TagValue,
 }
 
@@ -941,7 +941,10 @@ impl BuiltIn for HeldProbe {
         _: &'c [Node],
         _: graphix_compiler::expr::ExprId,
     ) -> Result<Box<dyn Apply>> {
-        Ok(Box::new(HeldProbe { typ: Gc::new(typ.clone()), out: TagValue::phantom() }))
+        Ok(Box::new(HeldProbe {
+            typ: TypArc::new(typ.clone()),
+            out: TagValue::phantom(),
+        }))
     }
 
     fn image_decode(
@@ -968,7 +971,7 @@ impl Apply for HeldProbe {
         &self.out
     }
 
-    fn typ(&self) -> Gc<FnType> {
+    fn typ(&self) -> TypArc<FnType> {
         self.typ.clone()
     }
 
@@ -981,7 +984,7 @@ impl Apply for HeldProbe {
 
 #[derive(Debug)]
 struct HeldNotify {
-    typ: Gc<FnType>,
+    typ: TypArc<FnType>,
     out: TagValue,
 }
 
@@ -997,7 +1000,10 @@ impl BuiltIn for HeldNotify {
         _: &'c [Node],
         _: graphix_compiler::expr::ExprId,
     ) -> Result<Box<dyn Apply>> {
-        Ok(Box::new(HeldNotify { typ: Gc::new(typ.clone()), out: TagValue::phantom() }))
+        Ok(Box::new(HeldNotify {
+            typ: TypArc::new(typ.clone()),
+            out: TagValue::phantom(),
+        }))
     }
 
     fn image_decode(
@@ -1027,7 +1033,7 @@ impl Apply for HeldNotify {
         &self.out
     }
 
-    fn typ(&self) -> Gc<FnType> {
+    fn typ(&self) -> TypArc<FnType> {
         self.typ.clone()
     }
 

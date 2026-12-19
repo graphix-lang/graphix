@@ -7,7 +7,7 @@
 //! from.
 
 use crate::{
-    BindId, Gc, GcSlice,
+    BindId, TypArc, TypSlice,
     expr::WrittenAt,
     profile::{self, Phase},
     typ::{FnType, MapType, Type, TypeRef},
@@ -185,7 +185,7 @@ struct Applied<V> {
     fp: TypeFp,
     map: Option<
         LPooled<
-            AHashMap<(crate::typ::TypeDefId, u64), SmallVec<[(GcSlice<Type>, V); 1]>>,
+            AHashMap<(crate::typ::TypeDefId, u64), SmallVec<[(TypSlice<Type>, V); 1]>>,
         >,
     >,
 }
@@ -197,7 +197,7 @@ impl<V> Default for Applied<V> {
 }
 
 impl<V: Copy> Applied<V> {
-    fn get(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>) -> Option<V> {
+    fn get(&mut self, def: crate::typ::TypeDefId, params: &TypSlice<Type>) -> Option<V> {
         self.map.as_ref()?;
         let key = (def, self.fp.fp_slice(params).0);
         let applied = self.map.as_ref()?.get(&key)?;
@@ -207,7 +207,7 @@ impl<V: Copy> Applied<V> {
             .map(|(_, v)| *v)
     }
 
-    fn set(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>, v: V) {
+    fn set(&mut self, def: crate::typ::TypeDefId, params: &TypSlice<Type>, v: V) {
         let key = (def, self.fp.fp_slice(params).0);
         let applied = self.map.get_or_insert_with(LPooled::take).entry(key).or_default();
         match applied.iter_mut().find(|(ps, _)| Type::slice_eq_with_defs(ps, params)) {
@@ -216,7 +216,7 @@ impl<V: Copy> Applied<V> {
         }
     }
 
-    fn remove(&mut self, def: crate::typ::TypeDefId, params: &GcSlice<Type>) {
+    fn remove(&mut self, def: crate::typ::TypeDefId, params: &TypSlice<Type>) {
         if self.map.is_none() {
             return;
         }
@@ -286,7 +286,7 @@ fn primitive_union(members: &[Type], folds: &mut Folds) -> Option<Type> {
     }
     Some(match rest.is_empty() {
         true => Type::Primitive(acc),
-        false => Type::Set(GcSlice::from_iter(
+        false => Type::Set(TypSlice::from_iter(
             std::iter::once(Type::Primitive(acc)).chain(rest.drain(..)),
         )),
     })
@@ -485,12 +485,12 @@ pub fn nullable_error_marked(t: &Type) -> Option<bool> {
 
 #[allow(dead_code)]
 enum FpPin {
-    Ref(Gc<TypeRef>),
-    Type(Gc<Type>),
-    Slice(GcSlice<Type>),
-    Fields(GcSlice<(ArcStr, Type, WrittenAt)>),
-    Map(Gc<MapType>),
-    Fn(Gc<FnType>),
+    Ref(TypArc<TypeRef>),
+    Type(TypArc<Type>),
+    Slice(TypSlice<Type>),
+    Fields(TypSlice<(ArcStr, Type, WrittenAt)>),
+    Map(TypArc<MapType>),
+    Fn(TypArc<FnType>),
 }
 
 /// Per-walk memoized structural fingerprint consistent with `Type::eq` and
@@ -504,14 +504,14 @@ pub(crate) struct TypeFp {
 
 impl TypeFp {
     /// Structural fingerprint of `tr` and whether its parameters are TVar-free.
-    pub(crate) fn fp_ref(&mut self, tr: &Gc<TypeRef>) -> (u64, bool) {
+    pub(crate) fn fp_ref(&mut self, tr: &TypArc<TypeRef>) -> (u64, bool) {
         self.fp_ref_in(tr, None)
     }
 
     /// Structural fingerprint of `tr`, peeking open cells in `env` when provided.
     pub(crate) fn fp_ref_in(
         &mut self,
-        tr: &Gc<TypeRef>,
+        tr: &TypArc<TypeRef>,
         env: Option<&crate::env::Env>,
     ) -> (u64, bool) {
         let target = tr.peek_target_id(env);
@@ -525,7 +525,7 @@ impl TypeFp {
             0usize.hash(&mut h);
             return (h.finish(), true);
         }
-        let ptr = Gc::as_ptr(tr) as usize;
+        let ptr = TypArc::as_ptr(tr) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
@@ -545,13 +545,13 @@ impl TypeFp {
         (fp, closed)
     }
 
-    pub(crate) fn fp_slice(&mut self, ts: &GcSlice<Type>) -> (u64, bool) {
+    pub(crate) fn fp_slice(&mut self, ts: &TypSlice<Type>) -> (u64, bool) {
         self.fp_slice_in(ts, None)
     }
 
     fn fp_slice_in(
         &mut self,
-        ts: &GcSlice<Type>,
+        ts: &TypSlice<Type>,
         env: Option<&crate::env::Env>,
     ) -> (u64, bool) {
         if ts.is_empty() {
@@ -576,8 +576,8 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_one(&mut self, t: &Gc<Type>, env: Option<&crate::env::Env>) -> (u64, bool) {
-        let ptr = Gc::as_ptr(t) as usize;
+    fn fp_one(&mut self, t: &TypArc<Type>, env: Option<&crate::env::Env>) -> (u64, bool) {
+        let ptr = TypArc::as_ptr(t) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
@@ -590,7 +590,7 @@ impl TypeFp {
 
     fn fp_fields(
         &mut self,
-        fs: &GcSlice<(ArcStr, Type, WrittenAt)>,
+        fs: &TypSlice<(ArcStr, Type, WrittenAt)>,
         env: Option<&crate::env::Env>,
     ) -> (u64, bool) {
         if fs.is_empty() {
@@ -616,8 +616,12 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_map(&mut self, m: &Gc<MapType>, env: Option<&crate::env::Env>) -> (u64, bool) {
-        let ptr = Gc::as_ptr(m) as usize;
+    fn fp_map(
+        &mut self,
+        m: &TypArc<MapType>,
+        env: Option<&crate::env::Env>,
+    ) -> (u64, bool) {
+        let ptr = TypArc::as_ptr(m) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
@@ -634,8 +638,12 @@ impl TypeFp {
         (fp, closed)
     }
 
-    fn fp_fn(&mut self, ft: &Gc<FnType>, env: Option<&crate::env::Env>) -> (u64, bool) {
-        let ptr = Gc::as_ptr(ft) as usize;
+    fn fp_fn(
+        &mut self,
+        ft: &TypArc<FnType>,
+        env: Option<&crate::env::Env>,
+    ) -> (u64, bool) {
+        let ptr = TypArc::as_ptr(ft) as usize;
         if let Some(&(_, fp, closed)) = self.memo.as_ref().and_then(|m| m.get(&ptr)) {
             return (fp, closed);
         }
@@ -925,7 +933,7 @@ struct Freeze {
 /// open becomes a leaf and nothing else turns on the path, so a form
 /// holds wherever the same refs of those it met are open.
 struct Expansions {
-    key: Gc<TypeRef>,
+    key: TypArc<TypeRef>,
     frozen: SmallVec<[(RefSet, LPooled<AHashMap<RefSet, Type>>); 1]>,
 }
 
@@ -1021,7 +1029,7 @@ impl Freeze {
     fn expand(
         &self,
         fp: u64,
-        tr: &Gc<TypeRef>,
+        tr: &TypArc<TypeRef>,
         r: Option<usize>,
     ) -> Result<Type, FreezeError> {
         let expanded = tr.expand_cell().ok_or(FreezeError::Unresolved)?;
@@ -1074,18 +1082,18 @@ impl Freeze {
                 }
                 Type::Array(inner) => {
                     let inner = self.freeze(inner)?;
-                    Ok(Type::Array(Gc::new(inner)))
+                    Ok(Type::Array(TypArc::new(inner)))
                 }
                 Type::List(inner) => {
                     let inner =
                         self.freeze(inner).unwrap_or_else(|_| inner.resolve_tvars());
-                    Ok(Type::List(Gc::new(inner)))
+                    Ok(Type::List(TypArc::new(inner)))
                 }
                 Type::Tuple(elems) => {
                     let frozen: Result<LPooled<Vec<Type>>, FreezeError> =
                         elems.iter().map(|e| self.freeze(e)).collect();
                     let mut frozen = frozen?;
-                    Ok(Type::Tuple(GcSlice::from_iter(frozen.drain(..))))
+                    Ok(Type::Tuple(TypSlice::from_iter(frozen.drain(..))))
                 }
                 Type::Struct(fields) => {
                     let frozen: Result<
@@ -1096,7 +1104,7 @@ impl Freeze {
                         .map(|(n, ft, at)| self.freeze(ft).map(|t| (n.clone(), t, *at)))
                         .collect();
                     let mut frozen = frozen?;
-                    Ok(Type::Struct(GcSlice::from_iter(frozen.drain(..))))
+                    Ok(Type::Struct(TypSlice::from_iter(frozen.drain(..))))
                 }
                 Type::Variant(tag, payloads, at) => {
                     let frozen: Result<LPooled<Vec<Type>>, FreezeError> =
@@ -1104,7 +1112,7 @@ impl Freeze {
                     let mut frozen = frozen?;
                     Ok(Type::Variant(
                         tag.clone(),
-                        GcSlice::from_iter(frozen.drain(..)),
+                        TypSlice::from_iter(frozen.drain(..)),
                         *at,
                     ))
                 }
@@ -1119,7 +1127,7 @@ impl Freeze {
                             true => [frozen_succ, members[1].resolve_tvars()],
                             false => [members[0].resolve_tvars(), frozen_succ],
                         };
-                        return Ok(Type::Set(GcSlice::from_iter(both)));
+                        return Ok(Type::Set(TypSlice::from_iter(both)));
                     }
                     let variant =
                         |m: &Type| m.with_deref(|r| matches!(r, Some(Type::Variant(..))));
@@ -1147,7 +1155,7 @@ impl Freeze {
                             _ => frozen.push(m),
                         }
                     }
-                    let set = Type::Set(GcSlice::from_iter(frozen.drain(..)));
+                    let set = Type::Set(TypSlice::from_iter(frozen.drain(..)));
                     if !spliced {
                         return Ok(set);
                     }
@@ -1168,7 +1176,7 @@ impl Freeze {
                     }
                     Ok(Type::Abstract {
                         id: *id,
-                        params: GcSlice::from_iter(frozen.drain(..)),
+                        params: TypSlice::from_iter(frozen.drain(..)),
                     })
                 }
                 // An application the deref left is one it cannot fill: its
@@ -1187,8 +1195,8 @@ impl Freeze {
                                 tr.params.iter().map(|p| self.freeze(p)).collect();
                             let mut frozen = frozen?;
                             let outer = self.refs.borrow()[r].key.clone();
-                            Ok(Type::Ref(Gc::new(
-                                outer.with_params(GcSlice::from_iter(frozen.drain(..))),
+                            Ok(Type::Ref(TypArc::new(
+                                outer.with_params(TypSlice::from_iter(frozen.drain(..))),
                             )))
                         }
                         Some(r) if let Some(t) = self.memoized(r) => Ok(t),

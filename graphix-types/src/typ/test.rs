@@ -40,12 +40,12 @@ fn pair_dag(depth: usize, wrap_ref: bool) -> (Env, Type) {
             let r = TypeRef::synthetic(
                 ModPath::root(),
                 ModPath::from(["P"]),
-                GcSlice::from_iter([cur.clone(), cur]),
+                TypSlice::from_iter([cur.clone(), cur]),
             );
             let _ = r.resolve_in(&env);
-            Type::Ref(Gc::new(r))
+            Type::Ref(TypArc::new(r))
         } else {
-            Type::Tuple(GcSlice::from_iter([cur.clone(), cur]))
+            Type::Tuple(TypSlice::from_iter([cur.clone(), cur]))
         };
     }
     (env, cur)
@@ -127,10 +127,10 @@ fn readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags() {
     let tv = TVar::empty_named(literal!("x"));
     let mut cur = Type::TVar(tv.clone());
     for _ in 0..30 {
-        cur = Type::Tuple(GcSlice::from_iter([cur.clone(), cur]));
+        cur = Type::Tuple(TypSlice::from_iter([cur.clone(), cur]));
     }
     let ft = FnType {
-        args: GcSlice::from_iter([FnArgType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: Some(literal!("a")) },
             typ: cur.clone(),
         }]),
@@ -143,14 +143,14 @@ fn readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags() {
     let frozen = cur.frozen(&env);
     let _ = regular::key(&[dag]);
     let _ = regular::key(&[frozen]);
-    let _ = Type::Fn(Gc::new(ft)).read_off(&[]);
+    let _ = Type::Fn(TypArc::new(ft)).read_off(&[]);
 }
 
 #[test]
 fn take_row_refuses_cyclic_binding_unconditionally() {
     let tv = TVar::empty_named(literal!("f"));
-    let cyc = Type::Fn(Gc::new(FnType {
-        args: GcSlice::from_iter([FnArgType {
+    let cyc = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Labeled {
                 name: literal!("d"),
                 default: Some(DefaultType::Of(Type::TVar(tv.clone()))),
@@ -174,8 +174,8 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
     assert!(!sub::holds(&env, &poly, &mono).unwrap());
     let a = TVar::empty_generic(literal!("a"));
     let b = TVar::empty_generic(literal!("b"));
-    let inner_ret_a = Type::Fn(Gc::new(FnType {
-        args: GcSlice::from_iter([FnArgType {
+    let inner_ret_a = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: Some(literal!("x")) },
             typ: Type::TVar(b.clone()),
         }]),
@@ -184,8 +184,8 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
         quantifiers: Arc::from_iter([literal!("b")]),
         ..FnType::default()
     }));
-    let inner_ret_b = Type::Fn(Gc::new(FnType {
-        args: GcSlice::from_iter([FnArgType {
+    let inner_ret_b = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: Some(literal!("x")) },
             typ: Type::TVar(b.clone()),
         }]),
@@ -195,8 +195,8 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
         ..FnType::default()
     }));
     let mk_outer = |cb: Type| {
-        Type::Fn(Gc::new(FnType {
-            args: GcSlice::from_iter([FnArgType {
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
                 kind: FnArgKind::Positional { name: Some(literal!("f")) },
                 typ: cb,
             }]),
@@ -213,7 +213,7 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
 fn find_impl_defers_open_free_receiver() {
     let env = Env::default();
     let tid = CoreTrait::Eq.id();
-    let open = Type::Tuple(GcSlice::from_iter([
+    let open = Type::Tuple(TypSlice::from_iter([
         Type::Primitive(Typ::I64.into()),
         Type::TVar(TVar::empty_named(literal!("a"))),
     ]));

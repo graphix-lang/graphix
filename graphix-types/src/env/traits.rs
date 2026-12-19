@@ -1,6 +1,6 @@
 use super::{Env, Lexical, LoadToken, Map, in_scope, same_origin, scope_is_under};
 use crate::{
-    AddrSet, BindId, Gc, GcSlice, SourcePosition,
+    AddrSet, BindId, SourcePosition, TypArc, TypSlice,
     expr::{ModPath, Origin},
     reference::Lives,
     typ::{
@@ -99,7 +99,7 @@ pub struct TraitMethodDef {
     pub name: ArcStr,
     /// The declared signature with the receiver `self` constrained by
     /// the trait: `fn<self: Trait>(self, ..) -> T`.
-    pub typ: Gc<FnType>,
+    pub typ: TypArc<FnType>,
     /// Index of the `self` parameter in `typ.args`; `None` when `self` is
     /// only the result.
     pub self_index: Option<usize>,
@@ -118,7 +118,7 @@ pub struct TraitMethodDef {
 pub struct TraitMethodSig {
     pub name: ArcStr,
     pub pos: SourcePosition,
-    pub typ: Gc<FnType>,
+    pub typ: TypArc<FnType>,
     pub self_index: Option<usize>,
     pub requires: Arc<[ArcStr]>,
 }
@@ -854,7 +854,7 @@ impl Env {
     /// overlaps it.
     pub fn implements_type(&self, t: CoreTrait, id: AbstractId, params: &[Type]) -> bool {
         let target =
-            Type::Abstract { id, params: GcSlice::from_iter(params.iter().cloned()) };
+            Type::Abstract { id, params: TypSlice::from_iter(params.iter().cloned()) };
         if !target.has_free() {
             return self.find_impl(t.id(), &target).ok().flatten().is_some();
         }
@@ -868,7 +868,7 @@ impl Env {
     /// Whether the abstract type `id` at `params` has a `Cast`
     /// implementation. While `params` holds an open cell, admits if any
     /// `Cast` impl on `id` overlaps it.
-    pub fn casts_type(&self, id: AbstractId, params: &GcSlice<Type>) -> bool {
+    pub fn casts_type(&self, id: AbstractId, params: &TypSlice<Type>) -> bool {
         self.implements_type(CoreTrait::Cast, id, params)
     }
 
@@ -878,7 +878,7 @@ impl Env {
     pub fn written_as_representation_type(
         &self,
         id: AbstractId,
-        params: &GcSlice<Type>,
+        params: &TypSlice<Type>,
     ) -> bool {
         self.cast_impl_for(id, params)
             .is_some_and(|im| !im.methods.contains_key("to_value"))
@@ -890,7 +890,7 @@ impl Env {
     pub fn read_as_representation_type(
         &self,
         id: AbstractId,
-        params: &GcSlice<Type>,
+        params: &TypSlice<Type>,
     ) -> bool {
         self.cast_impl_for(id, params)
             .is_some_and(|im| !im.methods.contains_key("from_value"))
@@ -899,7 +899,7 @@ impl Env {
     fn cast_impl_for(
         &self,
         id: AbstractId,
-        params: &GcSlice<Type>,
+        params: &TypSlice<Type>,
     ) -> Option<Arc<ImplDef>> {
         let t = Type::Abstract { id, params: params.clone() };
         self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
@@ -913,7 +913,7 @@ impl Env {
         }
         const MAX_HOPS: usize = 64;
         let mut cur = t.clone();
-        let mut seen: SmallVec<[(TypeDefId, GcSlice<Type>); 4]> = SmallVec::new();
+        let mut seen: SmallVec<[(TypeDefId, TypSlice<Type>); 4]> = SmallVec::new();
         for _ in 0..MAX_HOPS {
             match cur {
                 Type::Abstract { id, .. } => return Some(id),

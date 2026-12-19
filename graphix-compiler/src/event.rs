@@ -1,6 +1,6 @@
 use crate::{
-    BindId, CustomBuiltinType, Gc, LambdaInstanceId, StaticHold, TagValue, branch, expr,
-    expr::ExprId, prune, seek, typ,
+    BindId, CustomBuiltinType, LambdaInstanceId, StaticHold, TagValue, TypArc, branch,
+    expr, expr::ExprId, prune, seek, typ,
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -410,7 +410,7 @@ impl Refs {
 pub struct BuiltinBindInfo {
     pub name: ArcStr,
     pub argspec: triomphe::Arc<[expr::Arg]>,
-    pub typ: Gc<typ::FnType>,
+    pub typ: TypArc<typ::FnType>,
 }
 
 /// One source binding's entry: every instance of it describes it alike,

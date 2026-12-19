@@ -2,7 +2,7 @@ use super::ref_key;
 #[cfg(test)]
 use super::{SHAPE_STEPS, WRITTEN_HOLDS};
 use crate::{
-    GcSlice, PrintFlag,
+    PrintFlag, TypSlice,
     env::Env,
     format_with_flags,
     stack::ensure_sufficient,
@@ -120,7 +120,7 @@ impl ShallowScrutinee {
         Some(if out.len() == 1 {
             out.pop().unwrap()
         } else {
-            Type::Set(GcSlice::from_iter(out.drain(..)))
+            Type::Set(TypSlice::from_iter(out.drain(..)))
         })
     }
 }
@@ -170,7 +170,7 @@ fn any_part(
                     [] => false,
                     [one] => any_part(one, env, seen, found),
                     many => {
-                        let u = Type::Set(GcSlice::from_iter(many.iter().cloned()));
+                        let u = Type::Set(TypSlice::from_iter(many.iter().cloned()));
                         any_part(&u, env, seen, found)
                     }
                 }
@@ -339,7 +339,7 @@ fn generic_holder_lower(tv: &TVar) -> Option<Type> {
     match lowers.as_slice() {
         [] => None,
         [one] => Some(one.clone()),
-        many => Some(Type::Set(GcSlice::from_iter(many.iter().cloned()))),
+        many => Some(Type::Set(TypSlice::from_iter(many.iter().cloned()))),
     }
 }
 
@@ -570,7 +570,7 @@ fn target_admits_abstract(
     seen: &mut Expanded<Type>,
     target: &Type,
     id: AbstractId,
-    params: &GcSlice<Type>,
+    params: &TypSlice<Type>,
 ) -> bool {
     ensure_sufficient(|| {
         walk(seen, ref_at(target), false, |seen| match rep_head(env, target).as_deref() {
@@ -1989,7 +1989,7 @@ impl Type {
 pub(super) fn reference_rep(
     env: &Env,
     id: AbstractId,
-    params: &GcSlice<Type>,
+    params: &TypSlice<Type>,
     kind: CoreTrait,
 ) -> Option<Type> {
     if env.implements_type(kind, id, params) {

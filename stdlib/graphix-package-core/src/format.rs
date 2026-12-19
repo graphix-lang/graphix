@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::{
-    CompileCtx, ExecCtx, GcSlice, Node, Scope,
+    CompileCtx, ExecCtx, Node, Scope, TypSlice,
     effects::Effect,
     env::Env,
     errf,
@@ -59,7 +59,7 @@ fn without_errors(t: &Type) -> Option<Type> {
                 (None, _) => None,
                 (Some(one), None) => Some(one),
                 (Some(a), Some(b)) => {
-                    Some(Type::Set(GcSlice::from_iter([a, b].into_iter().chain(kept))))
+                    Some(Type::Set(TypSlice::from_iter([a, b].into_iter().chain(kept))))
                 }
             }
         }
@@ -487,7 +487,7 @@ fn data_of(env: &Env, v: &Value, depth: usize) -> Result<(Option<Type>, Value)> 
 /// The form the data of a text's abstract value of type `id` at `params` is
 /// written in: as its reader reads it, text where it reads the representation,
 /// else data, which `from_value` casts.
-fn form_inside(env: &Env, id: AbstractId, params: &GcSlice<Type>) -> Form {
+fn form_inside(env: &Env, id: AbstractId, params: &TypSlice<Type>) -> Form {
     match env.read_as_representation_type(id, params) {
         true => Form::Text,
         false => Form::Data,

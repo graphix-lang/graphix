@@ -11,8 +11,8 @@ use super::{
     ranges, read_source, woken_slots,
 };
 use crate::{
-    ApplyView, BindId, CompileCtx, ExecCtx, Gc, Node, NodeView, ParMode, PruneMode, Refs,
-    Scope, Tag, TagValue, Update, View,
+    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, ParMode, PruneMode, Refs,
+    Scope, Tag, TagValue, TypArc, Update, View,
     cost::{self, Parts, SlotPlan, SlotSite},
     dbgenv::gxdbg_slot,
     expr::{Expr, ExprId},
@@ -308,7 +308,7 @@ impl<C: MapCollection> MapQ<C> {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {

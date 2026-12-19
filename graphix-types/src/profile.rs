@@ -1,5 +1,5 @@
 use crate::{
-    Gc, LambdaId, LambdaInstanceId,
+    LambdaId, LambdaInstanceId, TypArc,
     dbgenv::{graphix_profile, graphix_profile_instances},
     expr::{Expr, ModPath},
     typ::{FnType, Type},
@@ -74,7 +74,7 @@ struct Instance {
 #[derive(Default)]
 struct Census {
     instances: LPooled<IntMap<LambdaInstanceId, Instance>>,
-    signatures: LPooled<AHashMap<Gc<FnType>, usize>>,
+    signatures: LPooled<AHashMap<TypArc<FnType>, usize>>,
     callbacks: LPooled<AHashMap<u64, usize>>,
     /// The instances whose check or elaboration is running, innermost
     /// last.
@@ -209,7 +209,7 @@ struct TaskCosts {
     /// in its own interning.
     census: Option<(
         Vec<(LambdaInstanceId, Instance)>,
-        Vec<(Gc<FnType>, usize)>,
+        Vec<(TypArc<FnType>, usize)>,
         Vec<(u64, usize)>,
     )>,
 }
@@ -440,7 +440,7 @@ pub fn instance_signature(
         return;
     }
     let Some(_p) = phase(Phase::InstanceCensus) else { return };
-    let typ = Gc::new(typ.resolve_tvars());
+    let typ = TypArc::new(typ.resolve_tvars());
     let closed = Type::Fn(typ.clone()).tvar_free();
     PROFILE.with_borrow_mut(|p| {
         let c = p.census.as_mut().unwrap();

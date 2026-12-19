@@ -14,7 +14,6 @@ pub(crate) mod dbgenv;
 pub mod env;
 pub mod eval_pool;
 pub mod expr;
-pub mod gc;
 pub mod ide;
 pub mod image;
 pub mod list;
@@ -28,8 +27,8 @@ pub mod stack;
 pub mod tracked;
 pub mod typ;
 
-pub use gc::{Gc, GcSlice};
 pub use stack::set_stack_budget;
+pub use typ::{HasTypeFlags, TypArc, TypSlice, TypeFlags};
 
 use ahash::AHashMap;
 use arcstr::ArcStr;

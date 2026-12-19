@@ -432,14 +432,14 @@ mod tests {
         let b =
             SchemeGraph::seal_declared(&Type::TVar(TVar::empty_generic(literal!("a"))));
         let tuple = |var: &Type| {
-            Type::Tuple(GcSlice::from_iter([
+            Type::Tuple(TypSlice::from_iter([
                 Type::Primitive(Typ::I64.into()),
                 var.clone(),
             ]))
         };
         let (t1, t2) = (tuple(&a), tuple(&a));
         let other = tuple(&b);
-        assert!(!GcSlice::ptr_eq(
+        assert!(!TypSlice::ptr_eq(
             match &t1 {
                 Type::Tuple(x) => x,
                 _ => unreachable!(),
@@ -465,8 +465,8 @@ mod tests {
             else {
                 panic!("{d1:?} {d2:?} {d3:?}")
             };
-            assert!(GcSlice::ptr_eq(x1, x2), "equal types decode to one value");
-            assert!(!GcSlice::ptr_eq(x1, x3));
+            assert!(TypSlice::ptr_eq(x1, x2), "equal types decode to one value");
+            assert!(!TypSlice::ptr_eq(x1, x3));
             let (Type::Scheme(s1), Type::Scheme(s3)) = (&x1[1], &x3[1]) else { panic!() };
             assert!(!s1.same_scheme(s3), "a different scheme graph is a different type");
         });
@@ -602,11 +602,11 @@ mod decode_tests {
         use crate::typ::SchemeGraph;
         let a = TVar::empty_generic(literal!("a"));
         let b = TVar::empty_generic(literal!("b"));
-        let tup = Type::Tuple(GcSlice::from_iter([
+        let tup = Type::Tuple(TypSlice::from_iter([
             Type::TVar(a.clone()),
             Type::TVar(b.clone()),
         ]));
-        let raw = Type::Set(GcSlice::from_iter([Type::Primitive(Typ::I64.into()), tup]));
+        let raw = Type::Set(TypSlice::from_iter([Type::Primitive(Typ::I64.into()), tup]));
         a.add_cell_constraint(raw.clone());
         b.add_cell_constraint(raw.clone());
         let t = SchemeGraph::seal_declared(&raw);
@@ -725,10 +725,10 @@ mod decode_tests {
         let core = ModPath::from(["core"]);
         env.lexical.modules.insert_cow(core.clone());
         let param = literal!("a");
-        let body = Type::Struct(GcSlice::from_iter([
+        let body = Type::Struct(TypSlice::from_iter([
             (
                 literal!("cause"),
-                Type::Set(GcSlice::from_iter([
+                Type::Set(TypSlice::from_iter([
                     Type::err_chain(Type::Param(param.clone())),
                     Type::Primitive(netidx_value::Typ::Null.into()),
                 ])),
@@ -750,7 +750,7 @@ mod decode_tests {
         .unwrap();
         let chain_a = Type::err_chain(Type::Variant(
             literal!("A"),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             WrittenAt::default(),
         ));
         let _ = chain_a.lookup_ref(&env).unwrap();
@@ -781,7 +781,7 @@ mod decode_tests {
                     &back_env,
                     &Type::Variant(
                         literal!("B"),
-                        GcSlice::from_iter([]),
+                        TypSlice::from_iter([]),
                         WrittenAt::default(),
                     ),
                     &Type::TVar(b_var),
@@ -1041,11 +1041,11 @@ mod decode_tests {
 
         let a = TVar::empty_generic(literal!("a"));
         let b = TVar::empty_generic(literal!("b"));
-        b.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
+        b.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(a.clone()))));
         a.generalize();
         b.generalize();
         let a2 = a.renamed(literal!("a2"));
-        let orig = SchemeGraph::seal_declared(&Type::Tuple(GcSlice::from_iter([
+        let orig = SchemeGraph::seal_declared(&Type::Tuple(TypSlice::from_iter([
             Type::TVar(a),
             Type::TVar(a2),
             Type::TVar(b),

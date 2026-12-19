@@ -3,7 +3,7 @@ use super::{
     gate::capture_names,
 };
 use crate::{
-    AddrSet, BindId, CompileCtx, Gc, Node, NodeView,
+    AddrSet, BindId, CompileCtx, Node, NodeView, TypArc,
     effects::LambdaFacts,
     env::{Env, Lexical},
     expr::{Arg, At, Expr, ExprId, ExprKind, LambdaBody, ModPath},
@@ -36,9 +36,9 @@ use triomphe::Arc;
 /// top-level instance signature (zero open cells, no trait bounds in `def`).
 #[derive(Debug)]
 pub(super) struct GroundInstance {
-    signature: Gc<FnType>,
+    signature: TypArc<FnType>,
     own: AHashMap<usize, Type>,
-    ftypes: AHashMap<ExprId, Gc<FnType>>,
+    ftypes: AHashMap<ExprId, TypArc<FnType>>,
 }
 
 /// What a definition's check settled, by the expression id of each node
@@ -50,7 +50,7 @@ pub struct DefTable {
     discriminants: Mutex<AHashMap<ExprId, Option<Arc<ArmDiscriminants>>>>,
     ground: Mutex<Option<SArc<GroundInstance>>>,
     pub(super) types: AHashMap<ExprId, Type>,
-    pub(super) ftypes: AHashMap<ExprId, Gc<FnType>>,
+    pub(super) ftypes: AHashMap<ExprId, TypArc<FnType>>,
     /// What a node derives beside its own type, in the order the node
     /// lists it: a select's arm predicates and pattern binds, a catch's
     /// error binds, what a `?` or `$` strips.
@@ -172,7 +172,7 @@ impl OuterKnown {
     fn zonk(&self, memo: &mut ZonkMemo) -> Option<Self> {
         let Self::Live(known) = self else { return None };
         let known = known.lock();
-        let types: AHashMap<usize, Type> = known
+        let mut types: AHashMap<usize, Type> = known
             .cells
             .iter()
             .filter_map(|(&addr, tv)| {
@@ -195,11 +195,18 @@ impl OuterKnown {
                 hops += 1;
             }
             let nr = match memo.zonk_scheme_graph(&cur.graph) {
-                Some(graph) => crate::typ::SchemeRemap {
-                    graph,
-                    offset: cur.offset,
-                    slots: cur.slots,
-                },
+                Some(graph) => {
+                    for i in 0..cur.graph.len() as u32 {
+                        if let Some(t) = types.get(&cur.graph.slot_addr(i)).cloned() {
+                            types.entry(graph.slot_addr(i)).or_insert(t);
+                        }
+                    }
+                    crate::typ::SchemeRemap {
+                        graph,
+                        offset: cur.offset,
+                        slots: cur.slots,
+                    }
+                }
                 None => cur,
             };
             if !nr.is_identity_key(k) {
@@ -266,7 +273,7 @@ fn for_taken_apart(formals: &[StructPatternNode], f: &mut impl FnMut(BindId)) {
 impl DefTable {
     fn with(
         types: AHashMap<ExprId, Type>,
-        ftypes: AHashMap<ExprId, Gc<FnType>>,
+        ftypes: AHashMap<ExprId, TypArc<FnType>>,
         aux: AHashMap<ExprId, Box<[Type]>>,
         formals: Box<[Type]>,
         lambdas: AHashMap<ExprId, SArc<DefTable>>,
@@ -398,7 +405,7 @@ impl DefTable {
         for ft in self.ftypes.values_mut() {
             if let Some(u) = ft.unskolemize_memo(group_id, replacement, graphs, &mut memo)
             {
-                *ft = Gc::new(u);
+                *ft = TypArc::new(u);
             }
         }
         for ts in self.aux.values_mut() {
@@ -508,14 +515,14 @@ impl DefTable {
                 None => (*k, t.clone()),
             })
             .collect();
-        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+        let ftypes: AHashMap<ExprId, TypArc<FnType>> = self
             .ftypes
             .iter()
             .map(|(k, ft)| {
                 match ft.unskolemize_memo(group_id, replacement, graphs, memo) {
                     Some(u) => {
                         changed = true;
-                        (*k, Gc::new(u))
+                        (*k, TypArc::new(u))
                     }
                     None => (*k, ft.clone()),
                 }
@@ -636,7 +643,7 @@ impl DefTable {
         }
         for ft in self.ftypes.values_mut() {
             if let Some(u) = ft.seal_with_memo(map, graphs, &mut memo) {
-                *ft = Gc::new(u);
+                *ft = TypArc::new(u);
             }
         }
         for ts in self.aux.values_mut() {
@@ -681,13 +688,13 @@ impl DefTable {
                 None => (*k, t.clone()),
             })
             .collect();
-        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+        let ftypes: AHashMap<ExprId, TypArc<FnType>> = self
             .ftypes
             .iter()
             .map(|(k, ft)| match ft.zonk_with(memo) {
                 Some(u) => {
                     changed = true;
-                    (*k, Gc::new(u))
+                    (*k, TypArc::new(u))
                 }
                 None => (*k, ft.clone()),
             })
@@ -814,13 +821,13 @@ impl DefTable {
                 None => (*k, t.clone()),
             })
             .collect();
-        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+        let ftypes: AHashMap<ExprId, TypArc<FnType>> = self
             .ftypes
             .iter()
             .map(|(k, ft)| match ft.seal_with_memo(map, graphs, memo) {
                 Some(u) => {
                     changed = true;
-                    (*k, Gc::new(u))
+                    (*k, TypArc::new(u))
                 }
                 None => (*k, ft.clone()),
             })
@@ -1022,6 +1029,38 @@ impl DefTable {
         self.typedefs.extend(defs.drain().map(|(_, r)| r));
     }
 
+    /// Specialize `sig` and `tables.table` together through `tables.outer`
+    /// under one `KnownMap` and one `ZonkMemo` so both share the exact same
+    /// `SchemeGraph` instances when written to an image.
+    pub(crate) fn imaged_with_sig(
+        sig: &TypArc<FnType>,
+        tables: &Tables,
+    ) -> (TypArc<FnType>, SArc<DefTable>) {
+        match &tables.outer {
+            None => (sig.clone(), tables.table.clone()),
+            Some(outer) => bounds::scoped(|| {
+                let mut map = outer.materialize();
+                let sig_ty = Type::Fn(sig.clone());
+                let spec_sig = match &if bounds::scheme(&sig_ty) {
+                    bounds::specialize_with(&sig_ty, &mut map.cells, &mut map.schemes)
+                } else {
+                    sig_ty.rename_with(&map.cells)
+                } {
+                    Type::Fn(ft) => ft.clone(),
+                    _ => unreachable!("specializing a function type"),
+                };
+                let spec_tbl = tables.table.specialized(&mut map);
+                let mut memo = ZonkMemo::input_end();
+                let z_sig = match spec_sig.zonk_with(&mut memo) {
+                    Some(ft) => TypArc::new(ft),
+                    None => spec_sig,
+                };
+                let z_tbl = SArc::new(spec_tbl.zonk_cow(&mut memo).unwrap_or(spec_tbl));
+                (z_sig, z_tbl)
+            }),
+        }
+    }
+
     /// The table an image carries for `tables`: a lambda an instance
     /// defined has its rows specialized through the enclosing instance's map
     /// already, as its instances read them.
@@ -1046,7 +1085,7 @@ impl DefTable {
                     t.rename_with(&known.cells)
                 }
             };
-            let spec_ft = |ft: &Gc<FnType>, known: &mut KnownMap| {
+            let spec_ft = |ft: &TypArc<FnType>, known: &mut KnownMap| {
                 let t = Type::Fn(ft.clone());
                 match &spec_t(&t, known) {
                     Type::Fn(ft) => ft.clone(),
@@ -1210,7 +1249,7 @@ impl DefTable {
                         for _ in 0..n {
                             ftypes.insert(
                                 ExprId::decode(sub)?,
-                                Gc::new(FnType::decode(sub)?),
+                                TypArc::new(FnType::decode(sub)?),
                             );
                         }
                         let n = image::count_decode(sub)?;
@@ -1290,18 +1329,18 @@ impl DefTable {
 /// table reference so cycle-0 `Lambda::update` does not force uncalled
 /// definitions to decode their `DefTable`.
 pub(crate) fn tables_encode(
-    tables: Option<&Tables>,
+    tables: Option<(&Tables, &SArc<DefTable>)>,
     buf: &mut impl BufMut,
 ) -> Result<(), PackError> {
     match tables {
         None => Ok(buf.put_u8(0)),
-        Some(t) => {
+        Some((t, imaged)) => {
             buf.put_u8(1);
             encode_varint(t.table.captures.len() as u64, buf);
             for capture in &t.table.captures {
                 capture.encode(buf)?;
             }
-            DefTable::image_encode(&DefTable::imaged(t), buf)
+            DefTable::image_encode(imaged, buf)
         }
     }
 }
@@ -1418,8 +1457,8 @@ pub struct InstanceTypes {
 /// when the instance's signature does not hold the definition's.
 fn instance_cells(
     ctx: &CompileCtx,
-    def: &Gc<FnType>,
-    instance: &Gc<FnType>,
+    def: &TypArc<FnType>,
+    instance: &TypArc<FnType>,
     leaves: &[ArcStr],
 ) -> Option<AHashMap<usize, TVar>> {
     let def = Type::Fn(def.clone());
@@ -1540,7 +1579,7 @@ impl InstanceTypes {
             Some(tables) if tables.table.types.contains_key(&root) => {
                 let own = site
                     .and_then(|site| {
-                        let site = Gc::new(site.clone());
+                        let site = TypArc::new(site.clone());
                         instance_cells(ctx, def.sig(), &site, std::slice::from_ref(name))
                     })
                     .unwrap_or_default();
@@ -1558,8 +1597,8 @@ impl InstanceTypes {
     pub(super) fn new(
         ctx: &CompileCtx,
         tables: Tables,
-        def: &Gc<FnType>,
-        instance: &Gc<FnType>,
+        def: &TypArc<FnType>,
+        instance: &TypArc<FnType>,
     ) -> Option<Self> {
         if tables.outer.is_none() && cacheable_ground_signature(&ctx.env, instance) {
             let hit = tables
@@ -1608,7 +1647,7 @@ impl InstanceTypes {
                         &mut tmp_schemes,
                     ) {
                         let resolved = match inst.resolve_tvars_opt() {
-                            Some(r) => Gc::new(r),
+                            Some(r) => TypArc::new(r),
                             None => inst.clone(),
                         };
                         if !resolved.has_unbound() {
@@ -1621,7 +1660,7 @@ impl InstanceTypes {
                     .map(|(&k, v)| (k, Type::TVar(v.clone()).resolve_tvars()))
                     .collect();
                 let g = SArc::new(GroundInstance {
-                    signature: Gc::new(instance.resolve_tvars()),
+                    signature: TypArc::new(instance.resolve_tvars()),
                     own: own_types,
                     ftypes,
                 });
@@ -1643,7 +1682,7 @@ impl InstanceTypes {
     /// another).
     pub(super) fn copied(
         table: &SArc<DefTables>,
-        def: &Gc<FnType>,
+        def: &TypArc<FnType>,
         copies: &AHashMap<usize, Type>,
     ) -> Option<Self> {
         let tables = table.get()?;
@@ -1817,7 +1856,7 @@ impl InstanceTypes {
     }
 
     /// The signature the definition's check settled for the call at `id`.
-    pub(crate) fn ftype(&mut self, id: ExprId) -> Option<Gc<FnType>> {
+    pub(crate) fn ftype(&mut self, id: ExprId) -> Option<TypArc<FnType>> {
         if let Some(ft) = self.ground.as_ref().and_then(|g| g.ftypes.get(&id)) {
             return Some(ft.clone());
         }
@@ -1827,7 +1866,7 @@ impl InstanceTypes {
         let KnownMap { cells, schemes } = &mut *known;
         match &bounds::instantiate_through_with(&t, current_level(), cells, schemes) {
             Type::Fn(ft) => Some(match ft.resolve_tvars_opt() {
-                Some(r) => Gc::new(r),
+                Some(r) => TypArc::new(r),
                 None => ft.clone(),
             }),
             t => unreachable!("a signature's instance is {t}"),

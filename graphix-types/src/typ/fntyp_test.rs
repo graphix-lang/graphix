@@ -1,5 +1,5 @@
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     expr::parser::parse_fn_type,
     typ::{FnArgKind, FnArgType, FnType, TVar, Type},
 };
@@ -34,7 +34,7 @@ fn an_inlined_binding_captures_no_quantifier() {
             Type::TVar(p) => p.clone(),
             t => panic!("{t}"),
         };
-        p.bind(Type::Array(Gc::new(Type::TVar(TVar::empty_named("a".into())))));
+        p.bind(Type::Array(TypArc::new(Type::TVar(TVar::empty_named("a".into())))));
         [
             ("instantiate_owned", ft.instantiate_owned(&mut AHashMap::default())),
             ("rename_with", ft.rename_with(&AHashMap::default())),
@@ -186,7 +186,7 @@ fn of(tv: &TVar) -> Type {
 }
 
 fn array(t: Type) -> Type {
-    Type::Array(Gc::new(t))
+    Type::Array(TypArc::new(t))
 }
 
 fn written(src: &str) -> Type {
@@ -202,7 +202,7 @@ fn sig(bounds: &[(&TVar, Type)], args: &[(&str, Type)], rtype: Type) -> Type {
         typ: typ.clone(),
     });
     let ft = FnType {
-        args: GcSlice::from_iter(args),
+        args: TypSlice::from_iter(args),
         rtype,
         throws: Type::Bottom,
         ..FnType::default()
@@ -445,7 +445,7 @@ fn cells_by_depth(t: &Type) -> Vec<(String, usize, usize)> {
 // one cell, at every depth.
 #[test]
 fn a_nest_names_each_variable_once() {
-    let t = Type::Fn(Gc::new(
+    let t = Type::Fn(TypArc::new(
         parse_fn_type(&nested_naming_a_variable(6))
             .unwrap()
             .scope_refs(&crate::expr::ModPath::root()),
@@ -674,7 +674,7 @@ fn polymorphic_sig_preserves_tvar_names() {
     let ft = parse_fn_type("fn(a: Array<'a>, @args: 'a) -> Array<'a>").unwrap();
     let folded = ft.name_auto_variables(&[]);
     let resolved = folded.resolve_tvars();
-    let s = format!("{}", crate::typ::Type::Fn(Gc::new(resolved)));
+    let s = format!("{}", crate::typ::Type::Fn(TypArc::new(resolved)));
     assert!(s.contains("'a"), "named tvar 'a should survive pretty-printing, got: {s}");
     assert!(!s.contains("'_"), "auto tvars should not leak into pretty output, got: {s}");
 }
@@ -685,7 +685,7 @@ fn unbound_auto_throws_is_hidden() {
     let ft = parse_fn_type("fn(a: Array<'a>) -> i64").unwrap();
     let folded = ft.name_auto_variables(&[]);
     let resolved = folded.resolve_tvars();
-    let s = format!("{}", crate::typ::Type::Fn(Gc::new(resolved)));
+    let s = format!("{}", crate::typ::Type::Fn(TypArc::new(resolved)));
     assert!(!s.contains("throws"), "unbound auto throws should not appear, got: {s}");
 }
 
@@ -694,7 +694,7 @@ fn unbound_auto_throws_is_hidden() {
 #[test]
 fn explicit_throws_always_shown() {
     let ft = parse_fn_type("fn(x: 'a) -> 'a throws `Boom").unwrap();
-    let s = format!("{}", crate::typ::Type::Fn(Gc::new(ft)));
+    let s = format!("{}", crate::typ::Type::Fn(TypArc::new(ft)));
     assert!(s.contains("throws"), "explicit throws should be shown, got: {s}");
     assert!(s.contains("`Boom"), "throws variant should be printed, got: {s}");
 }
@@ -708,10 +708,10 @@ fn unnamed_positional_fn_types_round_trip() {
         "fn(x: 'a, f: fn('a) -> 'b) -> 'b",
     ] {
         let ft = parse_fn_type(src).unwrap();
-        let printed = format!("{}", crate::typ::Type::Fn(Gc::new(ft)));
+        let printed = format!("{}", crate::typ::Type::Fn(TypArc::new(ft)));
         assert_eq!(printed, src);
         let reparsed = parse_fn_type(&printed).unwrap();
-        assert_eq!(format!("{}", crate::typ::Type::Fn(Gc::new(reparsed))), printed);
+        assert_eq!(format!("{}", crate::typ::Type::Fn(TypArc::new(reparsed))), printed);
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     expr::{ModPath, parser::parse_type},
     typ::{AbstractId, CastInput, FnType, Mutability, TVar, Type, Unnamed},
@@ -170,10 +170,10 @@ fn shallow_discriminant_walks_a_shared_dag_once() {
     let n = 20;
     let mut t = parse_type("i64").unwrap();
     for _ in 0..n {
-        t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
+        t = Type::Tuple(TypSlice::from_iter([t.clone(), t]));
     }
     let scrutinee =
-        Type::Set(GcSlice::from_iter([parse_type("null").unwrap(), t.clone()]));
+        Type::Set(TypSlice::from_iter([parse_type("null").unwrap(), t.clone()]));
     super::SHAPE_STEPS.with(|s| s.set(0));
     assert!(t.shallow_discriminant(&Env::default(), &scrutinee).is_some());
     let steps = super::SHAPE_STEPS.with(|s| s.get());
@@ -263,7 +263,7 @@ fn a_form_walk_keys_a_shared_side_by_its_nodes() {
     let (env, r) = typed(&[("R", "[(R, R), `Z]")], "R");
     let mut t = parsed(&env, "`Y");
     for _ in 0..64 {
-        t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
+        t = Type::Tuple(TypSlice::from_iter([t.clone(), t]));
     }
     assert!(r.rep_collision(&env, &t).is_none());
     assert!(t.rep_collision(&env, &r).is_none());
@@ -282,7 +282,7 @@ fn a_bound_that_collides_clears_no_pair_for_the_next_part() {
     let cell = Type::TVar(cell);
     let (x, y) = (parsed(&env, "X"), parsed(&env, "Y"));
     let tuple =
-        |a: &Type, b: &Type| Type::Tuple(GcSlice::from_iter([a.clone(), b.clone()]));
+        |a: &Type, b: &Type| Type::Tuple(TypSlice::from_iter([a.clone(), b.clone()]));
     assert!(cell.rep_collision_open(&env, &y).is_none());
     assert!(x.rep_collision_open(&env, &y).is_some());
     assert!(y.rep_collision_open(&env, &x).is_some());
@@ -652,8 +652,8 @@ fn shallow_discriminant_preserves_narrowed_composite_without_any() {
     let mut p = parsed(&env, "i64");
     let mut m = parsed(&env, "[i64, string]");
     for _ in 0..40 {
-        p = Type::Tuple(GcSlice::from_iter([p.clone(), p]));
-        m = Type::Tuple(GcSlice::from_iter([m.clone(), m]));
+        p = Type::Tuple(TypSlice::from_iter([p.clone(), p]));
+        m = Type::Tuple(TypSlice::from_iter([m.clone(), m]));
     }
     assert!(p.shallow_discriminant(&env, &m).is_some());
 }
@@ -686,7 +686,7 @@ fn shapes_collide_resolves_refs_flattens_sets_and_checks_map_error() {
     // Map and Error collisions.
     for ty in [
         parsed(&env, "[Map<string, i64>, Map<string, string>]"),
-        Type::Set(GcSlice::from_iter([
+        Type::Set(TypSlice::from_iter([
             parsed(&env, "Map<string, i64>"),
             Type::Primitive(Typ::Map.into()),
         ])),
@@ -714,25 +714,26 @@ fn rep_collision_distinguishes_unbound_tvars_in_byref_fn_and_rust_abstract() {
     let (env, _) = typed(&[], "null");
     let a = Type::TVar(TVar::empty_named(literal!("a")));
     let b = Type::TVar(TVar::empty_named(literal!("b")));
-    let ref_a = Type::ByRef(Mutability::Shared, Gc::new(a.clone()));
-    let ref_b = Type::ByRef(Mutability::Shared, Gc::new(b.clone()));
+    let ref_a = Type::ByRef(Mutability::Shared, TypArc::new(a.clone()));
+    let ref_b = Type::ByRef(Mutability::Shared, TypArc::new(b.clone()));
     assert!(ref_a.rep_collision(&env, &ref_b).is_some());
     assert!(ref_a.rep_collision(&env, &ref_a).is_none());
 
-    let mk_fn = |ret: Type| Type::Fn(Gc::new(FnType { rtype: ret, ..FnType::default() }));
+    let mk_fn =
+        |ret: Type| Type::Fn(TypArc::new(FnType { rtype: ret, ..FnType::default() }));
     let fn_a = mk_fn(a.clone());
     let fn_b = mk_fn(b.clone());
     assert!(fn_a.rep_collision(&env, &fn_b).is_some());
     assert!(fn_a.rep_collision(&env, &fn_a).is_none());
 
     let rust_id = AbstractId::of(&ModPath::from(["test"]), "RustHandle");
-    let abs_a = Type::Abstract { id: rust_id, params: GcSlice::from_iter([a]) };
-    let abs_b = Type::Abstract { id: rust_id, params: GcSlice::from_iter([b]) };
+    let abs_a = Type::Abstract { id: rust_id, params: TypSlice::from_iter([a]) };
+    let abs_b = Type::Abstract { id: rust_id, params: TypSlice::from_iter([b]) };
     assert!(abs_a.rep_collision(&env, &abs_b).is_some());
     assert!(abs_a.rep_collision(&env, &abs_a).is_none());
 
-    let abs_fn_a = Type::Abstract { id: rust_id, params: GcSlice::from_iter([fn_a]) };
-    let abs_fn_b = Type::Abstract { id: rust_id, params: GcSlice::from_iter([fn_b]) };
+    let abs_fn_a = Type::Abstract { id: rust_id, params: TypSlice::from_iter([fn_a]) };
+    let abs_fn_b = Type::Abstract { id: rust_id, params: TypSlice::from_iter([fn_b]) };
     assert!(abs_fn_a.rep_collision(&env, &abs_fn_b).is_some());
     assert!(abs_fn_a.rep_collision(&env, &abs_fn_a).is_none());
 }
@@ -760,18 +761,18 @@ fn is_a_rejects_bottom_and_strictly_checks_abstracts() {
     assert!(!Type::Bottom.is_a(&env, &Value::Null));
 
     let w_i64 =
-        Type::Abstract { id: wid, params: GcSlice::from_iter([parsed(&env, "i64")]) };
+        Type::Abstract { id: wid, params: TypSlice::from_iter([parsed(&env, "i64")]) };
     let w_str_val = crate::abstract_value::wrap(
         wid,
         literal!("W"),
-        GcSlice::from_iter([parsed(&env, "string")]),
+        TypSlice::from_iter([parsed(&env, "string")]),
         Value::String(literal!("s")),
     );
     assert!(!w_i64.is_a(&env, &w_str_val));
     let w_i64_val = crate::abstract_value::wrap(
         wid,
         literal!("W"),
-        GcSlice::from_iter([parsed(&env, "i64")]),
+        TypSlice::from_iter([parsed(&env, "i64")]),
         Value::I64(42),
     );
     assert!(w_i64.is_a(&env, &w_i64_val));
@@ -780,16 +781,19 @@ fn is_a_rejects_bottom_and_strictly_checks_abstracts() {
 #[test]
 fn rep_collision_expands_transparent_aliases_while_distinguishing_tvars() {
     let (env, _) = typed(&[("IntAlias", "i64")], "null");
-    let ref_alias = Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "IntAlias")));
-    let ref_i64 = Type::ByRef(Mutability::Shared, Gc::new(parsed(&env, "i64")));
+    let ref_alias =
+        Type::ByRef(Mutability::Shared, TypArc::new(parsed(&env, "IntAlias")));
+    let ref_i64 = Type::ByRef(Mutability::Shared, TypArc::new(parsed(&env, "i64")));
     assert!(ref_alias.rep_collision(&env, &ref_i64).is_none());
     let rust_id = AbstractId::of(&ModPath::from(["test"]), "RustHandle");
     let a_alias = Type::Abstract {
         id: rust_id,
-        params: GcSlice::from_iter([parsed(&env, "IntAlias")]),
+        params: TypSlice::from_iter([parsed(&env, "IntAlias")]),
     };
-    let a_i64 =
-        Type::Abstract { id: rust_id, params: GcSlice::from_iter([parsed(&env, "i64")]) };
+    let a_i64 = Type::Abstract {
+        id: rust_id,
+        params: TypSlice::from_iter([parsed(&env, "i64")]),
+    };
     assert!(a_alias.rep_collision(&env, &a_i64).is_none());
 }
 
@@ -799,7 +803,7 @@ fn compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites() {
     let (env, _) = typed(&[], "null");
     let mut dag = parsed(&env, "i64");
     for _ in 0..35 {
-        dag = Type::Tuple(GcSlice::from_iter([dag.clone(), dag]));
+        dag = Type::Tuple(TypSlice::from_iter([dag.clone(), dag]));
     }
     let t0 = Instant::now();
     assert!(!super::shape::shares_form(&env, &dag));
@@ -815,8 +819,8 @@ fn compared_ref_shares_form_and_shallow_linear_on_deep_dags_and_composites() {
     let mut p = parsed(&env, "i64");
     let mut s = parsed(&env, "[i64, string]");
     for _ in 0..250 {
-        p = Type::Tuple(GcSlice::from_iter([p]));
-        s = Type::Tuple(GcSlice::from_iter([s]));
+        p = Type::Tuple(TypSlice::from_iter([p]));
+        s = Type::Tuple(TypSlice::from_iter([s]));
     }
     assert!(p.shallow_discriminant(&env, &s).is_some());
 }
@@ -872,7 +876,7 @@ fn ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts() {
     let rust_id = AbstractId::of(&ModPath::from(["db"]), "Tree");
     let tree = Type::Abstract {
         id: rust_id,
-        params: GcSlice::from_iter([parsed(&env, "string"), parsed(&env, "i64")]),
+        params: TypSlice::from_iter([parsed(&env, "string"), parsed(&env, "i64")]),
     };
     assert!(tree.ref_over_any(&env, &Type::Any));
     let rigid = Type::Rigid(crate::typ::RigidRef::single(

@@ -572,7 +572,7 @@ pub struct CompileCtx {
     /// `LambdaId`s whose def-time body typecheck is in progress, mapped to
     /// their rigid-skolemized signature: a self-call inside such a body knots
     /// to that rigid signature (monomorphic recursion), not a freshening.
-    pub(crate) rec_defs: nohash::IntMap<LambdaId, crate::Gc<FnType>>,
+    pub(crate) rec_defs: nohash::IntMap<LambdaId, crate::TypArc<FnType>>,
     /// The parameter BindIds of the defs being body-checked, with their
     /// definition source and position: a call through one unifies against
     /// the param's own declared cells, so `f(v)` types as the def's rigid 'b.

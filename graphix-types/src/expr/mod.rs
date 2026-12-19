@@ -1,5 +1,5 @@
 use crate::{
-    Gc, PRINT_FLAGS, PrintFlag, SourcePosition,
+    PRINT_FLAGS, PrintFlag, SourcePosition, TypArc,
     expr::print::{PrettyBuf, PrettyDisplay},
     list, rep,
     typ::{FnType, Mutability, Type},
@@ -330,7 +330,7 @@ pub struct TraitMethod {
     /// `#[sync]`): definition assertions its bodies inherit.
     pub attrs: Arc<[Attr]>,
     pub name: Name,
-    pub typ: Gc<FnType>,
+    pub typ: TypArc<FnType>,
     /// Index of the positional `self` parameter in `typ.args` — the
     /// argument whose type selects the implementation at a call; `None`
     /// for a method whose `self` is only its result, which no call
@@ -1342,8 +1342,8 @@ impl Origin {
 /// every other, hashes to nothing and packs to nothing, so a type that
 /// holds one derives its own comparisons as if it did not. So
 /// `at == WrittenAt::NOWHERE` is always true: ask [`WrittenAt::get`].
-#[derive(Debug, Clone, Copy, crate::gc::Trace)]
-pub struct WrittenAt(#[trace(ignore)] pub SourcePosition);
+#[derive(Debug, Clone, Copy)]
+pub struct WrittenAt(pub SourcePosition);
 
 impl Default for WrittenAt {
     fn default() -> Self {

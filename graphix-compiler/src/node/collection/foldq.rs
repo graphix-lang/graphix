@@ -10,8 +10,8 @@ use super::{
     read_source, woken_slots,
 };
 use crate::{
-    BindId, CompileCtx, ExecCtx, Gc, Node, NodeView, Notify, Refs, Scope, Tag, TagValue,
-    Update, View,
+    BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, Tag, TagValue,
+    TypArc, Update, View,
     cost::ProbeSite,
     expr::{Expr, ExprId},
     fusion::emit::{
@@ -279,7 +279,7 @@ impl<C: MapCollection> FoldQ<C> {
         spec: Arc<Expr>,
         scope: &Scope,
         top_id: ExprId,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         args: &[StructPatternNode],
         prototype: ExprId,
     ) -> Result<Node> {

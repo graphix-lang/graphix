@@ -216,7 +216,7 @@ pub(crate) fn emit_builtin_call_node(
         SiteDispatch::Cast { target, source, check_keys } => {
             let fp = cx.const_ptr(KernelConst::Cast)?;
             let pair =
-                Type::Tuple(crate::GcSlice::from_iter([target.clone(), source.clone()]));
+                Type::Tuple(crate::TypSlice::from_iter([target.clone(), source.clone()]));
             let tp = cx.interned_type(&pair)?;
             let check_keys = cx.b.ins().iconst(types::I64, *check_keys as i64);
             cx.call_helper(

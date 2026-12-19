@@ -2,7 +2,7 @@
 //! input can reach, decided as the check decides a cell and marked settled.
 
 use crate::{
-    AddrSet, GcSlice,
+    AddrSet, TypSlice,
     env::Env,
     typ::{
         Bound, FnType, TVar, Type,
@@ -319,7 +319,7 @@ impl Type {
 
 /// The typedefs a walk is expanding, by key, with their parameters.
 #[derive(Default)]
-struct Expanding(SmallVec<[(super::TypeDefId, GcSlice<Type>); 4]>);
+struct Expanding(SmallVec<[(super::TypeDefId, TypSlice<Type>); 4]>);
 
 /// How a walk meets a reference to a typedef ([`Expanding::meets`]).
 enum Meeting {

@@ -8,7 +8,7 @@ use ahash::AHashSet;
 use arcstr::ArcStr;
 use compact_str::CompactString;
 use graphix_compiler::{
-    Gc,
+    TypArc,
     expr::{
         ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
         ModPath, Name, Pattern, SelectExpr, StructurePattern, WrittenAt, parser,
@@ -58,7 +58,7 @@ pub(super) fn same_form(
         let test = Pattern {
             type_predicate: Some(Type::ByRef(
                 Mutability::Shared,
-                Gc::new(t.resolve_tvars()),
+                TypArc::new(t.resolve_tvars()),
             )),
             structure_predicate: StructurePattern::Bind(Name::from(R)),
             guard: None,
@@ -159,7 +159,7 @@ pub(super) fn references(
         }
         // a referent whose uses decide its type: the annotation would decide it
         if pinned && computes && !open_init(types, stmts, si, x) && widens < cap {
-            let any = Type::ByRef(Mutability::Mut, Gc::new(Type::Any));
+            let any = Type::ByRef(Mutability::Mut, TypArc::new(Type::Any));
             let cand = rebind(Some(any), b.value.clone());
             // the reference is a `&mut Any` to whatever takes it, too
             let bound = earlier_let(stmts, si, x).map_or(si, |(j, _)| j);
@@ -609,7 +609,7 @@ fn paired<'a, 'b>(
 }
 
 /// A call's callee type, when the map shows a function.
-fn callee_type(types: &TypeMap, ap: &ApplyExpr) -> Option<Gc<FnType>> {
+fn callee_type(types: &TypeMap, ap: &ApplyExpr) -> Option<TypArc<FnType>> {
     types.of(&ap.function).first().and_then(|t| {
         t.with_deref(|d| match d {
             Some(Type::Fn(ft)) => Some(ft.clone()),

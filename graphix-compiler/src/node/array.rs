@@ -1,7 +1,7 @@
 use super::{WakeBit, compiler::compile, dense_gate, gather, list, produce_constant};
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Gc, GcSlice, Node, NodeView, Scope, TagValue, Update,
-    defetyp,
+    CFlag, CompileCtx, ExecCtx, Node, NodeView, Scope, TagValue, TypArc, TypSlice,
+    Update, defetyp,
     env::Env,
     err,
     expr::{Expr, ExprId},
@@ -92,7 +92,7 @@ impl ArrayRef {
             Type::Primitive(p) if *p == Typ::Bytes => Type::Primitive(Typ::U8.into()),
             _ => Type::empty_tvar(),
         };
-        let typ = Type::Set(GcSlice::from_iter([etyp.clone(), ERR.clone()]));
+        let typ = Type::Set(TypSlice::from_iter([etyp.clone(), ERR.clone()]));
         Ok(Self::with(spec, typ, etyp, source, i))
     }
 }
@@ -306,7 +306,7 @@ impl ArraySlice {
             .as_ref()
             .map(|e| compile(ctx, flags, (**e).clone(), scope, top_id))
             .transpose()?;
-        let typ = Type::Set(GcSlice::from_iter([source.typ().clone(), ERR.clone()]));
+        let typ = Type::Set(TypSlice::from_iter([source.typ().clone(), ERR.clone()]));
         Ok(Self::with(spec, typ, source, start, end))
     }
 }
@@ -421,7 +421,7 @@ impl SeqKind for ArrayKind {
     const LIST: bool = false;
 
     fn typ(elem: Type) -> Type {
-        Type::Array(Gc::new(elem))
+        Type::Array(TypArc::new(elem))
     }
 
     fn build(elems: impl ExactSizeIterator<Item = Value>) -> Value {
@@ -448,7 +448,7 @@ impl SeqKind for ListKind {
     const LIST: bool = true;
 
     fn typ(elem: Type) -> Type {
-        Type::List(Gc::new(elem))
+        Type::List(TypArc::new(elem))
     }
 
     fn build(elems: impl ExactSizeIterator<Item = Value>) -> Value {
@@ -608,7 +608,8 @@ impl ArrayRef {
         // whatever the source turns out to be gives the element: an array's,
         // or a byte
         let bytes = Type::Primitive(Typ::Bytes.into());
-        let indexed = bounds::union_of([Type::Array(Gc::new(self.etyp.clone())), bytes]);
+        let indexed =
+            bounds::union_of([Type::Array(TypArc::new(self.etyp.clone())), bytes]);
         wrap!(self, indexed.check_contains(&ctx.env, source_typ))?;
         let read = Use::Element { out: self.etyp.clone() };
         wrap!(self, super::solving(|s| s.watch(&ctx.env, source_typ, read)))?;
@@ -634,7 +635,7 @@ impl ArraySlice {
         let source_typ = self.source.typ();
         if check {
             let sliced = bounds::union_of([
-                Type::Array(Gc::new(Type::empty_tvar())),
+                Type::Array(TypArc::new(Type::empty_tvar())),
                 Type::Primitive(Typ::Bytes.into()),
             ]);
             wrap!(self, sliced.check_contains(&ctx.env, source_typ))?

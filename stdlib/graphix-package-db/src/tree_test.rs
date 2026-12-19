@@ -172,10 +172,10 @@ fn parse_meta_rejects_old_version() {
 
 #[test]
 fn stored_type_deep_40k_array_does_not_overflow_or_hang() {
-    use graphix_compiler::Gc;
+    use graphix_compiler::TypArc;
     let mut t = Type::Primitive(Typ::I64.into());
     for _ in 0..40_000 {
-        t = Type::Array(Gc::new(t));
+        t = Type::Array(TypArc::new(t));
     }
     let env = Env::default();
     let started = std::time::Instant::now();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Gc;
+use crate::TypArc;
 use arcstr::literal;
 
 #[test]
@@ -9,11 +9,12 @@ fn settle_input_settles_and_marks_reached_cells() {
     inner.set_level(Level::Top);
     let leaf = TVar::empty_named(literal!("a2"));
     leaf.set_level(Level::Top);
-    inner.write_cell(|c| c.lower.push(Type::Array(Gc::new(Type::TVar(leaf.clone())))));
+    inner
+        .write_cell(|c| c.lower.push(Type::Array(TypArc::new(Type::TVar(leaf.clone())))));
 
     let top = TVar::empty_named(literal!("w"));
     top.set_level(Level::Top);
-    top.write_cell(|c| c.lower.push(Type::Array(Gc::new(Type::TVar(inner.clone())))));
+    top.write_cell(|c| c.lower.push(Type::Array(TypArc::new(Type::TVar(inner.clone())))));
 
     let t = Type::TVar(top.clone());
     settle_input(&env, &[&t]).unwrap();
@@ -40,7 +41,7 @@ fn witness_copies_generic_cells_leaving_scheme_open() {
     gen1.set_level(Level::Generic);
     let top = TVar::empty_named(literal!("w"));
     top.set_level(Level::Top);
-    top.add_cell_constraint(Type::Array(Gc::new(Type::TVar(gen1.clone()))));
+    top.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(gen1.clone()))));
 
     let w = top.witness(&env).unwrap().unwrap();
     let Type::Array(ref elem) = w else {

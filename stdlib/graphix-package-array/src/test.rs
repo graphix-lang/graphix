@@ -104,7 +104,7 @@ run!(
 fn group_image_decode_rejects_bad_arity() -> Result<()> {
     use super::Group;
     use graphix_compiler::{
-        BuiltIn, Gc, Node, Scope,
+        BuiltIn, Node, Scope, TypArc,
         expr::{ExprId, parser::parse_fn_type},
         image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
         node::genn,
@@ -114,8 +114,8 @@ fn group_image_decode_rejects_bad_arity() -> Result<()> {
     use netidx_core::pack::PackError;
 
     let mut src = GXRt::new_state()?;
-    let fn1 = Gc::new(parse_fn_type("fn(n: i64) -> bool")?);
-    let fn2 = Gc::new(parse_fn_type("fn(n: i64, x: i64) -> bool")?);
+    let fn1 = TypArc::new(parse_fn_type("fn(n: i64) -> bool")?);
+    let fn2 = TypArc::new(parse_fn_type("fn(n: i64, x: i64) -> bool")?);
     let cb1 =
         genn::Callback::new(&mut src.cx, &Scope::root(), &fn1, &["n"], ExprId::new())?;
     let cb2 = genn::Callback::new(

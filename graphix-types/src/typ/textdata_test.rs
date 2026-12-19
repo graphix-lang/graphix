@@ -143,7 +143,7 @@ fn a_finite_chain_of_larger_arguments_is_judged() {
 fn shared_dag_walks_linearly() {
     let mut t = Type::Primitive(Typ::I64.into());
     for _ in 0..30 {
-        t = Type::Tuple(GcSlice::from_iter([t.clone(), t]));
+        t = Type::Tuple(TypSlice::from_iter([t.clone(), t]));
     }
     let env = Env::default();
     WALK_STEPS.with(|n| n.set(0));

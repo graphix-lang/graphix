@@ -5,7 +5,7 @@ use super::{
     isolated, known, known_mut, quantified, reads_type, shallow, uses, with,
 };
 use crate::{
-    Gc, GcSlice,
+    TypArc, TypSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -167,8 +167,8 @@ fn strip_unused_defaults(def: &Type, at: &Type, leaves: &[ArcStr]) -> Option<Typ
             },
         })
         .collect();
-    f.args = GcSlice::from_iter(args);
-    Some(Type::Fn(Gc::new(f)))
+    f.args = TypSlice::from_iter(args);
+    Some(Type::Fn(TypArc::new(f)))
 }
 
 /// [`instance`], copying the cells deeper than `above`.
@@ -422,8 +422,8 @@ impl Solving {
                     };
                     let rtype = self.extrude_in(env, &ft.rtype, pol, at, graphs)?;
                     let throws = self.extrude_in(env, &ft.throws, pol, at, graphs)?;
-                    Ok(Type::Fn(Gc::new(FnType {
-                        args: GcSlice::from_iter(args),
+                    Ok(Type::Fn(TypArc::new(FnType {
+                        args: TypSlice::from_iter(args),
                         vargs,
                         rtype,
                         throws,
@@ -435,7 +435,7 @@ impl Solving {
                 }
                 Type::ByRef(Mutability::Mut, x) => Ok(Type::ByRef(
                     Mutability::Mut,
-                    Gc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
+                    TypArc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
                 )),
                 Type::Abstract { id, params } => {
                     let mut out: SmallVec<[Type; 4]> =
@@ -443,11 +443,11 @@ impl Solving {
                     for p in params.iter() {
                         out.push(self.extrude_in(env, p, Polarity::Inv, at, graphs)?);
                     }
-                    Ok(Type::Abstract { id: *id, params: GcSlice::from_iter(out) })
+                    Ok(Type::Abstract { id: *id, params: TypSlice::from_iter(out) })
                 }
                 Type::App(c, x) => Ok(Type::App(
-                    Gc::new(self.extrude_in(env, c, Polarity::Inv, at, graphs)?),
-                    Gc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
+                    TypArc::new(self.extrude_in(env, c, Polarity::Inv, at, graphs)?),
+                    TypArc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
                 )),
                 Type::Ref(r) if !r.params.is_empty() => {
                     let def = r.resolve_peek(env);
@@ -483,7 +483,7 @@ impl Solving {
                         };
                         out.push(self.extrude_in(env, p, param_pol, at, graphs)?);
                     }
-                    Ok(Type::Ref(Gc::new(r.with_params(GcSlice::from_iter(out)))))
+                    Ok(Type::Ref(TypArc::new(r.with_params(TypSlice::from_iter(out)))))
                 }
                 other => {
                     let mut err: Option<anyhow::Error> = None;
@@ -587,7 +587,7 @@ impl Solving {
                         Left::Asked(asked) => {
                             let t = self
                                 .copy_with(&asked.0, None, above, at, copies, schemes);
-                            self.asked.push(Gc::new(Asked(
+                            self.asked.push(Arc::new(Asked(
                                 t,
                                 asked.1.clone(),
                                 asked.2.clone(),
@@ -684,7 +684,7 @@ impl Solving {
                                     )
                                 })
                                 .collect();
-                            self.asked.push(Gc::new(Asked(t, preds, name.clone())));
+                            self.asked.push(Arc::new(Asked(t, preds, name.clone())));
                         }
                         SchemeLeft::Single(b) => {
                             let _ = self
@@ -1391,7 +1391,7 @@ impl Solving {
                     } => Use::Method {
                         method: *method,
                         name: name.clone(),
-                        typings: GcSlice::from_iter(typings.iter().cloned()),
+                        typings: TypSlice::from_iter(typings.iter().cloned()),
                         receiver: *receiver,
                         at: *nth,
                         args: args
@@ -1571,16 +1571,16 @@ impl Solving {
             let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
             for l in left.into_iter().flatten() {
                 let l = match l {
-                    Left::Held(pair) => Left::Held(Gc::new((
+                    Left::Held(pair) => Left::Held(Arc::new((
                         self.copy_with(&pair.0, None, above, at, copies, schemes),
                         self.copy_with(&pair.1, None, above, at, copies, schemes),
                     ))),
-                    Left::Compared(pair) => Left::Compared(Gc::new((
+                    Left::Compared(pair) => Left::Compared(Arc::new((
                         self.copy_with(&pair.0, None, above, at, copies, schemes),
                         self.copy_with(&pair.1, None, above, at, copies, schemes),
                         pair.2,
                     ))),
-                    Left::Asked(asked) => Left::Asked(Gc::new(Asked(
+                    Left::Asked(asked) => Left::Asked(Arc::new(Asked(
                         self.copy_with(&asked.0, None, above, at, copies, schemes),
                         asked.1.clone(),
                         asked.2.clone(),

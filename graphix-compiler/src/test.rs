@@ -177,7 +177,7 @@ mod late_fires_tests {
         let i64_t = Type::Primitive(netidx_value::Typ::I64.into());
         let f64_t = Type::Primitive(netidx_value::Typ::F64.into());
         let mk = |rtype: Type, throws: Type| FnType {
-            args: GcSlice::from_iter([typ::FnArgType {
+            args: TypSlice::from_iter([typ::FnArgType {
                 kind: typ::FnArgKind::Positional { name: None },
                 typ: i64_t.clone(),
             }]),
@@ -187,7 +187,7 @@ mod late_fires_tests {
         };
         let a = mk(i64_t.clone(), Type::Bottom);
         let b = mk(f64_t, Type::Bottom);
-        let c = mk(i64_t.clone(), Type::Error(Gc::new(i64_t.clone())));
+        let c = mk(i64_t.clone(), Type::Error(TypArc::new(i64_t.clone())));
         assert!(same_param_types(&a, &a));
         assert!(!same_param_types(&a, &b));
         assert!(!same_param_types(&a, &c));

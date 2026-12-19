@@ -209,7 +209,7 @@ fn final_prints_are_a_set() {
 #[test]
 fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
     use graphix_compiler::{
-        GcSlice, SourcePosition, abstract_value,
+        SourcePosition, TypSlice, abstract_value,
         env::Env,
         expr::{ModPath, Origin, Source, TypeDefBody},
         typ::{AbstractId, Type, TypeRef},
@@ -239,12 +239,12 @@ fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
         let tr = TypeRef::new(
             scope.clone(),
             ModPath::from(["Q"]),
-            GcSlice::from_iter([]),
+            TypSlice::from_iter([]),
             None,
             None,
         );
         assert!(tr.resolve_in(&env).is_some());
-        let params = GcSlice::from_iter([Type::Ref(tr.into())]);
+        let params = TypSlice::from_iter([Type::Ref(tr.into())]);
         let v = abstract_value::wrap(id, ArcStr::from("Box"), params, Value::I64(7));
         // Force params_key computation while env / ResolvedRef is alive.
         assert_eq!(v, v);

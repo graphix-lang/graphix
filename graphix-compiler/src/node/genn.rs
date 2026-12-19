@@ -5,7 +5,7 @@ use super::{
 };
 use crate::SourcePosition;
 use crate::{
-    BindId, CompileCtx, ExecCtx, Gc, Node, Notify, Refs, Scope, TagValue,
+    BindId, CompileCtx, ExecCtx, Node, Notify, Refs, Scope, TagValue, TypArc,
     expr::{ApplyExpr, Expr, ExprId, ExprKind, ModPath, Origin},
     image::ImageBuf,
     typ::{FnType, Type, bounds},
@@ -82,7 +82,7 @@ pub fn apply_value(
     f: Value,
     scope: Scope,
     args: SmallVec<[Node; 2]>,
-    typ: &Gc<FnType>,
+    typ: &TypArc<FnType>,
     top_id: ExprId,
 ) -> Result<Node> {
     let fnode = Constant::new(f, Type::Fn(typ.clone()), NOP.clone());
@@ -154,7 +154,7 @@ pub(crate) fn apply_slot(
     shared: &OnceLock<CallSpec>,
 ) -> Result<Node> {
     debug_assert!(
-        bounds::undecided_owned(&Type::Fn(Gc::new(typ.clone()))).is_empty(),
+        bounds::undecided_owned(&Type::Fn(TypArc::new(typ.clone()))).is_empty(),
         "a slot would share what its callback's check left undecided: {typ}"
     );
     apply_inner(
@@ -225,7 +225,7 @@ impl SynthCall {
         scope: &Scope,
         prefix: &str,
         bind: BindId,
-        ftype: &Gc<FnType>,
+        ftype: &TypArc<FnType>,
         arg_types: impl IntoIterator<Item = Type>,
         top_id: ExprId,
     ) -> Result<Self> {
@@ -257,19 +257,24 @@ impl SynthCall {
         };
         let mut call = Self { site, args };
         // a call the build or the runtime makes is checked as a program's is
-        let mut check = crate::typ::bounds::Check::begin();
-        let checked = call.site.typecheck0(ctx).and_then(|()| check.end(&ctx.env));
-        if checked.is_ok() {
-            let mut memo = crate::typ::ZonkMemo::input_end();
-            call.site.zonk(&mut memo);
-            for &id in &call.args {
-                if let Some(b) = ctx.env.by_id.get(&id)
-                    && let Some(t) = b.typ.zonk_with(&mut memo)
-                {
-                    ctx.env.retype(id, t);
+        let checked = {
+            let mut check = crate::typ::bounds::Check::begin();
+            let checked = call.site.typecheck0(ctx).and_then(|()| check.end(&ctx.env));
+            if checked.is_ok() {
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                call.site.zonk(&mut memo);
+                for &id in &call.args {
+                    if let Some(b) = ctx.env.by_id.get(&id)
+                        && let Some(t) = b.typ.zonk_with(&mut memo)
+                    {
+                        ctx.env.retype(id, t);
+                    }
                 }
+            } else if let Err(ref e) = checked {
+                crate::typ::bounds::freeze_err(e);
             }
-        }
+            checked
+        };
         match checked.and_then(|()| call.site.typecheck1(ctx)) {
             Ok(()) => Ok(call),
             Err(e) => {
@@ -325,7 +330,7 @@ impl Callback {
     pub fn new(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         names: &[&str],
         top_id: ExprId,
     ) -> Result<Self> {
@@ -345,7 +350,7 @@ impl Callback {
     pub fn through(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         names: &[&str],
         fid: BindId,
         top_id: ExprId,
@@ -357,7 +362,7 @@ impl Callback {
     pub fn of_value(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         names: &[&str],
         f: Value,
         top_id: ExprId,
@@ -370,7 +375,7 @@ impl Callback {
     fn through_binding(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         names: &[&str],
         fid: BindId,
         holding: fn(BindId) -> Function,
@@ -385,7 +390,7 @@ impl Callback {
     fn bind_args(
         ctx: &mut CompileCtx,
         scope: &Scope,
-        typ: &Gc<FnType>,
+        typ: &TypArc<FnType>,
         names: &[&str],
         top_id: ExprId,
     ) -> Result<(SmallVec<[BindId; 2]>, SmallVec<[Node; 2]>)> {

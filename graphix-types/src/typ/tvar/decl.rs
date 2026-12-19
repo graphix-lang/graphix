@@ -3,7 +3,7 @@ use super::{
     task::{ChainEnds, CopyMemo, Forwards, Lowered},
 };
 use crate::{
-    Gc,
+    TypArc,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -1089,7 +1089,7 @@ impl Drop for Listed {
 /// being printed shows another cell under, where cells print as they
 /// stand ([`crate::print_standing`]).
 pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -> R {
-    let Some(_printing) = Printing::enter(|| Type::Fn(Gc::new(ft.clone()))) else {
+    let Some(_printing) = Printing::enter(|| Type::Fn(TypArc::new(ft.clone()))) else {
         return f();
     };
     if ft.quantifiers.is_empty() {

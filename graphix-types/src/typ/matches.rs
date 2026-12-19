@@ -1,5 +1,5 @@
 use crate::{
-    Gc,
+    TypArc,
     env::Env,
     stack::ensure_sufficient,
     typ::{
@@ -644,7 +644,7 @@ impl Type {
                                 };
                                 bottom_as_any(env, c, pos, done, active_refs)
                             })
-                            .map(|f| Type::Fn(Gc::new(f))),
+                            .map(|f| Type::Fn(TypArc::new(f))),
                         Type::Ref(tr)
                             if !tr.params.is_empty()
                                 && tr.params.iter().any(Type::has_bottom) =>
@@ -696,7 +696,7 @@ impl Type {
                                     }
                                 })
                                 .map(|params| {
-                                    Type::Ref(Gc::new(super::TypeRef {
+                                    Type::Ref(TypArc::new(super::TypeRef {
                                         params,
                                         ..(**tr).clone()
                                     }))
@@ -730,7 +730,7 @@ impl Type {
                                 bottom_as_any(env, &filled, positive, done, active_refs)
                             }
                             None => bottom_as_any(env, c, positive, done, active_refs)
-                                .map(|nc| Type::App(Gc::new(nc), x.clone())),
+                                .map(|nc| Type::App(TypArc::new(nc), x.clone())),
                         },
                         t => t.cow_children(&mut |c| {
                             bottom_as_any(env, c, positive, done, active_refs)

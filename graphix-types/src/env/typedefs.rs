@@ -3,7 +3,7 @@ use super::{
     crosses_body, in_scope, scope_is_under,
 };
 use crate::{
-    AddrSet, GcSlice, SourcePosition,
+    AddrSet, SourcePosition, TypSlice,
     expr::{ModPath, Origin, TypeDefBody},
     profile::{self, Phase},
     typ::{
@@ -489,7 +489,7 @@ impl Env {
                 (typ.scope_refs_params(scope).rewrite_trait_args(self)?, None, false)
             }
             TypeDefBody::Abstract(rep) => {
-                let formals = GcSlice::from_iter(
+                let formals = TypSlice::from_iter(
                     params.iter().map(|(p, _)| Type::Param(p.clone())),
                 );
                 let site = self.module_site(scope);
@@ -734,7 +734,7 @@ impl Env {
                 formals.insert(name.clone(), tv.clone());
                 tvs.push(tv);
             }
-            Type::Tuple(GcSlice::from_iter(
+            Type::Tuple(TypSlice::from_iter(
                 tvs.into_iter()
                     .chain(params.iter().filter_map(|(_, b)| {
                         b.as_ref().map(|b| b.replace_tvars(&formals))

@@ -22,8 +22,8 @@ mod test;
 pub use kernel::FusedKernel;
 
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, Gc, LambdaDef, LambdaId, LambdaInstanceId,
-    Node, NodeView, PrintFlag, Refs, Update,
+    AddrSet, ApplyView, BindId, CompileCtx, LambdaDef, LambdaId, LambdaInstanceId, Node,
+    NodeView, PrintFlag, Refs, TypArc, Update,
     env::Env,
     expr::{Expr, ExprId, ExprKind, ModPath, Origin},
     format_with_flags,
@@ -243,8 +243,8 @@ type Identity = (std::mem::Discriminant<Type>, usize, usize);
 /// owns them. Within a pass no type cell is bound and the env is fixed,
 /// so one allocation expands and freezes the same way.
 fn identity(t: &Type) -> Option<(Identity, Type)> {
-    fn a<T: graphix_types::gc::Trace + 'static>(p: &Gc<T>) -> usize {
-        Gc::as_ptr(p) as usize
+    fn a<T>(p: &TypArc<T>) -> usize {
+        TypArc::as_ptr(p) as usize
     }
     let (x, y) = match t {
         Type::Settled(s) => return identity(&s.typ),
@@ -579,7 +579,7 @@ fn collect_abstract_ids(
             }
         }
         Type::Fn(ft) => {
-            if seen_fns.insert(Gc::as_ptr(ft) as usize) {
+            if seen_fns.insert(TypArc::as_ptr(ft) as usize) {
                 collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, seen_tvars, out);
             }
         }
