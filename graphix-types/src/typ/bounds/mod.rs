@@ -15,7 +15,11 @@ use crate::{
         RigidId, RigidRef, SchemeGraph, SchemeRemapMap, TVar, Type, cell_hash, node_addr,
         node_hash,
         setops::strictly_identical,
-        tvar::{Level, ShortName, TaskId, bind_epoch, current_task},
+        tvar::{
+            ArenaSnapshot, DetachedArena, ForeignWrite, InferCell, Level, ShortName,
+            arena::{self, FrameGuard},
+            bind_epoch,
+        },
     },
 };
 use ahash::{AHashMap, AHashSet, AHasher};
@@ -43,6 +47,7 @@ mod select;
 mod test;
 mod uses;
 
+pub use super::tvar::arena::{attach, detached, snapshot};
 pub(crate) use copy::holds_unowned;
 pub use copy::{
     instance, instance_of_owned, instantiate, instantiate_through,
@@ -71,34 +76,18 @@ thread_local! {
     static SITE: RefCell<Option<Made>> = const { RefCell::new(None) };
     /// Whether [`BOUND_BY_OLD`] counts for a build ([`Build`]) or a check.
     static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Nesting depth of active cell arenas on this thread (`Check`, `in_task`, `scoped`).
-    static ARENA_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-struct ArenaGuard;
-
-impl ArenaGuard {
-    fn enter() -> Self {
-        ARENA_DEPTH.set(ARENA_DEPTH.get() + 1);
-        Self
-    }
-}
-
-impl Drop for ArenaGuard {
-    fn drop(&mut self) {
-        ARENA_DEPTH.set(ARENA_DEPTH.get().saturating_sub(1));
-    }
 }
 
 /// Whether a cell arena is active on this thread (`Check`, `in_task`, or `scoped`).
 #[inline]
 pub fn arena_active() -> bool {
-    ARENA_DEPTH.get() > 0 || active()
+    arena::active()
 }
 
-/// Run `f` with a scoped temporary cell arena active on this thread.
+/// Run `f` with a scoped temporary cell arena active on this thread (enclosing
+/// arenas are read-only while `f` runs).
 pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
-    let _g = ArenaGuard::enter();
+    let _g = FrameGuard::enter(true);
     f()
 }
 
@@ -154,13 +143,13 @@ pub fn begin() {
 /// ended it.
 pub struct Check {
     began: bool,
-    _arena: Option<ArenaGuard>,
+    _arena: Option<FrameGuard>,
 }
 
 impl Check {
     pub fn begin() -> Self {
         let begins = !active();
-        let arena = begins.then(ArenaGuard::enter);
+        let arena = (begins && !arena::active()).then(|| FrameGuard::enter(false));
         if begins {
             begin()
         }
@@ -172,8 +161,9 @@ impl Check {
         self.began
     }
 
-    /// [`end`] the check this began, if it began one.
-    pub fn end(mut self, env: &Env) -> Result<()> {
+    /// [`end`] the check this began, if it began one. The arena stays alive
+    /// until `self` drops so the caller can zonk after `end`.
+    pub fn end(&mut self, env: &Env) -> Result<()> {
         match std::mem::take(&mut self.began) {
             true => end(env).inspect_err(freeze_err),
             false => Ok(()),
@@ -222,8 +212,7 @@ pub fn end(env: &Env) -> Result<()> {
 /// bounds and what the solver kept of it only led to. What it declares
 /// stays with it.
 fn release(v: &TVar) {
-    let held = v.with_cell(|cell| {
-        let mut c = cell.write();
+    let held = v.try_write(|c| {
         let lower = std::mem::take(&mut c.lower);
         let learned: SmallVec<[Type; 1]> = c.above.upper().into();
         let declared: SmallVec<[Type; 1]> = c.above.declared().into();
@@ -277,10 +266,11 @@ pub fn with<T>(f: impl FnOnce(&mut Solving) -> T) -> Option<T> {
     Some(r)
 }
 
-/// The solver of a module's check under a check by bounds ([`in_task`]),
-/// for that check to [`absorb`].
+/// The solver and cell arenas of a module's check under a check by bounds
+/// ([`in_task`], [`in_module_task`]), for the enclosing check to [`absorb`].
 pub struct Tasked {
     solving: Solving,
+    arenas: SmallVec<[DetachedArena; 1]>,
     bound_by_old: Option<usize>,
 }
 
@@ -289,47 +279,78 @@ pub fn checking() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
 
-/// Run `f`, a module's check, with a solver of its own that `keeps` what
-/// [`Keeps`] says, where `by_bounds` says a check by bounds runs around it;
-/// what this thread runs is set aside meanwhile.
+struct SolvingAside(Option<Solving>, Option<usize>, bool);
+
+impl Drop for SolvingAside {
+    fn drop(&mut self) {
+        ACTIVE.set(self.0.take());
+        BOUND_BY_OLD.set(self.1.take());
+        BUILDING.set(self.2)
+    }
+}
+
+/// Run `f`, a parallel check task, with a solver of its own and read-only
+/// snapshot `parents` of enclosing arenas, where `by_bounds` says a check by
+/// bounds runs around it; what this thread runs is set aside meanwhile.
 pub fn in_task<T>(
     by_bounds: bool,
-    keeps: Keeps,
+    parents: Option<Arc<ArenaSnapshot>>,
     f: impl FnOnce() -> T,
 ) -> (T, Option<Tasked>) {
-    struct Aside(Option<Solving>, Option<usize>, bool);
-    impl Drop for Aside {
-        fn drop(&mut self) {
-            ACTIVE.set(self.0.take());
-            BOUND_BY_OLD.set(self.1.take());
-            BUILDING.set(self.2)
-        }
-    }
     if !by_bounds {
         return (f(), None);
     }
-    let aside = Aside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false));
-    let _arena = ArenaGuard::enter();
+    let aside = SolvingAside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false));
     begin();
-    with(|s| s.keeps = keeps);
-    let r = f();
+    let (r, arenas, _) = arena::in_store(SmallVec::new(), parents, false, f);
     let solving = ACTIVE.take().unwrap_or_default();
-    let tasked = Tasked { solving, bound_by_old: BOUND_BY_OLD.take() };
+    let tasked = Tasked { solving, arenas, bound_by_old: BOUND_BY_OLD.take() };
     drop(aside);
     (r, Some(tasked))
 }
 
-/// The check this thread runs takes in the solver of a module's check
-/// ([`in_task`]).
+/// Run `f`, a static module body's check, owning `arena` (or a fresh one)
+/// against an immutable snapshot of enclosing arenas with foreign-write
+/// recording enabled. Freezes any error before leaving the arena store.
+pub fn in_module_task<T>(
+    by_bounds: bool,
+    arena: Option<DetachedArena>,
+    f: impl FnOnce() -> Result<T>,
+) -> (Result<T>, SmallVec<[ForeignWrite; 4]>, Option<Tasked>) {
+    let parents = Some(arena::snapshot());
+    let mut owned: SmallVec<[DetachedArena; 1]> = SmallVec::new();
+    owned.push(arena.unwrap_or_else(DetachedArena::new));
+    let aside = by_bounds.then(|| {
+        SolvingAside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false))
+    });
+    if by_bounds {
+        begin();
+    }
+    let (res, out_owned, foreign) =
+        arena::in_store(owned, parents, true, || f().inspect_err(freeze_err));
+    let tasked = if by_bounds {
+        let solving = ACTIVE.take().unwrap_or_default();
+        Some(Tasked { solving, arenas: out_owned, bound_by_old: BOUND_BY_OLD.take() })
+    } else {
+        arena::absorb(out_owned);
+        None
+    };
+    drop(aside);
+    (res, foreign, tasked)
+}
+
+/// The check this thread runs takes in the solver and cell arenas of a
+/// module's check ([`in_task`], [`in_module_task`]).
 pub fn absorb(task: Tasked) {
     if let (Some(n), Some(m)) = (BOUND_BY_OLD.get(), task.bound_by_old) {
         BOUND_BY_OLD.set(Some(n + m))
     }
+    arena::absorb(task.arenas);
     with(|s| s.absorb(task.solving));
 }
 
 /// What the solver keeps of an open cell beside its bounds.
-#[derive(Debug, Default, Trace)]
+#[derive(Debug, Default, Clone, Trace)]
 pub struct Known {
     /// The cells at this one's depth that flow into it. What flows into
     /// them is passed on as it arrives, so this is a record for fixing.
@@ -979,32 +1000,13 @@ pub struct Solving {
     unifying: bool,
     /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
     watching: SmallVec<[(usize, Use); 4]>,
-    /// Which of its writes this solver keeps for the check around it.
-    keeps: Keeps,
-    /// The writes it kept ([`Kept`]), in order.
+    /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
-}
-
-/// Which of its writes a solver keeps ([`Kept`]) for the check around it
-/// to make. A module's check keeps those into cells the code around it
-/// made, so each module of a run reads that code as it stood before the
-/// run, whatever the others do.
-#[derive(Clone, Copy, Default)]
-pub enum Keeps {
-    /// None: no check runs around this one.
-    #[default]
-    Nothing,
-    /// Those into a cell a task before this one made: the solver is that
-    /// module's check's.
-    Before(TaskId),
-    /// All of them: the solver holds what a module of a run leaves, for the
-    /// join of the run.
-    All,
 }
 
 /// A write into a cell that says nothing of what the cell holds: a bound
 /// above it, a flow, a use waiting for its values. A module's check keeps
-/// one into a cell the code around it made for the check around it to make
+/// one into a cell owned by an enclosing arena for that arena's check to make
 /// at the join of the run ([`absorb`]).
 enum Kept {
     Upper(Type),
@@ -1019,7 +1021,7 @@ enum Kept {
 }
 
 impl Kept {
-    fn make(self, c: &mut super::tvar::TCell) -> Option<Added> {
+    fn make(self, c: &mut InferCell) -> Option<Added> {
         match self {
             Kept::Upper(t) => {
                 c.above.push_upper(t);
@@ -1376,10 +1378,10 @@ fn shift_use(u: &mut Use, base: usize) {
     }
 }
 
-/// `f` over what the solver keeps of the cell of `v`, a cell of the
-/// definition being checked.
+/// `f` over what the solver keeps of the cell of `v`, a cell owned by the
+/// active arena.
 fn known_mut(v: &TVar, f: impl FnOnce(&mut Known)) {
-    v.with_cell(|cell| f(cell.write().solving.get_or_insert_default()));
+    v.try_write(|c| f(c.solving.get_or_insert_default()));
 }
 
 /// Whether an operation reads the type `v` stands for to know what to do:
@@ -1502,10 +1504,9 @@ pub fn has_open_cell_at_or_below(t: &Type, max_depth: u32) -> bool {
     })
 }
 
-/// A standalone solver that leaves cells from earlier tasks untouched so an
-/// ephemeral epoch arena never leaks references into a longer-lived cell.
+/// A standalone solver (used under [`scoped`] where outer arenas are read-only).
 fn isolated() -> Solving {
-    Solving { keeps: Keeps::Before(current_task()), ..Solving::default() }
+    Solving::default()
 }
 
 /// What a value of the abstract type `id` at `params` holds, where the
@@ -1844,12 +1845,12 @@ fn singleton(v: &TVar) -> bool {
 /// Whether a definition closing at `min` may fix `v`: an open cell of
 /// its own, no scheme's variable.
 fn fixes(v: &TVar, min: u32) -> bool {
-    v.peek(|c| {
-        c.binding.is_none()
-            && !super::tvar::earlier_task(c)
-            && !c.solving.as_ref().is_some_and(|k| k.quantified)
-            && c.level.depth() >= min
-    })
+    v.is_owned()
+        && v.peek(|c| {
+            c.binding.is_none()
+                && !c.solving.as_ref().is_some_and(|k| k.quantified)
+                && c.level.depth() >= min
+        })
 }
 
 /// What the decided cell `v` stands as: its lower bounds, a member that
@@ -2199,19 +2200,18 @@ impl Solving {
             return None;
         }
         match lower {
-            true => v.with_cell(|cell| {
-                let mut c = cell.write();
-                // what flows into a cell an earlier task made widens a type
-                // the code around this one decides: refused, and not made
-                if !super::tvar::decided(&c)
-                    || super::tvar::earlier_task(&c)
-                    || self.keeps(&c)
-                {
+            true => {
+                // what flows into a cell owned by an enclosing arena widens a
+                // type the code around this one decides: refused, and not made
+                if !v.is_owned() {
+                    v.decide(|| Some(t.clone()));
                     return None;
                 }
-                c.lower.push(t.clone());
-                Some(SmallVec::<[Type; 1]>::from(c.above.all()))
-            }),
+                v.try_write(|c| {
+                    c.lower.push(t.clone());
+                    SmallVec::<[Type; 1]>::from(c.above.all())
+                })
+            }
             false => {
                 if matches!(t, Type::Bound(Bound::Concrete | Bound::Function)) {
                     self.has_type_directed = true;
@@ -2223,47 +2223,21 @@ impl Solving {
         }
     }
 
-    /// Whether this solver keeps its writes into the cell `c` ([`Keeps`]).
-    fn keeps(&self, c: &super::tvar::TCell) -> bool {
-        match self.keeps {
-            Keeps::Nothing => false,
-            Keeps::Before(task) => c.task < task,
-            Keeps::All => true,
-        }
-    }
-
-    /// Make the write `k` into the cell of `v`, or keep it ([`Keeps`]).
+    /// Make the write `k` into the cell of `v`, or keep it if `v` is owned by
+    /// an enclosing arena.
     fn write(&mut self, v: &TVar, k: Kept) -> WriteOutcome {
-        enum Step {
-            Kept(Kept),
-            Skipped,
-            Applied(Option<Added>),
+        if !v.is_owned() {
+            self.kept.push((v.clone(), k));
+            return WriteOutcome::Kept;
         }
-        let step = v.with_cell(|cell| {
-            let mut c = cell.write();
-            if self.keeps(&c) {
-                return Step::Kept(k);
-            }
-            if super::tvar::earlier_task(&c) {
-                if matches!(k, Kept::Upper(_) | Kept::Use(..) | Kept::Sink(_)) {
-                    let _ = super::tvar::decided(&c);
-                }
-                return Step::Skipped;
-            }
-            Step::Applied(k.make(&mut c))
-        });
-        match step {
-            Step::Kept(k) => {
-                self.kept.push((v.clone(), k));
-                WriteOutcome::Kept
-            }
-            Step::Skipped => WriteOutcome::Skipped,
-            Step::Applied(added) => {
+        match v.try_write(|c| k.make(c)) {
+            Some(added) => {
                 if let Some(what) = added {
                     self.note(v, what)
                 }
                 WriteOutcome::Applied
             }
+            None => WriteOutcome::Skipped,
         }
     }
 
@@ -2320,7 +2294,6 @@ impl Solving {
             asked,
             unifying: _,
             watching: _,
-            keeps: _,
             mut kept,
         } = task;
         let select_base = self.selects.len();
@@ -2329,8 +2302,8 @@ impl Solving {
             let mut shifted: LPooled<AHashSet<usize>> = LPooled::take();
             for v in &cells {
                 if shifted.insert(v.cell_addr()) {
-                    v.with_cell(|cell| {
-                        if let Some(k) = cell.write().solving.as_mut() {
+                    v.try_write(|c| {
+                        if let Some(k) = c.solving.as_mut() {
                             for (u, _, _) in &mut k.uses {
                                 shift_use(u, select_base);
                             }
@@ -2442,25 +2415,22 @@ impl Solving {
                 }
             }
             for (v, what) in self.added.drain(mark..).rev() {
-                v.with_cell(|cell| {
-                    let mut c = cell.write();
-                    match (what, c.solving.as_mut()) {
-                        (Added::Lower, _) => drop(c.lower.pop()),
-                        (Added::Upper, _) => c.above.pop_upper(),
-                        (Added::Feeder, Some(k)) => drop(k.feeders.pop()),
-                        (Added::Sink, Some(k)) => drop(k.sinks.pop()),
-                        (Added::From, Some(k)) => k.pop_from(),
-                        (Added::Use, Some(k)) => drop(k.uses.pop()),
-                        (Added::Met(i), Some(k)) => {
-                            if let Some(u) = k.uses.get_mut(i) {
-                                u.1 = false;
-                            }
+                v.try_write(|c| match (what, c.solving.as_mut()) {
+                    (Added::Lower, _) => drop(c.lower.pop()),
+                    (Added::Upper, _) => c.above.pop_upper(),
+                    (Added::Feeder, Some(k)) => drop(k.feeders.pop()),
+                    (Added::Sink, Some(k)) => drop(k.sinks.pop()),
+                    (Added::From, Some(k)) => k.pop_from(),
+                    (Added::Use, Some(k)) => drop(k.uses.pop()),
+                    (Added::Met(i), Some(k)) => {
+                        if let Some(u) = k.uses.get_mut(i) {
+                            u.1 = false;
                         }
-                        (Added::Made, Some(k)) => k.made = false,
-                        (Added::Demanded, Some(k)) => k.demanded = false,
-                        (Added::Listed, Some(k)) => k.listed = false,
-                        (_, None) => (),
                     }
+                    (Added::Made, Some(k)) => k.made = false,
+                    (Added::Demanded, Some(k)) => k.demanded = false,
+                    (Added::Listed, Some(k)) => k.listed = false,
+                    (_, None) => (),
                 });
             }
         }
@@ -2535,17 +2505,17 @@ impl Solving {
         if matches!(bound, Type::Bound(Bound::Concrete | Bound::Function)) {
             self.has_type_directed = true;
         }
-        v.with_cell(|cell| cell.write().above.add_declared(bound));
+        v.add_cell_constraint(bound);
         self.track(v)
     }
 
     /// Have `v` among the cells this check fixes.
     pub fn track(&mut self, v: &TVar) {
-        let listed = v.with_cell(|cell| {
-            let mut c = cell.write();
-            self.keeps(&c)
-                || super::tvar::earlier_task(&c)
-                || std::mem::replace(&mut c.solving.get_or_insert_default().listed, true)
+        if !v.is_owned() {
+            return;
+        }
+        let listed = v.write_cell(|c| {
+            std::mem::replace(&mut c.solving.get_or_insert_default().listed, true)
         });
         if !listed {
             self.cells.push(v.clone());
@@ -3146,11 +3116,10 @@ impl Solving {
                         || new_lower.is_some())
                     && !bumped_ground
                 {
-                    crate::typ::tvar::bound_cell_changes();
+                    crate::typ::tvar::bump_ground_epoch();
                     bumped_ground = true;
                 }
-                tv.with_cell(|cell| {
-                    let mut c = cell.write();
+                tv.try_write(|c| {
                     if let Some(b) = new_binding {
                         c.set_binding(Some(b));
                     }

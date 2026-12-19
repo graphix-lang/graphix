@@ -67,49 +67,77 @@ pub(super) fn checked_default(
         load: env.load.clone(),
     };
     let compiled = bounds::scoped(|| {
-        ctx.with_restored(env, |ctx| {
+        let zmark = crate::ZonkMark::begin(ctx);
+        let out = ctx.with_restored(env, |ctx| {
             let mut types = InstanceTypes::of_default(ctx, f, name, expr.id, site)?;
             let mut node = f.in_signature(ctx, Some(types.clone()), |ctx| {
                 compile(ctx, default_flags, expr.clone(), &local_scope, top_id)
             })?;
             let res = node.typecheck0_instance(ctx, &mut types);
             Ok::<_, anyhow::Error>((node, res))
-        })
-    });
-    if let Some(restored) = restored {
-        restored.forget(&mut ctx.env)
-    }
-    let (node, res) = compiled?;
-    let label = |ft: &FnType| -> Option<Type> {
-        ft.args.iter().find(|a| a.label() == Some(name)).map(|a| a.typ.clone())
-    };
-    let typ = node.typ();
-    let res = res.and_then(|()| match site.and_then(|s| label(s)) {
-        Some(t) => {
-            let (rt, rtyp) =
-                (t.resolve_tvars().normalize(), typ.resolve_tvars().normalize());
-            let decided = !rt.has_unbound() && !rtyp.has_unbound();
-            let fits = || {
-                bounds::fits(&ctx.env, &rtyp, &rt, Level::TOP).is_ok() || {
-                    let dem = typ.resolve_tvars_demanded_bottom().normalize();
-                    dem != rtyp && bounds::fits(&ctx.env, &dem, &rt, Level::TOP).is_ok()
+        });
+        if let Some(restored) = restored {
+            restored.forget(&mut ctx.env)
+        }
+        let (mut node, res) = match out {
+            Ok(pair) => pair,
+            Err(e) => {
+                bounds::freeze_err(&e);
+                zmark.discard(ctx);
+                return Err(e);
+            }
+        };
+        let label = |ft: &FnType| -> Option<Type> {
+            ft.args.iter().find(|a| a.label() == Some(name)).map(|a| a.typ.clone())
+        };
+        let typ = node.typ();
+        let res = res.and_then(|()| match site.and_then(|s| label(s)) {
+            Some(t) => {
+                let (rt, rtyp) =
+                    (t.resolve_tvars().normalize(), typ.resolve_tvars().normalize());
+                let decided = !rt.has_unbound() && !rtyp.has_unbound();
+                let fits = || {
+                    bounds::fits(&ctx.env, &rtyp, &rt, Level::TOP).is_ok() || {
+                        let dem = typ.resolve_tvars_demanded_bottom().normalize();
+                        dem != rtyp
+                            && bounds::fits(&ctx.env, &dem, &rt, Level::TOP).is_ok()
+                    }
+                };
+                match decided && !rt.contains(&ctx.env, &rtyp)? && !fits() {
+                    true => bail!(
+                        "type mismatch {rt} does not contain {rtyp}: the default of #{name} \
+                         is passed where the call leaves #{name} out"
+                    ),
+                    false => Ok(()),
                 }
-            };
-            match decided && !rt.contains(&ctx.env, &rtyp)? && !fits() {
-                true => bail!(
-                    "type mismatch {rt} does not contain {rtyp}: the default of #{name} \
-                     is passed where the call leaves #{name} out"
-                ),
-                false => Ok(()),
+            }
+            None => Ok(()),
+        });
+        match wrap!(node, res) {
+            Ok(()) => {
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                node.zonk(&mut memo);
+                let _binds = zmark.zonk(ctx, &mut memo);
+                #[cfg(debug_assertions)]
+                for id in _binds.iter() {
+                    if let Some(b) = ctx.env.by_id.get(id)
+                        && let Some(tv) = b.typ.first_tvar()
+                    {
+                        panic!(
+                            "BUG: defaults.rs left TVar {tv:?} on bind `{}` ({id:?}) at {}: {:?} (default #{name} of {})",
+                            b.name, b.pos, b.typ, f.scope.lexical
+                        );
+                    }
+                }
+                Ok(node)
+            }
+            Err(e) => {
+                bounds::freeze_err(&e);
+                zmark.discard(ctx);
+                ctx.discard(node);
+                Err(e)
             }
         }
-        None => Ok(()),
     });
-    match wrap!(node, res) {
-        Ok(()) => Ok(node),
-        Err(e) => {
-            ctx.discard(node);
-            Err(e)
-        }
-    }
+    compiled
 }

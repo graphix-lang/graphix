@@ -66,16 +66,109 @@ pub(crate) fn check_and_fuse_with(
     Ok(())
 }
 
-/// Zonk all bound `TVar` cells out of `node`, bindings created from `since`,
+fn zonk_unresolved_calls(
+    calls: &crate::UnresolvedTraitCalls,
+    memo: &mut typ::ZonkMemo,
+) -> Option<crate::UnresolvedTraitCalls> {
+    let mut changed = false;
+    let mut out = SmallVec::with_capacity(calls.0.len());
+    for (tm, recv) in calls.0.iter() {
+        let nrecv = match recv {
+            Some(t) => match t.zonk_with(memo) {
+                Some(z) => {
+                    changed = true;
+                    Some(z)
+                }
+                None => Some(t.clone()),
+            },
+            None => None,
+        };
+        out.push((*tm, nrecv));
+    }
+    changed.then_some(crate::UnresolvedTraitCalls(out))
+}
+
+/// Scoped write mark over the `CompileCtx` maps that hold types, so dynamic
+/// binds and static elaborations zonk only the entries they created (O(K)
+/// instead of scanning every live binding/def in the runtime).
+pub(crate) struct ZonkMark {
+    binds: graphix_types::tracked::WriteMark<BindId>,
+    lambdas: graphix_types::tracked::WriteMark<LambdaId>,
+    builtins: graphix_types::tracked::WriteMark<BindId>,
+    trait_calls: graphix_types::tracked::WriteMark<LambdaId>,
+}
+
+impl ZonkMark {
+    pub(crate) fn begin(ctx: &mut CompileCtx) -> Self {
+        Self {
+            binds: ctx.env.by_id.mark_writes(),
+            lambdas: ctx.lambda_defs.mark_writes(),
+            builtins: ctx.builtin_bindings.mark_writes(),
+            trait_calls: ctx.unresolved_trait_calls.lock().mark_writes(),
+        }
+    }
+
+    pub(crate) fn discard(self, ctx: &mut CompileCtx) {
+        let _ = ctx.env.by_id.finish_writes(self.binds);
+        let _ = ctx.lambda_defs.finish_writes(self.lambdas);
+        let _ = ctx.builtin_bindings.finish_writes(self.builtins);
+        let _ = ctx.unresolved_trait_calls.lock().finish_writes(self.trait_calls);
+    }
+
+    pub(crate) fn zonk(
+        self,
+        ctx: &mut CompileCtx,
+        memo: &mut typ::ZonkMemo,
+    ) -> LPooled<Vec<BindId>> {
+        let binds = ctx.env.by_id.finish_writes(self.binds);
+        let lambdas = ctx.lambda_defs.finish_writes(self.lambdas);
+        let builtins = ctx.builtin_bindings.finish_writes(self.builtins);
+        let trait_calls =
+            ctx.unresolved_trait_calls.lock().finish_writes(self.trait_calls);
+        ctx.env.zonk_binds(&binds, memo);
+        for &id in lambdas.iter() {
+            if let Some(def) = ctx
+                .lambda_defs
+                .get(&id)
+                .and_then(|v| v.downcast_ref::<node::lambda::LambdaDef>())
+            {
+                def.zonk(memo);
+            }
+        }
+        for &id in builtins.iter() {
+            let z = ctx.builtin_bindings.get(&id).and_then(|info| {
+                info.typ.zonk_with(memo).map(|z| BuiltinBindInfo {
+                    name: info.name.clone(),
+                    argspec: info.argspec.clone(),
+                    typ: Gc::new(z),
+                })
+            });
+            if let Some(info) = z {
+                ctx.builtin_bindings.insert(id, info);
+            }
+        }
+        if !trait_calls.is_empty() {
+            let mut ut = ctx.unresolved_trait_calls.lock();
+            for &id in trait_calls.iter() {
+                if let Some(updated) =
+                    ut.get(&id).and_then(|c| zonk_unresolved_calls(c, memo))
+                {
+                    ut.insert(id, updated);
+                }
+            }
+        }
+        binds
+    }
+}
+
+/// Zonk all bound `TVar` cells out of bindings created from `since`,
 /// IDE side-channel records, and lambda definitions created from `since_lambda`.
-pub(crate) fn zonk_checked(
+pub(crate) fn zonk_ctx(
     ctx: &mut CompileCtx,
-    node: &mut Node,
     since: BindId,
     since_lambda: LambdaId,
     memo: &mut typ::ZonkMemo,
 ) {
-    node.zonk(memo);
     ctx.env.zonk_since(since, memo);
     for (id, v) in ctx.lambda_defs.iter() {
         if *id >= since_lambda
@@ -102,6 +195,32 @@ pub(crate) fn zonk_checked(
     for (id, info) in zonked_builtins.drain(..) {
         ctx.builtin_bindings.insert(id, info);
     }
+    {
+        let mut ut = ctx.unresolved_trait_calls.lock();
+        let mut updates: LPooled<Vec<(LambdaId, crate::UnresolvedTraitCalls)>> =
+            LPooled::take();
+        for (id, calls) in ut.iter() {
+            if *id >= since_lambda
+                && let Some(updated) = zonk_unresolved_calls(calls, memo)
+            {
+                updates.push((*id, updated));
+            }
+        }
+        for (id, calls) in updates.drain(..) {
+            ut.insert(id, calls);
+        }
+    }
+}
+
+fn zonk_checked(
+    ctx: &mut CompileCtx,
+    node: &mut Node,
+    since: BindId,
+    since_lambda: LambdaId,
+    memo: &mut typ::ZonkMemo,
+) {
+    node.zonk(memo);
+    zonk_ctx(ctx, since, since_lambda, memo);
 }
 
 #[cfg(debug_assertions)]
@@ -171,6 +290,18 @@ fn assert_checked_zonked(
                 "BUG: Type::TVar survived zonk on builtin binding `{}` ({id:?}): {t:?}",
                 info.name,
             );
+        }
+    }
+    for (id, calls) in ctx.unresolved_trait_calls.lock().iter() {
+        if *id >= since_lambda {
+            for (tm, recv) in calls.0.iter() {
+                if let Some(t) = recv {
+                    debug_assert!(
+                        !t.has_tvar(),
+                        "BUG: Type::TVar survived zonk on unresolved trait call {id:?} {tm:?}: {t:?}",
+                    );
+                }
+            }
         }
     }
     ctx.env.with_ide(|ide| {
@@ -274,7 +405,6 @@ fn check_and_fuse_inner(
     if checked.is_err() && flags.contains(CFlag::CheckOnly) && ctx.env.ide.is_lsp() {
         let _ = typ::bounds::end(&ctx.env);
     }
-    drop(bounds);
     if checked.is_ok() {
         let mut memo = typ::ZonkMemo::input_end();
         zonk_checked(ctx, node, since, since_lambda, &mut memo);
@@ -285,10 +415,12 @@ fn check_and_fuse_inner(
         .and_then(|()| check_pending_imports(ctx))
         .and_then(|()| verify(ctx, node))
     {
+        typ::bounds::freeze_err(&e);
         let e = resite_pending_name(ctx, e);
         ctx.pending_names.clear();
         return Err(e);
     }
+    drop(bounds);
     drop(p);
     if flags.contains(CFlag::CheckOnly) {
         return Ok(());
@@ -956,24 +1088,15 @@ pub(crate) struct Input {
     since: BindId,
     since_lambda: LambdaId,
     _abstracts: env::InAbstracts,
-    _task: typ::tvar::InTask,
     _level: typ::tvar::AtLevel,
 }
 
 impl Input {
     pub(crate) fn enter() -> Self {
-        use typ::tvar::{AtLevel, InTask, Level, new_task};
+        use typ::tvar::{AtLevel, Level};
         let _level = AtLevel::enter(Level::TOP);
-        let task = new_task();
-        let _task = InTask::enter(task);
         let _abstracts = env::InAbstracts::enter(env::EphemeralKeep::new());
-        Self {
-            since: BindId::new(),
-            since_lambda: LambdaId::new(),
-            _abstracts,
-            _task,
-            _level,
-        }
+        Self { since: BindId::new(), since_lambda: LambdaId::new(), _abstracts, _level }
     }
 
     /// The end of the input, once its checks pass: what it leaves open

@@ -623,7 +623,7 @@ pub fn bind_default(tv: &TVar, row: &Type) -> bool {
     if tv.would_cycle(row) {
         return false;
     }
-    tv.with_cell(|c| c.write().set_binding(Some(row.clone())));
+    tv.try_write(|c| c.set_binding(Some(row.clone())));
     true
 }
 

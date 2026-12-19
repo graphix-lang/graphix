@@ -913,7 +913,7 @@ fn trying_rolls_back_met_use_made_demanded() {
 fn unifies_checks_predicate_bounds_and_held_unions() {
     let (env, _) = typed(&[], "null");
     let (a, ta) = var("a");
-    a.cell().write().above.push_declared(Type::Bound(Bound::Ordered));
+    a.write_cell(|c| c.above.push_declared(Type::Bound(Bound::Ordered)));
     let lhs = over(&env, "Array<'a>", &[("a", &ta)]);
     let fn_arr = parsed(&env, "Array<fn(x: i64) -> i64>");
     let int_arr = parsed(&env, "Array<i64>");
@@ -921,7 +921,7 @@ fn unifies_checks_predicate_bounds_and_held_unions() {
     assert!(super::unifies(&env, &[(&lhs, &int_arr)]));
 
     let (b, tb) = var("b");
-    b.cell().write().above.push_declared(Type::Bound(Bound::Ordered));
+    b.write_cell(|c| c.above.push_declared(Type::Bound(Bound::Ordered)));
     let u = over(&env, "[Array<'a>, Array<'b>]", &[("a", &ta), ("b", &tb)]);
     assert!(!super::unifies(&env, &[(&u, &fn_arr)]));
     assert!(!super::unifies(&env, &[(&u, &int_arr)]));
@@ -994,7 +994,7 @@ fn iterative_reach_and_extrude_handle_deep_chains() {
 
 #[test]
 fn absorb_replays_demanded_on_buffered_upper_and_use() {
-    use super::{Keeps, Kept};
+    use super::Kept;
     for upper_before_absorb in [true, false] {
         let (env, _) = typed(&[], "null");
         let mut outer = Solving::default();
@@ -1007,17 +1007,43 @@ fn absorb_replays_demanded_on_buffered_upper_and_use() {
         }
 
         // Simulate a child module task watching `x.foo` (buffered into `kept`).
-        let mut task = Solving { keeps: Keeps::All, ..Solving::default() };
-        let (out, tout) = var("out");
-        task.track(&out);
-        task.watch(
-            &env,
-            &tx,
-            Use::Field { field: ArcStr::from("foo"), out: tout, write: false },
-        )
-        .unwrap();
-
-        outer.absorb(task);
+        let (out, task) = super::scoped(|| {
+            let mut task = Solving::default();
+            let (out, tout) = var("out");
+            task.track(&out);
+            task.watch(
+                &env,
+                &tx,
+                Use::Field { field: ArcStr::from("foo"), out: tout, write: false },
+            )
+            .unwrap();
+            let (res, arenas, _) = crate::typ::tvar::arena::in_store(
+                smallvec::SmallVec::new(),
+                Some(super::snapshot()),
+                false,
+                || {
+                    let mut inner = Solving::default();
+                    let (out2, tout2) = var("out");
+                    inner.track(&out2);
+                    inner
+                        .watch(
+                            &env,
+                            &tx,
+                            Use::Field {
+                                field: ArcStr::from("foo"),
+                                out: tout2,
+                                write: false,
+                            },
+                        )
+                        .unwrap();
+                    (out2, inner)
+                },
+            );
+            let _ = (out, task);
+            (res.0, (res.1, arenas))
+        });
+        crate::typ::tvar::arena::absorb(task.1);
+        outer.absorb(task.0);
         if !upper_before_absorb {
             outer.constrain(&env, &tx, &parsed(&env, "{foo: i64}")).unwrap();
         }
@@ -1039,7 +1065,7 @@ fn copy_frozen_keeps_copied_var_fed_by_negative_upper_edge() {
     // Simulate a copied declared variable `a` reached only via `x <= a`
     // (an upper bound on negative parameter `x`, with empty `a.lower`).
     known_mut(&a, |k| k.copied = true);
-    x.cell().write().above.push_upper(ta.clone());
+    x.write_cell(|c| c.above.push_upper(ta.clone()));
     let inner = over(&env, "fn(x: 'x) -> 'a", &[("x", &tx), ("a", &ta)]);
     let outer = over(&env, "fn(k: i64) -> 'r", &[("r", &inner)]);
     s.generalize(&env, &outer, 0, mark).unwrap();

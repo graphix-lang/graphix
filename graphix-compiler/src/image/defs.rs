@@ -225,7 +225,6 @@ pub(crate) fn def_encode(
         env,
         scope,
         argspec,
-        typ: _,
         sealed_typ: _,
         zonked_typ: _,
         table,
@@ -238,6 +237,7 @@ pub(crate) fn def_encode(
         origin,
         level,
         captures: _,
+        ..
     } = def;
     let typ = def.sig();
     // a runtime-built definition exists only once a cycle ran

@@ -398,14 +398,30 @@ pub(crate) fn lower_over_operands(
         children.push(Bind::with(Arc::new(bspec), typ, pattern, node));
     }
     // under a check by bounds what the build lowers to is checked by it
-    let check = crate::typ::bounds::Check::begin();
-    let mut body = compile(ctx, flags, body, &scope, top_id)?;
-    body.typecheck0(ctx)?;
-    check.end(&ctx.env)?;
-    {
-        let mut memo = crate::typ::ZonkMemo::input_end();
-        body.zonk(&mut memo);
-    }
+    let mut body = {
+        let mut check = crate::typ::bounds::Check::begin();
+        let zmark = crate::ZonkMark::begin(ctx);
+        let res = (|| {
+            let mut body = compile(ctx, flags, body, &scope, top_id)
+                .inspect_err(bounds::freeze_err)?;
+            body.typecheck0(ctx)
+                .and_then(|()| check.end(&ctx.env))
+                .inspect_err(bounds::freeze_err)?;
+            Ok::<_, anyhow::Error>(body)
+        })();
+        match res {
+            Ok(mut body) => {
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                body.zonk(&mut memo);
+                zmark.zonk(ctx, &mut memo);
+                body
+            }
+            Err(e) => {
+                zmark.discard(ctx);
+                return Err(e);
+            }
+        }
+    };
     body.typecheck1(ctx)?;
     let bspec = Expr::synth(
         spec,
@@ -737,7 +753,7 @@ impl Bind {
                 super::lambda::open_outer_capture(ctx, def, &own_ids, around)?
             {
                 let explicit_generic = super::lambda::has_declared_tvar(
-                    &Type::Fn(def.typ.clone()),
+                    &Type::Fn(def.sig().clone()),
                     def.level,
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
@@ -1252,7 +1268,7 @@ impl Update for Bind {
                 self.typ = row.clone();
                 self.pattern.ids(&mut |id| ctx.env.retype(id, row.clone()));
             } else if !types.settle(ctx, &self.spec, &mut self.typ)? {
-                let check = bounds::Check::begin();
+                let mut check = bounds::Check::begin();
                 wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
                     .and_then(|()| check.end(&ctx.env))?;
                 let mut memo = crate::typ::ZonkMemo::new();

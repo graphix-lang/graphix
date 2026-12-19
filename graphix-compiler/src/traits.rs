@@ -9,7 +9,7 @@ use crate::{
     image,
     node::{self, callsite::CallSite, lambda::GXLambda},
     stack,
-    typ::{self, FnType, TVar, Type},
+    typ::{self, FnType, Type},
     wrap,
 };
 use ahash::AHashMap;
@@ -178,7 +178,7 @@ pub enum BindMode<'a> {
         instance: &'a FnType,
         /// The copy of the definition's scheme the call's own read of it
         /// took, which the check by bounds fixed: the instance's types.
-        copies: Option<&'a triomphe::Arc<AHashMap<usize, TVar>>>,
+        copies: Option<&'a triomphe::Arc<AHashMap<usize, Type>>>,
     },
 }
 

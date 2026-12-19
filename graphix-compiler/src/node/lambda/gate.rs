@@ -142,8 +142,9 @@ impl DefGate {
         around: Level,
         spec: &Expr,
     ) -> Result<Self> {
+        let sig = def.sig();
         let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        def.typ.collect_tvars_through_bounds(&mut named);
+        sig.collect_tvars_through_bounds(&mut named);
         named.retain(|name, _| !name.starts_with('_'));
         let declared: LPooled<Vec<TVar>> =
             named.values().filter(|tv| tv.level() == def.level).cloned().collect();
@@ -179,7 +180,7 @@ impl DefGate {
         };
         let at = match closing {
             Closing::Inline { .. } => {
-                def.typ.claim(around);
+                sig.claim(around);
                 AtLevel::enter(around)
             }
             Closing::Scheme { .. } => AtLevel::enter(def.level),
@@ -189,20 +190,17 @@ impl DefGate {
         for tv in named.values() {
             Type::TVar(tv.clone()).seed_names_seen(&ctx.env, &mut seen);
         }
-        def.typ.for_each_type(&mut |t| {
+        sig.for_each_type(&mut |t| {
             let _ = bounds::bounded_by_names(&ctx.env, t);
         });
         let mut rigid_vars: LPooled<Vec<TVar>> = named.values().cloned().collect();
         rigid_vars.sort_by(|a, b| a.name.cmp(&b.name));
         let (rigid_sig, rigid_group, rigid_pairs) = if rigid_vars.is_empty() {
-            (def.typ.clone(), None, SmallVec::<[(RigidRef, TVar); 4]>::new())
+            (sig.clone(), None, SmallVec::<[(RigidRef, TVar); 4]>::new())
         } else {
             let built = RigidGroup::from_tvars(&rigid_vars, None, true, 0);
-            let rigid_sig = def
-                .typ
-                .replace_cells(&built.map)
-                .map(Gc::new)
-                .unwrap_or_else(|| def.typ.clone());
+            let rigid_sig =
+                sig.replace_cells(&built.map).map(Gc::new).unwrap_or_else(|| sig.clone());
             let pairs: SmallVec<[(RigidRef, TVar); 4]> = built
                 .rigids
                 .iter()
@@ -225,7 +223,7 @@ impl DefGate {
             def: def.id,
             depth: def.level.depth(),
             _at: at,
-            sig: def.typ.clone(),
+            sig: sig.clone(),
             rigid_sig,
             rigid_group,
             faux,
@@ -698,7 +696,7 @@ impl Lambda {
             .downcast_ref::<LambdaDef>()
             .ok_or_else(|| anyhow!("failed to unwrap lambda"))?;
         let spec: &Expr = &self.spec;
-        crate::defer_written_names(ctx, &Type::Fn(def.typ.clone()), spec)?;
+        crate::defer_written_names(ctx, &Type::Fn(def.sig().clone()), spec)?;
         // Every arg, defaulted labeled ones included, checks as a Nop of
         // its declared type. The defaults are checked first: a call in the
         // body that leaves a label out takes the default its parameter

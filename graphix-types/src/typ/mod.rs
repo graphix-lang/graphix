@@ -1907,7 +1907,9 @@ impl Type {
             }
             Type::TVar(tv) => {
                 out.put_u8(tag::TVAR);
-                out.put_u64_le(tv.wrapper_addr() as u64);
+                out.put_u64_le(tv.cell_addr() as u64);
+                out.put_u32_le(tv.name.len() as u32);
+                out.put_slice(tv.name.as_bytes());
             }
             Type::Set(ts) => {
                 out.put_u8(tag::SET);

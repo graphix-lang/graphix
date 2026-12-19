@@ -338,7 +338,7 @@ pub struct LambdaDef {
     pub env: Lexical,
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
-    pub typ: Gc<FnType>,
+    typ: Gc<FnType>,
     /// The finalized signature after generalization seals its scheme cells to
     /// immutable `Type::Scheme` nodes (or after unskolemizing an inner def).
     /// Read through [`LambdaDef::sig`].

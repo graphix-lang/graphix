@@ -1488,6 +1488,11 @@ impl ByRef {
         });
         res?;
         if !check {
+            if let Type::ByRef(_, inner) = &self.typ
+                && ctx.env.by_id.contains_key(&self.id)
+            {
+                ctx.env.retype(self.id, (**inner).clone());
+            }
             return Ok(());
         }
         let Type::ByRef(mutability, cell) = &self.typ else {

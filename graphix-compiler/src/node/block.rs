@@ -23,9 +23,8 @@ use crate::{
         nodes::{NodeTag, decode_nodes, encode_nodes, put_tag},
     },
     typ::{
-        Type, TypeRef,
-        bounds::{self, Keeps},
-        tvar::{AtStatement, TaskContext, TaskId, current_task, new_task},
+        Type, TypeRef, bounds,
+        tvar::{AtStatement, TaskContext},
     },
     wrap,
 };
@@ -728,21 +727,22 @@ fn statement_result(r: Result<()>, n: &Node, module: bool) -> Result<()> {
 /// the body's.
 fn check_in_tasks(
     ctx: &mut CompileCtx,
-    mut work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>>,
+    mut work: LPooled<Vec<(&mut Node, CompileCtx)>>,
     module: bool,
     check: impl Fn(&mut Node, &mut CompileCtx) -> Result<()> + Sync,
 ) -> Result<()> {
     let cx = TaskContext::current();
     let by_bounds = bounds::checking();
+    let snap = by_bounds.then(bounds::snapshot);
     let control = ctx.control.clone();
     let control = &*control;
     let tokio = tokio::runtime::Handle::try_current().ok();
     let live = Live::start(control, work.len());
     let mut results: LPooled<Vec<(Result<()>, Option<bounds::Tasked>)>> = LPooled::take();
-    let check_task = |(n, task, id): &mut (&mut Node, CompileCtx, TaskId)| {
+    let check_task = |(n, task): &mut (&mut Node, CompileCtx)| {
         as_part(control, tokio.as_ref(), &live, || {
-            let _cx = cx.clone().with_task(*id).enter();
-            let (r, solved) = bounds::in_task(by_bounds, Keeps::All, || {
+            let _cx = cx.clone().enter();
+            let (r, solved) = bounds::in_task(by_bounds, snap.clone(), || {
                 task.run_task(|task| check(n, task))
             });
             (statement_result(r, n, module), solved)
@@ -755,7 +755,7 @@ fn check_in_tasks(
         }
         None => results.extend(work.iter_mut().map(check_task)),
     }
-    for ((_, task, _), (_, solved)) in work.drain(..).zip(results.iter_mut()) {
+    for ((_, task), (_, solved)) in work.drain(..).zip(results.iter_mut()) {
         ctx.join(task);
         if let Some(solved) = solved.take() {
             bounds::absorb(solved)
@@ -802,7 +802,7 @@ pub(crate) fn typecheck0_statements(
     let mut slots: LPooled<Vec<Option<&mut Node>>> = nodes.iter_mut().map(Some).collect();
     let is_static_module = |n: &Option<&mut Node>| {
         n.as_deref().is_some_and(|n| match n.view() {
-            NodeView::Module(m) => m.static_task().is_some(),
+            NodeView::Module(m) => m.is_static(),
             _ => false,
         })
     };
@@ -827,7 +827,7 @@ pub(crate) fn typecheck0_statements(
             let n = slots[order[at]].take().expect("an order visits each once");
             let prev = ctx.env.hidden_impls.clone();
             if let NodeView::Module(m) = n.view()
-                && m.static_task().is_some()
+                && m.is_static()
             {
                 let own = m.scope.lexical.clone();
                 ctx.env.hidden_impls = Arc::new(hide_siblings(&prev, &siblings, &own));
@@ -869,9 +869,9 @@ fn typecheck0_modules<'a>(
     module: bool,
 ) -> Result<()> {
     let mut run: LPooled<Vec<&mut Node>> = run.collect();
-    let mut work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>> =
-        run.iter_mut().map(|n| (&mut **n, ctx.fork(), current_task())).collect();
-    for (n, task, _) in work.iter_mut() {
+    let mut work: LPooled<Vec<(&mut Node, CompileCtx)>> =
+        run.iter_mut().map(|n| (&mut **n, ctx.fork())).collect();
+    for (n, task) in work.iter_mut() {
         let own = module_path(n).expect("a run is of modules");
         task.env.hidden_impls =
             Arc::new(hide_siblings(&task.env.hidden_impls, siblings, &own));
@@ -910,11 +910,11 @@ pub(crate) fn typecheck1_statements(
         return typecheck_in_order(ctx, nodes, catches, module, typecheck1_statement);
     }
     let mut slots: LPooled<Vec<Option<&mut Node>>> = nodes.iter_mut().map(Some).collect();
-    let work: LPooled<Vec<(&mut Node, CompileCtx, TaskId)>> = order
+    let work: LPooled<Vec<(&mut Node, CompileCtx)>> = order
         .iter()
         .map(|i| {
             let n = slots[*i].take().expect("an order visits each once");
-            (n, ctx.fork(), new_task())
+            (n, ctx.fork())
         })
         .collect();
     check_in_tasks(ctx, work, module, typecheck1_statement)

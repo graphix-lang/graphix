@@ -257,7 +257,7 @@ impl SynthCall {
         };
         let mut call = Self { site, args };
         // a call the build or the runtime makes is checked as a program's is
-        let check = crate::typ::bounds::Check::begin();
+        let mut check = crate::typ::bounds::Check::begin();
         let checked = call.site.typecheck0(ctx).and_then(|()| check.end(&ctx.env));
         if checked.is_ok() {
             let mut memo = crate::typ::ZonkMemo::input_end();

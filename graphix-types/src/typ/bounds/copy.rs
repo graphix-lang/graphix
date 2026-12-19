@@ -78,8 +78,8 @@ pub fn instantiate_through_with(
     let mut s = isolated();
     let out = s.instantiate_into_with(&t, above, at, copies, schemes);
     for v in &s.cells {
-        v.with_cell(|c| {
-            if let Some(k) = &mut c.write().solving {
+        v.try_write(|c| {
+            if let Some(k) = &mut c.solving {
                 k.listed = false;
             }
         });
@@ -345,22 +345,18 @@ impl Solving {
                             s.escapes(&el, at)?;
                             extruded.push(el);
                         }
-                        n.with_cell(|c| c.write().lower = extruded);
+                        n.write_cell(|c| c.lower = extruded);
                         Ok(())
                     };
                     let link_lower = |s: &mut Self,
                                       graphs: &mut SchemeRemapMap|
                      -> Result<()> {
-                        let made = v.with_cell(|cell| {
-                            let mut c = cell.write();
-                            let made = crate::typ::tvar::decided(&c)
-                                && !crate::typ::tvar::earlier_task(&c)
-                                && !s.keeps(&c);
-                            if made {
-                                c.lower.push(Type::TVar(n.clone()))
-                            }
-                            made
-                        });
+                        let made = if v.is_owned() {
+                            v.try_write(|c| c.lower.push(Type::TVar(n.clone()))).is_some()
+                        } else {
+                            v.decide(|| Some(Type::TVar(n.clone())));
+                            false
+                        };
                         if made {
                             s.note(v, Added::Lower)
                         }
@@ -379,7 +375,7 @@ impl Solving {
                                 s.sent(u, &n)
                             }
                         }
-                        n.with_cell(|c| c.write().above.set([], extruded));
+                        n.write_cell(|c| c.above.set([], extruded));
                         Ok(())
                     };
                     match pol {
@@ -532,7 +528,7 @@ impl Solving {
             && !cells_in(value).iter().any(|u| u.same_cell(v))
         {
             debug(|| format!("name '{} as {value}", ShortName(&v.name)));
-            v.with_cell(|cell| cell.write().set_binding(Some(value.clone())));
+            v.try_write(|c| c.set_binding(Some(value.clone())));
             crate::typ::tvar::prove_ground_by_parts(v);
         }
     }
@@ -885,8 +881,7 @@ impl Solving {
             let (declared, upper) =
                 (predicates(v.cell_declared()), predicates(v.cell_upper()));
             let judged = !declared.is_empty() || !upper.is_empty();
-            n.with_cell(|cell| {
-                let mut c = cell.write();
+            n.write_cell(|c| {
                 c.above.set(declared, upper);
                 c.set_binding(Some(value));
             });
@@ -954,7 +949,7 @@ impl Solving {
             let _at = AtLevel::enter(at);
             TVar::default()
         };
-        tv.with_cell(|c| c.write().set_binding(Some(t)));
+        tv.write_cell(|c| c.set_binding(Some(t)));
         tv
     }
 
@@ -1050,8 +1045,7 @@ impl Solving {
                     .cloned()
                     .collect();
                 let is_judged = !declared.is_empty() || !upper.is_empty();
-                n.with_cell(|cell| {
-                    let mut c = cell.write();
+                n.write_cell(|c| {
                     c.above.set(declared, upper);
                     c.set_binding(Some(val.clone()));
                 });
@@ -1252,8 +1246,7 @@ impl Solving {
             {
                 self.has_type_directed = true;
             }
-            n.with_cell(|cell| {
-                let mut c = cell.write();
+            n.write_cell(|c| {
                 c.lower = lower;
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();
@@ -1507,8 +1500,7 @@ impl Solving {
             {
                 self.has_type_directed = true;
             }
-            n.with_cell(|cell| {
-                let mut c = cell.write();
+            n.write_cell(|c| {
                 c.lower = lower;
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();

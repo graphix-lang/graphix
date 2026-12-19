@@ -643,6 +643,22 @@ impl Env {
                 Arc::make_mut(b).typ = z;
             }
         }
+        self.zonk_ide(memo);
+    }
+
+    pub fn zonk_binds(&mut self, ids: &[BindId], memo: &mut crate::typ::ZonkMemo) {
+        for &id in ids {
+            let z = self.by_id.get(&id).and_then(|b| b.typ.zonk_with(memo));
+            if let Some(z) = z
+                && let Some(b) = self.by_id.get_mut(&id)
+            {
+                Arc::make_mut(b).typ = z;
+            }
+        }
+        self.zonk_ide(memo);
+    }
+
+    fn zonk_ide(&mut self, memo: &mut crate::typ::ZonkMemo) {
         self.with_ide(|ide| {
             for b in ide.binds.iter_mut() {
                 b.typ.zonk(memo);

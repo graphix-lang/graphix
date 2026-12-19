@@ -1679,11 +1679,10 @@ fn rewrite_reachable_cells(
         });
         if let Some((had_binding, new_binding, new_above, new_lower)) = update {
             if had_binding && !bumped_ground {
-                super::tvar::bound_cell_changes();
+                super::tvar::bump_ground_epoch();
                 bumped_ground = true;
             }
-            tv.with_cell(|cell| {
-                let mut c = cell.write();
+            let _ = tv.try_write(|c| {
                 if let Some(b) = new_binding {
                     c.set_binding(Some(b));
                 }

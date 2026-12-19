@@ -422,7 +422,7 @@ impl Lambda {
     /// check (a builtin, an id two nodes share) is checked as a program's
     /// are, in a check of its own.
     fn check_alone(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let check = bounds::Check::begin();
+        let mut check = bounds::Check::begin();
         Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))?;
         let mut memo = crate::typ::ZonkMemo::input_end();
         self.zonk_types(&mut memo);
@@ -537,7 +537,7 @@ impl Update for Lambda {
         if bounds::scheme(&row) {
             if let Type::Fn(row_ft) = &row {
                 let mut ft = (**row_ft).clone();
-                ft.lambda_ids = def.typ.lambda_ids.clone();
+                ft.lambda_ids = def.sig().lambda_ids.clone();
                 let sealed_ft = Gc::new(ft);
                 def.set_sealed_typ(sealed_ft.clone());
                 self.typ = Type::Fn(sealed_ft);

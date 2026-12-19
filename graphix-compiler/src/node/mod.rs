@@ -18,7 +18,7 @@ use crate::{
     typ::{
         Type,
         bounds::{self, Solving},
-        tvar::{AtLevel, InTask, Level, new_task},
+        tvar::{AtLevel, Level},
     },
 };
 use anyhow::{Result, anyhow};
@@ -1060,7 +1060,6 @@ pub(crate) fn as_runtime_bind<T>(
     f: impl FnOnce(&mut CompileCtx) -> Result<T>,
 ) -> Result<T> {
     let names = ctx.pending_names.len();
-    let _task = InTask::enter(new_task());
     let _level = AtLevel::enter(Level::TOP);
     let res = bounds::scoped(|| {
         let _restore = Restore::replace(&RUNTIME_BIND, true);

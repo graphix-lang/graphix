@@ -22,5 +22,4 @@ dbg_flag!(graphix_dbg_cycle_bt, "GRAPHIX_DBG_CYCLE_BT");
 dbg_flag!(graphix_dbg_tval, "GRAPHIX_DBG_TVAL");
 dbg_flag!(graphix_profile, "GRAPHIX_PROFILE");
 dbg_flag!(graphix_profile_instances, "GRAPHIX_PROFILE_INSTANCES");
-dbg_flag!(graphix_task_audit, "GRAPHIX_TASK_AUDIT");
 dbg_flag!(gxdbg_typeref, "GXDBG_TYPEREF");

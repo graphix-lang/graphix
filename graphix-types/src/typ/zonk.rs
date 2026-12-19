@@ -19,7 +19,7 @@ pub struct ZonkMemo {
     cells: LPooled<AHashMap<usize, Option<Type>>>,
     nodes: LPooled<AHashMap<usize, Option<Type>>>,
     schemes: LPooled<SchemeRemapMap>,
-    /// Active recursion frames (tagged: cell addrs even, scheme graph ptrs `| 1`).
+    /// Active recursion frames (cell addrs end in `0b111`, scheme graph ptrs in `0b001`).
     visiting: SmallVec<[usize; 8]>,
     /// Shallowest `visiting` index hit by a cycle during the current frame, or
     /// `usize::MAX` if no cycle was hit. Results tainted by an outer frame are
@@ -61,6 +61,65 @@ impl ZonkMemo {
         Self { at_input_end: true, detach_unbound: true, ..Self::new() }
     }
 
+    /// Pointer of the zonked graph if `gptr` was remapped by this memo.
+    pub fn remapped_graph_ptr(&self, gptr: usize) -> Option<usize> {
+        let remap = self.schemes.get(&gptr)?;
+        (!remap.is_identity_key(gptr)).then(|| Arc::as_ptr(&remap.graph) as usize)
+    }
+
+    /// Zonk external types inside `graph`, reusing this memo's scheme map.
+    pub fn zonk_scheme_graph(
+        &mut self,
+        graph: &Arc<SchemeGraph>,
+    ) -> Option<Arc<SchemeGraph>> {
+        if !graph.has_external_vars() {
+            return None;
+        }
+        let gptr = Arc::as_ptr(graph) as usize;
+        if let Some(remap) = self.schemes.get(&gptr) {
+            return (!remap.is_identity(graph)).then(|| remap.graph.clone());
+        }
+        let frame = gptr | 1;
+        if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
+            self.cycle_to = self.cycle_to.min(pos);
+            return None;
+        }
+        let prev_visiting = mem::take(&mut self.visiting);
+        let mut graph_orig: SmallVec<[usize; 4]> = SmallVec::new();
+        for (i, &f) in prev_visiting.iter().enumerate() {
+            if f & 7 == 1 {
+                self.visiting.push(f);
+                graph_orig.push(i);
+            }
+        }
+        let my_depth = self.visiting.len();
+        let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+        self.visiting.push(frame);
+        let mut schemes = mem::take(&mut self.schemes);
+        let ng = SchemeGraph::map_types(
+            graph,
+            &mut |ext, s| {
+                mem::swap(&mut *self.schemes, s);
+                let out = self.zonk_type(ext);
+                mem::swap(&mut *self.schemes, s);
+                out
+            },
+            &mut schemes,
+        );
+        self.schemes = schemes;
+        self.visiting = prev_visiting;
+        let child_cycle = self.cycle_to;
+        // `SchemeGraph::map_types` collapses self-references back to
+        // `Type::Local`, so a cycle only to `my_depth` is resolved.
+        if child_cycle < my_depth {
+            self.schemes.remove(&gptr);
+            self.cycle_to = prev.min(graph_orig[child_cycle]);
+        } else {
+            self.cycle_to = prev;
+        }
+        ng
+    }
+
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
         if t.is_tvar_free() {
             return None;
@@ -71,7 +130,7 @@ impl ZonkMemo {
                 if let Some(cached) = self.cells.get(&addr) {
                     return cached.clone();
                 }
-                let frame = addr & !1;
+                let frame = addr;
                 if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
                     self.cycle_to = self.cycle_to.min(pos);
                     return None;
@@ -138,53 +197,13 @@ impl ZonkMemo {
                     None
                 }
             }
-            Type::Scheme(sr) => {
-                if !sr.has_external_vars() {
-                    return None;
-                }
-                let gptr = Arc::as_ptr(sr.graph()) as usize;
-                if let Some(remap) = self.schemes.get(&gptr) {
-                    return (!remap.is_identity(sr.graph()))
-                        .then(|| Type::Scheme(remap.map_ref(sr)));
-                }
-                let frame = gptr | 1;
-                if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
-                    self.cycle_to = self.cycle_to.min(pos);
-                    return None;
-                }
-                let my_depth = self.visiting.len();
-                let prev = mem::replace(&mut self.cycle_to, usize::MAX);
-                self.visiting.push(frame);
-                let mut schemes = mem::take(&mut self.schemes);
-                let ng = SchemeGraph::map_types(
-                    sr.graph(),
-                    &mut |ext, s| {
-                        mem::swap(&mut *self.schemes, s);
-                        let out = self.zonk_type(ext);
-                        mem::swap(&mut *self.schemes, s);
-                        out
-                    },
-                    &mut schemes,
-                );
-                self.schemes = schemes;
-                self.visiting.pop();
-                let child_cycle = self.cycle_to;
-                // `SchemeGraph::map_types` collapses self-references back to
-                // `Type::Local`, so a cycle only to `my_depth` is resolved.
-                if child_cycle < my_depth {
-                    self.schemes.remove(&gptr);
-                    self.cycle_to = prev.min(child_cycle);
-                } else {
-                    self.cycle_to = prev;
-                }
-                ng.map(|graph| {
-                    Type::Scheme(SchemeRef {
-                        graph,
-                        slot: sr.slot(),
-                        name: sr.name().clone(),
-                    })
+            Type::Scheme(sr) => self.zonk_scheme_graph(sr.graph()).map(|graph| {
+                Type::Scheme(SchemeRef {
+                    graph,
+                    slot: sr.slot(),
+                    name: sr.name().clone(),
                 })
-            }
+            }),
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
             t => {
                 if let Some(addr) = node_addr(t)

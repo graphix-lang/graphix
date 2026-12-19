@@ -440,7 +440,7 @@ impl DefWalker<'_> {
                     return;
                 };
                 let env = &self.ctx.env;
-                let cft = &callee.typ;
+                let cft = callee.sig();
                 if cft.rtype.holds_abstract(env)
                     || (cft.rtype.holds_unknown(env) && self.may_abstract)
                 {

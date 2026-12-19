@@ -2,7 +2,7 @@
 use super::{ANY_STEPS, NARROW_STEPS, SPLIT_STEPS};
 use super::{
     CellFact, ShortName, TVar,
-    task::{Fresh, StandingEnds, decided},
+    task::{Fresh, StandingEnds},
 };
 use crate::{
     AddrMap, AddrSet,
@@ -117,12 +117,7 @@ impl Type {
                         cell.bind(b);
                     }
                     if !facts.is_empty() {
-                        cell.with_cell(|cell_ref| {
-                            let mut c = cell_ref.write();
-                            if decided(&c) {
-                                c.facts |= facts;
-                            }
-                        });
+                        let _ = cell.try_decide_write(|| None, |c| c.facts |= facts);
                     }
                 }
                 return Ok(held);
@@ -933,8 +928,8 @@ pub(super) fn fresh_image(
                                 return mapped == pa;
                             }
                             if !m.pred_seen.insert(pa)
-                                || oo.earlier_task()
-                                || po.earlier_task()
+                                || !oo.is_owned()
+                                || !po.is_owned()
                                 || !oo.cell_lower().is_empty()
                                 || !po.cell_lower().is_empty()
                             {

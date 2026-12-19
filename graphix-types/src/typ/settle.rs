@@ -184,7 +184,7 @@ pub fn settle_input(
         let (i, tv) = reached[k].clone();
         k += 1;
         if tv.level() != Level::Top
-            || tv.earlier_task()
+            || !tv.is_owned()
             || quantifiers.contains_key(&tv.cell_addr())
         {
             continue;
@@ -199,7 +199,7 @@ pub fn settle_input(
     }
     for (_, tv) in reached.iter() {
         if tv.level() == Level::Top
-            && !tv.earlier_task()
+            && tv.is_owned()
             && !quantifiers.contains_key(&tv.cell_addr())
         {
             tv.settle_at_input_end();

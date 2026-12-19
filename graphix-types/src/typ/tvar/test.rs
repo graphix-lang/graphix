@@ -1,10 +1,9 @@
 use super::{
     narrow::{Narrowing, fresh_image},
-    order::{Numbering, ReachOrder},
     *,
 };
 use crate::{
-    GcSlice,
+    Gc, GcSlice,
     typ::{FnType, Mutability},
 };
 use ahash::AHashSet;
@@ -42,15 +41,13 @@ fn add_body_bound_refuses_constructor_cycle() {
 
 #[test]
 fn tvar_cycles_collect_and_deep_chains_drop() {
-    let a = TVar::empty_named(literal!("a"));
-    let b = TVar::empty_named(literal!("b"));
-    a.add_cell_constraint(array_of(&b));
-    b.add_cell_constraint(array_of(&a));
-    drop((a, b));
-    crate::gc::collect();
-
-    let chain = chain_of_bounds("deep", 20_000);
-    drop(chain);
+    crate::typ::bounds::scoped(|| {
+        let a = TVar::empty_named(literal!("a"));
+        let b = TVar::empty_named(literal!("b"));
+        a.add_cell_constraint(array_of(&b));
+        b.add_cell_constraint(array_of(&a));
+        let _chain = chain_of_bounds("deep", 20_000);
+    });
     crate::gc::collect();
 }
 
@@ -83,94 +80,76 @@ fn a_forwarded_var_orders_as_the_cell_it_stands_for() {
     assert_eq!(a.cmp(&c), Ordering::Greater);
 }
 
-/// Two threads that read one chain of open cells, as two compile tasks
-/// read an earlier task's, each number what they walked: every link
-/// still answers for the links it reaches.
+/// Parallel workers reading one immutable `ArenaSnapshot` over an enclosing
+/// chain while mutating their own thread-local arenas agree with a fresh walk
+/// on every occurs check.
 #[test]
-fn two_threads_walking_one_chain_keep_one_order() {
-    for round in 0..300 {
-        let chain = chain_of_bounds("s", 200);
-        let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|s| {
-            for _ in 0..2 {
-                let (chain, barrier) = (&chain, &barrier);
-                s.spawn(move || {
-                    let own = TVar::empty_named(literal!("own"));
-                    barrier.wait();
-                    let from = Type::TVar(chain[0].clone());
-                    assert!(!would_cycle_inner(&own.cell(), &from));
-                });
-            }
-        });
-        for w in chain.windows(2) {
-            let from = Type::TVar(w[0].clone());
-            assert!(would_cycle_inner(&w[1].cell(), &from), "round {round}");
-        }
-    }
-}
-
-/// A cell another thread's walk numbered after this walk read its
-/// number may be reached by the numbered cells this walk meets: none
-/// is passed by.
-#[test]
-fn a_target_numbered_since_the_walk_began_is_not_passed_by() {
-    let by = Arc::new(ReachOrder::default());
-    let first = by.take(2, None).unwrap();
-    let above = Place { by: by.clone(), n: first + 1 };
-    let target = TVar::empty_named(literal!("t")).cell();
-    let mut walk = Numbering::toward(Some(&target));
-    assert!(!walk.met(&above, 0));
-    target.lock.write().place = Some(Box::new(Place { by, n: first }));
-    assert!(walk.met(&above, 0));
-    assert!(Numbering::toward(Some(&target)).met(&above, 0));
-}
-
-/// Threads that read one chain of open cells and write cells of their
-/// own above it, as compile tasks do over an earlier task's cells,
-/// each numbering what it walks: every occurs check answers as a walk
-/// that trusts no number does.
-#[test]
-fn threads_numbering_shared_cells_answer_as_a_fresh_walk_does() {
+fn parallel_snapshot_occurs_checks_answer_as_a_fresh_walk_does() {
     let reaches = |from: &TVar, to: &TVar| {
         let mut seen: LPooled<AddrSet> = LPooled::take();
         reached_afresh(&Type::TVar(from.clone()), &mut seen);
         seen.contains(&to.cell_addr())
     };
-    for round in 0..24u64 {
-        let shared = chain_of_bounds("s", 64);
-        let barrier = std::sync::Barrier::new(4);
-        std::thread::scope(|s| {
-            for thread in 0..4u64 {
-                let (shared, barrier) = (&shared, &barrier);
-                s.spawn(move || {
-                    let mut seed = 0x9E3779B97F4A7C15u64 ^ (round * 4 + thread);
-                    let mut rand = |n: usize| {
-                        seed = seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        (seed >> 33) as usize % n
-                    };
-                    let own = chain_of_bounds("o", 40);
-                    let (o, n) = (own.len(), own.len() + shared.len());
-                    let any = |i: usize| if i < o { &own[i] } else { &shared[i - o] };
-                    barrier.wait();
-                    for _ in 0..300 {
-                        let (a, b) = (&own[rand(o)], any(rand(n)));
-                        match rand(10) {
-                            0 => a.add_cell_constraint(array_of(b)),
-                            1 if !reaches(b, a) => a.add_lower(Type::TVar(b.clone())),
-                            2 if !a.is_bound() && !reaches(b, a) => a.bind(array_of(b)),
-                            4 => a.unbind(),
-                            _ => (),
-                        }
-                        for _ in 0..4 {
-                            let (from, to) = (any(rand(n)), any(rand(n)));
-                            let found =
-                                would_cycle_inner(&to.cell(), &Type::TVar(from.clone()));
-                            assert_eq!(found, reaches(from, to), "round {round}");
-                        }
-                    }
-                });
+    for round in 0..16u64 {
+        crate::typ::bounds::scoped(|| {
+            let shared = chain_of_bounds("s", 64);
+            let snap = arena::snapshot();
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for thread in 0..4u64 {
+                    let (shared, snap, barrier) = (&shared, &snap, &barrier);
+                    s.spawn(move || {
+                        let (_, _, _) = arena::in_store(
+                            SmallVec::from_iter([DetachedArena::new()]),
+                            Some(snap.clone()),
+                            false,
+                            || {
+                                let mut seed =
+                                    0x9E3779B97F4A7C15u64 ^ (round * 4 + thread);
+                                let mut rand = |n: usize| {
+                                    seed = seed
+                                        .wrapping_mul(6364136223846793005)
+                                        .wrapping_add(1442695040888963407);
+                                    (seed >> 33) as usize % n
+                                };
+                                let own = chain_of_bounds("o", 40);
+                                let (o, n) = (own.len(), own.len() + shared.len());
+                                let any = |i: usize| {
+                                    if i < o { &own[i] } else { &shared[i - o] }
+                                };
+                                barrier.wait();
+                                for _ in 0..300 {
+                                    let (a, b) = (&own[rand(o)], any(rand(n)));
+                                    match rand(10) {
+                                        0 => a.add_cell_constraint(array_of(b)),
+                                        1 if !reaches(b, a) => {
+                                            a.add_lower(Type::TVar(b.clone()))
+                                        }
+                                        2 if !a.is_bound() && !reaches(b, a) => {
+                                            a.bind(array_of(b))
+                                        }
+                                        4 => a.unbind(),
+                                        _ => (),
+                                    }
+                                    for _ in 0..4 {
+                                        let (from, to) = (any(rand(n)), any(rand(n)));
+                                        let found =
+                                            would_cycle_tv(to, &Type::TVar(from.clone()));
+                                        assert_eq!(
+                                            found,
+                                            reaches(from, to),
+                                            "round {round}"
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                    });
+                }
+            });
+            for w in shared.windows(2) {
+                let from = Type::TVar(w[0].clone());
+                assert!(would_cycle_tv(&w[1], &from), "round {round}");
             }
         });
     }
@@ -182,7 +161,7 @@ fn reached_afresh(t: &Type, seen: &mut AddrSet) {
     ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if seen.insert(tv.cell_addr()) {
-                let edges = Toward::Any.edges(&tv.cell().read());
+                let edges = tv.peek(|c| Toward::Any.edges(c));
                 edges.iter().for_each(|e| reached_afresh(e, seen))
             }
         }
@@ -294,62 +273,34 @@ fn a_split_is_asked_of_a_pair_through_cells_once() {
     assert!(steps <= 4 * n + 128, "{steps} steps over a DAG of depth {n}");
 }
 
-/// A job a worker runs while its module task waits in a join (stolen
-/// work, possibly another compile's) runs under its spawner's context:
-/// its cells are its spawner's and its decisions are not the waiting
-/// module's. Under the waiting task's context the same decision is
-/// recorded as the module's foreign write and refuses it.
+/// A static module check runs in its own arena with a read-only parent
+/// snapshot: writes to its own cells succeed, writes to enclosing cells are
+/// refused and recorded as `ForeignWrite`s, and `TaskContext::enter` stashes
+/// and restores the thread's arena store cleanly.
 #[test]
-fn a_stolen_job_runs_under_its_spawners_context() {
-    let spawner = TaskContext::current();
-    let old = TVar::empty_named(literal!("a"));
-    let older = TVar::empty_named(literal!("c"));
-    let module = new_task();
-    let _task = InTask::enter(module);
-    let writes = OwnWrites::enter(module);
-    {
-        let _cx = spawner.enter();
-        assert_eq!(current_task(), TaskId::OUTSIDE);
-        old.bind(Type::Bottom);
-        assert!(old.is_bound());
-    }
-    assert_eq!(current_task(), module);
-    assert!(writes.foreign().is_none());
-    let writes = OwnWrites::enter(module);
-    TVar::empty_named(literal!("b")).bind(Type::Bottom);
-    assert!(writes.foreign().is_none(), "a cell of the module's own");
-    let writes = OwnWrites::enter(module);
-    older.bind(Type::Bottom);
-    let w = writes.foreign().expect("an earlier task's cell, decided by the module");
-    assert!(!older.is_bound(), "a decision about an earlier task's cell is not made");
-    assert!(w.held_by(&Type::Tuple(GcSlice::from_iter([Type::TVar(older.clone())]))));
-    assert!(!w.held_by(&Type::TVar(old.clone())), "the write names its own cell");
-}
-
-/// A task's decisions about earlier cells are recorded, each once with
-/// what it would have made the cell, and the type holding a cell is
-/// declared with that.
-#[test]
-fn foreign_decisions_record_what_they_would_make() {
-    let i64 = Type::Primitive(netidx_value::Typ::I64.into());
-    let string = Type::Primitive(netidx_value::Typ::String.into());
-    let (a, b) = (TVar::empty_named(literal!("a")), TVar::empty_named(literal!("b")));
-    let module = new_task();
-    let _task = InTask::enter(module);
-    let writes = OwnWrites::enter_input(module);
-    a.bind(i64.clone());
-    a.bind(string.clone());
-    b.add_lower(string.clone());
-    assert!(!a.is_bound() && !b.is_bound());
-    let all = writes.foreigns();
-    assert_eq!(all.len(), 2, "one record per cell");
-    let held =
-        Type::Tuple(GcSlice::from_iter([Type::TVar(a.clone()), Type::TVar(b.clone())]));
-    let declared = all[0].declared(&held).expect("a's write said what it would make");
-    let Type::Tuple(parts) = &declared else { panic!() };
-    assert_eq!(parts[0], i64, "the first decision about a cell is the one kept");
-    assert!(matches!(&parts[1], Type::TVar(v) if v.same_cell(&b)));
-    assert!(all[1].declared(&Type::TVar(a.clone())).is_none(), "b's cell is not held");
+fn module_task_isolates_outer_cells_and_records_foreign_writes() {
+    crate::typ::bounds::scoped(|| {
+        let old = TVar::empty_named(literal!("a"));
+        let older = TVar::empty_named(literal!("c"));
+        let spawner = TaskContext::current();
+        let (res, foreign, _) = crate::typ::bounds::in_module_task(false, None, || {
+            {
+                let _cx = spawner.clone().enter();
+                // inside a stolen task, the module's arena store is stashed
+                assert!(!arena::active());
+            }
+            assert!(arena::active());
+            TVar::empty_named(literal!("b")).bind(Type::Bottom);
+            older.bind(Type::Bottom);
+            Ok(())
+        });
+        assert!(res.is_ok());
+        assert_eq!(foreign.len(), 1);
+        let w = &foreign[0];
+        assert!(!older.is_bound(), "a decision about an enclosing cell is not made");
+        assert!(w.held_by(&Type::Tuple(GcSlice::from_iter([Type::TVar(older.clone())]))));
+        assert!(!w.held_by(&Type::TVar(old.clone())), "the write names its own cell");
+    });
 }
 
 /// A copy knows what the source's checks learned of each cell.
@@ -358,11 +309,11 @@ fn a_copy_keeps_its_cells_facts() {
     let tv = TVar::empty_named(literal!("a"));
     tv.bind(Type::Bottom);
     let all = CellFact::BottomRequired | CellFact::BottomFed;
-    tv.cell().write().facts = all;
+    tv.write_cell(|c| c.facts = all);
     let copy = Type::TVar(tv.clone()).reset_tvars();
     let Type::TVar(copy) = &copy else { panic!() };
     assert!(!copy.same_cell(&tv));
-    assert_eq!(copy.cell().read().facts, all);
+    assert_eq!(copy.peek(|c| c.facts), all);
 }
 
 /// A union's cells print as what they hold, so two cells bound to one
@@ -594,26 +545,28 @@ fn generated_cells_number_per_message_from_one() {
 }
 
 #[test]
-fn claim_at_same_or_deeper_level_avoids_write_lock() {
-    let top = TVar::empty_named(literal!("top"));
-    top.set_level(Level::TOP);
-    let by = Arc::new(ReachOrder::default());
-    let n = by.take(1, None).unwrap();
-    top.cell().lock.write().place = Some(Box::new(Place { by, n }));
-    assert!(top.cell().read().place.is_some());
-    let before = cell_writes();
-    let deeper = Level::Def { depth: 1, owner: LambdaId::new() };
-    top.claim(Level::TOP);
-    top.claim(deeper);
-    assert_eq!(cell_writes(), before);
-    assert!(top.cell().read().place.is_some());
+fn claim_at_same_or_deeper_level_avoids_write() {
+    crate::typ::bounds::scoped(|| {
+        let chain = chain_of_bounds("top", 40);
+        let top = &chain[0];
+        top.set_level(Level::TOP);
+        let own = TVar::empty_named(literal!("own"));
+        assert!(!would_cycle_tv(&own, &Type::TVar(top.clone())));
+        assert!(arena::standing_place(top.cell_id()).is_some());
+        let before = cell_writes();
+        let deeper = Level::Def { depth: 1, owner: LambdaId::new() };
+        top.claim(Level::TOP);
+        top.claim(deeper);
+        assert_eq!(cell_writes(), before);
+        assert!(arena::standing_place(top.cell_id()).is_some());
 
-    let deep = TVar::empty_named(literal!("deep"));
-    deep.set_level(deeper);
-    let before = cell_writes();
-    deep.claim(Level::TOP);
-    assert_eq!(deep.level(), Level::TOP);
-    assert!(cell_writes() > before);
+        let deep = TVar::empty_named(literal!("deep"));
+        deep.set_level(deeper);
+        let before = cell_writes();
+        deep.claim(Level::TOP);
+        assert_eq!(deep.level(), Level::TOP);
+        assert!(cell_writes() > before);
+    });
 }
 
 #[test]
@@ -740,16 +693,15 @@ fn requires_and_mark_settled_respect_bounds_and_task_ownership() {
 
     let old = TVar::empty_named(literal!("old"));
     old.bind(Type::Bottom);
-    let task = new_task();
-    let _in_task = InTask::enter(task);
-    let _writes = OwnWrites::enter(task);
-    old.settle_at_input_end();
-    assert!(!Type::TVar(old).is_settled_bottom());
+    crate::typ::bounds::scoped(|| {
+        old.settle_at_input_end();
+        assert!(!Type::TVar(old.clone()).is_settled_bottom());
 
-    let own = TVar::empty_named(literal!("own"));
-    own.bind(Type::Bottom);
-    own.settle_at_input_end();
-    assert!(Type::TVar(own).is_settled_bottom());
+        let own = TVar::empty_named(literal!("own"));
+        own.bind(Type::Bottom);
+        own.settle_at_input_end();
+        assert!(Type::TVar(own).is_settled_bottom());
+    });
 }
 
 #[test]
@@ -811,7 +763,7 @@ fn narrow_pattern_over_nested_recursive_union_scales_linearly() {
 fn keep_open_below_does_not_forge_ground_over_lower_bound() {
     let x = TVar::empty_named(literal!("x"));
     let y = TVar::empty_named(literal!("y"));
-    y.cell().write().lower.push(Type::TVar(x.clone()));
+    y.write_cell(|c| c.lower.push(Type::TVar(x.clone())));
     y.bind(Type::Primitive(netidx_value::Typ::I64.into()));
     let z = TVar::empty_named(literal!("z"));
     z.bind(Type::Array(Gc::new(Type::TVar(y))));
@@ -819,7 +771,7 @@ fn keep_open_below_does_not_forge_ground_over_lower_bound() {
     let epoch = ground_epoch();
     z.keep_open_below(epoch, &[]);
     assert!(
-        would_cycle_open(&x.cell(), &Type::TVar(z)),
+        would_cycle_open_tv(&x, &Type::TVar(z)),
         "keep_open_below must not mark z ground when a transitive bound cell reaches x via lower"
     );
 }

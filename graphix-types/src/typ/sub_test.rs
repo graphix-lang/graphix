@@ -2,7 +2,7 @@ use super::*;
 use crate::typ::{
     RigidRef,
     cast::tests::{parsed, typed},
-    tvar::{InTask, Level, new_task},
+    tvar::Level,
 };
 
 #[test]
@@ -54,8 +54,9 @@ fn held_function_quantifiers_instantiate_locally() {
         ("[Error<i64>, Error<bool>]", "Error<[i64, string]>", false),
     ] {
         let (s, t) = (parsed(&env, s), parsed(&env, t));
-        let _later = InTask::enter(new_task());
-        assert_eq!(holds(&env, &s, &t).unwrap(), want, "{s} ⊇ {t}");
+        crate::typ::bounds::scoped(|| {
+            assert_eq!(holds(&env, &s, &t).unwrap(), want, "{s} ⊇ {t}");
+        });
         // Local instantiation never mutates the quantifier cells.
         let mut cells = AHashMap::default();
         t.collect_tvars(&mut cells);

@@ -36,9 +36,8 @@ use crate::{
     profile::{self, Phase},
     shared_map::SharedMap,
     typ::{
-        CoreTrait, Type,
-        bounds::{self, Keeps},
-        tvar::{ForeignWrite, InTask, OwnWrites, TaskId, new_task},
+        CoreTrait, Type, bounds,
+        tvar::{DetachedArena, ForeignWrite},
     },
     wrap,
 };
@@ -71,9 +70,9 @@ static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
 /// Where a module's body comes from.
 #[derive(Debug)]
 enum Body {
-    /// Compiled with the program, in its own compile task: the cells it
-    /// creates are its own, and its check writes no others.
-    Static { task: TaskId },
+    /// Compiled with the program, in its own detached cell arena: the cells it
+    /// creates belong to that arena, and its check writes no enclosing cells.
+    Static { arena: Option<DetachedArena> },
     /// Loaded at run time from the text `source` produces. The program's
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
@@ -290,7 +289,7 @@ impl Module {
         let spec = image::LazySpec::decode(buf)?;
         let flags = image::flags_decode(buf)?;
         let mut body = match u8::decode(buf)? {
-            0 => Body::Static { task: TaskId::OUTSIDE },
+            0 => Body::Static { arena: None },
             1 => Body::dynamic(
                 decode_node(ctx, buf)?,
                 image::lexical_decode(buf)?,
@@ -446,8 +445,6 @@ impl Module {
         exprs: Arc<[Expr]>,
         top_id: ExprId,
     ) -> Result<Node> {
-        let task = new_task();
-        let _task = InTask::enter(task);
         let mut env = ctx.env.lexical();
         // the module's own path must be visible from inside it
         env.modules.insert_cow(scope.lexical.clone());
@@ -457,7 +454,7 @@ impl Module {
         let mut t = Self::with(
             spec,
             flags,
-            Body::Static { task },
+            Body::Static { arena: None },
             LoadedBody::empty(env),
             sig_binds(&ctx.env, scope),
             sig_decls,
@@ -466,8 +463,15 @@ impl Module {
             top_id,
         );
         let _module = profile::module(&scope.lexical);
-        t.compile_inner(ctx, &exprs)
-            .with_context(|| format_compact!("compiling module {}", scope.lexical))?;
+        let (compiled, arena) = bounds::detached(|| {
+            t.compile_inner(ctx, &exprs)
+                .with_context(|| format_compact!("compiling module {}", scope.lexical))
+                .inspect_err(bounds::freeze_err)
+        });
+        compiled?;
+        if let Body::Static { arena: slot } = &mut t.body {
+            *slot = Some(arena);
+        }
         Ok(Node::new(t))
     }
 
@@ -543,7 +547,10 @@ impl Module {
         let dispatched = mem::take(ctx.attr_dispatched.get_mut());
         let absorbed = mem::take(ctx.attr_absorbed.get_mut());
         // the body is an input of its own, after the program that loads it
+        let _bounds = bounds::Check::begin();
         let input = crate::Input::enter();
+        let since = BindId::new();
+        let since_lambda = crate::LambdaId::new();
         let res = self
             .compile_inner(ctx, &exprs)
             .and_then(|()| {
@@ -575,6 +582,13 @@ impl Module {
                 Ok(())
             })
             .and_then(|()| input.end(ctx, None));
+        if res.is_ok() {
+            let mut memo = crate::typ::ZonkMemo::input_end();
+            for n in self.loaded.nodes.iter_mut() {
+                n.zonk(&mut memo);
+            }
+            crate::zonk_ctx(ctx, since, since_lambda, &mut memo);
+        }
         *ctx.attr_census.get_mut() = census;
         *ctx.attr_dispatched.get_mut() = dispatched;
         *ctx.attr_absorbed.get_mut() = absorbed;
@@ -687,10 +701,17 @@ impl Module {
         (self.loaded.nodes, self.loaded.catches) = (nodes, catches);
         self.loaded.lets = node::Lets::wire(&mut self.loaded.nodes);
         self.loaded.runs = Runs::default();
-        if let Some(check) = check {
+        if let Some(mut check) = check {
             self.check_body(ctx)
                 .and_then(|()| {
-                    ctx.with_restored_mut(&mut self.loaded.env, |ctx| check.end(&ctx.env))
+                    ctx.with_restored_mut(&mut self.loaded.env, |ctx| {
+                        match check.began() {
+                            true => check.end(&ctx.env),
+                            false => {
+                                bounds::end(&ctx.env).inspect_err(bounds::freeze_err)
+                            }
+                        }
+                    })
                 })
                 .and_then(|()| crate::check_pending_names(ctx))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
@@ -699,22 +720,21 @@ impl Module {
                 for n in self.loaded.nodes.iter_mut() {
                     n.zonk(&mut memo);
                 }
-                if let Some(since) = since {
-                    ctx.env.zonk_since(since, &mut memo);
-                }
-                if let Some(since_lambda) = since_lambda {
-                    for (id, v) in ctx.lambda_defs.iter() {
-                        if *id >= since_lambda
-                            && let Some(def) =
-                                v.downcast_ref::<super::lambda::LambdaDef>()
-                        {
-                            def.zonk(&mut memo);
-                        }
-                    }
+                if let (Some(since), Some(since_lambda)) = (since, since_lambda) {
+                    crate::zonk_ctx(ctx, since, since_lambda, &mut memo);
                 }
             }
             self.proxy_lambda_defs(ctx);
             self.typecheck1_nodes(ctx)?;
+            {
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                for n in self.loaded.nodes.iter_mut() {
+                    n.zonk(&mut memo);
+                }
+                if let (Some(since), Some(since_lambda)) = (since, since_lambda) {
+                    crate::zonk_ctx(ctx, since, since_lambda, &mut memo);
+                }
+            }
         }
         export_sig(&mut ctx.env, &self.loaded.env, &self.scope, &self.sig);
         Ok(())
@@ -803,12 +823,9 @@ impl Module {
         }
     }
 
-    /// The compile task of a static body, which its statement checks in.
-    pub(crate) fn static_task(&self) -> Option<TaskId> {
-        match self.body {
-            Body::Static { task } => Some(task),
-            Body::Dynamic { .. } => None,
-        }
+    /// Whether this module has a static body.
+    pub(crate) fn is_static(&self) -> bool {
+        matches!(self.body, Body::Static { .. })
     }
 
     /// Each signature binding outside the module, which a load
@@ -997,7 +1014,7 @@ impl Update for Module {
     ) -> Result<()> {
         // the check judged a dynamic module's signature and source: an
         // instance types the source from its rows
-        let task = match &mut self.body {
+        match &mut self.body {
             Body::Dynamic { source, sig_env, sig_traits, .. } => {
                 ctx.with_restored_mut(sig_env, |ctx| {
                     check_sig_decls(
@@ -1017,9 +1034,12 @@ impl Update for Module {
                 .at(&self.spec)?;
                 return wrap!(source, source.typecheck0_instance(ctx, types));
             }
-            Body::Static { task } => *task,
-        };
-        let _task = InTask::enter(task);
+            Body::Static { arena } => {
+                if let Some(arena) = arena.take() {
+                    bounds::attach(arena);
+                }
+            }
+        }
         let Self {
             loaded: LoadedBody { env, nodes, catches, proxy, .. },
             top_id,
@@ -1378,16 +1398,17 @@ impl Update for Module {
                 let t = Type::Primitive(Typ::String | Typ::Error);
                 wrap!(source, t.check_contains(&ctx.env, source.typ()))?;
             }
-            Body::Static { task } => {
-                let task_id = *task;
-                let task = InTask::enter(task_id);
+            Body::Static { arena } => {
+                let own_arena = arena.take();
                 let _module = profile::module(&self.scope.lexical);
-                let writes = OwnWrites::enter(task_id);
-                let (checked, solved) =
-                    bounds::in_task(bounds::checking(), Keeps::Before(task_id), || {
+                let (checked, foreign, solved) =
+                    bounds::in_module_task(bounds::checking(), own_arena, || {
                         self.check_body(ctx)
                     });
-                let res = match (checked, writes.foreign()) {
+                if let Some(solved) = solved {
+                    bounds::absorb(solved)
+                }
+                let res = match (checked, foreign.first()) {
                     (res, None) => res,
                     (res, Some(w)) => {
                         // a body that checks is refused where it wrote
@@ -1398,7 +1419,7 @@ impl Update for Module {
                         let m = format_compact!(
                             "the check decides a type the code around the module \
                              left open: {}",
-                            decided_binds(ctx, &self.scope.lexical, shown, &w)
+                            decided_binds(ctx, &self.scope.lexical, shown, w)
                         );
                         match (res, wrote) {
                             (Ok(()), Some(n)) => Err(anyhow!("{m}")).at(n.spec()),
@@ -1407,10 +1428,6 @@ impl Update for Module {
                         }
                     }
                 };
-                drop((writes, task));
-                if let Some(solved) = solved {
-                    bounds::absorb(solved)
-                }
                 res.with_context(|| {
                     format_compact!("compiling module {}", self.scope.lexical)
                 })?;

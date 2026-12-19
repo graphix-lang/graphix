@@ -251,8 +251,7 @@ pub(super) fn under_quantifiers(
                             .unwrap_or_else(|| l.clone())
                     })
                     .collect();
-                copy.with_cell(|cell| {
-                    let mut c = cell.write();
+                copy.write_cell(|c| {
                     c.above.set(declared, upper);
                     c.lower = lower;
                 });

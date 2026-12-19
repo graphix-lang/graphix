@@ -1368,7 +1368,7 @@ impl Update for Select {
             // a select its definition's check left no row (an id two nodes
             // share) is checked as a program's are, in a check of its own
             None => {
-                let check = bounds::Check::begin();
+                let mut check = bounds::Check::begin();
                 self.check_by_bounds(ctx).and_then(|()| check.end(&ctx.env))?;
                 let mut memo = crate::typ::ZonkMemo::input_end();
                 self.zonk_types(&mut memo);

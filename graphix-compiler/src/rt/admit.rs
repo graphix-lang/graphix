@@ -100,6 +100,8 @@ fn has_open_in_data(t: &Type) -> bool {
 }
 
 fn types_subtyped_strict(env: &Env, sup: &Type, sub: &Type, rigid_sub: bool) -> bool {
+    let _level = AtLevel::enter(Level::TOP);
+    let mut check = bounds::Check::begin();
     let sup_snap = sup.snapshot();
     let sub_snap = sub.snapshot();
     if has_open_in_data(&sup_snap) || has_open_in_data(&sub_snap) {
@@ -114,16 +116,14 @@ fn types_subtyped_strict(env: &Env, sup: &Type, sub: &Type, rigid_sub: bool) -> 
     } else {
         (sup_snap.skolemize_quant(Level::TOP).0, sub_snap)
     };
-    let _level = AtLevel::enter(Level::TOP);
-    let check = bounds::Check::begin();
     sup_snap.check_contains(env, &sub_snap).and_then(|()| check.end(env)).is_ok()
 }
 
 fn admits_fn(env: &Env, expected_ft: &FnType, lb: &LambdaDef) -> bool {
+    let _level = AtLevel::enter(Level::TOP);
+    let mut check = bounds::Check::begin();
     let (expected, _) =
         Type::Fn(Gc::new(expected_ft.clone())).snapshot().skolemize_quant(Level::TOP);
-    let _level = AtLevel::enter(Level::TOP);
-    let check = bounds::Check::begin();
     let inst = lb.sig().instantiate(current_level());
     expected
         .check_contains(env, &Type::Fn(Gc::new(inst)))

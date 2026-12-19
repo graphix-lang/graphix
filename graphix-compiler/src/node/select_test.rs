@@ -103,6 +103,8 @@ fn sequential_guard_sleeps_below_claiming_arm_and_resumes_on_fallthrough() -> Re
         )?;
         node.typecheck0(&mut state.cx)?;
         crate::typ::bounds::end(&state.cx.env)?;
+        let mut memo = crate::typ::ZonkMemo::input_end();
+        node.zonk(&mut memo);
         node
     };
     node.typecheck1(&mut state.cx)?;

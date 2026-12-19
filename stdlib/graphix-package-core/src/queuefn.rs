@@ -668,7 +668,7 @@ impl Apply for QueueFn {
             // `f` value carries the LambdaDef to derive the type from.
             if self.ftyp.is_none() {
                 if let Some(def) = v.downcast_ref::<LambdaDef>() {
-                    self.ftyp = Some(Gc::new(def.typ.reset_tvars()));
+                    self.ftyp = Some(def.sig().clone());
                 }
             }
             ctx.deliver(self.fid, TagValue::tagged(v, f_tag), Notify::Walk);

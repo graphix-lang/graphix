@@ -9,11 +9,11 @@ fn settle_input_settles_and_marks_reached_cells() {
     inner.set_level(Level::Top);
     let leaf = TVar::empty_named(literal!("a2"));
     leaf.set_level(Level::Top);
-    inner.cell().write().lower.push(Type::Array(Gc::new(Type::TVar(leaf.clone()))));
+    inner.write_cell(|c| c.lower.push(Type::Array(Gc::new(Type::TVar(leaf.clone())))));
 
     let top = TVar::empty_named(literal!("w"));
     top.set_level(Level::Top);
-    top.cell().write().lower.push(Type::Array(Gc::new(Type::TVar(inner.clone()))));
+    top.write_cell(|c| c.lower.push(Type::Array(Gc::new(Type::TVar(inner.clone())))));
 
     let t = Type::TVar(top.clone());
     settle_input(&env, &[&t]).unwrap();

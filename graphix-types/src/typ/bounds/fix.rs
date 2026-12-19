@@ -531,12 +531,12 @@ impl Solving {
             self.fix_scope(env, 0, true, 0)?
         }
         for v in self.cells.iter() {
-            if !v.earlier_task()
+            if v.is_owned()
                 && let Some(Type::Set(ref ms)) = v.binding()
             {
                 let n = join_flows(env, ms)?;
                 if !matches!(&n, Type::Set(ns) if ns.len() == ms.len()) {
-                    v.with_cell(|c| c.write().set_binding(Some(n)));
+                    v.write_cell(|c| c.set_binding(Some(n)));
                 }
             }
         }
@@ -1124,7 +1124,7 @@ impl Solving {
             )),
             false => r.clone(),
         };
-        v.with_cell(|c| c.write().set_binding(Some(bound)));
+        v.try_write(|c| c.set_binding(Some(bound)));
         if !matches!(r, Type::Bottom) {
             for i in 0..uses(v).len() {
                 let (u, met, made) = uses(v)[i].clone();

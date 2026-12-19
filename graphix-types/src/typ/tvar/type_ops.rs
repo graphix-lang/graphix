@@ -65,8 +65,7 @@ fn freshen_scheme<C>(
         .iter()
         .map(|l| map(l, known, cx).unwrap_or_else(|| l.clone()))
         .collect();
-    tv.with_cell(|cell| {
-        let mut c = cell.write();
+    tv.write_cell(|c| {
         c.above.set(declared, upper);
         c.lower = lower;
     });
@@ -416,7 +415,7 @@ impl Type {
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.drop_bounds(),
                 None => {
-                    tv.with_cell(|cell| cell.write().above.set([], []));
+                    tv.try_write(|c| c.above.set([], []));
                 }
             },
             Type::Fn(ft) => ft.for_each_part(&mut |t, _| t.drop_bounds()),
@@ -462,22 +461,6 @@ impl Type {
             })
         }
         go(self, level, &mut SmallVec::new(), &mut LPooled::take())
-    }
-
-    /// This type with the cell at `addr` replaced by `with`, bound cells
-    /// looked through; `None` where it holds none such.
-    pub(super) fn with_cell_as(&self, addr: usize, with: &Type) -> Option<Type> {
-        fn go(t: &Type, addr: usize, with: &Type) -> Option<Type> {
-            if t.is_tvar_free() {
-                return None;
-            }
-            ensure_sufficient(|| match t {
-                Type::TVar(tv) if tv.cell_addr() == addr => Some(with.clone()),
-                Type::TVar(tv) => tv.binding().and_then(|b| go(&b, addr, with)),
-                t => t.cow_children(&mut |c| go(c, addr, with)),
-            })
-        }
-        go(self, addr, with)
     }
 
     /// Whether the cell at `addr` ([`ForeignWrite`]) is one of this type's,

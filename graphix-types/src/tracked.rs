@@ -43,6 +43,11 @@ macro_rules! same_by_eq {
 
 same_by_eq!((), u32, crate::BindId, crate::LambdaId, netidx_value::Value);
 
+/// Scoped write-recording token returned by [`TrackedMap::mark_writes`].
+pub struct WriteMark<K> {
+    prev: Option<LPooled<Vec<K>>>,
+}
+
 /// A [`Map`] with fork and join.
 #[derive(Clone, Debug)]
 pub struct TrackedMap<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> {
@@ -154,6 +159,22 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
         if !gone.is_empty() {
             self.remove_many(gone.drain(..))
         }
+    }
+
+    /// Begin recording keys written to this map until [`Self::finish_writes`].
+    pub fn mark_writes(&mut self) -> WriteMark<K> {
+        WriteMark { prev: self.touched.replace(LPooled::take()) }
+    }
+
+    /// End a [`Self::mark_writes`] scope, returning the keys written since it
+    /// began while preserving any enclosing fork's write log.
+    pub fn finish_writes(&mut self, mark: WriteMark<K>) -> LPooled<Vec<K>> {
+        let cur = self.touched.take().unwrap_or_else(LPooled::take);
+        if let Some(mut prev) = mark.prev {
+            prev.extend(cur.iter().cloned());
+            self.touched = Some(prev);
+        }
+        cur
     }
 
     /// A copy that records what it writes.

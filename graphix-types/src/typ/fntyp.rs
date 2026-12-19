@@ -397,7 +397,7 @@ pub(super) fn sorted_tvars(
     tvs: impl IntoIterator<Item = (ArcStr, TVar)>,
 ) -> LPooled<Vec<(ArcStr, TVar)>> {
     let mut v: LPooled<Vec<(ArcStr, TVar)>> = tvs.into_iter().collect();
-    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.tvar_id().cmp(&b.1.tvar_id())));
+    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cell_id().cmp(&b.1.cell_id())));
     v
 }
 

@@ -35,7 +35,7 @@ use crate::{
         share::{self, SlotShare},
     },
     seek::BoundBy,
-    typ::{FnArgType, FnType, TVar, Type},
+    typ::{FnArgType, FnType, Type},
     wrap,
 };
 use ahash::AHashMap;
@@ -372,7 +372,7 @@ pub struct CallSite {
     /// Under a check by bounds, the copy of a generic binding's scheme
     /// the site's function, a read of it, took: the check fixes it, and
     /// the static instance is built at it.
-    copies: Option<TArc<AHashMap<usize, TVar>>>,
+    copies: Option<TArc<AHashMap<usize, Type>>>,
     /// Cached sorted external (`refed - bound`) refs of a bound lambda
     /// callee, populated lazily during `wake` ref walks and cleared when
     /// the callee binds, sleeps in a deselected arm, or learns new refs.

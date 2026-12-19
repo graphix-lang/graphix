@@ -21,9 +21,9 @@ use crate::{
     profile::{self, Phase},
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, TVar, Type,
+        FnArgKind, FnArgType, FnType, Type,
         bounds::{self, Use},
-        tvar::{AtLevel, InTask, Level, current_level, new_task},
+        tvar::{AtLevel, Level, current_level},
     },
     wrap,
 };
@@ -45,10 +45,10 @@ use std::{
 };
 use triomphe::Arc as TArc;
 
-static EMPTY_COPIES: LazyLock<TArc<AHashMap<usize, TVar>>> =
+static EMPTY_COPIES: LazyLock<TArc<AHashMap<usize, Type>>> =
     LazyLock::new(|| TArc::new(AHashMap::default()));
 
-fn share_copies(m: AHashMap<usize, TVar>) -> TArc<AHashMap<usize, TVar>> {
+pub(super) fn share_copies(m: AHashMap<usize, Type>) -> TArc<AHashMap<usize, Type>> {
     if m.is_empty() { EMPTY_COPIES.clone() } else { TArc::new(m) }
 }
 
@@ -507,9 +507,18 @@ impl CallSite {
         let context =
             |spec: &Expr| format_compact!("in the instance of {spec} at this call site");
         let (instance, param_binds, typecheck0, resolved_ftype) = bounds::scoped(|| {
-            let (apply, instance_ftype) = self
+            let zmark = crate::ZonkMark::begin(ctx);
+            let (apply, instance_ftype) = match self
                 .setup_static_bind(ctx, &scope, self.flags, def)
-                .with_context(|| context(&self.spec))?;
+                .with_context(|| context(&self.spec))
+                .inspect_err(bounds::freeze_err)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    zmark.discard(ctx);
+                    return Err(e);
+                }
+            };
             let instance = match apply.view() {
                 ApplyView::Lambda(g) => Some(g.instance_id()),
                 ApplyView::BuiltIn(_) | ApplyView::Opaque => None,
@@ -554,21 +563,56 @@ impl CallSite {
                     .expect("static callee must have an apply")
                     .typecheck0(ctx, arg_refs)
             }
-            .with_context(|| context(&self.spec))
-            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current));
-            let resolved_ftype =
+            .with_context(|| context(&self.spec));
+            let mut resolved_ftype =
                 self.refresh_static_ftype().expect("static callee must have an apply");
+            match &typecheck0 {
+                Ok(()) => {
+                    let mut memo = crate::typ::ZonkMemo::input_end();
+                    if let Some(apply) = self.callee.apply_mut() {
+                        apply.zonk_types(&mut memo);
+                    }
+                    if let Some(ft) = &mut self.ftype
+                        && let Some(z) = ft.zonk_with(&mut memo)
+                    {
+                        *ft = Gc::new(z);
+                    }
+                    if let Some(st) = &mut self.static_target
+                        && let Some(z) = st.ftype.zonk_with(&mut memo)
+                    {
+                        st.ftype = Gc::new(z);
+                    }
+                    if let Some(z) = resolved_ftype.zonk_with(&mut memo) {
+                        resolved_ftype = z;
+                    }
+                    for (_, a) in self.args.iter_mut() {
+                        if let Some(n) = &mut a.node {
+                            n.zonk(&mut memo);
+                        }
+                    }
+                    for r in self.arg_refs.iter_mut() {
+                        r.zonk(&mut memo);
+                    }
+                    zmark.zonk(ctx, &mut memo);
+                }
+                Err(e) => {
+                    bounds::freeze_err(e);
+                    zmark.discard(ctx);
+                }
+            }
             Ok::<_, anyhow::Error>((instance, param_binds, typecheck0, resolved_ftype))
         })?;
-        let res = typecheck0.and_then(|()| {
-            self.callee
-                .apply_mut()
-                .expect("static callee must have an apply")
-                .typecheck1(ctx, &mut [], &resolved_ftype)
-                .with_context(|| {
-                    format!("in the instance of {} at this call site", self.spec)
-                })
-        });
+        let res = typecheck0
+            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current))
+            .and_then(|()| {
+                self.callee
+                    .apply_mut()
+                    .expect("static callee must have an apply")
+                    .typecheck1(ctx, &mut [], &resolved_ftype)
+                    .with_context(|| {
+                        format!("in the instance of {} at this call site", self.spec)
+                    })
+            });
         self.refresh_static_ftype().expect("static callee must have an apply");
         if res.is_ok() {
             if let Callee::Static { apply, .. } = &self.callee {
@@ -769,7 +813,6 @@ impl CallSite {
             self.hold_static(ctx, id);
         }
         let names = ctx.pending_names.len();
-        let _task = InTask::enter(new_task());
         let _level = AtLevel::enter(Level::TOP);
         let res = self.resolve_static(ctx, def);
         ctx.pending_names.truncate(names);
@@ -943,7 +986,7 @@ impl CallSite {
 
     /// The copy of a generic binding's scheme this site's function read
     /// took, which the check fixed ([`CallSite::copies`]).
-    pub(crate) fn copies(&self) -> Option<&AHashMap<usize, TVar>> {
+    pub(crate) fn copies(&self) -> Option<&AHashMap<usize, Type>> {
         self.copies.as_deref()
     }
 
@@ -1133,11 +1176,13 @@ impl CallSite {
     pub(crate) fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // a call the build makes (a collection's callback, a lowering) is
         // checked as a program's are, in a check of its own
-        let check = bounds::Check::begin();
+        let mut check = bounds::Check::begin();
         self.note_kept_view(ctx);
         if self.constructor_method(ctx).is_none() {
             if let Some(r) = self.fnode.downcast_mut::<Ref>() {
-                self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(share_copies);
+                self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(|m| {
+                    share_copies(m.into_iter().map(|(a, v)| (a, Type::TVar(v))).collect())
+                });
             }
             wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
         } else if let Some(r) = self.fnode.downcast_mut::<Ref>() {

@@ -37,7 +37,7 @@ use triomphe::Arc;
 #[derive(Debug)]
 pub(super) struct GroundInstance {
     signature: Gc<FnType>,
-    own: AHashMap<usize, TVar>,
+    own: AHashMap<usize, Type>,
     ftypes: AHashMap<ExprId, Gc<FnType>>,
 }
 
@@ -153,13 +153,89 @@ pub(super) struct KnownMap {
 
 pub(super) type Known = SArc<Mutex<KnownMap>>;
 
+/// Arena-free snapshot of an enclosing instance's substitution, produced by
+/// [`DefTables::zonk`] before the enclosing instance's `bounds::scoped` arena
+/// drops.
+#[derive(Debug, Default)]
+pub(super) struct ZonkedKnown {
+    pub(super) types: AHashMap<usize, Type>,
+    pub(super) schemes: SchemeRemapMap,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum OuterKnown {
+    Live(Known),
+    Zonked(SArc<ZonkedKnown>),
+}
+
+impl OuterKnown {
+    fn zonk(&self, memo: &mut ZonkMemo) -> Option<Self> {
+        let Self::Live(known) = self else { return None };
+        let known = known.lock();
+        let types: AHashMap<usize, Type> = known
+            .cells
+            .iter()
+            .filter_map(|(&addr, tv)| {
+                let t = Type::TVar(tv.clone());
+                let z = memo.zonk_type(&t).unwrap_or(t);
+                (!z.has_tvar()).then_some((addr, z))
+            })
+            .collect();
+        let mut schemes: SchemeRemapMap = AHashMap::with_capacity(known.schemes.len());
+        for (&k, remap) in known.schemes.iter() {
+            let mut cur = remap.clone();
+            let mut hops = 0usize;
+            while hops < known.schemes.len() {
+                let ptr = Arc::as_ptr(&cur.graph) as usize;
+                let Some(next) = known.schemes.get(&ptr) else { break };
+                if next.is_identity(&cur.graph) {
+                    break;
+                }
+                cur = cur.compose(next);
+                hops += 1;
+            }
+            let nr = match memo.zonk_scheme_graph(&cur.graph) {
+                Some(graph) => crate::typ::SchemeRemap {
+                    graph,
+                    offset: cur.offset,
+                    slots: cur.slots,
+                },
+                None => cur,
+            };
+            if !nr.is_identity_key(k) {
+                schemes.insert(k, nr.clone());
+            }
+            if let Some(zk) = memo.remapped_graph_ptr(k)
+                && !nr.is_identity_key(zk)
+            {
+                schemes.insert(zk, nr);
+            }
+        }
+        Some(Self::Zonked(SArc::new(ZonkedKnown { types, schemes })))
+    }
+
+    fn materialize(&self) -> KnownMap {
+        match self {
+            Self::Live(known) => known.lock().clone(),
+            Self::Zonked(zk) => KnownMap {
+                cells: zk
+                    .types
+                    .iter()
+                    .map(|(&addr, t)| (addr, TVar::bound(t.clone())))
+                    .collect(),
+                schemes: zk.schemes.clone(),
+            },
+        }
+    }
+}
+
 /// What a definition's instances substitute: its table and, for a lambda
 /// defined in an instance, the enclosing instance's map, through which
 /// the table's cells of the enclosing definition are renamed first.
 #[derive(Debug, Clone)]
 pub struct Tables {
     pub(super) table: SArc<DefTable>,
-    pub(super) outer: Option<Known>,
+    pub(super) outer: Option<OuterKnown>,
 }
 
 /// Which rows of a [`DefTable`] a walk takes.
@@ -899,8 +975,7 @@ impl DefTable {
                         self.ftypes.insert(id, ft.clone());
                     }
                     if let Some(copies) = cs.copies() {
-                        let pairs =
-                            copies.iter().map(|(a, v)| (*a, Type::TVar(v.clone())));
+                        let pairs = copies.iter().map(|(a, t)| (*a, t.clone()));
                         self.copies.insert(id, pairs.collect());
                     }
                 }
@@ -954,7 +1029,7 @@ impl DefTable {
         match &tables.outer {
             None => tables.table.clone(),
             Some(outer) => bounds::scoped(|| {
-                let mut map = outer.lock().clone();
+                let mut map = outer.materialize();
                 let spec = tables.table.specialized(&mut map);
                 let mut memo = ZonkMemo::input_end();
                 SArc::new(spec.zonk_cow(&mut memo).unwrap_or(spec))
@@ -1283,9 +1358,13 @@ impl DefTables {
             return;
         }
         let Some(ts) = self.tables.get() else { return };
-        if let Some(z) = ts.table.zonk_cow(memo) {
-            let _ =
-                self.zonked.set(Tables { table: SArc::new(z), outer: ts.outer.clone() });
+        let z_table = ts.table.zonk_cow(memo);
+        let z_outer = ts.outer.as_ref().and_then(|o| o.zonk(memo));
+        if z_table.is_some() || z_outer.is_some() {
+            let _ = self.zonked.set(Tables {
+                table: z_table.map(SArc::new).unwrap_or_else(|| ts.table.clone()),
+                outer: z_outer.or_else(|| ts.outer.clone()),
+            });
         }
     }
 
@@ -1371,15 +1450,44 @@ fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {
 /// Compose an enclosing instance's cell and scheme map `outer` with this
 /// instance's `own` map so every nested lookup and `specialize` sees both
 /// without mutating `outer`.
-fn compose_known(outer: Option<&Known>, mut own: AHashMap<usize, TVar>) -> Known {
+fn compose_known(outer: Option<&OuterKnown>, mut own: AHashMap<usize, TVar>) -> Known {
     let mut schemes = SchemeRemapMap::default();
     if let Some(outer) = outer {
-        let outer = outer.lock();
-        for (&addr, tv) in outer.cells.iter() {
-            let target = own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
-            own.entry(addr).or_insert(target);
+        match outer {
+            OuterKnown::Live(outer) => {
+                let outer = outer.lock();
+                for (&addr, tv) in outer.cells.iter() {
+                    let target =
+                        own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
+                    own.entry(addr).or_insert(target);
+                }
+                schemes.extend(
+                    outer
+                        .schemes
+                        .iter()
+                        .filter(|(k, v)| !v.is_identity_key(**k))
+                        .map(|(&k, v)| (k, v.clone())),
+                );
+            }
+            OuterKnown::Zonked(zk) => {
+                for (&addr, t) in zk.types.iter() {
+                    let target = match t {
+                        Type::Scheme(sr) => own
+                            .get(&sr.slot_addr())
+                            .cloned()
+                            .unwrap_or_else(|| TVar::bound(t.clone())),
+                        _ => TVar::bound(t.clone()),
+                    };
+                    own.entry(addr).or_insert(target);
+                }
+                schemes.extend(
+                    zk.schemes
+                        .iter()
+                        .filter(|(k, v)| !v.is_identity_key(**k))
+                        .map(|(&k, v)| (k, v.clone())),
+                );
+            }
         }
-        schemes.extend(outer.schemes.iter().map(|(&k, v)| (k, v.clone())));
     }
     SArc::new(Mutex::new(KnownMap { cells: own, schemes }))
 }
@@ -1465,7 +1573,12 @@ impl InstanceTypes {
                 })
                 .cloned();
             if let Some(ground) = hit {
-                let known = compose_known(None, ground.own.clone());
+                let own: AHashMap<usize, TVar> = ground
+                    .own
+                    .iter()
+                    .map(|(&k, t)| (k, TVar::bound(t.clone())))
+                    .collect();
+                let known = compose_known(None, own);
                 return Some(Self { tables, known, ground: Some(ground) });
             }
             let own = instance_cells(ctx, def, instance, &[])?;
@@ -1503,9 +1616,13 @@ impl InstanceTypes {
                         }
                     }
                 }
+                let own_types: AHashMap<usize, Type> = own
+                    .iter()
+                    .map(|(&k, v)| (k, Type::TVar(v.clone()).resolve_tvars()))
+                    .collect();
                 let g = SArc::new(GroundInstance {
-                    signature: instance.clone(),
-                    own: own.clone(),
+                    signature: Gc::new(instance.resolve_tvars()),
+                    own: own_types,
                     ftypes,
                 });
                 *tables.table.ground.lock() = Some(g.clone());
@@ -1527,7 +1644,7 @@ impl InstanceTypes {
     pub(super) fn copied(
         table: &SArc<DefTables>,
         def: &Gc<FnType>,
-        copies: &AHashMap<usize, TVar>,
+        copies: &AHashMap<usize, Type>,
     ) -> Option<Self> {
         let tables = table.get()?;
         let sig = Type::Fn(def.clone());
@@ -1535,13 +1652,12 @@ impl InstanceTypes {
             return None;
         }
         // a copy the check left open is no instance's types
-        if copies
-            .values()
-            .any(|v| !bounds::var_addrs_in(&Type::TVar(v.clone())).is_empty())
-        {
+        if copies.values().any(|t| !bounds::var_addrs_in(t).is_empty()) {
             return None;
         }
-        let known = compose_known(tables.outer.as_ref(), copies.clone());
+        let own: AHashMap<usize, TVar> =
+            copies.iter().map(|(&k, t)| (k, TVar::bound(t.clone()))).collect();
+        let known = compose_known(tables.outer.as_ref(), own);
         Some(Self { tables: tables.clone(), known, ground: None })
     }
 
@@ -1624,7 +1740,7 @@ impl InstanceTypes {
         self.tables.table.qop_extends.get(&id).map(QopExtends::is_true)
     }
 
-    pub(crate) fn call_copies(&mut self, id: ExprId) -> Option<AHashMap<usize, TVar>> {
+    pub(crate) fn call_copies(&mut self, id: ExprId) -> Option<AHashMap<usize, Type>> {
         let pairs = self.tables.table.copies.get(&id)?.clone();
         let mut out = AHashMap::default();
         for (addr, d) in pairs.iter() {
@@ -1632,15 +1748,11 @@ impl InstanceTypes {
             let known = self.known.lock();
             let key = known.cells.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
             let v = match &inst {
-                Type::TVar(tv) => rename_tvar(&known.cells, tv),
-                _ => {
-                    let tv = TVar::default();
-                    tv.bind(inst);
-                    tv
-                }
+                Type::TVar(tv) => Type::TVar(rename_tvar(&known.cells, tv)),
+                _ => inst,
             };
             // a copy this instance has not settled is no instance's types
-            if !bounds::var_addrs_in(&Type::TVar(v.clone())).is_empty() {
+            if !bounds::var_addrs_in(&v).is_empty() {
                 return None;
             }
             out.insert(key, v);
@@ -1725,6 +1837,6 @@ impl InstanceTypes {
     /// The tables of the lambda literal at `id` of this instance's body.
     pub(crate) fn lambda(&self, id: ExprId) -> Option<Tables> {
         let table = self.tables.table.lambdas.get(&id)?.clone();
-        Some(Tables { table, outer: Some(self.known.clone()) })
+        Some(Tables { table, outer: Some(OuterKnown::Live(self.known.clone())) })
     }
 }

@@ -24,7 +24,6 @@ use crate::{
         callsite::InstanceRefsTable,
         lambda::{BodyShare, DefTable, SourceData},
     },
-    typ::tvar::{InTask, TaskId},
 };
 use ahash::AHashMap;
 use bytes::{Buf, BufMut};
@@ -210,8 +209,6 @@ pub(crate) fn decode_lazy_with<T>(
     decoder: &sync::Weak<Mutex<ImageDecoder>>,
     f: impl FnOnce() -> Result<T, PackError>,
 ) -> Result<Option<T>, PackError> {
-    // restored cells belong to no compile task, whichever reads them
-    let _task = InTask::enter(TaskId::OUTSIDE);
     if decoding(|_| ()).is_some() {
         return f().map(Some);
     }

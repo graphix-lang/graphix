@@ -1,5 +1,5 @@
 use super::{
-    Asked, Cells, Comparison, HeldBack, Keeps, Kept, Left, Solving, Use, cells_of,
+    Asked, Cells, Comparison, HeldBack, Kept, Left, Solving, Use, cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
     fix::{finite_all, incomparable, kinds_apart, not_one, one_type},
@@ -359,7 +359,7 @@ impl Solving {
         for v in kept.iter() {
             if quantified(v) {
                 out.insert(v);
-            } else if v.level().depth() > depth {
+            } else if v.is_owned() && v.level().depth() > depth {
                 debug(|| format!("quantify '{}", ShortName(&v.name)));
                 known_mut(v, |k| k.quantified = true);
                 v.generalize();
@@ -850,12 +850,12 @@ impl Solving {
         // quantified and generalized so each instance copies its own bindings
         // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
         let quantifiable = |u: &TVar| {
-            u.peek(|c| {
-                c.binding.is_none()
-                    && !crate::typ::tvar::earlier_task(c)
-                    && !c.solving.as_ref().is_some_and(|k| k.quantified)
-                    && (c.level.is_generic() || c.level.depth() > depth)
-            })
+            u.is_owned()
+                && u.peek(|c| {
+                    c.binding.is_none()
+                        && !c.solving.as_ref().is_some_and(|k| k.quantified)
+                        && (c.level.is_generic() || c.level.depth() > depth)
+                })
         };
         for id in left_selects {
             for cell in self.select_cells(id) {
@@ -925,17 +925,7 @@ impl Solving {
         if self.attempts > 0 || newly.len() < 2 {
             return;
         }
-        let keeps = self.keeps;
-        let can_mutate = |v: &TVar| {
-            v.peek(|c| {
-                !crate::typ::tvar::earlier_task(c)
-                    && !match keeps {
-                        Keeps::Nothing => false,
-                        Keeps::Before(t) => c.task < t,
-                        Keeps::All => true,
-                    }
-            })
-        };
+        let can_mutate = |v: &TVar| v.is_owned();
         let mut sig_cells: LPooled<AHashSet<usize>> = LPooled::take();
         {
             let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -948,7 +938,10 @@ impl Solving {
             own.iter().map(|v| v.cell_addr()).collect();
         let relay_ends = |m: &TVar| -> Option<(TVar, TVar)> {
             let ma = m.cell_addr();
-            if !newly.contains(&ma) || sig_cells.contains(&ma) || !m.name.starts_with('_')
+            if !newly.contains(&ma)
+                || sig_cells.contains(&ma)
+                || !m.name.starts_with('_')
+                || !m.is_owned()
             {
                 return None;
             }
@@ -957,12 +950,6 @@ impl Solving {
                     || (c.facts.bits() & !(crate::typ::tvar::CellFact::Closed as u8)) != 0
                     || !c.above.declared().is_empty()
                     || c.above.upper().len() != 1
-                    || crate::typ::tvar::earlier_task(c)
-                    || match keeps {
-                        Keeps::Nothing => false,
-                        Keeps::Before(t) => c.task < t,
-                        Keeps::All => true,
-                    }
                 {
                     return None;
                 }
@@ -1224,11 +1211,10 @@ impl Solving {
                 }
                 out
             });
-            a.with_cell(|cell| cell.write().above.set(a_declared, new_upper));
+            a.write_cell(|c| c.above.set(a_declared, new_upper));
             {
                 let new_from = (aa != ba).then(|| a.clone());
-                b.with_cell(|cell| {
-                    let mut w = cell.write();
+                b.write_cell(|w| {
                     if let Some(nl) = new_lower {
                         w.lower = nl;
                     }
@@ -1240,8 +1226,7 @@ impl Solving {
                     }
                 });
             }
-            m.with_cell(|cell| {
-                let mut w = cell.write();
+            m.write_cell(|w| {
                 w.lower.clear();
                 w.above.set(std::iter::empty(), std::iter::empty());
                 if let Some(k) = w.solving.as_mut() {
@@ -1271,7 +1256,7 @@ impl Solving {
                 }
             }
             if cur.cell_addr() != first_addr {
-                m.with_cell(|cell| cell.write().set_binding(Some(Type::TVar(cur))));
+                m.write_cell(|c| c.set_binding(Some(Type::TVar(cur))));
             }
         }
     }
@@ -1369,7 +1354,7 @@ impl Solving {
     pub(super) fn leave(&self, t: &Type, left: impl Fn(&[Left]) -> Option<Left>) {
         let mut cells = SmallVec::new();
         cells_of(t, true, &mut cells);
-        for v in cells.iter().filter(|v| v.level().is_generic() && !v.earlier_task()) {
+        for v in cells.iter().filter(|v| v.level().is_generic() && v.is_owned()) {
             // `left` reads cells, `v` among them, so not under its lock
             let ls = known(v, |k| k.left.clone());
             if let Some(l) = left(&ls) {

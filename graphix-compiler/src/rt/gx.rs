@@ -1961,6 +1961,8 @@ impl GX {
             });
             return Err(e);
         }
+        let mut memo = crate::typ::ZonkMemo::input_end();
+        let ftype = ftype.zonk_with(&mut memo).unwrap_or(ftype);
         // its init runs in the next cycle, as a compiled root's does
         self.ctx.rt.updated.insert(eid, true);
         let cid = CallableId::new();

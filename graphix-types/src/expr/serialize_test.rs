@@ -72,7 +72,7 @@ fn a_cell_holding_itself_does_not_pack() {
     tv.add_cell_constraint(Type::Array(crate::Gc::new(Type::TVar(tv.clone()))));
     let t = Type::TVar(tv.clone());
     assert!(matches!(t.encode(&mut BytesMut::new()), Err(PackError::InvalidFormat)));
-    tv.cell().write().above.set([], []);
+    tv.write_cell(|c| c.above.set([], []));
 }
 
 /// A blob from another build of the AST types is refused, whatever
