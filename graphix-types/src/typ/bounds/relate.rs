@@ -12,8 +12,8 @@ use super::{
     flowing,
     generalize::takes_nothing,
     is_predicate, isolated, known, made_at, mismatch, open, placed, quantified,
-    reads_type, scheme, select, settled_told, shallow, singleton, traced_cells, union_of,
-    uses, with,
+    reads_type, scheme, settled_told, shallow, singleton, traced_cells, union_of, uses,
+    with,
 };
 use crate::{
     Gc, GcSlice, LambdaId,
@@ -2384,12 +2384,12 @@ impl Solving {
         for (i, u) in active.iter().enumerate() {
             // as a test meets them: two function types, two references
             // or two abstract types may share values no walk can list
-            common = self.both(env, true, &common, &select::split(u));
+            common = self.both(env, true, &common, u);
             if matches!(common, Type::Bottom) {
                 bail!("{}", used_as(&active[..=i]))
             }
         }
-        Ok(select::unsplit(&common))
+        Ok(common)
     }
 
     /// The one of `ts` every other holds; nothing demanded is bottom.
@@ -2475,14 +2475,13 @@ impl Solving {
                     }
                 }
                 let inter = ts.iter().fold(None, |acc: Option<Type>, t| {
-                    let s = select::split(&deep(t));
+                    let s = deep(t);
                     Some(match acc {
                         None => s,
                         Some(a) => self.both(env, false, &a, &s),
                     })
                 });
                 if let Some(u) = inter {
-                    let u = select::unsplit(&u);
                     if !matches!(u, Type::Bottom)
                         && self.trying(keep, |s| {
                             ts.iter().try_for_each(|o| s.constrain(env, &u, o))
@@ -2493,7 +2492,7 @@ impl Solving {
                 }
                 // two of them that share no value say it
                 let apart = |a: &Type, b: &Type| {
-                    let (a, b) = (select::split(&deep(a)), select::split(&deep(b)));
+                    let (a, b) = (deep(a), deep(b));
                     matches!(self.both(env, true, &a, &b), Type::Bottom)
                 };
                 let pair = ts.iter().enumerate().find_map(|(i, a)| {

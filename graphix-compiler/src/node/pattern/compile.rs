@@ -11,7 +11,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Type, TypeMismatch, TypeRef,
-        bounds::{Arm, FALSE, Pat, TRUE, Use, unsplit},
+        bounds::{Arm, Pat, Use},
         tvar::{AtLevel, Level},
     },
 };
@@ -154,7 +154,7 @@ fn destructure_with(
     if t.with_deref(|t| t.is_none())
         && let Some(shape) = pat.admits()
     {
-        solving(|s| s.constrain(&ctx.env, t, &unsplit(&shape))).map_err(|e| {
+        solving(|s| s.constrain(&ctx.env, t, &shape)).map_err(|e| {
             match (written, e.downcast_ref::<TypeMismatch>()) {
                 (Some(w), Some(m)) => {
                     anyhow!("let pattern {w} does not match {} ({at})", m.actual())
@@ -201,7 +201,7 @@ impl StructPatternNode {
             }
             Self::Bind(id) => Pat::Any(Some(cell(id)?)),
             Self::Literal { all: whole, value: Value::Bool(b) } => {
-                Pat::Variant(named(whole)?, if *b { TRUE } else { FALSE }, vec![])
+                Pat::Bool(named(whole)?, *b)
             }
             Self::Literal { all: whole, value } => {
                 let lit = Pat::LitVal(Type::of_literal(value)?, value.clone());

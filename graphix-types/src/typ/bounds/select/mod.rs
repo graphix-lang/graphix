@@ -5,6 +5,7 @@
 //! and a test admits what the run time cannot tell from it.
 
 mod narrow;
+mod rem;
 mod route;
 #[cfg(test)]
 mod test;
@@ -22,19 +23,21 @@ use crate::{
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use arcstr::{ArcStr, literal};
-use compact_str::{CompactString, format_compact};
+use arcstr::ArcStr;
+use compact_str::format_compact;
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
+use rem::Rem;
 use route::{Reach, looked, pat_target};
 use smallvec::SmallVec;
-use std::fmt::Write;
 use triomphe::Arc;
 
 #[derive(Clone, Debug, Trace)]
 pub enum Pat {
     /// Admits everything; binds it where named.
     Any(Option<TVar>),
+    /// A boolean literal (`true` or `false`), optionally binding the whole (`x@ true`).
+    Bool(Option<TVar>, bool),
     /// A run-time type test, then a structure.
     Test(Type, Box<Pat>),
     /// A literal of a primitive type: `whole` where the literal is every
@@ -78,12 +81,15 @@ pub enum Pat {
 
 impl Drop for Pat {
     fn drop(&mut self) {
-        if matches!(self, Pat::Any(_) | Pat::Lit(_, _) | Pat::LitVal(_, _)) {
+        if matches!(
+            self,
+            Pat::Any(_) | Pat::Bool(_, _) | Pat::Lit(_, _) | Pat::LitVal(_, _)
+        ) {
             return;
         }
         let mut stack: LPooled<Vec<Pat>> = LPooled::take();
         let push_children = |p: &mut Pat, stack: &mut Vec<Pat>| match p {
-            Pat::Any(_) | Pat::Lit(_, _) | Pat::LitVal(_, _) => {}
+            Pat::Any(_) | Pat::Bool(_, _) | Pat::Lit(_, _) | Pat::LitVal(_, _) => {}
             Pat::Test(_, sub) | Pat::Abs(_, _, sub) | Pat::Whole(_, sub) => {
                 stack.push(std::mem::replace(&mut **sub, Pat::Any(None)));
             }
@@ -166,11 +172,11 @@ impl Pat {
             }
             (Pat::Test(t, p), q) => {
                 (matches!(t, Type::Any)
-                    || q.admits()
-                        .is_some_and(|u| t.contains(env, &unsplit(&u)).unwrap_or(false)))
+                    || q.admits().is_some_and(|u| t.contains(env, &u).unwrap_or(false)))
                     && p.covers(env, q, judged)
             }
             (p, Pat::Test(_, q)) => p.covers(env, q, judged),
+            (Pat::Bool(_, a), Pat::Bool(_, b)) => a == b,
             (Pat::Lit(t, true), Pat::Lit(u, true) | Pat::LitVal(u, _)) => t == u,
             (Pat::LitVal(t, v), Pat::Lit(u, true)) => matches!(v, Value::Null) && t == u,
             (Pat::LitVal(t, v1), Pat::LitVal(u, v2)) => t == u && v1 == v2,
@@ -246,6 +252,7 @@ impl Pat {
             };
             match self {
                 Pat::Any(v) => Pat::Any(named(v, f)),
+                Pat::Bool(v, b) => Pat::Bool(named(v, f), *b),
                 Pat::Test(t, p) => Pat::Test(t.clone(), Box::new(p.map_cells(f))),
                 Pat::Lit(t, whole) => Pat::Lit(t.clone(), *whole),
                 Pat::LitVal(t, v) => Pat::LitVal(t.clone(), v.clone()),
@@ -303,6 +310,7 @@ impl Pat {
             };
             match self {
                 Pat::Any(_) | Pat::Struct(_, _, false) | Pat::Abs(..) => None,
+                Pat::Bool(_, _) => Some(Type::Primitive(Typ::Bool.into())),
                 Pat::Test(t, _) | Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
                 Pat::Tuple(_, ps) => Some(Type::Tuple(all(ps))),
                 Pat::Variant(_, tag, ps) => {
@@ -335,7 +343,7 @@ impl Pat {
 
     fn cells(&self, out: &mut SmallVec<[TVar; 4]>) {
         ensure_sufficient(|| match self {
-            Pat::Any(v) => {
+            Pat::Any(v) | Pat::Bool(v, _) => {
                 if let Some(v) = v {
                     out.push(v.clone());
                 }
@@ -429,6 +437,7 @@ impl Pat {
             | Pat::ElemsSuffix { all, .. }
             | Pat::Abs(all, ..) => all.is_some(),
             Pat::Any(_)
+            | Pat::Bool(..)
             | Pat::Lit(..)
             | Pat::LitVal(..)
             | Pat::Test(..)
@@ -444,7 +453,7 @@ impl Pat {
         ensure_sufficient(|| {
             let captured = captured || self.captures();
             match self {
-                Pat::Any(_) | Pat::Lit(..) | Pat::LitVal(..) => None,
+                Pat::Any(_) | Pat::Bool(..) | Pat::Lit(..) | Pat::LitVal(..) => None,
                 Pat::Abs(_, id, p) => {
                     blind(env, id, captured).or_else(|| p.blind(env, captured))
                 }
@@ -478,16 +487,6 @@ fn blind(env: &Env, id: &AbstractId, captured: bool) -> Option<ArcStr> {
 pub struct Arm {
     pub pat: Pat,
     pub guarded: bool,
-}
-
-/// Inside a select `bool` is the union of two tags, so that `true` and
-/// `false` arms each take their half.
-pub const TRUE: ArcStr = literal!("#true");
-
-pub const FALSE: ArcStr = literal!("#false");
-
-fn tag(name: &ArcStr, parts: impl IntoIterator<Item = Type>) -> Type {
-    Type::Variant(name.clone(), GcSlice::from_iter(parts), WrittenAt::default())
 }
 
 /// `t` with each part `f` answers for replaced, a part's own parts after
@@ -542,337 +541,8 @@ fn map_parts(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
     go(t, f, &mut LPooled::take()).unwrap_or_else(|| t.clone())
 }
 
-pub fn split(t: &Type) -> Type {
-    map_parts(t, &mut |t| match t {
-        Type::Primitive(p) if p.contains(Typ::Bool) => {
-            let halves = [tag(&TRUE, []), tag(&FALSE, [])];
-            Some(union_of([Type::Primitive(*p & !Typ::Bool)].into_iter().chain(halves)))
-        }
-        _ => None,
-    })
-}
-
-pub fn unsplit(t: &Type) -> Type {
-    map_parts(t, &mut |t| match t {
-        Type::Variant(name, _, _) if *name == TRUE || *name == FALSE => {
-            Some(Type::Primitive(Typ::Bool.into()))
-        }
-        t => lengths(t)
-            .map(|(_, _, inner)| inner)
-            .or_else(|| payload_left(t).map(|(whole, _)| whole))
-            .or_else(|| within_left(t).map(|(var, _)| var))
-            .map(|inner| unsplit(&inner)),
-    })
-}
-
-/// Inside a select, the values of a declared variable that earlier arms
-/// left: those in the second type, a part of its bound. Written as a
-/// variant around the variable and that part.
-const WITHIN: &str = "#within";
-
-fn within_left(t: &Type) -> Option<(Type, Type)> {
-    match t {
-        Type::Variant(name, ts, _) if name.as_str() == WITHIN && ts.len() == 2 => {
-            Some((ts[0].clone(), ts[1].clone()))
-        }
-        _ => None,
-    }
-}
-
-/// Inside a select, the values of an abstract type that earlier arms
-/// left: those whose payload is of the second type. Written as a variant
-/// around the abstract type and what is left of its payload.
-const PAYLOAD: &str = "#payload";
-
-fn payload_left(t: &Type) -> Option<(Type, Type)> {
-    match t {
-        Type::Variant(name, ts, _) if name.as_str() == PAYLOAD && ts.len() == 2 => {
-            Some((ts[0].clone(), ts[1].clone()))
-        }
-        _ => None,
-    }
-}
-
-/// Inside a select, the arrays of a type that earlier arms left: those
-/// whose length is not in `taken` (a bit per length under 64) and is under
-/// `from`. Written as a variant around the array type.
-const LENGTHS: &str = "#lengths:";
-
-fn lengths(t: &Type) -> Option<(u64, usize, Type)> {
-    match t {
-        Type::Variant(name, ts, _) if name.starts_with(LENGTHS) && ts.len() == 1 => {
-            let (taken, from) = name[LENGTHS.len()..].split_once(':')?;
-            Some((taken.parse().ok()?, from.parse().ok()?, ts[0].clone()))
-        }
-        _ => None,
-    }
-}
-
-fn left(array: &Type, taken: u64, from: usize) -> Type {
-    let empty = match array {
-        Type::Array(e) | Type::List(e) => nothing(&plain((**e).clone())),
-        _ => false,
-    };
-    if empty && (from == 0 || taken & 1 == 1) {
-        return Type::Bottom;
-    }
-    match (taken, from) {
-        (0, usize::MAX) => array.clone(),
-        (taken, from) if from <= 64 && (0..from).all(|n| taken >> n & 1 == 1) => {
-            Type::Bottom
-        }
-        (taken, from) => {
-            let name = format_compact!("{LENGTHS}{taken}:{from}");
-            tag(&ArcStr::from(name.as_str()), [array.clone()])
-        }
-    }
-}
-
-fn plain(t: Type) -> Type {
-    lengths(&t)
-        .map(|l| l.2)
-        .or_else(|| payload_left(&t).map(|p| p.0))
-        .or_else(|| within_left(&t).map(|w| w.0))
-        .unwrap_or(t)
-}
-
-fn is_bool_half(t: &Type, half: &ArcStr) -> bool {
-    matches!(t, Type::Variant(name, ts, _) if *name == *half && ts.is_empty())
-}
-
-/// Recombine `[#true, #false]` pairs back into `bool` bottom-up so untouched
-/// booleans print as `bool` while narrowed halves print as `true`/`false`.
-fn rejoin_bools(t: &Type) -> Type {
-    fn go(t: &Type) -> Option<Type> {
-        ensure_sufficient(|| match t {
-            Type::Set(ms) => {
-                let mut parts: SmallVec<[Type; 4]> =
-                    ms.iter().map(|m| go(m).unwrap_or_else(|| m.clone())).collect();
-                let has_true = parts.iter().any(|m| is_bool_half(m, &TRUE));
-                let has_false = parts.iter().any(|m| is_bool_half(m, &FALSE));
-                if has_true && has_false {
-                    parts.retain(|m| !is_bool_half(m, &TRUE) && !is_bool_half(m, &FALSE));
-                    parts.push(Type::Primitive(Typ::Bool.into()));
-                    return Some(union_of(parts));
-                }
-                let changed =
-                    parts.iter().zip(ms.iter()).any(|(a, b)| !strictly_identical(a, b));
-                changed.then(|| union_of(parts))
-            }
-            t => t.cow_children(&mut go),
-        })
-    }
-    go(t).unwrap_or_else(|| t.clone())
-}
-
-fn has_select_marker(t: &Type) -> bool {
-    fn go(t: &Type) -> bool {
-        ensure_sufficient(|| match t {
-            Type::Variant(name, ts, _) => {
-                if *name == TRUE
-                    || *name == FALSE
-                    || name.as_str() == WITHIN
-                    || name.as_str() == PAYLOAD
-                    || name.starts_with(LENGTHS)
-                {
-                    return true;
-                }
-                ts.iter().any(go)
-            }
-            Type::Set(ms) | Type::Tuple(ms) => ms.iter().any(go),
-            Type::Struct(fs) => fs.iter().any(|(_, t, _)| go(t)),
-            Type::Array(e) | Type::List(e) | Type::Error(e) | Type::ByRef(_, e) => go(e),
-            _ => false,
-        })
-    }
-    go(t)
-}
-
-fn fmt_underscores(
-    open: &str,
-    close: &str,
-    count: usize,
-    trailing_dots: bool,
-) -> CompactString {
-    let mut s = CompactString::from(open);
-    for i in 0..count {
-        if i > 0 {
-            s.push_str(", ");
-        }
-        s.push('_');
-    }
-    if trailing_dots {
-        if count > 0 {
-            s.push_str(", ");
-        }
-        s.push_str("..");
-    }
-    s.push_str(close);
-    s
-}
-
-fn fmt_missing_part(env: &Env, t: &Type) -> CompactString {
-    ensure_sufficient(|| {
-        if !has_select_marker(t) {
-            return format_compact!("{t}");
-        }
-        if is_bool_half(t, &TRUE) {
-            return CompactString::const_new("true");
-        }
-        if is_bool_half(t, &FALSE) {
-            return CompactString::const_new("false");
-        }
-        if let Some((taken, from, array)) = lengths(t) {
-            let is_list = matches!(&array, Type::List(_));
-            let (open, close) = if is_list { ("[<", ">]") } else { ("[", "]") };
-            let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
-            if from == usize::MAX {
-                let tail_start =
-                    if taken == 0 { 0 } else { (64 - taken.leading_zeros()) as usize };
-                if tail_start == 0 {
-                    return fmt_missing_part(env, &array);
-                }
-                for k in 0..tail_start {
-                    if (taken >> k) & 1 == 0 {
-                        parts.push(if k <= 8 {
-                            fmt_underscores(open, close, k, false)
-                        } else {
-                            format_compact!(
-                                "{} (length {k})",
-                                fmt_missing_part(env, &array)
-                            )
-                        });
-                    }
-                }
-                parts.push(if tail_start <= 8 {
-                    fmt_underscores(open, close, tail_start, true)
-                } else {
-                    format_compact!(
-                        "{} (length >= {tail_start})",
-                        fmt_missing_part(env, &array)
-                    )
-                });
-            } else if from <= 64 {
-                for k in 0..from {
-                    if (taken >> k) & 1 == 0 {
-                        parts.push(if k <= 8 {
-                            fmt_underscores(open, close, k, false)
-                        } else {
-                            format_compact!(
-                                "{} (length {k})",
-                                fmt_missing_part(env, &array)
-                            )
-                        });
-                    }
-                }
-            }
-            if parts.is_empty() {
-                return fmt_missing_part(env, &array);
-            }
-            let mut out = CompactString::new("");
-            for (i, p) in parts.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(" | ");
-                }
-                out.push_str(p);
-            }
-            return out;
-        }
-        if let Some((whole, payload)) = payload_left(t) {
-            if let Type::Abstract { id, .. } = &whole
-                && let Some(made) = env.abstract_reps.get(id)
-            {
-                return format_compact!(
-                    "{}({})",
-                    made.name,
-                    fmt_missing_part(env, &payload)
-                );
-            }
-            return fmt_missing_part(env, &whole);
-        }
-        if let Some((var, _)) = within_left(t) {
-            return format_compact!("{}", unsplit(&var));
-        }
-        match t {
-            Type::Set(ms) => {
-                let has_slice = ms.iter().any(|m| lengths(m).is_some());
-                let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
-                for m in ms.iter() {
-                    let s = fmt_missing_part(env, m);
-                    if !parts.contains(&s) {
-                        parts.push(s);
-                    }
-                }
-                if parts.len() == 1 {
-                    return parts.pop().unwrap();
-                }
-                let mut out = CompactString::new("");
-                if !has_slice {
-                    out.push('[');
-                }
-                for (i, s) in parts.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(if has_slice { " | " } else { ", " });
-                    }
-                    out.push_str(s);
-                }
-                if !has_slice {
-                    out.push(']');
-                }
-                out
-            }
-            Type::Tuple(ts) => {
-                let mut out = CompactString::new("(");
-                for (i, m) in ts.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&fmt_missing_part(env, m));
-                }
-                out.push(')');
-                out
-            }
-            Type::Variant(name, ts, _) => {
-                let mut out = format_compact!("`{name}");
-                if !ts.is_empty() {
-                    out.push('(');
-                    for (i, m) in ts.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&fmt_missing_part(env, m));
-                    }
-                    out.push(')');
-                }
-                out
-            }
-            Type::Struct(fs) => {
-                let mut out = CompactString::new("{ ");
-                for (i, (name, m, _)) in fs.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    let _ = write!(out, "{name}: {}", fmt_missing_part(env, m));
-                }
-                out.push_str(" }");
-                out
-            }
-            Type::Array(e) => format_compact!("Array<{}>", fmt_missing_part(env, e)),
-            Type::List(e) => format_compact!("List<{}>", fmt_missing_part(env, e)),
-            Type::Error(e) => format_compact!("Error<{}>", fmt_missing_part(env, e)),
-            Type::ByRef(m, e) => {
-                format_compact!("{}{}", m.prefix(), fmt_missing_part(env, e))
-            }
-            other => format_compact!("{}", unsplit(other)),
-        }
-    })
-}
-
-/// Format an unmatched select remainder as the patterns/types that are missing
-/// rather than erasing internal markers back to the whole outer type.
-fn format_missing(env: &Env, rem: &Type) -> CompactString {
-    let rejoined = rejoin_bools(rem);
-    fmt_missing_part(env, &rejoined)
+fn normalize_sets(t: &Type) -> Type {
+    map_parts(t, &mut |_| None)
 }
 
 fn has(t: &Type, bit: Typ) -> bool {
@@ -960,7 +630,7 @@ pub fn admitted(arms: &[Arm]) -> Option<Type> {
         return None;
     }
     let ts: Option<SmallVec<[Type; 8]>> = arms.iter().map(|a| a.pat.admits()).collect();
-    Some(unsplit(&super::union_of(ts?)))
+    Some(super::union_of(ts?))
 }
 
 /// A select as written: its arms, and where it is. A use of a scheme's
@@ -1085,6 +755,7 @@ struct CoverIndex {
     judged: bool,
     has_unguarded: bool,
     has_any: bool,
+    bools: [Option<usize>; 2],
     variants: LPooled<AHashMap<(ArcStr, usize), SmallVec<[usize; 2]>>>,
     tuples: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>>,
     structs: LPooled<Vec<usize>>,
@@ -1107,6 +778,7 @@ impl CoverIndex {
             judged,
             has_unguarded: false,
             has_any: false,
+            bools: [None, None],
             variants: LPooled::take(),
             tuples: LPooled::take(),
             structs: LPooled::take(),
@@ -1135,6 +807,9 @@ impl CoverIndex {
         self.has_unguarded = true;
         match pat.strip_whole() {
             Pat::Any(_) => self.has_any = true,
+            Pat::Bool(_, b) => {
+                self.bools[*b as usize].get_or_insert(i);
+            }
             Pat::Or(ps) => {
                 if ps.iter().any(|p| p.takes_all()) {
                     self.has_any = true;
@@ -1199,6 +874,8 @@ impl CoverIndex {
     fn covered_by_nontest(&self, env: &Env, arms: &[Arm], q: &Pat, later: &Pat) -> bool {
         match q.strip_whole() {
             Pat::Any(_) => false,
+            Pat::Bool(_, b) => self.bools[*b as usize]
+                .is_some_and(|idx| arms[idx].pat.covers(env, later, self.judged)),
             Pat::Lit(_, true) | Pat::LitVal(_, Value::Null) => {
                 self.any_covers(env, arms, &self.whole_lits, later)
             }
@@ -1302,7 +979,7 @@ impl CoverIndex {
                     .first()
                     .is_some_and(|first| self.covered_by_tests(env, arms, first, later));
             }
-            Pat::Any(_) => None,
+            Pat::Any(_) | Pat::Bool(..) => None,
             Pat::Whole(..) => unreachable!(),
         };
         head.and_then(|h| self.tests_by_head.get(&h))
@@ -1510,14 +1187,14 @@ impl Solving {
                 if judged(s) && super::cells_in(&t).is_empty() {
                     continue;
                 }
-                let initial = self.expand(env, &split(&t));
+                let initial = self.expand(env, &normalize_sets(&t));
                 if nothing(&initial) {
                     continue;
                 }
                 met = true;
                 let has_open = !judged(s) && t.has_free_in_data();
                 stands.push(t);
-                let mut reach = Reach::from_type(env, initial);
+                let mut reach = Reach::from_rem(env, Rem::Plain(initial));
                 for (i, arm) in arms.iter().enumerate() {
                     if reach.is_empty() {
                         break;
@@ -1526,16 +1203,16 @@ impl Solving {
                     // take what an instance makes of it
                     let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
                     if has_open {
-                        let mut touched: LPooled<Vec<Type>> = LPooled::take();
+                        let mut touched: LPooled<Vec<Rem>> = LPooled::take();
                         reach.peek_target(&pat_target(&arm.pat), &mut touched);
                         for m in touched.drain(..) {
-                            looked(env, &arm.pat, &unsplit(&m), &mut open);
+                            looked(env, &arm.pat, &m.erase(), &mut open);
                         }
                     }
                     let (part, _) = self
                         .route_reach(env, &arm.pat, arm.guarded, &mut reach)
                         .map_err(|e| s.at_arm(Some(i), e))?;
-                    hit[i] |= !nothing(&part) || !open.is_empty();
+                    hit[i] |= !part.is_empty() || !open.is_empty();
                 }
             }
             if !met {

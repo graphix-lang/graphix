@@ -7,6 +7,8 @@ fn pat_litval_and_directed_slices_round_trip() {
     let cell = TVar::default();
     let i64_ty = Type::Primitive(Typ::I64.into());
     let pats = [
+        Pat::Bool(Some(cell.clone()), true),
+        Pat::Bool(None, false),
         Pat::LitVal(i64_ty.clone(), Value::I64(42)),
         Pat::ElemsPrefix {
             all: Some(cell.clone()),
@@ -26,6 +28,8 @@ fn pat_litval_and_directed_slices_round_trip() {
         pat.image_encode(&mut buf).unwrap();
     }
     let mut cur = buf.freeze();
+    assert!(matches!(Pat::image_decode(&mut cur).unwrap(), Pat::Bool(Some(_), true)));
+    assert!(matches!(Pat::image_decode(&mut cur).unwrap(), Pat::Bool(None, false)));
     assert!(matches!(
         Pat::image_decode(&mut cur).unwrap(),
         Pat::LitVal(_, Value::I64(42))

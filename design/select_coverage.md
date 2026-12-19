@@ -1,7 +1,7 @@
 # Select: routing, coverage and patterns
 
 Status: as built, by the check by bounds.
-Code: `graphix-types/src/typ/bounds/select.rs` (the routing), `graphix-compiler/src/node/select.rs`
+Code: `graphix-types/src/typ/bounds/select/` (the routing and private `Rem` remainders), `graphix-compiler/src/node/select.rs`
 (`check_by_bounds`), `node/pattern/` (a pattern as the solver's `Pat`).
 Pins: `stdlib/graphix-tests/src/lang/select.rs`, `select_undecided.rs`.
 The model in one paragraph, and the rules beside the other typing rules:
@@ -25,10 +25,12 @@ the arms in order** (`select_route`, `route`).
   that arrives later and fits no arm is refused where it arrives.
 - A select in a generic definition is a template: each instance routes its own values
   down a copy (`Select::instance`), so `f(1)` and `f("s")` are judged apart.
-- What an arm leaves of a value that is no plain type is kept as a marker around the
-  type it is part of (`marked`): the arrays of the lengths not yet taken (`#lengths:`), what
-  is left of an abstract type's payload, the values of a declared variable earlier arms
-  left (`#within`).
+- What an arm leaves of a value that is no plain `Type` is kept in a select-private
+  `Rem` value (`select/rem.rs`), never encoded as a `Type::Variant` tag: a single
+  boolean half (`Rem::Bool`), the arrays/lists of lengths not yet taken (`Rem::Lengths`),
+  what is left of an abstract type's payload (`Rem::Payload`), and the values of a
+  declared variable earlier arms left (`Rem::Within`). Bindings erase `Rem` back to
+  plain `Type` (`Rem::erase`) before leaving `select/`.
 - A pair of typedef names met again inside its own walk shares no value until the walk
   shows one, and is walked again if that was wrong (`Walks`): values are finite, so the
   answer is the least one.

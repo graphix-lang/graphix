@@ -1,5 +1,5 @@
 use super::super::{Solving, Use};
-use super::{Arm, FALSE, Pat, TRUE};
+use super::{Arm, Pat};
 use crate::{
     Gc, GcSlice, LambdaId,
     env::Env,
@@ -264,15 +264,12 @@ fn dead_arms_checks_structural_covers_on_judged_selects() {
     // `bool as true` followed by `true` (and reverse) are both refused.
     for reverse in [false, true] {
         let mut s = Solving::default();
-        let plain = Arm { pat: Pat::Variant(None, TRUE, vec![]), guarded: false };
+        let plain = Arm { pat: Pat::Bool(None, true), guarded: false };
         let tested = Arm {
-            pat: Pat::Test(
-                parsed(&env, "bool"),
-                Box::new(Pat::Variant(None, TRUE, vec![])),
-            ),
+            pat: Pat::Test(parsed(&env, "bool"), Box::new(Pat::Bool(None, true))),
             guarded: false,
         };
-        let rest = Arm { pat: Pat::Variant(None, FALSE, vec![]), guarded: false };
+        let rest = Arm { pat: Pat::Bool(None, false), guarded: false };
         let arms =
             if reverse { vec![plain, tested, rest] } else { vec![tested, plain, rest] };
         let id = s.select(arms, ArcStr::from("here"));
@@ -817,16 +814,18 @@ fn paired_keeps_untestable_form_across_recursive_typedefs() {
 
 #[test]
 fn by_test_drops_empty_lengths() {
-    use super::{left, nothing};
+    use super::rem::Rem;
     let (env, _) = typed(&[], "null");
     let s = Solving::default();
-    let taken_zero = left(&parsed(&env, "Array<string>"), 1, usize::MAX);
-    assert!(nothing(&s.by_test(&env, &taken_zero, &parsed(&env, "Array<i64>"), true)));
+    let taken_zero = Rem::lengths(parsed(&env, "Array<string>"), 1, usize::MAX);
+    assert!(
+        s.by_test_rem(&env, &taken_zero, &parsed(&env, "Array<i64>"), true).is_empty()
+    );
 }
 
 #[test]
 fn route_memo_distinguishes_same_named_distinct_typedefs() {
-    use super::{Pat, nothing, route::RouteMemo};
+    use super::{Pat, rem::Rem, route::RouteMemo};
     use crate::{Gc, expr::ModPath, typ::TypeRef};
     use arcstr::literal;
     use netidx_value::Typ;
@@ -906,14 +905,14 @@ fn route_memo_distinguishes_same_named_distinct_typedefs() {
         .route_memo(
             &env,
             &pat,
-            &scrut,
+            &Rem::Plain(scrut),
             super::route::RouteOpts::default_route(),
             Some(&mut memo),
         )
         .unwrap();
-    assert!(!nothing(&r.part));
+    assert!(!r.part.is_empty());
     assert!(
-        !nothing(&r.rest),
+        !r.rest.is_empty(),
         "(`B, m2::T) must remain uncovered after routing (_, null)"
     );
 }
@@ -921,7 +920,8 @@ fn route_memo_distinguishes_same_named_distinct_typedefs() {
 #[test]
 fn blind_parameterized_abstract_and_partial_struct_refused_order_independently() {
     use super::{
-        Pat, nothing,
+        Pat,
+        rem::Rem,
         route::{RouteMemo, RouteOpts},
     };
     use crate::{
@@ -960,7 +960,7 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
         .route_memo(
             &env,
             &pat_cap,
-            &scrut_union,
+            &Rem::Plain(scrut_union),
             RouteOpts::default_route(),
             Some(&mut memo),
         )
@@ -975,12 +975,12 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
         .route_memo(
             &env,
             &pat_nocap,
-            &Type::Any,
+            &Rem::Plain(Type::Any),
             RouteOpts::default_route(),
             Some(&mut memo),
         )
         .unwrap();
-    assert_eq!(ok.part, Type::Any);
+    assert_eq!(ok.part.erase(), Type::Any);
 
     // Partial struct {a, ..} over Any refuses, but ({a, ..}, `K) over (Any, `J) returns none()
     let partial = Pat::Struct(None, vec![(literal!("a"), Pat::Any(None))], false);
@@ -988,7 +988,7 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
         .route_memo(
             &env,
             &partial,
-            &Type::Any,
+            &Rem::Plain(Type::Any),
             RouteOpts::default_route(),
             Some(&mut memo),
         )
@@ -1003,47 +1003,60 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
         Type::Variant(literal!("J"), GcSlice::from_iter([]), Default::default()),
     ]));
     let res = s
-        .route_memo(&env, &tup_pat, &j_pair, RouteOpts::default_route(), Some(&mut memo))
+        .route_memo(
+            &env,
+            &tup_pat,
+            &Rem::Plain(j_pair),
+            RouteOpts::default_route(),
+            Some(&mut memo),
+        )
         .unwrap();
-    assert!(nothing(&res.part));
+    assert!(res.part.is_empty());
 }
 
 #[test]
 fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
-    use super::{left, lengths};
+    use super::rem::Rem;
     use crate::typ::{Bound, TVar};
     use arcstr::literal;
     let env = Env::default();
     let s = Solving::default();
 
-    // #lengths nested inside a Tuple is preserved and narrowed through both & less
+    // Lengths nested inside a Tuple is preserved and narrowed through both_rem & less_rem
     let arr_u = parsed(&env, "Array<[i64, string]>");
-    let non_empty = left(&arr_u, 1, usize::MAX);
-    let tup = Type::Tuple(GcSlice::from_iter([non_empty, parsed(&env, "i64")]));
+    let non_empty = Rem::lengths(arr_u, 1, usize::MAX);
+    let tup = Rem::tuple([non_empty, Rem::Plain(parsed(&env, "i64"))]);
     let test = parsed(&env, "(Array<i64>, i64)");
-    let hit = s.by_test(&env, &tup, &test, true);
-    let Type::Tuple(parts) = &hit else { panic!("expected Tuple, got {hit}") };
-    assert!(lengths(&parts[0]).is_some(), "expected nested #lengths in {hit}");
-    let miss = s.by_test(&env, &tup, &test, false);
-    let Type::Tuple(mparts) = &miss else { panic!("expected Tuple, got {miss}") };
-    assert!(lengths(&mparts[0]).is_some(), "expected nested #lengths in miss {miss}");
+    let hit = s.by_test_rem(&env, &tup, &test, true);
+    let Rem::Tuple(parts) = &hit else { panic!("expected Rem::Tuple, got {hit:?}") };
+    assert!(
+        matches!(parts[0], Rem::Lengths(_)),
+        "expected nested Rem::Lengths in {hit:?}"
+    );
+    let miss = s.by_test_rem(&env, &tup, &test, false);
+    let Rem::Tuple(mparts) = &miss else { panic!("expected Rem::Tuple, got {miss:?}") };
+    assert!(
+        matches!(mparts[0], Rem::Lengths(_)),
+        "expected nested Rem::Lengths in miss {miss:?}"
+    );
 
     // NoError rigid TVar minus error stays the rigid TVar (not Any)
     let a = TVar::empty_named(literal!("a"));
     let _rg = a.open_rigid();
     a.add_cell_constraint(Type::Bound(Bound::NoError));
     let ta = Type::TVar(a.clone());
-    let rem = s.by_test(&env, &ta, &parsed(&env, "error"), false);
+    let rem = s.by_test_rem(&env, &Rem::Plain(ta), &parsed(&env, "error"), false);
     assert!(
-        matches!(&rem, Type::TVar(v) if v.same_cell(&a)),
-        "expected 'a preserved, got {rem}"
+        matches!(&rem, Rem::Plain(Type::TVar(v)) if v.same_cell(&a)),
+        "expected 'a preserved, got {rem:?}"
     );
 }
 
 #[test]
 fn product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs() {
     use super::{
-        Pat, nothing,
+        Pat,
+        rem::Rem,
         route::{RouteMemo, RouteOpts},
     };
     use crate::{
@@ -1099,10 +1112,20 @@ fn product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs() {
     let mut memo = RouteMemo::new();
     let t0 = Instant::now();
     let r = s
-        .route_memo(&env, &pat, &expr_ref, RouteOpts::default_route(), Some(&mut memo))
+        .route_memo(
+            &env,
+            &pat,
+            &Rem::Plain(expr_ref),
+            RouteOpts::default_route(),
+            Some(&mut memo),
+        )
         .unwrap();
-    assert!(!nothing(&r.part));
-    assert!(matches!(r.rest, Type::Ref(_)), "expected Ref preserved, got {}", r.rest);
+    assert!(!r.part.is_empty());
+    assert!(
+        matches!(r.rest, Rem::Plain(Type::Ref(_))),
+        "expected Ref preserved, got {:?}",
+        r.rest
+    );
     assert!(t0.elapsed().as_millis() < 200, "took {:?}", t0.elapsed());
 }
 
@@ -1111,9 +1134,8 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
     use super::{
         Pat,
         narrow::same_params,
-        nothing,
+        rem::Rem,
         route::{RouteMemo, RouteOpts},
-        split,
     };
     use crate::{
         expr::{ModPath, TypeDefBody},
@@ -1156,8 +1178,8 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
         GcSlice::from_iter([]),
     )));
     b_ref.seed_refs(&env);
-    let split_bool = split(&Type::Primitive(Typ::Bool.into()));
-    assert_eq!(same_params(&env, &wid, &[b_ref], &[split_bool]), Some(true));
+    let bool_ty = Type::Primitive(Typ::Bool.into());
+    assert_eq!(same_params(&env, &wid, &[b_ref], &[bool_ty]), Some(true));
 
     // Disjoint sibling separates untestable ByRef in leaks_form
     let s = Solving::default();
@@ -1185,12 +1207,12 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
         .route_memo(
             &env,
             &pat_slice,
-            &arr_prim,
+            &Rem::Plain(arr_prim),
             RouteOpts::default_route(),
             Some(&mut memo),
         )
         .unwrap();
-    assert!(!nothing(&r.part));
+    assert!(!r.part.is_empty());
     assert!(r.binds.iter().any(|(v, t)| v.same_cell(&h_var) && *t == Type::Any));
 }
 
@@ -1237,7 +1259,7 @@ fn refutable_open_array_select_requires_fallback_and_preserves_type_test_soundne
     let arr_bool_or_i64 = parsed(&env, "[Array<bool>, i64]");
     let arr_ab = parsed(&env, "Array<[`A, `B]>");
     let arr_b = parsed(&env, "Array<`B>");
-    let p_true = || Pat::Variant(None, TRUE.clone(), vec![]);
+    let p_true = || Pat::Bool(None, true);
     let p_a = || Pat::Variant(None, ArcStr::from("A"), vec![]);
     let prefix = |elems: Vec<Pat>| Arm {
         pat: Pat::ElemsPrefix { all: None, list: false, elems, tail: None },

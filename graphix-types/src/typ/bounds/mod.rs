@@ -55,7 +55,7 @@ pub(crate) use relate::meet_types;
 pub use relate::{
     bounded_by_names, fits, match_head_concrete, method_typing, take, unifies,
 };
-pub use select::{Arm, FALSE, Pat, TRUE, Template, admitted, unsplit};
+pub use select::{Arm, Pat, Template, admitted};
 pub use uses::{
     check_open_member_no_error, raised_payload, strip, strip_payloads, strippable,
     strips_errors, strips_nothing,

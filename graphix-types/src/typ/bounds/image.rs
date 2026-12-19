@@ -155,6 +155,11 @@ impl Pat {
                 put_cell(head, buf)?;
                 all(elems, buf)
             }
+            Pat::Bool(v, b) => {
+                buf.put_u8(13);
+                put_cell(v, buf)?;
+                b.encode(buf)
+            }
         })
     }
 
@@ -232,6 +237,7 @@ impl Pat {
                     head: get_cell(buf)?,
                     elems: all(buf)?,
                 },
+                13 => Pat::Bool(get_cell(buf)?, bool::decode(buf)?),
                 _ => return Err(PackError::InvalidFormat),
             })
         };

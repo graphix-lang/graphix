@@ -33,6 +33,7 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
+use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 
@@ -924,6 +925,15 @@ impl Reading {
                 Peeled::Type(t) => Some(t),
             },
             Pat::Any(None) => None,
+            Pat::Bool(all, _) => {
+                let btyp = Type::Primitive(Typ::Bool.into());
+                if let Some(v) = all
+                    && let Some(addr) = self.graph.ensure_node(v)
+                {
+                    self.graph.add_lower(addr, btyp.clone());
+                }
+                Some(btyp)
+            }
             Pat::Lit(t, _) | Pat::LitVal(t, _) => Some(t.clone()),
             Pat::Test(test_t, sub) => {
                 let inner = match sub.as_ref() {
@@ -1165,6 +1175,11 @@ impl Reading {
             (Pat::Any(Some(v)), t) => {
                 if let Some(va) = self.graph.ensure_node(v) {
                     self.graph.add_lower(va, t.clone());
+                }
+            }
+            (Pat::Bool(Some(v), _), Type::Primitive(p)) if p.contains(Typ::Bool) => {
+                if let Some(va) = self.graph.ensure_node(v) {
+                    self.graph.add_lower(va, Type::Primitive(Typ::Bool.into()));
                 }
             }
             (Pat::Test(_, sub), t) => self.connect_pat_from_type(sub, t),

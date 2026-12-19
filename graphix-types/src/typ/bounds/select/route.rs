@@ -5,10 +5,7 @@ use super::super::{
         chain_var_ambiguous,
     },
 };
-use super::{
-    LENGTHS, PAYLOAD, Pat, SelectUndo, WITHIN, admitted, blind, empty, format_missing,
-    left, lengths, nothing, payload_left, plain, split, tag, unsplit, within_left,
-};
+use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
     Gc, GcSlice,
     env::Env,
@@ -31,8 +28,8 @@ use std::ops::ControlFlow;
 /// leaves, and what its names are bound to.
 #[derive(Clone)]
 pub(super) struct Routed {
-    pub(super) part: Type,
-    pub(super) rest: Type,
+    pub(super) part: Rem,
+    pub(super) rest: Rem,
     pub(super) binds: Vec<(TVar, Type)>,
 }
 
@@ -158,11 +155,11 @@ fn merge_binds(binds: Vec<(TVar, Type)>) -> Vec<(TVar, Type)> {
 /// Remaining scrutinee members during a select's arm walk, bucketed by head
 /// so each arm touches only the members it can match.
 pub(super) struct Reach {
-    variants: LPooled<AHashMap<ArcStr, SmallVec<[Type; 1]>>>,
-    tuples: LPooled<AHashMap<usize, SmallVec<[Type; 1]>>>,
-    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[Type; 1]>>>,
-    other: LPooled<Vec<Type>>,
-    wild: LPooled<Vec<Type>>,
+    variants: LPooled<AHashMap<ArcStr, SmallVec<[Rem; 1]>>>,
+    tuples: LPooled<AHashMap<usize, SmallVec<[Rem; 1]>>>,
+    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[Rem; 1]>>>,
+    other: LPooled<Vec<Rem>>,
+    wild: LPooled<Vec<Rem>>,
     count: usize,
 }
 
@@ -175,13 +172,10 @@ pub(super) enum PatTarget<'a> {
     All,
 }
 
-fn is_marker_tag(tag: &ArcStr) -> bool {
-    tag.as_str() == WITHIN || tag.as_str() == PAYLOAD || tag.starts_with(LENGTHS)
-}
-
 pub(super) fn pat_target(pat: &Pat) -> PatTarget<'_> {
     match pat.strip_whole() {
         Pat::Any(_) => PatTarget::Any,
+        Pat::Bool(..) => PatTarget::Other,
         Pat::Variant(_, tag, _) => PatTarget::Variants(SmallVec::from_elem(tag, 1)),
         Pat::Tuple(_, ps) => PatTarget::Tuple(ps.len()),
         Pat::Abs(_, id, _) => PatTarget::Abs(*id),
@@ -205,9 +199,7 @@ pub(super) fn pat_target(pat: &Pat) -> PatTarget<'_> {
             PatTarget::Variants(tags)
         }
         Pat::Test(test, _) => match test {
-            Type::Variant(tag, ..) if !is_marker_tag(tag) => {
-                PatTarget::Variants(SmallVec::from_elem(tag, 1))
-            }
+            Type::Variant(tag, ..) => PatTarget::Variants(SmallVec::from_elem(tag, 1)),
             Type::Tuple(ts) => PatTarget::Tuple(ts.len()),
             _ => PatTarget::All,
         },
@@ -216,8 +208,8 @@ pub(super) fn pat_target(pat: &Pat) -> PatTarget<'_> {
 }
 
 impl Reach {
-    pub(super) fn from_type(env: &Env, t: Type) -> Self {
-        let mut r = Self {
+    pub(super) fn from_rem(env: &Env, r: Rem) -> Self {
+        let mut reach = Self {
             variants: LPooled::take(),
             tuples: LPooled::take(),
             abstracts: LPooled::take(),
@@ -225,60 +217,78 @@ impl Reach {
             wild: LPooled::take(),
             count: 0,
         };
-        r.push(env, t);
-        r
+        reach.push(env, r);
+        reach
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    fn push(&mut self, env: &Env, t: Type) {
-        if nothing(&t) || empty(env, &t) {
+    fn push(&mut self, env: &Env, r: Rem) {
+        if r.is_empty() {
             return;
         }
-        if let Type::Set(ms) = &t {
-            for m in ms.iter() {
-                self.push(env, m.clone());
+        match &r {
+            Rem::Set(ms) => {
+                for m in ms.iter() {
+                    self.push(env, m.clone());
+                }
+                return;
             }
-            return;
+            Rem::Plain(t) => {
+                if empty(env, t) {
+                    return;
+                }
+                if let Type::Set(ms) = t {
+                    for m in ms.iter() {
+                        self.push(env, Rem::Plain(m.clone()));
+                    }
+                    return;
+                }
+            }
+            _ => (),
         }
         self.count += 1;
-        if within_left(&t).is_some() {
-            self.wild.push(t);
-        } else if let Some((whole, _)) = payload_left(&t) {
-            match whole {
+        match &r {
+            Rem::Within(_) => self.wild.push(r),
+            Rem::Payload(p) => match &p.0 {
                 Type::Abstract { id, .. } => {
-                    self.abstracts.entry(id).or_default().push(t);
+                    self.abstracts.entry(*id).or_default().push(r);
                 }
-                _ => self.wild.push(t),
+                _ => self.wild.push(r),
+            },
+            Rem::Bool(_) | Rem::Lengths(_) | Rem::Struct(_) => self.other.push(r),
+            Rem::Tuple(ts) => {
+                self.tuples.entry(ts.len()).or_default().push(r);
             }
-        } else if lengths(&t).is_some() {
-            self.other.push(t);
-        } else {
-            match &t {
+            Rem::Variant(tag, ..) => {
+                self.variants.entry(tag.clone()).or_default().push(r);
+            }
+            Rem::Plain(t) => match t {
                 Type::Variant(tag, ..) => {
-                    self.variants.entry(tag.clone()).or_default().push(t);
+                    self.variants.entry(tag.clone()).or_default().push(r);
                 }
                 Type::Tuple(ts) => {
-                    self.tuples.entry(ts.len()).or_default().push(t);
+                    self.tuples.entry(ts.len()).or_default().push(r);
                 }
                 Type::Abstract { id, .. } => {
-                    self.abstracts.entry(*id).or_default().push(t);
+                    self.abstracts.entry(*id).or_default().push(r);
                 }
                 Type::Any
                 | Type::Bound(_)
                 | Type::TVar(_)
                 | Type::Ref(_)
                 | Type::App(..) => {
-                    self.wild.push(t);
+                    self.wild.push(r);
                 }
-                _ => self.other.push(t),
-            }
+                _ => self.other.push(r),
+            },
+            Rem::Set(_) => unreachable!(),
         }
     }
 
-    fn collect_all(&self, out: &mut Vec<Type>) {
+    fn collect_all(&self, out: &mut Vec<Rem>) {
         out.extend(self.variants.values().flat_map(|v| v.iter().cloned()));
         out.extend(self.tuples.values().flat_map(|v| v.iter().cloned()));
         out.extend(self.abstracts.values().flat_map(|v| v.iter().cloned()));
@@ -286,7 +296,7 @@ impl Reach {
         out.extend(self.wild.iter().cloned());
     }
 
-    fn drain_all(&mut self, out: &mut Vec<Type>) {
+    fn drain_all(&mut self, out: &mut Vec<Rem>) {
         out.extend(self.variants.drain().flat_map(|(_, v)| v));
         out.extend(self.tuples.drain().flat_map(|(_, v)| v));
         out.extend(self.abstracts.drain().flat_map(|(_, v)| v));
@@ -296,7 +306,7 @@ impl Reach {
     }
 
     /// Collect (without removing) the members that `target` can touch.
-    pub(super) fn peek_target(&self, target: &PatTarget<'_>, out: &mut Vec<Type>) {
+    pub(super) fn peek_target(&self, target: &PatTarget<'_>, out: &mut Vec<Rem>) {
         match target {
             PatTarget::Any | PatTarget::All => self.collect_all(out),
             PatTarget::Variants(tags) => {
@@ -327,8 +337,8 @@ impl Reach {
     }
 
     /// Remove and return the members that `target` can touch.
-    fn take_target(&mut self, target: &PatTarget<'_>, out: &mut Vec<Type>) {
-        let take_wild = |wild: &mut Vec<Type>, count: &mut usize, out: &mut Vec<Type>| {
+    fn take_target(&mut self, target: &PatTarget<'_>, out: &mut Vec<Rem>) {
+        let take_wild = |wild: &mut Vec<Rem>, count: &mut usize, out: &mut Vec<Rem>| {
             *count -= wild.len();
             out.extend(wild.drain(..));
         };
@@ -365,13 +375,13 @@ impl Reach {
         }
     }
 
-    fn into_type(mut self) -> Type {
+    fn into_rem(mut self) -> Rem {
         if self.count == 0 {
-            return Type::Bottom;
+            return Rem::empty();
         }
-        let mut all: LPooled<Vec<Type>> = LPooled::take();
+        let mut all: LPooled<Vec<Rem>> = LPooled::take();
         self.drain_all(&mut all);
-        union_of(all.drain(..))
+        Rem::union(all.drain(..))
     }
 }
 
@@ -474,44 +484,51 @@ fn has_errchain(env: &Env, t: &Type) -> Result<bool> {
 
 /// The open cells of `t` a pattern could look into: every one but those
 /// of a function's type, which no pattern looks into.
-fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
-    fn go(t: &Type, seen: &mut AHashSet<usize>, out: &mut SmallVec<[TVar; 4]>) {
-        ensure_sufficient(|| match t {
-            Type::TVar(tv) => {
-                if let Some(b) = tv.binding() {
-                    if seen.insert(tv.cell_addr()) {
-                        go(&b, seen, out);
-                    }
-                } else if !tv.is_rigid()
-                    && seen.insert(tv.cell_addr())
-                    && !out.iter().any(|u| u.same_cell(tv))
-                {
-                    out.push(tv.clone())
+pub(super) fn undecided_in(
+    t: &Type,
+    seen: &mut AHashSet<usize>,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    ensure_sufficient(|| match t {
+        Type::TVar(tv) => {
+            if let Some(b) = tv.binding() {
+                if seen.insert(tv.cell_addr()) {
+                    undecided_in(&b, seen, out);
                 }
+            } else if !tv.is_rigid()
+                && seen.insert(tv.cell_addr())
+                && !out.iter().any(|u| u.same_cell(tv))
+            {
+                out.push(tv.clone())
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
-            Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t) => {
-                go(t, seen, out)
-            }
-            Type::Map(m) => {
-                go(&m.key, seen, out);
-                go(&m.value, seen, out);
-            }
-            Type::Tuple(ts) | Type::Variant(_, ts, _) | Type::Set(ts) => {
-                ts.iter().for_each(|t| go(t, seen, out))
-            }
-            Type::Abstract { params, .. } => params.iter().for_each(|t| go(t, seen, out)),
-            Type::Ref(r) => r.params.iter().for_each(|t| go(t, seen, out)),
-            Type::App(c, x) => {
-                go(c, seen, out);
-                go(x, seen, out);
-            }
-            Type::Struct(fs) => fs.iter().for_each(|(_, t, _)| go(t, seen, out)),
-            _ => (),
-        })
-    }
+        }
+        t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+        Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t) => {
+            undecided_in(t, seen, out)
+        }
+        Type::Map(m) => {
+            undecided_in(&m.key, seen, out);
+            undecided_in(&m.value, seen, out);
+        }
+        Type::Tuple(ts) | Type::Variant(_, ts, _) | Type::Set(ts) => {
+            ts.iter().for_each(|t| undecided_in(t, seen, out))
+        }
+        Type::Abstract { params, .. } => {
+            params.iter().for_each(|t| undecided_in(t, seen, out))
+        }
+        Type::Ref(r) => r.params.iter().for_each(|t| undecided_in(t, seen, out)),
+        Type::App(c, x) => {
+            undecided_in(c, seen, out);
+            undecided_in(x, seen, out);
+        }
+        Type::Struct(fs) => fs.iter().for_each(|(_, t, _)| undecided_in(t, seen, out)),
+        _ => (),
+    })
+}
+
+fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    go(t, &mut seen, out);
+    undecided_in(t, &mut seen, out);
 }
 
 /// Whether a tag `t` holds, of a variant or of one inside a tuple or a
@@ -544,6 +561,8 @@ pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4
             Ok(body) => looked(env, pat, &body, out),
             Err(_) => undecided(t, out),
         },
+        (Pat::Bool(..), Type::TVar(_) | Type::App(..)) => undecided(t, out),
+        (Pat::Bool(..), _) => (),
         _ if of_another_tag(pat, t) => (),
         (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
             ps.iter().zip(ts.iter()).for_each(|(p, t)| looked(env, p, t, out))
@@ -582,23 +601,38 @@ impl Solving {
         &self,
         env: &Env,
         pat: &Pat,
-        t: &Type,
+        rem: &Rem,
         opts: RouteOpts,
         memo: Option<&mut RouteMemo>,
     ) -> Result<Routed> {
         ensure_sufficient(|| {
             if let Pat::Any(None) = pat {
-                let t = self.expand(env, t);
-                return Ok(match nothing(&t) {
-                    true => Routed { part: Type::Bottom, rest: t, binds: vec![] },
-                    false => Routed { part: t, rest: Type::Bottom, binds: vec![] },
+                return Ok(match rem {
+                    Rem::Plain(t) => {
+                        let t = self.expand(env, t);
+                        match nothing(&t) {
+                            true => Routed {
+                                part: Rem::empty(),
+                                rest: Rem::Plain(t),
+                                binds: vec![],
+                            },
+                            false => Routed {
+                                part: Rem::Plain(t),
+                                rest: Rem::empty(),
+                                binds: vec![],
+                            },
+                        }
+                    }
+                    r if r.is_empty() => {
+                        Routed { part: Rem::empty(), rest: r.clone(), binds: vec![] }
+                    }
+                    r => Routed { part: r.clone(), rest: Rem::empty(), binds: vec![] },
                 });
             }
             let captured = pat.captures() as u32;
             self.captures.set(self.captures.get() + captured);
-            let r = match memo {
-                None => self.route_in(env, pat, t, opts, None),
-                Some(memo) => {
+            let r = match (memo, rem) {
+                (Some(memo), Rem::Plain(t)) => {
                     let pat_ptr = pat as *const Pat as usize;
                     let bits = opts.key_bits(self.captures.get() > 0);
                     let addr = node_addr(t);
@@ -632,39 +666,42 @@ impl Solving {
                                 }
                                 Ok(hit)
                             }
-                            None => match self.route_in(env, pat, t, opts, Some(memo)) {
-                                Ok(r) => {
-                                    if let Some(a) = addr {
-                                        memo.by_addr.insert(
-                                            (pat_ptr, bits, a),
-                                            (t.clone(), r.clone()),
-                                        );
-                                    }
-                                    match kind {
-                                        SmallKind::Closed => {
-                                            memo.by_closed.insert(
-                                                (pat_ptr, bits, t.clone()),
-                                                r.clone(),
+                            None => {
+                                match self.route_in(env, pat, rem, opts, Some(memo)) {
+                                    Ok(r) => {
+                                        if let Some(a) = addr {
+                                            memo.by_addr.insert(
+                                                (pat_ptr, bits, a),
+                                                (t.clone(), r.clone()),
                                             );
                                         }
-                                        SmallKind::Open => {
-                                            let bucket = memo
-                                                .by_open
-                                                .entry((pat_ptr, bits))
-                                                .or_default();
-                                            if bucket.len() < 16 {
-                                                bucket.push((t.clone(), r.clone()));
+                                        match kind {
+                                            SmallKind::Closed => {
+                                                memo.by_closed.insert(
+                                                    (pat_ptr, bits, t.clone()),
+                                                    r.clone(),
+                                                );
                                             }
+                                            SmallKind::Open => {
+                                                let bucket = memo
+                                                    .by_open
+                                                    .entry((pat_ptr, bits))
+                                                    .or_default();
+                                                if bucket.len() < 16 {
+                                                    bucket.push((t.clone(), r.clone()));
+                                                }
+                                            }
+                                            SmallKind::TooLarge => (),
                                         }
-                                        SmallKind::TooLarge => (),
+                                        Ok(r)
                                     }
-                                    Ok(r)
+                                    Err(e) => Err(e),
                                 }
-                                Err(e) => Err(e),
-                            },
+                            }
                         }
                     }
                 }
+                (memo, _) => self.route_in(env, pat, rem, opts, memo),
             };
             self.captures.set(self.captures.get() - captured);
             r
@@ -675,26 +712,47 @@ impl Solving {
         &self,
         env: &Env,
         pat: &Pat,
-        t: &Type,
+        rem: &Rem,
         opts: RouteOpts,
         mut memo: Option<&mut RouteMemo>,
     ) -> Result<Routed> {
-        let orig_ref = matches!(t, Type::Ref(_)).then_some(t);
-        let t = self.expand(env, t);
         if let Pat::Whole(v, p) = pat {
-            let mut r = self.route_memo(env, p, orig_ref.unwrap_or(&t), opts, memo)?;
-            if !nothing(&r.part) {
-                r.binds.push((v.clone(), r.part.clone()))
+            let mut r = self.route_memo(env, p, rem, opts, memo)?;
+            if !r.part.is_empty() {
+                r.binds.push((v.clone(), r.part.erase()));
             }
             return Ok(r);
         }
+        let (orig_ref, cur) = match rem {
+            Rem::Plain(t) => {
+                let orig = matches!(t, Type::Ref(_)).then_some(t);
+                let exp = self.expand(env, t);
+                if nothing(&exp) {
+                    return Ok(Routed {
+                        part: Rem::empty(),
+                        rest: orig
+                            .map(|r| Rem::Plain(r.clone()))
+                            .unwrap_or_else(Rem::empty),
+                        binds: vec![],
+                    });
+                }
+                (orig, Rem::Plain(exp))
+            }
+            r if r.is_empty() => {
+                return Ok(Routed { part: Rem::empty(), rest: r.clone(), binds: vec![] });
+            }
+            r => (None, r.clone()),
+        };
         // a pattern that looks into a declared variable sees its bound,
         // or what the arms before left of it; what it leaves is still
         // the variable, for an arm that names it
-        let within = within_left(&t).or_else(|| match &t {
-            Type::TVar(v) => Some((t.clone(), self.bound_of(env, v))),
+        let within = match &cur {
+            Rem::Within(w) => Some((w.0.clone(), w.1.clone())),
+            Rem::Plain(Type::TVar(v)) => {
+                Some((Type::TVar(v.clone()), Rem::Plain(self.bound_of(env, v))))
+            }
             _ => None,
-        });
+        };
         if let (Some((var, left)), false) = (within, matches!(pat, Pat::Any(_))) {
             let open_cell = matches!(&var, Type::TVar(v) if !v.is_rigid());
             let mut r = self.route_memo(
@@ -709,26 +767,18 @@ impl Solving {
                 if v.cell_above().contains(&Type::Bound(Bound::NoError)));
             if no_error {
                 let errors = Type::Primitive(Typ::Error.into());
-                r.part = self.less(env, false, &r.part, &errors);
-                if nothing(&r.part) {
-                    return Ok(Routed {
-                        part: Type::Bottom,
-                        rest: t.clone(),
-                        binds: vec![],
-                    });
+                r.part = self.less_rem(env, false, &r.part, &errors);
+                if r.part.is_empty() {
+                    return Ok(Routed { part: Rem::empty(), rest: cur, binds: vec![] });
                 }
             }
-            let rest = match nothing(&r.rest) {
-                true => Type::Bottom,
-                false => tag(&ArcStr::from(WITHIN), [var, r.rest.clone()]),
-            };
+            let rest = Rem::within(var, r.rest);
             return Ok(Routed { rest, ..r });
         }
         // a value over a declared constructor may be any implementor's:
         // a pattern that looks into it sees each, and takes nothing from
         // what is left, since another implementor may come
-
-        if let Type::App(head, arg) = &t
+        if let Rem::Plain(Type::App(head, arg)) = &cur
             && let Type::TVar(c) = &**head
             && c.is_rigid()
             && !matches!(pat, Pat::Any(_))
@@ -745,8 +795,9 @@ impl Solving {
                 .collect();
             let sub_opts = RouteOpts { need_rest: false, ..opts };
             if sealed_traits.is_empty() {
-                let r = self.route_memo(env, pat, &Type::Any, sub_opts, memo)?;
-                return Ok(Routed { rest: t.clone(), ..r });
+                let r =
+                    self.route_memo(env, pat, &Rem::Plain(Type::Any), sub_opts, memo)?;
+                return Ok(Routed { rest: cur, ..r });
             }
             let mut narrowed: Option<Type> = None;
             for id in sealed_traits {
@@ -758,124 +809,140 @@ impl Solving {
                     .iter()
                     .filter_map(|im| {
                         let widened = map_cells(&deep(&im.target), &mut |tv| {
-                            Some(unsplit(&self.bound_of(env, tv)))
+                            Some(self.bound_of(env, tv))
                         });
                         widened.fill_hole(arg)
                     })
                     .collect();
-                let u = split(&union_of(members));
+                let u = union_of(members);
                 narrowed = Some(match narrowed {
                     None => u,
                     Some(acc) => self.both(env, false, &acc, &u),
                 });
             }
-            let target = narrowed.unwrap_or(Type::Bottom);
+            let target = Rem::Plain(narrowed.unwrap_or(Type::Bottom));
             let r = self.route_memo(env, pat, &target, sub_opts, memo)?;
-            return Ok(Routed { rest: t.clone(), ..r });
+            return Ok(Routed { rest: cur, ..r });
         }
-        if let Type::Set(ms) = &t {
+        if let Rem::Plain(Type::Set(ms)) = &cur {
             let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
             let mut active = match memo {
                 Some(m) => Some(m),
                 None => local.as_mut(),
             };
-            let mut parts: LPooled<Vec<Type>> = LPooled::take();
-            let mut rests: LPooled<Vec<Type>> = LPooled::take();
+            let mut parts: LPooled<Vec<Rem>> = LPooled::take();
+            let mut rests: LPooled<Vec<Rem>> = LPooled::take();
             let mut binds = vec![];
             let mut all_whole = orig_ref.is_some() && !ms.is_empty();
             let mut all_rest = orig_ref.is_some() && !ms.is_empty();
             for m in ms.iter() {
-                let r = self.route_memo(env, pat, m, opts, active.as_deref_mut())?;
-                all_whole &= !empty(env, m) && !nothing(&r.part) && nothing(&r.rest);
-                all_rest &= !nothing(&r.rest)
-                    && ((node_addr(&r.rest).is_some()
-                        && node_addr(&r.rest) == node_addr(m))
-                        || strictly_identical(&r.rest, m));
+                let mr = Rem::Plain(m.clone());
+                let r = self.route_memo(env, pat, &mr, opts, active.as_deref_mut())?;
+                all_whole &= !empty(env, m) && !r.part.is_empty() && r.rest.is_empty();
+                all_rest &= !r.rest.is_empty() && r.rest.same_as(&mr);
                 parts.push(r.part);
                 rests.push(r.rest);
-                binds.extend(r.binds)
+                binds.extend(r.binds);
             }
             let part = match (all_whole, orig_ref) {
-                (true, Some(orig)) => orig.clone(),
-                _ => union_of(parts.drain(..)),
+                (true, Some(orig)) => Rem::Plain(orig.clone()),
+                _ => Rem::union(parts.drain(..)),
             };
             let rest = match (all_rest, orig_ref) {
-                (true, Some(orig)) => orig.clone(),
-                _ => union_of(rests.drain(..)),
+                (true, Some(orig)) => Rem::Plain(orig.clone()),
+                _ => Rem::union(rests.drain(..)),
             };
             return Ok(Routed { part, rest, binds: merge_binds(binds) });
         }
-        let named = |v: &Option<TVar>, part: &Type, mut binds: Vec<(TVar, Type)>| {
+        if let Rem::Set(ms) = &cur {
+            let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
+            let mut active = match memo {
+                Some(m) => Some(m),
+                None => local.as_mut(),
+            };
+            let mut parts: LPooled<Vec<Rem>> = LPooled::take();
+            let mut rests: LPooled<Vec<Rem>> = LPooled::take();
+            let mut binds = vec![];
+            for m in ms.iter() {
+                let r = self.route_memo(env, pat, m, opts, active.as_deref_mut())?;
+                parts.push(r.part);
+                rests.push(r.rest);
+                binds.extend(r.binds);
+            }
+            return Ok(Routed {
+                part: Rem::union(parts.drain(..)),
+                rest: Rem::union(rests.drain(..)),
+                binds: merge_binds(binds),
+            });
+        }
+        let named = |v: &Option<TVar>, part: &Rem, mut binds: Vec<(TVar, Type)>| {
             if let Some(v) = v {
-                binds.push((v.clone(), part.clone()))
+                binds.push((v.clone(), part.erase()));
             }
             binds
         };
-        let none = || Routed {
-            part: Type::Bottom,
-            rest: orig_ref.unwrap_or(&t).clone(),
-            binds: vec![],
-        };
+        let orig_rem =
+            || orig_ref.map(|r| Rem::Plain(r.clone())).unwrap_or_else(|| cur.clone());
+        let none = || Routed { part: Rem::empty(), rest: orig_rem(), binds: vec![] };
         // the products that fail in a first component
-
         let product_rests =
-            |rs: &[Routed], xs: &[Type], wrap: &dyn Fn(Vec<Type>) -> Type| {
+            |rs: &[Routed], xs: &[Rem], wrap: &dyn Fn(Vec<Rem>) -> Rem| {
                 if !opts.need_rest {
-                    return match rs.iter().all(|r| nothing(&r.rest)) {
-                        true => Type::Bottom,
+                    return match rs.iter().all(|r| r.rest.is_empty()) {
+                        true => Rem::empty(),
                         false => wrap(xs.to_vec()),
                     };
                 }
                 for (r, x) in rs.iter().zip(xs.iter()) {
-                    if !nothing(&r.rest)
-                        && ((node_addr(&r.rest).is_some()
-                            && node_addr(&r.rest) == node_addr(x))
-                            || strictly_identical(&r.rest, x))
-                    {
-                        return orig_ref.cloned().unwrap_or_else(|| wrap(xs.to_vec()));
+                    if !r.rest.is_empty() && r.rest.same_as(x) {
+                        return orig_ref
+                            .map(|r| Rem::Plain(r.clone()))
+                            .unwrap_or_else(|| wrap(xs.to_vec()));
                     }
                 }
-                let mut rests: LPooled<Vec<Type>> = LPooled::take();
+                let mut rests: LPooled<Vec<Rem>> = LPooled::take();
                 let mut large_branch = false;
                 for (i, r) in rs.iter().enumerate() {
-                    if !nothing(&r.rest) {
-                        let is_large = matches!(&r.rest, Type::Set(ms) if ms.len() >= 16);
-                        let mut ts: Vec<Type> =
+                    if !r.rest.is_empty() {
+                        let is_large = r.rest.is_large();
+                        let mut ts: Vec<Rem> =
                             rs[..i].iter().map(|r| r.part.clone()).collect();
                         ts.push(r.rest.clone());
                         ts.extend(xs[i + 1..].iter().cloned());
-                        if !ts.iter().any(nothing) {
+                        if !ts.iter().any(Rem::is_empty) {
                             if (opts.coarsen_split || large_branch || is_large)
                                 && !rests.is_empty()
                             {
                                 return orig_ref
-                                    .cloned()
+                                    .map(|r| Rem::Plain(r.clone()))
                                     .unwrap_or_else(|| wrap(xs.to_vec()));
                             }
                             large_branch |= is_large;
-                            rests.push(wrap(ts))
+                            rests.push(wrap(ts));
                         }
                     }
                 }
-                union_of(rests.drain(..))
+                Rem::union(rests.drain(..))
             };
         // each sub-pattern over its component; the part is a product, the
         // rest the products that fail in a first component
         let product = |all: &Option<TVar>,
                        ps: &[&Pat],
-                       xs: &[Type],
+                       xs: &[Rem],
                        mut memo: Option<&mut RouteMemo>,
-                       wrap: &dyn Fn(Vec<Type>) -> Type|
+                       wrap: &dyn Fn(Vec<Rem>) -> Rem|
          -> Result<Routed> {
             let rs: SmallVec<[Result<Routed>; 4]> = ps
                 .iter()
                 .zip(xs)
                 .map(|(p, x)| self.route_memo(env, p, x, opts, memo.as_deref_mut()))
                 .collect();
-            if rs.iter().any(|r| matches!(r, Ok(r) if nothing(&r.part))) {
+            if rs.iter().any(|r| matches!(r, Ok(r) if r.part.is_empty())) {
                 return Ok(Routed {
-                    part: Type::Bottom,
-                    rest: orig_ref.cloned().unwrap_or_else(|| wrap(xs.to_vec())),
+                    part: Rem::empty(),
+                    rest: orig_ref
+                        .map(|r| Rem::Plain(r.clone()))
+                        .unwrap_or_else(|| wrap(xs.to_vec())),
                     binds: vec![],
                 });
             }
@@ -885,109 +952,146 @@ impl Solving {
             let binds = rs.into_iter().flat_map(|r| r.binds).collect();
             Ok(Routed { binds: named(all, &part, binds), part, rest })
         };
-        let any = |n: usize| vec![Type::Any; n];
-        match (pat, &t) {
-            (_, t) if nothing(t) => Ok(none()),
+        let any = |n: usize| vec![Rem::Plain(Type::Any); n];
+        match (pat, &cur) {
             (Pat::Any(v), _) => Ok(Routed {
-                part: t.clone(),
-                rest: Type::Bottom,
-                binds: named(v, &t, vec![]),
+                binds: named(v, &cur, vec![]),
+                part: cur,
+                rest: Rem::empty(),
             }),
+            (Pat::Bool(all, want), Rem::Bool(have)) => match want == have {
+                true => {
+                    let part = Rem::Bool(*want);
+                    Ok(Routed {
+                        binds: named(all, &part, vec![]),
+                        part,
+                        rest: Rem::empty(),
+                    })
+                }
+                false => Ok(none()),
+            },
+            (Pat::Bool(all, want), Rem::Plain(Type::Primitive(p)))
+                if p.contains(Typ::Bool) =>
+            {
+                let part = Rem::Bool(*want);
+                let other = *p & !Typ::Bool;
+                let rest = match other.is_empty() {
+                    true => Rem::Bool(!*want),
+                    false => Rem::union([
+                        Rem::Bool(!*want),
+                        Rem::Plain(Type::Primitive(other)),
+                    ]),
+                };
+                Ok(Routed { binds: named(all, &part, vec![]), part, rest })
+            }
+            (Pat::Bool(all, want), Rem::Plain(Type::Any)) => {
+                let part = Rem::Bool(*want);
+                Ok(Routed {
+                    binds: named(all, &part, vec![]),
+                    part,
+                    rest: Rem::Plain(Type::Any),
+                })
+            }
             (Pat::Test(test, p), _) => {
-                let test = split(test);
-                let r = self.route_memo(
-                    env,
-                    p,
-                    &self.by_test(env, &t, &test, true),
-                    opts,
-                    memo,
-                )?;
-                let rest =
-                    union_of([self.by_test(env, &t, &test, false), r.rest.clone()]);
+                let hit = self.by_test_rem(env, &cur, test, true);
+                let r = self.route_memo(env, p, &hit, opts, memo)?;
+                let rest = Rem::union([self.by_test_rem(env, &cur, test, false), r.rest]);
                 Ok(Routed { rest, ..r })
             }
             (Pat::Lit(lit, whole), _) => {
                 let rest = match whole {
-                    true => self.by_test(env, &t, lit, false),
-                    false => orig_ref.unwrap_or(&t).clone(),
+                    true => self.by_test_rem(env, &cur, lit, false),
+                    false => orig_rem(),
                 };
-                Ok(Routed { part: self.by_test(env, &t, lit, true), rest, binds: vec![] })
+                Ok(Routed {
+                    part: self.by_test_rem(env, &cur, lit, true),
+                    rest,
+                    binds: vec![],
+                })
             }
             (Pat::LitVal(lit, v), _) => {
                 let rest = match matches!(v, Value::Null) {
-                    true => self.by_test(env, &t, lit, false),
-                    false => orig_ref.unwrap_or(&t).clone(),
+                    true => self.by_test_rem(env, &cur, lit, false),
+                    false => orig_rem(),
                 };
-                Ok(Routed { part: self.by_test(env, &t, lit, true), rest, binds: vec![] })
+                Ok(Routed {
+                    part: self.by_test_rem(env, &cur, lit, true),
+                    rest,
+                    binds: vec![],
+                })
             }
             // which instance it is is not known: the payload is read as
             // every instance's fits, and no name takes the whole of a type
             // no one instance holds
-            (Pat::Abs(all, id, p), Type::Any) => match env.abstract_reps.get(id) {
-                Some(made) => {
-                    let r = self.route_memo(
-                        env,
-                        p,
-                        &split(&made.at_any_instance(env)),
-                        RouteOpts { need_rest: false, ..opts },
-                        memo,
-                    )?;
-                    if nothing(&r.part) {
-                        return Ok(none());
+            (Pat::Abs(all, id, p), Rem::Plain(Type::Any)) => {
+                match env.abstract_reps.get(id) {
+                    Some(made) => {
+                        let r = self.route_memo(
+                            env,
+                            p,
+                            &Rem::Plain(made.at_any_instance(env)),
+                            RouteOpts { need_rest: false, ..opts },
+                            memo,
+                        )?;
+                        if r.part.is_empty() {
+                            return Ok(none());
+                        }
+                        if !opts.under_open_cell
+                            && let Some(name) = blind(env, id, self.captures.get() > 0)
+                        {
+                            bail!(
+                                "a name over the whole of a {name} needs its instance, as \
+                                 no one type holds every {name}; write the instance in a \
+                                 type test, `{name}<T> as ..`, or name the payload's parts \
+                                 alone"
+                            );
+                        }
+                        if made.params.is_empty() {
+                            let whole = Rem::Plain(Type::Abstract {
+                                id: *id,
+                                params: GcSlice::from([]),
+                            });
+                            Ok(Routed {
+                                binds: named(all, &whole, r.binds),
+                                part: whole,
+                                rest: Rem::Plain(Type::Any),
+                            })
+                        } else {
+                            let any_rem = Rem::Plain(Type::Any);
+                            Ok(Routed {
+                                binds: named(all, &any_rem, r.binds),
+                                part: any_rem.clone(),
+                                rest: any_rem,
+                            })
+                        }
                     }
-                    if !opts.under_open_cell
-                        && let Some(name) = blind(env, id, self.captures.get() > 0)
-                    {
-                        bail!(
-                            "a name over the whole of a {name} needs its instance, as \
-                             no one type holds every {name}; write the instance in a \
-                             type test, `{name}<T> as ..`, or name the payload's parts \
-                             alone"
-                        );
-                    }
-                    if made.params.is_empty() {
-                        let whole = Type::Abstract { id: *id, params: GcSlice::from([]) };
-                        Ok(Routed {
-                            part: whole.clone(),
-                            rest: Type::Any,
-                            binds: named(all, &whole, r.binds),
-                        })
-                    } else {
-                        Ok(Routed {
-                            part: Type::Any,
-                            rest: Type::Any,
-                            binds: named(all, &Type::Any, r.binds),
-                        })
-                    }
+                    None => Ok(none()),
                 }
-                None => Ok(none()),
-            },
+            }
             // what the arms before left of an abstract type's payload,
             // or all of it
             (Pat::Abs(all, id, p), _)
-                if let Some((whole, payload)) =
-                    payload_left(&t).or_else(|| match &t {
-                        Type::Abstract { id: have, params } => {
-                            Some((t.clone(), split(&rep(env, have, params)?)))
-                        }
-                        _ => None,
-                    })
-                    && matches!(&whole, Type::Abstract { id: have, .. } if have == id) =>
+                if let Some((whole, payload)) = match &cur {
+                    Rem::Payload(pl) if matches!(&pl.0, Type::Abstract { id: have, .. } if have == id) => {
+                        Some((pl.0.clone(), pl.1.clone()))
+                    }
+                    Rem::Plain(Type::Abstract { id: have, params }) if have == id => {
+                        rep(env, have, params).map(|r| (cur.erase(), Rem::Plain(r)))
+                    }
+                    _ => None,
+                } =>
             {
                 let r = self.route_memo(env, p, &payload, opts, memo)?;
-                Ok(match nothing(&r.part) {
+                Ok(match r.part.is_empty() {
                     true => none(),
-                    false => Routed {
-                        part: whole.clone(),
-                        rest: match nothing(&r.rest) {
-                            true => Type::Bottom,
-                            false => tag(
-                                &ArcStr::from(PAYLOAD),
-                                [whole.clone(), r.rest.clone()],
-                            ),
-                        },
-                        binds: named(all, &whole, r.binds),
-                    },
+                    false => {
+                        let whole_rem = Rem::Plain(whole.clone());
+                        Routed {
+                            binds: named(all, &whole_rem, r.binds),
+                            part: whole_rem,
+                            rest: Rem::payload(whole, r.rest),
+                        }
+                    }
                 })
             }
             (Pat::Or(ps), _) => {
@@ -996,8 +1100,8 @@ impl Solving {
                     Some(m) => Some(m),
                     None => local.as_mut(),
                 };
-                let mut reach = t.clone();
-                let mut parts: LPooled<Vec<Type>> = LPooled::take();
+                let mut reach = cur;
+                let mut parts: LPooled<Vec<Rem>> = LPooled::take();
                 let mut binds = vec![];
                 for (idx, p) in ps.iter().enumerate() {
                     let alt_opts = if idx + 1 < ps.len() {
@@ -1009,23 +1113,27 @@ impl Solving {
                         self.route_memo(env, p, &reach, alt_opts, active.as_deref_mut())?;
                     parts.push(r.part);
                     binds.extend(r.binds);
-                    reach = r.rest
+                    reach = r.rest;
                 }
                 Ok(Routed {
-                    part: union_of(parts.drain(..)),
+                    part: Rem::union(parts.drain(..)),
                     rest: reach,
                     binds: merge_binds(binds),
                 })
             }
             (pat, _)
                 if let Some((all, list, elems, run)) = pat.elems_parts()
-                    && matches!(plain(t.clone()), Type::Array(_) | Type::List(_)) =>
+                    && let Some((taken, from, array)) = match &cur {
+                        Rem::Lengths(l) => Some((l.1, l.2, l.0.clone())),
+                        Rem::Plain(t @ (Type::Array(_) | Type::List(_))) => {
+                            Some((0, usize::MAX, t.clone()))
+                        }
+                        _ => None,
+                    } =>
             {
                 // a pattern takes the arrays of its length, or of its
                 // length and longer where it leaves a run open, iff every
                 // element pattern is irrefutable
-                let (taken, from, array) =
-                    lengths(&t).unwrap_or((0, usize::MAX, t.clone()));
                 let e = match &array {
                     Type::Array(e) if !list => e.clone(),
                     Type::List(e) if list => e.clone(),
@@ -1041,46 +1149,52 @@ impl Solving {
                     return Ok(none());
                 }
                 let elem_opts = RouteOpts { need_rest: false, ..opts };
+                let elem_rem = Rem::Plain(Type::clone(&e));
                 let rs: SmallVec<[Result<Routed>; 4]> = elems
                     .iter()
-                    .map(|p| self.route_memo(env, p, &e, elem_opts, memo.as_deref_mut()))
+                    .map(|p| {
+                        self.route_memo(env, p, &elem_rem, elem_opts, memo.as_deref_mut())
+                    })
                     .collect();
-                if rs.iter().any(|r| matches!(r, Ok(r) if nothing(&r.part))) {
+                if rs.iter().any(|r| matches!(r, Ok(r) if r.part.is_empty())) {
                     return Ok(none());
                 }
                 let rs: SmallVec<[Routed; 4]> = rs.into_iter().collect::<Result<_>>()?;
-                let whole = rs.iter().all(|r| nothing(&r.rest));
+                let whole = rs.iter().all(|r| r.rest.is_empty());
                 // an array of nothing is the empty array alone
-                let empty_elem = nothing(&plain(Type::clone(&e)));
+                let empty_elem = nothing(&e);
                 let rest = match (whole, run) {
-                    _ if empty_elem => Type::Bottom,
-                    (false, _) => t.clone(),
-                    (true, Some(_)) => left(&array, taken, n.min(from)),
-                    (true, None) if n < 64 => left(&array, taken | 1 << n, from),
-                    (true, None) => t.clone(),
+                    _ if empty_elem => Rem::empty(),
+                    (false, _) => cur.clone(),
+                    (true, Some(_)) => Rem::lengths(array.clone(), taken, n.min(from)),
+                    (true, None) if n < 64 => {
+                        Rem::lengths(array.clone(), taken | 1 << n, from)
+                    }
+                    (true, None) => cur.clone(),
                 };
                 let mut binds: Vec<(TVar, Type)> =
                     rs.into_iter().flat_map(|r| r.binds).collect();
                 if let Some(Some(v)) = run {
-                    binds.push((v.clone(), array.clone()))
+                    binds.push((v.clone(), array.clone()));
                 }
-                Ok(Routed { binds: named(all, &array, binds), part: array, rest })
+                let part = Rem::Plain(array);
+                Ok(Routed { binds: named(all, &part, binds), part, rest })
             }
-            (pat, Type::Primitive(p))
+            (pat, Rem::Plain(Type::Primitive(p)))
                 if let Some((_, false, ..)) = pat.elems_parts()
                     && p.contains(Typ::Array) =>
             {
                 let r = self.route_memo(
                     env,
                     pat,
-                    &Type::Array(Gc::new(Type::Any)),
+                    &Rem::Plain(Type::Array(Gc::new(Type::Any))),
                     opts,
                     memo,
                 )?;
                 let other = *p & !Typ::Array;
                 let rest = match other.is_empty() {
                     true => r.rest,
-                    false => union_of([r.rest, Type::Primitive(other)]),
+                    false => Rem::union([r.rest, Rem::Plain(Type::Primitive(other))]),
                 };
                 Ok(Routed { rest, ..r })
             }
@@ -1088,51 +1202,75 @@ impl Solving {
                 Pat::Elems { list, .. }
                 | Pat::ElemsPrefix { list, .. }
                 | Pat::ElemsSuffix { list, .. },
-                Type::Any,
+                Rem::Plain(Type::Any),
             ) => {
                 let e = Gc::new(Type::Any);
                 let r = self.route_memo(
                     env,
                     pat,
-                    &if *list { Type::List(e) } else { Type::Array(e) },
+                    &Rem::Plain(if *list { Type::List(e) } else { Type::Array(e) }),
                     opts,
                     memo,
                 )?;
-                Ok(Routed { rest: Type::Any, ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
             }
-            (Pat::Tuple(all, ps), Type::Tuple(xs)) if ps.len() == xs.len() => {
-                product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
-                    Type::Tuple(GcSlice::from(ts))
-                })
+            (Pat::Tuple(all, ps), Rem::Plain(Type::Tuple(xs)))
+                if ps.len() == xs.len() =>
+            {
+                let xs: SmallVec<[Rem; 4]> =
+                    xs.iter().map(|x| Rem::Plain(x.clone())).collect();
+                product(
+                    all,
+                    &ps.iter().collect::<SmallVec<[_; 4]>>(),
+                    &xs,
+                    memo,
+                    &Rem::tuple,
+                )
             }
-            (Pat::Tuple(all, ps), Type::Any) => {
+            (Pat::Tuple(all, ps), Rem::Tuple(xs)) if ps.len() == xs.len() => product(
+                all,
+                &ps.iter().collect::<SmallVec<[_; 4]>>(),
+                xs,
+                memo,
+                &Rem::tuple,
+            ),
+            (Pat::Tuple(all, ps), Rem::Plain(Type::Any)) => {
                 let r = product(
                     all,
                     &ps.iter().collect::<SmallVec<[_; 4]>>(),
                     &any(ps.len()),
                     memo,
-                    &|ts| Type::Tuple(GcSlice::from(ts)),
+                    &Rem::tuple,
                 )?;
-                Ok(Routed { rest: Type::Any, ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
             }
-            (Pat::Variant(all, name, ps), Type::Variant(have, xs, at))
+            (Pat::Variant(all, name, ps), Rem::Plain(Type::Variant(have, xs, at)))
+                if name == have && ps.len() == xs.len() =>
+            {
+                let xs: SmallVec<[Rem; 4]> =
+                    xs.iter().map(|x| Rem::Plain(x.clone())).collect();
+                product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), &xs, memo, &|ts| {
+                    Rem::variant(name.clone(), *at, ts)
+                })
+            }
+            (Pat::Variant(all, name, ps), Rem::Variant(have, at, xs))
                 if name == have && ps.len() == xs.len() =>
             {
                 product(all, &ps.iter().collect::<SmallVec<[_; 4]>>(), xs, memo, &|ts| {
-                    Type::Variant(name.clone(), GcSlice::from(ts), *at)
+                    Rem::variant(name.clone(), *at, ts)
                 })
             }
-            (Pat::Variant(all, name, ps), Type::Any) => {
+            (Pat::Variant(all, name, ps), Rem::Plain(Type::Any)) => {
                 let r = product(
                     all,
                     &ps.iter().collect::<SmallVec<[_; 4]>>(),
                     &any(ps.len()),
                     memo,
-                    &|ts| tag(name, ts),
+                    &|ts| Rem::variant(name.clone(), WrittenAt::default(), ts),
                 )?;
-                Ok(Routed { rest: Type::Any, ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
             }
-            (Pat::Struct(all, fs, exhaustive), Type::Struct(xs))
+            (Pat::Struct(all, fs, exhaustive), Rem::Plain(Type::Struct(xs)))
                 if fs.iter().all(|(n, _)| xs.iter().any(|(m, ..)| m == n))
                     && (!exhaustive || fs.len() == xs.len()) =>
             {
@@ -1143,34 +1281,50 @@ impl Solving {
                         fs.iter().find(|(m, _)| m == n).map(|(_, p)| p).unwrap_or(&ignore)
                     })
                     .collect();
-                let ts: SmallVec<[Type; 4]> =
-                    xs.iter().map(|(_, t, _)| t.clone()).collect();
+                let ts: SmallVec<[Rem; 4]> =
+                    xs.iter().map(|(_, t, _)| Rem::Plain(t.clone())).collect();
                 product(all, &ps, &ts, memo, &|ts| {
-                    let fields = xs.iter().zip(ts);
-                    Type::Struct(GcSlice::from_iter(
-                        fields.map(|(x, t)| (x.0.clone(), t, x.2)),
-                    ))
+                    Rem::r#struct(xs.iter().zip(ts).map(|(x, t)| (x.0.clone(), t, x.2)))
+                })
+            }
+            (Pat::Struct(all, fs, exhaustive), Rem::Struct(xs))
+                if fs.iter().all(|(n, _)| xs.iter().any(|(m, ..)| m == n))
+                    && (!exhaustive || fs.len() == xs.len()) =>
+            {
+                let ignore = Pat::Any(None);
+                let ps: SmallVec<[&Pat; 4]> = xs
+                    .iter()
+                    .map(|(n, ..)| {
+                        fs.iter().find(|(m, _)| m == n).map(|(_, p)| p).unwrap_or(&ignore)
+                    })
+                    .collect();
+                let ts: SmallVec<[Rem; 4]> =
+                    xs.iter().map(|(_, r, _)| r.clone()).collect();
+                product(all, &ps, &ts, memo, &|ts| {
+                    Rem::r#struct(xs.iter().zip(ts).map(|(x, t)| (x.0.clone(), t, x.2)))
                 })
             }
             // a pattern naming every field takes the structs of those
             // fields, whatever their types
-            (Pat::Struct(_, _, false), Type::Any) if !opts.under_open_cell => {
+            (Pat::Struct(_, _, false), Rem::Plain(Type::Any))
+                if !opts.under_open_cell =>
+            {
                 bail!(
                     "a partial struct pattern (`..`) cannot match Any or an unbounded \
                      type variable: write a type test for the struct shape, or match \
                      every field"
                 )
             }
-            (Pat::Struct(all, fs, true), Type::Any) => {
+            (Pat::Struct(all, fs, true), Rem::Plain(Type::Any)) => {
                 let ps: SmallVec<[&Pat; 4]> = fs.iter().map(|(_, p)| p).collect();
                 let r = product(all, &ps, &any(fs.len()), memo, &|ts| {
-                    Type::Struct(GcSlice::from_iter(
+                    Rem::r#struct(
                         fs.iter()
                             .zip(ts)
                             .map(|((n, _), t)| (n.clone(), t, WrittenAt::default())),
-                    ))
+                    )
                 })?;
-                Ok(Routed { rest: Type::Any, ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
             }
             _ => Ok(none()),
         }
@@ -1179,8 +1333,8 @@ impl Solving {
     /// A pattern that leaves fields out reads the fields it names by one
     /// struct's layout: the struct members of what reaches the `i`th arm
     /// of select `id`, its `part`, all have the same fields.
-    fn one_layout(&self, env: &Env, id: usize, i: usize, part: &Type) -> Result<()> {
-        let part = self.expand(env, &unsplit(part));
+    fn one_layout(&self, env: &Env, id: usize, i: usize, part: &Rem) -> Result<()> {
+        let part = self.expand(env, &part.erase());
         let Type::Set(ms) = &part else { return Ok(()) };
         let names = |m: &Type| match m {
             Type::Struct(fs) => {
@@ -1606,20 +1760,20 @@ impl Solving {
         pat: &Pat,
         guarded: bool,
         reach: &mut Reach,
-    ) -> Result<(Type, Vec<(TVar, Type)>)> {
+    ) -> Result<(Rem, Vec<(TVar, Type)>)> {
         if reach.is_empty() {
-            return Ok((Type::Bottom, vec![]));
+            return Ok((Rem::empty(), vec![]));
         }
         let initial_count = reach.count;
         let target = pat_target(pat);
-        let mut touched: LPooled<Vec<Type>> = LPooled::take();
+        let mut touched: LPooled<Vec<Rem>> = LPooled::take();
         if guarded {
             reach.peek_target(&target, &mut touched);
         } else {
             reach.take_target(&target, &mut touched);
         }
         if touched.is_empty() {
-            return Ok((Type::Bottom, vec![]));
+            return Ok((Rem::empty(), vec![]));
         }
         if matches!(target, PatTarget::Any) {
             let mut wholes: SmallVec<[TVar; 2]> = SmallVec::new();
@@ -1629,30 +1783,33 @@ impl Solving {
                 inner = p;
             }
             let Pat::Any(bound) = inner else { unreachable!() };
-            let mut parts: LPooled<Vec<Type>> = LPooled::take();
+            let mut parts: LPooled<Vec<Rem>> = LPooled::take();
             for m in touched.drain(..) {
-                let m = match &m {
-                    Type::Ref(_) | Type::TVar(_) => self.expand(env, &m),
-                    _ => m,
+                let m = match m {
+                    Rem::Plain(t @ (Type::Ref(_) | Type::TVar(_))) => {
+                        Rem::Plain(self.expand(env, &t))
+                    }
+                    other => other,
                 };
-                if !nothing(&m) {
+                if !m.is_empty() {
                     parts.push(m);
                 }
             }
-            let part = union_of(parts.drain(..));
+            let part = Rem::union(parts.drain(..));
             let mut binds = vec![];
-            if !nothing(&part) {
+            if !part.is_empty() {
+                let erased = part.erase();
                 if let Some(v) = bound {
-                    binds.push((v.clone(), part.clone()));
+                    binds.push((v.clone(), erased.clone()));
                 }
                 for v in wholes.into_iter().rev() {
-                    binds.push((v, part.clone()));
+                    binds.push((v, erased.clone()));
                 }
             }
             return Ok((part, binds));
         }
         let mut local = (touched.len() > 1).then(RouteMemo::new);
-        let mut parts: LPooled<Vec<Type>> = LPooled::take();
+        let mut parts: LPooled<Vec<Rem>> = LPooled::take();
         let mut binds = vec![];
         let total = touched.len();
         for (idx, m) in touched.drain(..).enumerate() {
@@ -1663,7 +1820,7 @@ impl Solving {
                 under_open_cell: false,
             };
             let r = self.route_memo(env, pat, &m, opts, local.as_mut())?;
-            if !nothing(&r.part) {
+            if !r.part.is_empty() {
                 parts.push(r.part);
             }
             if !guarded {
@@ -1671,7 +1828,7 @@ impl Solving {
             }
             binds.extend(r.binds);
         }
-        Ok((union_of(parts.drain(..)), merge_binds(binds)))
+        Ok((Rem::union(parts.drain(..)), merge_binds(binds)))
     }
 
     /// [`Self::select_route`], with `arm` the arm being routed when it
@@ -1698,12 +1855,12 @@ impl Solving {
             return Ok(());
         }
         self.select_shape(env, id, &whole)?;
-        let initial = self.expand(env, &split(&whole));
+        let initial = self.expand(env, &normalize_sets(&whole));
         if nothing(&initial) {
             return Ok(());
         }
-        let reached = unsplit(&initial);
-        let mut reach = Reach::from_type(env, initial);
+        let reached = initial.clone();
+        let mut reach = Reach::from_rem(env, Rem::Plain(initial));
         let mut binds: LPooled<Vec<(TVar, Type, usize)>> = LPooled::take();
         let mut hits: LPooled<Vec<usize>> = LPooled::take();
         let template = self.selects[id].template.clone();
@@ -1715,10 +1872,10 @@ impl Solving {
             // a run-time test can't tell apart two types with one run-time
             // form: every reference has one
             if let Some(test) = arm.pat.written_test() {
-                let mut touched: LPooled<Vec<Type>> = LPooled::take();
+                let mut touched: LPooled<Vec<Rem>> = LPooled::take();
                 reach.peek_target(&pat_target(&arm.pat), &mut touched);
                 if !touched.is_empty() {
-                    let reached = unsplit(&union_of(touched.drain(..)));
+                    let reached = union_of(touched.drain(..).map(|r| r.erase()));
                     // a declared variable in a member the test does not hold whole
                     // may be another type of the test's form, which the test takes
                     // for its own unless it holds every type of that form; decided
@@ -1730,7 +1887,7 @@ impl Solving {
                     let unknown =
                         |t: &Type| matches!(t, Type::TVar(v) if v.open_cell().is_some());
                     let holds_its_form = |t: &Type| {
-                        let t = unsplit(&self.expand(env, t));
+                        let t = self.expand(env, t);
                         match &t {
                             Type::ByRef(Mutability::Mut, _) | Type::Fn(_) => false,
                             Type::ByRef(Mutability::Shared, inner) => {
@@ -1788,16 +1945,16 @@ impl Solving {
             if let Pat::Struct(_, _, false) = &arm.pat {
                 self.one_layout(env, id, i, &part)?
             }
-            if !nothing(&part) {
+            if !part.is_empty() {
                 hits.push(i);
                 binds.extend(arm_binds.into_iter().map(|(v, t)| (v, t, i)))
             }
         }
         *arm_at = None;
-        let rem = reach.into_type();
-        if !nothing(&rem) {
+        let rem = reach.into_rem();
+        if !rem.is_empty() {
             let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
-            undecided(&rem, &mut open);
+            rem.undecided(&mut open);
             if !open.is_empty() {
                 let mut whole_open: SmallVec<[TVar; 4]> = SmallVec::new();
                 undecided(&whole, &mut whole_open);
@@ -1822,7 +1979,7 @@ impl Solving {
                 }
                 return Ok(());
             }
-            return Err(template.missing_case(&format_missing(env, &rem)));
+            return Err(template.missing_case(&rem.format_missing(env)));
         }
         let record = self.attempts > 0;
         let was_routed = std::mem::replace(&mut self.selects[id].routed, true);
@@ -1869,7 +2026,7 @@ impl Solving {
         };
         for (v, ts, i) in names.drain(..) {
             *arm_at = Some(i);
-            let t = self.absorbed(env, &unsplit(&union_of(ts)));
+            let t = self.absorbed(env, &union_of(ts));
             self.constrain(env, &t, &Type::TVar(v))
                 .map_err(|e| by_form(i).unwrap_or(e))?
         }

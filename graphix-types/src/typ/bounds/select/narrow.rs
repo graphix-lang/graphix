@@ -1,10 +1,7 @@
 use super::super::{
-    Solving, alike, bottom_below, cells_in, deep, open, rep, shallow, union_of,
+    Solving, alike, bottom_below, cells_in, deep, open, shallow, union_of,
 };
-use super::{
-    PAYLOAD, WITHIN, empty, has, left, lengths, nothing, payload_left, plain, split, tag,
-    unsplit, within_left,
-};
+use super::{empty, has, nothing};
 use crate::{
     Gc, GcSlice,
     env::Env,
@@ -94,9 +91,8 @@ pub(super) fn same_params(
         match cells_in(p).is_empty() && cells_in(q).is_empty() {
             false => known = false,
             true => {
-                let (up, uq) = (unsplit(p), unsplit(q));
                 let holds = |a: &Type, b: &Type| a.contains(env, b).unwrap_or(false);
-                if !holds(&up, &uq) || !holds(&uq, &up) {
+                if !holds(p, q) || !holds(q, p) {
                     return Some(false);
                 }
             }
@@ -111,14 +107,12 @@ impl Solving {
     pub(super) fn expand(&self, env: &Env, t: &Type) -> Type {
         let t = shallow(t);
         match &t {
-            // what a name stands for is read as any type a select meets:
-            // its `bool`s are the two tags
             Type::Ref(_) => match t.lookup_ref(env) {
-                Ok(e) => ensure_sufficient(|| self.expand(env, &split(&e))),
+                Ok(e) => ensure_sufficient(|| self.expand(env, &e)),
                 Err(_) => t,
             },
             Type::App(c, x) => match Type::app_filled(c, x) {
-                Some(filled) => ensure_sufficient(|| self.expand(env, &split(&filled))),
+                Some(filled) => ensure_sufficient(|| self.expand(env, &filled)),
                 None => t,
             },
             t if empty(env, t) => Type::Bottom,
@@ -147,7 +141,7 @@ impl Solving {
                     && !matches!(u, Type::Bound(_))
                     && !u.is_trait_ref(env)
             })
-            .fold(Type::Any, |b, u| self.both(env, false, &b, &split(&deep(u))));
+            .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
         self.walks.borrow_mut().bounds_of.pop();
         res
     }
@@ -177,7 +171,7 @@ impl Solving {
             seen_nodes: &mut AHashMap<usize, Type>,
             seen_tvars: &mut SmallVec<[usize; 4]>,
         ) -> bool {
-            let t = plain(shallow(t));
+            let t = shallow(t);
             if matches!(t, Type::Ref(_)) {
                 if seen_refs.iter().any(|x| strictly_identical(x, &t)) {
                     return false;
@@ -260,7 +254,7 @@ impl Solving {
             seen_nodes: &mut AHashMap<(usize, usize), (Type, Type)>,
             seen_tvars: &mut SmallVec<[(usize, bool); 4]>,
         ) -> bool {
-            let (sa, sb) = (plain(shallow(a)), plain(shallow(b)));
+            let (sa, sb) = (shallow(a), shallow(b));
             if strictly_identical(&sa, &sb) {
                 return false;
             }
@@ -276,7 +270,7 @@ impl Solving {
             {
                 return false;
             }
-            let (a, b) = (plain(s.expand(env, &sa)), plain(s.expand(env, &sb)));
+            let (a, b) = (s.expand(env, &sa), s.expand(env, &sb));
             ensure_sufficient(|| match (&a, &b) {
                 _ if strictly_identical(&a, &b) => false,
                 (Type::Bottom, _) | (_, Type::Any) => false,
@@ -324,15 +318,15 @@ impl Solving {
                 }
                 (_, Type::Set(ms)) => {
                     ms.iter().any(|m| go(s, env, &a, m, seen, seen_nodes, seen_tvars))
-                        && !holds::holds(env, &unsplit(&b), &unsplit(&a)).unwrap_or(false)
+                        && !holds::holds(env, &b, &a).unwrap_or(false)
                 }
                 (Type::ByRef(..), Type::ByRef(..)) | (Type::Fn(_), Type::Fn(_)) => {
-                    !holds::holds(env, &unsplit(&b), &unsplit(&a)).unwrap_or(false)
+                    !holds::holds(env, &b, &a).unwrap_or(false)
                 }
                 (Type::Abstract { id: x, .. }, Type::Abstract { id: y, .. })
                     if x == y && env.abstract_reps.get(x).is_none() =>
                 {
-                    !holds::holds(env, &unsplit(&b), &unsplit(&a)).unwrap_or(false)
+                    !holds::holds(env, &b, &a).unwrap_or(false)
                 }
                 (p, Type::Error(e)) if has(p, Typ::Error) => {
                     s.has_untestable_form(env, e)
@@ -354,27 +348,21 @@ impl Solving {
                         || go(s, env, &x.value, &y.value, seen, seen_nodes, seen_tvars)
                 }
                 (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
-                    xs.iter()
-                        .zip(ys.iter())
-                        .all(|(x, y)| unsplit(y).may_pass_test(env, &unsplit(x)))
+                    xs.iter().zip(ys.iter()).all(|(x, y)| y.may_pass_test(env, x))
                         && xs
                             .iter()
                             .zip(ys.iter())
                             .any(|(x, y)| go(s, env, x, y, seen, seen_nodes, seen_tvars))
                 }
                 (Type::Variant(_, xs, _), Type::Variant(_, ys, _)) if alike(&a, &b) => {
-                    xs.iter()
-                        .zip(ys.iter())
-                        .all(|(x, y)| unsplit(y).may_pass_test(env, &unsplit(x)))
+                    xs.iter().zip(ys.iter()).all(|(x, y)| y.may_pass_test(env, x))
                         && xs
                             .iter()
                             .zip(ys.iter())
                             .any(|(x, y)| go(s, env, x, y, seen, seen_nodes, seen_tvars))
                 }
                 (Type::Struct(xs), Type::Struct(ys)) if alike(&a, &b) => {
-                    xs.iter()
-                        .zip(ys.iter())
-                        .all(|(x, y)| unsplit(&y.1).may_pass_test(env, &unsplit(&x.1)))
+                    xs.iter().zip(ys.iter()).all(|(x, y)| y.1.may_pass_test(env, &x.1))
                         && xs.iter().zip(ys.iter()).any(|(x, y)| {
                             go(s, env, &x.1, &y.1, seen, seen_nodes, seen_tvars)
                         })
@@ -530,13 +518,13 @@ impl Solving {
             memo: &mut AHashMap<usize, Type>,
             keep: &mut Vec<Type>,
         ) -> Type {
-            let head = plain(shallow(t));
+            let head = shallow(t);
             if matches!(head, Type::Ref(_)) {
                 return s.paired(env, Walk::Both(true), &Type::Any, &head, || {
                     go(s, env, &s.expand(env, &head), memo, keep)
                 });
             }
-            let t = plain(s.expand(env, &head));
+            let t = s.expand(env, &head);
             let addr = node_addr(&t);
             let can_memo = s.walks.borrow().open.is_empty();
             if can_memo
@@ -624,54 +612,7 @@ impl Solving {
     }
 
     fn both_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
-        let a_exp = self.expand(env, a);
-        if let Some((taken, from, inner)) = lengths(&a_exp) {
-            let wrap = |s: &Type| match s {
-                Type::Array(_) | Type::List(_) => left(s, taken, from),
-                _ => s.clone(),
-            };
-            return match &self.both(env, test, &inner, b) {
-                t if nothing(t) => Type::Bottom,
-                Type::Set(ms) => union_of(ms.iter().map(wrap)),
-                s => wrap(s),
-            };
-        }
-        if let Some((whole, payload)) = payload_left(&a_exp) {
-            let wrap = |s: &Type| match s {
-                Type::Abstract { id, params } => {
-                    let p = match rep(env, id, params) {
-                        Some(r) => self.both(env, test, &payload, &split(&r)),
-                        None => payload.clone(),
-                    };
-                    if nothing(&p) {
-                        Type::Bottom
-                    } else {
-                        tag(&ArcStr::from(PAYLOAD), [s.clone(), p])
-                    }
-                }
-                _ => s.clone(),
-            };
-            return match &self.both(env, test, &whole, b) {
-                t if nothing(t) => Type::Bottom,
-                Type::Set(ms) => union_of(ms.iter().map(wrap)),
-                s => wrap(s),
-            };
-        }
-        if let Some((var, inner)) = within_left(&a_exp) {
-            let r = self.both(env, test, &inner, b);
-            if nothing(&r) {
-                return Type::Bottom;
-            }
-            let keeps_var = matches!(plain(self.expand(env, b)), Type::Any)
-                || matches!(&var, Type::TVar(v) if test
-                    && v.is_rigid()
-                    && nothing(&self.less(env, true, &self.bound_of(env, v), b)));
-            return match keeps_var {
-                true => tag(&ArcStr::from(WITHIN), [var, r]),
-                false => r,
-            };
-        }
-        let (a, b) = (plain(a_exp), plain(self.expand(env, b)));
+        let (a, b) = (self.expand(env, a), self.expand(env, b));
         let each = |xs: &[Type], ys: &[Type]| -> Option<GcSlice<Type>> {
             let ts: SmallVec<[Type; 4]> =
                 xs.iter().zip(ys).map(|(x, y)| self.both(env, test, x, y)).collect();
@@ -839,18 +780,6 @@ impl Solving {
         }
     }
 
-    /// What of `t` passes the type test `test` (`passes`), or fails it. A
-    /// part of `t` the arms before left as a marker (arrays of some lengths,
-    /// what is left of a payload) is narrowed inside its marker so subsequent
-    /// arms see both the narrowed type and the remaining length/payload
-    /// constraints.
-    pub(super) fn by_test(&self, env: &Env, t: &Type, test: &Type, passes: bool) -> Type {
-        match passes {
-            true => self.both(env, true, t, test),
-            false => self.less(env, true, t, test),
-        }
-    }
-
     /// The values of `a` not in `b`; where `b` is a `test`, those that do
     /// not pass it.
     pub(in crate::typ::bounds) fn less(
@@ -866,48 +795,7 @@ impl Solving {
     }
 
     fn less_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
-        let a_exp = self.expand(env, a);
-        if let Some((taken, from, inner)) = lengths(&a_exp) {
-            let wrap = |s: &Type| match s {
-                Type::Array(_) | Type::List(_) => left(s, taken, from),
-                _ => s.clone(),
-            };
-            return match &self.less(env, test, &inner, b) {
-                t if nothing(t) => Type::Bottom,
-                Type::Set(ms) => union_of(ms.iter().map(wrap)),
-                s => wrap(s),
-            };
-        }
-        if let Some((whole, payload)) = payload_left(&a_exp) {
-            let wrap = |s: &Type| match s {
-                Type::Abstract { id, params } => {
-                    let p = match rep(env, id, params) {
-                        Some(r) => self.both(env, test, &payload, &split(&r)),
-                        None => payload.clone(),
-                    };
-                    if nothing(&p) {
-                        Type::Bottom
-                    } else {
-                        tag(&ArcStr::from(PAYLOAD), [s.clone(), p])
-                    }
-                }
-                _ => s.clone(),
-            };
-            return match &self.less(env, test, &whole, b) {
-                t if nothing(t) => Type::Bottom,
-                Type::Set(ms) => union_of(ms.iter().map(wrap)),
-                s => wrap(s),
-            };
-        }
-        if let Some((var, inner)) = within_left(&a_exp) {
-            let r = self.less(env, test, &inner, b);
-            return if nothing(&r) {
-                Type::Bottom
-            } else {
-                tag(&ArcStr::from(WITHIN), [var, r])
-            };
-        }
-        let (a, b) = (plain(a_exp), plain(self.expand(env, b)));
+        let (a, b) = (self.expand(env, a), self.expand(env, b));
         // a product less a product: the products that differ from it in a
         // first component
         let product = |xs: &[Type], ys: &[Type], wrap: &dyn Fn(GcSlice<Type>) -> Type| {
