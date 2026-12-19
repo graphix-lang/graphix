@@ -70,6 +70,11 @@ mod print;
 pub use print::{Brief, Noted};
 mod readoff;
 pub(crate) mod regular;
+pub mod rigid;
+pub use rigid::{
+    RigidBuilt, RigidGroup, RigidGroupId, RigidId, RigidRef, unskolemize_reachable_cells,
+    unskolemize_reachable_cells_memo,
+};
 mod setops;
 #[doc(hidden)]
 pub use setops::strictly_identical;
@@ -1065,18 +1070,47 @@ impl TypeRef {
         };
         let Some(known) = def.bindings(&self.params) else { return Ok(true) };
         let unseen = |e: &anyhow::Error| e.downcast_ref::<UnresolvableRef>().is_some();
+        let check_rigid = |r: &RigidRef, bound: &Type| -> Result<()> {
+            if matches!(bound, Type::Rigid(u) if u.same_rigid(r)) {
+                return Ok(());
+            }
+            if r.conjunct_implies(env, bound)? {
+                return Ok(());
+            }
+            if r.declared_here() {
+                bail!("{}", r.undeclared_bound(env, &[bound]))
+            }
+            bail!(
+                "the body needs '{} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{}'",
+                tvar::ShortName(r.name()),
+                tvar::ShortName(r.name()),
+            )
+        };
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
-            match arg.open_cell(env) {
-                Some(tv) => {
+            match arg.open_var(env) {
+                Some(ops::OpenVarOwned::Cell(tv)) => {
                     if commit {
                         tv.add_body_bound(env, bound)?
                     }
                 }
+                Some(ops::OpenVarOwned::Rigid(r)) => {
+                    if commit {
+                        check_rigid(&r, &bound)?;
+                    } else if !r.conjunct_implies(env, &bound)? {
+                        return Ok(false);
+                    }
+                }
                 None if commit => {
-                    for tv in bound.open_members(env, arg) {
-                        tv.add_body_bound(env, bound.clone())?
+                    for v in bound.open_members(env, arg) {
+                        match v {
+                            ops::OpenVarOwned::Cell(tv) => {
+                                tv.add_body_bound(env, bound.clone())?
+                            }
+                            ops::OpenVarOwned::Rigid(r) => check_rigid(&r, &bound)?,
+                        }
                     }
                     match bound.check_contains(env, arg) {
                         Err(e) if unseen(&e) => (),
@@ -1218,14 +1252,35 @@ impl TypeRef {
             }
             tv.add_body_bound(env, bound.clone())
         };
+        let check_rigid = |r: &RigidRef, bound: &Type| -> Result<()> {
+            if matches!(bound, Type::Rigid(u) if u.same_rigid(r)) {
+                return Ok(());
+            }
+            if r.conjunct_implies(env, bound)? {
+                return Ok(());
+            }
+            if r.declared_here() {
+                bail!("{}", r.undeclared_bound(env, &[bound]))
+            }
+            bail!(
+                "the body needs '{} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{}'",
+                tvar::ShortName(r.name()),
+                tvar::ShortName(r.name()),
+            )
+        };
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
-            match arg.open_cell(env) {
-                Some(tv) => add_bound(&tv, &bound)?,
+            match arg.open_var(env) {
+                Some(ops::OpenVarOwned::Cell(tv)) => add_bound(&tv, &bound)?,
+                Some(ops::OpenVarOwned::Rigid(r)) => check_rigid(&r, &bound)?,
                 None => {
-                    for tv in bound.open_members(env, arg) {
-                        add_bound(&tv, &bound)?;
+                    for v in bound.open_members(env, arg) {
+                        match v {
+                            ops::OpenVarOwned::Cell(tv) => add_bound(&tv, &bound)?,
+                            ops::OpenVarOwned::Rigid(r) => check_rigid(&r, &bound)?,
+                        }
                     }
                     if !arg.has_unbound() && !bound.has_unbound() {
                         bound.check_contains(env, arg)?
@@ -1451,6 +1506,11 @@ pub enum Type {
     Set(GcSlice<Type>),
     /// Syntactic type variable parameter (parsed AST, signatures, typedefs).
     Param(ArcStr),
+    /// Immutable skolem / rigid type variable (never escapes `typecheck0`).
+    Rigid(RigidRef),
+    /// Private intra-group slot reference inside `RigidGroup` tables.
+    #[doc(hidden)]
+    Local(u32),
     TVar(TVar),
     Error(Gc<Type>),
     Array(Gc<Type>),
@@ -1493,7 +1553,7 @@ unsafe impl Trace for Type {
             | Type::Primitive(_)
             | Type::Hole
             | Type::Bound(_) => true,
-            Type::Param(_) | Type::TVar(_) => false,
+            Type::Param(_) | Type::Rigid(_) | Type::Local(_) | Type::TVar(_) => false,
             Type::Ref(r) => Gc::is_acyclic(r),
             Type::Fn(f) => Gc::is_acyclic(f),
             Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
@@ -1515,6 +1575,8 @@ unsafe impl Trace for Type {
             | Type::Any
             | Type::Primitive(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
             Type::Ref(r) => r.trace(visitor),
@@ -1596,6 +1658,8 @@ impl Debug for Type {
             Self::Fn(t) => f.debug_tuple("Fn").field(t).finish(),
             Self::Set(ts) => f.debug_tuple("Set").field(ts).finish(),
             Self::Param(name) => f.debug_tuple("Param").field(name).finish(),
+            Self::Rigid(r) => f.debug_tuple("Rigid").field(r).finish(),
+            Self::Local(slot) => f.debug_tuple("Local").field(slot).finish(),
             Self::TVar(tv) => f.debug_tuple("TVar").field(tv).finish(),
             Self::Error(t) => f.debug_tuple("Error").field(t).finish(),
             Self::Array(t) => f.debug_tuple("Array").field(t).finish(),
@@ -1770,6 +1834,14 @@ impl Type {
                 out.put_u8(tag::PARAM);
                 key_text(name, out);
             }
+            Type::Rigid(r) => {
+                out.put_u8(tag::TVAR);
+                out.put_u64_le(r.slot_addr() as u64);
+            }
+            Type::Local(slot) => {
+                out.put_u8(tag::TVAR);
+                out.put_u32_le(*slot);
+            }
             Type::TVar(tv) => {
                 out.put_u8(tag::TVAR);
                 out.put_u64_le(tv.wrapper_addr() as u64);
@@ -1846,6 +1918,7 @@ impl Type {
             Type::Ref(r) => r.encoded_len(),
             Type::Fn(f) => f.encoded_len(),
             Type::Param(name) => name.encoded_len(),
+            Type::Rigid(_) | Type::Local(_) => 0,
             Type::TVar(tv) => tv.encoded_len(),
             Type::Set(ts) | Type::Tuple(ts) => ts.encoded_len(),
             Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
@@ -1894,6 +1967,7 @@ impl Type {
                 buf.put_u8(tag::PARAM);
                 name.encode(buf)
             }
+            Type::Rigid(_) | Type::Local(_) => Err(PackError::InvalidFormat),
             Type::TVar(tv) => {
                 buf.put_u8(tag::TVAR);
                 tv.encode(buf)
@@ -2075,6 +2149,8 @@ impl Drop for Type {
             | Type::Bound(_)
             | Type::Primitive(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_) => false,
             Type::Ref(tr) => tr.is_unique() && tr.params.is_unique(),
             Type::Fn(f) => f.is_unique(),
@@ -2098,10 +2174,12 @@ impl Drop for Type {
                 | Type::Any
                 | Type::Hole
                 | Type::Bound(_)
-                | Type::Primitive(_) => (),
+                | Type::Primitive(_)
+                | Type::Local(_) => (),
                 Type::Ref(r) => drop(ptr::read(r)),
                 Type::Fn(f) => drop(ptr::read(f)),
                 Type::Param(name) => drop(ptr::read(name)),
+                Type::Rigid(r) => drop(ptr::read(r)),
                 Type::TVar(tv) => drop(ptr::read(tv)),
                 Type::Set(ts) | Type::Tuple(ts) => drop(ptr::read(ts)),
                 Type::Error(a) | Type::Array(a) | Type::List(a) | Type::ByRef(_, a) => {

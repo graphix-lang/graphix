@@ -14,7 +14,7 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Open, TVar, Type, node_addr,
+        Bound, CoreTrait, Open, RigidGroup, RigidId, RigidRef, TVar, Type, node_addr,
         setops::strictly_identical,
         tvar::{Level, ShortName},
     },
@@ -50,14 +50,14 @@ pub(super) fn compared_vars(
     t: &Type,
     bound: Bound,
     follow_lowers: bool,
-    out: &mut SmallVec<[TVar; 4]>,
+    out: &mut SmallVec<[RigidRef; 4]>,
 ) {
     fn go(
         env: &Env,
         t: &Type,
         bound: Bound,
         follow_lowers: bool,
-        out: &mut SmallVec<[TVar; 4]>,
+        out: &mut SmallVec<[RigidRef; 4]>,
         seen: &mut SmallVec<[Type; 4]>,
         seen_addrs: &mut AHashSet<usize>,
         keep: &mut Vec<Type>,
@@ -71,8 +71,8 @@ pub(super) fn compared_vars(
                 keep.push(s.clone());
             }
             match &s {
-                Type::TVar(v) if v.is_rigid() => {
-                    if !out.iter().any(|u| u.same_cell(v)) {
+                Type::Rigid(v) => {
+                    if !out.iter().any(|u| u.same_rigid(v)) {
                         out.push(v.clone())
                     }
                 }
@@ -83,7 +83,11 @@ pub(super) fn compared_vars(
                         }
                     }
                 }
-                Type::TVar(_) | Type::Fn(_) | Type::ByRef(..) => (),
+                Type::TVar(_)
+                | Type::Param(_)
+                | Type::Local(_)
+                | Type::Fn(_)
+                | Type::ByRef(..) => (),
                 Type::App(c, x) => {
                     if let Some(filled) = Type::app_filled(c, x) {
                         go(
@@ -440,7 +444,7 @@ pub(super) fn kinds_apart(env: &Env, a: &Type, b: &Type) -> Result<bool> {
 pub(super) fn one_type(env: &Env, t: &Type) -> Result<bool> {
     Ok(match &stands_for(env, t)? {
         Type::Primitive(p) => p.exactly_one().is_some() || p.is_empty(),
-        Type::Set(_) | Type::TVar(_) | Type::Any => false,
+        Type::Set(_) | Type::TVar(_) | Type::Rigid(_) | Type::Any => false,
         _ => true,
     })
 }
@@ -1068,7 +1072,6 @@ impl Solving {
 
     fn fix_cell(&mut self, env: &Env, v: &TVar) -> Result<()> {
         if v.is_bound()
-            || v.is_rigid()
             || v.is_frozen()
             || quantified(v)
             || !self.fixing.insert(v.cell_addr())
@@ -1287,10 +1290,10 @@ impl Solving {
     pub(super) fn of_declared(&self, t: &Type) -> bool {
         !self.sealed
             && self.attempts == 0
-            && !matches!(t, Type::TVar(_))
+            && !matches!(t, Type::TVar(_) | Type::Rigid(_))
             && t.has_rigid()
             && !t.has_free()
-            && t.first_open(&|v| v.is_rigid() && !v.declared_here()).is_none()
+            && t.first_rigid(&|v| !v.declared_here()).is_none()
     }
 
     /// The predicate `b` holds of `t` ([`Self::of_declared`]) as the
@@ -1305,17 +1308,16 @@ impl Solving {
         env: &Env,
         t: &Type,
         b: &Type,
-        only: Option<&Cells>,
+        only: Option<&AHashSet<RigidId>>,
     ) -> Result<()> {
-        let check_var = |v: &TVar| -> Result<()> {
+        let check_var = |v: &RigidRef| -> Result<()> {
             if let Some(declared) = only
-                && !declared.has(v)
+                && !declared.contains(&v.id())
             {
                 return Ok(());
             }
             if !v.conjunct_implies(env, b)? {
-                let name = v.declared_name().unwrap_or_else(|| v.name.clone());
-                let name = ShortName(&name);
+                let name = ShortName(v.name());
                 match self.sealed {
                     true => bail!(
                         "the implementation requires '{name}: {b}, which the signature \
@@ -1339,8 +1341,7 @@ impl Solving {
                 check_var(v)?;
             }
         } else if is_predicate(env, b)
-            && let Type::TVar(v) = &stands_for(env, t)?
-            && v.is_rigid()
+            && let Type::Rigid(v) = &stands_for(env, t)?
         {
             check_var(v)?;
         }
@@ -1393,10 +1394,7 @@ impl Solving {
         if matches!(t, Type::Bottom) {
             return Ok(());
         }
-        if let Type::TVar(r) = t {
-            if !r.is_rigid() {
-                return Ok(());
-            }
+        if let Type::Rigid(r) = t {
             let needs: SmallVec<[Type; 2]> =
                 bounds.iter().filter(|p| is_predicate(env, p)).cloned().collect();
             if needs.is_empty() {
@@ -1408,8 +1406,7 @@ impl Solving {
             if !r.declared_here() {
                 for p in needs.iter() {
                     if !r.conjunct_implies(env, p)? {
-                        let rname = r.declared_name().unwrap_or_else(|| r.name.clone());
-                        let rname = ShortName(&rname);
+                        let rname = ShortName(r.name());
                         match self.sealed {
                             true => bail!(
                                 "the implementation requires '{rname}: {p}, which the \
@@ -1424,6 +1421,9 @@ impl Solving {
                     }
                 }
             }
+            return Ok(());
+        }
+        if matches!(t, Type::TVar(_)) {
             return Ok(());
         }
         let named = |what: &Type| match name.starts_with('_') {
@@ -1520,7 +1520,7 @@ impl Solving {
         &mut self,
         env: &Env,
         v: &TVar,
-        w: &TVar,
+        w: &RigidRef,
         predicates: &[Type],
     ) -> Result<()> {
         let mut needs: SmallVec<[Type; 2]> =
@@ -1538,7 +1538,7 @@ impl Solving {
             None if w.declared_here() => Ok(()),
             None => {
                 for p in needs.iter() {
-                    self.constrain(env, &Type::TVar(w.clone()), p)?;
+                    self.constrain(env, &Type::Rigid(w.clone()), p)?;
                 }
                 Ok(())
             }
@@ -1584,10 +1584,11 @@ impl Solving {
             [] if !reads_type(v) => Type::Bottom,
             [] => {
                 let says = |env: &Env, u: &Type| {
-                    !matches!(u, Type::TVar(_) | Type::Bound(_)) && !u.is_trait_ref(env)
+                    !matches!(u, Type::TVar(_) | Type::Rigid(_) | Type::Bound(_))
+                        && !u.is_trait_ref(env)
                 };
                 let mut demands: SmallVec<[Type; 4]> = SmallVec::new();
-                let mut variables: SmallVec<[TVar; 2]> = SmallVec::new();
+                let mut variables: SmallVec<[Type; 2]> = SmallVec::new();
                 let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
                 let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
                 seen_above.insert(v.cell_addr());
@@ -1599,7 +1600,6 @@ impl Solving {
                     idx += 1;
                     if let Type::TVar(c) = &u
                         && !c.is_bound()
-                        && !c.is_rigid()
                         && !quantified(c)
                         && (!(decided(c) && (copied_formal(c) || singleton(c)))
                             || (self.fixing.contains(&c.cell_addr()) && !singleton(c)))
@@ -1626,11 +1626,24 @@ impl Solving {
                         Type::TVar(w) if self.fixed_again_after(w, v) => Type::Bottom,
                         _ => u,
                     };
-                    if let Type::TVar(w) = &u
-                        && (w.is_rigid() || quantified(w))
-                        && !variables.iter().any(|x| x.same_cell(w))
-                    {
-                        variables.push(w.clone())
+                    match &u {
+                        Type::Rigid(w) => {
+                            if !variables
+                                .iter()
+                                .any(|x| matches!(x, Type::Rigid(r) if r.same_rigid(w)))
+                            {
+                                variables.push(Type::Rigid(w.clone()));
+                            }
+                        }
+                        Type::TVar(w) if quantified(w) => {
+                            if !variables
+                                .iter()
+                                .any(|x| matches!(x, Type::TVar(x) if x.same_cell(w)))
+                            {
+                                variables.push(Type::TVar(w.clone()));
+                            }
+                        }
+                        _ => (),
                     }
                     if is_predicate(env, &u) {
                         if !predicates.iter().any(|p| strictly_identical(p, &u)) {
@@ -1641,19 +1654,33 @@ impl Solving {
                     }
                 }
                 self.write(v, Kept::Demanded);
-                let mut q_gates: SmallVec<[crate::typ::tvar::RigidGate; 2]> =
-                    SmallVec::new();
+                let mut q_vars: LPooled<Vec<TVar>> = LPooled::take();
                 if demands.len() > 1 {
+                    let mut seen_q: LPooled<AHashSet<usize>> = LPooled::take();
                     for d in demands.iter() {
                         let mut cells = SmallVec::new();
                         cells_of(d, false, &mut cells);
                         for c in cells {
-                            if quantified(&c) {
-                                q_gates.push(c.open_rigid());
+                            if quantified(&c) && seen_q.insert(c.cell_addr()) {
+                                q_vars.push(c);
                             }
                         }
                     }
                 }
+                let q_group = (!q_vars.is_empty()).then(|| {
+                    let built = RigidGroup::from_tvars(&q_vars, None, false, 0);
+                    let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
+                        LPooled::take();
+                    let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+                    for d in &mut demands {
+                        if let Some(r) =
+                            d.replace_cells_memo(&built.map, &mut memo, &mut visiting)
+                        {
+                            *d = r;
+                        }
+                    }
+                    (built.id, built.vars)
+                });
                 for d in &mut demands {
                     *d = within_no_error(
                         env,
@@ -1661,8 +1688,12 @@ impl Solving {
                         &predicates,
                     )?;
                 }
-                let t = self.meet(env, &demands)?;
-                drop(q_gates);
+                let mark_meet = self.mark();
+                let mut t = self.meet(env, &demands)?;
+                if let Some((gid, vars)) = q_group {
+                    t = t.unskolemize_cloned(gid, &vars);
+                    self.unskolemize_since(mark_meet, gid, &vars, &[&t]);
+                }
                 let t = within_no_error(env, t, &predicates)?;
                 let unasked = made_by_type(v) && !self.asked_of_above(env, v);
                 let t = match unasked {
@@ -1670,9 +1701,9 @@ impl Solving {
                     false => t,
                 };
                 let as_declared = match &variables[..] {
-                    [w] if w.is_rigid() && !matches!(t, Type::Bottom) => {
+                    [Type::Rigid(w)] if !matches!(t, Type::Bottom) => {
                         let mut holds = false;
-                        for c in w.cell_above().iter() {
+                        for c in w.bounds().iter() {
                             holds = holds || c.implies(env, &t)?
                         }
                         holds
@@ -1686,27 +1717,45 @@ impl Solving {
                             && variables.len() == 1
                             && (matches!(t, Type::Bottom) || as_declared) =>
                     {
-                        let w = variables.swap_remove(0);
-                        Type::TVar(w)
+                        variables.swap_remove(0)
                     }
                     false => {
                         if !matches!(t, Type::Bottom) {
                             for w in &variables {
-                                let _gate = (!w.is_rigid()).then(|| w.open_rigid());
-                                self.constrain(env, &t, &Type::TVar(w.clone()))?;
+                                match w {
+                                    Type::Rigid(_) => self.constrain(env, &t, w)?,
+                                    Type::TVar(q) => {
+                                        let m = self.mark();
+                                        let mut built = RigidGroup::from_tvars(
+                                            std::slice::from_ref(q),
+                                            None,
+                                            false,
+                                            0,
+                                        );
+                                        let r = built.rigids.pop().unwrap();
+                                        let res =
+                                            self.constrain(env, &t, &Type::Rigid(r));
+                                        self.unskolemize_since(
+                                            m,
+                                            built.id,
+                                            &built.vars,
+                                            &[&t],
+                                        );
+                                        res?;
+                                    }
+                                    _ => (),
+                                }
                             }
                         }
                         t
                     }
                 };
-                if let Type::TVar(w) = &shallow(&t)
-                    && w.is_rigid()
-                {
+                if let Type::Rigid(w) = &shallow(&t) {
                     self.check_rigid_demand(env, v, w, &predicates)?;
                 }
                 let t = if made_by_type(v)
                     && !matches!(t, Type::Bottom)
-                    && !matches!(&t, Type::TVar(r) if r.is_rigid())
+                    && !matches!(&t, Type::Rigid(_))
                     && !one_type(env, &t)?
                     && self.singleton_above(v)
                 {
@@ -1741,7 +1790,7 @@ impl Solving {
         }
         if single && !matches!(t, Type::Bottom) && !one_type(env, &t)? {
             match &t {
-                Type::TVar(r) if r.is_rigid() => {
+                Type::Rigid(_) => {
                     self.constrain(env, &t, &Type::Bound(Bound::Singleton))?
                 }
                 Type::TVar(r) if quantified(r) => {
@@ -1811,7 +1860,8 @@ impl Solving {
                 // decided it since
                 match &u {
                     // each instance gives a definition's variable its type
-                    Type::TVar(c) if c.is_rigid() || quantified(&c) => return true,
+                    Type::Rigid(_) => return true,
+                    Type::TVar(c) if quantified(c) => return true,
                     Type::TVar(c) => {
                         if !seen.contains(&c.cell_addr()) {
                             seen.push(c.cell_addr());

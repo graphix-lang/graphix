@@ -16,7 +16,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, FnArgType, FnType, PrintFlag, TVar, TraitId, Type,
+        AbstractId, Bound, FnArgType, FnType, PrintFlag, RigidGroup, RigidId, TVar,
+        TraitId, Type,
         mismatch::TypeMismatch,
         node_addr,
         setops::{WALK_PAIRS, strictly_identical, union_identical},
@@ -41,11 +42,6 @@ use std::{
 /// check's, so the open cells of `pairs` are copies no one else holds.
 pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
     let _at = AtLevel::enter(Level::TOP);
-    let mut reached: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    for (a, b) in pairs {
-        a.reached_cells(&mut reached);
-        b.reached_cells(&mut reached);
-    }
     let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
     let copied: SmallVec<[(Type, Type); 2]> = pairs
         .iter()
@@ -61,14 +57,6 @@ pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
         .collect();
     for copy in known.values() {
         copy.set_level(Level::TOP);
-    }
-    let mut gates: LPooled<Vec<crate::typ::tvar::RigidGate>> = LPooled::take();
-    for (&addr, orig) in reached.iter() {
-        if orig.is_rigid()
-            && let Some(copy) = known.get(&addr)
-        {
-            gates.push(copy.open_rigid());
-        }
     }
     let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
     let res = copied
@@ -88,15 +76,10 @@ pub(in crate::typ) fn match_head(
     target: &Type,
     params: &[TVar],
 ) -> Option<SmallVec<[Option<Type>; 4]>> {
-    let mut gates: LPooled<Vec<crate::typ::tvar::RigidGate>> = LPooled::take();
-    crate::typ::mismatch::hold_rigid_through_bounds(
-        target,
-        &mut LPooled::take(),
-        &mut gates,
-    );
-    let mut taken = None;
-    let ok = Solving::default().trying(false, |s| {
-        s.equal(env, head, target)?;
+    let (target_rigid, group) = target.skolemize_open(Level::TOP);
+    let mut taken: Option<SmallVec<[Option<Type>; 4]>> = None;
+    let ok = Solving { unifying: true, ..Solving::default() }.trying(false, |s| {
+        s.equal(env, head, &target_rigid)?;
         taken = Some(
             params
                 .iter()
@@ -119,7 +102,17 @@ pub(in crate::typ) fn match_head(
         );
         Ok::<(), anyhow::Error>(())
     });
-    ok.then(|| taken.unwrap())
+    ok.then(|| {
+        let mut out = taken.unwrap();
+        if let Some((gid, vars)) = group {
+            for slot in out.iter_mut() {
+                if let Some(t) = slot {
+                    *t = t.unskolemize_cloned(gid, &vars);
+                }
+            }
+        }
+        out
+    })
 }
 
 /// Unify `head` (whose open cells are fresh copies in `params`) with concrete
@@ -139,14 +132,9 @@ pub fn match_head_concrete(
     }
     let declared_bounds: SmallVec<[SmallVec<[Type; 1]>; 4]> =
         params.iter().map(|p| p.cell_above().into()).collect();
-    let mut gates: LPooled<Vec<crate::typ::tvar::RigidGate>> = LPooled::take();
-    crate::typ::mismatch::hold_rigid_through_bounds(
-        target,
-        &mut LPooled::take(),
-        &mut gates,
-    );
+    let (target_rigid, _) = target.skolemize_open(Level::TOP);
     let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
-    let res = s.equal(env, head, target).and_then(|()| s.finish(env));
+    let res = s.equal(env, head, &target_rigid).and_then(|()| s.finish(env));
     if res.is_err() {
         s.release();
         return None;
@@ -351,6 +339,7 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
 pub(super) fn one_node(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
+        (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
         _ => node_addr(a).is_some_and(|n| node_addr(b) == Some(n)),
     }
 }
@@ -475,9 +464,16 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
         // instance a client takes of the declaration
         bounded_by_names(env, &held)?;
         bounded_by_names(env, declared)?;
-        // the declaration's variables, those only its bounds name among
-        // them
+        // the declaration's variables, in declared quantifier order first, then
+        // any remaining variables reached through positions or bounds
         let mut constants = Cells::new();
+        if let Type::Fn(ft) = &held {
+            ft.each_quantifier(|_, tv| {
+                if let Some(open) = tv.open_cell() {
+                    constants.insert(&open);
+                }
+            });
+        }
         let mut named: SmallVec<[TVar; 4]> = SmallVec::new();
         cells_of(&held, true, &mut named);
         for v in named.iter() {
@@ -494,8 +490,11 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
             }
             next += 1
         }
-        constants.iter().for_each(|v| v.claim(level));
-        let _held: SmallVec<[_; 4]> = constants.iter().map(|v| v.open_rigid()).collect();
+        let built = RigidGroup::from_tvars(&constants.met, Some(level), false, 0);
+        let group_id = built.id;
+        let constant_ids: LPooled<AHashSet<RigidId>> =
+            (0..built.vars.len() as u32).map(|i| RigidId(group_id, i)).collect();
+        let held = held.replace_cells(&built.map).unwrap_or(held);
         let one = s.instantiate(made, Level::GENERIC.depth() - 1, level);
         let sealed = std::mem::replace(&mut s.sealed, true);
         let res = (|| -> Result<()> {
@@ -504,11 +503,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
             // variables are still constants and sealed remains active
             s.generalize(env, &held, outer.depth(), mark)?;
             s.fix_scope(env, outer.depth() + 1, true, mark)?;
-            let mentions = |t: &Type| -> bool {
-                let mut cs = SmallVec::new();
-                cells_of(t, true, &mut cs);
-                cs.iter().any(|u| constants.has(u))
-            };
+            let mentions = |t: &Type| t.has_rigid_group(group_id);
             let check_predicates = |s: &mut Solving,
                                     name: &ArcStr,
                                     preds: &[Type],
@@ -519,7 +514,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                         if !dt.has_free() {
                             s.constrain(env, dt, p)?;
                         } else {
-                            s.hold_declared_in(env, dt, p, Some(&constants))?;
+                            s.hold_declared_in(env, dt, p, Some(&constant_ids))?;
                         }
                     }
                     Ok(())
@@ -595,9 +590,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                     s.compared_kinds.push(c);
                 }
             }
-            if let Some(var) = s.sunk.take() {
-                let receiver = known(&var, |k| k.sinks.first().cloned())
-                    .unwrap_or_else(|| var.clone());
+            if let Some((var, receiver)) = s.sunk.take() {
                 return Err(anyhow::Error::new(SealedSink { var, receiver }));
             }
             Ok(())
@@ -605,6 +598,8 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
         s.sealed = sealed;
         if is_isolated {
             s.release();
+        } else if res.is_ok() {
+            s.unskolemize_since(mark, group_id, &built.vars, &[]);
         }
         res
     };
@@ -932,6 +927,9 @@ impl Solving {
     }
 
     fn effective_depth_of(&self, t: &Type) -> (u32, bool) {
+        if self.unifying {
+            return (0, false);
+        }
         let Some(closing) = &self.closing else { return (depth(t), false) };
         fn go(
             closing: &AHashSet<usize>,
@@ -955,6 +953,7 @@ impl Solving {
                         *deepest = (*deepest).max(d);
                     }
                 },
+                Type::Rigid(r) => *deepest = (*deepest).max(r.level().depth()),
                 t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
                 t => {
                     let _ = t.try_for_each_child::<()>(&mut |c| {
@@ -1011,7 +1010,6 @@ impl Solving {
                 }
                 if let Type::TVar(w) = b
                     && !w.is_bound()
-                    && !w.is_rigid()
                 {
                     self.sent(w, v)
                 }
@@ -1064,7 +1062,7 @@ impl Solving {
             && !u.is_bound()
         {
             let u = u.clone();
-            if !u.is_rigid() && !u.level().is_generic() {
+            if !u.level().is_generic() {
                 self.track(&u);
             }
             self.sent(w, &u);
@@ -1131,8 +1129,7 @@ impl Solving {
                 })
             })
         }) {
-            if let Type::TVar(v) = a
-                && v.is_rigid()
+            if let Type::Rigid(v) = a
                 && self.attempts == 0
             {
                 let written = |u: &&Type| matches!(u, Type::Bound(_)) || !u.has_unbound();
@@ -1169,9 +1166,6 @@ impl Solving {
                             let msg = crate::format_with_flags(
                                 PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
                                 || {
-                                    let name = v
-                                        .declared_name()
-                                        .unwrap_or_else(|| v.name.clone());
                                     let mut joined = CompactString::default();
                                     for (i, c) in needs.iter().enumerate() {
                                         if i > 0 {
@@ -1182,7 +1176,7 @@ impl Solving {
                                     format_compact!(
                                         "the implementation requires '{}: {joined}, \
                                          which the signature does not declare",
-                                        ShortName(&name)
+                                        ShortName(v.name())
                                     )
                                 },
                             );
@@ -1231,19 +1225,19 @@ impl Solving {
         let mut lower = w.cell_lower();
         lower.extend(arriving.iter().cloned());
         let declared = |t: &Type| match &shallow(t) {
-            Type::TVar(v) if v.is_rigid() && v.declared_here() => Some(v.clone()),
+            Type::Rigid(v) if v.declared_here() => Some(v.clone()),
             _ => None,
         };
         let Some(v) = lower.iter().find_map(declared) else { return Ok(()) };
         let beside = |t: &Type| match &shallow(t) {
             Type::Bottom => false,
-            Type::TVar(u) => !u.same_cell(&v) && !u.is_open(),
+            Type::Rigid(u) => !u.same_rigid(&v),
+            Type::TVar(u) => !u.is_open(),
             _ => true,
         };
         match lower.iter().any(beside) {
             false => Ok(()),
             true => {
-                let name = v.declared_name().unwrap_or_else(|| v.name.clone());
                 let mut members: SmallVec<[CompactString; 2]> = SmallVec::new();
                 for t in lower.iter().filter(|t| !matches!(shallow(t), Type::Bottom)) {
                     let t = format_compact!("{}", deep(t));
@@ -1256,7 +1250,7 @@ impl Solving {
                     "[{}] must be one type, but the declared variable '{} may differ from \
                      its other members",
                     members.join(", "),
-                    ShortName(&name)
+                    ShortName(v.name())
                 )
             }
         }
@@ -1268,7 +1262,7 @@ impl Solving {
     pub(super) fn sinks_sealed(&mut self, receiver: &TVar) -> Result<()> {
         match self.sunk.take() {
             None => Ok(()),
-            Some(var) => {
+            Some((var, _)) => {
                 Err(anyhow::Error::new(SealedSink { var, receiver: receiver.clone() }))
             }
         }
@@ -1706,16 +1700,13 @@ impl SubMode for Solving {
 
     fn relate_bound(&mut self, env: &Env, a: &Type, bound: Bound) -> SubResult {
         let b = Type::Bound(bound);
-        if let Type::TVar(v) = a
-            && v.is_rigid()
-        {
-            for own in v.cell_above().iter() {
+        if let Type::Rigid(v) = a {
+            for own in v.bounds().iter() {
                 if own.implies(env, &b)? {
                     return Ok(());
                 }
             }
-            let name = v.declared_name().unwrap_or_else(|| v.name.clone());
-            let name = ShortName(&name);
+            let name = ShortName(v.name());
             return Err(match self.sealed {
                 true => anyhow!(
                     "the implementation requires '{name}: {b}, which the signature \
@@ -1728,7 +1719,7 @@ impl SubMode for Solving {
             }
             .into());
         }
-        if self.sealed && !matches!(a, Type::TVar(_)) && a.has_rigid() {
+        if self.sealed && !matches!(a, Type::TVar(_) | Type::Rigid(_)) && a.has_rigid() {
             if matches!(
                 bound,
                 Bound::Ordered | Bound::Discernible | Bound::Data | Bound::Concrete
@@ -1737,11 +1728,10 @@ impl SubMode for Solving {
                 compared_vars(env, a, bound, false, &mut reached);
                 for v in reached.iter() {
                     if !v.conjunct_implies(env, &b)? {
-                        let name = v.declared_name().unwrap_or_else(|| v.name.clone());
                         return Err(anyhow!(
                             "the implementation requires '{}: {b}, which the \
                              signature does not declare",
-                            ShortName(&name)
+                            ShortName(v.name())
                         )
                         .into());
                     }

@@ -33,6 +33,7 @@ impl Type {
     pub fn shared_identity(&self) -> Option<usize> {
         match self {
             Type::TVar(tv) => Some(tv.cell_addr()),
+            Type::Rigid(r) => Some(r.slot_addr()),
             Type::Ref(r) => Some(Gc::as_ptr(r).addr()),
             t => node_addr(t),
         }
@@ -109,8 +110,10 @@ impl Type {
             Type::Param(name) => {
                 let mut h = super::cmp::HashMemo::hasher();
                 name.hash(&mut h);
-                out.extend([19, h.finish() as usize]);
+                out.extend([24, h.finish() as usize]);
             }
+            Type::Rigid(r) => out.extend([25, r.slot_addr()]),
+            Type::Local(slot) => out.extend([26, *slot as usize]),
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
             Type::Fn(f) if !f.quantifiers.is_empty() => {
                 out.extend([6, Gc::as_ptr(f).addr()])
@@ -396,6 +399,8 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         | Type::Any
         | Type::Bottom
         | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Local(_)
         | Type::TVar(_) => None,
     }
 }
@@ -601,6 +606,11 @@ fn shape_hash_node(
                 None if in_fn => return (0, false),
                 None => return (cell_hash(tv), false),
             },
+            Type::Rigid(r) => {
+                let mut h = ahash::AHasher::default();
+                (10u8, r.id()).hash(&mut h);
+                return (h.finish(), true);
+            }
             t => node_hash(t, in_fn, true, &mut part),
         };
         (h, cell_free)
@@ -667,13 +677,17 @@ pub(crate) enum Copies<'a> {
     /// The variable of each name, and the cells of the written type met
     /// so far.
     Names(&'a mut AHashMap<ArcStr, TVar>, LPooled<AHashSet<usize>>),
+    /// Like `Names`, where enclosing definitions' variables may map directly
+    /// to immutable `Type::Rigid` or instantiated `Type`s.
+    Scoped(&'a mut AHashMap<ArcStr, Type>, LPooled<AHashSet<usize>>),
 }
 
 impl Copies<'_> {
-    pub(super) fn get(&self, tv: &TVar) -> Option<TVar> {
+    pub(super) fn get(&self, tv: &TVar) -> Option<Type> {
         match self {
-            Copies::Cells(m, _) => m.get(&tv.cell_addr()).cloned(),
-            Copies::Names(m, _) => m.get(&tv.name).cloned(),
+            Copies::Cells(m, _) => m.get(&tv.cell_addr()).cloned().map(Type::TVar),
+            Copies::Names(m, _) => m.get(&tv.name).cloned().map(Type::TVar),
+            Copies::Scoped(m, _) => m.get(&tv.name).cloned(),
         }
     }
 
@@ -685,19 +699,32 @@ impl Copies<'_> {
             Copies::Names(m, _) => {
                 m.insert(tv.name.clone(), copy);
             }
+            Copies::Scoped(m, _) => {
+                m.insert(tv.name.clone(), Type::TVar(copy));
+            }
         }
     }
 
-    /// Resolve a syntactic [`Type::Param`] name to its scoped `TVar`, minting
-    /// one once per name in the current scope.
-    pub(crate) fn param(&mut self, name: &ArcStr) -> TVar {
-        let map = match self {
-            Copies::Cells(_, params) => &mut **params,
-            Copies::Names(m, _) => *m,
-        };
-        map.entry(name.clone())
-            .or_insert_with(|| TVar::empty_generic(name.clone()))
-            .clone()
+    /// Resolve a syntactic [`Type::Param`] name to its scoped `Type` (`TVar`
+    /// or enclosing `Rigid`), minting a fresh `TVar` once per name in scope.
+    pub(crate) fn param(&mut self, name: &ArcStr) -> Type {
+        match self {
+            Copies::Cells(_, params) => Type::TVar(
+                params
+                    .entry(name.clone())
+                    .or_insert_with(|| TVar::empty_generic(name.clone()))
+                    .clone(),
+            ),
+            Copies::Names(m, _) => Type::TVar(
+                m.entry(name.clone())
+                    .or_insert_with(|| TVar::empty_generic(name.clone()))
+                    .clone(),
+            ),
+            Copies::Scoped(m, _) => m
+                .entry(name.clone())
+                .or_insert_with(|| Type::TVar(TVar::empty_generic(name.clone())))
+                .clone(),
+        }
     }
 
     /// `f` with the names `quantifiers` declares its own: none of them is
@@ -707,24 +734,47 @@ impl Copies<'_> {
         quantifiers: &[ArcStr],
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let map = match self {
-            Copies::Cells(_, params) => &mut **params,
-            Copies::Names(m, _) => *m,
-        };
-        let outer: SmallVec<[(ArcStr, Option<TVar>); 4]> =
-            quantifiers.iter().map(|q| (q.clone(), map.remove(q))).collect();
-        let r = f(self);
-        let map = match self {
-            Copies::Cells(_, params) => &mut **params,
-            Copies::Names(m, _) => *m,
-        };
-        for (q, tv) in outer {
-            map.remove(&q);
-            if let Some(tv) = tv {
-                map.insert(q, tv);
+        match self {
+            Copies::Cells(_, params) => {
+                let outer: SmallVec<[(ArcStr, Option<TVar>); 4]> =
+                    quantifiers.iter().map(|q| (q.clone(), params.remove(q))).collect();
+                let r = f(self);
+                let Copies::Cells(_, params) = self else { unreachable!() };
+                for (q, tv) in outer {
+                    params.remove(&q);
+                    if let Some(tv) = tv {
+                        params.insert(q, tv);
+                    }
+                }
+                r
+            }
+            Copies::Names(m, _) => {
+                let outer: SmallVec<[(ArcStr, Option<TVar>); 4]> =
+                    quantifiers.iter().map(|q| (q.clone(), m.remove(q))).collect();
+                let r = f(self);
+                let Copies::Names(m, _) = self else { unreachable!() };
+                for (q, tv) in outer {
+                    m.remove(&q);
+                    if let Some(tv) = tv {
+                        m.insert(q, tv);
+                    }
+                }
+                r
+            }
+            Copies::Scoped(m, _) => {
+                let outer: SmallVec<[(ArcStr, Option<Type>); 4]> =
+                    quantifiers.iter().map(|q| (q.clone(), m.remove(q))).collect();
+                let r = f(self);
+                let Copies::Scoped(m, _) = self else { unreachable!() };
+                for (q, t) in outer {
+                    m.remove(&q);
+                    if let Some(t) = t {
+                        m.insert(q, t);
+                    }
+                }
+                r
             }
         }
-        r
     }
 }
 
@@ -807,6 +857,7 @@ impl<H: IsoPoolable> RefHist<H> {
                 Some(b) => return self.ref_id(&b, env),
                 None => (d, tv.cell_addr(), 0),
             },
+            Type::Rigid(r) => (d, r.slot_addr(), 0),
             Type::Primitive(p) => (d, p.bits() as usize, 0),
             Type::Abstract { id, params } => {
                 (d, (**params).as_ptr().addr(), id.0 as usize)

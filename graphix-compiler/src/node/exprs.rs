@@ -33,7 +33,6 @@ use crate::{
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use arcstr::ArcStr;
 use compact_str::CompactString;
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
@@ -1391,11 +1390,11 @@ impl Connect {
             }
             false => bind.typ.clone(),
         };
-        let mut rigid: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        if generic {
-            held_cells(&held, &mut rigid);
-        }
-        let _gates: LPooled<Vec<_>> = rigid.values().map(|tv| tv.open_rigid()).collect();
+        let mark = solving(|s| s.mark());
+        let (held_check, rigid_group) = match generic {
+            true => held.skolemize_open(current_level()),
+            false => (held.clone(), None),
+        };
         let contain = |t: &Type| {
             t.check_contains(&ctx.env, written).map_err(|e| {
                 match e.downcast_ref::<TypeMismatch>() {
@@ -1444,12 +1443,20 @@ impl Connect {
                 }
             })
         };
-        wrap!(self, contain(&held))?;
+        let checked = wrap!(self, contain(&held_check));
+        let carried_out = rigid_group.as_ref().is_some_and(|(gid, _)| {
+            callsite::carried_out(*gid, self.node.typ()).is_some()
+        });
+        if let Some((gid, vars)) = rigid_group {
+            solving(|s| {
+                s.flush_rigid_sinks(gid, &vars);
+                s.unskolemize_since(mark, gid, &vars, &[self.node.typ()]);
+            });
+        }
+        checked?;
         // as general as the binding: the written value may not carry one of
         // its variables into the environment, as a function's parameter would
-        let quantified: LPooled<Vec<(ArcStr, usize)>> =
-            rigid.iter().map(|(addr, tv)| (tv.name.clone(), *addr)).collect();
-        if generic && callsite::carried_out(&quantified, self.node.typ()).is_some() {
+        if generic && carried_out {
             return format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
                 let (name, hint) = generic_target(&ctx.env, bind);
                 Err(anyhow!(
@@ -1468,14 +1475,6 @@ impl Connect {
         }
         Ok(())
     }
-}
-
-/// The open cells `held`, a generic binding's copy, reaches, a bound's and
-/// a function type's own quantifiers included, by address: two of one name
-/// are two cells where the copy took each function type apart.
-pub(super) fn held_cells(held: &Type, out: &mut AHashMap<usize, TVar>) {
-    held.reached_cells(out);
-    out.retain(|_, tv| !tv.is_bound());
 }
 
 impl ConnectDeref {

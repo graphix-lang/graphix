@@ -359,6 +359,8 @@ impl Type {
                 Ok(())
             }
             Self::TVar(tv) => write!(f, "{tv}"),
+            Self::Rigid(r) => write!(f, "{r}"),
+            Self::Local(slot) => write!(f, "'#{slot}"),
             Self::Param(name) if &**name == "self" => write!(f, "self"),
             Self::Param(name) => write!(f, "'{name}"),
             Self::Fn(t) => write!(f, "{t}"),
@@ -653,6 +655,8 @@ fn opens_with_bracket(t: &Type) -> bool {
         | Type::Any
         | Type::Primitive(_)
         | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Local(_)
         | Type::TVar(_)
         | Type::Abstract { .. }
         | Type::App(..)
@@ -709,6 +713,8 @@ impl Type {
                 }
             }
             Self::TVar(tv) => writeln!(buf, "{tv}"),
+            Self::Rigid(r) => writeln!(buf, "{r}"),
+            Self::Local(slot) => writeln!(buf, "'#{slot}"),
             Self::Param(name) if &**name == "self" => writeln!(buf, "self"),
             Self::Param(name) => writeln!(buf, "'{name}"),
             Self::Fn(t) => t.fmt_pretty(buf),

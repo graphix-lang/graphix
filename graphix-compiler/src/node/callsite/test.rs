@@ -30,7 +30,7 @@ fn carried_out_walks_a_shared_node_once() {
         t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
     }
     WALK_STEPS.with(|n| n.set(0));
-    assert!(carried_out(&[], &t).is_none());
+    assert!(carried_out(crate::typ::RigidGroupId::new(), &t).is_none());
     assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
 }
 

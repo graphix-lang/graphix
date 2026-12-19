@@ -778,6 +778,16 @@ impl TypeFp {
                     name.hash(&mut h);
                     (h.finish(), true)
                 }
+                Type::Rigid(r) => {
+                    20u8.hash(&mut h);
+                    r.id().hash(&mut h);
+                    (h.finish(), false)
+                }
+                Type::Local(slot) => {
+                    21u8.hash(&mut h);
+                    slot.hash(&mut h);
+                    (h.finish(), false)
+                }
                 Type::App(c, a) => {
                     18u8.hash(&mut h);
                     let (cfp, cc) = self.fp_one(c, env);

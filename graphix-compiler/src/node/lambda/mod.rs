@@ -142,7 +142,7 @@ impl Lambda {
         }
         // the signature's variables by name: one the definitions around
         // this one declare, and this one does not, is theirs
-        let mut names: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+        let mut names: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
         enclosing_tvars(ctx, &mut names);
         names.retain(|name, _| {
             !l.constraints.iter().any(|(n, _)| n == name)
@@ -157,12 +157,12 @@ impl Lambda {
             .iter()
             .map(|(name, tc)| {
                 let tv = match &Type::Param(name.clone())
-                    .scope_refs_named(&scope.lexical, &mut names)
+                    .scope_refs_scoped(&scope.lexical, &mut names)
                 {
                     Type::TVar(tv) => tv.clone(),
                     _ => bail!("BUG: a quantifier copied to no variable"),
                 };
-                let tc = tc.scope_refs_named(&scope.lexical, &mut names);
+                let tc = tc.scope_refs_scoped(&scope.lexical, &mut names);
                 tc.check_bound(&ctx.env)?;
                 record_trait_ref(&ctx.env, &tc);
                 Ok((tv, tc))
@@ -171,7 +171,7 @@ impl Lambda {
         check_bounds_acyclic(&constraints)?;
         // a written type, as the definition's signature holds it
         let mut written = |env: &Env, t: &Type| -> Result<Type> {
-            Ok(t.scope_refs_named(&scope.lexical, &mut names)
+            Ok(t.scope_refs_scoped(&scope.lexical, &mut names)
                 .rewrite_trait_args(env)?
                 .apply_ctor_quantifiers(&ctors))
         };

@@ -221,6 +221,11 @@ impl Graph {
                         self.leaf(b'f', s.as_bytes())
                     }
                     Type::Param(name) => self.leaf(b'\'', name.as_bytes()),
+                    Type::Rigid(r) => {
+                        let s = format_compact!("R{:?}", r.id());
+                        self.leaf(b'R', s.as_bytes())
+                    }
+                    Type::Local(slot) => self.leaf(b'L', &slot.to_le_bytes()),
                     Type::TVar(_) | Type::Ref(_) => unreachable!(),
                 };
                 if let Some(k) = memo_key {

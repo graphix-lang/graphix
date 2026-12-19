@@ -301,6 +301,94 @@ impl Pat {
         })
     }
 
+    /// Copy-on-write transform of every `Type` embedded in this pattern
+    /// (`Pat::Test`, `Pat::Lit`, `Pat::LitVal`).
+    pub(super) fn map_types(
+        &self,
+        f: &mut dyn FnMut(&Type) -> Option<Type>,
+    ) -> Option<Pat> {
+        ensure_sufficient(|| {
+            let all = |ps: &[Pat],
+                       f: &mut dyn FnMut(&Type) -> Option<Type>|
+             -> Option<Vec<Pat>> {
+                let mut out: Option<Vec<Pat>> = None;
+                for (i, p) in ps.iter().enumerate() {
+                    if let Some(np) = p.map_types(f) {
+                        let v = out.get_or_insert_with(|| ps[..i].to_vec());
+                        v.push(np);
+                    } else if let Some(v) = &mut out {
+                        v.push(p.clone());
+                    }
+                }
+                out
+            };
+            match self {
+                Pat::Any(_) | Pat::Bool(_, _) => None,
+                Pat::Test(t, p) => {
+                    let nt = f(t);
+                    let np = p.map_types(f);
+                    if nt.is_some() || np.is_some() {
+                        Some(Pat::Test(
+                            nt.unwrap_or_else(|| t.clone()),
+                            Box::new(np.unwrap_or_else(|| (**p).clone())),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                Pat::Lit(t, whole) => f(t).map(|nt| Pat::Lit(nt, *whole)),
+                Pat::LitVal(t, v) => f(t).map(|nt| Pat::LitVal(nt, v.clone())),
+                Pat::Tuple(v, ps) => all(ps, f).map(|nps| Pat::Tuple(v.clone(), nps)),
+                Pat::Variant(v, tag, ps) => {
+                    all(ps, f).map(|nps| Pat::Variant(v.clone(), tag.clone(), nps))
+                }
+                Pat::Struct(v, fs, exhaustive) => {
+                    let mut out: Option<Vec<(ArcStr, Pat)>> = None;
+                    for (i, (n, p)) in fs.iter().enumerate() {
+                        if let Some(np) = p.map_types(f) {
+                            let vec = out.get_or_insert_with(|| fs[..i].to_vec());
+                            vec.push((n.clone(), np));
+                        } else if let Some(vec) = &mut out {
+                            vec.push((n.clone(), p.clone()));
+                        }
+                    }
+                    out.map(|nfs| Pat::Struct(v.clone(), nfs, *exhaustive))
+                }
+                Pat::Elems { all: v, list, elems, open } => {
+                    all(elems, f).map(|nelems| Pat::Elems {
+                        all: v.clone(),
+                        list: *list,
+                        elems: nelems,
+                        open: open.clone(),
+                    })
+                }
+                Pat::ElemsPrefix { all: v, list, elems, tail } => {
+                    all(elems, f).map(|nelems| Pat::ElemsPrefix {
+                        all: v.clone(),
+                        list: *list,
+                        elems: nelems,
+                        tail: tail.clone(),
+                    })
+                }
+                Pat::ElemsSuffix { all: v, list, head, elems } => {
+                    all(elems, f).map(|nelems| Pat::ElemsSuffix {
+                        all: v.clone(),
+                        list: *list,
+                        head: head.clone(),
+                        elems: nelems,
+                    })
+                }
+                Pat::Or(ps) => all(ps, f).map(Pat::Or),
+                Pat::Abs(v, id, p) => {
+                    p.map_types(f).map(|np| Pat::Abs(v.clone(), *id, Box::new(np)))
+                }
+                Pat::Whole(v, p) => {
+                    p.map_types(f).map(|np| Pat::Whole(v.clone(), Box::new(np)))
+                }
+            }
+        })
+    }
+
     /// The widest type the pattern admits, the bound a test puts on a
     /// scrutinee nothing has decided; none where it admits anything.
     pub fn admits(&self) -> Option<Type> {
@@ -677,6 +765,26 @@ impl Template {
     pub(super) fn cells(&self, out: &mut SmallVec<[TVar; 4]>) {
         self.arms.iter().for_each(|a| a.pat.cells(out))
     }
+
+    pub(super) fn map_types(
+        &self,
+        f: &mut dyn FnMut(&Type) -> Option<Type>,
+    ) -> Option<Self> {
+        let mut out: Option<Vec<Arm>> = None;
+        for (i, a) in self.arms.iter().enumerate() {
+            if let Some(np) = a.pat.map_types(f) {
+                let v = out.get_or_insert_with(|| self.arms[..i].to_vec());
+                v.push(Arm { pat: np, guarded: a.guarded });
+            } else if let Some(v) = &mut out {
+                v.push(a.clone());
+            }
+        }
+        out.map(|arms| Template {
+            arms,
+            at: self.at.clone(),
+            let_pattern: self.let_pattern.clone(),
+        })
+    }
 }
 
 impl Select {
@@ -710,10 +818,10 @@ pub(super) struct Select {
     /// before reporting missing match cases.
     residue_cells: SmallVec<[TVar; 4]>,
     /// What was passed down the arms.
-    seen: Vec<Type>,
+    pub(super) seen: Vec<Type>,
     /// The scrutinee: a part of it nothing decides at the definition (a
     /// declared variable, a parameter) reaches the arms by its type alone.
-    scrutinees: Vec<Type>,
+    pub(super) scrutinees: Vec<Type>,
     /// How each arm is written, for a refusal to name it.
     written: Option<Arc<[ArcStr]>>,
     /// Where each arm's pattern is written, for a refusal to be placed.
@@ -1017,12 +1125,10 @@ impl Solving {
         inner: Pat,
         whole: TVar,
     ) -> Result<Pat> {
-        let mut own: SmallVec<[TVar; 4]> = SmallVec::new();
-        super::cells_of(t, true, &mut own);
-        if let Some(v) = own.iter().find(|v| v.is_rigid()) {
+        if let Some(v) = t.first_rigid(&|_| true) {
             bail!(
                 "a test cannot name a declared type variable ('{}): write `_` there, and the name takes the value's own type",
-                v.name
+                v.name()
             )
         }
         let t = map_parts(t, &mut |t| matches!(t, Type::Bottom).then_some(Type::Any));
@@ -1183,7 +1289,7 @@ impl Solving {
             let mut met = judged(s);
             let mut stands: Vec<Type> = vec![];
             for t in s.scrutinees.iter().chain(s.waiting.iter()).map(deep) {
-                if judged(s) && super::cells_in(&t).is_empty() {
+                if judged(s) && !t.has_unbound() {
                     continue;
                 }
                 let initial = self.expand(env, &normalize_sets(&t));

@@ -3,7 +3,7 @@ use crate::{
     LambdaId,
     env::Env,
     typ::{
-        Bound, TVar, Type,
+        Bound, RigidRef, TVar, Type,
         cast::tests::{parsed, typed},
         tvar::{AtLevel, Level},
     },
@@ -23,6 +23,23 @@ fn var_at(name: &str, depth: u32) -> (TVar, Type) {
     let _at = AtLevel::enter(Level::Def { depth, owner: LambdaId::new() });
     let tv = TVar::empty_named(ArcStr::from(name));
     (tv.clone(), Type::TVar(tv))
+}
+
+/// A rigid variable of a definition nested `depth` deep.
+fn rigid_at(
+    name: &str,
+    depth: u32,
+    bounds: impl IntoIterator<Item = Type>,
+) -> (RigidRef, Type) {
+    let r = RigidRef::single(
+        ArcStr::from(name),
+        bounds,
+        [],
+        Level::Def { depth, owner: LambdaId::new() },
+        true,
+        0,
+    );
+    (r.clone(), Type::Rigid(r))
 }
 
 /// `t` written at the root of `env`, each variable it names standing
@@ -149,19 +166,16 @@ fn a_deeper_type_is_copied_out_to_the_cell_it_reaches() {
 fn a_declared_variable_is_its_bounds_and_takes_none() {
     let (env, _) = typed(&[], "null");
     let mut s = Solving::default();
-    let (a, ta) = var_at("a", 1);
-    a.cell().write().above.push_declared(parsed(&env, "[i64, null]"));
-    let _gate = a.open_rigid();
+    let (a, ta) = rigid_at("a", 1, [parsed(&env, "[i64, null]")]);
     assert!(s.constrain(&env, &ta, &parsed(&env, "[i64, string, null]")).is_ok());
     assert!(!s.attempt(&env, &ta, &parsed(&env, "i64")));
     assert!(!s.attempt(&env, &parsed(&env, "i64"), &ta));
-    assert!(a.cell_lower().is_empty());
     // its own values may flow out to an outer cell; a value from
     // outside may not be taken for one of its
     let (y, ty) = var("y");
     assert!(s.constrain(&env, &ta, &ty).is_ok());
     assert!(
-        !y.cell_lower().iter().any(|l| matches!(l, Type::TVar(v) if v.same_cell(&a)))
+        !y.cell_lower().iter().any(|l| matches!(l, Type::Rigid(v) if v.same_rigid(&a)))
     );
     let (_, tz) = var("z");
     assert!(s.constrain(&env, &tz, &ta).is_err());
@@ -427,9 +441,8 @@ fn a_select_must_take_every_value_and_have_no_dead_arm() {
 fn arithmetic_over_one_declared_variable() {
     let (env, _) = typed(&[], "null");
     let mut s = Solving::default();
-    let ((a, ta), (sum, ts)) = (var_at("a", 1), var_at("s", 1));
-    s.declare(&a, parsed(&env, "[i64, f64]"));
-    let _gate = a.open_rigid();
+    let ((_, ta), (sum, ts)) =
+        (rigid_at("a", 1, [parsed(&env, "[i64, f64]")]), var_at("s", 1));
     assert!(s.constrain(&env, &ta, &ts).is_ok());
     assert!(s.constrain(&env, &ts, &ta).is_ok());
     s.constrain(&env, &ts, &parsed(&env, "[i64, f64]")).unwrap();
@@ -664,8 +677,7 @@ fn extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance() 
     for ty in ["&mut 'a", "Consumer<'a>", "MutBox<'a>", "Mixed<'a>"] {
         let mut s = Solving::default();
         let (outer, t_outer) = var("outer");
-        let (a, ta) = var_at("a", 1);
-        let _gate = a.open_rigid();
+        let (_, ta) = rigid_at("a", 1, []);
         let t = over(&env, ty, &[("a", &ta)]);
         let err = s.constrain(&env, &t, &t_outer);
         assert!(err.is_err(), "{ty} with rigid 'a must not escape to depth 0");
@@ -675,15 +687,13 @@ fn extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance() 
     {
         let mut s = Solving::default();
         let (_, t_outer) = var("outer");
-        let (a, ta) = var_at("a", 1);
-        let _gate = a.open_rigid();
+        let (_, ta) = rigid_at("a", 1, []);
         let abs = Type::Abstract {
             id: crate::typ::AbstractId::of(&crate::expr::ModPath::root(), "Box"),
             params: crate::GcSlice::from_iter([ta.clone()]),
         };
         assert!(s.constrain(&env, &abs, &t_outer).is_err());
-        let (c, tc) = var_at("c", 1);
-        let _cgate = c.open_rigid();
+        let (_, tc) = rigid_at("c", 1, []);
         let app = Type::App(crate::Gc::new(tc), crate::Gc::new(ta));
         assert!(s.constrain(&env, &app, &t_outer).is_err());
     }
@@ -691,8 +701,7 @@ fn extrude_respects_polarity_across_mut_ref_abstract_app_and_typedef_variance() 
     {
         let mut s = Solving::default();
         let (_, t_outer) = var("outer");
-        let (a, ta) = var_at("a", 1);
-        let _gate = a.open_rigid();
+        let (_, ta) = rigid_at("a", 1, []);
         let t = over(&env, "Maybe<'a>", &[("a", &ta)]);
         assert!(s.constrain(&env, &t, &t_outer).is_ok());
     }

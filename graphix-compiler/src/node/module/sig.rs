@@ -472,10 +472,12 @@ fn type_addr(t: &Type) -> Option<usize> {
         Type::App(a, _) => Some(Gc::as_ptr(a) as usize),
         Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
+        Type::Rigid(r) => Some(r.slot_addr()),
         Type::Bottom
         | Type::Any
         | Type::Primitive(_)
         | Type::Param(_)
+        | Type::Local(_)
         | Type::Hole
         | Type::Bound(_) => None,
     }

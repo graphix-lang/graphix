@@ -354,6 +354,7 @@ impl Type {
                     Some(b) => go(env, &b, nested, seen, active_refs),
                     None => true,
                 },
+                Type::Rigid(_) => true,
                 Type::App(c, a) => match Type::app_filled(c, a) {
                     Some(filled) => go(env, &filled, nested, seen, active_refs),
                     None => true,
@@ -425,10 +426,17 @@ impl Type {
     /// typed bounds where it has any: it crosses a type whose form another
     /// shares where every one of them may share a value with it.
     fn crosses(&self, env: &Env, t: &Self) -> Result<bool> {
-        let open = |t: &Type| match t {
-            Type::TVar(tv) => tv.open_cell(),
-            _ => None,
-        };
+        enum Open<'a> {
+            Cell(super::TVar),
+            Rigid(&'a super::RigidRef),
+        }
+        fn open(t: &Type) -> Option<Open<'_>> {
+            match t {
+                Type::TVar(tv) => tv.open_cell().map(Open::Cell),
+                Type::Rigid(r) => Some(Open::Rigid(r)),
+                _ => None,
+            }
+        }
         let cell = match (open(self), open(t)) {
             (Some(c), None) => Some((c, t)),
             (None, Some(c)) => Some((c, self)),
@@ -438,7 +446,10 @@ impl Type {
             if !Self::can_be_crossed(env, t) {
                 return Ok(false);
             }
-            let bounds = cell.typed_bounds(env);
+            let bounds = match cell {
+                Open::Cell(c) => c.typed_bounds(env),
+                Open::Rigid(r) => r.typed_bounds(env),
+            };
             for b in bounds.iter() {
                 if !b.shares_value(env, t)?
                     || (!b.has_unbound() && t.decided_holds(env, b)?)
@@ -512,18 +523,18 @@ impl Type {
             Type::Bound(if ordered { Bound::Ordered } else { Bound::Discernible });
         match t {
             Self::Bottom | Self::Any => Ok(true),
+            Self::Rigid(r) => Ok(r.conjunct_implies(env, &bound)?
+                || r.bounds().iter().any(|c| {
+                    matches!(
+                        c,
+                        Self::Ref(tr)
+                            if env
+                                .trait_of_ref(tr)
+                                .is_some_and(|o| env.trait_extends(o, tid))
+                    )
+                })),
             Self::TVar(tv) => match tv.binding() {
                 Some(b) => Self::core_cmp_trait_holds(tid, env, &b, ordered),
-                None if tv.is_rigid() => Ok(tv.conjunct_implies(env, &bound)?
-                    || tv.cell_above().iter().any(|c| {
-                        matches!(
-                            c,
-                            Self::Ref(r)
-                                if env
-                                    .trait_of_ref(r)
-                                    .is_some_and(|o| env.trait_extends(o, tid))
-                        )
-                    })),
                 None => Ok(true),
             },
             Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => Ok(env
@@ -584,12 +595,12 @@ impl Type {
         match t {
             Self::Bottom => Ok(true),
             Self::Any => Ok(false),
+            Self::Rigid(r) => Ok(r.bounds().iter().any(|c| {
+                let Self::Ref(tr) = c else { return false };
+                env.trait_of_ref(tr).is_some_and(|o| env.trait_extends(o, tid))
+            })),
             Self::TVar(tv) => match tv.binding() {
                 Some(b) => Self::trait_holds(tid, env, &b),
-                None if tv.is_rigid() => Ok(tv.cell_above().iter().any(|c| {
-                    let Self::Ref(r) = c else { return false };
-                    env.trait_of_ref(r).is_some_and(|o| env.trait_extends(o, tid))
-                })),
                 None => Ok(true),
             },
             Self::Set(ts) if is_hole => {
@@ -667,7 +678,7 @@ impl Type {
                 let mut has_open = false;
                 for m in flat.iter() {
                     match m {
-                        Type::TVar(tv) if !tv.is_rigid() => {
+                        Type::TVar(_) => {
                             has_open = true;
                             continue;
                         }
@@ -679,7 +690,7 @@ impl Type {
                         (**c).clone()
                     } else if let Some((c, _)) = Self::app_split(m, env)? {
                         c
-                    } else if matches!(m, Type::TVar(tv) if tv.is_rigid())
+                    } else if matches!(m, Type::Rigid(_))
                         && Self::trait_holds(tid, env, m)?
                     {
                         m.clone()
@@ -749,9 +760,15 @@ impl Type {
     /// `'a: [i64, {a: i64}]`): every value the cell may hold is a value
     /// of it.
     pub fn open_bound(&self, env: &Env) -> Option<Self> {
-        let Self::TVar(tv) = self else { return None };
-        match &tv.open_cell()?.typed_bounds(env)[..] {
-            [b] => Some(b.clone()),
+        match self {
+            Self::TVar(tv) => match &tv.open_cell()?.typed_bounds(env)[..] {
+                [b] => Some(b.clone()),
+                _ => None,
+            },
+            Self::Rigid(r) => match &r.typed_bounds(env)[..] {
+                [b] => Some(b.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }

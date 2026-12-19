@@ -226,6 +226,7 @@ impl<'a> Walk<'a> {
         loop {
             t = match &t {
                 Type::TVar(tv) => tv.binding()?,
+                Type::Rigid(_) => return None,
                 Type::Ref(_) => self.expand(&t)?.1,
                 _ => return Some(t),
             }
@@ -283,6 +284,8 @@ impl<'a> Walk<'a> {
             | Type::ByRef(..)
             | Type::App(..)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
         })
@@ -460,9 +463,7 @@ impl<'a> Walk<'a> {
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
         for (head, written) in members.iter() {
             let Some(tag) = self.tag(head) else {
-                if self.defer_rigid_untagged
-                    && matches!(head, Type::TVar(tv) if tv.binding().is_none() && tv.is_rigid())
-                {
+                if self.defer_rigid_untagged && matches!(head, Type::Rigid(_)) {
                     continue;
                 }
                 if members.iter().any(|(h, _)| !h.eq_with_defs_in(head, self.env)) {
@@ -573,6 +574,8 @@ impl<'a> Walk<'a> {
             | Type::Fn(_)
             | Type::ByRef(..)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => None,
         })
@@ -617,6 +620,7 @@ impl Type {
                 | Type::Any
                 | Type::Bottom
                 | Type::TVar(_)
+                | Type::Rigid(_)
                 | Type::Ref(_)
                 | Type::App(..)
                 | Type::Hole

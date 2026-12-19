@@ -12,8 +12,9 @@ use crate::{
     ide::{HeldSpan, Ide, ModuleRefSite},
     node::{Nop, compiler::compile, error::RaiseProbe, solving},
     typ::{
-        FnArgType, FnType, TVar, TraitId, Type, TypeMismatch, bounds,
-        tvar::{AtLevel, Declaring, Level, RigidGate, current_level},
+        FnArgType, FnType, RigidGroup, RigidGroupId, RigidRef, TVar, TraitId, Type,
+        TypeMismatch, bounds,
+        tvar::{AtLevel, Declaring, Level, current_level},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -35,10 +36,11 @@ struct DefGate {
     depth: u32,
     _at: AtLevel,
     sig: Gc<FnType>,
+    rigid_sig: Gc<FnType>,
+    rigid_group: Option<(RigidGroupId, LPooled<Vec<TVar>>)>,
     faux: RaiseProbe,
     args: LPooled<Vec<Node>>,
     scope: Scope,
-    rigid: LPooled<Vec<RigidGate>>,
     _declaring: Declaring,
     /// Each variable the definition writes that is its own, in its header
     /// or bare in its signature: one of a definition around it is that
@@ -52,7 +54,7 @@ struct DefGate {
 enum Closing {
     /// An unnamed lambda: checked at the level around it, as any expression
     /// there.
-    Inline,
+    Inline { mark: usize },
     /// A named definition: the cells the check met since `mark` are fixed,
     /// all but its signature's, which are the scheme's.
     Scheme { mark: usize },
@@ -91,9 +93,12 @@ pub(in crate::node) fn open_outer_capture(
             if let Ok(Some((_, bind))) = ctx.env.lookup_bind(&def.scope.lexical, name)
                 && !own_ids.contains(&bind.id)
                 && seen.insert(bind.id)
-                && bounds::has_open_cell_at_or_below(&bind.typ, depth)
             {
-                candidates.push((bind.id, bind.name.clone(), bind.typ.clone()));
+                let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
+                    .unwrap_or_else(|| bind.typ.clone());
+                if bounds::has_open_cell_at_or_below(&typ, depth) {
+                    candidates.push((bind.id, bind.name.clone(), typ));
+                }
             }
         }
     });
@@ -106,7 +111,7 @@ pub(in crate::node) fn open_outer_capture(
             && !b.typ.is_tvar_free()
         {
             for c in bounds::cells_in(&b.typ) {
-                if !c.is_rigid() && !c.level().is_generic() {
+                if !c.level().is_generic() {
                     written_cells.insert(c.cell_addr());
                 }
             }
@@ -164,18 +169,18 @@ impl DefGate {
                  decided: annotate `{cap}` where it is bound"
             );
         }
+        let mark = solving(|s| s.mark());
         let closing = match binding_names {
-            true => Closing::Scheme { mark: solving(|s| s.mark()) },
-            false => Closing::Inline,
+            true => Closing::Scheme { mark },
+            false => Closing::Inline { mark },
         };
         let at = match closing {
-            Closing::Inline => {
+            Closing::Inline { .. } => {
                 def.typ.claim(around);
                 AtLevel::enter(around)
             }
             Closing::Scheme { .. } => AtLevel::enter(def.level),
         };
-        let args = def.typ.args.iter().map(|at| Nop::new(at.typ.clone())).collect();
         let (faux, scope) = RaiseProbe::open(ctx, &def.scope);
         let mut seen: LPooled<AddrSet> = LPooled::take();
         for tv in named.values() {
@@ -184,19 +189,39 @@ impl DefGate {
         def.typ.for_each_type(&mut |t| {
             let _ = bounds::bounded_by_names(&ctx.env, t);
         });
-        let rigid = named.values().map(|tv| tv.open_rigid()).collect();
-        let declaring = Declaring::enter(named.values().cloned());
-        ctx.rec_defs.insert(def.id);
+        let mut rigid_vars: LPooled<Vec<TVar>> = named.values().cloned().collect();
+        rigid_vars.sort_by(|a, b| a.name.cmp(&b.name));
+        let (rigid_sig, rigid_group, rigid_pairs) = if rigid_vars.is_empty() {
+            (def.typ.clone(), None, SmallVec::<[(RigidRef, TVar); 4]>::new())
+        } else {
+            let built = RigidGroup::from_tvars(&rigid_vars, None, true, 0);
+            let rigid_sig = def
+                .typ
+                .replace_cells(&built.map)
+                .map(Gc::new)
+                .unwrap_or_else(|| def.typ.clone());
+            let pairs: SmallVec<[(RigidRef, TVar); 4]> = built
+                .rigids
+                .iter()
+                .zip(built.vars.iter())
+                .map(|(r, tv)| (r.clone(), tv.clone()))
+                .collect();
+            (rigid_sig, Some((built.id, built.vars)), pairs)
+        };
+        let args = rigid_sig.args.iter().map(|at| Nop::new(at.typ.clone())).collect();
+        let declaring = Declaring::enter_with_tvars(rigid_pairs);
+        ctx.rec_defs.insert(def.id, rigid_sig.clone());
         ctx.def_gate_depth += 1;
         Ok(Self {
             def: def.id,
             depth: def.level.depth(),
             _at: at,
             sig: def.typ.clone(),
+            rigid_sig,
+            rigid_group,
             faux,
             args,
             scope,
-            rigid,
             _declaring: declaring,
             declared,
             closing,
@@ -209,17 +234,29 @@ impl DefGate {
     }
 
     /// Close the definition: a named definition generalizes to its scheme;
-    /// an unnamed lambda releases its rigid gates and tracks its inline cells.
-    fn close(mut self, ctx: &mut CompileCtx, spec: &Expr) -> Result<()> {
+    /// an unnamed lambda tracks its inline cells; both unskolemize their
+    /// rigid group back onto the definition's `TVar`s.
+    fn close(
+        self,
+        ctx: &mut CompileCtx,
+        def: &LambdaDef,
+        checked: &mut Option<DefTable>,
+        spec: &Expr,
+    ) -> Result<()> {
         ctx.def_gate_depth -= 1;
         let mut closed = Ok(());
+        let orig_sig = Type::Fn(self.sig.clone());
+        let unskolem =
+            self.rigid_group.as_ref().map(|(gid, vars)| (*gid, vars.as_slice()));
         match self.closing {
-            Closing::Inline => {
-                self.rigid.clear();
-                let sig = Type::Fn(self.sig.clone());
+            Closing::Inline { mark } => {
                 solving(|s| {
-                    for v in bounds::cells_in(&sig) {
-                        if !v.is_rigid() && !v.level().is_generic() {
+                    if let Some((gid, vars)) = unskolem {
+                        s.flush_rigid_sinks(gid, vars);
+                        s.unskolemize_since(mark, gid, vars, &[&orig_sig]);
+                    }
+                    for v in bounds::cells_in(&orig_sig) {
+                        if !v.level().is_generic() {
                             s.track(&v);
                         }
                     }
@@ -227,18 +264,32 @@ impl DefGate {
             }
             Closing::Scheme { mark } => {
                 ctx.env.with_ide(|ide| self.tell_held(ide, spec));
-                let sig = Type::Fn(self.sig.clone());
-                closed = solving(|s| s.generalize(&ctx.env, &sig, self.depth - 1, mark))
-                    .at(spec);
-                self.rigid.clear();
+                let sig = Type::Fn(self.rigid_sig.clone());
+                let unsk_with_orig =
+                    unskolem.map(|(gid, vars)| (gid, vars, Some(&orig_sig)));
+                closed = solving(|s| {
+                    s.generalize_closing(
+                        &ctx.env,
+                        &sig,
+                        self.depth - 1,
+                        mark,
+                        unsk_with_orig,
+                    )
+                })
+                .at(spec);
                 for tv in self.declared.iter() {
                     solving(|s| s.own(tv));
                 }
             }
         }
+        if let Some((gid, vars)) = unskolem {
+            if let Some(table) = checked.as_mut() {
+                table.unskolemize(gid, vars);
+            }
+            def.unskolemize_held(ctx, gid, vars);
+        }
         ctx.rec_defs.remove(&self.def);
         self.faux.close(ctx);
-        self.rigid.clear();
         closed
     }
 
@@ -282,28 +333,30 @@ pub(super) fn picked_return(
     if e.downcast_ref::<TypeMismatch>().is_none() {
         return e;
     }
-    let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    rtype.collect_tvars(&mut named);
-    let mut picked: LPooled<Vec<TVar>> = named
-        .drain()
-        .map(|(_, tv)| tv)
-        .filter(|tv| !tv.generated() && tv.is_rigid() && tv.binding().is_none())
-        .collect();
-    if picked.is_empty() || !rtype.reset_tvars().decided_holds(env, body).unwrap_or(false)
+    let mut rigids: LPooled<Vec<RigidRef>> = LPooled::take();
+    rtype.collect_rigids(&mut rigids);
+    let mut picked: LPooled<Vec<RigidRef>> =
+        rigids.drain(..).filter(|r| !r.generated()).collect();
+    if picked.is_empty()
+        || !rtype
+            .open_rigids(None)
+            .reset_tvars()
+            .decided_holds(env, body)
+            .unwrap_or(false)
     {
         return e;
     }
-    picked.sort_by(|a, b| a.name.cmp(&b.name));
+    picked.sort_by(|a, b| a.name().cmp(b.name()));
     crate::format_with_flags(crate::PrintFlag::ReplacePrims, || {
         use std::fmt::Write;
         let mut vars = CompactString::new("");
-        for (i, tv) in picked.iter().enumerate() {
+        for (i, r) in picked.iter().enumerate() {
             let sep = match i {
                 0 => "",
                 i if i + 1 == picked.len() => " and ",
                 _ => ", ",
             };
-            let _ = write!(vars, "{sep}{tv}");
+            let _ = write!(vars, "{sep}{r}");
         }
         let s = if picked.len() == 1 { "" } else { "s" };
         let fix = match body.written_form(&mut |_| None) {
@@ -392,6 +445,7 @@ pub(super) fn capture_names(
 fn check_defaults(
     ctx: &mut CompileCtx,
     def: &LambdaDef,
+    rigid_sig: &FnType,
     scope: &Scope,
     captures: &mut AHashSet<(ModPath, CompactString)>,
     checked: &mut Vec<Node>,
@@ -404,7 +458,7 @@ fn check_defaults(
         }
         DefOrigin::Runtime(_) => return Ok(()),
     };
-    for (arg, at) in def.argspec.iter().zip(def.typ.args.iter()) {
+    for (arg, at) in def.argspec.iter().zip(rigid_sig.args.iter()) {
         let Some(expr) = arg.kind.default() else { continue };
         crate::node::traits::impl_outside_defaults(expr)?;
         let (node, res) = ctx.with_restored(def.env.clone(), |ctx| {
@@ -474,7 +528,7 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         // variable, some instance of it has to
         match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
             (true, _) => {
-                let target = at.typ.reset_tvars();
+                let target = at.typ.open_rigids(None).reset_tvars();
                 target.check_contains(&ctx.env, &inst)?;
             }
             (false, false) => (),
@@ -506,7 +560,14 @@ impl Lambda {
             &def.origin,
             DefOrigin::Source { flags, .. } if flags.contains(CFlag::CheckOnly)
         );
-        let res = check_defaults(ctx, def, &gate.scope, &mut captures, &mut defaults);
+        let res = check_defaults(
+            ctx,
+            def,
+            &gate.rigid_sig,
+            &gate.scope,
+            &mut captures,
+            &mut defaults,
+        );
         let res = res.and_then(|()| {
             def.instantiate(
                 &gate.scope,
@@ -589,14 +650,14 @@ impl Lambda {
                 .drain()
                 .map(|(scope, name)| Captured::new(&def.scope.lexical, scope, name))
                 .collect();
-            checked = Some(SArc::new(table));
+            checked = Some(table);
         }
         for n in defaults.drain(..) {
             ctx.discard(n)
         }
-        let closed = gate.close(ctx, spec);
+        let closed = gate.close(ctx, def, &mut checked, spec);
         if let Some(table) = checked {
-            def.table.set(Tables { table, outer: None })
+            def.table.set(Tables { table: SArc::new(table), outer: None })
         }
         res.and(closed)
     }

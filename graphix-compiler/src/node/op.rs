@@ -959,13 +959,18 @@ pub(crate) fn arith_rule(
     // a declared variable computed with itself, or with a type nothing has
     // decided, is told every bound it lacks
     let needs = [Type::Primitive(Typ::number()), Type::Bound(Bound::Singleton)];
-    let cell = |t: &Type| match t {
-        Type::TVar(tv) => tv.open_cell(),
+    let open_or_rigid = |t: &Type| match t {
+        Type::Rigid(r) => Some(Some(r.clone())),
+        Type::TVar(tv) => match tv.binding() {
+            Some(Type::Rigid(ref r)) => Some(Some(r.clone())),
+            Some(_) => None,
+            None => Some(None),
+        },
         _ => None,
     };
-    if let (Some(l), Some(r)) = (cell(lt), cell(rt)) {
-        for tv in [l, r] {
-            if let Some(lacks) = tv.undeclared_needs(env, &needs)? {
+    if let (Some(l), Some(r)) = (open_or_rigid(lt), open_or_rigid(rt)) {
+        for r in [l, r].into_iter().flatten() {
+            if let Some(lacks) = r.undeclared_needs(env, &needs)? {
                 return Err(told(anyhow::anyhow!("{lacks}")));
             }
         }
@@ -974,7 +979,9 @@ pub(crate) fn arith_rule(
     // the operands are one type here: one that holds no number is named
     Type::Primitive(Typ::number()).check_contains(env, &t).map_err(|e| {
         let one = match bounds::standing(&t) {
-            Type::Set(_) | Type::TVar(_) | Type::Bottom | Type::Any => return told(e),
+            Type::Set(_) | Type::TVar(_) | Type::Rigid(_) | Type::Bottom | Type::Any => {
+                return told(e);
+            }
             Type::Primitive(p) if p.len() != 1 => return told(e),
             one => one,
         };

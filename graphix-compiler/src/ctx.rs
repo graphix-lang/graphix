@@ -569,10 +569,10 @@ pub struct CompileCtx {
     /// a `let` naming one, by binding: a sig's `val` takes its impl's
     /// entry where the module proxies it ([`node::module`]).
     pub builtin_bindings: TrackedMap<BindId, BuiltinBindInfo>,
-    /// `LambdaId`s whose def-time body typecheck is in progress: a
-    /// self-call inside such a body unifies against the def's own
-    /// ftype cells (monomorphic recursion), not a freshening.
-    pub(crate) rec_defs: nohash::IntSet<LambdaId>,
+    /// `LambdaId`s whose def-time body typecheck is in progress, mapped to
+    /// their rigid-skolemized signature: a self-call inside such a body knots
+    /// to that rigid signature (monomorphic recursion), not a freshening.
+    pub(crate) rec_defs: nohash::IntMap<LambdaId, crate::Gc<FnType>>,
     /// The parameter BindIds of the defs being body-checked, with their
     /// definition source and position: a call through one unifies against
     /// the param's own declared cells, so `f(v)` types as the def's rigid 'b.
@@ -1302,7 +1302,7 @@ impl ExecState {
                 declared_returns: AHashSet::new(),
                 declared_vals: AHashMap::new(),
                 builtin_bindings: TrackedMap::default(),
-                rec_defs: nohash::IntSet::default(),
+                rec_defs: nohash::IntMap::default(),
                 def_gate_params: nohash::IntMap::default(),
                 instance_fn_params: AHashMap::default(),
                 fn_param_args: nohash::IntMap::default(),

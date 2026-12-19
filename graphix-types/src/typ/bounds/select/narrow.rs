@@ -1,6 +1,4 @@
-use super::super::{
-    Solving, alike, bottom_below, cells_in, deep, open, shallow, union_of,
-};
+use super::super::{Solving, alike, bottom_below, deep, open, shallow, union_of};
 use super::{empty, has, nothing};
 use crate::{
     Gc, GcSlice,
@@ -8,8 +6,8 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Mutability, TVar, Type, node_addr, setops::strictly_identical,
-        sub,
+        AbstractId, Bound, Mutability, RigidRef, TVar, Type, node_addr,
+        setops::strictly_identical, sub,
     },
 };
 use ahash::AHashMap;
@@ -88,7 +86,7 @@ pub(super) fn same_params(
         !strictly_identical(p, q) && !bottom_below(env, id, *i, p)
     };
     for (_, (p, q)) in ps.iter().zip(qs.iter()).enumerate().filter(differ) {
-        match cells_in(p).is_empty() && cells_in(q).is_empty() {
+        match !p.has_unbound() && !q.has_unbound() {
             false => known = false,
             true => {
                 let holds = |a: &Type, b: &Type| a.contains(env, b).unwrap_or(false);
@@ -146,6 +144,30 @@ impl Solving {
         res
     }
 
+    pub(super) fn bound_of_rigid(&self, env: &Env, v: &RigidRef) -> Type {
+        let addr = v.slot_addr();
+        {
+            let mut walks = self.walks.borrow_mut();
+            if walks.bounds_of.contains(&addr) {
+                return Type::Any;
+            }
+            walks.bounds_of.push(addr);
+        }
+        let res = v
+            .bounds()
+            .iter()
+            .filter(|u| {
+                let s = shallow(u);
+                open(&s).is_none()
+                    && !matches!(&s, Type::Rigid(w) if w.same_rigid(v))
+                    && !matches!(u, Type::Bound(_))
+                    && !u.is_trait_ref(env)
+            })
+            .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
+        self.walks.borrow_mut().bounds_of.pop();
+        res
+    }
+
     /// The values in both `a` and `b`; where `b` is a `test`, the values
     /// of `a` that pass it, which is more where the test cannot tell.
     pub(in crate::typ::bounds) fn both(
@@ -189,6 +211,24 @@ impl Solving {
                 Type::ByRef(..) | Type::Fn(_) => true,
                 Type::Abstract { id, params } => {
                     !params.is_empty() && env.abstract_reps.get(id).is_none()
+                }
+                Type::Rigid(v) => {
+                    if seen_tvars.contains(&v.slot_addr()) {
+                        return false;
+                    }
+                    seen_tvars.push(v.slot_addr());
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .bounds()
+                        .iter()
+                        .filter(|b| !matches!(b, Type::Bound(_)) && !b.is_trait_ref(env))
+                        .cloned()
+                        .collect();
+                    let leaked = bounds.is_empty()
+                        || bounds
+                            .iter()
+                            .any(|b| go(s, env, b, seen_refs, seen_nodes, seen_tvars));
+                    seen_tvars.pop();
+                    leaked
                 }
                 Type::TVar(v) => {
                     if seen_tvars.contains(&v.cell_addr()) {
@@ -275,6 +315,46 @@ impl Solving {
                 _ if strictly_identical(&a, &b) => false,
                 (Type::Bottom, _) | (_, Type::Any) => false,
                 (Type::Any, _) => s.has_untestable_form(env, &b),
+                (Type::Rigid(v), _) => {
+                    let key = (v.slot_addr(), false);
+                    if seen_tvars.contains(&key) {
+                        return false;
+                    }
+                    seen_tvars.push(key);
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .bounds()
+                        .iter()
+                        .filter(|t| !matches!(t, Type::Bound(_)) && !t.is_trait_ref(env))
+                        .cloned()
+                        .collect();
+                    let leaked = match bounds.is_empty() {
+                        true => s.has_untestable_form(env, &b),
+                        false => bounds
+                            .iter()
+                            .any(|t| go(s, env, t, &b, seen, seen_nodes, seen_tvars)),
+                    };
+                    seen_tvars.pop();
+                    leaked
+                }
+                (_, Type::Rigid(v)) => {
+                    let key = (v.slot_addr(), true);
+                    if seen_tvars.contains(&key) {
+                        return false;
+                    }
+                    seen_tvars.push(key);
+                    let bounds: SmallVec<[Type; 2]> = v
+                        .bounds()
+                        .iter()
+                        .filter(|t| !matches!(t, Type::Bound(_)) && !t.is_trait_ref(env))
+                        .cloned()
+                        .collect();
+                    let leaked = !bounds.is_empty()
+                        && bounds
+                            .iter()
+                            .any(|t| go(s, env, &a, t, seen, seen_nodes, seen_tvars));
+                    seen_tvars.pop();
+                    leaked
+                }
                 (Type::TVar(v), _) => {
                     let key = (v.cell_addr(), false);
                     if seen_tvars.contains(&key) {
@@ -590,6 +670,14 @@ impl Solving {
                         }
                     }
                 },
+                Type::Rigid(v) => {
+                    let r = s.both(env, true, &Type::Any, &s.bound_of_rigid(env, v));
+                    let errors = Type::Primitive(Typ::Error.into());
+                    match v.bounds().contains(&Type::Bound(Bound::NoError)) {
+                        true => s.less(env, false, &r, &errors),
+                        false => r,
+                    }
+                }
                 Type::TVar(v) => {
                     let r = s.both(env, true, &Type::Any, &s.bound_of(env, v));
                     let errors = Type::Primitive(Typ::Error.into());
@@ -625,12 +713,32 @@ impl Solving {
             (Type::Any, t) => self.both_any_test(env, t),
             // what passes a test holding a declared variable's whole bound
             // is the variable
-            (Type::TVar(v), t)
+            (Type::Rigid(v), t)
                 if test
-                    && v.is_rigid()
-                    && nothing(&self.less(env, true, &self.bound_of(env, v), t)) =>
+                    && nothing(&self.less(
+                        env,
+                        true,
+                        &self.bound_of_rigid(env, v),
+                        t,
+                    )) =>
             {
                 a.clone()
+            }
+            (Type::Rigid(v), t) => {
+                let r = self.both(env, test, &self.bound_of_rigid(env, v), t);
+                let errors = Type::Primitive(Typ::Error.into());
+                match v.bounds().contains(&Type::Bound(Bound::NoError)) {
+                    true => self.less(env, false, &r, &errors),
+                    false => r,
+                }
+            }
+            (t, Type::Rigid(v)) => {
+                let r = self.both(env, test, t, &self.bound_of_rigid(env, v));
+                let errors = Type::Primitive(Typ::Error.into());
+                match v.bounds().contains(&Type::Bound(Bound::NoError)) {
+                    true => self.less(env, false, &r, &errors),
+                    false => r,
+                }
             }
             (Type::TVar(v), t) => {
                 let r = self.both(env, test, &self.bound_of(env, v), t);
@@ -735,9 +843,8 @@ impl Solving {
             }
             (Type::App(c, x), t) => {
                 if test
-                    && let Type::TVar(cv) = &**c
-                    && cv.is_rigid()
-                    && !cv.cell_above().iter().any(|b| {
+                    && let Type::Rigid(cv) = &**c
+                    && !cv.bounds().iter().any(|b| {
                         matches!(b, Type::Ref(tr) if env
                             .trait_of_ref(tr)
                             .and_then(|id| env.trait_def(id))
@@ -820,6 +927,28 @@ impl Solving {
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => Type::Bottom,
             (_, Type::Any) | (Type::Bottom, _) => Type::Bottom,
+            (Type::Rigid(v), _) => {
+                let bound = self.bound_of_rigid(env, v);
+                let no_error = v.bounds().contains(&Type::Bound(Bound::NoError));
+                let errors = Type::Primitive(Typ::Error.into());
+                let b_is_error = nothing(&self.less(env, false, &b, &errors));
+                if (no_error && b_is_error) || nothing(&self.both(env, test, &bound, &b))
+                {
+                    return a.clone();
+                }
+                let rem = self.less(env, test, &bound, &b);
+                let rem = match no_error {
+                    true => self.less(env, false, &rem, &errors),
+                    false => rem,
+                };
+                if nothing(&rem) {
+                    Type::Bottom
+                } else if strictly_identical(&rem, &bound) {
+                    a.clone()
+                } else {
+                    rem
+                }
+            }
             (Type::TVar(v), _) => {
                 let bound = self.bound_of(env, v);
                 let no_error = v.cell_above().contains(&Type::Bound(Bound::NoError));
@@ -834,13 +963,7 @@ impl Solving {
                     true => self.less(env, false, &rem, &errors),
                     false => rem,
                 };
-                if nothing(&rem) {
-                    Type::Bottom
-                } else if v.is_rigid() && strictly_identical(&rem, &bound) {
-                    a.clone()
-                } else {
-                    rem
-                }
+                if nothing(&rem) { Type::Bottom } else { rem }
             }
             (Type::Set(ms), _) => {
                 union_of(ms.iter().map(|m| self.less(env, test, m, &b)))

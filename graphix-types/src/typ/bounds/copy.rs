@@ -196,12 +196,39 @@ impl Solving {
             if self.effective_depth(t) <= at.depth() {
                 return Ok(t.clone());
             }
-            let twin = |of: &TVar| {
+            let twin_named = |name: &ArcStr| {
                 let _at = AtLevel::enter(at);
-                TVar::empty_named(of.name.clone())
+                TVar::empty_named(name.clone())
             };
             let t = shallow(t);
             match &t {
+                Type::Rigid(r) => match pol {
+                    Polarity::Neg | Polarity::Inv => Ok(t.clone()),
+                    Polarity::Pos => {
+                        let key = (r.id(), at.depth());
+                        if let Some((level, n)) = self.rigid_twins.get(&key)
+                            && *level == at
+                        {
+                            return Ok(Type::TVar(n.clone()));
+                        }
+                        debug(|| {
+                            let depth = r.level().depth();
+                            format!(
+                                "sink of '{} (depth {depth}) at depth {}",
+                                r.name(),
+                                at.depth()
+                            )
+                        });
+                        let n = twin_named(r.name());
+                        if self.sealed {
+                            self.sunk.get_or_insert_with(|| (r.clone(), n.clone()));
+                        }
+                        self.rigid_twins.insert(key, (at, n.clone()));
+                        self.rigid_twinned.push(key);
+                        self.add_rigid_sink(r.id(), n.clone());
+                        Ok(Type::TVar(n))
+                    }
+                },
                 Type::TVar(v) => {
                     let key = (v.cell_addr(), pol, at.depth());
                     if let Some((_, level, n)) = self.twins.get(&key)
@@ -213,92 +240,70 @@ impl Solving {
                         s.twins.insert(key, (v.clone(), at, n.clone()));
                         s.twinned.push(key)
                     };
-                    match (v.is_rigid(), pol) {
-                        (true, Polarity::Neg | Polarity::Inv) => Ok(t.clone()),
-                        (true, Polarity::Pos) => {
-                            if self.sealed {
-                                self.sunk.get_or_insert_with(|| v.clone());
-                            }
-                            debug(|| {
-                                let depth = v.level().depth();
-                                format!(
-                                    "sink of '{} (depth {depth}) at depth {}",
-                                    v.name,
-                                    at.depth()
-                                )
-                            });
-                            let n = twin(v);
-                            keep(self, &n);
-                            self.write(v, Kept::Sink(n.clone()));
-                            Ok(Type::TVar(n))
+                    let n = twin_named(&v.name);
+                    keep(self, &n);
+                    self.track(v);
+                    self.track(&n);
+                    let (lower, upper) = (v.cell_lower(), v.cell_above());
+                    let link_upper = |s: &mut Self| -> Result<()> {
+                        s.write(v, Kept::Upper(Type::TVar(n.clone())));
+                        s.sent(&n, v);
+                        let mut extruded: SmallVec<[Type; 1]> =
+                            SmallVec::with_capacity(lower.len());
+                        for l in lower.iter() {
+                            let el = s.extrude(env, l, Polarity::Pos, at)?;
+                            s.escapes(&el, at)?;
+                            extruded.push(el);
                         }
-                        (false, _) => {
-                            let n = twin(v);
-                            keep(self, &n);
-                            self.track(v);
-                            self.track(&n);
-                            let (lower, upper) = (v.cell_lower(), v.cell_above());
-                            let link_upper = |s: &mut Self| -> Result<()> {
-                                s.write(v, Kept::Upper(Type::TVar(n.clone())));
-                                s.sent(&n, v);
-                                let mut extruded: SmallVec<[Type; 1]> =
-                                    SmallVec::with_capacity(lower.len());
-                                for l in lower.iter() {
-                                    let el = s.extrude(env, l, Polarity::Pos, at)?;
-                                    s.escapes(&el, at)?;
-                                    extruded.push(el);
-                                }
-                                n.with_cell(|c| c.write().lower = extruded);
-                                Ok(())
-                            };
-                            let link_lower = |s: &mut Self| -> Result<()> {
-                                let made = if v.is_frozen() {
-                                    v.check_frozen_write(None);
-                                    false
-                                } else {
-                                    v.with_cell(|cell| {
-                                        let mut c = cell.write();
-                                        let made = crate::typ::tvar::decided(&c)
-                                            && !crate::typ::tvar::earlier_task(&c)
-                                            && !s.keeps(&c);
-                                        if made {
-                                            c.lower.push(Type::TVar(n.clone()))
-                                        }
-                                        made
-                                    })
-                                };
+                        n.with_cell(|c| c.write().lower = extruded);
+                        Ok(())
+                    };
+                    let link_lower = |s: &mut Self| -> Result<()> {
+                        let made = if v.is_frozen() {
+                            v.check_frozen_write(None);
+                            false
+                        } else {
+                            v.with_cell(|cell| {
+                                let mut c = cell.write();
+                                let made = crate::typ::tvar::decided(&c)
+                                    && !crate::typ::tvar::earlier_task(&c)
+                                    && !s.keeps(&c);
                                 if made {
-                                    s.note(v, Added::Lower)
+                                    c.lower.push(Type::TVar(n.clone()))
                                 }
-                                s.sent(v, &n);
-                                let mut extruded: SmallVec<[Type; 1]> =
-                                    SmallVec::with_capacity(upper.len());
-                                for u in upper.iter() {
-                                    let eu = s.extrude(env, u, Polarity::Neg, at)?;
-                                    s.escapes(&eu, at)?;
-                                    extruded.push(eu);
-                                }
-                                for u in extruded.iter() {
-                                    if let Type::TVar(u) = u
-                                        && !u.is_bound()
-                                    {
-                                        s.sent(u, &n)
-                                    }
-                                }
-                                n.with_cell(|c| c.write().above.set([], extruded));
-                                Ok(())
-                            };
-                            match pol {
-                                Polarity::Pos => link_upper(self)?,
-                                Polarity::Neg => link_lower(self)?,
-                                Polarity::Inv => {
-                                    link_upper(self)?;
-                                    link_lower(self)?;
-                                }
+                                made
+                            })
+                        };
+                        if made {
+                            s.note(v, Added::Lower)
+                        }
+                        s.sent(v, &n);
+                        let mut extruded: SmallVec<[Type; 1]> =
+                            SmallVec::with_capacity(upper.len());
+                        for u in upper.iter() {
+                            let eu = s.extrude(env, u, Polarity::Neg, at)?;
+                            s.escapes(&eu, at)?;
+                            extruded.push(eu);
+                        }
+                        for u in extruded.iter() {
+                            if let Type::TVar(u) = u
+                                && !u.is_bound()
+                            {
+                                s.sent(u, &n)
                             }
-                            Ok(Type::TVar(n))
+                        }
+                        n.with_cell(|c| c.write().above.set([], extruded));
+                        Ok(())
+                    };
+                    match pol {
+                        Polarity::Pos => link_upper(self)?,
+                        Polarity::Neg => link_lower(self)?,
+                        Polarity::Inv => {
+                            link_upper(self)?;
+                            link_lower(self)?;
                         }
                     }
+                    Ok(Type::TVar(n))
                 }
                 Type::Fn(ft) => {
                     // a default's type is passed out of the function, as its
@@ -571,7 +576,6 @@ impl Solving {
         let open = |v: &TVar| {
             !quantified(v)
                 || self.closing.as_ref().is_some_and(|c| c.contains(&v.cell_addr()))
-                || v.is_rigid()
                 || (!v.name.starts_with('_') && !copied(v))
                 || barred.contains(&v.cell_addr())
                 || uses(v).iter().any(|(u, met, _)| !closed_proj(u, *met))

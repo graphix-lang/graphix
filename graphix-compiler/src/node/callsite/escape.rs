@@ -1,10 +1,9 @@
 use crate::{
     LambdaId,
     stack::ensure_sufficient,
-    typ::{TVar, Type, tvar::Level},
+    typ::{RigidGroupId, TVar, Type, tvar::Level},
 };
 use ahash::{AHashMap, AHashSet};
-use arcstr::ArcStr;
 use nohash::IntMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -60,6 +59,47 @@ impl Reach {
             t => {
                 let mut stop = false;
                 t.for_each_child(&mut |c| stop = stop || self.go(c, cut, f));
+                stop
+            }
+        })
+    }
+
+    /// Walk `t` through bindings, lower bounds, upper bounds, and children,
+    /// returning true if any `Type::Rigid(r)` of `group_id` is reached.
+    fn reaches_rigid(&mut self, t: &Type, group_id: RigidGroupId) -> bool {
+        walk_step();
+        ensure_sufficient(|| match t {
+            Type::Rigid(r) => {
+                if r.group_id() == group_id {
+                    return true;
+                }
+                if !self.seen.insert(r.slot_addr()) {
+                    return false;
+                }
+                r.bounds()
+                    .iter()
+                    .chain(r.lower().iter())
+                    .any(|t| self.reaches_rigid(t, group_id))
+            }
+            Type::TVar(tv) => {
+                if !self.seen.insert(tv.cell_addr()) {
+                    return false;
+                }
+                match tv.binding() {
+                    Some(b) => self.reaches_rigid(&b, group_id),
+                    None => {
+                        let (lower, cons) = (tv.cell_lower(), tv.cell_above());
+                        lower
+                            .iter()
+                            .chain(cons.iter())
+                            .any(|t| self.reaches_rigid(t, group_id))
+                    }
+                }
+            }
+            t if t.shared_identity().is_some_and(|n| !self.seen.insert(n)) => false,
+            t => {
+                let mut stop = false;
+                t.for_each_child(&mut |c| stop = stop || self.reaches_rigid(c, group_id));
                 stop
             }
         })
@@ -346,15 +386,10 @@ fn union(sets: &mut Interned<u32>, parts: &[Ans], bound: &[u32]) -> Option<Ans> 
     }
 }
 
-/// The first of the `quantified` cells (name, cell address) that a
-/// variable of `value`'s environment reaches, with that variable: a
-/// cell at the top level or another definition's, never one the
-/// lambdas `value` holds own nor a quantifier under a function type in
-/// `value` that binds it. Such a value is not general in that cell.
-pub(crate) fn carried_out(
-    quantified: &[(ArcStr, usize)],
-    value: &Type,
-) -> Option<(ArcStr, TVar)> {
+/// Whether any variable of `value`'s environment (a foreign cell at top level
+/// or another definition's, not owned by `value` nor quantified under a
+/// function type in `value`) reaches any rigid variable of `group_id`.
+pub(crate) fn carried_out(group_id: RigidGroupId, value: &Type) -> Option<TVar> {
     let own: SmallVec<[LambdaId; 2]> = match value.deref_cloned() {
         Some(Type::Fn(ref aft)) => aft.lambda_ids.own().into_iter().collect(),
         _ => SmallVec::new(),
@@ -391,14 +426,7 @@ pub(crate) fn carried_out(
             index.get(&tv.cell_addr()).is_none_or(|i| free.binary_search(i).is_ok())
         });
     }
-    // what an earlier variable's walk met reaches none of the cells
+    // what an earlier variable's walk met reaches none of the rigids
     let mut reach = Reach::default();
-    foreign.into_iter().find_map(|tv| {
-        let mut reached = None;
-        reach.go(&Type::TVar(tv.clone()), &mut |_| false, &mut |c| {
-            reached = quantified.iter().find(|(_, a)| *a == c.cell_addr());
-            reached.is_some()
-        });
-        reached.map(|(q, _)| (q.clone(), tv))
-    })
+    foreign.into_iter().find(|tv| reach.reaches_rigid(&Type::TVar(tv.clone()), group_id))
 }

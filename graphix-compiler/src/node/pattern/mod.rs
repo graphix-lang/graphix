@@ -663,6 +663,8 @@ impl PatternNode {
             | Type::Primitive(_)
             | Type::Set(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_)
             | Type::Error(_)
             | Type::Array(_)

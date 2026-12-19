@@ -16,7 +16,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, FnType, Mutability, Type, TypeDefId, bounds,
-        tvar::{AtLevel, Level, RigidGate, TVar, current_level},
+        tvar::{AtLevel, Level, current_level},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -72,10 +72,12 @@ fn has_open_in_data(t: &Type) -> bool {
                     None => true,
                 }
             }
+            Type::Rigid(_) => true,
             Type::Fn(_)
             | Type::Any
             | Type::Bottom
             | Type::Param(_)
+            | Type::Local(_)
             | Type::Hole
             | Type::Bound(_)
             | Type::Primitive(_) => false,
@@ -96,36 +98,28 @@ fn has_open_in_data(t: &Type) -> bool {
     go(t, &mut LPooled::take())
 }
 
-fn open_rigid_gates(t: &Type, gates: &mut Vec<RigidGate>) {
-    let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    t.reached_cells(&mut cells);
-    for tv in cells.values() {
-        if !tv.is_bound() {
-            gates.push(tv.open_rigid());
-        }
-    }
-}
-
 fn types_subtyped_strict(env: &Env, sup: &Type, sub: &Type, rigid_sub: bool) -> bool {
     let sup_snap = sup.snapshot();
     let sub_snap = sub.snapshot();
     if has_open_in_data(&sup_snap) || has_open_in_data(&sub_snap) {
         return false;
     }
-    let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
-    open_rigid_gates(&sup_snap, &mut gates);
-    if rigid_sub {
-        open_rigid_gates(&sub_snap, &mut gates);
-    }
+    let (sup_snap, sub_snap) = if rigid_sub {
+        let (mut ts, _) = Type::skolemize_open_slice(&[&sup_snap, &sub_snap], Level::TOP);
+        let sub_s = ts.pop().unwrap();
+        let sup_s = ts.pop().unwrap();
+        (sup_s, sub_s)
+    } else {
+        (sup_snap.skolemize_open(Level::TOP).0, sub_snap)
+    };
     let _level = AtLevel::enter(Level::TOP);
     let check = bounds::Check::begin();
     sup_snap.check_contains(env, &sub_snap).and_then(|()| check.end(env)).is_ok()
 }
 
 fn admits_fn(env: &Env, expected_ft: &FnType, lb: &LambdaDef) -> bool {
-    let expected = Type::Fn(Gc::new(expected_ft.clone())).snapshot();
-    let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
-    open_rigid_gates(&expected, &mut gates);
+    let (expected, _) =
+        Type::Fn(Gc::new(expected_ft.clone())).snapshot().skolemize_open(Level::TOP);
     let _level = AtLevel::enter(Level::TOP);
     let check = bounds::Check::begin();
     let inst = lb.typ.instantiate(current_level());
@@ -141,7 +135,12 @@ fn peel_src_members(env: &Env, src: &Type, out: &mut Vec<Type>) -> bool {
     fn go(env: &Env, t: &Type, seen: &mut AHashSet<RefKey>, out: &mut Vec<Type>) -> bool {
         ensure_sufficient(|| match t {
             Type::Any => true,
-            Type::Bottom | Type::Param(_) | Type::Hole | Type::Bound(_) => false,
+            Type::Bottom
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
+            | Type::Hole
+            | Type::Bound(_) => false,
             Type::TVar(tv) => tv.binding().is_some_and(|b| go(env, &b, seen, out)),
             Type::App(c, a) => app_filled(c, a).is_some_and(|f| go(env, &f, seen, out)),
             Type::Ref(tr) => {
@@ -369,7 +368,12 @@ fn admits_inner(
 ) -> bool {
     match target {
         Type::Any => true,
-        Type::Bottom | Type::Param(_) | Type::Hole | Type::Bound(_) => false,
+        Type::Bottom
+        | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Local(_)
+        | Type::Hole
+        | Type::Bound(_) => false,
         Type::TVar(tv) => {
             tv.binding().is_some_and(|t| admits_int(env, hist, &t, v, src, src_id))
         }

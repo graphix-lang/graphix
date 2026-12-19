@@ -875,8 +875,13 @@ fn ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts() {
         params: GcSlice::from_iter([parsed(&env, "string"), parsed(&env, "i64")]),
     };
     assert!(tree.ref_over_any(&env, &Type::Any));
-    let tv = TVar::empty_named(literal!("a"));
-    let _rg = tv.open_rigid();
-    tv.add_cell_constraint(parsed(&env, "(Any, i64)"));
-    assert!(parsed(&env, "(&mut i64, i64)").ref_over_any(&env, &Type::TVar(tv)));
+    let rigid = Type::Rigid(crate::typ::RigidRef::single(
+        literal!("a"),
+        [parsed(&env, "(Any, i64)")],
+        [],
+        crate::typ::tvar::Level::TOP,
+        false,
+        0,
+    ));
+    assert!(parsed(&env, "(&mut i64, i64)").ref_over_any(&env, &rigid));
 }

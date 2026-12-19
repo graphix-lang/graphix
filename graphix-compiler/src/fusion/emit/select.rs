@@ -2429,6 +2429,8 @@ fn unique_variant_payloads<'a>(
             | Type::Ref(_)
             | Type::Set(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_)
             | Type::Array(_)
             | Type::List(_)

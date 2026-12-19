@@ -634,17 +634,15 @@ fn claim_at_same_or_deeper_level_avoids_write_lock() {
 #[test]
 fn undeclared_bound_uses_written_form_and_skips_self_reaching_conjunct() {
     let env = Env::default();
-    let a = TVar::empty_named(literal!("a"));
-    let d = TVar::empty_named(literal!("d"));
-    a.add_cell_constraint(Type::Any);
-    d.add_cell_constraint(Type::Any);
-    let _ga = a.open_rigid();
-    let _gd = d.open_rigid();
+    let a =
+        crate::typ::RigidRef::single(literal!("a"), [Type::Any], [], Level::TOP, true, 0);
+    let d =
+        crate::typ::RigidRef::single(literal!("d"), [Type::Any], [], Level::TOP, true, 0);
     let _decl = Declaring::enter([a.clone(), d.clone()]);
 
     let b = TVar::empty_named(literal!("b"));
-    b.add_cell_constraint(array_of(&d));
-    let err = Type::TVar(b).check_contains(&env, &Type::TVar(a.clone())).unwrap_err();
+    b.add_cell_constraint(Type::Array(Gc::new(Type::Rigid(d))));
+    let err = Type::TVar(b).check_contains(&env, &Type::Rigid(a.clone())).unwrap_err();
     let msg = format!("{err}");
     let note = msg.split_once(": the body needs").expect("note present").1;
     assert_eq!(
@@ -654,8 +652,8 @@ fn undeclared_bound_uses_written_form_and_skips_self_reaching_conjunct() {
     );
 
     let b_self = TVar::empty_named(literal!("b"));
-    b_self.add_cell_constraint(array_of(&a));
-    let err = Type::TVar(b_self).check_contains(&env, &Type::TVar(a)).unwrap_err();
+    b_self.add_cell_constraint(Type::Array(Gc::new(Type::Rigid(a.clone()))));
+    let err = Type::TVar(b_self).check_contains(&env, &Type::Rigid(a)).unwrap_err();
     let msg = format!("{err}");
     assert!(!msg.contains("the body needs"), "{msg}");
     assert!(!msg.contains("write 'a: Array<'a>"), "{msg}");
@@ -664,10 +662,8 @@ fn undeclared_bound_uses_written_form_and_skips_self_reaching_conjunct() {
 #[test]
 fn undeclared_bound_for_lowered_trait_param_names_parameter() {
     let env = Env::default();
-    let s = TVar::empty_named(literal!("#s"));
     let show = Type::Primitive(netidx_value::Typ::number());
-    s.add_cell_constraint(show);
-    let _gs = s.open_rigid();
+    let s = crate::typ::RigidRef::single(literal!("#s"), [show], [], Level::TOP, true, 0);
     let _decl = Declaring::enter([s.clone()]);
     let tag_j = Type::Variant(literal!("J"), GcSlice::from_iter([]), Default::default());
     let note = s.undeclared_bound(&env, &[&tag_j]);
@@ -677,7 +673,8 @@ fn undeclared_bound_for_lowered_trait_param_names_parameter() {
              'a: Number + `J |s: 'a|"
     );
 
-    let existing_a = TVar::empty_named(literal!("a"));
+    let existing_a =
+        crate::typ::RigidRef::single(literal!("a"), [], [], Level::TOP, true, 0);
     let _decl2 = Declaring::enter([existing_a]);
     let note2 = s.undeclared_bound(&env, &[&tag_j]);
     assert_eq!(
@@ -690,15 +687,14 @@ fn undeclared_bound_for_lowered_trait_param_names_parameter() {
 #[test]
 fn declared_variable_keeps_its_name_while_callees_copy_numbers_apart() {
     let env = Env::default();
-    let prog_a = TVar::empty_named(literal!("a"));
-    prog_a.add_cell_constraint(Type::Any);
-    let _gp = prog_a.open_rigid();
+    let prog_a =
+        crate::typ::RigidRef::single(literal!("a"), [Type::Any], [], Level::TOP, true, 0);
     let _decl = Declaring::enter([prog_a.clone()]);
 
     let callee_a = TVar::empty_named(literal!("a"));
     callee_a.add_cell_constraint(Type::Primitive(netidx_value::Typ::number()));
     let err = Type::TVar(callee_a)
-        .check_contains(&env, &Type::TVar(prog_a.clone()))
+        .check_contains(&env, &Type::Rigid(prog_a.clone()))
         .unwrap_err();
     assert_eq!(
         format!("{err}"),
@@ -710,7 +706,7 @@ fn declared_variable_keeps_its_name_while_callees_copy_numbers_apart() {
     let _check = crate::typ::bounds::Check::begin();
     let disc_a = TVar::empty_named(literal!("a"));
     disc_a.add_cell_constraint(Type::Bound(Bound::Discernible));
-    let err = Type::TVar(disc_a).check_contains(&env, &Type::TVar(prog_a)).unwrap_err();
+    let err = Type::TVar(disc_a).check_contains(&env, &Type::Rigid(prog_a)).unwrap_err();
     let msg = format!("{err}");
     assert!(msg.contains("the body needs 'a within Discernible"), "{msg}");
     assert!(!msg.contains("'a1: unbound within Any"), "{msg}");

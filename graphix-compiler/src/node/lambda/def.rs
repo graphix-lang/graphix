@@ -11,7 +11,9 @@ use crate::{
     image::ImageDecoder,
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
-    typ::{FnType, TVar, Type, tvar::Level},
+    typ::{
+        FnType, RigidGroupId, TVar, Type, rigid::unskolemize_reachable_cells, tvar::Level,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
@@ -149,12 +151,16 @@ impl Drop for BodyShared {
 /// nested fn type's own quantifiers are its own) is the innermost such
 /// definition's; any other is the written type's own (`Level::Written`).
 pub(crate) fn body_annotation(ctx: &CompileCtx, t: &Type, scope: &ModPath) -> Type {
-    let mut names: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut names: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     enclosing_tvars(ctx, &mut names);
     let enclosing: LPooled<AHashSet<ArcStr>> = names.keys().cloned().collect();
-    let t = t.scope_refs_named(scope, &mut names);
-    for (_, tv) in names.iter().filter(|(name, _)| !enclosing.contains(*name)) {
-        tv.own_written()
+    let t = t.scope_refs_scoped(scope, &mut names);
+    for (name, ty) in names.iter() {
+        if !enclosing.contains(name)
+            && let Type::TVar(tv) = ty
+        {
+            tv.own_written()
+        }
     }
     t
 }
@@ -163,43 +169,37 @@ pub(crate) fn body_annotation(ctx: &CompileCtx, t: &Type, scope: &ModPath) -> Ty
 /// by name, the innermost's where two share one ([`Around::declared`]).
 pub(in crate::node) fn enclosing_tvars(
     ctx: &CompileCtx,
-    known: &mut AHashMap<ArcStr, TVar>,
+    known: &mut AHashMap<ArcStr, Type>,
 ) {
     if let Some(body) = &ctx.body {
-        for tv in body.around.declared.iter().rev() {
-            known.entry(tv.name.clone()).or_insert_with(|| tv.clone());
+        for (name, ty) in body.around.declared.iter().rev() {
+            known.entry(name.clone()).or_insert_with(|| ty.clone());
         }
     }
 }
 
-/// The variables the signature `def` writes ([`FnType::written_tvars`]),
-/// as a body compiled under it names them: the definition's own cells,
-/// or, through `known` (an instance's map of its definition's cells), the
-/// instance's copies. One the definition holds bound to a type (a lambda
-/// no binding names is its one instance) is a cell of its name bound to
-/// that type as the instance holds it, so the name never reaches a
-/// variable a definition further out declares alike.
+/// The variables the signature `def` writes ([`FnType::written_vars`]),
+/// as a body compiled under it names them: the definition's own types
+/// (including `Type::Rigid` during its check), or, through `known` (an
+/// instance's map of its definition's cells), the instance's copies.
 pub(super) fn written_tvars(
     def: &FnType,
     known: Option<&AHashMap<usize, TVar>>,
-) -> LPooled<Vec<TVar>> {
-    let held = |tv: TVar| match known {
-        None => tv,
-        Some(known) => match &Type::TVar(tv.clone()).rename_with(known) {
-            Type::TVar(tv) => tv.clone(),
-            t => TVar::named(tv.name.clone(), t.clone()),
-        },
+) -> LPooled<Vec<(ArcStr, Type)>> {
+    let held = |ty: Type| match known {
+        None => ty,
+        Some(known) => ty.rename_with(known),
     };
-    def.written_tvars().drain(..).map(|(_, tv)| held(tv)).collect()
+    def.written_vars().drain(..).map(|(n, ty)| (n, held(ty))).collect()
 }
 
 /// What a body takes from the definitions lexically around it, innermost
 /// last.
 #[derive(Debug, Clone)]
 pub struct Around {
-    /// The variables their signatures write, each the cell this compile
-    /// holds for it.
-    pub declared: Arc<[TVar]>,
+    /// The variables their signatures write, each `(name, type)` this compile
+    /// holds for it (`Type::Rigid` during a definition's check).
+    pub declared: Arc<[(ArcStr, Type)]>,
     /// The types of their instances, which a run-time bind's kernels are
     /// kept by ([`crate::fusion::BoundKey`]).
     pub instances: Arc<[Gc<FnType>]>,
@@ -208,6 +208,40 @@ pub struct Around {
 impl Around {
     pub(super) fn nothing() -> Self {
         Self { declared: Arc::from_iter([]), instances: Arc::from_iter([]) }
+    }
+
+    pub(super) fn unskolemized(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) -> Option<Self> {
+        let mut changed = false;
+        let declared: SmallVec<[(ArcStr, Type); 4]> = self
+            .declared
+            .iter()
+            .map(|(n, t)| match t.unskolemize(group_id, replacement) {
+                Some(u) => {
+                    changed = true;
+                    (n.clone(), u)
+                }
+                None => (n.clone(), t.clone()),
+            })
+            .collect();
+        let instances: SmallVec<[Gc<FnType>; 2]> = self
+            .instances
+            .iter()
+            .map(|ft| match ft.unskolemize(group_id, replacement) {
+                Some(u) => {
+                    changed = true;
+                    Gc::new(u)
+                }
+                None => ft.clone(),
+            })
+            .collect();
+        changed.then(|| Self {
+            declared: Arc::from_iter(declared),
+            instances: Arc::from_iter(instances),
+        })
     }
 }
 
@@ -735,6 +769,182 @@ impl LambdaDef {
         }
     }
 
+    /// Unskolemize every `held` nested definition (and its captured binds)
+    /// reachable from `self.shared` so no `Type::Rigid` of `group_id` survives
+    /// into runtime state or a program image.
+    pub(super) fn unskolemize_held(
+        &self,
+        ctx: &mut CompileCtx,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) {
+        let mut held_ids: SmallVec<[LambdaId; 4]> = SmallVec::new();
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: LPooled<Vec<BodyShare>> = LPooled::take();
+        work.push(self.shared.get().clone());
+        while let Some(share) = work.pop() {
+            if !seen.insert(SArc::as_ptr(&share) as usize) {
+                continue;
+            }
+            let mut l = share.lock();
+            if let Some(held) = &mut l.held {
+                for b in held.binds.iter_mut() {
+                    unskolemize_reachable_cells(&[&b.typ], &[], group_id, replacement);
+                    if let Some(t) = b.typ.unskolemize(group_id, replacement) {
+                        *b = Arc::new(Bind { typ: t, ..(**b).clone() });
+                    }
+                }
+                held_ids.push(held.id);
+            }
+            work.extend(l.literals.values().cloned());
+        }
+        for hid in held_ids.iter().copied() {
+            let rebuilt = {
+                let Some(inner) =
+                    ctx.lambda_defs.get(&hid).and_then(|v| v.downcast_ref::<LambdaDef>())
+                else {
+                    continue;
+                };
+                let ty = Type::Fn(inner.typ.clone());
+                unskolemize_reachable_cells(&[&ty], &[], group_id, replacement);
+                let new_typ = inner.typ.unskolemize(group_id, replacement).map(Gc::new);
+                let new_table = inner.table.get().and_then(|ts| {
+                    ts.table.unskolemized(group_id, replacement).map(|t| {
+                        let dt = DefTables::default();
+                        dt.set(super::table::Tables {
+                            table: SArc::new(t),
+                            outer: ts.outer.clone(),
+                        });
+                        SArc::new(dt)
+                    })
+                });
+                let new_enclosing = match &inner.origin {
+                    DefOrigin::Source { data, .. } => data
+                        .get()
+                        .and_then(|d| d.enclosing.unskolemized(group_id, replacement)),
+                    DefOrigin::Runtime(_) => None,
+                };
+                let new_argspec = {
+                    let mut changed = false;
+                    let out: SmallVec<[Arg; 4]> = inner
+                        .argspec
+                        .iter()
+                        .map(|a| {
+                            match a
+                                .constraint
+                                .as_ref()
+                                .and_then(|c| c.unskolemize(group_id, replacement))
+                            {
+                                Some(u) => {
+                                    changed = true;
+                                    Arg { constraint: Some(u), ..a.clone() }
+                                }
+                                None => a.clone(),
+                            }
+                        })
+                        .collect();
+                    changed.then(|| Arc::from_iter(out))
+                };
+                if new_typ.is_none()
+                    && new_table.is_none()
+                    && new_enclosing.is_none()
+                    && new_argspec.is_none()
+                {
+                    continue;
+                }
+                let DefOrigin::Source { flags, data, .. } = &inner.origin else {
+                    continue;
+                };
+                let Some(src) = data.get() else { continue };
+                let enclosing = new_enclosing.unwrap_or_else(|| src.enclosing.clone());
+                LambdaDef::of_source(
+                    inner.id,
+                    inner.env.clone(),
+                    inner.scope.clone(),
+                    new_argspec.unwrap_or_else(|| inner.argspec.clone()),
+                    new_typ.unwrap_or_else(|| inner.typ.clone()),
+                    new_table.unwrap_or_else(|| inner.table.clone()),
+                    inner.shared.get().clone(),
+                    *inner.facts.lock(),
+                    inner.param_calls.lock().clone(),
+                    *inner.recursion.lock(),
+                    inner.source,
+                    inner.level,
+                    src.body.clone(),
+                    *flags,
+                    src.spec.clone(),
+                    enclosing,
+                )
+            };
+            let wrapped = ctx.registry.lambdawrap.wrap(rebuilt);
+            ctx.lambda_defs.insert(hid, wrapped);
+        }
+        let mut updated_calls: SmallVec<[(LambdaId, crate::UnresolvedTraitCalls); 2]> =
+            SmallVec::new();
+        {
+            let calls = ctx.unresolved_trait_calls.lock();
+            for id in std::iter::once(self.id).chain(held_ids.iter().copied()) {
+                let Some(utc) = calls.get(&id) else { continue };
+                let mut changed = false;
+                let items = utc
+                    .0
+                    .iter()
+                    .map(|(m, ty)| {
+                        let new_ty = ty.as_ref().map(|t| {
+                            match t.unskolemize(group_id, replacement) {
+                                Some(u) => {
+                                    changed = true;
+                                    u
+                                }
+                                None => t.clone(),
+                            }
+                        });
+                        (*m, new_ty)
+                    })
+                    .collect();
+                if changed {
+                    updated_calls.push((id, crate::UnresolvedTraitCalls(items)));
+                }
+            }
+        }
+        if !updated_calls.is_empty() {
+            let mut calls = ctx.unresolved_trait_calls.lock();
+            for (id, utc) in updated_calls {
+                calls.insert(id, utc);
+            }
+        }
+        for p in ctx.pending_names.iter_mut() {
+            match p {
+                crate::Pending::Name(tr, _) => {
+                    let mut changed = false;
+                    let params: SmallVec<[Type; 4]> = tr
+                        .params
+                        .iter()
+                        .map(|t| match t.unskolemize(group_id, replacement) {
+                            Some(u) => {
+                                changed = true;
+                                u
+                            }
+                            None => t.clone(),
+                        })
+                        .collect();
+                    if changed {
+                        *tr = tr.with_params(crate::GcSlice::from_iter(params));
+                    }
+                }
+                crate::Pending::Body(t, _)
+                | crate::Pending::Written(t, _)
+                | crate::Pending::Raise { raised: t, .. }
+                | crate::Pending::SilentCatch { binder: t, .. } => {
+                    if let Some(u) = t.unskolemize(group_id, replacement) {
+                        *t = u;
+                    }
+                }
+                crate::Pending::Typedef(..) => (),
+            }
+        }
+    }
+
     /// Build an instance of this definition at a call site (or definition check).
     pub(crate) fn instantiate(
         &self,
@@ -770,6 +980,12 @@ impl LambdaDef {
                 env
             }
         };
+        let def_typ = match mode {
+            BindMode::Definition => {
+                ctx.rec_defs.get(&self.id).cloned().unwrap_or_else(|| self.typ.clone())
+            }
+            _ => self.typ.clone(),
+        };
         // the definition's names, the call site's handlers
         let scope =
             Scope { dynamic: scope.dynamic.clone(), lexical, load: env.load.clone() };
@@ -787,7 +1003,7 @@ impl LambdaDef {
                 };
                 let outer = ctx.body.replace(compiling);
                 let instance =
-                    instantiate(ctx, mode, &self.typ, &self.table, |ctx, typ, typing| {
+                    instantiate(ctx, mode, &def_typ, &self.table, |ctx, typ, typing| {
                         GXLambda::new(
                             ctx,
                             *flags,
@@ -807,7 +1023,7 @@ impl LambdaDef {
             DefBody::Collection(intrinsic) => {
                 let prototype =
                     *self.shared.get().lock().prototype.get_or_insert_with(ExprId::new);
-                instantiate(ctx, mode, &self.typ, &self.table, |ctx, typ, typing| {
+                instantiate(ctx, mode, &def_typ, &self.table, |ctx, typ, typing| {
                     GXLambda::new_collection(
                         ctx,
                         self.id,
@@ -829,12 +1045,12 @@ impl LambdaDef {
                     None if ctx.env.ide.is_lsp() => UnknownBuiltIn::init as _,
                     None => bail!("unknown builtin function {name}"),
                 };
-                let typ = instance_type(ctx, mode, &self.typ)?;
+                let typ = instance_type(ctx, mode, &def_typ)?;
                 let resolved = match mode {
                     BindMode::Definition => None,
                     BindMode::Static { .. } | BindMode::Dynamic(..) => Some(&*typ),
                 };
-                let apply = init(ctx, &self.typ, resolved, &scope, args, tid)?;
+                let apply = init(ctx, &def_typ, resolved, &scope, args, tid)?;
                 let builtin = BuiltInLambda::with(typ, name.clone(), apply);
                 Ok(Box::new(builtin) as Box<_>)
             }

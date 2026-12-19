@@ -1,12 +1,15 @@
 use super::{
-    ShortName, TVar, generated,
+    PRINTING_CELLS, ShortName, TVar, generated,
     task::{ChainEnds, CopyMemo, Forwards, Lowered},
 };
 use crate::{
     Gc,
     env::Env,
     stack::ensure_sufficient,
-    typ::{FnType, PRINT_FLAGS, PrintFlag, Type, node_addr},
+    typ::{
+        FnType, PRINT_FLAGS, PrintFlag, RigidRef, Type, node_addr,
+        setops::written_identical,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -268,17 +271,73 @@ thread_local! {
     pub(super) static DECLARED: RefCell<Declared> = RefCell::new(Declared::default());
 }
 
+/// A variable declared by a definition whose body is being checked (or a
+/// hover-resolved quantifier), stored in [`Declared`] so formatting reserves
+/// its name before numbering other cells apart.
+#[derive(Debug, Clone)]
+pub(super) enum DeclaredVar {
+    Rigid(RigidRef, Option<TVar>),
+    TVar(TVar),
+}
+
+impl DeclaredVar {
+    fn name(&self) -> &ArcStr {
+        match self {
+            Self::Rigid(r, _) => r.name(),
+            Self::TVar(tv) => &tv.name,
+        }
+    }
+
+    fn unwritten(&self) -> bool {
+        match self {
+            Self::Rigid(r, _) => r.unwritten(),
+            Self::TVar(tv) => tv.unwritten(),
+        }
+    }
+
+    fn generated(&self) -> bool {
+        match self {
+            Self::Rigid(r, _) => r.generated(),
+            Self::TVar(tv) => tv.generated(),
+        }
+    }
+
+    fn addr(&self) -> Option<usize> {
+        match self {
+            Self::Rigid(r, _) => Some(r.slot_addr()),
+            Self::TVar(tv) => tv.open_cell().map(|c| c.cell_addr()),
+        }
+    }
+
+    fn own_addr(&self) -> usize {
+        match self {
+            Self::Rigid(r, _) => r.slot_addr(),
+            Self::TVar(tv) => tv.cell_addr(),
+        }
+    }
+
+    fn alias_addrs(&self) -> SmallVec<[usize; 2]> {
+        let mut out = SmallVec::new();
+        if let Self::Rigid(_, Some(tv)) = self {
+            out.push(tv.cell_addr());
+            if let Some(end) = tv.open_cell()
+                && end.cell_addr() != tv.cell_addr()
+            {
+                out.push(end.cell_addr());
+            }
+        }
+        out
+    }
+}
+
 /// The variables the definitions whose bodies a thread checks declare,
-/// innermost first, each holding its cell rigid meanwhile: a cell merged
-/// into one (a call's result, an inferred argument) is that variable,
-/// whatever handle a message reaches it by, and prints under its name
-/// ([`printed_name`]).
+/// innermost first, so diagnostics reserve their names in [`Shown`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Declared(pub(super) Option<Arc<DeclaredFrame>>);
 
 #[derive(Debug)]
 pub(super) struct DeclaredFrame {
-    vars: SmallVec<[TVar; 2]>,
+    vars: SmallVec<[DeclaredVar; 2]>,
     outer: Declared,
 }
 
@@ -294,26 +353,8 @@ impl Declared {
         f()
     }
 
-    /// Each variable of these whose cell is the open cell `tv` stands for,
-    /// until `f` answers true; whether it did.
-    pub(super) fn each_of(&self, tv: &TVar, mut f: impl FnMut(&TVar) -> bool) -> bool {
-        let Some(mut frame) = self.0.as_deref() else { return false };
-        let Some(end) = tv.open_cell() else { return false };
-        loop {
-            for v in frame.vars.iter() {
-                if v.open_cell().is_some_and(|c| c.same_cell(&end)) && f(v) {
-                    return true;
-                }
-            }
-            match frame.outer.0.as_deref() {
-                Some(outer) => frame = outer,
-                None => return false,
-            }
-        }
-    }
-
     /// Each variable of these, innermost frame first.
-    fn for_each(&self, mut f: impl FnMut(&TVar)) {
+    fn for_each(&self, mut f: impl FnMut(&DeclaredVar)) {
         let Some(mut frame) = self.0.as_deref() else { return };
         loop {
             for v in frame.vars.iter() {
@@ -325,19 +366,6 @@ impl Declared {
             }
         }
     }
-
-    /// The name a variable of these declares the open cell `tv` stands for
-    /// by, the least where two do.
-    pub(super) fn name_of(&self, tv: &TVar) -> Option<ArcStr> {
-        let mut found: Option<ArcStr> = None;
-        self.each_of(tv, |v| {
-            if found.as_ref().is_none_or(|f| v.name < *f) {
-                found = Some(v.name.clone())
-            }
-            false
-        });
-        found
-    }
 }
 
 /// The variables a definition whose body this thread checks declares
@@ -348,8 +376,22 @@ pub struct Declaring(Declared);
 
 impl Declaring {
     #[doc(hidden)]
-    pub fn enter(vars: impl IntoIterator<Item = TVar>) -> Self {
-        let vars: SmallVec<[TVar; 2]> = vars.into_iter().collect();
+    pub fn enter(vars: impl IntoIterator<Item = RigidRef>) -> Self {
+        let vars: SmallVec<[DeclaredVar; 2]> =
+            vars.into_iter().map(|r| DeclaredVar::Rigid(r, None)).collect();
+        let outer = Declared::current();
+        match vars.is_empty() {
+            true => Self(outer),
+            false => {
+                Self::replace(Declared(Some(Arc::new(DeclaredFrame { vars, outer }))))
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn enter_with_tvars(vars: impl IntoIterator<Item = (RigidRef, TVar)>) -> Self {
+        let vars: SmallVec<[DeclaredVar; 2]> =
+            vars.into_iter().map(|(r, tv)| DeclaredVar::Rigid(r, Some(tv))).collect();
         let outer = Declared::current();
         match vars.is_empty() {
             true => Self(outer),
@@ -404,8 +446,12 @@ impl HeldQuantifiers {
     /// its handle in `held` carries when that is a declared name.
     pub fn resolving(typ: &Type, held: &[TVar]) -> (Type, Self) {
         let (typ, held) = typ.resolve_tvars_copying(held);
-        let vars: SmallVec<[TVar; 2]> =
-            held.iter().filter(|c| !c.name.starts_with('_')).cloned().collect();
+        let vars: SmallVec<[DeclaredVar; 2]> = held
+            .iter()
+            .filter(|c| !c.name.starts_with('_'))
+            .cloned()
+            .map(DeclaredVar::TVar)
+            .collect();
         let declared = match vars.is_empty() {
             true => Declared::default(),
             false => Declared(Some(Arc::new(DeclaredFrame {
@@ -496,32 +542,37 @@ impl Shown {
                 return;
             }
             self.reserved = true;
-            let mut vars: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+            let mut vars: SmallVec<[(DeclaredVar, usize); 4]> = SmallVec::new();
             d.for_each(|v| {
                 if v.unwritten() || v.generated() {
                     return;
                 }
-                let Some(open) = v.open_cell() else { return };
-                let end = open.cell_addr();
-                if deref || top.reaches_cell(end) {
+                let Some(end) = v.addr() else { return };
+                if deref
+                    || top.reaches_cell(end)
+                    || v.alias_addrs().iter().any(|&a| top.reaches_cell(a))
+                {
                     vars.push((v.clone(), end));
                 }
             });
             for (v, _) in &vars {
-                self.used.insert(v.name.clone());
+                self.used.insert(v.name().clone());
             }
             for (v, end) in vars {
                 let name = match self.declared.get(&end) {
                     Some(name) => name.clone(),
                     None => {
-                        let raw = d.name_of(&v).unwrap_or_else(|| v.name.clone());
-                        let name = self.free_name(&raw);
+                        let name = self.free_name(v.name());
                         self.declared.insert(end, name.clone());
                         self.show(end, name.clone());
                         name
                     }
                 };
-                self.show(v.cell_addr(), name);
+                self.show(v.own_addr(), name.clone());
+                for alias in v.alias_addrs() {
+                    self.declared.insert(alias, name.clone());
+                    self.show(alias, name.clone());
+                }
             }
         });
     }
@@ -642,20 +693,21 @@ impl Drop for Printing {
 /// signature does not declare, formatted lazily inside the enclosing
 /// refusal's message so cell names agree across the whole message.
 pub(in crate::typ) struct UndeclaredBound {
-    var: TVar,
+    var: RigidRef,
     own: SmallVec<[Type; 2]>,
     needs: SmallVec<[Type; 2]>,
 }
 
 impl UndeclaredBound {
-    pub(in crate::typ) fn new(var: &TVar, env: &Env, needs: &[&Type]) -> Self {
+    pub(in crate::typ) fn new(var: &RigidRef, env: &Env, needs: &[&Type]) -> Self {
         let own: SmallVec<[Type; 2]> = var
-            .cell_above()
-            .into_iter()
+            .bounds()
+            .iter()
             .filter(|own| {
                 !matches!(own, Type::Any)
                     && !needs.iter().any(|c| c.implies(env, own).unwrap_or(false))
             })
+            .cloned()
             .collect();
         let needs = needs.iter().map(|c| (*c).clone()).collect();
         Self { var: var.clone(), own, needs }
@@ -664,11 +716,10 @@ impl UndeclaredBound {
 
 impl fmt::Display for UndeclaredBound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let raw_name = self.var.declared_name().unwrap_or_else(|| self.var.name.clone());
+        let raw_name = self.var.name().clone();
         let mut written_part = |t: &Type| {
-            t.written_form(&mut |tv| {
-                let n = tv.declared_name()?;
-                (!crate::is_lowered(&n)).then(|| Type::TVar(TVar::empty_named(n)))
+            t.written_form_with(&mut |_| None, &mut |r| {
+                (!crate::is_lowered(r.name())).then(|| Type::Param(r.name().clone()))
             })
         };
         let own_written: SmallVec<[Option<Type>; 2]> =
@@ -718,7 +769,7 @@ impl fmt::Display for UndeclaredBound {
                 DECLARED.with_borrow(|d| {
                     d.for_each(|v| {
                         if !v.unwritten() {
-                            avoid.insert(v.name.clone());
+                            avoid.insert(v.name().clone());
                         }
                     })
                 });
@@ -737,8 +788,8 @@ impl fmt::Display for UndeclaredBound {
         }
         let shown = match crate::print_standing() {
             true => {
-                let _printing = Printing::enter(|| Type::TVar(self.var.clone()));
-                printed_name(&self.var)
+                let _printing = Printing::enter(|| Type::Rigid(self.var.clone()));
+                printed_rigid_name(&self.var)
             }
             false => raw_name,
         };
@@ -754,14 +805,80 @@ impl fmt::Display for UndeclaredBound {
     }
 }
 
+pub(in crate::typ) fn printed_rigid_name(r: &RigidRef) -> ArcStr {
+    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
+        return r.name().clone();
+    }
+    let addr = r.slot_addr();
+    SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
+        Some(name) => name.clone(),
+        None if r.unwritten() => r.name().clone(),
+        None => {
+            let name = match s.declared.get(&addr) {
+                Some(name) => name.clone(),
+                None => match r.generated() {
+                    true => s.next_generated(),
+                    false => s.free_name(r.name()),
+                },
+            };
+            s.show(addr, name.clone());
+            name
+        }
+    })
+}
+
+pub(in crate::typ) fn fmt_rigid(r: &RigidRef, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if !PRINT_FLAGS.get().contains(PrintFlag::DerefTVars) {
+        if r.name().as_str() == "self" {
+            return write!(f, "self");
+        }
+        if r.name().starts_with('#') {
+            let cons = r.bounds();
+            if let [c] = &cons[..] {
+                return write!(f, "{c}");
+            }
+        }
+        write!(f, "'{}", ShortName(&printed_rigid_name(r)))
+    } else {
+        let _printing = Printing::enter(|| Type::Rigid(r.clone()));
+        let addr = r.slot_addr();
+        if !PRINTING_CELLS.with_borrow_mut(|s| s.insert(addr)) {
+            return write!(f, "'{}: …", ShortName(&printed_rigid_name(r)));
+        }
+        let res = (|| {
+            let cons = r.bounds();
+            let below = r.lower();
+            let name = printed_rigid_name(r);
+            if crate::is_lowered(&name) && below.is_empty() && !cons.is_empty() {
+                for (n, c) in cons.iter().enumerate() {
+                    write!(f, "{}{c}", if n == 0 { "" } else { " + " })?;
+                }
+                return Ok(());
+            }
+            write!(f, "'{}: unbound", ShortName(&name))?;
+            let once = cons
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !cons[..*i].iter().any(|p| written_identical(p, c)));
+            for (n, (_, c)) in once.enumerate() {
+                write!(f, "{}{c}", if n == 0 { " within " } else { " & " })?;
+            }
+            for (i, t) in below.iter().enumerate() {
+                write!(f, "{}{t}", if i == 0 { " above " } else { " | " })?;
+            }
+            Ok(())
+        })();
+        PRINTING_CELLS.with_borrow_mut(|s| s.remove(&addr));
+        res
+    }
+}
+
 /// The name `tv` prints under where cells print as they stand
 /// ([`crate::print_standing`]), else its own: the one a printing signature
 /// gave the cell its header lists ([`quantifiers_apart`]), and for any
-/// other named cell, the one a definition being checked declares it by
-/// ([`TVar::declared_name`]), else its own, unless the message being
-/// printed showed another cell under it, then numbered apart, so two
-/// instances' cells of one declared or inferred variable read as two. The
-/// handles of one declared variable's open cell share its name.
+/// other named cell, its own unless the message being printed showed another
+/// cell under it, then numbered apart, so two instances' cells of one
+/// declared or inferred variable read as two.
 pub(in crate::typ) fn printed_name(tv: &TVar) -> ArcStr {
     if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
         return tv.name.clone();
@@ -771,20 +888,13 @@ pub(in crate::typ) fn printed_name(tv: &TVar) -> ArcStr {
         Some(name) => name.clone(),
         None if tv.unwritten() => tv.name.clone(),
         None => {
-            let declared = tv.declared_name();
-            let end = declared.as_ref().map(|_| tv.stands_for());
-            let name = match end.and_then(|e| s.declared.get(&e)) {
+            let end = tv.stands_for();
+            let name = match s.declared.get(&end) {
                 Some(name) => name.clone(),
-                None => {
-                    let name = match &declared {
-                        None if tv.generated() => s.next_generated(),
-                        _ => s.free_name(&declared.unwrap_or_else(|| tv.name.clone())),
-                    };
-                    if let Some(end) = end {
-                        s.declared.insert(end, name.clone());
-                    }
-                    name
-                }
+                None => match tv.generated() {
+                    true => s.next_generated(),
+                    false => s.free_name(&tv.name),
+                },
             };
             s.show(addr, name.clone());
             name

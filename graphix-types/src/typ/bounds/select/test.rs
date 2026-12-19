@@ -4,7 +4,7 @@ use crate::{
     Gc, GcSlice, LambdaId,
     env::Env,
     typ::{
-        TVar, Type,
+        RigidRef, TVar, Type,
         cast::tests::{parsed, typed},
         tvar::{AtLevel, Level},
     },
@@ -27,6 +27,17 @@ fn var_at(name: &str, depth: u32) -> (TVar, Type) {
     (tv.clone(), Type::TVar(tv))
 }
 
+fn rigid_at(name: &str, depth: u32) -> Type {
+    Type::Rigid(RigidRef::single(
+        ArcStr::from(name),
+        [],
+        [],
+        Level::Def { depth, owner: LambdaId::new() },
+        true,
+        0,
+    ))
+}
+
 fn over(env: &Env, t: &str, vars: &[(&str, &Type)]) -> Type {
     let known = vars.iter().map(|(n, t)| (ArcStr::from(*n), (*t).clone()));
     parsed(env, t).replace_tvars(&AHashMap::from_iter(known))
@@ -45,8 +56,7 @@ fn map_test_covers_map_holding_declared_tvar() {
         ("[Map<Any, 'a>, Array<'a>]", "Map<Any, 'v>", "Map<Any, 'a>"),
     ] {
         let mut s = Solving::default();
-        let (a_decl, ta) = var_at("a", 1);
-        let _gate = a_decl.open_rigid();
+        let ta = rigid_at("a", 1);
         let (arr_bind, _) = var_at("arr", 1);
         let (map_bind, _) = var_at("m", 1);
         let (_, tu) = var_at("u", 1);
@@ -89,8 +99,7 @@ fn map_test_covers_map_holding_declared_tvar() {
     // variable must still be refused.
     for bad_test in ["Map<i64, 'u>", "Map<string, i64>"] {
         let mut s = Solving::default();
-        let (a_decl, ta) = var_at("a", 1);
-        let _gate = a_decl.open_rigid();
+        let ta = rigid_at("a", 1);
         let (_, tu) = var_at("u", 1);
         let arr_pat = s
             .tested(
@@ -175,8 +184,7 @@ fn residue_with_open_cell_waits_for_fixing_before_refusal() {
 
     // A rigid variable in the residue is refused immediately without waiting.
     let mut s = Solving::default();
-    let (a, ta) = var_at("a", 1);
-    let _gate = a.open_rigid();
+    let ta = rigid_at("a", 1);
     let id = s.select(vec![tuple_arm("i64")], ArcStr::from("here"));
     let scrut = over(&env, "(i64, 'a)", &[("a", &ta)]);
     let err = s.watch(&env, &scrut, Use::Select(id)).unwrap_err().to_string();
@@ -436,8 +444,7 @@ fn nested_tuple_over_recursive_union_routes_linearly() {
     let (env, _) =
         typed(&[("T<'a>", "[(T<'a>, i64), ([T<'a>, null], string), null]")], "null");
     let mut s = Solving::default();
-    let (a_decl, ta) = var_at("a", 1);
-    let _gate = a_decl.open_rigid();
+    let ta = rigid_at("a", 1);
     let (v, _) = var_at("v", 1);
     let start = Instant::now();
     let id = s.select(
@@ -462,10 +469,8 @@ fn nested_tuple_over_recursive_union_routes_linearly() {
 fn route_memo_keeps_distinct_unbound_tvars_apart() {
     let (env, _) = typed(&[], "null");
     let mut s = Solving::default();
-    let (a, ta) = var_at("a", 1);
-    let (b, tb) = var_at("b", 1);
-    let _ga = a.open_rigid();
-    let _gb = b.open_rigid();
+    let ta = rigid_at("a", 1);
+    let tb = rigid_at("b", 1);
     let (elem, _) = var_at("elem", 1);
     let arms = vec![
         Arm {
@@ -1017,7 +1022,7 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
 #[test]
 fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
     use super::rem::Rem;
-    use crate::typ::{Bound, TVar};
+    use crate::typ::Bound;
     use arcstr::literal;
     let env = Env::default();
     let s = Solving::default();
@@ -1040,14 +1045,19 @@ fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
         "expected nested Rem::Lengths in miss {miss:?}"
     );
 
-    // NoError rigid TVar minus error stays the rigid TVar (not Any)
-    let a = TVar::empty_named(literal!("a"));
-    let _rg = a.open_rigid();
-    a.add_cell_constraint(Type::Bound(Bound::NoError));
-    let ta = Type::TVar(a.clone());
+    // NoError rigid variable minus error stays the rigid variable (not Any)
+    let a = RigidRef::single(
+        literal!("a"),
+        [Type::Bound(Bound::NoError)],
+        [],
+        Level::TOP,
+        false,
+        0,
+    );
+    let ta = Type::Rigid(a.clone());
     let rem = s.by_test_rem(&env, &Rem::Plain(ta), &parsed(&env, "error"), false);
     assert!(
-        matches!(&rem, Rem::Plain(Type::TVar(v)) if v.same_cell(&a)),
+        matches!(&rem, Rem::Plain(Type::Rigid(v)) if v.same_rigid(&a)),
         "expected 'a preserved, got {rem:?}"
     );
 }

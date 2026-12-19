@@ -1,8 +1,13 @@
 use super::{
     AbstractId, CORE_SCOPE, Copies, DefaultType, ERRCHAIN_NAME, FnArgKind, FnArgType,
-    FnType, MapType, Mutability, NameMeans, QUANTIFIED_FN, ResolvedRef, TVar, TraitId,
-    Type, TypeDefId, TypeRef, Unguarded, node_addr,
+    FnType, MapType, Mutability, NameMeans, QUANTIFIED_FN, ResolvedRef, RigidRef, TVar,
+    TraitId, Type, TypeDefId, TypeRef, Unguarded, node_addr,
 };
+
+pub(crate) enum OpenVarOwned {
+    Cell(TVar),
+    Rigid(RigidRef),
+}
 use crate::{
     AddrMap, AddrSet, Gc, GcSlice, SourcePosition,
     dbgenv::gxdbg_typeref,
@@ -142,8 +147,18 @@ impl SeedMemo {
             | Type::Any
             | Type::Primitive(_)
             | Type::Param(_)
+            | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => (true, u32::MAX),
+            Type::Rigid(r) => self.visit_node(r.slot_addr(), |memo| {
+                let (mut ok, mut low) = (true, u32::MAX);
+                for c in r.bounds().iter().chain(r.lower().iter()) {
+                    let (co, cl) = memo.visit_type(c, env);
+                    ok &= co;
+                    low = low.min(cl);
+                }
+                (ok, low)
+            }),
             Type::TVar(tv) => self.visit_node(tv.cell_addr(), |memo| {
                 let (mut ok, mut low) = (true, u32::MAX);
                 if let Some((_, cons)) = tv.frozen_parts() {
@@ -242,6 +257,8 @@ impl Type {
             | Type::Any
             | Type::Primitive(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_)
             | Type::Hole
             | Type::Bound(_) => ControlFlow::Continue(()),
@@ -291,6 +308,13 @@ impl Type {
         out: &mut AHashMap<usize, sync::Arc<ResolvedRef>>,
     ) {
         ensure_sufficient(|| match self {
+            Type::Rigid(r) => {
+                if cells.insert(r.slot_addr()) {
+                    for c in r.bounds().iter() {
+                        c.named_defs(cells, out)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 if cells.insert(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
@@ -330,6 +354,13 @@ impl Type {
     #[doc(hidden)]
     pub fn named_traits(&self, cells: &mut AddrSet, out: &mut SmallVec<[TraitId; 2]>) {
         ensure_sufficient(|| match self {
+            Type::Rigid(r) => {
+                if cells.insert(r.slot_addr()) {
+                    for c in r.bounds().iter() {
+                        c.named_traits(cells, out)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 if cells.insert(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
@@ -486,6 +517,7 @@ impl Type {
         f: &mut impl FnMut(&ArcStr, &TVar),
     ) {
         ensure_sufficient(|| match self {
+            Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
             Type::TVar(tv) => {
                 if seen.insert(tv.cell_addr())
                     && !(open_only && tv.ground_now())
@@ -512,6 +544,13 @@ impl Type {
 
     fn held_fns_seen(&self, seen: &mut AHashSet<usize>, f: &mut impl FnMut(&FnType)) {
         ensure_sufficient(|| match self {
+            Type::Rigid(r) => {
+                if seen.insert(r.slot_addr()) {
+                    for t in r.lower().iter() {
+                        t.held_fns_seen(seen, f)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 if seen.insert(tv.cell_addr()) {
                     match tv.binding() {
@@ -542,6 +581,8 @@ impl Type {
             | Type::Any
             | Type::Primitive(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_)
             | Type::Hole
             | Type::Bound(_) => None,
@@ -805,7 +846,7 @@ impl Type {
     /// tvar-free type's identity is stable, so it can key a cache.
     pub fn tvar_free(&self) -> bool {
         ensure_sufficient(|| match self {
-            Type::TVar(_) | Type::Param(_) => false,
+            Type::TVar(_) | Type::Param(_) | Type::Rigid(_) | Type::Local(_) => false,
             Type::Fn(ft) => {
                 ft.try_for_each_type(&mut |c| match c.tvar_free() {
                     true => ControlFlow::Continue(()),
@@ -1515,29 +1556,32 @@ impl Type {
         })
     }
 
-    /// The open members of the union `t` this reaches as it reaches an
-    /// open cell, where this is a predicate: a union meets one only where
-    /// each member does.
-    pub(super) fn open_members(&self, env: &Env, t: &Type) -> SmallVec<[TVar; 2]> {
+    /// The open members (cells or rigid variables) of the union `t` this
+    /// reaches, where this is a predicate: a union meets one only where each
+    /// member does.
+    pub(super) fn open_members(
+        &self,
+        env: &Env,
+        t: &Type,
+    ) -> SmallVec<[OpenVarOwned; 2]> {
         match (self, t.deref_cloned()) {
             (Type::Bound(_), Some(Type::Set(ref ms))) => {
-                ms.iter().filter_map(|m| m.open_cell(env)).collect()
+                ms.iter().filter_map(|m| m.open_var(env)).collect()
             }
             _ => SmallVec::new(),
         }
     }
 
-    /// The open cell this type is: an unbound variable, or one bound to
-    /// another type that is, through typedef names. Fills nothing.
-    pub(crate) fn open_cell(&self, env: &Env) -> Option<TVar> {
+    /// The open cell or rigid variable this type is, through bound cells and
+    /// typedef names. Fills nothing.
+    pub(crate) fn open_var(&self, env: &Env) -> Option<OpenVarOwned> {
         ensure_sufficient(|| match self {
             Self::TVar(tv) => match tv.binding() {
-                None => Some(tv.clone()),
-                Some(t) => t.open_cell(env),
+                None => Some(OpenVarOwned::Cell(tv.clone())),
+                Some(t) => t.open_var(env),
             },
-            Self::Ref(_) => {
-                self.lookup_ref_probe(env).and_then(|(_, t)| t.open_cell(env))
-            }
+            Self::Rigid(r) => Some(OpenVarOwned::Rigid(r.clone())),
+            Self::Ref(_) => self.lookup_ref_probe(env).and_then(|(_, t)| t.open_var(env)),
             _ => None,
         })
     }
@@ -1559,6 +1603,7 @@ impl Type {
                 None => f(Some(self)),
             },
             Self::Param(_) | Self::Hole | Self::Bound(_) => f(Some(self)),
+            Self::Rigid(_) | Self::Local(_) => f(None),
             Self::Bottom
             | Self::Abstract { .. }
             | Self::Any
@@ -1594,6 +1639,8 @@ impl Type {
             | Type::Fn(_)
             | Type::Set(_)
             | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
             | Type::TVar(_)
             | Type::Error(_)
             | Type::Array(_)
@@ -1872,6 +1919,17 @@ impl Type {
         self.scope_refs_int(Some(scope), &mut copies).unwrap_or_else(|| self.clone())
     }
 
+    /// [`Self::scope_refs_named`] where enclosing definitions' names may map to
+    /// immutable `Type::Rigid` or instantiated `Type`s.
+    pub fn scope_refs_scoped(
+        &self,
+        scope: &ModPath,
+        names: &mut AHashMap<ArcStr, Type>,
+    ) -> Type {
+        let mut copies = Copies::Scoped(names, LPooled::take());
+        self.scope_refs_int(Some(scope), &mut copies).unwrap_or_else(|| self.clone())
+    }
+
     /// [`Self::scope_refs_named`] where the type's names stay as they
     /// were scoped.
     pub fn named_in(&self, names: &mut AHashMap<ArcStr, TVar>) -> Type {
@@ -1897,24 +1955,31 @@ impl Type {
         copies: &mut Copies,
     ) -> Option<Type> {
         match self {
-            Type::Param(name) => Some(Type::TVar(copies.param(name))),
+            Type::Param(name) => Some(copies.param(name)),
+            Type::Rigid(_) | Type::Local(_) => None,
             Type::TVar(tv) => {
-                if let Some(copy) = copies.get(tv) {
+                if let Some(copy_t) = copies.get(tv) {
                     // a bound written at any occurrence of a name is the
                     // variable's
-                    if let Copies::Names(_, met) = copies
-                        && met.insert(tv.cell_addr())
-                        && !copy.same_cell(tv)
-                    {
-                        let cons = tv.cell_declared();
-                        for c in cons.iter() {
-                            let c = c
-                                .scope_refs_int(scope, copies)
-                                .unwrap_or_else(|| c.clone());
-                            copy.add_cell_constraint(c)
+                    if let Type::TVar(copy) = &copy_t {
+                        let met = match copies {
+                            Copies::Names(_, met) | Copies::Scoped(_, met) => Some(met),
+                            Copies::Cells(..) => None,
+                        };
+                        if let Some(met) = met
+                            && met.insert(tv.cell_addr())
+                            && !copy.same_cell(tv)
+                        {
+                            let cons = tv.cell_declared();
+                            for c in cons.iter() {
+                                let c = c
+                                    .scope_refs_int(scope, copies)
+                                    .unwrap_or_else(|| c.clone());
+                                copy.add_cell_constraint(c)
+                            }
                         }
                     }
-                    return Some(Type::TVar(copy));
+                    return Some(copy_t);
                 }
                 let (bound, cons) = match tv.frozen_parts() {
                     Some((_, cons)) => (None, SmallVec::<[Type; 1]>::from(&cons[..])),
@@ -1927,7 +1992,7 @@ impl Type {
                 };
                 let fresh = tv.fresh_copy();
                 copies.insert(tv, fresh.clone());
-                if let Copies::Names(_, met) = copies {
+                if let Copies::Names(_, met) | Copies::Scoped(_, met) = copies {
                     met.insert(tv.cell_addr());
                 }
                 if let Some(typ) = bound {

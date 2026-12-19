@@ -620,9 +620,8 @@ impl Solving {
                     return Rem::empty();
                 }
                 let keeps_var = matches!(self.expand(env, b), Type::Any)
-                    || matches!(var, Type::TVar(v) if test
-                        && v.is_rigid()
-                        && nothing(&self.less(env, true, &self.bound_of(env, v), b)));
+                    || matches!(var, Type::Rigid(v) if test
+                        && nothing(&self.less(env, true, &self.bound_of_rigid(env, v), b)));
                 match keeps_var {
                     true => Rem::within(var.clone(), r),
                     false => r,
@@ -635,6 +634,9 @@ impl Solving {
                     Rem::union(ms.iter().map(|m| self.both_rem(env, test, a, m)))
                 }
                 Type::TVar(v) => self.both_rem(env, test, a, &self.bound_of(env, v)),
+                Type::Rigid(v) => {
+                    self.both_rem(env, test, a, &self.bound_of_rigid(env, v))
+                }
                 Type::Tuple(ys) if xs.len() == ys.len() => Rem::tuple(
                     xs.iter().zip(ys.iter()).map(|(x, y)| self.both_rem(env, test, x, y)),
                 ),
@@ -646,6 +648,9 @@ impl Solving {
                     Rem::union(ms.iter().map(|m| self.both_rem(env, test, a, m)))
                 }
                 Type::TVar(v) => self.both_rem(env, test, a, &self.bound_of(env, v)),
+                Type::Rigid(v) => {
+                    self.both_rem(env, test, a, &self.bound_of_rigid(env, v))
+                }
                 Type::Variant(bname, ys, _) if name == bname && xs.len() == ys.len() => {
                     Rem::variant(
                         name.clone(),
@@ -663,6 +668,9 @@ impl Solving {
                     Rem::union(ms.iter().map(|m| self.both_rem(env, test, a, m)))
                 }
                 Type::TVar(v) => self.both_rem(env, test, a, &self.bound_of(env, v)),
+                Type::Rigid(v) => {
+                    self.both_rem(env, test, a, &self.bound_of_rigid(env, v))
+                }
                 Type::Struct(gs)
                     if fs.len() == gs.len()
                         && fs.iter().zip(gs.iter()).all(|(f, g)| f.0 == g.0) =>

@@ -359,7 +359,7 @@ fn same_definition_at_apart_params_checks_expansion() {
 
 #[test]
 fn could_match_primitive_uses_overlap_symmetrically() {
-    use crate::typ::{TVar, Type};
+    use crate::typ::Type;
     use enumflags2::BitFlags;
     use netidx_value::Typ;
 
@@ -383,9 +383,14 @@ fn could_match_primitive_uses_overlap_symmetrically() {
     assert!(ty("[Array<i64>, string]").could_match(&env, &prim(Typ::Array)).unwrap());
     assert!(!ty("[i64, string]").could_match(&env, &prim(Typ::Array)).unwrap());
 
-    let rigid = TVar::empty_generic(arcstr::literal!("a"));
-    let _gate = rigid.open_rigid();
-    let rigid_ty = Type::TVar(rigid);
+    let rigid_ty = Type::Rigid(crate::typ::RigidRef::single(
+        arcstr::literal!("a"),
+        [],
+        [],
+        crate::typ::tvar::Level::GENERIC,
+        false,
+        0,
+    ));
     assert!(rigid_ty.could_match(&env, &prim(Typ::I64)).unwrap());
     assert!(prim(Typ::I64).could_match(&env, &rigid_ty).unwrap());
 

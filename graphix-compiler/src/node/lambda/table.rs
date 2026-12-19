@@ -12,7 +12,10 @@ use crate::{
     image::{self, ImageDecoder},
     node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
-    typ::{FnType, ResolvedRef, TVar, Type, bounds, tvar::current_level},
+    typ::{
+        FnType, ResolvedRef, RigidGroupId, TVar, Type, bounds, tvar::current_level,
+        unskolemize_reachable_cells_memo,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
@@ -292,6 +295,175 @@ impl DefTable {
             t.named_defs(&mut cells, &mut defs)
         });
         self.typedefs.extend(defs.drain().map(|(_, r)| r));
+    }
+
+    /// Replace every `Type::Rigid(r)` of `group_id` inside `self` (and nested
+    /// lambda tables + reachable cells) with `Type::TVar(replacement[r.slot()])`.
+    pub(super) fn unskolemize(&mut self, group_id: RigidGroupId, replacement: &[TVar]) {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        for t in self.types.values_mut() {
+            if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+                *t = u;
+            }
+        }
+        for ft in self.ftypes.values_mut() {
+            if let Some(u) = ft.unskolemize_memo(group_id, replacement, &mut memo) {
+                *ft = Gc::new(u);
+            }
+        }
+        for ts in self.aux.values_mut() {
+            for t in ts.iter_mut() {
+                if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+                    *t = u;
+                }
+            }
+        }
+        for t in self.formals.iter_mut() {
+            if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+                *t = u;
+            }
+        }
+        for child in self.lambdas.values_mut() {
+            if let Some(u) = child.unskolemized_memo(group_id, replacement, &mut memo) {
+                *child = SArc::new(u);
+            }
+        }
+        let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
+        for pairs in self.copies.values() {
+            extra_cells.extend(pairs.iter().map(|(_, tv)| tv.clone()));
+        }
+        let fn_roots: SmallVec<[Type; 4]> =
+            self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
+        let mut root_refs: LPooled<Vec<&Type>> = LPooled::take();
+        root_refs.extend(self.rows());
+        root_refs.extend(fn_roots.iter());
+        unskolemize_reachable_cells_memo(
+            &root_refs,
+            &extra_cells,
+            group_id,
+            replacement,
+            &mut memo,
+        );
+    }
+
+    /// Copy-on-write unskolemize of an immutable `DefTable`; returns `None` if
+    /// no row, signature, or nested lambda table held `group_id`.
+    pub(super) fn unskolemized(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) -> Option<Self> {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        self.unskolemized_memo(group_id, replacement, &mut memo)
+    }
+
+    fn unskolemized_memo(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Self> {
+        let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
+        for pairs in self.copies.values() {
+            extra_cells.extend(pairs.iter().map(|(_, tv)| tv.clone()));
+        }
+        let fn_roots: SmallVec<[Type; 4]> =
+            self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
+        let mut root_refs: LPooled<Vec<&Type>> = LPooled::take();
+        root_refs.extend(self.rows());
+        root_refs.extend(fn_roots.iter());
+        unskolemize_reachable_cells_memo(
+            &root_refs,
+            &extra_cells,
+            group_id,
+            replacement,
+            memo,
+        );
+
+        let mut changed = false;
+        let types: AHashMap<ExprId, Type> = self
+            .types
+            .iter()
+            .map(|(k, t)| match t.unskolemize_memo(group_id, replacement, memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, u)
+                }
+                None => (*k, t.clone()),
+            })
+            .collect();
+        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+            .ftypes
+            .iter()
+            .map(|(k, ft)| match ft.unskolemize_memo(group_id, replacement, memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, Gc::new(u))
+                }
+                None => (*k, ft.clone()),
+            })
+            .collect();
+        let aux: AHashMap<ExprId, Box<[Type]>> = self
+            .aux
+            .iter()
+            .map(|(k, ts)| {
+                let out: Box<[Type]> = ts
+                    .iter()
+                    .map(|t| match t.unskolemize_memo(group_id, replacement, memo) {
+                        Some(u) => {
+                            changed = true;
+                            u
+                        }
+                        None => t.clone(),
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
+        let formals: Box<[Type]> = self
+            .formals
+            .iter()
+            .map(|t| match t.unskolemize_memo(group_id, replacement, memo) {
+                Some(u) => {
+                    changed = true;
+                    u
+                }
+                None => t.clone(),
+            })
+            .collect();
+        let lambdas: AHashMap<ExprId, SArc<DefTable>> = self
+            .lambdas
+            .iter()
+            .map(|(k, child)| {
+                match child.unskolemized_memo(group_id, replacement, memo) {
+                    Some(u) => {
+                        changed = true;
+                        (*k, SArc::new(u))
+                    }
+                    None => (*k, child.clone()),
+                }
+            })
+            .collect();
+        if !changed {
+            return None;
+        }
+        let mut out = DefTable::with(
+            types,
+            ftypes,
+            aux,
+            formals,
+            lambdas,
+            self.typedefs.clone(),
+            self.facts,
+            self.calls_own,
+            self.calls_captured.clone(),
+            self.captures.clone(),
+        );
+        out.defaults = self.defaults.clone();
+        out.copies = self.copies.clone();
+        out.qop_extends = self.qop_extends.clone();
+        out.ref_binds = self.ref_binds.clone();
+        Some(out)
     }
 
     /// Every type the rows `of` hold, signatures' parts included.

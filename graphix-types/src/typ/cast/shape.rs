@@ -164,7 +164,7 @@ fn any_part(
         }
         Type::TVar(tv) => match tv.binding() {
             Some(b) => any_part(&b, env, seen, found),
-            None if !tv.is_rigid() && tv.level() == crate::typ::tvar::Level::Generic => {
+            None if tv.level() == crate::typ::tvar::Level::Generic => {
                 let lowers = tv.cell_lower();
                 match lowers.as_slice() {
                     [] => false,
@@ -271,6 +271,8 @@ fn member_facts(t: &Type) -> MemberFacts {
         | Type::Set(_)
         | Type::Ref(_)
         | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Local(_)
         | Type::TVar(_)
         | Type::App(..)
         | Type::Hole
@@ -328,7 +330,7 @@ fn aligned_composite(p: &Type, m: &Type) -> bool {
 /// a non-rigid `Level::Generic` cell with non-empty lower bounds only ever
 /// holds values of its lower bounds.
 fn generic_holder_lower(tv: &TVar) -> Option<Type> {
-    if tv.is_rigid() || tv.level() != crate::typ::tvar::Level::Generic {
+    if tv.level() != crate::typ::tvar::Level::Generic {
         return None;
     }
     let lowers = tv.cell_lower();
@@ -528,7 +530,7 @@ pub(super) fn flatten_union_members(
                 Some(t) => go(&t, env, out, seen, unfolded),
                 None => None,
             },
-            Type::Any | Type::Hole => None,
+            Type::Any | Type::Hole | Type::Rigid(_) => None,
             t => {
                 out.push(t.clone());
                 Some(())
@@ -551,7 +553,7 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
         Type::TVar(_) => t.deref_cloned().and_then(owned),
         Type::App(c, a) => Type::app_filled(c, a).and_then(owned),
         Type::Ref(_) => t.lookup_ref(env).ok().and_then(owned),
-        Type::Hole | Type::Bound(_) => None,
+        Type::Rigid(_) | Type::Hole | Type::Bound(_) => None,
         t => Some(Cow::Borrowed(t)),
     })
 }
@@ -602,6 +604,35 @@ pub(super) fn uncastable_source(
         };
         if matches!(&*t_head, Type::Any | Type::Bottom | Type::Hole | Type::Bound(_)) {
             return None;
+        }
+        if let Type::Rigid(r) = src {
+            let addr = r.slot_addr();
+            if beneath.contains(&addr) {
+                return None;
+            }
+            let lowers = r.lower();
+            let mut first = None;
+            let mut any_non_bottom = false;
+            beneath.push(addr);
+            for l in lowers.iter() {
+                if matches!(rep_head(env, l).as_deref(), Some(Type::Bottom)) {
+                    continue;
+                }
+                any_non_bottom = true;
+                match uncastable_source(env, seen, beneath, target, l) {
+                    Some(bad) => {
+                        if first.is_none() {
+                            first = Some(bad);
+                        }
+                    }
+                    None => {
+                        beneath.pop();
+                        return None;
+                    }
+                }
+            }
+            beneath.pop();
+            return any_non_bottom.then_some(first).flatten();
         }
         if let Type::TVar(tv) = src {
             if let Some(b) = src.deref_cloned() {
@@ -813,15 +844,41 @@ fn open_collision(
     a: &Type,
     b: &Type,
 ) -> Option<Indiscernible> {
-    let open = |t: &Type| match t {
-        Type::TVar(tv) => tv.open_cell(),
-        _ => None,
-    };
+    enum OpenVar<'a> {
+        Cell(crate::typ::TVar),
+        Rigid(&'a crate::typ::RigidRef),
+    }
+    impl OpenVar<'_> {
+        fn addr(&self) -> usize {
+            match self {
+                Self::Cell(c) => c.cell_addr(),
+                Self::Rigid(r) => r.slot_addr(),
+            }
+        }
+        fn has_no_error(&self) -> bool {
+            match self {
+                Self::Cell(c) => c.cell_above().contains(&Type::Bound(Bound::NoError)),
+                Self::Rigid(r) => r.bounds().contains(&Type::Bound(Bound::NoError)),
+            }
+        }
+        fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
+            match self {
+                Self::Cell(c) => c.typed_bounds(env),
+                Self::Rigid(r) => r.typed_bounds(env),
+            }
+        }
+    }
+    fn open(t: &Type) -> Option<OpenVar<'_>> {
+        match t {
+            Type::TVar(tv) => tv.open_cell().map(OpenVar::Cell),
+            Type::Rigid(r) => Some(OpenVar::Rigid(r)),
+            _ => None,
+        }
+    }
     let pair = || Some(Indiscernible::Pair(a.clone(), b.clone()));
-    let mut beside = |cell: &crate::typ::TVar, t: &Type| {
+    let mut beside = |cell: &OpenVar<'_>, t: &Type| {
         // a `NoError` cell is never an error, so it shares no error's form
-        if cell.cell_above().contains(&Type::Bound(Bound::NoError)) && error_only(env, t)
-        {
+        if cell.has_no_error() && error_only(env, t) {
             return None;
         }
         let typed = cell.typed_bounds(env);
@@ -837,7 +894,7 @@ fn open_collision(
         pair()
     };
     match (open(a), open(b)) {
-        (Some(x), Some(y)) => (x.cell_addr() != y.cell_addr()).then(pair).flatten(),
+        (Some(x), Some(y)) => (x.addr() != y.addr()).then(pair).flatten(),
         (Some(x), None) => beside(&x, b),
         (None, Some(y)) => beside(&y, a),
         (None, None) => None,
@@ -850,6 +907,16 @@ impl TVar {
     /// trait) a runtime test can't see.
     pub fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
         let mut bounds = self.cell_above();
+        bounds.retain(|b| rep_head(env, b).is_some());
+        bounds
+    }
+}
+
+impl crate::typ::RigidRef {
+    /// The bounds of this rigid variable that are types, each holding every
+    /// value of it: its bounds less marker bounds (`Concrete`, a trait).
+    pub fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
+        let mut bounds: SmallVec<[Type; 1]> = self.bounds().iter().cloned().collect();
         bounds.retain(|b| rep_head(env, b).is_some());
         bounds
     }
@@ -1082,7 +1149,7 @@ struct Passes {
 /// map passes the test for any, and a reference or function the test for
 /// any other.
 fn may_pass(env: &Env, seen: &mut Passes, binds: bool, a: &Type, b: &Type) -> bool {
-    if binds && matches!(a, Type::TVar(_)) {
+    if binds && matches!(a, Type::TVar(_) | Type::Rigid(_)) {
         return true;
     }
     seen.pairs += 1;
@@ -1268,6 +1335,9 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
             if let (Type::TVar(x), Type::TVar(y)) = (a, b) {
                 return x.same_cell(y);
             }
+            if let (Type::Rigid(x), Type::Rigid(y)) = (a, b) {
+                return x.same_rigid(y);
+            }
             if let (Type::Ref(r0), Type::Ref(r1)) = (a, b)
                 && r0.same_definition(r1, env)
                 && r0.params.len() == r1.params.len()
@@ -1308,6 +1378,7 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
                 }
                 let ok = match (a, b) {
                     (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
+                    (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
                     (Type::Bottom, Type::Bottom)
                     | (Type::Any, Type::Any)
                     | (Type::Hole, Type::Hole) => true,
@@ -1418,7 +1489,7 @@ fn rep_collision(
     a: &Type,
     b: &Type,
 ) -> Option<Indiscernible> {
-    if subject == Subject::Binds && matches!(a, Type::TVar(_)) {
+    if subject == Subject::Binds && matches!(a, Type::TVar(_) | Type::Rigid(_)) {
         return None;
     }
     ensure_sufficient(|| {
@@ -1696,95 +1767,95 @@ fn rep_ambiguity(
                 return None;
             };
             let r = seen.once(crate::typ::node_addr(&head), |seen| {
-            let t = &*head;
-            let mut parts = |ts: &mut dyn Iterator<Item = &Type>| {
-                ts.map(|t| rep_ambiguity(env, seen, open, keys_only, refs, t))
-                    .find(Option::is_some)
-                    .flatten()
-            };
-            let ordered = refs && !keys_only;
-            match &t {
-                // a union with a member that is `Any`, by whatever name, is
-                // `Any`
-                Type::Set(ts)
-                    if ts.iter().any(|m| {
-                        matches!(resolved_head(env, m).as_deref(), Some(Type::Any))
-                    }) =>
-                {
-                    None
-                }
-                Type::Set(ts) => {
-                    if let Some(r) = parts(&mut ts.iter()) {
-                        return Some(r);
+                let t = &*head;
+                let mut parts = |ts: &mut dyn Iterator<Item = &Type>| {
+                    ts.map(|t| rep_ambiguity(env, seen, open, keys_only, refs, t))
+                        .find(Option::is_some)
+                        .flatten()
+                };
+                let ordered = refs && !keys_only;
+                match &t {
+                    // a union with a member that is `Any`, by whatever name, is
+                    // `Any`
+                    Type::Set(ts)
+                        if ts.iter().any(|m| {
+                            matches!(resolved_head(env, m).as_deref(), Some(Type::Any))
+                        }) =>
+                    {
+                        None
                     }
-                    if !keys_only {
-                        let mut pairs_read = false;
-                        for (i, a) in ts.iter().enumerate() {
-                            for b in &ts[i + 1..] {
-                                let mut pair_seen = RepSeen::default();
-                                let c = rep_collision(
-                                    env,
-                                    &mut pair_seen,
-                                    Subject::Beside,
-                                    open,
-                                    a,
-                                    b,
-                                );
-                                if c.is_some() {
-                                    return c;
+                    Type::Set(ts) => {
+                        if let Some(r) = parts(&mut ts.iter()) {
+                            return Some(r);
+                        }
+                        if !keys_only {
+                            let mut pairs_read = false;
+                            for (i, a) in ts.iter().enumerate() {
+                                for b in &ts[i + 1..] {
+                                    let mut pair_seen = RepSeen::default();
+                                    let c = rep_collision(
+                                        env,
+                                        &mut pair_seen,
+                                        Subject::Beside,
+                                        open,
+                                        a,
+                                        b,
+                                    );
+                                    if c.is_some() {
+                                        return c;
+                                    }
+                                    pairs_read |= pair_seen.env_read;
                                 }
-                                pairs_read |= pair_seen.env_read;
                             }
+                            seen.env_read |= pairs_read;
                         }
-                        seen.env_read |= pairs_read;
+                        None
                     }
-                    None
+                    Type::Map(m) => {
+                        let keys = match keys_only {
+                            true => rep_ambiguity(
+                                env,
+                                &mut Expanded::default(),
+                                open,
+                                false,
+                                true,
+                                &m.key,
+                            ),
+                            false => None,
+                        };
+                        keys.or_else(|| parts(&mut [&m.key, &m.value].into_iter()))
+                    }
+                    Type::Array(e) | Type::List(e) | Type::Error(e) => {
+                        parts(&mut std::iter::once(&**e))
+                    }
+                    Type::Tuple(ts) | Type::Variant(_, ts, _) => parts(&mut ts.iter()),
+                    Type::Struct(fs) => parts(&mut fs.iter().map(|(_, t, _)| t)),
+                    Type::ByRef(..) | Type::Fn(_) if ordered => {
+                        Some(Indiscernible::Unordered(t.clone()))
+                    }
+                    Type::Abstract { id, params } => {
+                        seen.env_read = true;
+                        let kind = if ordered { CoreTrait::Ord } else { CoreTrait::Eq };
+                        let rep = compared_rep(env, *id, params, kind)?;
+                        let inside = walk(seen, abstract_at(t), None, |seen| {
+                            rep_ambiguity(env, seen, open, keys_only, refs, &rep)
+                        });
+                        seen.keep(Some(Cow::Owned(rep)));
+                        let inside = inside?;
+                        let open = |t: &Type| {
+                            matches!(t, Type::Rigid(_))
+                                || matches!(t, Type::TVar(tv) if tv.open_cell().is_some())
+                        };
+                        // an unknown part is judged as it would be outside
+                        Some(match inside {
+                            Indiscernible::Pair(a, b) if open(&a) || open(&b) => {
+                                Indiscernible::Pair(a, b)
+                            }
+                            _ => Indiscernible::Abstract(t.clone(), kind),
+                        })
+                    }
+                    _ => None,
                 }
-                Type::Map(m) => {
-                    let keys = match keys_only {
-                        true => rep_ambiguity(
-                            env,
-                            &mut Expanded::default(),
-                            open,
-                            false,
-                            true,
-                            &m.key,
-                        ),
-                        false => None,
-                    };
-                    keys.or_else(|| parts(&mut [&m.key, &m.value].into_iter()))
-                }
-                Type::Array(e) | Type::List(e) | Type::Error(e) => {
-                    parts(&mut std::iter::once(&**e))
-                }
-                Type::Tuple(ts) | Type::Variant(_, ts, _) => parts(&mut ts.iter()),
-                Type::Struct(fs) => parts(&mut fs.iter().map(|(_, t, _)| t)),
-                Type::ByRef(..) | Type::Fn(_) if ordered => {
-                    Some(Indiscernible::Unordered(t.clone()))
-                }
-                Type::Abstract { id, params } => {
-                    seen.env_read = true;
-                    let kind = if ordered { CoreTrait::Ord } else { CoreTrait::Eq };
-                    let rep = compared_rep(env, *id, params, kind)?;
-                    let inside = walk(
-                        seen,
-                        abstract_at(t),
-                        None,
-                        |seen| rep_ambiguity(env, seen, open, keys_only, refs, &rep),
-                    );
-                    seen.keep(Some(Cow::Owned(rep)));
-                    let inside = inside?;
-                    let open = |t: &Type| matches!(t, Type::TVar(tv) if tv.open_cell().is_some());
-                    // an unknown part is judged as it would be outside
-                    Some(match inside {
-                        Indiscernible::Pair(a, b) if open(&a) || open(&b) => {
-                            Indiscernible::Pair(a, b)
-                        }
-                        _ => Indiscernible::Abstract(t.clone(), kind),
-                    })
-                }
-                _ => None,
-            }
             });
             seen.keep(Some(head));
             r

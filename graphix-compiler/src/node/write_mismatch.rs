@@ -193,7 +193,7 @@ impl<'a> Holders<'a> {
     /// by a definition's quantifier is never named as an outer binding's
     /// type.
     pub(crate) fn name_open(&mut self, tv: &TVar) -> Option<Type> {
-        match !tv.is_rigid() && Self::waits(tv) {
+        match Self::waits(tv) {
             true => self.name_cell(tv),
             false => None,
         }
@@ -253,9 +253,9 @@ fn contains_bound_keyword(t: &Type) -> bool {
 }
 
 /// A type writable on an outer binding that holds every instantiation of
-/// the rigid quantifier `tv`: its single writable bound, else `Any`.
-fn rigid_escape_type(env: &env::Env, tv: &TVar) -> Type {
-    Type::TVar(tv.clone())
+/// the rigid quantifier `r`: its single writable bound, else `Any`.
+fn rigid_escape_type(env: &env::Env, r: &crate::typ::RigidRef) -> Type {
+    Type::Rigid(r.clone())
         .open_bound(env)
         .filter(|b| !contains_bound_keyword(b))
         .and_then(|b| b.written_form(&mut |_| None))
@@ -415,7 +415,9 @@ pub(super) fn write_mismatch(
     let holds_fn = |t: &Type| holds_fn(t, &mut LPooled::take());
     if !infinite
         && settled.is_none()
-        && (matches!(held, Type::TVar(_)) || holds_fn(&held) || holds_fn(&written))
+        && (matches!(held, Type::TVar(_) | Type::Rigid(_))
+            || holds_fn(&held)
+            || holds_fn(&written))
     {
         return format_with_flags(
             PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
@@ -468,9 +470,8 @@ pub(super) fn write_mismatch(
             }),
         false => {
             let write = |t: &Type, holders: &mut Holders| {
-                t.written_form(&mut |tv| match tv.is_rigid() {
-                    true => Some(rigid_escape_type(env, tv)),
-                    false => holders.name_open(tv),
+                t.written_form_with(&mut |tv| holders.name_open(tv), &mut |r| {
+                    Some(rigid_escape_type(env, r))
                 })
                 .filter(|t| Brief::within(t, Brief::DECLARATION).is_some())
             };

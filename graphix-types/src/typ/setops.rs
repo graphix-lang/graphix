@@ -439,8 +439,7 @@ impl Type {
         a.len() == b.len()
             && a.iter().zip(b.iter()).all(|(x, y)| {
                 let (lx, ly) = (x.cell_lower(), y.cell_lower());
-                x.is_rigid() == y.is_rigid()
-                    && x.level().is_generic() == y.level().is_generic()
+                x.level().is_generic() == y.level().is_generic()
                     && lx.len() == ly.len()
                     && lx.iter().zip(ly.iter()).all(|(p, q)| strictly_identical(p, q))
             })
@@ -1160,9 +1159,7 @@ impl<'a> Identity<'a> {
                         if matches!(
                             self.pairing,
                             Pairing::ByPosition | Pairing::Collapsing(_)
-                        ) && (a.is_rigid()
-                            || b.is_rigid()
-                            || a.level() != Level::Generic
+                        ) && (a.level() != Level::Generic
                             || b.level() != Level::Generic
                             || !self.fn_quants.as_ref().is_some_and(|(q0, q1)| {
                                 q0.contains(&x) && q1.contains(&y)
@@ -1179,6 +1176,84 @@ impl<'a> Identity<'a> {
                                 return false;
                             }
                             let (la, lb) = (a.cell_lower(), b.cell_lower());
+                            if la.is_empty() && lb.is_empty() {
+                                return true;
+                            }
+                            let next_in_lower = self.in_lower
+                                || (!self.in_throws && self.expanding.is_none());
+                            let prev = mem::replace(&mut self.in_lower, next_in_lower);
+                            let ok = self.all(&la, &lb);
+                            self.in_lower = prev;
+                            return ok;
+                        }
+                        let kept = self.pairs.as_ref().map_or(0, |p| p.len());
+                        if !self.same_unordered(&ca, &cb)
+                            && let Some(p) = &mut self.pairs
+                        {
+                            p.truncate(kept)
+                        }
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    fn rigids(&mut self, a: &super::RigidRef, b: &super::RigidRef) -> bool {
+        let (x, y) = (a.slot_addr(), b.slot_addr());
+        let Some(pairs) = &mut self.pairs else {
+            return x == y;
+        };
+        match &self.pairing {
+            Pairing::Strict
+            | Pairing::Sets { .. }
+            | Pairing::ByPosition
+            | Pairing::Collapsing(_) => x == y,
+            Pairing::ByName => {
+                if x == y {
+                    return true;
+                }
+                if a.name() != b.name() {
+                    return false;
+                }
+                if !pairs.contains(&(x, y)) {
+                    pairs.push((x, y));
+                    let (ca, cb) = (a.bounds(), b.bounds());
+                    return self.all(&ca, &cb);
+                }
+                true
+            }
+            Pairing::Renaming | Pairing::Across => {
+                let across = matches!(self.pairing, Pairing::Across);
+                match pairs.iter().find(|(p, q)| *p == x || *q == y) {
+                    Some(&(p, q)) => p == x && q == y,
+                    None => {
+                        if x == y {
+                            pairs.push((x, x));
+                            let ca = a.bounds();
+                            if !across {
+                                return self.all(&ca, &ca);
+                            }
+                            let kept = self.pairs.as_ref().map_or(0, |p| p.len());
+                            if !self.all(&ca, &ca)
+                                && let Some(p) = &mut self.pairs
+                            {
+                                p.truncate(kept)
+                            }
+                            return true;
+                        }
+                        if self.in_lower {
+                            return false;
+                        }
+                        pairs.push((x, y));
+                        self.renamed = true;
+                        self.paired += 1;
+                        let (ca, cb) = (a.bounds(), b.bounds());
+                        if !across {
+                            if !self.same_unordered(&ca, &cb) {
+                                return false;
+                            }
+                            let (la, lb) = (a.lower(), b.lower());
                             if la.is_empty() && lb.is_empty() {
                                 return true;
                             }
@@ -1266,6 +1341,8 @@ impl<'a> Identity<'a> {
             }
             (Type::Primitive(a), Type::Primitive(b)) => a == b,
             (Type::Param(a), Type::Param(b)) => a == b,
+            (Type::Rigid(a), Type::Rigid(b)) => self.rigids(a, b),
+            (Type::Local(a), Type::Local(b)) => a == b,
             (
                 Type::Abstract { id: i0, params: p0 },
                 Type::Abstract { id: i1, params: p1 },
@@ -2195,8 +2272,18 @@ impl Type {
             (Type::Param(a), Type::Param(b)) if a == b => {
                 Ok(Type::Primitive(BitFlags::empty()))
             }
+            (Type::Rigid(a), Type::Rigid(b)) if a.same_rigid(b) => {
+                Ok(Type::Primitive(BitFlags::empty()))
+            }
+            (Type::Local(a), Type::Local(b)) if a == b => {
+                Ok(Type::Primitive(BitFlags::empty()))
+            }
             (Type::Param(_), _)
             | (_, Type::Param(_))
+            | (Type::Rigid(_), _)
+            | (_, Type::Rigid(_))
+            | (Type::Local(_), _)
+            | (_, Type::Local(_))
             | (Type::Abstract { .. }, _)
             | (_, Type::Abstract { .. })
             | (Type::App(..), _)

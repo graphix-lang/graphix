@@ -130,7 +130,7 @@ pub(crate) fn def_body_facts(
     let recursive = |cs: &CallSite| {
         cs.fnode().typ().with_deref(|t| match t {
             Some(Type::Fn(ft)) => {
-                ft.lambda_ids.own().is_some_and(|id| ctx.rec_defs.contains(&id))
+                ft.lambda_ids.own().is_some_and(|id| ctx.rec_defs.contains_key(&id))
             }
             _ => false,
         })

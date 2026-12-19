@@ -1315,14 +1315,24 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
 
     // Enclosing rigid Level::Def variables (`'a`, `'b`) must not pair.
     let def_owner = LambdaId::new();
-    let def_a = TVar::empty_named(literal!("a"));
-    def_a.set_level(Level::Def { depth: 1, owner: def_owner });
-    let _ga = def_a.open_rigid();
-    let def_b = TVar::empty_named(literal!("b"));
-    def_b.set_level(Level::Def { depth: 1, owner: def_owner });
-    let _gb = def_b.open_rigid();
-    let f_def_a = make_fn0(&Type::TVar(def_a.clone()));
-    let f_def_b = make_fn0(&Type::TVar(def_b.clone()));
+    let def_a = crate::typ::RigidRef::single(
+        literal!("a"),
+        [],
+        [],
+        Level::Def { depth: 1, owner: def_owner },
+        true,
+        0,
+    );
+    let def_b = crate::typ::RigidRef::single(
+        literal!("b"),
+        [],
+        [],
+        Level::Def { depth: 1, owner: def_owner },
+        true,
+        0,
+    );
+    let f_def_a = make_fn0(&Type::Rigid(def_a));
+    let f_def_b = make_fn0(&Type::Rigid(def_b));
     assert!(!union_identical(&f_def_a, &f_def_b));
     assert!(union_identical(&f_def_a, &f_def_a));
     assert!(!super::union_collapses(&f_def_a, &f_def_b, &mut super::Collapsing::new()));
@@ -1361,14 +1371,15 @@ fn fn_union_identical_never_pairs_enclosing_live_written_or_rigid_cells() {
         !union_identical(&make_fn0(&Type::TVar(wr_a)), &make_fn0(&Type::TVar(wr_b)),)
     );
 
-    // Rigid Level::Generic cells must not pair.
-    let rg_a = TVar::empty_generic(literal!("ra"));
-    let _gra = rg_a.open_rigid();
-    let rg_b = TVar::empty_generic(literal!("rb"));
-    let _grb = rg_b.open_rigid();
-    assert!(
-        !union_identical(&make_fn0(&Type::TVar(rg_a)), &make_fn0(&Type::TVar(rg_b)),)
-    );
+    // Rigid Level::Generic variables must not pair.
+    let rg_a =
+        crate::typ::RigidRef::single(literal!("ra"), [], [], Level::GENERIC, false, 0);
+    let rg_b =
+        crate::typ::RigidRef::single(literal!("rb"), [], [], Level::GENERIC, false, 0);
+    assert!(!union_identical(
+        &make_fn0(&Type::Rigid(rg_a)),
+        &make_fn0(&Type::Rigid(rg_b))
+    ));
 
     // Declared quantifier membership parity: declared vs undeclared generic
     // variables must not pair.

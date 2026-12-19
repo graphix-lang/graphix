@@ -220,6 +220,8 @@ pub fn norm_key(t: &Type) -> Option<NormKey> {
         | Type::Bound(_)
         | Type::Ref(_)
         | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Local(_)
         | Type::TVar(_) => None,
     }
 }
@@ -254,10 +256,12 @@ impl CellSig {
         }
         let mut set = |parts: &mut dyn Iterator<Item = &Type>| {
             for (slot, p) in sig.0.iter_mut().zip(parts) {
-                if let Type::TVar(tv) = p
-                    && let Some(c) = tv.open_cell()
-                {
-                    *slot = c.cell_addr()
+                match p {
+                    Type::TVar(tv) if let Some(c) = tv.open_cell() => {
+                        *slot = c.cell_addr()
+                    }
+                    Type::Rigid(r) => *slot = r.slot_addr(),
+                    _ => (),
                 }
             }
         };
@@ -279,6 +283,9 @@ impl MergeKey {
         match t {
             Type::TVar(tv) if !matches!(members, Members::Written) => {
                 tv.open_cell().map(|c| Self::Cell(c.cell_addr()))
+            }
+            Type::Rigid(r) if !matches!(members, Members::Written) => {
+                Some(Self::Cell(r.slot_addr()))
             }
             Type::Variant(tag, args, _) => Some(Self::Variant(tag.clone(), args.len())),
             Type::Struct(fields) => {
@@ -777,8 +784,10 @@ impl Type {
             return self.merge(&filled, cx, collapsing);
         }
         match (self, t) {
-            // Strict tvar identity: two distinct unbound cells never merge.
+            // Strict tvar/rigid identity: two distinct unbound cells or rigids never merge.
             (Type::Param(a), Type::Param(b)) if a == b => Some(self.clone()),
+            (Type::Rigid(a), Type::Rigid(b)) if a.same_rigid(b) => Some(self.clone()),
+            (Type::Local(a), Type::Local(b)) if a == b => Some(self.clone()),
             (t0v @ Type::TVar(_), t1v @ Type::TVar(_))
                 if cx.collapses(t0v, t1v, collapsing) =>
             {
@@ -950,6 +959,8 @@ impl Type {
                 }
             }
             (Type::Param(_), _) | (_, Type::Param(_)) => None,
+            (Type::Rigid(_), _) | (_, Type::Rigid(_)) => None,
+            (Type::Local(_), _) | (_, Type::Local(_)) => None,
             (Type::TVar(_), _) | (_, Type::TVar(_)) => None,
             (Type::ByRef(..), _)
             | (_, Type::ByRef(..))

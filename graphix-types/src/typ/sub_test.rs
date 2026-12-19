@@ -1,21 +1,9 @@
 use super::*;
 use crate::typ::{
+    RigidRef,
     cast::tests::{parsed, typed},
-    tvar::{InTask, RigidGate, new_task},
+    tvar::{InTask, Level, new_task},
 };
-
-fn hold_rigid(t: &Type, gates: &mut Vec<RigidGate>) {
-    let mut held = AddrSet::default();
-    super::super::mismatch::hold_rigid_through_bounds(t, &mut held, gates);
-    let mut walked = ahash::AHashSet::default();
-    t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
-        if let Some(open) = tv.open_cell()
-            && held.insert(open.cell_addr())
-        {
-            gates.push(open.open_rigid());
-        }
-    });
-}
 
 #[test]
 fn held_function_quantifiers_instantiate_locally() {
@@ -66,9 +54,6 @@ fn held_function_quantifiers_instantiate_locally() {
         ("[Error<i64>, Error<bool>]", "Error<[i64, string]>", false),
     ] {
         let (s, t) = (parsed(&env, s), parsed(&env, t));
-        let mut gates = vec![];
-        hold_rigid(&s, &mut gates);
-        hold_rigid(&t, &mut gates);
         let _later = InTask::enter(new_task());
         assert_eq!(holds(&env, &s, &t).unwrap(), want, "{s} ⊇ {t}");
         // Local instantiation never mutates the quantifier cells.
@@ -141,32 +126,47 @@ fn holds_checks_json_data_and_toml_data_predicates() {
     assert!(!holds(&env, &toml, &parsed(&env, "i64")).unwrap());
     assert!(!holds(&env, &toml, &parsed(&env, "{a: [i64, string]}")).unwrap());
 
-    let data_var = TVar::empty_generic(arcstr::literal!("a"));
-    data_var.add_cell_constraint(Type::Bound(Bound::Data));
-    let _g1 = data_var.open_rigid();
-    assert!(!holds_sealed(&env, &json, &Type::TVar(data_var.clone())).unwrap());
-    assert!(!holds_sealed(&env, &toml, &Type::TVar(data_var)).unwrap());
+    let data_var = Type::Rigid(RigidRef::single(
+        arcstr::literal!("a"),
+        [Type::Bound(Bound::Data)],
+        [],
+        Level::GENERIC,
+        false,
+        0,
+    ));
+    assert!(!holds_sealed(&env, &json, &data_var).unwrap());
+    assert!(!holds_sealed(&env, &toml, &data_var).unwrap());
 
-    let json_var = TVar::empty_generic(arcstr::literal!("j"));
-    json_var.add_cell_constraint(Type::Bound(Bound::JsonData));
-    let _g2 = json_var.open_rigid();
-    assert!(holds_sealed(&env, &json, &Type::TVar(json_var.clone())).unwrap());
-    assert!(!holds_sealed(&env, &toml, &Type::TVar(json_var.clone())).unwrap());
+    let json_var = Type::Rigid(RigidRef::single(
+        arcstr::literal!("j"),
+        [Type::Bound(Bound::JsonData)],
+        [],
+        Level::GENERIC,
+        false,
+        0,
+    ));
+    assert!(holds_sealed(&env, &json, &json_var).unwrap());
+    assert!(!holds_sealed(&env, &toml, &json_var).unwrap());
 
     // Rigid open variable beside a tag in an array stays deferred under
     // `holds_sealed` (judged at the call), while unsealed `holds` refuses.
     let arr_with_var = Type::Array(Gc::new(Type::Set(GcSlice::from_iter([
-        Type::TVar(json_var),
+        json_var,
         parsed(&env, "`A"),
     ]))));
     assert!(holds_sealed(&env, &json, &arr_with_var).unwrap());
     assert!(!holds(&env, &json, &arr_with_var).unwrap());
 
-    let toml_var = TVar::empty_generic(arcstr::literal!("t"));
-    toml_var.add_cell_constraint(Type::Bound(Bound::TomlData));
-    let _g3 = toml_var.open_rigid();
-    assert!(holds_sealed(&env, &toml, &Type::TVar(toml_var.clone())).unwrap());
-    assert!(!holds_sealed(&env, &json, &Type::TVar(toml_var)).unwrap());
+    let toml_var = Type::Rigid(RigidRef::single(
+        arcstr::literal!("t"),
+        [Type::Bound(Bound::TomlData)],
+        [],
+        Level::GENERIC,
+        false,
+        0,
+    ));
+    assert!(holds_sealed(&env, &toml, &toml_var).unwrap());
+    assert!(!holds_sealed(&env, &json, &toml_var).unwrap());
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn holds_distributes_nested_containers_and_mutually_recursive_typedefs() {
         .named_in(&mut names);
     let b_tv = names.get("b").unwrap().clone();
     b_tv.add_cell_constraint(parsed(&env, "[`X, `Y]"));
-    let _gate = b_tv.open_rigid();
+    let (sub, _) = sub.skolemize_open(Level::TOP);
     assert!(
         holds(&env, &parsed(&env, "[`Wrap(`Inner(`X)), `Wrap(`Inner(`Y))]"), &sub)
             .unwrap()
@@ -463,10 +463,15 @@ fn unified_subtyping_eliminates_mode_divergences() {
     assert!(!holds(&env, &Type::Primitive(Typ::I64.into()), &sub_ref).unwrap());
 
     // 2. Rigid variable with lower bound holds that lower bound in Decided too.
-    let rigid = TVar::empty_named(literal!("r"));
-    rigid.with_cell(|c| c.write().lower.push(Type::Primitive(Typ::I64.into())));
-    let _gate = rigid.open_rigid();
-    assert!(holds(&env, &Type::TVar(rigid), &Type::Primitive(Typ::I64.into())).unwrap());
+    let rigid = Type::Rigid(RigidRef::single(
+        literal!("r"),
+        [],
+        [Type::Primitive(Typ::I64.into())],
+        Level::TOP,
+        false,
+        0,
+    ));
+    assert!(holds(&env, &rigid, &Type::Primitive(Typ::I64.into())).unwrap());
 
     // 3. `Primitive(Array) <= [Array<'x>, i64]` succeeds in Solving too.
     let _check = bounds::Check::begin();

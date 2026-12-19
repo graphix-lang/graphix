@@ -67,7 +67,6 @@ pub(crate) use block::{
 };
 pub use collection::MAX_ARRAY_INIT_LEN;
 pub use error::ErrorRelay;
-use exprs::held_cells;
 pub use exprs::{
     Any, Connect, ConnectDeref, Never, Sample, StringInterpolate, TypeCast, WriteTarget,
 };
@@ -444,7 +443,8 @@ pub fn unknown_read(name: &str, typ: &Type) -> anyhow::Error {
 /// is or holds as a member of a union.
 fn declared_open(typ: &Type) -> Option<ArcStr> {
     match typ {
-        Type::TVar(tv) => tv.declared_name(),
+        Type::Rigid(r) if r.declared_here() => Some(r.name().clone()),
+        Type::TVar(tv) => tv.binding().and_then(|b| declared_open(&b)),
         Type::Set(ms) => ms.iter().find_map(declared_open),
         _ => None,
     }

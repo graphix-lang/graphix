@@ -13,8 +13,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, Mutability, TVar, Type, node_addr,
-        setops::strictly_identical, tvar::ShortName,
+        Bound, DefaultType, Mutability, RigidGroupId, RigidId, RigidRef, TVar, Type,
+        node_addr, setops::strictly_identical, tvar::ShortName,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -171,14 +171,12 @@ pub(super) fn takes_nothing(formal: &Type, e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Whether `t` mentions any variable in `declared`.
-fn has_declared(t: &Type, declared: &Cells) -> bool {
+/// Whether `t` mentions any rigid variable in `declared`.
+fn has_declared(t: &Type, declared: &AHashSet<RigidId>) -> bool {
     if declared.is_empty() {
         return false;
     }
-    let mut cells: SmallVec<[TVar; 4]> = SmallVec::new();
-    cells_of(t, true, &mut cells);
-    cells.iter().any(|u| declared.has(u))
+    t.first_rigid(&|r| declared.contains(&r.id())).is_some()
 }
 
 impl Solving {
@@ -390,14 +388,14 @@ impl Solving {
         &mut self,
         env: &Env,
         own: &[TVar],
-        declared: &Cells,
+        declared: &AHashSet<RigidId>,
     ) -> Result<()> {
         finite_all(own.iter())?;
         for v in own.iter() {
             for l in v.cell_lower().iter() {
                 self.hold_shape(env, v, l)?
             }
-            if !declared.is_empty() && !self.sealed && !v.is_rigid() {
+            if !declared.is_empty() && !self.sealed {
                 let predicates: SmallVec<[Type; 1]> =
                     v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
                 if !predicates.is_empty() {
@@ -440,25 +438,45 @@ impl Solving {
         depth: u32,
         mark: usize,
     ) -> Result<()> {
-        let mut declared = Cells::new();
-        let mut extra: SmallVec<[TVar; 4]> = SmallVec::new();
-        cells_of(t, true, &mut extra);
-        for v in extra.drain(..) {
-            if v.is_rigid() && v.level().depth() > depth && !v.level().is_generic() {
-                declared.insert(&v);
+        self.generalize_closing(env, t, depth, mark, None)
+    }
+
+    /// Close a generic definition of type `t`, optionally unskolemizing its
+    /// rigid group `(group_id, declared_tvars)` after running declared-variable
+    /// body checks and before attaching `Left::*` instance checks.
+    pub fn generalize_closing(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        depth: u32,
+        mark: usize,
+        unskolem: Option<(RigidGroupId, &[TVar], Option<&Type>)>,
+    ) -> Result<()> {
+        let mut declared: LPooled<AHashSet<RigidId>> = LPooled::take();
+        let mut declared_work: LPooled<Vec<RigidRef>> = LPooled::take();
+        let mut extra: LPooled<Vec<RigidRef>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_rigids: LPooled<AHashSet<RigidId>> = LPooled::take();
+        t.collect_rigids_seen(&mut seen_nodes, &mut seen_rigids, &mut extra);
+        for r in extra.drain(..) {
+            if r.level().depth() > depth
+                && !r.level().is_generic()
+                && declared.insert(r.id())
+            {
+                declared_work.push(r);
             }
         }
         let mut next = 0;
-        while let Some(v) = declared.met.get(next).cloned() {
-            for bound in v.cell_above().iter() {
+        while let Some(r) = declared_work.get(next).cloned() {
+            for bound in r.bounds().iter() {
                 extra.clear();
-                cells_of(bound, true, &mut extra);
+                bound.collect_rigids_seen(&mut seen_nodes, &mut seen_rigids, &mut extra);
                 for u in extra.drain(..) {
-                    if u.is_rigid()
-                        && u.level().depth() > depth
+                    if u.level().depth() > depth
                         && !u.level().is_generic()
+                        && declared.insert(u.id())
                     {
-                        declared.insert(&u);
+                        declared_work.push(u);
                     }
                 }
             }
@@ -468,6 +486,15 @@ impl Solving {
         let mut kept = Cells::new();
         let mut newly: LPooled<AHashSet<usize>> = LPooled::take();
         let mut scheme_vars = self.quantify_in(t, depth, &mut kept, Some(&mut newly));
+        if let Some((_, declared_tvars, _)) = unskolem {
+            for tv in declared_tvars {
+                if tv.level().depth() > depth {
+                    self.own(tv);
+                    scheme_vars.insert(tv);
+                    newly.insert(tv.cell_addr());
+                }
+            }
+        }
         if !scheme_vars.is_empty() {
             self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept, Some(&mut newly));
         }
@@ -574,7 +601,6 @@ impl Solving {
         }
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
-
         if !declared.is_empty() && !self.sealed {
             for v in self.judged.iter() {
                 let Some(t) = v.binding() else { continue };
@@ -592,9 +618,23 @@ impl Solving {
                 }
             }
         }
+        self.judge_declared(env)?;
+        let t_final: std::borrow::Cow<'_, Type> = match unskolem {
+            Some((group_id, declared_tvars, orig)) => {
+                self.flush_rigid_sinks(group_id, declared_tvars);
+                self.unskolemize_since(mark, group_id, declared_tvars, &[t]);
+                declared.retain(|id| id.0 != group_id);
+                match orig {
+                    Some(o) => std::borrow::Cow::Borrowed(o),
+                    None => std::borrow::Cow::Owned(
+                        t.unskolemize_cloned(group_id, declared_tvars),
+                    ),
+                }
+            }
+            None => std::borrow::Cow::Borrowed(t),
+        };
         // a predicate of a type a variable of the scheme is part of is
         // each instance's to judge
-
         let sealed = self.sealed;
         let own_declared = |t: &Type| !sealed && has_declared(t, &declared);
         let (left, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.judged)
@@ -613,7 +653,6 @@ impl Solving {
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
-        self.judge_declared(env)?;
         for i in 0..self.held.len() {
             if self.held[i].2 {
                 continue;
@@ -622,11 +661,7 @@ impl Solving {
             let mentions = |t: &Type| {
                 let mut cs = SmallVec::new();
                 cells_of(t, true, &mut cs);
-                cs.iter().any(|c| {
-                    quantified(c)
-                        || scheme_vars.has(c)
-                        || (!self.sealed && declared.has(c))
-                })
+                cs.iter().any(|c| quantified(c) || scheme_vars.has(c)) || own_declared(t)
             };
             if mentions(&a) || mentions(&b) {
                 self.held[i].2 = true;
@@ -753,9 +788,9 @@ impl Solving {
                 if cells.iter().any(|c| {
                     quantified(c)
                         || scheme_vars.has(c)
-                        || (!self.sealed && declared.has(c))
                         || (open_own(c, depth) && self.reaches_variable(c, &scheme_vars))
-                }) {
+                }) || own_declared(&w)
+                {
                     left_here = true;
                 }
                 for c in cells.iter().filter(|c| {
@@ -775,11 +810,9 @@ impl Solving {
         // quantified and generalized so each instance copies its own bindings
         // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
         let quantifiable = |u: &TVar| {
-            !u.is_rigid()
-                && !u.is_frozen()
+            !u.is_frozen()
                 && u.peek(|c| {
                     c.binding.is_none()
-                        && c.rigid_gates == 0
                         && !crate::typ::tvar::earlier_task(c)
                         && !c.solving.as_ref().is_some_and(|k| k.quantified)
                         && (c.level.is_generic() || c.level.depth() > depth)
@@ -799,7 +832,7 @@ impl Solving {
                 }
             }
         }
-        self.contract_passthrough(t, &own, &newly, depth, mark);
+        self.contract_passthrough(&t_final, &own, &newly, depth, mark);
         Ok(())
     }
 
@@ -876,16 +909,12 @@ impl Solving {
             own.iter().map(|v| v.cell_addr()).collect();
         let relay_ends = |m: &TVar| -> Option<(TVar, TVar)> {
             let ma = m.cell_addr();
-            if !newly.contains(&ma)
-                || sig_cells.contains(&ma)
-                || !m.name.starts_with('_')
-                || m.is_local_rigid()
+            if !newly.contains(&ma) || sig_cells.contains(&ma) || !m.name.starts_with('_')
             {
                 return None;
             }
             let (a, b, from) = m.peek(|c| {
                 if c.binding.is_some()
-                    || c.rigid_gates > 0
                     || (c.facts.bits() & !(crate::typ::tvar::CellFact::Closed as u8)) != 0
                     || !c.above.declared().is_empty()
                     || c.above.upper().len() != 1
@@ -939,8 +968,6 @@ impl Solving {
                 || !own_set.contains(&ba)
                 || a.is_bound()
                 || b.is_bound()
-                || a.is_rigid()
-                || b.is_rigid()
                 || !can_mutate(&a)
                 || !can_mutate(&b)
             {
@@ -1303,11 +1330,10 @@ impl Solving {
     pub(super) fn leave(&self, t: &Type, left: impl Fn(&[Left]) -> Option<Left>) {
         let mut cells = SmallVec::new();
         cells_of(t, true, &mut cells);
-        for v in cells.iter().filter(|v| {
-            (v.is_rigid() || v.level().is_generic())
-                && !v.earlier_task()
-                && !v.is_frozen()
-        }) {
+        for v in cells
+            .iter()
+            .filter(|v| v.level().is_generic() && !v.earlier_task() && !v.is_frozen())
+        {
             // `left` reads cells, `v` among them, so not under its lock
             let ls = known(v, |k| k.left.clone());
             if let Some(l) = left(&ls) {

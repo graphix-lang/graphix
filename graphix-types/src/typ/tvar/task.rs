@@ -58,7 +58,6 @@ pub(crate) fn next_cell_id() -> usize {
 }
 
 const STATE_BOUND: u8 = 1 << 0;
-const STATE_RIGID: u8 = 1 << 1;
 const STATE_CLOSED: u8 = 1 << 2;
 const STATE_SETTLED: u8 = 1 << 3;
 const STATE_DEMANDED: u8 = 1 << 4;
@@ -71,9 +70,6 @@ fn encode_state(c: &TCell) -> u8 {
     let mut s = 0u8;
     if c.binding.is_some() {
         s |= STATE_BOUND;
-    }
-    if c.rigid_gates > 0 {
-        s |= STATE_RIGID;
     }
     if c.facts.contains(CellFact::Closed) {
         s |= STATE_CLOSED;
@@ -186,12 +182,7 @@ impl CellLock {
 
     #[inline]
     pub(super) fn is_open(&self) -> bool {
-        (self.state.load(atomic::Ordering::Acquire) & (STATE_BOUND | STATE_RIGID)) == 0
-    }
-
-    #[inline]
-    pub(super) fn is_rigid_cell(&self) -> bool {
-        (self.state.load(atomic::Ordering::Acquire) & STATE_RIGID) != 0
+        (self.state.load(atomic::Ordering::Acquire) & STATE_BOUND) == 0
     }
 
     #[inline]
@@ -384,16 +375,6 @@ pub(in crate::typ) fn written(cell: &CellWriteGuard<'_>) {
     written_of(cell.task, "cell", Some(cell.lock.id))
 }
 
-/// A rigid gate opened or closed on `cell` by the running task, reported
-/// as [`written`] is, except by a top-level input's own check: inputs run
-/// one at a time, so its hold of an earlier input's cell for one
-/// comparison is seen by no other task.
-pub(super) fn gated(cell: &CellWriteGuard<'_>) {
-    if !in_input() {
-        written(cell)
-    }
-}
-
 /// A decision about a type (a binding, a conjunct, a merge, a mark) by
 /// the running compile task, reported as [`written`] is. Under
 /// [`OwnWrites`] a decision about what an earlier task created is
@@ -447,8 +428,6 @@ const MAX_FOREIGN: usize = 16;
 /// A compile task's record of its writes outside itself ([`OwnWrites`]).
 struct Record {
     task: TaskId,
-    /// The task is a top-level input's ([`OwnWrites::enter_input`]).
-    input: bool,
     /// The statement of the task's body being checked ([`AtStatement`]).
     statement: Option<usize>,
     /// The cells it wrote outside itself, in the order it first wrote
@@ -468,22 +447,16 @@ impl OwnWrites {
     pub fn enter(task: TaskId) -> Self {
         Self(OWN_WRITES.replace(Some(Record {
             task,
-            input: false,
             statement: None,
             foreign: SmallVec::new(),
         })))
     }
 
     /// [`Self::enter`] for a top-level input's task (a REPL input, a
-    /// script, a dynamic load): see [`in_input`].
+    /// script, a dynamic load).
     #[doc(hidden)]
     pub fn enter_input(task: TaskId) -> Self {
-        Self(OWN_WRITES.replace(Some(Record {
-            task,
-            input: true,
-            statement: None,
-            foreign: SmallVec::new(),
-        })))
+        Self::enter(task)
     }
 
     /// The first write the task made outside itself.
@@ -499,15 +472,6 @@ impl OwnWrites {
         OWN_WRITES
             .with_borrow(|r| r.as_ref().map(|r| r.foreign.clone()).unwrap_or_default())
     }
-}
-
-/// Whether the running task is a top-level input's own check. There what
-/// an earlier input left open, a function type's own quantifier included,
-/// is one type, compared as itself and never as a fresh copy, so a
-/// decision about it is recorded and not made.
-pub(in crate::typ) fn in_input() -> bool {
-    OWN_WRITES
-        .with_borrow(|r| r.as_ref().is_some_and(|r| r.input && r.task == TASK.get()))
 }
 
 /// A compile task's write to what an earlier task created: the cell, when
@@ -923,5 +887,12 @@ impl Above {
         self.all.extend(declared);
         self.declared = self.all.len() as u16;
         self.all.extend(upper)
+    }
+
+    /// Replace all bounds in place, keeping the `declared` split point.
+    pub(crate) fn replace_all(&mut self, next: SmallVec<[Type; 2]>) {
+        debug_assert_eq!(next.len(), self.all.len());
+        self.all.clear();
+        self.all.extend(next);
     }
 }

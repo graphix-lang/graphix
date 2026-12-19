@@ -12,8 +12,8 @@ use crate::{
     expr::TypeDefBody,
     stack::ensure_sufficient,
     typ::{
-        Bound, NodeKey, RefKey, TVarsSeen, Type, TypeDefId, node_addr,
-        setops::union_identical,
+        Bound, NodeKey, RefKey, RigidGroupId, RigidId, RigidRef, TVarsSeen, Type,
+        TypeDefId, node_addr, setops::union_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -24,6 +24,11 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{mem, ops::ControlFlow};
 use triomphe::Arc;
+
+pub(crate) enum OpenVar<'a> {
+    TVar(&'a TVar),
+    Rigid(&'a RigidRef),
+}
 
 // Each walk below spells out only the arms whose policy differs from
 // plain recursion (chiefly whether `Ref` params are walked); the rest
@@ -50,10 +55,11 @@ impl Type {
                 Type::Fn(ft) => {
                     Ok(ft.vargs.is_none() && !ft.args.iter().any(|a| a.has_default()))
                 }
+                Type::Rigid(r) => match rigid.is_fixed(r) {
+                    true => r.conjunct_implies(env, &Type::Bound(Bound::Function)),
+                    false => Ok(true),
+                },
                 Type::TVar(tv) => match tv.binding() {
-                    None if rigid.is_fixed(tv) => {
-                        tv.conjunct_implies(env, &Type::Bound(Bound::Function))
-                    }
                     None => Ok(true),
                     Some(b) => go(&b, env, commit, rigid, seen),
                 },
@@ -107,12 +113,12 @@ impl Type {
         }
         if rigid != RigidCheck::None {
             let singleton = Type::Bound(Bound::Singleton);
-            for (i, tv) in parts.open.iter().enumerate() {
-                if !rigid.is_fixed(tv) || parts.open[..i].iter().any(|o| o.same_cell(tv))
+            for (i, r) in parts.rigid.iter().enumerate() {
+                if !rigid.is_fixed(r) || parts.rigid[..i].iter().any(|o| o.same_rigid(r))
                 {
                     continue;
                 }
-                if !tv.conjunct_implies(env, &singleton)? {
+                if !r.conjunct_implies(env, &singleton)? {
                     return Ok(false);
                 }
             }
@@ -173,11 +179,12 @@ impl Type {
                 }
                 Ok(false)
             }
+            Type::Rigid(r) => match rigid.is_fixed(r) {
+                true => Ok(!r.conjunct_implies(env, &Type::Bound(Bound::NoError))?),
+                false => Ok(false),
+            },
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.may_be_error_past(env, (commit, rigid), named),
-                None if rigid.is_fixed(tv) => {
-                    Ok(!tv.conjunct_implies(env, &Type::Bound(Bound::NoError))?)
-                }
                 None => Ok(false),
             },
             Type::App(c, x) => match Type::app_filled(c, x) {
@@ -213,6 +220,7 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::Bottom => Ok(()),
             Type::Set(ts) => ts.iter().try_for_each(|t| t.union_parts(env, parts)),
+            Type::Rigid(r) => Ok(parts.rigid.push(r.clone())),
             Type::TVar(tv) => match tv.binding() {
                 None => Ok(parts.open.push(tv.clone())),
                 Some(b) => b.union_parts(env, parts),
@@ -417,14 +425,16 @@ impl Type {
         self.union_members_open(env, out).map(|_| ())
     }
 
-    /// [`Self::union_members`], and whether an unbound tvar was among them.
+    /// [`Self::union_members`], and whether an unbound tvar or rigid was among them.
     pub fn union_members_open(
         &self,
         env: &Env,
         out: &mut SmallVec<[Type; 8]>,
     ) -> Result<bool> {
         let mut open = false;
-        self.union_members_with(env, out, &mut |_| open = true)?;
+        self.union_members_stopping_all(env, out, &|_| false, &|_| None, &mut |_| {
+            open = true
+        })?;
         Ok(open)
     }
 
@@ -435,18 +445,20 @@ impl Type {
         out: &mut SmallVec<[Type; 8]>,
         open: &mut dyn FnMut(&TVar),
     ) -> Result<()> {
-        self.union_members_stopping(env, out, &|_| false, &|_| None, open)
+        self.union_members_stopping_all(env, out, &|_| false, &|_| None, &mut |v| {
+            if let OpenVar::TVar(tv) = v {
+                open(tv);
+            }
+        })
     }
 
-    /// [`Self::union_members_with`], where a tvar `stop` takes is handed to
-    /// `open` as it stands, bound or not, and one `held` reads is that binding.
-    pub(crate) fn union_members_stopping(
+    pub(crate) fn union_members_stopping_all(
         &self,
         env: &Env,
         out: &mut SmallVec<[Type; 8]>,
         stop: &dyn Fn(&TVar) -> bool,
         held: &dyn Fn(&TVar) -> Option<Type>,
-        open: &mut dyn FnMut(&TVar),
+        open: &mut dyn FnMut(OpenVar<'_>),
     ) -> Result<()> {
         fn go(
             env: &Env,
@@ -455,11 +467,15 @@ impl Type {
             unfolded: &mut crate::typ::Unfolded,
             stop: &dyn Fn(&TVar) -> bool,
             held: &dyn Fn(&TVar) -> Option<Type>,
-            open: &mut dyn FnMut(&TVar),
+            open: &mut dyn FnMut(OpenVar<'_>),
         ) -> Result<()> {
+            if let Type::Rigid(r) = t {
+                open(OpenVar::Rigid(r));
+                return Ok(());
+            }
             if let Type::TVar(tv) = t {
                 if stop(tv) {
-                    open(tv);
+                    open(OpenVar::TVar(tv));
                     return Ok(());
                 }
                 if let Some(b) = held(tv) {
@@ -469,7 +485,9 @@ impl Type {
             ensure_sufficient(|| match t.deref_cloned() {
                 None => {
                     if let Type::TVar(tv) = t {
-                        open(tv)
+                        open(OpenVar::TVar(tv));
+                    } else if let Type::Rigid(r) = t {
+                        open(OpenVar::Rigid(r));
                     }
                     Ok(())
                 }
@@ -595,6 +613,7 @@ impl Type {
                 return false;
             }
             ensure_sufficient(|| match t {
+                Type::Rigid(r) => r.slot_addr() == addr,
                 // an open cell reaches what flows into it
                 Type::TVar(tv) => {
                     let cell = tv.cell_addr();
@@ -710,6 +729,14 @@ impl Type {
             Type::Param(name) => {
                 out.insert(name.clone());
             }
+            Type::Rigid(r) => {
+                out.insert(r.name().clone());
+                if seen.insert(r.slot_addr()) {
+                    for t in r.bounds().iter().chain(r.lower().iter()) {
+                        t.names_held(out, seen)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 out.insert(tv.name.clone());
                 if seen.insert(tv.cell_addr()) {
@@ -745,6 +772,17 @@ impl Type {
             return ControlFlow::Continue(());
         }
         ensure_sufficient(|| match self {
+            Type::Rigid(r) => {
+                if r.name() == q && r.slot_addr() != addr {
+                    return ControlFlow::Break(());
+                }
+                if seen.insert(r.slot_addr()) {
+                    for t in r.bounds().iter().chain(r.lower().iter()) {
+                        t.holds_other_cell(q, addr, seen)?
+                    }
+                }
+                ControlFlow::Continue(())
+            }
             Type::TVar(tv) => {
                 if tv.name == *q && tv.cell_addr() != addr {
                     return ControlFlow::Break(());
@@ -869,41 +907,40 @@ impl Type {
         })
     }
 
-    /// An open cell anywhere beneath, through bindings: a cell bound to
-    /// an open cell is open. `Ref` params are walked (`Alias<'b>` with
-    /// 'b open is open), expansions are not.
+    /// An open cell or rigid variable anywhere beneath, through bindings.
     pub fn has_unbound(&self) -> bool {
-        self.open_beneath(&|_| true)
+        self.open_beneath_in(false, true, &|_| true)
     }
 
     /// The lower bounds of the open cell `self` ends in, if it is one.
     pub fn open_lower(&self) -> SmallVec<[Type; 1]> {
         match self {
             Type::TVar(tv) => tv.open_cell().map(|c| c.cell_lower()).unwrap_or_default(),
+            Type::Rigid(r) => r.lower().iter().cloned().collect(),
             _ => SmallVec::new(),
         }
     }
 
-    /// [`Self::has_unbound`] less the rigid cells: a declared variable in
-    /// its own body never binds, so it stands as a constant.
+    /// [`Self::has_unbound`] less the rigid variables: an open non-rigid cell
+    /// anywhere beneath, through bindings.
     pub fn has_free(&self) -> bool {
-        self.open_beneath(&|tv| !tv.is_rigid())
+        self.open_beneath_in(false, false, &|_| true)
     }
 
     /// [`Self::has_free`] outside every function type.
     pub fn has_free_in_data(&self) -> bool {
-        self.open_beneath_in(true, &|tv| !tv.is_rigid())
+        self.open_beneath_in(true, false, &|_| true)
     }
 
     /// [`Self::has_unbound`] outside every function type.
     pub(crate) fn has_unbound_in_data(&self) -> bool {
-        self.open_beneath_in(true, &|_| true)
+        self.open_beneath_in(true, true, &|_| true)
     }
 
     /// The first open cell `counts` beneath, through bindings.
     pub fn first_open(&self, counts: &dyn Fn(&TVar) -> bool) -> Option<TVar> {
         let found = std::cell::RefCell::new(None);
-        self.open_beneath(&|tv| match counts(tv) {
+        self.open_beneath_in(false, false, &|tv| match counts(tv) {
             false => false,
             true => {
                 *found.borrow_mut() = Some(tv.clone());
@@ -913,25 +950,26 @@ impl Type {
         found.into_inner()
     }
 
-    /// An open cell held rigid anywhere beneath, through bindings.
+    /// A rigid variable anywhere beneath, through bindings.
     pub fn has_rigid(&self) -> bool {
-        self.open_beneath(&|tv| tv.is_rigid())
+        self.open_beneath_in(false, true, &|_| false)
     }
 
-    /// An open cell `counts` anywhere beneath, through bindings.
-    fn open_beneath(&self, counts: &dyn Fn(&TVar) -> bool) -> bool {
-        self.open_beneath_in(false, counts)
-    }
-
-    /// An open cell `counts` beneath, through bindings, outside every
-    /// function type where `data`.
-    fn open_beneath_in(&self, data: bool, counts: &dyn Fn(&TVar) -> bool) -> bool {
+    /// An open cell `counts` (or rigid variable when `count_rigid`) beneath,
+    /// through bindings, outside every function type where `data`.
+    fn open_beneath_in(
+        &self,
+        data: bool,
+        count_rigid: bool,
+        counts: &dyn Fn(&TVar) -> bool,
+    ) -> bool {
         if self.is_tvar_free() {
             return false;
         }
         fn go(
             t: &Type,
             data: bool,
+            count_rigid: bool,
             counts: &dyn Fn(&TVar) -> bool,
             seen: &mut AHashSet<usize>,
         ) -> bool {
@@ -939,11 +977,12 @@ impl Type {
                 return false;
             }
             ensure_sufficient(|| match t {
+                Type::Rigid(_) => count_rigid,
                 Type::TVar(tv) => {
                     seen.insert(tv.cell_addr())
                         && !tv.ground_now()
                         && match tv.binding() {
-                            Some(b) => go(&b, data, counts, seen),
+                            Some(b) => go(&b, data, count_rigid, counts, seen),
                             None => counts(tv),
                         }
                 }
@@ -951,7 +990,7 @@ impl Type {
                 t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
                 t => t
                     .try_for_each_child(&mut |c| {
-                        if go(c, data, counts, seen) {
+                        if go(c, data, count_rigid, counts, seen) {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -960,7 +999,64 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, data, counts, &mut LPooled::take())
+        go(self, data, count_rigid, counts, &mut LPooled::take())
+    }
+
+    /// Replace every `Type::Rigid(r)` (or only those in `only_group` when `Some`)
+    /// with a fresh unbound `TVar` carrying `r`'s bounds, preserving sharing.
+    pub fn open_rigids(&self, only_group: Option<RigidGroupId>) -> Type {
+        if self.is_tvar_free() {
+            return self.clone();
+        }
+        fn go(
+            t: &Type,
+            only_group: Option<RigidGroupId>,
+            opened: &mut AHashMap<RigidId, TVar>,
+            memo: &mut AHashMap<usize, Option<Type>>,
+        ) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Rigid(r) if only_group.is_none_or(|g| r.group_id() == g) => {
+                    if let Some(tv) = opened.get(&r.id()) {
+                        return Some(Type::TVar(tv.clone()));
+                    }
+                    let tv = TVar::empty_named(r.name().clone());
+                    opened.insert(r.id(), tv.clone());
+                    for b in r.bounds().iter() {
+                        let b =
+                            go(b, only_group, opened, memo).unwrap_or_else(|| b.clone());
+                        tv.add_cell_constraint(b);
+                    }
+                    Some(Type::TVar(tv))
+                }
+                Type::TVar(tv) => {
+                    let b = tv.binding()?;
+                    let addr = tv.cell_addr();
+                    if let Some(cached) = memo.get(&addr) {
+                        return cached.clone();
+                    }
+                    let out = go(&b, only_group, opened, memo);
+                    memo.insert(addr, out.clone());
+                    out
+                }
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && let Some(cached) = memo.get(&addr)
+                    {
+                        return cached.clone();
+                    }
+                    let out = t.cow_children(&mut |c| go(c, only_group, opened, memo));
+                    if let Some(addr) = node_addr(t) {
+                        memo.insert(addr, out.clone());
+                    }
+                    out
+                }
+            })
+        }
+        go(self, only_group, &mut LPooled::take(), &mut LPooled::take())
+            .unwrap_or_else(|| self.clone())
     }
 
     /// A copy of self with fresh type variable cells: unbound cells
@@ -1145,6 +1241,14 @@ impl Type {
         &self,
         name: &mut impl FnMut(&TVar) -> Option<Type>,
     ) -> Option<Type> {
+        self.written_form_with(name, &mut |_| None)
+    }
+
+    pub fn written_form_with(
+        &self,
+        name: &mut impl FnMut(&TVar) -> Option<Type>,
+        rigid_name: &mut impl FnMut(&RigidRef) -> Option<Type>,
+    ) -> Option<Type> {
         struct Walk {
             walking: LPooled<AHashSet<usize>>,
             written: LPooled<AHashMap<NodeKey, Option<Type>>>,
@@ -1153,6 +1257,7 @@ impl Type {
         fn go(
             t: &Type,
             name: &mut impl FnMut(&TVar) -> Option<Type>,
+            rigid_name: &mut impl FnMut(&RigidRef) -> Option<Type>,
             w: &mut Walk,
         ) -> Option<Type> {
             if t.is_tvar_free() {
@@ -1163,6 +1268,16 @@ impl Type {
                 return r.clone();
             }
             let r = ensure_sufficient(|| match t {
+                Type::Rigid(r) => Some(match rigid_name(r) {
+                    Some(t) => t,
+                    None if !r.generated() && !crate::is_lowered(r.name()) => {
+                        Type::Param(r.name().clone())
+                    }
+                    None => {
+                        w.unwritable = true;
+                        Type::Bottom
+                    }
+                }),
                 Type::TVar(tv) => Some(match name(tv) {
                     Some(t) => t,
                     None if !w.walking.insert(tv.cell_addr()) => {
@@ -1171,12 +1286,15 @@ impl Type {
                     }
                     None => {
                         let r = match tv.binding() {
-                            Some(b) => go(&b, name, w).unwrap_or(b),
+                            Some(b) => go(&b, name, rigid_name, w).unwrap_or(b),
                             None => {
                                 let lower: SmallVec<[Type; 4]> = tv
                                     .cell_lower()
                                     .iter()
-                                    .map(|l| go(l, name, w).unwrap_or_else(|| l.clone()))
+                                    .map(|l| {
+                                        go(l, name, rigid_name, w)
+                                            .unwrap_or_else(|| l.clone())
+                                    })
                                     .collect();
                                 match (lower.is_empty(), tv.written_open()) {
                                     (false, _) => Type::Set(GcSlice::from_iter(lower)),
@@ -1192,7 +1310,7 @@ impl Type {
                         r
                     }
                 }),
-                t => t.cow_children(&mut |c| go(c, name, w)),
+                t => t.cow_children(&mut |c| go(c, name, rigid_name, w)),
             });
             if let Some(k) = key {
                 w.written.insert(k, r.clone());
@@ -1204,7 +1322,7 @@ impl Type {
             written: LPooled::take(),
             unwritable: false,
         };
-        let t = go(self, name, &mut w).unwrap_or_else(|| self.clone());
+        let t = go(self, name, rigid_name, &mut w).unwrap_or_else(|| self.clone());
         (!w.unwritable).then(|| t.normalize())
     }
 
@@ -1368,6 +1486,7 @@ struct UnionParts {
     known: usize,
     first: Option<Type>,
     open: SmallVec<[TVar; 2]>,
+    rigid: SmallVec<[RigidRef; 2]>,
     /// The primitives and the other members counted so far: a member
     /// met twice is one.
     prims: BitFlags<netidx_value::Typ>,
@@ -1381,57 +1500,56 @@ impl UnionParts {
             known: 0,
             first: None,
             open: SmallVec::new(),
+            rigid: SmallVec::new(),
             prims: BitFlags::empty(),
             others: SmallVec::new(),
         }
     }
 
-    /// A rigid open member that cannot be made one type with the rest:
-    /// beside a known member, or beside another rigid cell.
+    /// A rigid member that cannot be made one type with the rest:
+    /// beside a known member, or beside another rigid variable.
     fn rigid_apart(&self) -> Option<Apart> {
-        let mut rigid = self.open.iter().filter(|tv| tv.is_rigid());
+        let mut rigid = self.rigid.iter();
         let a = rigid.next()?;
         match self.known > 0 {
             true => Some(Apart::BesideKnown),
-            false => {
-                rigid.any(|b| b.cell_addr() != a.cell_addr()).then_some(Apart::TwoRigid)
-            }
+            false => rigid.any(|b| !b.same_rigid(a)).then_some(Apart::TwoRigid),
         }
     }
 
-    /// Count each rigid open member, a fixed signature's variable, as the
+    /// Count each rigid member, a fixed signature's variable, as the
     /// numeric types its caller may pick: those every type among its
     /// conjuncts holds as a member (any, where a member of the conjunct
     /// is `Any` or open), or one more where a conjunct implies
     /// `OneNumber` and several of them are new.
     fn count_rigid_numbers(&mut self, env: &Env, rigid: RigidCheck) -> Result<()> {
         let one_number = Type::Bound(Bound::OneNumber);
-        let open = mem::take(&mut self.open);
-        for (i, tv) in open.iter().enumerate() {
-            if !rigid.is_fixed(tv) || open[..i].iter().any(|o| o.same_cell(tv)) {
+        let rigids = mem::take(&mut self.rigid);
+        for (i, r) in rigids.iter().enumerate() {
+            if !rigid.is_fixed(r) || rigids[..i].iter().any(|o| o.same_rigid(r)) {
                 continue;
             }
             let mut numbers = netidx_value::Typ::number();
-            for c in tv.cell_above().iter() {
+            for c in r.bounds().iter() {
                 if !(c.is_predicate() || c.is_trait_ref(env)) {
                     let mut own = UnionParts::new(Measure::Numbers);
                     c.union_parts(Some((env, false)), &mut own)?;
                     // `known` beyond the numeric primitives is an `Any` member
                     let named = (own.prims & netidx_value::Typ::number()).len();
-                    if own.open.is_empty() && own.known == named {
+                    if own.open.is_empty() && own.rigid.is_empty() && own.known == named {
                         numbers &= own.prims
                     }
                 }
             }
             let new = (numbers & !self.prims).len();
-            if new > 1 && tv.conjunct_implies(env, &one_number)? {
+            if new > 1 && r.conjunct_implies(env, &one_number)? {
                 self.known += 1
             } else {
                 self.prims |= numbers;
                 self.known += new
             }
         }
-        self.open = open;
+        self.rigid = rigids;
         Ok(())
     }
 
@@ -1493,7 +1611,6 @@ fn freeze_tvar(tv: &TVar, memo: &mut FreezeMemo) -> Option<TVar> {
         if c.binding.is_some()
             || !c.lower.is_empty()
             || !c.above.upper().is_empty()
-            || c.rigid_gates != 0
             || c.level != Level::Generic
             || c.solving.is_some()
             || c.facts != BitFlags::from(CellFact::Closed)

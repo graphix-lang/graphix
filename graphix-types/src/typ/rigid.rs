@@ -1,0 +1,1262 @@
+//! Immutable skolem / rigid type variables (`Type::Rigid(RigidRef)`).
+//!
+//! A rigid variable stands for an unknown caller-chosen type (a generic
+//! definition's declared variable while checking its body, an impl's head
+//! parameter, a higher-rank `sup` quantifier in `Decided::relate_fn`, or a
+//! skolemized scheme variable in `bounds::fits` / `Type::implies` / `admits`).
+//!
+//! Sibling variables skolemized together live in one immutable `Arc<RigidGroup>`
+//! and refer to each other by slot index (`Type::Local(u32)`) inside the group's
+//! private bound/lower tables, keeping `Type` 100% acyclic even when two
+//! skolemized scheme variables mutually reference each other through upper and
+//! lower bounds. `Type::Local` never escapes `RigidGroup`'s private tables.
+
+use super::{Bound, FnType, TVar, Type, node_addr, tvar::Level};
+use crate::{Gc, env::Env, stack::ensure_sufficient};
+use ahash::{AHashMap, AHashSet};
+use anyhow::Result;
+use arcstr::ArcStr;
+use compact_str::{CompactString, format_compact};
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+};
+use triomphe::Arc;
+
+netidx_core::atomic_id!(RigidGroupId);
+
+/// Globally unique identity of a rigid variable: `(group, slot)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RigidId(pub RigidGroupId, pub u32);
+
+#[derive(Debug)]
+struct RigidSlot {
+    orig_slot: u32,
+    name: ArcStr,
+    bounds: Box<[Type]>,
+    bounds_has_local: bool,
+    lower: Box<[Type]>,
+    lower_has_local: bool,
+    level: Level,
+    declared_here: bool,
+    skolem_depth: u32,
+}
+
+#[derive(Debug)]
+pub struct RigidGroup {
+    id: RigidGroupId,
+    vars: Box<[RigidSlot]>,
+}
+
+/// Handle to one immutable rigid variable inside an `Arc<RigidGroup>`.
+#[derive(Clone)]
+pub struct RigidRef {
+    group: Arc<RigidGroup>,
+    idx: u32,
+}
+
+/// Result of constructing an immutable rigid group from a slice of `TVar`s.
+pub struct RigidBuilt {
+    pub id: RigidGroupId,
+    pub vars: LPooled<Vec<TVar>>,
+    pub rigids: LPooled<Vec<RigidRef>>,
+    pub map: LPooled<AHashMap<usize, Type>>,
+}
+
+impl RigidGroup {
+    pub fn id(&self) -> RigidGroupId {
+        self.id
+    }
+
+    pub fn len(&self) -> usize {
+        self.vars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    /// Build immutable rigid variables from `vars` under one shared
+    /// `RigidGroupId`. Acyclic SCCs (including all declared generic bounds)
+    /// reference downstream rigids directly as `Type::Rigid` with zero
+    /// `Type::Local` indirection; only genuine mutual-cycle SCCs share a
+    /// multi-slot `Arc<RigidGroup>` with `Type::Local` back-references.
+    pub fn from_tvars(
+        vars: &[TVar],
+        level_override: Option<Level>,
+        declared_here: bool,
+        skolem_depth: u32,
+    ) -> RigidBuilt {
+        let mut addr_to_idx: LPooled<AHashMap<usize, u32>> = LPooled::take();
+        let mut unique: LPooled<Vec<TVar>> = LPooled::take();
+        for tv in vars {
+            let open = tv.open_cell().unwrap_or_else(|| tv.clone());
+            let addr = open.cell_addr();
+            if let std::collections::hash_map::Entry::Vacant(e) = addr_to_idx.entry(addr)
+            {
+                let idx = unique.len() as u32;
+                e.insert(idx);
+                unique.push(open);
+            }
+        }
+        let n = unique.len();
+        let group_id = RigidGroupId::new();
+        if n == 0 {
+            return RigidBuilt {
+                id: group_id,
+                vars: unique,
+                rigids: LPooled::take(),
+                map: LPooled::take(),
+            };
+        }
+        let mut raw: LPooled<Vec<(SmallVec<[Type; 1]>, SmallVec<[Type; 1]>)>> =
+            LPooled::take();
+        raw.reserve(n);
+        let mut adj_start: LPooled<Vec<usize>> = LPooled::take();
+        let mut adj_end: LPooled<Vec<usize>> = LPooled::take();
+        let mut adj_edges: LPooled<Vec<u32>> = LPooled::take();
+        adj_start.reserve(n);
+        adj_end.reserve(n);
+        let mut dep_seen: LPooled<AHashMap<usize, u32>> = LPooled::take();
+        fn collect_deps(
+            t: &Type,
+            stamp: u32,
+            addr_to_idx: &AHashMap<usize, u32>,
+            seen: &mut AHashMap<usize, u32>,
+            edges: &mut Vec<u32>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    let addr = tv.cell_addr();
+                    if let Some(&idx) = addr_to_idx.get(&addr) {
+                        edges.push(idx);
+                        return;
+                    }
+                    if let Some(open) = tv.open_cell() {
+                        if let Some(&idx) = addr_to_idx.get(&open.cell_addr()) {
+                            edges.push(idx);
+                        }
+                        return;
+                    }
+                    if seen.insert(addr, stamp) == Some(stamp) {
+                        return;
+                    }
+                    if let Some(b) = tv.binding() {
+                        collect_deps(&b, stamp, addr_to_idx, seen, edges);
+                    }
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && seen.insert(addr, stamp) == Some(stamp)
+                    {
+                        return;
+                    }
+                    t.for_each_child(&mut |c| {
+                        collect_deps(c, stamp, addr_to_idx, seen, edges)
+                    });
+                }
+            })
+        }
+        for (i, tv) in unique.iter().enumerate() {
+            let above = tv.cell_above();
+            let lower = tv.cell_lower();
+            let start = adj_edges.len();
+            let stamp = i as u32;
+            for b in above.iter() {
+                collect_deps(b, stamp, &addr_to_idx, &mut dep_seen, &mut adj_edges);
+            }
+            for l in lower.iter() {
+                collect_deps(l, stamp, &addr_to_idx, &mut dep_seen, &mut adj_edges);
+            }
+            adj_start.push(start);
+            adj_end.push(adj_edges.len());
+            raw.push((above, lower));
+        }
+
+        // Iterative Tarjan's SCC emits components in reverse topological order.
+        let mut index: LPooled<Vec<u32>> = LPooled::take();
+        index.resize(n, u32::MAX);
+        let mut lowlink: LPooled<Vec<u32>> = LPooled::take();
+        lowlink.resize(n, 0);
+        let mut on_stack: LPooled<Vec<bool>> = LPooled::take();
+        on_stack.resize(n, false);
+        let mut tarjan_stack: LPooled<Vec<u32>> = LPooled::take();
+        let mut dfs_stack: LPooled<Vec<(u32, usize)>> = LPooled::take();
+        let mut scc_nodes: LPooled<Vec<u32>> = LPooled::take();
+        scc_nodes.reserve(n);
+        let mut scc_ranges: LPooled<Vec<(usize, usize)>> = LPooled::take();
+        let mut cur_idx: u32 = 0;
+        for start in 0..n {
+            if index[start] != u32::MAX {
+                continue;
+            }
+            index[start] = cur_idx;
+            lowlink[start] = cur_idx;
+            cur_idx += 1;
+            tarjan_stack.push(start as u32);
+            on_stack[start] = true;
+            dfs_stack.push((start as u32, adj_start[start]));
+            while let Some((v, ei)) = dfs_stack.last_mut() {
+                let v_usize = *v as usize;
+                if *ei < adj_end[v_usize] {
+                    let w = adj_edges[*ei] as usize;
+                    *ei += 1;
+                    if index[w] == u32::MAX {
+                        index[w] = cur_idx;
+                        lowlink[w] = cur_idx;
+                        cur_idx += 1;
+                        tarjan_stack.push(w as u32);
+                        on_stack[w] = true;
+                        dfs_stack.push((w as u32, adj_start[w]));
+                    } else if on_stack[w] {
+                        lowlink[v_usize] = lowlink[v_usize].min(index[w]);
+                    }
+                } else {
+                    let v_done = v_usize;
+                    dfs_stack.pop();
+                    if let Some(&(parent, _)) = dfs_stack.last() {
+                        lowlink[parent as usize] =
+                            lowlink[parent as usize].min(lowlink[v_done]);
+                    }
+                    if lowlink[v_done] == index[v_done] {
+                        let start_off = scc_nodes.len();
+                        loop {
+                            let w = tarjan_stack.pop().unwrap();
+                            on_stack[w as usize] = false;
+                            scc_nodes.push(w);
+                            if w as usize == v_done {
+                                break;
+                            }
+                        }
+                        scc_ranges.push((start_off, scc_nodes.len()));
+                    }
+                }
+            }
+        }
+
+        let mut out_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        let mut built_rigids: LPooled<Vec<Option<RigidRef>>> = LPooled::take();
+        built_rigids.resize(n, None);
+        let mut acyclic_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+        for &(s, e) in scc_ranges.iter() {
+            let comp = &scc_nodes[s..e];
+            let is_cyclic = comp.len() > 1
+                || adj_edges[adj_start[comp[0] as usize]..adj_end[comp[0] as usize]]
+                    .contains(&comp[0]);
+            if !is_cyclic {
+                let idx = comp[0] as usize;
+                let tv = &unique[idx];
+                let (raw_bounds, raw_lower) = &raw[idx];
+                let bounds: Box<[Type]> = raw_bounds
+                    .iter()
+                    .map(|b| {
+                        b.replace_cells_memo(&out_map, &mut acyclic_memo, &mut visiting)
+                            .unwrap_or_else(|| b.clone())
+                    })
+                    .collect();
+                let lower: Box<[Type]> = raw_lower
+                    .iter()
+                    .map(|l| {
+                        l.replace_cells_memo(&out_map, &mut acyclic_memo, &mut visiting)
+                            .unwrap_or_else(|| l.clone())
+                    })
+                    .collect();
+                let level = level_override.unwrap_or_else(|| tv.level());
+                let group = Arc::new(RigidGroup {
+                    id: group_id,
+                    vars: Box::new([RigidSlot {
+                        orig_slot: idx as u32,
+                        name: tv.name.clone(),
+                        bounds,
+                        bounds_has_local: false,
+                        lower,
+                        lower_has_local: false,
+                        level,
+                        declared_here,
+                        skolem_depth,
+                    }]),
+                });
+                let r = RigidRef { group, idx: 0 };
+                out_map.insert(tv.cell_addr(), Type::Rigid(r.clone()));
+                built_rigids[idx] = Some(r);
+            } else {
+                for (local_idx, &u) in comp.iter().enumerate() {
+                    out_map.insert(
+                        unique[u as usize].cell_addr(),
+                        Type::Local(local_idx as u32),
+                    );
+                }
+                let mut scc_memo: LPooled<AHashMap<usize, Option<Type>>> =
+                    LPooled::take();
+                let mut slots: LPooled<Vec<RigidSlot>> = LPooled::take();
+                slots.reserve(comp.len());
+                for &u in comp.iter() {
+                    let idx = u as usize;
+                    let tv = &unique[idx];
+                    let (raw_bounds, raw_lower) = &raw[idx];
+                    let mut bounds_has_local = false;
+                    let bounds: Box<[Type]> = raw_bounds
+                        .iter()
+                        .map(|b| {
+                            let out = b
+                                .replace_cells_memo(
+                                    &out_map,
+                                    &mut scc_memo,
+                                    &mut visiting,
+                                )
+                                .unwrap_or_else(|| b.clone());
+                            bounds_has_local |= has_local(&out);
+                            out
+                        })
+                        .collect();
+                    let mut lower_has_local = false;
+                    let lower: Box<[Type]> = raw_lower
+                        .iter()
+                        .map(|l| {
+                            let out = l
+                                .replace_cells_memo(
+                                    &out_map,
+                                    &mut scc_memo,
+                                    &mut visiting,
+                                )
+                                .unwrap_or_else(|| l.clone());
+                            lower_has_local |= has_local(&out);
+                            out
+                        })
+                        .collect();
+                    let level = level_override.unwrap_or_else(|| tv.level());
+                    slots.push(RigidSlot {
+                        orig_slot: u,
+                        name: tv.name.clone(),
+                        bounds,
+                        bounds_has_local,
+                        lower,
+                        lower_has_local,
+                        level,
+                        declared_here,
+                        skolem_depth,
+                    });
+                }
+                let group = Arc::new(RigidGroup {
+                    id: group_id,
+                    vars: slots.drain(..).collect(),
+                });
+                for (local_idx, &u) in comp.iter().enumerate() {
+                    let r = RigidRef { group: group.clone(), idx: local_idx as u32 };
+                    out_map
+                        .insert(unique[u as usize].cell_addr(), Type::Rigid(r.clone()));
+                    built_rigids[u as usize] = Some(r);
+                }
+            }
+        }
+        // Also map original handles if any pointed through a chain to `open`.
+        for tv in vars {
+            let addr = tv.cell_addr();
+            if !out_map.contains_key(&addr)
+                && let Some(open) = tv.open_cell()
+                && let Some(r) = out_map.get(&open.cell_addr()).cloned()
+            {
+                out_map.insert(addr, r);
+            }
+        }
+        let rigids: LPooled<Vec<RigidRef>> =
+            built_rigids.drain(..).map(Option::unwrap).collect();
+        RigidBuilt { id: group_id, vars: unique, rigids, map: out_map }
+    }
+}
+
+impl RigidRef {
+    pub fn single(
+        name: ArcStr,
+        bounds: impl IntoIterator<Item = Type>,
+        lower: impl IntoIterator<Item = Type>,
+        level: Level,
+        declared_here: bool,
+        skolem_depth: u32,
+    ) -> Self {
+        let bounds: Box<[Type]> = bounds.into_iter().collect();
+        let lower: Box<[Type]> = lower.into_iter().collect();
+        let bounds_has_local = bounds.iter().any(has_local);
+        let lower_has_local = lower.iter().any(has_local);
+        let group = Arc::new(RigidGroup {
+            id: RigidGroupId::new(),
+            vars: Box::new([RigidSlot {
+                orig_slot: 0,
+                name,
+                bounds,
+                bounds_has_local,
+                lower,
+                lower_has_local,
+                level,
+                declared_here,
+                skolem_depth,
+            }]),
+        });
+        RigidRef { group, idx: 0 }
+    }
+
+    #[inline]
+    fn entry(&self) -> &RigidSlot {
+        &self.group.vars[self.idx as usize]
+    }
+
+    #[inline]
+    pub fn id(&self) -> RigidId {
+        RigidId(self.group.id, self.entry().orig_slot)
+    }
+
+    #[inline]
+    pub fn group_id(&self) -> RigidGroupId {
+        self.group.id
+    }
+
+    #[inline]
+    pub fn slot(&self) -> u32 {
+        self.entry().orig_slot
+    }
+
+    /// Build a standalone `RigidRef` from a single `TVar`'s snapshot.
+    pub fn from_tvar(
+        tv: &TVar,
+        level_override: Option<Level>,
+        declared_here: bool,
+        skolem_depth: u32,
+    ) -> Self {
+        let mut built = RigidGroup::from_tvars(
+            std::slice::from_ref(tv),
+            level_override,
+            declared_here,
+            skolem_depth,
+        );
+        built.rigids.pop().unwrap()
+    }
+
+    /// Address of this rigid variable's slot inside its live `Arc<RigidGroup>`,
+    /// tagged `0b101` so it is disjoint from `node_addr` (`0..=4`) and `CellLock`
+    /// ids (`0b111`).
+    #[inline]
+    pub fn slot_addr(&self) -> usize {
+        (self.entry() as *const RigidSlot).addr() | 5
+    }
+
+    #[inline]
+    pub fn same_rigid(&self, other: &Self) -> bool {
+        self.group.id == other.group.id
+            && self.entry().orig_slot == other.entry().orig_slot
+    }
+
+    #[inline]
+    pub fn name(&self) -> &ArcStr {
+        &self.entry().name
+    }
+
+    #[inline]
+    pub fn level(&self) -> Level {
+        self.entry().level
+    }
+
+    #[inline]
+    pub fn declared_here(&self) -> bool {
+        self.entry().declared_here
+    }
+
+    #[inline]
+    pub fn skolem_depth(&self) -> u32 {
+        self.entry().skolem_depth
+    }
+
+    #[inline]
+    pub fn generated(&self) -> bool {
+        self.entry().name.starts_with('_')
+    }
+
+    #[inline]
+    pub fn unwritten(&self) -> bool {
+        let n = self.entry().name.as_str();
+        n == "self" || n.starts_with('#')
+    }
+
+    #[inline]
+    pub fn has_bounds(&self) -> bool {
+        !self.entry().bounds.is_empty()
+    }
+
+    #[inline]
+    pub fn has_lower(&self) -> bool {
+        !self.entry().lower.is_empty()
+    }
+
+    /// Declared upper bounds of this rigid variable (zero-alloc borrow when no
+    /// sibling back-references exist).
+    pub fn bounds(&self) -> Cow<'_, [Type]> {
+        let e = self.entry();
+        if !e.bounds_has_local {
+            return Cow::Borrowed(&e.bounds);
+        }
+        Cow::Owned(e.bounds.iter().map(|t| hydrate_local(t, &self.group)).collect())
+    }
+
+    /// Lower bounds carried from skolemizing a scheme variable (empty for
+    /// declared formals; zero-alloc borrow when no sibling back-references exist).
+    pub fn lower(&self) -> Cow<'_, [Type]> {
+        let e = self.entry();
+        if !e.lower_has_local {
+            return Cow::Borrowed(&e.lower);
+        }
+        Cow::Owned(e.lower.iter().map(|t| hydrate_local(t, &self.group)).collect())
+    }
+
+    /// Whether any upper bound of this rigid variable implies `target`.
+    pub(crate) fn conjunct_implies(&self, env: &Env, target: &Type) -> Result<bool> {
+        for own in self.bounds().iter() {
+            if own.implies(env, target)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn requires(&self, b: Bound) -> bool {
+        self.bounds().iter().any(|c| matches!(c, Type::Bound(x) if *x == b))
+    }
+
+    pub fn requires_concrete(&self) -> bool {
+        self.requires(Bound::Concrete)
+    }
+
+    pub(crate) fn requires_data(&self) -> bool {
+        self.requires(Bound::Data)
+    }
+
+    pub fn may_hold_error(&self, env: &Env) -> Result<bool> {
+        Ok(!self.conjunct_implies(env, &Type::Bound(Bound::NoError))?)
+    }
+
+    /// The refusal of the bounds `needs` a body needs of this declared
+    /// variable, which its own bound does not imply.
+    pub(crate) fn undeclared_bound(&self, env: &Env, needs: &[&Type]) -> CompactString {
+        format_compact!("{}", super::tvar::UndeclaredBound::new(self, env, needs))
+    }
+
+    /// The refusal naming every bound of `needs` the signature of a definition
+    /// being checked does not declare for this rigid variable.
+    pub fn undeclared_needs(
+        &self,
+        env: &Env,
+        needs: &[Type],
+    ) -> Result<Option<CompactString>> {
+        if !self.declared_here() {
+            return Ok(None);
+        }
+        let target = self.slot_addr();
+        let mut lacking: SmallVec<[&Type; 2]> = SmallVec::new();
+        for c in needs {
+            if !c.reaches_cell(target) && !self.conjunct_implies(env, c)? {
+                lacking.push(c);
+            }
+        }
+        Ok((!lacking.is_empty()).then(|| self.undeclared_bound(env, &lacking)))
+    }
+}
+
+impl PartialEq for RigidRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_rigid(other)
+    }
+}
+
+impl Eq for RigidRef {}
+
+impl PartialOrd for RigidRef {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RigidRef {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id().cmp(&other.id())
+    }
+}
+
+impl Hash for RigidRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
+    }
+}
+
+impl fmt::Debug for RigidRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let e = self.entry();
+        f.debug_struct("RigidRef")
+            .field("id", &self.id())
+            .field("name", &e.name)
+            .field("level", &e.level)
+            .field("declared_here", &e.declared_here)
+            .field("skolem_depth", &e.skolem_depth)
+            .finish()
+    }
+}
+
+impl fmt::Display for RigidRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        super::tvar::fmt_rigid(self, f)
+    }
+}
+
+fn has_local(t: &Type) -> bool {
+    if matches!(t, Type::Local(_)) {
+        return true;
+    }
+    if t.is_tvar_free() {
+        return false;
+    }
+    fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
+        if t.is_tvar_free() {
+            return false;
+        }
+        ensure_sufficient(|| match t {
+            Type::Local(_) => true,
+            Type::TVar(_) | Type::Rigid(_) | Type::Param(_) => false,
+            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+            t => {
+                let mut found = false;
+                t.for_each_child(&mut |c| found = found || go(c, seen));
+                found
+            }
+        })
+    }
+    go(t, &mut LPooled::take())
+}
+
+fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
+    if let Type::Local(idx) = t {
+        return Type::Rigid(RigidRef { group: group.clone(), idx: *idx });
+    }
+    fn go(
+        t: &Type,
+        group: &Arc<RigidGroup>,
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Type> {
+        if t.is_tvar_free() {
+            return None;
+        }
+        ensure_sufficient(|| match t {
+            Type::Local(idx) => {
+                Some(Type::Rigid(RigidRef { group: group.clone(), idx: *idx }))
+            }
+            Type::TVar(_) | Type::Rigid(_) | Type::Param(_) => None,
+            t => {
+                if let Some(addr) = node_addr(t)
+                    && let Some(cached) = memo.get(&addr)
+                {
+                    return cached.clone();
+                }
+                let out = t.cow_children(&mut |c| go(c, group, memo));
+                if let Some(addr) = node_addr(t) {
+                    memo.insert(addr, out.clone());
+                }
+                out
+            }
+        })
+    }
+    go(t, group, &mut LPooled::take()).unwrap_or_else(|| t.clone())
+}
+
+/// Collect every open `TVar` cell reachable from `roots` and transitively
+/// through their upper bounds (and lower bounds when `include_lower`).
+pub fn collect_open_through_bounds(
+    roots: &[&Type],
+    include_lower: bool,
+    out: &mut Vec<TVar>,
+) {
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut visited_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    fn visit(
+        t: &Type,
+        seen: &mut AHashSet<usize>,
+        visited_nodes: &mut AHashSet<usize>,
+        out: &mut Vec<TVar>,
+    ) {
+        if t.is_tvar_free() {
+            return;
+        }
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if !seen.insert(addr) {
+                    return;
+                }
+                match tv.open_cell() {
+                    Some(open) => {
+                        let oaddr = open.cell_addr();
+                        if oaddr == addr || seen.insert(oaddr) {
+                            out.push(open);
+                        }
+                    }
+                    None => {
+                        if let Some(b) = tv.binding() {
+                            visit(&b, seen, visited_nodes, out);
+                        }
+                    }
+                }
+            }
+            Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+            t if node_addr(t).is_some_and(|n| !visited_nodes.insert(n)) => (),
+            t => t.for_each_child(&mut |c| visit(c, seen, visited_nodes, out)),
+        })
+    }
+    for root in roots {
+        visit(root, &mut seen, &mut visited_nodes, out);
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let tv = out[i].clone();
+        i += 1;
+        for c in tv.cell_above().iter() {
+            visit(c, &mut seen, &mut visited_nodes, out);
+        }
+        if include_lower {
+            for l in tv.cell_lower().iter() {
+                visit(l, &mut seen, &mut visited_nodes, out);
+            }
+        }
+    }
+}
+
+impl Type {
+    /// Replace every `TVar` whose `cell_addr()` (or open chain end) is in `map`
+    /// with `map[addr]`. Follows bound `TVar`s only when their binding contains
+    /// a replaced cell. Returns `None` if nothing changed.
+    pub fn replace_cells(&self, map: &AHashMap<usize, Type>) -> Option<Type> {
+        if map.is_empty() || self.is_tvar_free() {
+            return None;
+        }
+        self.replace_cells_memo(map, &mut LPooled::take(), &mut SmallVec::new())
+    }
+
+    pub(crate) fn replace_cells_memo(
+        &self,
+        map: &AHashMap<usize, Type>,
+        memo: &mut AHashMap<usize, Option<Type>>,
+        visiting: &mut SmallVec<[usize; 8]>,
+    ) -> Option<Type> {
+        if map.is_empty() || self.is_tvar_free() {
+            return None;
+        }
+        fn go(
+            t: &Type,
+            map: &AHashMap<usize, Type>,
+            memo: &mut AHashMap<usize, Option<Type>>,
+            visiting: &mut SmallVec<[usize; 8]>,
+        ) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    let addr = tv.cell_addr();
+                    if let Some(r) = map.get(&addr) {
+                        return Some(r.clone());
+                    }
+                    if let Some(open) = tv.open_cell() {
+                        if let Some(r) = map.get(&open.cell_addr()) {
+                            return Some(r.clone());
+                        }
+                        return None;
+                    }
+                    if visiting.contains(&addr) {
+                        return None;
+                    }
+                    if let Some(cached) = memo.get(&addr) {
+                        return cached.clone();
+                    }
+                    let b = tv.binding()?;
+                    visiting.push(addr);
+                    let out = go(&b, map, memo, visiting);
+                    visiting.pop();
+                    memo.insert(addr, out.clone());
+                    out
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+                Type::Fn(ft) => {
+                    let addr = Gc::as_ptr(ft) as usize;
+                    if let Some(cached) = memo.get(&addr) {
+                        return cached.clone();
+                    }
+                    let out = ft
+                        .cow_walk(|c| go(c, map, memo, visiting))
+                        .map(|f| Type::Fn(Gc::new(f)));
+                    memo.insert(addr, out.clone());
+                    out
+                }
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && let Some(cached) = memo.get(&addr)
+                    {
+                        return cached.clone();
+                    }
+                    let out = t.cow_children(&mut |c| go(c, map, memo, visiting));
+                    if let Some(addr) = node_addr(t) {
+                        memo.insert(addr, out.clone());
+                    }
+                    out
+                }
+            })
+        }
+        go(self, map, memo, visiting)
+    }
+
+    /// Skolemize every free open cell reachable from `self` (and transitively
+    /// through bounds/lowers) into one immutable `RigidGroup`, leaving any
+    /// `FnType`'s own quantifiers as `Type::TVar` so `Decided` can still
+    /// instantiate them locally.
+    pub fn skolemize_free(&self, level: Level) -> Type {
+        let mut all: LPooled<Vec<TVar>> = LPooled::take();
+        collect_open_through_bounds(&[self], true, &mut all);
+        if all.is_empty() {
+            return self.clone();
+        }
+        let mut quant_addrs: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut quants: LPooled<Vec<TVar>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        fn collect_quants(
+            t: &Type,
+            seen_nodes: &mut AHashSet<usize>,
+            quant_addrs: &mut AHashSet<usize>,
+            quants: &mut Vec<TVar>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    if let Some(b) = tv.binding()
+                        && seen_nodes.insert(tv.cell_addr())
+                    {
+                        collect_quants(&b, seen_nodes, quant_addrs, quants);
+                    }
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+                Type::Fn(ft) => {
+                    let addr = Gc::as_ptr(ft) as usize;
+                    if !seen_nodes.insert(addr) {
+                        return;
+                    }
+                    if !ft.quantifiers.is_empty() {
+                        ft.each_quantifier(|_, tv| {
+                            if let Some(open) = tv.open_cell()
+                                && quant_addrs.insert(open.cell_addr())
+                            {
+                                quants.push(open);
+                            }
+                        });
+                    }
+                    ft.for_each_type(&mut |c| {
+                        collect_quants(c, seen_nodes, quant_addrs, quants)
+                    });
+                }
+                t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                t => t.for_each_child(&mut |c| {
+                    collect_quants(c, seen_nodes, quant_addrs, quants)
+                }),
+            })
+        }
+        collect_quants(self, &mut seen_nodes, &mut quant_addrs, &mut quants);
+        for tv in all.iter() {
+            for c in tv.cell_above().iter() {
+                collect_quants(c, &mut seen_nodes, &mut quant_addrs, &mut quants);
+            }
+            for l in tv.cell_lower().iter() {
+                collect_quants(l, &mut seen_nodes, &mut quant_addrs, &mut quants);
+            }
+        }
+        let free: LPooled<Vec<TVar>> =
+            all.drain(..).filter(|tv| !quant_addrs.contains(&tv.cell_addr())).collect();
+        if free.is_empty() {
+            return self.clone();
+        }
+        let mut map = RigidGroup::from_tvars(&free, Some(level), false, 0).map;
+        if !quants.is_empty() {
+            let needs_copy = quants.iter().any(|q| {
+                q.cell_above().iter().any(|c| c.replace_cells(&map).is_some())
+                    || q.cell_lower().iter().any(|l| l.replace_cells(&map).is_some())
+            });
+            if needs_copy {
+                let mut clones: LPooled<Vec<(TVar, TVar)>> = LPooled::take();
+                for q in quants.iter() {
+                    let fresh = TVar::empty_named(q.name.clone());
+                    fresh.set_level(q.level());
+                    map.insert(q.cell_addr(), Type::TVar(fresh.clone()));
+                    clones.push((q.clone(), fresh));
+                }
+                for (orig, fresh) in clones.iter() {
+                    for c in orig.cell_above().iter() {
+                        fresh.add_cell_constraint(
+                            c.replace_cells(&map).unwrap_or_else(|| c.clone()),
+                        );
+                    }
+                    for l in orig.cell_lower().iter() {
+                        fresh.add_lower(
+                            l.replace_cells(&map).unwrap_or_else(|| l.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        self.replace_cells(&map).unwrap_or_else(|| self.clone())
+    }
+
+    /// Skolemize every open cell reachable from `self` (and transitively through
+    /// bounds/lowers) into one immutable `RigidGroup`.
+    pub fn skolemize_open(
+        &self,
+        level: Level,
+    ) -> (Type, Option<(RigidGroupId, LPooled<Vec<TVar>>)>) {
+        let (mut ts, group) = Self::skolemize_open_slice(&[self], level);
+        (ts.pop().unwrap(), group)
+    }
+
+    /// Skolemize every open cell reachable from `roots` (and transitively
+    /// through bounds/lowers) into one shared `RigidGroup`.
+    pub fn skolemize_open_slice(
+        roots: &[&Type],
+        level: Level,
+    ) -> (SmallVec<[Type; 2]>, Option<(RigidGroupId, LPooled<Vec<TVar>>)>) {
+        let mut vars: LPooled<Vec<TVar>> = LPooled::take();
+        collect_open_through_bounds(roots, true, &mut vars);
+        if vars.is_empty() {
+            return (roots.iter().map(|t| (*t).clone()).collect(), None);
+        }
+        let built = RigidGroup::from_tvars(&vars, Some(level), false, 0);
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+        let out: SmallVec<[Type; 2]> = roots
+            .iter()
+            .map(|t| {
+                t.replace_cells_memo(&built.map, &mut memo, &mut visiting)
+                    .unwrap_or_else(|| (*t).clone())
+            })
+            .collect();
+        (out, Some((built.id, built.vars)))
+    }
+
+    /// Whether `self` reaches any `Type::Rigid(r)` belonging to `group_id`.
+    pub fn has_rigid_group(&self, group_id: RigidGroupId) -> bool {
+        self.first_rigid(&|r| r.group_id() == group_id).is_some()
+    }
+
+    /// Collect every `RigidRef` reachable from `self` (following bound `TVar`s).
+    pub fn collect_rigids(&self, out: &mut Vec<RigidRef>) {
+        self.collect_rigids_seen(&mut LPooled::take(), &mut LPooled::take(), out);
+    }
+
+    /// Collect every `RigidRef` reachable from `self` (following bound `TVar`s),
+    /// reusing caller-owned `seen` and `seen_rigids` across multiple roots.
+    pub fn collect_rigids_seen(
+        &self,
+        seen: &mut AHashSet<usize>,
+        seen_rigids: &mut AHashSet<RigidId>,
+        out: &mut Vec<RigidRef>,
+    ) {
+        fn go(
+            t: &Type,
+            seen: &mut AHashSet<usize>,
+            seen_rigids: &mut AHashSet<RigidId>,
+            out: &mut Vec<RigidRef>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::Rigid(r) => {
+                    if seen_rigids.insert(r.id()) {
+                        out.push(r.clone());
+                    }
+                }
+                Type::TVar(tv) => {
+                    if seen.insert(tv.cell_addr())
+                        && let Some(b) = tv.binding()
+                    {
+                        go(&b, seen, seen_rigids, out);
+                    }
+                }
+                Type::Param(_) | Type::Local(_) => (),
+                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t => t.for_each_child(&mut |c| go(c, seen, seen_rigids, out)),
+            })
+        }
+        go(self, seen, seen_rigids, out);
+    }
+
+    /// First `RigidRef` reachable from `self` (following bound `TVar`s) satisfying `pred`.
+    pub fn first_rigid(&self, pred: &dyn Fn(&RigidRef) -> bool) -> Option<RigidRef> {
+        fn go(
+            t: &Type,
+            pred: &dyn Fn(&RigidRef) -> bool,
+            seen: &mut AHashSet<usize>,
+        ) -> Option<RigidRef> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Rigid(r) => pred(r).then(|| r.clone()),
+                Type::TVar(tv) => {
+                    if seen.insert(tv.cell_addr())
+                        && let Some(b) = tv.binding()
+                    {
+                        return go(&b, pred, seen);
+                    }
+                    None
+                }
+                Type::Param(_) | Type::Local(_) => None,
+                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => None,
+                t => {
+                    let mut found = None;
+                    let _ = t.try_for_each_child(&mut |c| match go(c, pred, seen) {
+                        Some(r) => {
+                            found = Some(r);
+                            std::ops::ControlFlow::Break(())
+                        }
+                        None => std::ops::ControlFlow::Continue(()),
+                    });
+                    found
+                }
+            })
+        }
+        go(self, pred, &mut LPooled::take())
+    }
+
+    /// Replace every `Type::Rigid(r)` belonging to `group_id` with
+    /// `Type::TVar(replacement[r.slot()])`. Returns `None` if nothing changed.
+    pub fn unskolemize(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) -> Option<Type> {
+        if self.is_tvar_free() {
+            return None;
+        }
+        self.unskolemize_memo(group_id, replacement, &mut LPooled::take())
+    }
+
+    pub fn unskolemize_memo(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Type> {
+        if self.is_tvar_free() {
+            return None;
+        }
+        fn go(
+            t: &Type,
+            group_id: RigidGroupId,
+            replacement: &[TVar],
+            memo: &mut AHashMap<usize, Option<Type>>,
+        ) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Rigid(r) if r.group_id() == group_id => {
+                    Some(Type::TVar(replacement[r.slot() as usize].clone()))
+                }
+                Type::Rigid(_) | Type::TVar(_) | Type::Param(_) | Type::Local(_) => None,
+                Type::Fn(ft) => {
+                    let addr = Gc::as_ptr(ft) as usize;
+                    if let Some(cached) = memo.get(&addr) {
+                        return cached.clone();
+                    }
+                    let out = ft
+                        .cow_walk(|c| go(c, group_id, replacement, memo))
+                        .map(|f| Type::Fn(Gc::new(f)));
+                    memo.insert(addr, out.clone());
+                    out
+                }
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && let Some(cached) = memo.get(&addr)
+                    {
+                        return cached.clone();
+                    }
+                    let out = t.cow_children(&mut |c| go(c, group_id, replacement, memo));
+                    if let Some(addr) = node_addr(t) {
+                        memo.insert(addr, out.clone());
+                    }
+                    out
+                }
+            })
+        }
+        go(self, group_id, replacement, memo)
+    }
+
+    /// Replace every `Type::Rigid(r)` in `self` with its corresponding
+    /// `Type::TVar(replacement[r.slot()])`, also following through bound `TVar`s
+    /// only when needed (returns a `Type` without mutating cells).
+    pub fn unskolemize_cloned(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) -> Type {
+        self.unskolemize(group_id, replacement).unwrap_or_else(|| self.clone())
+    }
+}
+
+impl FnType {
+    pub fn replace_cells(&self, map: &AHashMap<usize, Type>) -> Option<FnType> {
+        if map.is_empty() {
+            return None;
+        }
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+        self.cow_walk(|c| c.replace_cells_memo(map, &mut memo, &mut visiting))
+    }
+
+    pub fn unskolemize(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+    ) -> Option<FnType> {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        self.unskolemize_memo(group_id, replacement, &mut memo)
+    }
+
+    pub fn unskolemize_memo(
+        &self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<FnType> {
+        self.cow_walk(|c| c.unskolemize_memo(group_id, replacement, memo))
+    }
+}
+
+/// Replace every `Type::Rigid(r)` with `r.group_id() == group_id` inside the
+/// `binding`, `above`, and `lower` of every mutable `TVar` cell reachable from
+/// `roots` and `extra_cells`.
+pub fn unskolemize_reachable_cells(
+    roots: &[&Type],
+    extra_cells: &[TVar],
+    group_id: RigidGroupId,
+    replacement: &[TVar],
+) {
+    let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+    unskolemize_reachable_cells_memo(
+        roots,
+        extra_cells,
+        group_id,
+        replacement,
+        &mut memo,
+    );
+}
+
+pub fn unskolemize_reachable_cells_memo(
+    roots: &[&Type],
+    extra_cells: &[TVar],
+    group_id: RigidGroupId,
+    replacement: &[TVar],
+    memo: &mut AHashMap<usize, Option<Type>>,
+) {
+    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut work: LPooled<Vec<TVar>> = LPooled::take();
+    fn collect(
+        t: &Type,
+        seen_cells: &mut AHashSet<usize>,
+        seen_nodes: &mut AHashSet<usize>,
+        work: &mut Vec<TVar>,
+    ) {
+        if t.is_tvar_free() {
+            return;
+        }
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if !tv.is_frozen() && seen_cells.insert(tv.cell_addr()) {
+                    work.push(tv.clone());
+                }
+            }
+            Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+            t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+            t => t.for_each_child(&mut |c| collect(c, seen_cells, seen_nodes, work)),
+        })
+    }
+    for r in roots {
+        collect(r, &mut seen_cells, &mut seen_nodes, &mut work);
+    }
+    for tv in extra_cells {
+        if !tv.is_frozen() && seen_cells.insert(tv.cell_addr()) {
+            work.push(tv.clone());
+        }
+    }
+    let mut bumped_ground = false;
+    while let Some(tv) = work.pop() {
+        let update = tv.peek(|c| {
+            if let Some(b) = &c.binding {
+                collect(b, &mut seen_cells, &mut seen_nodes, &mut work);
+            }
+            let above = c.above.all();
+            for b in above.iter() {
+                collect(b, &mut seen_cells, &mut seen_nodes, &mut work);
+            }
+            for l in c.lower.iter() {
+                collect(l, &mut seen_cells, &mut seen_nodes, &mut work);
+            }
+            let new_binding = c
+                .binding
+                .as_ref()
+                .and_then(|b| b.unskolemize_memo(group_id, replacement, memo));
+            let mut new_above: Option<SmallVec<[Type; 2]>> = None;
+            for (i, b) in above.iter().enumerate() {
+                if let Some(u) = b.unskolemize_memo(group_id, replacement, memo) {
+                    let v = new_above.get_or_insert_with(|| SmallVec::from(&above[..i]));
+                    v.push(u);
+                } else if let Some(v) = &mut new_above {
+                    v.push(b.clone());
+                }
+            }
+            let mut new_lower: Option<SmallVec<[Type; 1]>> = None;
+            for (i, l) in c.lower.iter().enumerate() {
+                if let Some(u) = l.unskolemize_memo(group_id, replacement, memo) {
+                    let v =
+                        new_lower.get_or_insert_with(|| SmallVec::from(&c.lower[..i]));
+                    v.push(u);
+                } else if let Some(v) = &mut new_lower {
+                    v.push(l.clone());
+                }
+            }
+            if new_binding.is_some() || new_above.is_some() || new_lower.is_some() {
+                Some((c.binding.is_some(), new_binding, new_above, new_lower))
+            } else {
+                None
+            }
+        });
+        if let Some((had_binding, new_binding, new_above, new_lower)) = update {
+            if had_binding && !bumped_ground {
+                super::tvar::bound_cell_changes();
+                bumped_ground = true;
+            }
+            tv.with_cell(|cell| {
+                let mut c = cell.write();
+                if let Some(b) = new_binding {
+                    c.set_binding(Some(b));
+                }
+                if let Some(a) = new_above {
+                    c.above.replace_all(a);
+                }
+                if let Some(l) = new_lower {
+                    c.lower = l;
+                }
+            });
+        }
+    }
+}

@@ -1723,7 +1723,6 @@ fn cell_encode(cell: &CellRef, buf: &mut impl BufMut) -> Result<(), PackError> {
                     above,
                     lower,
                     facts,
-                    rigid_gates,
                     level,
                     task: _,
                     ground: _,
@@ -1733,15 +1732,6 @@ fn cell_encode(cell: &CellRef, buf: &mut impl BufMut) -> Result<(), PackError> {
                     written: _,
                     solving: _,
                 } = &*c;
-                if *rigid_gates != 0 {
-                    log::warn!(
-                        "a tvar cell with {} open rigid gate(s) cannot be imaged: typ={:?} constraints={:?}",
-                        rigid_gates,
-                        binding,
-                        above
-                    );
-                    return Err(PackError::InvalidFormat);
-                }
                 (
                     binding.clone(),
                     above.declared().to_vec(),

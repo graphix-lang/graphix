@@ -197,7 +197,9 @@ impl<'a> Scan<'a> {
             | Type::Any
             | Type::Primitive(_)
             | Type::Hole
-            | Type::Bound(_) => (),
+            | Type::Bound(_)
+            | Type::Rigid(_)
+            | Type::Local(_) => (),
             Type::Param(name) => self.record(d, name, at),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.walk(d, &b, at),
@@ -454,7 +456,9 @@ pub(crate) fn covariant_in(env: &Env, t: &Type, formals: &[ArcStr]) -> bool {
                 | Type::Any
                 | Type::Primitive(_)
                 | Type::Hole
-                | Type::Bound(_) => true,
+                | Type::Bound(_)
+                | Type::Rigid(_)
+                | Type::Local(_) => true,
                 Type::Param(name) => {
                     !self.formals.contains(name) || at.0 & !Meets::HOLDS == 0
                 }
@@ -847,8 +851,8 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
     }
 
     fn disjoint_member(a: &Type, b: &Type) -> bool {
-        !matches!(a, Type::TVar(_) | Type::Ref(_) | Type::Set(_))
-            && !matches!(b, Type::TVar(_) | Type::Ref(_) | Type::Set(_))
+        !matches!(a, Type::TVar(_) | Type::Rigid(_) | Type::Ref(_) | Type::Set(_))
+            && !matches!(b, Type::TVar(_) | Type::Rigid(_) | Type::Ref(_) | Type::Set(_))
             && !share(a, b)
     }
 

@@ -351,6 +351,10 @@ pub struct Bind {
     static_hold: Option<StaticHold>,
     /// What the name holds, where the check is by bounds.
     held: Held,
+    /// Set by `Trait`/`Impl` when this binding took its declared method
+    /// signature (`signature_of`), so its annotation variables stay rigid while
+    /// checking the method value against it.
+    rigid_annotation: bool,
 }
 
 /// Rewrite a node into a block: each already-compiled operand becomes a
@@ -455,7 +459,12 @@ impl Bind {
             around: None,
             static_hold: None,
             held: Held::Value,
+            rigid_annotation: false,
         })
+    }
+
+    pub(crate) fn set_rigid_annotation(&mut self) {
+        self.rigid_annotation = true;
     }
 
     /// A write that landed while the binding slept (one queued before the
@@ -790,13 +799,24 @@ impl Bind {
                         let depth = level.depth() - 1;
                         let _at = AtLevel::enter(level);
                         let one = solving(|s| s.instantiate(&value, depth, level));
+                        let (target, group) = match self.rigid_annotation {
+                            true => self.typ.skolemize_open(level),
+                            false => (self.typ.clone(), None),
+                        };
                         wrap!(
                             node,
-                            solving(|s| s.constrain_decl(&ctx.env, &one, &self.typ))
+                            solving(|s| s.constrain_decl(&ctx.env, &one, &target))
                         )?;
+                        let unskolem = group
+                            .as_ref()
+                            .map(|(gid, vars)| (*gid, vars.as_slice(), Some(&self.typ)));
                         wrap!(
                             node,
-                            solving(|s| s.generalize(&ctx.env, &self.typ, depth, mark))
+                            solving(|s| {
+                                s.generalize_closing(
+                                    &ctx.env, &target, depth, mark, unskolem,
+                                )
+                            })
                         )?;
                     }
                 }
@@ -814,7 +834,19 @@ impl Bind {
                 if matches!(self.held, Held::Definition(_)) {
                     node.typ().claim_free(around);
                 }
-                wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?;
+                let mark = solving(|s| s.mark());
+                let (target, group) = match self.rigid_annotation {
+                    true => self.typ.skolemize_open(around),
+                    false => (self.typ.clone(), None),
+                };
+                let checked = wrap!(node, target.check_contains(&ctx.env, node.typ()));
+                if let Some((gid, vars)) = group {
+                    solving(|s| {
+                        s.flush_rigid_sinks(gid, &vars);
+                        s.unskolemize_since(mark, gid, &vars, &[node.typ()]);
+                    });
+                }
+                checked?;
                 if b.pattern.single_bind().is_none() {
                     let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
                     super::pattern::destructure_let(
@@ -1362,7 +1394,11 @@ impl Ref {
                         Some(typ) => (typ, Signature::Decided),
                         None => (Type::empty_tvar(), Signature::Pending),
                     },
-                    false => (bind.typ.clone(), Signature::Binding),
+                    false => (
+                        active_rec_sig(ctx, &bind.typ)
+                            .unwrap_or_else(|| bind.typ.clone()),
+                        Signature::Binding,
+                    ),
                 };
                 if ctx.env.ide.is_lsp() {
                     ctx.env.push_reference(ReferenceSite {
@@ -1395,7 +1431,9 @@ impl Ref {
             // a read made before its binding was known takes the binding's
             // one type
             Signature::Pending if !generic => {
-                let Some(t) = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone()) else {
+                let Some(t) = ctx.env.by_id.get(&self.id).map(|b| {
+                    active_rec_sig(ctx, &b.typ).unwrap_or_else(|| b.typ.clone())
+                }) else {
                     return Ok(None);
                 };
                 let held = mem::replace(&mut self.typ, t);
@@ -1407,7 +1445,12 @@ impl Ref {
             _ if !generic => return Ok(None),
             _ => (),
         }
-        let Some(scheme) = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone()) else {
+        let Some(scheme) = ctx
+            .env
+            .by_id
+            .get(&self.id)
+            .map(|b| active_rec_sig(ctx, &b.typ).unwrap_or_else(|| b.typ.clone()))
+        else {
             bail!("BUG missing bind {:?}", self.id)
         };
         let mut copies = AHashMap::default();
@@ -1437,6 +1480,20 @@ impl Ref {
         let top_id = ExprId::decode(buf)?;
         Ok(Self::new(ctx, id, typ, top_id, spec))
     }
+}
+
+pub(in crate::node) fn active_rec_sig(ctx: &CompileCtx, t: &Type) -> Option<Type> {
+    if ctx.rec_defs.is_empty() {
+        return None;
+    }
+    t.with_deref(|t| match t {
+        Some(Type::Fn(ft)) => ft
+            .lambda_ids
+            .own()
+            .and_then(|id| ctx.rec_defs.get(&id))
+            .map(|sig| Type::Fn(sig.clone())),
+        _ => None,
+    })
 }
 
 impl Update for Ref {

@@ -6,13 +6,13 @@ use crate::{
     format_with_flags,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, TVar, TraitId, Type,
-        node_addr,
+        AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, RigidRef, TVar,
+        TraitId, Type, node_addr,
         setops::{strictly_identical, union_identical},
         sub,
         trait_dispatch::{Expanded, first_expansion},
         tvar::{
-            Cycle, Declared, Fresh, HeldQuantifiers, RigidGate, Toward, UndeclaredBound,
+            Cycle, Declared, Fresh, HeldQuantifiers, Level, Toward, UndeclaredBound,
             cycle_toward_tv, settled_cause_note,
         },
     },
@@ -43,27 +43,30 @@ impl std::fmt::Display for InfiniteType {
 
 impl std::error::Error for InfiniteType {}
 
-/// A rigid cell never unifies, so it makes no cycle.
+/// An open cell reaching `b` would form a cycle on unification.
 fn open_cell_reaches(a: &Type, b: &Type) -> bool {
-    matches!(a, Type::TVar(tv) if !tv.is_bound() && !tv.is_rigid() && tv.would_cycle(b))
+    matches!(a, Type::TVar(tv) if !tv.is_bound() && tv.would_cycle(b))
 }
 
-/// True iff every conjunct of the cell's constraints contains `t`; one
-/// that holds the cell itself ([`holds_cell`]) contains whatever the cell
-/// takes. A pure probe.
-fn conjuncts_admit(tv: &TVar, env: &Env, t: &Type) -> Result<bool> {
-    for c in tv.cell_above().iter() {
-        if !holds_cell(env, c, tv.cell_addr()) && !c.decided_holds(env, t)? {
+/// Whether every bound of the rigid variable `r` admits `t`.
+pub(super) fn rigid_admits(r: &RigidRef, env: &Env, t: &Type) -> Result<bool> {
+    for c in r.bounds().iter() {
+        if !c.reaches_cell(r.slot_addr()) && !c.decided_holds(env, t)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Whether every conjunct of the open cell's constraints contains `t`
-/// ([`conjuncts_admit`]).
+/// Whether every bound of the cell `tv` admits `t`.
 pub(super) fn cell_admits(tv: &TVar, env: &Env, t: &Type) -> Result<bool> {
-    conjuncts_admit(tv, env, t)
+    let target = tv.cell_addr();
+    for c in tv.cell_above().iter() {
+        if !c.reaches_cell(target) && !c.decided_holds(env, t)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Type {
@@ -107,6 +110,16 @@ impl Type {
                     return Ok(true);
                 }
             }
+            if let Type::Rigid(r) = self {
+                if !seen.insert(r.slot_addr()) {
+                    return Ok(false);
+                }
+                for own in r.bounds().iter() {
+                    if own.implies_inner(env, c, seen)? {
+                        return Ok(true);
+                    }
+                }
+            }
             if let Type::TVar(tv) = self {
                 if !seen.insert(tv.cell_addr()) {
                     return Ok(false);
@@ -129,61 +142,10 @@ impl Type {
                 return Ok(false);
             }
             // the bound holds whatever types the declaring side's variables take
-            let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
-            hold_rigid_through_bounds(self, &mut LPooled::take(), &mut gates);
-            c.decided_holds(env, self)
+            let rigid_self = self.skolemize_free(Level::TOP);
+            c.decided_holds(env, &rigid_self)
         })
     }
-}
-
-/// [`hold_rigid`], and every open cell the conjuncts of a held cell reach,
-/// to any depth: a declaring side's variables are each its callers' to
-/// pick, one named only in a bound too. `held` is the cells held so far.
-pub(super) fn hold_rigid_through_bounds(
-    t: &Type,
-    held: &mut AddrSet,
-    gates: &mut Vec<RigidGate>,
-) {
-    each_cell_through_bounds(t, false, held, &mut |tv| {
-        gates.push(tv.open_rigid());
-        true
-    });
-}
-
-/// Whether `f` holds of each open cell `t` reaches, and of each one the
-/// conjuncts of such a cell reach, and its lower bounds where `lower`, to
-/// any depth, each once: `seen` holds the cells met. Stops at the first
-/// that `f` refuses.
-fn each_cell_through_bounds(
-    t: &Type,
-    lower: bool,
-    seen: &mut AddrSet,
-    f: &mut impl FnMut(&TVar) -> bool,
-) -> bool {
-    let mut todo: LPooled<Vec<TVar>> = LPooled::take();
-    let reach = |t: &Type, todo: &mut Vec<TVar>| {
-        find_open_cell(t, true, &mut |tv| {
-            todo.push(tv.clone());
-            false
-        });
-    };
-    reach(t, &mut todo);
-    while let Some(tv) = todo.pop() {
-        if !seen.insert(tv.cell_addr()) {
-            continue;
-        }
-        if !f(&tv) {
-            return false;
-        }
-        let lowers = match lower {
-            true => tv.cell_lower(),
-            false => SmallVec::new(),
-        };
-        for c in tv.cell_above().iter().chain(lowers.iter()) {
-            reach(c, &mut todo)
-        }
-    }
-    true
 }
 
 /// How many positional arguments a function type takes, when it takes a
@@ -373,7 +335,7 @@ fn unmet_bound_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
         let lower = tv
             .cell_lower()
             .into_iter()
-            .find(|l| !conjuncts_admit(tv, env, l).unwrap_or(true))?;
+            .find(|l| !cell_admits(tv, env, l).unwrap_or(true))?;
         let within = format_with_flags(PrintFlag::ReplacePrims, || {
             let mut s = CompactString::default();
             for (i, c) in tv.cell_above().iter().enumerate() {
@@ -397,13 +359,12 @@ fn unmet_bound_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
 /// checked, is used as the type `s`, which its bound does not give.
 fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBound> {
     match t {
-        Type::TVar(tv)
-            if tv.is_rigid()
-                && tv.declared_here()
+        Type::Rigid(r)
+            if r.declared_here()
                 && !s.has_unbound()
-                && !s.reaches_cell(tv.stands_for()) =>
+                && !s.reaches_cell(r.slot_addr()) =>
         {
-            Some(UndeclaredBound::new(tv, env, &[s]))
+            Some(UndeclaredBound::new(r, env, &[s]))
         }
         _ => None,
     }
@@ -416,24 +377,21 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
     type Seen = AHashSet<(usize, usize)>;
     fn unmet(
         env: &Env,
-        declared: &TVar,
+        declared: &RigidRef,
         open: &TVar,
         seen: &mut Seen,
     ) -> Option<UndeclaredBound> {
-        if !declared.is_rigid() || open.is_rigid() {
-            return None;
-        }
         open.cell_above()
             .iter()
             .find_map(|c| {
-                declared.cell_above().iter().find_map(|own| {
+                declared.bounds().iter().find_map(|own| {
                     let mut found = None;
                     go(env, own, c, seen, &mut found);
                     found
                 })
             })
             .or_else(|| {
-                let target = declared.stands_for();
+                let target = declared.slot_addr();
                 let cons = open.cell_above();
                 let needs: SmallVec<[&Type; 2]> = cons
                     .iter()
@@ -460,10 +418,10 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
                 return false;
             }
             match (s, t) {
-                (Type::TVar(a), Type::TVar(b))
-                    if a.binding().is_none() && b.binding().is_none() =>
+                (Type::Rigid(r), Type::TVar(tv)) | (Type::TVar(tv), Type::Rigid(r))
+                    if tv.binding().is_none() =>
                 {
-                    *found = unmet(env, a, b, seen).or_else(|| unmet(env, b, a, seen));
+                    *found = unmet(env, r, tv, seen);
                     found.is_some()
                 }
                 (Type::TVar(tv), t) if tv.is_bound() => match tv.binding() {
@@ -586,8 +544,10 @@ fn write_members(f: &mut std::fmt::Formatter<'_>, members: &[Type]) -> std::fmt:
     }
 }
 
+/// Whether `self` is a `Type::Rigid` or `Type::TVar` holding a `Data` bound.
 fn has_open_data_cell(t: &Type, seen: &mut AddrSet) -> bool {
     ensure_sufficient(|| match t {
+        Type::Rigid(r) => r.requires_data(),
         Type::TVar(tv) => {
             if !seen.insert(tv.cell_addr()) {
                 return false;
@@ -648,19 +608,29 @@ impl<'a> DataMeet<'a> {
 
     fn walk_inner(&mut self, t: [&Type; 2]) -> Option<Type> {
         for i in 0..2 {
-            let Type::TVar(tv) = t[i] else { continue };
             let other = t[1 - i];
-            return match tv.binding() {
-                Some(b) => {
-                    let mut t = t;
-                    t[i] = &b;
-                    self.walk(t)
+            match t[i] {
+                Type::Rigid(r) => {
+                    return (r.requires_data()
+                        && !self.own[i].contains(r.name())
+                        && (other.holds_fn(self.env) || other.holds_ref(self.env)))
+                    .then(|| other.clone());
                 }
-                None => (tv.requires_data()
-                    && !self.own[i].contains(&tv.name)
-                    && (other.holds_fn(self.env) || other.holds_ref(self.env)))
-                .then(|| other.clone()),
-            };
+                Type::TVar(tv) => {
+                    return match tv.binding() {
+                        Some(b) => {
+                            let mut t = t;
+                            t[i] = &b;
+                            self.walk(t)
+                        }
+                        None => (tv.requires_data()
+                            && !self.own[i].contains(&tv.name)
+                            && (other.holds_fn(self.env) || other.holds_ref(self.env)))
+                        .then(|| other.clone()),
+                    };
+                }
+                _ => continue,
+            }
         }
         if self.expanded == 0 {
             if let (Some(a), Some(b)) = (node_addr(t[0]), node_addr(t[1]))
@@ -1111,17 +1081,19 @@ impl Type {
     /// bounded by `Concrete` or `Data`, refuses a type holding an abstract
     /// type that crosses no data: name it.
     fn uncastable_refusal(&self, env: &Env, t: &Self) -> Option<anyhow::Error> {
-        let bounded = |t: &Type, by: &dyn Fn(&TVar) -> bool| {
-            find_open_cell(t, true, &mut |tv| by(tv)).is_some()
+        let open = |t: &Type| {
+            find_open_cell(t, true, &mut |tv| {
+                tv.requires_concrete() || tv.requires_data()
+            })
+            .is_some()
+                || t.first_rigid(&|r| r.requires_concrete() || r.requires_data())
+                    .is_some()
         };
-        let either = |by: &dyn Fn(&TVar) -> bool| bounded(self, by) || bounded(t, by);
-        if !either(&|tv| tv.requires_concrete() || tv.requires_data()) {
+        if !open(self) && !open(t) {
             return None;
         }
         // the open side's own abstract types are the operation's (a tree
         // handle), not the data's: the data's is the other side's
-        let open =
-            |t: &Type| bounded(t, &|tv| tv.requires_concrete() || tv.requires_data());
         let (bound, data) = if open(t) { (t, self) } else { (self, t) };
         let mut own: LPooled<Vec<AbstractId>> = LPooled::take();
         bound.abstract_ids(env, &mut *own);
@@ -1254,9 +1226,9 @@ impl Type {
                         ),
                     ),
                     None => match m {
-                        Self::TVar(tv)
+                        Self::Rigid(r)
                             if let Some(note) =
-                                tv.undeclared_needs(env, &[c.clone()]).ok().flatten() =>
+                                r.undeclared_needs(env, &[c.clone()]).ok().flatten() =>
                         {
                             anyhow::anyhow!("{m} does not implement {name}: {note}")
                         }
@@ -1358,8 +1330,8 @@ impl Type {
                         if subst.is_empty() { c.clone() } else { c.replace_tvars(&subst) }
                     })
                     .collect();
-                if let Self::TVar(tv) = taken
-                    && let Some(note) = tv.undeclared_needs(env, &above).ok().flatten()
+                if let Self::Rigid(r) = taken
+                    && let Some(note) = r.undeclared_needs(env, &above).ok().flatten()
                 {
                     let trait_name = above.iter().find_map(|c| {
                         let Self::Ref(r) = c else { return None };

@@ -5,11 +5,9 @@ use crate::{
     format_with_flags,
     node::Holders,
     stack::ensure_sufficient,
-    typ::{TVar, Type},
+    typ::{RigidRef, Type},
 };
-use ahash::AHashMap;
 use anyhow::anyhow;
-use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_value::Typ;
@@ -121,7 +119,7 @@ pub(in crate::node) fn rigid_refusal(
     ids: &AbstractOf,
     pat: &StructurePattern,
     typ: &Type,
-    tv: &TVar,
+    tv: &RigidRef,
     holder: Holder,
 ) -> anyhow::Error {
     let var = Var::of(tv);
@@ -166,11 +164,12 @@ pub(in crate::node) fn rigid_refusal(
         );
     }
     let written = rigid_written(env, ids, pat, typ, tv);
-    let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut named: LPooled<Vec<RigidRef>> = LPooled::take();
     if let Some(t) = &written {
-        t.collect_tvars(&mut named);
+        t.collect_rigids(&mut named);
     }
-    let in_test = |c: &TVar| written.is_none() || named.contains_key(&c.name);
+    let in_test =
+        |c: &RigidRef| written.is_none() || named.iter().any(|n| n.name() == c.name());
     if let Some(c) = unbounded_in_bounds(env, tv, &in_test) {
         let (head, fix) = match holder {
             Holder::Arm => (
@@ -266,15 +265,15 @@ impl Var {
     /// program wrote it ([`TVar::declared_name`]): a pattern meets the
     /// variable at whatever handle a merge left, which the checker may have
     /// made up or a callee declared.
-    fn of(tv: &TVar) -> Self {
-        match tv.declared_name() {
-            None => Self::Unnamed,
-            Some(n) if &*n == "self" => Self::Receiver,
-            Some(n) if n.starts_with('#') => match &tv.cell_above()[..] {
+    fn of(r: &RigidRef) -> Self {
+        match r.name().as_str() {
+            "self" => Self::Receiver,
+            n if n.starts_with('#') => match &r.bounds()[..] {
                 [c] => Self::Trait(format_compact!("{c}")),
                 _ => Self::Unnamed,
             },
-            Some(n) => Self::Written(format_compact!("'{n}")),
+            _ if r.generated() => Self::Unnamed,
+            n => Self::Written(format_compact!("'{n}")),
         }
     }
 
@@ -334,10 +333,10 @@ impl Var {
     /// How to give `tv` the type a pattern `verb`s (tests or binds) as its
     /// bound, in place of the bound it has, as the whole of what to write
     /// for it; `None` where the program writes no declaration of it.
-    fn bounding(&self, tv: &TVar, verb: &str) -> Option<CompactString> {
+    fn bounding(&self, r: &RigidRef, verb: &str) -> Option<CompactString> {
         match self {
             Self::Written(v) => {
-                let cs = tv.cell_above();
+                let cs = r.bounds();
                 let how = match &cs[..] {
                     [] => format_compact!("bound {v} by the type it {verb}"),
                     [c] => format_compact!(
@@ -359,9 +358,9 @@ impl Var {
 
     /// The tail of a remedy that writes the type: ", or ..." where the
     /// variable has no bound a program wrote yet.
-    fn or_bound(&self, tv: &TVar) -> CompactString {
+    fn or_bound(&self, r: &RigidRef) -> CompactString {
         match self {
-            Self::Written(v) if tv.cell_above().is_empty() => {
+            Self::Written(v) if !r.has_bounds() => {
                 format_compact!(", or bound {v}")
             }
             Self::Trait(_) => format_compact!(
@@ -373,29 +372,30 @@ impl Var {
     }
 }
 
-/// Whether `typ` is the variable `tv` itself.
-fn is_alone(typ: &Type, tv: &TVar) -> bool {
-    matches!(typ, Type::TVar(t) if t.open_cell().is_some_and(|c| c.same_cell(tv)))
+/// Whether `typ` is the variable `r` itself.
+fn is_alone(typ: &Type, r: &RigidRef) -> bool {
+    match typ {
+        Type::Rigid(u) => u.same_rigid(r),
+        Type::TVar(t) => t.binding().is_some_and(|b| is_alone(&b, r)),
+        _ => false,
+    }
 }
 
 /// Whether `c` is a variable a program wrote, held rigid with no bound of
 /// its own: a test written over it cannot name it.
-fn unbounded(env: &Env, c: &TVar) -> bool {
-    c.is_rigid()
-        && c.written_open().is_some()
-        && c.typed_bounds(env).is_empty()
-        && c.cell_above().is_empty()
+fn unbounded(env: &Env, c: &RigidRef) -> bool {
+    !c.generated() && !c.unwritten() && c.typed_bounds(env).is_empty() && !c.has_bounds()
 }
 
-/// A variable a bound of `tv` holds that is [`unbounded`] and `wanted`.
+/// A variable a bound of `r` holds that is [`unbounded`] and `wanted`.
 fn unbounded_in_bounds(
     env: &Env,
-    tv: &TVar,
-    wanted: &dyn Fn(&TVar) -> bool,
-) -> Option<TVar> {
-    tv.typed_bounds(env)
+    r: &RigidRef,
+    wanted: &dyn Fn(&RigidRef) -> bool,
+) -> Option<RigidRef> {
+    r.typed_bounds(env)
         .iter()
-        .find_map(|b| b.first_open(&|c| unbounded(env, c) && wanted(c)))
+        .find_map(|b| b.first_rigid(&|c| unbounded(env, c) && wanted(c)))
 }
 
 /// Whether `typ` is a variable beside `null`, whose test fuses written over
@@ -417,13 +417,14 @@ fn rigid_written(
     ids: &AbstractOf,
     pat: &StructurePattern,
     typ: &Type,
-    tv: &TVar,
+    tv: &RigidRef,
 ) -> Option<Type> {
     let bounds = tv.typed_bounds(env);
     let [bound] = &bounds[..] else { return None };
     let bound = rigid_as_bounds(env, bound)?;
-    let is_tv = |t: &TVar| t.open_cell().is_some_and(|c| c.same_cell(tv));
-    let t = typ.written_form(&mut |t| is_tv(t).then(|| bound.clone()))?;
+    let t = typ.written_form_with(&mut |_| None, &mut |r| {
+        r.same_rigid(tv).then(|| bound.clone())
+    })?;
     let t = slices_written(env, pat, &t)?;
     let mut members: SmallVec<[Type; 8]> = SmallVec::new();
     t.union_members(env, &mut members).ok()?;
@@ -534,8 +535,8 @@ fn slices_written(env: &Env, pat: &StructurePattern, t: &Type) -> Option<Type> {
 
 /// Whether `t` holds `tv` in an abstract type's parameter, which no
 /// annotation widens.
-fn in_abstract_param(env: &Env, t: &Type, tv: &TVar) -> bool {
-    fn holds(t: &Type, tv: &TVar) -> bool {
+fn in_abstract_param(env: &Env, t: &Type, tv: &RigidRef) -> bool {
+    fn holds(t: &Type, tv: &RigidRef) -> bool {
         ensure_sufficient(|| match t.deref_cloned() {
             None => is_alone(t, tv),
             Some(t) => {
@@ -572,12 +573,9 @@ fn in_abstract_param(env: &Env, t: &Type, tv: &TVar) -> bool {
 /// over a value of it meets.
 fn rigid_as_bounds(env: &Env, t: &Type) -> Option<Type> {
     ensure_sufficient(|| {
-        t.written_form(&mut |tv| {
-            let c = tv.open_cell().filter(|c| c.is_rigid())?;
-            match &c.typed_bounds(env)[..] {
-                [b] => rigid_as_bounds(env, b),
-                _ => None,
-            }
+        t.written_form_with(&mut |_| None, &mut |c| match &c.typed_bounds(env)[..] {
+            [b] => rigid_as_bounds(env, b),
+            _ => None,
         })
     })
 }

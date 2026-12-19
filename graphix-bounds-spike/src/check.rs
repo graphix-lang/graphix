@@ -796,6 +796,7 @@ impl Checker {
                 None => unsupported("type hole")?,
             },
             Type::Bound(b) => unsupported(format!("bound {b:?} as a type"))?,
+            Type::Rigid(_) | Type::Local(_) => unsupported("rigid type in AST")?,
         })
     }
 

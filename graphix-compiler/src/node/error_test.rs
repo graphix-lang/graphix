@@ -96,9 +96,15 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
     );
     // Deferred `bounds::strip` with `raises = true` must refuse rigid/open members
     // lacking `NoError`, while `$` (`raises = false`) accepts them.
-    let rigid = crate::typ::TVar::empty_named(literal!("a"));
-    let _gate = rigid.open_rigid();
-    let rigid_union = Type::Set(GcSlice::from_iter([Type::TVar(rigid), err_a]));
+    let rigid = crate::typ::RigidRef::single(
+        literal!("a"),
+        [],
+        [],
+        crate::typ::tvar::Level::TOP,
+        true,
+        0,
+    );
+    let rigid_union = Type::Set(GcSlice::from_iter([Type::Rigid(rigid), err_a]));
     let err = bounds::strip(&env, &rigid_union, true)
         .expect_err("bounds::strip must refuse rigid TVar without NoError when raising");
     assert!(

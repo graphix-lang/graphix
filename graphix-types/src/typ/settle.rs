@@ -188,7 +188,7 @@ pub fn settle_input(
         {
             continue;
         }
-        if !tv.is_bound() && !tv.is_rigid() {
+        if !tv.is_bound() {
             super::bounds::settle_left(env, &tv).map_err(|e| (i, e))?
         }
         if let Some(b) = tv.binding() {

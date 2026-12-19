@@ -1388,7 +1388,10 @@ impl Update for Select {
                     .narrowed_reach
                     .as_ref()
                     .map(Type::resolve_tvars)
-                    .filter(|t| !t.is_uninhabited() && !matches!(t, Type::TVar(_)))
+                    .filter(|t| {
+                        !t.is_uninhabited()
+                            && !matches!(t, Type::TVar(_) | Type::Rigid(_))
+                    })
                     .unwrap_or_else(|| tested.clone()),
                 false => tested.clone(),
             };

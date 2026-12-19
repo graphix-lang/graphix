@@ -34,6 +34,7 @@ fn reaches_no_open_cell(
             return true;
         }
         match t {
+            Type::Rigid(_) => false,
             Type::Ref(r) => {
                 r.params.iter().all(|p| reaches_no_open_cell(p, epoch, seen, walked))
             }
@@ -273,6 +274,7 @@ fn parts_ground(t: &Type, epoch: u64, seen: &mut AddrSet) -> bool {
         return true;
     }
     ensure_sufficient(|| match t {
+        Type::Rigid(_) => false,
         Type::TVar(tv) => tv.ground_at(epoch),
         Type::Ref(r) => r.params.iter().all(|p| parts_ground(p, epoch, seen)),
         t => t

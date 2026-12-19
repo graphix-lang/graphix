@@ -793,7 +793,7 @@ pub(super) fn eta_dispatcher(
     let view = ft.constraint_view();
     let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     ft.collect_tvars(&mut tvs);
-    let mut enclosing: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut enclosing: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     super::lambda::enclosing_tvars(ctx, &mut enclosing);
     let mut taken: LPooled<AHashSet<ArcStr>> =
         enclosing.keys().chain(tvs.keys()).cloned().collect();

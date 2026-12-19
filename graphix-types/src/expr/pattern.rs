@@ -8,7 +8,7 @@ use crate::{
     image::{PREALLOC_CAP, decode_count, with_decode_depth},
     print_as_written,
     stack::ensure_sufficient,
-    typ::{AbstractId, TVar, Type, strictly_identical},
+    typ::{AbstractId, RigidRef, TVar, Type, strictly_identical},
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
@@ -1066,8 +1066,11 @@ impl StructurePattern {
         env: &Env,
         ids: &AbstractOf,
         typ: &Type,
-    ) -> Result<Option<TVar>> {
-        Ok(self.meets(env, ids, typ, None, Met::Rigid)?.map(|(tv, _)| tv))
+    ) -> Result<Option<RigidRef>> {
+        Ok(self.meets(env, ids, typ, None, Met::Rigid)?.map(|(v, _)| match v {
+            MetVar::Rigid(r) => r,
+            MetVar::TVar(_) => unreachable!(),
+        }))
     }
 
     /// The first open cell `undecided` admits, never one held rigid, whose
@@ -1081,7 +1084,10 @@ impl StructurePattern {
         undecided: &dyn Fn(&TVar) -> bool,
     ) -> Result<Option<TVar>> {
         let met = Met::Undecided(undecided);
-        Ok(self.meets(env, ids, typ, None, met)?.map(|(tv, _)| tv))
+        Ok(self.meets(env, ids, typ, None, met)?.map(|(v, _)| match v {
+            MetVar::TVar(tv) => tv,
+            MetVar::Rigid(_) => unreachable!(),
+        }))
     }
 
     /// The first cell `decided` admits, read as still open though bound,
@@ -1095,7 +1101,10 @@ impl StructurePattern {
         decided: &Decided,
     ) -> Result<Option<TVar>> {
         let met = Met::Decided(decided);
-        Ok(self.meets(env, ids, typ, None, met)?.map(|(tv, _)| tv))
+        Ok(self.meets(env, ids, typ, None, met)?.map(|(v, _)| match v {
+            MetVar::TVar(tv) => tv,
+            MetVar::Rigid(_) => unreachable!(),
+        }))
     }
 
     /// [`Self::meets_rigid`] under `written`, the written test over a value
@@ -1108,10 +1117,11 @@ impl StructurePattern {
         ids: &AbstractOf,
         typ: &Type,
         written: &Type,
-    ) -> Result<Option<(TVar, Type)>> {
-        Ok(self
-            .meets(env, ids, typ, Some(written), Met::Rigid)?
-            .and_then(|(tv, w)| w.map(|w| (tv, w))))
+    ) -> Result<Option<(RigidRef, Type)>> {
+        Ok(self.meets(env, ids, typ, Some(written), Met::Rigid)?.and_then(|(v, w)| {
+            let MetVar::Rigid(r) = v else { unreachable!() };
+            w.map(|w| (r, w))
+        }))
     }
 
     fn meets(
@@ -1121,7 +1131,7 @@ impl StructurePattern {
         typ: &Type,
         written: Option<&Type>,
         met: Met,
-    ) -> Result<Option<(TVar, Option<Type>)>> {
+    ) -> Result<Option<(MetVar, Option<Type>)>> {
         let mut may_hold = PatMemo::new();
         let mut none = PatMemo::new();
         self.meets_in(env, ids, typ, written, met, &mut may_hold, &mut none)
@@ -1136,7 +1146,7 @@ impl StructurePattern {
         met: Met,
         may_hold: &mut PatMemo<bool>,
         none: &mut PatMemo<()>,
-    ) -> Result<Option<(TVar, Option<Type>)>> {
+    ) -> Result<Option<(MetVar, Option<Type>)>> {
         crate::stack::ensure_sufficient(|| match self {
             Self::Ignore | Self::Bind(_) => Ok(None),
             Self::Or(alts) if !matches!(met, Met::Decided(_)) => {
@@ -1164,36 +1174,48 @@ impl StructurePattern {
                     return Ok(None);
                 }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-                let mut rigid: SmallVec<[TVar; 2]> = SmallVec::new();
+                let mut found: SmallVec<[MetVar; 2]> = SmallVec::new();
                 let (stop, held) = met.decided();
-                typ.union_members_stopping(env, &mut members, &stop, &held, &mut |tv| {
-                    match met {
-                        Met::Decided(_) => {
+                typ.union_members_stopping_all(
+                    env,
+                    &mut members,
+                    &stop,
+                    &held,
+                    &mut |v| match (v, met) {
+                        (crate::typ::tvar::OpenVar::TVar(tv), Met::Decided(_)) => {
                             if stop(tv) {
-                                rigid.push(tv.clone())
+                                found.push(MetVar::TVar(tv.clone()))
                             }
                         }
-                        _ => {
-                            if let Some(c) = tv.open_cell().filter(|c| met.counts(c)) {
-                                rigid.push(c)
+                        (crate::typ::tvar::OpenVar::TVar(tv), Met::Undecided(f)) => {
+                            if let Some(c) = tv.open_cell().filter(|c| f(c)) {
+                                found.push(MetVar::TVar(c))
                             }
                         }
-                    }
-                })?;
-                for tv in rigid {
+                        (crate::typ::tvar::OpenVar::Rigid(r), Met::Rigid) => {
+                            found.push(MetVar::Rigid(r.clone()));
+                        }
+                        _ => (),
+                    },
+                )?;
+                for v in found {
                     // beside a member of its shape a destructure chooses
                     // among members, so tests what it decided
-                    if let Met::Decided(_) = met
+                    if let (Met::Decided(_), MetVar::TVar(tv)) = (met, &v)
                         && self.destructures(env, ids, &Type::TVar(tv.clone()))?
                         && !members.iter().any(|m| self.parts_over(env, ids, m).is_some())
                     {
                         continue;
                     }
-                    if members.is_empty() || self.may_hold_value_of(env, ids, &tv)? {
+                    let may_hold_v = match &v {
+                        MetVar::TVar(tv) => self.may_hold_value_of(env, ids, tv)?,
+                        MetVar::Rigid(r) => self.may_hold_rigid(env, ids, r)?,
+                    };
+                    if members.is_empty() || may_hold_v {
                         match written {
-                            None => return Ok(Some((tv, None))),
+                            None => return Ok(Some((v, None))),
                             Some(w) if w.has_free() || w.holds_bottom(env) => {
-                                return Ok(Some((tv, Some(w.clone()))));
+                                return Ok(Some((v, Some(w.clone()))));
                             }
                             Some(_) => (),
                         }
@@ -1394,9 +1416,13 @@ impl StructurePattern {
                 }
                 let mut members: SmallVec<[Type; 8]> = SmallVec::new();
                 let mut open = false;
-                typ.union_members_stopping(env, &mut members, &stop, &held, &mut |_| {
-                    open = true
-                })?;
+                typ.union_members_stopping_all(
+                    env,
+                    &mut members,
+                    &stop,
+                    &held,
+                    &mut |_| open = true,
+                )?;
                 let res = if open {
                     true
                 } else {
@@ -1427,6 +1453,17 @@ impl StructurePattern {
     /// value of each of its typed bounds may, or it has none.
     fn may_hold_value_of(&self, env: &Env, ids: &AbstractOf, tv: &TVar) -> Result<bool> {
         for b in tv.typed_bounds(env).iter() {
+            if !self.may_hold(env, ids, b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a value of rigid variable `r` may pass this pattern: a value
+    /// of each of its typed bounds may, or it has none.
+    fn may_hold_rigid(&self, env: &Env, ids: &AbstractOf, r: &RigidRef) -> Result<bool> {
+        for b in r.typed_bounds(env).iter() {
             if !self.may_hold(env, ids, b)? {
                 return Ok(false);
             }
@@ -1503,6 +1540,11 @@ enum Met<'a> {
     Decided(&'a Decided<'a>),
 }
 
+enum MetVar {
+    Rigid(RigidRef),
+    TVar(TVar),
+}
+
 impl<'a> Met<'a> {
     /// The cells read as the open cells they were, and the bindings read
     /// as they were.
@@ -1517,14 +1559,6 @@ impl<'a> Met<'a> {
             move |tv: &TVar| d.is_some_and(|d| (d.cell)(tv)),
             move |tv: &TVar| d.and_then(|d| (d.held)(tv)),
         )
-    }
-
-    fn counts(self, c: &TVar) -> bool {
-        match self {
-            Self::Rigid => c.is_rigid(),
-            Self::Undecided(f) => !c.is_rigid() && f(c),
-            Self::Decided(_) => false,
-        }
     }
 }
 

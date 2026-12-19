@@ -37,9 +37,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, AmbiguousMember, CoreTrait, FnArgKind, FnArgType, FnType,
-        ResolvedRef, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
-        check_param_bounds_acyclic, seed_conjuncts,
-        tvar::{RigidGate, current_level},
+        ResolvedRef, RigidGroup, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
+        check_param_bounds_acyclic, seed_conjuncts, tvar::current_level,
     },
     wrap,
 };
@@ -709,16 +708,19 @@ fn taker_refusal(e: &anyhow::Error) -> Option<anyhow::Error> {
     e.downcast_ref::<AmbiguousMember>().map(|a| anyhow!("{}: {REMEDY}", a.fact()))
 }
 
-/// Rigid gates on every open cell `declared` reach: a declaration's
-/// variables, which nothing held to it decides. A value's own variable
-/// beside a written member (`x: [Array<'a>, Array<string>]`) takes the
-/// declaration's there, and the written member takes neither.
-fn hold_declared<'a>(
-    declared: impl Iterator<Item = &'a Type>,
-) -> LPooled<Vec<RigidGate>> {
-    let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    declared.for_each(|t| super::held_cells(t, &mut cells));
-    cells.values().map(|tv| tv.open_rigid()).collect()
+/// Mark every `Bind` child under `root` whose single bound id is in `ids` so
+/// its declared signature annotation stays rigid while checking its method body.
+fn mark_rigid_binds(root: &mut Node, ids: &AHashSet<BindId>) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(b) = root.downcast_mut::<super::bind::Bind>()
+        && b.pattern.single_bind_id().is_some_and(|id| ids.contains(&id))
+    {
+        b.set_rigid_annotation();
+        return;
+    }
+    root.for_each_child_mut(&mut |c| mark_rigid_binds(c, ids));
 }
 
 pub(crate) fn trait_ref(
@@ -946,15 +948,18 @@ impl Update for Trait {
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // a default that took the declared signature ([`signature_of`])
         // decides none of its variables
-        let declared = {
-            let record = ctx.env.trait_def(self.def.id);
-            let methods = record.iter().flat_map(|r| r.methods.iter());
-            let took = methods.filter(|m| !self.default_reads_binding(&m.name));
-            let binds = took.filter_map(|m| ctx.env.by_id.get(&m.default?));
-            hold_declared(binds.map(|b| &b.typ))
-        };
+        let mut took: LPooled<AHashSet<BindId>> = LPooled::take();
+        if let Some(record) = ctx.env.trait_def(self.def.id) {
+            for m in record.methods.iter() {
+                if !self.default_reads_binding(&m.name)
+                    && let Some(id) = m.default
+                {
+                    took.insert(id);
+                }
+            }
+        }
+        mark_rigid_binds(&mut self.defaults, &took);
         wrap!(self.defaults, self.defaults.typecheck0(ctx))?;
-        drop(declared);
         let Some(record) = ctx.env.trait_def(self.def.id) else { return Ok(()) };
         // every written name in a method's signature must name something by
         // the check's end
@@ -1991,9 +1996,20 @@ pub(crate) fn check_supertraits_implemented(
     trait_def: &TraitDef,
     im: &ImplDef,
 ) -> Result<()> {
-    let _gates: LPooled<Vec<_>> = im.params.iter().map(|tv| tv.open_rigid()).collect();
+    let target = if im.params.is_empty() {
+        im.target.clone()
+    } else {
+        let map = RigidGroup::from_tvars(
+            &im.params,
+            Some(crate::typ::tvar::Level::TOP),
+            false,
+            0,
+        )
+        .map;
+        im.target.replace_cells(&map).unwrap_or_else(|| im.target.clone())
+    };
     for sup in trait_def.supers.iter() {
-        if !env.type_implements(*sup, &im.target)? {
+        if !env.type_implements(*sup, &target)? {
             let sup = env.trait_def(*sup).map(|d| d.name.clone());
             bail!(
                 "impl {} for {}: {} is a supertrait of {}, so the type implements \
@@ -2218,21 +2234,17 @@ impl Update for Impl {
                 c.check_bound(&ctx.env).at(&self.spec)?;
             }
         }
-        // the head's variables are the impl's declared ones: no method
-        // decides them
-        let _gates: LPooled<Vec<_>> =
-            self.def.params.iter().map(|tv| tv.open_rigid()).collect();
         self.supertraits_implemented(&ctx.env).at(&self.spec)?;
         // a method that took the declared signature ([`signature_of`])
         // decides none of its variables
-        let declared = {
-            let methods = self.def.methods.iter();
-            let took = methods.filter(|(name, _)| self.method_took_declared(name));
-            let binds = took.filter_map(|(_, id)| ctx.env.by_id.get(id));
-            hold_declared(binds.map(|b| &b.typ))
-        };
+        let mut took: LPooled<AHashSet<BindId>> = LPooled::take();
+        for (name, id) in self.def.methods.iter() {
+            if self.method_took_declared(name) {
+                took.insert(*id);
+            }
+        }
+        mark_rigid_binds(&mut self.body, &took);
         wrap!(self.body, self.body.typecheck0(ctx).map_err(|e| self.method_written(e)))?;
-        drop(declared);
         for d in self.trait_def.methods.iter() {
             let Some(id) = self.def.methods.get(d.name.as_str()) else { continue };
             let Some(bind) = ctx.env.by_id.get(id) else { continue };

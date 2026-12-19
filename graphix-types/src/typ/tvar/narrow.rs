@@ -9,13 +9,14 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        NodeKey, NodePairs, Type,
-        mismatch::{cell_admits, find_open_cell},
+        NodeKey, NodePairs, RigidRef, Type,
+        mismatch::{find_open_cell, rigid_admits},
         node_addr,
     },
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
+use arcstr::ArcStr;
 use enumflags2::BitFlags;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -36,14 +37,14 @@ struct AnyWalk {
     fns: bool,
 }
 
-/// A cell a select arm's test holds inside an `Any` part, open once the
-/// arm is checked, that cannot be `Any` ([`Type::close_over_any`]).
+/// A cell or rigid variable a select arm's test holds inside an `Any` part,
+/// open once the arm is checked, that cannot be `Any` ([`Type::close_over_any`]).
 #[derive(Debug)]
-pub struct OpenOverAny(pub TVar);
+pub struct OpenOverAny(pub ArcStr);
 
 impl fmt::Display for OpenOverAny {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the type '{} is not decided over Any", ShortName(&self.0.name))
+        write!(f, "the type '{} is not decided over Any", ShortName(&self.0))
     }
 }
 
@@ -271,16 +272,20 @@ impl Type {
                  value, not one signature from another"
             )
         }
+        let mut rigids: LPooled<Vec<RigidRef>> = LPooled::take();
+        self.collect_rigids(&mut rigids);
+        for r in rigids.iter() {
+            if !rigid_admits(r, env, &Type::Any).unwrap_or(false) {
+                bail!(OpenOverAny(r.name().clone()))
+            }
+        }
         let mut left: LPooled<AddrSet> = LPooled::take();
         loop {
             let mut unseen = |tv: &TVar| !left.contains(&tv.cell_addr());
             let Some(tv) = find_open_cell(self, false, &mut unseen) else { break };
-            let any = match tv.is_rigid() {
-                true => cell_admits(&tv, env, &Type::Any),
-                false => Type::TVar(tv.clone()).decided_holds(env, &Type::Any),
-            };
+            let any = Type::TVar(tv.clone()).decided_holds(env, &Type::Any);
             if !any.unwrap_or(false) {
-                bail!(OpenOverAny(tv))
+                bail!(OpenOverAny(tv.name.clone()))
             }
             match tv.is_bound() {
                 true => {
@@ -928,8 +933,6 @@ pub(super) fn fresh_image(
                                 return mapped == pa;
                             }
                             if !m.pred_seen.insert(pa)
-                                || oo.is_rigid()
-                                || po.is_rigid()
                                 || oo.earlier_task()
                                 || po.earlier_task()
                                 || !oo.cell_lower().is_empty()

@@ -87,7 +87,7 @@ fn small_kind(t: &Type) -> SmallKind {
         }
         *budget -= 1;
         ensure_sufficient(|| match t {
-            Type::TVar(_) => {
+            Type::TVar(_) | Type::Rigid(_) => {
                 *open = true;
                 true
             }
@@ -272,6 +272,7 @@ impl Reach {
                 Type::Any
                 | Type::Bound(_)
                 | Type::TVar(_)
+                | Type::Rigid(_)
                 | Type::Ref(_)
                 | Type::App(..) => {
                     self.wild.push(r);
@@ -392,9 +393,7 @@ pub(super) fn undecided_in(
                 if seen.insert(tv.cell_addr()) {
                     undecided_in(&b, seen, out);
                 }
-            } else if !tv.is_rigid()
-                && seen.insert(tv.cell_addr())
-                && !out.iter().any(|u| u.same_cell(tv))
+            } else if seen.insert(tv.cell_addr()) && !out.iter().any(|u| u.same_cell(tv))
             {
                 out.push(tv.clone())
             }
@@ -648,10 +647,13 @@ impl Solving {
             Rem::Plain(Type::TVar(v)) => {
                 Some((Type::TVar(v.clone()), Rem::Plain(self.bound_of(env, v))))
             }
+            Rem::Plain(Type::Rigid(v)) => {
+                Some((Type::Rigid(v.clone()), Rem::Plain(self.bound_of_rigid(env, v))))
+            }
             _ => None,
         };
         if let (Some((var, left)), false) = (within, matches!(pat, Pat::Any(_))) {
-            let open_cell = matches!(&var, Type::TVar(v) if !v.is_rigid());
+            let open_cell = matches!(&var, Type::TVar(_));
             let mut r = self.route_memo(
                 env,
                 pat,
@@ -660,8 +662,11 @@ impl Solving {
                 memo,
             )?;
             // a variable that holds no error gives a pattern none
-            let no_error = matches!(&var, Type::TVar(v)
-                if v.cell_above().contains(&Type::Bound(Bound::NoError)));
+            let no_error = match &var {
+                Type::TVar(v) => v.cell_above().contains(&Type::Bound(Bound::NoError)),
+                Type::Rigid(v) => v.bounds().contains(&Type::Bound(Bound::NoError)),
+                _ => false,
+            };
             if no_error {
                 let errors = Type::Primitive(Typ::Error.into());
                 r.part = self.less_rem(env, false, &r.part, &errors);
@@ -676,11 +681,10 @@ impl Solving {
         // a pattern that looks into it sees each, and takes nothing from
         // what is left, since another implementor may come
         if let Rem::Plain(Type::App(head, arg)) = &cur
-            && let Type::TVar(c) = &**head
-            && c.is_rigid()
+            && let Type::Rigid(c) = &**head
             && !matches!(pat, Pat::Any(_))
         {
-            let bounds = c.cell_above();
+            let bounds = c.bounds();
             let sealed_traits: SmallVec<[TraitId; 2]> = bounds
                 .iter()
                 .filter_map(|b| match b {
@@ -1433,8 +1437,10 @@ impl Solving {
                         Type::Set(ms) => ms.iter().cloned().collect(),
                         t => SmallVec::<[Type; 4]>::from_iter([t.clone()]),
                     };
-                    let unknown =
-                        |t: &Type| matches!(t, Type::TVar(v) if v.open_cell().is_some());
+                    let unknown = |t: &Type| {
+                        matches!(t, Type::Rigid(_))
+                            || matches!(t, Type::TVar(v) if v.open_cell().is_some())
+                    };
                     let holds_its_form = |t: &Type| {
                         let t = self.expand(env, t);
                         match &t {

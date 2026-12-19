@@ -478,7 +478,11 @@ fn annotate_val_lambda(
 fn is_monomorphic_val(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
     fn go(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
         ensure_sufficient(|| match t {
-            Type::TVar(_) | Type::Param(_) | Type::Hole => false,
+            Type::TVar(_)
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
+            | Type::Hole => false,
             Type::Fn(ft) => {
                 ft.quantifiers.is_empty()
                     && !ft.args.iter().any(|a| may_be_trait(&a.typ))

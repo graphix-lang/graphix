@@ -541,15 +541,20 @@ fn prim(t: Typ) -> Type {
 fn a_declared_var_and_the_bound_cell_its_bound_names() {
     let env = Env::default();
     for (holder, holds) in [(true, true), (false, false)] {
-        let (z, e) = (var("z"), var("e"));
+        let z = var("z");
         z.bind(prim(Typ::I64));
-        e.add_cell_constraint(Type::TVar(z.clone()));
-        let _gate = e.open_rigid();
-        let (tz, te) = (Type::TVar(z), Type::TVar(e.clone()));
+        let e = crate::typ::RigidRef::single(
+            arcstr::literal!("e"),
+            [Type::TVar(z.clone())],
+            [],
+            crate::typ::tvar::Level::TOP,
+            false,
+            0,
+        );
+        let (tz, te) = (Type::TVar(z), Type::Rigid(e.clone()));
         let (t0, t1) = if holder { (&tz, &te) } else { (&te, &tz) };
         assert_eq!(t0.decided_holds(&env, t1).unwrap(), holds, "{t0} ⊇ {t1}");
-        assert!(!e.is_bound());
-        assert_eq!(e.cell_above().len(), 1);
+        assert_eq!(e.bounds().len(), 1);
     }
 }
 

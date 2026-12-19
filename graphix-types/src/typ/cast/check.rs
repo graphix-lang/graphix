@@ -212,6 +212,7 @@ impl Type {
                 Some(t) => t.check_cast_int(env, seen),
                 None => bail!("can't cast a value to a free type variable"),
             },
+            Type::Rigid(_) => bail!("can't cast a value to a free type variable"),
             Type::ByRef(..) => bail!("can't cast a reference"),
             Type::Ref(tr) => {
                 let t = self.lookup_ref(env)?;
@@ -298,7 +299,7 @@ impl Type {
     pub fn ref_over_any(&self, env: &Env, reaching: &Type) -> bool {
         fn widen_tvars(t: &Type) -> Option<Type> {
             ensure_sufficient(|| match t {
-                Type::TVar(_) => Some(Type::Any),
+                Type::TVar(_) | Type::Rigid(_) => Some(Type::Any),
                 t => t.cow_children(&mut widen_tvars),
             })
         }
@@ -336,18 +337,15 @@ impl Type {
                     };
                     let p_ref = &*p_head;
                     let r_ref = &*r_head;
-                    if let Type::TVar(tv) = r_ref {
-                        let key = (crate::typ::node_addr(p_ref), tv.cell_addr());
+                    if let Type::Rigid(r) = r_ref {
+                        let key = (crate::typ::node_addr(p_ref), r.slot_addr());
                         if !seen_tvars.insert(key) {
                             return false;
                         }
-                        let bounds = tv.typed_bounds(env);
+                        let bounds = r.typed_bounds(env);
                         let res = if bounds.is_empty() {
-                            tv.is_rigid()
-                                && !(tv
-                                    .cell_above()
-                                    .contains(&Type::Bound(Bound::NoError))
-                                    && error_only(env, p_ref))
+                            !(r.bounds().contains(&Type::Bound(Bound::NoError))
+                                && error_only(env, p_ref))
                                 && go(env, seen, seen_tvars, p_ref, &Type::Any)
                         } else {
                             bounds.iter().all(|b| go(env, seen, seen_tvars, p_ref, b))
@@ -357,14 +355,28 @@ impl Type {
                         seen.keep(Some(r_head));
                         return res;
                     }
+                    if let Type::TVar(tv) = r_ref {
+                        let key = (crate::typ::node_addr(p_ref), tv.cell_addr());
+                        if !seen_tvars.insert(key) {
+                            return false;
+                        }
+                        let bounds = tv.typed_bounds(env);
+                        let res = if bounds.is_empty() {
+                            false
+                        } else {
+                            bounds.iter().all(|b| go(env, seen, seen_tvars, p_ref, b))
+                        };
+                        seen_tvars.remove(&key);
+                        seen.keep(Some(p_head));
+                        seen.keep(Some(r_head));
+                        return res;
+                    }
                     if let Type::App(c, arg) = r_ref {
-                        let res = if let Type::TVar(cv) = &**c
-                            && cv.is_rigid()
-                        {
+                        let res = if let Type::Rigid(cv) = &**c {
                             let sealed: SmallVec<[crate::typ::TraitId; 2]> = cv
-                                .cell_above()
-                                .into_iter()
-                                .filter_map(|b| match &b {
+                                .bounds()
+                                .iter()
+                                .filter_map(|b| match b {
                                     Type::Ref(tr) => env.trait_of_ref(tr).filter(|id| {
                                         env.trait_def(*id).is_some_and(|td| td.sealed)
                                     }),
@@ -540,7 +552,7 @@ impl Type {
 
     pub(super) fn holds_unknown_in(&self, env: &Env, seen: &mut Verdicts<bool>) -> bool {
         self.holds(env, seen, &|t| match t {
-            Type::Any => Some(true),
+            Type::Any | Type::Rigid(_) => Some(true),
             Type::TVar(tv) if tv.binding().is_none() => Some(true),
             Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
                 Some(true)
@@ -690,6 +702,16 @@ impl Type {
                         found
                     }),
                 },
+                Type::Rigid(r) => {
+                    let addr = r.slot_addr();
+                    if seen.beneath.contains(&addr) {
+                        return false;
+                    }
+                    seen.beneath.push(addr);
+                    let found = r.lower().iter().any(|l| l.holds(env, seen, leaf));
+                    seen.beneath.pop();
+                    found
+                }
                 // an open constructor is unknown like an open cell: its
                 // argument decides
                 Type::App(c, a) => match Type::app_filled(c, a) {

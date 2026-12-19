@@ -8,12 +8,13 @@ mod type_ops;
 
 use decl::{DECLARED, HELD, prints_held};
 use order::{Ground, keep_judgment};
-use task::{TASK, gated, lower_in, union_member};
+use task::{TASK, lower_in, union_member};
 
 pub(crate) use decl::{Declared, Message};
 pub use decl::{Declaring, HeldQuantifiers};
 pub(super) use decl::{
-    Printing, Subst, UndeclaredBound, keep_quantifiers, printed_name, quantifiers_apart,
+    Printing, Subst, UndeclaredBound, fmt_rigid, keep_quantifiers, printed_name,
+    printed_rigid_name, quantifiers_apart,
 };
 pub use narrow::OpenOverAny;
 pub(super) use order::{
@@ -31,6 +32,7 @@ pub(super) use task::{
     CopyMemo, Forwards, Lowered, cell_writes, decided, decided_as, earlier_task, lower,
     written,
 };
+pub(crate) use type_ops::OpenVar;
 
 use crate::{
     AddrSet, Gc, GcSlice, LambdaId,
@@ -93,7 +95,7 @@ pub(crate) fn ground_epoch() -> u64 {
 }
 
 /// A bound cell is about to change.
-fn bound_cell_changes() {
+pub(crate) fn bound_cell_changes() {
     GROUND_EPOCH.fetch_add(1, atomic::Ordering::SeqCst);
 }
 
@@ -214,10 +216,6 @@ pub struct TCell {
     /// and image carries the whole set.
     #[trace(ignore)]
     pub(crate) facts: BitFlags<CellFact>,
-    /// Nonzero while a declared (named) lambda tvar is inside its def's
-    /// body check: a rigid unbound cell never binds, so the body must
-    /// be well-typed for arbitrary 'a.
-    pub(crate) rigid_gates: u32,
     /// Where the cell belongs ([`Level`]); everything it reaches is at
     /// its depth or shallower.
     #[trace(ignore)]
@@ -330,7 +328,6 @@ impl Default for TCell {
             above: Above::default(),
             lower: SmallVec::new(),
             facts: BitFlags::empty(),
-            rigid_gates: 0,
             level: current_level(),
             task: TASK.get(),
             ground: 0,
@@ -343,45 +340,7 @@ impl Default for TCell {
     }
 }
 
-thread_local! {
-    static LOCAL_RIGID_COUNT: Cell<usize> = const { Cell::new(0) };
-    static LOCAL_RIGID: RefCell<SmallVec<[usize; 8]>> =
-        const { RefCell::new(SmallVec::new_const()) };
-}
-
-enum RigidKind {
-    Cell(CellRef),
-    Local(usize),
-}
-
-/// An open rigid gate, holding the cell it counted on (or a thread-local
-/// skolem cell address for read-only walks across earlier-task cells);
-/// dropping it closes the gate.
-pub struct RigidGate {
-    kind: RigidKind,
-}
-
-impl Drop for RigidGate {
-    fn drop(&mut self) {
-        match &self.kind {
-            RigidKind::Cell(cell) => {
-                let mut cell = cell.write();
-                gated(&cell);
-                cell.rigid_gates = cell.rigid_gates.saturating_sub(1);
-            }
-            RigidKind::Local(addr) => {
-                LOCAL_RIGID.with_borrow_mut(|v| {
-                    if let Some(i) = v.iter().rposition(|a| *a == *addr) {
-                        v.swap_remove(i);
-                    }
-                });
-                LOCAL_RIGID_COUNT.set(LOCAL_RIGID_COUNT.get().saturating_sub(1));
-            }
-        }
-    }
-}
-
-/// Which unbound rigid variables predicate helpers enforce bounds on.
+/// Which rigid variables predicate helpers enforce bounds on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RigidCheck {
     None,
@@ -390,11 +349,11 @@ pub(crate) enum RigidCheck {
 }
 
 impl RigidCheck {
-    pub(crate) fn is_fixed(self, tv: &TVar) -> bool {
+    pub(crate) fn is_fixed(self, r: &super::RigidRef) -> bool {
         match self {
             Self::None => false,
-            Self::Skolems => tv.is_local_rigid(),
-            Self::All => tv.is_rigid(),
+            Self::Skolems => r.skolem_depth() > 0,
+            Self::All => true,
         }
     }
 }
@@ -545,15 +504,6 @@ fn settled_cause(
         let contained = contained
             .reset_tvars_int(&mut known, Fresh::Copy)
             .unwrap_or_else(|| contained.clone());
-        let mut gates: LPooled<Vec<RigidGate>> = LPooled::take();
-        for (&addr, orig) in cells.iter() {
-            if orig.is_rigid()
-                && (!open_settled || !orig.settled_undecided())
-                && let Some(copy) = known.get(&addr)
-            {
-                gates.push(copy.open_rigid());
-            }
-        }
         match exact {
             true => super::bounds::unifies(env, &[(&container, &contained)]),
             false => super::bounds::Solving::default().probe_opened(
@@ -768,7 +718,7 @@ impl TVar {
 }
 
 thread_local! {
-    static PRINTING_CELLS: RefCell<AddrSet> = RefCell::new(AddrSet::default());
+    pub(super) static PRINTING_CELLS: RefCell<AddrSet> = RefCell::new(AddrSet::default());
 }
 
 impl fmt::Display for TVar {
@@ -825,6 +775,11 @@ impl fmt::Display for TVar {
                             && printed_name(next) == name
                         {
                             return write!(f, "{next}");
+                        }
+                        if let Some(Type::Rigid(r)) = &typ
+                            && printed_rigid_name(r) == name
+                        {
+                            return write!(f, "{r}");
                         }
                         // the cell of a trait-typed parameter has a name no
                         // program writes: it reads as the trait it was written as
@@ -1131,18 +1086,12 @@ impl TVar {
                 let lowered = tv.with_cell(|cell| {
                     {
                         let c = cell.read();
-                        if c.rigid_gates > 0
-                            || c.level.depth() <= level.depth()
-                            || earlier_task(&c)
-                        {
+                        if c.level.depth() <= level.depth() || earlier_task(&c) {
                             return None;
                         }
                     }
                     let mut c = cell.write();
-                    (c.rigid_gates == 0
-                        && c.level.depth() > level.depth()
-                        && !earlier_task(&c))
-                    .then(|| {
+                    (c.level.depth() > level.depth() && !earlier_task(&c)).then(|| {
                         written(&c);
                         c.level = level;
                         (
@@ -1345,21 +1294,12 @@ impl TVar {
         });
     }
 
-    /// Whether the cell is neither bound nor rigid.
+    /// Whether the cell is unbound.
     #[inline]
     pub(crate) fn is_open(&self) -> bool {
         match &self.0.target {
-            TVarTarget::Frozen { .. } => !self.is_local_rigid(),
+            TVarTarget::Frozen { .. } => true,
             _ => self.with_cell(CellLock::is_open),
-        }
-    }
-
-    /// Whether the cell itself has an open rigid gate (excluding thread-local skolems).
-    #[inline]
-    pub(crate) fn is_rigid_cell(&self) -> bool {
-        match &self.0.target {
-            TVarTarget::Frozen { .. } => false,
-            _ => self.with_cell(CellLock::is_rigid_cell),
         }
     }
 
@@ -1487,19 +1427,6 @@ impl TVar {
         }
     }
 
-    /// The name a definition whose body this thread checks declares the
-    /// open cell this var stands for by ([`Declared`]).
-    pub fn declared_name(&self) -> Option<ArcStr> {
-        DECLARED.with_borrow(|d| d.name_of(self))
-    }
-
-    /// Whether the open cell this var stands for is a variable a definition
-    /// whose body this thread checks writes: its bound is the signature's,
-    /// `Any` where it writes none, which the body may not add to.
-    pub(super) fn declared_here(&self) -> bool {
-        DECLARED.with_borrow(|d| d.each_of(self, |_| true))
-    }
-
     /// Whether this thread is checking the body of a definition that
     /// declares variables.
     pub(super) fn checking_a_body() -> bool {
@@ -1595,35 +1522,6 @@ impl TVar {
         });
     }
 
-    /// The refusal of the bounds `needs` a body needs of the variable of its
-    /// definition this cell is, which the variable's own bound does not
-    /// imply, with the bound to write in the signature: its own conjuncts
-    /// that none of `needs` implies, and `needs`.
-    pub(super) fn undeclared_bound(&self, env: &Env, needs: &[&Type]) -> CompactString {
-        format_compact!("{}", UndeclaredBound::new(self, env, needs))
-    }
-
-    /// The refusal naming every bound of `needs` the signature of a
-    /// definition being checked does not declare for this, its variable.
-    pub fn undeclared_needs(
-        &self,
-        env: &Env,
-        needs: &[Type],
-    ) -> Result<Option<CompactString>> {
-        let Some(v) = self.open_cell().filter(|v| v.is_rigid() && v.declared_here())
-        else {
-            return Ok(None);
-        };
-        let target = v.stands_for();
-        let mut lacking: SmallVec<[&Type; 2]> = SmallVec::new();
-        for c in needs {
-            if !c.reaches_cell(target) && !v.conjunct_implies(env, c)? {
-                lacking.push(c)
-            }
-        }
-        Ok((!lacking.is_empty()).then(|| v.undeclared_bound(env, &lacking)))
-    }
-
     /// Refuse a conjunct that reaches this cell under a constructor: no
     /// finite type satisfies `self ⊆ C<..self..>`.
     pub(super) fn check_finite_conjunct(&self, env: &Env, c: &Type) -> Result<()> {
@@ -1634,24 +1532,24 @@ impl TVar {
         Ok(())
     }
 
-    /// Add the conjunct `c` a body needs of the cell: the variable of a
-    /// definition being checked takes none its signature does not declare.
+    /// Add the conjunct `c` a body needs of the cell.
     pub fn add_body_bound(&self, env: &Env, c: Type) -> Result<()> {
         if matches!(&c, Type::TVar(u) if u.same_cell(self)) {
             return Ok(());
         }
         self.check_finite_conjunct(env, &c)?;
-        if !self.declared_here()
-            && !self.is_rigid()
-            && !self.is_closed()
-            && !self.earlier_task()
-        {
+        if !self.is_closed() && !self.earlier_task() {
             self.add_cell_constraint(c);
             return Ok(());
         }
         match self.conjunct_implies(env, &c)? {
             true => Ok(()),
-            false => bail!("{}", self.undeclared_bound(env, &[&c])),
+            false => bail!(
+                "the body needs '{} within {c}, which the signature does not declare: \
+                 add {c} to the bound of '{}'",
+                ShortName(&self.name),
+                ShortName(&self.name)
+            ),
         }
     }
 
@@ -1820,50 +1718,6 @@ impl TVar {
         });
     }
 
-    /// Open a rigid gate on the open cell this var stands for
-    /// ([`Self::open_cell`]: a merge re-points one var and leaves the
-    /// others reading a cell that forwards), else on the cell it reads;
-    /// see [`TCell::rigid_gates`].
-    pub fn open_rigid(&self) -> RigidGate {
-        if self.is_frozen() {
-            return self.open_local_rigid();
-        }
-        let cell = match self.open_cell() {
-            Some(open) => {
-                if open.is_frozen() {
-                    return open.open_local_rigid();
-                }
-                open.cell()
-            }
-            None => self.cell(),
-        };
-        {
-            let mut c = cell.write();
-            gated(&c);
-            c.rigid_gates += 1;
-        }
-        RigidGate { kind: RigidKind::Cell(cell) }
-    }
-
-    /// Open a thread-local rigid gate without mutating the shared `TCell`,
-    /// for read-only walks (`Holds::function`) over earlier-task cells.
-    pub(crate) fn open_local_rigid(&self) -> RigidGate {
-        let addr = match self.open_cell() {
-            Some(open) => open.cell_addr(),
-            None => self.cell_addr(),
-        };
-        LOCAL_RIGID.with_borrow_mut(|v| v.push(addr));
-        LOCAL_RIGID_COUNT.set(LOCAL_RIGID_COUNT.get() + 1);
-        RigidGate { kind: RigidKind::Local(addr) }
-    }
-
-    pub(crate) fn is_local_rigid(&self) -> bool {
-        LOCAL_RIGID_COUNT.get() > 0 && {
-            let addr = self.cell_addr();
-            LOCAL_RIGID.with_borrow(|v| v.contains(&addr))
-        }
-    }
-
     /// Whether a compile task started before the running one created the
     /// cell.
     #[inline]
@@ -1873,12 +1727,6 @@ impl TVar {
             TVarTarget::Frozen { task, .. } => *task < TASK.get(),
             _ => self.with_cell(CellLock::earlier_task),
         }
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn is_rigid(&self) -> bool {
-        self.is_rigid_cell() || self.is_local_rigid()
     }
 
     /// Whether the cell holds ⊥ as its input's end settled it.
@@ -2040,6 +1888,7 @@ impl TVar {
         }
         let first = self.with_cell(|c| match &c.read().binding {
             Some(Type::TVar(next)) => Err(next.clone()),
+            Some(Type::Rigid(r)) => Ok(r.slot_addr()),
             _ => Ok(c.addr()),
         });
         let mut cur = match first {
@@ -2052,6 +1901,7 @@ impl TVar {
             }
             match cur.with_cell(|c| match &c.read().binding {
                 Some(Type::TVar(next)) => Err(next.clone()),
+                Some(Type::Rigid(r)) => Ok(r.slot_addr()),
                 _ => Ok(c.addr()),
             }) {
                 Ok(addr) => return addr,

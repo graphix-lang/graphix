@@ -506,6 +506,19 @@ impl Drop for PartsDepth {
 /// ([`HOLDING`]).
 fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, TVar>) {
     let _depth = PartsDepth::enter();
+    let mut quant_set: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    if ft.quantifiers.len() > 8 {
+        for q in ft.quantifiers.iter() {
+            quant_set.insert(q.clone());
+        }
+    }
+    let is_quant = |name: &ArcStr| {
+        if quant_set.is_empty() {
+            ft.quantifiers.contains(name)
+        } else {
+            quant_set.contains(name)
+        }
+    };
     ft.in_name_scope(&mut TVarsSeen::take(), |seen| {
         ft.for_each_type(&mut |t| t.collect_tvars_seen(known, seen));
         let mut todo: LPooled<Vec<TVar>> = LPooled::take();
@@ -523,7 +536,7 @@ fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, TVar>) {
             }
             for (name, tv) in found.drain() {
                 if let Entry::Vacant(e) = known.entry(name) {
-                    if ft.quantifiers.contains(e.key()) {
+                    if is_quant(e.key()) {
                         todo.push(tv.clone())
                     }
                     e.insert(tv);
@@ -560,7 +573,9 @@ pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
     let mut inner: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     let touching = Touching::begin();
     collect_held(ft, &mut inner);
-    inner.retain(|name, _| !ft.quantifiers.contains(name));
+    for q in ft.quantifiers.iter() {
+        inner.remove(q);
+    }
     if PARTS_DEPTH.with(|d| d.get()) > 0 && CUTS.with(|c| c.get()) == cuts {
         let cells = inner.iter().map(|(n, tv)| (n.clone(), tv.clone())).collect();
         let entered = touching.keys();
@@ -886,10 +901,11 @@ impl FnType {
     ) -> Result<Gc<Self>> {
         check_param_bounds_acyclic(constraints)?;
         let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
+        let mut seen_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
         let mut cx = NormCx::take();
         let mut bounds: LPooled<Vec<(ArcStr, Type)>> = LPooled::take();
         for (name, tc) in constraints.iter() {
-            if !names.iter().any(|n| n == name) {
+            if seen_names.insert(name.clone()) {
                 names.push(name.clone());
             }
             let n = tc.normalize_int(&mut cx).unwrap_or_else(|| tc.clone());
@@ -960,6 +976,124 @@ impl FnType {
             close_through_bounds(self, &mut known, &mut seen);
         }
         sorted_tvars(known.drain().filter(|(name, _)| !name.starts_with('_')))
+    }
+
+    /// Like [`Self::written_tvars`], returning `(name, Type)` for every written
+    /// `Type::TVar` or `Type::Rigid` in the signature (and through bounds).
+    pub fn written_vars(&self) -> LPooled<Vec<(ArcStr, Type)>> {
+        let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut hidden: LPooled<AHashMap<ArcStr, u32>> = LPooled::take();
+        fn go(
+            t: &Type,
+            hidden: &mut AHashMap<ArcStr, u32>,
+            known: &mut AHashMap<ArcStr, Type>,
+            seen_nodes: &mut AHashSet<usize>,
+            added: &mut Vec<(ArcStr, Type)>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            crate::stack::ensure_sufficient(|| match t {
+                Type::Rigid(r) => {
+                    if hidden.is_empty() || !hidden.contains_key(r.name()) {
+                        let name = r.name();
+                        if !known.contains_key(name) {
+                            let ty = Type::Rigid(r.clone());
+                            known.insert(name.clone(), ty.clone());
+                            added.push((name.clone(), ty));
+                        }
+                    }
+                }
+                Type::TVar(tv) => {
+                    if hidden.is_empty() || !hidden.contains_key(&tv.name) {
+                        if !known.contains_key(&tv.name) {
+                            let ty = Type::TVar(tv.clone());
+                            known.insert(tv.name.clone(), ty.clone());
+                            added.push((tv.name.clone(), ty));
+                        }
+                    }
+                }
+                t if super::node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                Type::Fn(ft) => {
+                    for q in ft.quantifiers.iter() {
+                        *hidden.entry(q.clone()).or_insert(0) += 1;
+                    }
+                    ft.for_each_type(&mut |c| go(c, hidden, known, seen_nodes, added));
+                    for q in ft.quantifiers.iter() {
+                        if let Some(cnt) = hidden.get_mut(q) {
+                            *cnt -= 1;
+                            if *cnt == 0 {
+                                hidden.remove(q);
+                            }
+                        }
+                    }
+                }
+                t => t.for_each_child(&mut |c| go(c, hidden, known, seen_nodes, added)),
+            })
+        }
+        let mut added: LPooled<Vec<(ArcStr, Type)>> = LPooled::take();
+        self.for_each_type(&mut |t| {
+            go(t, &mut hidden, &mut known, &mut seen_nodes, &mut added)
+        });
+        added.clear();
+        if !self.quantifiers.is_empty() {
+            let mut quant_set: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            let mut work: LPooled<Vec<Type>> = LPooled::take();
+            for q in self.quantifiers.iter() {
+                quant_set.insert(q.clone());
+                if let Some(v) = known.get(q) {
+                    work.push(v.clone());
+                }
+            }
+            let mut done: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen_rigids: LPooled<AHashSet<usize>> = LPooled::take();
+            while let Some(v) = work.pop() {
+                match &v {
+                    Type::TVar(tv) => {
+                        if done.insert(tv.cell_addr()) {
+                            for b in tv.cell_above().iter() {
+                                go(
+                                    b,
+                                    &mut hidden,
+                                    &mut known,
+                                    &mut seen_nodes,
+                                    &mut added,
+                                );
+                                for (n, t) in added.drain(..) {
+                                    if quant_set.contains(&n) {
+                                        work.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Type::Rigid(r) => {
+                        if seen_rigids.insert(r.slot_addr()) {
+                            for b in r.bounds().iter() {
+                                go(
+                                    b,
+                                    &mut hidden,
+                                    &mut known,
+                                    &mut seen_nodes,
+                                    &mut added,
+                                );
+                                for (n, t) in added.drain(..) {
+                                    if quant_set.contains(&n) {
+                                        work.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        let mut out: LPooled<Vec<(ArcStr, Type)>> =
+            known.drain().filter(|(n, _)| !n.starts_with('_')).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Whether a trait method's `self` occurs in a bound of a variable the
@@ -1694,19 +1828,23 @@ impl FnType {
             return Ok(());
         }
         if !self.bounds.is_empty() {
+            let mut by_name: LPooled<AHashMap<ArcStr, SmallVec<[&Type; 1]>>> =
+                LPooled::take();
+            for (q, tc) in self.bounds.iter() {
+                by_name.entry(q.clone()).or_default().push(tc);
+            }
             let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
             self.for_each_type(&mut |t| t.collect_param_names(&mut held));
             let mut todo: LPooled<Vec<ArcStr>> = held.iter().cloned().collect();
             let mut found: LPooled<AHashSet<ArcStr>> = LPooled::take();
             let mut cx = NormCx::take();
             while let Some(name) = todo.pop() {
-                for (q, tc) in self.bounds.iter() {
-                    if *q != name {
-                        continue;
-                    }
-                    match tc.normalize_int(&mut cx) {
-                        Some(n) => n.collect_param_names(&mut found),
-                        None => tc.collect_param_names(&mut found),
+                if let Some(tcs) = by_name.get(&name) {
+                    for tc in tcs.iter() {
+                        match tc.normalize_int(&mut cx) {
+                            Some(n) => n.collect_param_names(&mut found),
+                            None => tc.collect_param_names(&mut found),
+                        }
                     }
                 }
                 for next in found.drain() {
@@ -2111,9 +2249,10 @@ impl FnType {
         let new_rtype = rtype.scope_refs_int(scope, copies);
         let new_throws = throws.scope_refs_int(scope, copies);
         for (q, tc) in bounds.iter() {
-            let q_tv = copies.param(q);
-            let tc = scope_one(tc, copies).normalize();
-            q_tv.add_cell_constraint(tc);
+            if let Type::TVar(ref q_tv) = copies.param(q) {
+                let tc = scope_one(tc, copies).normalize();
+                q_tv.add_cell_constraint(tc);
+            }
         }
         FnType {
             args: new_args.unwrap_or_else(|| args.clone()),
@@ -2138,6 +2277,16 @@ impl FnType {
         names: &mut AHashMap<ArcStr, TVar>,
     ) -> Self {
         let mut copies = super::Copies::Names(names, LPooled::take());
+        self.scope_positions_and_seed(Some(scope), &mut copies)
+    }
+
+    /// [`Type::scope_refs_scoped`] of this signature's parts.
+    pub fn scope_refs_scoped(
+        &self,
+        scope: &ModPath,
+        names: &mut AHashMap<ArcStr, Type>,
+    ) -> Self {
+        let mut copies = super::Copies::Scoped(names, LPooled::take());
         self.scope_positions_and_seed(Some(scope), &mut copies)
     }
 

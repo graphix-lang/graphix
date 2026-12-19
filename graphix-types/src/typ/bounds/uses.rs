@@ -123,12 +123,21 @@ pub fn check_open_member_no_error(env: &Env, typ: &Type) -> Result<()> {
 
 fn check_open_members_no_error(env: &Env, typ: &Type, members: &[Type]) -> Result<()> {
     for m in members {
-        let Type::TVar(tv) = m else { continue };
-        if tv.binding().is_some() || !tv.may_hold_error(env)? {
-            continue;
-        }
-        let name = format_compact!("{tv}");
-        let declared = tv.is_rigid() || (!tv.generated() && tv.level().is_generic());
+        let (name, declared) = match m {
+            Type::Rigid(r) => {
+                if !r.may_hold_error(env)? {
+                    continue;
+                }
+                (format_compact!("{r}"), true)
+            }
+            Type::TVar(tv) => {
+                if tv.binding().is_some() || !tv.may_hold_error(env)? {
+                    continue;
+                }
+                (format_compact!("{tv}"), !tv.generated() && tv.level().is_generic())
+            }
+            _ => continue,
+        };
         crate::format_with_flags(PrintFlag::DerefTVars, || match declared {
             true => bail!(
                 "the operand of ? has type {typ}, where {name} is any type its \
@@ -175,6 +184,7 @@ pub(super) fn members_of(
                         body @ (Type::Set(_)
                         | Type::Ref(_)
                         | Type::TVar(_)
+                        | Type::Rigid(_)
                         | Type::App(..)) => go(env, &body, out, seen),
                         body @ (Type::Error(_)
                         | Type::Primitive(_)
@@ -201,9 +211,9 @@ pub fn strippable(env: &Env, t: &Type, raises: bool) -> Result<bool> {
     // what a member holds inside is nothing to the strip: only a member
     // nothing has decided could still be an error or null. A definition's
     // own variable is decided for it, whatever an instance gives it
-    let open = |m: &Type| matches!(m, Type::TVar(v) if !v.is_rigid() && v.level() != Level::Generic);
+    let open = |m: &Type| matches!(m, Type::TVar(v) if v.level() != Level::Generic);
     let ready = match &members[..] {
-        [Type::TVar(_)] => false,
+        [Type::TVar(_)] | [Type::Rigid(_)] => false,
         [_] => true,
         ms if !ms.iter().any(open) => true,
         ms if holds_errors(ms) => {
@@ -721,34 +731,33 @@ impl Solving {
                 }
                 bail!("{recv} has no implementation of {name}");
             }
+            if let Type::Rigid(v) = &a {
+                if let Type::App(_, elem) = &shallow(&args[*at].1) {
+                    let recv = Type::App(Gc::new(a.clone()), elem.clone());
+                    if self.apply_method_typing(
+                        env, &recv, typings, *receiver, *at, args, out, throws, *level,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                let mut any = false;
+                for b in v.bounds().iter() {
+                    if !is_predicate(env, b) {
+                        any |= self.apply(env, u, b)?;
+                    }
+                }
+                return match any {
+                    true => Ok(true),
+                    false => bail!(
+                        "{} needs its type known here: annotate the binding",
+                        u.needs()
+                    ),
+                };
+            }
             if let Type::TVar(v) = &a {
                 if v.is_open() && !quantified(v) {
                     self.watch_method_open(env, &a, u.clone())?;
                     return Ok(false);
-                }
-                if v.is_rigid() {
-                    if let Type::App(_, elem) = &shallow(&args[*at].1) {
-                        let recv = Type::App(Gc::new(a.clone()), elem.clone());
-                        if self.apply_method_typing(
-                            env, &recv, typings, *receiver, *at, args, out, throws,
-                            *level,
-                        )? {
-                            return Ok(true);
-                        }
-                    }
-                    let mut any = false;
-                    for b in v.cell_above() {
-                        if !is_predicate(env, &b) {
-                            any |= self.apply(env, u, &b)?;
-                        }
-                    }
-                    return match any {
-                        true => Ok(true),
-                        false => bail!(
-                            "{} needs its type known here: annotate the binding",
-                            u.needs()
-                        ),
-                    };
                 }
                 return Ok(false);
             }
@@ -800,21 +809,20 @@ impl Solving {
             }
             (Type::Ref(_), _) => self.apply(env, u, &a.lookup_ref(env)?),
             (
-                Type::TVar(v),
+                Type::Rigid(v),
                 Use::Field { write: true, .. } | Use::Index { write: true, .. },
-            ) if v.is_rigid() => {
-                let name = v.declared_name().unwrap_or_else(|| v.name.clone());
+            ) => {
                 bail!(
                     "cannot take a mutable reference to a part of '{}: its upper bound \
                      is covariant and a caller may pass a narrower subtype",
-                    ShortName(&name)
+                    ShortName(v.name())
                 )
             }
-            (Type::TVar(v), _) if v.is_rigid() => {
+            (Type::Rigid(v), _) => {
                 let mut any = false;
-                for b in v.cell_above() {
-                    if !is_predicate(env, &b) {
-                        any |= self.apply(env, u, &b)?
+                for b in v.bounds().iter() {
+                    if !is_predicate(env, b) {
+                        any |= self.apply(env, u, b)?
                     }
                 }
                 match any {

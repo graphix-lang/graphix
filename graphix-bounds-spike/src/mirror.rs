@@ -16,10 +16,10 @@ use graphix_types::{
     env::{Env, ImplDef, TraitMethodRef, TraitMethodSig},
     expr::{ModPath, TraitMethod, TypeDefBody, WrittenAt, parser::parse_type},
     typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, MapType, Mutability, TVar,
-        TraitId, Type,
+        Bound, DefaultType, FnArgKind, FnArgType, FnType, MapType, Mutability, RigidRef,
+        TVar, TraitId, Type,
         bounds::{self, Solving, Use, union_of},
-        tvar::{AtLevel, Level, RigidGate},
+        tvar::{AtLevel, Level},
     },
 };
 use std::collections::HashMap;
@@ -30,9 +30,7 @@ pub struct Mirror {
     env: Env,
     port: Solving,
     cells: HashMap<Var, TVar>,
-    /// The declared variables' gates: a declared variable stays one for
-    /// the whole program here, as `Ty::Rigid` does.
-    gates: Vec<RigidGate>,
+    rigids: HashMap<Var, RigidRef>,
     /// A definition per depth, to own the cells at that depth.
     owners: Vec<LambdaId>,
     /// How many cells the port had met when the prototype had so many
@@ -100,7 +98,7 @@ impl Mirror {
 
     /// The cell that stands for the prototype's `v`, made where it is
     /// first met, with what was declared of it.
-    fn cell(&mut self, s: &Solver, v: Var, rigid: bool) -> TVar {
+    fn cell(&mut self, s: &Solver, v: Var) -> TVar {
         if let Some(tv) = self.cells.get(&v) {
             return tv.clone();
         }
@@ -114,17 +112,6 @@ impl Mirror {
             TVar::empty_named(ArcStr::from(format!("v{}", v.0)))
         };
         self.cells.insert(v, tv.clone());
-        if std::env::var_os("BOUNDS_DEBUG").is_some() {
-            eprintln!(
-                "cell v{} rigid={rigid} upper={} lower={}",
-                v.0,
-                info.upper.len(),
-                info.lower.len()
-            );
-            if std::env::var_os("BOUNDS_TRACE").is_some() && rigid {
-                eprintln!("{}", std::backtrace::Backtrace::force_capture())
-            }
-        }
         if info.singleton {
             self.port.declare(&tv, Type::Bound(Bound::Singleton))
         }
@@ -133,10 +120,35 @@ impl Mirror {
             self.port.declare(&tv, u)
         }
         self.port.track(&tv);
-        if rigid {
-            self.gates.push(tv.open_rigid())
-        }
         tv
+    }
+
+    fn rigid(&mut self, s: &Solver, v: Var) -> RigidRef {
+        if let Some(r) = self.rigids.get(&v) {
+            return r.clone();
+        }
+        let info = &s.vars[v.0 as usize];
+        if !info.lower.is_empty() {
+            self.skip("a variable of the prototype's own")
+        }
+        let mut bounds: Vec<Type> = Vec::new();
+        if info.singleton {
+            bounds.push(Type::Bound(Bound::Singleton));
+        }
+        for u in info.upper.clone() {
+            bounds.push(self.typ(s, &u));
+        }
+        let level = self.level(info.level);
+        let r = RigidRef::single(
+            ArcStr::from(format!("v{}", v.0)),
+            bounds,
+            [],
+            level,
+            true,
+            0,
+        );
+        self.rigids.insert(v, r.clone());
+        r
     }
 
     fn fn_typ(&mut self, s: &Solver, ft: &FnTy) -> FnType {
@@ -311,9 +323,9 @@ impl Mirror {
             }
             Ty::Var(v) => match &s.vars[v.0 as usize].fixed {
                 Some(t) if !self.cells.contains_key(v) => self.typ(s, &t.clone()),
-                _ => Type::TVar(self.cell(s, *v, false)),
+                _ => Type::TVar(self.cell(s, *v)),
             },
-            Ty::Rigid(v) => Type::TVar(self.cell(s, *v, true)),
+            Ty::Rigid(v) => Type::Rigid(self.rigid(s, *v)),
             Ty::Named(id, args) => self.named(s, *id, args),
             Ty::Abs(tag, args) => self.abstract_type(s, tag, args),
             Ty::Trait(name) => match self.traits.iter().position(|t| t == name) {
@@ -367,7 +379,7 @@ impl Mirror {
 
     /// The prototype's pattern as the port's.
     fn pat(&mut self, s: &Solver, p: &Pat) -> bounds::Pat {
-        let named = |m: &mut Self, v: &Option<Var>| v.map(|v| m.cell(s, v, false));
+        let named = |m: &mut Self, v: &Option<Var>| v.map(|v| m.cell(s, v));
         let all = |m: &mut Self, ps: &[Pat]| -> Vec<bounds::Pat> {
             ps.iter().map(|p| m.pat(s, p)).collect()
         };
@@ -410,7 +422,7 @@ impl Mirror {
                 }
             }
             Pat::Whole(v, p) => {
-                bounds::Pat::Whole(self.cell(s, *v, false), Box::new(self.pat(s, p)))
+                bounds::Pat::Whole(self.cell(s, *v), Box::new(self.pat(s, p)))
             }
         }
     }
