@@ -1640,10 +1640,12 @@ impl<'e> Decided<'e> {
                         self.trail.push(Undo::CellPair(key));
                     }
                 }
-                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_))
+                    if self.through.is_empty() =>
+                {
                     self.cell_pairs.insert(key, REFUSED);
                 }
-                Err(SubErr::Error(_)) => (),
+                Err(_) => (),
             }
         }
         res
@@ -1699,8 +1701,14 @@ impl<'e> Decided<'e> {
                     };
                     checked[idx] = true;
                     progress = true;
-                    for c in q.above().iter() {
+                    let above = q.above();
+                    let has_data = above.contains(&Type::Bound(Bound::Data));
+                    let has_toml = above.contains(&Type::Bound(Bound::TomlData));
+                    for c in above.iter() {
                         self.sub(env, &target, c)?;
+                    }
+                    if has_data && has_toml && target.toml_write_refusal(env).is_some() {
+                        return Err(SubErr::Mismatch);
                     }
                 }
                 if !progress {
@@ -1759,7 +1767,7 @@ impl SubMode for Decided<'_> {
                 match &r {
                     Err(
                         SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_),
-                    ) => {
+                    ) if self.through.is_empty() => {
                         self.memo.insert(k, (false, NONE));
                     }
                     Ok(()) => {
@@ -1768,7 +1776,7 @@ impl SubMode for Decided<'_> {
                             self.trail.push(Undo::Memo(k));
                         }
                     }
-                    Err(SubErr::Error(_)) => (),
+                    Err(_) => (),
                 }
             }
             r
@@ -1953,14 +1961,8 @@ impl SubMode for Decided<'_> {
             Bound::Ordered => {
                 t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
             }
-            Bound::JsonData => {
-                t.text_refusal_sealed(env, self.sealed).is_none()
-                    && check_fixed_vars(env, p, t, rigid)?
-            }
-            Bound::TomlData => {
-                t.text_refusal_sealed(env, self.sealed).is_none()
-                    && t.toml_write_refusal(env).is_none()
-                    && check_fixed_vars(env, p, t, rigid)?
+            Bound::JsonData | Bound::TomlData => {
+                t.text_refusal(env).is_none() && check_fixed_vars(env, p, t, rigid)?
             }
         };
         if ok { Ok(()) } else { Err(SubErr::Mismatch) }
@@ -2114,10 +2116,12 @@ impl SubMode for Decided<'_> {
                         self.trail.push(Undo::Name(key));
                     }
                 }
-                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_))
+                    if self.through.is_empty() =>
+                {
                     self.names.insert(key, REFUSED);
                 }
-                Err(SubErr::Error(_)) => (),
+                Err(_) => (),
             }
         }
         r
@@ -2246,14 +2250,13 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                             return Ok(false);
                         }
                         self.active_rigids.push(addr);
-                        let sealed = self.rigid == RigidCheck::All;
                         let mut ok = false;
                         for c in r.bounds().iter() {
                             if !c.is_predicate()
                                 && !c.is_trait_ref(self.env)
                                 && !matches!(c, Type::Any)
                                 && c.data_holds(self.env)
-                                && c.text_refusal_sealed(self.env, sealed).is_none()
+                                && c.text_refusal(self.env).is_none()
                                 && !c.has_unsupported_toml_leaf(self.env)
                                 && self.go(c, true)?
                             {
@@ -2333,6 +2336,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                             }
                             Ok(true)
                         }
+                        Type::Settled(s) => self.go(&s.typ, nested),
                         Type::Map(m) => {
                             Ok(self.go(&m.key, true)? && self.go(&m.value, true)?)
                         }

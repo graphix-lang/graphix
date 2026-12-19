@@ -6,7 +6,7 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Mutability, TVar, TraitId, Type, cast::Indiscernible,
+        AbstractId, Mutability, NodeKey, TVar, TraitId, Type, cast::Indiscernible,
         node_addr, setops::strictly_identical,
     },
 };
@@ -50,10 +50,10 @@ impl RouteOpts {
 
 /// Memo for recursive `route` calls over unions and or-patterns.
 pub(super) struct RouteMemo {
-    /// Exact `Arc`-identity hits: keeping `Type` alive guarantees `node_addr`
+    /// Exact `Arc`-identity hits: keeping `Type` alive guarantees `part_key`
     /// is never reused for the duration of the call, so this is O(1) and safe
     /// even when `Type` contains unbound `TVar`s.
-    by_addr: LPooled<AHashMap<(usize, u8, usize), (Type, Routed)>>,
+    by_addr: LPooled<AHashMap<(usize, u8, NodeKey), (Type, Routed)>>,
     /// Structural hits for small `TVar`-free types (catching distinct `Arc`s
     /// of the same `Type::Ref` or small union).
     by_closed: LPooled<AHashMap<(usize, u8, Type), Routed>>,
@@ -531,7 +531,7 @@ impl Solving {
                 (Some(memo), Rem::Plain(t)) => {
                     let pat_ptr = pat as *const Pat as usize;
                     let bits = opts.key_bits(self.captures.get() > 0);
-                    let addr = node_addr(t);
+                    let addr = t.part_key();
                     if let Some(a) = addr
                         && let Some((_, hit)) = memo.by_addr.get(&(pat_ptr, bits, a))
                     {
@@ -654,6 +654,12 @@ impl Solving {
         };
         if let (Some((var, left)), false) = (within, matches!(pat, Pat::Any(_))) {
             let open_cell = matches!(&var, Type::TVar(_));
+            let no_error = super::rem::var_no_error(&var);
+            let errors = Type::Primitive(Typ::Error.into());
+            let left = match no_error {
+                true => self.less_rem(env, false, &left, &errors),
+                false => left,
+            };
             let mut r = self.route_memo(
                 env,
                 pat,
@@ -661,14 +667,7 @@ impl Solving {
                 RouteOpts { under_open_cell: opts.under_open_cell || open_cell, ..opts },
                 memo,
             )?;
-            // a variable that holds no error gives a pattern none
-            let no_error = match &var {
-                Type::TVar(v) => v.cell_above().contains(&Type::Bound(Bound::NoError)),
-                Type::Rigid(v) => v.bounds().contains(&Type::Bound(Bound::NoError)),
-                _ => false,
-            };
             if no_error {
-                let errors = Type::Primitive(Typ::Error.into());
                 r.part = self.less_rem(env, false, &r.part, &errors);
                 if r.part.is_empty() {
                     return Ok(Routed { part: Rem::empty(), rest: cur, binds: vec![] });
@@ -681,20 +680,30 @@ impl Solving {
         // a pattern that looks into it sees each, and takes nothing from
         // what is left, since another implementor may come
         if let Rem::Plain(Type::App(head, arg)) = &cur
-            && let Type::Rigid(c) = &**head
+            && matches!(&**head, Type::Rigid(_) | Type::TVar(_))
             && !matches!(pat, Pat::Any(_))
         {
-            let bounds = c.bounds();
-            let sealed_traits: SmallVec<[TraitId; 2]> = bounds
-                .iter()
-                .filter_map(|b| match b {
-                    Type::Ref(tr) => env
-                        .trait_of_ref(tr)
-                        .filter(|id| env.trait_def(*id).is_some_and(|td| td.sealed)),
-                    _ => None,
-                })
-                .collect();
-            let sub_opts = RouteOpts { need_rest: false, ..opts };
+            let sealed_of = |b: &Type| match b {
+                Type::Ref(tr) => env
+                    .trait_of_ref(tr)
+                    .filter(|id| env.trait_def(*id).is_some_and(|td| td.sealed)),
+                _ => None,
+            };
+            let (sealed_traits, open_head): (SmallVec<[TraitId; 2]>, bool) = match &**head
+            {
+                Type::Rigid(c) => {
+                    (c.bounds().iter().filter_map(sealed_of).collect(), false)
+                }
+                Type::TVar(c) => {
+                    (c.cell_above().iter().filter_map(sealed_of).collect(), true)
+                }
+                _ => unreachable!(),
+            };
+            let sub_opts = RouteOpts {
+                need_rest: false,
+                under_open_cell: opts.under_open_cell || open_head,
+                ..opts
+            };
             if sealed_traits.is_empty() {
                 let r =
                     self.route_memo(env, pat, &Rem::Plain(Type::Any), sub_opts, memo)?;
@@ -986,10 +995,10 @@ impl Solving {
                 Ok(match r.part.is_empty() {
                     true => none(),
                     false => {
-                        let whole_rem = Rem::Plain(whole.clone());
+                        let part = Rem::payload(whole.clone(), r.part);
                         Routed {
-                            binds: named(all, &whole_rem, r.binds),
-                            part: whole_rem,
+                            binds: named(all, &part, r.binds),
+                            part,
                             rest: Rem::payload(whole, r.rest),
                         }
                     }
@@ -1063,13 +1072,15 @@ impl Solving {
                 let rs: SmallVec<[Routed; 4]> = rs.into_iter().collect::<Result<_>>()?;
                 let whole = rs.iter().all(|r| r.rest.is_empty());
                 // an array of nothing is the empty array alone
-                let empty_elem = nothing(&e);
+                let empty_elem = empty(env, &e);
                 let rest = match (whole, run) {
                     _ if empty_elem => Rem::empty(),
                     (false, _) => cur.clone(),
-                    (true, Some(_)) => Rem::lengths(array.clone(), taken, n.min(from)),
+                    (true, Some(_)) => {
+                        Rem::lengths(env, array.clone(), taken, n.min(from))
+                    }
                     (true, None) if n < 64 => {
-                        Rem::lengths(array.clone(), taken | 1 << n, from)
+                        Rem::lengths(env, array.clone(), taken | 1 << n, from)
                     }
                     (true, None) => cur.clone(),
                 };
@@ -1078,7 +1089,14 @@ impl Solving {
                 if let Some(Some(v)) = run {
                     binds.push((v.clone(), array.clone()));
                 }
-                let part = Rem::Plain(array);
+                let part = match run {
+                    None if n < 64 => Rem::lengths(env, array, (1u64 << n) - 1, n + 1),
+                    None => Rem::Plain(array),
+                    Some(_) => {
+                        let below = if n < 64 { (1u64 << n) - 1 } else { u64::MAX };
+                        Rem::lengths(env, array, taken | below, from)
+                    }
+                };
                 Ok(Routed { binds: named(all, &part, binds), part, rest })
             }
             (pat, Rem::Plain(Type::Primitive(p)))
@@ -1205,18 +1223,14 @@ impl Solving {
                     Rem::r#struct(xs.iter().zip(ts).map(|(x, t)| (x.0.clone(), t, x.2)))
                 })
             }
-            // a pattern naming every field takes the structs of those
-            // fields, whatever their types
-            (Pat::Struct(_, _, false), Rem::Plain(Type::Any))
-                if !opts.under_open_cell =>
-            {
-                bail!(
-                    "a partial struct pattern (`..`) cannot match Any or an unbounded \
-                     type variable: write a type test for the struct shape, or match \
-                     every field"
-                )
-            }
-            (Pat::Struct(all, fs, true), Rem::Plain(Type::Any)) => {
+            (Pat::Struct(all, fs, exhaustive), Rem::Plain(Type::Any)) => {
+                if !exhaustive && !opts.under_open_cell {
+                    bail!(
+                        "a partial struct pattern (`..`) cannot match Any or an unbounded \
+                         type variable: write a type test for the struct shape, or match \
+                         every field"
+                    )
+                }
                 let ps: SmallVec<[&Pat; 4]> = fs.iter().map(|(_, p)| p).collect();
                 let r = product(all, &ps, &any(fs.len()), memo, &|ts| {
                     Rem::r#struct(

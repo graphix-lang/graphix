@@ -6,7 +6,7 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Mutability, RigidRef, TVar, Type, node_addr,
+        AbstractId, Bound, Mutability, NodeKey, RigidRef, TVar, Type,
         setops::strictly_identical, sub,
     },
 };
@@ -65,8 +65,8 @@ pub(in crate::typ::bounds) struct Walks {
     depth: usize,
     /// Shared-DAG memo for non-`Ref` pairs `(walk, key(a), key(b))`, used only
     /// when `open` and `bounds_of` are empty.
-    node_memo: AHashMap<(Walk, usize, usize), Type>,
-    /// Retains memoized input heads while `depth > 0` so `node_addr` keys stay unique.
+    node_memo: AHashMap<(Walk, NodeKey, NodeKey), Type>,
+    /// Retains memoized input heads while `depth > 0` so `part_key` keys stay unique.
     node_keep: Vec<(Type, Type)>,
 }
 
@@ -141,7 +141,10 @@ impl Solving {
             })
             .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
         self.walks.borrow_mut().bounds_of.pop();
-        res
+        match super::rem::var_no_error(&Type::TVar(v.clone())) {
+            true => self.less(env, false, &res, &Type::Primitive(Typ::Error.into())),
+            false => res,
+        }
     }
 
     pub(super) fn bound_of_rigid(&self, env: &Env, v: &RigidRef) -> Type {
@@ -165,7 +168,10 @@ impl Solving {
             })
             .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
         self.walks.borrow_mut().bounds_of.pop();
-        res
+        match super::rem::var_no_error(&Type::Rigid(v.clone())) {
+            true => self.less(env, false, &res, &Type::Primitive(Typ::Error.into())),
+            false => res,
+        }
     }
 
     /// The values in both `a` and `b`; where `b` is a `test`, the values
@@ -190,7 +196,7 @@ impl Solving {
             env: &Env,
             t: &Type,
             seen_refs: &mut Vec<Type>,
-            seen_nodes: &mut AHashMap<usize, Type>,
+            seen_nodes: &mut AHashMap<NodeKey, Type>,
             seen_tvars: &mut SmallVec<[usize; 4]>,
         ) -> bool {
             let t = shallow(t);
@@ -202,8 +208,8 @@ impl Solving {
                 let exp = s.expand(env, &t);
                 return go(s, env, &exp, seen_refs, seen_nodes, seen_tvars);
             }
-            if let Some(addr) = node_addr(&t)
-                && seen_nodes.insert(addr, t.clone()).is_some()
+            if let Some(key) = t.part_key()
+                && seen_nodes.insert(key, t.clone()).is_some()
             {
                 return false;
             }
@@ -273,7 +279,7 @@ impl Solving {
             })
         }
         let mut seen_refs: LPooled<Vec<Type>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashMap<NodeKey, Type>> = LPooled::take();
         let mut seen_tvars = SmallVec::new();
         go(self, env, t, &mut seen_refs, &mut seen_nodes, &mut seen_tvars)
     }
@@ -291,7 +297,7 @@ impl Solving {
             a: &Type,
             b: &Type,
             seen: &mut Vec<(Type, Type)>,
-            seen_nodes: &mut AHashMap<(usize, usize), (Type, Type)>,
+            seen_nodes: &mut AHashMap<(NodeKey, NodeKey), (Type, Type)>,
             seen_tvars: &mut SmallVec<[(usize, bool); 4]>,
         ) -> bool {
             let (sa, sb) = (shallow(a), shallow(b));
@@ -305,7 +311,7 @@ impl Solving {
                     return false;
                 }
                 seen.push((sa.clone(), sb.clone()));
-            } else if let (Some(ka), Some(kb)) = (node_addr(&sa), node_addr(&sb))
+            } else if let (Some(ka), Some(kb)) = (sa.part_key(), sb.part_key())
                 && seen_nodes.insert((ka, kb), (sa.clone(), sb.clone())).is_some()
             {
                 return false;
@@ -464,7 +470,7 @@ impl Solving {
             })
         }
         let mut seen: LPooled<Vec<(Type, Type)>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashMap<(usize, usize), (Type, Type)>> =
+        let mut seen_nodes: LPooled<AHashMap<(NodeKey, NodeKey), (Type, Type)>> =
             LPooled::take();
         let mut seen_tvars = SmallVec::new();
         go(self, env, a, b, &mut seen, &mut seen_nodes, &mut seen_tvars)
@@ -499,8 +505,8 @@ impl Solving {
             && !strictly_identical(&sa, &sb))
         {
             let key_of = |t: &Type| match t {
-                Type::Any => Some(0usize),
-                _ => node_addr(t),
+                Type::Any => Some((0usize, 0usize)),
+                _ => t.part_key(),
             };
             let key = key_of(&sa).zip(key_of(&sb)).map(|(ka, kb)| (walk, ka, kb));
             let can_memo = {
@@ -595,7 +601,7 @@ impl Solving {
             s: &Solving,
             env: &Env,
             t: &Type,
-            memo: &mut AHashMap<usize, Type>,
+            memo: &mut AHashMap<NodeKey, Type>,
             keep: &mut Vec<Type>,
         ) -> Type {
             let head = shallow(t);
@@ -605,7 +611,7 @@ impl Solving {
                 });
             }
             let t = s.expand(env, &head);
-            let addr = node_addr(&t);
+            let addr = t.part_key();
             let can_memo = s.walks.borrow().open.is_empty();
             if can_memo
                 && let Some(a) = addr
@@ -698,7 +704,7 @@ impl Solving {
             }
             out
         }
-        let mut memo: LPooled<AHashMap<usize, Type>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Type>> = LPooled::take();
         let mut keep: LPooled<Vec<Type>> = LPooled::take();
         go(self, env, t, &mut memo, &mut keep)
     }
@@ -767,7 +773,27 @@ impl Solving {
             // a test tells a reference or a function from what is none,
             // and an abstract type made outside Graphix by its name: the
             // value keeps the type it had
-            (Type::ByRef(..), Type::ByRef(..)) | (Type::Fn(_), Type::Fn(_)) if test => a,
+            (Type::ByRef(m1, x), Type::ByRef(m2, y)) => match test {
+                true => a,
+                false => {
+                    let m = match (m1, m2) {
+                        (Mutability::Mut, _) | (_, Mutability::Mut) => Mutability::Mut,
+                        (Mutability::Shared, Mutability::Shared) => Mutability::Shared,
+                    };
+                    Type::ByRef(m, TypArc::new(self.both(env, false, x, y)))
+                }
+            },
+            (Type::Fn(_), Type::Fn(_)) => match test {
+                true => a,
+                false
+                    if !a.has_unbound()
+                        && !b.has_unbound()
+                        && sub::holds(env, &a, &b).unwrap_or(false) =>
+                {
+                    b
+                }
+                false => a,
+            },
             (Type::Abstract { id: x, .. }, Type::Abstract { id: y, .. })
                 if test && x == y && env.abstract_reps.get(x).is_none() =>
             {
@@ -832,15 +858,19 @@ impl Solving {
                     false => Type::Struct(TypSlice::from_iter(fs)),
                 }
             }
-            // a value of an abstract type passes a test of it where its
-            // parameters are the test's; one over a variable may
             (
                 Type::Abstract { id: x, params: ps },
                 Type::Abstract { id: y, params: qs },
-            ) if test && x == y => match same_params(env, x, ps, qs) {
+            ) if x == y => match same_params(env, x, ps, qs) {
                 Some(true) => a,
-                Some(false) => Type::Bottom,
-                None => b,
+                Some(false) => match !test && same_params(env, x, qs, ps) == Some(true) {
+                    true => b,
+                    false => Type::Bottom,
+                },
+                None => match !test && b.has_unbound() && !a.has_unbound() {
+                    true => a,
+                    false => b,
+                },
             },
             (Type::App(c, x), Type::App(_, y)) => {
                 Type::App(c.clone(), TypArc::new(self.both(env, test, x, y)))
@@ -857,8 +887,10 @@ impl Solving {
                 {
                     return self.both(env, true, &Type::Any, t);
                 }
-                if has(t, Typ::Array) || has(t, Typ::Map) {
-                    t.clone()
+                if let Type::Primitive(p) = t
+                    && (p.contains(Typ::Array) || p.contains(Typ::Map))
+                {
+                    Type::Primitive(*p & (Typ::Array | Typ::Map))
                 } else if test && let Type::Map(m) = t {
                     Type::map(
                         self.both(env, true, &Type::Any, &m.key),
@@ -875,8 +907,10 @@ impl Solving {
                 }
             }
             (t, Type::App(_, x)) => {
-                if has(t, Typ::Array) || has(t, Typ::Map) {
-                    t.clone()
+                if let Type::Primitive(p) = t
+                    && (p.contains(Typ::Array) || p.contains(Typ::Map))
+                {
+                    Type::Primitive(*p & (Typ::Array | Typ::Map))
                 } else if let Ok(Some((ctor, elem))) = Type::app_split(t, env) {
                     let e = self.both(env, test, &elem, x);
                     match &ctor {

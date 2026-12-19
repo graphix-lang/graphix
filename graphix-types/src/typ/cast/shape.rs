@@ -130,7 +130,7 @@ impl ShallowScrutinee {
 #[derive(Default)]
 pub(super) struct ShapeSeen {
     walked: LPooled<AHashSet<RefKey>>,
-    nodes: LPooled<AHashMap<usize, Type>>,
+    nodes: LPooled<AHashMap<crate::typ::NodeKey, Type>>,
 }
 
 /// Whether `found` holds of `t` or of a part of it below no part it rules
@@ -162,6 +162,7 @@ fn any_part(
             let Ok(x) = t.lookup_ref(env) else { return false };
             any_part(&x, env, seen, found)
         }
+        Type::Settled(s) => any_part(&s.typ, env, seen, found),
         Type::TVar(tv) => match tv.binding() {
             Some(b) => any_part(&b, env, seen, found),
             None if tv.level() == crate::typ::tvar::Level::Generic => {
@@ -300,14 +301,19 @@ fn facts_overlap(a: &MemberFacts, b: &MemberFacts) -> bool {
 /// pair alive so its addresses stay unique for the walk.
 #[derive(Default)]
 struct ShallowMemo {
-    parts: LPooled<AHashMap<(usize, usize, bool), (Type, Type, Option<Type>)>>,
+    parts: LPooled<
+        AHashMap<
+            (crate::typ::NodeKey, crate::typ::NodeKey, bool),
+            (Type, Type, Option<Type>),
+        >,
+    >,
     active_cells: LPooled<AHashSet<usize>>,
 }
 
-fn type_addr(t: &Type) -> Option<usize> {
+fn type_addr(t: &Type) -> Option<crate::typ::NodeKey> {
     match t {
-        Type::TVar(tv) => Some(tv.cell_addr()),
-        t => crate::typ::node_addr(t),
+        Type::TVar(tv) => Some((tv.cell_addr(), 0)),
+        t => t.part_key(),
     }
 }
 
@@ -361,6 +367,10 @@ fn shallow_child(
             None
         } else if type_addr(pp).is_some() && type_addr(pp) == type_addr(mp) {
             Some(Type::Any)
+        } else if let Type::Settled(s) = pp {
+            shallow_child(env, &s.typ, mp, parent_verified, memo)
+        } else if let Type::Settled(s) = mp {
+            shallow_child(env, pp, &s.typ, parent_verified, memo)
         } else if let Type::TVar(tv) = pp
             && let Some(b) = tv.binding()
         {
@@ -524,6 +534,7 @@ pub(super) fn flatten_union_members(
                 seen.pop();
                 res
             }
+            Type::Settled(s) => go(&s.typ, env, out, seen, unfolded),
             Type::TVar(tv) => match tv.binding() {
                 Some(t) => go(&t, env, out, seen, unfolded),
                 None => None,
@@ -552,6 +563,7 @@ pub(super) fn rep_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>> {
 pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>> {
     let owned = |t: Type| resolved_head(env, &t).map(|h| Cow::Owned(h.into_owned()));
     ensure_sufficient(|| match t {
+        Type::Settled(s) => resolved_head(env, &s.typ),
         Type::TVar(_) => t.deref_cloned().and_then(owned),
         Type::App(c, a) => Type::app_filled(c, a).and_then(owned),
         Type::Ref(_) => t.lookup_ref(env).ok().and_then(owned),
@@ -1321,6 +1333,7 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
         seen_defs: &mut SmallVec<[RefKey; 4]>,
     ) {
         ensure_sufficient(|| match t {
+            Type::Settled(s) => flatten_set(env, &s.typ, out, prims, seen_defs),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => flatten_set(env, &b, out, prims, seen_defs),
                 None => out.push(t.clone()),
@@ -1353,6 +1366,7 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
     fn go(env: &Env, seen: &mut RepSeen, a: &Type, b: &Type) -> bool {
         ensure_sufficient(|| {
             match a {
+                Type::Settled(s) => return go(env, seen, &s.typ, b),
                 Type::TVar(tv) => {
                     if let Some(x) = tv.binding() {
                         return go(env, seen, &x, b);
@@ -1366,6 +1380,7 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
                 _ => (),
             }
             match b {
+                Type::Settled(s) => return go(env, seen, a, &s.typ),
                 Type::TVar(tv) => {
                     if let Some(x) = tv.binding() {
                         return go(env, seen, a, &x);

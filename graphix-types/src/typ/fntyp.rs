@@ -1061,7 +1061,11 @@ impl FnType {
                         }
                     }
                 }
-                t if super::node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                t if hidden.is_empty()
+                    && super::node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) =>
+                {
+                    ()
+                }
                 Type::Fn(ft) => {
                     for q in ft.quantifiers.iter() {
                         *hidden.entry(q.clone()).or_insert(0) += 1;

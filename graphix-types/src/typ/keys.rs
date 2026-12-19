@@ -365,17 +365,18 @@ impl NodePairs {
 }
 
 impl Type {
-    /// Whether `self` and `other` are one shared node ([`node_addr`]).
+    /// Whether `self` and `other` are one shared node ([`Self::part_key`]).
     pub fn same_node(&self, other: &Type) -> bool {
-        node_addr(self).is_some_and(|a| node_addr(other) == Some(a))
+        self.part_key().is_some_and(|k| other.part_key() == Some(k))
     }
 }
 
 /// The address of a composite's content allocation, its low bits telling
 /// apart the kinds (and a reference's mutability) that can wrap one
 /// allocation, and of a named type applied to parameters, for walks that
-/// visit each shared node once; `None` for leaves, a name with no
-/// parameter among them, and for `App`, whose content is two allocations.
+/// visit each shared node once; `None` for leaves, a name, variant or
+/// abstract type with no parameter among them, and for `App`, whose content
+/// is two allocations.
 pub(crate) fn node_addr(t: &Type) -> Option<usize> {
     const _: () = assert!(align_of::<Type>() >= 8);
     let slice = |a: &TypSlice<Type>, kind: usize| (**a).as_ptr().addr() | kind;
@@ -383,8 +384,8 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
     match t {
         Type::Set(a) => Some(slice(a, 0)),
         Type::Tuple(a) => Some(slice(a, 1)),
-        Type::Variant(_, a, _) => Some(slice(a, 2)),
-        Type::Abstract { params: a, .. } => Some(slice(a, 3)),
+        Type::Variant(_, a, _) if !a.is_empty() => Some(slice(a, 2)),
+        Type::Abstract { params: a, .. } if !a.is_empty() => Some(slice(a, 3)),
         Type::Struct(a) => Some((**a).as_ptr().addr()),
         Type::Fn(f) => Some((&**f as *const FnType).addr()),
         Type::Array(a) => Some(boxed(a, 0)),
@@ -395,6 +396,8 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         Type::Map(m) => Some((&**m as *const MapType).addr()),
         Type::Ref(r) if !r.params.is_empty() => Some(TypArc::as_ptr(r).addr()),
         Type::Ref(_)
+        | Type::Variant(..)
+        | Type::Abstract { .. }
         | Type::App(..)
         | Type::Hole
         | Type::Bound(_)

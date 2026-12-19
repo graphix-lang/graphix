@@ -10,7 +10,7 @@
 //!   the enclosing `SchemeGraph` so `Arc<SchemeGraph>` is always a strict DAG).
 
 use super::{
-    Bound, DefaultType, FnType, Mutability, TVar, Type,
+    Bound, DefaultType, FnType, Mutability, NodeKey, RIGID_LOCAL_BIT, TVar, Type,
     bounds::{self, Arm, Left, Made, Template, Use},
     node_addr,
     setops::strictly_identical,
@@ -179,7 +179,7 @@ fn is_cell_ref(tv: &TVar) -> bool {
         }
         let next = cur.peek(|c| match &c.binding {
             Some(Type::TVar(u)) => Ok(Some(u.clone())),
-            Some(Type::Scheme(_) | Type::Rigid(_)) | None => Ok(None),
+            Some(Type::Scheme(_)) | None => Ok(None),
             Some(_) => Err(()),
         });
         match next {
@@ -194,7 +194,8 @@ fn is_cell_ref(tv: &TVar) -> bool {
 fn is_bind_cell(t: &Type) -> bool {
     match t {
         Type::TVar(tv) => is_cell_ref(tv),
-        Type::Scheme(_) | Type::Local(_) => true,
+        Type::Scheme(_) => true,
+        Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => true,
         _ => false,
     }
 }
@@ -399,8 +400,11 @@ pub(crate) struct SchemeSlot {
 
 const _: () = assert!(std::mem::align_of::<SchemeSlot>() >= 8);
 
-const EXTERNAL_VAR_FLAGS: TypeFlags =
-    TypeFlags::TVAR.union(TypeFlags::RIGID).union(TypeFlags::SCHEME);
+const EXTERNAL_VAR_FLAGS: TypeFlags = TypeFlags::TVAR
+    .union(TypeFlags::RIGID)
+    .union(TypeFlags::SCHEME)
+    .union(TypeFlags::SETTLED)
+    .union(TypeFlags::RIGID_LOCAL);
 
 /// Immutable constraint graph of a sealed generic scheme. Sibling references
 /// use `Type::Local(u32)` / `SchemeBind::Local(u32)`, so a `SchemeGraph` never
@@ -998,11 +1002,12 @@ fn negative_locals(t: &Type, positive: bool, out: &mut Vec<u32>) {
             return;
         }
         ensure_sufficient(|| match t {
-            Type::Local(idx) => {
+            Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
                 if !positive {
                     out.push(*idx);
                 }
             }
+            Type::Local(_) => (),
             Type::Fn(f) => {
                 for a in f.args.iter() {
                     go(&a.typ, !positive, out, seen);
@@ -1051,7 +1056,8 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
             return;
         }
         ensure_sufficient(|| match t {
-            Type::Local(idx) => out.push(*idx),
+            Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => out.push(*idx),
+            Type::Local(_) => *ext = true,
             Type::TVar(tv) => {
                 if !seen.insert(tv.cell_addr()) {
                     return;
@@ -1255,13 +1261,19 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
             return None;
         }
         ensure_sufficient(|| match t {
-            Type::Local(k) => match frozen_slot(*k as usize, slots, in_set, memo) {
-                Some(v) => Some(v),
-                None => {
-                    *settled = false;
-                    None
+            Type::Local(k) if *k & RIGID_LOCAL_BIT == 0 => {
+                match frozen_slot(*k as usize, slots, in_set, memo) {
+                    Some(v) => Some(v),
+                    None => {
+                        *settled = false;
+                        None
+                    }
                 }
-            },
+            }
+            Type::Local(_) => {
+                *settled = false;
+                None
+            }
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => Some(
                     replace_locals_frozen(&b, slots, in_set, memo, settled).unwrap_or(b),
@@ -1306,6 +1318,7 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
                         continue;
                     }
                     if let Type::Local(u) = s
+                        && u & RIGID_LOCAL_BIT == 0
                         && in_set[u as usize]
                     {
                         if !seen.contains(&(u as usize)) {
@@ -1464,14 +1477,17 @@ fn rewrite_to_local(
     cell_map: &AHashMap<usize, u32>,
     absorbed: &AHashMap<usize, u32>,
     self_offset: Option<u32>,
-    memo: &mut AHashMap<usize, Option<Type>>,
+    memo: &mut AHashMap<NodeKey, Option<Type>>,
     visiting: &mut SmallVec<[usize; 8]>,
 ) -> Option<Type> {
     if t.is_tvar_free() {
         return None;
     }
     ensure_sufficient(|| match t {
-        Type::Local(idx) => self_offset.map(|off| Type::Local(off + *idx)),
+        Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
+            self_offset.map(|off| Type::Local(off + *idx))
+        }
+        Type::Local(_) => None,
         Type::TVar(tv) => {
             let addr = tv.cell_addr();
             if let Some(&slot) = cell_map.get(&addr) {
@@ -1480,7 +1496,8 @@ fn rewrite_to_local(
             if visiting.contains(&addr) {
                 return None;
             }
-            if let Some(cached) = memo.get(&addr) {
+            let key = (addr, 0);
+            if let Some(cached) = memo.get(&key) {
                 return cached.clone();
             }
             let b = tv.binding()?;
@@ -1490,7 +1507,7 @@ fn rewrite_to_local(
                     .unwrap_or(b),
             );
             visiting.pop();
-            memo.insert(addr, out.clone());
+            memo.insert(key, out.clone());
             out
         }
         Type::Scheme(sr) => {
@@ -1524,16 +1541,16 @@ fn rewrite_to_local(
         }
         Type::Rigid(_) | Type::Param(_) => None,
         t => {
-            if let Some(addr) = node_addr(t)
-                && let Some(cached) = memo.get(&addr)
+            if let Some(key) = t.part_key()
+                && let Some(cached) = memo.get(&key)
             {
                 return cached.clone();
             }
             let out = t.cow_children(&mut |c| {
                 rewrite_to_local(c, cell_map, absorbed, self_offset, memo, visiting)
             });
-            if let Some(addr) = node_addr(t) {
-                memo.insert(addr, out.clone());
+            if let Some(key) = t.part_key() {
+                memo.insert(key, out.clone());
             }
             out
         }
@@ -1672,7 +1689,7 @@ impl SchemeGraph {
         let empty_abs: AHashMap<usize, u32> = AHashMap::default();
         let mut slots: LPooled<Vec<SchemeSlot>> = LPooled::take();
         slots.reserve(ordered.len());
-        let mut local_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut local_memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         for tv in ordered.iter() {
             let declared = tv.cell_declared();
@@ -1819,6 +1836,16 @@ impl SchemeGraph {
                             absorbed_set,
                             seen_nodes,
                         );
+                        for a in s.above.iter() {
+                            discover(
+                                a,
+                                addr_to_slot,
+                                ordered,
+                                absorbed_list,
+                                absorbed_set,
+                                seen_nodes,
+                            );
+                        }
                     }
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
@@ -2041,7 +2068,7 @@ impl SchemeGraph {
             root_neg.insert(v.cell_addr());
         }
 
-        let mut local_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut local_memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         let mut map_ty = |t: &Type| -> Type {
             rewrite_to_local(
@@ -2057,7 +2084,7 @@ impl SchemeGraph {
         let map_bind = |v: &TVar, map_ty: &mut dyn FnMut(&Type) -> Type| -> SchemeBind {
             let t = Type::TVar(v.clone());
             match map_ty(&t) {
-                Type::Local(idx) => SchemeBind::Local(idx),
+                Type::Local(idx) if idx & RIGID_LOCAL_BIT == 0 => SchemeBind::Local(idx),
                 other => SchemeBind::External(other),
             }
         };
@@ -2131,16 +2158,38 @@ impl SchemeGraph {
                 lower_has_local |= type_has_local(&nl);
                 lower_vec.push(nl);
             }
-            let feeders = feeders
-                .iter()
-                .filter(|u| is_cell_ref(u))
-                .map(|u| map_bind(u, &mut map_ty))
-                .collect();
-            let sinks = sinks
-                .iter()
-                .filter(|u| is_cell_ref(u))
-                .map(|u| map_bind(u, &mut map_ty))
-                .collect();
+            let mut feeders_out: SmallVec<[SchemeBind; 1]> =
+                SmallVec::with_capacity(feeders.len());
+            for u in feeders.iter() {
+                if is_cell_ref(u) {
+                    feeders_out.push(map_bind(u, &mut map_ty));
+                } else {
+                    let t = map_ty(&Type::TVar(u.clone()));
+                    if !matches!(t, Type::Bottom)
+                        && !lower_vec.iter().any(|x| strictly_identical(x, &t))
+                    {
+                        lower_has_local |= type_has_local(&t);
+                        lower_vec.push(t);
+                    }
+                }
+            }
+            let mut sinks_out: SmallVec<[SchemeBind; 1]> =
+                SmallVec::with_capacity(sinks.len());
+            for u in sinks.iter() {
+                if is_cell_ref(u) {
+                    sinks_out.push(map_bind(u, &mut map_ty));
+                } else {
+                    let t = map_ty(&Type::TVar(u.clone()));
+                    if !matches!(t, Type::Any)
+                        && !bounds_vec.iter().any(|x| strictly_identical(x, &t))
+                    {
+                        bounds_has_local |= type_has_local(&t);
+                        bounds_vec.push(t);
+                    }
+                }
+            }
+            let feeders = feeders_out;
+            let sinks = sinks_out;
             let from = from
                 .iter()
                 .filter(|u| is_cell_ref(u))
@@ -2265,10 +2314,10 @@ impl SchemeGraph {
         for g in absorbed_list.iter() {
             let off = absorbed_offsets[&(Arc::as_ptr(g) as usize)];
             let left_off = left_sealed.len() as u32;
-            let mut gmemo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+            let mut gmemo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
             let mut gvisit: SmallVec<[usize; 8]> = SmallVec::new();
             let map_inner_ty = |t: &Type,
-                                gmemo: &mut AHashMap<usize, Option<Type>>,
+                                gmemo: &mut AHashMap<NodeKey, Option<Type>>,
                                 gvisit: &mut SmallVec<[usize; 8]>|
              -> Option<Type> {
                 rewrite_to_local(
@@ -2281,14 +2330,16 @@ impl SchemeGraph {
                 )
             };
             let map_inner_bind = |b: &SchemeBind,
-                                  gmemo: &mut AHashMap<usize, Option<Type>>,
+                                  gmemo: &mut AHashMap<NodeKey, Option<Type>>,
                                   gvisit: &mut SmallVec<[usize; 8]>|
              -> Option<SchemeBind> {
                 match b {
                     SchemeBind::Local(k) => Some(SchemeBind::Local(off + *k)),
                     SchemeBind::External(t) => {
                         map_inner_ty(t, gmemo, gvisit).map(|nt| match nt {
-                            Type::Local(idx) => SchemeBind::Local(idx),
+                            Type::Local(idx) if idx & RIGID_LOCAL_BIT == 0 => {
+                                SchemeBind::Local(idx)
+                            }
                             other => SchemeBind::External(other),
                         })
                     }
@@ -2321,30 +2372,43 @@ impl SchemeGraph {
                     lower_has_local |= type_has_local(&nl);
                     lower_vec.push(nl);
                 }
-                let feeders = slot
-                    .feeders
-                    .iter()
-                    .map(|b| {
-                        map_inner_bind(b, &mut gmemo, &mut gvisit)
-                            .unwrap_or_else(|| b.clone())
-                    })
-                    .collect();
-                let sinks = slot
-                    .sinks
-                    .iter()
-                    .map(|b| {
-                        map_inner_bind(b, &mut gmemo, &mut gvisit)
-                            .unwrap_or_else(|| b.clone())
-                    })
-                    .collect();
-                let from = slot
-                    .from
-                    .iter()
-                    .map(|b| {
-                        map_inner_bind(b, &mut gmemo, &mut gvisit)
-                            .unwrap_or_else(|| b.clone())
-                    })
-                    .collect();
+                let mut dummy_changed = false;
+                let feeders = rewrite_slot_binds(
+                    &slot.feeders,
+                    BindRole::Feeder,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut gmemo, &mut gvisit),
+                    |(gmemo, gvisit), b| map_inner_bind(b, gmemo, gvisit),
+                    |(gmemo, gvisit), t| map_inner_ty(t, gmemo, gvisit),
+                );
+                let sinks = rewrite_slot_binds(
+                    &slot.sinks,
+                    BindRole::Sink,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut gmemo, &mut gvisit),
+                    |(gmemo, gvisit), b| map_inner_bind(b, gmemo, gvisit),
+                    |(gmemo, gvisit), t| map_inner_ty(t, gmemo, gvisit),
+                );
+                let from = rewrite_slot_binds(
+                    &slot.from,
+                    BindRole::From,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut gmemo, &mut gvisit),
+                    |(gmemo, gvisit), b| map_inner_bind(b, gmemo, gvisit),
+                    |(gmemo, gvisit), t| map_inner_ty(t, gmemo, gvisit),
+                );
                 let uses = slot
                     .uses
                     .iter()
@@ -2507,7 +2571,9 @@ impl SchemeGraph {
             match b {
                 SchemeBind::Local(_) => None,
                 SchemeBind::External(t) => f(t, graphs).map(|nt| match nt {
-                    Type::Local(slot) => SchemeBind::Local(slot),
+                    Type::Local(slot) if slot & RIGID_LOCAL_BIT == 0 => {
+                        SchemeBind::Local(slot)
+                    }
                     other => SchemeBind::External(other),
                 }),
             }
@@ -2647,6 +2713,215 @@ impl SchemeGraph {
         Some(ng)
     }
 
+    /// Merge a mutually cyclic group of `SchemeGraph`s into one acyclic
+    /// `SchemeGraph`, rewriting every external type via `f` and collapsing any
+    /// reference to a member of `members` into a `Type::Local(offset + slot)`.
+    pub(crate) fn map_group(
+        members: &[Arc<Self>],
+        f: &mut impl FnMut(&Type, &mut SchemeRemapMap) -> Option<Type>,
+        graphs: &mut SchemeRemapMap,
+    ) -> Arc<Self> {
+        let mut slot_offsets: SmallVec<[u32; 4]> = SmallVec::with_capacity(members.len());
+        let mut left_offsets: SmallVec<[u32; 4]> = SmallVec::with_capacity(members.len());
+        let mut total_slots = 0u32;
+        let mut total_left = 0u32;
+        for g in members.iter() {
+            slot_offsets.push(total_slots);
+            left_offsets.push(total_left);
+            total_slots += g.slots.len() as u32;
+            total_left += g.left.len() as u32;
+        }
+        fn collapse_group(
+            t: &Type,
+            off: u32,
+            members: &[Arc<SchemeGraph>],
+            slot_offsets: &[u32],
+        ) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
+                    (off != 0).then(|| Type::Local(off + *idx))
+                }
+                Type::Scheme(sr) => members
+                    .iter()
+                    .position(|m| Arc::ptr_eq(&sr.graph, m))
+                    .map(|mi| Type::Local(slot_offsets[mi] + sr.slot)),
+                Type::Settled(s) => {
+                    let nt = collapse_group(&s.typ, off, members, slot_offsets);
+                    let mut nabove: Option<Vec<Type>> = None;
+                    for (i, a) in s.above.iter().enumerate() {
+                        if let Some(na) = collapse_group(a, off, members, slot_offsets) {
+                            let v = nabove.get_or_insert_with(|| s.above[..i].to_vec());
+                            v.push(na);
+                        } else if let Some(v) = &mut nabove {
+                            v.push(a.clone());
+                        }
+                    }
+                    (nt.is_some() || nabove.is_some()).then(|| {
+                        Type::Settled(Settled::with_parts(
+                            s.id,
+                            s.name.clone(),
+                            nt.unwrap_or_else(|| s.typ.clone()),
+                            nabove.map(Into::into).unwrap_or_else(|| s.above.clone()),
+                            s.demanded,
+                            s.at_input_end,
+                        ))
+                    })
+                }
+                Type::TVar(_) | Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+                t => {
+                    t.cow_children(&mut |c| collapse_group(c, off, members, slot_offsets))
+                }
+            })
+        }
+        let mut new_slots: LPooled<Vec<SchemeSlot>> = LPooled::take();
+        new_slots.reserve(total_slots as usize);
+        let mut new_left: LPooled<Vec<SchemeLeft>> = LPooled::take();
+        new_left.reserve(total_left as usize);
+        for (mi, g) in members.iter().enumerate() {
+            let off = slot_offsets[mi];
+            let loff = left_offsets[mi];
+            let mut apply = |t: &Type, graphs: &mut SchemeRemapMap| -> Option<Type> {
+                match f(t, graphs) {
+                    Some(nt) => Some(
+                        collapse_group(&nt, off, members, &slot_offsets).unwrap_or(nt),
+                    ),
+                    None => collapse_group(t, off, members, &slot_offsets),
+                }
+            };
+            let map_bind =
+                |b: &SchemeBind,
+                 apply: &mut dyn FnMut(&Type, &mut SchemeRemapMap) -> Option<Type>,
+                 graphs: &mut SchemeRemapMap|
+                 -> Option<SchemeBind> {
+                    match b {
+                        SchemeBind::Local(k) => {
+                            (off != 0).then(|| SchemeBind::Local(off + *k))
+                        }
+                        SchemeBind::External(t) => apply(t, graphs).map(|nt| match nt {
+                            Type::Local(slot) if slot & RIGID_LOCAL_BIT == 0 => {
+                                SchemeBind::Local(slot)
+                            }
+                            other => SchemeBind::External(other),
+                        }),
+                    }
+                };
+            for slot in g.slots.iter() {
+                let mut dummy_changed = false;
+                let mut bounds_vec: LPooled<Vec<Type>> = LPooled::take();
+                bounds_vec.reserve(slot.bounds.len());
+                let mut bounds_has_local = false;
+                for b in slot.bounds.iter() {
+                    let nb = apply(b, graphs).unwrap_or_else(|| b.clone());
+                    bounds_has_local |= type_has_local(&nb);
+                    bounds_vec.push(nb);
+                }
+                let mut lower_vec: LPooled<Vec<Type>> = LPooled::take();
+                lower_vec.reserve(slot.lower.len());
+                let mut lower_has_local = false;
+                for l in slot.lower.iter() {
+                    let nl = apply(l, graphs).unwrap_or_else(|| l.clone());
+                    lower_has_local |= type_has_local(&nl);
+                    lower_vec.push(nl);
+                }
+                let feeders = rewrite_slot_binds(
+                    &slot.feeders,
+                    BindRole::Feeder,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut apply, &mut *graphs),
+                    |(apply, graphs), b| map_bind(b, *apply, graphs),
+                    |(apply, graphs), t| apply(t, graphs),
+                );
+                let sinks = rewrite_slot_binds(
+                    &slot.sinks,
+                    BindRole::Sink,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut apply, &mut *graphs),
+                    |(apply, graphs), b| map_bind(b, *apply, graphs),
+                    |(apply, graphs), t| apply(t, graphs),
+                );
+                let from = rewrite_slot_binds(
+                    &slot.from,
+                    BindRole::From,
+                    &mut dummy_changed,
+                    &mut lower_vec,
+                    &mut lower_has_local,
+                    &mut bounds_vec,
+                    &mut bounds_has_local,
+                    &mut (&mut apply, &mut *graphs),
+                    |(apply, graphs), b| map_bind(b, *apply, graphs),
+                    |(apply, graphs), t| apply(t, graphs),
+                );
+                let mut uses = SmallVec::with_capacity(slot.uses.len());
+                for (u, met, made) in slot.uses.iter() {
+                    let nu = u
+                        .map_cow(
+                            &mut (&mut apply, &mut *graphs),
+                            &mut |(f, graphs), t| f(t, graphs),
+                            &mut |(f, graphs), b| map_bind(b, *f, graphs),
+                        )
+                        .unwrap_or_else(|| u.clone());
+                    uses.push((nu, *met, made.clone()));
+                }
+                let left = slot.left.iter().map(|&li| loff + li).collect();
+                new_slots.push(SchemeSlot {
+                    name: slot.name.clone(),
+                    bounds: bounds_vec.drain(..).collect(),
+                    declared_len: slot.declared_len,
+                    bounds_has_local,
+                    lower: lower_vec.drain(..).collect(),
+                    lower_has_local,
+                    feeders,
+                    sinks,
+                    from,
+                    uses,
+                    left,
+                    from_solver: slot.from_solver,
+                    made: slot.made,
+                    demanded: slot.demanded,
+                    copied: slot.copied,
+                    root_negative: slot.root_negative,
+                    frozen_value: None,
+                });
+            }
+            for l in g.left.iter() {
+                let nl = l
+                    .map_cow(
+                        &mut (&mut apply, &mut *graphs),
+                        &mut |(f, graphs), t| f(t, graphs),
+                        &mut |(f, graphs), b| map_bind(b, *f, graphs),
+                    )
+                    .unwrap_or_else(|| l.clone());
+                new_left.push(nl);
+            }
+        }
+        compute_frozen(&mut new_slots, &new_left);
+        let external_flags = graph_external_flags(&new_slots, &new_left);
+        let ng = Arc::new(SchemeGraph {
+            id: SchemeGraphId::new(),
+            slots: new_slots.drain(..).collect(),
+            left: new_left.drain(..).collect(),
+            external_flags,
+        });
+        for (mi, g) in members.iter().enumerate() {
+            graphs.insert(
+                Arc::as_ptr(g) as usize,
+                SchemeRemap::whole(ng.clone(), slot_offsets[mi]),
+            );
+        }
+        ng
+    }
+
     /// Resolve `sr` through `cells` and `graphs` during specialization,
     /// chasing any chain of remaps and specializing the target graph on demand.
     pub(crate) fn resolve_specialize(
@@ -2766,7 +3041,7 @@ impl SchemeGraph {
                     return None;
                 }
                 ensure_sufficient(|| match t {
-                    Type::Local(idx) => {
+                    Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
                         let iu = *idx as usize;
                         if let Some(tv) = cells.get(&this.slot_addr(*idx)) {
                             Some(Type::TVar(tv.clone()))
@@ -2775,6 +3050,7 @@ impl SchemeGraph {
                             (mapped != *idx).then_some(Type::Local(mapped))
                         }
                     }
+                    Type::Local(_) => None,
                     Type::TVar(tv) => match tv.binding() {
                         Some(b) => {
                             let addr = tv.cell_addr();
@@ -2844,7 +3120,9 @@ impl SchemeGraph {
                     t, this, slot_remap, cells, graphs, visiting, memo,
                 )
                 .map(|nt| match nt {
-                    Type::Local(idx) => SchemeBind::Local(idx),
+                    Type::Local(idx) if idx & RIGID_LOCAL_BIT == 0 => {
+                        SchemeBind::Local(idx)
+                    }
                     other => SchemeBind::External(other),
                 }),
             }
@@ -3171,29 +3449,37 @@ impl SchemeGraph {
 }
 
 fn hydrate_scheme_local(t: &Type, graph: &Arc<SchemeGraph>) -> Type {
-    if let Type::Local(idx) = t {
+    if let Type::Local(idx) = t
+        && *idx & RIGID_LOCAL_BIT == 0
+    {
         return Type::Scheme(SchemeRef::of(graph, *idx));
     }
     fn go(
         t: &Type,
         graph: &Arc<SchemeGraph>,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut AHashMap<NodeKey, Option<Type>>,
     ) -> Option<Type> {
-        if t.is_tvar_free() {
+        if !t.type_flags().contains(TypeFlags::LOCAL) {
             return None;
         }
         ensure_sufficient(|| match t {
-            Type::Local(idx) => Some(Type::Scheme(SchemeRef::of(graph, *idx))),
-            Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) => None,
+            Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
+                Some(Type::Scheme(SchemeRef::of(graph, *idx)))
+            }
+            Type::TVar(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Param(_)
+            | Type::Local(_) => None,
             t => {
-                if let Some(addr) = node_addr(t)
-                    && let Some(cached) = memo.get(&addr)
+                if let Some(key) = t.part_key()
+                    && let Some(cached) = memo.get(&key)
                 {
                     return cached.clone();
                 }
                 let out = t.cow_children(&mut |c| go(c, graph, memo));
-                if let Some(addr) = node_addr(t) {
-                    memo.insert(addr, out.clone());
+                if let Some(key) = t.part_key() {
+                    memo.insert(key, out.clone());
                 }
                 out
             }
@@ -3305,6 +3591,16 @@ impl SchemeRef {
     #[inline]
     pub fn has_lower(&self) -> bool {
         !self.entry().lower.is_empty()
+    }
+
+    pub fn may_hold_error(&self, env: &Env) -> Result<bool> {
+        let no_err = Type::Bound(Bound::NoError);
+        for own in self.bounds().iter() {
+            if own.implies(env, &no_err)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn bounds(&self) -> Cow<'_, [Type]> {
@@ -3423,11 +3719,12 @@ pub(crate) fn open_schemes_raw(
             return None;
         }
         ensure_sufficient(|| match t {
-            Type::Local(idx) => {
+            Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => {
                 let g = cur_graph?;
                 let sr = SchemeRef::of(g, *idx);
                 Some(Type::TVar(open_slot(&sr, level, include_uses, opened)))
             }
+            Type::Local(_) => None,
             Type::Scheme(sr) => {
                 Some(Type::TVar(open_slot(sr, level, include_uses, opened)))
             }

@@ -96,6 +96,10 @@ pub(crate) mod variance;
 mod zonk;
 pub use zonk::ZonkMemo;
 
+/// High bit of `Type::Local(u32)` distinguishing `RigidGroup`-internal slot
+/// back-references from `SchemeGraph`-internal slot back-references (`0`).
+pub(super) const RIGID_LOCAL_BIT: u32 = 1 << 31;
+
 pub use fntyp::{
     DefaultType, FnArgKind, FnArgType, FnType, check_bounds_acyclic,
     check_param_bounds_acyclic, seed_conjuncts,
@@ -1605,7 +1609,10 @@ impl Type {
             Type::TVar(_) => TypeFlags::TVAR,
             Type::Param(_) => TypeFlags::PARAM,
             Type::Rigid(_) => TypeFlags::RIGID,
-            Type::Local(_) => TypeFlags::LOCAL,
+            Type::Local(slot) => match *slot & RIGID_LOCAL_BIT != 0 {
+                true => TypeFlags::RIGID_LOCAL,
+                false => TypeFlags::LOCAL,
+            },
             Type::Scheme(sr) => TypeFlags::SCHEME | sr.graph().external_flags(),
             Type::Settled(s) => TypeFlags::SETTLED | s.flags,
             Type::Ref(r) => r.flags(),
@@ -2213,9 +2220,9 @@ impl Drop for Type {
             | Type::Bound(_)
             | Type::Primitive(_)
             | Type::Param(_)
-            | Type::Rigid(_)
             | Type::Local(_)
             | Type::TVar(_) => false,
+            Type::Rigid(r) => r.is_unique(),
             Type::Scheme(sr) => Arc::is_unique(&sr.graph),
             Type::Settled(s) => Arc::is_unique(s),
             Type::Ref(tr) => tr.is_unique(),

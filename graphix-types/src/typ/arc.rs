@@ -28,6 +28,7 @@ impl TypeFlags {
     pub const PARAM: Self = Self(1 << 3);
     pub const SETTLED: Self = Self(1 << 4);
     pub const LOCAL: Self = Self(1 << 5);
+    pub const RIGID_LOCAL: Self = Self(1 << 6);
 
     #[inline]
     pub const fn is_empty(self) -> bool {

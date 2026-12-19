@@ -18,7 +18,7 @@ use crate::{
     env::Env,
     expr::{At, Expr, WrittenAt},
     stack::ensure_sufficient,
-    typ::{AbstractId, TVar, Type, node_addr, setops::strictly_identical},
+    typ::{AbstractId, NodeKey, TVar, Type, setops::strictly_identical},
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
@@ -27,7 +27,7 @@ use compact_str::format_compact;
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use rem::Rem;
-use route::{Reach, looked, pat_target};
+use route::Reach;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
@@ -910,10 +910,10 @@ fn map_parts(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
     fn go(
         t: &Type,
         f: &mut impl FnMut(&Type) -> Option<Type>,
-        done: &mut AHashMap<usize, Option<Type>>,
+        done: &mut AHashMap<NodeKey, Option<Type>>,
     ) -> Option<Type> {
         ensure_sufficient(|| {
-            let key = node_addr(t);
+            let key = t.part_key();
             if let Some(mapped) = key.and_then(|k| done.get(&k)) {
                 return mapped.clone();
             }
@@ -926,10 +926,8 @@ fn map_parts(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
                             .map(|m| go(m, f, done).unwrap_or_else(|| m.clone()))
                             .collect();
                         // members that came to be one type are one member
-                        let same = |a: &Type, b: &Type| match (node_addr(a), node_addr(b))
-                        {
-                            (Some(x), Some(y)) => x == y,
-                            _ => strictly_identical(a, b),
+                        let same = |a: &Type, b: &Type| {
+                            a.same_node(b) || strictly_identical(a, b)
                         };
                         let whole = union_of(parts);
                         let unchanged = match &whole {
@@ -970,7 +968,7 @@ fn nothing(t: &Type) -> bool {
 /// No value has the type: a product with such a part, at any depth. A
 /// named type is taken to have values.
 fn empty(env: &Env, t: &Type) -> bool {
-    type Judged = Option<LPooled<AHashMap<usize, bool>>>;
+    type Judged = Option<LPooled<AHashMap<NodeKey, bool>>>;
     fn parts(
         env: &Env,
         t: &Type,
@@ -1016,7 +1014,7 @@ fn empty(env: &Env, t: &Type) -> bool {
             | Type::Struct(_)
             | Type::Set(_)
             | Type::Abstract { .. } => {
-                let Some(node) = node_addr(t) else {
+                let Some(node) = t.part_key() else {
                     return parts(env, t, judged, seen_abs);
                 };
                 if let Some(e) = judged.as_ref().and_then(|j| j.get(&node)) {
@@ -1722,27 +1720,16 @@ impl Solving {
                     continue;
                 }
                 met = true;
-                let has_open = !judged(s) && t.has_free_in_data();
                 stands.push(t);
                 let mut reach = Reach::from_rem(env, Rem::Plain(initial));
                 for (i, arm) in arms.iter().enumerate() {
                     if reach.is_empty() {
                         break;
                     }
-                    // a pattern that looks into a part nothing decided may
-                    // take what an instance makes of it
-                    let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
-                    if has_open {
-                        let mut touched: LPooled<Vec<Rem>> = LPooled::take();
-                        reach.peek_target(&pat_target(&arm.pat), &mut touched);
-                        for m in touched.drain(..) {
-                            looked(env, &arm.pat, &m.erase(), &mut open);
-                        }
-                    }
                     let (part, _) = self
                         .route_reach(env, &arm.pat, arm.guarded, &mut reach)
                         .map_err(|e| s.at_arm(Some(i), e))?;
-                    hit[i] |= !part.is_empty() || !open.is_empty();
+                    hit[i] |= !part.is_empty();
                 }
             }
             if !met {

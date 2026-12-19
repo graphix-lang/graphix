@@ -3,8 +3,8 @@
 //! `typecheck0_instance`.
 
 use super::{
-    DefaultType, FnArgKind, FnArgType, FnType, MapType, SchemeGraph, SchemeRef,
-    SchemeRemapMap, Settled, Type, TypeRef, node_addr,
+    DefaultType, FnArgKind, FnArgType, FnType, MapType, NodeKey, SchemeGraph,
+    SchemeRemap, SchemeRemapMap, Settled, Type, TypeRef, node_addr,
 };
 use crate::{TypArc, TypSlice, TypeFlags, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
@@ -17,12 +17,15 @@ use triomphe::Arc;
 /// definition tables.
 pub struct ZonkMemo {
     cells: LPooled<AHashMap<usize, Option<Type>>>,
-    nodes: LPooled<AHashMap<usize, Option<Type>>>,
+    nodes: LPooled<AHashMap<NodeKey, Option<Type>>>,
     schemes: LPooled<SchemeRemapMap>,
     /// Pin source allocations whose raw addresses are keyed in `nodes`/`schemes`
     /// so pointer reuse (ABA) cannot collide within one zonk pass.
     pinned_types: LPooled<Vec<Type>>,
     pinned_graphs: LPooled<Vec<Arc<SchemeGraph>>>,
+    /// Graphs whose zonk hit a cycle back to an enclosing graph frame; merged
+    /// together into one acyclic `SchemeGraph` when the cycle root returns.
+    cyclic_graphs: SmallVec<[Arc<SchemeGraph>; 2]>,
     /// Active recursion frames (cell addrs end in `0b111`, scheme graph ptrs in `0b001`).
     visiting: SmallVec<[usize; 8]>,
     /// Shallowest `visiting` index hit by a cycle during the current frame, or
@@ -48,6 +51,7 @@ impl ZonkMemo {
             schemes: LPooled::take(),
             pinned_types: LPooled::take(),
             pinned_graphs: LPooled::take(),
+            cyclic_graphs: SmallVec::new(),
             visiting: SmallVec::new(),
             cycle_to: usize::MAX,
             at_input_end: false,
@@ -123,11 +127,9 @@ impl ZonkMemo {
         added
     }
 
-    /// Zonk external types inside `graph`, reusing this memo's scheme map.
-    pub fn zonk_scheme_graph(
-        &mut self,
-        graph: &Arc<SchemeGraph>,
-    ) -> Option<Arc<SchemeGraph>> {
+    /// Zonk external types inside `graph`, returning its `SchemeRemap` when it
+    /// changed (including offset when mutually cyclic graphs are merged).
+    pub fn zonk_scheme_remap(&mut self, graph: &Arc<SchemeGraph>) -> Option<SchemeRemap> {
         let wanted = match self.at_input_end {
             true => TypeFlags::TVAR | TypeFlags::SCHEME | TypeFlags::SETTLED,
             false => TypeFlags::TVAR | TypeFlags::SCHEME,
@@ -137,7 +139,7 @@ impl ZonkMemo {
         }
         let gptr = Arc::as_ptr(graph) as usize;
         if let Some(remap) = self.schemes.get(&gptr) {
-            return (!remap.is_identity(graph)).then(|| remap.graph.clone());
+            return (!remap.is_identity(graph)).then(|| remap.clone());
         }
         let frame = gptr | 1;
         if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
@@ -154,6 +156,7 @@ impl ZonkMemo {
         }
         let my_depth = self.visiting.len();
         let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+        let cyclic_mark = self.cyclic_graphs.len();
         self.visiting.push(frame);
         let mut schemes = mem::take(&mut self.schemes);
         let ng = SchemeGraph::map_types(
@@ -167,20 +170,84 @@ impl ZonkMemo {
             &mut schemes,
         );
         self.schemes = schemes;
-        self.visiting = prev_visiting;
         let child_cycle = self.cycle_to;
-        // `SchemeGraph::map_types` collapses self-references back to
-        // `Type::Local`, so a cycle only to `my_depth` is resolved.
         if child_cycle < my_depth {
             self.schemes.remove(&gptr);
-            self.cycle_to = prev.min(graph_orig[child_cycle]);
-        } else {
-            if self.schemes.contains_key(&gptr) {
-                self.pinned_graphs.push(graph.clone());
+            if !self.cyclic_graphs[cyclic_mark..].iter().any(|g| Arc::ptr_eq(g, graph)) {
+                self.cyclic_graphs.push(graph.clone());
             }
-            self.cycle_to = prev;
+            self.visiting = prev_visiting;
+            self.cycle_to = prev.min(graph_orig[child_cycle]);
+            return None;
         }
-        ng
+        if self.cyclic_graphs.len() > cyclic_mark {
+            let mut members: SmallVec<[Arc<SchemeGraph>; 4]> = SmallVec::new();
+            members.push(graph.clone());
+            for g in self.cyclic_graphs.drain(cyclic_mark..) {
+                if !members.iter().any(|m| Arc::ptr_eq(m, &g)) {
+                    members.push(g);
+                }
+            }
+            let combined = loop {
+                for m in members.iter() {
+                    self.schemes.remove(&(Arc::as_ptr(m) as usize));
+                }
+                self.visiting.truncate(my_depth);
+                for m in members.iter() {
+                    self.visiting.push((Arc::as_ptr(m) as usize) | 1);
+                }
+                self.cycle_to = usize::MAX;
+                let mut schemes = mem::take(&mut self.schemes);
+                let combined = SchemeGraph::map_group(
+                    &members,
+                    &mut |ext, s| {
+                        mem::swap(&mut *self.schemes, s);
+                        let out = self.zonk_type(ext);
+                        mem::swap(&mut *self.schemes, s);
+                        out
+                    },
+                    &mut schemes,
+                );
+                self.schemes = schemes;
+                let loop_cycle = self.cycle_to;
+                if loop_cycle < my_depth {
+                    for m in members.iter() {
+                        self.schemes.remove(&(Arc::as_ptr(m) as usize));
+                        if !self.cyclic_graphs[cyclic_mark..]
+                            .iter()
+                            .any(|g| Arc::ptr_eq(g, m))
+                        {
+                            self.cyclic_graphs.push(m.clone());
+                        }
+                    }
+                    self.visiting = prev_visiting;
+                    self.cycle_to = prev.min(graph_orig[loop_cycle]);
+                    return None;
+                }
+                let mut grew = false;
+                for g in self.cyclic_graphs.drain(cyclic_mark..) {
+                    if !members.iter().any(|m| Arc::ptr_eq(m, &g)) {
+                        members.push(g);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break combined;
+                }
+            };
+            self.visiting = prev_visiting;
+            self.cycle_to = prev;
+            for m in members {
+                self.pinned_graphs.push(m);
+            }
+            return Some(SchemeRemap::whole(combined, 0));
+        }
+        self.visiting = prev_visiting;
+        if self.schemes.contains_key(&gptr) {
+            self.pinned_graphs.push(graph.clone());
+        }
+        self.cycle_to = prev;
+        ng.map(|g| SchemeRemap::whole(g, 0))
     }
 
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
@@ -260,17 +327,13 @@ impl ZonkMemo {
                     None
                 }
             }
-            Type::Scheme(sr) => self.zonk_scheme_graph(sr.graph()).map(|graph| {
-                Type::Scheme(SchemeRef {
-                    graph,
-                    slot: sr.slot(),
-                    name: sr.name().clone(),
-                })
-            }),
+            Type::Scheme(sr) => self
+                .zonk_scheme_remap(sr.graph())
+                .map(|remap| Type::Scheme(remap.map_ref(sr))),
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
             t => {
-                if let Some(addr) = node_addr(t)
-                    && let Some(cached) = self.nodes.get(&addr)
+                if let Some(key) = t.part_key()
+                    && let Some(cached) = self.nodes.get(&key)
                 {
                     return cached.clone();
                 }
@@ -280,10 +343,10 @@ impl ZonkMemo {
                 let child_cycle = self.cycle_to;
                 self.cycle_to = prev.min(child_cycle);
                 if child_cycle >= my_depth
-                    && let Some(addr) = node_addr(t)
+                    && let Some(key) = t.part_key()
                 {
                     self.pinned_types.push(t.clone());
-                    self.nodes.insert(addr, out.clone());
+                    self.nodes.insert(key, out.clone());
                 }
                 out
             }
@@ -383,7 +446,7 @@ impl Type {
     /// Returns `None` when an unbound slot in `self` found no matching subtree
     /// in `row`.
     pub fn apply_row(&self, row: &Type) -> Option<Type> {
-        let mut seen: LPooled<AHashMap<(usize, usize), ApplyRow>> = LPooled::take();
+        let mut seen: LPooled<AHashMap<(NodeKey, NodeKey), ApplyRow>> = LPooled::take();
         match apply_row_at(self, row, &mut seen) {
             ApplyRow::Fail => None,
             ApplyRow::Same => Some(self.clone()),
@@ -409,7 +472,7 @@ enum ApplyRow {
 fn apply_row_at(
     this: &Type,
     row: &Type,
-    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
 ) -> ApplyRow {
     match this {
         Type::Bottom
@@ -427,7 +490,7 @@ fn apply_row_at(
         _ => (),
     }
     ensure_sufficient(|| {
-        let key = node_addr(this).zip(node_addr(row));
+        let key = this.part_key().zip(row.part_key());
         if let Some(cached) = key.and_then(|k| seen.get(&k)) {
             return cached.clone();
         }
@@ -448,7 +511,7 @@ enum SliceRow {
 fn apply_row_slice(
     a: &[Type],
     b: &[Type],
-    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
 ) -> SliceRow {
     if a.len() != b.len() {
         return match a.iter().all(|t| !t.has_unbound()) {
@@ -485,7 +548,7 @@ fn apply_row_slice(
 fn apply_row_inner(
     this: &Type,
     row: &Type,
-    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
 ) -> ApplyRow {
     let fallback = |t: &Type| match t.has_unbound() {
         true => ApplyRow::Fail,

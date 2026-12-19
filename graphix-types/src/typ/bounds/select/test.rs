@@ -822,7 +822,7 @@ fn by_test_drops_empty_lengths() {
     use super::rem::Rem;
     let (env, _) = typed(&[], "null");
     let s = Solving::default();
-    let taken_zero = Rem::lengths(parsed(&env, "Array<string>"), 1, usize::MAX);
+    let taken_zero = Rem::lengths(&env, parsed(&env, "Array<string>"), 1, usize::MAX);
     assert!(
         s.by_test_rem(&env, &taken_zero, &parsed(&env, "Array<i64>"), true).is_empty()
     );
@@ -1029,7 +1029,7 @@ fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
 
     // Lengths nested inside a Tuple is preserved and narrowed through both_rem & less_rem
     let arr_u = parsed(&env, "Array<[i64, string]>");
-    let non_empty = Rem::lengths(arr_u, 1, usize::MAX);
+    let non_empty = Rem::lengths(&env, arr_u, 1, usize::MAX);
     let tup = Rem::tuple([non_empty, Rem::Plain(parsed(&env, "i64"))]);
     let test = parsed(&env, "(Array<i64>, i64)");
     let hit = s.by_test_rem(&env, &tup, &test, true);

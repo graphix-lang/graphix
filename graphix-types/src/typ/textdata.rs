@@ -14,7 +14,7 @@
 use crate::{
     TypSlice,
     env::Env,
-    typ::{AbstractId, Typ, Type},
+    typ::{AbstractId, Typ, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -167,9 +167,6 @@ struct Walk<'a> {
     /// Expanded bodies kept alive for the duration of the walk so addresses
     /// in `walked` are never reused.
     built: LPooled<Vec<Type>>,
-    /// Under sealed checks, defer an untagged rigid variable beside other
-    /// union members instead of short-circuiting before later refusals.
-    defer_rigid_untagged: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -180,7 +177,6 @@ impl<'a> Walk<'a> {
             seen: LPooled::take(),
             walked: LPooled::take(),
             built: LPooled::take(),
-            defer_rigid_untagged: false,
         }
     }
 
@@ -223,11 +219,20 @@ impl<'a> Walk<'a> {
     /// an open variable or a name that names nothing known.
     fn head(&self, t: &Type) -> Option<Type> {
         let mut t = t.clone();
+        let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
         loop {
             t = match &t {
                 Type::TVar(tv) => tv.binding()?,
+                Type::Settled(s) => s.typ.clone(),
                 Type::Rigid(_) | Type::Scheme(_) => return None,
-                Type::Ref(_) => self.expand(&t)?.1,
+                Type::Ref(_) => {
+                    let (key, body) = self.expand(&t)?;
+                    if seen.contains(&key) {
+                        return None;
+                    }
+                    seen.push(key);
+                    body
+                }
                 _ => return Some(t),
             }
         }
@@ -415,6 +420,8 @@ impl<'a> Walk<'a> {
         match (a, b) {
             (Type::TVar(tv), b) if let Some(a) = tv.binding() => self.same(cx, &a, b),
             (a, Type::TVar(tv)) if let Some(b) = tv.binding() => self.same(cx, a, &b),
+            (Type::Settled(s), b) => self.same(cx, &s.typ, b),
+            (a, Type::Settled(s)) => self.same(cx, a, &s.typ),
             (Type::Ref(_), b) => {
                 let Some((_, body)) = self.expand(a) else { return false };
                 self.same(cx, &body, b)
@@ -466,9 +473,6 @@ impl<'a> Walk<'a> {
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
         for (head, written) in members.iter() {
             let Some(tag) = self.tag(head) else {
-                if self.defer_rigid_untagged && matches!(head, Type::Rigid(_)) {
-                    continue;
-                }
                 if members.iter().any(|(h, _)| !h.eq_with_defs_in(head, self.env)) {
                     let (member, read_by) = (head.clone(), self.read_by.clone());
                     return Err(TextRefusal::Untagged {
@@ -594,16 +598,6 @@ impl Type {
     /// read back every value of it.
     pub fn text_refusal(&self, env: &Env) -> Option<TextRefusal> {
         Walk::new(env).walk(self).err()
-    }
-
-    pub(crate) fn text_refusal_sealed(
-        &self,
-        env: &Env,
-        defer_rigid_untagged: bool,
-    ) -> Option<TextRefusal> {
-        let mut walk = Walk::new(env);
-        walk.defer_rigid_untagged = defer_rigid_untagged;
-        walk.walk(self).err()
     }
 
     pub(crate) fn has_unsupported_toml_leaf(&self, env: &Env) -> bool {

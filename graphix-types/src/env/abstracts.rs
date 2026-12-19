@@ -264,6 +264,24 @@ pub(super) fn collect_candidate_abstracts(
                 collect_candidate_abstracts(p, candidates, pinned, seen);
             }
         }
+        Type::Rigid(r) => {
+            if seen.insert(r.slot_addr()) {
+                for c in r.bounds().iter() {
+                    collect_candidate_abstracts(c, candidates, pinned, seen);
+                }
+                for l in r.lower().iter() {
+                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                }
+            }
+        }
+        Type::Settled(s) => {
+            if seen.insert(s.addr()) {
+                collect_candidate_abstracts(&s.typ, candidates, pinned, seen);
+                for a in s.above.iter() {
+                    collect_candidate_abstracts(a, candidates, pinned, seen);
+                }
+            }
+        }
         Type::Scheme(sr) => {
             if seen.insert(sr.slot_addr()) {
                 for c in sr.bounds().iter() {

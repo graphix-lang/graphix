@@ -976,7 +976,7 @@ impl Type {
     }
 
     /// Replace every `Type::Rigid(r)` (or only those in `only_group` when `Some`)
-    /// with a fresh unbound `TVar` carrying `r`'s bounds, preserving sharing.
+    /// with a fresh unbound `TVar` carrying `r`'s bounds and lowers, preserving sharing.
     pub fn open_rigids(&self, only_group: Option<RigidGroupId>) -> Type {
         if self.is_tvar_free() {
             return self.clone();
@@ -986,7 +986,8 @@ impl Type {
             only_group: Option<RigidGroupId>,
             opened: &mut AHashMap<RigidId, TVar>,
             graphs: &mut SchemeRemapMap,
-            memo: &mut AHashMap<usize, Option<Type>>,
+            memo: &mut AHashMap<NodeKey, Option<Type>>,
+            visiting: &mut SmallVec<[usize; 8]>,
         ) -> Option<Type> {
             if t.is_tvar_free() {
                 return None;
@@ -999,9 +1000,14 @@ impl Type {
                     let tv = TVar::empty_named(r.name().clone());
                     opened.insert(r.id(), tv.clone());
                     for b in r.bounds().iter() {
-                        let b = go(b, only_group, opened, graphs, memo)
+                        let b = go(b, only_group, opened, graphs, memo, visiting)
                             .unwrap_or_else(|| b.clone());
                         tv.add_cell_constraint(b);
+                    }
+                    for l in r.lower().iter() {
+                        let l = go(l, only_group, opened, graphs, memo, visiting)
+                            .unwrap_or_else(|| l.clone());
+                        tv.add_lower(l);
                     }
                     Some(Type::TVar(tv))
                 }
@@ -1014,12 +1020,20 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> =
+                    let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
                         LPooled::take();
+                    let mut inner_visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     let ng = SchemeGraph::map_types(
                         &sr.graph,
                         &mut |sub, gmap| {
-                            go(sub, only_group, opened, gmap, &mut inner_memo)
+                            go(
+                                sub,
+                                only_group,
+                                opened,
+                                gmap,
+                                &mut inner_memo,
+                                &mut inner_visiting,
+                            )
                         },
                         graphs,
                     )?;
@@ -1032,23 +1046,30 @@ impl Type {
                 Type::TVar(tv) => {
                     let b = tv.binding()?;
                     let addr = tv.cell_addr();
-                    if let Some(cached) = memo.get(&addr) {
+                    if visiting.contains(&addr) {
+                        return None;
+                    }
+                    let key = (addr, 0);
+                    if let Some(cached) = memo.get(&key) {
                         return cached.clone();
                     }
-                    let out = go(&b, only_group, opened, graphs, memo);
-                    memo.insert(addr, out.clone());
+                    visiting.push(addr);
+                    let out = go(&b, only_group, opened, graphs, memo, visiting);
+                    visiting.pop();
+                    memo.insert(key, out.clone());
                     out
                 }
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && let Some(cached) = memo.get(&addr)
+                    if let Some(key) = t.part_key()
+                        && let Some(cached) = memo.get(&key)
                     {
                         return cached.clone();
                     }
-                    let out =
-                        t.cow_children(&mut |c| go(c, only_group, opened, graphs, memo));
-                    if let Some(addr) = node_addr(t) {
-                        memo.insert(addr, out.clone());
+                    let out = t.cow_children(&mut |c| {
+                        go(c, only_group, opened, graphs, memo, visiting)
+                    });
+                    if let Some(key) = t.part_key() {
+                        memo.insert(key, out.clone());
                     }
                     out
                 }
@@ -1060,6 +1081,7 @@ impl Type {
             &mut LPooled::take(),
             &mut LPooled::take(),
             &mut LPooled::take(),
+            &mut SmallVec::new(),
         )
         .unwrap_or_else(|| self.clone())
     }

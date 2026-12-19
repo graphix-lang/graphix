@@ -124,8 +124,34 @@ fn holds_checks_json_data_and_toml_data_predicates() {
     assert!(!holds(&env, &json, &parsed(&env, "[`A(i64), `A(string)]")).unwrap());
 
     assert!(holds(&env, &toml, &parsed(&env, "{a: i64}")).unwrap());
-    assert!(!holds(&env, &toml, &parsed(&env, "i64")).unwrap());
+    // `TomlData` alone (as on `toml::read`) checks tag unambiguity; write-root
+    // table restrictions apply only alongside `Data` (`toml::write_str`).
+    assert!(holds(&env, &toml, &parsed(&env, "i64")).unwrap());
     assert!(!holds(&env, &toml, &parsed(&env, "{a: [i64, string]}")).unwrap());
+    assert!(
+        !holds(
+            &env,
+            &parsed(&env, "fn<'a: Data + TomlData>(x: 'a) -> i64"),
+            &parsed(&env, "fn(x: i64) -> i64"),
+        )
+        .unwrap()
+    );
+    assert!(
+        holds(
+            &env,
+            &parsed(&env, "fn(x: {a: i64}) -> i64"),
+            &parsed(&env, "fn<'a: Data + TomlData>(x: 'a) -> i64"),
+        )
+        .unwrap()
+    );
+    assert!(
+        !holds(
+            &env,
+            &parsed(&env, "fn(x: i64) -> i64"),
+            &parsed(&env, "fn<'a: Data + TomlData>(x: 'a) -> i64"),
+        )
+        .unwrap()
+    );
 
     let data_var = Type::Rigid(RigidRef::single(
         arcstr::literal!("a"),
@@ -149,13 +175,13 @@ fn holds_checks_json_data_and_toml_data_predicates() {
     assert!(holds_sealed(&env, &json, &json_var).unwrap());
     assert!(!holds_sealed(&env, &toml, &json_var).unwrap());
 
-    // Rigid open variable beside a tag in an array stays deferred under
-    // `holds_sealed` (judged at the call), while unsealed `holds` refuses.
+    // Rigid open variable beside a tag in an array must be refused even under
+    // `holds_sealed`, because a caller can instantiate `'j = i64` (untagged).
     let arr_with_var = Type::Array(TypArc::new(Type::Set(TypSlice::from_iter([
         json_var,
         parsed(&env, "`A"),
     ]))));
-    assert!(holds_sealed(&env, &json, &arr_with_var).unwrap());
+    assert!(!holds_sealed(&env, &json, &arr_with_var).unwrap());
     assert!(!holds(&env, &json, &arr_with_var).unwrap());
 
     let toml_var = Type::Rigid(RigidRef::single(

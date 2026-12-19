@@ -950,14 +950,13 @@ impl Env {
     /// variables are instantiated fresh, so the probe binds nothing
     /// that outlives it.
     pub(crate) fn heads_overlap(&self, a: &Type, b: &Type) -> Result<bool> {
-        crate::typ::bounds::scoped(|| {
+        Ok(crate::typ::bounds::scoped(|| {
             let a = a.reset_tvars();
             let b = b.reset_tvars();
             a.drop_bounds();
             b.drop_bounds();
-            let mut s = crate::typ::bounds::Solving::default();
-            Ok(s.probe(self, &b, &a) || s.probe(self, &a, &b))
-        })
+            crate::typ::bounds::unifies(self, &[(&a, &b)])
+        }))
     }
 
     /// The implementations of `trait_id` this compile task sees: those

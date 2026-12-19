@@ -124,11 +124,21 @@ fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
 /// such members are; `None` when they differ.
 fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option<Type> {
     let mut cur = src?.clone();
+    let mut seen_refs: SmallVec<[RefKey; 4]> = SmallVec::new();
     loop {
         cur = match &cur {
+            Type::Settled(s) => s.typ.clone(),
             Type::TVar(_) => cur.deref_cloned()?,
             Type::App(c, a) => Type::app_filled(c, a)?,
-            Type::Ref(tr) => cx.expand(env, &cur, tr)?,
+            Type::Ref(tr) => {
+                if let Some(k) = ref_key(tr) {
+                    if seen_refs.contains(&k) {
+                        return None;
+                    }
+                    seen_refs.push(k);
+                }
+                cx.expand(env, &cur, tr)?
+            }
             Type::Set(ms) => {
                 let mut heads: SmallVec<[Type; 4]> = SmallVec::new();
                 for m in ms.iter() {
@@ -1750,6 +1760,10 @@ impl Type {
             clean.steps += 1;
             ensure_sufficient(|| match t {
                 Type::Bottom => Some(Type::Any),
+                Type::Settled(s) => match s.is_bottom() {
+                    true => Some(Type::Any),
+                    false => go(&s.typ, clean),
+                },
                 Type::TVar(tv) => go(&tv.binding()?, clean),
                 Type::Fn(_) => None,
                 t => {

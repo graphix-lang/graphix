@@ -181,21 +181,18 @@ impl OuterKnown {
                 let keys: SmallVec<[usize; 4]> = schemes.keys().copied().collect();
                 for k in keys {
                     let cur = schemes[&k].clone();
-                    let nr = match memo.zonk_scheme_graph(&cur.graph) {
-                        Some(graph) => {
+                    let nr = match memo.zonk_scheme_remap(&cur.graph) {
+                        Some(next) => {
                             changed = true;
                             for i in 0..cur.graph.len() as u32 {
                                 if let Some(t) =
                                     types.get(&cur.graph.slot_addr(i)).cloned()
+                                    && let Some(ns) = next.try_map_slot(i)
                                 {
-                                    types.entry(graph.slot_addr(i)).or_insert(t);
+                                    types.entry(next.graph.slot_addr(ns)).or_insert(t);
                                 }
                             }
-                            crate::typ::SchemeRemap {
-                                graph,
-                                offset: cur.offset,
-                                slots: cur.slots,
-                            }
+                            cur.compose(&next)
                         }
                         None => cur,
                     };
@@ -255,20 +252,17 @@ impl OuterKnown {
                         cur = cur.compose(next);
                         hops += 1;
                     }
-                    let nr = match memo.zonk_scheme_graph(&cur.graph) {
-                        Some(graph) => {
+                    let nr = match memo.zonk_scheme_remap(&cur.graph) {
+                        Some(next) => {
                             for i in 0..cur.graph.len() as u32 {
                                 if let Some(t) =
                                     types.get(&cur.graph.slot_addr(i)).cloned()
+                                    && let Some(ns) = next.try_map_slot(i)
                                 {
-                                    types.entry(graph.slot_addr(i)).or_insert(t);
+                                    types.entry(next.graph.slot_addr(ns)).or_insert(t);
                                 }
                             }
-                            crate::typ::SchemeRemap {
-                                graph,
-                                offset: cur.offset,
-                                slots: cur.slots,
-                            }
+                            cur.compose(&next)
                         }
                         None => cur,
                     };

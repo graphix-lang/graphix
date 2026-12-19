@@ -613,6 +613,23 @@ impl Solving {
     fn pending_reaches(
         &self,
     ) -> LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> {
+        let mut lower_into: LPooled<AHashMap<usize, SmallVec<[TVar; 2]>>> =
+            LPooled::take();
+        for u in self.cells.iter() {
+            if !u.is_open() {
+                continue;
+            }
+            for l in u.cell_lower().iter() {
+                for c in open_cells(l) {
+                    if !c.same_cell(u) {
+                        let entry = lower_into.entry(c.cell_addr()).or_default();
+                        if !entry.iter().any(|w| w.same_cell(u)) {
+                            entry.push(u.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut fed: LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> =
             LPooled::take();
         let mut mark = |key: (Pending, usize), mut work: SmallVec<[TVar; 8]>| {
@@ -626,6 +643,9 @@ impl Solving {
                     negative_cells(u, false, &mut work);
                 }
                 work.extend(known(&v, |k| k.sinks.clone()));
+                if let Some(targets) = lower_into.get(&v.cell_addr()) {
+                    work.extend(targets.iter().cloned());
+                }
                 for (u, _, _) in uses(&v).iter() {
                     match u {
                         Use::Field { out, write: true, .. }
@@ -754,8 +774,11 @@ impl Solving {
             let held = self.pending_held_back(min, mark);
             let fed = self.pending_reaches();
             let free = |key: (Pending, usize), ins: &[TVar]| !fed_by(&fed, key, ins);
-            for i in (0..self.held.len()).rev() {
-                let Some((a, b, scheme)) = self.held.get(i).cloned() else { continue };
+            let mut ready_held: SmallVec<[bool; 8]> =
+                SmallVec::from_elem(false, self.held.len());
+            let mut any_ready_held = false;
+            for i in 0..self.held.len() {
+                let (a, b, scheme) = self.held[i].clone();
                 if scheme || a.has_scheme() || b.has_scheme() {
                     continue;
                 }
@@ -763,32 +786,8 @@ impl Solving {
                 let ready =
                     avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min));
                 if ready && free((Pending::Held, i), &avs) {
-                    let mut group: SmallVec<[usize; 2]> = SmallVec::new();
-                    for (j, (aj, bj, sj)) in self.held.iter().enumerate() {
-                        let ins = open_cells(aj);
-                        let joins = j == i
-                            || (!sj
-                                && !aj.has_scheme()
-                                && !bj.has_scheme()
-                                && strictly_identical(bj, &b)
-                                && ins.iter().all(|v| self.fixable(&held, v, min))
-                                && free((Pending::Held, j), &ins));
-                        if joins {
-                            group.push(j)
-                        }
-                    }
-                    let mut values: SmallVec<[Type; 2]> = SmallVec::new();
-                    for j in group.into_iter().rev() {
-                        values.push(self.held.swap_remove(j).0)
-                    }
-                    let mut fixed: SmallVec<[TVar; 2]> = SmallVec::new();
-                    for v in bvs.iter().filter(|v| decided(v)) {
-                        self.fix(env, v)?;
-                        fixed.push(v.clone())
-                    }
-                    for a in values {
-                        progress |= self.place_held(env, &a, &b, &fixed)?
-                    }
+                    ready_held[i] = true;
+                    any_ready_held = true;
                 } else if avs.iter().chain(bvs.iter()).any(quantified) {
                     self.held[i].2 = true;
                     let pair = Type::Tuple(TypSlice::from_iter([a.clone(), b.clone()]));
@@ -803,6 +802,49 @@ impl Solving {
                         (!ls.iter().any(same))
                             .then(|| Left::Held(Arc::new((a.clone(), b.clone()))))
                     })
+                }
+            }
+            if any_ready_held {
+                let mut groups: SmallVec<[(Type, SmallVec<[Type; 2]>); 2]> =
+                    SmallVec::new();
+                let prev = std::mem::take(&mut self.held);
+                for (entry, is_ready) in prev.into_iter().zip(ready_held) {
+                    if !is_ready {
+                        self.held.push(entry);
+                        continue;
+                    }
+                    let (a, b, _) = entry;
+                    if let Some((_, values)) =
+                        groups.iter_mut().find(|(gb, _)| strictly_identical(gb, &b))
+                    {
+                        values.push(a);
+                    } else {
+                        let mut values = SmallVec::new();
+                        values.push(a);
+                        groups.push((b, values));
+                    }
+                }
+                let mut iter = groups.into_iter();
+                while let Some((b, values)) = iter.next() {
+                    let bvs = open_cells(&b);
+                    let mut fixed: SmallVec<[TVar; 2]> = SmallVec::new();
+                    for v in bvs.iter().filter(|v| decided(v)) {
+                        self.fix(env, v)?;
+                        fixed.push(v.clone())
+                    }
+                    let mut group_progress = false;
+                    for a in values {
+                        group_progress |= self.place_held(env, &a, &b, &fixed)?
+                    }
+                    if group_progress {
+                        progress = true;
+                        for (rb, rvalues) in iter {
+                            for ra in rvalues {
+                                self.held.push((ra, rb.clone(), false));
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             let ready = |s: &Self, id: usize, t: &Type| {
@@ -843,6 +885,8 @@ impl Solving {
                     self.stripped(env, &deep(&operand), &out, &raised, &extends, min)
                         .map_err(|e| placed(&made, e))?;
                     progress = true;
+                    // `swap_remove` invalidated remaining `Pending::Strip` indices in `fed`.
+                    break;
                 } else if ins.iter().any(quantified) {
                     let unknown = anyhow!(
                         "the type of the operand of ? or $ is not known here: annotate it"
@@ -856,6 +900,7 @@ impl Solving {
                     self.stripped(env, &shape, &out, &raised, &extends, min)
                         .map_err(|e| placed(&made, e))?;
                     progress = true;
+                    break;
                 }
             }
             any |= progress;
@@ -1117,12 +1162,25 @@ impl Solving {
         });
         let fixed_from_bound = demanded(v) && !matches!(r, Type::Bottom);
         let bound = match fixed_from_bound {
-            true => Type::Settled(crate::typ::Settled::demanded(
-                v.name.clone(),
-                r.clone(),
-                v.cell_above(),
-                false,
-            )),
+            true => {
+                // Exclude any upper bound reaching `v` itself or a cell currently
+                // being fixed so `Settled.above` never forms a cycle.
+                let above: SmallVec<[Type; 2]> = v
+                    .cell_above()
+                    .into_iter()
+                    .filter(|a| {
+                        !open_cells(a).iter().any(|w| {
+                            w.same_cell(v) || self.fixing.contains(&w.cell_addr())
+                        })
+                    })
+                    .collect();
+                Type::Settled(crate::typ::Settled::demanded(
+                    v.name.clone(),
+                    r.clone(),
+                    above,
+                    false,
+                ))
+            }
             false => r.clone(),
         };
         v.try_write(|c| c.set_binding(Some(bound)));
@@ -1417,6 +1475,10 @@ impl Solving {
         t: &Type,
         check_single_trait: bool,
     ) -> Result<()> {
+        let t = match t {
+            Type::Settled(s) => &s.typ,
+            _ => t,
+        };
         if matches!(t, Type::Bottom) {
             return Ok(());
         }
@@ -1704,9 +1766,10 @@ impl Solving {
                     }
                 }
                 let q_group = (!q_vars.is_empty()).then(|| {
-                    let built = RigidGroup::from_tvars(&q_vars, None, false, 0);
+                    let built =
+                        RigidGroup::from_tvars(&q_vars, Some(v.level()), false, 0);
                     let mut graphs: LPooled<crate::typ::SchemeRemapMap> = LPooled::take();
-                    let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
+                    let mut memo: LPooled<AHashMap<crate::typ::NodeKey, Option<Type>>> =
                         LPooled::take();
                     let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     for d in &mut demands {
@@ -1732,7 +1795,9 @@ impl Solving {
                 let mut t = self.meet(env, &demands)?;
                 if let Some((gid, vars)) = q_group {
                     t = t.unskolemize_cloned(gid, &vars);
-                    self.unskolemize_since(mark_meet, gid, &vars, &[&t]);
+                    let mut roots: SmallVec<[&Type; 8]> = SmallVec::from_iter([&t]);
+                    roots.extend(demands.iter());
+                    self.unskolemize_since(mark_meet, gid, &vars, &roots);
                 }
                 let t = within_no_error(env, t, &predicates)?;
                 let unasked = made_by_type(v) && !self.asked_of_above(env, v);
@@ -1773,7 +1838,7 @@ impl Solving {
                                         let m = self.mark();
                                         let mut built = RigidGroup::from_tvars(
                                             std::slice::from_ref(q),
-                                            None,
+                                            Some(v.level()),
                                             false,
                                             0,
                                         );
@@ -1861,6 +1926,33 @@ impl Solving {
         Ok(Some(t))
     }
 
+    /// Whether `u` is a `reads_type` cell or transitively fed by one through
+    /// open, unfixed lower-bound relays at `min` or deeper.
+    fn reaches_reads_type(&self, u: &TVar, min: u32) -> bool {
+        let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([u.clone()]);
+        while let Some(w) = work.pop() {
+            if !w.is_open()
+                || quantified(&w)
+                || !fixes(&w, min)
+                || self.fixing.contains(&w.cell_addr())
+                || seen.contains(&w.cell_addr())
+            {
+                continue;
+            }
+            seen.push(w.cell_addr());
+            if reads_type(&w) {
+                return true;
+            }
+            for l in w.cell_lower().iter() {
+                if let Some(prev) = open(&shallow(l)) {
+                    work.push(prev.clone());
+                }
+            }
+        }
+        false
+    }
+
     /// What a lower bound `l` says once the cells in it are fixed: nothing
     /// for a cell nothing flows into that is not fixed yet (it is fixed
     /// from above, later); one fixed by what is asked of it holds that.
@@ -1877,13 +1969,16 @@ impl Solving {
             Some(u) if quantified(u) => Some(l),
             Some(u)
                 if !decided(u)
-                    && !(fix_made && reads_type(u) && fixes(u, self.fixing_min)) =>
+                    && !(fix_made && self.reaches_reads_type(u, self.fixing_min)) =>
             {
                 None
             }
             Some(u) => {
                 self.fix(env, u)?;
-                u.binding()
+                u.binding().map(|b| match b {
+                    Type::Settled(ref s) => s.typ.clone(),
+                    other => other,
+                })
             }
             None => {
                 for u in open_cells(&l) {

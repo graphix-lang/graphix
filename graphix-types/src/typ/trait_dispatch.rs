@@ -4,7 +4,7 @@ use crate::{
     env::{Env, ImplDef},
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Indiscernible, Open, TraitId, Type, TypeDefId, node_addr,
+        Bound, CoreTrait, Indiscernible, NodeKey, Open, TraitId, Type, TypeDefId,
         setops::strictly_identical, sub,
     },
 };
@@ -51,6 +51,7 @@ fn flatten_members(
         }
     }
     ensure_sufficient(|| match t {
+        Type::Settled(s) => flatten_members(env, &s.typ, seen, out),
         Type::TVar(tv) => match tv.binding() {
             Some(b) => flatten_members(env, &b, seen, out),
             None => Ok(add(out, t.clone())),
@@ -84,23 +85,28 @@ const UNFOLDED: usize = 64;
 /// (`` [`L(i64), `L(string)] `` is `` `L([i64, string]) ``). Empty where
 /// `t` has no such position, or more than [`UNFOLDED`] members.
 fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
-    let mut memo: LPooled<AHashMap<usize, SmallVec<[Type; 8]>>> = LPooled::take();
+    let mut memo: LPooled<AHashMap<NodeKey, SmallVec<[Type; 8]>>> = LPooled::take();
     unfold_in(t, &mut memo)
 }
 
 fn unfold_in(
     t: &Type,
-    memo: &mut AHashMap<usize, SmallVec<[Type; 8]>>,
+    memo: &mut AHashMap<NodeKey, SmallVec<[Type; 8]>>,
 ) -> SmallVec<[Type; 8]> {
+    let mut t = t;
+    while let Type::Settled(s) = t {
+        t = &s.typ;
+    }
     fn position(
         t: &Type,
-        memo: &mut AHashMap<usize, SmallVec<[Type; 8]>>,
+        memo: &mut AHashMap<NodeKey, SmallVec<[Type; 8]>>,
         out: &mut SmallVec<[Type; 8]>,
     ) {
         match t {
+            Type::Settled(s) => position(&s.typ, memo, out),
             Type::TVar(tv) => {
-                let addr = tv.cell_addr();
-                if let Some(cached) = memo.get(&addr) {
+                let key = (tv.cell_addr(), 0);
+                if let Some(cached) = memo.get(&key) {
                     match &cached[..] {
                         [] => out.push(t.clone()),
                         ms => out.extend(ms.iter().cloned()),
@@ -113,7 +119,7 @@ fn unfold_in(
                         position(&b, memo, out);
                         let got: SmallVec<[Type; 8]> =
                             out[start..].iter().cloned().collect();
-                        memo.insert(addr, got);
+                        memo.insert(key, got);
                     }
                     None => out.push(t.clone()),
                 }
@@ -131,7 +137,7 @@ fn unfold_in(
             t => out.push(t.clone()),
         }
     }
-    let key = node_addr(t);
+    let key = t.part_key();
     if let Some(k) = key
         && let Some(cached) = memo.get(&k)
     {
@@ -209,6 +215,10 @@ impl Type {
     /// member rather than by a single impl: `t` is a union, or a folded
     /// composite over a union ([`unfold`]) that no impl holds whole.
     pub fn trait_dispatches_by_member(env: &Env, tid: TraitId, t: &Self) -> Result<bool> {
+        let mut t = t;
+        while let Self::Settled(s) = t {
+            t = &s.typ;
+        }
         let union = match t {
             Self::Set(_) => true,
             Self::Primitive(p) => p.len() > 1,
@@ -338,12 +348,13 @@ impl Type {
             env: &Env,
             t: &Type,
             nested: bool,
-            seen: &mut AHashSet<(usize, bool)>,
+            seen: &mut AHashSet<(NodeKey, bool)>,
             active_refs: &mut SmallVec<[TypeDefId; 4]>,
         ) -> bool {
             ensure_sufficient(|| match t {
                 Type::Bottom => false,
                 Type::Any => nested,
+                Type::Settled(s) => go(env, &s.typ, nested, seen, active_refs),
                 Type::Primitive(p) => {
                     p.len() > 1
                         || p.contains(Typ::Map)
@@ -354,7 +365,7 @@ impl Type {
                     Some(b) => go(env, &b, nested, seen, active_refs),
                     None => true,
                 },
-                Type::Rigid(_) => true,
+                Type::Rigid(_) | Type::Scheme(_) => true,
                 Type::App(c, a) => match Type::app_filled(c, a) {
                     Some(filled) => go(env, &filled, nested, seen, active_refs),
                     None => true,
@@ -386,8 +397,8 @@ impl Type {
                     !params.is_empty() && !env.abstract_reps.contains_key(id)
                 }
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && !seen.insert((addr, nested))
+                    if let Some(key) = t.part_key()
+                        && !seen.insert((key, nested))
                     {
                         return false;
                     }
@@ -429,11 +440,13 @@ impl Type {
         enum Open<'a> {
             Cell(super::TVar),
             Rigid(&'a super::RigidRef),
+            Scheme(&'a super::SchemeRef),
         }
         fn open(t: &Type) -> Option<Open<'_>> {
             match t {
                 Type::TVar(tv) => tv.open_cell().map(Open::Cell),
                 Type::Rigid(r) => Some(Open::Rigid(r)),
+                Type::Scheme(sr) => Some(Open::Scheme(sr)),
                 _ => None,
             }
         }
@@ -449,6 +462,7 @@ impl Type {
             let bounds = match cell {
                 Open::Cell(c) => c.typed_bounds(env),
                 Open::Rigid(r) => r.typed_bounds(env),
+                Open::Scheme(sr) => sr.typed_bounds(env),
             };
             for b in bounds.iter() {
                 if !b.shares_value(env, t)?
@@ -522,17 +536,38 @@ impl Type {
         let bound =
             Type::Bound(if ordered { Bound::Ordered } else { Bound::Discernible });
         match t {
-            Self::Bottom | Self::Any => Ok(true),
-            Self::Rigid(r) => Ok(r.conjunct_implies(env, &bound)?
-                || r.bounds().iter().any(|c| {
-                    matches!(
-                        c,
+            Self::Bottom | Self::Any | Self::Scheme(_) => Ok(true),
+            Self::Settled(s) => Self::core_cmp_trait_holds(tid, env, &s.typ, ordered),
+            Self::Rigid(r) => {
+                let key = (tid, r.slot_addr());
+                if RIGID_ASKED.with_borrow(|a| a.contains(&key)) {
+                    return Ok(false);
+                }
+                let _asking = Asking::push(&RIGID_ASKED, key);
+                if r.conjunct_implies(env, &bound)? {
+                    return Ok(true);
+                }
+                for c in r.bounds().iter() {
+                    match c {
                         Self::Ref(tr)
-                            if env
-                                .trait_of_ref(tr)
-                                .is_some_and(|o| env.trait_extends(o, tid))
-                    )
-                })),
+                            if env.trait_of_ref(tr).is_some_and(|o| {
+                                env.trait_extends(o, tid)
+                                    || (!ordered
+                                        && env.trait_extends(o, CoreTrait::Ord.id()))
+                            }) =>
+                        {
+                            return Ok(true);
+                        }
+                        Self::Bound(_) => (),
+                        _ => {
+                            if Self::core_cmp_trait_holds(tid, env, c, ordered)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
             Self::TVar(tv) => match tv.binding() {
                 Some(b) => Self::core_cmp_trait_holds(tid, env, &b, ordered),
                 None => Ok(true),
@@ -550,6 +585,10 @@ impl Type {
     }
 
     fn trait_holds_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        let mut t = t;
+        while let Self::Settled(s) = t {
+            t = &s.typ;
+        }
         // Eq, Ord and Display have a structural default for every type
 
         match CoreTrait::of_id(tid) {
@@ -593,12 +632,31 @@ impl Type {
             f()
         };
         match t {
-            Self::Bottom => Ok(true),
+            Self::Bottom | Self::Scheme(_) => Ok(true),
             Self::Any => Ok(false),
-            Self::Rigid(r) => Ok(r.bounds().iter().any(|c| {
-                let Self::Ref(tr) = c else { return false };
-                env.trait_of_ref(tr).is_some_and(|o| env.trait_extends(o, tid))
-            })),
+            Self::Rigid(r) => {
+                let key = (tid, r.slot_addr());
+                if RIGID_ASKED.with_borrow(|a| a.contains(&key)) {
+                    return Ok(false);
+                }
+                let _asking = Asking::push(&RIGID_ASKED, key);
+                for c in r.bounds().iter() {
+                    match c {
+                        Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => {
+                            if env.trait_extends(o, tid) {
+                                return Ok(true);
+                            }
+                        }
+                        Self::Bound(_) => (),
+                        _ => {
+                            if Self::trait_holds(tid, env, c)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
             Self::TVar(tv) => match tv.binding() {
                 Some(b) => Self::trait_holds(tid, env, &b),
                 None => Ok(true),
@@ -614,6 +672,7 @@ impl Type {
                 ) -> Result<()> {
                     ensure_sufficient(|| match t {
                         Type::Bottom => Ok(()),
+                        Type::Settled(s) => collect(env, &s.typ, seen, out),
                         Type::Set(ms) => {
                             for m in ms.iter() {
                                 collect(env, m, seen, out)?;
@@ -678,7 +737,7 @@ impl Type {
                 let mut has_open = false;
                 for m in flat.iter() {
                     match m {
-                        Type::TVar(_) => {
+                        Type::TVar(_) | Type::Scheme(_) => {
                             has_open = true;
                             continue;
                         }
@@ -769,6 +828,10 @@ impl Type {
                 [b] => Some(b.clone()),
                 _ => None,
             },
+            Self::Scheme(sr) => match &sr.typed_bounds(env)[..] {
+                [b] => Some(b.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -801,6 +864,9 @@ thread_local! {
     /// Whether a type implements a trait, being asked ([`Type::trait_holds`]).
     static ASKED: std::cell::RefCell<Vec<(TraitId, u128)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Active rigid-variable bound walks (inductive: re-entry returns false).
+    static RIGID_ASKED: std::cell::RefCell<Vec<(TraitId, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The impl of `trait_id` for `t`: the impl whose head can be made `t`. An
@@ -812,6 +878,10 @@ pub(crate) fn find_impl(
     trait_id: TraitId,
     t: &Type,
 ) -> Result<Option<Arc<ImplDef>>> {
+    let mut t = t;
+    while let Type::Settled(s) = t {
+        t = &s.typ;
+    }
     let Some(list) = env.impls_all(trait_id) else { return Ok(None) };
     // An open cell inside `t` could still become anything, and two heads
     // that fit it would each commit a guess; a declared (rigid) cell is a

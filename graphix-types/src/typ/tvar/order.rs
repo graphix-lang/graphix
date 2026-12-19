@@ -35,16 +35,12 @@ fn reaches_no_open_cell(
             return true;
         }
         match t {
-            Type::Rigid(_) => false,
-            Type::Scheme(sr) => {
-                if !sr.has_external_vars() {
-                    return true;
-                }
-                let mut ok = true;
-                sr.graph.for_each_external(&mut |ext| {
-                    ok = ok && reaches_no_open_cell(ext, epoch, seen, walked);
-                });
-                ok
+            Type::Rigid(_) | Type::Scheme(_) => false,
+            Type::Settled(s) => {
+                reaches_no_open_cell(&s.typ, epoch, seen, walked)
+                    && s.above
+                        .iter()
+                        .all(|a| reaches_no_open_cell(a, epoch, seen, walked))
             }
             Type::Ref(r) => {
                 r.params.iter().all(|p| reaches_no_open_cell(p, epoch, seen, walked))
@@ -121,7 +117,11 @@ fn parts_ground(t: &Type, epoch: u64, seen: &mut AddrSet) -> bool {
         return true;
     }
     ensure_sufficient(|| match t {
-        Type::Rigid(_) => false,
+        Type::Rigid(_) | Type::Scheme(_) => false,
+        Type::Settled(s) => {
+            parts_ground(&s.typ, epoch, seen)
+                && s.above.iter().all(|a| parts_ground(a, epoch, seen))
+        }
         Type::TVar(tv) => tv.ground_at(epoch),
         Type::Ref(r) => r.params.iter().all(|p| parts_ground(p, epoch, seen)),
         t => t
@@ -353,6 +353,15 @@ impl CycleWalk {
                 })
             }
             Type::TVar(tv) => self.cell(tv, toward, under),
+            Type::Settled(s) => {
+                self.go(&s.typ, toward, under)?;
+                if matches!(toward, Toward::Any | Toward::Above) {
+                    for a in s.above.iter() {
+                        self.go(a, toward, under)?;
+                    }
+                }
+                ControlFlow::Continue(())
+            }
             Type::Scheme(sr) => {
                 let addr = sr.slot_addr();
                 if !self.visit(addr, toward, under) {
@@ -367,6 +376,19 @@ impl CycleWalk {
                     if matches!(toward, Toward::Any | Toward::Below) {
                         for l in sr.lower().iter() {
                             self.go(l, toward, under)?;
+                        }
+                    }
+                    if matches!(toward, Toward::Any) {
+                        let gptr = triomphe::Arc::as_ptr(&sr.graph) as usize | 6;
+                        if self.visit(gptr, Toward::Any, under) {
+                            let mut hit = ControlFlow::Continue(());
+                            sr.graph.for_each_external(&mut |ext| {
+                                if hit.is_continue() {
+                                    hit = self.go(ext, Toward::Any, under);
+                                }
+                            });
+                            self.leave();
+                            hit?;
                         }
                     }
                 }

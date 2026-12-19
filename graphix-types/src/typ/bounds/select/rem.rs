@@ -1,11 +1,11 @@
 use super::super::{Solving, rep, union_of};
-use super::nothing;
+use super::{empty, nothing};
 use crate::{
     TypSlice,
     env::Env,
     expr::WrittenAt,
     stack::ensure_sufficient,
-    typ::{TVar, Type, node_addr, setops::strictly_identical},
+    typ::{Bound, TVar, Type, setops::strictly_identical},
 };
 use ahash::AHashSet;
 use arcstr::ArcStr;
@@ -71,6 +71,33 @@ fn fmt_underscores(
     s
 }
 
+pub(super) fn var_no_error(var: &Type) -> bool {
+    fn go(t: &Type, seen: &mut SmallVec<[usize; 4]>) -> bool {
+        match t {
+            Type::TVar(v) => {
+                if seen.contains(&v.cell_addr()) {
+                    return false;
+                }
+                seen.push(v.cell_addr());
+                v.cell_above()
+                    .iter()
+                    .any(|b| matches!(b, Type::Bound(Bound::NoError)) || go(b, seen))
+            }
+            Type::Rigid(v) => {
+                if seen.contains(&v.slot_addr()) {
+                    return false;
+                }
+                seen.push(v.slot_addr());
+                v.bounds()
+                    .iter()
+                    .any(|b| matches!(b, Type::Bound(Bound::NoError)) || go(b, seen))
+            }
+            _ => false,
+        }
+    }
+    go(var, &mut SmallVec::new())
+}
+
 impl Rem {
     pub(super) fn empty() -> Self {
         Rem::Plain(Type::Bottom)
@@ -88,9 +115,9 @@ impl Rem {
         }
     }
 
-    pub(super) fn lengths(array: Type, taken: u64, from: usize) -> Self {
+    pub(super) fn lengths(env: &Env, array: Type, taken: u64, from: usize) -> Self {
         let empty_elem = match &array {
-            Type::Array(e) | Type::List(e) => nothing(e),
+            Type::Array(e) | Type::List(e) => empty(env, e),
             _ => false,
         };
         if empty_elem && (from == 0 || taken & 1 == 1) {
@@ -281,10 +308,7 @@ impl Rem {
 
     pub(super) fn same_as(&self, other: &Rem) -> bool {
         ensure_sufficient(|| match (self, other) {
-            (Rem::Plain(a), Rem::Plain(b)) => {
-                (node_addr(a).is_some() && node_addr(a) == node_addr(b))
-                    || strictly_identical(a, b)
-            }
+            (Rem::Plain(a), Rem::Plain(b)) => a.same_node(b) || strictly_identical(a, b),
             (Rem::Bool(a), Rem::Bool(b)) => a == b,
             (Rem::Lengths(a), Rem::Lengths(b)) => {
                 Arc::ptr_eq(a, b)
@@ -585,7 +609,7 @@ impl Solving {
                 let (array, taken, from) = (&l.0, l.1, l.2);
                 let wrap = |s: &Type| match s {
                     Type::Array(_) | Type::List(_) => {
-                        Rem::lengths(s.clone(), taken, from)
+                        Rem::lengths(env, s.clone(), taken, from)
                     }
                     _ => Rem::Plain(s.clone()),
                 };
@@ -615,7 +639,11 @@ impl Solving {
             }
             Rem::Within(w) => {
                 let (var, inner) = (&w.0, &w.1);
-                let r = self.both_rem(env, test, inner, b);
+                let mut r = self.both_rem(env, test, inner, b);
+                if var_no_error(var) {
+                    let errors = Type::Primitive(Typ::Error.into());
+                    r = self.less_rem(env, false, &r, &errors);
+                }
                 if r.is_empty() {
                     return Rem::empty();
                 }
@@ -720,7 +748,7 @@ impl Solving {
                 let (array, taken, from) = (&l.0, l.1, l.2);
                 let wrap = |s: &Type| match s {
                     Type::Array(_) | Type::List(_) => {
-                        Rem::lengths(s.clone(), taken, from)
+                        Rem::lengths(env, s.clone(), taken, from)
                     }
                     _ => Rem::Plain(s.clone()),
                 };
@@ -748,7 +776,19 @@ impl Solving {
                     s => wrap(s),
                 }
             }
-            Rem::Within(w) => Rem::within(w.0.clone(), self.less_rem(env, test, &w.1, b)),
+            Rem::Within(w) => {
+                let (var, inner) = (&w.0, &w.1);
+                let errors = Type::Primitive(Typ::Error.into());
+                let no_error = var_no_error(var);
+                if no_error && nothing(&self.less(env, false, b, &errors)) {
+                    return a.clone();
+                }
+                let mut rem = self.less_rem(env, test, inner, b);
+                if no_error {
+                    rem = self.less_rem(env, false, &rem, &errors);
+                }
+                Rem::within(var.clone(), rem)
+            }
             Rem::Set(ms) => Rem::union(ms.iter().map(|m| self.less_rem(env, test, m, b))),
             Rem::Tuple(xs) => match &self.expand(env, b) {
                 Type::Any => Rem::empty(),

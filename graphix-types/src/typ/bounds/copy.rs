@@ -874,9 +874,11 @@ impl Solving {
                 let _at = AtLevel::enter(at);
                 TVar::empty_named(v.name.clone())
             };
-            // its predicates are judged of the value, as a fixed cell's
+            // its predicates and trait bounds are judged of the value, as a fixed cell's
             let predicates = |of: SmallVec<[Type; 1]>| -> SmallVec<[Type; 1]> {
-                of.into_iter().filter(|c| matches!(c, Type::Bound(_))).collect()
+                of.into_iter()
+                    .filter(|c| matches!(c, Type::Bound(_) | Type::Ref(_)))
+                    .collect()
             };
             let (declared, upper) =
                 (predicates(v.cell_declared()), predicates(v.cell_upper()));
@@ -1036,12 +1038,12 @@ impl Solving {
                 let dlen = slot.declared_len as usize;
                 let declared: SmallVec<[Type; 1]> = slot.bounds[..dlen]
                     .iter()
-                    .filter(|c| matches!(c, Type::Bound(_)))
+                    .filter(|c| matches!(c, Type::Bound(_) | Type::Ref(_)))
                     .cloned()
                     .collect();
                 let upper: SmallVec<[Type; 1]> = slot.bounds[dlen..]
                     .iter()
-                    .filter(|c| matches!(c, Type::Bound(_)))
+                    .filter(|c| matches!(c, Type::Bound(_) | Type::Ref(_)))
                     .cloned()
                     .collect();
                 let is_judged = !declared.is_empty() || !upper.is_empty();
@@ -1088,7 +1090,7 @@ impl Solving {
                 return None;
             }
             ensure_sufficient(|| match t {
-                Type::Local(idx) => {
+                Type::Local(idx) if *idx & crate::typ::RIGID_LOCAL_BIT == 0 => {
                     let g = w.cur_graph?;
                     let sr = SchemeRef::of(g, *idx);
                     Some(Type::TVar(instantiate_scheme_slot(

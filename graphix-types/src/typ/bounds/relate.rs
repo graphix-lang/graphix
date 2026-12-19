@@ -550,7 +550,8 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                     let above = v.cell_above();
                     check_predicates(s, &v.name, &above, &dt)
                         .map_err(|e| s.placed_at(&v, e))?;
-                } else if !is_isolated {
+                }
+                if !is_isolated && (!hit || dt.has_free()) {
                     s.judged.push(v);
                 }
             }
@@ -561,7 +562,8 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                 let hit = mentions(&dt);
                 if hit || (is_isolated && !dt.has_free()) {
                     check_predicates(s, name, predicates, &dt)?;
-                } else if !is_isolated {
+                }
+                if !is_isolated && (!hit || dt.has_free()) {
                     s.asked.push(asked);
                 }
             }
@@ -1460,7 +1462,9 @@ impl SubMode for Solving {
             }
         }
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
-        if one_node(a, b) {
+        if one_node(a, b)
+            && (self.deriving || self.decl_sig || !has_default_label(env, a))
+        {
             self.track_open_non_generic(a);
             return Ok(Some(()));
         }
@@ -1635,13 +1639,17 @@ impl SubMode for Solving {
                         x => {
                             let is_ref = matches!(x, Type::Ref(_));
                             let sx = stood(x);
-                            if (is_ref && seen.contains(x))
-                                || shapes.contains(&shallow(&sx))
+                            let allow_fast = self.deriving
+                                || self.decl_sig
+                                || !has_default_label(env, x);
+                            if allow_fast
+                                && ((is_ref && seen.contains(x))
+                                    || shapes.contains(&shallow(&sx)))
                             {
                                 self.track_open_non_generic(x);
                                 continue;
                             }
-                            if is_decided(&sx) {
+                            if !allow_fast || is_decided(&sx) {
                                 self.relate_sub(env, x, b)?;
                             } else {
                                 rest.push(x.clone());
@@ -1667,7 +1675,9 @@ impl SubMode for Solving {
             }
             let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
             for x in xs.iter().map(shallow) {
-                if ys_seen.contains(&x) {
+                if ys_seen.contains(&x)
+                    && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                {
                     self.track_open_non_generic(&x);
                 } else {
                     xs_rem.push(x);
@@ -1841,7 +1851,10 @@ impl SubMode for Solving {
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
         };
-        if members_set.contains(a)
+        let allow_fast = self.deriving
+            || self.decl_sig
+            || (!has_default_label(env, a) && !has_default_label(env, b));
+        if (allow_fast && members_set.contains(a))
             || members.iter().any(|m| matches!(m, Type::Any))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))
@@ -1851,7 +1864,7 @@ impl SubMode for Solving {
             self.track_open_non_generic(b);
             return Ok(());
         }
-        if !a.has_free() {
+        if allow_fast && !a.has_free() {
             let decided: SmallVec<[Type; 4]> =
                 members.iter().filter(|m| !m.has_free()).cloned().collect();
             if !decided.is_empty() && sub::holds(env, &union_of(decided), a)? {
@@ -1958,7 +1971,11 @@ impl SubMode for Solving {
     }
 
     fn unfolded(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult {
-        if let (Type::Ref(ra), Type::Ref(rb)) = (a, b) {
+        if let (Type::Ref(ra), Type::Ref(rb)) = (a, b)
+            && (self.deriving
+                || self.decl_sig
+                || (!has_default_label(env, a) && !has_default_label(env, b)))
+        {
             let prev_decl = self.decl_sig;
             if sub::unfolded_variance(self, env, ra, rb, self.deriving, false)?.is_some()
             {

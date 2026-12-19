@@ -130,6 +130,12 @@ fn check_open_members_no_error(env: &Env, typ: &Type, members: &[Type]) -> Resul
                 }
                 (format_compact!("{r}"), true)
             }
+            Type::Scheme(sr) => {
+                if !sr.may_hold_error(env)? {
+                    continue;
+                }
+                (format_compact!("{sr}"), !sr.generated())
+            }
             Type::TVar(tv) => {
                 if tv.binding().is_some() || !tv.may_hold_error(env)? {
                     continue;
@@ -185,6 +191,7 @@ pub(super) fn members_of(
                         | Type::Ref(_)
                         | Type::TVar(_)
                         | Type::Rigid(_)
+                        | Type::Scheme(_)
                         | Type::App(..)) => go(env, &body, out, seen),
                         body @ (Type::Error(_)
                         | Type::Primitive(_)
@@ -213,7 +220,7 @@ pub fn strippable(env: &Env, t: &Type, raises: bool) -> Result<bool> {
     // own variable is decided for it, whatever an instance gives it
     let open = |m: &Type| matches!(m, Type::TVar(v) if v.level() != Level::Generic);
     let ready = match &members[..] {
-        [Type::TVar(_)] | [Type::Rigid(_)] => false,
+        [Type::TVar(_)] | [Type::Rigid(_)] | [Type::Scheme(_)] => false,
         [_] => true,
         ms if !ms.iter().any(open) => true,
         ms if holds_errors(ms) => {
@@ -757,6 +764,9 @@ impl Solving {
                     ),
                 };
             }
+            if matches!(a, Type::Scheme(_)) {
+                return Ok(false);
+            }
             if let Type::TVar(v) = &a {
                 if v.is_open() && !quantified(v) {
                     self.watch_method_open(env, &a, u.clone())?;
@@ -841,7 +851,7 @@ impl Solving {
             (Type::TVar(v), _) if v.is_open() && !quantified(v) => {
                 self.watch_inner(env, v, u.clone())
             }
-            (Type::TVar(_), _) => Ok(false),
+            (Type::TVar(_) | Type::Scheme(_), _) => Ok(false),
             (Type::Struct(fs), Use::Field { field, out, write }) => {
                 match fs.iter().find(|(n, ..)| n == field) {
                     Some((_, t, _)) => self.part(env, t, out, *write).map(|()| true),

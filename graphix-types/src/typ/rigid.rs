@@ -12,10 +12,10 @@
 //! lower bounds. `Type::Local` never escapes `RigidGroup`'s private tables.
 
 use super::{
-    Bound, FnType, SchemeGraph, SchemeRef, SchemeRemapMap, TVar, Type, node_addr,
-    tvar::Level,
+    Bound, FnType, NodeKey, RIGID_LOCAL_BIT, SchemeGraph, SchemeRef, SchemeRemapMap,
+    TVar, Type, node_addr, tvar::Level,
 };
-use crate::{TypArc, env::Env, stack::ensure_sufficient};
+use crate::{TypArc, TypeFlags, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use arcstr::ArcStr;
@@ -48,6 +48,8 @@ struct RigidSlot {
     declared_here: bool,
     skolem_depth: u32,
 }
+
+const _: () = assert!(std::mem::align_of::<RigidSlot>() >= 8);
 
 #[derive(Debug)]
 pub struct RigidGroup {
@@ -395,7 +397,7 @@ impl RigidGroup {
         let mut out_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
         let mut built_rigids: LPooled<Vec<Option<RigidRef>>> = LPooled::take();
         built_rigids.resize(n, None);
-        let mut acyclic_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut acyclic_memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut acyclic_graphs: LPooled<SchemeRemapMap> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         for &(s, e) in scc_ranges.iter() {
@@ -451,10 +453,12 @@ impl RigidGroup {
                 built_rigids[idx] = Some(r);
             } else {
                 for (local_idx, &u) in comp.iter().enumerate() {
-                    out_map
-                        .insert(unique[u as usize].addr(), Type::Local(local_idx as u32));
+                    out_map.insert(
+                        unique[u as usize].addr(),
+                        Type::Local(RIGID_LOCAL_BIT | local_idx as u32),
+                    );
                 }
-                let mut scc_memo: LPooled<AHashMap<usize, Option<Type>>> =
+                let mut scc_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
                     LPooled::take();
                 let mut scc_graphs: LPooled<SchemeRemapMap> = LPooled::take();
                 let mut slots: LPooled<Vec<RigidSlot>> = LPooled::take();
@@ -597,6 +601,11 @@ impl RigidRef {
     #[inline]
     pub fn slot_addr(&self) -> usize {
         (self.entry() as *const RigidSlot).addr() | 5
+    }
+
+    #[inline]
+    pub(super) fn is_unique(&self) -> bool {
+        Arc::is_unique(&self.group)
     }
 
     #[inline]
@@ -764,63 +773,77 @@ impl fmt::Display for RigidRef {
     }
 }
 
+#[inline]
 fn has_local(t: &Type) -> bool {
-    if matches!(t, Type::Local(_)) {
-        return true;
-    }
-    if t.is_tvar_free() {
-        return false;
-    }
-    fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
-        if t.is_tvar_free() {
-            return false;
-        }
-        ensure_sufficient(|| match t {
-            Type::Local(_) => true,
-            Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) => false,
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
-            t => {
-                let mut found = false;
-                t.for_each_child(&mut |c| found = found || go(c, seen));
-                found
-            }
-        })
-    }
-    go(t, &mut LPooled::take())
+    t.type_flags().contains(TypeFlags::RIGID_LOCAL)
 }
 
 fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
-    if let Type::Local(idx) = t {
-        return Type::Rigid(RigidRef { group: group.clone(), idx: *idx });
+    if !t.type_flags().contains(TypeFlags::RIGID_LOCAL) {
+        return t.clone();
+    }
+    if let Type::Local(idx) = t
+        && *idx & RIGID_LOCAL_BIT != 0
+    {
+        return Type::Rigid(RigidRef {
+            group: group.clone(),
+            idx: *idx & !RIGID_LOCAL_BIT,
+        });
     }
     fn go(
         t: &Type,
         group: &Arc<RigidGroup>,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        graphs: &mut SchemeRemapMap,
+        memo: &mut AHashMap<NodeKey, Option<Type>>,
     ) -> Option<Type> {
-        if t.is_tvar_free() {
+        if !t.type_flags().contains(TypeFlags::RIGID_LOCAL) {
             return None;
         }
         ensure_sufficient(|| match t {
-            Type::Local(idx) => {
-                Some(Type::Rigid(RigidRef { group: group.clone(), idx: *idx }))
+            Type::Local(idx) if *idx & RIGID_LOCAL_BIT != 0 => {
+                Some(Type::Rigid(RigidRef {
+                    group: group.clone(),
+                    idx: *idx & !RIGID_LOCAL_BIT,
+                }))
             }
-            Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) => None,
+            Type::Scheme(sr) => {
+                let gptr = Arc::as_ptr(&sr.graph) as usize;
+                if let Some(remap) = graphs.get(&gptr) {
+                    return (!remap.is_identity(&sr.graph))
+                        .then(|| Type::Scheme(remap.map_ref(sr)));
+                }
+                if !sr.graph.external_flags().contains(TypeFlags::RIGID_LOCAL) {
+                    return None;
+                }
+                let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
+                    LPooled::take();
+                let ng = SchemeGraph::map_types(
+                    &sr.graph,
+                    &mut |sub, gmap| go(sub, group, gmap, &mut inner_memo),
+                    graphs,
+                )?;
+                Some(Type::Scheme(SchemeRef {
+                    graph: ng,
+                    slot: sr.slot,
+                    name: sr.name.clone(),
+                }))
+            }
+            Type::TVar(_) | Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
             t => {
-                if let Some(addr) = node_addr(t)
-                    && let Some(cached) = memo.get(&addr)
+                if let Some(key) = t.part_key()
+                    && let Some(cached) = memo.get(&key)
                 {
                     return cached.clone();
                 }
-                let out = t.cow_children(&mut |c| go(c, group, memo));
-                if let Some(addr) = node_addr(t) {
-                    memo.insert(addr, out.clone());
+                let out = t.cow_children(&mut |c| go(c, group, graphs, memo));
+                if let Some(key) = t.part_key() {
+                    memo.insert(key, out.clone());
                 }
                 out
             }
         })
     }
-    go(t, group, &mut LPooled::take()).unwrap_or_else(|| t.clone())
+    go(t, group, &mut LPooled::take(), &mut LPooled::take()).unwrap_or_else(|| t.clone())
 }
 
 /// Collect every open `TVar` cell reachable from `roots` and transitively
@@ -979,7 +1002,7 @@ impl Type {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut AHashMap<NodeKey, Option<Type>>,
         visiting: &mut SmallVec<[usize; 8]>,
     ) -> Option<Type> {
         if map.is_empty() || self.is_tvar_free() {
@@ -989,7 +1012,7 @@ impl Type {
             t: &Type,
             map: &AHashMap<usize, Type>,
             graphs: &mut SchemeRemapMap,
-            memo: &mut AHashMap<usize, Option<Type>>,
+            memo: &mut AHashMap<NodeKey, Option<Type>>,
             visiting: &mut SmallVec<[usize; 8]>,
         ) -> Option<Type> {
             if t.is_tvar_free() {
@@ -1010,14 +1033,15 @@ impl Type {
                     if visiting.contains(&addr) {
                         return None;
                     }
-                    if let Some(cached) = memo.get(&addr) {
+                    let key = (addr, 0);
+                    if let Some(cached) = memo.get(&key) {
                         return cached.clone();
                     }
                     let b = tv.binding()?;
                     visiting.push(addr);
                     let out = go(&b, map, graphs, memo, visiting);
                     visiting.pop();
-                    memo.insert(addr, out.clone());
+                    memo.insert(key, out.clone());
                     out
                 }
                 Type::Scheme(sr) => {
@@ -1032,7 +1056,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> =
+                    let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
                         LPooled::take();
                     let mut inner_visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     let ng = SchemeGraph::map_types(
@@ -1050,25 +1074,25 @@ impl Type {
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
                 Type::Fn(ft) => {
-                    let addr = TypArc::as_ptr(ft) as usize;
-                    if let Some(cached) = memo.get(&addr) {
+                    let key = (TypArc::as_ptr(ft) as usize, 0);
+                    if let Some(cached) = memo.get(&key) {
                         return cached.clone();
                     }
                     let out = ft
                         .cow_walk(|c| go(c, map, graphs, memo, visiting))
                         .map(|f| Type::Fn(TypArc::new(f)));
-                    memo.insert(addr, out.clone());
+                    memo.insert(key, out.clone());
                     out
                 }
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && let Some(cached) = memo.get(&addr)
+                    if let Some(key) = t.part_key()
+                        && let Some(cached) = memo.get(&key)
                     {
                         return cached.clone();
                     }
                     let out = t.cow_children(&mut |c| go(c, map, graphs, memo, visiting));
-                    if let Some(addr) = node_addr(t) {
-                        memo.insert(addr, out.clone());
+                    if let Some(key) = t.part_key() {
+                        memo.insert(key, out.clone());
                     }
                     out
                 }
@@ -1205,7 +1229,7 @@ impl Type {
         }
         let built = RigidGroup::from_tvars(&vars, Some(level), false, 0);
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         let out: SmallVec<[Type; 2]> = roots
             .iter()
@@ -1240,7 +1264,7 @@ impl Type {
         }
         let built = RigidGroup::from_quant_vars(&vars, Some(level), false, 0);
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         let out: SmallVec<[Type; 2]> = roots
             .iter()
@@ -1507,7 +1531,7 @@ impl FnType {
             return None;
         }
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         self.cow_walk(|c| {
             c.replace_cells_memo(map, &mut graphs, &mut memo, &mut visiting)

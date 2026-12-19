@@ -602,7 +602,9 @@ impl Solving {
         }
         for v in self.cells[mark..].iter() {
             let pending = open_own(v, depth)
-                && v.cell_above().iter().any(|c| matches!(c, Type::Bound(_)));
+                && v.cell_above()
+                    .iter()
+                    .any(|c| matches!(c, Type::Bound(_) | Type::Ref(_)));
             if !pending {
                 continue;
             }
