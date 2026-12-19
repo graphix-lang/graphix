@@ -67,7 +67,7 @@ now takes a bounded variable. A value typed `Any` is still judged when
 it is written: `to_data` refuses an abstract value with no impl,
 Rust-backed ones included.
 
-`contains.rs::uncastable_refusal` names the type instead of printing a
+`mismatch.rs::uncastable_refusal` names the type instead of printing a
 generic mismatch: "Box has no Cast implementation, so no read, cast or
 writer reaches it", and "fn(..) is not data".
 

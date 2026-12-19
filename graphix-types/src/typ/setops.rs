@@ -4,7 +4,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, TVar, Type, TypeRef,
-        contains::AmbiguousMember,
+        mismatch::AmbiguousMember,
         node_addr,
         tvar::{Level, StandingEnds, cell_writes},
     },

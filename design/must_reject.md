@@ -392,7 +392,7 @@ or `&mut 'a`, `Foo<string> -> Foo<i64>` for covariant `DefaultType::Of`, or
 synthetic `Tm__0<'a>` over `[T, U]` and `T` for (b)). Rule: `Scan::walk`
 (`typ/variance.rs`) walks `Type::Fn` via `FnType::try_for_each_polarized`
 so `DefaultType::Param` is invariant, `DefaultType::Of` is covariant, and
-arguments are contravariant; `Holds` (`typ/holds.rs`) refuses the coercion
+arguments are contravariant; `Decided` (`typ/sub.rs`) refuses the coercion
 ("does not contain"). Right site: the coercion lambda (and synthetic
 typedef). Built (`variance-coerce`).
 

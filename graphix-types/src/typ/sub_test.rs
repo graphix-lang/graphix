@@ -6,7 +6,7 @@ use crate::typ::{
 
 fn hold_rigid(t: &Type, gates: &mut Vec<RigidGate>) {
     let mut held = AddrSet::default();
-    super::super::contains::hold_rigid_through_bounds(t, &mut held, gates);
+    super::super::mismatch::hold_rigid_through_bounds(t, &mut held, gates);
     let mut walked = ahash::AHashSet::default();
     t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
         if let Some(open) = tv.open_cell()
@@ -398,4 +398,85 @@ fn shared_byref_distributes_over_unions_while_mut_stays_invariant() {
         let b = parsed(&env, sub);
         assert_eq!(holds(&env, &a, &b).unwrap(), want, "holds({sup}, {sub})");
     }
+}
+
+#[test]
+fn unified_subtyping_eliminates_mode_divergences() {
+    use crate::{
+        SourcePosition,
+        expr::{ModPath, Origin},
+        typ::bounds,
+    };
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    let mut env = Env::default();
+    let scope = ModPath::root();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+    let base = env
+        .deftrait(
+            &scope,
+            &literal!("Base"),
+            &[],
+            false,
+            std::iter::empty(),
+            None,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    env.deftrait(
+        &scope,
+        &literal!("Sub"),
+        &[base.id],
+        false,
+        std::iter::empty(),
+        None,
+        pos,
+        ori,
+    )
+    .unwrap();
+    let base_ref = Type::Ref(Gc::new(TypeRef {
+        scope: scope.clone(),
+        name: ModPath::from(["Base"]),
+        params: GcSlice::default(),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    }));
+    let sub_ref = Type::Ref(Gc::new(TypeRef {
+        scope,
+        name: ModPath::from(["Sub"]),
+        params: GcSlice::default(),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    }));
+
+    // 1. `[Base, i64] >= Sub` (trait sub on left against union sup containing supertrait).
+    let base_or_i64 = Type::Set(GcSlice::from_iter([
+        base_ref.clone(),
+        Type::Primitive(Typ::I64.into()),
+    ]));
+    assert!(holds(&env, &base_or_i64, &sub_ref).unwrap());
+    assert!(!holds(&env, &Type::Primitive(Typ::I64.into()), &sub_ref).unwrap());
+
+    // 2. Rigid variable with lower bound holds that lower bound in Decided too.
+    let rigid = TVar::empty_named(literal!("r"));
+    rigid.with_cell(|c| c.write().lower.push(Type::Primitive(Typ::I64.into())));
+    let _gate = rigid.open_rigid();
+    assert!(holds(&env, &Type::TVar(rigid), &Type::Primitive(Typ::I64.into())).unwrap());
+
+    // 3. `Primitive(Array) <= [Array<'x>, i64]` succeeds in Solving too.
+    let _check = bounds::Check::begin();
+    let x = TVar::empty_named(literal!("_x"));
+    let union = Type::Set(GcSlice::from_iter([
+        Type::Array(Gc::new(Type::TVar(x.clone()))),
+        Type::Primitive(Typ::I64.into()),
+    ]));
+    let prim_arr = Type::Primitive(Typ::Array.into());
+    union.check_contains(&env, &prim_arr).unwrap();
+    bounds::end(&env).unwrap();
+    assert_eq!(x.binding(), Some(Type::Any));
 }

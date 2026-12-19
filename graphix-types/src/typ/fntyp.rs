@@ -2007,7 +2007,7 @@ impl FnType {
     }
 
     pub fn contains(&self, env: &Env, t: &Self) -> Result<bool> {
-        super::holds::holds_fn(env, self, t)
+        super::sub::holds_fn(env, self, t)
     }
 
     /// Whether `f` holds of a pair of parts `self` and `other` place alike:

@@ -14,8 +14,7 @@ Pins: `stdlib/graphix-tests/src/lang/{types,select,select_undecided,quantified,t
 bounds (what flows into it) and upper bounds (what its uses demand), never a guess. A
 relation `a <= b` ("a value of `a` may stand where a `b` is wanted") between a type and a
 cell records a bound and passes it on: a new lower bound meets every upper bound and a new
-upper bound meets every lower bound (`Solving::relate_in`, `cells`, `arrive`, `record`). Two types with no
-open cell are related by `typ/holds.rs`, which `relate_in` delegates every such pair to.
+upper bound meets every lower bound (`typ/sub.rs::step`, `Solving::cells`, `arrive`, `record`). Both solver subtyping and decided subtyping share the one engine in `typ/sub.rs` (`SubMode` on `Solving` and `Decided`), with `Solving` delegating pairs that hold no unbound cell to `Decided`.
 Open union choices are held rather than eagerly committed on arrival, and pending work
 at fixing follows directed dataflow order (cycles of pending uses and ambiguous
 multi-member union choices are refused rather than picked arbitrarily), so statement

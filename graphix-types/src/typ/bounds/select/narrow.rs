@@ -8,8 +8,8 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Mutability, TVar, Type, holds, node_addr,
-        setops::strictly_identical,
+        AbstractId, Bound, Mutability, TVar, Type, node_addr, setops::strictly_identical,
+        sub,
     },
 };
 use ahash::AHashMap;
@@ -318,15 +318,15 @@ impl Solving {
                 }
                 (_, Type::Set(ms)) => {
                     ms.iter().any(|m| go(s, env, &a, m, seen, seen_nodes, seen_tvars))
-                        && !holds::holds(env, &b, &a).unwrap_or(false)
+                        && !sub::holds(env, &b, &a).unwrap_or(false)
                 }
                 (Type::ByRef(..), Type::ByRef(..)) | (Type::Fn(_), Type::Fn(_)) => {
-                    !holds::holds(env, &b, &a).unwrap_or(false)
+                    !sub::holds(env, &b, &a).unwrap_or(false)
                 }
                 (Type::Abstract { id: x, .. }, Type::Abstract { id: y, .. })
                     if x == y && env.abstract_reps.get(x).is_none() =>
                 {
-                    !holds::holds(env, &b, &a).unwrap_or(false)
+                    !sub::holds(env, &b, &a).unwrap_or(false)
                 }
                 (p, Type::Error(e)) if has(p, Typ::Error) => {
                     s.has_untestable_form(env, e)

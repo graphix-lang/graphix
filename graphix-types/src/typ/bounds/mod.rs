@@ -1144,11 +1144,11 @@ pub fn union_of(ts: impl IntoIterator<Item = Type>) -> Type {
 
 /// A refusal of a value to a cell an earlier input's end settled to ⊥
 /// names the binding a later input can declare
-/// ([`super::contains::TypeMismatch::noting_settled`]).
+/// ([`super::mismatch::TypeMismatch::noting_settled`]).
 fn settled_told(env: &Env, b: &Type, e: anyhow::Error) -> anyhow::Error {
     match b {
         Type::TVar(tv) if tv.settled_bottom() => {
-            super::contains::TypeMismatch::noting_settled(env, b, e)
+            super::mismatch::TypeMismatch::noting_settled(env, b, e)
         }
         _ => e,
     }
@@ -1170,7 +1170,12 @@ fn shallow(t: &Type) -> Type {
 /// where the representation holds that parameter only as a value it reads
 /// (D50): a value made there holds nothing an instance at any other
 /// parameter could contradict, so it is below every one.
-pub(super) fn bottom_below(env: &Env, id: &AbstractId, i: usize, x: &Type) -> bool {
+pub(in crate::typ) fn bottom_below(
+    env: &Env,
+    id: &AbstractId,
+    i: usize,
+    x: &Type,
+) -> bool {
     if !matches!(deep(x), Type::Bottom) {
         return false;
     }
@@ -1278,10 +1283,6 @@ fn alike(a: &Type, b: &Type) -> bool {
         (Type::Abstract { id: x, .. }, Type::Abstract { id: y, .. }) => x == y,
         _ => false,
     }
-}
-
-fn mismatch<T>(env: &Env, wanted: &Type, got: &Type) -> Result<T> {
-    Err(super::contains::TypeMismatch::noting(env, wanted, got))
 }
 
 /// `f` over what the solver keeps of the cell of `v`.
@@ -2001,7 +2002,7 @@ pub fn reached(t: &Type) -> bool {
 
 /// `t` as an annotation would write it: a cell nothing has decided as
 /// what has flowed into it so far.
-fn written_type(t: &Type) -> Type {
+pub(in crate::typ) fn written_type(t: &Type) -> Type {
     let t = deep(t);
     match &t {
         Type::TVar(v) if !v.cell_lower().is_empty() => union_of(v.cell_lower()),
@@ -2284,13 +2285,20 @@ impl Solving {
 
     /// Whether `f` succeeds; where it does not, every bound it added is
     /// taken back.
-    fn attempting(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> bool {
+    fn attempting<E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> std::result::Result<(), E>,
+    ) -> bool {
         self.trying(true, f)
     }
 
     /// Whether `f` succeeds. What it added is taken back where it fails,
     /// and where it succeeds too unless `keep`.
-    fn trying(&mut self, keep: bool, f: impl FnOnce(&mut Self) -> Result<()>) -> bool {
+    fn trying<E>(
+        &mut self,
+        keep: bool,
+        f: impl FnOnce(&mut Self) -> std::result::Result<(), E>,
+    ) -> bool {
         let (mark, held) = (self.added.len(), self.held.len());
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
         let kept = self.kept.len();

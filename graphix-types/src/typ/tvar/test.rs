@@ -29,11 +29,11 @@ fn add_body_bound_refuses_constructor_cycle() {
     let env = Env::default();
     let x = TVar::empty_named(literal!("x"));
     let err = x.add_body_bound(&env, array_of(&x)).unwrap_err();
-    assert!(err.is::<super::super::contains::InfiniteType>(), "{err}");
+    assert!(err.is::<super::super::mismatch::InfiniteType>(), "{err}");
     let y = TVar::empty_named(literal!("y"));
     x.add_body_bound(&env, array_of(&y)).unwrap();
     let err = y.add_body_bound(&env, array_of(&x)).unwrap_err();
-    assert!(err.is::<super::super::contains::InfiniteType>(), "{err}");
+    assert!(err.is::<super::super::mismatch::InfiniteType>(), "{err}");
     // a bare reflexive bound is finite and skipped
     let z = TVar::empty_named(literal!("z"));
     z.add_body_bound(&env, Type::TVar(z.clone())).unwrap();

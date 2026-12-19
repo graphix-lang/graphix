@@ -1,0 +1,2267 @@
+//! Unified structural subtyping (`sub <= sup`): every value of `sub` is a
+//! value of `sup`.
+//!
+//! One engine (`step`, `unfolded_variance`, `relate_fn_core`) serves both
+//! modes via static dispatch on [`SubMode`]:
+//! - [`Decided`]: read-only subtyping over decided types (`holds`,
+//!   `holds_sealed`, `holds_fn`), with local quantifier skolemization /
+//!   instantiation, coinductive name & cell-pair assumptions, and container
+//!   distribution over unions.
+//! - [`super::bounds::Solving`]: constraint-recording subtyping during
+//!   inference, routing open cells, deferred union choices, and type-directed
+//!   bounds while sharing every structural, `App`, `Abstract` (D50), `Ref`
+//!   variance, and `FnType` rule with `Decided`.
+
+use super::{
+    AbstractId, Bound, CoreTrait, DefSlice, DefaultType, FnArgKind, FnArgType, FnType,
+    Mutability, TVar, TraitId, Type, TypeDefId, TypeRef, node_addr,
+    setops::strictly_identical,
+    tvar::{RigidCheck, RigidGate},
+    variance,
+};
+use crate::{
+    AddrSet, Gc, GcSlice, dbgenv::graphix_dbg_bind, env::Env, expr::Told,
+    stack::ensure_sufficient,
+};
+use ahash::{AHashMap, AHashSet};
+use anyhow::{Result, anyhow};
+use arcstr::ArcStr;
+use netidx_value::Typ;
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{borrow::Cow, ops::ControlFlow};
+
+/// Subtyping outcome error: structural mismatch allocates nothing during
+/// `Decided` checks or `Solving` probes; `MismatchAt` carries the leaf pair
+/// only for top-level `Solving` diagnostics; `Error` carries an explicit
+/// diagnostic or limit error.
+pub(crate) enum SubErr {
+    Mismatch,
+    MismatchAt(Box<(Type, Type)>),
+    Message(anyhow::Error),
+    Error(anyhow::Error),
+}
+
+pub(crate) type SubResult<T = ()> = std::result::Result<T, SubErr>;
+
+impl From<anyhow::Error> for SubErr {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Error(e)
+    }
+}
+
+/// Policy differences between `Decided` and `Solving` in [`relate_fn_core`].
+pub(crate) enum FnPolicy<'a> {
+    Decided,
+    Solving { signature: bool, decl_sig: bool, deriving: bool, leaves: &'a [ArcStr] },
+}
+
+/// Mode-specific hooks for the unified subtyping engine (`sub <= sup`).
+pub(crate) trait SubMode: Sized {
+    /// Mode-specific fast path before preparing `raw_sub`/`raw_sup` (used by
+    /// `Solving` when `self.signature` matches two `Type::Fn` directly).
+    fn fast_fn_sig(
+        &mut self,
+        _env: &Env,
+        _sub: &Type,
+        _sup: &Type,
+    ) -> SubResult<Option<()>> {
+        Ok(None)
+    }
+
+    /// Dereference top bindings / local quantifier substitutions and fill
+    /// concrete `Type::App` applications.
+    fn prepare(&mut self, env: &Env, t: &Type) -> SubResult<Type>;
+
+    /// Mode-specific hook right after `prepare`, before base cases (used by
+    /// `Solving` for `decl_sig` and `one_node` fast path).
+    fn pre_base(
+        &mut self,
+        _env: &Env,
+        _sub: &Type,
+        _sup: &Type,
+    ) -> SubResult<Option<()>> {
+        Ok(None)
+    }
+
+    /// Recurse on `sub <= sup`.
+    fn sub(&mut self, env: &Env, sub: &Type, sup: &Type) -> SubResult;
+
+    /// Invariant equality `a == b`.
+    fn equal(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult;
+
+    /// Run `f` speculatively, rolling back state on failure.
+    fn try_sub(&mut self, f: impl FnOnce(&mut Self) -> SubResult) -> SubResult<bool>;
+
+    /// Construct a structural mismatch error for `sub </= sup`.
+    fn mismatch(&self, sub: &Type, sup: &Type) -> SubErr;
+
+    /// Track non-generic open cells inside `t` when short-circuiting.
+    fn track(&mut self, _t: &Type) {}
+
+    /// Handle mode-specific cells / non-rigid variables / fast paths before
+    /// trait & structural dispatch.
+    fn handle_cells(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        sup: &Type,
+        raw_sup: &Type,
+    ) -> SubResult<Option<()>>;
+
+    /// Check `sub <= Bound(bound)`.
+    fn relate_bound(&mut self, env: &Env, sub: &Type, bound: Bound) -> SubResult;
+
+    /// Check `sub <= sup` where `sup` is trait reference `tid`.
+    fn relate_trait(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        sup: &Type,
+        tid: TraitId,
+    ) -> SubResult;
+
+    /// Check `sub <= Set(ms)` (`sup` is the union).
+    fn below_union(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        ms: &[Type],
+        sup: &Type,
+    ) -> SubResult;
+
+    /// Relate `sub <= sup` where at least one side is a non-trait `Type::Ref`.
+    fn unfolded(&mut self, env: &Env, sub: &Type, sup: &Type) -> SubResult;
+
+    /// Relate `Fn(sub) <= Fn(sup)`.
+    fn relate_fn(&mut self, env: &Env, sub: &FnType, sup: &FnType) -> SubResult;
+
+    /// Cycle guard for expanding a rigid variable's upper bounds.
+    fn push_through(&mut self, addr: usize) -> bool;
+    fn pop_through(&mut self);
+
+    /// Called by [`relate_fn_core`] when a direct call omits a defaulted label.
+    fn omitted(&mut self, _env: &Env, _name: &ArcStr, _a: &FnArgType) -> SubResult {
+        Ok(())
+    }
+
+    /// Enrich a parameter mismatch error in `Solving` (`takes_nothing`).
+    fn enrich_param_err(&self, _env: &Env, _fa: &Type, _ga: &Type, e: SubErr) -> SubErr {
+        e
+    }
+}
+
+/// One structural subtyping step (`raw_sub <= raw_sup`) shared by `Decided`
+/// and `Solving`.
+pub(crate) fn step<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    raw_sub: &Type,
+    raw_sup: &Type,
+) -> SubResult {
+    if m.fast_fn_sig(env, raw_sub, raw_sup)?.is_some() {
+        return Ok(());
+    }
+    let sub = m.prepare(env, raw_sub)?;
+    let sup = m.prepare(env, raw_sup)?;
+    if m.pre_base(env, &sub, &sup)?.is_some() {
+        return Ok(());
+    }
+    match (&sub, &sup) {
+        (Type::TVar(x), Type::TVar(y)) if x.same_cell(y) => return Ok(()),
+        (Type::Bottom, _) => {
+            m.track(&sup);
+            return Ok(());
+        }
+        (_, Type::Any) => {
+            m.track(&sub);
+            return Ok(());
+        }
+        (Type::Hole, Type::Hole) => return Ok(()),
+        (Type::Hole, _) | (_, Type::Hole) => return Err(m.mismatch(&sub, &sup)),
+        (Type::Ref(tr), Type::Bound(_)) if env.trait_of_ref(tr).is_some() => {
+            return Err(m.mismatch(&sub, &sup));
+        }
+        (_, Type::Bound(p)) => return m.relate_bound(env, &sub, *p),
+        (Type::Bound(_), _) => return Err(m.mismatch(&sub, &sup)),
+        _ => (),
+    }
+    if m.handle_cells(env, &sub, &sup, raw_sup)?.is_some() {
+        return Ok(());
+    }
+    // A trait on `sup` judges a union `sub` as a whole (checking collisions,
+    // crossings, and `self` beyond receiver) before any left-union split.
+    if let Type::Ref(tr) = &sup
+        && let Some(tid) = env.trait_of_ref(tr)
+    {
+        return m.relate_trait(env, &sub, &sup, tid);
+    }
+    if let Type::Set(ms) = &sub {
+        return ms.iter().try_for_each(|elem| m.sub(env, elem, &sup));
+    }
+    // A trait on `sub` fits `Any` (above), a supertrait (above), or a union
+    // containing one (`below_union`).
+    if let Type::Ref(tr) = &sub
+        && env.trait_of_ref(tr).is_some()
+    {
+        return match &sup {
+            Type::Set(ms) => m.below_union(env, &sub, ms, &sup),
+            _ => Err(m.mismatch(&sub, &sup)),
+        };
+    }
+    match (&sub, &sup) {
+        (Type::Ref(_), Type::App(c, y)) => {
+            return relate_ref_app_left(m, env, &sub, c, y, &sup);
+        }
+        (Type::App(c, x), Type::Ref(_)) => {
+            return relate_ref_app_right(m, env, c, x, &sup, &sub);
+        }
+        (Type::Ref(_), _) | (_, Type::Ref(_)) => return m.unfolded(env, &sub, &sup),
+        _ => (),
+    }
+    // Only rigid/quantified variables reach here in both modes.
+    if let Type::TVar(w) = &sup {
+        for l in w.cell_lower().iter() {
+            if m.try_sub(|m| m.sub(env, &sub, l))? {
+                return Ok(());
+            }
+        }
+        if !matches!(sub, Type::TVar(_)) {
+            return Err(m.mismatch(&sub, &sup));
+        }
+    }
+    if let Type::TVar(v) = &sub {
+        if let Type::Set(ms) = &sup
+            && ms
+                .iter()
+                .any(|elem| matches!(&*decided(elem), Type::TVar(w) if w.same_cell(v)))
+        {
+            m.track(&sub);
+            m.track(&sup);
+            return Ok(());
+        }
+        let addr = v.cell_addr();
+        if !m.push_through(addr) {
+            return Err(m.mismatch(&sub, &sup));
+        }
+        let mut fits = false;
+        let mut hard = None;
+        for u in v.cell_above().iter() {
+            if matches!(u, Type::Bound(_)) {
+                continue;
+            }
+            match m.try_sub(|m| m.sub(env, u, &sup)) {
+                Ok(true) => {
+                    fits = true;
+                    break;
+                }
+                Ok(false) => (),
+                Err(e) => {
+                    hard = Some(e);
+                    break;
+                }
+            }
+        }
+        m.pop_through();
+        if let Some(e) = hard {
+            return Err(e);
+        }
+        return match (fits, &sup) {
+            (true, _) => Ok(()),
+            (false, Type::Set(ms)) => m.below_union(env, &sub, ms, &sup),
+            (false, _) => Err(m.mismatch(&sub, &sup)),
+        };
+    }
+    if let Type::Set(ms) = &sup {
+        return m.below_union(env, &sub, ms, &sup);
+    }
+    match (&sub, &sup) {
+        (Type::Array(x), Type::Array(y))
+        | (Type::List(x), Type::List(y))
+        | (Type::Error(x), Type::Error(y))
+        | (Type::ByRef(_, x), Type::ByRef(Mutability::Shared, y)) => m.sub(env, x, y),
+        (Type::ByRef(Mutability::Mut, x), Type::ByRef(Mutability::Mut, y)) => {
+            m.equal(env, x, y)
+        }
+        (Type::App(c, x), Type::App(d, y)) => {
+            m.equal(env, c, d)?;
+            m.equal(env, x, y)
+        }
+        (_, Type::App(c, y)) => match Type::app_split(&sub, env)? {
+            Some((ctor, arg)) => {
+                m.sub(env, &ctor, c)?;
+                match ctor.fill_hole(y) {
+                    Some(filled) => m.sub(env, &sub, &filled),
+                    None => m.equal(env, &arg, y),
+                }
+            }
+            None => Err(m.mismatch(&sub, &sup)),
+        },
+        (Type::App(c, x), _) => match Type::app_split(&sup, env)? {
+            Some((ctor, arg)) => {
+                m.sub(env, c, &ctor)?;
+                match ctor.fill_hole(x) {
+                    Some(filled) => m.sub(env, &filled, &sup),
+                    None => m.equal(env, x, &arg),
+                }
+            }
+            None => Err(m.mismatch(&sub, &sup)),
+        },
+        (Type::Map(m0), Type::Map(m1)) => {
+            m.sub(env, &m0.key, &m1.key)?;
+            m.sub(env, &m0.value, &m1.value)
+        }
+        (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                m.sub(env, x, y)?;
+            }
+            Ok(())
+        }
+        (Type::Variant(t0, xs, _), Type::Variant(t1, ys, _))
+            if t0 == t1 && xs.len() == ys.len() =>
+        {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                m.sub(env, x, y)?;
+            }
+            Ok(())
+        }
+        (Type::Struct(xs), Type::Struct(ys))
+            if xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|(f, g)| f.0 == g.0) =>
+        {
+            for ((_, x, _), (_, y, _)) in xs.iter().zip(ys.iter()) {
+                m.sub(env, x, y)?;
+            }
+            Ok(())
+        }
+        (
+            Type::Abstract { id: i0, params: xs },
+            Type::Abstract { id: i1, params: ys },
+        ) if i0 == i1 && xs.len() == ys.len() => {
+            for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
+                if super::bounds::bottom_below(env, i0, i, x) {
+                    m.track(y);
+                } else {
+                    m.equal(env, x, y)?;
+                }
+            }
+            Ok(())
+        }
+        (Type::Fn(f), Type::Fn(g)) => m.relate_fn(env, f, g),
+        (Type::Primitive(p), Type::Primitive(q)) if q.contains(*p) => Ok(()),
+        (Type::Error(_), Type::Primitive(p)) if p.contains(Typ::Error) => {
+            m.track(&sub);
+            Ok(())
+        }
+        (Type::Array(_), Type::Primitive(p)) if p.contains(Typ::Array) => {
+            m.track(&sub);
+            Ok(())
+        }
+        (Type::Map(_), Type::Primitive(p)) if p.contains(Typ::Map) => {
+            m.track(&sub);
+            Ok(())
+        }
+        (Type::Primitive(p), Type::Array(e)) if *p == Typ::Array => {
+            m.sub(env, &Type::Any, e)
+        }
+        (Type::Primitive(p), Type::Map(mp)) if *p == Typ::Map => {
+            m.sub(env, &Type::Any, &mp.key)?;
+            m.sub(env, &Type::Any, &mp.value)
+        }
+        (Type::Primitive(p), Type::Error(e)) if *p == Typ::Error => {
+            m.sub(env, &Type::Any, e)
+        }
+        _ => Err(m.mismatch(&sub, &sup)),
+    }
+}
+
+fn relate_ref_app_left<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    sub: &Type,
+    c: &Type,
+    y: &Type,
+    sup: &Type,
+) -> SubResult {
+    if let Some((ctor, arg)) = Type::app_split(sub, env)? {
+        let apply = |m: &mut M| {
+            m.sub(env, &ctor, c)?;
+            match ctor.fill_hole(y) {
+                Some(filled) => m.sub(env, sub, &filled),
+                None => m.equal(env, &arg, y),
+            }
+        };
+        if sub
+            .lookup_ref_with(env, false)?
+            .is_some_and(|body| matches!(&*decided(&body), Type::Abstract { .. }))
+        {
+            return apply(m);
+        }
+        if m.try_sub(apply)? {
+            return Ok(());
+        }
+    }
+    m.unfolded(env, sub, sup)
+}
+
+fn relate_ref_app_right<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    c: &Type,
+    x: &Type,
+    sup: &Type,
+    sub: &Type,
+) -> SubResult {
+    if let Some((ctor, arg)) = Type::app_split(sup, env)? {
+        let apply = |m: &mut M| {
+            m.sub(env, c, &ctor)?;
+            match ctor.fill_hole(x) {
+                Some(filled) => m.sub(env, &filled, sup),
+                None => m.equal(env, x, &arg),
+            }
+        };
+        if sup
+            .lookup_ref_with(env, false)?
+            .is_some_and(|body| matches!(&*decided(&body), Type::Abstract { .. }))
+        {
+            return apply(m);
+        }
+        if m.try_sub(apply)? {
+            return Ok(());
+        }
+    }
+    m.unfolded(env, sub, sup)
+}
+
+/// Shared variance fast path for `(Type::Ref(ra), Type::Ref(rb))` (`sub <= sup`).
+/// Returns `Ok(Some(()))` if handled, `Ok(None)` to fall back to unfolding.
+pub(crate) fn unfolded_variance<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    ra: &TypeRef,
+    rb: &TypeRef,
+    deriving: bool,
+    check_ref_bounds: bool,
+) -> SubResult<Option<()>> {
+    if ra.params.len() != rb.params.len() {
+        return Ok(None);
+    }
+    // A parameter at ⊥ is met by what the name stands for (D50).
+    if ra.params.iter().any(|p| matches!(&*decided(p), Type::Bottom)) {
+        return Ok(None);
+    }
+    let Some((da, db)) = ra.resolve_peek(env).zip(rb.resolve_peek(env)) else {
+        return Ok(None);
+    };
+    let same_def = da.def_key() == db.def_key();
+    if !same_def && !variance::bodies_embed(env, &da, &db) {
+        return Ok(None);
+    }
+    let check_bounds = || -> SubResult<Option<()>> {
+        if !check_ref_bounds {
+            return Ok(Some(()));
+        }
+        let ok = match same_def {
+            true => rb.hold_bounds_with(ra, env, false)?,
+            false => {
+                rb.hold_bounds_of(env, &db, false)?
+                    && ra.hold_bounds_of(env, &da, false)?
+            }
+        };
+        match ok {
+            true => Ok(Some(())),
+            false => Err(SubErr::Mismatch),
+        }
+    };
+    if let Some(meets) = variance::meets(env, &da) {
+        let pairs = || ra.params.iter().zip(rb.params.iter()).zip(meets.iter());
+        let by_argument = |mt: &variance::Meets| !mt.walk() || (deriving && mt.asks());
+        if pairs().all(|((x, y), mt)| by_argument(mt) || strictly_identical(x, y)) {
+            for ((x, y), mt) in pairs().filter(|(_, mt)| by_argument(mt)) {
+                let co = mt.holds() || mt.holds_swapped();
+                let contra = mt.held() || mt.held_swapped();
+                if check_ref_bounds {
+                    match (co, contra) {
+                        (true, true) => m.equal(env, x, y)?,
+                        (true, false) => m.sub(env, x, y)?,
+                        (false, true) => m.sub(env, y, x)?,
+                        (false, false) => (),
+                    }
+                } else if !same_def && mt.held_swapped() {
+                    m.sub(env, y, x)?;
+                    if co {
+                        m.sub(env, x, y)?;
+                    }
+                } else {
+                    if co {
+                        m.sub(env, x, y)?;
+                    }
+                    if contra {
+                        m.sub(env, y, x)?;
+                    }
+                }
+            }
+            return check_bounds();
+        }
+    }
+    if check_ref_bounds {
+        let same = m.try_sub(|m| {
+            for (x, y) in ra.params.iter().zip(rb.params.iter()) {
+                m.equal(env, x, y)?;
+            }
+            Ok(())
+        })?;
+        if same {
+            return check_bounds();
+        }
+    }
+    Ok(None)
+}
+
+/// Unified function subtyping (`f <= g`, i.e. `f` can be used wherever `g` is
+/// expected).
+pub(crate) fn relate_fn_core<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    f: &FnType,
+    g: &FnType,
+    policy: FnPolicy<'_>,
+) -> SubResult {
+    let positional = |ft: &FnType| -> SmallVec<[Type; 4]> {
+        ft.args
+            .iter()
+            .filter(|a| matches!(a.kind, FnArgKind::Positional { .. }))
+            .map(|a| a.typ.clone())
+            .collect()
+    };
+    let labeled = |ft: &FnType| -> SmallVec<[(ArcStr, FnArgType); 4]> {
+        ft.args.iter().filter_map(|a| a.label().map(|n| (n.clone(), a.clone()))).collect()
+    };
+    let (fp, gp) = (positional(f), positional(g));
+    let signature = matches!(policy, FnPolicy::Solving { signature: true, .. });
+    let rest = match (&f.vargs, &g.vargs) {
+        (Some(fv), None) if signature => Some(fv),
+        (Some(fv), Some(gv)) => {
+            m.sub(env, gv, fv)?;
+            None
+        }
+        (None, None) => None,
+        (Some(_), None) => match policy {
+            FnPolicy::Decided => return Err(SubErr::Mismatch),
+            FnPolicy::Solving { .. } => {
+                return Err(SubErr::Message(anyhow!(
+                    "type mismatch: a variadic function where one of {} arguments is \
+                     wanted",
+                    gp.len()
+                )));
+            }
+        },
+        (None, Some(_)) => match policy {
+            FnPolicy::Decided => return Err(SubErr::Mismatch),
+            FnPolicy::Solving { .. } => {
+                return Err(SubErr::Message(anyhow!(
+                    "type mismatch: a function of {} arguments where a variadic one is \
+                     wanted",
+                    fp.len()
+                )));
+            }
+        },
+    };
+    if fp.len() > gp.len() || (fp.len() < gp.len() && rest.is_none()) {
+        return match policy {
+            FnPolicy::Decided => Err(SubErr::Mismatch),
+            FnPolicy::Solving { .. } => Err(SubErr::Message(anyhow!(
+                "type mismatch: a function of {} arguments where one of {} is wanted",
+                fp.len(),
+                gp.len()
+            ))),
+        };
+    }
+    for (i, ga) in gp.iter().enumerate() {
+        match (fp.get(i), rest) {
+            (Some(fa), _) => {
+                m.sub(env, ga, fa).map_err(|e| m.enrich_param_err(env, fa, ga, e))?;
+            }
+            (None, Some(fv)) => m.sub(env, ga, fv)?,
+            (None, None) => (),
+        }
+    }
+    let (fl, gl) = (labeled(f), labeled(g));
+    match policy {
+        FnPolicy::Decided => {
+            for (name, ga) in gl.iter() {
+                let Some((_, fa)) = fl.iter().find(|(n, _)| n == name) else {
+                    return Err(SubErr::Mismatch);
+                };
+                if ga.kind.has_default() && !fa.kind.has_default() {
+                    return Err(SubErr::Mismatch);
+                }
+                if let (Some(fd), Some(gd)) = (fa.kind.default(), ga.kind.default()) {
+                    m.sub(env, fd.of(&fa.typ), gd.of(&ga.typ))?;
+                }
+                m.sub(env, &ga.typ, &fa.typ)?;
+            }
+            if fl.iter().any(|(n, _)| !gl.iter().any(|(k, _)| k == n)) {
+                return Err(SubErr::Mismatch);
+            }
+        }
+        FnPolicy::Solving { signature, decl_sig, deriving, leaves } => {
+            for (name, fa) in fl.iter().filter(|(_, a)| a.kind.has_default()) {
+                match gl.iter().find(|(n, _)| n == name) {
+                    Some((_, ga)) if !ga.kind.has_default() => (),
+                    Some((_, ga)) if signature => {
+                        if leaves.contains(name) {
+                            m.omitted(env, name, fa)?;
+                            if let (Some(given), Some(wanted)) =
+                                (fa.kind.own_default(), ga.kind.default())
+                            {
+                                let (given, wanted) =
+                                    (given.clone(), wanted.of(&ga.typ).clone());
+                                m.sub(env, &given, &wanted)?;
+                            }
+                        }
+                    }
+                    None if signature => m.omitted(env, name, fa)?,
+                    Some((_, ga)) if decl_sig => {
+                        if let (Some(given), Some(wanted)) =
+                            (fa.kind.default(), ga.kind.default())
+                        {
+                            let (given, wanted) =
+                                (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
+                            m.sub(env, &given, &wanted).map_err(|e| {
+                                let ae = match e {
+                                    SubErr::Error(ae) | SubErr::Message(ae) => ae,
+                                    SubErr::MismatchAt(pair) => {
+                                        super::mismatch::TypeMismatch::noting(
+                                            env, &pair.1, &pair.0,
+                                        )
+                                    }
+                                    SubErr::Mismatch => {
+                                        super::mismatch::TypeMismatch::noting(
+                                            env, &wanted, &given,
+                                        )
+                                    }
+                                };
+                                SubErr::Error(Told::over(
+                                    ae,
+                                    &format!(
+                                        "the default of #{name} does not fit `?#{name}: \
+                                         {wanted}`: write the default's type in the \
+                                         declared type (`?#{name}: {wanted} = {given}`)",
+                                        given = super::bounds::written_type(&given)
+                                    ),
+                                ))
+                            })?;
+                        }
+                    }
+                    Some((_, ga)) if deriving => {
+                        if let (Some(given), Some(wanted)) =
+                            (fa.kind.default(), ga.kind.default())
+                        {
+                            let (given, wanted) =
+                                (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
+                            m.sub(env, &given, &wanted)?;
+                        }
+                    }
+                    Some(_) => {
+                        return Err(anyhow!(
+                            "a function with defaulted label ?#{name} cannot be \
+                             passed through a function type with optional ?#{name}: \
+                             defaults are only allowed on direct calls (wrap the call \
+                             in a lambda)"
+                        )
+                        .into());
+                    }
+                    None => {
+                        return Err(anyhow!(
+                            "a function with defaulted label ?#{name} cannot be \
+                             passed where #{name} is omitted: defaults are only allowed \
+                             on direct calls (wrap the call in a lambda)"
+                        )
+                        .into());
+                    }
+                }
+            }
+            for (name, ga) in gl.iter() {
+                match fl.iter().find(|(n, _)| n == name) {
+                    Some((_, fa)) if ga.kind.has_default() && !fa.kind.has_default() => {
+                        return Err(SubErr::Message(anyhow!(
+                            "type mismatch: #{name} is required"
+                        )));
+                    }
+                    Some((_, fa)) => m.sub(env, &ga.typ, &fa.typ)?,
+                    None => {
+                        return Err(SubErr::Message(anyhow!(
+                            "type mismatch: no argument #{name}"
+                        )));
+                    }
+                }
+            }
+            if let Some((name, _)) = fl
+                .iter()
+                .find(|(n, a)| !a.kind.has_default() && !gl.iter().any(|(k, _)| k == n))
+            {
+                return Err(SubErr::Message(anyhow!(
+                    "type mismatch: #{name} is required"
+                )));
+            }
+        }
+    }
+    m.sub(env, &f.rtype, &g.rtype)?;
+    m.sub(env, &f.throws, &g.throws)
+}
+
+/// [`holds`] of two function types: whether `sub <= sup`.
+pub fn holds_fn(env: &Env, sup: &FnType, sub: &FnType) -> Result<bool> {
+    Decided::new(env).check_fn(sub, sup)
+}
+
+/// [`holds`] over a fixed signature's variables: one meets a predicate
+/// only where its own bounds imply it.
+pub fn holds_sealed(env: &Env, sup: &Type, sub: &Type) -> Result<bool> {
+    let mut d = Decided::new(env);
+    d.sealed = true;
+    d.check(sub, sup)
+}
+
+/// `t`'s structural identity, its cells by their own: two types with one
+/// identity are one type. Uses a single local memo map without allocating a
+/// full [`Decided`] state.
+pub(crate) fn identity(env: &Env, t: &Type) -> u128 {
+    let mut memo: LPooled<AHashMap<usize, Side>> = LPooled::take();
+    type_ident(env, t, &mut memo)
+}
+
+/// Whether every value of `sub` is a value of `sup` (`sub <= sup`).
+pub fn holds(env: &Env, sup: &Type, sub: &Type) -> Result<bool> {
+    Decided::new(env).check(sub, sup)
+}
+
+/// One side of a pair of names: a type's structural identity.
+type Side = u128;
+
+fn hash_type_node(env: &Env, t: &Type, parts: &[Side]) -> Side {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut id: Side = 0;
+    for seed in [0x5157_u64, 0x9e37_79b9] {
+        let mut h = ahash::RandomState::with_seeds(seed, 1, 2, 3).build_hasher();
+        std::mem::discriminant(t).hash(&mut h);
+        match t {
+            Type::TVar(tv) => tv.cell_addr().hash(&mut h),
+            Type::Primitive(p) => p.bits().hash(&mut h),
+            Type::Bound(b) => b.hash(&mut h),
+            Type::Ref(r) => match r.peek_target(env) {
+                super::Peeked::Def(d) => (0u8, d.def_key()).hash(&mut h),
+                super::Peeked::Trait(tid) => (1u8, tid).hash(&mut h),
+                super::Peeked::Dead(id) => (2u8, id).hash(&mut h),
+                super::Peeked::Unresolved => (3u8, &r.scope, &r.name).hash(&mut h),
+            },
+            Type::Abstract { id, .. } => id.hash(&mut h),
+            Type::Struct(fs) => fs.iter().for_each(|(n, _, _)| n.hash(&mut h)),
+            Type::Variant(tag, _, _) => tag.hash(&mut h),
+            Type::ByRef(m, _) => matches!(m, Mutability::Mut).hash(&mut h),
+            Type::Fn(f) => {
+                for a in f.args.iter() {
+                    a.kind.name().hash(&mut h);
+                    let def_tag: u8 = match a.kind.default() {
+                        None => 0,
+                        Some(DefaultType::Param) => 1,
+                        Some(DefaultType::Of(_)) => 2,
+                    };
+                    def_tag.hash(&mut h);
+                    a.is_positional().hash(&mut h);
+                }
+                f.vargs.is_some().hash(&mut h);
+                if !f.quantifiers.is_empty() || !f.constraint_view().is_empty() {
+                    node_addr(t).hash(&mut h);
+                }
+            }
+            _ => (),
+        }
+        parts.hash(&mut h);
+        id = (id << 64) | h.finish() as u128;
+    }
+    id
+}
+
+fn collect_ident_parts(
+    t: &Type,
+    mut f: impl FnMut(&Type) -> Side,
+) -> SmallVec<[Side; 8]> {
+    let mut parts: SmallVec<[Side; 8]> = SmallVec::new();
+    match t {
+        Type::Ref(r) => r.params.iter().for_each(|p| parts.push(f(p))),
+        Type::App(c, x) => {
+            parts.push(f(c));
+            parts.push(f(x));
+        }
+        Type::Fn(ft) => {
+            for a in ft.args.iter() {
+                parts.push(f(&a.typ));
+                if let Some(d) = a.kind.own_default() {
+                    parts.push(f(d));
+                }
+            }
+            if let Some(v) = &ft.vargs {
+                parts.push(f(v));
+            }
+            parts.push(f(&ft.rtype));
+            parts.push(f(&ft.throws));
+        }
+        Type::Map(m) => {
+            parts.push(f(&m.key));
+            parts.push(f(&m.value));
+        }
+        t => t.for_each_child(&mut |c| parts.push(f(c))),
+    }
+    parts
+}
+
+fn type_ident(env: &Env, t: &Type, memo: &mut AHashMap<usize, Side>) -> Side {
+    let t = decided(t);
+    let t = &*t;
+    let addr = node_addr(t);
+    if let Some(&id) = addr.and_then(|a| memo.get(&a)) {
+        return id;
+    }
+    let parts =
+        ensure_sufficient(|| collect_ident_parts(t, |c| type_ident(env, c, memo)));
+    let id = hash_type_node(env, t, &parts);
+    if let Some(a) = addr {
+        memo.insert(a, id);
+    }
+    id
+}
+
+/// What a failed alternative takes back ([`Decided::try_sub`]).
+enum Undo {
+    Memo((usize, usize, bool, usize)),
+    Name((Side, Side, bool, usize)),
+    CellPair((usize, usize, bool, usize)),
+    Inst(usize),
+}
+
+const NONE: usize = usize::MAX;
+const REFUSED: usize = usize::MAX - 1;
+
+struct Decided<'e> {
+    env: &'e Env,
+    /// Completed `(sub_id, sup_id, invariant, inst_ver)` name pairs.
+    names: LPooled<AHashMap<(Side, Side, bool, usize), usize>>,
+    /// Active coinductive `(sub_id, sup_id, invariant)` assumptions.
+    active_names: LPooled<AHashMap<(Side, Side, bool), usize>>,
+    /// Completed `(sub_cell, sup_cell, invariant, inst_ver)` cell pairs.
+    cell_pairs: LPooled<AHashMap<(usize, usize, bool, usize), usize>>,
+    /// Active coinductive `(sub_cell, sup_cell, invariant)` cell-pair assumptions.
+    active_cell_pairs: LPooled<AHashMap<(usize, usize, bool), usize>>,
+    /// Active `(open_sup_cell, sub_ident, invariant, depth)` walks.
+    open_through: SmallVec<[(usize, Side, bool, usize); 8]>,
+    /// Active rigid cells whose bounds are being expanded.
+    through: SmallVec<[usize; 8]>,
+    /// Open quantifiers of `sup` in `relate_fn`, with function nesting depth.
+    skolems: SmallVec<[(usize, u32); 4]>,
+    fn_depth: u32,
+    idents: LPooled<AHashMap<(usize, usize), Side>>,
+    /// Memoized `(sub_addr, sup_addr, invariant, inst_ver) -> (holds, relied)`.
+    memo: LPooled<AHashMap<(usize, usize, bool, usize), (bool, usize)>>,
+    keep: LPooled<Vec<Type>>,
+    trail: LPooled<Vec<Undo>>,
+    /// Local instantiation of `sub`'s own quantifiers in `relate_fn`.
+    inst: LPooled<AHashMap<usize, (u32, Option<Type>)>>,
+    inst_ver: usize,
+    inst_epoch: usize,
+    depth: usize,
+    relied: usize,
+    invariant: bool,
+    sealed: bool,
+    expansions: LPooled<AHashMap<Side, Option<Type>>>,
+    steps: LPooled<AHashMap<(Option<TypeDefId>, Option<TypeDefId>), usize>>,
+    set_index: Option<(
+        LPooled<AHashSet<(usize, usize)>>,
+        LPooled<AHashMap<(usize, usize, Side), usize>>,
+    )>,
+}
+
+/// `t` with the bindings of its top cells followed.
+pub(crate) fn decided(t: &Type) -> Cow<'_, Type> {
+    let Type::TVar(tv) = t else { return Cow::Borrowed(t) };
+    let Some(mut b) = tv.binding() else { return Cow::Borrowed(t) };
+    loop {
+        match &b {
+            Type::TVar(tv) => match tv.binding() {
+                Some(next) => b = next,
+                None => return Cow::Owned(b),
+            },
+            _ => return Cow::Owned(b),
+        }
+    }
+}
+
+fn container_parts(t: &Type) -> Option<SmallVec<[Type; 8]>> {
+    match t {
+        Type::Tuple(ts) | Type::Variant(_, ts, _) => Some(ts.iter().cloned().collect()),
+        Type::Error(t) | Type::ByRef(Mutability::Shared, t) => {
+            Some(smallvec::smallvec![(**t).clone()])
+        }
+        Type::Struct(fs) => Some(fs.iter().map(|(_, t, _)| t.clone()).collect()),
+        _ => None,
+    }
+}
+
+fn rebuild_container(template: &Type, mut fields: SmallVec<[Type; 8]>) -> Type {
+    match template {
+        Type::Tuple(_) => Type::Tuple(GcSlice::from_iter(fields)),
+        Type::Variant(tag, _, at) => {
+            Type::Variant(tag.clone(), GcSlice::from_iter(fields), *at)
+        }
+        Type::Error(_) => Type::Error(Gc::new(fields.swap_remove(0))),
+        Type::ByRef(Mutability::Shared, _) => {
+            Type::ByRef(Mutability::Shared, Gc::new(fields.swap_remove(0)))
+        }
+        Type::Struct(fs) => Type::Struct(GcSlice::from_iter(
+            fs.iter().zip(fields).map(|((n, _, at), t)| (n.clone(), t, *at)),
+        )),
+        _ => unreachable!(),
+    }
+}
+
+fn same_head_parts(template: &Type, candidate: &Type) -> Option<SmallVec<[Type; 8]>> {
+    match (template, candidate) {
+        (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => {
+            Some(ys.iter().cloned().collect())
+        }
+        (Type::Variant(t0, xs, _), Type::Variant(t1, ys, _))
+            if t0 == t1 && xs.len() == ys.len() =>
+        {
+            Some(ys.iter().cloned().collect())
+        }
+        (Type::Error(_), Type::Error(y))
+        | (Type::ByRef(Mutability::Shared, _), Type::ByRef(Mutability::Shared, y)) => {
+            Some(smallvec::smallvec![(**y).clone()])
+        }
+        (Type::Struct(xs), Type::Struct(ys))
+            if xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|(f, g)| f.0 == g.0) =>
+        {
+            Some(ys.iter().map(|(_, t, _)| t.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+enum CellKind {
+    Made,
+    Rigid,
+    Open,
+}
+
+impl<'e> Decided<'e> {
+    fn new(env: &'e Env) -> Self {
+        Self {
+            env,
+            names: LPooled::take(),
+            active_names: LPooled::take(),
+            cell_pairs: LPooled::take(),
+            active_cell_pairs: LPooled::take(),
+            open_through: SmallVec::new(),
+            through: SmallVec::new(),
+            skolems: SmallVec::new(),
+            fn_depth: 0,
+            memo: LPooled::take(),
+            trail: LPooled::take(),
+            inst: LPooled::take(),
+            inst_ver: 0,
+            inst_epoch: 0,
+            depth: 0,
+            relied: NONE,
+            invariant: false,
+            sealed: false,
+            expansions: LPooled::take(),
+            idents: LPooled::take(),
+            keep: LPooled::take(),
+            steps: LPooled::take(),
+            set_index: None,
+        }
+    }
+
+    fn check(&mut self, sub: &Type, sup: &Type) -> Result<bool> {
+        match self.sub(self.env, sub, sup) {
+            Ok(()) => Ok(true),
+            Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                Ok(false)
+            }
+            Err(SubErr::Error(e)) => Err(e),
+        }
+    }
+
+    fn check_fn(&mut self, sub: &FnType, sup: &FnType) -> Result<bool> {
+        match self.relate_fn(self.env, sub, sup) {
+            Ok(()) => Ok(true),
+            Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                Ok(false)
+            }
+            Err(SubErr::Error(e)) => Err(e),
+        }
+    }
+
+    fn pin(&mut self, t: Type) -> Type {
+        self.keep.push(t.clone());
+        t
+    }
+
+    fn bump_inst(&mut self) {
+        if self.inst.is_empty() && self.skolems.is_empty() {
+            self.inst_ver = 0;
+        } else {
+            self.inst_epoch += 1;
+            self.inst_ver = self.inst_epoch;
+        }
+    }
+
+    fn decided_inst<'a>(&self, t: &'a Type) -> Cow<'a, Type> {
+        let mut cur = decided(t);
+        if self.inst.is_empty() {
+            return cur;
+        }
+        loop {
+            let Type::TVar(tv) = &*cur else { return cur };
+            let Some((_, Some(next))) = self.inst.get(&tv.cell_addr()) else {
+                return cur;
+            };
+            cur = Cow::Owned(decided(next).into_owned());
+        }
+    }
+
+    fn is_unbound_quant(&self, tv: &TVar) -> bool {
+        matches!(self.inst.get(&tv.cell_addr()), Some((_, None)))
+    }
+
+    fn occurs_or_escapes(&self, addr: usize, quant_depth: u32, t: &Type) -> bool {
+        fn go(
+            d: &Decided<'_>,
+            addr: usize,
+            quant_depth: u32,
+            t: &Type,
+            seen: &mut AddrSet,
+        ) -> ControlFlow<()> {
+            ensure_sufficient(|| {
+                let t = d.decided_inst(t);
+                let t = &*t;
+                match t {
+                    Type::TVar(tv) => {
+                        let a = tv.cell_addr();
+                        if a == addr
+                            || d.skolems
+                                .iter()
+                                .any(|&(sa, sd)| sa == a && sd > quant_depth)
+                            || matches!(
+                                d.inst.get(&a),
+                                Some(&(qd, None)) if qd > quant_depth
+                            )
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    }
+                    t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
+                        ControlFlow::Continue(())
+                    }
+                    t => t.try_for_each_child(&mut |c| go(d, addr, quant_depth, c, seen)),
+                }
+            })
+        }
+        go(self, addr, quant_depth, t, &mut LPooled::take()).is_break()
+    }
+
+    fn bind_quantifier(&mut self, addr: usize, target: &Type) -> SubResult {
+        let Some(&(quant_depth, None)) = self.inst.get(&addr) else {
+            return Err(SubErr::Mismatch);
+        };
+        if self.occurs_or_escapes(addr, quant_depth, target) {
+            return Err(SubErr::Mismatch);
+        }
+        self.inst.insert(addr, (quant_depth, Some(target.clone())));
+        self.trail.push(Undo::Inst(addr));
+        self.bump_inst();
+        Ok(())
+    }
+
+    fn subst(&self, t: &Type) -> Type {
+        fn go(d: &Decided<'_>, t: &Type) -> Option<Type> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    let cur = d.decided_inst(t);
+                    match &*cur {
+                        Type::TVar(u) if u.same_cell(tv) => None,
+                        other => Some(go(d, other).unwrap_or_else(|| other.clone())),
+                    }
+                }
+                t => t.cow_children(&mut |c| go(d, c)),
+            })
+        }
+        if self.inst.is_empty() {
+            t.clone()
+        } else {
+            go(self, t).unwrap_or_else(|| t.clone())
+        }
+    }
+
+    fn cell_kind(&self, tv: &TVar) -> CellKind {
+        if tv.is_rigid() {
+            CellKind::Rigid
+        } else if super::bounds::made(&Type::TVar(tv.clone())) {
+            match self.invariant {
+                true => CellKind::Rigid,
+                false => CellKind::Made,
+            }
+        } else {
+            CellKind::Open
+        }
+    }
+
+    fn ident(&mut self, t: &Type) -> Side {
+        let t = self.decided_inst(t);
+        let t = &*t;
+        let addr = node_addr(t);
+        if let Some(&id) = addr.and_then(|a| self.idents.get(&(a, self.inst_ver))) {
+            return id;
+        }
+        let parts = ensure_sufficient(|| collect_ident_parts(t, |c| self.ident(c)));
+        let id = hash_type_node(self.env, t, &parts);
+        if let Some(a) = addr {
+            self.idents.insert((a, self.inst_ver), id);
+        }
+        id
+    }
+
+    fn expand(&mut self, t: &Type) -> Result<Option<Type>> {
+        if !matches!(t, Type::Ref(_)) {
+            return Ok(Some(t.clone()));
+        }
+        if !self.inst.is_empty() {
+            let e = t.lookup_ref_with(self.env, false)?;
+            return Ok(e.map(|e| self.pin(e)));
+        }
+        let key = self.ident(t);
+        if let Some(e) = self.expansions.get(&key) {
+            return Ok(e.clone());
+        }
+        let e = t.lookup_ref_with(self.env, false)?;
+        self.expansions.insert(key, e.clone());
+        Ok(e)
+    }
+
+    fn attempt(&mut self, sub: &Type, sup: &Type) -> SubResult<bool> {
+        let env = self.env;
+        self.try_sub(|d| d.sub(env, sub, sup))
+    }
+
+    /// Container distribution over a union: `[(`A, `C), (`B, `C)]` holds
+    /// `([`A, `B], `C)`.
+    fn distributed(&mut self, sub: &Type, ms: &[Type]) -> SubResult<bool> {
+        const MOST: usize = 256;
+        self.try_sub(|d| {
+            let mut budget = MOST - 1;
+            if d.distributed_step(sub, ms, &mut budget)? {
+                Ok(())
+            } else {
+                Err(SubErr::Mismatch)
+            }
+        })
+    }
+
+    fn distributed_step(
+        &mut self,
+        sub: &Type,
+        ms: &[Type],
+        budget: &mut usize,
+    ) -> SubResult<bool> {
+        let Some(fields) = container_parts(sub) else { return Ok(false) };
+        let k = fields.len();
+        if k == 0 {
+            return Ok(false);
+        }
+        let (heads, has_other) = self.matching_heads(ms, sub)?;
+        if heads.len() <= 1 && !has_other {
+            return Ok(false);
+        }
+        if k == 1 {
+            let mut projected: SmallVec<[(Side, Type); 8]> = SmallVec::new();
+            for m in heads.iter() {
+                let id = self.ident(&m[0]);
+                if !projected.iter().any(|(x, _)| *x == id) {
+                    projected.push((id, m[0].clone()));
+                }
+            }
+            if projected.len() >= 2 {
+                projected.sort_unstable_by_key(|(id, _)| *id);
+                let proj =
+                    Type::Set(GcSlice::from_iter(projected.into_iter().map(|(_, t)| t)));
+                self.keep.push(proj.clone());
+                if self.attempt(&fields[0], &proj)? {
+                    return Ok(true);
+                }
+            }
+            if !has_other {
+                return Ok(false);
+            }
+        } else if !heads.is_empty() {
+            let mut holds_part: SmallVec<[SmallVec<[bool; 8]>; 8]> = SmallVec::new();
+            if self.inst.is_empty() {
+                for m in heads.iter() {
+                    let mut row: SmallVec<[bool; 8]> = SmallVec::with_capacity(k);
+                    for p in 0..k {
+                        row.push(self.attempt(&fields[p], &m[p])?);
+                    }
+                    holds_part.push(row);
+                }
+            }
+            for i in 0..k {
+                let env = self.env;
+                let ok = self.try_sub(|d| {
+                    let mut projected: SmallVec<[(Side, Type); 8]> = SmallVec::new();
+                    for (mi, m) in heads.iter().enumerate() {
+                        let others_hold = if !holds_part.is_empty() {
+                            (0..k).all(|p| p == i || holds_part[mi][p])
+                        } else {
+                            let mut all = true;
+                            for p in 0..k {
+                                if p != i && !d.attempt(&fields[p], &m[p])? {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            all
+                        };
+                        if others_hold {
+                            let id = d.ident(&m[i]);
+                            if !projected.iter().any(|(x, _)| *x == id) {
+                                projected.push((id, m[i].clone()));
+                            }
+                        }
+                    }
+                    if projected.len() < 2 {
+                        return Err(SubErr::Mismatch);
+                    }
+                    projected.sort_unstable_by_key(|(id, _)| *id);
+                    let proj = Type::Set(GcSlice::from_iter(
+                        projected.into_iter().map(|(_, t)| t),
+                    ));
+                    d.keep.push(proj.clone());
+                    d.sub(env, &fields[i], &proj)
+                })?;
+                if ok {
+                    return Ok(true);
+                }
+            }
+            let skip = |i: usize| -> bool {
+                !has_other
+                    && !holds_part.is_empty()
+                    && holds_part.iter().all(|row| row[i])
+            };
+            let Some((coord, alts)) = self.pick_split(&fields, &skip)? else {
+                return Ok(false);
+            };
+            return self.split_coord(sub, ms, &fields, coord, alts, budget);
+        }
+        let Some((coord, alts)) = self.pick_split(&fields, &|_| false)? else {
+            return Ok(false);
+        };
+        self.split_coord(sub, ms, &fields, coord, alts, budget)
+    }
+
+    fn matching_heads(
+        &mut self,
+        ms: &[Type],
+        sub: &Type,
+    ) -> Result<(SmallVec<[SmallVec<[Type; 8]>; 8]>, bool)> {
+        let mut heads: SmallVec<[SmallVec<[Type; 8]>; 8]> = SmallVec::new();
+        let mut has_other = false;
+        let mut seen_refs: LPooled<AHashSet<Side>> = LPooled::take();
+        let mut stack: SmallVec<[Type; 8]> = ms.iter().rev().cloned().collect();
+        while let Some(m) = stack.pop() {
+            let m = self.decided_inst(&m).into_owned();
+            match &m {
+                Type::Set(inner) => stack.extend(inner.iter().rev().cloned()),
+                Type::App(c, x) => {
+                    if let Some(filled) = Type::app_filled(c, x) {
+                        let filled = self.pin(filled);
+                        stack.push(filled);
+                    } else if let Some(parts) = same_head_parts(sub, &m) {
+                        heads.push(parts);
+                    }
+                }
+                Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
+                    let id = self.ident(&m);
+                    if seen_refs.insert(id)
+                        && let Some(exp) = self.expand(&m)?
+                    {
+                        stack.push(exp);
+                    }
+                }
+                Type::Bound(_) | Type::Ref(_) => has_other = true,
+                Type::TVar(tv) if matches!(self.cell_kind(tv), CellKind::Open) => {
+                    has_other = true;
+                }
+                other => {
+                    if let Some(parts) = same_head_parts(sub, other) {
+                        heads.push(parts);
+                    }
+                }
+            }
+        }
+        Ok((heads, has_other))
+    }
+
+    fn pick_split(
+        &mut self,
+        fields: &[Type],
+        skip: &dyn Fn(usize) -> bool,
+    ) -> Result<Option<(usize, SmallVec<[Type; 4]>)>> {
+        for (by_bound, deep) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut best: Option<(usize, SmallVec<[Type; 4]>)> = None;
+            for (i, f) in fields.iter().enumerate() {
+                if skip(i) {
+                    continue;
+                }
+                let a = self.alternatives_at(f, by_bound, deep, 0)?;
+                if a.len() > 1
+                    && best.as_ref().is_none_or(|(_, prev)| a.len() < prev.len())
+                {
+                    best = Some((i, a));
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+        }
+        Ok(None)
+    }
+
+    fn split_coord(
+        &mut self,
+        sub: &Type,
+        ms: &[Type],
+        fields: &[Type],
+        coord: usize,
+        alts: SmallVec<[Type; 4]>,
+        budget: &mut usize,
+    ) -> SubResult<bool> {
+        if alts.len() - 1 > *budget {
+            return Ok(false);
+        }
+        *budget -= alts.len() - 1;
+        for alt in alts {
+            let mut chosen: SmallVec<[Type; 8]> = fields.iter().cloned().collect();
+            chosen[coord] = alt;
+            let one = rebuild_container(sub, chosen);
+            self.keep.push(one.clone());
+            let mut held = false;
+            for m in ms.iter() {
+                if self.attempt(&one, m)? {
+                    held = true;
+                    break;
+                }
+            }
+            if !held && !self.distributed_step(&one, ms, budget)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn alternatives_at(
+        &mut self,
+        t: &Type,
+        by_bound: bool,
+        deep: bool,
+        depth: u8,
+    ) -> Result<SmallVec<[Type; 4]>> {
+        const MAX_ALT_DEPTH: u8 = 16;
+        let mut t = self.decided_inst(t).into_owned();
+        if let Type::App(c, x) = &t
+            && let Some(filled) = Type::app_filled(c, x)
+        {
+            t = self.pin(filled);
+        }
+        if by_bound
+            && let Type::TVar(v) = &t
+            && v.is_rigid()
+            && !self.through.contains(&v.cell_addr())
+            && let [bound] = &v
+                .cell_above()
+                .into_iter()
+                .filter(|c| !matches!(c, Type::Bound(_)))
+                .collect::<SmallVec<[Type; 2]>>()[..]
+            && !bound.has_free()
+        {
+            let addr = v.cell_addr();
+            self.through.push(addr);
+            let res = self.alternatives_at(bound, false, deep, depth);
+            self.through.pop();
+            return res;
+        }
+        let t = match &t {
+            Type::Ref(r) if self.env.trait_of_ref(r).is_none() => {
+                self.expand(&t)?.unwrap_or(t)
+            }
+            _ => t,
+        };
+        match &t {
+            Type::Set(ms) if ms.len() > 1 => {
+                Ok(ms.iter().map(|m| self.decided_inst(m).into_owned()).collect())
+            }
+            Type::Set(ms) if ms.len() == 1 && depth < MAX_ALT_DEPTH => {
+                self.alternatives_at(&ms[0], by_bound, deep, depth + 1)
+            }
+            Type::Primitive(p) if p.len() > 1 => {
+                Ok(p.iter().map(|bit| Type::Primitive(bit.into())).collect())
+            }
+            _ if deep && depth < MAX_ALT_DEPTH => {
+                if let Some(parts) = container_parts(&t) {
+                    for (j, p) in parts.iter().enumerate() {
+                        let sub = self.alternatives_at(p, by_bound, true, depth + 1)?;
+                        if sub.len() > 1 {
+                            let mut out: SmallVec<[Type; 4]> =
+                                SmallVec::with_capacity(sub.len());
+                            for s in sub {
+                                let mut chosen = parts.clone();
+                                chosen[j] = s;
+                                out.push(rebuild_container(&t, chosen));
+                            }
+                            return Ok(out);
+                        }
+                    }
+                }
+                Ok(smallvec::smallvec![t])
+            }
+            _ => Ok(smallvec::smallvec![t]),
+        }
+    }
+
+    fn relate_cell_pair(&mut self, sub_tv: &TVar, sup_tv: &TVar) -> SubResult {
+        let active_key = (sub_tv.cell_addr(), sup_tv.cell_addr(), self.invariant);
+        if let Some(&d) = self.active_cell_pairs.get(&active_key) {
+            self.relied = self.relied.min(d);
+            return Ok(());
+        }
+        let entry_ver = self.inst_ver;
+        let key = (active_key.0, active_key.1, active_key.2, entry_ver);
+        match self.cell_pairs.get(&key) {
+            Some(&REFUSED) => return Err(SubErr::Mismatch),
+            Some(&d) => {
+                self.relied = self.relied.min(d);
+                return Ok(());
+            }
+            None => (),
+        }
+        let depth = self.depth;
+        self.active_cell_pairs.insert(active_key, depth);
+        let before = std::mem::replace(&mut self.relied, NONE);
+        let env = self.env;
+        let res = (|| -> SubResult {
+            let (lower, upper) = (sub_tv.cell_lower(), sub_tv.cell_above());
+            for c in sup_tv.cell_above().iter() {
+                for l in lower.iter() {
+                    self.sub(env, l, c)?;
+                }
+                if !upper.is_empty() {
+                    let mut held = false;
+                    for u in upper.iter() {
+                        if self.attempt(u, c)? {
+                            held = true;
+                            break;
+                        }
+                    }
+                    if !held {
+                        return Err(SubErr::Mismatch);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.active_cell_pairs.remove(&active_key);
+        let relied = match self.relied {
+            d if d >= depth => NONE,
+            d => d,
+        };
+        self.relied = before.min(relied);
+        if self.inst_ver == entry_ver {
+            match &res {
+                Ok(()) => {
+                    self.cell_pairs.insert(key, relied);
+                    if relied != NONE {
+                        self.trail.push(Undo::CellPair(key));
+                    }
+                }
+                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                    self.cell_pairs.insert(key, REFUSED);
+                }
+                Err(SubErr::Error(_)) => (),
+            }
+        }
+        res
+    }
+
+    fn rollback(&mut self, mark: usize, saved_relied: usize) {
+        self.relied = saved_relied;
+        let mut undone_inst = false;
+        for undo in self.trail.drain(mark..).rev() {
+            match undo {
+                Undo::Memo(k) => {
+                    if self.memo.get(&k).is_some_and(|(r, _)| *r) {
+                        self.memo.remove(&k);
+                    }
+                }
+                Undo::Name(n) => {
+                    self.names.remove(&n);
+                }
+                Undo::CellPair(k) => {
+                    self.cell_pairs.remove(&k);
+                }
+                Undo::Inst(addr) => {
+                    if let Some((_, slot)) = self.inst.get_mut(&addr) {
+                        *slot = None;
+                        undone_inst = true;
+                    }
+                }
+            }
+        }
+        if undone_inst {
+            self.bump_inst();
+        }
+    }
+
+    fn relate_fn_body(
+        &mut self,
+        f_sub: &FnType,
+        f_sup: &FnType,
+        own: &[(TVar, usize)],
+    ) -> SubResult {
+        let env = self.env;
+        relate_fn_core(self, env, f_sub, f_sup, FnPolicy::Decided)?;
+        if !own.is_empty() {
+            let mut checked: SmallVec<[bool; 4]> = smallvec::smallvec![false; own.len()];
+            loop {
+                let mut progress = false;
+                for (idx, (q, addr)) in own.iter().enumerate() {
+                    if checked[idx] {
+                        continue;
+                    }
+                    let Some((_, Some(target))) = self.inst.get(addr).cloned() else {
+                        continue;
+                    };
+                    checked[idx] = true;
+                    progress = true;
+                    for c in q.cell_above().iter() {
+                        self.sub(env, &target, c)?;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SubMode for Decided<'_> {
+    fn prepare(&mut self, _env: &Env, t: &Type) -> SubResult<Type> {
+        let cur = self.decided_inst(t).into_owned();
+        if let Type::App(c, x) = &cur
+            && let Some(filled) = Type::app_filled(c, x)
+        {
+            return Ok(self.pin(filled));
+        }
+        Ok(cur)
+    }
+
+    fn sub(&mut self, env: &Env, sub: &Type, sup: &Type) -> SubResult {
+        ensure_sufficient(|| {
+            let (sub, sup) = (self.decided_inst(sub), self.decided_inst(sup));
+            let (sub, sup) = (&*sub, &*sup);
+            let entry_ver = self.inst_ver;
+            let key = node_addr(sub)
+                .zip(node_addr(sup))
+                .map(|(x, y)| (x, y, self.invariant, entry_ver));
+            if let Some(k) = key {
+                if k.0 == k.1 && !matches!(sup, Type::Ref(_)) {
+                    return Ok(());
+                }
+                if !matches!(sup, Type::Ref(_)) && self.ident(sub) == self.ident(sup) {
+                    return Ok(());
+                }
+                if let Some(&(r, relied)) = self.memo.get(&k) {
+                    self.relied = self.relied.min(relied);
+                    return if r { Ok(()) } else { Err(SubErr::Mismatch) };
+                }
+            }
+            self.depth += 1;
+            let depth = self.depth;
+            let outer = std::mem::replace(&mut self.relied, NONE);
+            let r = step(self, env, sub, sup);
+            let relied = match self.relied {
+                d if d >= depth => NONE,
+                d => d,
+            };
+            self.relied = outer.min(relied);
+            self.depth -= 1;
+            if let Some(k) = key
+                && self.inst_ver == entry_ver
+            {
+                match &r {
+                    Err(
+                        SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_),
+                    ) => {
+                        self.memo.insert(k, (false, NONE));
+                    }
+                    Ok(()) => {
+                        self.memo.insert(k, (true, relied));
+                        if relied != NONE {
+                            self.trail.push(Undo::Memo(k));
+                        }
+                    }
+                    Err(SubErr::Error(_)) => (),
+                }
+            }
+            r
+        })
+    }
+
+    fn equal(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult {
+        let outer = std::mem::replace(&mut self.invariant, true);
+        let r = (|| {
+            self.sub(env, a, b)?;
+            self.sub(env, b, a)
+        })();
+        self.invariant = outer;
+        r
+    }
+
+    fn try_sub(&mut self, f: impl FnOnce(&mut Self) -> SubResult) -> SubResult<bool> {
+        let mark = self.trail.len();
+        let saved_relied = self.relied;
+        match f(self) {
+            Ok(()) => Ok(true),
+            Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                self.rollback(mark, saved_relied);
+                Ok(false)
+            }
+            Err(SubErr::Error(e)) => {
+                self.rollback(mark, saved_relied);
+                Err(SubErr::Error(e))
+            }
+        }
+    }
+
+    fn mismatch(&self, _sub: &Type, _sup: &Type) -> SubErr {
+        SubErr::Mismatch
+    }
+
+    fn handle_cells(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        sup: &Type,
+        _raw_sup: &Type,
+    ) -> SubResult<Option<()>> {
+        // Trait on `sup` runs before local quantifiers / open cells so `q <= Eq`
+        // checks `trait_holds` without binding `q := Eq`.
+        if let Type::Ref(tr) = sup
+            && env.trait_of_ref(tr).is_some()
+        {
+            return Ok(None);
+        }
+        match (sub, sup) {
+            (Type::TVar(y), Type::TVar(x))
+                if self.is_unbound_quant(x) && self.is_unbound_quant(y) =>
+            {
+                let (xa, ya) = (x.cell_addr(), y.cell_addr());
+                let dx = self.inst[&xa].0;
+                let dy = self.inst[&ya].0;
+                if dx >= dy {
+                    self.bind_quantifier(xa, sub)?;
+                } else {
+                    self.bind_quantifier(ya, sup)?;
+                }
+                Ok(Some(()))
+            }
+            (_, Type::TVar(x)) if self.is_unbound_quant(x) => {
+                self.bind_quantifier(x.cell_addr(), sub)?;
+                Ok(Some(()))
+            }
+            (Type::TVar(y), _) if self.is_unbound_quant(y) => {
+                self.bind_quantifier(y.cell_addr(), sup)?;
+                Ok(Some(()))
+            }
+            (Type::TVar(y), Type::TVar(x)) => {
+                match (self.cell_kind(y), self.cell_kind(x)) {
+                    (CellKind::Rigid, CellKind::Rigid) => Ok(None),
+                    _ => {
+                        self.relate_cell_pair(y, x)?;
+                        Ok(Some(()))
+                    }
+                }
+            }
+            (_, Type::TVar(x)) => match self.cell_kind(x) {
+                CellKind::Made => Ok(Some(())),
+                CellKind::Rigid => Ok(None),
+                CellKind::Open => {
+                    let sub_id = self.ident(sub);
+                    let key = (x.cell_addr(), sub_id, self.invariant);
+                    if let Some(&(_, _, _, d)) = self
+                        .open_through
+                        .iter()
+                        .find(|&&(a, si, inv, _)| (a, si, inv) == key)
+                    {
+                        self.relied = self.relied.min(d);
+                        return Ok(Some(()));
+                    }
+                    self.open_through.push((key.0, key.1, key.2, self.depth));
+                    let res = (|| -> SubResult {
+                        for c in x.cell_above().iter() {
+                            self.sub(env, sub, c)?;
+                        }
+                        Ok(())
+                    })();
+                    self.open_through.pop();
+                    res?;
+                    Ok(Some(()))
+                }
+            },
+            (Type::TVar(y), _) => match self.cell_kind(y) {
+                CellKind::Made | CellKind::Open => Ok(Some(())),
+                CellKind::Rigid => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn relate_bound(&mut self, env: &Env, sub: &Type, p: Bound) -> SubResult {
+        let t = if self.inst.is_empty() {
+            Cow::Borrowed(sub)
+        } else {
+            Cow::Owned(self.subst(sub))
+        };
+        let t = &*t;
+        let rigid = if self.sealed {
+            RigidCheck::All
+        } else if !self.skolems.is_empty() {
+            RigidCheck::Skolems
+        } else {
+            RigidCheck::None
+        };
+        let ok = match p {
+            Bound::Concrete => {
+                t.concrete_holds(env) && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::Data => t.data_holds(env) && check_fixed_vars(env, p, t, rigid)?,
+            Bound::Function => t.function_holds(env, false, rigid)?,
+            Bound::Singleton => t.singleton_holds(env, false, rigid)?,
+            Bound::OneNumber => t.one_number_holds(env, false, rigid)?,
+            Bound::NoError => !t.may_be_error(env, false, rigid)?,
+            Bound::Discernible => {
+                t.discernible(env, false) && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::Ordered => {
+                t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::JsonData => {
+                t.text_refusal_sealed(env, self.sealed).is_none()
+                    && check_fixed_vars(env, p, t, rigid)?
+            }
+            Bound::TomlData => {
+                t.text_refusal_sealed(env, self.sealed).is_none()
+                    && t.toml_write_refusal(env).is_none()
+                    && check_fixed_vars(env, p, t, rigid)?
+            }
+        };
+        if ok { Ok(()) } else { Err(SubErr::Mismatch) }
+    }
+
+    fn relate_trait(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        _sup: &Type,
+        tid: TraitId,
+    ) -> SubResult {
+        let t = if self.inst.is_empty() {
+            Cow::Borrowed(sub)
+        } else {
+            Cow::Owned(self.subst(sub))
+        };
+        if Type::implements(tid, env, &t)? { Ok(()) } else { Err(SubErr::Mismatch) }
+    }
+
+    fn below_union(
+        &mut self,
+        env: &Env,
+        sub: &Type,
+        ms: &[Type],
+        sup: &Type,
+    ) -> SubResult {
+        if ms.len() > 8 && self.inst.is_empty() {
+            let ptr = ms.as_ptr() as usize;
+            let key = (ptr, self.inst_ver);
+            let need_index = self
+                .set_index
+                .get_or_insert_with(|| (LPooled::take(), LPooled::take()))
+                .0
+                .insert(key);
+            if need_index {
+                self.keep.push(sup.clone());
+                for (i, m) in ms.iter().enumerate() {
+                    let id = self.ident(m);
+                    self.set_index
+                        .as_mut()
+                        .unwrap()
+                        .1
+                        .entry((ptr, key.1, id))
+                        .or_insert(i);
+                    if let Type::Ref(r) = m
+                        && r.params.is_empty()
+                        && env.trait_of_ref(r).is_none()
+                        && let Ok(Some(exp)) = self.expand(m)
+                    {
+                        let eid = self.ident(&exp);
+                        self.set_index
+                            .as_mut()
+                            .unwrap()
+                            .1
+                            .entry((ptr, key.1, eid))
+                            .or_insert(i);
+                    }
+                }
+            }
+            let sid = self.ident(sub);
+            let hit = self
+                .set_index
+                .as_ref()
+                .and_then(|(_, members)| members.get(&(ptr, key.1, sid)).copied());
+            if let Some(idx) = hit
+                && self.attempt(sub, &ms[idx])?
+            {
+                return Ok(());
+            }
+        }
+        for m in ms.iter() {
+            if self.attempt(sub, m)? {
+                return Ok(());
+            }
+        }
+        if let Type::Primitive(p) = sub
+            && p.len() > 1
+        {
+            for bit in p.iter() {
+                let one = Type::Primitive(bit.into());
+                self.below_union(env, &one, ms, sup)?;
+            }
+            return Ok(());
+        }
+        if self.distributed(sub, ms)? {
+            return Ok(());
+        }
+        if let Type::ByRef(Mutability::Mut, inner) = sub {
+            let shared = self.pin(Type::ByRef(Mutability::Shared, inner.clone()));
+            if self.distributed(&shared, ms)? {
+                return Ok(());
+            }
+        }
+        Err(SubErr::Mismatch)
+    }
+
+    fn unfolded(&mut self, env: &Env, sub: &Type, sup: &Type) -> SubResult {
+        if let (Type::Ref(ra), Type::Ref(rb)) = (sub, sup)
+            && unfolded_variance(self, env, ra, rb, false, true)?.is_some()
+        {
+            return Ok(());
+        }
+        let (Some(esub), Some(esup)) = (self.expand(sub)?, self.expand(sup)?) else {
+            return Err(SubErr::Mismatch);
+        };
+        let active_key = (self.ident(sub), self.ident(sup), self.invariant);
+        if let Some(&d) = self.active_names.get(&active_key) {
+            self.relied = self.relied.min(d);
+            return Ok(());
+        }
+        let entry_ver = self.inst_ver;
+        let key = (active_key.0, active_key.1, active_key.2, entry_ver);
+        match self.names.get(&key) {
+            Some(&REFUSED) => return Err(SubErr::Mismatch),
+            Some(&d) => {
+                self.relied = self.relied.min(d);
+                return Ok(());
+            }
+            None => (),
+        }
+        let def_key = |t: &Type| match t {
+            Type::Ref(r) => r.resolve_peek(env).map(|d| d.def_key()),
+            _ => None,
+        };
+        let def_pair = (def_key(sub), def_key(sup));
+        if self.steps.get(&def_pair).copied().unwrap_or(0) >= super::setops::WALK_PAIRS {
+            return Err(anyhow!(
+                "type check exceeded the recursive expansion limit ({} pairs) \
+                 comparing {sup} and {sub}: annotate the types",
+                super::setops::WALK_PAIRS
+            )
+            .into());
+        }
+        *self.steps.entry(def_pair).or_insert(0) += 1;
+        let depth = self.depth;
+        self.active_names.insert(active_key, depth);
+        let before = std::mem::replace(&mut self.relied, NONE);
+        let r = self.sub(env, &esub, &esup);
+        self.active_names.remove(&active_key);
+        let relied = match self.relied {
+            d if d >= depth => NONE,
+            d => d,
+        };
+        self.relied = before.min(relied);
+        if self.inst_ver == entry_ver {
+            match &r {
+                Ok(()) => {
+                    self.names.insert(key, relied);
+                    if relied != NONE {
+                        self.trail.push(Undo::Name(key));
+                    }
+                }
+                Err(SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_)) => {
+                    self.names.insert(key, REFUSED);
+                }
+                Err(SubErr::Error(_)) => (),
+            }
+        }
+        r
+    }
+
+    fn relate_fn(&mut self, _env: &Env, f_sub: &FnType, f_sup: &FnType) -> SubResult {
+        let mut added_skolems: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+        if !f_sup.quantifiers.is_empty() {
+            f_sup.each_quantifier(|_, tv| {
+                if let Some(open) = tv.open_cell() {
+                    let addr = open.cell_addr();
+                    if !self.inst.contains_key(&addr)
+                        && !self.skolems.iter().any(|&(a, _)| a == addr)
+                        && !added_skolems.iter().any(|(_, a)| *a == addr)
+                    {
+                        added_skolems.push((open, addr));
+                    }
+                }
+            });
+        }
+        let mut own: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+        if !f_sub.quantifiers.is_empty() {
+            f_sub.each_quantifier(|_, tv| {
+                if let Some(open) = tv.open_cell() {
+                    let addr = open.cell_addr();
+                    if !self.inst.contains_key(&addr)
+                        && !self.skolems.iter().any(|&(a, _)| a == addr)
+                        && !added_skolems.iter().any(|(_, a)| *a == addr)
+                        && !own.iter().any(|(_, a)| *a == addr)
+                    {
+                        own.push((open, addr));
+                    }
+                }
+            });
+        }
+        if added_skolems.is_empty() && own.is_empty() {
+            return self.relate_fn_body(f_sub, f_sup, &[]);
+        }
+        self.fn_depth += 1;
+        let depth = self.fn_depth;
+        let skolem_base = self.skolems.len();
+        let trail_base = self.trail.len();
+        let gates: SmallVec<[RigidGate; 4]> = added_skolems
+            .iter()
+            .map(|(open, addr)| {
+                self.skolems.push((*addr, depth));
+                open.open_local_rigid()
+            })
+            .collect();
+        for (_, addr) in own.iter() {
+            self.inst.insert(*addr, (depth, None));
+        }
+        self.bump_inst();
+        let r = self.relate_fn_body(f_sub, f_sup, &own);
+        drop(gates);
+        self.fn_depth -= 1;
+        self.skolems.truncate(skolem_base);
+        for (_, addr) in own.iter() {
+            self.inst.remove(addr);
+        }
+        let mut i = trail_base;
+        while i < self.trail.len() {
+            let drop_it = matches!(
+                self.trail[i],
+                Undo::Inst(a) if own.iter().any(|(_, o)| *o == a)
+            );
+            if drop_it {
+                self.trail.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.bump_inst();
+        r
+    }
+
+    fn push_through(&mut self, addr: usize) -> bool {
+        if self.through.contains(&addr) {
+            return false;
+        }
+        self.through.push(addr);
+        true
+    }
+
+    fn pop_through(&mut self) {
+        self.through.pop();
+    }
+}
+
+/// Validate every rigid/skolem unbound variable reached by predicate `p`
+/// through transparent aliases, filled applications, containers, unions, and
+/// representation-inspected abstracts.
+fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<bool> {
+    if rigid == RigidCheck::None {
+        return Ok(true);
+    }
+    struct Walk<'e> {
+        env: &'e Env,
+        p: Bound,
+        bound: Type,
+        rigid: RigidCheck,
+        walked: LPooled<AHashSet<(usize, bool)>>,
+        keep: LPooled<Vec<Type>>,
+        seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice, bool)>>,
+        seen_abs: LPooled<AHashSet<(AbstractId, DefSlice, bool)>>,
+        active_rigids: SmallVec<[usize; 4]>,
+    }
+    impl Walk<'_> {
+        fn go(&mut self, t: &Type, nested: bool) -> Result<bool> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => self.go(&b, nested),
+                    None if self.rigid.is_fixed(tv) => {
+                        if self.p == Bound::TomlData && nested {
+                            if tv.conjunct_implies(self.env, &self.bound)? {
+                                return Ok(true);
+                            }
+                            let addr = tv.cell_addr();
+                            if self.active_rigids.contains(&addr) {
+                                return Ok(false);
+                            }
+                            self.active_rigids.push(addr);
+                            let sealed = self.rigid == RigidCheck::All;
+                            let mut ok = false;
+                            for c in tv.cell_above().iter() {
+                                if !c.is_predicate()
+                                    && !c.is_trait_ref(self.env)
+                                    && !matches!(c, Type::Any)
+                                    && c.data_holds(self.env)
+                                    && c.text_refusal_sealed(self.env, sealed).is_none()
+                                    && !c.has_unsupported_toml_leaf(self.env)
+                                    && self.go(c, true)?
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                            self.active_rigids.pop();
+                            return Ok(ok);
+                        }
+                        tv.conjunct_implies(self.env, &self.bound)
+                    }
+                    None => Ok(true),
+                },
+                Type::Ref(tr) => {
+                    if let Some(r) = tr.resolve_peek(self.env) {
+                        let key = (
+                            r.def_key(),
+                            DefSlice::resolve(&tr.params, self.env),
+                            nested,
+                        );
+                        if !self.seen_refs.insert(key) {
+                            return Ok(true);
+                        }
+                    }
+                    match t.lookup_ref_with(self.env, false)? {
+                        Some(body) => {
+                            self.keep.push(body.clone());
+                            self.go(&body, nested)
+                        }
+                        None => Ok(true),
+                    }
+                }
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => {
+                        self.keep.push(filled.clone());
+                        self.go(&filled, nested)
+                    }
+                    None => Ok(true),
+                },
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && !self.walked.insert((addr, nested))
+                    {
+                        return Ok(true);
+                    }
+                    match t {
+                        Type::Set(ms) => {
+                            for m in ms.iter() {
+                                if !self.go(m, nested)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Array(e) | Type::List(e) => self.go(e, true),
+                        Type::Error(e) => match self.p {
+                            Bound::JsonData | Bound::TomlData => Ok(true),
+                            _ => self.go(e, true),
+                        },
+                        Type::Tuple(ps) | Type::Variant(_, ps, _) => {
+                            for c in ps.iter() {
+                                if !self.go(c, true)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Struct(fs) => {
+                            for (_, c, _) in fs.iter() {
+                                if !self.go(c, true)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        Type::Map(m) => {
+                            Ok(self.go(&m.key, true)? && self.go(&m.value, true)?)
+                        }
+                        Type::Abstract { id, params } => match self.p {
+                            Bound::Data | Bound::Concrete => {
+                                for param in params.iter() {
+                                    if !self.go(param, true)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            }
+                            Bound::Discernible | Bound::Ordered => {
+                                let kind = match self.p {
+                                    Bound::Ordered => CoreTrait::Ord,
+                                    _ => CoreTrait::Eq,
+                                };
+                                if self.env.implements_type(kind, *id, params) {
+                                    return Ok(true);
+                                }
+                                let Some(made) = self.env.abstract_reps.get(id) else {
+                                    return Ok(true);
+                                };
+                                let key =
+                                    (*id, DefSlice::resolve(params, self.env), nested);
+                                if !self.seen_abs.insert(key) {
+                                    return Ok(true);
+                                }
+                                let rep = made.instantiate_with(params);
+                                self.keep.push(rep.clone());
+                                self.go(&rep, true)
+                            }
+                            Bound::JsonData | Bound::TomlData => {
+                                let inspects_rep = *id == AbstractId::transparent()
+                                    || self
+                                        .env
+                                        .written_as_representation_type(*id, params)
+                                    || self.env.read_as_representation_type(*id, params);
+                                if !inspects_rep {
+                                    return Ok(true);
+                                }
+                                let Some(made) = self.env.abstract_reps.get(id) else {
+                                    return Ok(true);
+                                };
+                                let key =
+                                    (*id, DefSlice::resolve(params, self.env), nested);
+                                if !self.seen_abs.insert(key) {
+                                    return Ok(true);
+                                }
+                                let rep = made.instantiate_with(params);
+                                self.keep.push(rep.clone());
+                                self.go(&rep, true)
+                            }
+                            _ => Ok(true),
+                        },
+                        _ => Ok(true),
+                    }
+                }
+            })
+        }
+    }
+    let mut walk = Walk {
+        env,
+        p,
+        bound: Type::Bound(p),
+        rigid,
+        walked: LPooled::take(),
+        keep: LPooled::take(),
+        seen_refs: LPooled::take(),
+        seen_abs: LPooled::take(),
+        active_rigids: SmallVec::new(),
+    };
+    walk.go(t, false)
+}
+
+impl Type {
+    /// Whether every value of `t` is a value of `self`, over decided types,
+    /// in a check by bounds or not ([`holds`]).
+    pub fn decided_holds(&self, env: &Env, t: &Type) -> Result<bool> {
+        holds(env, self, t)
+    }
+
+    /// Whether `self` holds `t`: in a check by bounds as the solver would
+    /// relate them, binding nothing; outside one, the relation over decided
+    /// types ([`holds`]).
+    pub fn contains(&self, env: &Env, t: &Self) -> Result<bool> {
+        if let Some(fits) = super::bounds::with(|s| s.attempt(env, t, self)) {
+            return Ok(fits);
+        }
+        let r = holds(env, self, t);
+        if graphix_dbg_bind() {
+            eprintln!("CONTAINS {self} >= {t} -> {r:?}");
+        }
+        r
+    }
+
+    /// `self` holds `t`: in a check by bounds the solver relates the two;
+    /// outside one, the relation over decided types ([`holds`]).
+    pub fn check_contains(&self, env: &Env, t: &Self) -> Result<()> {
+        if let Some(r) = super::bounds::with(|s| s.constrain(env, t, self)) {
+            return r;
+        }
+        let ok = holds(env, self, t)?;
+        if graphix_dbg_bind() {
+            eprintln!("CHK-CONTAINS {self} >= {t} -> {ok}");
+        }
+        match ok {
+            true => Ok(()),
+            false => Err(self.contains_mismatch(env, t)),
+        }
+    }
+
+    fn discernible(&self, env: &Env, ordered: bool) -> bool {
+        self.indiscernible(env, super::Open::Benign, ordered).is_none()
+    }
+
+    fn implements(tid: TraitId, env: &Env, t: &Type) -> Result<bool> {
+        Type::trait_holds(tid, env, t)
+    }
+}
+
+#[cfg(test)]
+#[path = "sub_test.rs"]
+mod test;

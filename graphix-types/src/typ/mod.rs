@@ -46,12 +46,13 @@ pub use cast::{CastInput, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnam
 mod cmp;
 pub(crate) use cmp::{CmpMemo, FilledRef, HashMemo, LexicalRef, PeekRef, RefCmp};
 pub use cmp::{DefFnType, DefSlice, DefType};
-mod contains;
-pub(crate) use contains::find_impl;
-pub use contains::{AmbiguousMember, InfiniteType, TypeMismatch};
+mod mismatch;
+pub use mismatch::{AmbiguousMember, InfiniteType, TypeMismatch};
 pub(crate) mod expansive;
 pub mod fntyp;
-pub mod holds;
+pub mod sub;
+mod trait_dispatch;
+pub(crate) use trait_dispatch::find_impl;
 mod keys;
 #[cfg(test)]
 pub(super) use keys::SHAPE_HASH_STEPS;
@@ -1202,7 +1203,7 @@ impl TypeRef {
             }
             match tvar::cycle_toward_tv(tv, bound, tvar::Toward::Above) {
                 Some(tvar::Cycle::Constructor) => {
-                    return Err(contains::InfiniteType.into());
+                    return Err(mismatch::InfiniteType.into());
                 }
                 Some(tvar::Cycle::Bare) => {
                     bail!(

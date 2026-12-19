@@ -1684,7 +1684,7 @@ impl TVar {
     pub(super) fn check_finite_conjunct(&self, env: &Env, c: &Type) -> Result<()> {
         c.seed_refs(env);
         if cycle_toward_tv(self, c, Toward::Above) == Some(Cycle::Constructor) {
-            return Err(super::contains::InfiniteType.into());
+            return Err(super::mismatch::InfiniteType.into());
         }
         Ok(())
     }

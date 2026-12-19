@@ -1047,7 +1047,7 @@ impl Solving {
     ) -> Result<()> {
         let Some(default) = a.kind.own_default() else { return Ok(()) };
         self.constrain(env, default, &a.typ).map_err(|e| {
-            let e = crate::typ::contains::TypeMismatch::noting_settled(env, &a.typ, e);
+            let e = crate::typ::mismatch::TypeMismatch::noting_settled(env, &a.typ, e);
             e.context(format!(
                 "the default of #{name} is passed here, where the call leaves #{name} out"
             ))

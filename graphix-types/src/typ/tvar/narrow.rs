@@ -10,7 +10,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         NodeKey, NodePairs, Type,
-        contains::{cell_admits, find_open_cell},
+        mismatch::{cell_admits, find_open_cell},
         node_addr,
     },
 };

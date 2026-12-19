@@ -473,7 +473,7 @@ fn decided_before(
     let takers: SmallVec<[&TVar; 2]> = fixed
         .iter()
         .filter(|v| ms.iter().any(|m| matches!(m, Type::TVar(m) if m.same_cell(v))))
-        .filter(|v| crate::typ::contains::cell_admits(v, env, a).unwrap_or(false))
+        .filter(|v| crate::typ::mismatch::cell_admits(v, env, a).unwrap_or(false))
         .collect();
     if takers.is_empty() {
         return e;
@@ -1359,7 +1359,7 @@ impl Solving {
                     })),
             };
         }
-        match crate::typ::holds::holds_sealed(env, b, t)? {
+        match crate::typ::sub::holds_sealed(env, b, t)? {
             true => Ok(()),
             false => bail!(
                 "the body needs {t} to be {b}, which the bounds of the signature's \

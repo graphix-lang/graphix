@@ -180,8 +180,8 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
     let env = Env::default();
     let poly = parse_type("fn<'a: Any>(x: 'a) -> 'a").unwrap();
     let mono = parse_type("fn(x: i64) -> i64").unwrap();
-    assert!(holds::holds(&env, &mono, &poly).unwrap());
-    assert!(!holds::holds(&env, &poly, &mono).unwrap());
+    assert!(sub::holds(&env, &mono, &poly).unwrap());
+    assert!(!sub::holds(&env, &poly, &mono).unwrap());
     let a = TVar::empty_generic(literal!("a"));
     let b = TVar::empty_generic(literal!("b"));
     let inner_ret_a = Type::Fn(Gc::new(FnType {
@@ -216,7 +216,7 @@ fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
             ..FnType::default()
         }))
     };
-    assert!(!holds::holds(&env, &mk_outer(inner_ret_a), &mk_outer(inner_ret_b)).unwrap());
+    assert!(!sub::holds(&env, &mk_outer(inner_ret_a), &mk_outer(inner_ret_b)).unwrap());
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn find_impl_defers_open_free_receiver() {
         Type::Primitive(Typ::I64.into()),
         Type::TVar(TVar::empty_named(literal!("a"))),
     ]));
-    assert!(contains::find_impl(&env, tid, &open).unwrap().is_none());
+    assert!(trait_dispatch::find_impl(&env, tid, &open).unwrap().is_none());
 }
 
 #[test]
