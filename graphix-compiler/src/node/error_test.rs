@@ -59,60 +59,63 @@ fn unhandled_msg_unwraps_chain_link_to_origin_site_and_payload() {
 
 #[test]
 fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
-    let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
-    let env = Env::default();
-    let open = Type::empty_tvar();
-    let err_a = Type::Error(Gc::new(Type::Variant(
-        literal!("A"),
-        GcSlice::from_iter([]),
-        Default::default(),
-    )));
-    let union = Type::Set(GcSlice::from_iter([open, err_a.clone()]));
-    assert!(
-        !bounds::strippable(&env, &union, true)?,
-        "union with open non-rigid TVar lacking NoError must not be strippable eagerly for ?"
-    );
-    assert!(
-        bounds::strippable(&env, &union, false)?,
-        "union with open non-rigid TVar must remain strippable eagerly for $"
-    );
-    let written = {
-        let _w = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::Written);
-        crate::typ::TVar::empty_named(literal!("w"))
-    };
-    let written_union =
-        Type::Set(GcSlice::from_iter([Type::TVar(written), err_a.clone()]));
-    assert!(
-        !bounds::strippable(&env, &written_union, true)?,
-        "union with Level::Written TVar lacking NoError must not be strippable eagerly for ?"
-    );
-    // An open TVar carrying NoError (as in `Result<'r, 'e>`) stays strippable.
-    let safe = crate::typ::TVar::empty_named(literal!("r"));
-    safe.add_cell_constraint(Type::Bound(crate::typ::Bound::NoError));
-    let safe_union = Type::Set(GcSlice::from_iter([Type::TVar(safe), err_a.clone()]));
-    assert!(
-        bounds::strippable(&env, &safe_union, true)?,
-        "union with open TVar carrying NoError must remain strippable"
-    );
-    // Deferred `bounds::strip` with `raises = true` must refuse rigid/open members
-    // lacking `NoError`, while `$` (`raises = false`) accepts them.
-    let rigid = crate::typ::RigidRef::single(
-        literal!("a"),
-        [],
-        [],
-        crate::typ::tvar::Level::TOP,
-        true,
-        0,
-    );
-    let rigid_union = Type::Set(GcSlice::from_iter([Type::Rigid(rigid), err_a]));
-    let err = bounds::strip(&env, &rigid_union, true)
-        .expect_err("bounds::strip must refuse rigid TVar without NoError when raising");
-    assert!(
-        format!("{err:#}").contains("declare 'a: NoError"),
-        "unexpected error: {err:#}"
-    );
-    assert!(bounds::strip(&env, &rigid_union, false).is_ok());
-    Ok(())
+    bounds::scoped(|| {
+        let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
+        let env = Env::default();
+        let open = Type::empty_tvar();
+        let err_a = Type::Error(Gc::new(Type::Variant(
+            literal!("A"),
+            GcSlice::from_iter([]),
+            Default::default(),
+        )));
+        let union = Type::Set(GcSlice::from_iter([open, err_a.clone()]));
+        assert!(
+            !bounds::strippable(&env, &union, true)?,
+            "union with open non-rigid TVar lacking NoError must not be strippable eagerly for ?"
+        );
+        assert!(
+            bounds::strippable(&env, &union, false)?,
+            "union with open non-rigid TVar must remain strippable eagerly for $"
+        );
+        let written = {
+            let _w = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::Written);
+            crate::typ::TVar::empty_named(literal!("w"))
+        };
+        let written_union =
+            Type::Set(GcSlice::from_iter([Type::TVar(written), err_a.clone()]));
+        assert!(
+            !bounds::strippable(&env, &written_union, true)?,
+            "union with Level::Written TVar lacking NoError must not be strippable eagerly for ?"
+        );
+        // An open TVar carrying NoError (as in `Result<'r, 'e>`) stays strippable.
+        let safe = crate::typ::TVar::empty_named(literal!("r"));
+        safe.add_cell_constraint(Type::Bound(crate::typ::Bound::NoError));
+        let safe_union = Type::Set(GcSlice::from_iter([Type::TVar(safe), err_a.clone()]));
+        assert!(
+            bounds::strippable(&env, &safe_union, true)?,
+            "union with open TVar carrying NoError must remain strippable"
+        );
+        // Deferred `bounds::strip` with `raises = true` must refuse rigid/open members
+        // lacking `NoError`, while `$` (`raises = false`) accepts them.
+        let rigid = crate::typ::RigidRef::single(
+            literal!("a"),
+            [],
+            [],
+            crate::typ::tvar::Level::TOP,
+            true,
+            0,
+        );
+        let rigid_union = Type::Set(GcSlice::from_iter([Type::Rigid(rigid), err_a]));
+        let err = bounds::strip(&env, &rigid_union, true).expect_err(
+            "bounds::strip must refuse rigid TVar without NoError when raising",
+        );
+        assert!(
+            format!("{err:#}").contains("declare 'a: NoError"),
+            "unexpected error: {err:#}"
+        );
+        assert!(bounds::strip(&env, &rigid_union, false).is_ok());
+        Ok(())
+    })
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn catch_image_roundtrips_scoped_written_type() -> Result<()> {
         Default::default(),
     ));
     let ExprKind::Catch(c) = &spec.kind else { unreachable!() };
-    let (node, _covered) = {
+    let (node, _covered) = bounds::scoped(|| {
         let mut ctx = state.view();
         super::Catch::compile(
             &mut ctx,
@@ -150,8 +153,8 @@ fn catch_image_roundtrips_scoped_written_type() -> Result<()> {
             &scope,
             top_id,
             c,
-        )?
-    };
+        )
+    })?;
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
     EncodeImage::with(&mut enc, || node.image_encode(&mut buf))?;

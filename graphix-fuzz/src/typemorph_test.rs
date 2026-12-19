@@ -43,46 +43,51 @@ fn let_extract_leaves_a_parameter_a_written_type_decides() {
 /// cell whose bound or lower bound a variable would drop.
 #[test]
 fn extract_typed_writes_the_call_types() {
-    use graphix_compiler::typ::{FnArgKind, FnArgType, FnType};
-    use netidx_value::Typ;
-    let body = "{ let k = i64:1; g(k, |a, b: i64, c| a) }";
-    let (probes, _) = probes(body, 8);
-    let site = probes.iter().find(|p| p.kind == TmKind::LetExtract).unwrap().site;
-    let arg = |n: &str, typ: Type| FnArgType {
-        kind: FnArgKind::Positional { name: Some(ArcStr::from(n)) },
-        typ,
-    };
-    let open = Type::TVar(TVar::empty_named(ArcStr::from("q")));
-    let fn_of = |a: Type, c: Type| {
-        let args =
-            [arg("a", a), arg("b", Type::Primitive(Typ::String.into())), arg("c", c)];
-        Type::Fn(graphix_compiler::Gc::new(FnType {
-            args: graphix_compiler::GcSlice::from_iter(args),
+    graphix_compiler::typ::bounds::scoped(|| {
+        use graphix_compiler::typ::{FnArgKind, FnArgType, FnType};
+        use netidx_value::Typ;
+        let body = "{ let k = i64:1; g(k, |a, b: i64, c| a) }";
+        let (probes, _) = probes(body, 8);
+        let site = probes.iter().find(|p| p.kind == TmKind::LetExtract).unwrap().site;
+        let arg = |n: &str, typ: Type| FnArgType {
+            kind: FnArgKind::Positional { name: Some(ArcStr::from(n)) },
+            typ,
+        };
+        let open = Type::TVar(TVar::empty_named(ArcStr::from("q")));
+        let fn_of = |a: Type, c: Type| {
+            let args =
+                [arg("a", a), arg("b", Type::Primitive(Typ::String.into())), arg("c", c)];
+            Type::Fn(graphix_compiler::Gc::new(FnType {
+                args: graphix_compiler::GcSlice::from_iter(args),
+                ..FnType::default()
+            }))
+        };
+        let f64_ = Type::Primitive(Typ::F64.into());
+        let typed =
+            extract_typed(body, site, |_| Some(fn_of(open.clone(), open.clone())));
+        assert_eq!(
+            typed.as_deref(),
+            Some(
+                "{ let k = 1; let tm__0 = |a: 'tm__0, b: i64, c: 'tm__0| a; g(k, tm__0) }"
+            )
+        );
+        let other = Type::TVar(TVar::empty_named(ArcStr::from("q")));
+        let typed = extract_typed(body, site, |_| Some(fn_of(f64_.clone(), other)));
+        assert_eq!(
+            typed.as_deref(),
+            Some("{ let k = 1; let tm__0 = |a: f64, b: i64, c: 'tm__0| a; g(k, tm__0) }")
+        );
+        let bounded = TVar::empty_named(ArcStr::from("n"));
+        bounded.add_cell_constraint(f64_.clone());
+        let typed =
+            extract_typed(body, site, |_| Some(fn_of(f64_.clone(), Type::TVar(bounded))));
+        assert_eq!(typed, None);
+        let short = Type::Fn(graphix_compiler::Gc::new(FnType {
+            args: graphix_compiler::GcSlice::from_iter([arg("a", f64_)]),
             ..FnType::default()
-        }))
-    };
-    let f64_ = Type::Primitive(Typ::F64.into());
-    let typed = extract_typed(body, site, |_| Some(fn_of(open.clone(), open.clone())));
-    assert_eq!(
-        typed.as_deref(),
-        Some("{ let k = 1; let tm__0 = |a: 'tm__0, b: i64, c: 'tm__0| a; g(k, tm__0) }")
-    );
-    let other = Type::TVar(TVar::empty_named(ArcStr::from("q")));
-    let typed = extract_typed(body, site, |_| Some(fn_of(f64_.clone(), other)));
-    assert_eq!(
-        typed.as_deref(),
-        Some("{ let k = 1; let tm__0 = |a: f64, b: i64, c: 'tm__0| a; g(k, tm__0) }")
-    );
-    let bounded = TVar::empty_named(ArcStr::from("n"));
-    bounded.add_cell_constraint(f64_.clone());
-    let typed =
-        extract_typed(body, site, |_| Some(fn_of(f64_.clone(), Type::TVar(bounded))));
-    assert_eq!(typed, None);
-    let short = Type::Fn(graphix_compiler::Gc::new(FnType {
-        args: graphix_compiler::GcSlice::from_iter([arg("a", f64_)]),
-        ..FnType::default()
-    }));
-    assert_eq!(extract_typed(body, site, |_| Some(short)), None);
+        }));
+        assert_eq!(extract_typed(body, site, |_| Some(short)), None);
+    });
 }
 
 /// A body of bare statements is probed as the block it compiles as.

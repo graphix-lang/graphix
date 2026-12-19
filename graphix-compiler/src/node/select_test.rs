@@ -31,8 +31,10 @@ fn untaken_arm_stays_dormant_and_does_not_mark_enclosing_boundary() -> Result<()
     let spec = crate::expr::parser::parse_one(&literal!(
         "select flag { true => tick, false => 0 }"
     ))?;
-    let mut wrapped = Prune::compile(&mut state.cx, |ctx| {
-        crate::compiler::compile(ctx, BitFlags::empty(), spec, &scope, ExprId::new())
+    let mut wrapped = crate::typ::bounds::scoped(|| {
+        Prune::compile(&mut state.cx, |ctx| {
+            crate::compiler::compile(ctx, BitFlags::empty(), spec, &scope, ExprId::new())
+        })
     })?;
     let outer = wrapped.as_prune().expect("outer prune").boundary_ref().clone();
     let (arm0, arm1) = match wrapped.as_prune().unwrap().child().view() {
@@ -89,19 +91,20 @@ fn sequential_guard_sleeps_below_claiming_arm_and_resumes_on_fallthrough() -> Re
     let spec = crate::expr::parser::parse_one(&literal!(
         "select x { 0 => 10, n if n > 1 => n * 2, _ => 99 }"
     ))?;
-    let mut node = crate::compiler::compile(
-        &mut state.cx,
-        BitFlags::empty(),
-        spec,
-        &scope,
-        ExprId::new(),
-    )?;
-    {
+    let mut node = {
         let _level = crate::typ::tvar::AtLevel::enter(crate::typ::tvar::Level::TOP);
         let _bounds = crate::typ::bounds::Check::begin();
+        let mut node = crate::compiler::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            spec,
+            &scope,
+            ExprId::new(),
+        )?;
         node.typecheck0(&mut state.cx)?;
         crate::typ::bounds::end(&state.cx.env)?;
-    }
+        node
+    };
     node.typecheck1(&mut state.cx)?;
     let mut ctx = state.view();
     ctx.apply_deferred();

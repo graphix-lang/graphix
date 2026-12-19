@@ -161,7 +161,7 @@ fn take_row_refuses_cyclic_binding_unconditionally() {
         throws: Type::Bottom,
         ..FnType::default()
     }));
-    assert!(!bounds::take(&Type::TVar(tv), &cyc));
+    assert!(!bounds::bind_default(&tv, &cyc));
 }
 
 #[test]

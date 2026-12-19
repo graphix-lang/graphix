@@ -1,10 +1,10 @@
 use crate::{
     AddrSet, Attribute, BindId, BitFlags, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx,
-    Gc, LambdaId, Native, Node, NodeView, PrintFlag, Saved, Scope, SourcePosition,
-    analysis, bailat, check_script_sig,
+    Gc, LambdaId, Native, Node, NodeView, Saved, Scope, SourcePosition, analysis, bailat,
+    check_script_sig,
     env::{self, Env},
     expr::{self, Expr, ExprId, ExprKind, ModPath, Told},
-    format_with_flags, fusion, ide, is_lowered, node,
+    fusion, ide, is_lowered, node,
     profile::{self, Phase},
     stack,
     typ::{self, Type},
@@ -900,12 +900,14 @@ fn compile_top(
     let (mut node, out_scope) = match compiled {
         Ok(n) => n,
         Err(e) => {
-            let e = input.refused(ctx, e);
+            typ::bounds::freeze_err(&e);
             ctx.declared_returns.clear();
             ctx.declared_vals.clear();
             ctx.drop_deferred();
             if ctx.env.ide.is_lsp() {
-                ctx.partial_env = Some(ctx.env.clone());
+                let mut partial = ctx.env.clone();
+                partial.zonk_since(input.since, &mut typ::ZonkMemo::detach());
+                ctx.partial_env = Some(partial);
             }
             saved.restore(ctx);
             return Err(e);
@@ -913,8 +915,7 @@ fn compile_top(
     };
     info!("compile time {:?}", st.elapsed());
     if let Err(err) = check_pending_imports(ctx) {
-        let err = input.refused(ctx, err);
-        return Err(abandon_stmt(ctx, node, saved, err));
+        return Err(abandon_stmt(ctx, node, saved, input.since, err));
     }
     if let Err(e) = check_and_fuse_inner(
         ctx,
@@ -925,8 +926,7 @@ fn compile_top(
         &|_| Ok(()),
         verify,
     ) {
-        let e = input.refused(ctx, e);
-        return Err(abandon_stmt(ctx, node, saved, e));
+        return Err(abandon_stmt(ctx, node, saved, input.since, e));
     }
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
@@ -935,10 +935,10 @@ fn compile_top(
         && !flags.contains(CFlag::CheckOnly)
         && let Err(e) = check_attribute_census(ctx)
     {
-        return Err(abandon_stmt(ctx, node, saved, e));
+        return Err(abandon_stmt(ctx, node, saved, input.since, e));
     }
     if let Err(e) = input.end(ctx, Some(node.typ())) {
-        return Err(abandon_stmt(ctx, node, saved, expr::At::at(e, &spec)));
+        return Err(abandon_stmt(ctx, node, saved, input.since, expr::At::at(e, &spec)));
     }
     {
         let mut memo = typ::ZonkMemo::input_end();
@@ -951,13 +951,10 @@ fn compile_top(
 }
 
 /// A top-level input while it compiles: a REPL input, a script or a
-/// dynamic module's load. It is a compile task of its own: what an
-/// earlier input made reads as decided, and a decision about it is not
-/// made.
+/// dynamic module's load.
 pub(crate) struct Input {
     since: BindId,
     since_lambda: LambdaId,
-    writes: typ::tvar::OwnWrites,
     _abstracts: env::InAbstracts,
     _task: typ::tvar::InTask,
     _level: typ::tvar::AtLevel,
@@ -965,16 +962,14 @@ pub(crate) struct Input {
 
 impl Input {
     pub(crate) fn enter() -> Self {
-        use typ::tvar::{AtLevel, InTask, Level, OwnWrites, new_task};
+        use typ::tvar::{AtLevel, InTask, Level, new_task};
         let _level = AtLevel::enter(Level::TOP);
         let task = new_task();
         let _task = InTask::enter(task);
-        let writes = OwnWrites::enter_input(task);
         let _abstracts = env::InAbstracts::enter(env::EphemeralKeep::new());
         Self {
             since: BindId::new(),
             since_lambda: LambdaId::new(),
-            writes,
             _abstracts,
             _task,
             _level,
@@ -983,112 +978,10 @@ impl Input {
 
     /// The end of the input, once its checks pass: what it leaves open
     /// in the types of the bindings it made, and of its value `typ`,
-    /// settles ([`settle_input`]); a decision it would have made about an
-    /// earlier input's type refuses it, naming the bindings that hold the
-    /// type.
+    /// settles ([`settle_input`]).
     pub(crate) fn end(&self, ctx: &CompileCtx, typ: Option<&Type>) -> Result<()> {
-        settle_input(ctx, self.since, typ)?;
-        match self.earlier_decision(ctx) {
-            None => Ok(()),
-            Some(m) => bail!("{m}"),
-        }
+        settle_input(ctx, self.since, typ)
     }
-
-    /// `e`, a refusal of the input, first told as the decision about an
-    /// earlier input's type it would have made, where it tried one: not
-    /// made, it may be what the check then missed.
-    pub(crate) fn refused(&self, ctx: &CompileCtx, e: anyhow::Error) -> anyhow::Error {
-        match self.earlier_decision(ctx) {
-            None => e,
-            Some(m) => Told::over(e, &m),
-        }
-    }
-
-    fn earlier_decision(&self, ctx: &CompileCtx) -> Option<CompactString> {
-        let writes = self.writes.foreigns();
-        (!writes.is_empty()).then(|| {
-            format_compact!(
-                "this input would decide a type of an earlier input: {}",
-                earlier_binds(ctx, self.since, &writes)
-            )
-        })
-    }
-}
-
-/// The declarations that lift a refusal: for each cell `writes` would have
-/// decided, the first binding an earlier input (ids below `since`) made
-/// whose type holds it, which is where the cell came from, at most three of
-/// them, each with the type it would have taken where every cell it holds
-/// is told and the type can be written. A later binding holding the cell
-/// derives it, and its annotation would decide the cell again.
-fn earlier_binds(
-    ctx: &CompileCtx,
-    since: BindId,
-    writes: &[typ::tvar::ForeignWrite],
-) -> CompactString {
-    use std::fmt::Write;
-    const NAMED: usize = 3;
-    let mut named: SmallVec<[(&Arc<env::Bind>, Type); NAMED]> = SmallVec::new();
-    for w in writes {
-        let origin = ctx
-            .env
-            .by_id
-            .iter()
-            .map(|(_, b)| b)
-            .filter(|b| b.id < since && annotatable(b) && w.held_by(&b.typ))
-            .min_by_key(|b| b.id);
-        let Some(b) = origin else { continue };
-        match named.iter().position(|(n, _)| n.id == b.id) {
-            Some(i) => {
-                if let Some(t) = w.declared(&named[i].1) {
-                    named[i].1 = t
-                }
-            }
-            None if named.len() < NAMED => {
-                named.push((b, w.declared(&b.typ).unwrap_or_else(|| b.typ.clone())))
-            }
-            None => (),
-        }
-    }
-    let mut out = CompactString::new("");
-    for (b, t) in &named {
-        let sep = if out.is_empty() { "annotate " } else { ", " };
-        let _ = write!(out, "{sep}`{}` ({})", b.name, typ::tvar::BoundAt(b, None));
-        if !open_as_written(t) {
-            format_with_flags(PrintFlag::DerefTVars, || {
-                let _ = write!(out, " as `{t}`");
-            });
-        }
-    }
-    if out.is_empty() {
-        out.push_str("annotate the binding it decides");
-    }
-    out
-}
-
-/// Whether `t` holds a cell nothing decided where a declaration writes
-/// it: a function type's throws, written nowhere, throw nothing.
-fn open_as_written(t: &Type) -> bool {
-    crate::stack::ensure_sufficient(|| match t {
-        Type::TVar(tv) => tv.binding().is_none_or(|b| open_as_written(&b)),
-        Type::Fn(ft) => {
-            ft.args.iter().any(|a| open_as_written(&a.typ))
-                || ft.vargs.as_ref().is_some_and(open_as_written)
-                || open_as_written(&ft.rtype)
-        }
-        t => {
-            let mut open = false;
-            t.for_each_child(&mut |c| open = open || open_as_written(c));
-            open
-        }
-    })
-}
-
-/// Whether a refusal may ask for `b` to be annotated: a lowering's binding
-/// may not, nor the cell a reference to an unnamed expression binds,
-/// which is named by its text (`&mut never()`).
-fn annotatable(b: &env::Bind) -> bool {
-    !is_lowered(&b.name) && !b.name.starts_with('&')
 }
 
 /// Settle what an input leaves open in the types of the bindings it made
@@ -1195,12 +1088,16 @@ fn abandon_stmt(
     ctx: &mut ExecCtx<'_>,
     mut node: Node,
     saved: Saved,
+    since: BindId,
     e: anyhow::Error,
 ) -> anyhow::Error {
+    typ::bounds::freeze_err(&e);
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
     if ctx.env.ide.is_lsp() {
-        ctx.partial_env = Some(ctx.env.clone());
+        let mut partial = ctx.env.clone();
+        partial.zonk_since(since, &mut typ::ZonkMemo::detach());
+        ctx.partial_env = Some(partial);
     }
     saved.rollback(ctx, |ctx| {
         node.delete(ctx);

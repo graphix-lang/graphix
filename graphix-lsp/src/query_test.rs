@@ -103,12 +103,12 @@ fn typedef_decl_prints_abstract_representations_and_hidden_form() {
         ori.clone(),
     )
     .unwrap();
-    let param = graphix_types::typ::TVar::empty_named(arcstr::literal!("a"));
+    let param = arcstr::literal!("a");
     env.deftype(
         &scope,
         "Boxed",
-        Arc::from_iter([(param.name.clone(), None)]),
-        &TypeDefBody::Abstract(Some(Type::TVar(param))),
+        Arc::from_iter([(param.clone(), None)]),
+        &TypeDefBody::Abstract(Some(Type::Param(param))),
         true,
         None,
         SourcePosition::default(),

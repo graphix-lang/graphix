@@ -1029,6 +1029,11 @@ impl TVar {
     }
 
     pub(crate) fn from_parts(name: ArcStr, id: TVarId, cell: CellRef) -> Self {
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
+            crate::typ::bounds::arena_active(),
+            "BUG: TVar `{name}` created outside active bounds arena"
+        );
         Self(ManuallyDrop::new(Gc::new(TVarInner { name, id, cell })))
     }
 

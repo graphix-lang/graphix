@@ -574,20 +574,24 @@ impl Type {
         mut could: impl FnMut(&Type) -> Result<bool>,
     ) -> Result<bool> {
         let Type::TVar(cv) = c else { return Ok(true) };
-        let mut bounded = false;
-        for b in cv.cell_above().iter() {
-            let Type::Ref(tr) = b else { continue };
-            let Some(tid) = env.trait_of_ref(tr) else { continue };
-            let Some(heads) = env.impls_of(tid) else { continue };
-            for im in heads.iter() {
-                let Some(filled) = im.target.reset_tvars().fill_hole(a) else { continue };
-                bounded = true;
-                if could(&filled)? {
-                    return Ok(true);
+        super::bounds::scoped(|| {
+            let mut bounded = false;
+            for b in cv.cell_above().iter() {
+                let Type::Ref(tr) = b else { continue };
+                let Some(tid) = env.trait_of_ref(tr) else { continue };
+                let Some(heads) = env.impls_of(tid) else { continue };
+                for im in heads.iter() {
+                    let Some(filled) = im.target.reset_tvars().fill_hole(a) else {
+                        continue;
+                    };
+                    bounded = true;
+                    if could(&filled)? {
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        Ok(!bounded)
+            Ok(!bounded)
+        })
     }
 
     pub fn could_match(&self, env: &Env, t: &Self) -> Result<bool> {

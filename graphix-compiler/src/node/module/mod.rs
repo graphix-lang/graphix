@@ -574,14 +574,14 @@ impl Module {
                 }
                 Ok(())
             })
-            .map_err(|e| input.refused(ctx, e))
             .and_then(|()| input.end(ctx, None));
         *ctx.attr_census.get_mut() = census;
         *ctx.attr_dispatched.get_mut() = dispatched;
         *ctx.attr_absorbed.get_mut() = absorbed;
         ctx.pending_imports = pending;
         ctx.pending_names = names;
-        if res.is_err() {
+        if let Err(e) = &res {
+            bounds::freeze_err(e);
             saved.rollback(ctx, |ctx| {
                 // before `drop_deferred`: a reference the body took under the
                 // module's statement cancels while it is still pending

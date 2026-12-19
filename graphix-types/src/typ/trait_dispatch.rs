@@ -838,18 +838,21 @@ pub(crate) fn find_impl(
         {
             continue;
         }
-        let head = if im.params.is_empty() {
-            im.target.clone()
-        } else {
-            im.target.reset_tvars()
-        };
-        let fits = {
-            let _trying = Asking::push(&TRYING, (trait_id, key, im.clone()));
-            super::bounds::unifies(env, &[(&head, t)])
-        };
-        if graphix_dbg_bind() {
-            eprintln!("FIND-IMPL head={head:?} t={t:?} fits={fits}");
-        }
+        let fits = super::bounds::scoped(|| {
+            let head = if im.params.is_empty() {
+                im.target.clone()
+            } else {
+                im.target.reset_tvars()
+            };
+            let fits = {
+                let _trying = Asking::push(&TRYING, (trait_id, key, im.clone()));
+                super::bounds::unifies(env, &[(&head, t)])
+            };
+            if graphix_dbg_bind() {
+                eprintln!("FIND-IMPL head={head:?} t={t:?} fits={fits}");
+            }
+            fits
+        });
         if fits {
             return Ok(Some(im.clone()));
         }

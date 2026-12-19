@@ -135,54 +135,60 @@ fn deep_write_keeps_a_flat_stack() {
 
 #[test]
 fn chainless_mut_never_resets_cell_to_bottom_on_birth_and_step() -> Result<()> {
-    let mut state = crate::rt::GXRt::new_state()?;
-    let scope = Scope::root();
-    let e = crate::expr::parser::parse_one("&mut never()")?;
-    let mut node = crate::node::compiler::compile(
-        &mut state.cx,
-        BitFlags::empty(),
-        e,
-        &scope,
-        ExprId::new(),
-    )?;
-    let cell = match node.view() {
-        NodeView::ByRef(br) => br.id,
-        _ => panic!("expected ByRef"),
-    };
-    let mut ctx = state.view();
-    ctx.apply_deferred();
+    crate::typ::bounds::scoped(|| {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let e = crate::expr::parser::parse_one("&mut never()")?;
+        let mut node = crate::node::compiler::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            e,
+            &scope,
+            ExprId::new(),
+        )?;
+        let cell = match node.view() {
+            NodeView::ByRef(br) => br.id,
+            _ => panic!("expected ByRef"),
+        };
+        let mut ctx = state.view();
+        ctx.apply_deferred();
 
-    // Run 1: birth stands bottom, then a write through `*r <- 88` stores 88.
-    ctx.under(crate::View::Birth, |ctx| {
-        let _ = node.update(ctx);
-    });
-    ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
-    assert_eq!(
-        ctx.rt.store_get(&cell).map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
-        Some((false, Value::I64(88)))
-    );
-
-    // Wake (non-birth) keeps the written value.
-    ctx.under(crate::View::Wake, |ctx| {
-        let _ = node.update(ctx);
-    });
-    assert_eq!(
-        ctx.rt.store_get(&cell).map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
-        Some((false, Value::I64(88)))
-    );
-
-    // Rebirth (`View::Birth` and `View::Step`) resets chainless `&mut never()` to bottom.
-    for view in [crate::View::Birth, crate::View::Step] {
-        ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
-        ctx.under(view, |ctx| {
+        // Run 1: birth stands bottom, then a write through `*r <- 88` stores 88.
+        ctx.under(crate::View::Birth, |ctx| {
             let _ = node.update(ctx);
         });
-        let (tv, _) = ctx.rt.store_get(&cell).expect("cell stored");
-        assert!(
-            tv.tag().is_bottom(),
-            "chainless &mut never() leaked {:?} across {view:?}",
-            tv.value_cloned()
+        ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+        assert_eq!(
+            ctx.rt
+                .store_get(&cell)
+                .map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+            Some((false, Value::I64(88)))
         );
-    }
-    Ok(())
+
+        // Wake (non-birth) keeps the written value.
+        ctx.under(crate::View::Wake, |ctx| {
+            let _ = node.update(ctx);
+        });
+        assert_eq!(
+            ctx.rt
+                .store_get(&cell)
+                .map(|(tv, _)| (tv.tag().is_bottom(), tv.value_cloned())),
+            Some((false, Value::I64(88)))
+        );
+
+        // Rebirth (`View::Birth` and `View::Step`) resets chainless `&mut never()` to bottom.
+        for view in [crate::View::Birth, crate::View::Step] {
+            ctx.deliver(cell, TagValue::fired(Value::I64(88)), Notify::Walk);
+            ctx.under(view, |ctx| {
+                let _ = node.update(ctx);
+            });
+            let (tv, _) = ctx.rt.store_get(&cell).expect("cell stored");
+            assert!(
+                tv.tag().is_bottom(),
+                "chainless &mut never() leaked {:?} across {view:?}",
+                tv.value_cloned()
+            );
+        }
+        Ok(())
+    })
 }

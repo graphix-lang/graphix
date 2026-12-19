@@ -22,16 +22,18 @@ use triomphe::Arc as TArc;
 // `carried_out` over a 24-deep shared tuple holding a cell.
 #[test]
 fn carried_out_walks_a_shared_node_once() {
-    let mut t = Type::Tuple(GcSlice::from_iter([
-        Type::empty_tvar(),
-        Type::Primitive(Typ::I64.into()),
-    ]));
-    for _ in 0..24 {
-        t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
-    }
-    WALK_STEPS.with(|n| n.set(0));
-    assert!(carried_out(crate::typ::RigidGroupId::new(), &t).is_none());
-    assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
+    crate::typ::bounds::scoped(|| {
+        let mut t = Type::Tuple(GcSlice::from_iter([
+            Type::empty_tvar(),
+            Type::Primitive(Typ::I64.into()),
+        ]));
+        for _ in 0..24 {
+            t = Type::Tuple(GcSlice::from_iter([t.clone(), t.clone()]));
+        }
+        WALK_STEPS.with(|n| n.set(0));
+        assert!(carried_out(crate::typ::RigidGroupId::new(), &t).is_none());
+        assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
+    });
 }
 
 #[test]

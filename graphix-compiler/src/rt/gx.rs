@@ -1941,6 +1941,7 @@ impl GX {
         let mut n = match genn::apply(fnode, Scope::root(), argn, &ftype, eid) {
             Ok(n) => n,
             Err(e) => {
+                bounds::freeze_err(&e);
                 saved.rollback(&mut self.ctx.view(), |ctx| ctx.drop_deferred());
                 return Err(e);
             }
@@ -1953,6 +1954,7 @@ impl GX {
             &|ctx| check_callable_args(&ctx.env, &ftype, true),
             &|ctx, _| check_callable_args(&ctx.env, &ftype, false),
         ) {
+            bounds::freeze_err(&e);
             saved.rollback(&mut self.ctx.view(), |ctx| {
                 n.delete(ctx);
                 ctx.drop_deferred();

@@ -52,7 +52,7 @@ type Cells<'a> = LPooled<AHashMap<usize, SmallVec<[&'a env::Bind; 2]>>>;
 pub(crate) struct Holders<'a> {
     by_cell: Cells<'a>,
     by_referent: Cells<'a>,
-    named: SmallVec<[(TVar, &'a env::Bind, Role); 2]>,
+    named: SmallVec<[(ArcStr, &'a env::Bind, Role); 2]>,
     numbered: SmallVec<[usize; 2]>,
 }
 
@@ -149,20 +149,20 @@ impl<'a> Holders<'a> {
 
     /// `'x` for the binding `x`, standing for what `role` says.
     fn name(&mut self, b: &'a env::Bind, role: Role) -> Type {
-        let named =
-            |(_, n, how): &&(TVar, &env::Bind, Role)| std::ptr::eq(*n, b) && *how == role;
+        let named = |(_, n, how): &&(ArcStr, &env::Bind, Role)| {
+            std::ptr::eq(*n, b) && *how == role
+        };
         if let Some((name, _, _)) = self.named.iter().find(named) {
-            return Type::TVar(name.clone());
+            return Type::Param(name.clone());
         }
         let mut name = ArcStr::from(b.name.as_str());
         let mut i = 1;
-        while self.named.iter().any(|(n, _, _)| n.name == name) {
+        while self.named.iter().any(|(n, _, _)| *n == name) {
             i += 1;
             name = ArcStr::from(format_compact!("{}{i}", b.name).as_str());
         }
-        let name = TVar::empty_named(name);
         self.named.push((name.clone(), b, role));
-        Type::TVar(name)
+        Type::Param(name)
     }
 
     /// The cell `tv` stands for named after its binding, else after the
@@ -186,7 +186,7 @@ impl<'a> Holders<'a> {
                 self.numbered.len() - 1
             }
         };
-        Type::TVar(TVar::empty_named(format_compact!("_{}", i + 1).as_str().into()))
+        Type::Param(format_compact!("_{}", i + 1).as_str().into())
     }
 
     /// [`Self::name_cell`] where a hint names the cell. A cell held rigid
@@ -210,7 +210,7 @@ impl<'a> Holders<'a> {
         };
         for (i, (name, b, role)) in self.named.iter().enumerate() {
             let sep = lead(i);
-            let (name, at) = (&name.name, BoundAt(b, Some(at)));
+            let at = BoundAt(b, Some(at));
             out.push_str(&match role {
                 Role::Typ => {
                     format_compact!("{sep}'{name} the type of `{}` ({at})", b.name)

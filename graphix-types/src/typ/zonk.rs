@@ -26,6 +26,7 @@ pub struct ZonkMemo {
     /// not cached so later visits see the finalized remap.
     cycle_to: usize,
     at_input_end: bool,
+    detach_unbound: bool,
 }
 
 impl Default for ZonkMemo {
@@ -43,6 +44,7 @@ impl ZonkMemo {
             visiting: SmallVec::new(),
             cycle_to: usize::MAX,
             at_input_end: false,
+            detach_unbound: false,
         }
     }
 
@@ -50,6 +52,13 @@ impl ZonkMemo {
     /// the end of a top-level input.
     pub fn input_end() -> Self {
         Self { at_input_end: true, ..Self::new() }
+    }
+
+    /// Zonk for partial/failed environments (e.g. LSP error recovery),
+    /// replacing any remaining unbound cells with detached `Settled` values so
+    /// no live solver cell escapes past the check.
+    pub fn detach() -> Self {
+        Self { at_input_end: true, detach_unbound: true, ..Self::new() }
     }
 
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
@@ -67,21 +76,31 @@ impl ZonkMemo {
                     self.cycle_to = self.cycle_to.min(pos);
                     return None;
                 }
-                let Some(b) = tv.binding() else {
+                let b = tv.binding();
+                if b.is_none() && !self.detach_unbound {
                     return None;
-                };
+                }
                 let my_depth = self.visiting.len();
                 let prev = mem::replace(&mut self.cycle_to, usize::MAX);
                 self.visiting.push(frame);
-                let out = if self.at_input_end && matches!(b, Type::Bottom) {
-                    let above: SmallVec<[Type; 1]> = tv
-                        .cell_above()
-                        .iter()
-                        .map(|a| self.zonk_type(a).unwrap_or_else(|| a.clone()))
-                        .collect();
-                    Type::Settled(Settled::bottom(tv.name.clone(), above))
-                } else {
-                    self.zonk_type(&b).unwrap_or(b)
+                let out = match b {
+                    Some(b) if self.at_input_end && matches!(b, Type::Bottom) => {
+                        let above: SmallVec<[Type; 1]> = tv
+                            .cell_above()
+                            .iter()
+                            .map(|a| self.zonk_type(a).unwrap_or_else(|| a.clone()))
+                            .collect();
+                        Type::Settled(Settled::bottom(tv.name.clone(), above))
+                    }
+                    Some(b) => self.zonk_type(&b).unwrap_or(b),
+                    None => {
+                        let above: SmallVec<[Type; 1]> = tv
+                            .cell_above()
+                            .iter()
+                            .map(|a| self.zonk_type(a).unwrap_or_else(|| a.clone()))
+                            .collect();
+                        Type::Settled(Settled::bottom(tv.name.clone(), above))
+                    }
                 };
                 self.visiting.pop();
                 let child_cycle = self.cycle_to;

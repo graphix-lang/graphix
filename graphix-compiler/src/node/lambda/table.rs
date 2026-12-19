@@ -953,12 +953,12 @@ impl DefTable {
     pub(super) fn imaged(tables: &Tables) -> SArc<DefTable> {
         match &tables.outer {
             None => tables.table.clone(),
-            Some(outer) => {
+            Some(outer) => bounds::scoped(|| {
                 let mut map = outer.lock().clone();
                 let spec = tables.table.specialized(&mut map);
                 let mut memo = ZonkMemo::input_end();
                 SArc::new(spec.zonk_cow(&mut memo).unwrap_or(spec))
-            }
+            }),
         }
     }
 

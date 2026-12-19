@@ -1122,7 +1122,7 @@ fn sealed_scheme_survives_solver_paths_without_mutation() {
     let inst =
         s.instantiate_into(&sealed, Level::GENERIC.depth() - 1, Level::TOP, &mut copies);
     assert!(!inst.has_scheme());
-    assert!(!sealed.take_row(&inst));
+    assert_eq!(sealed.apply_row(&inst), Some(sealed.clone()));
     s.generalize(&env, &sealed, 0, mark).unwrap();
     s.finish(&env).unwrap();
     assert!(sealed.has_scheme());

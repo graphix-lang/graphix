@@ -113,11 +113,14 @@ fn hook_of(
     let Some(ftype) = method_ftype(env, bind) else {
         return Err(anyhow!("core trait method {bind:?} is not a function"));
     };
-    Ok(Some(Hook {
-        bind,
-        typ: target.clone(),
-        ftype: Gc::new(ftype.replace_tvars(open)),
-    }))
+    let ftype = crate::typ::bounds::scoped(|| {
+        let replaced = Type::Fn(Gc::new(ftype.replace_tvars(open)));
+        match crate::typ::SchemeGraph::seal_declared(&replaced) {
+            Type::Fn(ref ft) => ft.clone(),
+            _ => unreachable!("a sealed function type is a function type"),
+        }
+    });
+    Ok(Some(Hook { bind, typ: target.clone(), ftype }))
 }
 
 /// What a cached site was built against: the trait's impl list, which
@@ -156,33 +159,35 @@ fn impl_for(
     if typ.has_unbound() {
         return None;
     }
-    for (im, canonical) in impls_on(env, t, *id) {
-        let mut fresh_params: SmallVec<[TVar; 4]> =
-            SmallVec::with_capacity(im.params.len());
-        let mut open_vars: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for sr in im.params.iter() {
-            let fresh = TVar::empty_named(sr.name().clone());
-            open_vars.insert(sr.name().clone(), Type::TVar(fresh.clone()));
-            fresh_params.push(fresh);
-        }
-        for (sr, fresh) in im.params.iter().zip(fresh_params.iter()) {
-            for c in sr.bounds().iter() {
-                fresh.add_cell_constraint(c.replace_tvars(&open_vars));
+    crate::typ::bounds::scoped(|| {
+        for (im, canonical) in impls_on(env, t, *id) {
+            let mut fresh_params: SmallVec<[TVar; 4]> =
+                SmallVec::with_capacity(im.params.len());
+            let mut open_vars: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            for sr in im.params.iter() {
+                let fresh = TVar::empty_named(sr.name().clone());
+                open_vars.insert(sr.name().clone(), Type::TVar(fresh.clone()));
+                fresh_params.push(fresh);
             }
+            for (sr, fresh) in im.params.iter().zip(fresh_params.iter()) {
+                for c in sr.bounds().iter() {
+                    fresh.add_cell_constraint(c.replace_tvars(&open_vars));
+                }
+            }
+            let head = canonical.replace_tvars(&open_vars);
+            let Some(matched) =
+                crate::typ::bounds::match_head_concrete(env, &head, typ, &fresh_params)
+            else {
+                continue;
+            };
+            let mut open: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            for (sr, concrete) in im.params.iter().zip(matched.into_iter()) {
+                open.insert(sr.name().clone(), concrete);
+            }
+            return Some((im.clone(), open));
         }
-        let head = canonical.replace_tvars(&open_vars);
-        let Some(matched) =
-            crate::typ::bounds::match_head_concrete(env, &head, typ, &fresh_params)
-        else {
-            continue;
-        };
-        let mut open: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for (sr, concrete) in im.params.iter().zip(matched.into_iter()) {
-            open.insert(sr.name().clone(), concrete);
-        }
-        return Some((im.clone(), open));
-    }
-    None
+        None
+    })
 }
 
 /// The implementations of `t` whose target is the abstract type `id`,

@@ -85,8 +85,10 @@ fn keep_typed_exposes_mutability_and_referent_type() {
 
     // Bottom, unbound TVar, Array<Bottom>, and Any.
     assert!(!admits_type(&env, &Type::Bottom, &Value::I64(1), None));
-    let unbound = Type::TVar(TVar::empty_named(literal!("a")));
-    assert!(!admits_type(&env, &unbound, &Value::I64(1), None));
+    crate::typ::bounds::scoped(|| {
+        let unbound = Type::TVar(TVar::empty_named(literal!("a")));
+        assert!(!admits_type(&env, &unbound, &Value::I64(1), None));
+    });
     let arr_bot = Type::Array(Gc::new(Type::Bottom));
     assert!(admits_type(
         &env,

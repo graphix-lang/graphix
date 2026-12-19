@@ -66,13 +66,15 @@ pub(super) fn checked_default(
         lexical: f.scope.lexical.clone(),
         load: env.load.clone(),
     };
-    let compiled = ctx.with_restored(env, |ctx| {
-        let mut types = InstanceTypes::of_default(ctx, f, name, expr.id, site)?;
-        let mut node = f.in_signature(ctx, Some(types.clone()), |ctx| {
-            compile(ctx, default_flags, expr.clone(), &local_scope, top_id)
-        })?;
-        let res = node.typecheck0_instance(ctx, &mut types);
-        Ok::<_, anyhow::Error>((node, res))
+    let compiled = bounds::scoped(|| {
+        ctx.with_restored(env, |ctx| {
+            let mut types = InstanceTypes::of_default(ctx, f, name, expr.id, site)?;
+            let mut node = f.in_signature(ctx, Some(types.clone()), |ctx| {
+                compile(ctx, default_flags, expr.clone(), &local_scope, top_id)
+            })?;
+            let res = node.typecheck0_instance(ctx, &mut types);
+            Ok::<_, anyhow::Error>((node, res))
+        })
     });
     if let Some(restored) = restored {
         restored.forget(&mut ctx.env)

@@ -506,66 +506,69 @@ impl CallSite {
         let scope = self.scope.clone();
         let context =
             |spec: &Expr| format_compact!("in the instance of {spec} at this call site");
-        let (apply, instance_ftype) = self
-            .setup_static_bind(ctx, &scope, self.flags, def)
-            .with_context(|| context(&self.spec))?;
-        let instance = match apply.view() {
-            ApplyView::Lambda(g) => Some(g.instance_id()),
-            ApplyView::BuiltIn(_) | ApplyView::Opaque => None,
-        };
-        if let Some(instance) = instance {
-            self.static_target = Some(StaticCallTarget {
-                definition: def.id,
-                instance,
-                ftype: Gc::new(instance_ftype.clone()),
-            });
-        }
-        self.set_callee(Callee::to_static(apply, true));
-        // a static bind's defaults run from its first update
-        for arg in self.args.values_mut() {
-            if arg.stage == ArgStage::Compiled {
-                arg.stage = ArgStage::Running;
-            }
-        }
-        // Fn-typed args are registered under the instance's param
-        // BindIds for the whole body typecheck (`register_fn_params`).
-        let param_binds = {
-            let apply = self.callee.apply().expect("static callee must have an apply");
-            self.register_fn_params(ctx, apply, &instance_ftype, def.source)
-        };
-        param_binds.held.iter().for_each(|id| self.hold_static(ctx, *id));
-        if let Some(instance) = instance {
-            ctx.push_resolving(
-                def.id,
-                def.source,
-                ResolvingLambda {
+        let (instance, param_binds, typecheck0, resolved_ftype) = bounds::scoped(|| {
+            let (apply, instance_ftype) = self
+                .setup_static_bind(ctx, &scope, self.flags, def)
+                .with_context(|| context(&self.spec))?;
+            let instance = match apply.view() {
+                ApplyView::Lambda(g) => Some(g.instance_id()),
+                ApplyView::BuiltIn(_) | ApplyView::Opaque => None,
+            };
+            if let Some(instance) = instance {
+                self.static_target = Some(StaticCallTarget {
+                    definition: def.id,
                     instance,
-                    ftype: instance_ftype.clone(),
-                    identity: identity.clone(),
-                },
-            );
-        }
-        let typecheck0 = {
-            let (callee, arg_refs) = (&mut self.callee, &mut self.arg_refs);
-            callee
-                .apply_mut()
-                .expect("static callee must have an apply")
-                .typecheck0(ctx, arg_refs)
-        }
-        .with_context(|| context(&self.spec));
-        let resolved_ftype =
-            self.refresh_static_ftype().expect("static callee must have an apply");
-        let res = typecheck0
-            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current))
-            .and_then(|()| {
-                self.callee
+                    ftype: Gc::new(instance_ftype.clone()),
+                });
+            }
+            self.set_callee(Callee::to_static(apply, true));
+            // a static bind's defaults run from its first update
+            for arg in self.args.values_mut() {
+                if arg.stage == ArgStage::Compiled {
+                    arg.stage = ArgStage::Running;
+                }
+            }
+            // Fn-typed args are registered under the instance's param
+            // BindIds for the whole body typecheck (`register_fn_params`).
+            let param_binds = {
+                let apply =
+                    self.callee.apply().expect("static callee must have an apply");
+                self.register_fn_params(ctx, apply, &instance_ftype, def.source)
+            };
+            param_binds.held.iter().for_each(|id| self.hold_static(ctx, *id));
+            if let Some(instance) = instance {
+                ctx.push_resolving(
+                    def.id,
+                    def.source,
+                    ResolvingLambda {
+                        instance,
+                        ftype: instance_ftype.clone(),
+                        identity: identity.clone(),
+                    },
+                );
+            }
+            let typecheck0 = {
+                let (callee, arg_refs) = (&mut self.callee, &mut self.arg_refs);
+                callee
                     .apply_mut()
                     .expect("static callee must have an apply")
-                    .typecheck1(ctx, &mut [], &resolved_ftype)
-                    .with_context(|| {
-                        format!("in the instance of {} at this call site", self.spec)
-                    })
-            });
+                    .typecheck0(ctx, arg_refs)
+            }
+            .with_context(|| context(&self.spec))
+            .and_then(|()| self.typecheck_static_defaults(ctx, def, KeptImpls::Current));
+            let resolved_ftype =
+                self.refresh_static_ftype().expect("static callee must have an apply");
+            Ok::<_, anyhow::Error>((instance, param_binds, typecheck0, resolved_ftype))
+        })?;
+        let res = typecheck0.and_then(|()| {
+            self.callee
+                .apply_mut()
+                .expect("static callee must have an apply")
+                .typecheck1(ctx, &mut [], &resolved_ftype)
+                .with_context(|| {
+                    format!("in the instance of {} at this call site", self.spec)
+                })
+        });
         self.refresh_static_ftype().expect("static callee must have an apply");
         if res.is_ok() {
             if let Callee::Static { apply, .. } = &self.callee {

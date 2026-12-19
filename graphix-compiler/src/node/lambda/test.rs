@@ -67,8 +67,9 @@ fn lsp_records_trait_in_param_and_bound_positions() -> Result<()> {
            (f, g) }"
     );
     let spec = crate::expr::parser::parse_one(&src)?;
-    let _node =
-        compile(&mut state.cx, BitFlags::empty(), spec, &Scope::root(), ExprId::new())?;
+    let _node = crate::typ::bounds::scoped(|| {
+        compile(&mut state.cx, BitFlags::empty(), spec, &Scope::root(), ExprId::new())
+    })?;
     let ide = ide.lock();
     let sites: Vec<_> =
         ide.module_references.iter().filter(|m| m.canonical.ends_with("/Show")).collect();

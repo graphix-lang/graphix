@@ -177,7 +177,10 @@ impl StructPatternNode {
     /// cell its binding is typed by.
     pub(crate) fn by_bounds(&self, ctx: &CompileCtx) -> Result<Pat> {
         let cell = |id: &BindId| match ctx.env.by_id.get(id).map(|b| &b.typ) {
-            Some(Type::TVar(tv)) => Ok(tv.clone()),
+            Some(Type::TVar(tv)) => {
+                crate::typ::bounds::with(|s| s.track(tv));
+                Ok(tv.clone())
+            }
             _ => bail!("BUG: a pattern's name {id:?} has no cell"),
         };
         let named = |id: &Option<BindId>| id.as_ref().map(cell).transpose();

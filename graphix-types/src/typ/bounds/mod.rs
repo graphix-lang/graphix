@@ -52,7 +52,7 @@ pub use fix::{lookup_key_compared, settle_left};
 pub(in crate::typ) use generalize::negative_cells as negative_cells_of;
 pub(super) use relate::match_head;
 pub use relate::{
-    bounded_by_names, fits, match_head_concrete, method_typing, take, unifies,
+    bind_default, bounded_by_names, fits, match_head_concrete, method_typing, unifies,
 };
 pub use select::{Arm, Pat, Template, admitted};
 pub use uses::{
@@ -71,6 +71,45 @@ thread_local! {
     static SITE: RefCell<Option<Made>> = const { RefCell::new(None) };
     /// Whether [`BOUND_BY_OLD`] counts for a build ([`Build`]) or a check.
     static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nesting depth of active cell arenas on this thread (`Check`, `in_task`, `scoped`).
+    static ARENA_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct ArenaGuard;
+
+impl ArenaGuard {
+    fn enter() -> Self {
+        ARENA_DEPTH.set(ARENA_DEPTH.get() + 1);
+        Self
+    }
+}
+
+impl Drop for ArenaGuard {
+    fn drop(&mut self) {
+        ARENA_DEPTH.set(ARENA_DEPTH.get().saturating_sub(1));
+    }
+}
+
+/// Whether a cell arena is active on this thread (`Check`, `in_task`, or `scoped`).
+#[inline]
+pub fn arena_active() -> bool {
+    ARENA_DEPTH.get() > 0 || active()
+}
+
+/// Run `f` with a scoped temporary cell arena active on this thread.
+pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
+    let _g = ArenaGuard::enter();
+    f()
+}
+
+/// Freeze any lazy `TypeMismatch` in `e`'s error chain while the cell arena is
+/// still live so `Display` never reads a dropped arena.
+pub fn freeze_err(e: &anyhow::Error) {
+    for cause in e.chain() {
+        if let Some(m) = cause.downcast_ref::<super::TypeMismatch>() {
+            m.freeze();
+        }
+    }
 }
 
 /// The old relation is binding a cell: counted under a check by bounds,
@@ -113,26 +152,30 @@ pub fn begin() {
 /// A check by bounds from its input's compile on: one [`begin`]s where
 /// none is running, and is [`abandon`]ed when this drops unless [`end`]
 /// ended it.
-pub struct Check(bool);
+pub struct Check {
+    began: bool,
+    _arena: Option<ArenaGuard>,
+}
 
 impl Check {
     pub fn begin() -> Self {
         let begins = !active();
+        let arena = begins.then(ArenaGuard::enter);
         if begins {
             begin()
         }
-        Check(begins)
+        Check { began: begins, _arena: arena }
     }
 
     /// Whether this began the check, rather than joining one running.
     pub fn began(&self) -> bool {
-        self.0
+        self.began
     }
 
     /// [`end`] the check this began, if it began one.
     pub fn end(mut self, env: &Env) -> Result<()> {
-        match std::mem::take(&mut self.0) {
-            true => end(env),
+        match std::mem::take(&mut self.began) {
+            true => end(env).inspect_err(freeze_err),
             false => Ok(()),
         }
     }
@@ -140,7 +183,7 @@ impl Check {
 
 impl Drop for Check {
     fn drop(&mut self) {
-        if self.0 {
+        if self.began {
             abandon()
         }
     }
@@ -266,6 +309,7 @@ pub fn in_task<T>(
         return (f(), None);
     }
     let aside = Aside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false));
+    let _arena = ArenaGuard::enter();
     begin();
     with(|s| s.keeps = keeps);
     let r = f();

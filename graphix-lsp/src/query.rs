@@ -85,12 +85,14 @@ pub(crate) fn held_at(ide: &Ide, file: &Path, cursor: Position) -> LPooled<Vec<T
 
 /// A type shown where `held` ([`held_at`]) are held ([`display_type`]).
 pub(crate) fn display_holding(typ: &Type, held: &[Type]) -> CompactString {
-    let (opened, held) = typ.open_schemes_for_display(held);
-    let read = opened.read_off(&held);
-    let (resolved, held) = HeldQuantifiers::resolving(&read, &held);
-    let resolved = resolved.name_auto_variables(held.cells());
-    format_with_flags(PrintFlag::ReplacePrims | PrintFlag::StandingHeaders, || {
-        held.printing(|| format_compact!("{resolved}"))
+    graphix_types::typ::bounds::scoped(|| {
+        let (opened, held) = typ.open_schemes_for_display(held);
+        let read = opened.read_off(&held);
+        let (resolved, held) = HeldQuantifiers::resolving(&read, &held);
+        let resolved = resolved.name_auto_variables(held.cells());
+        format_with_flags(PrintFlag::ReplacePrims | PrintFlag::StandingHeaders, || {
+            held.printing(|| format_compact!("{resolved}"))
+        })
     })
 }
 

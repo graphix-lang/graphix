@@ -50,37 +50,41 @@ fn deep_finite_type_freezes() {
 
 #[test]
 fn normalized_freeze_preserves_shared_cells() {
-    let raw = Type::Set(GcSlice::from_iter([i64_t(), i64_t()]));
-    let cell = TVar::named(literal!("payload"), raw.clone());
-    let typ = Type::Variant(
-        literal!("V"),
-        GcSlice::from_iter([Type::TVar(cell.clone())]),
-        WrittenAt::NOWHERE,
-    );
-    assert_eq!(
-        freeze_for_abi_normalized(&typ),
-        Some(Type::Variant(
+    crate::typ::bounds::scoped(|| {
+        let raw = Type::Set(GcSlice::from_iter([i64_t(), i64_t()]));
+        let cell = TVar::named(literal!("payload"), raw.clone());
+        let typ = Type::Variant(
             literal!("V"),
-            GcSlice::from_iter([i64_t()]),
+            GcSlice::from_iter([Type::TVar(cell.clone())]),
             WrittenAt::NOWHERE,
-        ))
-    );
-    assert_eq!(Type::TVar(cell).deref_cloned(), Some(raw));
+        );
+        assert_eq!(
+            freeze_for_abi_normalized(&typ),
+            Some(Type::Variant(
+                literal!("V"),
+                GcSlice::from_iter([i64_t()]),
+                WrittenAt::NOWHERE,
+            ))
+        );
+        assert_eq!(Type::TVar(cell).deref_cloned(), Some(raw));
+    });
 }
 
 /// Freezing a union of composites reads whether the normalizer would
 /// collapse it without normalizing the cells its members bind.
 #[test]
 fn composite_union_freeze_preserves_shared_cells() {
-    let raw = Type::Tuple(GcSlice::from_iter([Type::Set(GcSlice::from_iter([
-        i64_t(),
-        i64_t(),
-    ]))]));
-    let cell = TVar::named(literal!("payload"), raw.clone());
-    let pair = Type::Tuple(GcSlice::from_iter([i64_t(), i64_t()]));
-    let typ = Type::Set(GcSlice::from_iter([Type::TVar(cell.clone()), pair]));
-    assert!(freeze_for_abi(&typ).is_some());
-    assert_eq!(Type::TVar(cell).deref_cloned(), Some(raw));
+    crate::typ::bounds::scoped(|| {
+        let raw = Type::Tuple(GcSlice::from_iter([Type::Set(GcSlice::from_iter([
+            i64_t(),
+            i64_t(),
+        ]))]));
+        let cell = TVar::named(literal!("payload"), raw.clone());
+        let pair = Type::Tuple(GcSlice::from_iter([i64_t(), i64_t()]));
+        let typ = Type::Set(GcSlice::from_iter([Type::TVar(cell.clone()), pair]));
+        assert!(freeze_for_abi(&typ).is_some());
+        assert_eq!(Type::TVar(cell).deref_cloned(), Some(raw));
+    });
 }
 
 /// The type `name` in an env holding `defs` at the root, each named
@@ -323,21 +327,23 @@ fn deeply_nested_generic_alias_expands_classifies_and_freezes_linearly() {
     assert!(!Type::eq_with_defs(&elts[0], &other));
     assert_ne!(fp.fp_ref(ra).0, fp.fp_ref(rc).0);
 
-    let open_leaf = TVar::empty_named(literal!("a"));
-    let alias_open = TVar::named(literal!("b"), Type::TVar(open_leaf.clone()));
-    let r_open1 = Gc::new(TypeRef::synthetic(
-        ModPath::root(),
-        ModPath::from(["W"]),
-        GcSlice::from_iter([Type::TVar(open_leaf)]),
-    ));
-    let r_open2 = Gc::new(TypeRef::synthetic(
-        ModPath::root(),
-        ModPath::from(["W"]),
-        GcSlice::from_iter([Type::TVar(alias_open)]),
-    ));
-    assert_eq!(r_open1, r_open2);
-    assert_eq!(fp.fp_ref(&r_open1), fp.fp_ref(&r_open2));
-    assert!(!fp.fp_ref(&r_open1).1);
+    crate::typ::bounds::scoped(|| {
+        let open_leaf = TVar::empty_named(literal!("a"));
+        let alias_open = TVar::named(literal!("b"), Type::TVar(open_leaf.clone()));
+        let r_open1 = Gc::new(TypeRef::synthetic(
+            ModPath::root(),
+            ModPath::from(["W"]),
+            GcSlice::from_iter([Type::TVar(open_leaf)]),
+        ));
+        let r_open2 = Gc::new(TypeRef::synthetic(
+            ModPath::root(),
+            ModPath::from(["W"]),
+            GcSlice::from_iter([Type::TVar(alias_open)]),
+        ));
+        assert_eq!(r_open1, r_open2);
+        assert_eq!(fp.fp_ref(&r_open1), fp.fp_ref(&r_open2));
+        assert!(!fp.fp_ref(&r_open1).1);
+    });
 }
 
 /// A union naming union typedefs freezes as the flat union written out.
@@ -386,16 +392,18 @@ fn constructor_union_normalizes() {
 /// hole freezes as its normalized form, the union collapsed to the hole.
 #[test]
 fn constructor_union_with_hole_cell_normalizes() {
-    let arg = abstract_type(GcSlice::from_iter([]));
-    let typ = Type::App(
-        Gc::new(Type::Set(GcSlice::from_iter([
-            Type::Hole,
-            Type::TVar(TVar::named(literal!("a"), Type::Hole)),
-        ]))),
-        Gc::new(arg.clone()),
-    );
-    assert_eq!(freeze_for_abi(&typ.resolve_tvars().normalize()), Some(arg.clone()));
-    assert_eq!(freeze_for_abi_normalized(&typ), Some(arg));
+    crate::typ::bounds::scoped(|| {
+        let arg = abstract_type(GcSlice::from_iter([]));
+        let typ = Type::App(
+            Gc::new(Type::Set(GcSlice::from_iter([
+                Type::Hole,
+                Type::TVar(TVar::named(literal!("a"), Type::Hole)),
+            ]))),
+            Gc::new(arg.clone()),
+        );
+        assert_eq!(freeze_for_abi(&typ.resolve_tvars().normalize()), Some(arg.clone()));
+        assert_eq!(freeze_for_abi_normalized(&typ), Some(arg));
+    });
 }
 
 fn unresolved_ref(params: GcSlice<Type>) -> Type {
@@ -417,7 +425,7 @@ fn abi_types() -> impl Strategy<Value = Type> {
         Just(Type::Any),
         Just(Type::Bottom),
         Just(Type::Hole),
-        Just(Type::empty_tvar()),
+        Just(Type::Param(literal!("a"))),
         Just(Type::Fn(Gc::new(FnType::default()))),
     ]
     .prop_recursive(4, 64, 4, |inner| {
@@ -427,7 +435,6 @@ fn abi_types() -> impl Strategy<Value = Type> {
                 .clone()
                 .prop_map(|t| Type::ByRef(crate::typ::Mutability::Shared, Gc::new(t))),
             inner.clone().prop_map(|t| Type::Error(Gc::new(t))),
-            inner.clone().prop_map(|t| Type::TVar(TVar::named(literal!("a"), t))),
             inner.clone().prop_map(|t| unresolved_ref(GcSlice::from_iter([t]))),
             inner.clone().prop_map(|t| abstract_type(GcSlice::from_iter([t]))),
             inner.clone().prop_map(|t| {
@@ -512,13 +519,13 @@ fn same_named_distinct_typedefs_do_not_collide_in_abi_caches() {
             ori.clone(),
         )
         .unwrap();
-    let id_p = TVar::empty_named(literal!("a"));
+    let id_p = literal!("a");
     let _ = env
         .deftype(
             &root,
             "Id",
-            Arc::from_iter([(id_p.name.clone(), None)]),
-            &crate::expr::TypeDefBody::Alias(Type::TVar(id_p)),
+            Arc::from_iter([(id_p.clone(), None)]),
+            &crate::expr::TypeDefBody::Alias(Type::Param(id_p)),
             true,
             None,
             pos,

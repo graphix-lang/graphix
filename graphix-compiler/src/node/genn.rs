@@ -8,7 +8,7 @@ use crate::{
     BindId, CompileCtx, ExecCtx, Gc, Node, Notify, Refs, Scope, TagValue,
     expr::{ApplyExpr, Expr, ExprId, ExprKind, ModPath, Origin},
     image::ImageBuf,
-    typ::{FnType, Type, bounds, tvar::current_level},
+    typ::{FnType, Type, bounds},
 };
 use anyhow::{Result, bail};
 use bytes::BufMut;
@@ -157,14 +157,13 @@ pub(crate) fn apply_slot(
         bounds::undecided_owned(&Type::Fn(Gc::new(typ.clone()))).is_empty(),
         "a slot would share what its callback's check left undecided: {typ}"
     );
-    let ftype = typ.instantiate(current_level());
     apply_inner(
         fnode,
         scope,
         args,
         typ,
-        Some(ftype.clone()),
-        ftype.rtype,
+        Some(typ.clone()),
+        typ.rtype.clone(),
         top_id,
         None,
         Some(shared),

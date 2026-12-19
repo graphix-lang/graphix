@@ -26,20 +26,20 @@ fn map_key_holds_abstract_checks_distinct_typedef_instantiations() {
     use crate::{
         SourcePosition,
         expr::{Origin, TypeDefBody},
-        typ::{AbstractId, MapType, TVar},
+        typ::{AbstractId, MapType},
     };
     let mut env = Env::default();
     let scope = ModPath::root();
     let name = ModPath::from(["MyMap"]);
-    let param = TVar::empty_named(arcstr::literal!("k"));
+    let param = arcstr::literal!("k");
     let map_body = Type::Map(Gc::new(MapType {
-        key: Type::TVar(param.clone()),
+        key: Type::Param(param.clone()),
         value: Type::Primitive(Typ::I64.into()),
     }));
     env.deftype(
         &scope,
         "MyMap",
-        Arc::from_iter([(param.name.clone(), None)]),
+        Arc::from_iter([(param, None)]),
         &TypeDefBody::Alias(map_body),
         true,
         None,

@@ -1487,6 +1487,7 @@ impl Select {
             // arm with no test of its own tests for it
 
             let reach = TVar::default();
+            solving(|s| s.track(&reach));
             match pat.explicit_type_predicate {
                 true => pat.narrowed_reach = Some(Type::TVar(reach.clone())),
                 false => pat.type_predicate = Type::TVar(reach.clone()),

@@ -1116,37 +1116,40 @@ fn check_hole_overlap(
     target: &Type,
     declared: bool,
 ) -> Result<()> {
-    let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
-    let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
-        return Ok(());
-    };
-    let fulfilling = (!declared)
-        .then(|| env.impl_entry(trait_def.id, target).ok().flatten())
-        .flatten();
-    for other in list.iter() {
-        if env.is_other_dyn_private_impl(other) {
-            continue;
+    bounds::scoped(|| {
+        let Some(list) = env.impls.get(&trait_def.id) else { return Ok(()) };
+        let Some(filled) = target.reset_tvars().fill_hole(&Type::empty_tvar()) else {
+            return Ok(());
+        };
+        let fulfilling = (!declared)
+            .then(|| env.impl_entry(trait_def.id, target).ok().flatten())
+            .flatten();
+        for other in list.iter() {
+            if env.is_other_dyn_private_impl(other) {
+                continue;
+            }
+            if other.declared
+                && !declared
+                && Path::dirname(&*other.scope) == Some(&**scope)
+                && fulfilling.as_ref().is_some_and(|f| Arc::ptr_eq(f, other))
+            {
+                continue;
+            }
+            if let Some(ofilled) =
+                other.target.reset_tvars().fill_hole(&Type::empty_tvar())
+                && (filled.could_match(env, &ofilled)?
+                    || ofilled.could_match(env, &filled)?)
+            {
+                bail!(
+                    "conflicting implementation: {} is already implemented for {} at {}",
+                    trait_def.name,
+                    other.target,
+                    other.pos
+                )
+            }
         }
-        if other.declared
-            && !declared
-            && Path::dirname(&*other.scope) == Some(&**scope)
-            && fulfilling.as_ref().is_some_and(|f| Arc::ptr_eq(f, other))
-        {
-            continue;
-        }
-        if let Some(ofilled) = other.target.reset_tvars().fill_hole(&Type::empty_tvar())
-            && (filled.could_match(env, &ofilled)?
-                || ofilled.could_match(env, &filled)?)
-        {
-            bail!(
-                "conflicting implementation: {} is already implemented for {} at {}",
-                trait_def.name,
-                other.target,
-                other.pos
-            )
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The canonical type behind an impl target after expanding all `Type::Ref`
@@ -1958,19 +1961,24 @@ impl Impl {
                 continue;
             }
             let prefix = format_compact!("#proto{}_{k}", self.spec.id.inner());
-            let instance = ftype.instantiate(current_level());
-            if !is_core
-                && instance.args.iter().any(|a| {
-                    a.typ.has_unbound()
-                        || crate::analysis::may_be_function(&a.typ, &ctx.env)
-                })
-            {
-                continue;
+            let call = bounds::scoped(|| -> Result<Option<SynthCall>> {
+                let instance = ftype.instantiate(current_level());
+                if !is_core
+                    && instance.args.iter().any(|a| {
+                        a.typ.has_unbound()
+                            || crate::analysis::may_be_function(&a.typ, &ctx.env)
+                    })
+                {
+                    return Ok(None);
+                }
+                let types = instance.args.iter().map(|a| a.typ.clone());
+                Ok(Some(SynthCall::build(
+                    ctx, &scope, &prefix, *bind, &ftype, types, top_id,
+                )?))
+            })?;
+            if let Some(call) = call {
+                self.prototypes.push(call);
             }
-            let types = instance.args.iter().map(|a| a.typ.clone());
-            let call =
-                SynthCall::build(ctx, &scope, &prefix, *bind, &ftype, types, top_id)?;
-            self.prototypes.push(call);
         }
         Ok(())
     }
@@ -2020,14 +2028,20 @@ pub(crate) fn check_supertraits_implemented(
     let target = if im.params.is_empty() {
         im.target.clone()
     } else {
-        let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        let opened = im.target.reset_tvars_with(&mut known);
-        let tvs: SmallVec<[TVar; 4]> =
-            im.params.iter().map(|sr| known[&sr.slot_addr()].clone()).collect();
-        let map =
-            RigidGroup::from_tvars(&tvs, Some(crate::typ::tvar::Level::TOP), false, 0)
-                .map;
-        opened.replace_cells(&map).unwrap_or(opened)
+        bounds::scoped(|| {
+            let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            let opened = im.target.reset_tvars_with(&mut known);
+            let tvs: SmallVec<[TVar; 4]> =
+                im.params.iter().map(|sr| known[&sr.slot_addr()].clone()).collect();
+            let map = RigidGroup::from_tvars(
+                &tvs,
+                Some(crate::typ::tvar::Level::TOP),
+                false,
+                0,
+            )
+            .map;
+            opened.replace_cells(&map).unwrap_or(opened)
+        })
     };
     for sup in trait_def.supers.iter() {
         if !env.type_implements(*sup, &target)? {

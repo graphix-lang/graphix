@@ -41,30 +41,32 @@ use std::{
 /// own that keeps nothing. The solver marks every open cell it meets as a
 /// check's, so the open cells of `pairs` are copies no one else holds.
 pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
-    let _at = AtLevel::enter(Level::TOP);
-    let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    let copied: SmallVec<[(Type, Type); 2]> = pairs
-        .iter()
-        .map(|(a, b)| {
-            let ca = a
-                .reset_tvars_int(&mut known, Fresh::Copy)
-                .unwrap_or_else(|| (*a).clone());
-            let cb = b
-                .reset_tvars_int(&mut known, Fresh::Copy)
-                .unwrap_or_else(|| (*b).clone());
-            (ca, cb)
-        })
-        .collect();
-    for copy in known.values() {
-        copy.set_level(Level::TOP);
-    }
-    let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
-    let res = copied
-        .iter()
-        .try_for_each(|(a, b)| s.equal(env, a, b))
-        .and_then(|()| s.finish(env));
-    s.release();
-    res.is_ok()
+    super::scoped(|| {
+        let _at = AtLevel::enter(Level::TOP);
+        let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+        let copied: SmallVec<[(Type, Type); 2]> = pairs
+            .iter()
+            .map(|(a, b)| {
+                let ca = a
+                    .reset_tvars_int(&mut known, Fresh::Copy)
+                    .unwrap_or_else(|| (*a).clone());
+                let cb = b
+                    .reset_tvars_int(&mut known, Fresh::Copy)
+                    .unwrap_or_else(|| (*b).clone());
+                (ca, cb)
+            })
+            .collect();
+        for copy in known.values() {
+            copy.set_level(Level::TOP);
+        }
+        let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
+        let res = copied
+            .iter()
+            .try_for_each(|(a, b)| s.equal(env, a, b))
+            .and_then(|()| s.finish(env));
+        s.release();
+        res.is_ok()
+    })
 }
 
 /// Whether `head` (whose open cells are fresh copies) unifies with
@@ -606,17 +608,23 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
     };
     match with(|s| fits(s, false)) {
         Some(r) => r,
-        None => fits(&mut isolated(), true),
+        None => {
+            super::scoped(|| fits(&mut isolated(), true).inspect_err(super::freeze_err))
+        }
     }
 }
 
-/// Give each open cell of `own`, a type an instance compiled, the part of
-/// `row` at its place, where `row` is that type as the definition's check
-/// left it and the instance reads it ([`specialize`]), and each name
-/// written in `own` what the definition's check resolved it to. False
-/// where an open cell of `own` finds no part.
-pub fn take(own: &Type, row: &Type) -> bool {
-    own.take_row_with(row, false)
+/// Bind an open default-value placeholder cell `tv` to the default expression's
+/// type `row`, refusing a cyclic binding (`InfiniteType`).
+pub fn bind_default(tv: &TVar, row: &Type) -> bool {
+    if matches!(row, Type::TVar(r) if r.cell_addr() == tv.cell_addr()) {
+        return true;
+    }
+    if tv.would_cycle(row) {
+        return false;
+    }
+    tv.with_cell(|c| c.write().set_binding(Some(row.clone())));
+    true
 }
 
 /// A method of a trait whose `self` is a constructor, as the

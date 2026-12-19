@@ -2211,7 +2211,7 @@ impl ErrorRelay {
         top_id: ExprId,
         runtime: bool,
     ) -> (Self, Scope) {
-        let typ = if runtime { Type::Any } else { Type::empty_tvar() };
+        let typ = Type::Any;
         let lexical = scope.append_block("ca", top_id.inner()).lexical;
         let bind_id = ctx
             .env

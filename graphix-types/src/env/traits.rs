@@ -486,16 +486,18 @@ impl Env {
                 new_methods.push(m.clone());
                 continue;
             }
-            let opened = t.reset_tvars();
-            opened.seed_refs(self);
-            let mut res = Ok(());
-            opened.for_each_written_name(&mut |tr| {
-                if res.is_ok() {
-                    res = tr.check_application(self);
-                }
-            });
-            res?;
-            let sealed = crate::typ::SchemeGraph::seal_declared(&opened);
+            let sealed = crate::typ::bounds::scoped(|| -> Result<Type> {
+                let opened = t.reset_tvars();
+                opened.seed_refs(self);
+                let mut res = Ok(());
+                opened.for_each_written_name(&mut |tr| {
+                    if res.is_ok() {
+                        res = tr.check_application(self);
+                    }
+                });
+                res?;
+                Ok(crate::typ::SchemeGraph::seal_declared(&opened))
+            })?;
             let Type::Fn(ft) = &sealed else {
                 unreachable!("a sealed function type is a function type");
             };
@@ -948,12 +950,14 @@ impl Env {
     /// variables are instantiated fresh, so the probe binds nothing
     /// that outlives it.
     pub(crate) fn heads_overlap(&self, a: &Type, b: &Type) -> Result<bool> {
-        let a = a.reset_tvars();
-        let b = b.reset_tvars();
-        a.drop_bounds();
-        b.drop_bounds();
-        let mut s = crate::typ::bounds::Solving::default();
-        Ok(s.probe(self, &b, &a) || s.probe(self, &a, &b))
+        crate::typ::bounds::scoped(|| {
+            let a = a.reset_tvars();
+            let b = b.reset_tvars();
+            a.drop_bounds();
+            b.drop_bounds();
+            let mut s = crate::typ::bounds::Solving::default();
+            Ok(s.probe(self, &b, &a) || s.probe(self, &a, &b))
+        })
     }
 
     /// The implementations of `trait_id` this compile task sees: those

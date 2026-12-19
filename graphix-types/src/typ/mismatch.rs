@@ -242,35 +242,26 @@ fn kept_bare(env: &Env, expected: &Type, actual: &Type) -> bool {
         && members(actual).iter().any(|m| !keep(m) && !null(m))
 }
 
-/// A non-containment report that formats lazily: callers probe these
-/// errors, and rendering a large type eagerly is tree-cost.
+/// A non-containment report that stays lazy through enclosing `DefGate::close`
+/// (so aliases like `'b = 'a` resolve before formatting) and is frozen into
+/// `rendered` by [`Self::freeze`] before the check's cell arena drops.
 pub struct TypeMismatch {
+    rendered: std::sync::OnceLock<CompactString>,
     expected: Type,
     actual: Type,
-    /// Keeps ephemeral block-scoped abstract names alive until the message formats.
     _abstracts: Option<EphemeralKeep>,
-    /// A name the two sides write at one place for two definitions, and
-    /// where each is written: taken while the definitions are in scope.
     apart: Option<(ModPath, SourcePosition, SourcePosition)>,
-    /// [`kept_bare`], taken while the named types are in scope.
     kept_bare: bool,
-    /// A cycle under a constructor refused a pair of cells on the way: no
-    /// finite type holds both.
-    infinite: bool,
-    /// [`settled_cause_note`] of the two sides.
     settled: Option<CompactString>,
-    /// [`unmet_bound_note`] of the two sides.
     unmet: Option<CompactString>,
-    /// [`undeclared_bound_note`] of the two sides.
     undeclared: Option<UndeclaredBound>,
     held: HeldQuantifiers,
 }
 
-impl std::fmt::Display for TypeMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.infinite {
-            return write!(f, "{InfiniteType}");
-        }
+impl TypeMismatch {
+    fn render(&self) -> CompactString {
+        use std::fmt::Write;
+        let mut out = CompactString::default();
         self.held.printing(|| {
             format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
                 if let Some((passed, takes)) =
@@ -278,41 +269,54 @@ impl std::fmt::Display for TypeMismatch {
                     && passed != takes
                 {
                     let s = |n: usize| if n == 1 { "" } else { "s" };
-                    write!(
-                        f,
+                    let _ = write!(
+                        out,
                         "a function taking {takes} argument{} where {passed} argument{} \
                          are passed: ",
                         s(takes),
                         s(passed)
-                    )?;
+                    );
                 }
                 let expected = format_compact!("{}", Brief(&self.expected));
                 let actual = format_compact!("{}", Brief(&self.actual));
-                write!(f, "type mismatch {expected} does not contain {actual}")?;
+                let _ = write!(out, "type mismatch {expected} does not contain {actual}");
                 if self.kept_bare {
-                    write!(f, ": a [`Keep(T), null] keeps v as `Keep(v)")?;
+                    out.push_str(": a [`Keep(T), null] keeps v as `Keep(v)");
                 }
-                // sides that print alike name two definitions of one name
                 if expected == actual
                     && let Some((name, p0, p1)) = &self.apart
                 {
-                    write!(
-                        f,
+                    let _ = write!(
+                        out,
                         ": the two {name} are different definitions, at {p0} and {p1}"
-                    )?;
+                    );
                 }
                 if let Some(note) = &self.settled {
-                    write!(f, ": {note}")?;
+                    let _ = write!(out, ": {note}");
                 }
                 if let Some(note) = &self.unmet {
-                    write!(f, ": {note}")?;
+                    let _ = write!(out, ": {note}");
                 }
                 if let Some(note) = &self.undeclared {
-                    write!(f, ": {note}")?;
+                    let _ = write!(out, ": {note}");
                 }
-                Ok(())
             })
-        })
+        });
+        out
+    }
+
+    /// Render and cache the message while the check's cell arena is still live.
+    pub fn freeze(&self) {
+        let _ = self.rendered.get_or_init(|| self.render());
+    }
+}
+
+impl std::fmt::Display for TypeMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(s) = self.rendered.get() {
+            return f.write_str(s);
+        }
+        f.write_str(&self.render())
     }
 }
 
@@ -460,58 +464,39 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
 /// check takes neither: the union is decided where it comes from.
 #[derive(Debug)]
 pub struct AmbiguousMember {
-    union: Type,
-    typ: Type,
-    members: SmallVec<[Type; 2]>,
-    /// The definitions being checked where the refusal was made, whose
-    /// variables it names after their gates close.
-    declared: Declared,
-    /// Keeps ephemeral block-scoped abstract names alive until the message formats.
-    _abstracts: Option<EphemeralKeep>,
+    fact: CompactString,
 }
 
 impl AmbiguousMember {
     pub(super) fn new(s: &[Type], t: &Type, members: &[&Type]) -> anyhow::Error {
+        use std::fmt::Write;
+        let union = Type::Set(GcSlice::from_iter(s.iter().cloned()));
         if graphix_dbg_bind() {
-            eprintln!(
-                "AMBIGUOUS {} <- {t}",
-                Type::Set(GcSlice::from_iter(s.iter().cloned()))
-            );
+            eprintln!("AMBIGUOUS {union} <- {t}");
         }
         if graphix_dbg_cycle_bt() {
             eprintln!("AMBIGUOUS\n{}", std::backtrace::Backtrace::force_capture());
         }
-        anyhow::Error::new(AmbiguousMember {
-            union: Type::Set(GcSlice::from_iter(s.iter().cloned())),
-            typ: t.clone(),
-            members: members.iter().map(|m| (*m).clone()).collect(),
-            declared: Declared::current(),
-            _abstracts: current_abstracts(),
-        })
+        let mut fact = CompactString::default();
+        let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
+        Declared::current().printing(|| {
+            format_with_flags(flags, || {
+                let _ = write!(fact, "{} could go to ", Brief(t));
+                let _ = write_members(&mut fact, members);
+                let _ = write!(
+                    fact,
+                    " of the union {}, which nothing has decided, and the check \
+                     picks none by order",
+                    Brief(&union)
+                );
+            })
+        });
+        anyhow::Error::new(AmbiguousMember { fact })
     }
 
     /// The refusal without what to annotate, for a site that names it.
     pub fn fact(&self) -> impl std::fmt::Display + '_ {
-        struct Fact<'a>(&'a AmbiguousMember);
-        impl std::fmt::Display for Fact<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let Fact(a) = self;
-                let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
-                a.declared.printing(|| {
-                    format_with_flags(flags, || {
-                        write!(f, "{} could go to ", Brief(&a.typ))?;
-                        write_members(f, &a.members)?;
-                        write!(
-                            f,
-                            " of the union {}, which nothing has decided, and the check \
-                             picks none by order",
-                            Brief(&a.union)
-                        )
-                    })
-                })
-            }
-        }
-        Fact(self)
+        &self.fact
     }
 }
 
@@ -521,7 +506,7 @@ impl std::fmt::Display for AmbiguousMember {
             f,
             "{}: write the type of what holds that union (a let, a parameter), so its \
              members are decided",
-            self.fact()
+            self.fact
         )
     }
 }
@@ -529,7 +514,7 @@ impl std::fmt::Display for AmbiguousMember {
 impl std::error::Error for AmbiguousMember {}
 
 /// `members` as a refusal lists them: copies of one variable print alike.
-fn write_members(f: &mut std::fmt::Formatter<'_>, members: &[Type]) -> std::fmt::Result {
+fn write_members(f: &mut impl std::fmt::Write, members: &[&Type]) -> std::fmt::Result {
     let shown: SmallVec<[CompactString; 2]> =
         members.iter().map(|m| format_compact!("{}", Brief(m))).collect();
     match shown.iter().all(|m| *m == shown[0]) {
@@ -767,7 +752,8 @@ impl TypeMismatch {
         match e.downcast::<TypeMismatch>() {
             Ok(mut m) => {
                 if m.settled.is_none() {
-                    m.settled = super::tvar::settled_note(env, &[cause])
+                    m.settled = super::tvar::settled_note(env, &[cause]);
+                    m.rendered = std::sync::OnceLock::new();
                 }
                 anyhow::Error::new(m)
             }
@@ -804,11 +790,11 @@ impl TypeMismatch {
         undeclared: Option<UndeclaredBound>,
     ) -> anyhow::Error {
         anyhow::Error::new(TypeMismatch {
+            rendered: std::sync::OnceLock::new(),
             expected: expected.clone(),
             actual: actual.clone(),
             apart: None,
             kept_bare: false,
-            infinite: false,
             settled,
             unmet: None,
             undeclared,
@@ -1064,11 +1050,11 @@ impl Type {
             return e;
         }
         anyhow::Error::new(TypeMismatch {
+            rendered: std::sync::OnceLock::new(),
             expected: self.clone(),
             actual: t.clone(),
             apart: same_name_apart(self, t),
             kept_bare: kept_bare(env, self, t),
-            infinite: false,
             settled: settled_cause_note(env, self, t, false),
             unmet: unmet_bound_note(env, &[self, t]),
             undeclared: undeclared_bound_note(env, self, t),
@@ -1298,63 +1284,73 @@ impl Type {
         m: &Self,
         asking: &mut Vec<(TraitId, Self)>,
     ) -> Option<anyhow::Error> {
-        for im in env.impls_of(tid)?.iter().filter(|im| !im.params.is_empty()) {
-            let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-            let Some(head) = im.target.reset_tvars_int(&mut known, Fresh::Copy) else {
-                continue;
-            };
-            head.drop_bounds();
-            let copies: SmallVec<[TVar; 4]> = im
-                .params
-                .iter()
-                .filter_map(|p| known.get(&p.slot_addr()).cloned())
-                .collect();
-            if copies.len() != im.params.len() {
-                continue;
-            }
-            let Some(taken) = super::bounds::match_head(env, &head, m, &copies) else {
-                continue;
-            };
-            let mut subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-            for (p, t) in im.params.iter().zip(taken.iter()) {
-                if let Some(t) = t {
-                    subst.insert(p.name.clone(), t.clone());
-                }
-            }
-            for (p, taken) in im.params.iter().zip(taken.iter()) {
-                let Some(taken) = taken else { continue };
-                let above: SmallVec<[Type; 2]> = p
-                    .bounds()
+        super::bounds::scoped(|| {
+            for im in env.impls_of(tid)?.iter().filter(|im| !im.params.is_empty()) {
+                let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+                let Some(head) = im.target.reset_tvars_int(&mut known, Fresh::Copy)
+                else {
+                    continue;
+                };
+                head.drop_bounds();
+                let copies: SmallVec<[TVar; 4]> = im
+                    .params
                     .iter()
-                    .map(|c| {
-                        if subst.is_empty() { c.clone() } else { c.replace_tvars(&subst) }
-                    })
+                    .filter_map(|p| known.get(&p.slot_addr()).cloned())
                     .collect();
-                if let Self::Rigid(r) = taken
-                    && let Some(note) = r.undeclared_needs(env, &above).ok().flatten()
-                {
-                    let trait_name = above.iter().find_map(|c| {
-                        let Self::Ref(r) = c else { return None };
-                        let tid = env.trait_of_ref(r)?;
-                        (!Self::trait_holds(tid, env, taken).ok()?)
-                            .then(|| env.trait_def(tid).map(|d| d.name.clone()))
-                            .flatten()
-                    });
-                    return Some(match trait_name {
-                        Some(name) => {
-                            anyhow::anyhow!("{taken} does not implement {name}: {note}")
-                        }
-                        None => anyhow::anyhow!("{note}"),
-                    });
+                if copies.len() != im.params.len() {
+                    continue;
                 }
-                for c in above.iter() {
-                    if let Some(why) = Self::bound_refusal(env, c, taken, asking) {
-                        return Some(why);
+                let Some(taken) = super::bounds::match_head(env, &head, m, &copies)
+                else {
+                    continue;
+                };
+                let mut subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+                for (p, t) in im.params.iter().zip(taken.iter()) {
+                    if let Some(t) = t {
+                        subst.insert(p.name.clone(), t.clone());
+                    }
+                }
+                for (p, taken) in im.params.iter().zip(taken.iter()) {
+                    let Some(taken) = taken else { continue };
+                    let above: SmallVec<[Type; 2]> = p
+                        .bounds()
+                        .iter()
+                        .map(|c| {
+                            if subst.is_empty() {
+                                c.clone()
+                            } else {
+                                c.replace_tvars(&subst)
+                            }
+                        })
+                        .collect();
+                    if let Self::Rigid(r) = taken
+                        && let Some(note) = r.undeclared_needs(env, &above).ok().flatten()
+                    {
+                        let trait_name = above.iter().find_map(|c| {
+                            let Self::Ref(r) = c else { return None };
+                            let tid = env.trait_of_ref(r)?;
+                            (!Self::trait_holds(tid, env, taken).ok()?)
+                                .then(|| env.trait_def(tid).map(|d| d.name.clone()))
+                                .flatten()
+                        });
+                        return Some(match trait_name {
+                            Some(name) => {
+                                anyhow::anyhow!(
+                                    "{taken} does not implement {name}: {note}"
+                                )
+                            }
+                            None => anyhow::anyhow!("{note}"),
+                        });
+                    }
+                    for c in above.iter() {
+                        if let Some(why) = Self::bound_refusal(env, c, taken, asking) {
+                            return Some(why);
+                        }
                     }
                 }
             }
-        }
-        None
+            None
+        })
     }
 
     /// Why `self ⊇ t` fails when `self` holds an open `Discernible` or

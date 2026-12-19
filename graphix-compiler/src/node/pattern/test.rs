@@ -45,75 +45,81 @@ fn nested_tuple_pattern_memo_scales_linearly() -> Result<()> {
     let e = parse_one(&format!("let {pat}: T = 0"))?;
     let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
     let t_ref = b.typ.clone().unwrap().scope_refs(&scope.lexical);
-    let shape = b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
-    let node = StructPatternNode::compile_shape(
-        ctx,
-        &b.pattern,
-        Holder::Let,
-        &scope,
-        e.pos,
-        ori,
-    )?;
-    let start = std::time::Instant::now();
-    let mut memo = PatMemo::default();
-    let leaves = node.names_by_member_memo(&ctx.env, &t_ref, &shape, &mut memo)?;
-    assert_eq!(leaves.len(), 1);
-    assert!(node.footprint_memo(&ctx.env, &t_ref, false, &mut memo).is_some());
-    assert!(node.covers(&ctx.env, &t_ref, false));
-    assert!(node.may_admit(&ctx.env, &t_ref));
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
-        "depth-22 pattern walks took {:?}",
-        start.elapsed()
-    );
-    Ok(())
+    crate::typ::bounds::scoped(|| -> Result<()> {
+        let shape =
+            b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
+        let node = StructPatternNode::compile_shape(
+            ctx,
+            &b.pattern,
+            Holder::Let,
+            &scope,
+            e.pos,
+            ori,
+        )?;
+        let start = std::time::Instant::now();
+        let mut memo = PatMemo::default();
+        let leaves = node.names_by_member_memo(&ctx.env, &t_ref, &shape, &mut memo)?;
+        assert_eq!(leaves.len(), 1);
+        assert!(node.footprint_memo(&ctx.env, &t_ref, false, &mut memo).is_some());
+        assert!(node.covers(&ctx.env, &t_ref, false));
+        assert!(node.may_admit(&ctx.env, &t_ref));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "depth-22 pattern walks took {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn distinct_unbound_tvars_do_not_collide_in_pattern_memo() -> Result<()> {
-    let mut state = crate::rt::GXRt::new_state()?;
-    let ctx = &mut state.cx;
-    let ori = Arc::new(Origin::default());
-    let scope = Scope::root();
-    let e = parse_one("let ([x], _) = 0")?;
-    let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
-    let node = StructPatternNode::compile_shape(
-        ctx,
-        &b.pattern,
-        Holder::Let,
-        &scope,
-        e.pos,
-        ori,
-    )?;
-    let a = TVar::empty_named(arcstr::literal!("a"));
-    let b_tv = TVar::empty_named(arcstr::literal!("b"));
-    let scr = Type::Set(GcSlice::from_iter([
-        Type::Tuple(GcSlice::from_iter([
-            Type::Array(Gc::new(Type::TVar(a.clone()))),
-            Type::Primitive(Typ::I64.into()),
-        ])),
-        Type::Tuple(GcSlice::from_iter([
-            Type::Array(Gc::new(Type::TVar(b_tv.clone()))),
-            Type::Primitive(Typ::I64.into()),
-        ])),
-    ]));
-    let shape = b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
-    let mut memo = PatMemo::default();
-    let leaves = node.names_by_member_memo(&ctx.env, &scr, &shape, &mut memo)?;
-    assert_eq!(leaves.len(), 1);
-    let mut vars: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    leaves[0].typ.collect_tvars(&mut vars);
-    assert!(
-        vars.values().any(|tv| tv.cell_addr() == a.cell_addr()),
-        "missing 'a in {}",
-        leaves[0].typ
-    );
-    assert!(
-        vars.values().any(|tv| tv.cell_addr() == b_tv.cell_addr()),
-        "missing 'b in {}",
-        leaves[0].typ
-    );
-    Ok(())
+    crate::typ::bounds::scoped(|| {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let ctx = &mut state.cx;
+        let ori = Arc::new(Origin::default());
+        let scope = Scope::root();
+        let e = parse_one("let ([x], _) = 0")?;
+        let crate::expr::ExprKind::Bind(b) = &e.kind else { unreachable!() };
+        let node = StructPatternNode::compile_shape(
+            ctx,
+            &b.pattern,
+            Holder::Let,
+            &scope,
+            e.pos,
+            ori,
+        )?;
+        let a = TVar::empty_named(arcstr::literal!("a"));
+        let b_tv = TVar::empty_named(arcstr::literal!("b"));
+        let scr = Type::Set(GcSlice::from_iter([
+            Type::Tuple(GcSlice::from_iter([
+                Type::Array(Gc::new(Type::TVar(a.clone()))),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+            Type::Tuple(GcSlice::from_iter([
+                Type::Array(Gc::new(Type::TVar(b_tv.clone()))),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+        ]));
+        let shape =
+            b.pattern.infer_type_predicate(&ctx.env, &scope.lexical)?.any_as_tvar();
+        let mut memo = PatMemo::default();
+        let leaves = node.names_by_member_memo(&ctx.env, &scr, &shape, &mut memo)?;
+        assert_eq!(leaves.len(), 1);
+        let mut vars: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+        leaves[0].typ.collect_tvars(&mut vars);
+        assert!(
+            vars.values().any(|tv| tv.cell_addr() == a.cell_addr()),
+            "missing 'a in {}",
+            leaves[0].typ
+        );
+        assert!(
+            vars.values().any(|tv| tv.cell_addr() == b_tv.cell_addr()),
+            "missing 'b in {}",
+            leaves[0].typ
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -129,14 +135,16 @@ fn named_width_struct_pattern_admits_and_matches_parts() -> Result<()> {
     let scr = b.typ.clone().unwrap().scope_refs(&scope.lexical);
     let pat_expr = parse_one("let ({ b, .. }, _) = 0")?;
     let crate::expr::ExprKind::Bind(pb) = &pat_expr.kind else { unreachable!() };
-    let mut node = StructPatternNode::compile_shape(
-        ctx,
-        &pb.pattern,
-        Holder::Let,
-        &scope,
-        pat_expr.pos,
-        ori,
-    )?;
+    let mut node = crate::typ::bounds::scoped(|| {
+        StructPatternNode::compile_shape(
+            ctx,
+            &pb.pattern,
+            Holder::Let,
+            &scope,
+            pat_expr.pos,
+            ori,
+        )
+    })?;
     node.realign_decided(&ctx.env, &scr)?;
     assert!(node.may_admit(&ctx.env, &scr));
     let part = node.matched_part(&ctx.env, &scr);
@@ -159,14 +167,16 @@ fn realign_decided_descends_into_nested_partial_struct_inside_single_struct() ->
     let scr_direct = bd.typ.clone().unwrap().scope_refs(&scope.lexical);
     let pat_direct = parse_one("let { inner: { b, .. }, k } = 0")?;
     let crate::expr::ExprKind::Bind(pbd) = &pat_direct.kind else { unreachable!() };
-    let mut node = StructPatternNode::compile_shape(
-        ctx,
-        &pbd.pattern,
-        Holder::Let,
-        &scope,
-        pat_direct.pos,
-        ori.clone(),
-    )?;
+    let mut node = crate::typ::bounds::scoped(|| {
+        StructPatternNode::compile_shape(
+            ctx,
+            &pbd.pattern,
+            Holder::Let,
+            &scope,
+            pat_direct.pos,
+            ori.clone(),
+        )
+    })?;
     node.realign_decided(&ctx.env, &scr_direct)?;
     let StructPatternNode::Struct { width, binds, .. } = &node else {
         panic!("expected outer Struct")
@@ -186,14 +196,16 @@ fn realign_decided_descends_into_nested_partial_struct_inside_single_struct() ->
     let scr_tup = bt.typ.clone().unwrap().scope_refs(&scope.lexical);
     let pat_tup = parse_one("let { pair: ({ b, .. }, n), k } = 0")?;
     let crate::expr::ExprKind::Bind(pbt) = &pat_tup.kind else { unreachable!() };
-    let mut node_tup = StructPatternNode::compile_shape(
-        ctx,
-        &pbt.pattern,
-        Holder::Let,
-        &scope,
-        pat_tup.pos,
-        ori,
-    )?;
+    let mut node_tup = crate::typ::bounds::scoped(|| {
+        StructPatternNode::compile_shape(
+            ctx,
+            &pbt.pattern,
+            Holder::Let,
+            &scope,
+            pat_tup.pos,
+            ori,
+        )
+    })?;
     node_tup.realign_decided(&ctx.env, &scr_tup)?;
     let StructPatternNode::Struct { binds: outer_b, .. } = &node_tup else {
         panic!("expected outer Struct")
@@ -217,15 +229,17 @@ fn tentative_bind_masks_and_restores_event_variables() -> Result<()> {
     let scope = Scope::root();
     let e = parse_one("select 10 { x if x > 0 => x, _ => 0 }")?;
     let crate::expr::ExprKind::Select(sel) = &e.kind else { unreachable!() };
-    let pat = PatternNode::compile(
-        &mut state.cx,
-        BitFlags::empty(),
-        &sel.arms[0].0,
-        &scope,
-        e.id,
-        e.pos,
-        e.ori.clone(),
-    )?;
+    let pat = crate::typ::bounds::scoped(|| {
+        PatternNode::compile(
+            &mut state.cx,
+            BitFlags::empty(),
+            &sel.arms[0].0,
+            &scope,
+            e.id,
+            e.pos,
+            e.ori.clone(),
+        )
+    })?;
     let mut id = None;
     pat.structure_predicate.ids(&mut |bid| id = Some(bid));
     let x = id.expect("pattern bind");
@@ -324,12 +338,12 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
     let scope = Scope::root();
     let pos = SourcePosition::default();
     let ori = Arc::new(Origin::default());
-    let param = TVar::empty_named(arcstr::literal!("a"));
+    let param = arcstr::literal!("a");
     state.cx.env.deftype(
         &scope.lexical,
         "W",
-        Arc::from_iter([(param.name.clone(), None)]),
-        &crate::expr::TypeDefBody::Abstract(Some(Type::TVar(param))),
+        Arc::from_iter([(param.clone(), None)]),
+        &crate::expr::TypeDefBody::Abstract(Some(Type::Param(param))),
         true,
         None,
         pos,
@@ -346,8 +360,8 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
     let mut abs_pat = StructPatternNode::Abstract {
         id: wid,
         all: None,
-        own: Type::Abstract { id: wid, params: GcSlice::from_iter([Type::empty_tvar()]) },
-        rep: Type::empty_tvar(),
+        own: Type::Abstract { id: wid, params: GcSlice::from_iter([Type::Bottom]) },
+        rep: Type::Bottom,
         bind: Box::new(StructPatternNode::Struct {
             width: StructWidth::AtLeast(1),
             all: None,

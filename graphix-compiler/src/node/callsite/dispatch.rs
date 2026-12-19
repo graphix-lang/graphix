@@ -83,7 +83,7 @@ impl CallSite {
         // a site its check never typed sees the callee as a call would
         let view = match &self.ftype {
             Some(ft) => {
-                let view = ft.resolve_tvars();
+                let view = ft.instantiate(current_level()).resolve_tvars();
                 self.instance_signature(ctx, &view, f)
                     .with_context(|| context(&self.spec))?
                     .unwrap_or(view)
