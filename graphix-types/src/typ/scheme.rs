@@ -177,6 +177,20 @@ fn is_cell_ref(tv: &TVar) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemeId(pub SchemeGraphId, pub u32);
 
+impl Pack for SchemeRef {
+    fn encoded_len(&self) -> usize {
+        crate::image::scheme_ref_len(self)
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        crate::image::scheme_ref_encode(self, buf)
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        crate::image::scheme_ref_decode(buf)
+    }
+}
+
 /// A variable binding inside a sealed [`SchemeGraph`]'s private tables: either a
 /// sibling slot of this graph (`Local`) or an external variable/type from an
 /// enclosing scope (`External`).
@@ -1391,8 +1405,10 @@ fn rewrite_to_local(
             }
             let b = tv.binding()?;
             visiting.push(addr);
-            let out =
-                rewrite_to_local(&b, cell_map, absorbed, self_offset, memo, visiting);
+            let out = Some(
+                rewrite_to_local(&b, cell_map, absorbed, self_offset, memo, visiting)
+                    .unwrap_or(b),
+            );
             visiting.pop();
             memo.insert(addr, out.clone());
             out
@@ -1522,7 +1538,40 @@ impl SchemeGraph {
         });
         err
     }
+}
 
+impl Type {
+    /// Collect all `SchemeRef`s directly reachable from `self` by name.
+    pub fn collect_schemes(&self, out: &mut AHashMap<ArcStr, SchemeRef>) {
+        if self.is_tvar_free() {
+            return;
+        }
+        fn go(
+            t: &Type,
+            out: &mut AHashMap<ArcStr, SchemeRef>,
+            seen: &mut AHashSet<usize>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::Scheme(sr) => {
+                    out.entry(sr.name.clone()).or_insert_with(|| sr.clone());
+                    if seen.insert(sr.slot_addr()) {
+                        for b in sr.bounds().iter() {
+                            go(b, out, seen);
+                        }
+                    }
+                }
+                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t => t.for_each_child(&mut |c| go(c, out, seen)),
+            })
+        }
+        go(self, out, &mut LPooled::take());
+    }
+}
+
+impl SchemeGraph {
     /// Seal a declared `.gxi` `val` signature (no solver `Known`, no lower
     /// bounds, all open `TVar`s become slots of one immutable `SchemeGraph`).
     pub fn seal_declared(t: &Type) -> Type {
@@ -2366,6 +2415,48 @@ impl SchemeGraph {
         let Some(_guard) = MapTypesVisit::enter(key) else {
             return None;
         };
+        fn collapse_self(t: &Type, this: &Arc<SchemeGraph>) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Scheme(sr) if Arc::ptr_eq(&sr.graph, this) => {
+                    Some(Type::Local(sr.slot))
+                }
+                Type::Settled(s) => {
+                    let nt = collapse_self(&s.typ, this);
+                    let mut nabove: Option<Vec<Type>> = None;
+                    for (i, a) in s.above.iter().enumerate() {
+                        if let Some(na) = collapse_self(a, this) {
+                            let v = nabove.get_or_insert_with(|| s.above[..i].to_vec());
+                            v.push(na);
+                        } else if let Some(v) = &mut nabove {
+                            v.push(a.clone());
+                        }
+                    }
+                    (nt.is_some() || nabove.is_some()).then(|| {
+                        Type::Settled(Arc::new(Settled {
+                            id: s.id,
+                            name: s.name.clone(),
+                            typ: nt.unwrap_or_else(|| s.typ.clone()),
+                            above: nabove
+                                .map(Into::into)
+                                .unwrap_or_else(|| s.above.clone()),
+                            demanded: s.demanded,
+                            at_input_end: s.at_input_end,
+                        }))
+                    })
+                }
+                Type::TVar(_) | Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+                t => t.cow_children(&mut |c| collapse_self(c, this)),
+            })
+        }
+        let mut apply = |t: &Type, graphs: &mut SchemeRemapMap| -> Option<Type> {
+            match f(t, graphs) {
+                Some(nt) => Some(collapse_self(&nt, this).unwrap_or(nt)),
+                None => collapse_self(t, this),
+            }
+        };
         let mut changed = false;
         let map_bind = |b: &SchemeBind,
                         f: &mut dyn FnMut(&Type, &mut SchemeRemapMap) -> Option<Type>,
@@ -2373,7 +2464,10 @@ impl SchemeGraph {
          -> Option<SchemeBind> {
             match b {
                 SchemeBind::Local(_) => None,
-                SchemeBind::External(t) => f(t, graphs).map(SchemeBind::External),
+                SchemeBind::External(t) => f(t, graphs).map(|nt| match nt {
+                    Type::Local(slot) => SchemeBind::Local(slot),
+                    other => SchemeBind::External(other),
+                }),
             }
         };
         let mut new_slots: LPooled<Vec<SchemeSlot>> = LPooled::take();
@@ -2384,7 +2478,7 @@ impl SchemeGraph {
             bounds_vec.reserve(slot.bounds.len());
             let mut bounds_has_local = false;
             for b in slot.bounds.iter() {
-                let nb = match f(b, graphs) {
+                let nb = match apply(b, graphs) {
                     Some(nb) => {
                         slot_changed = true;
                         nb
@@ -2398,7 +2492,7 @@ impl SchemeGraph {
             lower_vec.reserve(slot.lower.len());
             let mut lower_has_local = false;
             for l in slot.lower.iter() {
-                let nl = match f(l, graphs) {
+                let nl = match apply(l, graphs) {
                     Some(nl) => {
                         slot_changed = true;
                         nl
@@ -2417,7 +2511,7 @@ impl SchemeGraph {
                         slot_changed = true;
                         continue;
                     }
-                    match map_bind(b, f, graphs) {
+                    match map_bind(b, &mut apply, graphs) {
                         Some(nb) => {
                             slot_changed = true;
                             out.push(nb);
@@ -2433,7 +2527,7 @@ impl SchemeGraph {
             let mut uses = SmallVec::with_capacity(slot.uses.len());
             for (u, met, made) in slot.uses.iter() {
                 let nu = u.map_cow(
-                    &mut (&mut *f, &mut *graphs),
+                    &mut (&mut apply, &mut *graphs),
                     &mut |(f, graphs), t| f(t, graphs),
                     &mut |(f, graphs), b| map_bind(b, *f, graphs),
                 );
@@ -2470,7 +2564,7 @@ impl SchemeGraph {
         new_left.reserve(this.left.len());
         for l in this.left.iter() {
             match l.map_cow(
-                &mut (&mut *f, &mut *graphs),
+                &mut (&mut apply, &mut *graphs),
                 &mut |(f, graphs), t| f(t, graphs),
                 &mut |(f, graphs), b| map_bind(b, *f, graphs),
             ) {

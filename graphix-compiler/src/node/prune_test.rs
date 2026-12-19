@@ -30,6 +30,9 @@ impl Update for ProbeNode {
     fn typ(&self) -> &Type {
         &self.typ
     }
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
     fn spec(&self) -> &Expr {
         &self.spec
     }

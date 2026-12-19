@@ -772,8 +772,9 @@ impl Update for Catch {
         self.unused_warning = None;
         match types.aux(self.spec.id) {
             None => {
-                if let Type::TVar(tv) = &self.binder(ctx)? {
-                    tv.bind(self.written().cloned().unwrap_or(Type::Bottom))
+                if let Type::TVar(_) = &self.binder(ctx)? {
+                    let nt = self.written().cloned().unwrap_or(Type::Bottom);
+                    ctx.env.retype(self.bind_id, nt);
                 }
                 self.typecheck0_with(
                     ctx,
@@ -782,12 +783,15 @@ impl Update for Catch {
                 )
             }
             Some(rows) => {
-                for (id, row) in self.bind_ids().zip(rows.iter()) {
+                let ids: smallvec::SmallVec<[BindId; 4]> = self.bind_ids().collect();
+                for (id, row) in ids.into_iter().zip(rows.iter()) {
                     if (id == self.bind_id || self.written().is_none())
-                        && let Some(Type::TVar(tv)) =
-                            ctx.env.by_id.get(&id).map(|b| &b.typ)
+                        && matches!(
+                            ctx.env.by_id.get(&id).map(|b| &b.typ),
+                            Some(Type::TVar(_))
+                        )
                     {
-                        tv.bind(row.clone());
+                        ctx.env.retype(id, row.clone());
                     }
                 }
                 wrap!(self.handler, self.handler.typecheck0_instance(ctx, types))?;
@@ -807,6 +811,12 @@ impl Update for Catch {
 
     fn typ(&self) -> &Type {
         Type::BOTTOM
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        if let Some(w) = &mut self.written {
+            w.zonk(memo);
+        }
     }
 
     fn refs(&self, refs: &mut Refs) {
@@ -1257,9 +1267,9 @@ impl Qop {
             ExprKind::OrNever(_) => QopMode::Ignore,
             _ => QopMode::raise(scope.dynamic.handler(), top_id, flags),
         };
-        let typ = Type::empty_tvar();
-        let strip = Strip::Error;
         let extends = matches!(spec.kind, ExprKind::Rethrow(_));
+        let typ = if extends { Type::Bottom } else { Type::empty_tvar() };
+        let strip = Strip::Error;
         Ok(Self::with(spec, typ, n, strip, mode, extends))
     }
 
@@ -1410,6 +1420,10 @@ impl Update for Qop {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn spec(&self) -> &Expr {
         &self.spec
     }
@@ -1452,7 +1466,7 @@ impl Update for Qop {
         ctx: &mut CompileCtx,
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
-        let row = types.settle(ctx, &self.spec, &self.typ)?;
+        let row = types.settle(ctx, &self.spec, &mut self.typ)?;
         let seen = types.definitions(self.n.spec().id).cloned();
         let decided = match &seen {
             Some(t) => Strip::by_bounds(&ctx.env, t, self.raises())?,
@@ -1487,8 +1501,11 @@ impl Update for Qop {
         self.extends = QopExtends::Fixed(extends);
         // where the definition's check left this node no row, its type is
         // what the strip leaves of the operand
-        if !row && !bounds::take(&self.typ, &left) {
-            bailat!(self.spec, "BUG: a strip's result took no row")
+        if !row {
+            match self.typ.apply_row(&left) {
+                Some(nt) => self.typ = nt,
+                None => bailat!(self.spec, "BUG: a strip's result took no row"),
+            }
         }
         Ok(())
     }
@@ -1773,6 +1790,8 @@ impl Update for SeqGuard {
         self.n.typ()
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn view(&self) -> NodeView<'_> {
         NodeView::SeqGuard(self)
     }
@@ -1860,6 +1879,8 @@ impl Update for SeqAbort {
         Type::BOTTOM
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn view(&self) -> NodeView<'_> {
         NodeView::SeqAbort(self)
     }
@@ -1898,6 +1919,12 @@ impl Catch {
         self.handler.refs(&mut refs);
         if refs.is_refed(self.bind_id) {
             self.own_handler.seal();
+        }
+        if check
+            && self.written().is_none()
+            && let Ok(Type::TVar(ref tv)) = self.binder(ctx)
+        {
+            bounds::with(|s| s.track(tv));
         }
         if check && let Some(flags) = self.unused_warning.take() {
             let reads = refs.is_refed(self.bind_id) || {

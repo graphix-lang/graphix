@@ -42,6 +42,10 @@ macro_rules! composite_plumbing {
             &self.typ
         }
 
+        fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+            self.typ.zonk(memo);
+        }
+
         fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
             self.n.iter().for_each(f)
         }
@@ -359,6 +363,10 @@ impl Update for StructWith {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.source.sleep(ctx);
@@ -495,6 +503,10 @@ impl Update for StructRef {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn spec(&self) -> &Expr {
@@ -812,6 +824,11 @@ impl Update for Construct {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        self.rep.zonk(memo);
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.arg.sleep(ctx)
@@ -1020,6 +1037,10 @@ impl Update for TupleRef {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.source], ctx)
     }
@@ -1183,6 +1204,15 @@ impl Construct {
     ) -> Result<()> {
         wrap!(self.arg, child(&mut self.arg, ctx))?;
         if !check {
+            self.rep = match &self.typ {
+                Type::Abstract { id, params } => {
+                    ctx.env.abstract_reps.get(id).map_or_else(
+                        || self.arg.typ().clone(),
+                        |r| r.instantiate_with(params),
+                    )
+                }
+                _ => self.arg.typ().clone(),
+            };
             return Ok(());
         }
         let contain = |t: &Type| t.check_contains(&ctx.env, &self.arg.typ());

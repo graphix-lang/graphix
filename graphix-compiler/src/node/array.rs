@@ -213,6 +213,11 @@ impl Update for ArrayRef {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        self.etyp.zonk(memo);
+    }
+
     fn spec(&self) -> &Expr {
         &self.spec
     }
@@ -366,6 +371,10 @@ impl Update for ArraySlice {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn spec(&self) -> &Expr {
@@ -553,6 +562,10 @@ impl<K: SeqKind> Update for SeqLit<K> {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.iter_mut().for_each(|n| n.sleep(ctx))
@@ -584,6 +597,10 @@ impl ArrayRef {
         wrap!(self.i, child(&mut self.i, ctx))?;
         // an instance's type is its row
         if !check {
+            self.etyp = match &self.typ {
+                Type::Set(ms) if !ms.is_empty() => ms[0].clone(),
+                _ => Type::Bottom,
+            };
             return Ok(());
         }
         let source_typ = self.source.typ();
@@ -653,6 +670,11 @@ impl<K: SeqKind> SeqLit<K> {
         let (Type::Array(e) | Type::List(e)) = &self.typ else {
             bail!("BUG: a literal that is no array and no list")
         };
+        if self.n.is_empty()
+            && let Type::TVar(tv) = &**e
+        {
+            bounds::with(|s| s.track(tv));
+        }
         for n in self.n.iter() {
             wrap!(n, e.check_contains(&ctx.env, n.typ()))?
         }

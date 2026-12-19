@@ -732,6 +732,12 @@ impl<C: MapCollection> Update for FoldQ<C> {
         &self.base.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.base.typ.zonk(memo);
+        self.acc_type.zonk(memo);
+        self.callback.zonk(memo);
+    }
+
     /// The source, the init, the prototype and every slot's call
     /// ([`MapQ::refs`]).
     fn refs(&self, refs: &mut Refs) {

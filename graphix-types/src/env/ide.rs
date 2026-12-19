@@ -206,6 +206,10 @@ impl Env {
     /// source wrote any other, so no query or completion may answer it.
     pub(super) fn mirror_bind(&self, b: &Bind) {
         self.with_ide(|ide| {
+            if let Some(prev) = ide.binds.iter_mut().rev().find(|p| p.id == b.id) {
+                prev.typ = b.typ.clone();
+                return;
+            }
             if !is_lowered(&b.name) {
                 return ide.binds.push(b.clone());
             }

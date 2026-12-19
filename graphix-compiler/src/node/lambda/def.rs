@@ -12,7 +12,7 @@ use crate::{
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
     typ::{
-        FnType, RigidGroupId, SchemeRemapMap, TVar, Type, bounds,
+        FnType, RigidGroupId, SchemeRemapMap, TVar, Type, ZonkMemo, bounds,
         rigid::{seal_reachable_cells_memo, unskolemize_reachable_cells_memo},
         tvar::Level,
     },
@@ -247,6 +247,10 @@ impl Around {
         )
     }
 
+    pub(super) fn zonked(&self, memo: &mut ZonkMemo) -> Option<Self> {
+        self.map_types(memo, |m, t| t.zonk_with(m), |m, ft| ft.zonk_with(m))
+    }
+
     fn map_types<C>(
         &self,
         cx: &mut C,
@@ -339,6 +343,9 @@ pub struct LambdaDef {
     /// immutable `Type::Scheme` nodes (or after unskolemizing an inner def).
     /// Read through [`LambdaDef::sig`].
     pub sealed_typ: OnceLock<Gc<FnType>>,
+    /// The finalized zonked signature after `bounds::end` eliminates all bound
+    /// `TVar`s. Read through [`LambdaDef::sig`].
+    pub zonked_typ: OnceLock<Gc<FnType>>,
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
@@ -534,6 +541,7 @@ impl LambdaDef {
             argspec,
             typ,
             sealed_typ: OnceLock::new(),
+            zonked_typ: OnceLock::new(),
             table,
             shared,
             facts: Mutex::new(facts),
@@ -585,6 +593,7 @@ pub struct SourceData {
 #[derive(Debug)]
 pub struct DefSource {
     data: OnceLock<SArc<SourceData>>,
+    zonked: OnceLock<SArc<SourceData>>,
     imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
 }
 
@@ -592,14 +601,35 @@ impl DefSource {
     pub(crate) fn new(data: SourceData) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(SArc::new(data));
-        Self { data: cell, imaged: None }
+        Self { data: cell, zonked: OnceLock::new(), imaged: None }
     }
 
     pub(crate) fn imaged(decoder: Weak<Mutex<ImageDecoder>>, ord: u32) -> Self {
-        Self { data: OnceLock::new(), imaged: Some((decoder, ord)) }
+        Self {
+            data: OnceLock::new(),
+            zonked: OnceLock::new(),
+            imaged: Some((decoder, ord)),
+        }
+    }
+
+    pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
+        if self.zonked.get().is_some() {
+            return;
+        }
+        let Some(d) = self.data.get() else { return };
+        if let Some(enclosing) = d.enclosing.zonked(memo) {
+            let _ = self.zonked.set(SArc::new(SourceData {
+                body: d.body.clone(),
+                spec: d.spec.clone(),
+                enclosing,
+            }));
+        }
     }
 
     pub(crate) fn get_arc(&self) -> Option<&SArc<SourceData>> {
+        if let Some(d) = self.zonked.get() {
+            return Some(d);
+        }
         if let Some(d) = self.data.get() {
             return Some(d);
         }
@@ -700,11 +730,44 @@ impl LambdaDef {
     /// The definition's current signature: its sealed scheme once generalized,
     /// or its initial `typ` during checking / for non-generic defs.
     pub fn sig(&self) -> &Gc<FnType> {
-        self.sealed_typ.get().unwrap_or(&self.typ)
+        self.zonked_typ.get().or_else(|| self.sealed_typ.get()).unwrap_or(&self.typ)
     }
 
     pub(super) fn set_sealed_typ(&self, ft: Gc<FnType>) {
         let _ = self.sealed_typ.set(ft);
+    }
+
+    /// Zonk this definition's signature, check tables, enclosing context, and
+    /// any held nested definitions' captured binds.
+    pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
+        if self.zonked_typ.get().is_none()
+            && let Some(z) = self.sig().zonk_with(memo)
+        {
+            let _ = self.zonked_typ.set(Gc::new(z));
+        }
+        self.table.zonk(memo);
+        if let DefOrigin::Source { data, .. } = &self.origin {
+            data.zonk(memo);
+        }
+        if let Some(share) = self.shared.share.get() {
+            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut work: LPooled<Vec<BodyShare>> = LPooled::take();
+            work.push(share.clone());
+            while let Some(s) = work.pop() {
+                if !seen.insert(SArc::as_ptr(&s) as usize) {
+                    continue;
+                }
+                let mut l = s.lock();
+                if let Some(held) = &mut l.held {
+                    for b in held.binds.iter_mut() {
+                        if let Some(t) = b.typ.zonk_with(memo) {
+                            *b = Arc::new(Bind { typ: t, ..(**b).clone() });
+                        }
+                    }
+                }
+                work.extend(l.literals.values().cloned());
+            }
+        }
     }
 
     /// The dispatchers of the traits the definition's signature names as
@@ -759,15 +822,33 @@ impl LambdaDef {
 
     /// Visit every type stored in this definition's `DefTable` and nested
     /// lambdas' `DefTable`s so `settle_input` can mark decided cells settled.
-    pub(crate) fn for_each_table_type(&self, f: &mut dyn FnMut(&Type)) {
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_each_table_type(&self, f: &mut dyn FnMut(&str, &Type)) {
         let Some(tables) = self.table.get() else { return };
+        let imaged = DefTable::imaged(tables);
         let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
+        if !SArc::ptr_eq(&imaged, &tables.table) {
+            work.push(&*imaged);
+        }
         while let Some(table) = work.pop() {
-            for t in table.rows() {
-                f(t);
+            for t in table.types.values() {
+                f("types", t);
+            }
+            for ts in table.aux.values() {
+                for t in ts.iter() {
+                    f("aux", t);
+                }
+            }
+            for t in table.formals.iter() {
+                f("formals", t);
             }
             for ft in table.ftypes.values() {
-                f(&Type::Fn(ft.clone()));
+                f("ftypes", &Type::Fn(ft.clone()));
+            }
+            for ps in table.copies.values() {
+                for (_, t) in ps.iter() {
+                    f("copies", t);
+                }
             }
             for inner in table.lambdas.values() {
                 work.push(inner);
@@ -905,26 +986,7 @@ impl LambdaDef {
                     }
                     DefOrigin::Runtime(_) => None,
                 };
-                let new_argspec = {
-                    let mut changed = false;
-                    let out: SmallVec<[Arg; 4]> = inner
-                        .argspec
-                        .iter()
-                        .map(|a| match a.constraint.as_ref().and_then(|c| rw.typ(c)) {
-                            Some(u) => {
-                                changed = true;
-                                Arg { constraint: Some(u), ..a.clone() }
-                            }
-                            None => a.clone(),
-                        })
-                        .collect();
-                    changed.then(|| Arc::from_iter(out))
-                };
-                if new_typ.is_none()
-                    && new_table.is_none()
-                    && new_enclosing.is_none()
-                    && new_argspec.is_none()
-                {
+                if new_typ.is_none() && new_table.is_none() && new_enclosing.is_none() {
                     continue;
                 }
                 let DefOrigin::Source { flags, data, .. } = &inner.origin else {
@@ -936,7 +998,7 @@ impl LambdaDef {
                     inner.id,
                     inner.env.clone(),
                     inner.scope.clone(),
-                    new_argspec.unwrap_or_else(|| inner.argspec.clone()),
+                    inner.argspec.clone(),
                     new_typ.unwrap_or_else(|| cur_sig.clone()),
                     new_table.unwrap_or_else(|| inner.table.clone()),
                     inner.shared.get().clone(),

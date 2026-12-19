@@ -1137,9 +1137,28 @@ impl CallSite {
                 self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(share_copies);
             }
             wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
+        } else if let Some(r) = self.fnode.downcast_mut::<Ref>() {
+            r.set_dispatcher_typ(ctx);
         }
-        self.check_by_bounds(ctx, !check.began())?;
-        check.end(&ctx.env)
+        let began = check.began();
+        self.check_by_bounds(ctx, !began)?;
+        check.end(&ctx.env)?;
+        if began {
+            let mut memo = crate::typ::ZonkMemo::input_end();
+            self.rtype.zonk(&mut memo);
+            if let Some(ft) = &mut self.ftype
+                && let Some(z) = ft.zonk_with(&mut memo)
+            {
+                *ft = Gc::new(z);
+            }
+            self.fnode.zonk(&mut memo);
+            for (_, a) in self.args.iter_mut() {
+                if let Some(n) = &mut a.node {
+                    n.zonk(&mut memo);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn typecheck0_instance(
@@ -1180,7 +1199,7 @@ impl CallSite {
                 }
             }
         }
-        if !types.settle(ctx, &self.spec, &self.rtype)? {
+        if !types.settle(ctx, &self.spec, &mut self.rtype)? {
             wrap!(self.fnode, self.rtype.check_contains(&ctx.env, &ftype.rtype))?;
         }
         self.ftype = Some(ftype);

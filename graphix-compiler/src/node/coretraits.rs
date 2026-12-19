@@ -160,13 +160,13 @@ fn impl_for(
         let mut fresh_params: SmallVec<[TVar; 4]> =
             SmallVec::with_capacity(im.params.len());
         let mut open_vars: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for tv in im.params.iter() {
-            let fresh = TVar::empty_named(tv.name.clone());
-            open_vars.insert(tv.name.clone(), Type::TVar(fresh.clone()));
+        for sr in im.params.iter() {
+            let fresh = TVar::empty_named(sr.name().clone());
+            open_vars.insert(sr.name().clone(), Type::TVar(fresh.clone()));
             fresh_params.push(fresh);
         }
-        for (tv, fresh) in im.params.iter().zip(fresh_params.iter()) {
-            for c in tv.cell_above() {
+        for (sr, fresh) in im.params.iter().zip(fresh_params.iter()) {
+            for c in sr.bounds().iter() {
                 fresh.add_cell_constraint(c.replace_tvars(&open_vars));
             }
         }
@@ -177,8 +177,8 @@ fn impl_for(
             continue;
         };
         let mut open: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for (tv, concrete) in im.params.iter().zip(matched.into_iter()) {
-            open.insert(tv.name.clone(), concrete);
+        for (sr, concrete) in im.params.iter().zip(matched.into_iter()) {
+            open.insert(sr.name().clone(), concrete);
         }
         return Some((im.clone(), open));
     }

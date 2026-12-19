@@ -711,6 +711,27 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
                 return false;
             }
             ensure_sufficient(|| match (a, b) {
+                (Type::Param(na), Type::Param(nb)) => {
+                    let ia = self.sub_formals.iter().position(|n| *n == na);
+                    let ib = self.sup_formals.iter().position(|n| *n == nb);
+                    matches!((ia, ib), (Some(ia), Some(ib)) if ia == ib)
+                }
+                (Type::Param(na), Type::TVar(tb)) => match tb.binding() {
+                    Some(bb) => self.same(a, &bb, at),
+                    None => {
+                        let ia = self.sub_formals.iter().position(|n| *n == na);
+                        let ib = self.sup_formals.iter().position(|n| **n == tb.name);
+                        matches!((ia, ib), (Some(ia), Some(ib)) if ia == ib)
+                    }
+                },
+                (Type::TVar(ta), Type::Param(nb)) => match ta.binding() {
+                    Some(ba) => self.same(&ba, b, at),
+                    None => {
+                        let ia = self.sub_formals.iter().position(|n| **n == ta.name);
+                        let ib = self.sup_formals.iter().position(|n| *n == nb);
+                        matches!((ia, ib), (Some(ia), Some(ib)) if ia == ib)
+                    }
+                },
                 (Type::TVar(ta), Type::TVar(tb)) => {
                     match (ta.binding(), tb.binding()) {
                         (Some(ba), Some(bb)) => return self.same(&ba, &bb, at),
@@ -858,6 +879,7 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
         !matches!(
             a,
             Type::TVar(_)
+                | Type::Param(_)
                 | Type::Rigid(_)
                 | Type::Scheme(_)
                 | Type::Ref(_)
@@ -865,6 +887,7 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
         ) && !matches!(
             b,
             Type::TVar(_)
+                | Type::Param(_)
                 | Type::Rigid(_)
                 | Type::Scheme(_)
                 | Type::Ref(_)

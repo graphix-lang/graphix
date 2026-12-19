@@ -76,7 +76,15 @@ pub fn instantiate_through_with(
         return t;
     }
     let mut s = isolated();
-    s.instantiate_into_with(&t, above, at, copies, schemes)
+    let out = s.instantiate_into_with(&t, above, at, copies, schemes);
+    for v in &s.cells {
+        v.with_cell(|c| {
+            if let Some(k) = &mut c.write().solving {
+                k.listed = false;
+            }
+        });
+    }
+    out
 }
 
 /// Whether `t` holds an open cell or sealed scheme variable no definition owns,

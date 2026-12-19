@@ -1,7 +1,7 @@
 use crate::{
-    AddrSet, Attribute, BindId, BitFlags, CFlag, CompileCtx, ExecCtx, LambdaId, Native,
-    Node, NodeView, PrintFlag, Saved, Scope, SourcePosition, analysis, bailat,
-    check_script_sig,
+    AddrSet, Attribute, BindId, BitFlags, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx,
+    Gc, LambdaId, Native, Node, NodeView, PrintFlag, Saved, Scope, SourcePosition,
+    analysis, bailat, check_script_sig,
     env::{self, Env},
     expr::{self, Expr, ExprId, ExprKind, ModPath, Told},
     format_with_flags, fusion, ide, is_lowered, node,
@@ -53,9 +53,202 @@ pub(crate) fn check_and_fuse_with(
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
-    check_and_fuse_inner(ctx, flags, node, before_end, verify)?;
+    check_and_fuse_inner(
+        ctx,
+        flags,
+        node,
+        BindId::from_inner(0),
+        LambdaId::from_inner(0),
+        before_end,
+        verify,
+    )?;
     ctx.apply_deferred();
     Ok(())
+}
+
+/// Zonk all bound `TVar` cells out of `node`, bindings created from `since`,
+/// IDE side-channel records, and lambda definitions created from `since_lambda`.
+pub(crate) fn zonk_checked(
+    ctx: &mut CompileCtx,
+    node: &mut Node,
+    since: BindId,
+    since_lambda: LambdaId,
+    memo: &mut typ::ZonkMemo,
+) {
+    node.zonk(memo);
+    ctx.env.zonk_since(since, memo);
+    for (id, v) in ctx.lambda_defs.iter() {
+        if *id >= since_lambda
+            && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()
+        {
+            def.zonk(memo);
+        }
+    }
+    let mut zonked_builtins: LPooled<Vec<(BindId, BuiltinBindInfo)>> = LPooled::take();
+    for (id, info) in ctx.builtin_bindings.iter() {
+        if *id >= since
+            && let Some(z) = info.typ.zonk_with(memo)
+        {
+            zonked_builtins.push((
+                *id,
+                BuiltinBindInfo {
+                    name: info.name.clone(),
+                    argspec: info.argspec.clone(),
+                    typ: Gc::new(z),
+                },
+            ));
+        }
+    }
+    for (id, info) in zonked_builtins.drain(..) {
+        ctx.builtin_bindings.insert(id, info);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_node_zonked(node: &Node) {
+    stack::ensure_sufficient(|| {
+        let t = node.typ();
+        if let Some(tv) = t.first_tvar() {
+            panic!(
+                "BUG: Type::TVar survived zonk on node `{}`: tv={tv:?} in {t:?}",
+                node.spec()
+            );
+        }
+        node.for_each_child(&mut assert_node_zonked);
+    })
+}
+
+#[cfg(debug_assertions)]
+fn assert_checked_zonked(
+    ctx: &CompileCtx,
+    node: &Node,
+    since: BindId,
+    since_lambda: LambdaId,
+) {
+    assert_node_zonked(node);
+    for (id, b) in ctx.env.by_id.iter() {
+        if *id >= since {
+            debug_assert!(
+                !b.typ.has_tvar(),
+                "BUG: Type::TVar survived zonk on bind `{}` ({id:?}): {:?}",
+                b.name,
+                b.typ
+            );
+        }
+    }
+    for (id, v) in ctx.lambda_defs.iter() {
+        if *id >= since_lambda
+            && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()
+        {
+            let sig = Type::Fn(def.sig().clone());
+            debug_assert!(
+                !sig.has_tvar(),
+                "BUG: Type::TVar survived zonk on lambda {id:?} sig: {sig:?}",
+            );
+            for a in def.argspec.iter() {
+                if let Some(c) = &a.constraint {
+                    debug_assert!(
+                        !c.has_tvar(),
+                        "BUG: Type::TVar survived zonk on lambda {id:?} argspec: {c:?}",
+                    );
+                }
+            }
+            def.for_each_table_type(&mut |kind, t| {
+                if let Some(tv) = t.first_tvar() {
+                    panic!(
+                        "BUG: Type::TVar survived zonk in lambda {id:?} ({}) DefTable::{kind}: tv={tv:?} in {t:?}",
+                        def.scope.lexical,
+                    );
+                }
+            });
+        }
+    }
+    for (id, info) in ctx.builtin_bindings.iter() {
+        if *id >= since {
+            let t = Type::Fn(info.typ.clone());
+            debug_assert!(
+                !t.has_tvar(),
+                "BUG: Type::TVar survived zonk on builtin binding `{}` ({id:?}): {t:?}",
+                info.name,
+            );
+        }
+    }
+    ctx.env.with_ide(|ide| {
+        for b in ide.binds.iter() {
+            debug_assert!(
+                !b.typ.has_tvar(),
+                "BUG: Type::TVar survived zonk on IDE bind `{}`: {:?}",
+                b.name,
+                b.typ
+            );
+        }
+        for f in ide.field_refs.iter() {
+            debug_assert!(
+                !f.typ.has_tvar(),
+                "BUG: Type::TVar survived zonk on IDE field ref `{}`: {:?}",
+                f.name,
+                f.typ
+            );
+        }
+        for e in ide.expr_types.iter() {
+            debug_assert!(
+                !e.typ.has_tvar(),
+                "BUG: Type::TVar survived zonk on IDE expr_type: {:?}",
+                e.typ
+            );
+        }
+        for h in ide.held.iter() {
+            for c in h.cells.iter() {
+                debug_assert!(
+                    !c.has_tvar(),
+                    "BUG: Type::TVar survived zonk on IDE held cell: {c:?}",
+                );
+            }
+        }
+    });
+    for (_, td) in ctx.env.trait_defs.iter() {
+        for m in td.methods.iter() {
+            let t = Type::Fn(m.typ.clone());
+            debug_assert!(
+                !t.has_tvar(),
+                "BUG: Type::TVar survived zonk on trait {}::{}: {t:?}",
+                td.name,
+                m.name
+            );
+        }
+    }
+    for (_, ims) in ctx.env.impls.iter() {
+        for im in ims.iter() {
+            debug_assert!(
+                !im.target.has_tvar(),
+                "BUG: Type::TVar survived zonk on impl target: {:?}",
+                im.target
+            );
+        }
+    }
+    for (_, defs) in ctx.env.lexical.typedefs.into_iter() {
+        for (name, td) in defs.into_iter() {
+            debug_assert!(
+                !td.typ().has_tvar(),
+                "BUG: Type::TVar survived zonk on typedef `{name}`: {:?}",
+                td.typ()
+            );
+            for (p, b) in td.params().iter() {
+                if let Some(b) = b {
+                    debug_assert!(
+                        !b.has_tvar(),
+                        "BUG: Type::TVar survived zonk on typedef `{name}` param `{p}`: {b:?}",
+                    );
+                }
+            }
+            if let Some(rep) = &td.rep {
+                debug_assert!(
+                    !rep.has_tvar(),
+                    "BUG: Type::TVar survived zonk on typedef `{name}` rep: {rep:?}",
+                );
+            }
+        }
+    }
 }
 
 /// What `verify` asks of the checked program, before it elaborates.
@@ -65,6 +258,8 @@ fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     node: &mut Node,
+    since: BindId,
+    since_lambda: LambdaId,
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
@@ -80,6 +275,10 @@ fn check_and_fuse_inner(
         let _ = typ::bounds::end(&ctx.env);
     }
     drop(bounds);
+    if checked.is_ok() {
+        let mut memo = typ::ZonkMemo::input_end();
+        zonk_checked(ctx, node, since, since_lambda, &mut memo);
+    }
     if let Err(e) = checked
         .and_then(|()| check_attribute_targets(node, ctx))
         .and_then(|()| check_pending_names(ctx))
@@ -103,6 +302,10 @@ fn check_and_fuse_inner(
     let res = node.typecheck1(ctx);
     node::lambda::elab_audit::leave(0, "typecheck1", node.spec(), &res);
     res?;
+    {
+        let mut memo = typ::ZonkMemo::input_end();
+        zonk_checked(ctx, node, since, since_lambda, &mut memo);
+    }
     drop(p);
     info!("typecheck time {:?}", st.elapsed());
     let tail_loops = analysis::analyze(node, ctx)?;
@@ -713,7 +916,15 @@ fn compile_top(
         let err = input.refused(ctx, err);
         return Err(abandon_stmt(ctx, node, saved, err));
     }
-    if let Err(e) = check_and_fuse_inner(ctx, flags, &mut node, &|_| Ok(()), verify) {
+    if let Err(e) = check_and_fuse_inner(
+        ctx,
+        flags,
+        &mut node,
+        input.since,
+        input.since_lambda,
+        &|_| Ok(()),
+        verify,
+    ) {
         let e = input.refused(ctx, e);
         return Err(abandon_stmt(ctx, node, saved, e));
     }
@@ -729,6 +940,12 @@ fn compile_top(
     if let Err(e) = input.end(ctx, Some(node.typ())) {
         return Err(abandon_stmt(ctx, node, saved, expr::At::at(e, &spec)));
     }
+    {
+        let mut memo = typ::ZonkMemo::input_end();
+        zonk_checked(ctx, &mut node, input.since, input.since_lambda, &mut memo);
+    }
+    #[cfg(debug_assertions)]
+    assert_checked_zonked(ctx, &node, input.since, input.since_lambda);
     ctx.env.leave_input(outer);
     Ok((node, out_scope))
 }
@@ -770,7 +987,7 @@ impl Input {
     /// earlier input's type refuses it, naming the bindings that hold the
     /// type.
     pub(crate) fn end(&self, ctx: &CompileCtx, typ: Option<&Type>) -> Result<()> {
-        settle_input(ctx, self.since, self.since_lambda, typ)?;
+        settle_input(ctx, self.since, typ)?;
         match self.earlier_decision(ctx) {
             None => Ok(()),
             Some(m) => bail!("{m}"),
@@ -876,12 +1093,7 @@ fn annotatable(b: &env::Bind) -> bool {
 
 /// Settle what an input leaves open in the types of the bindings it made
 /// (ids from `since`) and of its value `typ` ([`typ::settle::settle_input`]).
-fn settle_input(
-    ctx: &CompileCtx,
-    since: BindId,
-    since_lambda: LambdaId,
-    typ: Option<&Type>,
-) -> Result<()> {
+fn settle_input(ctx: &CompileCtx, since: BindId, typ: Option<&Type>) -> Result<()> {
     let mut made: LPooled<Vec<&Arc<env::Bind>>> = ctx
         .env
         .by_id
@@ -902,17 +1114,7 @@ fn settle_input(
             ),
         ),
         None => e,
-    })?;
-    typ::settle::mark_decided_settled(|visit| {
-        for (id, v) in ctx.lambda_defs.iter() {
-            if *id >= since_lambda
-                && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()
-            {
-                def.for_each_table_type(visit);
-            }
-        }
-    });
-    Ok(())
+    })
 }
 
 pub(crate) fn check_attribute_targets(node: &Node, ctx: &CompileCtx) -> Result<()> {

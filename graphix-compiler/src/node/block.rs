@@ -1018,6 +1018,8 @@ impl Update for Block {
         self.children.last().map(|n| n.typ()).unwrap_or(Type::BOTTOM)
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         typecheck0_statements(ctx, &mut self.children, &self.catches, self.module)
     }

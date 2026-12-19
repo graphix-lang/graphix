@@ -361,7 +361,17 @@ impl Type {
             Self::TVar(tv) => write!(f, "{tv}"),
             Self::Rigid(r) => write!(f, "{r}"),
             Self::Scheme(sr) => write!(f, "{sr}"),
-            Self::Settled(s) => write!(f, "{}", s.typ),
+            Self::Settled(s) => {
+                if PRINT_FLAGS.get().contains(PrintFlag::DerefTVars)
+                    && s.is_bottom()
+                    && !s.name.starts_with('_')
+                    && !crate::is_lowered(&s.name)
+                {
+                    write!(f, "'{}: {}", super::tvar::ShortName(&s.name), s.typ)
+                } else {
+                    write!(f, "{}", s.typ)
+                }
+            }
             Self::Local(slot) => write!(f, "'#{slot}"),
             Self::Param(name) if &**name == "self" => write!(f, "self"),
             Self::Param(name) => write!(f, "'{name}"),
@@ -720,7 +730,17 @@ impl Type {
             Self::TVar(tv) => writeln!(buf, "{tv}"),
             Self::Rigid(r) => writeln!(buf, "{r}"),
             Self::Scheme(sr) => writeln!(buf, "{sr}"),
-            Self::Settled(s) => s.typ.pretty(buf, notes),
+            Self::Settled(s) => {
+                if PRINT_FLAGS.get().contains(PrintFlag::DerefTVars)
+                    && s.is_bottom()
+                    && !s.name.starts_with('_')
+                    && !crate::is_lowered(&s.name)
+                {
+                    writeln!(buf, "'{}: {}", super::tvar::ShortName(&s.name), s.typ)
+                } else {
+                    s.typ.pretty(buf, notes)
+                }
+            }
             Self::Local(slot) => writeln!(buf, "'#{slot}"),
             Self::Param(name) if &**name == "self" => writeln!(buf, "self"),
             Self::Param(name) => writeln!(buf, "'{name}"),

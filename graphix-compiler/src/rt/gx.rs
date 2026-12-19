@@ -1916,7 +1916,7 @@ impl GX {
         // defaulted label is left out, and the bind fills its default.
         let _level = AtLevel::enter(Level::TOP);
         let _bounds = bounds::Check::begin();
-        let callee = lb.typ.instantiate(current_level());
+        let callee = lb.sig().instantiate(current_level());
         let ftype = FnType {
             args: callee.args.iter().filter(|a| !a.has_default()).cloned().collect(),
             ..callee.clone()

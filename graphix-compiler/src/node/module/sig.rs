@@ -181,10 +181,8 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
     if let Some(&(i, si)) = waiting_tds.first() {
         bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori).placed(&si.ori, si.pos)?;
     }
-    for def in decls.traits.iter() {
-        for m in def.methods.iter() {
-            Type::Fn(m.typ.clone()).seed_refs(&ctx.env);
-        }
+    for def in decls.traits.iter_mut() {
+        *def = ctx.env.finalize_trait_methods(def.id).placed(&def.ori, def.pos)?;
     }
     for (i, si) in sig.items.iter().enumerate() {
         if matches!(si.kind, SigKind::Bind(_) | SigKind::Impl(_)) {
@@ -248,10 +246,7 @@ fn bind_sig_item(
             if let Type::Fn(ft) = &typ {
                 ft.generalize(0)
             }
-            let typ = match &typ {
-                Type::Fn(_) => crate::typ::SchemeGraph::seal_declared(&typ),
-                _ => typ,
-            };
+            let typ = crate::typ::SchemeGraph::seal_declared(&typ);
             if ctx.env.ide.is_lsp() {
                 typ.record_ide_refs(&ctx.env, &scope.lexical);
             }
@@ -446,13 +441,13 @@ fn head_sig(im: &ImplDef) -> FnType {
 }
 
 /// [`head_sig`] of a head `impl<params> .. for target`.
-fn impl_sig(target: &Type, params: &[TVar]) -> FnType {
+fn impl_sig(target: &Type, params: &[crate::typ::SchemeRef]) -> FnType {
     FnType {
         args: GcSlice::from_iter([FnArgType {
             kind: FnArgKind::Positional { name: None },
             typ: target.clone(),
         }]),
-        quantifiers: Arc::from_iter(params.iter().map(|tv| tv.name.clone())),
+        quantifiers: Arc::from_iter(params.iter().map(|sr| sr.name().clone())),
         ..FnType::default()
     }
 }
@@ -991,7 +986,7 @@ fn check_val_variable(env: &Env, name: &str, typ: &Type) -> Result<()> {
     match typ.variable_outside_functions(env) {
         None => Ok(()),
         Some(v) => bail!(
-            "val {name} has its type variable {v} outside a function type, one type \
+            "val {name} has its type variable '{v} outside a function type, one type \
              all its uses share: declare the val at one type"
         ),
     }
@@ -1430,8 +1425,8 @@ fn interface_types(
             match impl_def {
                 Some(def) => {
                     f(&def.target, false)?;
-                    for tv in def.params.iter() {
-                        for c in tv.cell_above().iter() {
+                    for sr in def.params.iter() {
+                        for c in sr.bounds().iter() {
                             f(c, true)?;
                         }
                     }
@@ -1644,7 +1639,6 @@ fn check_sig_items(
                 bail!("BUG: an implemented val's binding is gone")
             };
             let typ = implementation_type(bind, inner);
-            proxy_bind.typ.unbind_tvars();
             check_val(ctx, id, &inner.name, &proxy_bind.typ, typ)?;
             Ok(inner.name.clone())
         };
@@ -1814,10 +1808,7 @@ pub fn check_script_sig(
                 if let Type::Fn(ft) = &declared {
                     ft.generalize(0)
                 }
-                let declared = match &declared {
-                    Type::Fn(_) => crate::typ::SchemeGraph::seal_declared(&declared),
-                    _ => declared,
-                };
+                let declared = crate::typ::SchemeGraph::seal_declared(&declared);
                 check_interface_names(&view, scope, si, Some(&declared), None)
                     .map_err(at)?;
                 check_one_meaning(
@@ -1868,8 +1859,8 @@ pub fn check_script_sig(
                 let (st, sp) =
                     traits::impl_head(&view, scope, &trait_def, im, true).map_err(at)?;
                 st.seed_refs(&view);
-                for tv in sp.iter() {
-                    Type::TVar(tv.clone()).seed_refs(&view);
+                for sr in sp.iter() {
+                    Type::Scheme(sr.clone()).seed_refs(&view);
                 }
                 let Some(entry) = ctx.env.impl_entry(tid, &st).map_err(at)? else {
                     return Err(missing());

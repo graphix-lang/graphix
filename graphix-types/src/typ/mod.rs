@@ -92,6 +92,8 @@ pub(crate) mod tval;
 #[doc(hidden)]
 pub mod tvar;
 pub(crate) mod variance;
+mod zonk;
+pub use zonk::ZonkMemo;
 
 pub use fntyp::{
     DefaultType, FnArgKind, FnArgType, FnType, check_bounds_acyclic,

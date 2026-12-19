@@ -41,7 +41,7 @@ fn builtin_access(cs: &CallSite, ctx: &CompileCtx, detail: Detail, s: &mut Summa
         }
     }
     let env = &ctx.env;
-    let ft = callee_def(cs, ctx).map(|d| &d.typ);
+    let ft = callee_def(cs, ctx).map(LambdaDef::sig);
     let mut seen: LPooled<IntMap<LambdaId, u8>> = LPooled::take();
     for (key, a) in cs.args.iter() {
         let Some(n) = a.node.as_ref() else { continue };

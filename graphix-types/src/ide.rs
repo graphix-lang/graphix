@@ -18,7 +18,10 @@ use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use compact_str::CompactString;
 use parking_lot::Mutex;
-use poolshark::global::{GPooled, Pool};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use smallvec::SmallVec;
 use std::{collections::hash_map::Entry, sync::LazyLock};
 use triomphe::Arc;
@@ -405,7 +408,22 @@ impl Ide {
             lowered_snap: _,
             held,
         } = other;
-        self.binds.append(binds);
+        if !self.binds.is_empty() && !binds.is_empty() {
+            let mut idx: LPooled<AHashMap<BindId, usize>> = LPooled::take();
+            for (i, b) in self.binds.iter().enumerate() {
+                idx.insert(b.id, i);
+            }
+            for b in binds.drain(..) {
+                if let Some(&i) = idx.get(&b.id) {
+                    self.binds[i].typ = b.typ;
+                } else {
+                    idx.insert(b.id, self.binds.len());
+                    self.binds.push(b);
+                }
+            }
+        } else {
+            self.binds.append(binds);
+        }
         self.typedefs.append(typedefs);
         self.references.append(references);
         self.module_references.append(module_references);

@@ -35,6 +35,7 @@ fn freshen_scheme<C>(
     sr: &SchemeRef,
     known: &mut AHashMap<usize, TVar>,
     cx: &mut C,
+    how: Fresh,
     mut map: impl FnMut(&Type, &mut AHashMap<usize, TVar>, &mut C) -> Option<Type>,
 ) -> TVar {
     let addr = sr.slot_addr();
@@ -45,7 +46,10 @@ fn freshen_scheme<C>(
             existing.renamed(sr.name.clone())
         };
     }
-    let tv = TVar::empty_named(sr.name.clone());
+    let tv = match how {
+        Fresh::Copy => TVar::empty_generic(sr.name.clone()),
+        Fresh::Generic => TVar::empty_named(sr.name.clone()),
+    };
     known.insert(addr, tv.clone());
     let declared: SmallVec<[Type; 1]> = sr
         .declared()
@@ -828,7 +832,7 @@ impl Type {
     /// Every variable name `self` holds, bound or free: its cells', their
     /// conjuncts', lower bounds' and bindings', and its function types'
     /// quantifiers. Each cell and shared node (`seen`) is walked once.
-    pub(super) fn names_held(
+    pub(crate) fn names_held(
         &self,
         out: &mut AHashSet<ArcStr>,
         seen: &mut AHashSet<usize>,
@@ -1263,6 +1267,10 @@ impl Type {
             .unwrap_or_else(|| self.clone())
     }
 
+    pub fn reset_tvars_with(&self, known: &mut AHashMap<usize, TVar>) -> Type {
+        self.reset_tvars_int(known, Fresh::Copy).unwrap_or_else(|| self.clone())
+    }
+
     /// A typedef's params and body over fresh cells outside any epoch,
     /// with their alias topology: what [`crate::env::Env::deftype`] aliases
     /// and freezes in place, shared across epochs through [`crate::env::BlockTypes`].
@@ -1312,7 +1320,7 @@ impl Type {
                 ))
             }
             Type::Scheme(sr) => {
-                Some(Type::TVar(freshen_scheme(sr, known, nodes, |t, k, n| {
+                Some(Type::TVar(freshen_scheme(sr, known, nodes, how, |t, k, n| {
                     t.reset_memo(k, n, how)
                 })))
             }
@@ -1421,7 +1429,7 @@ impl Type {
                 })
             }
             Type::Scheme(sr) => {
-                Some(Type::TVar(freshen_scheme(sr, known, memo, |t, k, m| {
+                Some(Type::TVar(freshen_scheme(sr, known, memo, how, |t, k, m| {
                     t.instantiate_memo(k, m, how)
                 })))
             }
@@ -1590,9 +1598,11 @@ impl Type {
             }
             Type::Scheme(sr) => Some(match s.known.get(&sr.name) {
                 Some(t) => t.clone(),
-                None => Type::TVar(freshen_scheme(sr, fresh, s, |t, f, s| {
-                    t.replace_tvars_int(s, f)
-                })),
+                None => {
+                    Type::TVar(freshen_scheme(sr, fresh, s, Fresh::Copy, |t, f, s| {
+                        t.replace_tvars_int(s, f)
+                    }))
+                }
             }),
             // a nested fn type's lambda_ids is the copy's own
             Type::Fn(ft) => {
@@ -1641,23 +1651,6 @@ impl Type {
                 }
                 r
             }
-        })
-    }
-
-    /// Unbind any bound tvars, but do not unalias them. A cell its input's
-    /// end settled stays as it was decided.
-    #[doc(hidden)]
-    pub fn unbind_tvars(&self) {
-        if self.is_tvar_free() {
-            return;
-        }
-        ensure_sufficient(|| match self {
-            Type::Settled(_) => (),
-            Type::TVar(tv) if tv.is_closed() => (),
-            Type::TVar(tv) => tv.unbind(),
-            // Sig-level Ref params are concrete or rigid: nothing to unbind.
-            Type::Ref(_) => (),
-            t => t.for_each_child(&mut |c| c.unbind_tvars()),
         })
     }
 

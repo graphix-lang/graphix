@@ -1055,6 +1055,31 @@ impl Update for CallNode {
         }
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        match self {
+            Self::Call(c) => {
+                c.rtype.zonk(memo);
+                if let Some(ft) = &mut c.ftype
+                    && let Some(z) = ft.zonk_with(memo)
+                {
+                    *ft = crate::Gc::new(z);
+                }
+                if let Some(st) = &mut c.static_target
+                    && let Some(z) = st.ftype.zonk_with(memo)
+                {
+                    st.ftype = crate::Gc::new(z);
+                }
+                for r in c.arg_refs.iter_mut() {
+                    r.zonk(memo);
+                }
+                if let Some(apply) = c.callee.apply_mut() {
+                    apply.zonk_types(memo);
+                }
+            }
+            Self::Lowered(n, _) => n.zonk_types(memo),
+        }
+    }
+
     fn spec(&self) -> &Expr {
         match self {
             Self::Call(c) => c.spec(),

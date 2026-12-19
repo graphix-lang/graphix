@@ -48,6 +48,8 @@ struct DefGate {
     declared: LPooled<Vec<TVar>>,
     closing: Closing,
     ide_bind_mark: usize,
+    ide_field_ref_mark: usize,
+    ide_held_mark: usize,
 }
 
 /// How a definition's check by bounds closes.
@@ -213,8 +215,12 @@ impl DefGate {
         let declaring = Declaring::enter_with_tvars(rigid_pairs);
         ctx.rec_defs.insert(def.id, rigid_sig.clone());
         ctx.def_gate_depth += 1;
-        let mut ide_bind_mark = 0;
-        ctx.env.with_ide(|ide| ide_bind_mark = ide.binds.len());
+        let (mut ide_bind_mark, mut ide_field_ref_mark, mut ide_held_mark) = (0, 0, 0);
+        ctx.env.with_ide(|ide| {
+            ide_bind_mark = ide.binds.len();
+            ide_field_ref_mark = ide.field_refs.len();
+            ide_held_mark = ide.held.len();
+        });
         Ok(Self {
             def: def.id,
             depth: def.level.depth(),
@@ -229,6 +235,8 @@ impl DefGate {
             declared,
             closing,
             ide_bind_mark,
+            ide_field_ref_mark,
+            ide_held_mark,
         })
     }
 
@@ -310,13 +318,30 @@ impl DefGate {
                 table.unskolemize(gid, vars, &mut unsk_graphs);
             }
             def.unskolemize_held(ctx, gid, vars, &mut unsk_graphs);
-            let bind_mark = self.ide_bind_mark;
+            let (bind_mark, field_ref_mark, held_mark) =
+                (self.ide_bind_mark, self.ide_field_ref_mark, self.ide_held_mark);
             ctx.env.with_ide(|ide| {
                 for b in ide.binds.iter_mut().skip(bind_mark) {
                     if let Some(u) =
                         b.typ.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
                     {
                         b.typ = u;
+                    }
+                }
+                for f in ide.field_refs.iter_mut().skip(field_ref_mark) {
+                    if let Some(u) =
+                        f.typ.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
+                    {
+                        f.typ = u;
+                    }
+                }
+                for h in ide.held.iter_mut().skip(held_mark) {
+                    for c in h.cells.iter_mut() {
+                        if let Some(u) =
+                            c.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
+                        {
+                            *c = u;
+                        }
                     }
                 }
             });
@@ -341,7 +366,8 @@ impl DefGate {
                     table.seal(&sealed.map, &mut sealed.graphs);
                 }
                 def.seal_held(ctx, &sealed.map, &mut sealed.graphs);
-                let bind_mark = self.ide_bind_mark;
+                let (bind_mark, field_ref_mark, held_mark) =
+                    (self.ide_bind_mark, self.ide_field_ref_mark, self.ide_held_mark);
                 ctx.env.with_ide(|ide| {
                     let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
                         LPooled::take();
@@ -352,6 +378,26 @@ impl DefGate {
                             &mut memo,
                         ) {
                             b.typ = u;
+                        }
+                    }
+                    for f in ide.field_refs.iter_mut().skip(field_ref_mark) {
+                        if let Some(u) = f.typ.seal_with_memo(
+                            &sealed.map,
+                            &mut sealed.graphs,
+                            &mut memo,
+                        ) {
+                            f.typ = u;
+                        }
+                    }
+                    for h in ide.held.iter_mut().skip(held_mark) {
+                        for c in h.cells.iter_mut() {
+                            if let Some(u) = c.seal_with_memo(
+                                &sealed.map,
+                                &mut sealed.graphs,
+                                &mut memo,
+                            ) {
+                                *c = u;
+                            }
                         }
                     }
                 });

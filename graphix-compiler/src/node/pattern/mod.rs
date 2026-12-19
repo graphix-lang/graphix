@@ -179,6 +179,50 @@ pub enum StructPatternNode {
     },
 }
 
+impl StructPatternNode {
+    pub(crate) fn zonk(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        ensure_sufficient(|| match self {
+            Self::Ignore | Self::Literal { .. } | Self::Bind(_) => (),
+            Self::Slice { binds, .. } | Self::Variant { binds, .. } => {
+                for b in binds.iter_mut() {
+                    b.zonk(memo);
+                }
+            }
+            Self::SlicePrefix { prefix, .. } => {
+                for b in prefix.iter_mut() {
+                    b.zonk(memo);
+                }
+            }
+            Self::SliceSuffix { suffix, .. } => {
+                for b in suffix.iter_mut() {
+                    b.zonk(memo);
+                }
+            }
+            Self::Struct { binds, .. } => {
+                for (_, _, b) in binds.iter_mut() {
+                    b.zonk(memo);
+                }
+            }
+            Self::Abstract { own, rep, bind, .. } => {
+                own.zonk(memo);
+                rep.zonk(memo);
+                if own.has_tvar() {
+                    *own = Type::Bottom;
+                }
+                if rep.has_tvar() {
+                    *rep = Type::Bottom;
+                }
+                bind.zonk(memo);
+            }
+            Self::Or { alts } => {
+                for a in alts.iter_mut() {
+                    a.zonk(memo);
+                }
+            }
+        })
+    }
+}
+
 /// The members of an inferred Set, one per child: an or-pattern's
 /// alternatives, or a slice's elements followed by its rest.
 pub(crate) fn set_members(typ: &Type, n: usize) -> Option<GcSlice<Type>> {
@@ -564,6 +608,14 @@ pub struct PatternNode {
 }
 
 impl PatternNode {
+    pub(crate) fn zonk(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.type_predicate.zonk(memo);
+        if let Some(r) = &mut self.narrowed_reach {
+            r.zonk(memo);
+        }
+        self.structure_predicate.zonk(memo);
+    }
+
     fn with(
         explicit_type_predicate: bool,
         type_predicate: Type,

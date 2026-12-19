@@ -747,12 +747,14 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::App(c, a)
                 if matches!(&**c, Type::TVar(tv) if &*tv.name == "self")
+                    || matches!(&**c, Type::Scheme(sr) if &**sr.name() == "self")
                     || matches!(&**c, Type::Param(n) if &**n == "self") =>
             {
                 *applied = true;
                 a.self_shape(applied, bare)
             }
             Type::TVar(tv) if &*tv.name == "self" => *bare = true,
+            Type::Scheme(sr) if &**sr.name() == "self" => *bare = true,
             Type::Param(n) if &**n == "self" => *bare = true,
             t => t.for_each_child(&mut |c| c.self_shape(applied, bare)),
         })
@@ -1170,6 +1172,12 @@ impl Type {
                             }
                         }
                         acc
+                    }
+                    Type::Param(name) => {
+                        if let Some(i) = formals.iter().position(|f| f == name) {
+                            out_params[i] = true;
+                        }
+                        Unguarded::Guarded
                     }
                     Type::TVar(tv) => match tv.binding() {
                         Some(b) => {
@@ -1964,6 +1972,54 @@ impl Type {
     pub fn scope_refs(&self, scope: &ModPath) -> Type {
         let mut copies: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         self.scope_refs_with(scope, &mut copies)
+    }
+
+    /// Scope every `Type::Ref` under `scope`, leaving `Type::Param` as
+    /// `Type::Param` without allocating `TVar` cells (used for `TypeDef`
+    /// bodies, representations, and parameter bounds).
+    pub fn scope_refs_params(&self, scope: &ModPath) -> Type {
+        fn go(t: &Type, scope: &ModPath) -> Option<Type> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => Some(match tv.binding() {
+                    Some(b) => go(&b, scope).unwrap_or(b),
+                    None => Type::Param(tv.name.clone()),
+                }),
+                Type::Ref(tr) => {
+                    let params = GcSlice::from_iter(
+                        tr.params
+                            .iter()
+                            .map(|p| go(p, scope).unwrap_or_else(|| p.clone())),
+                    );
+                    Some(Type::Ref(Gc::new(tr.with_scope(scope.clone(), params))))
+                }
+                Type::Fn(ft) => {
+                    let walked = ft.cow_walk(|c| go(c, scope));
+                    let mut bounds_changed = false;
+                    let mut bounds: LPooled<Vec<(ArcStr, Type)>> = ft
+                        .bounds
+                        .iter()
+                        .map(|(n, b)| match go(b, scope) {
+                            Some(nb) => {
+                                bounds_changed = true;
+                                (n.clone(), nb)
+                            }
+                            None => (n.clone(), b.clone()),
+                        })
+                        .collect();
+                    if walked.is_some() || bounds_changed {
+                        let mut f = walked.unwrap_or_else(|| (**ft).clone());
+                        if bounds_changed {
+                            f.bounds = GcSlice::from_iter(bounds.drain(..));
+                        }
+                        Some(Type::Fn(Gc::new(f)))
+                    } else {
+                        None
+                    }
+                }
+                t => t.cow_children(&mut |c| go(c, scope)),
+            })
+        }
+        go(self, scope).unwrap_or_else(|| self.clone())
     }
 
     /// [`Self::scope_refs`] over `copies`, shared with the other parts of

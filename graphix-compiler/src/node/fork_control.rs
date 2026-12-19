@@ -140,6 +140,8 @@ impl Update for ForkControl {
         self.n.typ()
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn view(&self) -> NodeView<'_> {
         NodeView::ForkControl(self)
     }

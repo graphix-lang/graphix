@@ -227,6 +227,7 @@ pub(crate) fn def_encode(
         argspec,
         typ: _,
         sealed_typ: _,
+        zonked_typ: _,
         table,
         shared,
         facts,

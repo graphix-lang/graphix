@@ -539,6 +539,10 @@ impl Update for Nop {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn view(&self) -> NodeView<'_> {
         NodeView::Nop(self)
     }
@@ -620,6 +624,8 @@ impl Update for ExplicitParens {
     fn typ(&self) -> &Type {
         &self.n.typ()
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     fn view(&self) -> NodeView<'_> {
         NodeView::ExplicitParens(self)
@@ -758,7 +764,7 @@ macro_rules! typed_by_row {
             ctx: &mut CompileCtx,
             types: &mut $crate::node::lambda::InstanceTypes,
         ) -> Result<()> {
-            let row = types.settle(ctx, &self.spec, &self.typ)?;
+            let row = types.settle(ctx, &self.spec, &mut self.typ)?;
             self.typecheck0_with(
                 ctx,
                 &mut |n, ctx| n.typecheck0_instance(ctx, types),
@@ -939,6 +945,8 @@ impl Update for TypeDef {
         Type::BOTTOM
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn view(&self) -> NodeView<'_> {
         NodeView::TypeDef(self)
     }
@@ -1014,6 +1022,10 @@ impl Update for Constant {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn spec(&self) -> &Expr {

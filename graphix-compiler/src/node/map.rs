@@ -188,6 +188,11 @@ impl Map {
         if let Type::TVar(key) = &m.key {
             super::solving(|s| s.declare(key, Type::Bound(Bound::Ordered)))
         }
+        if self.n.is_empty()
+            && let Type::TVar(val) = &m.value
+        {
+            bounds::with(|s| s.track(val));
+        }
         for (k, v) in self.entries() {
             wrap!(k, m.key.check_contains(&ctx.env, k.typ()))?;
             wrap!(v, m.value.check_contains(&ctx.env, v.typ()))?
@@ -265,6 +270,10 @@ impl MapRef {
         wrap!(self.key, child(&mut self.key, ctx))?;
         // an instance's type is its row
         if !check {
+            self.vtyp = match &self.typ {
+                Type::Set(ms) if !ms.is_empty() => ms[0].clone(),
+                _ => Type::Bottom,
+            };
             return Ok(());
         }
         let mt = Type::map(Type::empty_tvar(), self.vtyp.clone());
@@ -356,6 +365,11 @@ impl Update for MapRef {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        self.vtyp.zonk(memo);
     }
 
     fn spec(&self) -> &Expr {

@@ -597,6 +597,8 @@ impl Update for SeqMachine {
         Type::BOTTOM
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.pc.typecheck0(ctx)?;
         for s in self.steps.iter_mut() {
@@ -755,6 +757,8 @@ impl Update for SeqCapture {
             false => self.snapshot.typ(),
         }
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.snapshot.typecheck0(ctx)?;

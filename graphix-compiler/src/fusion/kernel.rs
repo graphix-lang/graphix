@@ -700,6 +700,10 @@ impl Update for FusedKernel {
         &self.typ.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.typ.zonk(memo);
+    }
+
     fn spec(&self) -> &Expr {
         &self.spec
     }

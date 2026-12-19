@@ -627,6 +627,40 @@ impl Env {
         }
     }
 
+    /// Zonk all bindings created from `since` onward (and IDE side-channel
+    /// types) using `memo`.
+    pub fn zonk_since(&mut self, since: BindId, memo: &mut crate::typ::ZonkMemo) {
+        let mut updates: LPooled<Vec<(BindId, Type)>> = LPooled::take();
+        for (id, b) in self.by_id.iter() {
+            if *id >= since
+                && let Some(z) = b.typ.zonk_with(memo)
+            {
+                updates.push((*id, z));
+            }
+        }
+        for (id, z) in updates.drain(..) {
+            if let Some(b) = self.by_id.get_mut(&id) {
+                Arc::make_mut(b).typ = z;
+            }
+        }
+        self.with_ide(|ide| {
+            for b in ide.binds.iter_mut() {
+                b.typ.zonk(memo);
+            }
+            for f in ide.field_refs.iter_mut() {
+                f.typ.zonk(memo);
+            }
+            for e in ide.expr_types.iter_mut() {
+                e.typ.zonk(memo);
+            }
+            for h in ide.held.iter_mut() {
+                for c in h.cells.iter_mut() {
+                    c.zonk(memo);
+                }
+            }
+        });
+    }
+
     /// Record that `id` is bound by a select arm's pattern, over a
     /// scrutinee whose fires come from `inputs`.
     pub fn mark_pattern_bind(&mut self, id: BindId, inputs: Arc<[BindId]>) {

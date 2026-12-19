@@ -402,6 +402,10 @@ pub(crate) fn lower_over_operands(
     let mut body = compile(ctx, flags, body, &scope, top_id)?;
     body.typecheck0(ctx)?;
     check.end(&ctx.env)?;
+    {
+        let mut memo = crate::typ::ZonkMemo::input_end();
+        body.zonk(&mut memo);
+    }
     body.typecheck1(ctx)?;
     let bspec = Expr::synth(
         spec,
@@ -427,11 +431,11 @@ fn builtin_binding(node: &Node, value: &Expr) -> Option<BuiltinBindInfo> {
     let DefOrigin::Source { kind: DefKind::BuiltIn(name), .. } = &def.origin else {
         return None;
     };
-    Some(BuiltinBindInfo {
-        name: name.clone(),
-        argspec: lam.args.clone(),
-        typ: typ.clone(),
-    })
+    let typ = match &crate::typ::SchemeGraph::seal_declared(&Type::Fn(typ.clone())) {
+        Type::Fn(ft) => ft.clone(),
+        _ => unreachable!(),
+    };
+    Some(BuiltinBindInfo { name: name.clone(), argspec: lam.args.clone(), typ })
 }
 
 /// The builtin a read of a binding the table names is.
@@ -782,6 +786,13 @@ impl Bind {
                 if let Some(own) = &own {
                     self.pattern.ids(&mut |id| ctx.env.retype(id, own.clone()))
                 }
+                let (mut ide_bind_mark, mut ide_field_ref_mark, mut ide_held_mark) =
+                    (0, 0, 0);
+                ctx.env.with_ide(|ide| {
+                    ide_bind_mark = ide.binds.len();
+                    ide_field_ref_mark = ide.field_refs.len();
+                    ide_held_mark = ide.held.len();
+                });
                 let checked = wrap!(node, node.typecheck0(ctx));
                 if own.is_some() {
                     self.pattern.ids(&mut |id| ctx.env.retype(id, self.typ.clone()))
@@ -826,6 +837,42 @@ impl Bind {
                         if !sealed.map.is_empty() || !sealed.graphs.is_empty() {
                             solving(|s| {
                                 s.seal_since(mark, &sealed.map, &mut sealed.graphs, &[]);
+                            });
+                            ctx.env.with_ide(|ide| {
+                                let mut memo: poolshark::local::LPooled<
+                                    AHashMap<usize, Option<Type>>,
+                                > = poolshark::local::LPooled::take();
+                                for b in ide.binds.iter_mut().skip(ide_bind_mark) {
+                                    if let Some(u) = b.typ.seal_with_memo(
+                                        &sealed.map,
+                                        &mut sealed.graphs,
+                                        &mut memo,
+                                    ) {
+                                        b.typ = u;
+                                    }
+                                }
+                                for f in
+                                    ide.field_refs.iter_mut().skip(ide_field_ref_mark)
+                                {
+                                    if let Some(u) = f.typ.seal_with_memo(
+                                        &sealed.map,
+                                        &mut sealed.graphs,
+                                        &mut memo,
+                                    ) {
+                                        f.typ = u;
+                                    }
+                                }
+                                for h in ide.held.iter_mut().skip(ide_held_mark) {
+                                    for c in h.cells.iter_mut() {
+                                        if let Some(u) = c.seal_with_memo(
+                                            &sealed.map,
+                                            &mut sealed.graphs,
+                                            &mut memo,
+                                        ) {
+                                            *c = u;
+                                        }
+                                    }
+                                }
                             });
                             self.typ = sealed.typ;
                             self.pattern
@@ -1117,6 +1164,11 @@ impl Update for Bind {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        self.pattern.zonk(memo);
+    }
+
     fn spec(&self) -> &Expr {
         &self.spec
     }
@@ -1197,13 +1249,19 @@ impl Update for Bind {
                 && let Some(row) = types.typ(self.spec.id)
                 && row.has_scheme()
             {
-                let _ = self.typ.take_row(&row);
                 self.typ = row.clone();
                 self.pattern.ids(&mut |id| ctx.env.retype(id, row.clone()));
-            } else if !types.settle(ctx, &self.spec, &self.typ)? {
+            } else if !types.settle(ctx, &self.spec, &mut self.typ)? {
                 let check = bounds::Check::begin();
                 wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
-                    .and_then(|()| check.end(&ctx.env))?
+                    .and_then(|()| check.end(&ctx.env))?;
+                let mut memo = crate::typ::ZonkMemo::new();
+                self.typ.zonk(&mut memo);
+                if let Some(id) = self.pattern.single_bind_id() {
+                    ctx.env.retype(id, self.typ.clone());
+                }
+            } else if let Some(id) = self.pattern.single_bind_id() {
+                ctx.env.retype(id, self.typ.clone());
             }
         }
         // each name a pattern binds takes its own row
@@ -1213,9 +1271,13 @@ impl Update for Bind {
             self.pattern.ids(&mut |id| ids.push(id));
             for id in ids {
                 let Some(row) = rows.next() else { bail!("BUG: a let's rows short") };
-                if let Some(b) = ctx.env.by_id.get(&id) {
-                    b.typ.take_row(row);
-                }
+                let nt = ctx
+                    .env
+                    .by_id
+                    .get(&id)
+                    .and_then(|b| b.typ.apply_row(row))
+                    .unwrap_or_else(|| row.clone());
+                ctx.env.retype(id, nt);
             }
         }
         self.publish(ctx);
@@ -1436,6 +1498,16 @@ impl Ref {
 }
 
 impl Ref {
+    /// Set a constructor-trait dispatcher `Ref`'s type directly from its
+    /// binding's sealed signature when `CallSite::typecheck0` dispatches via
+    /// `constructor_method` without instantiating the dispatcher itself.
+    pub(crate) fn set_dispatcher_typ(&mut self, ctx: &CompileCtx) {
+        if let Some(b) = ctx.env.by_id.get(&self.id) {
+            self.typ = b.typ.clone();
+            self.signature = Signature::Decided;
+        }
+    }
+
     /// Under a check by bounds, a read of a scheme takes a copy of the
     /// cells that are the scheme's by now; any other name is its
     /// binding's one type. The copy's cells, by the address of the
@@ -1517,12 +1589,33 @@ pub(in crate::node) fn active_rec_sig(ctx: &CompileCtx, t: &Type) -> Option<Type
 }
 
 impl Update for Ref {
-    /// An instance checks this node as its definition's check did.
+    /// An instance checks this node as its definition's check did, refreshing
+    /// monomorphic binding reads from `ctx.env.by_id` after pure `env.retype`
+    /// updates from enclosing `Select` / `Bind` / `Catch` / formal rows.
     fn typecheck0_instance(
         &mut self,
         ctx: &mut CompileCtx,
-        _types: &mut crate::node::lambda::InstanceTypes,
+        types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
+        if matches!(self.signature, Signature::Binding) {
+            if let Some(t) = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone())
+                && !t.has_tvar()
+            {
+                self.typ = t;
+                return Ok(());
+            }
+            if let Some(row) = types.typ(self.spec.id) {
+                self.typ = row;
+                return Ok(());
+            }
+        }
+        if matches!(self.signature, Signature::Pending)
+            && let Some(row) = types.typ(self.spec.id)
+        {
+            self.typ = row;
+            self.signature = Signature::Decided;
+            return Ok(());
+        }
         self.typecheck0(ctx)
     }
 
@@ -1603,6 +1696,10 @@ impl Update for Ref {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     /// A value occurrence of a generalized binding (`Env::poly_binds`)

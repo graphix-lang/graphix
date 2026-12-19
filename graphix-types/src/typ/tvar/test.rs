@@ -365,24 +365,6 @@ fn a_copy_keeps_its_cells_facts() {
     assert_eq!(copy.cell().read().facts, all);
 }
 
-/// A load's reopening of its signature's cells leaves what an
-/// input's end settled as it was decided.
-#[test]
-fn unbinding_leaves_a_settled_cell() {
-    let i64 = Type::Primitive(netidx_value::Typ::I64.into());
-    let [settled, open] = ["s", "o"].map(|n| TVar::empty_named(n.into()));
-    settled.bind(i64.clone());
-    settled.settle_at_input_end();
-    open.bind(i64.clone());
-    let t = Type::Tuple(GcSlice::from_iter([
-        Type::TVar(settled.clone()),
-        Type::TVar(open.clone()),
-    ]));
-    t.unbind_tvars();
-    assert_eq!(settled.binding(), Some(i64));
-    assert!(!open.is_bound());
-}
-
 /// A union's cells print as what they hold, so two cells bound to one
 /// type, or two names of one cell, print once.
 #[test]

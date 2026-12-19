@@ -9,7 +9,7 @@ use crate::{
     Gc,
     env::Env,
     stack::ensure_sufficient,
-    typ::{FnArgKind, FnType, TVar, Type},
+    typ::{FnArgKind, FnType, Type},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
@@ -194,15 +194,13 @@ pub fn annotate_lambda(value: &Expr, sig: &FnType, head_vars: &[ArcStr]) -> Expr
 /// a declared signature is its own, so the substitution runs under all of
 /// them as quantifiers ([`Type::replace_tvars`]).
 pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
-    let mut ours: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    sig.collect_tvars_through_bounds(&mut ours);
     let mut param_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    sig.for_each_type(&mut |t| t.collect_param_names(&mut param_names));
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    sig.for_each_type(&mut |t| t.names_held(&mut param_names, &mut seen));
     for (q, b) in sig.bounds.iter() {
         param_names.insert(q.clone());
-        b.collect_param_names(&mut param_names);
+        b.names_held(&mut param_names, &mut seen);
     }
-    param_names.extend(ours.keys().cloned());
     let mut names: LPooled<Vec<ArcStr>> =
         param_names.drain().filter(|n| n.as_str() != "self").collect();
     names.sort_unstable();
@@ -218,9 +216,13 @@ pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
         Some(i) => at.quantifiers[i].clone(),
         None => q.clone(),
     };
-    FnType {
+    let out = FnType {
         quantifiers: sig.quantifiers.iter().map(renamed).collect(),
         ..(**at).clone()
+    };
+    match &crate::typ::SchemeGraph::seal_declared(&Type::Fn(Gc::new(out))) {
+        Type::Fn(ft) => (**ft).clone(),
+        _ => unreachable!("a sealed function type is a function type"),
     }
 }
 
@@ -342,7 +344,16 @@ fn fn_sig(sig: &Sig, env: Option<&Env>, t: &Type) -> Option<Gc<FnType>> {
     let mut cur = t.clone();
     for _ in 0..32 {
         match &cur {
-            Type::Fn(ft) => return Some(ft.clone()),
+            Type::Fn(ft) => {
+                if cur.has_tvar() {
+                    if let Type::Fn(ref sealed) =
+                        crate::typ::SchemeGraph::seal_declared(&cur)
+                    {
+                        return Some(sealed.clone());
+                    }
+                }
+                return Some(ft.clone());
+            }
             Type::Ref(tr) => {
                 if let Some(next) = tr.expand_cell() {
                     cur = next;
@@ -479,6 +490,7 @@ fn is_monomorphic_val(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
     fn go(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
         ensure_sufficient(|| match t {
             Type::TVar(_)
+            | Type::Scheme(_)
             | Type::Param(_)
             | Type::Rigid(_)
             | Type::Local(_)

@@ -3,7 +3,9 @@ use crate::{
     AddrSet, BindId, Gc, GcSlice, SourcePosition,
     expr::{ModPath, Origin},
     reference::Lives,
-    typ::{AbstractId, CoreTrait, FnType, ResolvedRef, TVar, TraitId, Type, TypeDefId},
+    typ::{
+        AbstractId, CoreTrait, FnType, ResolvedRef, SchemeRef, TraitId, Type, TypeDefId,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
@@ -139,10 +141,10 @@ pub struct ImplDef {
     pub trait_anchor: BindId,
     /// The target type, scoped; may mention `params`.
     pub target: Type,
-    /// The head's declared type variables (`impl<'a: C> T for P<'a>`);
-    /// their bounds live on the cells. Lookup instantiates them fresh
+    /// The head's declared type variables (`impl<'a: C> T for P<'a>`),
+    /// sealed into the target's `SchemeGraph`. Lookup instantiates them fresh
     /// and unifies the head with the use site's type.
-    pub params: Arc<[TVar]>,
+    pub params: Arc<[SchemeRef]>,
     /// The scope whose bindings are the implementation's methods.
     pub scope: ModPath,
     /// Method name → the binding a resolved call references.
@@ -209,8 +211,8 @@ impl KeptTrait {
         }
         for im in impls.iter() {
             im.target.named_defs(&mut cells, &mut defs);
-            for tv in im.params.iter() {
-                Type::TVar(tv.clone()).named_defs(&mut cells, &mut defs)
+            for sr in im.params.iter() {
+                Type::Scheme(sr.clone()).named_defs(&mut cells, &mut defs)
             }
         }
         let _named = defs.drain().map(|(_, d)| d).collect();
@@ -243,8 +245,8 @@ impl KeptImpl {
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         im.target.named_defs(&mut cells, &mut defs);
-        for tv in im.params.iter() {
-            Type::TVar(tv.clone()).named_defs(&mut cells, &mut defs)
+        for sr in im.params.iter() {
+            Type::Scheme(sr.clone()).named_defs(&mut cells, &mut defs)
         }
         let _named = defs.drain().map(|(_, d)| d).collect();
         Self { im, _named }
@@ -460,6 +462,56 @@ impl Env {
         let def = Arc::new(TraitDef { methods, ..(**cur).clone() });
         self.trait_defs.insert(id, def.clone());
         def
+    }
+
+    /// Resolve any forward-referenced typedefs in trait `id`'s method
+    /// signatures, apply their parameter bounds, and re-seal each method
+    /// signature and its dispatcher binding.
+    pub fn finalize_trait_methods(&mut self, id: TraitId) -> Result<Arc<TraitDef>> {
+        let Some(cur) = self.trait_defs.get(&id).cloned() else {
+            bail!("unknown trait {id:?}");
+        };
+        let mut new_methods: LPooled<Vec<TraitMethodDef>> = LPooled::take();
+        let mut changed = false;
+        for m in cur.methods.iter() {
+            let t = Type::Fn(m.typ.clone());
+            let mut needs = false;
+            t.for_each_written_name(&mut |tr| {
+                if !tr.params.is_empty() {
+                    needs = true;
+                }
+            });
+            t.seed_refs(self);
+            if !needs {
+                new_methods.push(m.clone());
+                continue;
+            }
+            let opened = t.reset_tvars();
+            opened.seed_refs(self);
+            let mut res = Ok(());
+            opened.for_each_written_name(&mut |tr| {
+                if res.is_ok() {
+                    res = tr.check_application(self);
+                }
+            });
+            res?;
+            let sealed = crate::typ::SchemeGraph::seal_declared(&opened);
+            let Type::Fn(ft) = &sealed else {
+                unreachable!("a sealed function type is a function type");
+            };
+            self.retype(m.dispatcher, sealed.clone());
+            new_methods.push(TraitMethodDef { typ: ft.clone(), ..m.clone() });
+            changed = true;
+        }
+        if !changed {
+            return Ok(cur);
+        }
+        let def = Arc::new(TraitDef {
+            methods: Arc::from_iter(new_methods.drain(..)),
+            ..(*cur).clone()
+        });
+        self.trait_defs.insert(id, def.clone());
+        Ok(def)
     }
 
     /// Take the declaration `def` out of scope and out of the record.

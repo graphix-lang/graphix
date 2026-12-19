@@ -2444,6 +2444,9 @@ impl Solving {
         if !known(to, |k| k.has_from(from_addr)) {
             self.write(to, Kept::From(from.clone()));
         }
+        if !to.level().is_generic() && !quantified(to) {
+            self.track(to);
+        }
     }
 
     fn track_open_non_generic(&mut self, t: &Type) {

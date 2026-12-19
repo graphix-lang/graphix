@@ -800,17 +800,21 @@ pub(super) fn eta_dispatcher(
     let view = ft.constraint_view();
     let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     ft.collect_tvars(&mut tvs);
+    let mut schemes: LPooled<AHashMap<ArcStr, crate::typ::SchemeRef>> = LPooled::take();
+    Type::Fn(ft.clone()).collect_schemes(&mut schemes);
+    let mut var_names: LPooled<AHashSet<ArcStr>> =
+        tvs.keys().chain(schemes.keys()).cloned().collect();
     let mut enclosing: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     super::lambda::enclosing_tvars(ctx, &mut enclosing);
     let mut taken: LPooled<AHashSet<ArcStr>> =
-        enclosing.keys().chain(tvs.keys()).cloned().collect();
+        enclosing.keys().chain(var_names.iter()).cloned().collect();
     let mut renamed: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-    for n in tvs.keys() {
+    for n in var_names.drain() {
         let own = match n.as_str() {
             "self" => arcstr::literal!("#self"),
             _ => n.clone(),
         };
-        let bounded = view.iter().any(|(v, _)| var_name(v) == Some(n));
+        let bounded = view.iter().any(|(v, _)| var_name(v) == Some(&n));
         let own = match bounded || !enclosing.contains_key(&own) {
             true => own,
             false => {
@@ -822,7 +826,7 @@ pub(super) fn eta_dispatcher(
                 apart
             }
         };
-        renamed.insert(n.clone(), Type::Param(own));
+        renamed.insert(n, Type::Param(own));
     }
     let constraints: SmallVec<[(ArcStr, Type); 2]> = view
         .iter()

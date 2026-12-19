@@ -622,15 +622,18 @@ impl Module {
             |id, name| written.contains(&(id, CompactString::new(name))),
             |t| matches!(t, Type::Ref(tr) if ctx.env.trait_of_ref(tr).is_some()),
             |name, parsed| {
-                let t =
-                    match self.sig_binds.get(name).and_then(|id| ctx.env.by_id.get(id)) {
-                        Some(b) => b
-                            .typ
-                            .scope_refs_named(&self.scope.lexical, &mut LPooled::take()),
-                        None => parsed
+                let t = match self
+                    .sig_binds
+                    .get(name)
+                    .and_then(|id| ctx.env.by_id.get(id))
+                {
+                    Some(b) => b.typ.clone(),
+                    None => crate::typ::SchemeGraph::seal_declared(
+                        &parsed
                             .scope_refs_named(&self.scope.lexical, &mut LPooled::take())
                             .rewrite_declared_args(&ctx.env)?,
-                    };
+                    ),
+                };
                 if allow_builtins {
                     t.seed_refs(&ctx.env);
                 }
@@ -651,6 +654,8 @@ impl Module {
             Body::Dynamic { .. } => self.flags | CFlag::NoBuiltins,
         };
         let dynamic = matches!(self.body, Body::Dynamic { .. });
+        let since = dynamic.then(BindId::new);
+        let since_lambda = dynamic.then(crate::LambdaId::new);
         // a loaded body is checked as an input is, from its compile on
         let check = dynamic.then(bounds::Check::begin);
         let scope = self.scope.in_view(&self.loaded.env);
@@ -689,6 +694,25 @@ impl Module {
                 })
                 .and_then(|()| crate::check_pending_names(ctx))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
+            {
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                for n in self.loaded.nodes.iter_mut() {
+                    n.zonk(&mut memo);
+                }
+                if let Some(since) = since {
+                    ctx.env.zonk_since(since, &mut memo);
+                }
+                if let Some(since_lambda) = since_lambda {
+                    for (id, v) in ctx.lambda_defs.iter() {
+                        if *id >= since_lambda
+                            && let Some(def) =
+                                v.downcast_ref::<super::lambda::LambdaDef>()
+                        {
+                            def.zonk(&mut memo);
+                        }
+                    }
+                }
+            }
             self.proxy_lambda_defs(ctx);
             self.typecheck1_nodes(ctx)?;
         }
@@ -1049,6 +1073,8 @@ impl Update for Module {
         }
         self.loaded.nodes.iter_mut().for_each(f)
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         // A load declares its names in `env`, which `base` no longer

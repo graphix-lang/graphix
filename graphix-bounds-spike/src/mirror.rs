@@ -480,8 +480,9 @@ impl Mirror {
         let Some(def) = self.env.trait_def(trait_id) else {
             return;
         };
+        let target = graphix_types::typ::SchemeGraph::seal_declared(&target);
         let mut params = AHashMap::default();
-        target.collect_tvars(&mut params);
+        target.collect_schemes(&mut params);
         let _ = self.env.register_impl(Arc::new(ImplDef {
             trait_id,
             trait_anchor: def.anchor,

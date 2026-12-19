@@ -188,8 +188,9 @@ pub(crate) fn def_body_facts(
                 }
             }
             let builtin = calls_builtin(cs, ctx);
-            let formal_ft =
-                callee.filter(|d| d.is_builtin() || d.is_collection()).map(|d| &d.typ);
+            let formal_ft = callee
+                .filter(|d| d.is_builtin() || d.is_collection())
+                .map(LambdaDef::sig);
             if builtin || callee_calls_own {
                 for (key, arg) in cs.args.iter() {
                     let Some(a) = arg.node.as_ref() else { continue };
@@ -614,7 +615,7 @@ fn callback_facts(
     };
     let formal_ft = callee_def(cs, ctx)
         .filter(|d| d.is_builtin() || d.is_collection())
-        .map(|d| &d.typ);
+        .map(LambdaDef::sig);
     cs.args
         .iter()
         .filter_map(|(key, a)| a.node.as_ref().map(|n| (key, n)))

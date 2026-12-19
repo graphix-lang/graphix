@@ -352,6 +352,7 @@ impl<'a> Aliases<'a> {
 
     fn look(&mut self, t: &Type) -> Look {
         ensure_sufficient(|| match t {
+            Type::Param(_) => Look::Bare(t.clone()),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.look(&b),
                 None => Look::Bare(t.clone()),

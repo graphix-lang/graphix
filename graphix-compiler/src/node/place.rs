@@ -1118,6 +1118,10 @@ impl Update for ByRef {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         match &mut self.referent {
             Referent::Channel(n) => fuse_parts([n], ctx),
@@ -1425,6 +1429,10 @@ impl Update for Deref {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn refs(&self, refs: &mut Refs) {

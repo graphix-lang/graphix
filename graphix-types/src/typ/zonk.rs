@@ -1,0 +1,693 @@
+//! DAG-memoized zonking: eliminates bound `Type::TVar` cells after `bounds::end`
+//! (and input-end settlement), and pure non-mutating row application for
+//! `typecheck0_instance`.
+
+use super::{
+    DefaultType, FnArgKind, FnArgType, FnType, MapType, SchemeGraph, SchemeRef,
+    SchemeRemapMap, Settled, Type, TypeRef, node_addr,
+};
+use crate::{Gc, GcSlice, stack::ensure_sufficient};
+use ahash::{AHashMap, AHashSet};
+use poolshark::local::LPooled;
+use smallvec::SmallVec;
+use std::{mem, ops::ControlFlow};
+use triomphe::Arc;
+
+/// DAG-memoized state shared across a zonk pass over a node tree, env, and
+/// definition tables.
+pub struct ZonkMemo {
+    cells: LPooled<AHashMap<usize, Option<Type>>>,
+    nodes: LPooled<AHashMap<usize, Option<Type>>>,
+    schemes: LPooled<SchemeRemapMap>,
+    /// Active recursion frames (tagged: cell addrs even, scheme graph ptrs `| 1`).
+    visiting: SmallVec<[usize; 8]>,
+    /// Shallowest `visiting` index hit by a cycle during the current frame, or
+    /// `usize::MAX` if no cycle was hit. Results tainted by an outer frame are
+    /// not cached so later visits see the finalized remap.
+    cycle_to: usize,
+    at_input_end: bool,
+}
+
+impl Default for ZonkMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZonkMemo {
+    pub fn new() -> Self {
+        Self {
+            cells: LPooled::take(),
+            nodes: LPooled::take(),
+            schemes: LPooled::take(),
+            visiting: SmallVec::new(),
+            cycle_to: usize::MAX,
+            at_input_end: false,
+        }
+    }
+
+    /// Zonk while also closing provisional `Settled` / `Bottom` bindings at
+    /// the end of a top-level input.
+    pub fn input_end() -> Self {
+        Self { at_input_end: true, ..Self::new() }
+    }
+
+    pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
+        if t.is_tvar_free() {
+            return None;
+        }
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if let Some(cached) = self.cells.get(&addr) {
+                    return cached.clone();
+                }
+                let frame = addr & !1;
+                if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
+                    self.cycle_to = self.cycle_to.min(pos);
+                    return None;
+                }
+                let Some(b) = tv.binding() else {
+                    return None;
+                };
+                let my_depth = self.visiting.len();
+                let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+                self.visiting.push(frame);
+                let out = if self.at_input_end && matches!(b, Type::Bottom) {
+                    let above: SmallVec<[Type; 1]> = tv
+                        .cell_above()
+                        .iter()
+                        .map(|a| self.zonk_type(a).unwrap_or_else(|| a.clone()))
+                        .collect();
+                    Type::Settled(Settled::bottom(tv.name.clone(), above))
+                } else {
+                    self.zonk_type(&b).unwrap_or(b)
+                };
+                self.visiting.pop();
+                let child_cycle = self.cycle_to;
+                self.cycle_to = prev.min(child_cycle);
+                if child_cycle >= my_depth {
+                    self.cells.insert(addr, Some(out.clone()));
+                }
+                Some(out)
+            }
+            Type::Settled(s) => {
+                let ntyp = self.zonk_type(&s.typ);
+                let mut nabove: Option<SmallVec<[Type; 2]>> = None;
+                for (i, a) in s.above.iter().enumerate() {
+                    if let Some(na) = self.zonk_type(a) {
+                        let v =
+                            nabove.get_or_insert_with(|| SmallVec::from(&s.above[..i]));
+                        v.push(na);
+                    } else if let Some(v) = &mut nabove {
+                        v.push(a.clone());
+                    }
+                }
+                let flip_end = self.at_input_end && !s.at_input_end;
+                if ntyp.is_some() || nabove.is_some() || flip_end {
+                    Some(Type::Settled(Arc::new(Settled {
+                        id: s.id,
+                        name: s.name.clone(),
+                        typ: ntyp.unwrap_or_else(|| s.typ.clone()),
+                        above: nabove
+                            .map(|v| v.into_iter().collect())
+                            .unwrap_or_else(|| s.above.clone()),
+                        demanded: s.demanded,
+                        at_input_end: s.at_input_end || self.at_input_end,
+                    })))
+                } else {
+                    None
+                }
+            }
+            Type::Scheme(sr) => {
+                if !sr.has_external_vars() {
+                    return None;
+                }
+                let gptr = Arc::as_ptr(sr.graph()) as usize;
+                if let Some(remap) = self.schemes.get(&gptr) {
+                    return (!remap.is_identity(sr.graph()))
+                        .then(|| Type::Scheme(remap.map_ref(sr)));
+                }
+                let frame = gptr | 1;
+                if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
+                    self.cycle_to = self.cycle_to.min(pos);
+                    return None;
+                }
+                let my_depth = self.visiting.len();
+                let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+                self.visiting.push(frame);
+                let mut schemes = mem::take(&mut self.schemes);
+                let ng = SchemeGraph::map_types(
+                    sr.graph(),
+                    &mut |ext, s| {
+                        mem::swap(&mut *self.schemes, s);
+                        let out = self.zonk_type(ext);
+                        mem::swap(&mut *self.schemes, s);
+                        out
+                    },
+                    &mut schemes,
+                );
+                self.schemes = schemes;
+                self.visiting.pop();
+                let child_cycle = self.cycle_to;
+                // `SchemeGraph::map_types` collapses self-references back to
+                // `Type::Local`, so a cycle only to `my_depth` is resolved.
+                if child_cycle < my_depth {
+                    self.schemes.remove(&gptr);
+                    self.cycle_to = prev.min(child_cycle);
+                } else {
+                    self.cycle_to = prev;
+                }
+                ng.map(|graph| {
+                    Type::Scheme(SchemeRef {
+                        graph,
+                        slot: sr.slot(),
+                        name: sr.name().clone(),
+                    })
+                })
+            }
+            Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+            t => {
+                if let Some(addr) = node_addr(t)
+                    && let Some(cached) = self.nodes.get(&addr)
+                {
+                    return cached.clone();
+                }
+                let my_depth = self.visiting.len();
+                let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+                let out = t.cow_children(&mut |c| self.zonk_type(c));
+                let child_cycle = self.cycle_to;
+                self.cycle_to = prev.min(child_cycle);
+                if child_cycle >= my_depth
+                    && let Some(addr) = node_addr(t)
+                {
+                    self.nodes.insert(addr, out.clone());
+                }
+                out
+            }
+        })
+    }
+
+    pub fn zonk_fntype(&mut self, ft: &FnType) -> Option<FnType> {
+        ft.cow_walk(|t| self.zonk_type(t))
+    }
+
+    pub fn zonk_in_place(&mut self, t: &mut Type) -> bool {
+        if let Some(z) = self.zonk_type(t) {
+            *t = z;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Type {
+    /// Zonk `self` in place using `memo`, returning whether it changed.
+    pub fn zonk(&mut self, memo: &mut ZonkMemo) -> bool {
+        memo.zonk_in_place(self)
+    }
+
+    /// Return the zonked form of `self`, or `None` if nothing changed.
+    pub fn zonk_with(&self, memo: &mut ZonkMemo) -> Option<Type> {
+        memo.zonk_type(self)
+    }
+
+    /// Whether any `Type::TVar` node is reachable from `self` (including inside
+    /// `Type::Scheme` external variables and `Type::Settled`).
+    pub fn has_tvar(&self) -> bool {
+        self.first_tvar().is_some()
+    }
+
+    /// The first `Type::TVar` node reachable from `self` (including inside
+    /// `Type::Scheme` external variables and `Type::Settled`), if any.
+    pub fn first_tvar(&self) -> Option<Type> {
+        if self.is_tvar_free() {
+            return None;
+        }
+        fn go(t: &Type, seen: &mut AHashSet<usize>) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(_) => Some(t.clone()),
+                Type::Scheme(sr) => {
+                    if !sr.has_external_vars() {
+                        return None;
+                    }
+                    let gptr = Arc::as_ptr(sr.graph()) as usize;
+                    if !seen.insert(gptr) {
+                        return None;
+                    }
+                    let mut found = None;
+                    sr.graph().for_each_external(&mut |ext| {
+                        if found.is_none() {
+                            found = go(ext, seen);
+                        }
+                    });
+                    found
+                }
+                Type::Settled(s) => {
+                    if !seen.insert(s.addr()) {
+                        return None;
+                    }
+                    go(&s.typ, seen).or_else(|| s.above.iter().find_map(|a| go(a, seen)))
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && !seen.insert(addr)
+                    {
+                        return None;
+                    }
+                    match t.try_for_each_child(&mut |c| match go(c, seen) {
+                        Some(v) => ControlFlow::Break(v),
+                        None => ControlFlow::Continue(()),
+                    }) {
+                        ControlFlow::Break(v) => Some(v),
+                        ControlFlow::Continue(()) => None,
+                    }
+                }
+            })
+        }
+        go(self, &mut LPooled::take())
+    }
+
+    /// Non-mutating counterpart to `take_row`: fill every unbound `Type::TVar`
+    /// slot in `self` with its matching subtree from `row`, preserving concrete
+    /// parts of `self` and adopting any resolved `TypeRef` targets from `row`.
+    /// Copy-on-write: allocates nothing when no unbound slot is filled.
+    /// Returns `None` when an unbound slot in `self` found no matching subtree
+    /// in `row`.
+    pub fn apply_row(&self, row: &Type) -> Option<Type> {
+        let mut seen: LPooled<AHashMap<(usize, usize), ApplyRow>> = LPooled::take();
+        match apply_row_at(self, row, &mut seen) {
+            ApplyRow::Fail => None,
+            ApplyRow::Same => Some(self.clone()),
+            ApplyRow::Changed(t) => Some(t),
+        }
+    }
+}
+
+impl FnType {
+    /// Return the zonked form of `self`, or `None` if nothing changed.
+    pub fn zonk_with(&self, memo: &mut ZonkMemo) -> Option<FnType> {
+        memo.zonk_fntype(self)
+    }
+}
+
+#[derive(Clone)]
+enum ApplyRow {
+    Fail,
+    Same,
+    Changed(Type),
+}
+
+fn apply_row_at(
+    this: &Type,
+    row: &Type,
+    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+) -> ApplyRow {
+    match this {
+        Type::Bottom
+        | Type::Any
+        | Type::Primitive(_)
+        | Type::Bound(_)
+        | Type::Param(_)
+        | Type::Rigid(_)
+        | Type::Scheme(_)
+        | Type::Local(_)
+        | Type::Hole => return ApplyRow::Same,
+        Type::Ref(a) if a.params.is_empty() && a.resolved.get().is_some() => {
+            return ApplyRow::Same;
+        }
+        _ => (),
+    }
+    ensure_sufficient(|| {
+        let key = node_addr(this).zip(node_addr(row));
+        if let Some(cached) = key.and_then(|k| seen.get(&k)) {
+            return cached.clone();
+        }
+        let res = apply_row_inner(this, row, seen);
+        if let Some(k) = key {
+            seen.insert(k, res.clone());
+        }
+        res
+    })
+}
+
+enum SliceRow {
+    Fail,
+    Same,
+    Changed(GcSlice<Type>),
+}
+
+fn apply_row_slice(
+    a: &[Type],
+    b: &[Type],
+    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+) -> SliceRow {
+    if a.len() != b.len() {
+        return match a.iter().all(|t| !t.has_unbound()) {
+            true => SliceRow::Same,
+            false => SliceRow::Fail,
+        };
+    }
+    let mut out: Option<LPooled<Vec<Type>>> = None;
+    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+        match apply_row_at(x, y, seen) {
+            ApplyRow::Fail => return SliceRow::Fail,
+            ApplyRow::Same => {
+                if let Some(v) = &mut out {
+                    v.push(x.clone());
+                }
+            }
+            ApplyRow::Changed(nt) => {
+                let v = out.get_or_insert_with(|| {
+                    let mut v: LPooled<Vec<Type>> = LPooled::take();
+                    v.reserve(a.len());
+                    v.extend(a[..i].iter().cloned());
+                    v
+                });
+                v.push(nt);
+            }
+        }
+    }
+    match out {
+        None => SliceRow::Same,
+        Some(mut v) => SliceRow::Changed(GcSlice::from_iter(v.drain(..))),
+    }
+}
+
+fn apply_row_inner(
+    this: &Type,
+    row: &Type,
+    seen: &mut AHashMap<(usize, usize), ApplyRow>,
+) -> ApplyRow {
+    let fallback = |t: &Type| match t.has_unbound() {
+        true => ApplyRow::Fail,
+        false => ApplyRow::Same,
+    };
+    match (this, row) {
+        (Type::TVar(tv), row) => match tv.binding() {
+            Some(b) => match apply_row_at(&b, row, seen) {
+                ApplyRow::Fail => ApplyRow::Fail,
+                ApplyRow::Same => ApplyRow::Same,
+                ApplyRow::Changed(t) => ApplyRow::Changed(t),
+            },
+            None => ApplyRow::Changed(row.clone()),
+        },
+        (Type::Settled(s), row) => match apply_row_at(&s.typ, row, seen) {
+            ApplyRow::Fail => ApplyRow::Fail,
+            ApplyRow::Same => ApplyRow::Same,
+            ApplyRow::Changed(t) => ApplyRow::Changed(t),
+        },
+        (t, Type::Settled(s)) => apply_row_at(t, &s.typ, seen),
+        (t, Type::Scheme(sr)) => match &sr.lower()[..] {
+            [lower] => apply_row_at(t, lower, seen),
+            _ => fallback(t),
+        },
+        (t, Type::TVar(r)) => match r.binding() {
+            Some(b) => apply_row_at(t, &b, seen),
+            None => match &r.cell_lower()[..] {
+                [lower] => apply_row_at(t, lower, seen),
+                _ => fallback(t),
+            },
+        },
+        (Type::App(c, x), Type::App(d, y)) => {
+            match (apply_row_at(c, d, seen), apply_row_at(x, y, seen)) {
+                (ApplyRow::Fail, _) | (_, ApplyRow::Fail) => ApplyRow::Fail,
+                (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
+                (nc, nx) => {
+                    let c = match nc {
+                        ApplyRow::Changed(t) => Gc::new(t),
+                        _ => c.clone(),
+                    };
+                    let x = match nx {
+                        ApplyRow::Changed(t) => Gc::new(t),
+                        _ => x.clone(),
+                    };
+                    ApplyRow::Changed(Type::App(c, x))
+                }
+            }
+        }
+        (Type::App(c, x), row) => match Type::app_filled(c, x) {
+            Some(filled) => match apply_row_at(&filled, row, seen) {
+                ApplyRow::Fail => ApplyRow::Fail,
+                ApplyRow::Same => ApplyRow::Same,
+                ApplyRow::Changed(t) => ApplyRow::Changed(t),
+            },
+            None => {
+                let parts = row.decompose().or_else(|| match row {
+                    Type::Ref(tr) if tr.params.is_empty() => {
+                        tr.resolved().and_then(|def| def.typ.decompose())
+                    }
+                    _ => None,
+                });
+                match parts {
+                    Some((d, y)) => {
+                        match (apply_row_at(c, &d, seen), apply_row_at(x, &y, seen)) {
+                            (ApplyRow::Fail, _) | (_, ApplyRow::Fail) => ApplyRow::Fail,
+                            (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
+                            (nc, nx) => {
+                                let c = match nc {
+                                    ApplyRow::Changed(t) => Gc::new(t),
+                                    _ => c.clone(),
+                                };
+                                let x = match nx {
+                                    ApplyRow::Changed(t) => Gc::new(t),
+                                    _ => x.clone(),
+                                };
+                                ApplyRow::Changed(Type::App(c, x))
+                            }
+                        }
+                    }
+                    None => fallback(this),
+                }
+            }
+        },
+        (t, Type::App(d, y)) => match Type::app_filled(d, y) {
+            Some(filled) => apply_row_at(t, &filled, seen),
+            None => match t.decompose() {
+                Some((c, x)) => {
+                    match (apply_row_at(&c, d, seen), apply_row_at(&x, y, seen)) {
+                        (ApplyRow::Fail, _) | (_, ApplyRow::Fail) => ApplyRow::Fail,
+                        (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
+                        (nc, nx) => {
+                            let c = match nc {
+                                ApplyRow::Changed(t) => t,
+                                _ => c,
+                            };
+                            let x = match nx {
+                                ApplyRow::Changed(t) => t,
+                                _ => x,
+                            };
+                            ApplyRow::Changed(Type::App(Gc::new(c), Gc::new(x)))
+                        }
+                    }
+                }
+                None => fallback(t),
+            },
+        },
+        (Type::Set(a), Type::Set(b)) => match apply_row_slice(a, b, seen) {
+            SliceRow::Fail => ApplyRow::Fail,
+            SliceRow::Same => ApplyRow::Same,
+            SliceRow::Changed(s) => ApplyRow::Changed(Type::Set(s)),
+        },
+        (Type::Tuple(a), Type::Tuple(b)) => match apply_row_slice(a, b, seen) {
+            SliceRow::Fail => ApplyRow::Fail,
+            SliceRow::Same => ApplyRow::Same,
+            SliceRow::Changed(s) => ApplyRow::Changed(Type::Tuple(s)),
+        },
+        (Type::Variant(ta, a, at), Type::Variant(tb, b, _)) if ta == tb => {
+            match apply_row_slice(a, b, seen) {
+                SliceRow::Fail => ApplyRow::Fail,
+                SliceRow::Same => ApplyRow::Same,
+                SliceRow::Changed(s) => {
+                    ApplyRow::Changed(Type::Variant(ta.clone(), s, at.clone()))
+                }
+            }
+        }
+        (Type::Array(a), Type::Array(b)) => match apply_row_at(a, b, seen) {
+            ApplyRow::Fail => ApplyRow::Fail,
+            ApplyRow::Same => ApplyRow::Same,
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Array(Gc::new(t))),
+        },
+        (Type::List(a), Type::List(b)) => match apply_row_at(a, b, seen) {
+            ApplyRow::Fail => ApplyRow::Fail,
+            ApplyRow::Same => ApplyRow::Same,
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::List(Gc::new(t))),
+        },
+        (Type::Error(a), Type::Error(b)) => match apply_row_at(a, b, seen) {
+            ApplyRow::Fail => ApplyRow::Fail,
+            ApplyRow::Same => ApplyRow::Same,
+            ApplyRow::Changed(t) => ApplyRow::Changed(Type::Error(Gc::new(t))),
+        },
+        (Type::ByRef(m0, a), Type::ByRef(m1, b)) if m0 == m1 => {
+            match apply_row_at(a, b, seen) {
+                ApplyRow::Fail => ApplyRow::Fail,
+                ApplyRow::Same => ApplyRow::Same,
+                ApplyRow::Changed(t) => ApplyRow::Changed(Type::ByRef(*m0, Gc::new(t))),
+            }
+        }
+        (Type::Struct(a), Type::Struct(b))
+            if a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.0 == b.0) =>
+        {
+            let mut out: Option<LPooled<Vec<_>>> = None;
+            for (i, ((n, ta, at), (_, tb, _))) in a.iter().zip(b.iter()).enumerate() {
+                match apply_row_at(ta, tb, seen) {
+                    ApplyRow::Fail => return ApplyRow::Fail,
+                    ApplyRow::Same => {
+                        if let Some(v) = &mut out {
+                            v.push((n.clone(), ta.clone(), at.clone()));
+                        }
+                    }
+                    ApplyRow::Changed(nt) => {
+                        let v = out.get_or_insert_with(|| {
+                            let mut v: LPooled<Vec<_>> = LPooled::take();
+                            v.reserve(a.len());
+                            v.extend(a[..i].iter().cloned());
+                            v
+                        });
+                        v.push((n.clone(), nt, at.clone()));
+                    }
+                }
+            }
+            match out {
+                None => ApplyRow::Same,
+                Some(mut v) => {
+                    ApplyRow::Changed(Type::Struct(GcSlice::from_iter(v.drain(..))))
+                }
+            }
+        }
+        (Type::Map(a), Type::Map(b)) => {
+            match (
+                apply_row_at(&a.key, &b.key, seen),
+                apply_row_at(&a.value, &b.value, seen),
+            ) {
+                (ApplyRow::Fail, _) | (_, ApplyRow::Fail) => ApplyRow::Fail,
+                (ApplyRow::Same, ApplyRow::Same) => ApplyRow::Same,
+                (nk, nv) => {
+                    let key = match nk {
+                        ApplyRow::Changed(t) => t,
+                        _ => a.key.clone(),
+                    };
+                    let value = match nv {
+                        ApplyRow::Changed(t) => t,
+                        _ => a.value.clone(),
+                    };
+                    ApplyRow::Changed(Type::Map(Gc::new(MapType { key, value })))
+                }
+            }
+        }
+        (Type::Abstract { id: ia, params: a }, Type::Abstract { id: ib, params: b })
+            if ia == ib =>
+        {
+            match apply_row_slice(a, b, seen) {
+                SliceRow::Fail => ApplyRow::Fail,
+                SliceRow::Same => ApplyRow::Same,
+                SliceRow::Changed(params) => {
+                    ApplyRow::Changed(Type::Abstract { id: *ia, params })
+                }
+            }
+        }
+        (Type::Ref(a), Type::Ref(b)) if a.name == b.name => {
+            a.fill_as(b);
+            match apply_row_slice(&a.params, &b.params, seen) {
+                SliceRow::Fail => ApplyRow::Fail,
+                SliceRow::Same => ApplyRow::Same,
+                SliceRow::Changed(params) => {
+                    ApplyRow::Changed(Type::Ref(Gc::new(TypeRef {
+                        scope: a.scope.clone(),
+                        name: a.name.clone(),
+                        params,
+                        resolved: a.resolved.clone(),
+                        pos: a.pos,
+                        ori: a.ori.clone(),
+                    })))
+                }
+            }
+        }
+        (Type::Fn(f), Type::Fn(g))
+            if f.args.len() == g.args.len() && f.vargs.is_some() == g.vargs.is_some() =>
+        {
+            let mut changed = false;
+            let mut args = LPooled::<Vec<FnArgType>>::take();
+            args.reserve(f.args.len());
+            for (a, b) in f.args.iter().zip(g.args.iter()) {
+                let kind = match (&a.kind, &b.kind) {
+                    (
+                        FnArgKind::Labeled { name, default: Some(DefaultType::Of(x)) },
+                        FnArgKind::Labeled { default: Some(DefaultType::Of(y)), .. },
+                    ) => match apply_row_at(x, y, seen) {
+                        ApplyRow::Fail => return ApplyRow::Fail,
+                        ApplyRow::Same => a.kind.clone(),
+                        ApplyRow::Changed(t) => {
+                            changed = true;
+                            FnArgKind::Labeled {
+                                name: name.clone(),
+                                default: Some(DefaultType::Of(t)),
+                            }
+                        }
+                    },
+                    _ => a.kind.clone(),
+                };
+                let typ = match apply_row_at(&a.typ, &b.typ, seen) {
+                    ApplyRow::Fail => return ApplyRow::Fail,
+                    ApplyRow::Same => a.typ.clone(),
+                    ApplyRow::Changed(t) => {
+                        changed = true;
+                        t
+                    }
+                };
+                args.push(FnArgType { kind, typ });
+            }
+            let vargs = match (&f.vargs, &g.vargs) {
+                (Some(a), Some(b)) => match apply_row_at(a, b, seen) {
+                    ApplyRow::Fail => return ApplyRow::Fail,
+                    ApplyRow::Same => Some(a.clone()),
+                    ApplyRow::Changed(t) => {
+                        changed = true;
+                        Some(t)
+                    }
+                },
+                (None, None) => None,
+                _ => return ApplyRow::Fail,
+            };
+            let rtype = match apply_row_at(&f.rtype, &g.rtype, seen) {
+                ApplyRow::Fail => return ApplyRow::Fail,
+                ApplyRow::Same => f.rtype.clone(),
+                ApplyRow::Changed(t) => {
+                    changed = true;
+                    t
+                }
+            };
+            let throws = match apply_row_at(&f.throws, &g.throws, seen) {
+                ApplyRow::Fail => return ApplyRow::Fail,
+                ApplyRow::Same => f.throws.clone(),
+                ApplyRow::Changed(t) => {
+                    changed = true;
+                    t
+                }
+            };
+            if !changed
+                && f.quantifiers == g.quantifiers
+                && f.bounds.len() == g.bounds.len()
+                && f.bounds.is_empty()
+            {
+                return ApplyRow::Same;
+            }
+            ApplyRow::Changed(Type::Fn(Gc::new(FnType {
+                args: GcSlice::from_iter(args.drain(..)),
+                vargs,
+                rtype,
+                throws,
+                explicit_throws: f.explicit_throws,
+                quantifiers: g.quantifiers.clone(),
+                bounds: g.bounds.clone(),
+                lambda_ids: f.lambda_ids.clone(),
+            })))
+        }
+        _ => fallback(this),
+    }
+}

@@ -139,6 +139,13 @@ impl Node {
     ) -> std::result::Result<(), netidx_core::pack::PackError> {
         stack::ensure_sufficient(|| self.0.image_encode(buf))
     }
+
+    pub(crate) fn zonk(&mut self, memo: &mut typ::ZonkMemo) {
+        stack::ensure_sufficient(|| {
+            self.0.zonk_types(memo);
+            self.0.for_each_child_mut(&mut |c| c.zonk(memo));
+        })
+    }
 }
 
 impl Debug for Node {
@@ -204,6 +211,9 @@ pub trait Apply: Debug + Send + Sync + Any {
     fn for_each_body_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
         let _ = f;
     }
+
+    /// Zonk any types stored on this application (and its body, if any).
+    fn zonk_types(&mut self, _memo: &mut typ::ZonkMemo) {}
 
     /// Delete any internally generated nodes and release every resource
     /// this application allocated (`RtVar`, timer, task, or reference).
@@ -444,6 +454,10 @@ pub trait Update: Debug + Send + Sync + Any + 'static {
 
     /// The node's type.
     fn typ(&self) -> &Type;
+
+    /// Zonk every `Type` / `FnType` stored directly on this node (not its
+    /// `for_each_child_mut` children — [`Node::zonk`] walks those).
+    fn zonk_types(&mut self, memo: &mut typ::ZonkMemo);
 
     /// Record every bind id referenced or bound by the node and its
     /// children.

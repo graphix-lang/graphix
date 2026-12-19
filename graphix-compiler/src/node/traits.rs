@@ -37,8 +37,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, AmbiguousMember, CoreTrait, FnArgKind, FnArgType, FnType,
-        ResolvedRef, RigidGroup, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
-        check_param_bounds_acyclic, seed_conjuncts, tvar::current_level,
+        ResolvedRef, RigidGroup, SchemeGraph, SchemeRef, TVar, TraitId, Type, TypeDefId,
+        TypeRef, bounds, check_param_bounds_acyclic, seed_conjuncts, tvar::current_level,
     },
     wrap,
 };
@@ -95,7 +95,11 @@ pub(crate) fn method_sig(
     if !quantifiers.iter().any(|q| &**q == "self") {
         quantifiers.push(literal!("self"));
     }
-    Ok(FnType { quantifiers: Arc::from_iter(quantifiers.drain(..)), ..ft })
+    let ft = FnType { quantifiers: Arc::from_iter(quantifiers.drain(..)), ..ft };
+    match &crate::typ::SchemeGraph::seal_declared(&Type::Fn(Gc::new(ft))) {
+        Type::Fn(ft) => Ok((**ft).clone()),
+        _ => unreachable!("a sealed function type is a function type"),
+    }
 }
 
 /// Under a check by bounds, whether a method's body, whose binding holds
@@ -625,7 +629,11 @@ fn self_as_target(e: &Expr, target: &Type, generic: bool, env: &Env) -> Result<E
                 }),
             };
             m.id = e.id;
-            let mut sub = |t: &Type| mentions_self(t).then(|| t.replace_tvars(known));
+            let mut sub = |t: &Type| {
+                mentions_self(t).then(|| {
+                    crate::typ::SchemeGraph::seal_declared(&t.replace_tvars(known))
+                })
+            };
             let Some(written) = m.map_written_types(&mut sub) else { return m };
             if generic && res.is_ok() {
                 let target = &known["self"];
@@ -778,15 +786,15 @@ impl Trait {
             if let Some(body) = &m.default {
                 check_required_lambda(&t.name, d, body, body)?;
                 default_module_sigs(body)?;
-                let sig = d.typ.reset_tvars();
+                let sig = &d.typ;
                 let private = format_compact!("#{}", m.name.name);
                 let name =
                     Name { name: ArcStr::from(private.as_str()), ..m.name.clone() };
                 let b = BindExpr {
                     rec: false,
                     pattern: StructurePattern::Bind(name),
-                    typ: signature_of(body, &sig),
-                    value: annotate_lambda(body, &sig, &[literal!("self")]),
+                    typ: signature_of(body, sig),
+                    value: annotate_lambda(body, sig, &[literal!("self")]),
                 };
                 let mut e = body.clone();
                 e.id = ExprId::new();
@@ -960,6 +968,9 @@ impl Update for Trait {
         }
         mark_rigid_binds(&mut self.defaults, &took);
         wrap!(self.defaults, self.defaults.typecheck0(ctx))?;
+        if ctx.env.trait_def(self.def.id).is_some() {
+            ctx.env.finalize_trait_methods(self.def.id).at(&self.spec)?;
+        }
         let Some(record) = ctx.env.trait_def(self.def.id) else { return Ok(()) };
         // every written name in a method's signature must name something by
         // the check's end
@@ -1017,6 +1028,8 @@ impl Update for Trait {
     fn typ(&self) -> &Type {
         Type::BOTTOM
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     /// A declaration has nothing of its own to walk: every view walker
     /// treats a trait exactly as its defaults' module block.
@@ -1406,7 +1419,7 @@ pub(crate) fn impl_head(
     trait_def: &TraitDef,
     head: &ImplHead,
     declared: bool,
-) -> Result<(Type, Arc<[TVar]>)> {
+) -> Result<(Type, Arc<[SchemeRef]>)> {
     let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     let params: Arc<[TVar]> = Arc::from_iter(head.params.iter().map(|name| {
         let tv = TVar::empty_generic(name.clone());
@@ -1473,7 +1486,15 @@ pub(crate) fn impl_head(
         )
     }
     check_target(env, scope, trait_def, &target, declared)?;
-    Ok((target, params))
+    if params.is_empty() {
+        return Ok((target, Arc::from_iter([])));
+    }
+    let sealed = SchemeGraph::seal_declared(&target);
+    let mut by_name: LPooled<AHashMap<ArcStr, SchemeRef>> = LPooled::take();
+    sealed.collect_schemes(&mut by_name);
+    let params: Arc<[SchemeRef]> =
+        Arc::from_iter(params.iter().map(|tv| by_name[&tv.name].clone()));
+    Ok((sealed, params))
 }
 
 /// Whether `e` directly denotes (or constructs a composite holding) a `self`
@@ -1771,15 +1792,15 @@ impl Impl {
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
         let mut seen: LPooled<AddrSet> = LPooled::take();
         target.seed_refs_seen(&ctx.env, &mut seen);
-        for tv in params.iter() {
-            Type::TVar(tv.clone()).seed_refs_seen(&ctx.env, &mut seen);
+        for sr in params.iter() {
+            Type::Scheme(sr.clone()).seed_refs_seen(&ctx.env, &mut seen);
         }
         seen.clear();
         crate::defer_written_names(ctx, &target, &spec)?;
-        for tv in params.iter() {
+        for sr in params.iter() {
             crate::defer_unresolved_names_seen(
                 ctx,
-                &Type::TVar(tv.clone()),
+                &Type::Scheme(sr.clone()),
                 &mut seen,
                 &spec,
             )?;
@@ -1787,7 +1808,7 @@ impl Impl {
         let bscope = scope.append_place("impl", &spec, None);
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
         let head_vars: LPooled<Vec<ArcStr>> =
-            params.iter().map(|tv| tv.name.clone()).collect();
+            params.iter().map(|sr| sr.name().clone()).collect();
         let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
         let mut provided: LPooled<AHashSet<ArcStr>> = LPooled::take();
         for m in im.methods.iter() {
@@ -1999,14 +2020,14 @@ pub(crate) fn check_supertraits_implemented(
     let target = if im.params.is_empty() {
         im.target.clone()
     } else {
-        let map = RigidGroup::from_tvars(
-            &im.params,
-            Some(crate::typ::tvar::Level::TOP),
-            false,
-            0,
-        )
-        .map;
-        im.target.replace_cells(&map).unwrap_or_else(|| im.target.clone())
+        let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+        let opened = im.target.reset_tvars_with(&mut known);
+        let tvs: SmallVec<[TVar; 4]> =
+            im.params.iter().map(|sr| known[&sr.slot_addr()].clone()).collect();
+        let map =
+            RigidGroup::from_tvars(&tvs, Some(crate::typ::tvar::Level::TOP), false, 0)
+                .map;
+        opened.replace_cells(&map).unwrap_or(opened)
     };
     for sup in trait_def.supers.iter() {
         if !env.type_implements(*sup, &target)? {
@@ -2228,9 +2249,9 @@ impl Update for Impl {
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let mut seen: LPooled<AddrSet> = LPooled::take();
         self.def.target.seed_refs_seen(&ctx.env, &mut seen);
-        for tv in self.def.params.iter() {
-            Type::TVar(tv.clone()).seed_refs_seen(&ctx.env, &mut seen);
-            for c in tv.cell_above().iter() {
+        for sr in self.def.params.iter() {
+            Type::Scheme(sr.clone()).seed_refs_seen(&ctx.env, &mut seen);
+            for c in sr.bounds().iter() {
                 c.check_bound(&ctx.env).at(&self.spec)?;
             }
         }
@@ -2321,6 +2342,8 @@ impl Update for Impl {
     fn typ(&self) -> &Type {
         Type::BOTTOM
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     fn view(&self) -> NodeView<'_> {
         NodeView::Impl(self)

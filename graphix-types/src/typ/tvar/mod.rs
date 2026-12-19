@@ -38,7 +38,7 @@ use crate::{
     AddrSet, Gc, LambdaId,
     env::{Bind, Env},
     expr::{ModPath, Origin},
-    gc::{GcOnceLock, Trace},
+    gc::Trace,
     image,
     stack::ensure_sufficient,
     typ::{
@@ -66,7 +66,7 @@ use std::{
 };
 use triomphe::Arc;
 
-image_id!(TVarId);
+netidx_core::atomic_id!(TVarId);
 
 #[cfg(test)]
 thread_local! {
@@ -558,20 +558,16 @@ impl fmt::Display for BoundAt<'_> {
     }
 }
 
-/// How a `TVar` reaches its binding cell. Marked `cyclic` so `Type::is_acyclic()`
-/// stays exact as an O(1) "contains no TVar" predicate for all traversal fast paths.
 #[derive(Debug)]
-pub(crate) enum TVarTarget {
-    /// Normal variable: direct immutable handle to its cell (zero outer lock).
-    Direct { id: TVarId, cell: CellRef },
-    /// Image-decoded variable whose cell is installed once by [`TVar::init_cell`].
-    Once { id: TVarId, cell: GcOnceLock<CellRef> },
+pub struct TVarInner {
+    pub name: ArcStr,
+    id: TVarId,
+    cell: CellRef,
 }
 
-// SAFETY: visits each owned Gc/lock handle at most once with no cloning,
-// dropping, or non-cooperative locking. `is_acyclic` always returns `false`
-// so `Type::is_tvar_free` is exact in O(1) via `Trace::is_acyclic`.
-unsafe impl Trace for TVarTarget {
+// SAFETY: traces the single owned cell handle; `is_acyclic` always returns
+// `false` so `Type::is_tvar_free` is exact in O(1) via `Trace::is_acyclic`.
+unsafe impl Trace for TVarInner {
     const MAY_CYCLE: bool = true;
 
     #[inline]
@@ -580,22 +576,8 @@ unsafe impl Trace for TVarTarget {
     }
 
     fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
-        match self {
-            Self::Direct { cell, .. } => cell.trace(visitor),
-            Self::Once { cell, .. } => cell.trace(visitor),
-        }
+        self.cell.trace(visitor)
     }
-}
-
-/// What `image::tvar_encode` writes for a `TVar`.
-pub(crate) enum TVarImage {
-    Cell(TVarId, CellRef),
-}
-
-#[derive(Debug, Trace)]
-pub struct TVarInner {
-    pub name: ArcStr,
-    pub(crate) target: TVarTarget,
 }
 
 #[derive(Clone, Trace)]
@@ -800,7 +782,7 @@ impl fmt::Display for TVar {
 impl Default for TVar {
     fn default() -> Self {
         let id = TVarId::new();
-        let name = ArcStr::from(format_compact!("_{}", id.0).as_str());
+        let name = ArcStr::from(format_compact!("_{}", id.inner()).as_str());
         Self::from_parts(name, id, CellRef::new(CellLock::default()))
     }
 }
@@ -948,16 +930,6 @@ impl TVar {
         Self::from_parts(name, TVarId::new(), CellRef::new(CellLock::new(cell)))
     }
 
-    pub(crate) fn image_parts(&self) -> TVarImage {
-        match &self.0.target {
-            TVarTarget::Direct { id, cell } => TVarImage::Cell(*id, cell.clone()),
-            TVarTarget::Once { id, cell } => TVarImage::Cell(
-                *id,
-                cell.get().expect("uninitialized decoded TVar").clone(),
-            ),
-        }
-    }
-
     /// The cell's level ([`TCell::level`]).
     #[inline]
     #[doc(hidden)]
@@ -1056,52 +1028,19 @@ impl TVar {
         )
     }
 
-    /// A wrapper over an existing cell, as an image restores it.
     pub(crate) fn from_parts(name: ArcStr, id: TVarId, cell: CellRef) -> Self {
-        Self(ManuallyDrop::new(Gc::new(TVarInner {
-            name,
-            target: TVarTarget::Direct { id, cell },
-        })))
-    }
-
-    /// A wrapper entered before its cell decodes; caller installs the real
-    /// cell via [`Self::init_cell`] before anything inspects it.
-    pub(crate) fn from_parts_placeholder(name: ArcStr, id: TVarId) -> Self {
-        Self(ManuallyDrop::new(Gc::new(TVarInner {
-            name,
-            target: TVarTarget::Once { id, cell: GcOnceLock::new() },
-        })))
-    }
-
-    pub(crate) fn init_cell(&self, cell: CellRef) {
-        let TVarTarget::Once { cell: slot, .. } = &self.0.target else {
-            unreachable!("init_cell called on non-placeholder TVar");
-        };
-        let _ = slot.set(cell);
+        Self(ManuallyDrop::new(Gc::new(TVarInner { name, id, cell })))
     }
 
     /// The same cell under another name.
     pub fn renamed(&self, name: ArcStr) -> Self {
-        let (_, cell) = self.parts();
-        Self::from_parts(name, TVarId::new(), cell)
+        Self::from_parts(name, TVarId::new(), self.0.cell.clone())
     }
 
     /// The wrapper's id.
     #[inline]
     pub(crate) fn tvar_id(&self) -> TVarId {
-        match &self.0.target {
-            TVarTarget::Direct { id, .. } | TVarTarget::Once { id, .. } => *id,
-        }
-    }
-
-    /// The wrapper's id and its cell.
-    pub(crate) fn parts(&self) -> (TVarId, CellRef) {
-        match &self.0.target {
-            TVarTarget::Direct { id, cell } => (*id, cell.clone()),
-            TVarTarget::Once { id, cell } => {
-                (*id, cell.get().expect("uninitialized decoded TVar").clone())
-            }
-        }
+        self.0.id
     }
 
     /// Identity of the wrapper: equal for clones of one `TVar`.
@@ -1112,22 +1051,12 @@ impl TVar {
     /// Borrow the underlying [`CellLock`] without cloning its `Gc` handle.
     #[inline]
     pub(crate) fn with_cell<R>(&self, f: impl FnOnce(&CellLock) -> R) -> R {
-        match &self.0.target {
-            TVarTarget::Direct { cell, .. } => f(cell),
-            TVarTarget::Once { cell, .. } => {
-                f(cell.get().expect("uninitialized decoded TVar"))
-            }
-        }
+        f(&self.0.cell)
     }
 
     /// The cell this var reads now.
     pub(crate) fn cell(&self) -> CellRef {
-        match &self.0.target {
-            TVarTarget::Direct { cell, .. } => cell.clone(),
-            TVarTarget::Once { cell, .. } => {
-                cell.get().expect("uninitialized decoded TVar").clone()
-            }
-        }
+        self.0.cell.clone()
     }
 
     /// The cell's binding, cloned out (never recurse under the guard).
@@ -1736,12 +1665,7 @@ impl TVar {
     #[inline]
     #[doc(hidden)]
     pub fn cell_addr(&self) -> usize {
-        match &self.0.target {
-            TVarTarget::Direct { cell, .. } => cell.addr(),
-            TVarTarget::Once { cell, .. } => {
-                cell.get().expect("uninitialized decoded TVar").addr()
-            }
-        }
+        self.0.cell.addr()
     }
 
     /// `self`'s cell under `like`'s name when a program wrote that name: a
@@ -1860,13 +1784,14 @@ fn cell_contents<R>(tv: &TVar, f: impl FnOnce(Option<&Type>, &[Type]) -> R) -> O
     })
 }
 
-/// Under an image session the wrapper and its cell are shared objects
-/// ([`image::tvar_encode`]); the syntax codec writes the cell's
-/// contents (`Option<Type>`, then `Vec<Type>`) and mints a fresh variable.
+/// Session images never contain live `TVar` cells (zonking eliminates them
+/// before any image is encoded); the syntax codec writes the cell's contents
+/// (`Option<Type>`, then `Vec<Type>`) and mints a fresh variable.
 impl Pack for TVar {
     fn encoded_len(&self) -> usize {
+        debug_assert!(!image::is_encoding(), "BUG: Type::TVar reached image encoding");
         if image::is_encoding() {
-            return image::tvar_len(self);
+            return 0;
         }
         self.name.encoded_len()
             + cell_contents(self, |bound, constraints| {
@@ -1881,8 +1806,12 @@ impl Pack for TVar {
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        debug_assert!(
+            !image::is_encoding(),
+            "BUG: Type::TVar reached image encoding: {self:?}",
+        );
         if image::is_encoding() {
-            return image::tvar_encode(self, buf);
+            return Err(PackError::InvalidFormat);
         }
         self.name.encode(buf)?;
         cell_contents(self, |bound, constraints| {
@@ -1901,7 +1830,7 @@ impl Pack for TVar {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         if image::is_decoding() {
-            return image::tvar_decode(buf);
+            return Err(PackError::InvalidFormat);
         }
         let name = <ArcStr as Pack>::decode(buf)?;
         let bound = <Option<Type> as Pack>::decode(buf)?;

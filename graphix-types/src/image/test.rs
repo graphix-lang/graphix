@@ -27,7 +27,7 @@ mod tests {
             },
         ];
         let round = |s: IdSpans| {
-            let counts = IdCounts::from_each([s, empty, empty, empty, empty]);
+            let counts = IdCounts::from_each([s, empty, empty, empty]);
             let mut buf = BytesMut::new();
             counts.encode(&mut buf).unwrap();
             IdCounts::decode(&mut buf.freeze())
@@ -338,26 +338,6 @@ mod tests {
         });
     }
 
-    /// A variable whose constraint holds the variable itself decodes to
-    /// one wrapper, inside and out.
-    #[test]
-    fn a_self_constrained_tvar_is_one_wrapper() {
-        let a = TVar::empty_named(literal!("a"));
-        a.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
-        let mut enc = ImageEncoder::new();
-        let packed = pack_all(&[Type::TVar(a)], &mut enc);
-        let mut dec = packed.decoder(&enc);
-        DecodeImage::with(&mut dec, || {
-            let Type::TVar(outer) = &Type::decode(&mut packed.body()).unwrap() else {
-                panic!("a tvar")
-            };
-            let cons = outer.cell_above();
-            let Some(Type::Array(elt)) = cons.first() else { panic!("{cons:?}") };
-            let Type::TVar(inner) = &**elt else { panic!("{elt:?}") };
-            assert_eq!(inner.wrapper_addr(), outer.wrapper_addr());
-        });
-    }
-
     /// Decoding an expression nested far deeper than a small stack holds
     /// grows the stack as the compile that built it did.
     #[test]
@@ -377,56 +357,6 @@ mod tests {
             .join()
             .unwrap();
         assert!(ok);
-    }
-
-    #[test]
-    fn tvars_keep_wrapper_and_cell_sharing() {
-        let a = TVar::empty_named(literal!("a"));
-        let b = a.renamed(literal!("b"));
-        assert!(a.same_cell(&b));
-        let c = TVar::named(literal!("c"), Type::TVar(a.clone()));
-        let typ = Type::Tuple(GcSlice::from_iter([
-            Type::TVar(a.clone()),
-            Type::TVar(b.clone()),
-            Type::TVar(a.clone()),
-            Type::TVar(c.clone()),
-        ]));
-        let mut enc = ImageEncoder::new();
-        let packed = pack_all(&[typ.clone()], &mut enc);
-        let id = |tv: &TVar| tv.parts().0.inner();
-        assert_eq!(enc.counts().tvar.minted.extent, id(&a).max(id(&c)) + 1);
-        let mut dec = packed.decoder(&enc);
-        DecodeImage::with(&mut dec, || {
-            let decoded = Type::decode(&mut packed.body()).unwrap();
-            let Type::Tuple(elems) = &decoded else { panic!("{decoded:?}") };
-            let tv = |i: usize| match &elems[i] {
-                Type::TVar(tv) => tv.clone(),
-                other => panic!("{other:?}"),
-            };
-            let (a2, b2, a3, c2) = (tv(0), tv(1), tv(2), tv(3));
-            assert_eq!(
-                a2.wrapper_addr(),
-                a3.wrapper_addr(),
-                "one wrapper, two occurrences"
-            );
-            assert_ne!(a2.wrapper_addr(), b2.wrapper_addr());
-            assert!(a2.same_cell(&b2), "the wrappers share a cell");
-            assert!(!a2.same_cell(&c2));
-            // c is bound to a's wrapper, the same one the tuple holds
-            let binding = c2.binding();
-            let Some(Type::TVar(inner)) = &binding else {
-                panic!("c must stay bound to a tvar")
-            };
-            assert_eq!(inner.wrapper_addr(), a2.wrapper_addr());
-            // a constraint added through one alias shows through the other
-            a2.add_cell_constraint(Type::Primitive(netidx_value::Typ::I64.into()));
-            assert_eq!(b2.cell_above().len(), 1);
-            assert_eq!(b.cell_above().len(), 0, "the originals are untouched");
-            // ids survive, relocated
-            assert_ne!(a2.parts().0, b2.parts().0);
-            assert_ne!(a2.parts().0, c2.parts().0);
-            assert_ne!(a2.parts().0, a.parts().0);
-        });
     }
 
     /// A recursive typedef's cells decode onto the definition the decoded
@@ -495,16 +425,20 @@ mod tests {
 
     #[test]
     fn types_share_by_content() {
+        use crate::typ::{SchemeGraph, TVar};
         use netidx_value::Typ;
-        let a = TVar::empty_named(literal!("a"));
-        let tuple = |tv: &TVar| {
+        let a =
+            SchemeGraph::seal_declared(&Type::TVar(TVar::empty_generic(literal!("a"))));
+        let b =
+            SchemeGraph::seal_declared(&Type::TVar(TVar::empty_generic(literal!("a"))));
+        let tuple = |var: &Type| {
             Type::Tuple(GcSlice::from_iter([
                 Type::Primitive(Typ::I64.into()),
-                Type::TVar(tv.clone()),
+                var.clone(),
             ]))
         };
         let (t1, t2) = (tuple(&a), tuple(&a));
-        let other = tuple(&TVar::empty_named(literal!("a")));
+        let other = tuple(&b);
         assert!(!GcSlice::ptr_eq(
             match &t1 {
                 Type::Tuple(x) => x,
@@ -517,7 +451,7 @@ mod tests {
         ));
         let mut enc = ImageEncoder::new();
         let packed = pack_all(&[t1, t2, other], &mut enc);
-        // the two tuples, the other tuple, the primitive and two variables
+        // the two tuples, the other tuple, the primitive and two scheme refs
         assert_eq!(enc.types.len(), 5);
         let mut dec = packed.decoder(&enc);
         DecodeImage::with(&mut dec, || {
@@ -533,12 +467,8 @@ mod tests {
             };
             assert!(GcSlice::ptr_eq(x1, x2), "equal types decode to one value");
             assert!(!GcSlice::ptr_eq(x1, x3));
-            let (Type::TVar(v1), Type::TVar(v3)) = (&x1[1], &x3[1]) else { panic!() };
-            assert_ne!(
-                v1.wrapper_addr(),
-                v3.wrapper_addr(),
-                "a different variable is a different type"
-            );
+            let (Type::Scheme(s1), Type::Scheme(s3)) = (&x1[1], &x3[1]) else { panic!() };
+            assert!(!s1.same_scheme(s3), "a different scheme graph is a different type");
         });
     }
 
@@ -666,18 +596,20 @@ mod decode_tests {
     use arcstr::literal;
     use netidx_value::Typ;
 
-    /// `X = [i64, ('a, 'b)]` with each variable constrained by `X`, and
-    /// the image of `[X, 'a]`, with its body's length.
-    fn knot() -> (Bytes, Vec<(u64, u64)>, IdCounts, usize) {
-        let a = TVar::empty_named(literal!("a"));
-        let b = TVar::empty_named(literal!("b"));
+    /// Sealed `X = [i64, ('a, 'b)]` with each variable constrained by `X`, and
+    /// its body's length.
+    fn sealed_graph() -> (Bytes, Vec<(u64, u64)>, IdCounts, usize) {
+        use crate::typ::SchemeGraph;
+        let a = TVar::empty_generic(literal!("a"));
+        let b = TVar::empty_generic(literal!("b"));
         let tup = Type::Tuple(GcSlice::from_iter([
             Type::TVar(a.clone()),
             Type::TVar(b.clone()),
         ]));
-        let t = Type::Set(GcSlice::from_iter([Type::Primitive(Typ::I64.into()), tup]));
-        a.add_cell_constraint(t.clone());
-        b.add_cell_constraint(t.clone());
+        let raw = Type::Set(GcSlice::from_iter([Type::Primitive(Typ::I64.into()), tup]));
+        a.add_cell_constraint(raw.clone());
+        b.add_cell_constraint(raw.clone());
+        let t = SchemeGraph::seal_declared(&raw);
         let mut enc = ImageEncoder::new();
         let lens = EncodeImage::with(&mut enc, || t.encoded_len());
         let mut buf = EncodeImage::with(&mut enc, || {
@@ -698,53 +630,11 @@ mod decode_tests {
         DecodeImage::with(dec, || Type::decode(&mut &image[..body]))
     }
 
-    /// A definition entered three times, with progress between, decodes.
-    #[test]
-    fn a_knot_through_two_variables_decodes() {
-        let (image, offsets, counts, body) = knot();
-        let mut dec = ImageDecoder::new(counts, image.clone(), offsets).unwrap();
-        let t = read(&mut dec, &image, body).unwrap();
-        let Type::Set(ms) = &t else { panic!("{t:?}") };
-        let Type::Tuple(vs) = &ms[1] else { panic!("{t:?}") };
-        for v in vs.iter() {
-            let Type::TVar(tv) = v else { panic!("{v:?}") };
-            let cs = tv.cell_above();
-            assert_eq!(cs.len(), 1, "{t:?}");
-            // one ordinal, one value: the read's result is the stored type
-            let Type::Set(cms) = &cs[0] else { panic!("{:?}", cs[0]) };
-            assert!(GcSlice::ptr_eq(ms, cms), "the read returned a second copy of X");
-        }
-    }
-
-    /// A cell's facts travel whole: a ⊥ a `_` required stays required.
-    #[test]
-    fn a_cell_keeps_its_facts() {
-        use crate::typ::tvar::CellFact;
-        let tv = TVar::empty_named(literal!("a"));
-        tv.bind(Type::Bottom);
-        let all = CellFact::BottomRequired | CellFact::BottomFed;
-        tv.cell().write().facts = all;
-        let t = Type::TVar(tv);
-        let mut enc = ImageEncoder::new();
-        let len = EncodeImage::with(&mut enc, || t.encoded_len());
-        let mut buf = EncodeImage::with(&mut enc, || {
-            let mut buf = ImageBuf::with_capacity(0);
-            t.encode(&mut buf).unwrap();
-            buf
-        });
-        let offsets = enc.finish(&mut buf);
-        let image = buf.freeze();
-        let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
-        let back = read(&mut dec, &image, len).unwrap();
-        let Type::TVar(back) = &back else { panic!() };
-        assert_eq!(back.cell().read().facts, all);
-    }
-
     /// A read that failed fails again on the same decoder: it left none
     /// of the objects it entered behind for the retry to take as built.
     #[test]
     fn a_failed_read_leaves_nothing_built() {
-        let (image, offsets, counts, body) = knot();
+        let (image, offsets, counts, body) = sealed_graph();
         for at in offsets.iter().map(|(at, _)| *at as usize) {
             let mut bad = image.to_vec();
             bad[at] = 0xff;
@@ -834,22 +724,22 @@ mod decode_tests {
         let mut env = Env::default();
         let core = ModPath::from(["core"]);
         env.lexical.modules.insert_cow(core.clone());
-        let param = TVar::empty_named(literal!("a"));
+        let param = literal!("a");
         let body = Type::Struct(GcSlice::from_iter([
             (
                 literal!("cause"),
                 Type::Set(GcSlice::from_iter([
-                    Type::err_chain(Type::TVar(param.clone())),
+                    Type::err_chain(Type::Param(param.clone())),
                     Type::Primitive(netidx_value::Typ::Null.into()),
                 ])),
                 WrittenAt::default(),
             ),
-            (literal!("error"), Type::TVar(param.clone()), WrittenAt::default()),
+            (literal!("error"), Type::Param(param.clone()), WrittenAt::default()),
         ]));
         env.deftype(
             &core,
             "ErrChain",
-            Arc::from_iter([(param.name.clone(), None)]),
+            Arc::from_iter([(param, None)]),
             &TypeDefBody::Alias(body),
             true,
             None,
@@ -858,13 +748,11 @@ mod decode_tests {
             Arc::new(Origin::default()),
         )
         .unwrap();
-        let a_var = TVar::empty_named(literal!("_a"));
-        a_var.cell().write().set_binding(Some(Type::Variant(
+        let chain_a = Type::err_chain(Type::Variant(
             literal!("A"),
             GcSlice::from_iter([]),
             WrittenAt::default(),
-        )));
-        let chain_a = Type::err_chain(Type::TVar(a_var));
+        ));
         let _ = chain_a.lookup_ref(&env).unwrap();
         let mut enc = ImageEncoder::new();
         let mut buf = EncodeImage::with(&mut enc, || {
@@ -1048,27 +936,20 @@ mod decode_tests {
         ];
 
         for bad in bad_cases {
-            let counts = IdCounts {
-                bind: good,
-                lambda: good,
-                instance: good,
-                expr: good,
-                tvar: bad,
-            };
+            let counts = IdCounts { bind: good, lambda: good, instance: good, expr: bad };
             assert!(matches!(
                 ImageDecoder::new(counts, Bytes::from_static(&[0; 16]), Vec::new()),
                 Err(PackError::InvalidFormat)
             ));
         }
 
-        // Global counters across all 5 domains remain well below the ceiling
+        // Global counters across all 4 domains remain well below the ceiling
         // and subsequent valid decoders / mints keep working.
         for (reserved, minted) in [
             BindId::counters(),
             LambdaId::counters(),
             LambdaInstanceId::counters(),
             ExprId::counters(),
-            TVarId::counters(),
         ] {
             assert!(reserved.load(Relaxed) < (1 << 30));
             assert!(minted.load(Relaxed) < MINT_BASE + (1 << 30));

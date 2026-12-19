@@ -172,6 +172,10 @@ macro_rules! binary_node {
                 &self.typ
             }
 
+            fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+                self.typ.zonk(memo);
+            }
+
             fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
                 wrap!(self.lhs, self.lhs.typecheck0(ctx))?;
                 wrap!(self.rhs, self.rhs.typecheck0(ctx))?;
@@ -185,7 +189,7 @@ macro_rules! binary_node {
             ) -> Result<()> {
                 wrap!(self.lhs, self.lhs.typecheck0_instance(ctx, types))?;
                 wrap!(self.rhs, self.rhs.typecheck0_instance(ctx, types))?;
-                if false $(|| $settles)? && !types.settle(ctx, &self.spec, &self.typ)? {
+                if false $(|| $settles)? && !types.settle(ctx, &self.spec, &mut self.typ)? {
                     self.typecheck_own(ctx)?;
                 }
                 Ok(())
@@ -709,6 +713,10 @@ impl Update for Unary {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.sleep(ctx);
@@ -729,7 +737,7 @@ impl Update for Unary {
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         wrap!(self.n, self.n.typecheck0_instance(ctx, types))?;
-        match self.op == UnaryOp::Not || types.settle(ctx, &self.spec, &self.typ)? {
+        match self.op == UnaryOp::Not || types.settle(ctx, &self.spec, &mut self.typ)? {
             true => Ok(()),
             false => self.typecheck_own(ctx),
         }

@@ -1059,6 +1059,11 @@ impl<C: MapCollection> Update for MapQ<C> {
         &self.base.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.base.typ.zonk(memo);
+        self.callback.zonk(memo);
+    }
+
     /// The source, the prototype and every slot's call, whose instance
     /// a run-time callback binds: what it reads is the collection's.
     fn refs(&self, refs: &mut Refs) {

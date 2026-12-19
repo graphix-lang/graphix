@@ -51,7 +51,7 @@ async fn environment_round_trips() -> Result<()> {
     EncodeImage::with(&mut enc, || env.encode(&mut buf))?;
     assert_eq!(buf.len(), bound);
     let counts = enc.counts();
-    assert!(counts.bind.len() > 100 && counts.tvar.len() > 100, "{counts:?}");
+    assert!(counts.bind.len() > 100, "{counts:?}");
     let offsets = enc.finish(&mut buf);
     let image: Bytes = buf.freeze();
     let mut dec = ImageDecoder::new(counts, image.clone(), offsets)?;

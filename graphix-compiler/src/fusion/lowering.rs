@@ -1483,7 +1483,7 @@ pub(crate) fn body_fingerprint_bound(
                     Some((
                         d.id,
                         crate::typ::DefFnType::resolve(
-                            cs.ftype().unwrap_or(&d.typ),
+                            cs.ftype().unwrap_or_else(|| d.sig()),
                             &ec.env,
                         ),
                     ))

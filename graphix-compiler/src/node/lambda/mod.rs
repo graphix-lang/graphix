@@ -24,7 +24,7 @@ use crate::{
     SourcePosition, TagValue, Update, bailat,
     effects::{LambdaFacts, RecursionKind},
     env::Env,
-    expr::{self, Arg, ArgKind, Expr, ExprId, LambdaBody},
+    expr::{self, ArgKind, Expr, ExprId, LambdaBody},
     image::{
         self, ImageBuf,
         nodes::{NodeTag, put_tag},
@@ -211,7 +211,7 @@ impl Lambda {
             Some(None) => Some(None),
             Some(Some(t)) => Some(Some(param(&ctx.env, arcstr::literal!("#args"), t)?)),
         };
-        let mut argspec: LPooled<Vec<Arg>> = LPooled::take();
+        let mut param_types: LPooled<Vec<Option<Type>>> = LPooled::take();
         for (i, a) in l.args.iter().enumerate() {
             let constraint = match &a.constraint {
                 None => None,
@@ -223,15 +223,9 @@ impl Lambda {
                     Some(param(&ctx.env, name, typ)?)
                 }
             };
-            argspec.push(Arg {
-                comments: a.comments.clone(),
-                kind: a.kind.clone(),
-                pattern: a.pattern.clone(),
-                constraint,
-                pos: a.pos,
-            });
+            param_types.push(constraint);
         }
-        let argspec = Arc::from_iter(argspec.drain(..));
+        let argspec = l.args.clone();
         constraints.extend(trait_quantifiers.drain(..));
         let body = DefBody::of(&l.body);
         let builtin = match &l.body {
@@ -292,30 +286,32 @@ impl Lambda {
             }
         }
         let typ = {
-            let args = GcSlice::from_iter(argspec.iter().map(|a| {
-                let typ = match a.constraint.as_ref() {
-                    Some(t) => t.clone(),
-                    None => Type::empty_tvar(),
-                };
-                let kind = match (&a.kind, a.pattern.single_bind()) {
-                    (ArgKind::Positional, name) => {
-                        FnArgKind::Positional { name: name.cloned() }
-                    }
-                    (_, None) => FnArgKind::Positional { name: None },
-                    // a default's type is its own where the parameter's
-                    // is written with a variable or left to inference, which
-                    // a call picks: a call that leaves the label out picks
-                    // it by the default
-                    (kind, Some(name)) => FnArgKind::Labeled {
-                        name: name.clone(),
-                        default: kind.default().map(|_| match typ.tvar_free() {
-                            true => DefaultType::Param,
-                            false => DefaultType::Of(Type::empty_tvar()),
-                        }),
-                    },
-                };
-                FnArgType { kind, typ }
-            }));
+            let args = GcSlice::from_iter(argspec.iter().zip(param_types.iter()).map(
+                |(a, pt)| {
+                    let typ = match pt {
+                        Some(t) => t.clone(),
+                        None => Type::empty_tvar(),
+                    };
+                    let kind = match (&a.kind, a.pattern.single_bind()) {
+                        (ArgKind::Positional, name) => {
+                            FnArgKind::Positional { name: name.cloned() }
+                        }
+                        (_, None) => FnArgKind::Positional { name: None },
+                        // a default's type is its own where the parameter's
+                        // is written with a variable or left to inference, which
+                        // a call picks: a call that leaves the label out picks
+                        // it by the default
+                        (kind, Some(name)) => FnArgKind::Labeled {
+                            name: name.clone(),
+                            default: kind.default().map(|_| match typ.tvar_free() {
+                                true => DefaultType::Param,
+                                false => DefaultType::Of(Type::empty_tvar()),
+                            }),
+                        },
+                    };
+                    FnArgType { kind, typ }
+                },
+            ));
             let vargs = match vargs {
                 Some(Some(t)) => Some(t.clone()),
                 Some(None) => Some(Type::empty_tvar()),
@@ -427,7 +423,10 @@ impl Lambda {
     /// are, in a check of its own.
     fn check_alone(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let check = bounds::Check::begin();
-        Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))
+        Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))?;
+        let mut memo = crate::typ::ZonkMemo::input_end();
+        self.zonk_types(&mut memo);
+        Ok(())
     }
 }
 
@@ -499,6 +498,13 @@ impl Update for Lambda {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        if let Some(def) = self.def.downcast_ref::<LambdaDef>() {
+            def.zonk(memo);
+        }
+    }
+
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         self.typecheck0_inner(ctx)
     }
@@ -535,25 +541,35 @@ impl Update for Lambda {
                 let sealed_ft = Gc::new(ft);
                 def.set_sealed_typ(sealed_ft.clone());
                 self.typ = Type::Fn(sealed_ft);
-            } else if !bounds::take(&self.typ, &row) {
-                bailat!(self.spec, "BUG: a lambda's signature took no row")
+            } else {
+                let Some(applied) = self.typ.apply_row(&row) else {
+                    bailat!(self.spec, "BUG: a lambda's signature took no row")
+                };
+                self.typ = applied;
             }
         } else {
-            if !bounds::take(&self.typ, &row) {
+            let Some(applied) = self.typ.apply_row(&row) else {
                 bailat!(self.spec, "BUG: a lambda's signature took no row")
-            }
-            match self.named {
-                true => {
-                    def.typ.generalize(def.level.depth());
-                    let sealed = crate::typ::SchemeGraph::seal(&self.typ);
-                    if let Type::Fn(ref ft) = sealed.typ
-                        && (!sealed.map.is_empty() || !sealed.graphs.is_empty())
-                    {
-                        def.set_sealed_typ(ft.clone());
-                        self.typ = sealed.typ;
-                    }
+            };
+            self.typ = applied;
+            if self.named {
+                if let Type::Fn(ref ft) = self.typ {
+                    ft.generalize(def.level.depth());
                 }
-                false => def.typ.claim(current_level()),
+                let sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                if let Type::Fn(ref ft) = sealed.typ
+                    && (!sealed.map.is_empty() || !sealed.graphs.is_empty())
+                {
+                    def.set_sealed_typ(ft.clone());
+                    self.typ = sealed.typ;
+                } else if let Type::Fn(ref ft) = self.typ {
+                    def.set_sealed_typ(ft.clone());
+                }
+            } else {
+                self.typ.claim_free(current_level());
+                if let Type::Fn(ref ft) = self.typ {
+                    def.set_sealed_typ(ft.clone());
+                }
             }
         }
         let own = tables.table.calls_own;

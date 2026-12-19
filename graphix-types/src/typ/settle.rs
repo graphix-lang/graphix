@@ -12,6 +12,7 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
+use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 
@@ -207,48 +208,6 @@ pub fn settle_input(
     Ok(())
 }
 
-/// Mark every already-bound non-generic cell from this task reached from
-/// the types visited by `walk` (outside function-type quantifiers and
-/// function `throws` cells) as [`CellFact::Settled`].
-pub fn mark_decided_settled(walk: impl FnOnce(&mut dyn FnMut(&Type))) {
-    let mut seen: LPooled<AddrSet> = LPooled::take();
-    let mut nodes: LPooled<AddrSet> = LPooled::take();
-    let mut reached: LPooled<Vec<(usize, TVar)>> = LPooled::take();
-    let mut walked: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut quantifiers: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    walk(&mut |t| {
-        walk_reached_inner(t, &mut nodes, false, &mut |tv| {
-            let new = seen.insert(tv.cell_addr());
-            if new {
-                reached.push((0, tv.clone()));
-            }
-            new
-        });
-        let mut added: LPooled<Vec<TVar>> = LPooled::take();
-        t.quantifiers_seen(true, &mut walked, &mut |_, tv| {
-            if let Some(open) = tv.open_cell()
-                && quantifiers.insert(open.cell_addr(), open.clone()).is_none()
-            {
-                added.push(open);
-            }
-        });
-        for tv in added.iter() {
-            for c in tv.cell_above().iter() {
-                reached_cells(c, &mut quantifiers)
-            }
-        }
-    });
-    for (_, tv) in reached.iter() {
-        if !tv.level().is_generic()
-            && tv.is_bound()
-            && !tv.earlier_task()
-            && !quantifiers.contains_key(&tv.cell_addr())
-        {
-            tv.settle_at_input_end();
-        }
-    }
-}
-
 /// Visits every cell `t` reaches, through bindings, conjuncts and lower
 /// bounds, entering a cell only when `first` says it is met for the first
 /// time; `nodes` holds the shared nodes already walked.
@@ -347,22 +306,14 @@ impl Type {
     /// other parameters, or one that does not resolve, stands its
     /// parameters there.
     #[doc(hidden)]
-    pub fn variable_outside_functions(&self, env: &Env) -> Option<TVar> {
-        let mut out: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        self.variables_outside_functions(env, &mut out);
-        out.values().min_by(|a, b| a.name.cmp(&b.name)).cloned()
-    }
-
-    /// Every type variable [`Self::variable_outside_functions`] finds,
-    /// keyed by its cell.
-    #[doc(hidden)]
-    pub(crate) fn variables_outside_functions(
-        &self,
-        env: &Env,
-        out: &mut AHashMap<usize, TVar>,
-    ) {
+    /// The first type variable occurring outside every `Type::Fn` in `self`
+    /// (sorted by name): `val` declarations forbid open variables outside a
+    /// function type.
+    pub fn variable_outside_functions(&self, env: &Env) -> Option<ArcStr> {
+        let mut out: LPooled<AHashSet<ArcStr>> = LPooled::take();
         OutsideFunctions { env, expanding: Expanding::default(), nodes: LPooled::take() }
-            .walk(self, out);
+            .walk(self, &mut out);
+        out.drain().min()
     }
 }
 
@@ -405,10 +356,16 @@ struct OutsideFunctions<'a> {
 }
 
 impl OutsideFunctions<'_> {
-    fn walk(&mut self, t: &Type, out: &mut AHashMap<usize, TVar>) {
+    fn walk(&mut self, t: &Type, out: &mut AHashSet<ArcStr>) {
         crate::stack::ensure_sufficient(|| match t {
             Type::TVar(tv) => {
-                out.insert(tv.cell_addr(), tv.clone());
+                out.insert(tv.name.clone());
+            }
+            Type::Scheme(sr) => {
+                out.insert(sr.name().clone());
+            }
+            Type::Param(name) => {
+                out.insert(name.clone());
             }
             t if t.shared_identity().is_some_and(|n| !self.nodes.insert(n)) => (),
             Type::Fn(_) => (),

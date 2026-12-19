@@ -260,6 +260,17 @@ impl SynthCall {
         // a call the build or the runtime makes is checked as a program's is
         let check = crate::typ::bounds::Check::begin();
         let checked = call.site.typecheck0(ctx).and_then(|()| check.end(&ctx.env));
+        if checked.is_ok() {
+            let mut memo = crate::typ::ZonkMemo::input_end();
+            call.site.zonk(&mut memo);
+            for &id in &call.args {
+                if let Some(b) = ctx.env.by_id.get(&id)
+                    && let Some(t) = b.typ.zonk_with(&mut memo)
+                {
+                    ctx.env.retype(id, t);
+                }
+            }
+        }
         match checked.and_then(|()| call.site.typecheck1(ctx)) {
             Ok(()) => Ok(call),
             Err(e) => {

@@ -13,7 +13,7 @@ use crate::{
     node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
     typ::{
-        FnType, ResolvedRef, RigidGroupId, SchemeRemapMap, TVar, Type, bounds,
+        FnType, ResolvedRef, RigidGroupId, SchemeRemapMap, TVar, Type, ZonkMemo, bounds,
         seal_reachable_cells_memo, tvar::current_level, unskolemize_reachable_cells_memo,
     },
 };
@@ -54,10 +54,10 @@ pub struct DefTable {
     /// What a node derives beside its own type, in the order the node
     /// lists it: a select's arm predicates and pattern binds, a catch's
     /// error binds, what a `?` or `$` strips.
-    aux: AHashMap<ExprId, Box<[Type]>>,
+    pub(super) aux: AHashMap<ExprId, Box<[Type]>>,
     /// The types the check gave the names of the formals taken apart, in
     /// the formals' order, each in [`StructPatternNode::ids`] order.
-    formals: Box<[Type]>,
+    pub(super) formals: Box<[Type]>,
     /// The table of each lambda literal of the body, by its id.
     pub(super) lambdas: AHashMap<ExprId, SArc<DefTable>>,
     /// The typedefs the rows name, owned here: a block's is in the env
@@ -82,7 +82,7 @@ pub struct DefTable {
     /// scheme's cell each copies: an instance's call is an instance of
     /// that copy as the instance has it. Not imaged: a restored
     /// definition's calls find their instances' types again.
-    copies: AHashMap<ExprId, Box<[(usize, Type)]>>,
+    pub(super) copies: AHashMap<ExprId, Box<[(usize, Type)]>>,
     /// Which parameters the body's text writes, by position
     /// ([`Self::written`]): read off the body by its first instance.
     written: OnceLock<Box<[bool]>>,
@@ -592,6 +592,110 @@ impl DefTable {
         }
     }
 
+    pub(super) fn zonk_cow(&self, memo: &mut ZonkMemo) -> Option<Self> {
+        let mut changed = false;
+        let types: AHashMap<ExprId, Type> = self
+            .types
+            .iter()
+            .map(|(k, t)| match t.zonk_with(memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, u)
+                }
+                None => (*k, t.clone()),
+            })
+            .collect();
+        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+            .ftypes
+            .iter()
+            .map(|(k, ft)| match ft.zonk_with(memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, Gc::new(u))
+                }
+                None => (*k, ft.clone()),
+            })
+            .collect();
+        let aux: AHashMap<ExprId, Box<[Type]>> = self
+            .aux
+            .iter()
+            .map(|(k, ts)| {
+                let out: Box<[Type]> = ts
+                    .iter()
+                    .map(|t| match t.zonk_with(memo) {
+                        Some(u) => {
+                            changed = true;
+                            u
+                        }
+                        None => t.clone(),
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
+        let formals: Box<[Type]> = self
+            .formals
+            .iter()
+            .map(|t| match t.zonk_with(memo) {
+                Some(u) => {
+                    changed = true;
+                    u
+                }
+                None => t.clone(),
+            })
+            .collect();
+        let copies: AHashMap<ExprId, Box<[(usize, Type)]>> = self
+            .copies
+            .iter()
+            .map(|(k, ps)| {
+                let out: Box<[(usize, Type)]> = ps
+                    .iter()
+                    .map(|(addr, t)| match t.zonk_with(memo) {
+                        Some(u) => {
+                            changed = true;
+                            (*addr, u)
+                        }
+                        None => (*addr, t.clone()),
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
+        let lambdas: AHashMap<ExprId, SArc<DefTable>> = self
+            .lambdas
+            .iter()
+            .map(|(k, t)| match t.zonk_cow(memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, SArc::new(u))
+                }
+                None => (*k, t.clone()),
+            })
+            .collect();
+        if !changed {
+            return None;
+        }
+        Some(DefTable {
+            discriminants: Mutex::new(AHashMap::default()),
+            ground: Mutex::new(None),
+            types,
+            ftypes,
+            aux,
+            formals,
+            lambdas,
+            typedefs: self.typedefs.clone(),
+            facts: self.facts,
+            calls_own: self.calls_own,
+            calls_captured: self.calls_captured.clone(),
+            captures: self.captures.clone(),
+            defaults: self.defaults.clone(),
+            copies,
+            written: self.written.clone(),
+            qop_extends: self.qop_extends.clone(),
+            ref_binds: self.ref_binds.clone(),
+        })
+    }
+
     pub(super) fn sealed(
         &self,
         map: &AHashMap<usize, Type>,
@@ -851,7 +955,9 @@ impl DefTable {
             None => tables.table.clone(),
             Some(outer) => {
                 let mut map = outer.lock().clone();
-                SArc::new(tables.table.specialized(&mut map))
+                let spec = tables.table.specialized(&mut map);
+                let mut memo = ZonkMemo::input_end();
+                SArc::new(spec.zonk_cow(&mut memo).unwrap_or(spec))
             }
         }
     }
@@ -1144,6 +1250,7 @@ pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> 
                 image::decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
             Ok(DefTables {
                 tables: OnceLock::new(),
+                zonked: OnceLock::new(),
                 imaged: Some((decoder, ord)),
                 imaged_captures: Some(captures.into_boxed_slice()),
             })
@@ -1165,12 +1272,27 @@ pub(super) fn decode_lazy<T: Clone + Send + Sync + 'static>(
 #[derive(Debug, Default)]
 pub struct DefTables {
     tables: OnceLock<Tables>,
+    zonked: OnceLock<Tables>,
     imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
     imaged_captures: Option<Box<[Captured]>>,
 }
 
 impl DefTables {
+    pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
+        if self.zonked.get().is_some() {
+            return;
+        }
+        let Some(ts) = self.tables.get() else { return };
+        if let Some(z) = ts.table.zonk_cow(memo) {
+            let _ =
+                self.zonked.set(Tables { table: SArc::new(z), outer: ts.outer.clone() });
+        }
+    }
+
     pub(crate) fn get(&self) -> Option<&Tables> {
+        if let Some(t) = self.zonked.get() {
+            return Some(t);
+        }
         if let Some(t) = self.tables.get() {
             return Some(t);
         }
@@ -1461,7 +1583,7 @@ impl InstanceTypes {
         &mut self,
         ctx: &CompileCtx,
         spec: &Expr,
-        typ: &Type,
+        typ: &mut Type,
     ) -> Result<bool> {
         self.settle_in(&ctx.env, spec.id, typ).at(spec)
     }
@@ -1470,13 +1592,14 @@ impl InstanceTypes {
         &mut self,
         env: &Env,
         id: ExprId,
-        typ: &Type,
+        typ: &mut Type,
     ) -> Result<bool> {
         let Some(row) = self.typ(id) else { return Ok(false) };
         let born_closed = !typ.has_unbound();
-        if !typ.take_row(&row) {
+        let Some(applied) = typ.apply_row(&row) else {
             return Ok(false);
-        }
+        };
+        *typ = applied;
         if born_closed
             && !row.has_unbound()
             && !row.contains(env, typ)?
@@ -1534,21 +1657,27 @@ impl InstanceTypes {
     /// ([`DefTable::formals`]).
     pub(super) fn take_formals(
         &self,
-        env: &Env,
+        env: &mut Env,
         formals: &[StructPatternNode],
     ) -> Result<()> {
         let mut rows = self.tables.table.formals.iter();
+        let mut updates: LPooled<Vec<(BindId, Type)>> = LPooled::take();
         let mut short = false;
         for_taken_apart(formals, &mut |id| match rows.next() {
             None => short = true,
             Some(row) => {
                 if let Some(b) = env.by_id.get(&id) {
-                    b.typ.take_row(&self.instance_of(row));
+                    let inst = self.instance_of(row);
+                    let nt = b.typ.apply_row(&inst).unwrap_or(inst);
+                    updates.push((id, nt));
                 }
             }
         });
         if short || rows.next().is_some() {
             bail!("BUG: an instance's formals and its definition's rows differ")
+        }
+        for (id, nt) in updates.drain(..) {
+            env.retype(id, nt);
         }
         Ok(())
     }

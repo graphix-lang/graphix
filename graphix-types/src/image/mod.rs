@@ -21,10 +21,8 @@ use crate::{
     expr::{Expr, ExprId, ModPath, Origin, Source, WrittenAt},
     ids::{IdRelocation, IdSpan, IdSpans},
     typ::{
-        FnType, MapType, ResolvedRef, SchemeGraph, SchemeRef, Settled, SettledId, TVar,
-        Type,
+        FnType, MapType, ResolvedRef, SchemeGraph, SchemeRef, Settled, SettledId, Type,
         fntyp::LambdaIds,
-        tvar::{CellLock, CellRef, TCell, TVarId, TVarImage},
     },
 };
 use ahash::AHashMap;
@@ -56,17 +54,16 @@ pub struct PerDomain<T> {
     pub lambda: T,
     pub instance: T,
     pub expr: T,
-    pub tvar: T,
 }
 
 impl<T: Copy> PerDomain<T> {
-    fn each(&self) -> [T; 5] {
-        let PerDomain { bind, lambda, instance, expr, tvar } = *self;
-        [bind, lambda, instance, expr, tvar]
+    fn each(&self) -> [T; 4] {
+        let PerDomain { bind, lambda, instance, expr } = *self;
+        [bind, lambda, instance, expr]
     }
 
-    fn from_each([bind, lambda, instance, expr, tvar]: [T; 5]) -> Self {
-        PerDomain { bind, lambda, instance, expr, tvar }
+    fn from_each([bind, lambda, instance, expr]: [T; 4]) -> Self {
+        PerDomain { bind, lambda, instance, expr }
     }
 
     fn map<U: Copy>(&self, f: impl FnMut(T) -> U) -> PerDomain<U> {
@@ -99,7 +96,7 @@ impl Pack for IdCounts {
         let mut span = || -> Result<IdSpan, PackError> {
             Ok(IdSpan { floor: decode_varint(buf)?, extent: decode_varint(buf)? })
         };
-        let mut each = [IdSpans::default(); 5];
+        let mut each = [IdSpans::default(); 4];
         for s in each.iter_mut() {
             *s = IdSpans { reserved: span()?, minted: span()? };
             if !s.valid() {
@@ -124,7 +121,6 @@ impl Relocations {
             lambda: LambdaId::set_relocation(self.lambda),
             instance: LambdaInstanceId::set_relocation(self.instance),
             expr: ExprId::set_relocation(self.expr),
-            tvar: TVarId::set_relocation(self.tvar),
         }
     }
 }
@@ -219,8 +215,6 @@ pub struct ImageEncoder {
     refcells: Table<usize, RefCell>,
     resolveds: Table<usize, Resolved>,
     origins: Table<usize, Arc<Origin>>,
-    tvars: Table<usize, TVar>,
-    cells: Table<usize, CellRef>,
     schemes: Table<usize, Arc<SchemeGraph>>,
     settled: Table<usize, Arc<Settled>>,
     /// Expressions by the address of the session's clone
@@ -299,8 +293,6 @@ pub enum Obj {
     RefCell(RefCell),
     Resolved(Resolved),
     Origin(Arc<Origin>),
-    TVar(TVar),
-    Cell(CellRef),
     Scheme(Arc<SchemeGraph>),
     Settled(Arc<Settled>),
     Expr(Box<Expr>),
@@ -351,8 +343,6 @@ object!(ModPath, Path);
 object!(RefCell, RefCell);
 object!(Resolved, Resolved);
 object!(Arc<Origin>, Origin);
-object!(TVar, TVar);
-object!(CellRef, Cell);
 object!(Arc<SchemeGraph>, Scheme);
 object!(Arc<Settled>, Settled);
 object!(box Expr, Expr);
@@ -438,7 +428,7 @@ pub struct ImageDecoder {
     /// weakly.
     resolving: AHashMap<u32, (crate::typ::TypeDefId, Weak<ResolvedRef>)>,
     relocations: Relocations,
-    reservation: crate::ids::Reservation<5>,
+    reservation: crate::ids::Reservation<4>,
     /// Active recursive decode nesting depth across `decode_at` and
     /// recursive codecs.
     depth: u32,
@@ -481,14 +471,13 @@ impl ImageDecoder {
     }
 
     fn domains()
-    -> [(&'static std::sync::atomic::AtomicU64, &'static std::sync::atomic::AtomicU64); 5]
+    -> [(&'static std::sync::atomic::AtomicU64, &'static std::sync::atomic::AtomicU64); 4]
     {
         [
             BindId::counters(),
             LambdaId::counters(),
             LambdaInstanceId::counters(),
             ExprId::counters(),
-            TVarId::counters(),
         ]
     }
 
@@ -513,18 +502,16 @@ impl ImageDecoder {
             (LambdaId::counters(), counts.lambda),
             (LambdaInstanceId::counters(), counts.instance),
             (ExprId::counters(), counts.expr),
-            (TVarId::counters(), counts.tvar),
         ]
         .map(|((r, m), s)| (r, m, s));
         let reservation = crate::ids::reserve_all(domains, image.len())
             .ok_or(PackError::InvalidFormat)?;
-        let [bind, lambda, instance, expr, tvar] = reservation.relocs;
+        let [bind, lambda, instance, expr] = reservation.relocs;
         let relocations = PerDomain {
             bind: Some(bind),
             lambda: Some(lambda),
             instance: Some(instance),
             expr: Some(expr),
-            tvar: Some(tvar),
         };
         Ok(ImageDecoder {
             image,
@@ -1200,15 +1187,6 @@ fn origin_decode_depth(
     )
 }
 
-/// A type variable under an image: the wrapper (name, id, frozen) and
-/// its cell (bound type, constraints, refusal) are separate objects,
-/// each written once. Both are registered before their contents, so a
-/// cell that reaches its own wrapper through a constraint decodes.
-pub(crate) fn tvar_len(tv: &TVar) -> usize {
-    let key = tv.wrapper_addr();
-    object_len(&key, |k| (*k, tv.clone()), |e| &mut e.tvars)
-}
-
 /// A boxed slice on the wire as the `Vec` it decodes to.
 #[doc(hidden)]
 pub fn slice_len<T: Pack>(xs: &[T]) -> usize {
@@ -1665,24 +1643,6 @@ pub(crate) fn expr_key(e: &Expr) -> usize {
     .unwrap_or_else(|| key(e))
 }
 
-pub(crate) fn tvar_encode(tv: &TVar, buf: &mut impl BufMut) -> Result<(), PackError> {
-    let key = tv.wrapper_addr();
-    object_encode(
-        &key,
-        |k| (*k, tv.clone()),
-        |e| &mut e.tvars,
-        buf,
-        |buf| match tv.image_parts() {
-            TVarImage::Cell(id, cell) => {
-                0u8.encode(buf)?;
-                tv.name.encode(buf)?;
-                id.encode(buf)?;
-                cell_encode(&cell, buf)
-            }
-        },
-    )
-}
-
 pub(crate) fn scheme_ref_len(sr: &SchemeRef) -> usize {
     let g_len = object_len(
         &(Arc::as_ptr(&sr.graph) as usize),
@@ -1787,120 +1747,6 @@ pub(crate) fn settled_decode(buf: &mut impl Buf) -> Result<Arc<Settled>, PackErr
             }))
         },
         |b| settled_decode(b),
-    )
-}
-
-fn cell_encode(cell: &CellRef, buf: &mut impl BufMut) -> Result<(), PackError> {
-    let key = cell.addr();
-    object_encode(
-        &key,
-        |k| (*k, cell.clone()),
-        |e| &mut e.cells,
-        buf,
-        |buf| {
-            let (typ, declared, upper, below, facts, level) = {
-                let c = cell.read();
-                let TCell {
-                    binding,
-                    above,
-                    lower,
-                    facts,
-                    level,
-                    task: _,
-                    ground: _,
-                    kept: _,
-                    of_binding: _,
-                    place: _,
-                    written: _,
-                    solving: _,
-                } = &*c;
-                (
-                    binding.clone(),
-                    above.declared().to_vec(),
-                    above.upper().to_vec(),
-                    lower.to_vec(),
-                    *facts,
-                    *level,
-                )
-            };
-            typ.encode(buf)?;
-            slice_encode(&declared, buf)?;
-            slice_encode(&upper, buf)?;
-            slice_encode(&below, buf)?;
-            facts.bits().encode(buf)?;
-            level.encode(buf)?;
-            // what a check by bounds keeps of the cell for a scheme's
-            // instances
-            let c = cell.read();
-            match c.solving.as_ref() {
-                None => false.encode(buf),
-                Some(k) => {
-                    true.encode(buf)?;
-                    k.image_encode(buf)
-                }
-            }
-        },
-    )
-}
-
-pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
-    shared_decode(
-        buf,
-        built::<TVar>,
-        |sub| match u8::decode(sub)? {
-            0 => {
-                let name = Pack::decode(sub)?;
-                let id = TVarId::decode(sub)?;
-                // Entered over a placeholder before its cell: the cell's
-                // bound type or a constraint can reach this wrapper.
-                let tv = TVar::from_parts_placeholder(name, id);
-                if !enter(Obj::TVar(tv.clone()))? {
-                    return Err(PackError::InvalidFormat);
-                }
-                let cell = cell_decode(sub)?;
-                tv.init_cell(cell);
-                Ok(tv)
-            }
-            _ => Err(PackError::InvalidFormat),
-        },
-        |b| tvar_decode(b),
-        unknown_tag,
-    )
-}
-
-fn cell_decode(buf: &mut impl Buf) -> Result<CellRef, PackError> {
-    shared_decode(
-        buf,
-        built::<CellRef>,
-        |sub| {
-            // Entered before its contents: a bound type can reach the
-            // cell again.
-            let cell = CellRef::new(CellLock::default());
-            if !enter(Obj::Cell(cell.clone()))? {
-                return Err(PackError::InvalidFormat);
-            }
-            let typ = Pack::decode(sub)?;
-            let declared: Vec<Type> = Pack::decode(sub)?;
-            let upper: Vec<Type> = Pack::decode(sub)?;
-            let below: Vec<_> = Pack::decode(sub)?;
-            let facts = BitFlags::from_bits(u8::decode(sub)?)
-                .map_err(|_| PackError::InvalidFormat)?;
-            let level = Pack::decode(sub)?;
-            let mut c = cell.write();
-            c.level = level;
-            c.binding = typ;
-            c.above.set(declared, upper);
-            c.lower = below.into_iter().collect();
-            c.facts = facts;
-            drop(c);
-            if bool::decode(sub)? {
-                let known = crate::typ::bounds::Known::image_decode(sub)?;
-                cell.write().solving = Some(Box::new(known))
-            }
-            Ok(cell)
-        },
-        |b| cell_decode(b),
-        unknown_tag,
     )
 }
 

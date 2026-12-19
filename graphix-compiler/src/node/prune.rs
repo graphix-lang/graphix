@@ -249,6 +249,10 @@ impl Update for Prune {
         self.child.typ()
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.child.zonk_types(memo)
+    }
+
     fn refs(&self, refs: &mut Refs) {
         self.child.refs(refs)
     }

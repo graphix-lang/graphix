@@ -1369,7 +1369,11 @@ impl Update for Select {
             // share) is checked as a program's are, in a check of its own
             None => {
                 let check = bounds::Check::begin();
-                self.check_by_bounds(ctx).and_then(|()| check.end(&ctx.env))
+                self.check_by_bounds(ctx).and_then(|()| check.end(&ctx.env))?;
+                let mut memo = crate::typ::ZonkMemo::input_end();
+                self.zonk_types(&mut memo);
+                self.for_each_child_mut(&mut |c| c.zonk(&mut memo));
+                Ok(())
             }
         }
     }
@@ -1419,6 +1423,13 @@ impl Update for Select {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        for (pat, _) in self.arms.iter_mut() {
+            pat.zonk(memo);
+        }
     }
 
     fn spec(&self) -> &Expr {
@@ -1605,7 +1616,9 @@ impl Select {
                 // the type test reads the names it writes at run time, where
                 // the body's typedefs are gone: resolve them here
                 true => {
-                    pat.type_predicate.take_row(tp);
+                    if let Some(nt) = pat.type_predicate.apply_row(tp) {
+                        pat.type_predicate = nt;
+                    }
                     pat.type_predicate.seed_refs(&ctx.env);
                     let nr =
                         rows.next().ok_or_else(|| anyhow!("BUG: a select row short"))?;
@@ -1621,9 +1634,13 @@ impl Select {
             for id in ids {
                 let row =
                     rows.next().ok_or_else(|| anyhow!("BUG: a select row short"))?;
-                if let Some(b) = ctx.env.by_id.get(&id) {
-                    b.typ.take_row(row);
-                }
+                let nt = ctx
+                    .env
+                    .by_id
+                    .get(&id)
+                    .and_then(|b| b.typ.apply_row(row))
+                    .unwrap_or_else(|| row.clone());
+                ctx.env.retype(id, nt);
             }
             if let Some(guard) = &mut pat.guard {
                 wrap!(guard.node, guard.node.typecheck0_instance(ctx, types))?;

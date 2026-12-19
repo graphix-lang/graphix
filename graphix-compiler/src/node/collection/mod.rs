@@ -720,6 +720,12 @@ struct Callback {
 }
 
 impl Callback {
+    fn zonk(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        if let Some(z) = self.typ.zonk_with(memo) {
+            self.typ = Gc::new(z);
+        }
+    }
+
     fn with(
         scope: Scope,
         id: BindId,

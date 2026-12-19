@@ -75,6 +75,10 @@ impl Update for EmitNode {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+    }
+
     fn spec(&self) -> &Expr {
         &self.spec
     }

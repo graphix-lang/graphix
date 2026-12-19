@@ -33,9 +33,9 @@ fn instance_of(id: ExprId, row: Type) -> InstanceTypes {
 fn a_closed_born_type_disjoint_from_a_closed_row_is_refused() {
     let (env, id) = (Env::default(), ExprId::new());
     let mut types = instance_of(id, Type::Primitive(Typ::I64.into()));
-    let err = types
-        .settle_in(&env, id, &Type::Primitive(Typ::String.into()))
-        .expect_err("string where the row is i64");
+    let mut string = Type::Primitive(Typ::String.into());
+    let err =
+        types.settle_in(&env, id, &mut string).expect_err("string where the row is i64");
     assert!(
         err.to_string().contains("is string where its definition's check settled i64")
     );
@@ -44,15 +44,15 @@ fn a_closed_born_type_disjoint_from_a_closed_row_is_refused() {
 #[test]
 fn a_closed_born_type_beside_a_row_that_holds_it_or_is_held_by_it_stands() {
     let (env, id) = (Env::default(), ExprId::new());
-    let wide = Type::Set(GcSlice::from_iter([
+    let mut wide = Type::Set(GcSlice::from_iter([
         Type::Primitive(Typ::I64.into()),
         Type::Primitive(Typ::String.into()),
     ]));
-    let string = Type::Primitive(Typ::String.into());
+    let mut string = Type::Primitive(Typ::String.into());
     let mut types = instance_of(id, wide.clone());
-    assert!(types.settle_in(&env, id, &string).unwrap());
+    assert!(types.settle_in(&env, id, &mut string).unwrap());
     let mut types = instance_of(id, string);
-    assert!(types.settle_in(&env, id, &wide).unwrap());
+    assert!(types.settle_in(&env, id, &mut wide).unwrap());
 }
 
 #[test]

@@ -323,6 +323,16 @@ impl Apply for GXLambda {
         f(&mut self.body)
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        if let Some(z) = self.typ.zonk_with(memo) {
+            self.typ = Gc::new(z);
+        }
+        for pat in self.args.iter_mut() {
+            pat.zonk(memo);
+        }
+        self.body.zonk(memo);
+    }
+
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
         let first = mem::replace(&mut self.first_dispatch, false);
@@ -368,7 +378,7 @@ impl Apply for GXLambda {
             let env = self.env.clone();
             ctx.with_restored(env, |ctx| match types {
                 Some(mut types) => {
-                    types.take_formals(&ctx.env, &self.args)?;
+                    types.take_formals(&mut ctx.env, &self.args)?;
                     wrap!(self.body, self.body.typecheck0_instance(ctx, &mut types))
                 }
                 None => {
@@ -877,6 +887,13 @@ impl Apply for BuiltInLambda {
             ApplyView::BuiltIn(_) | ApplyView::Opaque => ApplyView::BuiltIn(&self.name),
             v => v,
         }
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        if let Some(z) = self.typ.zonk_with(memo) {
+            self.typ = Gc::new(z);
+        }
+        self.apply.zonk_types(memo);
     }
 
     fn emit_clif(

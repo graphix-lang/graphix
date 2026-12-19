@@ -1307,7 +1307,7 @@ impl Type {
             let copies: SmallVec<[TVar; 4]> = im
                 .params
                 .iter()
-                .filter_map(|p| known.get(&p.cell_addr()).cloned())
+                .filter_map(|p| known.get(&p.slot_addr()).cloned())
                 .collect();
             if copies.len() != im.params.len() {
                 continue;
@@ -1324,7 +1324,7 @@ impl Type {
             for (p, taken) in im.params.iter().zip(taken.iter()) {
                 let Some(taken) = taken else { continue };
                 let above: SmallVec<[Type; 2]> = p
-                    .cell_above()
+                    .bounds()
                     .iter()
                     .map(|c| {
                         if subst.is_empty() { c.clone() } else { c.replace_tvars(&subst) }

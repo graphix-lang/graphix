@@ -204,7 +204,7 @@ pub(super) fn under_quantifiers(
                 let copy = match fresh.get(&sr.slot_addr()) {
                     Some(f) => f.renamed(name.clone()),
                     None => {
-                        let f = TVar::empty_named(name.clone());
+                        let f = TVar::empty_generic(name.clone());
                         fresh.insert(sr.slot_addr(), f.clone());
                         copies.push((qv.clone(), f.clone()));
                         f

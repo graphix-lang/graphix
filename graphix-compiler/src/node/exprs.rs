@@ -147,6 +147,13 @@ impl Update for StringInterpolate {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        for t in self.typs.iter_mut() {
+            t.zonk(memo);
+        }
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         for n in &mut self.args {
@@ -326,6 +333,8 @@ impl Update for Connect {
     fn typ(&self) -> &Type {
         Type::BOTTOM
     }
+
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
 
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
         fusion::fuse_parts([&mut self.node], ctx)
@@ -522,6 +531,8 @@ impl Update for ConnectDeref {
         Type::BOTTOM
     }
 
+    fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}
+
     fn refs(&self, refs: &mut Refs) {
         refs.read(self.src_id);
         self.rhs.refs(refs)
@@ -681,6 +692,11 @@ impl Update for TypeCast {
         &self.typ
     }
 
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
+        self.target.zonk(memo);
+    }
+
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
         self.n.sleep(ctx);
@@ -820,6 +836,10 @@ impl Update for Never {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<Option<Node>> {
@@ -981,6 +1001,10 @@ impl Update for Any {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -1319,6 +1343,10 @@ impl Update for Sample {
 
     fn typ(&self) -> &Type {
         &self.typ
+    }
+
+    fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
+        self.typ.zonk(memo);
     }
 
     fn refs(&self, refs: &mut Refs) {

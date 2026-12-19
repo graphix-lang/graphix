@@ -484,21 +484,13 @@ impl Env {
         if self.lexical.traits.get(scope).and_then(|m| m.get(name)).is_some() {
             bail!("{name} is already defined as a trait {}", in_scope(scope))
         }
-        // a parameter's name, wherever the definition writes it, is the
-        // parameter
-        let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        for (p, _) in params.iter() {
-            known.entry(p.clone()).or_insert_with(|| TVar::empty_generic(p.clone()));
-        }
         let (typ, rep, own_of_load) = match body {
-            TypeDefBody::Alias(typ) => (
-                typ.scope_refs_named(scope, &mut known).rewrite_trait_args(self)?,
-                None,
-                false,
-            ),
+            TypeDefBody::Alias(typ) => {
+                (typ.scope_refs_params(scope).rewrite_trait_args(self)?, None, false)
+            }
             TypeDefBody::Abstract(rep) => {
                 let formals = GcSlice::from_iter(
-                    params.iter().map(|(p, _)| Type::TVar(known[p].clone())),
+                    params.iter().map(|(p, _)| Type::Param(p.clone())),
                 );
                 let site = self.module_site(scope);
                 let id = AbstractId::declared_unnamed(
@@ -515,25 +507,23 @@ impl Env {
                 let typ = Type::Abstract { id, params: formals };
                 let rep = match rep {
                     None => None,
-                    Some(r) => Some(
-                        r.scope_refs_named(scope, &mut known).rewrite_trait_args(self)?,
-                    ),
+                    Some(r) => Some(r.scope_refs_params(scope).rewrite_trait_args(self)?),
                 };
                 (typ, rep, own_of_load)
             }
         };
         let params: Arc<[(ArcStr, Option<Type>)]> =
             Arc::from_iter(params.iter().map(|(p, tc)| {
-                (p.clone(), tc.as_ref().map(|t| t.scope_refs_named(scope, &mut known)))
+                (p.clone(), tc.as_ref().map(|t| t.scope_refs_params(scope)))
             }));
         for b in params.iter().filter_map(|(_, b)| b.as_ref()) {
             b.check_bound(self)?;
         }
         let mut declared: LPooled<AHashSet<ArcStr>> = LPooled::take();
-        let mut used: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        typ.collect_tvars(&mut used);
+        let mut used: LPooled<AHashSet<ArcStr>> = LPooled::take();
+        typ.collect_param_names(&mut used);
         for t in rep.iter().chain(params.iter().filter_map(|(_, tc)| tc.as_ref())) {
-            t.collect_tvars(&mut used);
+            t.collect_param_names(&mut used);
         }
         for (p, _) in params.iter() {
             if !declared.insert(p.clone()) {
@@ -551,7 +541,7 @@ impl Env {
             rep.check_tvars_declared(&declared)?;
         }
         for (p, _) in params.iter() {
-            if !used.contains_key(p) {
+            if !used.contains(p) {
                 bail!("unused type parameter '{p} in definition of {name}")
             }
         }
