@@ -135,16 +135,16 @@ impl Pat {
 
     fn elems_parts(
         &self,
-    ) -> Option<(&Option<TVar>, bool, &[Pat], Option<Option<&TVar>>, bool)> {
+    ) -> Option<(&Option<TVar>, bool, &[Pat], Option<Option<&TVar>>)> {
         match self {
             Pat::Elems { all, list, elems, open } => {
-                Some((all, *list, elems, open.as_ref().map(|o| o.as_ref()), false))
+                Some((all, *list, elems, open.as_ref().map(|o| o.as_ref())))
             }
             Pat::ElemsPrefix { all, list, elems, tail } => {
-                Some((all, *list, elems, Some(tail.as_ref()), false))
+                Some((all, *list, elems, Some(tail.as_ref())))
             }
             Pat::ElemsSuffix { all, list, head, elems } => {
-                Some((all, *list, elems, Some(head.as_ref()), true))
+                Some((all, *list, elems, Some(head.as_ref())))
             }
             _ => None,
         }
@@ -560,8 +560,6 @@ pub fn unsplit(t: &Type) -> Type {
         t => lengths(t)
             .map(|(_, _, inner)| inner)
             .or_else(|| payload_left(t).map(|(whole, _)| whole))
-            .or_else(|| elems_left(t).map(|(array, ..)| array))
-            .or_else(|| elems_open_left(t).map(|(array, ..)| array))
             .or_else(|| within_left(t).map(|(var, _)| var))
             .map(|inner| unsplit(&inner)),
     })
@@ -579,73 +577,6 @@ fn within_left(t: &Type) -> Option<(Type, Type)> {
         }
         _ => None,
     }
-}
-
-/// Inside a select, the arrays of one length that earlier arms left:
-/// those whose elements, as a tuple of that length, are of the second
-/// type. Written as a variant around the array type and the tuples.
-const ELEMS: &str = "#elems:";
-
-fn elems_left(t: &Type) -> Option<(Type, usize, Type)> {
-    match t {
-        Type::Variant(name, ts, _) if name.starts_with(ELEMS) && ts.len() == 2 => {
-            Some((ts[0].clone(), name[ELEMS.len()..].parse().ok()?, ts[1].clone()))
-        }
-        _ => None,
-    }
-}
-
-fn elems(array: &Type, n: usize, tuples: Type) -> Type {
-    match nothing(&tuples) {
-        true => Type::Bottom,
-        false => {
-            let name = format_compact!("{ELEMS}{n}");
-            tag(&ArcStr::from(name.as_str()), [array.clone(), tuples])
-        }
-    }
-}
-
-/// Inside a select, the arrays of length `>= p + s` (and `< from`, excluding
-/// lengths in `taken`) that earlier open-run arms left: those whose first `p`
-/// and last `s` elements belong, as a `(p + s)`-tuple, to the second type.
-const ELEMS_OPEN: &str = "#elems_open:";
-
-fn elems_open_left(t: &Type) -> Option<(Type, u64, usize, usize, usize, Type)> {
-    match t {
-        Type::Variant(name, ts, _) if name.starts_with(ELEMS_OPEN) && ts.len() == 2 => {
-            let mut parts = name[ELEMS_OPEN.len()..].split(':');
-            let taken: u64 = parts.next()?.parse().ok()?;
-            let from: usize = parts.next()?.parse().ok()?;
-            let p: usize = parts.next()?.parse().ok()?;
-            let s: usize = parts.next()?.parse().ok()?;
-            Some((ts[0].clone(), taken, from, p, s, ts[1].clone()))
-        }
-        _ => None,
-    }
-}
-
-fn elems_open(
-    array: &Type,
-    taken: u64,
-    from: usize,
-    p: usize,
-    s: usize,
-    tuples: Type,
-) -> Type {
-    let min_len = p + s;
-    let empty_elem = match array {
-        Type::Array(e) | Type::List(e) => nothing(&plain((**e).clone())),
-        _ => false,
-    };
-    if nothing(&tuples)
-        || min_len >= from
-        || (empty_elem && (from == 0 || min_len > 0 || taken & 1 == 1))
-        || (from <= 64 && (min_len..from).all(|k| taken >> k & 1 == 1))
-    {
-        return Type::Bottom;
-    }
-    let name = format_compact!("{ELEMS_OPEN}{taken}:{from}:{p}:{s}");
-    tag(&ArcStr::from(name.as_str()), [array.clone(), tuples])
 }
 
 /// Inside a select, the values of an abstract type that earlier arms
@@ -701,8 +632,6 @@ fn plain(t: Type) -> Type {
     lengths(&t)
         .map(|l| l.2)
         .or_else(|| payload_left(&t).map(|p| p.0))
-        .or_else(|| elems_left(&t).map(|e| e.0))
-        .or_else(|| elems_open_left(&t).map(|e| e.0))
         .or_else(|| within_left(&t).map(|w| w.0))
         .unwrap_or(t)
 }
@@ -745,8 +674,6 @@ fn has_select_marker(t: &Type) -> bool {
                     || name.as_str() == WITHIN
                     || name.as_str() == PAYLOAD
                     || name.starts_with(LENGTHS)
-                    || name.starts_with(ELEMS)
-                    || name.starts_with(ELEMS_OPEN)
                 {
                     return true;
                 }
@@ -778,37 +705,6 @@ fn fmt_underscores(
         if count > 0 {
             s.push_str(", ");
         }
-        s.push_str("..");
-    }
-    s.push_str(close);
-    s
-}
-
-fn fmt_slice_tuple(
-    env: &Env,
-    open: &str,
-    close: &str,
-    xs: &[Type],
-    dots_at: Option<usize>,
-) -> CompactString {
-    let mut s = CompactString::from(open);
-    let mut first = true;
-    let push_sep = |s: &mut CompactString, first: &mut bool| {
-        if !*first {
-            s.push_str(", ");
-        }
-        *first = false;
-    };
-    for (i, x) in xs.iter().enumerate() {
-        if dots_at == Some(i) {
-            push_sep(&mut s, &mut first);
-            s.push_str("..");
-        }
-        push_sep(&mut s, &mut first);
-        s.push_str(&fmt_missing_part(env, x));
-    }
-    if dots_at == Some(xs.len()) {
-        push_sep(&mut s, &mut first);
         s.push_str("..");
     }
     s.push_str(close);
@@ -882,60 +778,6 @@ fn fmt_missing_part(env: &Env, t: &Type) -> CompactString {
             }
             return out;
         }
-        if let Some((array, _n, tuples)) = elems_left(t) {
-            let is_list = matches!(&array, Type::List(_));
-            let (open, close) = if is_list { ("[<", ">]") } else { ("[", "]") };
-            let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
-            let members = match &tuples {
-                Type::Set(ms) => &ms[..],
-                other => std::slice::from_ref(other),
-            };
-            for m in members {
-                if let Type::Tuple(xs) = m {
-                    parts.push(fmt_slice_tuple(env, open, close, xs, None));
-                }
-            }
-            if !parts.is_empty() {
-                let mut out = CompactString::new("");
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(" | ");
-                    }
-                    out.push_str(p);
-                }
-                return out;
-            }
-            return fmt_missing_part(env, &array);
-        }
-        if let Some((array, taken, from, p, s, tuples)) = elems_open_left(t) {
-            let is_list = matches!(&array, Type::List(_));
-            let (open, close) = if is_list { ("[<", ">]") } else { ("[", "]") };
-            let min_len = p + s;
-            let exact_only =
-                from <= 64 && ((min_len + 1)..from).all(|k| (taken >> k) & 1 == 1);
-            let dots = (!exact_only).then_some(p);
-            let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
-            let members = match &tuples {
-                Type::Set(ms) => &ms[..],
-                other => std::slice::from_ref(other),
-            };
-            for m in members {
-                if let Type::Tuple(xs) = m {
-                    parts.push(fmt_slice_tuple(env, open, close, xs, dots));
-                }
-            }
-            if !parts.is_empty() {
-                let mut out = CompactString::new("");
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(" | ");
-                    }
-                    out.push_str(p);
-                }
-                return out;
-            }
-            return fmt_missing_part(env, &array);
-        }
         if let Some((whole, payload)) = payload_left(t) {
             if let Type::Abstract { id, .. } = &whole
                 && let Some(made) = env.abstract_reps.get(id)
@@ -953,11 +795,7 @@ fn fmt_missing_part(env: &Env, t: &Type) -> CompactString {
         }
         match t {
             Type::Set(ms) => {
-                let has_slice = ms.iter().any(|m| {
-                    lengths(m).is_some()
-                        || elems_left(m).is_some()
-                        || elems_open_left(m).is_some()
-                });
+                let has_slice = ms.iter().any(|m| lengths(m).is_some());
                 let mut parts: SmallVec<[CompactString; 4]> = SmallVec::new();
                 for m in ms.iter() {
                     let s = fmt_missing_part(env, m);

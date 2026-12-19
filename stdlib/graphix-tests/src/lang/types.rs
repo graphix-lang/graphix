@@ -20481,7 +20481,8 @@ run!(
         [] => 0,
         [`A, ..] => 1,
         Array<`B> as _ => 2,
-        [`B, _, ..] => 3
+        [`B, _, ..] => 3,
+        _ => 4
     };
     (f([]), f([`A]), f([`B]), f([`B, `B]), f([`B, `A]))
 }"#,
@@ -20490,7 +20491,7 @@ run!(
 );
 
 run!(
-    open_array_single_length_left_sub_element_type_test_exhaustive,
+    open_array_single_length_left_sub_element_type_test_requires_fallback,
     r#"{
     let f = |x: Array<[`A, `B]>| select x {
         [_, _, ..] => 0,
@@ -20500,6 +20501,6 @@ run!(
     };
     (f([]), f([`A]), f([`B]), f([`B, `A]))
 }"#,
-    prints("[i64:1, i64:2, i64:3, i64:0]");
-    FuseExpect::Jit
+    refused("missing match cases: nothing matches [_]");
+    FuseExpect::None
 );

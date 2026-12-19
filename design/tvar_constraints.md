@@ -84,9 +84,10 @@ that reaches the scrutinee is routed down the arms (`select_route`, `route_reach
 `route_in`): an arm takes the part its pattern admits and passes on the rest, a name is
 bound to the union of the parts that reach it, and what no arm takes is a missing case
 (formatted from the marked remainder by `format_missing`). A number or string literal
-and a guarded arm remove nothing from what is passed on; exact-length and open-run
-array/list patterns track remaining lengths (`#lengths:`) and uncovered element tuples
-(`#elems:`, `#elems_open:`). With no arm that takes everything the arms bound the
+and a guarded arm remove nothing from what is passed on; array/list patterns whose
+element patterns are all irrefutable track remaining lengths (`#lengths:`), while
+refutable element patterns leave their lengths uncovered. With no arm that takes
+everything the arms bound the
 scrutinee. Dead arms are judged at the end, over everything that was routed
 (`dead_arms`). A pair of typedef names met again inside its own walk shares no value
 until the walk shows one (`Walks`): values are finite.

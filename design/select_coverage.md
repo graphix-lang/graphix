@@ -26,7 +26,7 @@ the arms in order** (`select_route`, `route`).
 - A select in a generic definition is a template: each instance routes its own values
   down a copy (`Select::instance`), so `f(1)` and `f("s")` are judged apart.
 - What an arm leaves of a value that is no plain type is kept as a marker around the
-  type it is part of (`marked`): the arrays of the lengths not yet taken (`#elems:`), what
+  type it is part of (`marked`): the arrays of the lengths not yet taken (`#lengths:`), what
   is left of an abstract type's payload, the values of a declared variable earlier arms
   left (`#within`).
 - A pair of typedef names met again inside its own walk shares no value until the walk

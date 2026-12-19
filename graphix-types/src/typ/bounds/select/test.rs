@@ -680,9 +680,8 @@ fn literal_values_and_directed_slices_coverage_and_routing() {
         }
     }
 
-    // Suffix routing against `elems_left`: after `[`A, `A]` leaves
-    // `(`A, `B) | (`B, `A) | (`B, `B)`, `[.., `A]` takes `(`B, `A)` and
-    // `[`B, `A]` after it is unreachable while `[`A, `B]` remains live.
+    // Structural suffix coverage: `[.., `A]` covers `[`B, `A]`, so `[`B, `A]`
+    // after it is dead.
     let arr_ab = parsed(&env, "Array<[`A, `B]>");
     let a = || Pat::Variant(None, ArcStr::from("A"), vec![]);
     let b = || Pat::Variant(None, ArcStr::from("B"), vec![]);
@@ -817,15 +816,10 @@ fn paired_keeps_untestable_form_across_recursive_typedefs() {
 }
 
 #[test]
-fn by_test_narrows_elems_marker_and_drops_empty_lengths() {
-    use super::{elems, elems_left, left, nothing};
+fn by_test_drops_empty_lengths() {
+    use super::{left, nothing};
     let (env, _) = typed(&[], "null");
     let s = Solving::default();
-    let arr = parsed(&env, "Array<[i64, string]>");
-    let rem = elems(&arr, 1, parsed(&env, "(string)"));
-    assert!(nothing(&s.by_test(&env, &rem, &parsed(&env, "Array<i64>"), true)));
-    let kept = s.by_test(&env, &rem, &parsed(&env, "Array<i64>"), false);
-    assert!(elems_left(&kept).is_some(), "expected #elems preserved, got {kept}");
     let taken_zero = left(&parsed(&env, "Array<string>"), 1, usize::MAX);
     assert!(nothing(&s.by_test(&env, &taken_zero, &parsed(&env, "Array<i64>"), true)));
 }
@@ -1016,7 +1010,7 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
 
 #[test]
 fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
-    use super::{elems, elems_left, left, lengths, nothing};
+    use super::{left, lengths};
     use crate::typ::{Bound, TVar};
     use arcstr::literal;
     let env = Env::default();
@@ -1033,14 +1027,6 @@ fn nested_markers_preserved_in_both_and_less_with_noerror_tvar() {
     let miss = s.by_test(&env, &tup, &test, false);
     let Type::Tuple(mparts) = &miss else { panic!("expected Tuple, got {miss}") };
     assert!(lengths(&mparts[0]).is_some(), "expected nested #lengths in miss {miss}");
-
-    // #elems nested inside a Tuple is preserved
-    let el = elems(&arr_u, 1, parsed(&env, "(string)"));
-    let etup = Type::Tuple(GcSlice::from_iter([el, parsed(&env, "i64")]));
-    assert!(nothing(&s.by_test(&env, &etup, &test, true)));
-    let em = s.by_test(&env, &etup, &test, false);
-    let Type::Tuple(eparts) = &em else { panic!("expected Tuple, got {em}") };
-    assert!(elems_left(&eparts[0]).is_some());
 
     // NoError rigid TVar minus error stays the rigid TVar (not Any)
     let a = TVar::empty_named(literal!("a"));
@@ -1245,84 +1231,7 @@ fn trying_rolls_back_select_hits_and_waiting() {
 }
 
 #[test]
-fn open_array_select_handles_longer_first_and_opposite_ends() {
-    use super::{FALSE, TRUE};
-    let (env, _) = typed(&[], "null");
-    let arr_bool = parsed(&env, "Array<bool>");
-    let p_true = || Pat::Variant(None, TRUE.clone(), vec![]);
-    let p_false = || Pat::Variant(None, FALSE.clone(), vec![]);
-    let prefix = |elems: Vec<Pat>| Arm {
-        pat: Pat::ElemsPrefix { all: None, list: false, elems, tail: None },
-        guarded: false,
-    };
-    let suffix = |elems: Vec<Pat>| Arm {
-        pat: Pat::ElemsSuffix { all: None, list: false, head: None, elems },
-        guarded: false,
-    };
-    let exact = |elems: Vec<Pat>| Arm {
-        pat: Pat::Elems { all: None, list: false, elems, open: None },
-        guarded: false,
-    };
-
-    // S-open-n: longer open pattern before shorter over Array<bool>.
-    let mut s = Solving::default();
-    let (x, tx) = var("x");
-    s.track(&x);
-    let id = s.select(
-        vec![
-            prefix(vec![p_true(), p_true()]),
-            prefix(vec![p_true(), p_false()]),
-            prefix(vec![p_false()]),
-            exact(vec![p_true()]),
-            exact(vec![]),
-        ],
-        arcstr::ArcStr::from("s_open_n"),
-    );
-    s.watch(&env, &tx, Use::Select(id)).unwrap();
-    s.constrain(&env, &arr_bool, &tx).unwrap();
-    s.finish(&env).unwrap();
-
-    // S-open-n2: prefix open pattern followed by suffix open patterns covering
-    // all non-empty arrays.
-    let mut s = Solving::default();
-    let (x, tx) = var("x");
-    s.track(&x);
-    let id = s.select(
-        vec![
-            prefix(vec![p_true()]),
-            suffix(vec![p_true()]),
-            suffix(vec![p_false()]),
-            exact(vec![]),
-        ],
-        arcstr::ArcStr::from("s_open_n2"),
-    );
-    s.watch(&env, &tx, Use::Select(id)).unwrap();
-    s.constrain(&env, &arr_bool, &tx).unwrap();
-    s.finish(&env).unwrap();
-
-    // Missing case when [.., false] is omitted names both [false] and [false, .., false].
-    let mut s = Solving::default();
-    let (x, tx) = var("x");
-    s.track(&x);
-    let id = s.select(
-        vec![prefix(vec![p_true()]), suffix(vec![p_true()]), exact(vec![])],
-        arcstr::ArcStr::from("s_open_n2_missing"),
-    );
-    s.watch(&env, &tx, Use::Select(id)).unwrap();
-    let err = s
-        .constrain(&env, &arr_bool, &tx)
-        .and_then(|()| s.finish(&env))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("[false]"), "expected [false] in missing case: {err}");
-    assert!(
-        err.contains("[false, .., false]"),
-        "expected [false, .., false] in missing case: {err}"
-    );
-}
-
-#[test]
-fn elems_open_type_test_narrowing_soundness() {
+fn refutable_open_array_select_requires_fallback_and_preserves_type_test_soundness() {
     let (env, _) = typed(&[], "null");
     let arr_bool = parsed(&env, "Array<bool>");
     let arr_bool_or_i64 = parsed(&env, "[Array<bool>, i64]");
@@ -1343,8 +1252,8 @@ fn elems_open_type_test_narrowing_soundness() {
         guarded: false,
     };
 
-    // Suffix open pattern followed by a union type test must preserve the
-    // array remainder in the binder (not drop it by building a 0-tuple).
+    // Suffix open pattern followed by a union type test preserves Array<bool>
+    // in the arm binder.
     let mut s = Solving::default();
     let (x, tx) = var("x");
     let (a, ta) = var("a");
@@ -1376,8 +1285,7 @@ fn elems_open_type_test_narrowing_soundness() {
         "arm binder must include i64, got {ta}"
     );
 
-    // Open prefix followed by a proper-subset array type test cannot exhaust
-    // arrays with untracked middle elements (e.g. [`B, `A]).
+    // Refutable element patterns in an array leave the length uncovered.
     let mut s = Solving::default();
     let (x, tx) = var("x");
     s.track(&x);
@@ -1385,10 +1293,7 @@ fn elems_open_type_test_narrowing_soundness() {
         vec![
             exact(vec![]),
             prefix(vec![p_a()]),
-            Arm {
-                pat: Pat::Test(arr_b.clone(), Box::new(Pat::Any(None))),
-                guarded: false,
-            },
+            Arm { pat: Pat::Test(arr_b, Box::new(Pat::Any(None))), guarded: false },
         ],
         arcstr::ArcStr::from("open_sub_elem_not_exhaustive"),
     );
@@ -1400,24 +1305,6 @@ fn elems_open_type_test_narrowing_soundness() {
         .to_string();
     assert!(
         err.contains("missing match cases"),
-        "expected missing match cases for [`B, `A], got: {err}"
+        "expected missing match cases, got: {err}"
     );
-
-    // When only length min_len remains, a proper-subset array type test does
-    // exhaust that length because there are no untracked middle elements.
-    let mut s = Solving::default();
-    let (x, tx) = var("x");
-    s.track(&x);
-    let id = s.select(
-        vec![
-            prefix(vec![Pat::Any(None), Pat::Any(None)]),
-            exact(vec![]),
-            prefix(vec![p_a()]),
-            Arm { pat: Pat::Test(arr_b, Box::new(Pat::Any(None))), guarded: false },
-        ],
-        arcstr::ArcStr::from("open_single_len_sub_elem_exhaustive"),
-    );
-    s.watch(&env, &tx, Use::Select(id)).unwrap();
-    s.constrain(&env, &arr_ab, &tx).unwrap();
-    s.finish(&env).unwrap();
 }

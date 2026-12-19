@@ -326,25 +326,13 @@ select a {
 ```
 
 An arm carrying a guard only matches SOME arrays of its length, so it
-claims no coverage. Element patterns that can refute claim coverage
-together: exact-length arms whose bool literals and variant heads admit,
-position by position, every combination cover their length. So this
-select is exhaustive too, and a `_` arm after it is refused as
-unreachable:
-
-```graphix
-let a: Array<bool> = [true];
-select a {
-  [] => 0,
-  [true] => 1,
-  [false] => 2,
-  [_, _, ..] => 3
-}
-```
-
-Any other literal (an integer, a string), a nested slice, or a
-refutable element in an arm with a rest pattern claims nothing — the
-error says so when that is why a select falls short. A tuple or struct
+claims no coverage. A slice arm claims its length(s) only when every
+element pattern in it is irrefutable over the element type (a name, `_`,
+or a tuple/struct of irrefutable patterns matching every member of the
+element type). Any refutable element pattern — a literal (including
+`true`/`false`), a variant tag, a type test, or a nested slice — claims
+no length, so write a catch-all arm (`_ => ...` or `[_, ..] => ...`)
+after refutable slice arms. A tuple or struct
 of names is refutable over an element type with a member of another
 shape: over `Array<[(i64, i64), i64]>`, `[(a, b), ..]` claims no
 length, while over `Array<[(i64, i64), (string, string)]>` it claims
@@ -409,8 +397,7 @@ forms because their slices are zero-copy views, so `[x, rest..]` and
 Exhaustiveness and dead-arm checking work by length exactly as for
 slice patterns: `[<>]` plus `[<h, rest..>]` covers every list, an
 exact-length arm above a rest arm claims its length, a guard claims no
-coverage, and refutable elements pool per length as they do in a slice
-(`` [<`A>] `` with `` [<`B>] `` covers length 1 of ``List<[`A, `B]>``).
+coverage, and an arm with a refutable element pattern claims no length.
 
 ### Tuple Patterns
 

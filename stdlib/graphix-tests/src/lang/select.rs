@@ -604,7 +604,7 @@ const SELECT_SLICE_REFUTABLE_ELEM: &str = r#"
 run!(
     select_slice_refutable_elem_rejected,
     SELECT_SLICE_REFUTABLE_ELEM,
-    refused("missing match cases: nothing matches [i64, ..] (3:42)");
+    refused("missing match cases: nothing matches [_, ..] (3:42)");
     FuseExpect::None
 );
 
@@ -940,7 +940,7 @@ run!(
   let f = |x: [`A(Array<[(i64, i64), i64]>)]| select x { `A([(a, b), ..]) => a, `A([]) => 0 };
   f(`A([3]))
 }"#,
-    refused("missing match cases: nothing matches `A([i64, ..]) (2:54)");
+    refused("missing match cases: nothing matches `A([_, ..]) (2:54)");
     FuseExpect::None
 );
 
@@ -952,7 +952,7 @@ run!(
   };
   f(`A([3]))
 }"#,
-    refused("missing match cases: nothing matches `A([i64, ..]) (2:62)");
+    refused("missing match cases: nothing matches `A([_, ..]) (2:62)");
     FuseExpect::None
 );
 
@@ -961,7 +961,7 @@ run!(
 run!(
     slice_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[(i64, i64), i64]>| select x { [(a, b), ..] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches [i64, ..] (1:61)");
+    refused("missing match cases: nothing matches [_, ..] (1:61)");
     FuseExpect::None
 );
 
@@ -971,28 +971,28 @@ run!(
   let f = |x: Array<[(i64, i64), (i64, i64, i64)]>| select x { [(a, b), ..] => a, [] => 0 };
   f([(1, 2, 3)])
 }"#,
-    refused("missing match cases: nothing matches [(i64, i64, i64), ..] (2:60)");
+    refused("missing match cases: nothing matches [_, ..] (2:60)");
     FuseExpect::None
 );
 
 run!(
     slice_struct_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[{a: i64}, i64]>| select x { [{a}, ..] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches [i64, ..] (1:59)");
+    refused("missing match cases: nothing matches [_, ..] (1:59)");
     FuseExpect::None
 );
 
 run!(
     list_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: List<[(i64, i64), i64]>| select x { [<(a, b), ..>] => a, [<>] => 0 }; f([<3>]) }",
-    refused("missing match cases: nothing matches [<i64, ..>] (1:60)");
+    refused("missing match cases: nothing matches [<_, ..>] (1:60)");
     FuseExpect::None
 );
 
 run!(
     slice_suffix_tuple_element_over_a_union_claims_nothing,
     "{ let f = |x: Array<[(i64, i64), i64]>| select x { [init.., (a, b)] => a, [] => 0 }; f([3]) }",
-    refused("missing match cases: nothing matches [.., i64] (1:61)");
+    refused("missing match cases: nothing matches [_, ..] (1:61)");
     FuseExpect::None
 );
 
@@ -1013,7 +1013,7 @@ run!(
   let f = |x: Array<[(i64, i64), (string, string), null]>| select x { [(a, _), ..] => 1, [] => 0 };
   f([null])
 }"#,
-    refused("missing match cases: nothing matches [null, ..] (2:67)");
+    refused("missing match cases: nothing matches [_, ..] (2:67)");
     FuseExpect::None
 );
 
@@ -1146,17 +1146,21 @@ run!(
     FuseExpect::Jit
 );
 
-// Exact-length slice arms pool their elements' heads per length: `[true]`
-// with `[false]` claims length 1, of an array or a list, through a tuple
-// element too; a length short of a combination stays uncovered, and an arm
-// whose combinations earlier ones match is dead.
-run!(slice_arms_pool_heads_per_length, r#"{
+// Slice exhaustiveness is length-only: arms with refutable element patterns
+// claim no lengths and need a catch-all; arms with irrefutable element patterns
+// cover their lengths, and duplicate refutable slice arms are still caught as dead.
+run!(slice_arms_refutable_elements_leave_length_uncovered, r#"{
   let f = |a: Array<bool>| select a { [] => 0, [true] => 1, [false] => 2, [_, _, ..] => 3 };
+  f([false])
+}"#, refused("missing match cases: nothing matches [_] (2:35)"); FuseExpect::None);
+
+run!(slice_arms_refutable_elements_with_fallback_run, r#"{
+  let f = |a: Array<bool>| select a { [] => 0, [true] => 1, [false] => 2, [_, _, ..] => 3, _ => 9 };
   let g = |l: List<(bool, i64)>| select l {
-    [<>] => 0, [<(true, x)>] => x, [<(false, x)>] => -x, [<_, _, ..>] => 99
+    [<>] => 0, [<(true, x)>] => x, [<(false, x)>] => -x, [<_, _, ..>] => 99, _ => 0
   };
   let h = |a: Array<[`A, `B]>| select a {
-    [] => 0, [`A] => 1, [`B] => 2, [`A, _] => 3, [`B, `A] => 4, [`B, `B] => 5, [_, _, _, ..] => 6
+    [] => 0, [`A] => 1, [`B] => 2, [`A, _] => 3, [`B, `A] => 4, [`B, `B] => 5, [_, _, _, ..] => 6, _ => 9
   };
   (f([false]), g([<(false, 3)>]), h([`B, `A]))
 }"#, prints("[i64:2, i64:-3, i64:4]"); FuseExpect::Jit);
@@ -1164,7 +1168,7 @@ run!(slice_arms_pool_heads_per_length, r#"{
 run!(
     slice_arms_short_of_a_combination_leave_the_length,
     "{ let f = |a: Array<bool>| select a { [] => 0, [true] => 1, [_, _, ..] => 3 }; f([true]) }",
-    refused("missing match cases: nothing matches [false] (1:48)");
+    refused("missing match cases: nothing matches [_] (1:48)");
     FuseExpect::None
 );
 
@@ -11380,7 +11384,7 @@ run!(
         type Q = [A, `Y];
         type R = [P, Q];
         let g = |r: R| select r {
-            [] => 0, [true] => 1, [false] => 2, [_, _, ..] => 3, `X => 4, `Y => 5
+            [] => 0, [_] => 2, [_, _, ..] => 3, `X => 4, `Y => 5
         };
         (f((true, false)), f((false, false)), f(`Y), g([]), g([false]), g([true, true]), g(`X))
     }"#,
@@ -11872,7 +11876,7 @@ run!(
         let w: [i64, string] = 7;
         u([w])
     }"#,
-    refused("missing match cases: nothing matches ['b] (2:73)");
+    refused("missing match cases: nothing matches [_] (2:73)");
     FuseExpect::None
 );
 
@@ -14578,9 +14582,19 @@ run!(
 );
 
 run!(
-    open_run_refutable_bool_array_exhaustive,
+    open_run_refutable_bool_array_requires_fallback,
     r#"{
     let f = |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2 };
+    [f([true]), f([false, true]), f([])]
+}"#,
+    refused("missing match cases: nothing matches [_, ..]");
+    FuseExpect::None
+);
+
+run!(
+    open_run_refutable_bool_array_trailing_wildcard_live,
+    r#"{
+    let f = |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2, _ => 3 };
     [f([true]), f([false, true]), f([])]
 }"#,
     i64s(&[0, 1, 2]);
@@ -14588,30 +14602,20 @@ run!(
 );
 
 run!(
-    open_run_refutable_bool_array_trailing_wildcard_dead,
-    r#"{
-    let f = |x: Array<bool>| select x { [true, ..] => 0, [false, ..] => 1, [] => 2, _ => 3 };
-    f([true])
-}"#,
-    refused("will never match");
-    FuseExpect::None
-);
-
-run!(
-    open_run_refutable_variant_array_exhaustive,
+    open_run_refutable_variant_array_requires_fallback,
     r#"{
     let f = |x: Array<[`A, `B]>| select x { [`A, ..] => 0, [`B, ..] => 1, [] => 2 };
     [f([`A, `B]), f([`B]), f([])]
 }"#,
-    i64s(&[0, 1, 2]);
-    FuseExpect::Jit
+    refused("missing match cases: nothing matches [_, ..]");
+    FuseExpect::None
 );
 
 run!(
-    open_run_refutable_list_and_suffix_exhaustive,
+    open_run_refutable_list_and_suffix_with_fallback,
     r#"{
-    let fl = |x: List<bool>| select x { [<true, ..>] => 0, [<false, ..>] => 1, [<>] => 2 };
-    let fs = |x: Array<bool>| select x { [.., true] => 0, [.., false] => 1, [] => 2 };
+    let fl = |x: List<bool>| select x { [<true, ..>] => 0, [<false, ..>] => 1, [<>] => 2, _ => 3 };
+    let fs = |x: Array<bool>| select x { [.., true] => 0, [.., false] => 1, [] => 2, _ => 3 };
     [fl([<true, false>]), fl([<false>]), fl([<>]), fs([false, true]), fs([false]), fs([])]
 }"#,
     i64s(&[0, 1, 2, 0, 1, 2]);
@@ -14642,26 +14646,28 @@ run!(
 run!(
     missing_case_names_exact_open_run_slice_remainder,
     r#"|x: Array<bool>| select x { [true, ..] => 0, [] => 1 }"#,
-    refused("missing match cases: nothing matches [false, ..]");
+    refused("missing match cases: nothing matches [_, ..]");
     FuseExpect::None
 );
 
 run!(
-    open_run_longer_before_shorter_exhaustive,
+    open_run_longer_before_shorter_with_fallback,
     r#"{
     let fb = |x: Array<bool>| select x {
         [true, true, ..] => 0,
         [true, false, ..] => 1,
         [false, ..] => 2,
         [true] => 3,
-        [] => 4
+        [] => 4,
+        _ => 9
     };
     let fv = |x: Array<[`A, `B]>| select x {
         [`A, `A, ..] => 0,
         [`A, `B, ..] => 1,
         [`B, ..] => 2,
         [`A] => 3,
-        [] => 4
+        [] => 4,
+        _ => 9
     };
     [
         fb([true, true]), fb([true, false, true]), fb([false]), fb([true]), fb([]),
@@ -14673,13 +14679,14 @@ run!(
 );
 
 run!(
-    open_run_opposite_ends_exhaustive,
+    open_run_opposite_ends_with_fallback,
     r#"{
     let f = |x: Array<bool>| select x {
         [true, ..] => 0,
         [.., true] => 1,
         [.., false] => 2,
-        [] => 3
+        [] => 3,
+        _ => 9
     };
     [f([true, false]), f([false, true]), f([false, false]), f([false]), f([])]
 }"#,
